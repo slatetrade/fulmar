@@ -258,6 +258,36 @@ fn list<'a>(
   )
 }
 
+/// The fields of an HTTP/1.1 connection, which no extended CONNECT carries in
+/// either direction. `TE` is not among them, because a request may have it with
+/// one value: see [`forbidden_h1_field`].
+const H1_ONLY: &[&str] = &[
+  CONNECTION,
+  UPGRADE,
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "http2-settings",
+  KEY,
+  ACCEPT,
+];
+
+/// Whether a caller's extra field has no place on an extended CONNECT, beside
+/// the names in [`MANAGED`]:
+///
+/// - the fields of an HTTP/1.1 connection, which [`forbidden_h1_field`] refuses;
+/// - `TE`, whatever it says: an answer never has one, and extras are screened by
+///   one rule for both directions;
+/// - `Content-Length`. RFC 9110 §9.3.6: "A CONNECT request message does not have
+///   content", and "A server MUST NOT send any Transfer-Encoding or
+///   Content-Length header fields in a 2xx (Successful) response to CONNECT."
+pub(crate) fn has_no_place_on_connect(name: &str) -> bool {
+  H1_ONLY
+    .iter()
+    .chain(&["te", "content-length"])
+    .any(|refused| name.eq_ignore_ascii_case(refused))
+}
+
 /// RFC 8441 §5: the h1 upgrade machinery has no place on the extended-CONNECT
 /// transports — `Sec-WebSocket-Key`/`Accept` are not used, and HTTP/2 (RFC 9113
 /// §8.2.2) / HTTP/3 treat connection-specific fields as malformed outright
@@ -268,18 +298,8 @@ fn list<'a>(
 /// A set-membership question over EVERY field line, so it is one walk of the
 /// list rather than a lookup per name.
 fn forbidden_h1_field(headers: &[(&str, &str)], te_trailers_ok: bool) -> bool {
-  const FORBIDDEN: &[&str] = &[
-    "connection",
-    "upgrade",
-    "keep-alive",
-    "proxy-connection",
-    "transfer-encoding",
-    "http2-settings",
-    KEY,
-    ACCEPT,
-  ];
   headers.iter().any(|(name, value)| {
-    if FORBIDDEN.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+    if H1_ONLY.iter().any(|f| name.eq_ignore_ascii_case(f)) {
       return true;
     }
     if name.eq_ignore_ascii_case("te") {

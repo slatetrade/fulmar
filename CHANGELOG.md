@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `websocket-proto` — a screen for the extra fields of an extended CONNECT
+
+### Added
+
+- **`handshake::connect::validate_connect_extras`** screens what a caller adds to an extended CONNECT, or to the
+  answer to one: names and values as over HTTP/1.1, no field that the handshake writes itself, `host` among
+  them, and none that has no place on HTTP/2 and HTTP/3. What passes it passes `validate_connect_request`.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
