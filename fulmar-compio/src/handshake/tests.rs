@@ -81,7 +81,7 @@ async fn pending_accept_accepts_after_inspection() {
   let (mut cws, _resp) = client.await.unwrap();
   cws.send_text("hi").await.unwrap();
   let m = ws.next().await.unwrap().unwrap();
-  assert_eq!(m, crate::Message::Text("hi".into()));
+  assert_eq!(m, crate::Message::text("hi"));
 }
 
 /// A request that broke a WebSocket rule, in the one shape RFC 6455 §4.2.2
@@ -197,7 +197,7 @@ Sec-WebSocket-Version: 13\r\n\r\n";
   // was sent long ago.
   drop(client);
   let msg = ws.next().await.unwrap().unwrap();
-  assert_eq!(msg, crate::Message::Text("abc".into()));
+  assert_eq!(msg, crate::Message::text("abc"));
 }
 
 /// RFC 9110 §15.2 lets any number of 1xx responses precede the final one, and
