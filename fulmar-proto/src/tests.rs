@@ -1,4 +1,5 @@
 use super::*;
+use std::alloc::Global;
 
 #[test]
 fn sizes() {
@@ -8,6 +9,7 @@ fn sizes() {
   assert_eq!(size_of::<Result<(), Error>>(), WORD);
   assert!(size_of::<Fields>() <= 7 * WORD);
   assert_eq!(size_of::<Bytes>(), 4 * WORD);
+  assert_eq!(size_of::<Bytes<&'static Global>>(), 4 * WORD);
 }
 
 /// What an async task that may move between threads needs of them.
