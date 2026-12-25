@@ -19,6 +19,7 @@ tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing"]
 h2-proto = { workspace = true, features = ["std"] }
 fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+http-semantics.workspace = true
 
 [dev-dependencies]
 proptest = "1"

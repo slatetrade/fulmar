@@ -87,6 +87,7 @@ impl Clock {
   }
 
   /// Instant at which the clock was last started, if running.
+  #[allow(dead_code)] // the server's engine uses it
   #[inline]
   pub(crate) fn since(&self) -> Option<Instant> {
     self.started

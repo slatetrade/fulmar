@@ -101,6 +101,7 @@ pub(crate) struct Belt<T, A: Allocator = Global> {
 
 impl<T: Copy> Belt<T> {
   /// Creates an empty belt on the global allocator.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new() -> Self {
     Self::new_in(Global)
   }

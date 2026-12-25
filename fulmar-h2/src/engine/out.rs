@@ -103,6 +103,7 @@ pub struct Outbound<B, A: Allocator = Global> {
 
 impl<B: AsRef<[u8]>> Outbound<B> {
   /// Creates an empty outbound store on the global allocator with vectored writes enabled.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new() -> Self {
     Self::new_in(Global)
   }
@@ -175,6 +176,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   /// Reserves storage so no operation allocates while the batch holds at most `batch` octets
   /// (`copied` of them small, including [`make_room`](Self::make_room) worst-case slack) and at
   /// most `chunks` chunks live across all queues and the batch.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn reserve(
     &mut self,
     batch: usize,
