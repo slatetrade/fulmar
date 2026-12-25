@@ -65,17 +65,21 @@ impl Wake for FlagWaker {
   }
 }
 
+type FrameLog = Arc<Mutex<Vec<(u32, usize)>>>;
+type WakerSlot = Arc<Mutex<Option<Waker>>>;
+type FaultEndParts = (FaultEnd, Arc<AtomicBool>, Arc<AtomicBool>, WakerSlot);
+
 /// Wrapper over `End` that records exact HTTP/2 `DATA` frame payload lengths sent on the wire
 /// (ignoring the 24-byte client connection preface).
 struct WireDataFrameSpy {
   inner: End,
   preface_left: usize,
   buf: Vec<u8>,
-  data_frames: Arc<Mutex<Vec<(u32, usize)>>>,
+  data_frames: FrameLog,
 }
 
 impl WireDataFrameSpy {
-  fn new(inner: End, is_client: bool) -> (Self, Arc<Mutex<Vec<(u32, usize)>>>) {
+  fn new(inner: End, is_client: bool) -> (Self, FrameLog) {
     let data_frames = Arc::new(Mutex::new(Vec::new()));
     (
       Self {
@@ -155,11 +159,11 @@ impl AsyncWrite for WireDataFrameSpy {
 struct GateReadEnd {
   inner: End,
   released: Arc<AtomicBool>,
-  waker: Arc<Mutex<Option<Waker>>>,
+  waker: WakerSlot,
 }
 
 impl GateReadEnd {
-  fn new(inner: End) -> (Self, Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>) {
+  fn new(inner: End) -> (Self, Arc<AtomicBool>, WakerSlot) {
     let released = Arc::new(AtomicBool::new(false));
     let waker = Arc::new(Mutex::new(None));
     (
@@ -211,18 +215,11 @@ struct FaultEnd {
   inner: End,
   fail_read: Arc<AtomicBool>,
   fail_write: Arc<AtomicBool>,
-  read_waker: Arc<Mutex<Option<Waker>>>,
+  read_waker: WakerSlot,
 }
 
 impl FaultEnd {
-  fn new(
-    inner: End,
-  ) -> (
-    Self,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    Arc<Mutex<Option<Waker>>>,
-  ) {
+  fn new(inner: End) -> FaultEndParts {
     let fail_read = Arc::new(AtomicBool::new(false));
     let fail_write = Arc::new(AtomicBool::new(false));
     let read_waker = Arc::new(Mutex::new(None));
