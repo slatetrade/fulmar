@@ -274,7 +274,9 @@ impl LinkState {
       None => arrives_at,
     });
     Self::push_waker(to_wake, self.dirs[s].read_waker.take());
+    Self::push_waker(to_wake, self.dirs[p].read_waker.take());
     Self::push_waker(to_wake, self.dirs[p].write_waker.take());
+    Self::push_waker(to_wake, self.dirs[s].write_waker.take());
   }
 
   /// Smallest positive distance from `written` to any upcoming write threshold
@@ -524,7 +526,9 @@ impl AsyncRead for End {
             }
             return Poll::Ready(Ok(copied));
           }
-        } else if state.dirs[peer_idx].write_closed {
+        } else if state.dirs[peer_idx].write_closed
+          || state.dirs[side.index()].full_close_arrives_at.is_some()
+        {
           return Poll::Ready(Ok(0));
         } else {
           state.dirs[peer_idx].read_waker = Some(cx.waker().clone());

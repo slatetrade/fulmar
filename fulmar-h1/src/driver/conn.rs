@@ -987,7 +987,8 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     }
   }
 
-  /// Steps Q1 through Q3 synchronously on the first poll of an exchange.
+  /// Validates the request, checks for unsolicited buffered bytes, and encodes
+  /// the request head synchronously on the first poll of an exchange.
   fn begin(
     mut self: Box<Self>,
     home: Option<H>,
@@ -999,7 +1000,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     self.clear_exchange();
     self.total = total;
 
-    // Q1: Validate reserved header lines, protocol offer, and body presence for upgrades.
+    // Validate reserved header lines, protocol offer, and body presence for upgrades.
     let has_reserved = RESERVED_FIELDS
       .iter()
       .any(|name| request.head().fields().contains(name));
@@ -1033,7 +1034,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       }
     }
 
-    // Q2: Bytes already in the receive window came before this request.
+    // Bytes already in the receive window came before this request.
     let io_state = self
       .io
       .as_mut()
@@ -1054,7 +1055,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       ));
     }
 
-    // Q3: Note progress mark, encode the request head, and apply per-exchange options.
+    // Note progress mark, encode the request head, and apply per-exchange options.
     self.mark = taken;
     let now = LazyTimer::<N::Runtime>::now();
 
@@ -1154,7 +1155,8 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     Ok(self)
   }
 
-  /// Finalizes step Q6 after receiving a final response head.
+  /// Finalizes an exchange after receiving a final response head, parking or
+  /// closing bodiless responses before returning the [`Response`].
   fn finish_response_head(mut self: Box<Self>, head: ResponseHead) -> Result<Response, SendError> {
     if self.failed.is_some() {
       self.sending = None;
