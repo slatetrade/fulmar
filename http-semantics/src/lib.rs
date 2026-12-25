@@ -55,6 +55,7 @@ pub mod multipart;
 pub mod negotiation;
 pub mod priority;
 pub mod range;
+pub mod redirect;
 pub mod retry_after;
 pub mod status;
 pub mod te;

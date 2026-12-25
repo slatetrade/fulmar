@@ -198,6 +198,25 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   classification (`Unprocessed`, `IdleClosed`, `Unknown`).
 - **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
 
+## `http-semantics` — the rules of a redirect
+
+### Added
+
+- **`redirect::method_after`** says for 301, 302, 303, 307 and 308 what becomes of the method: a `POST`
+  becomes a `GET` on 301 and 302, as in browsers, every method but `GET` and `HEAD` does on 303, and none
+  changes on 307 and 308.
+- **`redirect::keeps_field`** says which fields of the redirected request go into the next one. Credentials,
+  `host`, `origin` and `referer` go to no other origin, and what describes content does not go with a
+  request that became a `GET`.
+
+## `http-semantics` — builds on 32-bit x86
+
+### Fixed
+
+- **It compiles for 32-bit x86,** such as `i686-unknown-linux-gnu` and `i686-linux-android`, and so do the
+  crates over it. A `u64` is aligned to 4 there, and four checks of a size at compile time asked for the
+  sizes of targets that align it to 8.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
@@ -296,6 +315,8 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
   on one, and an `InboundCell` for the bytes of one body on their way to its reader.
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
+- **`Response::redirected_to`,** the URI that has answered where redirects were followed to it, which a driver
+  sets with `Response::with_redirected_to`.
 - **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
   allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature
   `bytes` so does a `bytes::Bytes`.
