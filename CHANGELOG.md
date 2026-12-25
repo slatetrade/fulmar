@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `h2-proto` — a connection has bounds
+
+### Added
+
+- **`Limits::with_max_events`** (256): how many events may wait for `poll_event`. When the next frame may need more
+  places than are left, `handle_bytes` stops in front of it and returns what it took, even if that is nothing. The
+  queue used to grow without an end.
+- **`Limits::with_max_outbound_octets`** (64 KiB): how many octets of the caller's own frames may wait, and the
+  largest header block that can go out. `send_ping`, `reset_stream`, `send_priority_update`, `update_settings`,
+  `go_away` and both calls of a graceful shutdown answer `Error::WouldBlock` at it, as the calls for header blocks
+  do. A block that will never fit is `Error::BufferTooSmall`. Replies to the peer, `WINDOW_UPDATE` and the last
+  `GOAWAY` have room of their own, so every frame of the peer is still taken.
+- **`Limits::with_max_local_streams`** (256 for a client): how many streams of ours may be open, whatever more the
+  peer allows.
+- **`Limits::with_max_pending_pings`** (16): how many `PING` frames of ours may wait for their answer.
+
+### Changed
+
+- **Breaking: `Connection::update_settings` refuses a value above that in `Limits`** for the header table, the
+  streams, the size of a frame and the size of a header list. Those are what the connection keeps memory for.
+
 ## `h2-proto` — a connection holds no payload
 
 ### Removed
@@ -39,9 +60,6 @@
 - **Breaking: two thresholds for `WINDOW_UPDATE` in place of one:** `Limits::with_stream_update_threshold` and
   `Limits::with_connection_update_threshold`. `with_auto_window_update_threshold`, its getter and
   `DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD` are gone. Both are 32 KiB, as the one was.
-- **The contract of a connection with bounds,** which it does not have yet: `handle_bytes` may take less than it
-  was given, and `send_ping`, `reset_stream`, `send_priority_update` and `go_away` may answer
-  `Error::WouldBlock`. A driver that follows the documentation needs no change when the bounds come.
 - HPACK fills a buffer that it grows with one write, where it pushed octet after octet.
 - **Breaking: a body is lent as it arrives.** `InboundItem::Data` was a whole `DATA` frame, and a frame that came
   in several reads was copied together. Now it is what one read holds of the frame, `DataItem::place` says where
