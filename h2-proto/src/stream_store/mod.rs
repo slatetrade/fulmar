@@ -1,64 +1,28 @@
-//! Per-tier storage for active HTTP/2 streams, keyed by [`StreamId`].
+//! Storage for active HTTP/2 streams, keyed by [`StreamId`].
 //!
-//! Mirrors `h3-proto::stream_store` so the connection layer stays completely
-//! allocation-agnostic:
-//! - bare `no_std`: fixed inline `[ArraySlot<S>; N]` or caller-provided
-//!   `&mut [ArraySlot<S>]`, linear scan + slot reuse, zero heap.
-//! - heap tiers (`std`, `alloc`, `no-atomic`): `SlabStore` — `slab::Slab` +
-//!   hash index (`std::collections::HashMap` on `std`, `hashbrown::HashMap` on
-//!   `alloc` / `no-atomic`), O(1) lookup, insertion, and removal.
+//! - `SlabStore`, the store of a connection: `slab::Slab` + hash index
+//!   (`std::collections::HashMap` on `std`, `hashbrown::HashMap` on `alloc` /
+//!   `no-atomic`), O(1) lookup, insertion, and removal.
+//! - `ArrayStore`, for the link-time proof of the stream state machine and for
+//!   tests: a fixed `[ArraySlot<S>; N]` or a borrowed slice, linear scan + slot
+//!   reuse, no heap.
 
 use crate::stream_id::StreamId;
 
 #[cfg(test)]
 mod tests;
 
-/// One slot in a bare stream store, holding either nothing or `(StreamId, S)`.
+/// One slot of an [`ArrayStore`], holding either nothing or `(StreamId, S)`.
+#[cfg(any(test, feature = "test-no-panic"))]
 #[derive(Debug, Clone, Copy)]
 pub struct ArraySlot<S> {
   entry: Option<(StreamId, S)>,
 }
 
+#[cfg(any(test, feature = "test-no-panic"))]
 impl<S> ArraySlot<S> {
-  /// An empty slot for initializing caller-owned bare backing slices.
+  /// An empty slot for initializing a backing array.
   pub const EMPTY: Self = Self { entry: None };
-
-  #[inline]
-  pub(crate) const fn is_occupied(&self) -> bool {
-    self.entry.is_some()
-  }
-
-  #[inline]
-  pub(crate) fn entry_ref(&self) -> Option<(StreamId, &S)> {
-    self.entry.as_ref().map(|(id, s)| (*id, s))
-  }
-
-  #[inline]
-  pub(crate) fn entry_mut(&mut self) -> Option<(StreamId, &mut S)> {
-    self.entry.as_mut().map(|(id, s)| (*id, s))
-  }
-
-  #[inline]
-  pub(crate) fn clear(&mut self) {
-    self.entry = None;
-  }
-
-  #[inline]
-  pub(crate) fn set(&mut self, id: StreamId, value: S) {
-    self.entry = Some((id, value));
-  }
-
-  #[inline]
-  pub(crate) fn take(&mut self) -> Option<(StreamId, S)> {
-    self.entry.take()
-  }
-}
-
-impl<S> Default for ArraySlot<S> {
-  #[inline]
-  fn default() -> Self {
-    Self::EMPTY
-  }
 }
 
 #[cfg(test)]
@@ -303,10 +267,10 @@ cfg_heap! {
       self.slab.iter_mut().map(|(_, (id, s))| (*id, s))
     }
 
-    /// Returns the number of streams currently stored.
+    /// Returns `true` when no stream is stored.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
-      self.slab.len()
+    pub(crate) fn is_empty(&self) -> bool {
+      self.slab.is_empty()
     }
 
     /// Removes every entry satisfying `predicate` in a single O(N) pass,
@@ -353,8 +317,8 @@ cfg_heap! {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-      self.slab.is_empty()
+    fn len(&self) -> usize {
+      self.slab.len()
     }
   }
 }

@@ -1,5 +1,4 @@
-//! W10: h2-proto's frame decoder, HPACK decoder, and zero-allocation Sans-I/O
-//! client/server stream loopback.
+//! W10: h2-proto's frame decoder and HPACK decoder.
 //!
 //! - `h2_frame_decode` decodes `n` pre-encoded HTTP/2 frames (cycling across
 //!   `DATA`, `HEADERS`, `SETTINGS`, `PING`, `WINDOW_UPDATE`, and
@@ -8,21 +7,16 @@
 //! - `h2_hpack_request` and `h2_hpack_response` decode `n` HPACK-encoded
 //!   request or response header fields via [`h2_proto::hpack::Decoder::decode_into`]
 //!   into a caller-owned scratch buffer.
-//! - `h2_loopback_streams` executes `n` sequential GET request/response streams
-//!   over a pre-handshaken zero-allocation [`BareConnection`] client/server
-//!   pair, verifying full framing + HPACK + validation + flow-control + stream
-//!   FSM throughput with zero heap allocations inside the measured region.
 
 use std::hint::black_box;
 
 use h2_proto::{
-  BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client,
-  DEFAULT_MAX_FRAME_SIZE, InboundItem, Limits, Server, StreamId, StreamSlot,
+  DEFAULT_MAX_FRAME_SIZE, Limits, StreamId,
   frame::{
     self, encode_data, encode_headers, encode_ping, encode_priority_update, encode_settings,
     encode_window_update,
   },
-  hpack::{Decoder, Encoder, EntryMeta, IndexingPolicy},
+  hpack::{Decoder, Encoder, IndexingPolicy},
 };
 
 use super::Region;
@@ -147,132 +141,4 @@ fn hpack_decode_corpus(fields: &[(&[u8], &[u8])], region: &mut Region<'_>) {
     .expect("decode_into");
     black_box(seen);
   });
-}
-
-pub(super) fn loopback_streams(n: usize, region: &mut Region<'_>) {
-  let mut c_rx_frame = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut c_cont = [0u8; 512];
-  let mut c_hpack_rx = [0u8; 4096];
-  let mut c_tx_buf = [0u8; 1536];
-  let mut c_tx_hpack = [0u8; 512];
-  let mut c_dec_bytes = [0u8; 4096];
-  let mut c_dec_meta = [EntryMeta::default(); 128];
-  let mut c_streams = [StreamSlot::EMPTY; 4];
-
-  let mut s_rx_frame = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_cont = [0u8; 512];
-  let mut s_hpack_rx = [0u8; 4096];
-  let mut s_tx_buf = [0u8; 1536];
-  let mut s_tx_hpack = [0u8; 512];
-  let mut s_dec_bytes = [0u8; 4096];
-  let mut s_dec_meta = [EntryMeta::default(); 128];
-  let mut s_streams = [StreamSlot::EMPTY; 4];
-
-  let c_limits = Limits::for_client()
-    .with_header_table_size(0)
-    .with_max_concurrent_streams(4)
-    .with_max_header_list_size(512);
-  let s_limits = Limits::for_server()
-    .with_header_table_size(0)
-    .with_max_concurrent_streams(4)
-    .with_max_header_list_size(512);
-
-  let mut client = BareConnection::<Client>::with_buffers(
-    c_limits,
-    BareBuffers::new(
-      BareRxBuffers::new(&mut c_rx_frame, &mut c_cont, &mut c_hpack_rx),
-      BareTxBuffers::new(&mut c_tx_buf, &mut c_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut c_dec_bytes, &mut c_dec_meta),
-      &mut c_streams,
-    ),
-  )
-  .expect("client");
-  let mut server = BareConnection::<Server>::with_buffers(
-    s_limits,
-    BareBuffers::new(
-      BareRxBuffers::new(&mut s_rx_frame, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx_buf, &mut s_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut s_dec_bytes, &mut s_dec_meta),
-      &mut s_streams,
-    ),
-  )
-  .expect("server");
-
-  client.start().expect("c start");
-  server.start().expect("s start");
-  let mut wire = [0u8; 1024];
-  pump_bare(&mut client, &mut server, &mut wire, &mut |_| {});
-  pump_bare(&mut server, &mut client, &mut wire, &mut |_| {});
-  pump_bare(&mut client, &mut server, &mut wire, &mut |_| {});
-  pump_bare(&mut server, &mut client, &mut wire, &mut |_| {});
-
-  let req = [
-    (":method", "GET"),
-    (":scheme", "https"),
-    (":authority", "perf.example"),
-    (":path", "/ping"),
-  ];
-  let resp = [(":status", "200"), ("content-length", "2")];
-
-  // Warmup & check outside region.
-  assert_eq!(
-    run_n_streams(&mut client, &mut server, &mut wire, &req, &resp, 1),
-    2
-  );
-
-  region(&mut || {
-    black_box(run_n_streams(
-      &mut client,
-      &mut server,
-      &mut wire,
-      &req,
-      &resp,
-      black_box(n),
-    ));
-  });
-}
-
-fn run_n_streams(
-  client: &mut BareConnection<'_, Client>,
-  server: &mut BareConnection<'_, Server>,
-  wire: &mut [u8],
-  req: &[(&str, &str)],
-  resp: &[(&str, &str)],
-  n: usize,
-) -> usize {
-  let mut total_body = 0usize;
-  for _ in 0..n {
-    let sid = client.send_request(&req, true).expect("req");
-    pump_bare(client, server, wire, &mut |_| {});
-    server.send_response(sid, &resp, false).expect("resp");
-    let _ = server.send_data(sid, b"ok", true).expect("data");
-    pump_bare(server, client, wire, &mut |item| {
-      if let InboundItem::Data(d) = item {
-        total_body += d.payload().len();
-      }
-    });
-    client.release_data(sid, 2).expect("release");
-    pump_bare(client, server, wire, &mut |_| {});
-  }
-  total_body
-}
-
-fn pump_bare<RoA: h2_proto::Role, RoB: h2_proto::Role>(
-  src: &mut BareConnection<'_, RoA>,
-  dst: &mut BareConnection<'_, RoB>,
-  wire: &mut [u8],
-  on_item: &mut impl FnMut(InboundItem<'_>),
-) {
-  while let Some(tx) = src.poll_transmit() {
-    let mut len = 0usize;
-    for seg in tx.segments() {
-      let take = seg.len().min(wire.len().saturating_sub(len));
-      wire[len..len + take].copy_from_slice(&seg[..take]);
-      len += take;
-    }
-    src.consume_transmit(len).expect("consume");
-    dst
-      .handle_bytes(&wire[..len], &mut *on_item)
-      .expect("handle");
-  }
 }
