@@ -25,6 +25,13 @@
   was given, and `send_ping`, `reset_stream`, `send_priority_update` and `go_away` may answer
   `Error::WouldBlock`. A driver that follows the documentation needs no change when the bounds come.
 - HPACK fills a buffer that it grows with one write, where it pushed octet after octet.
+- **Breaking: a body is lent as it arrives.** `InboundItem::Data` was a whole `DATA` frame, and a frame that came
+  in several reads was copied together. Now it is what one read holds of the frame, `DataItem::place` says where
+  that lies in the input, and nothing is copied. `end_stream` comes with the last octet of the frame, if need be on
+  an empty piece. `DataItem::new` takes the place as well.
+- A `DATA` frame is judged when its header is there, and no longer when all of it has arrived.
+- The buffer for frames that come in several reads holds header blocks and frames of the connection only, and
+  shrinks to 4 KiB behind each of them. An idle server kept 16 KiB.
 
 ## `http-semantics` — which fields belong to a connection
 
