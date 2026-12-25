@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `h1-proto` — `OwnedHead` in the caller's allocator
+
+### Added
+
+- **`OwnedHead<A: Allocator = Global>` and `HeadView::to_owned_in`:** `OwnedHead` takes an allocator
+  parameter that defaults to `Global`, and `HeadView::to_owned_in(&self, alloc)` copies the head
+  block into `alloc` in one request for its exact length, returning `Err(AllocError)` with nothing
+  changed when `alloc` refuses. `From<HeadView<'_>> for OwnedHead` stays as before.
+
 ## `h1-proto` — one exact scanner for all heads
 
 ### Changed

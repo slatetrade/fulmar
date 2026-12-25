@@ -30,6 +30,10 @@ use super::{
   swar::{find_byte, trim_ows_fast},
 };
 use crate::event::ExchangeId;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use core::alloc::{AllocError, Allocator};
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use std::{alloc::Global, boxed::Box, vec::Vec};
 
 // The anti-table budget, checked at module scope so that every `cargo check` on
 // every tier enforces it — inside a `#[test]` it would only fire under `cargo
@@ -446,14 +450,48 @@ impl<'a> Iterator for FieldsIter<'a> {
 }
 
 cfg_heap! {
+  impl HeadView<'_> {
+    /// Copies this head into memory from `alloc`: the block, what the scan
+    /// recorded about it, and the exchange that read it.
+    ///
+    /// Makes one request to `alloc` for the exact length of the block.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`] when `alloc` refuses the block; nothing has changed.
+    pub fn to_owned_in<A: Allocator>(&self, alloc: A) -> Result<OwnedHead<A>, AllocError> {
+      // Exhaustive, with no `..`: a field added to `HeadView` does not compile
+      // here until the copy carries it or says why it need not.
+      let Self {
+        head,
+        // The table is the driver's. A walk over the copy goes over its block.
+        spans: _,
+        start_line_end,
+        field_count,
+        key,
+        exchange,
+      } = *self;
+      let mut buf = Vec::new_in(alloc);
+      buf.try_reserve_exact(head.len()).map_err(|_| AllocError)?;
+      buf.extend_from_slice(head);
+      Ok(OwnedHead {
+        block: buf.into_boxed_slice(),
+        start_line_end,
+        field_count,
+        key,
+        exchange,
+      })
+    }
+  }
+
   /// An owned copy of a validated head: the block, what the scan recorded about
   /// it, and the exchange that read it.
   ///
   /// A [`HeadView`] borrows the input it was scanned out of, so it cannot
   /// outlive the driver's buffer. A caller that has to keep a head longer — a
   /// state machine holding a request across calls while something else decides
-  /// how to answer it — copies it once, with [`From`], and reads it back
-  /// through [`view`](Self::view).
+  /// how to answer it — copies it once, with [`HeadView::to_owned_in`] or
+  /// [`From`], and reads it back through [`view`](Self::view).
   ///
   /// # The same answers, from one reading of the wire
   ///
@@ -472,10 +510,11 @@ cfg_heap! {
   /// another connection read in an exchange of the same number can be answered
   /// the same way.
   ///
-  /// The only way in is a [`HeadView`], so the block is always one the scanner
-  /// accepted. There is no way out: no `AsRef<[u8]>`, no `as_bytes`, no
-  /// `into_inner`. The head is read through the view's accessors, and never
-  /// handed to a parser with a grammar of its own.
+  /// The only ways in are [`HeadView::to_owned_in`] and [`From`], so the block
+  /// is always one the scanner accepted. There is no way out: no
+  /// `AsRef<[u8]>`, no `as_bytes`, no `into_inner`. The head is read through
+  /// the view's accessors, and never handed to a parser with a grammar of its
+  /// own.
   ///
   /// `Debug` prints the block's length and the field count, and never the
   /// block, which on a request carries `Authorization` and `Cookie`. There is
@@ -485,18 +524,20 @@ cfg_heap! {
   ///
   /// # Allocation failure
   ///
-  /// [`From`] allocates the copy, at most
-  /// [`MAX_HEAD_BYTES`](crate::MAX_HEAD_BYTES) bytes, and so does [`Clone`],
-  /// which clones the block. If either allocation fails, the global
-  /// allocation-error handler runs: it aborts on `std`, and the default
-  /// `no_std` handler panics. That is the caveat this type adds to the
-  /// crate's panic-free claim, and it is confined to `From` and `Clone`:
-  /// [`view`](Self::view) and every accessor behind it allocate nothing.
+  /// [`HeadView::to_owned_in`] returns [`Err(AllocError)`](AllocError) when the
+  /// caller's allocator refuses the block. [`From`] allocates the copy from
+  /// [`Global`], at most [`MAX_HEAD_BYTES`](crate::MAX_HEAD_BYTES) bytes, and
+  /// so does [`Clone`], which clones the block in `A`. If either [`From`] or
+  /// [`Clone`] fails to allocate, the global allocation-error handler runs: it
+  /// aborts on `std`, and the default `no_std` handler panics. That caveat is
+  /// confined to `From` and `Clone`: [`HeadView::to_owned_in`],
+  /// [`view`](Self::view) and every accessor behind it never panic or abort on
+  /// allocation failure.
   #[derive(Clone)]
-  pub struct OwnedHead {
+  pub struct OwnedHead<A: Allocator = Global> {
     /// The complete head block — start line, field lines, and the empty line
     /// that ends them — copied byte for byte from the source view.
-    block: std::boxed::Box<[u8]>,
+    block: Box<[u8], A>,
     /// Offset just past the start line's CRLF, as the source view recorded it.
     start_line_end: u32,
     /// Field lines the scan counted, as the source view recorded them.
@@ -534,7 +575,7 @@ cfg_heap! {
         exchange,
       } = view;
       Self {
-        block: std::boxed::Box::from(head),
+        block: Box::from(head),
         start_line_end,
         field_count,
         key,
@@ -543,7 +584,7 @@ cfg_heap! {
     }
   }
 
-  impl OwnedHead {
+  impl<A: Allocator> OwnedHead<A> {
     /// The view this head was copied from, rebuilt over the copy: no scan and
     /// no validation.
     ///
@@ -560,7 +601,7 @@ cfg_heap! {
     }
   }
 
-  impl core::fmt::Debug for OwnedHead {
+  impl<A: Allocator> core::fmt::Debug for OwnedHead<A> {
     /// The block's length and the field count, never the block: on a request
     /// it carries `Authorization` and `Cookie`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -754,7 +795,10 @@ mod heap_tests {
   /// answers. Returns which `KeyFields` members `source` holds away from their
   /// defaults, in declaration order.
   #[track_caller]
-  fn assert_answers_as(source: HeadView<'_>, owned: &OwnedHead) -> [bool; 12] {
+  fn assert_answers_as<A: core::alloc::Allocator>(
+    source: HeadView<'_>,
+    owned: &OwnedHead<A>,
+  ) -> [bool; 12] {
     let copy = owned.view();
 
     assert_eq!(copy.block(), source.block());
@@ -873,6 +917,8 @@ mod heap_tests {
         .unwrap()
         .with_exchange(ExchangeId::new(number));
       let members = assert_answers_as(source, &OwnedHead::from(source));
+      let in_global = source.to_owned_in(std::alloc::Global).unwrap();
+      assert_eq!(assert_answers_as(source, &in_global), members);
       for (seen, now) in held.iter_mut().zip(members) {
         *seen |= now;
       }

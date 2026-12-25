@@ -298,6 +298,10 @@ impl<'e> DispositionValue<'e> {
 
   /// The decoded view, copied into the front of `out`, which is returned.
   ///
+  /// Writes into the caller's slice and never asks for memory; on the heap
+  /// tiers, `to_decoded` asks the global allocator for memory when the value
+  /// holds an escape.
+  ///
   /// An `out` as long as [`raw`](Self::raw) always suffices, because every
   /// escape takes at least two bytes and decodes to one.
   ///
@@ -347,6 +351,10 @@ cfg_heap! {
     /// The decoded view: borrowed from [`raw`](Self::raw) when the value holds
     /// no escape, which is the common case, and copied into a new allocation
     /// when it holds one.
+    ///
+    /// Asks the global allocator for memory when the value holds an escape;
+    /// [`decode_into`](Self::decode_into) writes into the caller's slice and
+    /// never asks for memory.
     ///
     /// # Allocation failure
     ///
