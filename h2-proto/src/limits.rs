@@ -354,8 +354,10 @@ impl Limits {
   ///
   /// The connection keeps room for its replies on top of this, so that no frame
   /// of the peer has to wait for ours: 17 octets for each of
-  /// [`Limits::max_pending_control_frames`], 64 `WINDOW_UPDATE` frames, and a last
-  /// `GOAWAY`. With the defaults that is 18,257 octets.
+  /// [`Limits::max_pending_control_frames`], 64 `WINDOW_UPDATE` frames of 13, and a
+  /// last `GOAWAY` of 17. So the queue never holds more than this number and
+  /// 18,257 octets, if `max_pending_control_frames` is the default: 83,793 with
+  /// both defaults, or a little less than 82 KiB.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_octets(mut self, max: usize) -> Self {
