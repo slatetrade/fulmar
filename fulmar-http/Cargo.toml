@@ -63,7 +63,7 @@ http-sim = { path = "../tests/http-sim" }
 fulmar-tls = { path = "../fulmar-tls" }
 fulmar-reactor = { workspace = true, features = ["deflate"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
-miniz_oxide = { workspace = true, features = ["std"] }
+miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util", "signal"] }

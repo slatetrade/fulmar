@@ -12,7 +12,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-/// Monotonic lifecycle phase of a [`serve`](super::serve) run.
+/// Monotonic lifecycle phase of a [`serve`](crate::serve) run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
   /// Accepting connections normally.
@@ -55,7 +55,7 @@ struct StateInner {
   signal_waiters: HashMap<u64, (Phase, Option<Waker>)>,
 }
 
-/// Shared coordination state between [`serve`](super::serve) and every spawned connection task.
+/// Shared coordination state between [`serve`](crate::serve) and every spawned connection task.
 pub(crate) struct ServeState {
   inner: Mutex<StateInner>,
 }
@@ -316,7 +316,7 @@ impl Drop for ConnectionGuard {
   }
 }
 
-/// Drop guard held by [`serve`](super::serve) so dropping `serve` before completion immediately
+/// Drop guard held by [`serve`](crate::serve) so dropping `serve` before completion immediately
 /// transitions the shared signal to [`Phase::Over`].
 pub(crate) struct ServeDropGuard {
   state: Arc<ServeState>,

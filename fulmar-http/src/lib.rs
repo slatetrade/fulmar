@@ -39,7 +39,7 @@ use agnostic_net::Net;
 use client::Client;
 use fulmar_net::{ClientPool, Dialer};
 use http1::Http;
-use std::{fmt, sync::Arc};
+use std::{fmt, future::Future, sync::Arc};
 
 pub use fulmar_net::{
   AcceptorOptions, DialOptions, Family, Keepalive, Resolve, ServiceHint, SystemResolver, TcpOptions,
@@ -112,8 +112,11 @@ impl<N: Net> ClientHandle<N> {
   ///
   /// Returns [`SendError`] carrying the failure [`Error`] (including its [`RetryClass`]) and the
   /// original [`Request`] whenever nothing of its body was consumed.
-  pub async fn send_request(&self, request: Request) -> Result<Response, SendError> {
-    self.inner.send_request(request).await
+  pub fn send_request(
+    &self,
+    request: Request,
+  ) -> impl Future<Output = Result<Response, SendError>> + Send {
+    self.inner.send_request(request)
   }
 
   /// Returns a snapshot of connection-pool statistics across all origins.

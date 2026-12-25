@@ -244,6 +244,7 @@ pub async fn run_against_hyper<N: Net>() {
       });
 
       // 1. GET
+      sender.ready().await.expect("hyper ready GET");
       let req = HyperRequest::builder()
         .method("GET")
         .uri("/get")
@@ -256,6 +257,7 @@ pub async fn run_against_hyper<N: Net>() {
       assert_eq!(&body[..], b"hello-get");
 
       // 2. HEAD
+      sender.ready().await.expect("hyper ready HEAD");
       let req = HyperRequest::builder()
         .method("HEAD")
         .uri("/head")
@@ -275,6 +277,7 @@ pub async fn run_against_hyper<N: Net>() {
       assert!(body.is_empty());
 
       // 3. POST (counted)
+      sender.ready().await.expect("hyper ready POST");
       let payload = HyperBytes::from_static(b"counted-post-payload");
       let req = HyperRequest::builder()
         .method("POST")
@@ -288,6 +291,7 @@ pub async fn run_against_hyper<N: Net>() {
       assert_eq!(body, payload);
 
       // 4. Chunked both ways (streamed request with trailers -> chunked response)
+      sender.ready().await.expect("hyper ready chunked");
       let mut trailers = hyper::HeaderMap::new();
       trailers.insert(
         HeaderName::from_static("x-req-tr"),
@@ -304,6 +308,7 @@ pub async fn run_against_hyper<N: Net>() {
         .method("POST")
         .uri("/chunked")
         .header("host", "example.com")
+        .header("trailer", "x-req-tr")
         .body(chunked_body)
         .unwrap();
       let res = sender.send_request(req).await.expect("hyper chunked");
@@ -312,6 +317,7 @@ pub async fn run_against_hyper<N: Net>() {
       assert_eq!(collected.to_bytes().as_ref(), b"part-one-part-two");
 
       // 5. Expect: 100-continue
+      sender.ready().await.expect("hyper ready Expect");
       let req = HyperRequest::builder()
         .method("POST")
         .uri("/expect")
@@ -361,6 +367,10 @@ pub async fn run_against_hyper<N: Net>() {
       }
       "/chunked" => {
         let mut body = req.into_body();
+        // Begin reading the chunked request body before starting the response
+        // so the server knows the body is being consumed and keeps the
+        // connection persistent for the following request.
+        let first = body.data().await.transpose().expect("first chunk");
         let mut writer = resp
           .start(
             Response::new(StatusCode::OK).map_body(|_| ()),
@@ -368,6 +378,9 @@ pub async fn run_against_hyper<N: Net>() {
           )
           .await
           .expect("start chunked");
+        if let Some(piece) = first {
+          writer.send(piece).await.expect("send first");
+        }
         while let Some(piece) = body.data().await {
           writer.send(piece.expect("chunk")).await.expect("send");
         }

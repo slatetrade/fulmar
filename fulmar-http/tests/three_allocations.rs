@@ -42,6 +42,8 @@ fn three_allocations() {
       sock.write_all(&response_bytes).unwrap();
       sock.flush().unwrap();
     }
+    // Keep the connection open until the client drops it after measurement.
+    while matches!(sock.read(&mut tmp), Ok(n) if n > 0) {}
   });
 
   let rt = tokio::runtime::Builder::new_current_thread()
@@ -66,6 +68,14 @@ fn three_allocations() {
     });
     assert_eq!(body.len(), 400);
   }
+
+  // Let any pool janitor wakeup from the final warm-up park settle before measuring.
+  rt.block_on(async {
+    for _ in 0..4 {
+      tokio::time::sleep(std::time::Duration::ZERO).await;
+      tokio::task::yield_now().await;
+    }
+  });
 
   let tenth = Request::get(&url).unwrap();
   let (blocks, body) = common::allocations(|| {

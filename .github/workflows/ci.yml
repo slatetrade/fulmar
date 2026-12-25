@@ -416,44 +416,68 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Each step runs although one before it is red. Otherwise a turn of CI tells one
+      # failure, and the next one waits for the next turn.
       - run: cargo test -p websocket-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p http-semantics --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p formdata-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p jsonrpc-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p uri-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p h1-proto --all-features
+        if: ${{ !cancelled() }}
       # The index-first head reader against the exact path and a frozen scalar
       # scanner, on every tier of this runner's CPU: some fourteen million inputs,
       # most of them made for the edges of its 64-byte blocks. The step above runs
       # a sample of them. All of them take an optimised build.
       - name: The index oracle in full
+        if: ${{ !cancelled() }}
         env:
           H1_INDEX_FULL: 1
         run: cargo test -p h1-proto --release --features memspan --lib index_oracle
       - run: cargo test -p h2-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p h3-proto --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-trace --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h1 --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p http-sim
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h2 --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h3 --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
+        if: ${{ !cancelled() }}
       # The rules of the pool in a small world, at random: 20,000 runs, and a
       # million once a month. In a debug build, as above, it is 500. The unit
       # tests come along for those that only an optimised build has.
       - name: The pool of fulmar-proto in its model
+        if: ${{ !cancelled() }}
         env:
           POOL_RUNS: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
         run: cargo test -p fulmar-proto --release --lib --test pool_model
-      - run: cargo test -p fulmar-net --all-features
+      - run: cargo test -p fulmar-net --all-features --no-fail-fast
+        if: ${{ !cancelled() }}
       # OpenSSL's `s_server` and `s_client` against the streams of this crate.
       - run: cargo test -p fulmar-net --all-features --lib against_openssl -- --ignored
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
       - run: cargo test -p fulmar-http --all-features
-      - run: cargo test -p fulmar-tls --all-features
+        if: ${{ !cancelled() }}
+      - run: cargo test -p fulmar-tls --all-features --no-fail-fast
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-compio --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-reactor --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar --all-features
+        if: ${{ !cancelled() }}
       # The canary with no feature on, the configuration its crate root
       # promises executes no `unsafe`. Every defect sits behind a feature the
       # gate jobs turn on one at a time, and `--all-features` would arm none of
@@ -461,6 +485,7 @@ jobs:
       # either spelling; it is written without features because that is the
       # promise it checks.
       - run: cargo test -p unsafe-canary
+        if: ${{ !cancelled() }}
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still
@@ -468,6 +493,7 @@ jobs:
       # to catch, one level up. `xtask` has no dependencies and no features, so
       # this runs on all three runners like the steps above it.
       - run: cargo test -p xtask
+        if: ${{ !cancelled() }}
       # The differential corpus's own suite, and the same argument one level
       # further down. `auth-corpus` carries the ORACLE that says whether an
       # answer from `http-semantics`'s RFC 9110 §11 walk hid a challenge, and
@@ -488,6 +514,7 @@ jobs:
       # What the digest still cannot say is WHICH record moved — it names the
       # corpus, and its failure names the command that names the record.
       - run: cargo test -p auth-corpus
+        if: ${{ !cancelled() }}
       # The transfer-coding differential's own suite, and the reason it is a
       # WHOLE-corpus run rather than a subset: it is 245 049 records over four
       # readers and an oracle, and it takes seven seconds in a debug build.
@@ -514,9 +541,11 @@ jobs:
       # instead of shortening the run and staying green. That is #77's finding
       # about `auth-corpus` above, applied to the corpus written after it.
       - run: cargo test -p coding-corpus
+        if: ${{ !cancelled() }}
       # Builds `jsonrpc-proto` under `serde_json/arbitrary_precision` (G12)
       # and checks the differential oracle against fixed and generated vectors.
       - run: cargo test -p jsonrpc-oracle
+        if: ${{ !cancelled() }}
       # `handshake-corpus` is a workspace member (`Cargo.toml` line 2) that no
       # job ran. `cargo test -p handshake-corpus` beside the two lines above
       # would be DECORATION and the count says so: it is a binary crate with no
@@ -541,6 +570,7 @@ jobs:
       # `handshake-diff` reads, and a step pinning the total would fight the
       # instrument. Measured at this commit: exit 0, 2004 records.
       - name: handshake-corpus generates its records
+        if: ${{ !cancelled() }}
         # `shell: bash` is REQUIRED, not stylistic. This is the only step in
         # the only job that runs on more than one OS, and the only one of them
         # whose `run:` is a shell script rather than a bare `cargo` line. With

@@ -1,4 +1,4 @@
-//! Unified HTTP server connection types and [`serve`] helper.
+//! Unified HTTP server connection types and [`serve`](crate::serve) helper.
 //!
 //! One set of server types covers every HTTP version so applications accept sockets, pull
 //! [`Exchange`]s, and answer them without branching on the negotiated protocol.
