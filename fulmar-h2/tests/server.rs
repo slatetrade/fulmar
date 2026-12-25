@@ -326,13 +326,13 @@ fn a_rapid_reset() {
           handlers_started += 1;
         }
       });
-      // Drain outbound resets so core's owed-reply cap does not fire before peer_stream_errors.
-      let _ = take_and_write(&mut engine, t0, &mut exposed);
       if let Err(fault) = res {
         assert_eq!(fault.kind(), ErrorKind::Protocol);
         ended_at = Some(i + 1);
         break;
       }
+      // Drain outbound resets so core's owed-reply cap does not fire before peer_stream_errors.
+      let _ = take_and_write(&mut engine, t0, &mut exposed);
     }
     assert_eq!(
       handlers_started, 128,
@@ -355,6 +355,7 @@ fn a_rapid_reset() {
       }),
       "expected GOAWAY(ENHANCE_YOUR_CALM) after 1,025th provoked stream error"
     );
+    assert_eq!(engine.stage(), Stage::Closed);
   }
 }
 
