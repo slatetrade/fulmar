@@ -1,5 +1,17 @@
 # UNRELEASED
 
+## `h2-proto` — memory that can be refused
+
+### Changed
+
+- **What a connection keeps for HPACK and for split frames lies in blocks that grow up to a bound,** and no longer in
+  vectors that grow as they like. The bounds follow from `Limits`.
+- **An encoder without memory for an entry sends the field without indexing.** It used to answer an error, after
+  several tries to make room. `Encoder::encode_field`, `encode_field_vec` and `encode_block` do so.
+- A dynamic table on the heap gives its memory back when it is empty after `set_max_size`. A table that still has
+  entries keeps the memory it has, where it moved them into a smaller one.
+- A large buffer that nobody uses any more is given back whole, where it shrank to 4 KiB.
+
 ## `h2-proto` — a connection has bounds
 
 ### Added
