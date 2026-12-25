@@ -7,9 +7,10 @@
 //!   under earlier peer limits (RFC 9113 §6.5.3 / RFC 7541 §4.2);
 //! - `PING ACK` and `WINDOW_UPDATE` jump ahead of queued `DATA`/`HEADERS` right
 //!   after any locked front entry, never splitting a header block;
-//! - a stream's own `WINDOW_UPDATE` stays behind that stream's opening `HEADERS`
-//!   while they are queued: before them the stream is idle for the peer, and the
-//!   frame would be a connection error (RFC 9113 §5.1);
+//! - the `WINDOW_UPDATE` of a stream that we open stays behind the `HEADERS` that
+//!   open it while they are queued: before them the stream is idle for the peer,
+//!   and the frame would be a connection error (RFC 9113 §5.1). A response and
+//!   trailers do not hold it back;
 //! - `RST_STREAM` jumps ahead of other streams' `DATA` while staying after any
 //!   locked front entry and after any remaining queued frames of its own stream
 //!   (RFC 9113 §6.4 / §8.1);
@@ -66,6 +67,9 @@ struct Entry {
   is_stream_item: bool,
   is_data: bool,
   is_headers: bool,
+  /// A header block of ours that opens its stream. Until the peer has it, the
+  /// stream is idle there.
+  opens_stream: bool,
   is_urgent: bool,
   is_rst: bool,
   is_window_update: bool,
@@ -368,7 +372,7 @@ impl TxEngine {
 
   /// Inserts a `WINDOW_UPDATE` for `stream_id` right after the locked front entry
   /// (and any prior urgent entries), ahead of queued `DATA` and `HEADERS`, but
-  /// behind the opening `HEADERS` of its own stream.
+  /// behind the `HEADERS` with which we open its stream.
   pub(crate) fn queue_window_update(
     &mut self,
     stream_id: StreamId,
@@ -406,11 +410,13 @@ impl TxEngine {
 
   /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` sequence using a
   /// caller-preallocated `Vec<u8>` (so enqueueing cannot fail allocation after
-  /// HPACK dynamic-table mutation).
+  /// HPACK dynamic-table mutation). `opens_stream` marks the block of a request
+  /// of ours.
   pub(crate) fn queue_header_block_preallocated(
     &mut self,
     stream_id: StreamId,
     encoded_block: &[u8],
+    opens_stream: bool,
     end_stream: bool,
     peer_max_frame_size: u32,
     mut prealloc: std::vec::Vec<u8>,
@@ -446,6 +452,7 @@ impl TxEngine {
       is_stream_item: true,
       is_data: false,
       is_headers: true,
+      opens_stream,
       is_urgent: false,
       is_rst: false,
       is_window_update: false,
@@ -483,6 +490,7 @@ impl TxEngine {
         is_stream_item: true,
         is_data: true,
         is_headers: false,
+        opens_stream: false,
         is_urgent: false,
         is_rst: false,
         is_window_update: false,
@@ -506,6 +514,7 @@ impl TxEngine {
         is_stream_item: true,
         is_data: true,
         is_headers: false,
+        opens_stream: false,
         is_urgent: false,
         is_rst: false,
         is_window_update: false,
@@ -550,6 +559,7 @@ impl TxEngine {
         is_stream_item: true,
         is_data: true,
         is_headers: false,
+        opens_stream: false,
         is_urgent: false,
         is_rst: false,
         is_window_update: false,
@@ -571,6 +581,7 @@ impl TxEngine {
         is_stream_item: true,
         is_data: true,
         is_headers: false,
+        opens_stream: false,
         is_urgent: false,
         is_rst: false,
         is_window_update: false,
@@ -694,6 +705,7 @@ impl TxEngine {
         is_stream_item: false,
         is_data: false,
         is_headers: false,
+        opens_stream: false,
         is_urgent: meta.is_urgent,
         is_rst: meta.is_rst,
         is_window_update: meta.is_window_update,
@@ -716,18 +728,12 @@ fn insert_index(items: &std::collections::VecDeque<Entry>, placement: QueuePlace
     QueuePlacement::Urgent => urgent_end(items),
     QueuePlacement::WindowUpdate(target_sid) => {
       let front = urgent_end(items);
-      // An opening header block is the first of its stream's entries. A block
-      // that stands behind DATA of its stream is trailers, and nothing waits
-      // for those.
-      let first = items
+      items
         .iter()
         .enumerate()
         .skip(front)
-        .find(|(_, entry)| entry.stream_id == target_sid);
-      match first {
-        Some((idx, entry)) if entry.is_headers => idx.saturating_add(1),
-        _ => front,
-      }
+        .find(|(_, entry)| entry.opens_stream && entry.stream_id == target_sid)
+        .map_or(front, |(idx, _)| idx.saturating_add(1))
     }
     QueuePlacement::RstStream(target_sid) => {
       let mut min_idx = 0usize;

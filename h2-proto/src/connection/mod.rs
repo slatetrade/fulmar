@@ -1404,10 +1404,10 @@ impl<Ro: Role> Connection<Ro> {
   /// `WINDOW_UPDATE` frame of its own, as [`Connection::grant_connection_window`]
   /// does for the connection.
   ///
-  /// The frame goes out behind the stream's opening `HEADERS`, and ahead of its
-  /// `DATA`. Returns [`Error::Closed`] for a stream that is closed,
-  /// [`Error::InvalidState`] for one that the peer has ended or that is not open
-  /// yet, and for an `increment` of `0` or one that takes the window past
+  /// The frame goes out ahead of what waits, but behind the `HEADERS` of a request
+  /// of ours that opens the stream. Returns [`Error::Closed`] for a stream that is
+  /// closed, [`Error::InvalidState`] for one that the peer has ended or that is not
+  /// open yet, and for an `increment` of `0` or one that takes the window past
   /// `2^31 - 1`, and [`Error::WouldBlock`] while 64 of our `WINDOW_UPDATE` frames
   /// already wait. An error changes nothing.
   pub fn grant_stream_window(&mut self, stream_id: StreamId, increment: u32) -> Result<(), Error> {
@@ -1489,6 +1489,9 @@ impl<Ro: Role> Connection<Ro> {
   /// behind the payload. A [`Connection::reset_stream`] that follows does not take
   /// the frame back: the caller still sends all of it. Neither does
   /// [`Connection::is_shutdown_complete`] know of octets that are still owed.
+  ///
+  /// Have the octets in hand before the call. If they cannot be sent after it,
+  /// close the transport: nothing else brings the two ends back in step.
   ///
   /// Returns [`Error::WouldBlock`] while anything waits for transmission: send
   /// that, and call again. A `len` of `0` without `end_stream` is
@@ -2429,6 +2432,7 @@ impl<Ro: Role> Core<Ro> {
     self.encode_and_queue_header_block(
       stream_id,
       trailers,
+      false,
       true,
       scan.encoded_upper,
       scan.digest,
@@ -3612,6 +3616,7 @@ impl<Ro: Role> Core<Ro> {
     &mut self,
     stream_id: StreamId,
     headers: &H,
+    opens_stream: bool,
     end_stream: bool,
     encoded_upper: usize,
     expected_digest: FieldDigest,
@@ -3695,6 +3700,7 @@ impl<Ro: Role> Core<Ro> {
     let queue_res = self.tx.queue_header_block_preallocated(
       stream_id,
       vec.as_slice(),
+      opens_stream,
       end_stream,
       peer_max_frame,
       prealloc_framed,
@@ -3926,6 +3932,7 @@ impl Core<Client> {
     self.encode_and_queue_header_block(
       target_id,
       headers,
+      true,
       end_stream,
       scan.encoded_upper,
       scan.digest,
@@ -4033,6 +4040,7 @@ impl Core<Server> {
     self.encode_and_queue_header_block(
       stream_id,
       headers,
+      false,
       end_stream,
       scan.encoded_upper,
       scan.digest,

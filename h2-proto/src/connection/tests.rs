@@ -3523,26 +3523,41 @@ fn a_window_update_waits_for_its_own_headers() {
 }
 
 #[test]
-fn a_window_update_does_not_wait_for_trailers() {
+fn a_window_update_waits_for_no_response_and_no_trailers() {
+  // The peer knows the stream before any of these, so the upload goes on at
+  // once, whatever waits.
+  const DATA: FrameType = FrameType::Data;
+  const HEADERS: FrameType = FrameType::Headers;
+  fn kinds<Ro: Role>(conn: &mut Connection<Ro>) -> Vec<FrameType> {
+    let frames = frame_headers(&drain_tx(conn, usize::MAX));
+    frames.iter().map(|h| h.frame_type()).collect()
+  }
   let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
-  let sid = client.send_request(&POST_REQ, false).expect("post");
   let mut cap = Captured::default();
+  let other = client.send_request(&GET_REQ, true).expect("other");
+  let sid = client.send_request(&POST_REQ, false).expect("post");
   pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
-  server
-    .send_response(sid, &[(":status", "200")], false)
-    .expect("200");
-  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
-  server.send_data(sid, b"body", false).expect("DATA");
-  server
-    .send_trailers(sid, &[("x-end", "1")])
-    .expect("trailers");
+  let head = [(":status", "200")];
+  let end = [("x-end", "1")];
+
+  server.send_response(other, &head, false).expect("other");
+  server.send_data(other, b"other", false).expect("DATA");
+  server.send_response(sid, &head, false).expect("200");
   server.grant_stream_window(sid, 1).expect("grant");
-  let frames = frame_headers(&drain_tx(&mut server, usize::MAX));
-  let kinds: Vec<FrameType> = frames.iter().map(|h| h.frame_type()).collect();
   assert_eq!(
-    kinds,
-    [FrameType::WindowUpdate, FrameType::Data, FrameType::Headers]
+    kinds(&mut server),
+    [FrameType::WindowUpdate, HEADERS, DATA, HEADERS]
   );
+
+  server.send_data(sid, b"body", false).expect("DATA");
+  server.send_trailers(sid, &end).expect("trailers");
+  server.grant_stream_window(sid, 1).expect("grant");
+  assert_eq!(kinds(&mut server), [FrameType::WindowUpdate, DATA, HEADERS]);
+
+  // Trailers alone, behind a body that is out already.
+  client.send_trailers(sid, &end).expect("trailers");
+  client.grant_stream_window(sid, 1).expect("grant");
+  assert_eq!(kinds(&mut client), [FrameType::WindowUpdate, HEADERS]);
 }
 
 #[test]

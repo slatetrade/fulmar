@@ -91,7 +91,8 @@ pub enum MessageSide {
 ///   lists does not count here,** because RFC 9110 §10.1.4 makes every sender of
 ///   the field list it: "A sender of TE MUST also send a "TE" connection option
 ///   within the Connection header field (Section 7.6.1) to inform intermediaries
-///   not to forward this field."
+///   not to forward this field." So a proxy that sends a request on asks for the
+///   rest here, and takes the sender's `TE` out itself, `trailers` or not.
 /// - Any other field is connection-specific if one of `connection` lists it.
 ///
 /// The answer is about one line. A request with two `TE` lines is asked about
