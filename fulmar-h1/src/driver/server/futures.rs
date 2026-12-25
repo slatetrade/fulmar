@@ -3,6 +3,8 @@
 //! All types here are generic over `(T: TcpStream, C: Clock)` so the production
 //! driver and `cfg(fulmar_loom)` tests exercise the exact same state machine.
 
+#[cfg(feature = "websocket")]
+use crate::driver::server::core::WsStageError;
 use crate::{
   driver::{
     output::StageError,
@@ -32,6 +34,28 @@ use std::{
 
 /// Maximum streaming source-poll rounds in one `respond` poll before yielding.
 const MAX_STREAM_ROUNDS: usize = 32;
+
+/// Suggested HTTP refusal status recorded alongside a failed upgrade so
+/// `UpgradeError::suggested_response` can build an RFC 6455 answer without
+/// downcasting or inspecting connection state.
+#[cfg(feature = "websocket")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SuggestedStatus {
+  /// Client sent a malformed or absent upgrade offer (`400 Bad Request`).
+  BadRequest,
+  /// Client requested an unsupported `Sec-WebSocket-Version` (`426 Upgrade Required`).
+  UpgradeRequired,
+  /// This server's own options failed or an internal fault occurred (`500 Internal Server Error`).
+  InternalServerError,
+}
+
+/// Internal error returned by [`ResponderInner::upgrade`] and `ResponderInner::into_websocket`.
+pub(super) struct UpgradeInnerErr<T: agnostic_net::TcpStream, C: Clock> {
+  pub(super) error: Error,
+  pub(super) responder: Option<ResponderInner<T, C>>,
+  #[cfg(feature = "websocket")]
+  pub(super) suggestion: SuggestedStatus,
+}
 
 /// Clears `fan.connection` if a loop future (`next_request` or `drive_with`) is
 /// dropped while pending.
@@ -1127,14 +1151,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
   pub(super) async fn upgrade(
     mut self,
     response: Response<()>,
-  ) -> Result<(NetStream<T>, Arc<ConnectInfo>), (Error, Option<Self>)> {
+  ) -> Result<(NetStream<T>, Arc<ConnectInfo>), UpgradeInnerErr<T, C>> {
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
       || !response.fields().contains("upgrade")
     {
-      return Err((
-        Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown),
-        Some(self),
-      ));
+      return Err(UpgradeInnerErr {
+        error: Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown),
+        responder: Some(self),
+        #[cfg(feature = "websocket")]
+        suggestion: SuggestedStatus::InternalServerError,
+      });
     }
 
     let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
@@ -1149,7 +1175,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
 
     enum UpgradePoll<T: agnostic_net::TcpStream> {
       Switched(NetStream<T>),
-      Recoverable(Error),
+      Recoverable { error: Error, client_fault: bool },
       Fatal(Error),
     }
 
@@ -1179,17 +1205,38 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
             }
             Err(UpgradeStageError::NoMemory) => {
               let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
-              return (Some(UpgradePoll::Recoverable(err)), None, false);
+              return (
+                Some(UpgradePoll::Recoverable {
+                  error: err,
+                  client_fault: false,
+                }),
+                None,
+                false,
+              );
             }
             Err(UpgradeStageError::Invalid(h1_err)) => {
               let err =
                 Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(h1_err);
-              return (Some(UpgradePoll::Recoverable(err)), None, false);
+              return (
+                Some(UpgradePoll::Recoverable {
+                  error: err,
+                  client_fault: false,
+                }),
+                None,
+                false,
+              );
             }
             Err(UpgradeStageError::Transition) => {
               if core.engine.closing().is_none() {
                 let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
-                return (Some(UpgradePoll::Recoverable(err)), None, false);
+                return (
+                  Some(UpgradePoll::Recoverable {
+                    error: err,
+                    client_fault: true,
+                  }),
+                  None,
+                  false,
+                );
               }
               self.armed = false;
               core.writer_done = true;
@@ -1265,8 +1312,234 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
 
     match result {
       UpgradePoll::Switched(stream) => Ok((stream, Arc::clone(&self.link.info))),
-      UpgradePoll::Recoverable(err) => Err((err, Some(self))),
-      UpgradePoll::Fatal(err) => Err((err, None)),
+      UpgradePoll::Recoverable {
+        error,
+        client_fault,
+      } => {
+        #[cfg(not(feature = "websocket"))]
+        let _ = client_fault;
+        Err(UpgradeInnerErr {
+          error,
+          responder: Some(self),
+          #[cfg(feature = "websocket")]
+          suggestion: if client_fault {
+            SuggestedStatus::BadRequest
+          } else {
+            SuggestedStatus::InternalServerError
+          },
+        })
+      }
+      UpgradePoll::Fatal(error) => Err(UpgradeInnerErr {
+        error,
+        responder: None,
+        #[cfg(feature = "websocket")]
+        suggestion: SuggestedStatus::InternalServerError,
+      }),
+    }
+  }
+
+  #[cfg(feature = "websocket")]
+  pub(super) async fn into_websocket(
+    mut self,
+    options: &fulmar_reactor::AcceptOptions,
+  ) -> Result<(NetStream<T>, websocket_proto::Negotiated), UpgradeInnerErr<T, C>> {
+    use h1_proto::TransitionRefused;
+    use websocket_proto::handshake::h1::ServerHandshakeError;
+
+    let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
+    let mut negotiated: Option<websocket_proto::Negotiated> = None;
+
+    #[cfg(fulmar_loom)]
+    let faults = self.link.faults;
+    #[cfg(fulmar_loom)]
+    let early_turn = faults.early_turn;
+    #[cfg(not(fulmar_loom))]
+    let early_turn = false;
+
+    enum WsPoll<T: agnostic_net::TcpStream> {
+      Switched(NetStream<T>),
+      Recoverable(Error, SuggestedStatus),
+      Fatal(Error),
+    }
+
+    let result = poll_fn(|cx| {
+      self.link.poll_party(Party::Writer, cx, |core, waker| {
+        if negotiated.is_none() {
+          if core.closed
+            || core.io_failed
+            || core.turn == Turn::Gone
+            || core.exchange_no != self.exchange_no
+          {
+            self.armed = false;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            return (
+              Some(WsPoll::Fatal(core.write_error_or_closed())),
+              None,
+              false,
+            );
+          }
+
+          match core.stage_websocket(options) {
+            Ok(agreed) => {
+              negotiated = Some(agreed);
+              self.armed = false;
+              guard.mode = WriterDropMode::AbortUpgrade;
+            }
+            Err(WsStageError::NoOffer) => {
+              let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+              return (
+                Some(WsPoll::Recoverable(err, SuggestedStatus::BadRequest)),
+                None,
+                false,
+              );
+            }
+            Err(WsStageError::Offer(hs_err)) => {
+              let suggestion = if matches!(hs_err, ServerHandshakeError::UnsupportedVersion) {
+                SuggestedStatus::UpgradeRequired
+              } else {
+                SuggestedStatus::BadRequest
+              };
+              let err =
+                Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(hs_err);
+              return (Some(WsPoll::Recoverable(err, suggestion)), None, false);
+            }
+            Err(WsStageError::Transition(refused)) => {
+              if core.engine.closing().is_none() {
+                let suggestion = if refused == TransitionRefused::NO_UPGRADE_OFFERED
+                  || refused == TransitionRefused::NOT_OPEN
+                  || refused == TransitionRefused::READ_CLOSED
+                  || refused == TransitionRefused::REQUEST_INCOMPLETE
+                {
+                  SuggestedStatus::BadRequest
+                } else {
+                  SuggestedStatus::InternalServerError
+                };
+                let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+                return (Some(WsPoll::Recoverable(err, suggestion)), None, false);
+              }
+              self.armed = false;
+              core.writer_done = true;
+              let now = core.now_monotonic();
+              core.settle_turn(now, early_turn);
+              let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
+              return (Some(WsPoll::Fatal(err)), None, false);
+            }
+            Err(WsStageError::Step(hs_err)) => {
+              let err =
+                Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(hs_err);
+              return (
+                Some(WsPoll::Recoverable(
+                  err,
+                  SuggestedStatus::InternalServerError,
+                )),
+                None,
+                false,
+              );
+            }
+            Err(WsStageError::Internal) => {
+              let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+              return (
+                Some(WsPoll::Recoverable(
+                  err,
+                  SuggestedStatus::InternalServerError,
+                )),
+                None,
+                false,
+              );
+            }
+            Err(WsStageError::Fatal(err)) => {
+              self.armed = false;
+              core.turn = Turn::Gone;
+              core.writer_done = true;
+              let drop_io = core.take_and_abort();
+              return (Some(WsPoll::Fatal(err)), drop_io, false);
+            }
+          }
+        }
+
+        let (out, drop_io, wake_self) = core.pump(
+          Party::Writer,
+          waker,
+          PumpGoal::UpgradeFlush,
+          #[cfg(fulmar_loom)]
+          faults,
+        );
+        match out {
+          PumpOutcome::Pending => (None, drop_io, wake_self),
+          PumpOutcome::WriteReady => {
+            guard.mode = WriterDropMode::Done;
+            core.turn = Turn::Gone;
+            core.writer_done = true;
+            core.rare = core.rare.wrapping_add(1);
+            if let Some(mut stream) = core.io.take() {
+              stream.settle();
+              (Some(WsPoll::Switched(stream)), drop_io, wake_self)
+            } else {
+              (
+                Some(WsPoll::Fatal(Error::new(
+                  ErrorKind::Closed,
+                  RetryClass::Unknown,
+                ))),
+                drop_io,
+                wake_self,
+              )
+            }
+          }
+          PumpOutcome::WriteErr(err) => {
+            guard.mode = WriterDropMode::Done;
+            core.turn = Turn::Gone;
+            core.writer_done = true;
+            let extra_drop = if drop_io.is_none() {
+              core.take_and_abort()
+            } else {
+              drop_io
+            };
+            (Some(WsPoll::Fatal(err)), extra_drop, wake_self)
+          }
+          _ => {
+            guard.mode = WriterDropMode::Done;
+            core.turn = Turn::Gone;
+            core.writer_done = true;
+            let extra_drop = if drop_io.is_none() {
+              core.take_and_abort()
+            } else {
+              drop_io
+            };
+            (
+              Some(WsPoll::Fatal(Error::new(
+                ErrorKind::Internal,
+                RetryClass::Unknown,
+              ))),
+              extra_drop,
+              wake_self,
+            )
+          }
+        }
+      })
+    })
+    .await;
+
+    match result {
+      WsPoll::Switched(stream) => match negotiated {
+        Some(agreed) => Ok((stream, agreed)),
+        None => Err(UpgradeInnerErr {
+          error: Error::new(ErrorKind::Internal, RetryClass::Unknown),
+          responder: None,
+          suggestion: SuggestedStatus::InternalServerError,
+        }),
+      },
+      WsPoll::Recoverable(error, suggestion) => Err(UpgradeInnerErr {
+        error,
+        responder: Some(self),
+        suggestion,
+      }),
+      WsPoll::Fatal(error) => Err(UpgradeInnerErr {
+        error,
+        responder: None,
+        suggestion: SuggestedStatus::InternalServerError,
+      }),
     }
   }
 }

@@ -81,4 +81,44 @@ mod idle {
       );
     }
   }
+
+  #[cfg(feature = "websocket")]
+  #[tokio::test(start_paused = true)]
+  async fn http_arc_dropped_after_websocket_handover() {
+    use fulmar_reactor::AcceptOptions;
+    use std::sync::Arc;
+
+    let (client, server) = link(2, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(server, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let weak = Arc::downgrade(&conn.inner.link);
+
+    caller
+      .send(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      )
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (_req, resp) = ex.into_parts();
+    let _ws = resp
+      .into_websocket(AcceptOptions::new())
+      .await
+      .expect("into_websocket");
+
+    let ans = caller.answer(false).await.expect("101");
+    assert_eq!(ans.status(), 101);
+
+    assert!(conn.next_request().await.unwrap().is_none());
+    drop(conn);
+    assert!(
+      weak.upgrade().is_none(),
+      "HTTP connection Arc must be gone once the loop sees None and exits"
+    );
+  }
 }

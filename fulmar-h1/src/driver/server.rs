@@ -12,6 +12,8 @@ mod futures;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "websocket")]
+use self::futures::SuggestedStatus;
 use self::{
   core::NetClock,
   futures::{BodyWriterInner, ResponderInner, ServerConnInner},
@@ -23,6 +25,8 @@ use fulmar_proto::{
   BodyLength, Bytes, ConnectInfo, Error, Fields, Limits, Request, Response, StatusCode, Timeouts,
   Wait,
 };
+#[cfg(feature = "websocket")]
+use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
 use std::{error::Error as StdError, fmt, future::Future, time::Duration};
 
 /// Limits and timeouts for an HTTP/1.1 server connection.
@@ -244,9 +248,29 @@ impl<N: Net> Responder<N> {
   pub async fn upgrade(self, response: Response<()>) -> Result<Upgraded<N>, UpgradeError<N>> {
     match self.inner.upgrade(response).await {
       Ok((stream, info)) => Ok(Upgraded::new(stream, info)),
-      Err((error, responder)) => Err(UpgradeError {
-        error,
-        responder: responder.map(|inner| Responder { inner }),
+      Err(err) => Err(UpgradeError {
+        error: err.error,
+        responder: err.responder.map(|inner| Responder { inner }),
+        #[cfg(feature = "websocket")]
+        suggestion: err.suggestion,
+      }),
+    }
+  }
+
+  /// Answers 101 and gives the WebSocket. An offer that RFC 6455 does not allow gives the responder
+  /// back.
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub async fn into_websocket(
+    self,
+    options: AcceptOptions,
+  ) -> Result<WebSocket<N::Runtime, ServerRole, NetStream<N::TcpStream>>, UpgradeError<N>> {
+    match self.inner.into_websocket(&options).await {
+      Ok((stream, negotiated)) => Ok(WebSocket::after_handshake(stream, &negotiated, &options)),
+      Err(err) => Err(UpgradeError {
+        error: err.error,
+        responder: err.responder.map(|inner| Responder { inner }),
+        suggestion: err.suggestion,
       }),
     }
   }
@@ -258,7 +282,7 @@ impl<N: Net> fmt::Debug for Responder<N> {
   }
 }
 
-/// Failure returned by [`Responder::upgrade`].
+/// Failure returned by [`Responder::upgrade`] or `Responder::into_websocket`.
 ///
 /// [`error`](Self::error) explains why the switch failed.
 /// [`into_responder`](Self::into_responder) returns the [`Responder`] when the
@@ -267,6 +291,8 @@ impl<N: Net> fmt::Debug for Responder<N> {
 pub struct UpgradeError<N: Net> {
   error: Error,
   responder: Option<Responder<N>>,
+  #[cfg(feature = "websocket")]
+  suggestion: SuggestedStatus,
 }
 
 impl<N: Net> UpgradeError<N> {
@@ -285,6 +311,25 @@ impl<N: Net> UpgradeError<N> {
   /// Consumes this error and returns the underlying [`Error`].
   pub fn into_error(self) -> Error {
     self.error
+  }
+
+  /// What RFC 6455 asks for: 426 with `sec-websocket-version: 13` for another version, and 400 for
+  /// anything else that the client did wrong. 500 if this server's own options could not be sent.
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub fn suggested_response(&self) -> Response {
+    match self.suggestion {
+      SuggestedStatus::UpgradeRequired => {
+        let mut resp = Response::new(StatusCode::UPGRADE_REQUIRED);
+        let fields = resp.head_mut().fields_mut();
+        let _ = fields.append("sec-websocket-version", b"13");
+        let _ = fields.append("upgrade", b"websocket");
+        let _ = fields.append("connection", b"upgrade");
+        resp
+      }
+      SuggestedStatus::BadRequest => Response::new(StatusCode::BAD_REQUEST),
+      SuggestedStatus::InternalServerError => Response::new(StatusCode::INTERNAL_SERVER_ERROR),
+    }
   }
 }
 
