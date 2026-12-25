@@ -562,16 +562,13 @@ async fn a_thousand_exchanges() {
       }
       if (id + 1).is_multiple_of(25) {
         let target = id + 1;
-        client
-          .run_script(|peer, _| {
-            let done = peer.streams().values().filter(|s| s.end_stream).count();
-            if done >= target {
-              ScriptControl::Stop
-            } else {
-              ScriptControl::Continue
-            }
-          })
-          .await;
+        while client.streams().values().filter(|s| s.end_stream).count() < target {
+          let evs = client.next_events().await;
+          assert!(
+            !evs.is_empty(),
+            "H2Client ended early before batch {target} finished"
+          );
+        }
       }
     }
 
@@ -3323,6 +3320,7 @@ async fn slow_and_hostile() {
     let stream = acceptor.accept(tcp).await.expect("acceptor");
     let opts = fast_opts()
       .with_stream_window(16 * 1024)
+      .with_max_stream_window(16 * 1024)
       .with_connection_window(65_536)
       .with_timeouts(
         Timeouts::server()
