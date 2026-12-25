@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `fulmar-h2` — streamed request and response bodies and credit
+
+### Added
+
+- **Streamed inbound response bodies (`Received`, `InboundCell`):** responses whose body is not yet
+  complete or exceeds 16 KiB stream through a per-stream `mux::InboundCell`, joining small pieces
+  up to 4 KiB while small complete responses up to 16 KiB still travel inline with the head at
+  zero extra locks.
+- **Direct `Body::collect` fast path:** `Received::poll_collect` hands collection off to the owner
+  via a boxed `Collect` command, reserving at most `min(content_length, stream_window, limit)` so
+  an untrusted `Content-Length` cannot force oversized allocations, and completing in two wakeups
+  (or one when a body arrives whole with its head).
+- **Streamed outbound request bodies (`Body::channel` and `BodySource`):** `ClientConnection::send_request`
+  accepts channel bodies directly via a stream-scoped pull waker and `pulls` inbox (one allocation
+  per streamed body, none per chunk, parked only while a receiver is open) and drives arbitrary
+  `BodySource` implementations through a caller-polled pump over an internal channel without ever
+  running application code on the owner task.
+- **Inbound credit protocol and `loom` verification:** lock-free low-window flag coordination
+  between readers and the owner (`credit.rs`), backed by exhaustive `loom` concurrency tests
+  (`no_credit_is_ever_lost`, `each_rule_is_needed`) and a dedicated `fulmar-h2` step in the CI
+  `loom` job.
+
 ## `fulmar-h2` — shared HTTP/2 client connection and owner driver
 
 ### Added
