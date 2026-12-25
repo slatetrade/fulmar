@@ -34,8 +34,9 @@ const BETWEEN_COOKIES: &[u8] = b"; ";
 ///
 /// **A sensitive mark belongs to a name.** Every line of that name has it, those that come later
 /// too. `authorization`, `proxy-authorization`, `cookie` and `set-cookie` have it from the start,
-/// and [`mark_sensitive`](Self::mark_sensitive) gives it to others. HTTP/2 and HTTP/3 send such a
-/// line so that nobody on the way may index it.
+/// and [`mark_sensitive`](Self::mark_sensitive) gives it to others. A mark that came with a line,
+/// from a peer or out of a map of the crate `http`, belongs to that line alone. HTTP/2 and HTTP/3
+/// send a line with a mark so that nobody on the way may index it.
 ///
 /// **Memory** comes from `A`: the global heap, or what [`new_in`](Self::new_in) was given. There
 /// are two blocks of it, one for the text of all lines and one for an index, and both have no gaps,
@@ -103,6 +104,17 @@ impl Fields {
   pub fn with_capacity(bytes: usize, fields: usize) -> Self {
     Self::with_capacity_in(bytes, fields, Global)
   }
+
+  /// [`with_capacity`](Self::with_capacity), for who cannot say that there is no memory: it aborts
+  /// then, as `Clone` does.
+  #[cfg(feature = "http")]
+  pub(crate) fn with_room(bytes: usize, fields: usize) -> Self {
+    Self {
+      text: Vec::with_capacity(bytes),
+      index: Vec::with_capacity(fields),
+      marks: 0,
+    }
+  }
 }
 
 impl Default for Fields {
@@ -152,7 +164,7 @@ impl<A: Allocator> Fields<A> {
   }
 
   /// The values of all lines with this name, in their order.
-  pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+  pub fn get_all(&self, name: &str) -> impl Iterator<Item = &[u8]> {
     self
       .iter()
       .filter(move |line| line.is_named(name.as_bytes()))
@@ -196,11 +208,11 @@ impl<A: Allocator> Fields<A> {
     let (name, value) = (name.as_bytes(), value.as_ref());
     check_name(name)?;
     check_value(value)?;
-    self.push(name, value)
+    self.push(name, value, false)
   }
 
   /// Gives a name this value and no other. The line stands where the first one of that name stood,
-  /// or behind all others if there was none.
+  /// with the mark that it had, or behind all others if there was none.
   ///
   /// It needs memory for what the value is longer than the first one, and otherwise none.
   ///
@@ -212,7 +224,7 @@ impl<A: Allocator> Fields<A> {
     check_name(name)?;
     check_value(value)?;
     let Some((first, old)) = self.first(name) else {
-      return self.push(name, value);
+      return self.push(name, value, false);
     };
     let Entry { value_len, .. } = Entry::new(Kind::Line, name.len(), value.len())?;
     splice(&mut self.text, old, value)?;
@@ -239,7 +251,7 @@ impl<A: Allocator> Fields<A> {
 
   /// Marks a name as sensitive: all lines that it has, and all that it will have. The mark
   /// outlasts [`set`](Self::set) and [`remove`](Self::remove), and only [`clear`](Self::clear)
-  /// takes it away.
+  /// takes it away. It needs as much memory as a line without a value.
   ///
   /// # Errors
   ///
@@ -273,21 +285,22 @@ impl<A: Allocator> Fields<A> {
   }
 
   /// [`append`](Self::append), for a caller that has checked the name and the value.
-  pub(crate) fn push(&mut self, name: &[u8], value: &[u8]) -> Result<(), InvalidField> {
-    let entry = Entry::new(Kind::Line, name.len(), value.len())?;
-    let is_sensitive = self.is_sensitive(name);
-    self.add(
-      Entry {
-        is_sensitive,
-        ..entry
-      },
-      name,
-      value,
-    )
+  ///
+  /// `sensitive` marks this line and says nothing of its name. A peer chooses it, so it may cost
+  /// neither memory nor a walk over the other lines.
+  pub(crate) fn push(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    sensitive: bool,
+  ) -> Result<(), InvalidField> {
+    let mut entry = Entry::new(Kind::Line, name.len(), value.len())?;
+    entry.is_sensitive = sensitive || self.is_sensitive(name);
+    self.add(entry, name, value)
   }
 
   /// [`mark_sensitive`](Self::mark_sensitive), for a name that was checked.
-  pub(crate) fn mark(&mut self, name: &[u8]) -> Result<(), InvalidField> {
+  fn mark(&mut self, name: &[u8]) -> Result<(), InvalidField> {
     if self.is_sensitive(name) {
       return Ok(());
     }
@@ -381,6 +394,7 @@ impl<A: Allocator> Fields<A> {
     None
   }
 
+  /// Whether every line of this name has the mark.
   fn is_sensitive(&self, name: &[u8]) -> bool {
     let is_marked = |(entry, known, _): (&Entry, &[u8], &[u8])| {
       entry.kind == Kind::Mark && known.eq_ignore_ascii_case(name)
@@ -509,7 +523,7 @@ impl<'a> Field<'a> {
     self.value
   }
 
-  /// Whether the name of this line has the sensitive mark.
+  /// Whether this line has the sensitive mark, through its name or by itself.
   pub const fn is_sensitive(&self) -> bool {
     self.is_sensitive
   }
