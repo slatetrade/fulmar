@@ -15,7 +15,7 @@ fn open(store: &mut StreamStore<u32>, id: u32, stream: u32) -> bool {
 
 #[test]
 fn a_stream_keeps_its_slot_until_it_ends() {
-  let mut store = StreamStore::new(100);
+  let mut store = StreamStore::new_in(100, Global);
   assert!(store.is_empty());
   assert_eq!(store.get(sid(1)), None);
   assert_eq!(store.remove(sid(1)), None);
@@ -48,7 +48,7 @@ fn a_stream_keeps_its_slot_until_it_ends() {
 
 #[test]
 fn an_identifier_that_does_not_rise_is_not_taken() {
-  let mut store = StreamStore::new(4);
+  let mut store = StreamStore::new_in(4, Global);
   assert!(open(&mut store, 5, 0));
   assert!(!open(&mut store, 5, 1));
   assert!(!open(&mut store, 3, 1));
@@ -59,11 +59,11 @@ fn an_identifier_that_does_not_rise_is_not_taken() {
 
 #[test]
 fn a_store_holds_no_more_than_its_bound() {
-  let mut none = StreamStore::<u32>::new(0);
+  let mut none = StreamStore::<u32>::new_in(0, Global);
   assert!(!none.has_place());
   assert!(!none.insert(sid(1), 0));
 
-  let mut store = StreamStore::new(3);
+  let mut store = StreamStore::new_in(3, Global);
   for id in [1, 3, 5] {
     assert!(open(&mut store, id, id));
   }
@@ -79,7 +79,7 @@ fn a_store_holds_no_more_than_its_bound() {
 fn a_stream_that_stays_does_not_make_the_list_grow() {
   // The first stream lives on while many come and go behind it, so the front of
   // the list never moves.
-  let mut store = StreamStore::new(1_000);
+  let mut store = StreamStore::new_in(1_000, Global);
   assert!(open(&mut store, 1, 0));
   let many = if cfg!(miri) { 60 } else { 10_000 };
   for id in (3..).step_by(2).take(many) {
@@ -94,7 +94,7 @@ fn a_stream_that_stays_does_not_make_the_list_grow() {
 
 #[test]
 fn draining_goes_in_the_order_of_the_identifiers() {
-  let mut store = StreamStore::new(100);
+  let mut store = StreamStore::new_in(100, Global);
   for id in (1..=41).step_by(2) {
     assert!(open(&mut store, id, id));
   }
@@ -149,7 +149,7 @@ proptest! {
       1..=200,
     ),
   ) {
-    let mut store = StreamStore::new(most);
+    let mut store = StreamStore::new_in(most, Global);
     let mut map: BTreeMap<u32, u32> = BTreeMap::new();
     let mut next = 1;
     for (number, step) in (0u32..).zip(steps) {

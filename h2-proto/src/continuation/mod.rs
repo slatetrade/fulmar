@@ -25,7 +25,7 @@ use core::fmt;
 use std::alloc::Allocator;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
-use crate::block::Block;
+use crate::{block::Block, error::NoMemory};
 use crate::{
   error::{BufferTooSmallDetail, H2Error},
   frame::{ContinuationFrame, HeadersFrame, PushPromiseFrame, RawFrame},
@@ -176,7 +176,8 @@ impl ContinuationError {
       | Self::StreamMismatch
       | Self::InvalidStreamId => H2Error::ProtocolError,
       Self::TooManyContinuations | Self::HeaderBlockTooLarge(_) => H2Error::EnhanceYourCalm,
-      Self::Buffer(_) => H2Error::InternalError,
+      // RFC 9113 §4.3: the block is not decompressed.
+      Self::Buffer(_) => H2Error::CompressionError,
     }
   }
 }
@@ -267,6 +268,11 @@ cfg_heap! {
       if self.active.is_none() {
         self.store.idle();
       }
+    }
+
+    /// Takes the memory for the largest block, and keeps it.
+    pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+      self.store.take_all()
     }
 
     #[cfg(test)]

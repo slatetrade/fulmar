@@ -9,18 +9,21 @@ use std::alloc::{Allocator, Global};
 use derive_more::{IsVariant, TryUnwrap};
 
 #[cfg(any(feature = "alloc", feature = "std"))]
-use super::table::Blocks;
+use super::table::{Blocks, memory};
 use super::{
   DEFAULT_MAX_HEADER_LIST_SIZE, DynamicTable, ENTRY_OVERHEAD, EntryMeta,
   HEADER_LIST_OVERRUN_FACTOR, HeaderField, HpackError, huffman, int,
   static_table::{self, STATIC_TABLE_LEN},
   table::{AnyTable, Memory, Table, on_table, validate_buffers},
 };
-#[cfg(any(feature = "alloc", feature = "std"))]
-use crate::block::Block;
 use crate::{
   DEFAULT_HEADER_TABLE_SIZE,
   error::{BufferTooSmallDetail, TruncatedDetail},
+};
+#[cfg(any(feature = "alloc", feature = "std"))]
+use crate::{
+  block::{Block, Reserved},
+  error::NoMemory,
 };
 
 /// Outcome of decoding a complete HPACK header block.
@@ -525,34 +528,64 @@ cfg_heap! {
     scratch: Block<u8, A>,
   }
 
-  impl OwnedDecoder {
-    /// A decoder at the start of a connection. `SETTINGS_HEADER_TABLE_SIZE` never
-    /// goes above `largest_table`, nor a header list above `largest_list`.
-    pub(crate) const fn new(largest_table: u32, largest_list: usize) -> Self {
+  /// How large the tables and the scratch of an [`OwnedDecoder`] can get.
+  #[derive(Copy, Clone)]
+  struct Largest {
+    table: u32,
+    scratch: usize,
+  }
+
+  impl Largest {
+    const fn new(table: u32, list: usize) -> Self {
       // RFC 9113 §4.3.1: a table of 4,096 octets, whatever our SETTINGS say, until
       // the peer has acknowledged them.
-      let largest_table = if largest_table < DEFAULT_HEADER_TABLE_SIZE {
+      let table = if table < DEFAULT_HEADER_TABLE_SIZE {
         DEFAULT_HEADER_TABLE_SIZE
       } else {
-        largest_table
+        table
       };
       // A field over the limit still has to go into the table, if it fits there.
-      let scratch = if largest_list < largest_table as usize {
-        largest_table as usize
+      let scratch = if list < table as usize {
+        table as usize
       } else {
-        largest_list
+        list
       };
+      Self { table, scratch }
+    }
+  }
+
+  /// `so_far` and what [`OwnedDecoder::new_in`] can need with the same numbers.
+  pub(crate) const fn decoder_memory(
+    largest_table: u32,
+    largest_list: usize,
+    so_far: Reserved,
+  ) -> Reserved {
+    let largest = Largest::new(largest_table, largest_list);
+    memory(largest.table, so_far).and::<u8>(largest.scratch)
+  }
+
+  impl<A: Allocator + Clone> OwnedDecoder<A> {
+    /// A decoder in memory of `alloc`, for the tables and the header lists that our
+    /// `SETTINGS` can ever allow.
+    pub(crate) fn new_in(largest_table: u32, largest_list: usize, alloc: A) -> Self {
+      let largest = Largest::new(largest_table, largest_list);
       let mut state = DecoderState::new(DEFAULT_HEADER_TABLE_SIZE);
       state.max_header_list_size = Some(largest_list);
       Self {
         state,
-        table: Table::<Blocks>::new(DEFAULT_HEADER_TABLE_SIZE, largest_table),
-        scratch: Block::new(scratch),
+        table: Table::new_in(DEFAULT_HEADER_TABLE_SIZE, largest.table, alloc.clone()),
+        scratch: Block::new_in(largest.scratch, alloc),
       }
     }
   }
 
   impl<A: Allocator> OwnedDecoder<A> {
+    /// Takes all the memory that the decoder can need, and keeps it.
+    pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+      self.table.take_all()?;
+      self.scratch.take_all()
+    }
+
     /// The entry of the table with 0-based index `rel_index`, `0` being the newest.
     #[cfg(test)]
     pub(crate) fn table_entry(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {

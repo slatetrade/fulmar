@@ -34,10 +34,12 @@
 //!   `WINDOW_UPDATE` frames wait at once; further credit stays pending in the
 //!   connection until the transport takes the queued ones.
 
+use std::alloc::{Allocator, Global};
+
 use crate::{
   FRAME_HEADER_LEN,
-  block::Block,
-  error::{BufferTooSmallDetail, Error, FrameError, H2Error},
+  block::{Block, Reserved},
+  error::{BufferTooSmallDetail, Error, FrameError, H2Error, NoMemory},
   event::Transmit,
   frame::{Flags, FrameHeader, FrameType, PING_PAYLOAD_LEN, encode_header},
   limits::Limits,
@@ -53,6 +55,12 @@ pub(crate) const MAX_QUEUED_WINDOW_UPDATES: usize = 64;
 
 /// How many control frames of ours may wait in the queue.
 pub(crate) const MAX_QUEUED_CONTROL: usize = 256;
+
+/// The longest frame that answers one of the peer: a `PING`, or a `GOAWAY` without
+/// debug data.
+const REPLY_LEN: usize = FRAME_HEADER_LEN + PING_PAYLOAD_LEN;
+const WINDOW_UPDATE_LEN: usize = FRAME_HEADER_LEN + 4;
+const GOAWAY_LEN: usize = FRAME_HEADER_LEN + 8;
 
 /// How many octets the queue takes first.
 const FIRST_OCTETS: usize = 512;
@@ -131,14 +139,48 @@ impl Default for Entry {
   }
 }
 
+/// The most octets that the queue ever holds: ours, and the room for replies that
+/// [`Limits::with_max_outbound_octets`] promises.
+pub(crate) const fn most_octets(limits: &Limits) -> usize {
+  let replies = REPLY_LEN.saturating_mul(limits.max_pending_control_frames() as usize);
+  let credit = WINDOW_UPDATE_LEN.saturating_mul(MAX_QUEUED_WINDOW_UPDATES);
+  limits
+    .max_outbound_octets()
+    .saturating_add(replies)
+    .saturating_add(credit)
+    .saturating_add(GOAWAY_LEN)
+}
+
+/// The most frames that wait at once. None of ours is shorter than its header.
+const fn most_entries(limits: &Limits) -> usize {
+  let own = limits
+    .max_outbound_frames()
+    .saturating_add(MAX_QUEUED_CONTROL);
+  let own = match limits.max_outbound_octets().checked_div(FRAME_HEADER_LEN) {
+    Some(fit) if fit < own => fit,
+    _ => own,
+  };
+  own
+    .saturating_add(limits.max_pending_control_frames() as usize)
+    .saturating_add(MAX_QUEUED_WINDOW_UPDATES)
+    .saturating_add(1)
+}
+
+/// `so_far` and what the queue can need under `limits`.
+pub(crate) const fn memory(limits: &Limits, so_far: Reserved) -> Reserved {
+  so_far
+    .and::<u8>(most_octets(limits))
+    .and::<Entry>(most_entries(limits))
+}
+
 /// The queue of outbound octets.
-pub(crate) struct TxEngine {
+pub(crate) struct TxEngine<A: Allocator = Global> {
   /// What waits lies in `start..end`.
-  octets: Block<u8>,
+  octets: Block<u8, A>,
   start: usize,
   end: usize,
   /// What that is, in the same order.
-  entries: Ring<Entry>,
+  entries: Ring<Entry, A>,
   /// How much of the first entry is gone.
   taken: usize,
   /// So many entries at the front stay where they are.
@@ -156,43 +198,15 @@ pub(crate) struct TxEngine {
   shutdown_ping_transmitted: bool,
 }
 
-impl TxEngine {
-  /// The most octets that the queue ever holds: ours, and the room for replies that
-  /// [`Limits::with_max_outbound_octets`] promises.
-  pub(crate) const fn most_octets(limits: &Limits) -> usize {
-    let reply = FRAME_HEADER_LEN + PING_PAYLOAD_LEN;
-    let replies = reply.saturating_mul(limits.max_pending_control_frames() as usize);
-    let credit = (FRAME_HEADER_LEN + 4) * MAX_QUEUED_WINDOW_UPDATES;
-    let last_goaway = FRAME_HEADER_LEN + 8;
-    limits
-      .max_outbound_octets()
-      .saturating_add(replies)
-      .saturating_add(credit + last_goaway)
-  }
-
-  /// The most frames that wait at once. None of ours is shorter than its header.
-  pub(crate) const fn most_entries(limits: &Limits) -> usize {
-    let own = limits
-      .max_outbound_frames()
-      .saturating_add(MAX_QUEUED_CONTROL);
-    let own = match limits.max_outbound_octets().checked_div(FRAME_HEADER_LEN) {
-      Some(fit) if fit < own => fit,
-      _ => own,
-    };
-    own
-      .saturating_add(limits.max_pending_control_frames() as usize)
-      .saturating_add(MAX_QUEUED_WINDOW_UPDATES)
-      .saturating_add(1)
-  }
-
-  /// An empty queue with the bounds of `limits`.
+impl<A: Allocator + Clone> TxEngine<A> {
+  /// An empty queue in memory of `alloc`, with the bounds of `limits`.
   #[inline]
-  pub(crate) fn new(limits: &Limits) -> Self {
+  pub(crate) fn new_in(limits: &Limits, alloc: A) -> Self {
     Self {
-      octets: Block::new(Self::most_octets(limits)),
+      octets: Block::new_in(most_octets(limits), alloc.clone()),
       start: 0,
       end: 0,
-      entries: Ring::new(Self::most_entries(limits)),
+      entries: Ring::new_in(most_entries(limits), alloc),
       taken: 0,
       fixed: 0,
       queued_header_blocks: 0,
@@ -206,6 +220,14 @@ impl TxEngine {
       shutdown_ping_waits: false,
       shutdown_ping_transmitted: false,
     }
+  }
+}
+
+impl<A: Allocator> TxEngine<A> {
+  /// Takes all the memory that the queue can need, and keeps it.
+  pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+    self.octets.take_all()?;
+    self.entries.take_all()
   }
 
   /// Returns `true` once the `PING` of a graceful shutdown was offered by

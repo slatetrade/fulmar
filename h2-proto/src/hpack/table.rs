@@ -14,7 +14,10 @@ use std::alloc::{Allocator, Global};
 
 use super::{ENTRY_OVERHEAD, HpackError, static_table::STATIC_TABLE_LEN};
 #[cfg(any(feature = "alloc", feature = "std"))]
-use crate::block::Block;
+use crate::{
+  block::{Block, Reserved},
+  error::NoMemory,
+};
 
 /// Metadata descriptor for one entry stored in a [`DynamicTable`].
 ///
@@ -679,19 +682,55 @@ cfg_heap! {
     }
   }
 
+  /// The most octets of the names and values in a table of `largest`: twice that,
+  /// see `Table::make_room`.
+  const fn most_octets(largest: u32) -> usize {
+    (largest as usize).saturating_mul(2)
+  }
+
+  /// `so_far` and what a table can need whose size never goes above `largest`.
+  pub(super) const fn memory(largest: u32, so_far: Reserved) -> Reserved {
+    so_far
+      .and::<u8>(most_octets(largest))
+      .and::<EntryMeta>(max_entries_for_size(largest as usize))
+  }
+
   impl Table<Blocks> {
-    /// An empty table whose `max_size` never goes above `largest`. Its octets take
-    /// at most twice that.
+    /// An empty table of the global heap, whose `max_size` never goes above
+    /// `largest`.
     pub(super) const fn new(max_size: u32, largest: u32) -> Self {
-      let octets = largest as usize;
       Self {
         memory: Blocks {
-          octets: Block::new(octets.saturating_mul(2)),
-          entries: Block::new(max_entries_for_size(octets)),
+          octets: Block::new(most_octets(largest)),
+          entries: Block::new(max_entries_for_size(largest as usize)),
           largest,
         },
         state: TableState::new(max_size),
       }
+    }
+  }
+
+  impl<A: Allocator + Clone> Table<Blocks<A>> {
+    /// An empty table in memory of `alloc`, whose `max_size` never goes above
+    /// `largest`.
+    pub(super) fn new_in(max_size: u32, largest: u32, alloc: A) -> Self {
+      Self {
+        memory: Blocks {
+          octets: Block::new_in(most_octets(largest), alloc.clone()),
+          entries: Block::new_in(max_entries_for_size(largest as usize), alloc),
+          largest,
+        },
+        state: TableState::new(max_size),
+      }
+    }
+  }
+
+  impl<A: Allocator> Table<Blocks<A>> {
+    /// Takes all the memory that the table can need, and keeps it.
+    pub(super) fn take_all(&mut self) -> Result<(), NoMemory> {
+      self.state.unroll(self.memory.entries.as_mut());
+      self.memory.octets.take_all()?;
+      self.memory.entries.take_all()
     }
   }
 }

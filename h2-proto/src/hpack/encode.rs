@@ -7,13 +7,15 @@ use core::fmt;
 use std::alloc::{Allocator, Global};
 
 #[cfg(any(feature = "alloc", feature = "std"))]
-use super::table::Blocks;
+use super::table::{Blocks, memory};
 use super::{
   DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,
   static_table,
   table::{AnyTable, DynamicLookup, Memory, Table, on_table, validate_buffers},
 };
 use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
+#[cfg(any(feature = "alloc", feature = "std"))]
+use crate::{block::Reserved, error::NoMemory};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum EncodedFieldPlan {
@@ -272,16 +274,25 @@ cfg_heap! {
     table: Table<Blocks<A>>,
   }
 
-  impl OwnedEncoder {
-    /// As [`Encoder::new`]. The table never goes above `max_table_size`.
-    pub(crate) const fn new(max_table_size: u32) -> Self {
+  /// `so_far` and what [`OwnedEncoder::new_in`] can need with the same number.
+  pub(crate) const fn encoder_memory(max_table_size: u32, so_far: Reserved) -> Reserved {
+    memory(max_table_size, so_far)
+  }
+
+  impl<A: Allocator + Clone> OwnedEncoder<A> {
+    /// An encoder in memory of `alloc`, whose table is never larger than
+    /// `max_table_size`, whatever the peer allows.
+    pub(crate) fn new_in(max_table_size: u32, alloc: A) -> Self {
       let state = EncoderState::new(max_table_size);
-      let table = Table::<Blocks>::new(state.target_table_size, max_table_size);
+      let table = Table::new_in(state.target_table_size, max_table_size, alloc);
       Self { state, table }
     }
+  }
 
-    /// An encoder whose table has memory for a `max_size` of `memory` only.
-    #[cfg(test)]
+  #[cfg(test)]
+  impl OwnedEncoder {
+    /// An encoder that may have a table of `max_table_size`, and whose memory ends
+    /// at a table of `memory`.
     pub(crate) fn starved(max_table_size: u32, memory: u32) -> Self {
       Self {
         state: EncoderState::new(max_table_size),
@@ -291,6 +302,11 @@ cfg_heap! {
   }
 
   impl<A: Allocator> OwnedEncoder<A> {
+    /// Takes all the memory that the encoder can need, and keeps it.
+    pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+      self.table.take_all()
+    }
+
     /// As [`Encoder::is_invalidated`].
     #[inline]
     pub(crate) const fn is_invalidated(&self) -> bool {

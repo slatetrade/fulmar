@@ -164,7 +164,7 @@ fn bare_buffer_too_small_checked_after_protocol_limits() {
     err,
     ContinuationError::Buffer(BufferTooSmallDetail::new(5, 4))
   );
-  assert_eq!(err.to_h2(), H2Error::InternalError);
+  assert_eq!(err.to_h2(), H2Error::CompressionError);
   assert!(!asm.is_in_progress());
 }
 

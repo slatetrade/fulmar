@@ -10,18 +10,66 @@ use std::{
   vec::Vec,
 };
 
+use crate::error::NoMemory;
+
 /// A buffer that is empty between two frames keeps no more items than this.
 pub(crate) const MOST_IDLE: usize = 4_096;
 
-/// The allocator has refused, or the bound of the block is reached.
+/// How much memory a connection can need: what `Connection::with_reserved` takes,
+/// and what one that grows never passes between two calls.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct NoMemory;
+pub struct Reserved {
+  octets: usize,
+  pieces: usize,
+}
+
+impl Reserved {
+  /// What each piece is rounded up to.
+  const ALIGNED_TO: usize = 16;
+
+  pub(crate) const NOTHING: Self = Self {
+    octets: 0,
+    pieces: 0,
+  };
+
+  /// This, and a piece for `most` items.
+  pub(crate) const fn and<T>(self, most: usize) -> Self {
+    let octets = most.saturating_mul(size_of::<T>());
+    if octets == 0 {
+      return self;
+    }
+    let octets = match octets.checked_next_multiple_of(Self::ALIGNED_TO) {
+      Some(octets) => octets,
+      None => usize::MAX,
+    };
+    Self {
+      octets: self.octets.saturating_add(octets),
+      pieces: self.pieces.saturating_add(1),
+    }
+  }
+
+  /// Returns how many octets that is, with each piece rounded up to a multiple of
+  /// 16. A number that does not fit is `usize::MAX`.
+  #[inline]
+  pub const fn octets(&self) -> usize {
+    self.octets
+  }
+
+  /// Returns how many pieces it comes in. No piece asks for more than an alignment
+  /// of 16.
+  #[inline]
+  pub const fn pieces(&self) -> usize {
+    self.pieces
+  }
+}
 
 /// A slice that can grow. All of it is always filled, so whoever writes into it
 /// keeps count of what is his.
 pub(crate) struct Block<T, A: Allocator = Global> {
   items: Vec<T, A>,
   most: usize,
+  /// All of the memory is there, and none of it goes back.
+  is_kept: bool,
 }
 
 impl<T> Block<T> {
@@ -31,11 +79,37 @@ impl<T> Block<T> {
     Self {
       items: Vec::new(),
       most,
+      is_kept: false,
     }
   }
 }
 
+impl<T, A: Allocator> Block<T, A> {
+  /// An empty block of `alloc`, which grows up to `most` items.
+  #[inline]
+  pub(crate) fn new_in(most: usize, alloc: A) -> Self {
+    Self {
+      items: Vec::new_in(alloc),
+      most,
+      is_kept: false,
+    }
+  }
+
+  /// Returns how many items there can be.
+  #[inline]
+  pub(crate) const fn most(&self) -> usize {
+    self.most
+  }
+}
+
 impl<T: Copy + Default, A: Allocator> Block<T, A> {
+  /// Takes all the memory that the block can have, and keeps it for good.
+  pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+    self.grow(self.most, self.most)?;
+    self.is_kept = true;
+    Ok(())
+  }
+
   #[inline]
   pub(crate) fn len(&self) -> usize {
     self.items.len()
@@ -90,9 +164,13 @@ impl<T: Copy + Default, A: Allocator> Block<T, A> {
     self.items.try_reserve_exact(more).is_ok()
   }
 
-  /// Gives the memory back. The block is empty then, and can grow again.
+  /// Gives the memory back. The block is empty then, and can grow again. One that
+  /// has taken all its memory keeps it.
   #[inline]
   pub(crate) fn release(&mut self) {
+    if self.is_kept {
+      return;
+    }
     self.items.clear();
     // To nothing, which is a deallocation and cannot fail.
     self.items.shrink_to(0);

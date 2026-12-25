@@ -42,6 +42,35 @@ fn a_block_gives_back_what_is_large() {
 }
 
 #[test]
+fn a_block_that_has_all_keeps_all() {
+  let mut block = Block::<u8>::new(MOST_IDLE + 1);
+  block.ensure(1).expect("1");
+  block.as_mut().fill(3);
+  block.take_all().expect("all");
+  assert_eq!(block.len(), block.most());
+  assert_eq!(block.as_slice()[..2], [3, 0]);
+  block.idle();
+  block.release();
+  assert_eq!(block.len(), MOST_IDLE + 1);
+  assert_eq!(block.ensure(MOST_IDLE + 2), Err(NoMemory));
+
+  let mut none = Block::<u8>::new(0);
+  none.take_all().expect("nothing");
+  assert_eq!(none.len(), 0);
+}
+
+#[test]
+fn a_reserve_counts_pieces_and_rounds_them_up() {
+  let some = Reserved::NOTHING.and::<u8>(1).and::<u32>(4).and::<u64>(3);
+  assert_eq!((some.octets(), some.pieces()), (16 + 16 + 32, 3));
+  // Nothing is asked for a piece without items.
+  assert_eq!(some.and::<u64>(0), some);
+  let too_much = some.and::<u64>(usize::MAX);
+  assert_eq!((too_much.octets(), too_much.pieces()), (usize::MAX, 4));
+  assert_eq!(some.and::<u8>(usize::MAX).octets(), usize::MAX);
+}
+
+#[test]
 fn a_block_takes_what_there_is_when_twice_is_too_much() {
   // Asked for more than its bound as a reserve, it takes the bound, and with a
   // reserve that is less than the need it takes the need.

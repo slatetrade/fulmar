@@ -16,7 +16,11 @@
 
 use std::alloc::{Allocator, Global};
 
-use crate::{block::Block, stream_id::StreamId};
+use crate::{
+  block::{Block, Reserved},
+  error::NoMemory,
+  stream_id::StreamId,
+};
 
 #[cfg(test)]
 mod tests;
@@ -235,21 +239,37 @@ pub(crate) struct StreamStore<S, A: Allocator = Global> {
   cursor: Cursor,
 }
 
-impl<S> StreamStore<S> {
-  /// An empty store, which never holds more than `most` streams.
+/// How long the list for `most` streams is: twice as many, so that a full list
+/// always has at least one half to squeeze out.
+const fn most_listed(most: usize) -> usize {
+  most.saturating_mul(2)
+}
+
+/// `so_far` and what a store of at most `most` streams can need.
+pub(crate) const fn memory<S>(most: usize, so_far: Reserved) -> Reserved {
+  so_far.and::<Slot<S>>(most).and::<Place>(most_listed(most))
+}
+
+impl<S, A: Allocator + Clone> StreamStore<S, A> {
+  /// An empty store in memory of `alloc`, which never holds more than `most`
+  /// streams.
   #[inline]
-  pub(crate) const fn new(most: usize) -> Self {
+  pub(crate) fn new_in(most: usize, alloc: A) -> Self {
     Self {
-      slots: Block::new(most),
-      // Twice as long as there can be streams, so that a full list always has at
-      // least one half to squeeze out.
-      list: Block::new(most.saturating_mul(2)),
+      slots: Block::new_in(most, alloc.clone()),
+      list: Block::new_in(most_listed(most), alloc),
       cursor: Cursor::new(),
     }
   }
 }
 
 impl<S: Copy, A: Allocator> StreamStore<S, A> {
+  /// Takes the memory for all the streams that there can be, and keeps it.
+  pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+    self.slots.take_all()?;
+    self.list.take_all()
+  }
+
   #[inline]
   fn places(&mut self) -> Places<'_, S> {
     Places {

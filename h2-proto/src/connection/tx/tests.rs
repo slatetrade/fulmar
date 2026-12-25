@@ -26,7 +26,7 @@ fn framed(stream_id: StreamId, block: &[u8], max_frag: usize, end_stream: bool) 
   let mut out = Vec::new();
   let mut frame = vec![0; FRAME_HEADER_LEN + max_frag];
   let pieces: Vec<&[u8]> = if block.is_empty() {
-    vec![&[]]
+    vec![&[][..]]
   } else {
     block.chunks(max_frag).collect()
   };
@@ -66,7 +66,7 @@ fn a_header_block_is_framed_where_it_lies() {
     for len in [0, 1, 2, 9, 10, 20, 332, 334, 999, 1_000] {
       for end_stream in [false, true] {
         let octets = framed_header_block_len(len, max_frag).expect("length");
-        let mut tx = TxEngine::new(&limits().with_max_outbound_octets(octets.max(128)));
+        let mut tx = TxEngine::new_in(&limits().with_max_outbound_octets(octets.max(128)), Global);
         let block = &block[..len];
         queue_head(&mut tx, sid(1), block, 0, max_frag, true, end_stream).expect("head");
         let want = framed(sid(1), block, max_frag, end_stream);
@@ -83,7 +83,7 @@ fn a_header_block_is_framed_where_it_lies() {
 #[test]
 fn what_was_offered_stays_in_front() {
   let zero = StreamId::ZERO;
-  let mut tx = TxEngine::new(&limits());
+  let mut tx = TxEngine::new_in(&limits(), Global);
   tx.queue(Kind::Own, zero, b"one", b"").expect("one");
   tx.queue(Kind::Own, zero, b"two", b"").expect("two");
   assert_eq!(offered(&mut tx), b"onetwo");
@@ -109,7 +109,7 @@ fn what_was_offered_stays_in_front() {
 fn a_queue_that_never_empties_reuses_its_memory() {
   // One frame always waits. The octets move to the front now and then, and the
   // memory does not grow with what has gone through.
-  let mut tx = TxEngine::new(&limits());
+  let mut tx = TxEngine::new_in(&limits(), Global);
   let mut next = 0u8;
   tx.queue(Kind::Own, StreamId::ZERO, &[next; 100], b"")
     .expect("first");
@@ -128,7 +128,7 @@ fn a_queue_that_never_empties_reuses_its_memory() {
 #[test]
 fn small_control_frames_have_a_bound_of_their_own() {
   let zero = StreamId::ZERO;
-  let mut tx = TxEngine::new(&limits().with_max_outbound_octets(1 << 16));
+  let mut tx = TxEngine::new_in(&limits().with_max_outbound_octets(1 << 16), Global);
   for _ in 0..MAX_QUEUED_CONTROL {
     tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
   }
@@ -279,7 +279,7 @@ proptest! {
   #[test]
   fn the_run_is_what_a_queue_of_frames_gives(steps in prop::collection::vec(step(), 1..=80)) {
     let limits = limits();
-    let mut tx = TxEngine::new(&limits);
+    let mut tx = TxEngine::new_in(&limits, Global);
     let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0 };
     for (number, step) in (0u8..).zip(steps) {
       match step {
@@ -324,7 +324,7 @@ proptest! {
       prop_assert_eq!(tx.queued_octets(), model.run().len());
       prop_assert_eq!(tx.is_empty(), model.frames.is_empty());
       prop_assert_eq!(tx.queued_window_updates(), model.count(|kind| kind == Kind::WindowUpdate));
-      prop_assert!(tx.memory() <= TxEngine::most_octets(&limits));
+      prop_assert!(tx.memory() <= most_octets(&limits));
     }
     prop_assert_eq!(offered(&mut tx), model.run());
   }

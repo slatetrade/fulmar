@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn a_ring_stops_at_its_bound() {
-  let mut ring = Ring::new(3);
+  let mut ring = Ring::new_in(3, Global);
   assert!(!ring.push_back(0), "nobody has asked");
   assert!(ring.has_places(3));
   assert!(!ring.has_places(4));
@@ -24,7 +24,7 @@ fn a_ring_stops_at_its_bound() {
   assert_eq!(all, [5, 2, 3]);
   assert!(ring.is_empty());
 
-  let mut none = Ring::<u8>::new(0);
+  let mut none = Ring::<u8>::new_in(0, Global);
   assert!(none.has_places(0));
   assert!(!none.has_places(1));
   assert_eq!(none.pop_front(), None);
@@ -37,6 +37,7 @@ enum Step {
   Pop,
   Change(prop::sample::Index),
   Ask(usize),
+  TakeAll,
 }
 
 proptest! {
@@ -56,11 +57,12 @@ proptest! {
         5 => Just(Step::Pop),
         1 => any::<prop::sample::Index>().prop_map(Step::Change),
         1 => (0usize..=24).prop_map(Step::Ask),
+        1 => Just(Step::TakeAll),
       ],
       1..=100,
     ),
   ) {
-    let mut ring = Ring::new(most);
+    let mut ring = Ring::new_in(most, Global);
     let mut deque = VecDeque::new();
     for (number, step) in (0u32..).zip(steps) {
       match step {
@@ -84,6 +86,10 @@ proptest! {
         Step::Change(at) => {
           let at = at.index(deque.len() + 1);
           prop_assert_eq!(ring.get_mut(at).map(|item| *item = number), deque.get_mut(at).map(|item| *item = number));
+        }
+        Step::TakeAll => {
+          prop_assert_eq!(ring.take_all(), Ok(()));
+          prop_assert_eq!(ring.items.len(), most);
         }
         Step::Ask(more) => prop_assert_eq!(ring.has_places(more), deque.len() + more <= most),
       }

@@ -5,7 +5,7 @@
 
 use std::alloc::{Allocator, Global};
 
-use crate::block::Block;
+use crate::{block::Block, error::NoMemory};
 
 /// How many items a queue makes room for first.
 const FIRST: usize = 8;
@@ -18,12 +18,12 @@ pub(crate) struct Ring<T, A: Allocator = Global> {
   len: usize,
 }
 
-impl<T> Ring<T> {
-  /// An empty queue of the global heap, for at most `most` items.
+impl<T, A: Allocator> Ring<T, A> {
+  /// An empty queue in memory of `alloc`, for at most `most` items.
   #[inline]
-  pub(crate) const fn new(most: usize) -> Self {
+  pub(crate) fn new_in(most: usize, alloc: A) -> Self {
     Self {
-      items: Block::new(most),
+      items: Block::new_in(most, alloc),
       head: 0,
       len: 0,
     }
@@ -31,6 +31,15 @@ impl<T> Ring<T> {
 }
 
 impl<T: Copy + Default, A: Allocator> Ring<T, A> {
+  /// Takes the memory for all the items that there can be, and keeps it.
+  pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
+    let all = self.items.most().saturating_sub(self.len);
+    if !self.has_places(all) {
+      return Err(NoMemory);
+    }
+    self.items.take_all()
+  }
+
   #[inline]
   pub(crate) const fn len(&self) -> usize {
     self.len

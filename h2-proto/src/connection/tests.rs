@@ -4547,7 +4547,7 @@ fn replies_find_room_behind_our_own_frames() {
   // What `Limits::with_max_outbound_octets` promises, to the octet.
   let most = 200 + 17 * REPLIES as usize + 64 * 13 + 17;
   assert_eq!(server.core.tx.queued_octets(), most);
-  assert_eq!(TxEngine::most_octets(&limits), most);
+  assert_eq!(tx::most_octets(&limits), most);
 }
 
 #[test]
@@ -4886,7 +4886,7 @@ fn a_request_without_a_slot_changes_nothing() {
     (":path", "/"),
     ("x-indexed", "by the encoder"),
   ];
-  client.core.streams = StreamStore::new(0);
+  client.core.streams = StreamStore::new_in(0, Global);
   assert_eq!(client.send_request(&headers, true), Err(Error::NoMemory));
   assert_eq!(client.core.hpack_encoder.table_len(), 0);
   assert!(client.poll_transmit().is_none());
@@ -4894,7 +4894,7 @@ fn a_request_without_a_slot_changes_nothing() {
   assert_eq!(client.last_local_stream_id(), StreamId::ZERO);
 
   // With a slot the same request goes out, and the peer can read it.
-  client.core.streams = StreamStore::new(1);
+  client.core.streams = StreamStore::new_in(1, Global);
   let sid = client.send_request(&headers, true).expect("request");
   assert_eq!(sid, StreamId::new(1).expect("1"));
   let mut cap = Captured::default();
@@ -4907,7 +4907,7 @@ fn a_request_without_a_slot_changes_nothing() {
 fn a_priority_without_a_place_changes_nothing() {
   let (mut client, _server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
   let idle = StreamId::new(1).expect("1");
-  client.core.prioritized_idle = PrioritizedIdleSet::new(0);
+  client.core.prioritized_idle = PrioritizedIdleSet::new_in(0, Global);
   assert_eq!(
     client.send_priority_update(idle, Priority::default()),
     Err(Error::NoMemory)
@@ -4919,7 +4919,7 @@ fn a_priority_without_a_place_changes_nothing() {
 #[test]
 fn a_request_of_the_peer_without_a_slot_is_decoded_and_refused() {
   let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
-  server.core.streams = StreamStore::new(1);
+  server.core.streams = StreamStore::new_in(1, Global);
   let request = |path| {
     [
       (":method", "GET"),
@@ -5066,7 +5066,7 @@ fn a_number_comes_back_with_each_item_and_event_of_its_stream() {
 #[test]
 fn the_streams_with_a_priority_stay_sorted() {
   let id = |n| StreamId::new(n).expect("id");
-  let mut set = PrioritizedIdleSet::new(6);
+  let mut set = PrioritizedIdleSet::new_in(6, Global);
   for n in [9, 3, 21, 1, 15] {
     assert!(set.has_place());
     set.insert_new(id(n));

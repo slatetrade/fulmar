@@ -42,7 +42,8 @@ pub(crate) mod block;
 /// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
 pub mod error;
 pub use error::{
-  BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error, StreamErrorDetail, TruncatedDetail,
+  BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error, NoMemory, StreamErrorDetail,
+  TruncatedDetail,
 };
 
 /// Validated 31-bit HTTP/2 stream identifier (RFC 9113 §5.1.1).
@@ -104,6 +105,7 @@ pub use event::{
 #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
 pub mod connection;
 cfg_heap! {
+  pub use block::Reserved;
   pub use connection::{Client, Connection, DataStart, InboundState, Role, Server, StreamView};
 }
 

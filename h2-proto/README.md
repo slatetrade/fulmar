@@ -23,7 +23,7 @@
 - **`hpack`**: Complete RFC 7541 HPACK codec with 1-indexed 61-entry static table, 4-bit nibble DFA Huffman decoder and canonical MSB-first encoder, FIFO dynamic table supporting bare fixed buffers and heap storage, stream-scoped `max_header_list_size` enforcement that keeps the dynamic table synchronized, latched error invalidation, and RFC 7541 §4.2/§6.3 dynamic table size update verification.
 - **`headers` & internal validation**: Repeatable [`Headers`] supplier preserving per-field `never_index` flags, strict RFC 9113 §6.10 `CONTINUATION` frame-contiguity reassembly, and RFC 9113 §8 / RFC 8441 inbound & outbound header semantic validation backed by [`http-semantics`] and `uri-proto`.
 - **`priority` & `limits`**: RFC 9218 Extensible Priority parser/formatter and explicit resource budgets (`Limits::for_client` / `Limits::for_server`: concurrent streams held until reset events are drained, `CONTINUATION` caps derived from `max_header_list_size`, `max_pending_control_frames`, `max_peer_stream_errors`, `max_events`, `max_outbound_octets`, `max_local_streams`, `max_pending_pings`, independent `encoder_table_size`, and a 1 MiB default connection receive window).
-- **`connection` & `event`**: Compile-time typed `Connection<Ro>` (`Client` / `Server`), which needs a heap, with read-only `StreamView` snapshots, 24-octet client preface & prior-knowledge `h2c`, prioritized `PING ACK` / `WINDOW_UPDATE` / `RST_STREAM` scheduling with partial-write `consume_transmit`, `start_data` for a body, whose payload the caller sends itself, arbitrary split-read `handle_bytes` that lends bodies as they arrive, `inbound_state`, `handle_eof`, `is_shutdown_complete`, and two-phase graceful `GOAWAY` shutdown.
+- **`connection` & `event`**: Compile-time typed `Connection<Ro, A>` (`Client` / `Server`, and an allocator), which needs a heap, with read-only `StreamView` snapshots, 24-octet client preface & prior-knowledge `h2c`, prioritized `PING ACK` / `WINDOW_UPDATE` / `RST_STREAM` scheduling with partial-write `consume_transmit`, `start_data` for a body, whose payload the caller sends itself, arbitrary split-read `handle_bytes` that lends bodies as they arrive, `inbound_state`, `handle_eof`, `is_shutdown_complete`, and two-phase graceful `GOAWAY` shutdown.
 
 ## Driver Integration Notes
 
@@ -39,6 +39,12 @@
 - **Flow-control wakeups:** `Error::FlowControlBlocked` clears on `Event::WindowUpdate` (stream `0` or the blocked stream) or `Event::PeerSettings` (a higher `SETTINGS_INITIAL_WINDOW_SIZE`).
 - **Idle stream priorities:** buffer `Event::PriorityUpdate` for idle streams until they open and discard entries for stream IDs skipped by a higher stream ID.
 - **Transport EOF and closed streams:** call `handle_eof()` on transport EOF (detecting truncated prefaces, frames, or `CONTINUATION` sequences) and check `is_shutdown_complete()` for graceful shutdown completion. Send/reset calls on a stream closed or reset by the peer return `Error::Closed` rather than `Error::InvalidState`.
+
+## Memory
+
+- **All that a connection keeps comes from its allocator:** `Connection<Ro, A>`, with `Global` as the default. `Connection::new_in(limits, alloc)` takes nothing yet, and grows up to what `Limits` allows.
+- **`Connection::with_reserved(limits, alloc)` takes everything at once.** No call asks for more after that, and nothing goes back before the connection is dropped. `Limits::max_memory::<Ro>()` says how much that is, in octets and in pieces.
+- **Nothing panics when there is no memory.** A call that sends is `Error::NoMemory` and has changed nothing. A request of the peer that finds no place is refused with `REFUSED_STREAM`. A header block that cannot be decoded ends the connection with `COMPRESSION_ERROR`, and what else a frame needs with `INTERNAL_ERROR`. An encoder without memory sends without indexing.
 
 ## Features
 

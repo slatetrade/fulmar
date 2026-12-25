@@ -33,8 +33,8 @@ pub use encode::Encoder;
 pub use table::{DynamicTable, EntryMeta, max_entries_for_size};
 
 cfg_heap! {
-  pub(crate) use decode::OwnedDecoder;
-  pub(crate) use encode::OwnedEncoder;
+  pub(crate) use decode::{OwnedDecoder, decoder_memory};
+  pub(crate) use encode::{OwnedEncoder, encoder_memory};
 }
 
 /// Per-entry overhead in octets defined by RFC 7541 §4.1 and RFC 9113 §6.5.2.
@@ -114,11 +114,13 @@ impl HpackError {
       | Self::HuffmanPadding
       | Self::HuffmanEos
       | Self::InvalidIndex
-      | Self::InvalidTableSizeUpdate => H2Error::CompressionError,
-      Self::Buffer(_)
+      | Self::InvalidTableSizeUpdate
+      // RFC 9113 §4.3: whoever does not decompress a block ends the connection
+      // with this, whatever the reason.
+      | Self::Buffer(_)
       | Self::TableCapacityExceeded
-      | Self::EncoderInvalidated
-      | Self::DecoderInvalidated => H2Error::InternalError,
+      | Self::DecoderInvalidated => H2Error::CompressionError,
+      Self::EncoderInvalidated => H2Error::InternalError,
       Self::HeaderListOverrun => H2Error::EnhanceYourCalm,
     }
   }
