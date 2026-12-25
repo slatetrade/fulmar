@@ -53,6 +53,39 @@ fn nothing_follows_an_abort() {
   }
 }
 
+/// rustls answers a bad record after our end too, and by then the transport may be shut.
+#[test]
+fn nothing_follows_our_closure_alert() {
+  for suite in suites() {
+    for role in ROLES {
+      for is_stuck in [false, true] {
+        let Connected {
+          mut stream,
+          link,
+          mut peer,
+        } = connected(role, &suite);
+        let cx = &mut context();
+        let alert = 2 + 5 + 16_384 - stream.record_plaintext().unwrap().get();
+        link.set_stuck(is_stuck);
+        assert_eq!(stream.poll_shutdown(cx).is_pending(), is_stuck);
+
+        let mut bad = peer.write(b"word");
+        *bad.last_mut().unwrap() ^= 1;
+        link.deliver(&bad);
+        assert_eq!(failed(poll_fill(&mut stream)).kind(), ErrorKind::Tls);
+
+        link.set_stuck(false);
+        done(stream.poll_shutdown(cx));
+        let sent = link.take_sent();
+        assert_eq!(sent.len(), alert);
+        peer.read(&sent);
+        assert!(peer.is_closed());
+        assert_eq!(peer.error(), None);
+      }
+    }
+  }
+}
+
 #[test]
 fn shutdown_and_discard() {
   for suite in suites() {

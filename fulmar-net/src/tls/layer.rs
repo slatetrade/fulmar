@@ -242,7 +242,14 @@ impl Layer {
     let Some(io) = &mut self.io else {
       return Err(self.fail_read(ErrorKind::Closed));
     };
-    match io.process(&mut self.input, &mut self.output.sealed) {
+    let before = self.output.sealed.len();
+    let event = io.process(&mut self.input, &mut self.output.sealed);
+    if self.is_closed {
+      // rustls answers a bad record after our closure alert as well. The peer would ignore that
+      // (RFC 9846 §6.1), and the transport may be shut.
+      self.output.sealed.truncate(before);
+    }
+    match event {
       Ok(RxEvent::Plaintext) => {
         // Plaintext that came with the end of the handshake was here before this call. So what is
         // new is what has not been reported.
@@ -424,7 +431,8 @@ impl Layer {
     self.write_error.as_ref()
   }
 
-  /// Ends our side: puts the closure alert behind what waits. A second call does nothing.
+  /// Ends our side: puts the closure alert behind what waits, and nothing comes behind that. A
+  /// second call does nothing.
   pub(crate) fn close(&mut self) {
     if mem::replace(&mut self.is_closed, true) {
       return;
