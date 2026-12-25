@@ -230,10 +230,7 @@ fn both_clients_say_the_same() {
             let rec = Arc::clone(&rec_srv);
             workers.push(thread::spawn(move || {
               let mut buf = Vec::new();
-              loop {
-                let Some((mut raw, head)) = read_request_head(&mut sock, &mut buf) else {
-                  break;
-                };
+              while let Some((mut raw, head)) = read_request_head(&mut sock, &mut buf) {
                 let req_line = head.lines().next().unwrap_or("");
                 let target = req_line.split_whitespace().nth(1).unwrap_or("/");
                 let expects_100 = head.to_ascii_lowercase().contains("expect: 100-continue");
@@ -762,7 +759,6 @@ fn an_order_goes_out_once() {
               let po = Arc::clone(&po_srv);
               workers.push(thread::spawn(move || {
                 let mut buf = Vec::new();
-                let mut saw_order = false;
                 if reused && this_conn == 1 {
                   if read_one_request(&mut sock, &mut buf).is_none() {
                     return;
@@ -777,10 +773,7 @@ fn an_order_goes_out_once() {
                 }
                 if let Some((_raw, head, body)) = read_one_request(&mut sock, &mut buf) {
                   if head.starts_with("POST /o ") && body == b"order=1" {
-                    if !saw_order {
-                      saw_order = true;
-                      cwo.fetch_add(1, Ordering::SeqCst);
-                    }
+                    cwo.fetch_add(1, Ordering::SeqCst);
                     po.fetch_add(1, Ordering::SeqCst);
                   }
                   if this_conn == 1 {
