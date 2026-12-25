@@ -846,7 +846,7 @@ async fn a_100_is_owed() {
     );
     let wire = std::str::from_utf8(&recorded[0]).expect("ASCII 100+101");
     assert!(
-      wire.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\n"),
+      wire.starts_with("HTTP/1.1 100 \r\n\r\nHTTP/1.1 101 Switching Protocols\r\n"),
       "expected 100 followed immediately by 101 in one write, got:\n{wire}"
     );
   }

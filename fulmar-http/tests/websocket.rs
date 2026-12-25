@@ -452,6 +452,7 @@ mod shared {
         client_tls.write_all(&early_frame).await.unwrap();
         client_tls.flush().await.unwrap();
 
+        let (client_closed_tx, client_closed_rx) = tokio::sync::oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
           let mut conn = fulmar_h1::ServerConnection::<TokioNet>::new(
             server_tls,
@@ -482,6 +483,8 @@ mod shared {
           }
           assert!(ws.next().await.is_none());
           assert!(conn.next_request().await.unwrap().is_none());
+          // Keep the simulated TLS end alive until the client finishes sending its close_notify.
+          let _ = client_closed_rx.await;
         });
 
         let head = read_http_head(&mut client_tls).await;
@@ -498,6 +501,7 @@ mod shared {
         }
         client_ws.send_text("second-tls").await.unwrap();
         client_ws.close(CloseCode::Normal, "bye").await.unwrap();
+        let _ = client_closed_tx.send(());
         server_task.await.unwrap();
       }
 
@@ -512,6 +516,7 @@ mod shared {
           ServerOptions::<TokioNet>::new(AcceptorOptions::new().with_tls(tls_server)).unwrap();
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client_closed_tx, client_closed_rx) = tokio::sync::oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
           let (tcp, _) = listener.accept().await.unwrap();
           let mut conn = ServerConnection::<TokioNet>::accept(tcp, &server_opts)
@@ -539,6 +544,8 @@ mod shared {
           }
           assert!(ws.next().await.is_none());
           assert!(conn.next_request().await.unwrap().is_none());
+          // Keep the accepted TLS socket alive until the client finishes sending its close_notify.
+          let _ = client_closed_rx.await;
         });
 
         let tcp = <TokioNet as Net>::TcpStream::connect(addr).await.unwrap();
@@ -569,6 +576,7 @@ mod shared {
         }
         client_ws.send_text("second-tls-http").await.unwrap();
         client_ws.close(CloseCode::Normal, "bye").await.unwrap();
+        let _ = client_closed_tx.send(());
         server_task.await.unwrap();
       }
     }
