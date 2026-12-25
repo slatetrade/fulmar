@@ -120,8 +120,10 @@ proptest! {
         state.read_steps.push_back(ReadStep::Data(step));
         remaining -= step;
       }
+      // Leave EOF to `MockState`'s empty-`incoming` fallback rather than pushing `ReadStep::Eof`:
+      // a `poll_fill` or `poll_read` with a smaller buffer than `cut` leaves bytes in `incoming`
+      // that must still be delivered before EOF.
       state.read_steps.push_back(ReadStep::Pending);
-      state.read_steps.push_back(ReadStep::Eof);
     };
 
     // Plain TCP stream.
