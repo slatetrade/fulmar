@@ -46,6 +46,19 @@ re-exports it as `fulmar::net` behind the new `net` feature.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
 
+## `fulmar-h1` — Sans-I/O HTTP/1.1 server connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 server engine (`ServerConnection`) over
+  `h1-proto` and `fulmar-proto`, with borrowed request views (`RequestView`, `ServerEvent`), outbound
+  response configuration (`ResponseStart`), ownership and closing levels (`InputFor`, `Close`,
+  `UpgradeRefused`), monotonic wait clocks (`request_head`, `idle`, `body`, `write`, `linger`),
+  automatic `100 Continue`, head-error, half-head `408`, and dropped-responder refusals, keep-alive
+  and HTTP/1.0/1.1 framing decisions, per-exchange body and non-payload limits, bounded unread-body
+  draining, staged close (RFC 9112 §9.6), and reversible tunnel handover (`upgrade`).
+- **`fulmar-h1/fuzz`:** `h1_server_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
+
 ## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
 
 ### Added
