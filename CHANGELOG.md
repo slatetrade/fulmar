@@ -1,5 +1,16 @@
 # UNRELEASED
 
+## `http-semantics` — the rules of a redirect
+
+### Added
+
+- **`redirect::method_after`** says for 301, 302, 303, 307 and 308 what becomes of the method: a `POST`
+  becomes a `GET` on 301 and 302, as in browsers, every method but `GET` and `HEAD` does on 303, and none
+  changes on 307 and 308.
+- **`redirect::keeps_field`** says which fields of the redirected request go into the next one. Credentials,
+  `host`, `origin` and `referer` go to no other origin, and what describes content does not go with a
+  request that became a `GET`.
+
 ## `http-semantics` — builds on 32-bit x86
 
 ### Fixed

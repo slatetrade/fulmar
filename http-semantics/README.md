@@ -11,7 +11,7 @@
 
 **Version-independent HTTP semantics for Rust.**
 
-The rules RFC 9110 states once and every wire format inherits: field grammar, media types, content negotiation, dates, `Retry-After`, validators, conditional requests, range requests with `Accept-Ranges`, an incremental RFC 2046 multipart framer, authentication fields, the safe and idempotent method properties, the `comment` of §5.6.5 and the `Max-Forwards` and `Via` an intermediary reads, the `TE` a sender may write, and the status vocabulary they answer in — `no_std`, no-alloc capable, panic-free.
+The rules RFC 9110 states once and every wire format inherits: field grammar, media types, content negotiation, dates, `Retry-After`, validators, conditional requests, range requests with `Accept-Ranges`, an incremental RFC 2046 multipart framer, authentication fields, the safe and idempotent method properties, which method and which fields follow a redirect, the `comment` of §5.6.5 and the `Max-Forwards` and `Via` an intermediary reads, the `TE` a sender may write, and the status vocabulary they answer in — `no_std`, no-alloc capable, panic-free.
 
 </div>
 
