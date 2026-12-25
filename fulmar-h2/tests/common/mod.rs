@@ -1158,3 +1158,885 @@ where
   assert!(drv_res.is_ok(), "duplex driver must end Ok: {drv_res:?}");
   server_thread.join().expect("duplex loopback server thread");
 }
+
+// =========================================================================
+// Shared server-driver loopback, TLS, and `hyper` client test helpers
+// =========================================================================
+
+/// Runtime-neutral background task spawner used by shared `tokio` / `smol` server tests.
+pub trait TaskSpawner: Clone + Send + 'static {
+  fn spawn_bg<F: Future<Output = ()> + Send + 'static>(&self, fut: F);
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+pub fn test_tls_pair() -> (fulmar_net::TlsServer, fulmar_net::TlsClient) {
+  use fulmar_proto::Version;
+  use fulmar_tls::rustls::{
+    ClientConfig, RootCertStore,
+    crypto::Identity,
+    pki_types::{CertificateDer, PrivateKeyDer},
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+  use std::sync::Arc;
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "fulmar-h2 test CA");
+  let ca_key = KeyPair::generate().expect("ca key");
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca issuer");
+
+  let leaf_params = CertificateParams::new(["localhost".to_owned()]).expect("leaf params");
+  let leaf_key = KeyPair::generate().expect("leaf key");
+  let leaf_cert: CertificateDer<'static> = leaf_params
+    .signed_by(&leaf_key, &issuer)
+    .expect("sign localhost")
+    .into();
+  let identity = Identity::from_cert_chain(vec![leaf_cert]).expect("identity");
+  let server_cfg = fulmar_tls::server_config_builder()
+    .with_no_client_auth()
+    .with_single_cert(Arc::new(identity), PrivateKeyDer::from(leaf_key))
+    .expect("server tls config");
+  let tls_server =
+    fulmar_net::TlsServer::from_config(server_cfg, &[Version::H2]).expect("TlsServer::from_config");
+
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).expect("add test CA");
+  let client_cfg = ClientConfig::builder_with_details(
+    fulmar_tls::default_provider(),
+    Arc::new(fulmar_tls::SystemClock),
+  )
+  .with_root_certificates(roots)
+  .with_no_client_auth()
+  .expect("client tls config");
+  let tls_client = fulmar_net::TlsClient::from_config(Arc::new(client_cfg));
+
+  (tls_server, tls_client)
+}
+
+async fn yield_n(n: usize) {
+  for _ in 0..n {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+      if yielded {
+        Poll::Ready(())
+      } else {
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+}
+
+/// Shared handler for the 1,000-exchange server workload: handles `HEAD /head/<n>`,
+/// `GET /get/<n>`, and `POST /echo` with known, channel, and `BodyWriter` responses,
+/// bodies up to 1 MiB both ways, trailers both ways, and mixed completion order.
+pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
+  use fulmar_proto::{BodyLength, Response};
+
+  exchange.set_max_body(None);
+  let method = exchange.request().head().method().clone();
+  let path = exchange.request().head().path().to_owned();
+  let want_trailers = exchange
+    .request()
+    .head()
+    .fields()
+    .contains("x-want-trailers");
+  let seed: usize = exchange
+    .request()
+    .head()
+    .fields()
+    .get("x-seed")
+    .and_then(|v| std::str::from_utf8(v).ok())
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(0);
+
+  // Yield a deterministic number of times so concurrent handlers answer out of order.
+  yield_n(seed % 4).await;
+
+  let (req, responder) = exchange.into_parts();
+
+  if method == Method::HEAD {
+    let len_str = path.strip_prefix("/head/").unwrap_or("0");
+    let mode = seed % 3;
+    match mode {
+      0 => {
+        let resp = Response::new(StatusCode::OK)
+          .with_field("content-length", len_str)
+          .unwrap()
+          .with_body(Bytes::from(b"ignored-head-body".to_vec()));
+        let _ = responder.respond(resp).await;
+      }
+      1 => {
+        let (mut tx, body) = Body::channel(4096);
+        let resp = Response::new(StatusCode::OK)
+          .with_field("content-length", len_str)
+          .unwrap()
+          .with_body(body);
+        if responder.respond(resp).await.is_ok() {
+          let _ = tx.send(Bytes::from(vec![b'h'; 2048])).await;
+          tx.finish(None);
+        }
+      }
+      _ => {
+        let head = Response::new(StatusCode::OK)
+          .with_field("content-length", len_str)
+          .unwrap()
+          .map_body(|_| ());
+        if let Ok(mut writer) = responder.start(head, BodyLength::Unknown).await {
+          let _ = writer.send(Bytes::from(vec![b'h'; 2048])).await;
+          let _ = writer.finish(None).await;
+        }
+      }
+    }
+    return;
+  }
+
+  let (payload, req_tr) = if method == Method::POST && path.starts_with("/echo") {
+    let mut body = req.into_body();
+    let data = if seed.is_multiple_of(2) {
+      let mut out = Vec::new();
+      while let Some(chunk) = body.data().await {
+        match chunk {
+          Ok(bytes) => out.extend_from_slice(&bytes),
+          Err(_) => return,
+        }
+      }
+      out
+    } else {
+      match body.collect(2 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+      }
+    };
+    let tr = body.trailers().and_then(|fields| {
+      fields
+        .get("x-req-tr")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(ToOwned::to_owned)
+    });
+    (data, tr)
+  } else if method == Method::GET
+    && let Some(len_str) = path.strip_prefix("/get/")
+  {
+    let len: usize = len_str.parse().unwrap_or(0);
+    (pattern(seed, len), None)
+  } else {
+    let _ = responder
+      .respond(Response::new(StatusCode::NOT_FOUND))
+      .await;
+    return;
+  };
+
+  let trailers = if method == Method::POST {
+    if want_trailers || req_tr.is_some() {
+      let mut f = Fields::new();
+      f.append("x-resp-tr", req_tr.as_deref().unwrap_or("echo"))
+        .unwrap();
+      Some(f)
+    } else {
+      None
+    }
+  } else if want_trailers {
+    let mut f = Fields::new();
+    f.append("x-resp-tr", format!("get-{seed}-{}", payload.len()))
+      .unwrap();
+    Some(f)
+  } else {
+    None
+  };
+
+  let mode = seed % 3;
+  match mode {
+    0 => {
+      let body = match trailers {
+        Some(tr) => Body::full_with_trailers(Bytes::from(payload), tr),
+        None => Body::full(Bytes::from(payload)),
+      };
+      let _ = responder
+        .respond(Response::new(StatusCode::OK).with_body(body))
+        .await;
+    }
+    1 => {
+      let (mut tx, body) = Body::channel(16 * 1024);
+      if responder
+        .respond(Response::new(StatusCode::OK).with_body(body))
+        .await
+        .is_ok()
+      {
+        let mut off = 0usize;
+        while off < payload.len() {
+          let end = (off + 16 * 1024).min(payload.len());
+          if tx
+            .send(Bytes::from(payload[off..end].to_vec()))
+            .await
+            .is_err()
+          {
+            return;
+          }
+          off = end;
+        }
+        tx.finish(trailers);
+      }
+    }
+    _ => {
+      let head = Response::new(StatusCode::OK).map_body(|_| ());
+      let length = if trailers.is_some() {
+        BodyLength::Unknown
+      } else {
+        BodyLength::Exact(payload.len() as u64)
+      };
+      if let Ok(mut writer) = responder.start(head, length).await {
+        let mut off = 0usize;
+        while off < payload.len() {
+          let end = (off + 16 * 1024).min(payload.len());
+          if writer
+            .send(Bytes::from(payload[off..end].to_vec()))
+            .await
+            .is_err()
+          {
+            return;
+          }
+          off = end;
+        }
+        let _ = writer.finish(trailers.as_ref()).await;
+      }
+    }
+  }
+}
+
+/// Runs the full 1,000-exchange server workload (0 to 1 MiB both ways, HEAD/GET/POST, trailers
+/// both ways, concurrency 1..=100) from a `ClientConnection`.
+pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
+  let batch_sizes = [
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+  ];
+  assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
+
+  let mut idx: usize = 0;
+  for &batch in &batch_sizes {
+    let mut futs = Vec::with_capacity(batch);
+    for _ in 0..batch {
+      let id = idx;
+      idx += 1;
+      let conn = conn.clone();
+      let base = base.to_owned();
+      futs.push(async move {
+        match id % 10 {
+          0 => {
+            let req = Request::new(Method::HEAD, &format!("{base}/head/{}", (id * 37) % 50_000))
+              .unwrap()
+              .with_field("x-seed", id.to_string())
+              .unwrap();
+            let resp = conn.send_request(req).await.expect("HEAD");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect(1024).await.unwrap();
+            assert!(body.is_empty());
+          }
+          1 if id % 200 == 1 => {
+            let len = 1024 * 1024;
+            let req = Request::get(&format!("{base}/get/{len}"))
+              .unwrap()
+              .with_field("x-seed", id.to_string())
+              .unwrap()
+              .with_field("x-want-trailers", "1")
+              .unwrap();
+            let resp = conn.send_request(req).await.expect("1MiB GET");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body();
+            let mut got = Vec::with_capacity(len);
+            while let Some(chunk) = body.data().await {
+              got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, pattern(id, len));
+            let tr = body.trailers().expect("1MiB GET trailers");
+            assert_eq!(
+              tr.get("x-resp-tr"),
+              Some(format!("get-{id}-{len}").as_bytes())
+            );
+          }
+          1..=3 => {
+            let len = match id % 4 {
+              0 => 0,
+              1 => 17,
+              2 => 4_096,
+              _ => 16_384,
+            };
+            let want_tr = id.is_multiple_of(2);
+            let mut req = Request::get(&format!("{base}/get/{len}"))
+              .unwrap()
+              .with_field("x-seed", id.to_string())
+              .unwrap();
+            if want_tr {
+              req = req.with_field("x-want-trailers", "1").unwrap();
+            }
+            let resp = conn.send_request(req).await.expect("GET");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body();
+            let mut got = Vec::new();
+            while let Some(chunk) = body.data().await {
+              got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, pattern(id, len));
+            if want_tr {
+              let tr = body.trailers().expect("GET trailers");
+              assert_eq!(
+                tr.get("x-resp-tr"),
+                Some(format!("get-{id}-{len}").as_bytes())
+              );
+            }
+          }
+          4 if id % 200 == 4 => {
+            let payload = pattern(id, 1024 * 1024);
+            let mut req_tr = Fields::new();
+            let tag = format!("tr-{id}");
+            req_tr.append("x-req-tr", tag.as_bytes()).unwrap();
+            let req = Request::post(&format!("{base}/echo"))
+              .unwrap()
+              .with_field("x-seed", id.to_string())
+              .unwrap()
+              .with_body(Body::full_with_trailers(
+                Bytes::from(payload.clone()),
+                req_tr,
+              ));
+            let resp = conn.send_request(req).await.expect("1MiB POST");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body();
+            let mut got = Vec::with_capacity(payload.len());
+            while let Some(chunk) = body.data().await {
+              got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, payload);
+            let tr = body.trailers().expect("1MiB POST trailers");
+            assert_eq!(tr.get("x-resp-tr"), Some(tag.as_bytes()));
+          }
+          _ => {
+            let len = match id % 5 {
+              0 => 0,
+              1 => 64,
+              2 => 1_024,
+              3 => 8_192,
+              _ => 32_768,
+            };
+            let payload = pattern(id, len);
+            let with_tr = id.is_multiple_of(3);
+            let tag = format!("p-{id}");
+            let body = if with_tr {
+              let mut tr = Fields::new();
+              tr.append("x-req-tr", tag.as_bytes()).unwrap();
+              Body::full_with_trailers(Bytes::from(payload.clone()), tr)
+            } else {
+              Body::full(Bytes::from(payload.clone()))
+            };
+            let req = Request::post(&format!("{base}/echo"))
+              .unwrap()
+              .with_field("x-seed", id.to_string())
+              .unwrap()
+              .with_body(body);
+            let resp = conn.send_request(req).await.expect("POST");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body();
+            let mut got = Vec::new();
+            while let Some(chunk) = body.data().await {
+              got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, payload);
+            if with_tr {
+              let tr = body.trailers().expect("POST trailers");
+              assert_eq!(tr.get("x-resp-tr"), Some(tag.as_bytes()));
+            }
+          }
+        }
+      });
+    }
+    futures_util::future::join_all(futs).await;
+  }
+}
+
+/// Runs `a_thousand_exchanges` over loopback sockets (plain or TLS) with `ServerConnection<N>`
+/// and `ClientConnection` on runtime `N`.
+pub async fn run_server_thousand_loopback<N, S>(spawner: S, use_tls: bool)
+where
+  N: agnostic_net::Net,
+  S: TaskSpawner,
+{
+  use agnostic_net::TcpListener as _;
+  use fulmar_h2::ServerConnection;
+  use fulmar_net::{Acceptor, AcceptorOptions};
+
+  #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  let tls_pair = use_tls.then(test_tls_pair);
+
+  #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+  assert!(!use_tls, "TLS feature is not enabled");
+
+  let listener = <N::TcpListener>::bind("127.0.0.1:0")
+    .await
+    .expect("bind loopback server");
+  let addr = listener.local_addr().expect("local_addr");
+
+  #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  let (acceptor_opts, tls_client) = match tls_pair {
+    Some((tls_server, tls_client)) => (
+      AcceptorOptions::new().with_tls(tls_server),
+      Some(tls_client),
+    ),
+    None => (AcceptorOptions::new(), None),
+  };
+  #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+  let acceptor_opts = AcceptorOptions::new();
+
+  let acceptor = Acceptor::<N>::new(acceptor_opts).expect("acceptor");
+  let (srv_done_tx, srv_done_rx) =
+    tokio::sync::oneshot::channel::<Result<(), fulmar_proto::Error>>();
+  let srv_spawner = spawner.clone();
+
+  spawner.spawn_bg(async move {
+    let (tcp, _) = listener.accept().await.expect("accept");
+    let stream = acceptor.accept(tcp).await.expect("acceptor.accept");
+    let opts = Options::server().with_max_concurrent_streams(200);
+    let mut server = ServerConnection::<N>::new(stream, &opts).expect("ServerConnection::new");
+    let res = loop {
+      match server.next_request().await {
+        Ok(Some(exchange)) => {
+          srv_spawner.spawn_bg(handle_thousand_exchange(exchange));
+        }
+        Ok(None) => break Ok(()),
+        Err(err) => break Err(err),
+      }
+    };
+    let stats = server.stats();
+    assert_eq!(stats.open(), 0, "server open streams must be 0 at end");
+    assert_eq!(stats.unread(), 0, "server unread bytes must be 0 at end");
+    let _ = srv_done_tx.send(res);
+  });
+
+  let stream = connect_plain::<N>(addr).await;
+  #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  let stream = match tls_client {
+    Some(tls_client) => tls_client
+      .connect(stream, "localhost", &[fulmar_proto::Version::H2])
+      .await
+      .expect("TlsClient::connect"),
+    None => stream,
+  };
+
+  let (conn, driver) =
+    ClientConnection::new::<N>(stream, &Options::client()).expect("ClientConnection::new");
+  let (drv_done_tx, drv_done_rx) =
+    tokio::sync::oneshot::channel::<Result<(), fulmar_proto::Error>>();
+  spawner.spawn_bg(async move {
+    let _ = drv_done_tx.send(driver.await);
+  });
+
+  let scheme = if use_tls { "https" } else { "http" };
+  let base = format!("{scheme}://localhost:{}", addr.port());
+  drive_server_thousand_client(&conn, &base).await;
+
+  conn.shutdown();
+  drop(conn);
+  let drv_res = drv_done_rx.await.expect("client driver done");
+  assert!(drv_res.is_ok(), "client driver must end Ok: {drv_res:?}");
+  let srv_res = srv_done_rx.await.expect("server done");
+  assert!(srv_res.is_ok(), "server must end Ok: {srv_res:?}");
+}
+
+/// Bridges `tokio::net::TcpStream` into `futures_util::{AsyncRead, AsyncWrite}` so `hyper`'s
+/// tokio client thread can run `fulmar_net::TlsClient` over `NetStream::boxed` regardless of
+/// whether the server under test runs on `tokio` or `smol`.
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+struct TokioAsyncIo(tokio::net::TcpStream);
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+impl futures_util::AsyncRead for TokioAsyncIo {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    let mut read_buf = tokio::io::ReadBuf::new(buf);
+    match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut read_buf) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+      Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+    }
+  }
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+impl futures_util::AsyncWrite for TokioAsyncIo {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+  }
+}
+
+/// Adapts a `NetStream<T>` (plain or TLS) to `hyper::rt::{Read, Write}` with safe code only.
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+struct NetStreamHyperIo<T: agnostic_net::TcpStream> {
+  stream: NetStream<T>,
+  scratch: Vec<u8>,
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+impl<T: agnostic_net::TcpStream> NetStreamHyperIo<T> {
+  fn new(stream: NetStream<T>) -> Self {
+    Self {
+      stream,
+      scratch: vec![0u8; 32 * 1024],
+    }
+  }
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+impl<T: agnostic_net::TcpStream> hyper::rt::Read for NetStreamHyperIo<T> {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    mut buf: hyper::rt::ReadBufCursor<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let this = self.get_mut();
+    let limit = buf.remaining().min(this.scratch.len());
+    if limit == 0 {
+      return Poll::Ready(Ok(()));
+    }
+    match this.stream.poll_read(cx, &mut this.scratch[..limit]) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(n)) => {
+        buf.put_slice(&this.scratch[..n]);
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::other(err.to_string()))),
+    }
+  }
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+impl<T: agnostic_net::TcpStream> hyper::rt::Write for NetStreamHyperIo<T> {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    let this = self.get_mut();
+    match this.stream.poll_write(cx, &[std::io::IoSlice::new(buf)]) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+      Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::other(err.to_string()))),
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    let this = self.get_mut();
+    match this.stream.poll_flush(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+      Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::other(err.to_string()))),
+    }
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    let this = self.get_mut();
+    match this.stream.poll_shutdown(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+      Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::other(err.to_string()))),
+    }
+  }
+}
+
+async fn drive_hyper_client_thousand(
+  sender: hyper::client::conn::http2::SendRequest<FramesBody>,
+  base: &str,
+) {
+  let batch_sizes = [
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+  ];
+  assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
+
+  let mut idx: usize = 0;
+  for &batch in &batch_sizes {
+    let mut futs = Vec::with_capacity(batch);
+    for _ in 0..batch {
+      let id = idx;
+      idx += 1;
+      let mut sender = sender.clone();
+      let base = base.to_owned();
+      futs.push(async move {
+        sender.ready().await.expect("hyper sender ready");
+        match id % 10 {
+          0 => {
+            let req = HyperRequest::builder()
+              .method(hyper::Method::HEAD)
+              .uri(format!("{base}/head/{}", (id * 37) % 50_000))
+              .header("x-seed", id.to_string())
+              .body(FramesBody::from_chunks(Vec::new(), None))
+              .unwrap();
+            let resp = sender.send_request(req).await.expect("hyper HEAD");
+            assert_eq!(resp.status(), HyperStatus::OK);
+            let collected = resp.into_body().collect().await.expect("collect HEAD");
+            assert!(collected.to_bytes().is_empty());
+          }
+          1 if id % 200 == 1 => {
+            let len = 1024 * 1024;
+            let req = HyperRequest::builder()
+              .method(hyper::Method::GET)
+              .uri(format!("{base}/get/{len}"))
+              .header("x-seed", id.to_string())
+              .header("x-want-trailers", "1")
+              .body(FramesBody::from_chunks(Vec::new(), None))
+              .unwrap();
+            let resp = sender.send_request(req).await.expect("hyper 1MiB GET");
+            assert_eq!(resp.status(), HyperStatus::OK);
+            let collected = resp.into_body().collect().await.expect("collect 1MiB GET");
+            let tr = collected
+              .trailers()
+              .and_then(|t| t.get("x-resp-tr"))
+              .and_then(|v| v.to_str().ok())
+              .map(ToOwned::to_owned);
+            assert_eq!(collected.to_bytes().as_ref(), pattern(id, len).as_slice());
+            assert_eq!(tr.as_deref(), Some(format!("get-{id}-{len}").as_str()));
+          }
+          1..=3 => {
+            let len = match id % 4 {
+              0 => 0,
+              1 => 17,
+              2 => 4_096,
+              _ => 16_384,
+            };
+            let want_tr = id.is_multiple_of(2);
+            let mut builder = HyperRequest::builder()
+              .method(hyper::Method::GET)
+              .uri(format!("{base}/get/{len}"))
+              .header("x-seed", id.to_string());
+            if want_tr {
+              builder = builder.header("x-want-trailers", "1");
+            }
+            let req = builder
+              .body(FramesBody::from_chunks(Vec::new(), None))
+              .unwrap();
+            let resp = sender.send_request(req).await.expect("hyper GET");
+            assert_eq!(resp.status(), HyperStatus::OK);
+            let collected = resp.into_body().collect().await.expect("collect GET");
+            let tr = collected
+              .trailers()
+              .and_then(|t| t.get("x-resp-tr"))
+              .and_then(|v| v.to_str().ok())
+              .map(ToOwned::to_owned);
+            assert_eq!(collected.to_bytes().as_ref(), pattern(id, len).as_slice());
+            if want_tr {
+              assert_eq!(tr.as_deref(), Some(format!("get-{id}-{len}").as_str()));
+            }
+          }
+          4 if id % 200 == 4 => {
+            let payload = pattern(id, 1024 * 1024);
+            let tag = format!("tr-{id}");
+            let mut tr_map = HeaderMap::new();
+            tr_map.insert(
+              HeaderName::from_static("x-req-tr"),
+              HeaderValue::from_str(&tag).unwrap(),
+            );
+            let chunks: Vec<HyperBytes> = payload
+              .chunks(32 * 1024)
+              .map(HyperBytes::copy_from_slice)
+              .collect();
+            let req = HyperRequest::builder()
+              .method(hyper::Method::POST)
+              .uri(format!("{base}/echo"))
+              .header("x-seed", id.to_string())
+              .body(FramesBody::from_chunks(chunks, Some(tr_map)))
+              .unwrap();
+            let resp = sender.send_request(req).await.expect("hyper 1MiB POST");
+            assert_eq!(resp.status(), HyperStatus::OK);
+            let collected = resp.into_body().collect().await.expect("collect 1MiB POST");
+            let tr = collected
+              .trailers()
+              .and_then(|t| t.get("x-resp-tr"))
+              .and_then(|v| v.to_str().ok())
+              .map(ToOwned::to_owned);
+            assert_eq!(collected.to_bytes().as_ref(), payload.as_slice());
+            assert_eq!(tr.as_deref(), Some(tag.as_str()));
+          }
+          _ => {
+            let len = match id % 5 {
+              0 => 0,
+              1 => 64,
+              2 => 1_024,
+              3 => 8_192,
+              _ => 32_768,
+            };
+            let payload = pattern(id, len);
+            let with_tr = id.is_multiple_of(3);
+            let tag = format!("p-{id}");
+            let tr_map = with_tr.then(|| {
+              let mut m = HeaderMap::new();
+              m.insert(
+                HeaderName::from_static("x-req-tr"),
+                HeaderValue::from_str(&tag).unwrap(),
+              );
+              m
+            });
+            let chunks = if payload.is_empty() {
+              Vec::new()
+            } else {
+              vec![HyperBytes::from(payload.clone())]
+            };
+            let req = HyperRequest::builder()
+              .method(hyper::Method::POST)
+              .uri(format!("{base}/echo"))
+              .header("x-seed", id.to_string())
+              .body(FramesBody::from_chunks(chunks, tr_map))
+              .unwrap();
+            let resp = sender.send_request(req).await.expect("hyper POST");
+            assert_eq!(resp.status(), HyperStatus::OK);
+            let collected = resp.into_body().collect().await.expect("collect POST");
+            let tr = collected
+              .trailers()
+              .and_then(|t| t.get("x-resp-tr"))
+              .and_then(|v| v.to_str().ok())
+              .map(ToOwned::to_owned);
+            assert_eq!(collected.to_bytes().as_ref(), payload.as_slice());
+            if with_tr {
+              assert_eq!(tr.as_deref(), Some(tag.as_str()));
+            }
+          }
+        }
+      });
+    }
+    futures_util::future::join_all(futs).await;
+  }
+}
+
+/// Runs all 1,000 exchanges from `hyper`'s HTTP/2 client (on its own tokio runtime thread)
+/// against `ServerConnection<N>` over loopback (plain or TLS).
+pub async fn run_server_against_hyper_client<N, S>(spawner: S, use_tls: bool)
+where
+  N: agnostic_net::Net,
+  S: TaskSpawner,
+{
+  use agnostic_net::TcpListener as _;
+  use fulmar_h2::ServerConnection;
+  use fulmar_net::{Acceptor, AcceptorOptions};
+
+  #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  let tls_pair = use_tls.then(test_tls_pair);
+
+  #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+  assert!(!use_tls, "TLS feature is not enabled");
+
+  let listener = <N::TcpListener>::bind("127.0.0.1:0")
+    .await
+    .expect("bind loopback server for hyper client");
+  let addr = listener.local_addr().expect("local_addr");
+
+  #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  let (acceptor_opts, tls_client) = match tls_pair {
+    Some((tls_server, tls_client)) => (
+      AcceptorOptions::new().with_tls(tls_server),
+      Some(tls_client),
+    ),
+    None => (AcceptorOptions::new(), None),
+  };
+  #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+  let acceptor_opts = AcceptorOptions::new();
+
+  let acceptor = Acceptor::<N>::new(acceptor_opts).expect("acceptor");
+  let (srv_done_tx, srv_done_rx) =
+    tokio::sync::oneshot::channel::<Result<(), fulmar_proto::Error>>();
+  let srv_spawner = spawner.clone();
+
+  spawner.spawn_bg(async move {
+    let (tcp, _) = listener.accept().await.expect("accept hyper client");
+    let stream = acceptor.accept(tcp).await.expect("acceptor.accept");
+    let opts = Options::server().with_max_concurrent_streams(200);
+    let mut server = ServerConnection::<N>::new(stream, &opts).expect("ServerConnection::new");
+    let res = loop {
+      match server.next_request().await {
+        Ok(Some(exchange)) => {
+          srv_spawner.spawn_bg(handle_thousand_exchange(exchange));
+        }
+        Ok(None) => break Ok(()),
+        Err(err) => break Err(err),
+      }
+    };
+    let stats = server.stats();
+    assert_eq!(stats.open(), 0, "server open streams must be 0 at end");
+    assert_eq!(stats.unread(), 0, "server unread bytes must be 0 at end");
+    let _ = srv_done_tx.send(res);
+  });
+
+  let (client_done_tx, client_done_rx) = tokio::sync::oneshot::channel::<()>();
+  let client_thread = thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("hyper client tokio runtime");
+    rt.block_on(async move {
+      let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("hyper client connect");
+      let _ = tcp.set_nodelay(true);
+      let scheme = if use_tls { "https" } else { "http" };
+      let base = format!("{scheme}://localhost:{}", addr.port());
+      let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+      builder
+        .initial_connection_window_size(8 * 1024 * 1024)
+        .initial_stream_window_size(2 * 1024 * 1024);
+
+      #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+      if let Some(tls_client) = tls_client {
+        let raw = NetStream::<N::TcpStream>::boxed(TokioAsyncIo(tcp), ConnectInfo::new(Some(addr)));
+        let tls_stream = tls_client
+          .connect(raw, "localhost", &[fulmar_proto::Version::H2])
+          .await
+          .expect("hyper client TlsClient::connect");
+        let (sender, conn) = builder
+          .handshake(NetStreamHyperIo::new(tls_stream))
+          .await
+          .expect("hyper TLS h2 handshake");
+        let conn_task = tokio::spawn(conn);
+        drive_hyper_client_thousand(sender, &base).await;
+        let _ = conn_task.await;
+      } else {
+        let (sender, conn) = builder
+          .handshake(TokioIo::new(tcp))
+          .await
+          .expect("hyper plain h2 handshake");
+        let conn_task = tokio::spawn(conn);
+        drive_hyper_client_thousand(sender, &base).await;
+        let _ = conn_task.await;
+      }
+
+      #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+      {
+        let (sender, conn) = builder
+          .handshake(TokioIo::new(tcp))
+          .await
+          .expect("hyper plain h2 handshake");
+        let conn_task = tokio::spawn(conn);
+        drive_hyper_client_thousand(sender, &base).await;
+        let _ = conn_task.await;
+      }
+    });
+    let _ = client_done_tx.send(());
+  });
+
+  client_done_rx.await.expect("hyper client finished");
+  client_thread.join().expect("hyper client thread");
+  let srv_res = srv_done_rx.await.expect("server finished");
+  assert!(srv_res.is_ok(), "server must end Ok: {srv_res:?}");
+}
