@@ -12,11 +12,15 @@ categories = ["network-programming", "asynchronous", "web-programming"]
 
 [features]
 default = []
-tracing = ["fulmar-trace/tracing"]
+tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing"]
 
 [dependencies]
 h1-proto = { workspace = true, features = ["std"] }
+fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+
+[dev-dependencies]
+proptest = "1"
 
 [package.metadata.docs.rs]
 all-features = true
