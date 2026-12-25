@@ -118,6 +118,8 @@ pub async fn run_spoiled<N: Net>() {
         addr_tx.send(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().await.expect("accept");
         go_rx.recv().unwrap();
+        // SO_LINGER(0) never blocks and emits an immediate TCP RST on drop.
+        #[allow(deprecated)]
         let _ = stream.set_linger(Some(Duration::ZERO));
         drop(stream);
       });
