@@ -367,6 +367,10 @@ pub async fn run_against_hyper<N: Net>() {
       }
       "/chunked" => {
         let mut body = req.into_body();
+        // Begin reading the chunked request body before starting the response
+        // so the server knows the body is being consumed and keeps the
+        // connection persistent for the following request.
+        let first = body.data().await.transpose().expect("first chunk");
         let mut writer = resp
           .start(
             Response::new(StatusCode::OK).map_body(|_| ()),
@@ -374,6 +378,9 @@ pub async fn run_against_hyper<N: Net>() {
           )
           .await
           .expect("start chunked");
+        if let Some(piece) = first {
+          writer.send(piece).await.expect("send first");
+        }
         while let Some(piece) = body.data().await {
           writer.send(piece.expect("chunk")).await.expect("send");
         }
