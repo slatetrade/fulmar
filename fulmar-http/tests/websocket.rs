@@ -21,6 +21,8 @@ mod shared {
     task::{Poll, Waker},
   };
 
+  type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
   /// Simple runtime-agnostic one-shot stop signal for `serve` tests across `tokio` and `smol`.
   #[derive(Clone)]
   pub struct StopSignal {
@@ -109,6 +111,7 @@ mod shared {
   }
 
   #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  // Each push is independently feature-gated per enabled TLS provider.
   #[allow(clippy::vec_init_then_push)]
   pub fn enabled_providers() -> Vec<fulmar_tls::rustls::crypto::CryptoProvider> {
     let mut providers = Vec::new();
@@ -173,7 +176,7 @@ mod shared {
     spawn_detached: Spawn,
   ) where
     N: Net,
-    Spawn: Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Clone + Send + 'static,
+    Spawn: Fn(BoxFuture) + Clone + Send + 'static,
   {
     let listener = N::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
       .await
@@ -293,7 +296,7 @@ mod shared {
 
     client_ws.send_binary(&[1, 2, 3, 4]).await.unwrap();
     match client_ws.next().await {
-      Some(Ok(Message::Binary(data))) => assert_eq!(&data[..], &[0xEE, 1, 2, 3, 4]),
+      Some(Ok(Message::Binary(data))) => assert_eq!(&data[..], [0xEEu8, 1, 2, 3, 4].as_slice()),
       other => panic!("unexpected binary reply: {other:?}"),
     }
 
@@ -308,7 +311,7 @@ mod shared {
   pub async fn run_one_port_for_both<N, Spawn>(spawn_detached: Spawn)
   where
     N: Net,
-    Spawn: Fn(Pin<Box<dyn Future<Output = ()> + Send>>) + Clone + Send + 'static,
+    Spawn: Fn(BoxFuture) + Clone + Send + 'static,
   {
     let plain_opts = ServerOptions::<N>::new(AcceptorOptions::new()).unwrap();
     run_one_port_round::<N, _>(

@@ -266,7 +266,11 @@ impl<N: Net> Responder<N> {
     options: AcceptOptions,
   ) -> Result<WebSocket<N::Runtime, ServerRole, NetStream<N::TcpStream>>, UpgradeError<N>> {
     match self.inner.into_websocket(&options).await {
-      Ok((stream, negotiated)) => Ok(WebSocket::after_handshake(stream, &negotiated, &options)),
+      Ok((stream, negotiated)) => Ok(WebSocket::<N::Runtime, ServerRole, _>::after_handshake(
+        stream,
+        &negotiated,
+        &options,
+      )),
       Err(err) => Err(UpgradeError {
         error: err.error,
         responder: err.responder.map(|inner| Responder { inner }),

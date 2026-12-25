@@ -57,10 +57,7 @@ async fn poll_n_times<F: Future + Unpin>(mut fut: F, n: usize) -> Result<F::Outp
     }
   })
   .await;
-  match ready_out {
-    Some(out) => Ok(out),
-    None => Err(fut),
-  }
+  ready_out.ok_or(fut)
 }
 
 /// Reads bytes from `io` until `\r\n\r\n` terminates one HTTP head, returning the exact head bytes.
@@ -77,15 +74,17 @@ async fn read_http_head<R: AsyncRead + Unpin>(io: &mut R) -> Vec<u8> {
   }
 }
 
+type RecordedWrites = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// Wraps an `End` and records every individual write call emitted by the server so tests can verify
 /// that `100 Continue` and `101 Switching Protocols` leave in a single write.
 struct RecordingWriteEnd {
   inner: End,
-  writes: Arc<Mutex<Vec<Vec<u8>>>>,
+  writes: RecordedWrites,
 }
 
 impl RecordingWriteEnd {
-  fn new(inner: End, writes: Arc<Mutex<Vec<Vec<u8>>>>) -> Self {
+  fn new(inner: End, writes: RecordedWrites) -> Self {
     Self { inner, writes }
   }
 }
@@ -189,7 +188,7 @@ fn arb_server_deflate() -> impl Strategy<Value = Option<ServerDeflateConfig>> {
 }
 
 fn arb_offer_case() -> impl Strategy<Value = OfferCase> {
-  let paths = prop::sample::select(vec!["/", "/ws", "/chat?room=42", "/a/b/c?x=1&y=2"]);
+  let paths = prop::sample::select(["/", "/ws", "/chat?room=42", "/a/b/c?x=1&y=2"].as_slice());
   let sub_pool = vec!["chat", "superchat", "v1.json", "graphql-ws"];
   let client_subs = prop::sample::subsequence(sub_pool.clone(), 0..=4);
   let server_subs = prop::sample::subsequence(sub_pool, 0..=4);
@@ -915,9 +914,9 @@ async fn dropped_at_every_pending() {
     let (client, server) = link(46_002, Plan::new().with_buffer(8));
     let mut caller = Caller::new(client);
     let mut conn = boxed_server(server, &ServerOptions::new());
-    caller.send(valid_req).await.unwrap();
-
-    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (send_res, req_res) = tokio::join!(caller.send(valid_req), conn.next_request());
+    send_res.unwrap();
+    let ex = req_res.unwrap().expect("exchange");
     let (_req, resp) = ex.into_parts();
     {
       let fut = pin!(resp.into_websocket(AcceptOptions::new()));
@@ -938,9 +937,9 @@ async fn dropped_at_every_pending() {
     );
     let mut caller = Caller::new(client);
     let mut conn = boxed_server(server, &ServerOptions::new());
-    caller.send(valid_req).await.unwrap();
-
-    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (send_res, req_res) = tokio::join!(caller.send(valid_req), conn.next_request());
+    send_res.unwrap();
+    let ex = req_res.unwrap().expect("exchange");
     let (_req, resp) = ex.into_parts();
     let srv_task = tokio::spawn(async move {
       let err = resp
