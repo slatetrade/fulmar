@@ -702,8 +702,8 @@ jobs:
   # each step here: `xtask/src/miri_test.rs` carries both, what they are for,
   # and why a developer measuring locally has to be making the same choices this
   # job makes.
-  # The six Miri jobs share one cache (`shared-key: miri`) to stay inside
-  # GitHub's 10 GB repository cache limit, and only `miri-6` saves on `main`.
+  # The eight Miri jobs share one cache (`shared-key: miri`) to stay inside
+  # GitHub's 10 GB repository cache limit, and only `miri-8` saves on `main`.
   # Each job is written out without a matrix because `xtask/src/miri_test.rs`
   # reads the jobs by their names and single-line `run:` steps.
   miri:
@@ -724,7 +724,7 @@ jobs:
           save-if: false
       - run: cargo miri setup
       # Miri offers no tier above SSE2, so h1-proto reads by its exact path here.
-      - run: cargo run -p xtask -- miri-test h1-proto
+      - run: cargo run -p xtask -- miri-test h1-proto tests
 
   miri-2:
     runs-on: ubuntu-latest
@@ -743,9 +743,47 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test websocket-proto
+      - run: cargo run -p xtask -- miri-test h1-proto --skip tests
 
   miri-3:
+    runs-on: ubuntu-latest
+    # Six hours, GitHub's ceiling and the default, written down because
+    # `xtask/src/miri_test.rs` divides it among the crate budgets as
+    # `JOB_LIMIT`. Lowering it here without re-deriving those would let the
+    # job be cancelled inside a budget the gate still calls safe.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test websocket-proto connection
+
+  miri-4:
+    runs-on: ubuntu-latest
+    # Six hours, GitHub's ceiling and the default, written down because
+    # `xtask/src/miri_test.rs` divides it among the crate budgets as
+    # `JOB_LIMIT`. Lowering it here without re-deriving those would let the
+    # job be cancelled inside a budget the gate still calls safe.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test websocket-proto --skip connection
+
+  miri-5:
     runs-on: ubuntu-latest
     # Six hours, GitHub's ceiling and the default, written down because
     # `xtask/src/miri_test.rs` divides it among the crate budgets as
@@ -768,7 +806,7 @@ jobs:
       # guard is release-only).
       - run: cargo run -p xtask -- miri-test http-semantics
 
-  miri-4:
+  miri-6:
     runs-on: ubuntu-latest
     # Six hours, GitHub's ceiling and the default, written down because
     # `xtask/src/miri_test.rs` divides it among the crate budgets as
@@ -787,7 +825,7 @@ jobs:
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test h3-proto
 
-  miri-5:
+  miri-7:
     runs-on: ubuntu-latest
     # Six hours, GitHub's ceiling and the default, written down because
     # `xtask/src/miri_test.rs` divides it among the crate budgets as
@@ -806,7 +844,7 @@ jobs:
       - run: cargo miri setup
       - run: cargo run -p xtask -- miri-test h2-proto
 
-  miri-6:
+  miri-8:
     runs-on: ubuntu-latest
     # Six hours, GitHub's ceiling and the default, written down because
     # `xtask/src/miri_test.rs` divides it among the crate budgets as

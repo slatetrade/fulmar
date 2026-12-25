@@ -1,6 +1,6 @@
-//! `cargo run -p xtask -- miri-test <crate> [filter]` — `cargo miri test` with
-//! two time budgets on it, which is the whole reason it is not spelled
-//! `cargo miri test`.
+//! `cargo run -p xtask -- miri-test <crate> [filter | --skip <filter>]` —
+//! `cargo miri test` with two time budgets on it, which is the whole reason it
+//! is not spelled `cargo miri test`.
 //!
 //! # The rules, and why there are two
 //!
@@ -329,10 +329,12 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// `formdata-proto` joined after that run, so none of those test figures
 /// counts it.
 ///
-/// The eight pure crates are divided across the six jobs in [`MIRI_JOBS`]:
-/// `miri` runs `h1-proto`, `miri-2` runs `websocket-proto`, `miri-3` runs
-/// `http-semantics`, `miri-4` runs `h3-proto`, `miri-5` runs `h2-proto`, and
-/// `miri-6` runs `formdata-proto`, `jsonrpc-proto` and `uri-proto`.
+/// The eight pure crates are divided across the eight jobs in [`MIRI_JOBS`]:
+/// `miri` and `miri-2` split `h1-proto` (`tests` vs `--skip tests`), `miri-3`
+/// and `miri-4` split `websocket-proto` (`connection` vs `--skip connection`),
+/// `miri-5` runs `http-semantics`, `miri-6` runs `h3-proto`, `miri-7` runs
+/// `h2-proto`, and `miri-8` runs `formdata-proto`, `jsonrpc-proto` and
+/// `uri-proto`.
 ///
 /// # What it is a budget ON
 ///
@@ -369,7 +371,9 @@ const MIRI_JOBS: &[(&str, usize)] = &[
   ("miri-3", 1),
   ("miri-4", 1),
   ("miri-5", 1),
-  ("miri-6", 3),
+  ("miri-6", 1),
+  ("miri-7", 1),
+  ("miri-8", 3),
 ];
 
 /// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
@@ -668,6 +672,42 @@ fn check_workflow_jobs(workflow: &str) -> Result<(), Error> {
   Ok(())
 }
 
+/// Which tests of a crate a `miri-test` run executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestFilter<'a> {
+  /// Run only tests whose name contains this substring.
+  Only(&'a str),
+  /// Run every test except those whose name contains this substring.
+  Skip(&'a str),
+}
+
+/// Builds the `cargo` argument list for one `miri-test` invocation.
+fn cargo_args<'a>(
+  crate_name: &'a str,
+  filter: Option<TestFilter<'a>>,
+  gate: Option<&'a Gate>,
+) -> Vec<&'a str> {
+  let mut args = vec!["+nightly", "miri", "test", "-p", crate_name];
+  // A canary's run turns on its one defect and nothing else: every other run
+  // is the crate's whole suite under every feature.
+  match gate.and_then(|gate| gate.canary.as_deref()) {
+    Some(feature) => args.extend(["--features", feature]),
+    None => args.push("--all-features"),
+  }
+  args.extend([
+    "--",
+    "-Zunstable-options",
+    "--report-time",
+    "--test-threads=1",
+  ]);
+  match filter {
+    Some(TestFilter::Only(pattern)) => args.push(pattern),
+    Some(TestFilter::Skip(pattern)) => args.extend(["--skip", pattern]),
+    None => {}
+  }
+  args
+}
+
 /// One test the run timed.
 struct Timed {
   /// The test's path, as libtest prints it.
@@ -691,12 +731,17 @@ struct Timed {
 ///   readable, and a gate whose failure mode is "reports later" is a gate
 ///   whose failure mode is not "reports nothing".
 ///
-/// `filter` is passed to libtest as its test-name filter, for a developer
-/// narrowing a local run. It has no effect on the budget: a test that runs is
-/// held whether it was reached through a filter or not.
+/// `filter` restricts which tests libtest executes — either matching a
+/// substring ([`TestFilter::Only`]) or skipping it ([`TestFilter::Skip`]).
+/// It has no effect on the budget: a test that runs is held whether it was
+/// reached through a filter or not.
 ///
 /// `gate` makes it a `miri-gates` run; see [`Gate`].
-pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Result<(), Error> {
+pub fn run(
+  crate_name: &str,
+  filter: Option<TestFilter<'_>>,
+  gate: Option<&Gate>,
+) -> Result<(), Error> {
   // Read before the child is spawned: a bad budget should fail the command in a
   // millisecond, not after a `miri` build.
   let budget = budget_from_env(BUDGET_ENV, BUDGET)?;
@@ -754,22 +799,7 @@ pub fn run(crate_name: &str, filter: Option<&str>, gate: Option<&Gate>) -> Resul
   let mut command = Command::new("cargo");
   command
     .current_dir(&root)
-    .args(["+nightly", "miri", "test", "-p", crate_name]);
-  // A canary's run turns on its one defect and nothing else: every other run
-  // is the crate's whole suite under every feature.
-  match gate.and_then(|gate| gate.canary.as_deref()) {
-    Some(feature) => command.args(["--features", feature]),
-    None => command.arg("--all-features"),
-  };
-  command.args([
-    "--",
-    "-Zunstable-options",
-    "--report-time",
-    "--test-threads=1",
-  ]);
-  if let Some(filter) = filter {
-    command.arg(filter);
-  }
+    .args(cargo_args(crate_name, filter, gate));
   // Defaulted, never overridden: see the module doc for why a local run has
   // to be the run CI makes, and why a caller who has already chosen is left
   // alone. A `--borrows` run is the exception for `MIRIFLAGS`, refused above.
@@ -1140,10 +1170,11 @@ fn is_ignored(line: &str) -> bool {
 mod tests {
   use super::{
     ALLOTTED_SHARE, BUDGET, BUDGET_ENV, Borrows, CRATE_BUDGET, DEFAULT_MIRIFLAGS, Gate, JOB_LIMIT,
-    MAX_CRATES_PER_JOB, MIRI_JOBS, WORKFLOW, check_workflow_jobs, crates_per_miri_job,
-    gate_cell_fits, gate_cell_runs, is_ignored, miri_job_steps, starting_test, tighten, timed_test,
+    MAX_CRATES_PER_JOB, MIRI_JOBS, TestFilter, WORKFLOW, cargo_args, check_workflow_jobs,
+    crates_per_miri_job, gate_cell_fits, gate_cell_runs, is_ignored, miri_job_steps, starting_test,
+    tighten, timed_test,
   };
-  use std::collections::BTreeSet;
+  use std::collections::{BTreeMap, BTreeSet};
 
   // The knobs may only make a gate stricter, and the loose direction is an
   // ERROR rather than a clamp: a clamp would let a CI step write a budget it
@@ -1281,23 +1312,51 @@ jobs:
     check_workflow_jobs(&workflow).expect("real workflow matches MIRI_JOBS and budgets");
   }
 
-  // The split must not drop any pure crate: parse the crate argument out of
-  // every `miri-test` step across `MIRI_JOBS` and compare the set against all
-  // eight pure crates.
+  fn parse_miri_step(run: &str) -> (&str, Option<TestFilter<'_>>) {
+    let mut tokens = run
+      .split_whitespace()
+      .skip_while(|&token| token != "miri-test")
+      .skip(1);
+    let crate_name = tokens
+      .next()
+      .unwrap_or_else(|| panic!("missing crate argument in miri-test step: {run}"));
+    let filter = match (tokens.next(), tokens.next(), tokens.next()) {
+      (None, None, None) => None,
+      (Some("--skip"), Some(pattern), None) => Some(TestFilter::Skip(pattern)),
+      (Some(pattern), None, None) if !pattern.starts_with('-') => Some(TestFilter::Only(pattern)),
+      _ => panic!("unexpected miri-test arguments in step: {run}"),
+    };
+    (crate_name, filter)
+  }
+
+  fn libtest_selects(args: &[&str], test_name: &str) -> bool {
+    let sep = args.iter().position(|&arg| arg == "--").expect("--");
+    let mut after = args[sep + 1..].iter().copied();
+    let (mut filters, mut skips) = (Vec::new(), Vec::new());
+    while let Some(arg) = after.next() {
+      match arg {
+        "-Zunstable-options" | "--report-time" | "--test-threads=1" => {}
+        "--skip" => skips.push(after.next().expect("--skip pattern")),
+        other if !other.starts_with('-') => filters.push(other),
+        other => panic!("unexpected libtest argument: {other}"),
+      }
+    }
+    let included = filters.is_empty() || filters.iter().any(|&p| test_name.contains(p));
+    included && !skips.iter().any(|&p| test_name.contains(p))
+  }
+
+  // The split must not drop any pure crate or leave any test between halves:
+  // every crate runs either once in full or as a complementary filter / `--skip`
+  // pair whose command lines partition every test name.
   #[test]
   fn miri_jobs_cover_every_crate_the_single_job_ran() {
     let root = crate::workspace_root().expect("workspace root");
     let workflow = std::fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
-    let steps_by_job = miri_job_steps(&workflow);
-    let mut crates = Vec::new();
-    for (_, steps) in &steps_by_job {
-      for &run in steps {
-        let crate_name = run
-          .split_whitespace()
-          .skip_while(|&token| token != "miri-test")
-          .nth(1)
-          .unwrap_or_else(|| panic!("missing crate argument in miri-test step: {run}"));
-        crates.push(crate_name);
+    let mut by_crate: BTreeMap<&str, Vec<Option<TestFilter<'_>>>> = BTreeMap::new();
+    for (_, steps) in miri_job_steps(&workflow) {
+      for run in steps {
+        let (crate_name, filter) = parse_miri_step(run);
+        by_crate.entry(crate_name).or_default().push(filter);
       }
     }
     let expected = BTreeSet::from([
@@ -1310,12 +1369,52 @@ jobs:
       "jsonrpc-proto",
       "uri-proto",
     ]);
-    let actual: BTreeSet<&str> = crates.iter().copied().collect();
+    let actual: BTreeSet<&str> = by_crate.keys().copied().collect();
     assert_eq!(actual, expected);
+
+    let mut split_crates = BTreeSet::new();
+    let samples = [
+      "connection::send::tests::in_place",
+      "handshake::h1::server::tests::upgrade",
+      "head::scan::heap_tests::cap",
+      "the_outbound_corpus_keeps_its_vectors",
+      "h1-proto/src/../README.md - (line 216)",
+      "h1-proto/src/connection/mod.rs - connection::Tunnel (line 569)",
+      "websocket-proto/src/message.rs - message::MessageAssembler (line 511)",
+      "",
+    ];
+    for (crate_name, filters) in by_crate {
+      let pattern = match filters.as_slice() {
+        [None] => continue,
+        [Some(TestFilter::Only(a)), Some(TestFilter::Skip(b))]
+        | [Some(TestFilter::Skip(b)), Some(TestFilter::Only(a))] => {
+          assert_eq!(a, b, "{crate_name} split uses mismatched filters");
+          assert!(!a.is_empty(), "{crate_name} split filter must not be empty");
+          *a
+        }
+        other => panic!("{crate_name} has invalid miri-test split: {other:?}"),
+      };
+      split_crates.insert(crate_name);
+      let only_args = cargo_args(crate_name, Some(TestFilter::Only(pattern)), None);
+      let skip_args = cargo_args(crate_name, Some(TestFilter::Skip(pattern)), None);
+      let only_prefix = only_args
+        .strip_suffix(&[pattern])
+        .expect("filtered command ends with its filter");
+      let skip_prefix = skip_args
+        .strip_suffix(&["--skip", pattern])
+        .expect("skip command ends with --skip and the same filter");
+      assert_eq!(only_prefix, skip_prefix);
+      for sample in samples {
+        assert_ne!(
+          libtest_selects(&only_args, sample),
+          libtest_selects(&skip_args, sample),
+          "{crate_name} split on `{pattern}` failed complementarity for `{sample}`"
+        );
+      }
+    }
     assert_eq!(
-      crates.len(),
-      expected.len(),
-      "duplicate crate across miri jobs: {crates:?}"
+      split_crates,
+      BTreeSet::from(["h1-proto", "websocket-proto"])
     );
   }
 
