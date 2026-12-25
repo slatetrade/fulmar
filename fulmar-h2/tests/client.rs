@@ -2381,7 +2381,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       let new_sids: Vec<StreamId> = peer
         .streams
         .iter()
-        .filter(|(&sid, st)| st.headers_complete && !handled_sids.contains(&sid))
+        .filter(|&(sid, st)| st.headers_complete && !handled_sids.contains(sid))
         .map(|(&sid, _)| sid)
         .collect();
       for sid in new_sids {
@@ -2396,7 +2396,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       // Complete any work whose 1 s has elapsed.
       let ready: Vec<StreamId> = sid_to_finish
         .iter()
-        .filter(|(_, &end_t)| now >= end_t)
+        .filter(|&(_, end_t)| now >= *end_t)
         .map(|(&sid, _)| sid)
         .collect();
       for sid in ready {
