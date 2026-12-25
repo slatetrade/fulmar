@@ -11,10 +11,10 @@
 mod common;
 
 use common::{
-  Client, Server, connected,
+  Client, Local, Peer, Server, connected,
   failing::{
-    FAULTS, Failing, Fault, SECRET, contains, fail_after, fail_once, failing, lost, repair, reset,
-    secret,
+    FAULTS, Failing, Fault, SECRET, contains, fail_after, fail_once, failing, failing_server, lost,
+    repair, reset, secret,
   },
   is_tls13,
 };
@@ -22,7 +22,7 @@ use fulmar_tls::{
   RecordIoError, RxEvent,
   harness::peer::{client_config, server_config, with_encrypter},
   rustls::{
-    CipherSuiteCommon, Error, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite,
+    CipherSuiteCommon, Error, SideData, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite,
     crypto::{
       CryptoProvider,
       cipher::{EncodableVersion, OutboundPlain, Record, RecordEncrypter},
@@ -37,53 +37,63 @@ fn a_failed_seal_leaves_no_plaintext() {
     for fault in FAULTS {
       for (sealed, records) in [(0, 1), (0, 4), (2, 4), (3, 4)] {
         let case = format!("{suite:?}, {fault:?} after {sealed} of {records}");
-        let (mut client, mut server) = failing(&provider);
-        let limit = client.io.record_plaintext_limit().unwrap();
-        let bytes = secret(limit * records - 100);
-
-        // An earlier record waits in the output, and is none of the call's.
-        client.seal(&[b"earlier"]);
-        let start = client.out.len();
-        fail_after(sealed, fault);
-        // The slices end inside records, so those are gathered.
-        let (head, body) = bytes.split_at(1_000);
-        let error = RecordIoError::Tls(Error::EncryptError);
-        assert_eq!(
-          client.io.seal(&[head, body], &mut client.out),
-          Err(error.clone()),
-          "{case}"
-        );
-
-        assert!(!contains(&client.out, SECRET), "{case}");
-        // What stays are the records that were sealed. One less when the failed
-        // one left nothing, because the last record is then taken for it.
-        let kept = match fault {
-          Fault::Part | Fault::Whole => sealed,
-          Fault::Nothing => sealed.saturating_sub(1),
-        };
-        assert_eq!(client.out.len() - start, kept * (5 + 16_384), "{case}");
-
-        // And the peer can open every one of them.
-        let answer = server.read(&client.send()).unwrap();
-        assert!(answer.is_empty());
-        let opened = server.plaintext.strip_prefix(b"earlier").unwrap();
-        assert_eq!(opened, &bytes[..kept * limit], "{case}");
-
-        // Nothing goes out any more, although the provider would work again.
-        repair();
-        let mut out = Vec::new();
-        assert_eq!(client.io.seal(&[b"x"], &mut out), Err(error.clone()));
-        assert_eq!(client.io.seal(&[], &mut out), Err(error.clone()));
-        assert_eq!(client.io.send_close_notify(&mut out), Err(error.clone()));
-        assert_eq!(client.io.refresh_keys(&mut out), Err(error));
-        assert!(out.is_empty(), "{case}");
-
-        // The receive side goes on.
-        client.read(&server.seal(b"response")).unwrap();
-        assert_eq!(client.plaintext, b"response", "{case}");
+        failed_seal(&case, fault, sealed, records, failing(&provider));
+        failed_seal(&case, fault, sealed, records, failing_server(&provider));
       }
     }
   }
+}
+
+fn failed_seal<S: SideData>(
+  case: &str,
+  fault: Fault,
+  sealed: usize,
+  records: usize,
+  (mut local, mut peer): (Local, Peer<S>),
+) {
+  let limit = local.io.record_plaintext_limit().unwrap();
+  let bytes = secret(limit * records - 100);
+
+  // An earlier record waits in the output, and is none of the call's.
+  local.seal(&[b"earlier"]);
+  let start = local.out.len();
+  fail_after(sealed, fault);
+  // The slices end inside records, so those are gathered.
+  let (head, body) = bytes.split_at(1_000);
+  let error = RecordIoError::Tls(Error::EncryptError);
+  assert_eq!(
+    local.io.seal(&[head, body], &mut local.out),
+    Err(error.clone()),
+    "{case}"
+  );
+
+  assert!(!contains(&local.out, SECRET), "{case}");
+  // What stays are the records that were sealed. One less when the failed one
+  // left nothing, because the last record is then taken for it.
+  let kept = match fault {
+    Fault::Part | Fault::Whole => sealed,
+    Fault::Nothing => sealed.saturating_sub(1),
+  };
+  assert_eq!(local.out.len() - start, kept * (5 + 16_384), "{case}");
+
+  // And the peer can open every one of them.
+  let answer = peer.read(&local.send()).unwrap();
+  assert!(answer.is_empty());
+  let opened = peer.plaintext.strip_prefix(b"earlier").unwrap();
+  assert_eq!(opened, &bytes[..kept * limit], "{case}");
+
+  // Nothing goes out any more, although the provider would work again.
+  repair();
+  let mut out = Vec::new();
+  assert_eq!(local.io.seal(&[b"x"], &mut out), Err(error.clone()));
+  assert_eq!(local.io.seal(&[], &mut out), Err(error.clone()));
+  assert_eq!(local.io.send_close_notify(&mut out), Err(error.clone()));
+  assert_eq!(local.io.refresh_keys(&mut out), Err(error));
+  assert!(out.is_empty(), "{case}");
+
+  // The receive side goes on.
+  local.read(&peer.seal(b"response")).unwrap();
+  assert_eq!(local.plaintext, b"response", "{case}");
 }
 
 /// Of the calls that send one record, nothing stays at all.
@@ -258,11 +268,33 @@ fn handshake(
   (client, result)
 }
 
-/// The Finished message that was not sealed, which `out` must not hold.
-fn finished() -> Vec<u8> {
-  let finished = lost();
-  assert_eq!(finished[0], 20, "the type of a Finished message");
-  finished
+/// The same on a server. Its first sealed record is in its answer to the hello
+/// under TLS 1.3, and is its Finished message under TLS 1.2.
+fn serve(
+  provider: &CryptoProvider,
+  fault: Fault,
+  error: Error,
+) -> (Local, Result<Vec<RxEvent>, RecordIoError>) {
+  reset();
+  let config = server_config(with_encrypter(provider, Failing::wrap), &[64]).unwrap();
+  let mut local = Local::server(config);
+  let mut peer = Peer::client(client_config(provider.clone()).unwrap());
+  let hello = peer.read(&[]).unwrap();
+  fail_once(fault, error);
+  let mut result = local.read(&hello);
+  if result.is_ok() {
+    let flight = peer.read(&local.send()).unwrap();
+    result = local.read(&flight);
+  }
+  (local, result)
+}
+
+/// The messages that were not sealed, which `out` must not hold.
+fn unsealed() -> Vec<u8> {
+  let lost = lost();
+  let first = lost[0];
+  assert!(matches!(first, 8 | 20), "EncryptedExtensions or Finished");
+  lost
 }
 
 #[test]
@@ -277,24 +309,26 @@ fn a_failure_inside_a_handshake_leaves_nothing() {
           // The next test.
           continue;
         }
-        let case = format!("{suite:?}, {fault:?} with {error:?}");
-        let (mut client, result) = handshake(&provider, fault, error.clone());
-        let error = RecordIoError::Tls(error.clone());
-        assert_eq!(result, Err(error.clone()), "{case}");
-        assert!(!contains(&client.out, &finished()), "{case}");
-        assert!(client.io.is_handshaking());
+        for side in [handshake, serve] {
+          let case = format!("{suite:?}, {fault:?} with {error:?}");
+          let (mut local, result) = side(&provider, fault, error.clone());
+          let error = RecordIoError::Tls(error.clone());
+          assert_eq!(result, Err(error.clone()), "{case}");
+          assert!(!contains(&local.out, &unsealed()), "{case}");
+          assert!(local.io.is_handshaking());
 
-        if fault == Fault::Nothing && error != RecordIoError::Tls(Error::EncryptError) {
-          // Nobody can tell this from any other error of a handshake. All that
-          // was appended is whole and sealed, the alert among it.
-          assert!(!client.out.is_empty(), "{case}");
-          continue;
+          if fault == Fault::Nothing && error != RecordIoError::Tls(Error::EncryptError) {
+            // Nobody can tell this from any other error of a handshake. All that
+            // was appended is whole and sealed, the alert among it.
+            assert!(!local.out.is_empty(), "{case}");
+            continue;
+          }
+          // Everything that the call had appended is gone, with the alert, and
+          // the sending side with it.
+          assert!(local.out.is_empty(), "{case}");
+          assert_eq!(local.io.send_close_notify(&mut local.out), Err(error));
+          assert!(local.out.is_empty(), "{case}");
         }
-        // Everything that the call had appended is gone, with the alert, and the
-        // sending side with it.
-        assert!(client.out.is_empty(), "{case}");
-        assert_eq!(client.io.send_close_notify(&mut client.out), Err(error));
-        assert!(client.out.is_empty(), "{case}");
       }
     }
   }
@@ -309,7 +343,7 @@ fn the_case_that_is_left_to_the_provider() {
     let error = Error::General("no".into());
     let (client, result) = handshake(&provider, Fault::Whole, error.clone());
     assert_eq!(result, Err(RecordIoError::Tls(error)));
-    assert!(contains(&client.out, &finished()), "{suite:?}");
+    assert!(contains(&client.out, &unsealed()), "{suite:?}");
   }
 }
 
