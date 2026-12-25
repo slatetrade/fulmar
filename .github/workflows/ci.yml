@@ -337,6 +337,15 @@ jobs:
             || { echo "::error::the tree of fulmar-proto was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::fulmar-proto depends on" $found; exit 1; }
+      - name: the engine of fulmar-h2 stands on no async crate and on no TLS
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h2 -e normal --no-default-features --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx h2-proto <<<"$names" \
+            || { echo "::error::the tree of fulmar-h2 was not read"; exit 1; }
+          found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the engine of fulmar-h2 depends on" $found; exit 1; }
 
   test:
     strategy:
