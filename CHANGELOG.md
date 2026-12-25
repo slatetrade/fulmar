@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `http-semantics` — builds on 32-bit x86
+
+### Fixed
+
+- **It compiles for 32-bit x86,** such as `i686-unknown-linux-gnu` and `i686-linux-android`, and so do the
+  crates over it. A `u64` is aligned to 4 there, and four checks of a size at compile time asked for the
+  sizes of targets that align it to 8.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
