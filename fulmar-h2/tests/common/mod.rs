@@ -2499,6 +2499,7 @@ where
       };
       assert_eq!(reply, "h2ws:hello");
       let _ = ws.close(CloseCode::Normal, "").await;
+      drop(ws);
 
       // 2b. `open_tunnel` for the dialled address carrying `host: <authority>`.
       let req = Request::get(&format!("https://127.0.0.1:{}/tun", addr.port()))
@@ -2522,6 +2523,7 @@ where
         .await
         .expect("read tunnel");
       assert_eq!(got, b"hi-host");
+      drop(tunnel);
 
       // 2c. `host` in `extra_headers` is refused over HTTP/2 before sending.
       let err = conn

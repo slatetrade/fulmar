@@ -300,8 +300,13 @@ async fn yield_rounds(n: usize) {
 // 1. an_echo (+ smol in driver_smol.rs)
 // =========================================================================
 
-#[tokio::test]
-async fn an_echo() {
+#[test]
+fn an_echo() {
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+
   // Part A: property cases over `http-sim` with our own client and server (random chunking & both
   // half-close orders).
   {
@@ -319,10 +324,6 @@ async fn an_echo() {
         &strategy,
         |(c_len, s_len, chunk_seed, client_closes_first)| {
           let link_seed = seeds.fetch_add(1, Ordering::Relaxed);
-          let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
           rt.block_on(async move {
             let (c_end, s_end) = link(link_seed, Plan::new().with_cuts());
             let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
@@ -386,7 +387,7 @@ async fn an_echo() {
   }
 
   // Part B: bare `H2Server` peer echoing against our `ClientConnection`.
-  {
+  rt.block_on(async {
     let (c_end, s_end) = link(11, Plan::new());
     let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
     let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
@@ -443,10 +444,10 @@ async fn an_echo() {
     drop(conn);
     drv.await.unwrap().unwrap();
     peer_task.await.unwrap();
-  }
+  });
 
   // Part C: bare `H2Client` peer against our `ServerConnection`.
-  {
+  rt.block_on(async {
     let (c_end, s_end) = link(12, Plan::new());
     let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
     let mut server =
@@ -500,10 +501,10 @@ async fn an_echo() {
     assert!(st.end_stream);
     assert!(st.reset_code.is_none());
     srv_task.await.unwrap();
-  }
+  });
 
   // Part D: full 10 MB both ways + both half-close orders over loopback TCP.
-  common::run_an_echo_loopback::<TokioNet, _>(TokioSpawner).await;
+  rt.block_on(common::run_an_echo_loopback::<TokioNet, _>(TokioSpawner));
 }
 
 // =========================================================================
@@ -1504,10 +1505,11 @@ async fn it_does_not_count_as_a_body() {
     panic!("expected Switched");
   };
 
-  // Stay completely silent for 2 hours (in 15 s steps so keepalive PINGs run cleanly).
-  for _ in 0..(2 * 60 * 4) {
-    tokio::time::advance(Duration::from_secs(15)).await;
-    yield_rounds(2).await;
+  // Stay completely silent for 2 hours (in 5 s steps so keepalive PINGs with 10 s timeout always
+  // finish their round-trip before the clock advances past the timeout).
+  for _ in 0..(2 * 60 * 12) {
+    tokio::time::advance(Duration::from_secs(5)).await;
+    yield_rounds(6).await;
   }
 
   // Send 10 MB into the server whose `max_body_bytes` is 1 MiB.
@@ -1595,7 +1597,7 @@ async fn early_octets() {
         .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
         .await
         .unwrap();
-      let mut got = vec![0u8; 17];
+      let mut got = [0u8; 17];
       tun.read_exact(&mut got).await.unwrap();
       assert_eq!(&got, b"early-ext-payload");
       tun.write_all(b"got-early-1").await.unwrap();
@@ -1725,7 +1727,7 @@ async fn a_server_without_the_setting() {
 
   let get_resp = get_task.await.unwrap().expect("GET must succeed");
   assert_eq!(get_resp.head().status(), StatusCode::OK);
-  let (get_body, _) = get_resp.into_body().collect(1024).await.unwrap();
+  let get_body = get_resp.into_body().collect(1024).await.unwrap();
   assert_eq!(get_body, b"went-ahead");
 
   let err = match ext_task.await.unwrap() {
@@ -1827,7 +1829,7 @@ async fn a_refusal_keeps_its_body() {
     resp1.head().fields().get("content-type"),
     Some(b"application/json".as_slice())
   );
-  let (body1, _) = resp1.into_body().collect(64 * 1024).await.unwrap();
+  let body1 = resp1.into_body().collect(64 * 1024).await.unwrap();
   assert_eq!(body1, small_json);
 
   // Large (> 16 KiB) streamed refusal body.
@@ -1839,7 +1841,7 @@ async fn a_refusal_keeps_its_body() {
     panic!("expected Refused");
   };
   assert_eq!(resp2.head().status(), StatusCode::FORBIDDEN);
-  let (body2, _) = resp2.into_body().collect(64 * 1024).await.unwrap();
+  let body2 = resp2.into_body().collect(64 * 1024).await.unwrap();
   assert_eq!(body2, big_json);
 
   // Plain CONNECT refusal -> ProxyRefused carrying the response head.
@@ -2125,7 +2127,7 @@ async fn only_upgrade_accepts() {
     .await
     .unwrap();
   assert_eq!(r4.head().status(), StatusCode::OK);
-  let (b4, _) = r4.into_body().collect(1024).await.unwrap();
+  let b4 = r4.into_body().collect(1024).await.unwrap();
   assert_eq!(b4, b"still-works");
 
   // 5. Responder::upgrade with non-2xx -> responder comes back and answers 403.
@@ -2142,7 +2144,7 @@ async fn only_upgrade_accepts() {
     panic!("expected Refused 403");
   };
   assert_eq!(r5.head().status(), StatusCode::FORBIDDEN);
-  let (b5, _) = r5.into_body().collect(1024).await.unwrap();
+  let b5 = r5.into_body().collect(1024).await.unwrap();
   assert_eq!(b5, b"declined");
 
   conn.shutdown();
@@ -2466,7 +2468,7 @@ fn two_doors_answer_the_same() {
             }
           });
 
-          let (_h2_ws, h2_head) = conn
+          let (h2_ws, h2_head) = conn
             .connect_websocket::<TokioRt>("ws://doors.example/ws", c_opts_2.clone())
             .await
             .expect("h2 connect_websocket");
@@ -2499,6 +2501,7 @@ fn two_doors_answer_the_same() {
             "deflate mismatch between H1 and H2 doors"
           );
 
+          drop(h2_ws);
           conn.shutdown();
           drop(conn);
           drv.await.unwrap().unwrap();

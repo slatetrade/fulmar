@@ -64,26 +64,36 @@ fn prepare_extended_connect(
     )
   };
 
-  let Some(protocol) = request.head().protocol().filter(|p| !p.is_empty()) else {
+  let Some(protocol_owned) = request
+    .head()
+    .protocol()
+    .filter(|p| !p.is_empty())
+    .map(str::to_owned)
+  else {
     return Err(refuse(request));
   };
   let mut host_seen = false;
+  let mut bad_fields = false;
   for field in request.head().fields().iter() {
     let name = field.name();
     if RESERVED_FIELDS
       .iter()
       .any(|known| name.eq_ignore_ascii_case(known))
     {
-      return Err(refuse(request));
+      bad_fields = true;
+      break;
     }
     if name.eq_ignore_ascii_case("host") {
       if host_seen || field.value().is_empty() {
-        return Err(refuse(request));
+        bad_fields = true;
+        break;
       }
       host_seen = true;
     }
   }
-  let protocol_owned = protocol.to_owned();
+  if bad_fields {
+    return Err(refuse(request));
+  }
 
   let (orig_head, body, options) = request.into_parts();
   match body.into_parts() {

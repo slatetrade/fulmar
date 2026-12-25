@@ -12,8 +12,8 @@ use websocket_proto::{
   handshake::{
     ExtraHeaders,
     connect::{
-      ConnectRequest, ConnectRequestError, Scheme as WsScheme, validate_connect_extras,
-      validate_connect_request, validate_connect_response,
+      ConnectRequest, ConnectRequestError, ConnectResponseError, Scheme as WsScheme,
+      validate_connect_extras, validate_connect_request, validate_connect_response,
     },
   },
 };
@@ -122,6 +122,24 @@ fn prepare_websocket_accept(
   Ok((resp.map_body(|_| ()), negotiated))
 }
 
+/// Validates response fields on an accepted WebSocket Extended `CONNECT` stream without keeping
+/// a borrow on `resp_head` across error construction.
+fn validate_ws_response(
+  resp_head: &ResponseHead,
+  connect_req: &ConnectRequest<'_>,
+) -> Result<Negotiated, Option<ConnectResponseError>> {
+  let mut resp_pairs: Vec<(&str, &str)> = Vec::with_capacity(resp_head.fields().len());
+  for field in resp_head.fields().iter() {
+    let name = field.name();
+    match std::str::from_utf8(field.value()) {
+      Ok(val) => resp_pairs.push((name, val)),
+      Err(_) if is_sec_websocket_name(name) => return Err(None),
+      Err(_) => {}
+    }
+  }
+  validate_connect_response(&resp_pairs, connect_req).map_err(Some)
+}
+
 impl ClientConnection {
   /// Opens a WebSocket stream over this HTTP/2 connection using RFC 8441 Extended `CONNECT`.
   ///
@@ -223,37 +241,21 @@ impl ClientConnection {
           None,
         ))
       }
-      Switch::Switched(resp_head, tunnel) => {
-        let mut resp_pairs: Vec<(&str, &str)> = Vec::with_capacity(resp_head.fields().len());
-        for field in resp_head.fields().iter() {
-          let name = field.name();
-          match std::str::from_utf8(field.value()) {
-            Ok(val) => resp_pairs.push((name, val)),
-            Err(_) if is_sec_websocket_name(name) => {
-              tunnel.reset(Reason::Cancel);
-              return Err(SendError::new(
-                Error::new(ErrorKind::Protocol, RetryClass::Unknown).with_head(resp_head),
-                None,
-              ));
-            }
-            Err(_) => {}
-          }
+      Switch::Switched(resp_head, tunnel) => match validate_ws_response(&resp_head, &connect_req) {
+        Ok(negotiated) => {
+          let ws =
+            WebSocket::<R, ClientRole, Tunnel>::after_handshake(tunnel, &negotiated, &options);
+          Ok((ws, resp_head))
         }
-        let negotiated = match validate_connect_response(&resp_pairs, &connect_req) {
-          Ok(negotiated) => negotiated,
-          Err(err) => {
-            tunnel.reset(Reason::Cancel);
-            return Err(SendError::new(
-              Error::new(ErrorKind::Protocol, RetryClass::Unknown)
-                .with_head(resp_head)
-                .with_source(err),
-              None,
-            ));
+        Err(maybe_err) => {
+          tunnel.reset(Reason::Cancel);
+          let mut error = Error::new(ErrorKind::Protocol, RetryClass::Unknown).with_head(resp_head);
+          if let Some(err) = maybe_err {
+            error = error.with_source(err);
           }
-        };
-        let ws = WebSocket::<R, ClientRole, Tunnel>::after_handshake(tunnel, &negotiated, &options);
-        Ok((ws, resp_head))
-      }
+          Err(SendError::new(error, None))
+        }
+      },
     }
   }
 }
