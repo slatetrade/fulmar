@@ -490,6 +490,7 @@ where
     let mut out_bodies: BTreeMap<StreamId, OutStream> = BTreeMap::new();
     let mut read_buf = [0u8; 64 * 1024];
     let mut eof = false;
+    let mut write_closed = false;
 
     let drain_tx = |c: &mut Connection<Server>, out: &mut VecDeque<u8>| {
       while let Some(tx) = c.poll_transmit() {
@@ -507,7 +508,10 @@ where
 
       // Pump outbound response bodies via `start_data`.
       drain_tx(&mut conn, &mut tx_buf);
-      if tx_buf.len() < 128 * 1024 {
+      if write_closed {
+        tx_buf.clear();
+        out_bodies.clear();
+      } else if tx_buf.len() < 128 * 1024 {
         let sids: Vec<StreamId> = out_bodies.keys().copied().collect();
         for sid in sids {
           while tx_buf.len() < 128 * 1024 {
@@ -558,11 +562,13 @@ where
       }
 
       // Write tx_buf.
-      while !tx_buf.is_empty() {
+      while !write_closed && !tx_buf.is_empty() {
         let (front, _) = tx_buf.as_slices();
         match tcp.write(front) {
           Ok(0) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
           Ok(n) => {
@@ -571,7 +577,9 @@ where
           }
           Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
           Err(_) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
         }
@@ -721,10 +729,17 @@ where
                 }
               }
 
+              let tx_before = tx_buf.len();
+              drain_tx(&mut conn, &mut tx_buf);
+              let drained_any = tx_buf.len() > tx_before;
+              if write_closed {
+                tx_buf.clear();
+              }
+
               match res {
                 Ok(taken) => {
                   pos += taken;
-                  if taken == 0 && evs == 0 {
+                  if taken == 0 && evs == 0 && !drained_any {
                     break;
                   }
                 }
@@ -742,7 +757,7 @@ where
         }
       }
 
-      if eof && tx_buf.is_empty() && out_bodies.is_empty() {
+      if eof && (write_closed || (tx_buf.is_empty() && out_bodies.is_empty())) {
         break;
       }
       if !progressed {
@@ -863,6 +878,7 @@ where
     let mut sides_done = 0usize;
     let mut read_buf = [0u8; 64 * 1024];
     let mut eof = false;
+    let mut write_closed = false;
 
     let drain_tx = |c: &mut Connection<Server>, out: &mut VecDeque<u8>| {
       while let Some(tx) = c.poll_transmit() {
@@ -879,7 +895,10 @@ where
       let mut progressed = false;
       drain_tx(&mut conn, &mut tx_buf);
 
-      if tx_buf.len() < 128 * 1024 {
+      if write_closed {
+        tx_buf.clear();
+        out_bodies.clear();
+      } else if tx_buf.len() < 128 * 1024 {
         let sids: Vec<StreamId> = out_bodies.keys().copied().collect();
         for sid in sids {
           while tx_buf.len() < 128 * 1024 {
@@ -924,11 +943,13 @@ where
         }
       }
 
-      while !tx_buf.is_empty() {
+      while !write_closed && !tx_buf.is_empty() {
         let (front, _) = tx_buf.as_slices();
         match tcp.write(front) {
           Ok(0) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
           Ok(n) => {
@@ -937,7 +958,9 @@ where
           }
           Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
           Err(_) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
         }
@@ -1030,7 +1053,10 @@ where
               for (sid, seed, total) in start_resp {
                 drain_tx(&mut conn, &mut tx_buf);
                 let hdrs = VecHeaders(vec![(b":status".to_vec(), b"200".to_vec())]);
-                let _ = conn.send_response(sid, &hdrs, false);
+                if conn.send_response(sid, &hdrs, false) == Err(h2_proto::Error::WouldBlock) {
+                  drain_tx(&mut conn, &mut tx_buf);
+                  conn.send_response(sid, &hdrs, false).unwrap();
+                }
                 out_bodies.insert(sid, StreamOut::new(seed, total));
                 drain_tx(&mut conn, &mut tx_buf);
               }
@@ -1043,10 +1069,17 @@ where
                 }
               }
 
+              let tx_before = tx_buf.len();
+              drain_tx(&mut conn, &mut tx_buf);
+              let drained_any = tx_buf.len() > tx_before;
+              if write_closed {
+                tx_buf.clear();
+              }
+
               match res {
                 Ok(taken) => {
                   pos += taken;
-                  if taken == 0 && evs == 0 {
+                  if taken == 0 && evs == 0 && !drained_any {
                     break;
                   }
                 }
@@ -1064,7 +1097,7 @@ where
         }
       }
 
-      if eof && tx_buf.is_empty() && out_bodies.is_empty() {
+      if eof && (write_closed || (tx_buf.is_empty() && out_bodies.is_empty())) {
         break;
       }
       if !progressed {

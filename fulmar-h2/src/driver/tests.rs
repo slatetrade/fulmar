@@ -785,20 +785,8 @@ mod tokio_unit {
       Box::pin(resp_col_act.into_body().collect(64 * 1024));
     assert!(collect_active_fut.as_mut().poll(cx).is_pending());
 
-    // Channel whose sender blocks on `send` because the engine holds > 32 KiB behind the
-    // un-released 65,535-byte peer stream window and the channel buffer (`most = 1`) is full.
-    let (mut tx_send, body_send) = Body::channel(1);
-    {
-      let mut fill1 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'x'; 128 * 1024])));
-      assert!(matches!(fill1.as_mut().poll(cx), Poll::Ready(Ok(()))));
-    }
-    let mut ch_send_req_fut = make_req(
-      Request::post("http://sim.test/sl/ch-send")
-        .unwrap()
-        .with_body(body_send),
-    );
-    assert!(ch_send_req_fut.as_mut().poll(cx).is_pending());
-
+    // Open the quiet channel and pending-source requests first and flush their HEADERS onto the
+    // link before `sl/ch-send` fills the peer stream window and link buffer.
     let (mut tx_closed, body_closed) = Body::channel(1024);
     let mut ch_closed_req_fut = make_req(
       Request::post("http://sim.test/sl/ch-closed")
@@ -812,6 +800,25 @@ mod tokio_unit {
       Body::from_source(Box::new(PendingSource(Arc::clone(&src_abandoned)))),
     ));
     assert!(src_req_fut.as_mut().poll(cx).is_pending());
+
+    for _ in 0..2 {
+      poll_drv(cx);
+      step_heads(server, cx);
+    }
+
+    // Channel whose sender blocks on `send` because the engine holds > 32 KiB behind the
+    // un-released 65,535-byte peer stream window and the channel buffer (`most = 1`) is full.
+    let (mut tx_send, body_send) = Body::channel(1);
+    {
+      let mut fill1 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'x'; 128 * 1024])));
+      assert!(matches!(fill1.as_mut().poll(cx), Poll::Ready(Ok(()))));
+    }
+    let mut ch_send_req_fut = make_req(
+      Request::post("http://sim.test/sl/ch-send")
+        .unwrap()
+        .with_body(body_send),
+    );
+    assert!(ch_send_req_fut.as_mut().poll(cx).is_pending());
 
     for _ in 0..4 {
       poll_drv(cx);

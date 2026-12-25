@@ -2474,7 +2474,7 @@ async fn run_read_case(case: ReadCase) {
 
     let refill =
       |peer: &mut H2Server, sid: StreamId, rem: &mut usize, sgen: &mut common::ByteStream| {
-        while *rem > 0 && peer.queued_out_bytes(sid) < 256 * 1024 {
+        while *rem > 0 && peer.queued_out_bytes(sid) < 512 * 1024 {
           let n = (*rem).min(cut);
           let mut buf = vec![0u8; n];
           sgen.fill(&mut buf);
@@ -2729,7 +2729,7 @@ async fn both_ways_at_once() {
 
     let refill_down =
       |peer: &mut H2Server, sid: StreamId, rem: &mut usize, sgen: &mut common::ByteStream| {
-        while *rem > 0 && peer.queued_out_bytes(sid) < 512 * 1024 {
+        while *rem > 0 && peer.queued_out_bytes(sid) < 1024 * 1024 {
           let n = (*rem).min(64 * 1024);
           let mut buf = vec![0u8; n];
           sgen.fill(&mut buf);
@@ -3026,6 +3026,7 @@ async fn windows_are_whole_at_the_end() {
   let server_task = tokio::spawn(async move {
     let mut server = H2Server::new(s_end);
     let mut probe = ProbeState::new(&opts_srv);
+    let mut peer_reset_sid: Option<StreamId> = None;
     server
       .run_script(|peer, ev| {
         if probe.handle(peer, &ev) {
@@ -3056,7 +3057,13 @@ async fn windows_are_whole_at_the_end() {
             "/peer-reset" => {
               peer.send_response_head(sid, 200, &[], false).unwrap();
               peer.push_data(sid, vec![b'R'; 50_000], false);
-              peer.reset_stream(sid, H2Error::InternalError).unwrap();
+              peer_reset_sid = Some(sid);
+            }
+            "/peer-reset-now" => {
+              if let Some(psid) = peer_reset_sid.take() {
+                peer.reset_stream(psid, H2Error::InternalError).unwrap();
+              }
+              peer.send_response(sid, 200, &[], Vec::new(), None).unwrap();
             }
             _ => {
               peer
@@ -3117,12 +3124,20 @@ async fn windows_are_whole_at_the_end() {
   let err = r.into_body().collect(30_000).await.unwrap_err();
   assert_eq!(err.kind(), ErrorKind::Refused(Limit::Collect));
 
-  // 5. Peer reset mid-body
+  // 5. Peer reset mid-body (read one chunk first, leave unread bytes, then peer resets stream).
   let r = conn
     .send_request(Request::get("http://sim.test/peer-reset").unwrap())
     .await
     .unwrap();
-  let _ = r.into_body().collect(100_000).await.unwrap_err();
+  let mut b = r.into_body();
+  let first_chunk = b.data().await.unwrap().unwrap();
+  assert!(!first_chunk.is_empty());
+  let trig = conn
+    .send_request(Request::get("http://sim.test/peer-reset-now").unwrap())
+    .await
+    .unwrap();
+  assert!(trig.into_body().collect(64).await.unwrap().is_empty());
+  let _ = b.collect(100_000).await.unwrap_err();
 
   // Exact verification of BOTH peer windows after every scenario above.
   assert_windows_whole(&conn, &opts).await;
@@ -3654,6 +3669,7 @@ async fn a_source_moves_with_its_reader() {
     let mut probe = ProbeState::new(&opts_srv);
     let mut verifier = common::ByteStream::new(SEED);
     let mut up_sid: Option<StreamId> = None;
+    let mut done_sent = false;
 
     server
       .run_script(|peer, ev| {
@@ -3679,7 +3695,8 @@ async fn a_source_moves_with_its_reader() {
             let chunk = peer.take_stream_data(stream_id);
             verifier.verify(&chunk);
             server_received_srv.fetch_add(chunk.len(), Ordering::SeqCst);
-            if end_stream {
+            if end_stream && !done_sent {
+              done_sent = true;
               peer.push_data(stream_id, b"src-done".to_vec(), true);
             }
           }
@@ -3689,7 +3706,10 @@ async fn a_source_moves_with_its_reader() {
               verifier.verify(&chunk);
               server_received_srv.fetch_add(chunk.len(), Ordering::SeqCst);
             }
-            peer.push_data(sid, b"src-done".to_vec(), true);
+            if !done_sent {
+              done_sent = true;
+              peer.push_data(sid, b"src-done".to_vec(), true);
+            }
           }
           _ => {}
         }
@@ -3783,18 +3803,26 @@ async fn a_source_that_fails() {
 
   for after_head in [false, true] {
     let (c_end, s_end) = link(32, Plan::new());
+    let (data_seen_tx, data_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {
       let mut server = H2Server::new(s_end);
+      let mut seen_tx = Some(data_seen_tx);
       server
         .run_script(|peer, ev| {
-          if after_head
-            && let PeerEvent::Headers {
+          match ev {
+            PeerEvent::Headers {
               stream_id,
               is_trailers: false,
               ..
-            } = ev
-          {
-            peer.send_response_head(stream_id, 200, &[], false).unwrap();
+            } if after_head => {
+              peer.send_response_head(stream_id, 200, &[], false).unwrap();
+            }
+            PeerEvent::Data { .. } => {
+              if let Some(tx) = seen_tx.take() {
+                let _ = tx.send(());
+              }
+            }
+            _ => {}
           }
           ScriptControl::Continue
         })
@@ -3808,7 +3836,7 @@ async fn a_source_that_fails() {
 
     let armed = Arc::new(AtomicBool::new(false));
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-    let gate = after_head.then(|| FailGate {
+    let gate = Some(FailGate {
       armed: Arc::clone(&armed),
       waker: Arc::clone(&waker_slot),
     });
@@ -3821,6 +3849,7 @@ async fn a_source_that_fails() {
 
     let err = if after_head {
       let resp = conn.send_request(req).await.expect("head arrives first");
+      data_seen_rx.await.unwrap();
       armed.store(true, Ordering::SeqCst);
       if let Some(w) = waker_slot.lock().unwrap().take() {
         w.wake();
@@ -3831,12 +3860,25 @@ async fn a_source_that_fails() {
         .await
         .expect_err("failing source after head must fail body")
     } else {
-      conn
+      let arm_task = tokio::spawn({
+        let armed = Arc::clone(&armed);
+        let waker_slot = Arc::clone(&waker_slot);
+        async move {
+          data_seen_rx.await.unwrap();
+          armed.store(true, Ordering::SeqCst);
+          if let Some(w) = waker_slot.lock().unwrap().take() {
+            w.wake();
+          }
+        }
+      });
+      let err = conn
         .send_request(req)
         .await
         .expect_err("failing source before head must fail request")
         .into_parts()
-        .0
+        .0;
+      arm_task.await.unwrap();
+      err
     };
     assert_eq!(err.kind(), ErrorKind::BodySource);
     assert_eq!(err.retry_class(), RetryClass::Unknown);
@@ -3866,18 +3908,26 @@ async fn a_source_that_fails() {
 async fn a_sender_that_is_dropped() {
   for after_head in [false, true] {
     let (c_end, s_end) = link(33, Plan::new());
+    let (data_seen_tx, data_seen_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {
       let mut server = H2Server::new(s_end);
+      let mut seen_tx = Some(data_seen_tx);
       server
         .run_script(|peer, ev| {
-          if after_head
-            && let PeerEvent::Headers {
+          match ev {
+            PeerEvent::Headers {
               stream_id,
               is_trailers: false,
               ..
-            } = ev
-          {
-            peer.send_response_head(stream_id, 200, &[], false).unwrap();
+            } if after_head => {
+              peer.send_response_head(stream_id, 200, &[], false).unwrap();
+            }
+            PeerEvent::Data { .. } => {
+              if let Some(tx) = seen_tx.take() {
+                let _ = tx.send(());
+              }
+            }
+            _ => {}
           }
           ScriptControl::Continue
         })
@@ -3897,6 +3947,7 @@ async fn a_sender_that_is_dropped() {
     let err = if after_head {
       let resp = conn.send_request(req).await.expect("head arrives");
       tx.send(Bytes::from(vec![b'D'; 8 * 1024])).await.unwrap();
+      data_seen_rx.await.unwrap();
       drop(tx);
       resp
         .into_body()
@@ -3904,11 +3955,16 @@ async fn a_sender_that_is_dropped() {
         .await
         .expect_err("dropped sender must fail body")
     } else {
+      let req_task = tokio::spawn({
+        let c = conn.clone();
+        async move { c.send_request(req).await }
+      });
       tx.send(Bytes::from(vec![b'D'; 8 * 1024])).await.unwrap();
+      data_seen_rx.await.unwrap();
       drop(tx);
-      conn
-        .send_request(req)
+      req_task
         .await
+        .unwrap()
         .expect_err("dropped sender must fail request")
         .into_parts()
         .0
@@ -3968,6 +4024,7 @@ async fn the_answer_comes_first() {
                 .send_response(stream_id, 200, &[], resp_for_srv.clone(), None)
                 .unwrap();
               if with_rst_no_error {
+                assert_eq!(peer.queued_out_bytes(stream_id), 0);
                 peer.reset_stream(stream_id, H2Error::NoError).unwrap();
               }
             }
