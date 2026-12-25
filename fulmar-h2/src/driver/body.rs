@@ -281,7 +281,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Received<Ro, S> {
         return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
       };
       let lim = *limit;
-      for chunk in self.taken.drain(..) {
+      while let Some(chunk) = self.taken.pop_front() {
         if have.len().checked_add(chunk.len()).is_none_or(|n| n > lim)
           || have.try_reserve(chunk.len()).is_err()
         {

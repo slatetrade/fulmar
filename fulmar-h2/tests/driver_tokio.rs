@@ -2621,6 +2621,7 @@ async fn run_read_case(case: ReadCase) {
 async fn every_way_of_reading() {
   use proptest::{
     prelude::*,
+    strategy::ValueTree,
     test_runner::{Config, TestRunner},
   };
 
@@ -3757,9 +3758,14 @@ async fn a_source_moves_with_its_reader() {
 async fn a_source_that_fails() {
   use std::{error::Error as StdError, sync::Mutex};
 
+  struct FailGate {
+    armed: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+  }
+
   struct FailingSource {
     chunks_left: usize,
-    gate: Option<(Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>)>,
+    gate: Option<FailGate>,
   }
 
   impl BodySource for FailingSource {
@@ -3768,11 +3774,11 @@ async fn a_source_that_fails() {
         self.chunks_left -= 1;
         return Poll::Ready(Some(Ok(Bytes::from(vec![b'F'; 8 * 1024]))));
       }
-      if let Some((armed, waker)) = &self.gate
-        && !armed.load(Ordering::SeqCst)
+      if let Some(gate) = &self.gate
+        && !gate.armed.load(Ordering::SeqCst)
       {
-        *waker.lock().unwrap() = Some(cx.waker().clone());
-        if !armed.load(Ordering::SeqCst) {
+        *gate.waker.lock().unwrap() = Some(cx.waker().clone());
+        if !gate.armed.load(Ordering::SeqCst) {
           return Poll::Pending;
         }
       }
@@ -3807,7 +3813,10 @@ async fn a_source_that_fails() {
 
     let armed = Arc::new(AtomicBool::new(false));
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-    let gate = after_head.then(|| (Arc::clone(&armed), Arc::clone(&waker_slot)));
+    let gate = after_head.then(|| FailGate {
+      armed: Arc::clone(&armed),
+      waker: Arc::clone(&waker_slot),
+    });
     let req = Request::post("http://sim.test/fail-src")
       .unwrap()
       .with_body(Body::from_source(Box::new(FailingSource {

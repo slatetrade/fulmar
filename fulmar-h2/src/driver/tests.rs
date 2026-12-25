@@ -1505,7 +1505,7 @@ mod tokio_unit {
 
     fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
       let prev =
-        GATE_REFUSE[TAG].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        GATE_REFUSE[TAG].try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
       if prev.is_ok() {
         return None;
       }

@@ -1325,7 +1325,7 @@ impl<S: Sharing> Ports<S> {
     // Update the low-window flag and sweep open cells behind all pushes.
     if engine.stage() != Stage::Closed {
       let mut sink = EngineCredit { engine, now };
-      let swept = credit::update_low_window(&mut sink, &hub.low, was_low, |sink| {
+      let swept = credit::update_low_window::<S, _>(&mut sink, &hub.low, was_low, |sink| {
         let mut total = 0usize;
         for slot in &mut self.slots {
           let Some(port) = slot.as_mut() else {

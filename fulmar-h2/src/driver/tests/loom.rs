@@ -283,7 +283,7 @@ fn run_world(world: World, active_fault: Fault) {
       }
 
       // 4. Low-window flag update and sweep behind the pushes.
-      if update_low_window(&mut model, &low, &mut was_low, |sink| {
+      if update_low_window::<Threads, _>(&mut model, &low, &mut was_low, |sink| {
         let mut total = 0usize;
         for i in 0..world.streams {
           total += collect_credit(

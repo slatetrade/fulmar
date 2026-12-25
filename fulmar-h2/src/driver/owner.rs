@@ -448,13 +448,18 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
       if Ro::has_open_receivers(&self.ports) {
         self.hub.pulls.take(&mut self.pulled);
+        let mut finish_now = false;
         for key in self.pulled.drain(..) {
           if Ro::feed(&mut self.ports, key, now, &mut self.engine) {
             did_work = true;
           }
           if self.engine.stage() == Stage::Closed {
-            return Poll::Ready(self.finish());
+            finish_now = true;
+            break;
           }
+        }
+        if finish_now {
+          return Poll::Ready(self.finish());
         }
       }
 
