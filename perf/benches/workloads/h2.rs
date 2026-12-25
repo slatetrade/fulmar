@@ -233,20 +233,20 @@ impl Pair {
     pair.client.start().expect("client start");
     pair.server.start().expect("server start");
     for _ in 0..2 {
-      pair.to_server();
-      pair.to_client();
+      pair.feed_server();
+      pair.feed_client();
     }
     assert!(pair.client.peer_settings_received() && pair.server.peer_settings_received());
     pair
   }
 
   /// Carries what the client has to send to the server.
-  fn to_server(&mut self) -> usize {
+  fn feed_server(&mut self) -> usize {
     carry(&mut self.client, &mut self.server, &mut self.wire)
   }
 
   /// Carries what the server has to send to the client.
-  fn to_client(&mut self) -> usize {
+  fn feed_client(&mut self) -> usize {
     carry(&mut self.server, &mut self.client, &mut self.wire)
   }
 }
@@ -302,7 +302,7 @@ fn exchanges(pair: &mut Pair, body: &DataBuf, n: usize) -> usize {
   let mut read = 0usize;
   for _ in 0..n {
     let sid = pair.client.send_request(&GET, true).expect("request");
-    pair.to_server();
+    pair.feed_server();
     let head = [(":status", "200"), ("content-length", "64")];
     pair
       .server
@@ -313,12 +313,12 @@ fn exchanges(pair: &mut Pair, body: &DataBuf, n: usize) -> usize {
       .send_data_buf(sid, body.clone(), .., true)
       .expect("DATA");
     assert_eq!(sent, SMALL_BODY);
-    let got = pair.to_client();
+    let got = pair.feed_client();
     pair
       .client
       .release_data(sid, got as u32)
       .expect("release_data");
-    pair.to_server();
+    pair.feed_server();
     read += got;
   }
   read
@@ -407,7 +407,7 @@ pub(super) fn upload(n: usize, region: &mut Region<'_>) {
 
 fn upload_once(pair: &mut Pair, body: &mut Body, on_sent: &mut dyn FnMut(&[u8])) -> usize {
   let sid = pair.client.send_request(&POST, false).expect("request");
-  pair.to_server();
+  pair.feed_server();
   let read = transfer(
     &mut pair.client,
     &mut pair.server,
@@ -420,7 +420,7 @@ fn upload_once(pair: &mut Pair, body: &mut Body, on_sent: &mut dyn FnMut(&[u8]))
     .server
     .send_response(sid, &[(":status", "204")], true)
     .expect("response");
-  pair.to_client();
+  pair.feed_client();
   assert!(pair.client.stream(sid).is_none() && pair.server.stream(sid).is_none());
   read
 }
@@ -441,12 +441,12 @@ pub(super) fn download(n: usize, region: &mut Region<'_>) {
 
 fn download_once(pair: &mut Pair, body: &mut Body, on_sent: &mut dyn FnMut(&[u8])) -> usize {
   let sid = pair.client.send_request(&GET, true).expect("request");
-  pair.to_server();
+  pair.feed_server();
   pair
     .server
     .send_response(sid, &[(":status", "200")], false)
     .expect("response");
-  pair.to_client();
+  pair.feed_client();
   let read = transfer(
     &mut pair.server,
     &mut pair.client,
