@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `h2-proto` — streams in slots
+
+### Added
+
+- **`Connection::attach`** gives a stream a number of the caller's choice, such as the place where it keeps its own
+  state of the stream. Each item and event of the stream carries it (`attached`), and so does `StreamView`. Nobody
+  has to look a stream up by its identifier.
+- **`Error::NoMemory`**: there is no memory for what a call needs, and it has changed nothing. So far
+  `send_request` and `send_priority_update` answer it.
+
+### Changed
+
+- **The place of a stream is taken before its header block is touched.** A request of ours without one is
+  `Error::NoMemory` before the table of the encoder has moved. A request of the peer without one is decoded and
+  refused with `REFUSED_STREAM`.
+- A stream lies in a slot, and a sorted list of identifiers says in which. `slab` and `hashbrown` are no
+  dependencies any more.
+- `send_priority_update` answers `Error::MaxConcurrentStreams` at `Limits::max_local_streams` too. It looked at the
+  limit of the peer alone.
+- After a `GOAWAY` of the peer, `Event::StreamGoAway` comes in the order of the identifiers.
+
 ## `h2-proto` — memory that can be refused
 
 ### Changed

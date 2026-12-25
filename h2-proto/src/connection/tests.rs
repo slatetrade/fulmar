@@ -4865,3 +4865,230 @@ fn the_send_queue_never_goes_below_the_opening() {
   let (mut client, _server) = handshake_pair(limits, Limits::for_server(), 4096);
   client.send_ping(*b"WITHROOM").expect("ping");
 }
+
+#[test]
+fn a_request_without_a_slot_changes_nothing() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let headers = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+    ("x-indexed", "by the encoder"),
+  ];
+  client.core.streams = StreamStore::new(0);
+  assert_eq!(client.send_request(&headers, true), Err(Error::NoMemory));
+  assert_eq!(client.core.hpack_encoder.table_len(), 0);
+  assert!(client.poll_transmit().is_none());
+  assert_eq!(client.active_local_streams(), 0);
+  assert_eq!(client.last_local_stream_id(), StreamId::ZERO);
+
+  // With a slot the same request goes out, and the peer can read it.
+  client.core.streams = StreamStore::new(1);
+  let sid = client.send_request(&headers, true).expect("request");
+  assert_eq!(sid, StreamId::new(1).expect("1"));
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  assert_eq!(cap.headers.len(), 1);
+  assert_eq!(cap.headers[0].fields.len(), headers.len());
+}
+
+#[test]
+fn a_priority_without_a_place_changes_nothing() {
+  let (mut client, _server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let idle = StreamId::new(1).expect("1");
+  client.core.prioritized_idle = PrioritizedIdleSet::new(0);
+  assert_eq!(
+    client.send_priority_update(idle, Priority::default()),
+    Err(Error::NoMemory)
+  );
+  assert!(client.poll_transmit().is_none());
+  assert_eq!(client.core.prioritized_idle.len_u32(), 0);
+}
+
+#[test]
+fn a_request_of_the_peer_without_a_slot_is_decoded_and_refused() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  server.core.streams = StreamStore::new(1);
+  let request = |path| {
+    [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "example.com"),
+      (":path", path),
+    ]
+  };
+  let first = client.send_request(&request("/1"), true).expect("first");
+  let second = client.send_request(&request("/2"), true).expect("second");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  assert_eq!(cap.headers.len(), 1);
+  assert_eq!(cap.headers[0].stream_id, first);
+  let refused = StreamErrorEvent::new(second, H2Error::RefusedStream);
+  let mut events = Vec::new();
+  while let Some(event) = server.poll_event() {
+    events.push(event);
+  }
+  assert!(events.contains(&Event::StreamError(refused)), "{events:?}");
+  assert_eq!(server.active_peer_streams(), 1);
+
+  // The slot is free again, and the table has the path of the refused request.
+  server
+    .send_response(first, &[(":status", "204")], true)
+    .expect("response");
+  let third = client.send_request(&request("/2"), true).expect("third");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  assert_eq!(cap.headers.len(), 1);
+  assert_eq!(cap.headers[0].stream_id, third);
+  assert!(
+    cap.headers[0]
+      .fields
+      .iter()
+      .any(|(name, value)| name == b":path" && value == b"/2")
+  );
+}
+
+/// The numbers that come with the items of `wire`, by kind, and with the events
+/// behind them.
+fn numbers<Ro: Role>(
+  conn: &mut Connection<Ro>,
+  wire: &[u8],
+) -> (Vec<(&'static str, Option<u32>)>, Vec<Event>) {
+  let mut items = Vec::new();
+  let taken = conn
+    .handle_bytes(wire, |item| match item {
+      InboundItem::HeaderField(item) => items.push(("field", item.attached())),
+      InboundItem::HeadersComplete(item) => items.push(("head", item.attached())),
+      InboundItem::HeadersRejected(item) => items.push(("rejected", item.attached())),
+      InboundItem::Data(item) => items.push(("data", item.attached())),
+      InboundItem::HeadersTooLarge(_) | InboundItem::GoAway(_) => {}
+    })
+    .expect("handle_bytes");
+  assert_eq!(taken, wire.len());
+  items.dedup();
+  let mut events = Vec::new();
+  while let Some(event) = conn.poll_event() {
+    events.push(event);
+  }
+  (items, events)
+}
+
+#[test]
+fn a_number_comes_back_with_each_item_and_event_of_its_stream() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  while client.poll_event().is_some() {}
+  while server.poll_event().is_some() {}
+  let sid = client.send_request(&POST_REQ, false).expect("request");
+  client.attach(sid, 7).expect("attach");
+  assert_eq!(client.stream(sid).and_then(|s| s.attached()), Some(7));
+
+  // The stream is new to the server, and so has no number yet.
+  let (items, _) = numbers(&mut server, &drain_tx(&mut client, usize::MAX));
+  assert_eq!(items, [("field", None), ("head", None)]);
+  server.attach(sid, 1).expect("attach");
+  server.attach(sid, 0).expect("another number");
+
+  client.send_data(sid, b"body", false).expect("data");
+  client
+    .send_priority_update(sid, Priority::default())
+    .expect("priority");
+  let (items, events) = numbers(&mut server, &drain_tx(&mut client, usize::MAX));
+  assert_eq!(items, [("data", Some(0))]);
+  assert_eq!(
+    events,
+    [Event::PriorityUpdate(
+      PriorityUpdateEvent::new(sid, Priority::default()).with_attached(Some(0))
+    )]
+  );
+
+  server.grant_connection_window(5).expect("connection");
+  server.grant_stream_window(sid, 5).expect("stream");
+  server
+    .send_response(sid, &[(":status", "200")], false)
+    .expect("response");
+  server.send_data(sid, b"answer", false).expect("data");
+  let (items, events) = numbers(&mut client, &drain_tx(&mut server, usize::MAX));
+  assert_eq!(
+    items,
+    [("field", Some(7)), ("head", Some(7)), ("data", Some(7))]
+  );
+  assert_eq!(
+    events,
+    [
+      Event::WindowUpdate(WindowUpdateEvent::new(StreamId::ZERO, 5)),
+      Event::WindowUpdate(WindowUpdateEvent::new(sid, 5).with_attached(Some(7))),
+    ]
+  );
+
+  // Trailers with an uppercase name end the stream on the server, and the reset
+  // ends it on the client.
+  let mut frame = [0u8; 64];
+  let block = [0x00, 0x01, b'A', 0x01, b'b'];
+  let n = encode_headers(sid, &block, true, true, None, &mut frame).expect("trailers");
+  let (items, events) = numbers(&mut server, &frame[..n]);
+  assert_eq!(items, [("field", Some(0)), ("rejected", Some(0))]);
+  let error = StreamErrorEvent::new(sid, H2Error::ProtocolError);
+  assert_eq!(events, [Event::StreamError(error.with_attached(Some(0)))]);
+  let (_, events) = numbers(&mut client, &drain_tx(&mut server, usize::MAX));
+  let reset = RstStreamEvent::new(sid, H2Error::ProtocolError);
+  assert_eq!(events, [Event::RstStream(reset.with_attached(Some(7)))]);
+
+  assert_eq!(client.attach(sid, 8), Err(Error::Closed));
+  let idle = StreamId::new(3).expect("3");
+  assert!(matches!(
+    client.attach(idle, 8),
+    Err(Error::InvalidState(_))
+  ));
+
+  // A stream that the server has never seen, and that its GOAWAY ends.
+  let unseen = client.send_request(&POST_REQ, false).expect("request");
+  client.attach(unseen, 9).expect("attach");
+  server.go_away(H2Error::NoError, b"").expect("goaway");
+  let (_, events) = numbers(&mut client, &drain_tx(&mut server, usize::MAX));
+  let ended = StreamGoAwayEvent::new(unseen, H2Error::NoError);
+  assert!(
+    events.contains(&Event::StreamGoAway(ended.with_attached(Some(9)))),
+    "{events:?}"
+  );
+}
+
+#[test]
+fn the_streams_with_a_priority_stay_sorted() {
+  let id = |n| StreamId::new(n).expect("id");
+  let mut set = PrioritizedIdleSet::new(6);
+  for n in [9, 3, 21, 1, 15] {
+    assert!(set.has_place());
+    set.insert_new(id(n));
+  }
+  assert_eq!(set.as_slice(), [1, 3, 9, 15, 21]);
+  assert_eq!(set.len_u32(), 5);
+  assert!(set.contains(id(15)) && !set.contains(id(13)));
+  assert_eq!(set.count_above(id(9)), 2);
+  assert_eq!(set.count_above(id(10)), 2);
+  // Of 9, 15 and 21 the first leaves two behind it that count.
+  assert_eq!(set.smallest_openable(id(5), 0, 3), Some(id(9)));
+  assert_eq!(set.smallest_openable(id(5), 0, 2), Some(id(15)));
+  assert_eq!(set.smallest_openable(id(5), 2, 2), None);
+  set.retire_up_to(id(3));
+  assert_eq!(set.as_slice(), [9, 15, 21]);
+  set.retire_above(id(15));
+  assert_eq!(set.as_slice(), [9, 15]);
+  assert_eq!(
+    set.track_if_within(id(9), 0, 0, 2, 2),
+    PriorityTrackResult::AlreadyTracked
+  );
+  assert_eq!(
+    set.track_if_within(id(11), 0, 0, 2, 9),
+    PriorityTrackResult::OverConfiguredLimit
+  );
+  assert_eq!(
+    set.track_if_within(id(11), 0, 0, 9, 2),
+    PriorityTrackResult::OverAckedLimit
+  );
+  assert_eq!(
+    set.track_if_within(id(11), 0, 0, 9, 9),
+    PriorityTrackResult::Inserted
+  );
+  assert_eq!(set.as_slice(), [9, 11, 15]);
+}
