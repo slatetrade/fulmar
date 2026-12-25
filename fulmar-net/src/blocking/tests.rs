@@ -366,8 +366,7 @@ fn custom_resolver_is_refused() {
   }
 
   let err = Dialer::new(DialOptions::new().with_resolver(Arc::new(DummyResolver)))
-    .err()
-    .expect("custom resolver must be refused");
+    .expect_err("custom resolver must be refused");
   assert_eq!(err.option(), "resolver");
 }
 

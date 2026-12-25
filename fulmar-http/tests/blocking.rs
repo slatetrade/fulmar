@@ -495,8 +495,13 @@ fn both_clients_say_the_same() {
       .unwrap()
       .with_limits(Limits::client());
     #[cfg(feature = "decompress")]
-    let opts = opts.with_decompress(true);
-    opts
+    {
+      opts.with_decompress(true)
+    }
+    #[cfg(not(feature = "decompress"))]
+    {
+      opts
+    }
   };
 
   let (addr_async, rec_async, stop_async, srv_async) = spawn_recording_server();
@@ -685,7 +690,7 @@ fn both_clients_say_the_same() {
 
       let (addr_b, h_b) = run_cut_server();
       let block_c = Client::new(plain_options()).unwrap();
-      let res_b: Result<Vec<u8>, (ErrorKind, RetryClass)> = (|| {
+      let res_b: Result<Vec<u8>, (ErrorKind, RetryClass)> = {
         if reused {
           let w = block_c
             .send_request(Request::get(&format!("http://{addr_b}/w")).unwrap())
@@ -703,7 +708,7 @@ fn both_clients_say_the_same() {
             .map_err(|e| (e.kind(), e.retry_class())),
           Err(e) => Err((e.kind(), e.retry_class())),
         }
-      })();
+      };
       drop(block_c);
       h_b.join().unwrap();
 
@@ -1793,8 +1798,7 @@ fn what_a_channel_is_here() {
   let opt_err = Client::new(
     ClientOptions::new().with_dial(DialOptions::new().with_resolver(Arc::new(UnusedResolver))),
   )
-  .err()
-  .expect("custom async resolver must be refused");
+  .expect_err("custom async resolver must be refused");
   assert_eq!(opt_err.option(), "resolver");
 
   let client = Client::new(plain_options()).unwrap();

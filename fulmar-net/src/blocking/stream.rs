@@ -476,7 +476,7 @@ impl NetStream {
     if let Some(layer) = &mut self.tls {
       layer.close();
       if self.tcp.set_nonblocking(true).is_ok() {
-        let mut guard = NonblockingGuard(&mut self.tcp);
+        let guard = NonblockingGuard(&mut self.tcp);
         while !layer.unsent().is_empty() {
           match guard.0.write(layer.unsent()) {
             Ok(0) => break,
@@ -601,7 +601,7 @@ fn socket_read(
     let nonblocking = prepare_read_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let mut guard = NonblockingGuard(&mut *tcp);
+      let guard = NonblockingGuard(&mut *tcp);
       guard.0.read(dst)
     } else {
       tcp.read(dst)
@@ -633,7 +633,7 @@ fn socket_write(
     let nonblocking = prepare_write_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let mut guard = NonblockingGuard(&mut *tcp);
+      let guard = NonblockingGuard(&mut *tcp);
       write_slices(guard.0, bufs)
     } else {
       write_slices(tcp, bufs)
@@ -664,7 +664,7 @@ fn socket_flush(
     let nonblocking = prepare_write_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let mut guard = NonblockingGuard(&mut *tcp);
+      let guard = NonblockingGuard(&mut *tcp);
       guard.0.flush()
     } else {
       tcp.flush()
