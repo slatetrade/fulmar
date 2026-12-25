@@ -38,7 +38,8 @@ pub enum RecordIoError {
   /// A server's configuration allows early data, which rustls would drop without
   /// a word.
   EarlyDataEnabled,
-  /// The system has no trust anchor that can be read.
+  /// There is no trust anchor that can be read, neither in the system's store nor
+  /// where the environment says.
   NoRoots,
 }
 
@@ -73,7 +74,7 @@ impl fmt::Display for RecordIoError {
         alpn.index, alpn.len
       ),
       Self::EarlyDataEnabled => f.write_str("the server's configuration allows early data"),
-      Self::NoRoots => f.write_str("the system has no trust anchor that can be read"),
+      Self::NoRoots => f.write_str("there is no trust anchor that can be read"),
     }
   }
 }

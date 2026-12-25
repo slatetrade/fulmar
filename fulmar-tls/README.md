@@ -27,8 +27,8 @@ record.
 
 - `default_client_config` is for a client that has no wishes of its own: Mozilla's roots, TLS 1.2 and
   1.3, and one session store for the process.
-- `platform_client_config` trusts the anchors of the system instead, or those that `SSL_CERT_FILE` and
-  `SSL_CERT_DIR` name, if one of them is set.
+- `platform_client_config` trusts the anchors of the system instead, or those in the file
+  `SSL_CERT_FILE` and in the directories of `SSL_CERT_DIR`, if the environment names any.
 - `server_config_builder` begins the configuration of a server. A server with many new connections
   should set a `ticketer`, which needs no store. One ticketer for each configuration, unless two of
   them have the same verifier and the same certificates.
@@ -55,8 +55,8 @@ is on a resumed session, and three things follow from that and from rustls:
 | Feature | What it adds |
 |---|---|
 | `std` (default), `alloc` | `RecordIo` and `VecRx`. Without either, there are only the types of the receive side, the errors and the constants |
-| `rustls` | TLS, with a configuration that the caller builds, and the re-export of `rustls` |
-| `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported, and with `std` the default configurations. aws-lc-rs wins if both are on |
+| `rustls` | TLS, with a configuration that the caller builds, and the re-export of `rustls`. With `std` also `SystemClock`, `quic_client_config` and `quic_server_config` |
+| `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported, `default_provider`, and with `std` the default configurations. aws-lc-rs wins if both are on |
 | `platform-roots` | `platform_client_config`, with `std` and a provider |
 | `tracing` | the diagnostics of rustls |
 | `test-harness` | tests for crates that write their own receive window. No part of what the API promises |

@@ -425,13 +425,20 @@ fn visit(
 /// On a resumed session the verifier does not run again, and the identity is that
 /// of the first handshake. Under TLS 1.3 every handshake makes new sessions with a
 /// new life, so this goes on for far longer than the 24 hours of a store. Under
-/// TLS 1.2 a session in a store is not made anew, and ends.
+/// TLS 1.2 only a ticketer makes a session anew. Without one it is in the store,
+/// and ends.
 #[test]
 fn a_resumed_session_has_the_identity_of_its_first_handshake() {
-  for (suite, provider) in common::suites() {
+  let suites = common::suites().into_iter();
+  for ((suite, provider), has_ticketer) in
+    suites.flat_map(|suite| [(suite.clone(), false), (suite, true)])
+  {
     let clock = Clock::new();
     let verifier = Arc::new(Verifier::default());
-    let server = asking(&provider, &clock, &verifier);
+    let mut server = asking(&provider, &clock, &verifier);
+    if has_ticketer {
+      server.ticketer = Some(provider.ticketer_factory.ticketer().unwrap());
+    }
     let client = remembering(&provider);
     let (kind, first) = visit(&server, &client);
     assert_eq!(kind, HandshakeKind::Full);
@@ -440,7 +447,7 @@ fn a_resumed_session_has_the_identity_of_its_first_handshake() {
     for visits in 1..=5 {
       clock.pass(20);
       let (kind, identity) = visit(&server, &client);
-      let expected = if is_tls13(suite) || visits % 2 == 1 {
+      let expected = if is_tls13(suite) || has_ticketer || visits % 2 == 1 {
         HandshakeKind::Resumed
       } else {
         full += 1;

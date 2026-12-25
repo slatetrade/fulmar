@@ -132,7 +132,8 @@ impl RecordIo {
   /// shares `session_storage` or `ticketer` with this one, and checks only that
   /// the session has an identity where one is demanded. So **configurations with
   /// different verifiers, or with different certificates, never share a store or
-  /// a ticketer.**
+  /// a ticketer.** `ServerConfig::clone` shares both. A clone that gets another
+  /// verifier or another certificate gets a store and a ticketer of its own too.
   ///
   /// **The verifier does not run again when a session is resumed.** The identity
   /// is that of the first handshake. A resumed handshake makes new sessions with
@@ -140,8 +141,9 @@ impl RecordIo {
   /// revoked since the first handshake gets in for as long as its client comes
   /// back before its newest session ends (24 hours in a store), until the
   /// certificate itself expires. With a verifier that gives the identity no
-  /// `expiry`, it gets in without end. Only a session of TLS 1.2 in a store is
-  /// not made anew, and ends 24 hours after its first handshake.
+  /// `expiry`, it gets in without end. Only a session of TLS 1.2 is not made anew
+  /// if the configuration has no `ticketer`, and ends 24 hours after its first
+  /// handshake.
   ///
   /// If you cannot accept that, do one of two things:
   ///
@@ -255,10 +257,14 @@ impl RecordIo {
   ///
   /// # Errors
   ///
-  /// `Tls`. A call before the handshake is complete, or after
+  /// `Tls`. A call before [`Established`](RxEvent::Established), or after
   /// `send_close_notify`, is refused and changes nothing. So is one after rustls
-  /// ended the receive side, and one whose records no `Vec` could hold. Every
-  /// other failure ends the sending side, and repeats in later calls. What the
+  /// ended the receive side, and one whose records no `Vec` could hold. A server
+  /// whose configuration has `send_half_rtt_data` is the exception: rustls lets it
+  /// seal after its first flight already, when the client has not proven yet who it
+  /// is.
+  ///
+  /// Every other failure ends the sending side, and repeats in later calls. What the
   /// failed record left in `out` is removed and wiped. So `out` holds only
   /// records that are sealed, if the crypto provider keeps the rule that
   /// `RecordIo::client` sets for one of your own.
