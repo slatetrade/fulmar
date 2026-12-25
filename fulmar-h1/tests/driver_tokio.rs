@@ -311,7 +311,7 @@ impl AsyncWrite for ArmableEnd {
   }
 }
 
-/// 1. 1,000 exchanges with cuts, delays, counted/chunked/close-delimited/bodiless,
+/// 1,000 exchanges with cuts, delays, counted/chunked/close-delimited/bodiless,
 /// trailers both ways, and sizes 0 to 200 KB, staying on one connection as long as it lives.
 #[tokio::test(start_paused = true)]
 async fn a_thousand_exchanges() {
@@ -505,7 +505,7 @@ async fn a_thousand_exchanges() {
   );
 }
 
-/// 2. Sweeps every byte position across all 8 failure rows for both first and
+/// Sweeps every byte position across all 8 failure rows for both first and
 /// second exchanges.
 #[tokio::test(start_paused = true)]
 async fn the_link_dies_at_every_byte() {
@@ -852,7 +852,7 @@ async fn the_link_dies_at_every_byte() {
   }
 }
 
-/// 3. From the instant `write` or `total` expires, the stream returns `Pending`
+/// From the instant `write` or `total` expires, the stream returns `Pending`
 /// once more and then accepts all bytes; the driver must send nothing more, or
 /// classify the error as `Unknown`.
 #[tokio::test(start_paused = true)]
@@ -947,7 +947,7 @@ async fn nothing_goes_out_after_the_verdict() {
   }
 }
 
-/// 4. Drops the request future and then the response body at every `Pending`:
+/// Drops the request future and then the response body at every `Pending`:
 /// each time the connection is either parked and reusable for another exchange,
 /// or closed — never a third state.
 #[tokio::test(start_paused = true)]
@@ -1077,7 +1077,7 @@ async fn a_drop_at_every_pending() {
   }
 }
 
-/// 5. A request already given to the engine and dropped before a byte was
+/// A request already given to the engine and dropped before a byte was
 /// written closes the connection rather than parking it.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_the_engine_has_never_comes_back() {
@@ -1100,7 +1100,7 @@ async fn a_request_that_the_engine_has_never_comes_back() {
   assert_eq!(rec.dropped_unparked(), 1);
 }
 
-/// 6. Dropping a connection closes it cleanly so the peer sees EOF behind
+/// Dropping a connection closes it cleanly so the peer sees EOF behind
 /// whatever was written.
 #[tokio::test(start_paused = true)]
 async fn drop_is_a_close() {
@@ -1124,7 +1124,7 @@ async fn drop_is_a_close() {
   assert!(seen.ends_with(b"hello-peer"));
 }
 
-/// 7. Server answers 413 with `connection: close` after 1 MiB of an 8 MiB
+/// Server answers 413 with `connection: close` after 1 MiB of an 8 MiB
 /// upload, and `with_close` ends the link behind the answer: client gets the
 /// full 413 response.
 #[tokio::test(start_paused = true)]
@@ -1172,7 +1172,7 @@ async fn an_answer_behind_a_failed_write() {
   }
 }
 
-/// 8. 8 MiB up while 8 MiB come down with a 4 KiB link buffer: no deadlock and
+/// 8 MiB up while 8 MiB come down with a 4 KiB link buffer: no deadlock and
 /// never more than 64 KiB + one piece queued in `output`.
 #[tokio::test(start_paused = true)]
 async fn both_ways_at_once() {
@@ -1270,7 +1270,7 @@ async fn both_ways_at_once() {
   );
 }
 
-/// 9. Property test: `data`, `read` into 1..=300_000 bytes, `collect`, and
+/// Property test: `data`, `read` into 1..=300_000 bytes, `collect`, and
 /// mixtures across every framing with chunks of 1..=150_000 bytes yield the
 /// exact bytes.
 #[test]
@@ -1457,7 +1457,7 @@ fn every_way_of_reading() {
     .expect("every_way_of_reading proptest failed");
 }
 
-/// 10. Verifies via `Trace::read_into()` that `collect` and `read` of a 500 KB
+/// Verifies via `Trace::read_into()` that `collect` and `read` of a 500 KB
 /// counted body and a 1 MiB single chunk read directly into caller memory for
 /// all bytes beyond what arrived in the initial head read.
 #[tokio::test(start_paused = true)]
@@ -1609,7 +1609,7 @@ async fn reads_go_into_the_callers_memory() {
   }
 }
 
-/// 11. A whole 200 already in the link, or already buffered in the receive
+/// A whole 200 already in the link, or already buffered in the receive
 /// window, before the request fails with `Closed`, `Unprocessed`, returns the
 /// request, and writes nothing.
 #[tokio::test(start_paused = true)]
@@ -1664,7 +1664,7 @@ async fn an_answer_that_came_first_is_no_answer() {
   }
 }
 
-/// 12. HEAD with `content-length`, 204, 304, and `content-length: 0` all park
+/// HEAD with `content-length`, 204, 304, and `content-length: 0` all park
 /// the connection before the `Response` is even returned.
 #[tokio::test(start_paused = true)]
 async fn an_answer_without_a_body_parks_at_once() {
@@ -1706,7 +1706,7 @@ async fn an_answer_without_a_body_parks_at_once() {
   }
 }
 
-/// 13. Tests every parking precondition independently with a counting
+/// Tests every parking precondition independently with a counting
 /// `Parking`, plus `abandon` within and beyond `max_drain_bytes`.
 #[tokio::test(start_paused = true)]
 async fn parked_once_or_never() {
@@ -1950,7 +1950,7 @@ async fn parked_once_or_never() {
   }
 }
 
-/// 14. Tests default client timeouts: ResponseHead, Expect continue_wait, Body,
+/// Tests default client timeouts: ResponseHead, Expect continue_wait, Body,
 /// idle reader with no body clock, and Total across stall, silence, and half body.
 #[tokio::test(start_paused = true)]
 async fn the_clocks() {
@@ -2125,7 +2125,7 @@ async fn the_clocks() {
   }
 }
 
-/// 15. Per-request overrides (`with_limit_for`, `with_max_body`) apply to that
+/// Per-request overrides (`with_limit_for`, `with_max_body`) apply to that
 /// exchange only and revert to the connection's defaults on the next request.
 #[tokio::test(start_paused = true)]
 async fn limits_of_one_request() {
@@ -2212,7 +2212,7 @@ async fn limits_of_one_request() {
   }
 }
 
-/// 16. Nobody reads the response body: peer writes stop after the link's 64 KiB
+/// Nobody reads the response body: peer writes stop after the link's 64 KiB
 /// buffer plus one receive window.
 #[tokio::test(start_paused = true)]
 async fn slow_readers_stop_the_peer() {
@@ -2253,7 +2253,7 @@ async fn slow_readers_stop_the_peer() {
   let _ = server.await;
 }
 
-/// 17. Each of the four reserved fields injected via `fields_mut` (lowercase
+/// Each of the four reserved fields injected via `fields_mut` (lowercase
 /// and uppercase) fails with `InvalidMessage`, returns the request, writes
 /// nothing, and parks the connection.
 #[tokio::test(start_paused = true)]
@@ -2310,7 +2310,7 @@ async fn reserved_lines_are_found() {
   let _ = server.await;
 }
 
-/// 18. Verifies wire bytes `sent()` byte-for-byte against the request and
+/// Verifies wire bytes `sent()` byte-for-byte against the request and
 /// confirms a 1,000-byte POST leaves in a single `poll_write`.
 #[tokio::test(start_paused = true)]
 async fn what_goes_out_is_what_was_given() {
@@ -2348,7 +2348,7 @@ async fn what_goes_out_is_what_was_given() {
   let _ = server.await;
 }
 
-/// 19. A custom `BodySource` hears `complete` or `abandon` — exactly one of the
+/// A custom `BodySource` hears `complete` or `abandon` — exactly one of the
 /// two, exactly once — on every exit path.
 #[tokio::test(start_paused = true)]
 async fn the_body_is_told_how_it_ended() {
@@ -2516,7 +2516,7 @@ async fn the_body_is_told_how_it_ended() {
   }
 }
 
-/// 20. A source that announces 100 bytes and yields 99 or 101 fails with
+/// A source that announces 100 bytes and yields 99 or 101 fails with
 /// `InvalidMessage` carrying `h1_proto::Error`, classified by exposed bytes,
 /// and the server never sees a complete body of the wrong length.
 #[tokio::test(start_paused = true)]
@@ -2660,7 +2660,7 @@ async fn a_body_keeps_its_length() {
   }
 }
 
-/// 21. Verifies request recovery in `SendError`: known body, unasked source,
+/// Verifies request recovery in `SendError`: known body, unasked source,
 /// `Pending`-only source all come back with method, URI, fields + sensitive
 /// marks, body, trailers, and options intact; a source that yielded a piece
 /// does not come back.
@@ -2808,7 +2808,7 @@ async fn the_request_comes_back() {
   }
 }
 
-/// 22. Over a request, its body, `poll_spoiled`, and a second request — each
+/// Over a request, its body, `poll_spoiled`, and a second request — each
 /// polled on separate tasks — the socket only ever sees one waker (`will_wake`).
 #[tokio::test(start_paused = true)]
 async fn one_waker_for_the_socket() {
@@ -2939,19 +2939,19 @@ async fn one_waker_for_the_socket() {
   let _ = server.await;
 }
 
-/// 23. Loopback `poll_spoiled` under tokio.
+/// Loopback `poll_spoiled` under tokio.
 #[tokio::test]
 async fn spoiled() {
   common::run_spoiled::<TokioNet>().await;
 }
 
-/// 24. Loopback `upgrade` under tokio.
+/// Loopback `upgrade` under tokio.
 #[tokio::test]
 async fn upgrade_switches_or_not() {
   common::run_upgrade_switches_or_not::<TokioNet>().await;
 }
 
-/// 25. `ClientConnection::send_request` waits for the previous response body
+/// `ClientConnection::send_request` waits for the previous response body
 /// when it is read to the end, dropped, or broken.
 #[tokio::test(start_paused = true)]
 async fn a_connection_waits_for_its_last_body() {
@@ -3090,7 +3090,7 @@ async fn a_connection_waits_for_its_last_body() {
   }
 }
 
-/// 26. Loopback response body and connection dropped on a plain thread and
+/// Loopback response body and connection dropped on a plain thread and
 /// after their tokio runtime has shut down: neither panics.
 #[test]
 fn dropped_without_a_runtime() {
@@ -3145,13 +3145,13 @@ fn dropped_without_a_runtime() {
   }
 }
 
-/// 27. Hyper interoperability under tokio.
+/// Hyper interoperability under tokio.
 #[tokio::test]
 async fn against_hyper() {
   common::run_against_hyper::<TokioNet>().await;
 }
 
-/// 28. Compile-time `Send`/`Duplex` checks and pointer-size guarantee for
+/// Compile-time `Send`/`Duplex` checks and pointer-size guarantee for
 /// `H1Connection`.
 #[test]
 fn the_types() {
@@ -3186,14 +3186,12 @@ fn the_types() {
     assert_send_val(&f1);
     let f2 = client_up.upgrade(req2);
     assert_send_val(&f2);
-    let _ = (f1, f2);
     let _ = Limits::client();
     let _ = Timeouts::client();
   }
   fn check_h1_future(h1: H1Connection<TokioNet, CountingHome>, home: CountingHome, req: Request) {
     let f = h1.send_request(home, req, None);
     assert_send_val(&f);
-    let _ = f;
   }
   let _ = check_client_futures as fn(_, _, _, _);
   let _ = check_h1_future as fn(_, _, _);
