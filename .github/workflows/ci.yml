@@ -296,7 +296,12 @@ jobs:
       # and tracing. `tls` and `default` are aliases, and the other three only
       # serve tests. The tests that play a TLS peer want the harness and a
       # provider: they run with each provider alone here, and with both in `test`.
-      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default,test-harness,test-no-panic,test-no-panic-lie
+      # `platform-roots` adds one function where `std` and a provider are, and
+      # nothing elsewhere, so it has rows of its own and does not double this one.
+      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default,platform-roots,test-harness,test-no-panic,test-no-panic-lie
+      - run: cargo test -p fulmar-tls --features platform-roots,tls-ring
+      - run: cargo check -p fulmar-tls --no-default-features --features platform-roots
+      - run: cargo check -p fulmar-tls --no-default-features --features platform-roots,alloc,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-aws-lc-rs
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it

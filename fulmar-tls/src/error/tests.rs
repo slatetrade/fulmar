@@ -39,6 +39,11 @@ fn every_refusal_has_a_text() {
       "ALPN id 2 of 256 bytes cannot be offered",
       "InvalidAlpn { index: 2, len: 256 }",
     ),
+    (
+      RecordIoError::NoRoots,
+      "the system has no trust anchor that can be read",
+      "NoRoots",
+    ),
   ];
   for (error, display, debug) in cases {
     assert_eq!(format!("{error}"), display);
