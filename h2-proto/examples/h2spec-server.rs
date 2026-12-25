@@ -151,9 +151,10 @@ fn handle_client(mut stream: TcpStream) {
       }
     };
 
-    if consumed > 0 {
-      in_buf.drain(..consumed);
-    }
+    // It stops in front of a frame until the events are taken, which is done
+    // below, before the next read.
+    in_buf.drain(..consumed);
+    let stopped = !in_buf.is_empty();
 
     if !released_data.is_empty() {
       for (sid, len) in released_data {
@@ -229,6 +230,9 @@ fn handle_client(mut stream: TcpStream) {
       return;
     }
 
+    if stopped {
+      continue;
+    }
     match stream.read(&mut tmp) {
       Ok(0) => return,
       Ok(n) => in_buf.extend_from_slice(&tmp[..n]),

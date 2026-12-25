@@ -25,10 +25,11 @@
 //!   [`Event::WindowUpdate`] (for stream `0` or the blocked stream) **or**
 //!   [`Event::PeerSettings`] when the peer raises
 //!   `SETTINGS_INITIAL_WINDOW_SIZE`.
-//! - **Drain [`Connection::poll_event`] continuously:** the event queue grows
-//!   until drained. Taking [`Event::RstStream`] or [`Event::StreamError`] frees
-//!   that stream's concurrency slot and returns any unread bytes on it to the
-//!   connection receive window.
+//! - **Drain [`Connection::poll_event`] continuously:** the connection takes no
+//!   further frame while [`Limits::max_events`] of them wait. Taking
+//!   [`Event::RstStream`] or [`Event::StreamError`] frees that stream's
+//!   concurrency slot and returns any unread bytes on it to the connection
+//!   receive window.
 //! - **[`Connection::handle_bytes`] may take less than it was given:** take the
 //!   events, and call again with the rest. Never drop the rest.
 //! - **[`Error::WouldBlock`] from a call that sends** means that nothing was
@@ -392,33 +393,44 @@ struct QueuedEvent {
   reset_release: Option<PendingResetRelease>,
 }
 
+/// The events that wait for the driver. Every place is asked for before the frame
+/// is taken that may need it, so none is ever dropped.
 #[derive(Debug)]
 struct EventQueue {
   queued: std::collections::VecDeque<QueuedEvent>,
+  most: usize,
   terminal_error: Option<ConnErrorEvent>,
 }
 
 impl EventQueue {
   #[inline]
-  const fn new() -> Self {
+  const fn new(most: usize) -> Self {
     Self {
       queued: std::collections::VecDeque::new(),
+      most,
       terminal_error: None,
     }
   }
 
+  /// Makes sure that `places` more events can be pushed.
+  fn has_places(&mut self, places: usize) -> bool {
+    places == 0
+      || (places <= self.most.saturating_sub(self.queued.len())
+        && self.queued.try_reserve(places).is_ok())
+  }
+
   fn push(&mut self, event: Event) {
-    let _ = self.push_queued(QueuedEvent {
+    self.queued.push_back(QueuedEvent {
       event,
       reset_release: None,
     });
   }
 
-  fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) -> bool {
-    self.push_queued(QueuedEvent {
+  fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) {
+    self.queued.push_back(QueuedEvent {
       event,
       reset_release: Some(release),
-    })
+    });
   }
 
   /// Records the terminal [`ConnErrorEvent`] in its own dedicated slot, so that
@@ -428,15 +440,6 @@ impl EventQueue {
     if self.terminal_error.is_none() {
       self.terminal_error = Some(err);
     }
-  }
-
-  /// Appends `ev`, returning `false` if the queue could not grow.
-  fn push_queued(&mut self, ev: QueuedEvent) -> bool {
-    if self.queued.try_reserve(1).is_ok() {
-      self.queued.push_back(ev);
-      return true;
-    }
-    false
   }
 
   fn pop_queued(&mut self) -> Option<QueuedEvent> {
@@ -771,26 +774,32 @@ impl ClosedHistory {
 /// `begin_graceful_shutdown` never confuses an earlier `send_ping` ACK with
 /// phase-1 completion and never suffers false overflow matches.
 #[derive(Debug)]
-struct PendingLocalPings(std::vec::Vec<[u8; PING_PAYLOAD_LEN]>);
+struct PendingLocalPings {
+  sent: std::vec::Vec<[u8; PING_PAYLOAD_LEN]>,
+  most: usize,
+}
 
 impl PendingLocalPings {
   #[inline]
-  const fn new() -> Self {
-    Self(std::vec::Vec::new())
+  const fn new(most: usize) -> Self {
+    Self {
+      sent: std::vec::Vec::new(),
+      most,
+    }
   }
 
-  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
-    let Self(sent) = self;
-    if sent.try_reserve(1).is_err() {
-      return Err(Error::WouldBlock);
-    }
-    sent.push(opaque);
-    Ok(())
+  /// Makes sure that one more can be recorded.
+  fn has_place(&mut self) -> bool {
+    self.sent.len() < self.most && self.sent.try_reserve(1).is_ok()
+  }
+
+  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
+    self.sent.push(opaque);
   }
 
   fn count_matching(&self, opaque: [u8; PING_PAYLOAD_LEN]) -> u32 {
     let mut count = 0u32;
-    for &item in &self.0 {
+    for &item in &self.sent {
       if item == opaque {
         count = count.saturating_add(1);
       }
@@ -799,9 +808,8 @@ impl PendingLocalPings {
   }
 
   fn acknowledge(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    let Self(sent) = self;
-    if let Some(pos) = sent.iter().position(|&item| item == opaque) {
-      let _ = sent.swap_remove(pos);
+    if let Some(pos) = self.sent.iter().position(|&item| item == opaque) {
+      let _ = self.sent.swap_remove(pos);
     }
   }
 }
@@ -823,8 +831,13 @@ impl PendingSettingsQueue {
     }
   }
 
+  #[inline]
+  const fn has_place(&self) -> bool {
+    self.len < PENDING_SETTINGS_CAP
+  }
+
   fn push(&mut self, settings: Settings) -> Result<(), Error> {
-    if self.len >= PENDING_SETTINGS_CAP {
+    if !self.has_place() {
       return Err(Error::WouldBlock);
     }
     let sum = self.head.saturating_add(self.len);
@@ -853,22 +866,6 @@ impl PendingSettingsQueue {
     };
     self.len = self.len.saturating_sub(1);
     Some(val)
-  }
-
-  fn pop_back(&mut self) {
-    if self.len == 0 {
-      return;
-    }
-    self.len = self.len.saturating_sub(1);
-    let sum = self.head.saturating_add(self.len);
-    let idx = if sum >= PENDING_SETTINGS_CAP {
-      sum.saturating_sub(PENDING_SETTINGS_CAP)
-    } else {
-      sum
-    };
-    if let Some(slot) = self.entries.get_mut(idx) {
-      *slot = None;
-    }
   }
 
   fn latest(&self, active: Settings) -> Settings {
@@ -1042,7 +1039,7 @@ impl<Ro: Role> Connection<Ro> {
         shutdown: ShutdownState::Active,
         local_goaway_last_id: None,
         peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::new(),
+        pending_local_pings: PendingLocalPings::new(limits.max_pending_pings()),
         active_local_settings: Settings::new(),
         pending_local_settings: PendingSettingsQueue::new(),
         peer_settings: Settings::new(),
@@ -1065,9 +1062,10 @@ impl<Ro: Role> Connection<Ro> {
         hpack_tx_scratch: std::vec::Vec::new(),
         tx: TxEngine::new(
           limits.max_outbound_frames(),
+          limits.max_outbound_octets(),
           limits.max_pending_control_frames(),
         ),
-        events: EventQueue::new(),
+        events: EventQueue::new(limits.max_events()),
         peer_stream_errors: 0,
         peer_held_reset_slots: 0,
         evicted_unread: 0,
@@ -1338,7 +1336,8 @@ impl<Ro: Role> Connection<Ro> {
   /// Queues a `PING` frame carrying 8 octets of `opaque_data` (RFC 9113 §6.7).
   ///
   /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
-  /// again.
+  /// again. It also says so while [`Limits::max_pending_pings`] of ours wait for
+  /// the peer's answer.
   pub fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.core.send_ping(opaque_data)
   }
@@ -1348,13 +1347,20 @@ impl<Ro: Role> Connection<Ro> {
   /// or active value) and activates the composed snapshot upon peer
   /// `SETTINGS ACK` (RFC 9113 §6.5.3).
   ///
-  /// It may refuse to raise a value above that of the connection's [`Limits`].
+  /// The size of the header table, the number of streams, the size of a frame and
+  /// that of a header list can go down and up again, but not above the value in the
+  /// connection's [`Limits`]: that is [`Error::InvalidState`]. On
+  /// [`Error::WouldBlock`] nothing was queued: send what waits, or let the peer
+  /// acknowledge what was sent, and call again.
   pub fn update_settings(&mut self, update: SettingsUpdate) -> Result<(), Error> {
     self.core.update_settings(update)
   }
 
   /// Begins RFC 9113 §6.8 two-phase graceful shutdown by sending
   /// `GOAWAY(MAX_STREAM_ID, NO_ERROR)` followed by `PING(ping_opaque)`.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again.
   pub fn begin_graceful_shutdown(
     &mut self,
     ping_opaque: [u8; PING_PAYLOAD_LEN],
@@ -1364,6 +1370,9 @@ impl<Ro: Role> Connection<Ro> {
 
   /// Completes RFC 9113 §6.8 phase 2 graceful shutdown immediately by sending
   /// `GOAWAY(last_peer_stream_id, NO_ERROR)`.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again.
   pub fn finish_graceful_shutdown(&mut self) -> Result<(), Error> {
     self.core.finish_graceful_shutdown()
   }
@@ -1437,6 +1446,10 @@ impl<Ro: Role> Connection<Ro> {
   }
 
   /// Sends trailing `HEADERS` (`END_STREAM = true`) on an active stream.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again. [`Error::BufferTooSmall`] says that the block will never find room, see
+  /// [`Limits::with_max_outbound_octets`].
   pub fn send_trailers<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -1482,9 +1495,11 @@ impl<Ro: Role> Connection<Ro> {
   /// Feeds inbound transport bytes into the HTTP/2 connection state machine and
   /// returns how many it took.
   ///
-  /// **It may take less than it was given, even nothing.** Then take the events
-  /// with [`Connection::poll_event`], and call again with the rest: what was not
-  /// taken has had no effect, and the connection does not keep it.
+  /// **It takes less than it was given, even nothing, when no place is left for
+  /// the events of the next frame** ([`Limits::with_max_events`]). Then take the
+  /// events with [`Connection::poll_event`], and call again with the rest: what was
+  /// not taken has had no effect, and the connection does not keep it. A short
+  /// return has no other cause.
   ///
   /// Bodies are not collected: each [`InboundItem::Data`] is a place in `input`.
   /// Between two pieces of a frame the driver can release, discard and send as
@@ -1547,6 +1562,9 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          if !self.admit_frame(header)? {
+            return Ok(offset);
+          }
           offset = offset.saturating_add(FRAME_HEADER_LEN);
           self.begin_frame(header)?;
         } else {
@@ -1564,12 +1582,14 @@ impl<Ro: Role> Connection<Ro> {
             offset = offset.saturating_add(take);
             break;
           }
-          if let Some(dst) = self.rx_header.get_mut(self.rx_header_pos..FRAME_HEADER_LEN)
+          // A copy: the last octets of a header are taken together with the frame.
+          let mut whole = self.rx_header;
+          if let Some(dst) = whole.get_mut(self.rx_header_pos..)
             && let Some(src) = remaining.get(..need)
           {
             dst.copy_from_slice(src);
           }
-          let header = match decode_header(&self.rx_header) {
+          let header = match decode_header(&whole) {
             Ok(h) => h,
             Err(fe) => {
               return self
@@ -1577,6 +1597,9 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          if !self.admit_frame(header)? {
+            return Ok(offset);
+          }
           self.rx_header_pos = 0;
           offset = offset.saturating_add(need);
           self.begin_frame(header)?;
@@ -1652,9 +1675,23 @@ impl<Ro: Role> Connection<Ro> {
     Ok(offset)
   }
 
-  /// Checks the header of a frame, and turns to what follows it.
-  fn begin_frame(&mut self, header: FrameHeader) -> Result<(), Error> {
+  /// Checks the header of a frame, and asks for the places of its events. `false`
+  /// means that there are too few, and that the frame has to wait.
+  fn admit_frame(&mut self, header: FrameHeader) -> Result<bool, Error> {
     self.validate_incoming_header(header)?;
+    let places = self.core.places_for(header);
+    if self.core.events.has_places(places) {
+      return Ok(true);
+    }
+    if self.core.events.queued.is_empty() {
+      // Taking events would not help: there is no memory for the queue.
+      return self.core.fail_connection(H2Error::InternalError);
+    }
+    Ok(false)
+  }
+
+  /// Turns to what follows the header of a frame that was admitted.
+  fn begin_frame(&mut self, header: FrameHeader) -> Result<(), Error> {
     if header.frame_type().is_data() {
       self.rx_data = Some(self.core.begin_data(header)?);
     } else {
@@ -1688,10 +1725,11 @@ impl Connection<Client> {
   /// Opens a new odd client request stream and queues its validated `HEADERS`
   /// (plus any `CONTINUATION` splits) atomically.
   ///
-  /// Returns [`Error::MaxConcurrentStreams`] at the peer's limit, or at a limit of
-  /// our own, and [`Error::WouldBlock`] while the queue has no room for the head.
-  /// Neither changes anything: call again once a stream has ended, or once what
-  /// waits is sent.
+  /// Returns [`Error::MaxConcurrentStreams`] at the peer's limit, or at
+  /// [`Limits::max_local_streams`], and [`Error::WouldBlock`] while the queue has no
+  /// room for the head. Neither changes anything: call again once a stream has
+  /// ended, or once what waits is sent. [`Error::BufferTooSmall`] says that the head
+  /// will never find room, see [`Limits::with_max_outbound_octets`].
   pub fn send_request<H: Headers>(
     &mut self,
     headers: &H,
@@ -1719,6 +1757,10 @@ impl Connection<Client> {
 impl Connection<Server> {
   /// Sends an interim (`1xx`) or final (`2xx..=5xx`) response `HEADERS` block
   /// (plus any `CONTINUATION` splits) on an open client request stream.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again. [`Error::BufferTooSmall`] says that the head will never find room, see
+  /// [`Limits::with_max_outbound_octets`].
   pub fn send_response<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -1860,6 +1902,9 @@ impl<Ro: Role> Core<Ro> {
 
   fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.ensure_writable()?;
+    if !self.pending_local_pings.has_place() {
+      return Err(Error::WouldBlock);
+    }
     let mut buf = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let n = encode_ping(&opaque_data, false, &mut buf)
       .map_err(|_| Error::InvalidState("PING encoding failed"))?;
@@ -1867,7 +1912,7 @@ impl<Ro: Role> Core<Ro> {
       .get(..n)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
     self.tx.queue_control_local(slice)?;
-    let _ = self.pending_local_pings.record_sent(opaque_data);
+    self.pending_local_pings.record_sent(opaque_data);
     Ok(())
   }
 
@@ -1887,6 +1932,18 @@ impl<Ro: Role> Core<Ro> {
     if !Ro::IS_CLIENT && !prev.enable_push() && desired.enable_push() {
       return Err(Error::InvalidState(
         "server cannot advertise SETTINGS_ENABLE_PUSH=1",
+      ));
+    }
+
+    // What these four announce is what the connection keeps memory for.
+    let limits = &self.limits;
+    if desired.header_table_size() > limits.header_table_size()
+      || desired.max_concurrent_streams().unwrap_or(u32::MAX) > limits.max_concurrent_streams()
+      || desired.max_frame_size() > limits.max_frame_size()
+      || desired.max_header_list_size().unwrap_or(u32::MAX) > limits.max_header_list_size()
+    {
+      return Err(Error::InvalidState(
+        "a SETTINGS value is above that of the connection's Limits",
       ));
     }
 
@@ -1942,12 +1999,11 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("SETTINGS slice out of bounds"))?;
-    self.pending_local_settings.push(effective_next)?;
-    if let Err(err) = self.tx.queue_control_local(slice) {
-      self.pending_local_settings.pop_back();
-      return Err(err);
+    if !self.pending_local_settings.has_place() {
+      return Err(Error::WouldBlock);
     }
-    Ok(())
+    self.tx.queue_control_local(slice)?;
+    self.pending_local_settings.push(effective_next)
   }
 
   #[inline]
@@ -2669,8 +2725,11 @@ impl<Ro: Role> Core<Ro> {
         let slice = buf
           .get(..n)
           .ok_or(Error::Protocol(H2Error::InternalError))?;
-        if self.tx.queue_control_local(slice).is_err() {
-          return self.fail_connection(H2Error::InternalError);
+        // A reply like any other: the peer's PING ACK has called for it.
+        match self.tx.queue_control_peer_response(slice) {
+          Ok(()) => {}
+          Err(Error::Protocol(code)) => return self.fail_connection(code),
+          Err(_) => return self.fail_connection(H2Error::InternalError),
         }
         self.local_goaway_last_id = Some(last_id);
         self.shutdown = ShutdownState::DrainingPhase2 {
@@ -2901,6 +2960,29 @@ impl<Ro: Role> Core<Ro> {
       | AbsentStreamState::PeerIdle
       | AbsentStreamState::LocalIdle => self.fail_connection(H2Error::ProtocolError),
       AbsentStreamState::Closed => Ok(()),
+    }
+  }
+
+  /// How many events the frame behind `header` can leave at most. Those of a
+  /// connection that fails are not among them.
+  fn places_for(&self, header: FrameHeader) -> usize {
+    match header.frame_type() {
+      // One for each stream of ours that it ends, and its own.
+      FrameType::GoAway => usize::try_from(self.concurrency.local_active())
+        .unwrap_or(usize::MAX)
+        .saturating_add(1),
+      // Only one of the wrong length ends its stream.
+      FrameType::Priority => usize::from(header.length() != 5),
+      FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
+        usize::from(header.flags().contains(Flags::END_HEADERS))
+      }
+      FrameType::Unknown(_) => 0,
+      FrameType::Data
+      | FrameType::Settings
+      | FrameType::Ping
+      | FrameType::RstStream
+      | FrameType::WindowUpdate
+      | FrameType::PriorityUpdate => 1,
     }
   }
 
@@ -3475,6 +3557,7 @@ impl<Ro: Role> Core<Ro> {
     if !self.tx.can_enqueue_header_block() {
       return Err(Error::WouldBlock);
     }
+    self.tx.ask_room(max_tx_bytes)?;
 
     let vec = &mut self.hpack_tx_scratch;
     // Pre-reserve BOTH the final framed transmit buffer and the scratch
@@ -3637,7 +3720,8 @@ impl<Ro: Role> Core<Ro> {
   /// streams in `peer_held_reset_slots`.
   fn push_reset_event(&mut self, event: Event, release: PendingResetRelease) {
     let holds_peer_slot = release.holds_concurrency_slot && release.initiated_by_peer;
-    if self.events.push_with_reset_release(event, release) && holds_peer_slot {
+    self.events.push_with_reset_release(event, release);
+    if holds_peer_slot {
       self.peer_held_reset_slots = self.peer_held_reset_slots.saturating_add(1);
     }
   }
@@ -3717,7 +3801,7 @@ impl<Ro: Role> Core<Ro> {
       if let Ok(n) = encode_goaway(last_id, code, &[], &mut buf)
         && let Some(slice) = buf.get(..n)
       {
-        let _ = self.tx.queue_control_local(slice);
+        let _ = self.tx.queue_last_goaway(slice);
         self.local_goaway_last_id = Some(last_id);
       }
       self.events.push_terminal_error(ConnErrorEvent::new(code));
@@ -3735,10 +3819,12 @@ impl Core<Client> {
     let Some(next_id) = self.id_tracker.peek_next_local() else {
       return Err(Error::GoingAway);
     };
-    if self.concurrency.check_local_open().is_err() {
+    let local_active = self.concurrency.local_active();
+    if local_active >= self.limits.max_local_streams()
+      || self.concurrency.check_local_open().is_err()
+    {
       return Err(Error::MaxConcurrentStreams);
     }
-    let local_active = self.concurrency.local_active();
     let peer_max = self.concurrency.local_max_from_peer();
     let target_id =
       if local_active.saturating_add(self.prioritized_idle.count_above(next_id)) < peer_max {

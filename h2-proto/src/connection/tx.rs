@@ -21,6 +21,10 @@
 //! - the entry queued by `Connection::start` (client preface, initial
 //!   `SETTINGS`, and its connection `WINDOW_UPDATE`) is urgent, so no later
 //!   reply is ever placed in front of it (RFC 9113 §3.4);
+//! - frames that the driver asks for have a bound in octets, and wait at it.
+//!   Replies to the peer do not count against it: they are at most
+//!   `max_pending_control_frames`, and the peer that wants more loses the
+//!   connection. So every frame of the peer finds room for its reply;
 //! - at most `MAX_QUEUED_WINDOW_UPDATES` (64) locally generated
 //!   `WINDOW_UPDATE` frames wait at once; further credit stays pending in the
 //!   connection until the transport takes the queued ones.
@@ -63,6 +67,8 @@ struct Entry {
   is_window_update: bool,
   peer_response: bool,
   is_shutdown_ping: bool,
+  /// Its octets count against `max_own_octets`.
+  is_own: bool,
   locked: bool,
 }
 
@@ -80,6 +86,9 @@ struct PushMeta {
   is_window_update: bool,
   peer_response: bool,
   is_shutdown_ping: bool,
+  /// A frame that the driver has asked for. It has to fit into `max_own_octets`,
+  /// while replies, `WINDOW_UPDATE` and the last `GOAWAY` have room of their own.
+  is_own: bool,
   placement: QueuePlacement,
 }
 
@@ -91,6 +100,7 @@ impl PushMeta {
     is_window_update: false,
     peer_response: false,
     is_shutdown_ping: false,
+    is_own: true,
     placement: QueuePlacement::Tail,
   };
 
@@ -103,7 +113,14 @@ impl PushMeta {
     is_window_update: false,
     peer_response: false,
     is_shutdown_ping: false,
+    is_own: true,
     placement: QueuePlacement::Urgent,
+  };
+
+  /// The `GOAWAY` with which a connection fails.
+  const LAST_GOAWAY: Self = Self {
+    is_own: false,
+    ..Self::CTRL_LOCAL
   };
 
   const CTRL_SHUTDOWN_PHASE1: Self = Self {
@@ -113,6 +130,7 @@ impl PushMeta {
     is_window_update: false,
     peer_response: false,
     is_shutdown_ping: true,
+    is_own: true,
     placement: QueuePlacement::Tail,
   };
 
@@ -123,6 +141,7 @@ impl PushMeta {
     is_window_update: false,
     peer_response: true,
     is_shutdown_ping: false,
+    is_own: false,
     placement: QueuePlacement::Tail,
   };
 
@@ -133,6 +152,7 @@ impl PushMeta {
     is_window_update: false,
     peer_response: true,
     is_shutdown_ping: false,
+    is_own: false,
     placement: QueuePlacement::Urgent,
   };
 
@@ -144,6 +164,7 @@ impl PushMeta {
       is_window_update: true,
       peer_response: false,
       is_shutdown_ping: false,
+      is_own: false,
       placement: if stream_id.is_zero() {
         QueuePlacement::Urgent
       } else {
@@ -160,6 +181,7 @@ impl PushMeta {
       is_window_update: false,
       peer_response,
       is_shutdown_ping: false,
+      is_own: !peer_response,
       placement: QueuePlacement::RstStream(stream_id),
     }
   }
@@ -172,6 +194,9 @@ pub(crate) struct TxEngine {
   items: std::collections::VecDeque<Entry>,
   queued_header_blocks: usize,
   max_header_blocks: usize,
+  /// Octets of the queued entries that the driver has asked for.
+  own_octets: usize,
+  max_own_octets: usize,
   queued_window_updates: usize,
   peer_triggered_pending: u32,
   max_pending_ctrl: u32,
@@ -180,11 +205,17 @@ pub(crate) struct TxEngine {
 
 impl TxEngine {
   #[inline]
-  pub(crate) fn new(max_outbound_frames: usize, max_pending_ctrl: u32) -> Self {
+  pub(crate) fn new(
+    max_outbound_frames: usize,
+    max_outbound_octets: usize,
+    max_pending_ctrl: u32,
+  ) -> Self {
     Self {
       items: std::collections::VecDeque::new(),
       queued_header_blocks: 0,
       max_header_blocks: max_outbound_frames.max(1),
+      own_octets: 0,
+      max_own_octets: max_outbound_octets,
       queued_window_updates: 0,
       peer_triggered_pending: 0,
       max_pending_ctrl,
@@ -230,6 +261,28 @@ impl TxEngine {
     self.queued_window_updates
   }
 
+  /// Asks whether `octets` of ours find room now. [`Error::WouldBlock`] is a no
+  /// that passes when the transport takes what waits, and
+  /// [`Error::BufferTooSmall`] one that does not.
+  pub(crate) fn ask_room(&self, octets: usize) -> Result<(), Error> {
+    if octets > self.max_own_octets {
+      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+        octets,
+        self.max_own_octets,
+      )));
+    }
+    if octets > self.max_own_octets.saturating_sub(self.own_octets) {
+      return Err(Error::WouldBlock);
+    }
+    Ok(())
+  }
+
+  /// Returns the octets that wait in the queue, whoever has asked for them.
+  #[cfg(test)]
+  pub(crate) fn queued_octets(&self) -> usize {
+    self.items.iter().map(|entry| entry.data.len()).sum()
+  }
+
   /// Returns `true` if a header block (`HEADERS` + `CONTINUATION*`) can be
   /// enqueued now.
   #[inline]
@@ -255,6 +308,11 @@ impl TxEngine {
     self.push_bytes_entry(a, b, PushMeta::CTRL_LOCAL)
   }
 
+  /// Appends the `GOAWAY` with which a connection fails. Its room is kept for it.
+  pub(crate) fn queue_last_goaway(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    self.push_bytes_entry(bytes, &[], PushMeta::LAST_GOAWAY)
+  }
+
   /// Atomically appends the phase-1 graceful shutdown `GOAWAY + PING` pair and
   /// resets [`TxEngine::shutdown_ping_transmitted`] until the entry drains.
   pub(crate) fn queue_shutdown_phase1(&mut self, goaway: &[u8], ping: &[u8]) -> Result<(), Error> {
@@ -263,8 +321,8 @@ impl TxEngine {
     Ok(())
   }
 
-  /// Appends a FIFO peer-triggered control response (`SETTINGS ACK`),
-  /// enforcing `max_pending_control_frames`.
+  /// Appends a FIFO peer-triggered control response (`SETTINGS ACK`, or the second
+  /// `GOAWAY` of a graceful shutdown), enforcing `max_pending_control_frames`.
   pub(crate) fn queue_control_peer_response(&mut self, bytes: &[u8]) -> Result<(), Error> {
     if self.peer_triggered_pending >= self.max_pending_ctrl {
       return Err(Error::Protocol(H2Error::EnhanceYourCalm));
@@ -343,6 +401,7 @@ impl TxEngine {
     if !self.can_enqueue_header_block() {
       return Err(Error::WouldBlock);
     }
+    self.ask_room(total_len)?;
     if prealloc.capacity() < total_len {
       let cap = prealloc.capacity();
       prealloc
@@ -358,6 +417,7 @@ impl TxEngine {
       prealloc.as_mut_slice(),
     )?;
     prealloc.truncate(written);
+    self.own_octets = self.own_octets.saturating_add(prealloc.len());
     self.items.push_back(Entry {
       data: prealloc,
       pos: 0,
@@ -369,6 +429,7 @@ impl TxEngine {
       is_window_update: false,
       peer_response: false,
       is_shutdown_ping: false,
+      is_own: true,
       locked: false,
     });
     self.queued_header_blocks = self.queued_header_blocks.saturating_add(1);
@@ -416,6 +477,9 @@ impl TxEngine {
       if popped.is_shutdown_ping {
         self.shutdown_ping_transmitted = true;
       }
+      if popped.is_own {
+        self.own_octets = self.own_octets.saturating_sub(popped.data.len());
+      }
       if popped.is_headers {
         self.queued_header_blocks = self.queued_header_blocks.saturating_sub(1);
       }
@@ -426,8 +490,8 @@ impl TxEngine {
     Ok(())
   }
 
-  /// Queues one control entry of `a` followed by `b`. Never answers
-  /// [`Error::WouldBlock`]: only header blocks have a bound of their own here.
+  /// Queues one control entry of `a` followed by `b`. An entry of ours asks for its
+  /// room first, and without it nothing changes.
   fn push_bytes_entry(&mut self, a: &[u8], b: &[u8], meta: PushMeta) -> Result<(), Error> {
     let Some(total) = a.len().checked_add(b.len()) else {
       return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
@@ -437,6 +501,9 @@ impl TxEngine {
     };
     if total == 0 {
       return Ok(());
+    }
+    if meta.is_own {
+      self.ask_room(total)?;
     }
     let mut data = std::vec::Vec::new();
     data
@@ -464,9 +531,13 @@ impl TxEngine {
         is_window_update: meta.is_window_update,
         peer_response: meta.peer_response,
         is_shutdown_ping: meta.is_shutdown_ping,
+        is_own: meta.is_own,
         locked: false,
       },
     );
+    if meta.is_own {
+      self.own_octets = self.own_octets.saturating_add(total);
+    }
     if meta.is_window_update {
       self.queued_window_updates = self.queued_window_updates.saturating_add(1);
     }

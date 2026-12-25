@@ -274,7 +274,8 @@ pub enum Error {
   /// nothing.
   #[error("operation would block; drain transmits or feed inbound bytes and retry")]
   WouldBlock,
-  /// A caller-provided output buffer was too small.
+  /// A buffer of the caller is too small, or the send queue of a connection is,
+  /// even when nothing waits in it.
   #[error(transparent)]
   BufferTooSmall(#[from] BufferTooSmallDetail),
   /// The operation is invalid in the current connection or stream state.
