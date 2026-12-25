@@ -18,6 +18,8 @@ mod types;
 mod walk;
 
 #[cfg(test)]
+mod server_tests;
+#[cfg(test)]
 mod tests;
 
 pub use h2_proto::{Client, Role, Server};

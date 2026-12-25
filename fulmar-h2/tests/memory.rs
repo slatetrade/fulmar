@@ -7,11 +7,13 @@ mod peer;
 
 use fulmar_h2::{
   Options, Reason,
-  engine::{Client, Engine, Inbound, RequestSettings},
+  engine::{Client, Engine, Inbound, RequestSettings, Server},
 };
-use fulmar_proto::{BodyLength, Fields, HeadBuilder, RequestHead, Version};
+use fulmar_proto::{
+  BodyLength, Fields, HeadBuilder, RequestHead, ResponseHead, StatusCode, Version,
+};
 use h2_proto::StreamId;
-use peer::Peer;
+use peer::{ClientPeer, Peer};
 use std::{
   alloc::{Allocator, Global, System},
   io::IoSlice,
@@ -582,5 +584,625 @@ fn the_engine_asks_the_heap_for_nothing() {
   assert_eq!(
     total_get_blocks, 2,
     "Engine::new steady-state GET with take_head() must cost exactly 2 global blocks (got {allocs_req} + {allocs_recv})"
+  );
+
+  // =========================================================================
+  // Server engine (rule 4): System allocator (0 global blocks) & Global allocator
+  // =========================================================================
+  verify_server_allocations(t0);
+}
+
+fn drain_server_to_client<A: Allocator + Clone>(
+  engine: &mut Engine<Server, &'static [u8], A>,
+  client: &mut ClientPeer,
+  now: Instant,
+  exposed: &mut u64,
+) {
+  let mut wire = Vec::new();
+  loop {
+    engine.fill(now);
+    if engine.outbound().is_empty() {
+      break;
+    }
+    wire.clear();
+    {
+      let mut slices = [IoSlice::new(&[]); 64];
+      let n = engine.outbound().slices(&mut slices);
+      for s in &slices[..n] {
+        wire.extend_from_slice(s);
+      }
+    }
+    let len = wire.len();
+    engine.taken(len).expect("taken");
+    *exposed += len as u64;
+    engine.written(now, *exposed, *exposed);
+    client.feed(&wire).expect("client feed");
+  }
+}
+
+fn drain_server_zero_alloc<A: Allocator + Clone>(
+  engine: &mut Engine<Server, &'static [u8], A>,
+  now: Instant,
+  exposed: &mut u64,
+) {
+  loop {
+    engine.fill(now);
+    let len = engine.outbound().len();
+    if len == 0 {
+      break;
+    }
+    {
+      let mut slices = [IoSlice::new(&[]); 64];
+      let _ = engine.outbound().slices(&mut slices);
+    }
+    engine.taken(len).expect("taken");
+    *exposed += len as u64;
+    engine.written(now, *exposed, *exposed);
+  }
+}
+
+struct RecordedServerScript {
+  hs_client: Vec<u8>,
+  hs_ack: Vec<u8>,
+  warm_req: Vec<u8>,
+  get_reqs: Vec<Vec<u8>>,
+  post_reqs: Vec<Vec<u8>>,
+  trailer_reqs: Vec<Vec<u8>>,
+  reset_reqs: Vec<Vec<u8>>,
+  burst_req: Vec<u8>,
+}
+
+fn record_server_script(options: &Options, now: Instant) -> RecordedServerScript {
+  let mut engine =
+    Engine::<Server, &'static [u8], System>::new_in(options, now, System).expect("twin srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+
+  let hs_client = client.take_tx();
+  engine.receive(now, &hs_client, |_| {}).expect("hs");
+  drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+  let hs_ack = client.take_tx();
+  if !hs_ack.is_empty() {
+    engine.receive(now, &hs_ack, |_| {}).expect("hs ack");
+  }
+  drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+
+  // Warm-up GET.
+  let _ = client.send_get("/warm", &[("x-ok", "1")]);
+  let warm_req = client.take_tx();
+  let mut wk = None;
+  engine
+    .receive(now, &warm_req, |item| {
+      if let Inbound::Request(mut r) = item {
+        let _ = r.take_head();
+        wk = Some(r.key());
+      }
+    })
+    .expect("warm");
+  let wk = wk.expect("wk");
+  let _ = engine
+    .respond(
+      now,
+      wk,
+      ResponseHead::new_in(StatusCode::OK, System),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("warm resp");
+  engine.release(now, wk);
+  drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+
+  // 100 GETs.
+  let mut get_reqs = Vec::with_capacity(100);
+  for _ in 0..100 {
+    let _ = client.send_get("/get", &[("x-ok", "1")]);
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(now, &w, |item| {
+        if let Inbound::Request(mut r) = item {
+          let _ = r.take_head();
+          k = Some(r.key());
+        }
+      })
+      .expect("get");
+    let k = k.expect("k");
+    let _ = engine
+      .respond(
+        now,
+        k,
+        ResponseHead::new_in(StatusCode::OK, System),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("get resp");
+    engine.release(now, k);
+    drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+    get_reqs.push(w);
+  }
+
+  // 100 POSTs of 400 octets.
+  let post_hdrs = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/post".to_vec()),
+    (b"x-ok".to_vec(), b"1".to_vec()),
+  ];
+  let mut post_reqs = Vec::with_capacity(100);
+  for _ in 0..100 {
+    let _ = client
+      .send_request(&post_hdrs, &BODY_400[..], None)
+      .expect("post");
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(now, &w, |item| {
+        if let Inbound::Request(mut r) = item {
+          let _ = r.take_head();
+          k = Some(r.key());
+        }
+      })
+      .expect("post");
+    let k = k.expect("k");
+    engine.consumed(now, k, 400, true);
+    let _ = engine
+      .respond(
+        now,
+        k,
+        ResponseHead::new_in(StatusCode::OK, System),
+        BodyLength::Exact(400),
+        false,
+      )
+      .expect("post resp");
+    let _ = engine.send(now, k, &BODY_400[..]).expect("send");
+    engine.finish(now, k, None).expect("finish");
+    engine.release(now, k);
+    drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+    post_reqs.push(w);
+  }
+
+  // 100 trailer exchanges.
+  let mut trailer_reqs = Vec::with_capacity(100);
+  for _ in 0..100 {
+    let _ = client
+      .send_request(&post_hdrs, &BODY_400[..64], Some(&[("x-c-tr", "1")]))
+      .expect("tr");
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(now, &w, |item| match item {
+        Inbound::Request(mut r) => {
+          let _ = r.take_head();
+          k = Some(r.key());
+        }
+        Inbound::Trailers(mut t) => {
+          let _ = t.take_fields();
+        }
+        _ => {}
+      })
+      .expect("tr");
+    let k = k.expect("k");
+    engine.consumed(now, k, 64, true);
+    let _ = engine
+      .respond(
+        now,
+        k,
+        ResponseHead::new_in(StatusCode::OK, System),
+        BodyLength::Unknown,
+        false,
+      )
+      .expect("tr resp");
+    let _ = engine.send(now, k, &BODY_400[..64]).expect("send");
+    engine
+      .finish(now, k, Some(make_trailers_in(System)))
+      .expect("finish");
+    engine.release(now, k);
+    drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+    trailer_reqs.push(w);
+  }
+
+  // 100 client resets.
+  let mut reset_reqs = Vec::with_capacity(100);
+  for _ in 0..100 {
+    let sid = client.send_request_head(&post_hdrs, false).expect("rst");
+    client.reset(sid, h2_proto::H2Error::Cancel);
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(now, &w, |item| {
+        if let Inbound::Request(r) = item {
+          k = Some(r.key());
+        }
+      })
+      .expect("rst");
+    if let Some(k) = k {
+      engine.release(now, k);
+    }
+    drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+    reset_reqs.push(w);
+  }
+
+  // 100 concurrent GETs at once.
+  for _ in 0..100 {
+    let _ = client.send_get("/burst", &[("x-ok", "1")]);
+  }
+  let burst_req = client.take_tx();
+  let mut bkeys = Vec::with_capacity(100);
+  engine
+    .receive(now, &burst_req, |item| {
+      if let Inbound::Request(mut r) = item {
+        let _ = r.take_head();
+        bkeys.push(r.key());
+      }
+    })
+    .expect("burst");
+  for k in bkeys {
+    let _ = engine
+      .respond(
+        now,
+        k,
+        ResponseHead::new_in(StatusCode::OK, System),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("b resp");
+    engine.release(now, k);
+  }
+  drain_server_to_client(&mut engine, &mut client, now, &mut exposed);
+
+  RecordedServerScript {
+    hs_client,
+    hs_ack,
+    warm_req,
+    get_reqs,
+    post_reqs,
+    trailer_reqs,
+    reset_reqs,
+    burst_req,
+  }
+}
+
+fn verify_server_allocations(t0: Instant) {
+  let options = Options::server();
+  let script = record_server_script(&options, t0);
+
+  let mut engine =
+    Engine::<Server, &'static [u8], System>::new_in(&options, t0, System).expect("srv");
+  let mut exposed = 0u64;
+  drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+  engine.receive(t0, &script.hs_client, |_| {}).expect("hs");
+  drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+  if !script.hs_ack.is_empty() {
+    engine.receive(t0, &script.hs_ack, |_| {}).expect("ack");
+  }
+  drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+
+  let mut wk = None;
+  engine
+    .receive(t0, &script.warm_req, |item| {
+      if let Inbound::Request(mut r) = item {
+        let _ = r.take_head();
+        wk = Some(r.key());
+      }
+    })
+    .expect("warm");
+  let wk = wk.expect("wk");
+  let _ = engine
+    .respond(
+      t0,
+      wk,
+      ResponseHead::new_in(StatusCode::OK, System),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("warm resp");
+  engine.release(t0, wk);
+  drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+
+  // 1. 100 GETs: 0 global blocks.
+  let (allocs_get, ()) = common::allocations(|| {
+    for req in &script.get_reqs {
+      let mut k = None;
+      engine
+        .receive(t0, req, |item| {
+          if let Inbound::Request(mut r) = item {
+            let _ = r.take_head();
+            k = Some(r.key());
+          }
+        })
+        .expect("get");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new_in(StatusCode::OK, System),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp");
+      engine.release(t0, k);
+      drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+    }
+  });
+  assert_eq!(
+    allocs_get, 0,
+    "server 100 GETs with System must allocate 0 global blocks"
+  );
+
+  // 2. 100 POSTs of 400 octets: 0 global blocks.
+  let (allocs_post, ()) = common::allocations(|| {
+    for req in &script.post_reqs {
+      let mut k = None;
+      engine
+        .receive(t0, req, |item| {
+          if let Inbound::Request(mut r) = item {
+            let _ = r.take_head();
+            k = Some(r.key());
+          }
+        })
+        .expect("post");
+      let k = k.expect("k");
+      engine.consumed(t0, k, 400, true);
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new_in(StatusCode::OK, System),
+          BodyLength::Exact(400),
+          false,
+        )
+        .expect("resp");
+      let _ = engine.send(t0, k, &BODY_400[..]).expect("send");
+      engine.finish(t0, k, None).expect("finish");
+      engine.release(t0, k);
+      drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+    }
+  });
+  assert_eq!(
+    allocs_post, 0,
+    "server 100 POSTs with System must allocate 0 global blocks"
+  );
+
+  // 3. 100 trailer exchanges: 0 global blocks.
+  let (allocs_tr, ()) = common::allocations(|| {
+    for req in &script.trailer_reqs {
+      let mut k = None;
+      engine
+        .receive(t0, req, |item| match item {
+          Inbound::Request(mut r) => {
+            let _ = r.take_head();
+            k = Some(r.key());
+          }
+          Inbound::Trailers(mut t) => {
+            let _ = t.take_fields();
+          }
+          _ => {}
+        })
+        .expect("tr");
+      let k = k.expect("k");
+      engine.consumed(t0, k, 64, true);
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new_in(StatusCode::OK, System),
+          BodyLength::Unknown,
+          false,
+        )
+        .expect("resp");
+      let _ = engine.send(t0, k, &BODY_400[..64]).expect("send");
+      engine
+        .finish(t0, k, Some(make_trailers_in(System)))
+        .expect("finish");
+      engine.release(t0, k);
+      drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+    }
+  });
+  assert_eq!(
+    allocs_tr, 0,
+    "server 100 trailer exchanges with System must allocate 0 global blocks"
+  );
+
+  // 4. 100 resets: 0 global blocks.
+  let (allocs_rst, ()) = common::allocations(|| {
+    for req in &script.reset_reqs {
+      let mut k = None;
+      engine
+        .receive(t0, req, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("rst");
+      if let Some(k) = k {
+        engine.release(t0, k);
+      }
+      drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+    }
+  });
+  assert_eq!(
+    allocs_rst, 0,
+    "server 100 resets with System must allocate 0 global blocks"
+  );
+
+  // 5. 100 concurrent GETs at once: 0 global blocks.
+  let mut key_buf: [Option<fulmar_h2::engine::StreamKey>; 100] = [None; 100];
+  let (allocs_burst, ()) = common::allocations(|| {
+    let mut n = 0usize;
+    engine
+      .receive(t0, &script.burst_req, |item| {
+        if let Inbound::Request(mut r) = item {
+          let _ = r.take_head();
+          if n < key_buf.len() {
+            key_buf[n] = Some(r.key());
+            n += 1;
+          }
+        }
+      })
+      .expect("burst");
+    for slot in &mut key_buf {
+      if let Some(k) = slot.take() {
+        let _ = engine
+          .respond(
+            t0,
+            k,
+            ResponseHead::new_in(StatusCode::OK, System),
+            BodyLength::Exact(0),
+            true,
+          )
+          .expect("resp");
+        engine.release(t0, k);
+      }
+    }
+    drain_server_zero_alloc(&mut engine, t0, &mut exposed);
+  });
+  assert_eq!(
+    allocs_burst, 0,
+    "server 100 concurrent GETs with System must allocate 0 global blocks"
+  );
+
+  // 6. With `Engine::new` (Global allocator): once tables are warm (1 anchor stream open),
+  //    a GET + empty answer allocates 0 global blocks when lent via `head()`, and 3 global blocks
+  //    (request target + `Fields` text & index) when owned via `take_head()`.
+  let mut g_srv = Engine::<Server, &'static [u8]>::new(&options, t0).expect("g srv");
+  let mut g_cli = ClientPeer::new();
+  let mut g_exp = 0u64;
+  let hs = g_cli.take_tx();
+  g_srv.receive(t0, &hs, |_| {}).expect("g hs");
+  drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
+  let hs_ack = g_cli.take_tx();
+  if !hs_ack.is_empty() {
+    g_srv.receive(t0, &hs_ack, |_| {}).expect("g ack");
+  }
+  drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
+
+  // Open 1 anchor stream (kept open so tables stay warm).
+  let _ = g_cli.send_get("/anchor", &[("x-ok", "1")]);
+  let anchor_w = g_cli.take_tx();
+  let mut anchor_key = None;
+  g_srv
+    .receive(t0, &anchor_w, |item| {
+      if let Inbound::Request(r) = item {
+        anchor_key = Some(r.key());
+      }
+    })
+    .expect("anchor");
+  assert!(anchor_key.is_some());
+
+  // Warm-up GET (lending head so HeadBuilder and HPACK tables stay warm for Case A).
+  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+  let warm_w = g_cli.take_tx();
+  let mut wk = None;
+  g_srv
+    .receive(t0, &warm_w, |item| {
+      if let Inbound::Request(mut r) = item {
+        let _ = r.head();
+        wk = Some(r.key());
+      }
+    })
+    .expect("warm g");
+  let wk = wk.expect("wk");
+  let _ = g_srv
+    .respond(
+      t0,
+      wk,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("warm resp");
+  g_srv.release(t0, wk);
+  drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
+
+  // Measure Case A: lent `head()` -> 0 global blocks!
+  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+  let lent_w = g_cli.take_tx();
+  let (allocs_lent, ()) = common::allocations(|| {
+    let mut k = None;
+    g_srv
+      .receive(t0, &lent_w, |item| {
+        if let Inbound::Request(mut r) = item {
+          let _ = r.head();
+          k = Some(r.key());
+        }
+      })
+      .expect("lent");
+    let k = k.expect("k");
+    let _ = g_srv
+      .respond(
+        t0,
+        k,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("lent resp");
+    g_srv.release(t0, k);
+    drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+  });
+  assert_eq!(
+    allocs_lent, 0,
+    "Engine<Server>::new steady-state GET with lent head() must allocate 0 global blocks"
+  );
+
+  // Empty HeadBuilder with one take_head() warm-up so Case B measures allocating the request head.
+  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+  let empty_w = g_cli.take_tx();
+  let mut ek = None;
+  g_srv
+    .receive(t0, &empty_w, |item| {
+      if let Inbound::Request(mut r) = item {
+        let _ = r.take_head();
+        ek = Some(r.key());
+      }
+    })
+    .expect("empty");
+  let ek = ek.expect("ek");
+  let _ = g_srv
+    .respond(
+      t0,
+      ek,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("empty resp");
+  g_srv.release(t0, ek);
+  drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+
+  // Measure Case B: owned `take_head()` -> 3 global blocks (target + Fields text & index).
+  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+  let take_w = g_cli.take_tx();
+  let (allocs_taken, taken_req) = common::allocations(|| {
+    let mut k = None;
+    let mut head = None;
+    g_srv
+      .receive(t0, &take_w, |item| {
+        if let Inbound::Request(mut r) = item {
+          head = r.take_head();
+          k = Some(r.key());
+        }
+      })
+      .expect("take");
+    let k = k.expect("k");
+    let _ = g_srv
+      .respond(
+        t0,
+        k,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("take resp");
+    g_srv.release(t0, k);
+    drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+    head
+  });
+  assert!(taken_req.is_some());
+  assert_eq!(
+    allocs_taken, 3,
+    "Engine<Server>::new steady-state GET with take_head() must cost exactly 3 global blocks (target + Fields text & index)"
   );
 }
