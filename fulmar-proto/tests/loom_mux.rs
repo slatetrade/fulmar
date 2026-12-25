@@ -3,7 +3,10 @@
 
 #![cfg(fulmar_loom)]
 
-use fulmar_proto::mux::{Inbox, PushError, Reply};
+use fulmar_proto::{
+  Bytes,
+  mux::{InboundCell, Inbox, PushError, Reply},
+};
 use loom::{
   future::block_on,
   sync::{
@@ -13,10 +16,12 @@ use loom::{
   thread,
 };
 use std::{
+  collections::VecDeque,
   env,
   future::poll_fn,
   process::Command,
   task::{Poll, Waker},
+  time::Instant,
 };
 
 /// Runs a model with three threads. Every order in which they are interrupted at most three times is
@@ -159,6 +164,85 @@ fn a_reply_that_is_made_waiting() {
     }));
     assert_eq!(value, 7);
     owner.unwrap().join().unwrap();
+  });
+}
+
+/// Pushes one byte as soon as no reader has the lock, and wakes the reader. How many bytes were
+/// collected with it.
+fn push(cell: &InboundCell) -> usize {
+  let mut from = VecDeque::from([Bytes::from(vec![7u8])]);
+  loop {
+    if let Some(pushed) = cell.push(&mut from, 0) {
+      let collected = pushed.collected();
+      if let Some(reader) = pushed.into_waker() {
+        reader.wake();
+      }
+      return collected;
+    }
+    thread::yield_now();
+  }
+}
+
+#[test]
+fn a_reader_never_sleeps_on_bytes() {
+  loom::model(|| {
+    let cell = <InboundCell>::new(usize::MAX, Instant::now);
+    let owner = {
+      let cell = cell.clone();
+      thread::spawn(move || push(&cell) + push(&cell))
+    };
+    let (mut into, mut bytes) = (VecDeque::new(), 0);
+    while bytes < 2 {
+      bytes += block_on(poll_fn(|cx| cell.poll_take(cx, &mut into, 1))).bytes();
+    }
+    owner.join().unwrap();
+    assert_eq!(into.iter().map(|chunk| chunk.len()).sum::<usize>(), 2);
+  });
+}
+
+#[test]
+fn the_end_is_seen() {
+  loom::model(|| {
+    let cell = <InboundCell>::new(usize::MAX, Instant::now);
+    let owner = {
+      let cell = cell.clone();
+      thread::spawn(move || {
+        push(&cell);
+        if let Some(reader) = cell.end(Ok(None)) {
+          reader.wake();
+        }
+      })
+    };
+    let (mut into, mut bytes) = (VecDeque::new(), 0);
+    loop {
+      let taken = block_on(poll_fn(|cx| cell.poll_take(cx, &mut into, usize::MAX)));
+      bytes += taken.bytes();
+      if let Some(end) = taken.into_end() {
+        assert!(matches!(end, Ok(None)));
+        break;
+      }
+    }
+    // It is behind the byte, whatever comes first.
+    assert_eq!(bytes, 1);
+    owner.join().unwrap();
+  });
+}
+
+#[test]
+fn a_count_is_collected_once() {
+  loom::model(|| {
+    let cell = <InboundCell>::new(usize::MAX, Instant::now);
+    let owner = {
+      let cell = cell.clone();
+      thread::spawn(move || push(&cell) + cell.collect() + push(&cell) + cell.collect())
+    };
+    let (mut into, mut bytes) = (VecDeque::new(), 0);
+    while bytes < 2 {
+      bytes += block_on(poll_fn(|cx| cell.poll_take(cx, &mut into, usize::MAX))).bytes();
+    }
+    // What the owner has not collected by then is still there, and nothing of it twice.
+    let collected = owner.join().unwrap();
+    assert_eq!(collected + cell.collect(), 2);
   });
 }
 

@@ -1,8 +1,9 @@
 //! How a task that owns a connection takes work from many handles, and answers them.
 //!
-//! The owner of an HTTP/2 or HTTP/3 connection shares an [`Inbox`] with its handles. A handle pushes
-//! what it wants, with a [`Reply`] in it if it waits for an answer. The lock is a parameter:
-//! [`Threads`] for handles on any thread, and [`Local`] for those that stay on the owner's.
+//! The owner of an HTTP/2 or HTTP/3 connection shares an [`Inbox`] with its handles. A handle
+//! pushes what it wants, with a [`Reply`] in it if it waits for an answer. The bytes of a body go
+//! through an [`InboundCell`] of their own. The lock is a parameter: [`Threads`] for handles on any
+//! thread, and [`Local`] for those that stay on the owner's.
 //!
 //! ```
 //! use fulmar_proto::mux::{Inbox, Reply};
@@ -54,6 +55,10 @@
 //! assert!(poll_owner(&inbox, &mut Vec::new(), &mut cx).is_pending());
 //! assert_eq!(doubled.as_mut().poll(&mut cx), Poll::Ready(Some(42)));
 //! ```
+
+mod cell;
+
+pub use cell::{InboundCell, Pushed, Taken};
 
 use crate::sync::{Arc, AtomicBool, Mutex};
 use std::{
@@ -251,14 +256,14 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
 
   /// Adds an item behind all others, and wakes the taker if it sleeps.
   ///
-  /// With `most: None` the item is taken in any case, and counts for nobody: that is for what may not
-  /// get lost, as a cancellation. With `Some(n)` it is refused while `n` items wait that were pushed
-  /// with a limit.
+  /// With `most: None` the item is taken in any case, and counts for nobody: that is for what may
+  /// not get lost, as a cancellation. With `Some(n)` it is refused while `n` items wait that were
+  /// pushed with a limit.
   ///
   /// # Errors
   ///
-  /// [`PushError::Closed`] if the taker is gone, and [`PushError::Full`] at the limit. Both give the
-  /// item back, and nobody will answer a [`Reply`] in it.
+  /// [`PushError::Closed`] if the taker is gone, and [`PushError::Full`] at the limit. Both give
+  /// the item back, and nobody will answer a [`Reply`] in it.
   pub fn push(&self, item: T, most: Option<usize>) -> Result<(), PushError<T>> {
     let taker = self.queue.with(|queue| {
       if queue.is_closed {
@@ -395,8 +400,8 @@ struct Answer<T> {
 impl<T: 'static, S: Sharing> Reply<T, S> {
   /// One for which nobody waits yet.
   ///
-  /// `<Reply<T>>::new()` makes one for [`Threads`]. Without the brackets the compiler asks which lock
-  /// is meant.
+  /// `<Reply<T>>::new()` makes one for [`Threads`]. Without the brackets the compiler asks which
+  /// lock is meant.
   pub fn new() -> S::Ref<Self> {
     Self::with_waiter(None)
   }
@@ -417,11 +422,11 @@ impl<T: 'static, S: Sharing> Reply<T, S> {
     })
   }
 
-  /// Puts the value there, and gives the waker of the waiter if it sleeps. The caller wakes it, after
-  /// its own locks are free.
+  /// Puts the value there, and gives the waker of the waiter if it sleeps. The caller wakes it,
+  /// after its own locks are free.
   ///
-  /// The value is dropped if the waiter has [given up](Self::give_up). A second value takes the place
-  /// of one that nobody has taken yet.
+  /// The value is dropped if the waiter has [given up](Self::give_up). A second value takes the
+  /// place of one that nobody has taken yet.
   #[must_use = "the waiter sleeps until somebody wakes it"]
   pub fn put(&self, value: T) -> Option<Waker> {
     let (waiter, _unused) = self.state.with(|state| {
