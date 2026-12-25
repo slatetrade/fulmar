@@ -1,9 +1,9 @@
 //! To the types of the crates `http` and `http-body`, and back.
 
 use crate::{
-  Body, BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, InvalidRequest,
-  Limit, Method, Request, RequestOptions, Response, ResponseHead, RetryClass, StatusCode, Version,
-  body::adopt,
+  Body, BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, InvalidField,
+  InvalidRequest, Limit, Method, Request, RequestOptions, Response, ResponseHead, RetryClass,
+  StatusCode, Version, body::adopt,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -87,22 +87,30 @@ impl TryFrom<&Fields> for HeaderMap {
   }
 }
 
-/// The lines, each with the sensitive mark of its value. Spaces and tabs around a value are no part
-/// of it (RFC 9110 §5.5), and are not taken over.
+/// The lines, each with the sensitive mark of its value. **A line whose value has 4 GiB or more is
+/// left out,** because [`Fields`] cannot hold it and a `From` cannot refuse it.
+///
+/// Spaces and tabs around a value are no part of it (RFC 9110 §5.5), and are not taken over.
 impl From<&HeaderMap> for Fields {
   fn from(map: &HeaderMap) -> Self {
-    let bytes = map.iter().fold(0usize, |bytes, (name, value)| {
-      let line = name.as_str().len().saturating_add(value.len());
-      bytes.saturating_add(line)
-    });
-    let mut fields = Self::with_room(bytes, map.len());
-    for (name, value) in map {
-      let (name, trimmed) = (name.as_str().as_bytes(), trim_ows(value.as_bytes()));
-      // There is room for all of it. Only a value of 4 GiB is refused.
-      let _ = fields.push(name, trimmed, value.is_sensitive());
-    }
-    fields
+    take_over(map).0
   }
+}
+
+/// The lines of a map, without those that [`Fields`] cannot hold. The error is that of the first of
+/// them.
+fn take_over(map: &HeaderMap) -> (Fields, Result<(), InvalidField>) {
+  let bytes = map.iter().fold(0usize, |bytes, (name, value)| {
+    let line = name.as_str().len().saturating_add(value.len());
+    bytes.saturating_add(line)
+  });
+  let mut fields = Fields::with_room(bytes, map.len());
+  let mut all = Ok(());
+  for (name, value) in map {
+    let (name, trimmed) = (name.as_str().as_bytes(), trim_ows(value.as_bytes()));
+    all = all.and(fields.push(name, trimmed, value.is_sensitive()));
+  }
+  (fields, all)
 }
 
 /// A request to be sent, or one that came in with an absolute URI.
@@ -110,15 +118,19 @@ impl From<&HeaderMap> for Fields {
 /// The version and the fields come along, `content-length` and the other reserved ones too, as with
 /// [`RequestHead::fields_mut`](crate::RequestHead::fields_mut). So do [`RequestOptions`] that stand
 /// in the extensions. The other extensions do not.
+///
+/// It is an error if [`Fields`] cannot hold a line, because its value has 4 GiB or more.
 impl<B> TryFrom<http::Request<B>> for Request<B> {
   type Error = InvalidRequest;
 
   fn try_from(request: http::Request<B>) -> Result<Self, InvalidRequest> {
     let (mut parts, body) = request.into_parts();
     let request = Request::new(parts.method.into(), &parts.uri.to_string())?;
+    let (fields, all) = take_over(&parts.headers);
+    all.map_err(InvalidRequest::field)?;
     let (mut head, _, options) = request.into_parts();
     head.set_version(parts.version.into());
-    *head.fields_mut() = Fields::from(&parts.headers);
+    *head.fields_mut() = fields;
     let named = parts.extensions.remove::<RequestOptions>();
     Ok(Self::from_parts(head, body, named.unwrap_or(options)))
   }
@@ -158,7 +170,8 @@ impl<B> TryFrom<Request<B>> for http::Request<B> {
 }
 
 /// An `Arc<ConnectInfo>` in the extensions becomes [`Response::info`]. The other extensions do not
-/// come along.
+/// come along, and **neither does a line whose value has 4 GiB or more,** as with
+/// `Fields::from(&HeaderMap)`.
 impl<B> From<http::Response<B>> for Response<B> {
   fn from(response: http::Response<B>) -> Self {
     let (mut parts, body) = response.into_parts();
@@ -204,10 +217,7 @@ impl HttpBody for Body {
       None => this.trailers().map(|trailers| {
         HeaderMap::try_from(&trailers)
           .map(Frame::trailers)
-          .map_err(|error| {
-            let too_many = Error::new(ErrorKind::Refused(Limit::Head), RetryClass::Unknown);
-            this.fail(too_many.with_source(error))
-          })
+          .map_err(|error| this.fail(too_large(error)))
       }),
     })
   }
@@ -229,7 +239,8 @@ impl Body {
   /// A body of the crate `http-body`.
   ///
   /// Its error becomes the [`source`](StdError::source) of one of the kind
-  /// [`ErrorKind::BodySource`], unless it is an [`Error`] itself.
+  /// [`ErrorKind::BodySource`], unless it is an [`Error`] itself. Trailers that [`Fields`] cannot
+  /// hold are an error of the kind [`Refused(Limit::Head)`](ErrorKind::Refused).
   pub fn from_http(
     body: impl HttpBody<Data = bytes::Bytes, Error: Into<Box<dyn StdError + Send + Sync>>>
     + Send
@@ -263,7 +274,11 @@ where
         // The end is still to come behind them. A frame of a kind that nobody knows yet is skipped.
         Err(frame) => {
           if let Ok(trailers) = frame.into_trailers() {
-            self.trailers = Some(Fields::from(&trailers));
+            let (fields, all) = take_over(&trailers);
+            if let Err(error) = all {
+              return Poll::Ready(Some(Err(too_large(error))));
+            }
+            self.trailers = Some(fields);
           }
         }
       }
@@ -278,6 +293,11 @@ where
   fn trailers(&mut self) -> Option<Fields> {
     self.trailers.take()
   }
+}
+
+/// Trailers that the other side cannot hold.
+fn too_large(error: impl StdError + Send + Sync + 'static) -> Error {
+  Error::new(ErrorKind::Refused(Limit::Head), RetryClass::Unknown).with_source(error)
 }
 
 /// The error of a body from outside. One of ours that has only gone through comes out as it was.
