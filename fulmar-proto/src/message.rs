@@ -338,7 +338,10 @@ impl Default for RequestOptions {
 }
 
 impl RequestOptions {
-  /// Whether the request may arrive twice without harm.
+  /// Whether somebody has said that the request may arrive twice without harm.
+  ///
+  /// It is a mark, and not what the method promises: it is `false` for a PUT that nobody has marked,
+  /// although RFC 9110 §9.2.2 counts that method among the idempotent ones.
   pub const fn is_idempotent(&self) -> bool {
     self.is_idempotent
   }

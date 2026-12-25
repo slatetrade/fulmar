@@ -54,8 +54,12 @@ impl Error {
 
   /// Adds the error that is behind this one.
   #[must_use]
-  pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Self {
-    self.0.source = Some(Arc::new(source));
+  pub fn with_source(self, source: impl StdError + Send + Sync + 'static) -> Self {
+    self.with_shared_source(Arc::new(source))
+  }
+
+  pub(crate) fn with_shared_source(mut self, source: Arc<dyn StdError + Send + Sync>) -> Self {
+    self.0.source = Some(source);
     self
   }
 
@@ -447,6 +451,8 @@ impl InvalidFieldKind {
 }
 
 /// Why a request or a head was refused, and where. It does not say what was in it.
+///
+/// [`HeadBuilder`](crate::HeadBuilder) refuses the head of an answer and trailers with it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidRequest {
   kind: InvalidRequestKind,
