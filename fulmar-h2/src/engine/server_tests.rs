@@ -504,12 +504,7 @@ fn run_nonreader_attack(attack: NonReaderAttack, total_frames: usize) {
   while sent_frames < total_frames && !matches!(engine.stage(), Stage::Closing | Stage::Closed) {
     chunk.clear();
     new_keys.clear();
-    let batch_count = if matches!(attack, NonReaderAttack::Padding) {
-      100
-    } else {
-      100
-    };
-    for _ in 0..batch_count {
+    for _ in 0..100 {
       match attack {
         NonReaderAttack::Padding => {
           let s1 = StreamId::new(1).expect("s1");
