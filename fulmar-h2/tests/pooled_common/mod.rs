@@ -201,10 +201,7 @@ pub fn start_plain_hyper_server() -> ServerGuard {
         .await
         .expect("bind plain hyper h2");
       addr_tx.send(listener.local_addr().unwrap()).unwrap();
-      loop {
-        let Ok((stream, _)) = listener.accept().await else {
-          break;
-        };
+      while let Ok((stream, _)) = listener.accept().await {
         if stop_bg.load(Ordering::SeqCst) {
           break;
         }
@@ -330,10 +327,7 @@ pub fn start_tls_hyper_server<N: agnostic_net::Net>(tls_server: TlsServer) -> Se
         .await
         .expect("bind tls hyper h2");
       addr_tx.send(listener.local_addr().unwrap()).unwrap();
-      loop {
-        let Ok((stream, peer_addr)) = listener.accept().await else {
-          break;
-        };
+      while let Ok((stream, peer_addr)) = listener.accept().await {
         if stop_bg.load(Ordering::SeqCst) {
           break;
         }

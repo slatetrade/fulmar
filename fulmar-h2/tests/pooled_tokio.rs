@@ -380,7 +380,6 @@ async fn a_goaway_under_load() {
     let limits = CoreLimits::for_server().with_max_concurrent_streams(100);
     let mut server = H2Server::with_limits(s1, limits);
     let mut accepted: Vec<(StreamId, String)> = Vec::new();
-    let mut goaway_sent = false;
 
     loop {
       let events = server.next_events().await;
@@ -397,8 +396,7 @@ async fn a_goaway_under_load() {
           accepted.push((sid, path));
         }
       }
-      if !goaway_sent && accepted.len() >= 40 {
-        goaway_sent = true;
+      if accepted.len() >= 40 {
         server.send_goaway(H2Error::NoError, &[]).unwrap();
         for (sid, path) in &accepted {
           server
@@ -1355,8 +1353,10 @@ async fn another_version() {
           let n = accepted.read(&mut buf).await.unwrap_or(0);
           assert_eq!(n, 0, "client must close socket after non-h2 negotiation");
         }
-        Err(_) => {
+        Err(err) => {
           // RFC 7301 ALPN mismatch aborts the handshake and closes the socket.
+          assert_eq!(err.kind(), ErrorKind::OtherVersion);
+          assert_eq!(err.retry_class(), RetryClass::Unprocessed);
         }
       }
     });
