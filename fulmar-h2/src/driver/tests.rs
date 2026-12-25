@@ -75,28 +75,29 @@ fn tokio_type_and_debug_checks() {
     let secret_body = "SECRET-BODY-PAYLOAD-559";
 
     // Send a request into the inbox (first poll) and check Debug output withholds secrets.
-    let req = Request::post(&format!("http://secret-host-441.example/{secret_path}"))
-      .unwrap()
-      .with_field("x-secret", secret_val)
-      .unwrap()
-      .with_body(secret_body);
-    let mut fut = std::pin::pin!(conn.send_request(req));
-    let mut cx = Context::from_waker(std::task::Waker::noop());
-    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    {
+      let req = Request::post(&format!("http://secret-host-441.example/{secret_path}"))
+        .unwrap()
+        .with_field("x-secret", secret_val)
+        .unwrap()
+        .with_body(secret_body);
+      let mut fut = std::pin::pin!(conn.send_request(req));
+      let mut cx = Context::from_waker(std::task::Waker::noop());
+      assert!(fut.as_mut().poll(&mut cx).is_pending());
 
-    let conn_dbg = format!("{conn:?} {conn:#?}");
-    let drv_dbg = format!("{driver:?} {driver:#?}");
-    for marker in [secret_path, secret_val, secret_body, "secret-host-441"] {
-      assert!(
-        !conn_dbg.contains(marker),
-        "ClientConnection Debug leaked {marker}"
-      );
-      assert!(
-        !drv_dbg.contains(marker),
-        "ClientDriver Debug leaked {marker}"
-      );
+      let conn_dbg = format!("{conn:?} {conn:#?}");
+      let drv_dbg = format!("{driver:?} {driver:#?}");
+      for marker in [secret_path, secret_val, secret_body, "secret-host-441"] {
+        assert!(
+          !conn_dbg.contains(marker),
+          "ClientConnection Debug leaked {marker}"
+        );
+        assert!(
+          !drv_dbg.contains(marker),
+          "ClientDriver Debug leaked {marker}"
+        );
+      }
     }
-    drop(fut);
 
     // Upgrade request refused on first poll with InvalidMessage + Unprocessed + request back.
     let up = Request::get("http://example.test/ws")

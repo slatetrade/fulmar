@@ -213,7 +213,7 @@ pub async fn drive_thousand_workload(conn: &ClientConnection, base: &str) {
             );
           }
           // GET with varying sizes (0 to 16 KiB) and optional trailers.
-          1 | 2 | 3 => {
+          1..=3 => {
             let len = match id % 4 {
               0 => 0,
               1 => 17,
@@ -413,8 +413,9 @@ where
       .unwrap();
     let mut conn = Connection::<Server>::new(limits);
     conn.start().unwrap();
+    type HeaderList = Vec<(Vec<u8>, Vec<u8>)>;
     let mut tx_buf: VecDeque<u8> = VecDeque::new();
-    let mut in_hdrs: BTreeMap<StreamId, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
+    let mut in_hdrs: BTreeMap<StreamId, HeaderList> = BTreeMap::new();
     let mut streams: BTreeMap<StreamId, InStream> = BTreeMap::new();
     let mut out_bodies: BTreeMap<StreamId, OutStream> = BTreeMap::new();
     let mut read_buf = [0u8; 64 * 1024];

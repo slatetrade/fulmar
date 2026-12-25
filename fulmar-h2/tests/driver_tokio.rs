@@ -193,42 +193,43 @@ impl AsyncWrite for BufferedFlushEnd {
     Poll::Ready(Ok(buf.len()))
   }
 
-  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    if self.pending_flushes_left > 0 {
-      if let Some(sleep) = self.sleep.as_mut() {
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let this = self.get_mut();
+    if this.pending_flushes_left > 0 {
+      if let Some(sleep) = this.sleep.as_mut() {
         if sleep.as_mut().poll(cx).is_pending() {
           return Poll::Pending;
         }
-        self.sleep = None;
-        self.pending_flushes_left -= 1;
-        if self.pending_flushes_left > 0 {
+        this.sleep = None;
+        this.pending_flushes_left -= 1;
+        if this.pending_flushes_left > 0 {
           let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_millis(5)));
           let _ = s.as_mut().poll(cx);
-          self.sleep = Some(s);
+          this.sleep = Some(s);
           return Poll::Pending;
         }
       } else {
         let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_millis(5)));
         let _ = s.as_mut().poll(cx);
-        self.sleep = Some(s);
+        this.sleep = Some(s);
         return Poll::Pending;
       }
     }
 
-    while !self.pending_out.is_empty() {
-      let (front, _) = self.pending_out.as_slices();
-      match Pin::new(&mut self.inner).poll_write(cx, front) {
+    while !this.pending_out.is_empty() {
+      let (front, _) = this.pending_out.as_slices();
+      match Pin::new(&mut this.inner).poll_write(cx, front) {
         Poll::Pending => return Poll::Pending,
         Poll::Ready(Ok(0)) => {
           return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         Poll::Ready(Ok(n)) => {
-          self.pending_out.drain(..n);
+          this.pending_out.drain(..n);
         }
         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
       }
     }
-    Pin::new(&mut self.inner).poll_flush(cx)
+    Pin::new(&mut this.inner).poll_flush(cx)
   }
 
   fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -342,41 +343,37 @@ impl AsyncRead for StallOnNextWriteEnd {
 }
 
 impl AsyncWrite for StallOnNextWriteEnd {
-  fn poll_write(
-    mut self: Pin<&mut Self>,
-    cx: &mut Context<'_>,
-    buf: &[u8],
-  ) -> Poll<io::Result<usize>> {
-    if !self.stall_done && self.arm.load(Ordering::SeqCst) {
-      if self.allow_bytes > 0 {
-        let take = buf.len().min(self.allow_bytes);
-        let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..take]);
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    if !this.stall_done && this.arm.load(Ordering::SeqCst) {
+      if this.allow_bytes > 0 {
+        let take = buf.len().min(this.allow_bytes);
+        let res = Pin::new(&mut this.inner).poll_write(cx, &buf[..take]);
         if let Poll::Ready(Ok(n)) = res {
-          self.allow_bytes = self.allow_bytes.saturating_sub(n);
+          this.allow_bytes = this.allow_bytes.saturating_sub(n);
         }
         return res;
       }
       let now = TokioInstant::now();
-      let end = *self
-        .stall_until
-        .get_or_insert_with(|| now + self.stall_duration);
+      let dur = this.stall_duration;
+      let end = *this.stall_until.get_or_insert_with(|| now + dur);
       if now < end {
-        if let Some(sleep) = self.sleep.as_mut() {
+        if let Some(sleep) = this.sleep.as_mut() {
           if sleep.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
           }
         } else {
           let mut s = Box::pin(sleep_until(end));
           if s.as_mut().poll(cx).is_pending() {
-            self.sleep = Some(s);
+            this.sleep = Some(s);
             return Poll::Pending;
           }
         }
       }
-      self.stall_done = true;
-      self.sleep = None;
+      this.stall_done = true;
+      this.sleep = None;
     }
-    Pin::new(&mut self.inner).poll_write(cx, buf)
+    Pin::new(&mut this.inner).poll_write(cx, buf)
   }
 
   fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -528,8 +525,7 @@ async fn a_drop_at_every_pending() {
 
   // (c) Fill the single server stream with `blocker`, then drop a queued request in engine queue:
   // nothing goes out for the queued request!
-  let mut blocker =
-    std::pin::pin!(conn.send_request(Request::get("http://sim.test/blocker").unwrap()));
+  let mut blocker = Box::pin(conn.send_request(Request::get("http://sim.test/blocker").unwrap()));
   assert!(blocker.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
