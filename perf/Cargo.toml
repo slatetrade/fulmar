@@ -54,6 +54,7 @@ websocket-proto = { workspace = true, features = ["std", "deflate"] }
 h3-proto = { workspace = true, features = ["std"] }
 jsonrpc-proto = { workspace = true, features = ["std"] }
 uri-proto = { workspace = true, features = ["std"] }
+fulmar-proto.workspace = true
 # The client role's masking keys come from a `rand_core` generator.
 rand_core.workspace = true
 
