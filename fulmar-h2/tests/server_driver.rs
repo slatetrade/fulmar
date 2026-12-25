@@ -2509,8 +2509,21 @@ async fn the_end_in_stages() {
       assert!(server.poll_next_request(&mut cx).is_pending());
     }
 
-    let read_before_end = read_bytes.load(Ordering::SeqCst);
     server.shutdown();
+
+    // Complete RFC 9113 §6.8 phase-1 graceful shutdown (GOAWAY(MAX_STREAM_ID) + PING -> PING ACK)
+    // so the server emits GOAWAY(0, NO_ERROR), finishes E2 (`poll_shutdown`), and enters E3
+    // (`poll_discard`) waiting behind the end before the client blasts 1 GB of request frames.
+    {
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_h2_client(&mut client);
+      assert!(server.poll_next_request(&mut cx).is_pending());
+    }
+    assert!(closed_write.load(Ordering::SeqCst));
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    let read_before_end = read_bytes.load(Ordering::SeqCst);
 
     // Blast valid HTTP/2 request frames (towards 1 GB) from the client behind the end while
     // reading the server's GOAWAY; server must discard ~256 KiB and open none.
@@ -2571,6 +2584,7 @@ async fn the_end_in_stages() {
       "expected ~256 KiB discarded behind end, got {discarded}"
     );
     assert_eq!(server.stats().open(), 0);
+    assert_eq!(server.stats().opened(), 0);
     let _ = blast_task.await;
   }
 }
@@ -3267,12 +3281,28 @@ async fn slow_and_hostile() {
     );
   }
 
-  // 4. Padding-only DATA flood -> Protocol (ENHANCE_YOUR_CALM).
+  // 4a. Padding-only DATA flood beyond stream window (one POST, then nothing but padding):
+  // stream is reset for breaking its window (`FLOW_CONTROL_ERROR` -> `ErrorKind::Protocol`)
+  // while the connection stays bounded and ends cleanly.
   {
-    let res = run_hostile_case("padding_data_flood", fast_opts(), |addr| {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind padding window listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let (got_req_tx, got_req_rx) = std::sync::mpsc::channel::<()>();
+
+    let attacker = std::thread::spawn(move || {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
       let _ = tcp.write_all(&raw_frame(0x01, 0x04, 1, hpack_post_root()));
+      let _ = got_req_rx.recv_timeout(Duration::from_secs(5));
+      // Fill the 16 KiB stream receive window, then flood padding-only DATA without reading.
+      let fill = vec![b'p'; 16 * 1024];
+      let _ = tcp.write_all(&raw_frame(0x00, 0x00, 1, &fill));
       let mut pad_payload = vec![0u8; 201];
       pad_payload[0] = 200;
       let frame = raw_frame(0x00, 0x08, 1, &pad_payload);
@@ -3280,23 +3310,159 @@ async fn slow_and_hostile() {
       for _ in 0..64 {
         batch.extend_from_slice(&frame);
       }
-      for _ in 0..80 {
-        if tcp.write_all(&batch).is_err() {
-          break;
-        }
-      }
+      let _ = tcp.write_all(&batch);
       let mut drain = [0u8; 4096];
       while let Ok(n) = tcp.read(&mut drain) {
         if n == 0 {
           break;
         }
       }
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept padding window");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let opts = fast_opts()
+      .with_stream_window(16 * 1024)
+      .with_connection_window(65_536)
+      .with_timeouts(
+        Timeouts::server()
+          .with_idle(Some(Duration::from_millis(250)))
+          .with_write(Some(Duration::from_millis(250)))
+          .with_request_head(Some(Duration::from_millis(250)))
+          .with_drain(Some(Duration::from_millis(250)))
+          .with_linger(Some(Duration::from_millis(100))),
+      );
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let (stream_err_tx, stream_err_rx) = tokio::sync::oneshot::channel::<ErrorKind>();
+    let mut err_tx = Some(stream_err_tx);
+    let mut req_tx = Some(got_req_tx);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => {
+            if let Some(tx) = req_tx.take() {
+              let _ = tx.send(());
+            }
+            let out_tx = err_tx.take();
+            tokio::spawn(async move {
+              let (req, mut responder) = ex.into_parts();
+              responder.peer_closed().await;
+              let mut body = req.into_body();
+              let kind = match body.data().await {
+                Some(Err(err)) => err.kind(),
+                other => {
+                  panic!("expected stream Protocol error on padding overflow, got {other:?}")
+                }
+              };
+              if let Some(tx) = out_tx {
+                let _ = tx.send(kind);
+              }
+            });
+          }
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
+      }
     })
-    .await;
-    assert!(
-      matches!(&res, Err(e) if e.kind() == ErrorKind::Protocol),
-      "padding DATA flood must fail with Protocol, got {res:?}"
+    .await
+    .expect("padding window overflow case did not end within 10s");
+    let _ = attacker.join();
+    let kind = stream_err_rx.await.expect("padding stream error");
+    assert_eq!(
+      kind,
+      ErrorKind::Protocol,
+      "padding overflow must reset stream with Protocol"
     );
+    assert_eq!(server.stats().failed(), 1);
+    assert_eq!(server.stats().open(), 0);
+    let _ = outcome;
+  }
+
+  // 4b. Continuous padding-only DATA flood on an active reader -> Wait::Body timeout (`408`).
+  {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind padding timeout listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+    let attacker = std::thread::spawn(move || {
+      let mut tcp = connect_raw_attacker(addr);
+      write_preface_and_settings(&mut tcp, true);
+      let _ = tcp.write_all(&raw_frame(0x01, 0x04, 1, hpack_post_root()));
+      let mut pad_payload = vec![0u8; 201];
+      pad_payload[0] = 200;
+      let frame = raw_frame(0x00, 0x08, 1, &pad_payload);
+      let _ = tcp.set_nonblocking(true);
+      let start = std::time::Instant::now();
+      let mut drain = [0u8; 4096];
+      while start.elapsed() < Duration::from_secs(2) {
+        match tcp.write_all(&frame) {
+          Ok(()) => {}
+          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+          Err(_) => break,
+        }
+        match tcp.read(&mut drain) {
+          Ok(0) => break,
+          Ok(_) => {}
+          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+          Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept padding timeout");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let opts = fast_opts().with_timeouts(
+      Timeouts::server()
+        .with_body(Some(Duration::from_millis(250)))
+        .with_idle(Some(Duration::from_millis(250)))
+        .with_write(Some(Duration::from_millis(250)))
+        .with_request_head(Some(Duration::from_millis(250)))
+        .with_drain(Some(Duration::from_millis(250)))
+        .with_linger(Some(Duration::from_millis(100))),
+    );
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let (body_err_tx, body_err_rx) = tokio::sync::oneshot::channel::<ErrorKind>();
+    let mut err_tx = Some(body_err_tx);
+
+    let _outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => {
+            let out_tx = err_tx.take();
+            tokio::spawn(async move {
+              let (req, _responder) = ex.into_parts();
+              let mut body = req.into_body();
+              let kind = match body.data().await {
+                Some(Err(err)) => err.kind(),
+                other => panic!("expected body timeout on padding flood, got {other:?}"),
+              };
+              if let Some(tx) = out_tx {
+                let _ = tx.send(kind);
+              }
+            });
+          }
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
+      }
+    })
+    .await
+    .expect("padding body timeout case did not end within 10s");
+    let _ = attacker.join();
+    let kind = body_err_rx.await.expect("padding body timeout");
+    assert_eq!(
+      kind,
+      ErrorKind::Timeout(Phase::Body),
+      "continuous padding-only DATA flood must hit Wait::Body timeout"
+    );
+    assert_eq!(server.stats().open(), 0);
   }
 
   // 5. PRIORITY_UPDATE flood without end -> Protocol (ENHANCE_YOUR_CALM).
