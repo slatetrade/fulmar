@@ -1422,28 +1422,28 @@ async fn an_alert_behind_the_last_octet() {
 
     // Complete one exchange so traffic was written before going idle.
     let mut cx = Context::from_waker(Waker::noop());
-    let mut req_fut =
-      std::pin::pin!(conn.send_request(Request::get("https://127.0.0.1/ok").unwrap()));
-    let mut answered = false;
-    let mut resp = None;
-    for _ in 0..128 {
-      if resp.is_none()
-        && let Poll::Ready(r) = req_fut.as_mut().poll(&mut cx)
-      {
-        resp = Some(r.expect("idle-end warmup request"));
-        break;
+    let resp = {
+      let mut req_fut =
+        std::pin::pin!(conn.send_request(Request::get("https://127.0.0.1/ok").unwrap()));
+      let mut answered = false;
+      let mut resp = None;
+      for _ in 0..128 {
+        if resp.is_none()
+          && let Poll::Ready(r) = req_fut.as_mut().poll(&mut cx)
+        {
+          resp = Some(r.expect("idle-end warmup request"));
+          break;
+        }
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        server.step_noop();
+        if !answered && server.stream_ended(stream_id(1)) {
+          answered = true;
+          server.send_response(stream_id(1), 200, b"hi");
+        }
       }
-      let _ = Pin::new(&mut driver).poll(&mut cx);
-      server.step_noop();
-      if !answered && server.stream_ended(stream_id(1)) {
-        answered = true;
-        server.send_response(stream_id(1), 200, b"hi");
-      }
-    }
-    assert_eq!(
-      resp.expect("resp").into_body().collect(64).await.unwrap(),
-      b"hi"
-    );
+      resp.expect("resp")
+    };
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"hi");
 
     if via_idle_timeout {
       tokio::time::advance(Duration::from_millis(150)).await;
