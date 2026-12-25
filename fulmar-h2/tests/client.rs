@@ -2562,9 +2562,14 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
   }
   {
     let mut eng = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("eng");
-    let mut peer = Peer::with_limits(Limits::for_server().with_max_concurrent_streams(0));
+    let mut peer = Peer::with_limits(Limits::for_server().with_max_concurrent_streams(100));
     let mut exp = 0u64;
     let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    peer.update_settings(SettingsUpdate::new().with_max_concurrent_streams(Some(0)));
+    let srv0 = peer.take_tx();
+    eng.receive(t0, &srv0, |_| {}).expect("recv 0");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
 
     for i in 0..10 {
       let _ = eng
