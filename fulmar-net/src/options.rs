@@ -409,14 +409,14 @@ impl fmt::Debug for DialOptions {
 }
 
 /// Configuration for [`Acceptor`](crate::Acceptor).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AcceptorOptions {
   tcp: TcpOptions,
 }
 
 impl AcceptorOptions {
   /// Default acceptor options with default [`TcpOptions`].
-  pub const fn new() -> Self {
+  pub fn new() -> Self {
     Self {
       tcp: TcpOptions::new(),
     }
@@ -429,7 +429,7 @@ impl AcceptorOptions {
 
   /// Sets [`tcp`](Self::tcp).
   #[must_use]
-  pub const fn with_tcp(mut self, tcp: TcpOptions) -> Self {
+  pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
     self.tcp = tcp;
     self
   }
