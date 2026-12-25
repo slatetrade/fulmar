@@ -72,6 +72,14 @@ impl<N: Net> Protocol for Http<N> {
     let connection = self.connection.clone();
     let origin = to.clone();
     Box::pin(async move {
+      if let Some(forward) = dialer.dial_forward(&origin).await? {
+        let (stream, authorization) = forward.into_parts();
+        let connection = connection.with_forward_proxy(authorization);
+        return Ok(Established::Exclusive(H1Connection::new(
+          stream,
+          &connection,
+        )));
+      }
       let stream = dialer.dial(&origin, &[Version::Http11]).await?;
       Ok(Established::Exclusive(H1Connection::new(
         stream,

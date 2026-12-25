@@ -44,7 +44,7 @@ use std::{fmt, sync::Arc};
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
 pub use fulmar_net::TlsClient;
 pub use fulmar_net::{
-  DialOptions, Family, Keepalive, Resolve, ServiceHint, SystemResolver, TcpOptions,
+  DialOptions, Family, Keepalive, ProxyOptions, Resolve, ServiceHint, SystemResolver, TcpOptions,
 };
 pub use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, BodySender, BodySource, Bytes, Closed, ConnectInfo,
