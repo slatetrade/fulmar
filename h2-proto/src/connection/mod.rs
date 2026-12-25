@@ -583,6 +583,8 @@ impl<A: Allocator> PrioritizedIdleSet<A> {
 struct ClosedHistory {
   entries: [Option<(StreamId, ClosedReason, u64)>; CLOSED_HISTORY_CAP],
   cursor: usize,
+  highest_client_id: StreamId,
+  highest_server_id: StreamId,
   evicted_client_reset_max_id: StreamId,
   evicted_server_reset_max_id: StreamId,
   evicted_client_any_close_max_id: StreamId,
@@ -595,6 +597,8 @@ impl ClosedHistory {
     Self {
       entries: [None; CLOSED_HISTORY_CAP],
       cursor: 0,
+      highest_client_id: StreamId::ZERO,
+      highest_server_id: StreamId::ZERO,
       evicted_client_reset_max_id: StreamId::ZERO,
       evicted_server_reset_max_id: StreamId::ZERO,
       evicted_client_any_close_max_id: StreamId::ZERO,
@@ -607,46 +611,42 @@ impl ClosedHistory {
   /// to be evicted to make room (`0` when none).
   #[must_use]
   fn record(&mut self, id: StreamId, reason: ClosedReason, unread: u64) -> u64 {
-    for entry in &mut self.entries {
-      if let Some((sid, existing_reason, existing_unread)) = entry
-        && *sid == id
-      {
-        *existing_reason = reason;
-        *existing_unread = unread;
-        return 0;
-      }
+    if let Some(at) = self.find(id)
+      && let Some(entry) = self.entries.get_mut(at)
+    {
+      *entry = Some((id, reason, unread));
+      return 0;
     }
-    // Prefer an empty slot, then a slot without protected racing/unread state,
-    // before evicting a ResetLocalWhileOpen / GoAwayExcluded / unread EndStream
-    // entry.
-    let mut target = self.cursor;
-    let mut found_preferred = false;
-    for offset in 0..CLOSED_HISTORY_CAP {
-      let sum = self.cursor.saturating_add(offset);
-      let idx = if sum >= CLOSED_HISTORY_CAP {
-        sum.saturating_sub(CLOSED_HISTORY_CAP)
-      } else {
-        sum
-      };
-      match self.entries.get(idx).copied().flatten() {
-        None => {
-          target = idx;
-          break;
-        }
-        Some((_, r, u))
-          if !matches!(
-            r,
-            ClosedReason::ResetLocalWhileOpen | ClosedReason::GoAwayExcluded
-          ) && !(matches!(r, ClosedReason::EndStream) && u > 0) =>
-        {
-          if !found_preferred {
-            target = idx;
-            found_preferred = true;
-          }
-        }
-        Some(_) => {}
-      }
+    let highest = if id.is_client_initiated() {
+      &mut self.highest_client_id
+    } else {
+      &mut self.highest_server_id
+    };
+    if id.get() > highest.get() {
+      *highest = id;
     }
+    // Until all are in use, the cursor stands at an empty slot. From then on take
+    // one without protected racing/unread state, before evicting a
+    // ResetLocalWhileOpen / GoAwayExcluded / unread EndStream entry.
+    let is_protected = |entry: &Option<(StreamId, ClosedReason, u64)>| {
+      matches!(
+        entry,
+        Some((
+          _,
+          ClosedReason::ResetLocalWhileOpen | ClosedReason::GoAwayExcluded,
+          _
+        )) | Some((_, ClosedReason::EndStream, 1..))
+      )
+    };
+    let target = (self.cursor..CLOSED_HISTORY_CAP)
+      .chain(0..self.cursor)
+      .find(|&at| {
+        self
+          .entries
+          .get(at)
+          .is_some_and(|entry| !is_protected(entry))
+      })
+      .unwrap_or(self.cursor);
     let mut evicted_unread = 0u64;
     if let Some(Some((evicted_id, evicted_reason, unread_of_evicted))) =
       self.entries.get(target).copied()
@@ -683,34 +683,48 @@ impl ClosedHistory {
     evicted_unread
   }
 
-  fn get(&self, id: StreamId) -> Option<ClosedReason> {
-    for entry in &self.entries {
-      if let Some((sid, reason, _)) = entry
-        && *sid == id
-      {
-        return Some(*reason);
-      }
+  /// Returns where `id` stands. Most questions are for a stream that has just
+  /// closed, or for one that is new, so the search begins at the newest entry, and
+  /// an identifier above all of them needs none.
+  #[inline]
+  fn find(&self, id: StreamId) -> Option<usize> {
+    let highest = if id.is_client_initiated() {
+      self.highest_client_id
+    } else {
+      self.highest_server_id
+    };
+    if id.get() > highest.get() {
+      return None;
     }
-    None
+    let is_it = |entry: &Option<(StreamId, ClosedReason, u64)>| {
+      entry.as_ref().is_some_and(|(sid, ..)| *sid == id)
+    };
+    let (newer, older) = self.entries.split_at_checked(self.cursor)?;
+    newer.iter().rposition(is_it).or_else(|| {
+      let at = older.iter().rposition(is_it)?;
+      Some(at.saturating_add(self.cursor))
+    })
+  }
+
+  #[inline]
+  fn get(&self, id: StreamId) -> Option<ClosedReason> {
+    let (_, reason, _) = (*self.entries.get(self.find(id)?)?)?;
+    Some(reason)
   }
 
   fn consume_end_stream_unread(&mut self, id: StreamId, bytes: u32) -> Option<Result<(), Error>> {
-    for entry in &mut self.entries {
-      if let Some((sid, reason, unread)) = entry
-        && *sid == id
-        && matches!(*reason, ClosedReason::EndStream)
-      {
-        let n = u64::from(bytes);
-        if n > *unread {
-          return Some(Err(Error::InvalidState(
-            "released byte count exceeds stream unconsumed data",
-          )));
-        }
-        *unread = unread.saturating_sub(n);
-        return Some(Ok(()));
-      }
+    let at = self.find(id)?;
+    let Some((_, ClosedReason::EndStream, unread)) = self.entries.get_mut(at)? else {
+      return None;
+    };
+    let n = u64::from(bytes);
+    if n > *unread {
+      return Some(Err(Error::InvalidState(
+        "released byte count exceeds stream unconsumed data",
+      )));
     }
-    None
+    *unread = unread.saturating_sub(n);
+    Some(Ok(()))
   }
 
   /// Returns `true` when `id` may correspond to an earlier locally reset
