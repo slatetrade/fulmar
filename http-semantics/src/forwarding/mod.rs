@@ -173,11 +173,11 @@ pub enum MaxForwardsValue {
 /// as [`MaxForwardsValue::AboveU64`].
 ///
 /// `value` is one field line's value with its OWS already trimmed, as
-/// `h1-proto` hands each of them; [`trim_ows`](crate::grammar::trim_ows) does
-/// that for a caller holding a raw line. `Max-Forwards` is not a list field,
-/// since §7.6.2's grammar has no `#`, so a request carrying it on two field
-/// lines is the caller's to refuse: joined as RFC 9110 §5.2 joins them, the two
-/// values read as one holding a comma, which is not `1*DIGIT`.
+/// `h1-proto` hands each of them; [`trim_ows`] does that for a caller holding a
+/// raw line. `Max-Forwards` is not a list field, since §7.6.2's grammar has no
+/// `#`, so a request carrying it on two field lines is the caller's to refuse:
+/// joined as RFC 9110 §5.2 joins them, the two values read as one holding a
+/// comma, which is not `1*DIGIT`.
 ///
 /// # Errors
 ///
