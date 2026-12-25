@@ -154,7 +154,7 @@ impl TcpOptions {
   pub(crate) fn validate(&self) -> Result<(), OptionsError> {
     if let Some(keepalive) = self.keepalive
       && (keepalive.idle.is_zero()
-        || keepalive.interval.is_some_and(Duration::is_zero)
+        || keepalive.interval.is_some_and(|limit| limit.is_zero())
         || keepalive.count == Some(0))
     {
       return Err(OptionsError::new("keepalive"));
@@ -361,10 +361,10 @@ impl DialOptions {
     if self.attempt_delay < MIN_ATTEMPT_DELAY {
       return Err(OptionsError::new("attempt_delay"));
     }
-    if self.timeouts.resolve().is_some_and(Duration::is_zero) {
+    if self.timeouts.resolve().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("resolve"));
     }
-    if self.timeouts.connect().is_some_and(Duration::is_zero) {
+    if self.timeouts.connect().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("connect"));
     }
     self.tcp.validate()?;
