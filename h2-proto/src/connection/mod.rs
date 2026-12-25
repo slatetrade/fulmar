@@ -1252,7 +1252,7 @@ impl<Ro: Role> Connection<Ro> {
   ///
   /// A stream that the peer opens has no number yet in the call that brings its
   /// first header block. What the same call delivers for it further on has none
-  /// either.
+  /// either: with `None`, look the stream up by its identifier.
   pub fn attach(&mut self, stream_id: StreamId, number: u32) -> Result<(), Error> {
     match self.core.streams.get_mut(stream_id) {
       Some(entry) => {
