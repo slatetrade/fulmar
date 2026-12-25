@@ -1,11 +1,10 @@
 //! Unit tests for the `fulmar-h2` client driver that access internal types, lock counting,
 //! handle drop ordering, and the `panic_after` test hook.
 
-use crate::{ClientConnection, ClientDriver, driver::client::Command};
-use agnostic_net::Net;
+use crate::{ClientConnection, driver::client::Command};
 use fulmar_net::SharedConnection;
-use fulmar_proto::{Error, mux::Threads, pool::Shared};
-use std::{fmt, future::Future};
+use fulmar_proto::{mux::Threads, pool::Shared};
+use std::fmt;
 
 fn assert_send<T: Send>() {}
 fn assert_sync<T: Sync>() {}
@@ -13,9 +12,11 @@ fn assert_unpin<T: Unpin>() {}
 fn assert_clone<T: Clone>() {}
 fn assert_debug<T: fmt::Debug>() {}
 fn assert_shared<T: Shared + SharedConnection>() {}
-fn assert_driver<N: Net>()
+#[cfg(any(feature = "tokio", feature = "smol"))]
+fn assert_driver<N: agnostic_net::Net>()
 where
-  ClientDriver<N>: Future<Output = Result<(), Error>> + Send + Unpin + fmt::Debug,
+  crate::ClientDriver<N>:
+    std::future::Future<Output = Result<(), fulmar_proto::Error>> + Send + Unpin + fmt::Debug,
 {
 }
 
@@ -48,7 +49,7 @@ fn the_types() {
 fn tokio_type_and_debug_checks() {
   use crate::Options;
   use fulmar_net::NetStream;
-  use fulmar_proto::{Body, BodySource, Bytes, ConnectInfo, ErrorKind, Request, RetryClass};
+  use fulmar_proto::{Body, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Request, RetryClass};
   use std::task::{Context, Poll};
 
   struct DummySource;

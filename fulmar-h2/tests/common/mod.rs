@@ -220,7 +220,7 @@ pub async fn drive_thousand_workload(conn: &ClientConnection, base: &str) {
               2 => 4_096,
               _ => 16_384,
             };
-            let want_tr = id % 2 == 0;
+            let want_tr = id.is_multiple_of(2);
             let mut req = Request::get(&format!("{base}/get/{len}"))
               .unwrap()
               .with_field("x-seed", id.to_string())
@@ -278,7 +278,7 @@ pub async fn drive_thousand_workload(conn: &ClientConnection, base: &str) {
               _ => 8_192,
             };
             let payload = pattern(id, len);
-            let with_tr = id % 3 == 0;
+            let with_tr = id.is_multiple_of(3);
             let tag = format!("p-{id}");
             let body = if with_tr {
               let mut tr = Fields::new();
