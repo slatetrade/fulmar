@@ -68,6 +68,14 @@ required-features = ["tokio"]
 name = "echo-client"
 required-features = ["tokio"]
 
+[[example]]
+name = "reactor-autobahn-server"
+required-features = ["tokio", "deflate"]
+
+[[example]]
+name = "reactor-autobahn-client"
+required-features = ["tokio", "deflate"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
