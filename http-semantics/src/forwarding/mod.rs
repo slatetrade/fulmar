@@ -1,4 +1,5 @@
-//! RFC 9110 §7.6's forwarding fields, read for an intermediary: §7.6.2's
+//! RFC 9110 §7.6's forwarding fields, read for an intermediary: §7.6.1's
+//! `Connection`, as the fields that it keeps out of a message sent on, §7.6.2's
 //! `Max-Forwards`, with the rule that section sets for forwarding a request that
 //! carries one, and §7.6.3's `Via`.
 //!
@@ -11,6 +12,20 @@
 //! own: nothing here formats a field, so the `Max-Forwards` a forwarded request
 //! carries, and the `Via` member a proxy appends for itself, are the caller's
 //! to put on the wire.
+//!
+//! # `Connection`
+//!
+//! RFC 9110 §7.6.1: "Intermediaries MUST parse a received Connection header
+//! field before a message is forwarded and, for each connection-option in this
+//! field, remove any header or trailer field(s) from the message with the same
+//! name as the connection-option, and then remove the Connection header field
+//! itself". [`is_connection_specific`] says which field lines those are, with
+//! the ones that belong to a connection whether or not they are listed.
+//!
+//! Its other reader is whoever writes an HTTP/2 or HTTP/3 message out of fields
+//! that were meant for HTTP/1.1, an intermediary or not. RFC 9113 §8.2.2: "An
+//! endpoint MUST NOT generate an HTTP/2 message containing connection-specific
+//! header fields." RFC 9114 §4.2 says the same of HTTP/3.
 //!
 //! # `Max-Forwards`
 //!
@@ -39,12 +54,78 @@
 //! rather than a fault, the decrement is a `checked_sub`, and the
 //! `Via` walk moves its cursor with `saturating_add` over offsets that never
 //! pass a line's length. `tests/no_panic.rs` holds the link-time proof, over
-//! [`parse_max_forwards`], [`MaxForwards::decide`] and [`via`].
+//! [`is_connection_specific`], [`parse_max_forwards`], [`MaxForwards::decide`]
+//! and [`via`].
 
 use crate::{
-  grammar::{CommentError, comment_end, skip_ows, token_end},
+  grammar::{
+    CommentError, comment_end, eq_ignore_ascii, skip_ows, token_end, token_list_contains, trim_ows,
+  },
   media::ascii,
 };
+
+/// Which message a field line stands in, for [`is_connection_specific`].
+///
+/// Not `#[non_exhaustive]`: an HTTP message is one or the other.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum MessageSide {
+  /// A request.
+  Request,
+  /// A response.
+  Response,
+}
+
+/// Whether a field line belongs to the connection it came over, and so is left
+/// out of an HTTP/2 or HTTP/3 message and out of a message that is sent on.
+///
+/// `connection` holds the values of this message's own `Connection` lines, one
+/// item for each line; none at all is a message that has no such field. Names
+/// are compared without regard to case, as RFC 9110 §5.1 and §7.6.1 have it.
+///
+/// - `Connection`, `Proxy-Connection`, `Keep-Alive`, `Transfer-Encoding` and
+///   `Upgrade` are always connection-specific: RFC 9113 §8.2.2 names these five.
+/// - `TE` stays in a request whose value is `trailers`, in any case, and is left
+///   out otherwise. RFC 9113 §8.2.2: "The only exception to this is the TE
+///   header field, which MAY be present in an HTTP/2 request; when it is, it
+///   MUST NOT contain any value other than "trailers"." **What `connection`
+///   lists does not count here,** because RFC 9110 §10.1.4 makes every sender of
+///   the field list it: "A sender of TE MUST also send a "TE" connection option
+///   within the Connection header field (Section 7.6.1) to inform intermediaries
+///   not to forward this field." So a proxy that sends a request on asks for the
+///   rest here, and takes the sender's `TE` out itself, `trailers` or not.
+/// - Any other field is connection-specific if one of `connection` lists it.
+///
+/// The answer is about one line. A request with two `TE` lines is asked about
+/// twice, and a line that says `trailers` stays though the other is left out.
+pub fn is_connection_specific<'a, I>(
+  side: MessageSide,
+  name: &str,
+  value: &[u8],
+  connection: I,
+) -> bool
+where
+  I: IntoIterator<Item = &'a [u8]>,
+{
+  // This is asked for every field of a message, so the length decides first
+  // which name is worth comparing.
+  let is_always = match name.len() {
+    2 if name.eq_ignore_ascii_case("te") => {
+      return match side {
+        MessageSide::Request => !eq_ignore_ascii(trim_ows(value), "trailers"),
+        MessageSide::Response => true,
+      };
+    }
+    7 => name.eq_ignore_ascii_case("upgrade"),
+    10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+    16 => name.eq_ignore_ascii_case("proxy-connection"),
+    17 => name.eq_ignore_ascii_case("transfer-encoding"),
+    _ => false,
+  };
+  is_always
+    || connection
+      .into_iter()
+      .any(|options| token_list_contains(options, name))
+}
 
 /// RFC 9110 §9.3.8's method, one of the two §7.6.2 names.
 const TRACE: &str = "TRACE";
@@ -93,11 +174,11 @@ pub enum MaxForwardsValue {
 /// as [`MaxForwardsValue::AboveU64`].
 ///
 /// `value` is one field line's value with its OWS already trimmed, as
-/// `h1-proto` hands each of them; [`trim_ows`](crate::grammar::trim_ows) does
-/// that for a caller holding a raw line. `Max-Forwards` is not a list field,
-/// since §7.6.2's grammar has no `#`, so a request carrying it on two field
-/// lines is the caller's to refuse: joined as RFC 9110 §5.2 joins them, the two
-/// values read as one holding a comma, which is not `1*DIGIT`.
+/// `h1-proto` hands each of them; [`trim_ows`] does that for a caller holding a
+/// raw line. `Max-Forwards` is not a list field, since §7.6.2's grammar has no
+/// `#`, so a request carrying it on two field lines is the caller's to refuse:
+/// joined as RFC 9110 §5.2 joins them, the two values read as one holding a
+/// comma, which is not `1*DIGIT`.
 ///
 /// # Errors
 ///

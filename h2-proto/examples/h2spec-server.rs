@@ -12,7 +12,7 @@ use std::{
   time::Duration,
 };
 
-use h2_proto::{Connection, Error, Event, InboundItem, Limits, Server, StreamId};
+use h2_proto::{Connection, Error, Event, H2Error, InboundItem, Limits, Server, StreamId};
 
 const RESPONSE_BODY: &[u8] = b"hello\n";
 const GRACEFUL_DRAIN_CAP: usize = 64 * 1024;
@@ -115,6 +115,7 @@ fn handle_client(mut stream: TcpStream) {
   loop {
     let mut ready_to_respond: Vec<(StreamId, bool)> = Vec::new();
     let mut released_data: Vec<(StreamId, u32)> = Vec::new();
+    let mut too_large: Vec<(StreamId, bool)> = Vec::new();
 
     let consumed = match conn.handle_bytes(&in_buf, |item| match item {
       InboundItem::HeaderField(_) => {}
@@ -134,6 +135,9 @@ fn handle_client(mut stream: TcpStream) {
       InboundItem::HeadersRejected(ev) => {
         stream_is_head.remove(&ev.stream_id());
         pending_bodies.remove(&ev.stream_id());
+      }
+      InboundItem::HeadersTooLarge(head) => {
+        too_large.push((head.stream_id(), head.end_stream()));
       }
       InboundItem::Data(data) => {
         let sid = data.stream_id();
@@ -182,6 +186,19 @@ fn handle_client(mut stream: TcpStream) {
           conn_failed = true;
         }
         _ => {}
+      }
+    }
+
+    for (sid, ended) in too_large {
+      while let Err(Error::WouldBlock) = conn.send_response(sid, &[(":status", "431")], true) {
+        match flush_tx(&mut conn, &mut stream) {
+          Some(true) => continue,
+          Some(false) => break,
+          None => return,
+        }
+      }
+      if !ended {
+        let _ = conn.reset_stream(sid, H2Error::NoError);
       }
     }
 

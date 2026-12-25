@@ -34,9 +34,9 @@ pub const DEFAULT_MAX_PEER_STREAM_ERRORS: u32 = 1_024;
 /// Default cap on queued outbound stream frames (`128`).
 pub const DEFAULT_MAX_OUTBOUND_FRAMES: usize = 128;
 
-/// Default threshold in octets at which `release_data` automatically queues a
-/// `WINDOW_UPDATE` frame (`32 KiB`).
-pub const DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
+/// Default of both thresholds at which released octets become a `WINDOW_UPDATE`
+/// frame (`32 KiB`).
+const DEFAULT_UPDATE_THRESHOLD: u32 = 32_768;
 
 /// Default connection-level receive window size (`1 MiB`).
 ///
@@ -63,7 +63,8 @@ pub struct Limits {
   max_pending_control_frames: u32,
   max_peer_stream_errors: u32,
   max_outbound_frames: usize,
-  auto_window_update_threshold: u32,
+  stream_update_threshold: u32,
+  connection_update_threshold: u32,
 }
 
 impl Limits {
@@ -90,7 +91,8 @@ impl Limits {
       max_pending_control_frames: DEFAULT_MAX_PENDING_CONTROL_FRAMES,
       max_peer_stream_errors: DEFAULT_MAX_PEER_STREAM_ERRORS,
       max_outbound_frames: DEFAULT_MAX_OUTBOUND_FRAMES,
-      auto_window_update_threshold: DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD,
+      stream_update_threshold: DEFAULT_UPDATE_THRESHOLD,
+      connection_update_threshold: DEFAULT_UPDATE_THRESHOLD,
     }
   }
 
@@ -119,7 +121,8 @@ impl Limits {
       max_pending_control_frames: DEFAULT_MAX_PENDING_CONTROL_FRAMES,
       max_peer_stream_errors: DEFAULT_MAX_PEER_STREAM_ERRORS,
       max_outbound_frames: DEFAULT_MAX_OUTBOUND_FRAMES,
-      auto_window_update_threshold: DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD,
+      stream_update_threshold: DEFAULT_UPDATE_THRESHOLD,
+      connection_update_threshold: DEFAULT_UPDATE_THRESHOLD,
     }
   }
 
@@ -313,12 +316,25 @@ impl Limits {
     self
   }
 
-  /// Sets the automatic `WINDOW_UPDATE` emission threshold in octets (`1`
-  /// emits on every release).
+  /// Sets how many released octets of one stream become a `WINDOW_UPDATE` for
+  /// it (default `32 KiB`; `0` counts as `1`, which sends one on every release).
+  ///
+  /// The credit goes out earlier when it reaches half of the stream's window,
+  /// and at once when that window is empty.
   #[must_use]
   #[inline]
-  pub const fn with_auto_window_update_threshold(mut self, threshold: u32) -> Self {
-    self.auto_window_update_threshold = if threshold == 0 { 1 } else { threshold };
+  pub const fn with_stream_update_threshold(mut self, octets: u32) -> Self {
+    self.stream_update_threshold = if octets == 0 { 1 } else { octets };
+    self
+  }
+
+  /// Sets how many released octets of all streams together become a
+  /// `WINDOW_UPDATE` for the connection. Its default and its two exceptions are
+  /// those of [`Limits::with_stream_update_threshold`].
+  #[must_use]
+  #[inline]
+  pub const fn with_connection_update_threshold(mut self, octets: u32) -> Self {
+    self.connection_update_threshold = if octets == 0 { 1 } else { octets };
     self
   }
 
@@ -471,10 +487,16 @@ impl Limits {
     self.max_outbound_frames
   }
 
-  /// Returns the automatic `WINDOW_UPDATE` emission threshold in octets.
+  /// Returns the `WINDOW_UPDATE` threshold of a stream in octets.
   #[inline]
-  pub const fn auto_window_update_threshold(&self) -> u32 {
-    self.auto_window_update_threshold
+  pub const fn stream_update_threshold(&self) -> u32 {
+    self.stream_update_threshold
+  }
+
+  /// Returns the `WINDOW_UPDATE` threshold of the connection in octets.
+  #[inline]
+  pub const fn connection_update_threshold(&self) -> u32 {
+    self.connection_update_threshold
   }
 }
 

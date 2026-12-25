@@ -73,9 +73,8 @@ cfg_heap! {
           .try_reserve_exact(additional)
           .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
       }
-      while vec.len() < new_len && vec.len() < vec.capacity() {
-        vec.push(fill);
-      }
+      // The room is there, so this only writes.
+      vec.resize(new_len, fill);
     }
     Ok(())
   }
@@ -100,9 +99,8 @@ cfg_heap! {
             .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
         }
       }
-      while vec.len() < new_len && vec.len() < vec.capacity() {
-        vec.push(fill);
-      }
+      // The room is there, so this only writes.
+      vec.resize(new_len, fill);
     }
     Ok(())
   }

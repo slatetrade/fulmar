@@ -2,8 +2,10 @@
 //!
 //! A seeded generator opens parallel calls, answers them, cancels some from
 //! either side, reads late, splits the bytes at random places in both
-//! directions, changes `SETTINGS`, and sends `PRIORITY_UPDATE` for idle
-//! streams. Only the peer's concurrency limit holds the client back, and a
+//! directions, changes `SETTINGS`, raises single windows, and sends
+//! `PRIORITY_UPDATE` for idle streams. Every second run sends its bodies through
+//! `start_data`, and each has thresholds of its own for the credit that it gives
+//! back. Only the peer's concurrency limit holds the client back, and a
 //! stream the server refuses is opened again, as an honest client does. At the
 //! end neither side has seen a `GOAWAY` or a connection error, every call
 //! nobody cancelled is complete on both sides, every concurrency place is free,
@@ -172,6 +174,8 @@ struct State {
   by_sid: BTreeMap<u32, usize>,
   client_unread: BTreeMap<u32, u32>,
   server_unread: BTreeMap<u32, u32>,
+  /// Bodies go out through `start_data`.
+  starts_data: bool,
   to_server: Vec<u8>,
   to_client: Vec<u8>,
 }
@@ -183,16 +187,15 @@ impl State {
   }
 }
 
-fn client_limits(shape: Shape) -> Limits {
-  Limits::for_client()
+/// `limits` for this shape, with thresholds from one octet to half a stream's
+/// window.
+fn with_shape(limits: Limits, shape: Shape, rng: &mut Rng) -> Limits {
+  let mut threshold = || [1, 1_000, 16_384, 32_768][rng.below(4)];
+  limits
     .with_max_concurrent_streams(shape.slots as u32)
     .with_max_header_list_size(HEADER_LIST)
-}
-
-fn server_limits(shape: Shape) -> Limits {
-  Limits::for_server()
-    .with_max_concurrent_streams(shape.slots as u32)
-    .with_max_header_list_size(HEADER_LIST)
+    .with_stream_update_threshold(threshold())
+    .with_connection_update_threshold(threshold())
 }
 
 fn on_client_item(st: &mut State, item: InboundItem<'_>) {
@@ -405,6 +408,27 @@ fn open_call(client: &mut Connection<Client>, st: &mut State, idx: usize) {
   }
 }
 
+/// Sends the first `len` octets of the payload, as far as the windows go. With
+/// `starts_data` the core gives the header of the frame, and the payload goes
+/// onto the wire from here.
+fn send_body<Ro: Role>(
+  conn: &mut Connection<Ro>,
+  wire: &mut Vec<u8>,
+  starts_data: bool,
+  sid: StreamId,
+  len: usize,
+  end_stream: bool,
+) -> Result<usize, Error> {
+  if !starts_data {
+    return conn.send_data(sid, &PAYLOAD[..len], end_stream);
+  }
+  let start = conn.start_data(sid, len, end_stream)?;
+  assert!(start.end_stream() == (end_stream && start.len() == len));
+  wire.extend_from_slice(start.header());
+  wire.extend_from_slice(&PAYLOAD[..start.len()]);
+  Ok(start.len())
+}
+
 fn upload(client: &mut Connection<Client>, st: &mut State, idx: usize, rng: &mut Rng) {
   let call = &mut st.calls[idx];
   let Some(sid) = call.sid else {
@@ -415,7 +439,8 @@ fn upload(client: &mut Connection<Client>, st: &mut State, idx: usize, rng: &mut
   }
   let left = call.req_body - call.req_sent;
   let chunk = (1 + rng.below(left)).min(PAYLOAD.len());
-  match client.send_data(sid, &PAYLOAD[..chunk], chunk == left) {
+  let wire = &mut st.to_server;
+  match send_body(client, wire, st.starts_data, sid, chunk, chunk == left) {
     Ok(n) => {
       call.req_sent += n;
       call.req_done = n == left;
@@ -458,7 +483,8 @@ fn answer(server: &mut Connection<Server>, st: &mut State, idx: usize, rng: &mut
   }
   let left = call.resp_body - call.srv_resp_sent;
   let chunk = (1 + rng.below(left)).min(PAYLOAD.len());
-  match server.send_data(sid, &PAYLOAD[..chunk], chunk == left) {
+  let wire = &mut st.to_client;
+  match send_body(server, wire, st.starts_data, sid, chunk, chunk == left) {
     Ok(n) => {
       call.srv_resp_sent += n;
       call.srv_resp_done = n == left;
@@ -528,6 +554,29 @@ fn prioritize_idle(client: &mut Connection<Client>, rng: &mut Rng) {
   }
 }
 
+/// Raises the window of one of the calls, at the side that reads.
+fn raise_window(
+  client: &mut Connection<Client>,
+  server: &mut Connection<Server>,
+  st: &State,
+  rng: &mut Rng,
+) {
+  let Some(sid) = st.calls[rng.below(st.calls.len())].sid else {
+    return;
+  };
+  let increment = 1 + rng.below(20_000) as u32;
+  let res = if rng.chance(50) {
+    client.grant_stream_window(sid, increment)
+  } else {
+    server.grant_stream_window(sid, increment)
+  };
+  match res {
+    // Not open at that side yet, ended by its peer, or gone.
+    Ok(()) | Err(Error::WouldBlock | Error::Closed | Error::InvalidState(_)) => {}
+    Err(e) => panic!("grant_stream_window: {e:?}"),
+  }
+}
+
 /// One seeded run; `conn_window` is the connection receive window both sides
 /// start with.
 fn run(
@@ -538,7 +587,10 @@ fn run(
   conn_window: u32,
 ) {
   let mut rng = Rng::new(seed);
-  let mut st = State::default();
+  let mut st = State {
+    starts_data: seed % 2 == 1,
+    ..State::default()
+  };
   for _ in 0..shape.calls {
     let req_body = rng.body(50, shape.max_body);
     let resp_body = rng.body(20, shape.max_body);
@@ -633,6 +685,9 @@ fn run(
     if rng.chance(1) {
       change_settings(client, server, &mut rng, shape);
     }
+    if rng.chance(5) {
+      raise_window(client, server, &st, &mut rng);
+    }
     if shape.ping_first && steps == 1 {
       take_output(client, &mut st.to_server, &mut rng, usize::MAX);
     }
@@ -692,8 +747,11 @@ fn run(
 
 fn run_heap(shape: Shape) {
   for seed in 0..shape.seeds {
-    let mut client = Connection::<Client>::new(client_limits(shape));
-    let mut server = Connection::<Server>::new(server_limits(shape));
+    let mut rng = Rng::new(!seed);
+    let limits = with_shape(Limits::for_client(), shape, &mut rng);
+    let mut client = Connection::<Client>::new(limits);
+    let limits = with_shape(Limits::for_server(), shape, &mut rng);
+    let mut server = Connection::<Server>::new(limits);
     run(
       &mut client,
       &mut server,

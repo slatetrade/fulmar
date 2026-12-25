@@ -111,8 +111,8 @@ pub use limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits};
 pub mod event;
 pub use event::{
   ConnErrorEvent, DataItem, Event, GoAwayEvent, GoAwayItem, HeaderFieldItem, HeadersCompleteItem,
-  InboundItem, PingEvent, PriorityUpdateEvent, RstStreamEvent, SettingsEvent, StreamErrorEvent,
-  StreamGoAwayEvent, Transmit, WindowUpdateEvent,
+  HeadersTooLargeItem, InboundItem, PingEvent, PriorityUpdateEvent, RstStreamEvent, SettingsEvent,
+  StreamErrorEvent, StreamGoAwayEvent, Transmit, WindowUpdateEvent,
 };
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -122,7 +122,7 @@ pub use event::{
 )]
 pub mod connection;
 cfg_heap! {
-  pub use connection::{Client, Connection, Role, Server, StreamView};
+  pub use connection::{Client, Connection, DataStart, InboundState, Role, Server, StreamView};
 }
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
