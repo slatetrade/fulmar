@@ -2,15 +2,15 @@
 //! some are changed on their way. Whoever has the stream does what it likes, in any order.
 //!
 //! The stream may refuse, with a typed error. It never panics, and never hands out a byte that the
-//! peer did not seal, or one out of its order. And it never says that the peer has read less than
-//! it could.
+//! peer did not seal, or one out of its order. It never says that the peer has read less than it
+//! could. It throws no input away while our side is open, and sends nothing after an abort.
 #![no_main]
 
 #[path = "../../src/tls/testing.rs"]
 mod testing;
 
 use agnostic_net::{Net, tokio};
-use fulmar_net::{ConnectInfo, NetStream, TlsClient, TlsServer};
+use fulmar_net::{ConnectInfo, ErrorKind, NetStream, TlsClient, TlsServer};
 use fulmar_tls::harness::peer;
 use libfuzzer_sys::{
   arbitrary::{Result, Unstructured},
@@ -96,11 +96,13 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let cx = &mut context();
   let (mut said, mut got, mut written) = (Vec::new(), Vec::new(), Vec::new());
   let mut has_closed = false;
+  // Ours is over with a shutdown, an abort, or a write that fails. The transport never does.
+  let (mut is_open, mut is_aborted) = (true, false);
   for seed in 0..300 {
     if u.is_empty() {
       break;
     }
-    match u.int_in_range(0..=11)? {
+    match u.int_in_range(0..=13)? {
       0 | 1 if !has_closed && peer.error().is_none() => {
         let bytes = data(seed, u.int_in_range(0..=5_000)?);
         said.extend_from_slice(&bytes);
@@ -137,24 +139,44 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       8 => stream.settle(),
       9 => {
         let bytes = data(!seed, u.int_in_range(0..=80_000)?);
-        if let Poll::Ready(Ok(taken)) = stream.poll_write(cx, &[IoSlice::new(&bytes)]) {
-          written.extend_from_slice(&bytes[..taken]);
+        match stream.poll_write(cx, &[IoSlice::new(&bytes)]) {
+          Poll::Ready(Ok(taken)) => written.extend_from_slice(&bytes[..taken]),
+          Poll::Ready(Err(_)) => is_open = false,
+          Poll::Pending => {}
         }
       }
       10 => drop(stream.poll_flush(cx)),
-      11 if u.ratio(1, 8)? => drop(stream.poll_shutdown(cx)),
+      11 if u.ratio(1, 8)? => {
+        is_open = false;
+        drop(stream.poll_shutdown(cx));
+      }
+      12 => {
+        let before = stream.filled().len();
+        let discard = stream.poll_discard(cx);
+        let is_fault =
+          matches!(discard, Poll::Ready(Err(error)) if error.kind() == ErrorKind::Internal);
+        assert_eq!(is_fault, is_open);
+        assert!(!is_open || stream.filled().len() == before);
+      }
+      13 if u.ratio(1, 8)? => {
+        (is_open, is_aborted) = (false, true);
+        stream.abort();
+      }
       _ => {}
     }
 
     assert!(said.starts_with(&got));
     assert!(said[got.len()..].starts_with(stream.filled()));
-    carry(peer.read(&link.take_sent()), &mut edits, u, &link)?;
+    let sent = link.take_sent();
+    assert!(!is_aborted || sent.is_empty());
+    carry(peer.read(&sent), &mut edits, u, &link)?;
     assert!(written.starts_with(peer.opened()));
     let progress = stream.progress();
     assert_eq!(progress.taken(), written.len() as u64);
     assert!(peer.opened().len() as u64 <= progress.exposed());
     assert!(progress.exposed() <= progress.taken());
-    assert!(stream.waiting() != 0 || progress.exposed() == progress.taken());
+    let is_all_out = progress.exposed() == progress.taken();
+    assert!(is_aborted || stream.waiting() != 0 || is_all_out);
   }
   Ok(())
 }
