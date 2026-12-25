@@ -11,6 +11,25 @@ readme = "README.md"
 keywords = ["http", "async", "tls", "proxy", "pool"]
 categories = ["network-programming", "asynchronous", "web-programming"]
 
+[features]
+default = ["tokio"]
+tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
+smol = ["agnostic-net/smol", "agnostic-lite/smol"]
+tracing = ["fulmar-trace/tracing"]
+
+[dependencies]
+fulmar-proto.workspace = true
+fulmar-trace.workspace = true
+agnostic-net = { workspace = true, features = ["std"] }
+agnostic-lite = { workspace = true, features = ["std", "time"] }
+futures-util = { workspace = true, features = ["std", "io"] }
+socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+smol = "2"
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

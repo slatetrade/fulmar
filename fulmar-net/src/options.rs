@@ -1,0 +1,445 @@
+//! Options for dialling, accepting, and configuring TCP sockets.
+
+use crate::{eyeballs::MIN_ATTEMPT_DELAY, resolve::Resolve};
+use fulmar_proto::{OptionsError, Timeouts};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+
+/// Default Happy Eyeballs attempt delay (RFC 8305 §5).
+const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Which IP address families a [`Dialer`](crate::Dialer) considers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Family {
+  /// Both IPv4 and IPv6 addresses.
+  #[default]
+  Any,
+  /// IPv4 addresses only.
+  Ipv4,
+  /// IPv6 addresses only.
+  Ipv6,
+}
+
+impl Family {
+  pub(crate) const fn matches(self, addr: SocketAddr) -> bool {
+    match self {
+      Self::Any => true,
+      Self::Ipv4 => addr.is_ipv4(),
+      Self::Ipv6 => addr.is_ipv6(),
+    }
+  }
+}
+
+/// TCP keepalive parameters applied to connected or accepted sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+  idle: Duration,
+  interval: Option<Duration>,
+  count: Option<u32>,
+}
+
+impl Keepalive {
+  /// Enables keepalive probes after `idle` without traffic.
+  pub const fn new(idle: Duration) -> Self {
+    Self {
+      idle,
+      interval: None,
+      count: None,
+    }
+  }
+
+  /// Idle duration before the first keepalive probe is sent.
+  pub const fn idle(&self) -> Duration {
+    self.idle
+  }
+
+  /// Time between consecutive keepalive probes, if configured.
+  pub const fn interval(&self) -> Option<Duration> {
+    self.interval
+  }
+
+  /// Maximum number of unanswered probes before dropping the connection, if configured.
+  pub const fn count(&self) -> Option<u32> {
+    self.count
+  }
+
+  /// Sets the interval between consecutive keepalive probes.
+  #[must_use]
+  pub const fn with_interval(mut self, interval: Duration) -> Self {
+    self.interval = Some(interval);
+    self
+  }
+
+  /// Sets the maximum number of unanswered keepalive probes.
+  #[must_use]
+  pub const fn with_count(mut self, count: u32) -> Self {
+    self.count = Some(count);
+    self
+  }
+}
+
+/// TCP socket options applied after connecting or accepting.
+///
+/// An option that the operating system refuses is logged as a warning in the trace, and never
+/// causes the connection to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpOptions {
+  nodelay: bool,
+  keepalive: Option<Keepalive>,
+  user_timeout: Option<Duration>,
+  notsent_lowat: Option<u32>,
+}
+
+impl TcpOptions {
+  /// Default TCP options: `TCP_NODELAY` enabled, keepalive and Linux-specific options unset.
+  pub const fn new() -> Self {
+    Self {
+      nodelay: true,
+      keepalive: None,
+      user_timeout: None,
+      notsent_lowat: None,
+    }
+  }
+
+  /// Whether `TCP_NODELAY` is enabled (default: `true`).
+  pub const fn nodelay(&self) -> bool {
+    self.nodelay
+  }
+
+  /// Configured TCP keepalive parameters, if any (default: `None`).
+  pub const fn keepalive(&self) -> Option<Keepalive> {
+    self.keepalive
+  }
+
+  /// Linux and Android `TCP_USER_TIMEOUT`, if any (default: `None`).
+  pub const fn user_timeout(&self) -> Option<Duration> {
+    self.user_timeout
+  }
+
+  /// Linux and Android `TCP_NOTSENT_LOWAT`, if any (default: `None`).
+  pub const fn notsent_lowat(&self) -> Option<u32> {
+    self.notsent_lowat
+  }
+
+  /// Sets `TCP_NODELAY` (default: `true`).
+  #[must_use]
+  pub const fn with_nodelay(mut self, yes: bool) -> Self {
+    self.nodelay = yes;
+    self
+  }
+
+  /// Sets TCP keepalive parameters (default: `None`).
+  #[must_use]
+  pub const fn with_keepalive(mut self, keepalive: Option<Keepalive>) -> Self {
+    self.keepalive = keepalive;
+    self
+  }
+
+  /// Linux and Android: how long sent bytes may stay unacknowledged before the connection fails.
+  /// No effect elsewhere. Default: `None`.
+  #[must_use]
+  pub const fn with_user_timeout(mut self, limit: Option<Duration>) -> Self {
+    self.user_timeout = limit;
+    self
+  }
+
+  /// Linux and Android: how many bytes may lie in the kernel that it cannot send yet. No effect
+  /// elsewhere. Default: `None`.
+  #[must_use]
+  pub const fn with_notsent_lowat(mut self, bytes: Option<u32>) -> Self {
+    self.notsent_lowat = bytes;
+    self
+  }
+
+  pub(crate) fn validate(&self) -> Result<(), OptionsError> {
+    if let Some(keepalive) = self.keepalive
+      && (keepalive.idle.is_zero()
+        || keepalive.interval.is_some_and(|limit| limit.is_zero())
+        || keepalive.count == Some(0))
+    {
+      return Err(OptionsError::new("keepalive"));
+    }
+    Ok(())
+  }
+
+  /// Applies the configured options to `tcp`, logging a warning on any system refusal.
+  pub(crate) fn apply<T: agnostic_net::TcpStream>(&self, tcp: &T) {
+    if let Err(err) = agnostic_net::TcpStream::set_nodelay(tcp, self.nodelay) {
+      fulmar_trace::warn!(
+        option = "tcp_nodelay",
+        error = %err,
+        "could not set TCP option"
+      );
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+      let sock = socket2::SockRef::from(tcp);
+
+      if let Some(keepalive) = self.keepalive {
+        let params = build_keepalive(keepalive);
+        if let Err(err) = sock.set_tcp_keepalive(&params) {
+          fulmar_trace::warn!(
+            option = "tcp_keepalive",
+            error = %err,
+            "could not set TCP option"
+          );
+        }
+      }
+
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      {
+        if let Some(limit) = self.user_timeout
+          && let Err(err) = sock.set_tcp_user_timeout(Some(limit))
+        {
+          fulmar_trace::warn!(
+            option = "tcp_user_timeout",
+            error = %err,
+            "could not set TCP option"
+          );
+        }
+        if let Some(bytes) = self.notsent_lowat
+          && let Err(err) = sock.set_tcp_notsent_lowat(bytes)
+        {
+          fulmar_trace::warn!(
+            option = "tcp_notsent_lowat",
+            error = %err,
+            "could not set TCP option"
+          );
+        }
+      }
+      #[cfg(not(any(target_os = "linux", target_os = "android")))]
+      {
+        let _ = (self.user_timeout, self.notsent_lowat);
+      }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (self.keepalive, self.user_timeout, self.notsent_lowat);
+    }
+  }
+}
+
+#[cfg(any(
+  target_os = "android",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "fuchsia",
+  target_os = "illumos",
+  target_os = "ios",
+  target_os = "linux",
+  target_os = "macos",
+  target_os = "netbsd",
+  target_os = "windows",
+))]
+fn build_keepalive(keepalive: Keepalive) -> socket2::TcpKeepalive {
+  let mut params = socket2::TcpKeepalive::new().with_time(keepalive.idle);
+  if let Some(interval) = keepalive.interval {
+    params = params.with_interval(interval);
+  }
+  if let Some(count) = keepalive.count {
+    params = params.with_retries(count);
+  }
+  params
+}
+
+#[cfg(all(
+  any(unix, windows),
+  not(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "windows",
+  ))
+))]
+fn build_keepalive(keepalive: Keepalive) -> socket2::TcpKeepalive {
+  let _ = (keepalive.interval, keepalive.count);
+  socket2::TcpKeepalive::new().with_time(keepalive.idle)
+}
+
+impl Default for TcpOptions {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// Configuration for [`Dialer`](crate::Dialer).
+///
+/// `Debug` prints flags, durations, and whether a custom resolver is installed, never a host or a
+/// resolver's contents.
+#[derive(Clone)]
+pub struct DialOptions {
+  tcp: TcpOptions,
+  resolver: Option<Arc<dyn Resolve>>,
+  family: Family,
+  attempt_delay: Duration,
+  timeouts: Timeouts,
+}
+
+impl DialOptions {
+  /// Default dial options: default [`TcpOptions`], system resolver, [`Family::Any`], 250 ms
+  /// attempt delay, and [`Timeouts::client`].
+  pub fn new() -> Self {
+    Self {
+      tcp: TcpOptions::new(),
+      resolver: None,
+      family: Family::Any,
+      attempt_delay: DEFAULT_ATTEMPT_DELAY,
+      timeouts: Timeouts::client(),
+    }
+  }
+
+  /// Configured TCP socket options.
+  pub const fn tcp(&self) -> &TcpOptions {
+    &self.tcp
+  }
+
+  /// Configured custom resolver, or `None` when [`SystemResolver`](crate::SystemResolver) is used.
+  pub fn resolver(&self) -> Option<&Arc<dyn Resolve>> {
+    self.resolver.as_ref()
+  }
+
+  /// Configured IP address family filter.
+  pub const fn family(&self) -> Family {
+    self.family
+  }
+
+  /// Configured Happy Eyeballs attempt delay.
+  pub const fn attempt_delay(&self) -> Duration {
+    self.attempt_delay
+  }
+
+  /// Configured timeouts (of which dialling uses `resolve` and `connect`).
+  pub const fn timeouts(&self) -> &Timeouts {
+    &self.timeouts
+  }
+
+  /// Sets [`tcp`](Self::tcp).
+  #[must_use]
+  pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
+    self.tcp = tcp;
+    self
+  }
+
+  /// Sets a custom [`Resolve`] implementation (default: [`SystemResolver`](crate::SystemResolver)).
+  #[must_use]
+  pub fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
+    self.resolver = Some(resolver);
+    self
+  }
+
+  /// Sets [`family`](Self::family) (default: [`Family::Any`]).
+  #[must_use]
+  pub fn with_family(mut self, family: Family) -> Self {
+    self.family = family;
+    self
+  }
+
+  /// Sets [`attempt_delay`](Self::attempt_delay) (default: 250 ms; must be at least 10 ms).
+  #[must_use]
+  pub fn with_attempt_delay(mut self, delay: Duration) -> Self {
+    self.attempt_delay = delay;
+    self
+  }
+
+  /// Sets [`timeouts`](Self::timeouts) (default: [`Timeouts::client`]). Of these, dialling uses
+  /// `resolve` and `connect`.
+  #[must_use]
+  pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+    self.timeouts = timeouts;
+    self
+  }
+
+  pub(crate) fn validate(&self) -> Result<(), OptionsError> {
+    if self.attempt_delay < MIN_ATTEMPT_DELAY {
+      return Err(OptionsError::new("attempt_delay"));
+    }
+    if self.timeouts.resolve().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("resolve"));
+    }
+    if self.timeouts.connect().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("connect"));
+    }
+    self.tcp.validate()?;
+    Ok(())
+  }
+
+  pub(crate) fn into_parts(
+    self,
+  ) -> (
+    TcpOptions,
+    Option<Arc<dyn Resolve>>,
+    Family,
+    Duration,
+    Timeouts,
+  ) {
+    (
+      self.tcp,
+      self.resolver,
+      self.family,
+      self.attempt_delay,
+      self.timeouts,
+    )
+  }
+}
+
+impl Default for DialOptions {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl fmt::Debug for DialOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DialOptions")
+      .field("tcp", &self.tcp)
+      .field("has_custom_resolver", &self.resolver.is_some())
+      .field("family", &self.family)
+      .field("attempt_delay", &self.attempt_delay)
+      .field("timeouts", &self.timeouts)
+      .finish()
+  }
+}
+
+/// Configuration for [`Acceptor`](crate::Acceptor).
+#[derive(Debug, Clone)]
+pub struct AcceptorOptions {
+  tcp: TcpOptions,
+}
+
+impl AcceptorOptions {
+  /// Default acceptor options with default [`TcpOptions`].
+  pub fn new() -> Self {
+    Self {
+      tcp: TcpOptions::new(),
+    }
+  }
+
+  /// Configured TCP socket options.
+  pub const fn tcp(&self) -> &TcpOptions {
+    &self.tcp
+  }
+
+  /// Sets [`tcp`](Self::tcp).
+  #[must_use]
+  pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
+    self.tcp = tcp;
+    self
+  }
+}
+
+impl Default for AcceptorOptions {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(test)]
+mod tests;
