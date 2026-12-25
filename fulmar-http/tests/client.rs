@@ -424,7 +424,7 @@ mod https_suite {
     let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
 
     let leaf_params =
-      CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+      CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
     let leaf_cert: CertificateDer<'static> =
       leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();

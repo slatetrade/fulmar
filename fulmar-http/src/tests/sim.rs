@@ -446,7 +446,7 @@ mod tls_sim {
     let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
 
     let leaf_params =
-      CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+      CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
     let leaf_cert: CertificateDer<'static> =
       leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
@@ -537,8 +537,8 @@ mod tls_sim {
         }));
       }
       {
-        let tls_c = tls_client.clone();
-        let co = conn_opts.clone();
+        let tls_c = tls_client;
+        let co = conn_opts;
         let mut slot = Some(c2);
         wire.push(Box::new(move |_origin, _at_most| {
           let end = slot.take().unwrap();
@@ -1120,9 +1120,8 @@ async fn no_retry_means_none() {
     };
 
     let wire = SimWire::new(false);
-    let sh = shared.clone();
     wire.push(Box::new(move |_origin, _at_most| {
-      let sh = sh.clone();
+      let sh = shared.clone();
       Box::pin(async move { Ok(Established::Shared(sh)) })
     }));
     let (client, _dials) = make_sim_client(wire, opts.clone());
@@ -1161,9 +1160,8 @@ async fn no_retry_means_none() {
       }),
     };
     let wire = SimWire::new(false);
-    let sh = shared.clone();
     wire.push(Box::new(move |_origin, _at_most| {
-      let sh = sh.clone();
+      let sh = shared.clone();
       Box::pin(async move { Ok(Established::Shared(sh)) })
     }));
     let (client, _dials) = make_sim_client(wire, opts.clone());
@@ -1172,7 +1170,7 @@ async fn no_retry_means_none() {
       .await
       .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+    assert_eq!(seen.lock().unwrap().as_slice(), &[false, true]);
   }
 
   // 417 Expectation Failed is NOT retried when `with_retry(false)` is set.

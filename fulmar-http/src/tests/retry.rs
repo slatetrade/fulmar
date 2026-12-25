@@ -7,8 +7,8 @@ use crate::{
 use fulmar_proto::pool::Want;
 use std::time::Duration;
 
-/// Independent oracle derived directly from the retry rules table, never from `retry::again`.
-fn expected_retry(
+#[derive(Clone, Copy)]
+struct Case {
   kind: ErrorKind,
   class: RetryClass,
   code: Option<u64>,
@@ -20,46 +20,49 @@ fn expected_retry(
   came_back: bool,
   attempt: u32,
   time_left: bool,
-) -> Option<Want> {
-  if !retries || !came_back || attempt > 0 || !time_left {
+}
+
+/// Independent oracle derived directly from the retry rules table, never from `retry::again`.
+fn expected_retry(c: Case) -> Option<Want> {
+  if !c.retries || !c.came_back || c.attempt > 0 || !c.time_left {
     return None;
   }
 
-  let base = Want::new().with_lane(lane);
+  let base = Want::new().with_lane(c.lane);
 
   // Row 3: peer stream refusal or GOAWAY left the request unprocessed.
-  if matches!(kind, ErrorKind::Closed | ErrorKind::Reset)
-    && class == RetryClass::Unprocessed
-    && code.is_some()
+  if matches!(c.kind, ErrorKind::Closed | ErrorKind::Reset)
+    && c.class == RetryClass::Unprocessed
+    && c.code.is_some()
   {
     return Some(base);
   }
 
   // Row 1: reused connection failed with Io, Closed, or Reset, Unprocessed -> fresh, all requests.
-  if reused
-    && matches!(kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset)
-    && class == RetryClass::Unprocessed
+  if c.reused
+    && matches!(c.kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset)
+    && c.class == RetryClass::Unprocessed
   {
     return Some(base.with_fresh(true));
   }
 
   // Row 2: reused connection failed with Io, Closed, or Reset, IdleClosed -> fresh, idempotent only.
-  if reused
-    && matches!(kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset)
-    && class == RetryClass::IdleClosed
+  if c.reused
+    && matches!(c.kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset)
+    && c.class == RetryClass::IdleClosed
   {
-    return is_idempotent.then_some(base.with_fresh(true));
+    return c.is_idempotent.then_some(base.with_fresh(true));
   }
 
   // Rows 4 and 5: OtherVersion -> one version lower (all for Unprocessed, idempotent for others).
-  if kind == ErrorKind::OtherVersion {
-    let lower = match version {
+  if c.kind == ErrorKind::OtherVersion {
+    let lower = match c.version {
       Version::H3 => Some(Version::H2),
       Version::H2 => Some(Version::Http11),
       Version::Http11 | Version::Http10 => None,
       _ => None,
     }?;
-    if class == RetryClass::Unprocessed || is_idempotent {
+    if c.class == RetryClass::Unprocessed || c.is_idempotent {
       return Some(base.with_at_most(lower));
     }
   }
@@ -133,7 +136,7 @@ fn the_retry_table() {
                   for came_back in [false, true] {
                     for attempt in [0u32, 1, 2] {
                       for time_left in [false, true] {
-                        let expected = expected_retry(
+                        let expected = expected_retry(Case {
                           kind,
                           class,
                           code,
@@ -145,7 +148,7 @@ fn the_retry_table() {
                           came_back,
                           attempt,
                           time_left,
-                        );
+                        });
                         let got = again(&err, version, reused, opts, came_back, attempt, time_left);
                         assert_eq!(
                           got, expected,
