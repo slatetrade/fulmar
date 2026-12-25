@@ -1,0 +1,19 @@
+[package]
+name = "fulmar-http"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One HTTP client and one HTTP server over fulmar's drivers for HTTP/1.1, HTTP/2 and HTTP/3."
+repository.workspace = true
+documentation = "https://docs.rs/fulmar-http"
+readme = "README.md"
+keywords = ["http", "async", "client", "server", "http2"]
+categories = ["network-programming", "asynchronous", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
