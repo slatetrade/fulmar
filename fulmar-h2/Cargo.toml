@@ -13,16 +13,30 @@ exclude = ["src/engine/sched/vectors.txt"]
 
 [features]
 default = []
-tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing"]
+net = ["dep:fulmar-net", "dep:agnostic-net", "dep:futures-util"]
+tokio = ["net", "fulmar-net/tokio"]
+smol = ["net", "fulmar-net/smol"]
+tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
 
 [dependencies]
 h2-proto = { workspace = true, features = ["std"] }
 fulmar-proto.workspace = true
 fulmar-trace.workspace = true
 http-semantics.workspace = true
+fulmar-net = { workspace = true, optional = true }
+agnostic-net = { workspace = true, features = ["std"], optional = true }
+futures-util = { workspace = true, features = ["std", "io"], optional = true }
 
 [dev-dependencies]
 proptest = "1"
+http-sim = { path = "../tests/http-sim", features = ["h2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }
+smol = "2"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http-body = "1"
+bytes = { workspace = true, features = ["std"] }
 
 [package.metadata.docs.rs]
 all-features = true

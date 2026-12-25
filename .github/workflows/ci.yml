@@ -273,6 +273,7 @@ jobs:
       - run: cargo hack test -p fulmar-h1 --each-feature
       - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack build -p fulmar-h2 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
@@ -397,7 +398,7 @@ jobs:
       - run: cargo test -p h3-proto --all-features
       - run: cargo test -p fulmar-trace --all-features
       - run: cargo test -p fulmar-h1 --all-features
-      - run: cargo test -p http-sim
+      - run: cargo test -p http-sim --all-features
       - run: cargo test -p fulmar-h2 --all-features
       - name: The simulated HTTP/2 network
         if: matrix.os == 'ubuntu-latest'

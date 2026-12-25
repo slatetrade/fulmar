@@ -83,8 +83,8 @@ h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
 h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
 h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
 reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
-tokio = ["reactor", "fulmar-reactor/tokio", "fulmar-net?/tokio", "fulmar-h1?/tokio"]
-smol = ["reactor", "fulmar-reactor/smol", "fulmar-net?/smol", "fulmar-h1?/smol"]
+tokio = ["reactor", "fulmar-reactor/tokio", "fulmar-net?/tokio", "fulmar-h1?/tokio", "fulmar-h2?/tokio"]
+smol = ["reactor", "fulmar-reactor/smol", "fulmar-net?/smol", "fulmar-h1?/smol", "fulmar-h2?/smol"]
 compio = ["dep:fulmar-compio", "websocket", "trace", "std"]
 
 # Cross-cutting capabilities forwarded weakly to whichever cores and drivers
