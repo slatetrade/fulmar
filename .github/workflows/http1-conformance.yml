@@ -1,8 +1,10 @@
 name: HTTP/1.1 Conformance (h1spec + wire probe)
 
 # Runs the pinned `uNetworking/h1spec` cases and a TCP probe for request
-# smuggling, pipelining and protocol errors against
-# `h1-proto/examples/h1-conformance-server.rs`.
+# smuggling, pipelining and protocol errors against both
+# `h1-proto/examples/h1-conformance-server.rs` and
+# `fulmar-h1/examples/h1-driver-server.rs`, plus nginx, HAProxy, and keep-alive
+# client checks against `h1-driver-server`.
 on:
   push:
     branches:
@@ -11,6 +13,10 @@ on:
       - 'h1-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
+      - 'fulmar-h1/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
+      - 'ci/h1_clients.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/http1-conformance.yml'
@@ -20,6 +26,10 @@ on:
       - 'h1-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
+      - 'fulmar-h1/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
+      - 'ci/h1_clients.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/http1-conformance.yml'
@@ -42,6 +52,12 @@ env:
 
 jobs:
   http1-conformance:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { server: h1-conformance-server, package: h1-proto, features: "std,memspan" }
+          - { server: h1-driver-server, package: fulmar-h1, features: "tokio" }
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -54,8 +70,8 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Build h1-conformance-server (release)
-        run: cargo build -p h1-proto --release --features std,memspan --example h1-conformance-server
+      - name: Build ${{ matrix.server }} (release)
+        run: cargo build -p ${{ matrix.package }} --release --features ${{ matrix.features }} --example ${{ matrix.server }}
 
       - name: Checkout pinned uNetworking/h1spec
         run: |
@@ -66,16 +82,16 @@ jobs:
           git -C h1spec-src checkout --detach FETCH_HEAD
           echo "${H1SPEC_SHA256}  h1spec-src/http_test.ts" | sha256sum -c -
 
-      - name: Start h1-conformance-server
+      - name: Start ${{ matrix.server }}
         run: |
           set -euo pipefail
-          ./target/release/examples/h1-conformance-server 8080 &
+          ./target/release/examples/${{ matrix.server }} 8080 &
           pid=$!
           echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
           ready=0
           for _ in $(seq 1 40); do
             if ! kill -0 "$pid" 2>/dev/null; then
-              echo "::error::h1-conformance-server exited prematurely during startup"
+              echo "::error::${{ matrix.server }} exited prematurely during startup"
               exit 1
             fi
             if (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; then
@@ -86,7 +102,7 @@ jobs:
             sleep 0.25
           done
           if [ "$ready" -ne 1 ]; then
-            echo "::error::h1-conformance-server did not open 127.0.0.1:8080 within 10s"
+            echo "::error::${{ matrix.server }} did not open 127.0.0.1:8080 within 10s"
             kill "$pid" 2>/dev/null || true
             exit 1
           fi
@@ -109,6 +125,18 @@ jobs:
       - name: Run the TCP wire probe
         run: python3 .github/workflows/h1_wire_probe.py 127.0.0.1 8080
 
-      - name: Stop h1-conformance-server
+      - name: Run nginx, HAProxy, and keep-alive clients
+        if: matrix.server == 'h1-driver-server'
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx haproxy
+          mkdir -p interop
+          printf 'user root; pid /tmp/nginx.pid; events {} http { access_log off; upstream h1 { server 127.0.0.1:8080; keepalive 4; } server { listen 8081; client_max_body_size 2m; location / { proxy_pass http://h1; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_request_buffering off; } } }' > interop/nginx.conf
+          printf 'defaults\n  mode http\n  timeout connect 5s\n  timeout client 30s\n  timeout server 30s\nfrontend f\n  bind 127.0.0.1:8082\n  default_backend b\nbackend b\n  http-reuse always\n  server s 127.0.0.1:8080\n' > interop/haproxy.cfg
+          sudo nginx -c "$PWD/interop/nginx.conf"
+          haproxy -D -f interop/haproxy.cfg
+          for port in 8080 8081 8082; do bash ci/h1_clients.sh "$port"; done
+
+      - name: Stop ${{ matrix.server }}
         if: always()
         run: kill "$SERVER_PID" 2>/dev/null || true

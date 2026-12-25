@@ -1,5 +1,23 @@
 # UNRELEASED
 
+## `fulmar-h1` — caller-driven HTTP/1.1 server driver
+
+### Added
+
+- **`ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `ServerOptions`, and `UpgradeError`:**
+  caller-driven HTTP/1.1 server driver behind the `net` feature (with `tokio` and `smol` runtime
+  features), with no background connection task. Three independent parties — the connection loop,
+  the request `Body` reader, and the `Responder`/`BodyWriter` — share one connection through a
+  three-slot fan-out waker (`FanOut`) and a turn discipline so at most one response waits on the
+  wire while the application reads and answers on any task. Supports `drive_with`, per-exchange
+  limit and timeout overrides, interim `1xx` responses, `Expect: 100-continue`, `peer_closed`
+  read-ahead, bounded unread-body draining, staged close (RFC 9112 §9.6), and `101 Switching
+  Protocols` upgrades returning `Upgraded` with early bytes preserved.
+- **`examples/h1-driver-server.rs` and `ci/h1_clients.sh`:** live echo server example added to
+  the `http1-conformance` matrix (`h1spec`, TCP wire probes, nginx, HAProxy, and keep-alive client
+  suites), plus `loom-h1` three-party interleaving verification in CI and `http-sim`'s standalone
+  `Caller` harness.
+
 ## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
 
 ### Added
