@@ -22,6 +22,9 @@
   )
 )]
 
+// Kept private until the connection engine is assembled over these modules.
+#[allow(dead_code)]
+mod engine;
 mod options;
 
 /// Sans-I/O HTTP/2 protocol core re-exported from [`h2_proto`].
