@@ -1027,6 +1027,15 @@ http_semantics::range::specifier::numeral
 http_semantics::range::specifier::numeral_lt
 http_semantics::range::specifier::parse_range_spec
 http_semantics::range::specifier::significant
+http_semantics::redirect
+http_semantics::redirect::CONTENT_PREFIX
+http_semantics::redirect::NextMethod
+http_semantics::redirect::NextMethod::Get
+http_semantics::redirect::NextMethod::Same
+http_semantics::redirect::OF_THE_CONTENT
+http_semantics::redirect::OF_THE_ORIGIN
+http_semantics::redirect::keeps_field
+http_semantics::redirect::method_after
 http_semantics::retry_after
 http_semantics::retry_after::RetryAfter
 http_semantics::retry_after::RetryAfter::At
