@@ -5,10 +5,15 @@ use crate::tls::{ClientHandshake, TlsClient, TlsServer, within};
 use crate::{
   eyeballs::{Eyeballs, Next},
   options::{AcceptorOptions, DialOptions, Family, TcpOptions},
+  proxy::{
+    Forward, ProxyOptions,
+    connect::{Connect, Reply},
+  },
   resolve::{Resolve, SystemResolver},
   stream::NetStream,
   timer::LazyTimer,
 };
+use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version,
@@ -18,10 +23,10 @@ use std::sync::OnceLock;
 use std::{
   fmt,
   future::{Future, poll_fn},
-  io,
+  io::{self, IoSlice},
   marker::PhantomData,
   net::{IpAddr, SocketAddr},
-  pin::Pin,
+  pin::{Pin, pin},
   sync::Arc,
   task::Poll,
   time::{Duration, Instant},
@@ -80,10 +85,12 @@ struct DialerInner<N: Net> {
   tcp: TcpOptions,
   resolver: Arc<dyn Resolve>,
   opener: Arc<dyn Open<N::TcpStream>>,
+  proxy: Option<ProxyOptions>,
   family: Family,
   attempt_delay: Duration,
   resolve_timeout: Option<Duration>,
   connect_timeout: Option<Duration>,
+  proxy_timeout: Option<Duration>,
   /// Empty until the first `https` origin is dialled, if the options had none.
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   tls: OnceLock<TlsClient>,
@@ -113,10 +120,12 @@ impl<N: Net> fmt::Debug for Dialer<N> {
     f.field("tls_timeout", &self.inner.tls_timeout)
       .field("peer_certificates", &self.inner.peer_certificates);
     f.field("tcp", &self.inner.tcp)
+      .field("has_proxy", &self.inner.proxy.is_some())
       .field("family", &self.inner.family)
       .field("attempt_delay", &self.inner.attempt_delay)
       .field("resolve_timeout", &self.inner.resolve_timeout)
       .field("connect_timeout", &self.inner.connect_timeout)
+      .field("proxy_timeout", &self.inner.proxy_timeout)
       .finish()
   }
 }
@@ -126,8 +135,8 @@ impl<N: Net> Dialer<N> {
   ///
   /// # Errors
   ///
-  /// Returns [`OptionsError`] if `attempt_delay` is below 10 ms, if the `resolve`, `connect` or `tls`
-  /// timeout is zero, or if `keepalive` has a zero duration or count.
+  /// Returns [`OptionsError`] if `attempt_delay` is below 10 ms, if the `resolve`, `connect`,
+  /// `proxy`, or `tls` timeout is zero, or if `keepalive` has a zero duration or count.
   pub fn new(options: DialOptions) -> Result<Self, OptionsError> {
     Self::with_opener(options, Arc::new(TcpOpen::<N>(PhantomData)))
   }
@@ -144,17 +153,19 @@ impl<N: Net> Dialer<N> {
       .map_or_else(OnceLock::new, OnceLock::from);
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     let peer_certificates = options.peer_certificates();
-    let (tcp, resolver, family, attempt_delay, timeouts) = options.into_parts();
+    let (tcp, resolver, proxy, family, attempt_delay, timeouts) = options.into_parts();
     let resolver = resolver.unwrap_or_else(|| Arc::new(SystemResolver::<N>::new()));
     Ok(Self {
       inner: Arc::new(DialerInner {
         tcp,
         resolver,
         opener,
+        proxy,
         family,
         attempt_delay,
         resolve_timeout: timeouts.resolve(),
         connect_timeout: timeouts.connect(),
+        proxy_timeout: timeouts.proxy(),
         #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
         tls,
         #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -166,6 +177,10 @@ impl<N: Net> Dialer<N> {
   }
 
   /// Connects to `to` and returns a configured [`NetStream`], with TLS for an `https` origin.
+  ///
+  /// When a proxy stands before `to`, dials the proxy and opens a `CONNECT` tunnel (for plain
+  /// `http` origins too, so any protocol can run over it). [`ConnectInfo::peer`] reports the
+  /// proxy's address in that case.
   ///
   /// `offer` is what the server may choose from by ALPN, the best one first, and has no effect
   /// without TLS. The version that was agreed on is in the stream's [`info`](NetStream::info).
@@ -197,7 +212,57 @@ impl<N: Net> Dialer<N> {
       }
     }
 
-    let mut addrs = self.resolve_origin(to).await?;
+    let stream = if let Some(proxy) = self.inner.proxy.as_ref().and_then(|p| p.route(to)) {
+      let mut stream = self.connect_host(proxy.host(), proxy.port()).await?;
+      let tunnel = tunnel_connect(&mut stream, to, proxy.authorization());
+      within_proxy::<N::Runtime, _>(self.inner.proxy_timeout, tunnel).await?;
+      // A TLS server never speaks first; plaintext bytes buffered behind the 2xx head must not
+      // pass as TLS input. For plain `http` origins they belong to the tunnel and stay in place.
+      if to.is_tls() && !stream.filled().is_empty() {
+        return Err(Error::new(ErrorKind::Protocol, RetryClass::Unprocessed));
+      }
+      stream
+    } else {
+      self.connect_host(to.host(), to.port()).await?
+    };
+
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(handshake) = handshake {
+      let secured = handshake.run(stream, self.inner.peer_certificates);
+      return within::<N::Runtime, _>(self.inner.tls_timeout, secured).await;
+    }
+    Ok(stream)
+  }
+
+  /// For HTTP/1.1 to a plain `http` origin routed through a proxy: connects to the proxy itself
+  /// so requests can be sent in absolute-form (RFC 9112 §3.2.2).
+  ///
+  /// Returns `Ok(None)` for `https` origins and for origins not routed through a proxy; callers
+  /// use [`dial`](Self::dial) in those cases.
+  ///
+  /// Every failure returned by `dial_forward` has retry class [`RetryClass::Unprocessed`].
+  pub async fn dial_forward(&self, to: &Origin) -> Result<Option<Forward<N>>, Error> {
+    if to.is_tls() {
+      return Ok(None);
+    }
+    let Some(proxy) = self.inner.proxy.as_ref().and_then(|p| p.route(to)) else {
+      return Ok(None);
+    };
+    let stream = self.connect_host(proxy.host(), proxy.port()).await?;
+    Ok(Some(Forward::new(stream, proxy.authorization_bytes())))
+  }
+
+  /// Whether a proxy stands before `to`. HTTP/3 is not tried when this returns `true`.
+  pub fn is_proxied(&self, to: &Origin) -> bool {
+    self
+      .inner
+      .proxy
+      .as_ref()
+      .is_some_and(|proxy| proxy.route(to).is_some())
+  }
+
+  async fn connect_host(&self, host: &str, port: u16) -> Result<NetStream<N::TcpStream>, Error> {
+    let mut addrs = self.resolve_host(host, port).await?;
     addrs.retain(|addr| self.inner.family.matches(*addr));
     if addrs.is_empty() {
       return Err(Error::new(ErrorKind::Resolve, RetryClass::Unprocessed));
@@ -206,13 +271,7 @@ impl<N: Net> Dialer<N> {
     let tcp = self.connect_addresses(addrs).await?;
     self.inner.tcp.apply(&tcp);
     let info = connect_info(&tcp);
-    let stream = NetStream::plain(tcp, info);
-    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
-    if let Some(handshake) = handshake {
-      let secured = handshake.run(stream, self.inner.peer_certificates);
-      return within::<N::Runtime, _>(self.inner.tls_timeout, secured).await;
-    }
-    Ok(stream)
+    Ok(NetStream::plain(tcp, info))
   }
 
   /// What `https` origins are dialled with.
@@ -225,12 +284,12 @@ impl<N: Net> Dialer<N> {
     Ok(self.inner.tls.get_or_init(|| tls))
   }
 
-  async fn resolve_origin(&self, to: &Origin) -> Result<Vec<SocketAddr>, Error> {
-    if let Ok(ip) = to.host().parse::<IpAddr>() {
-      return Ok(vec![SocketAddr::new(ip, to.port())]);
+  async fn resolve_host(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+      return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let mut resolve_fut = self.inner.resolver.resolve(to.host(), to.port());
+    let mut resolve_fut = self.inner.resolver.resolve(host, port);
     let deadline = self
       .inner
       .resolve_timeout
@@ -393,6 +452,108 @@ const fn family_label(addr: SocketAddr) -> &'static str {
 fn connect_info<T: agnostic_net::TcpStream>(tcp: &T) -> ConnectInfo {
   ConnectInfo::new(agnostic_net::TcpStream::peer_addr(tcp).ok())
     .with_local(agnostic_net::TcpStream::local_addr(tcp).ok())
+}
+
+async fn tunnel_connect<T: agnostic_net::TcpStream>(
+  stream: &mut NetStream<T>,
+  to: &Origin,
+  authorization: Option<&[u8]>,
+) -> Result<(), Error> {
+  let mut request = Vec::new();
+  let mut connect = Connect::request(to, authorization, &mut request)?;
+  let mut written = 0usize;
+  let mut flushed = false;
+
+  poll_fn(|cx| {
+    while written < request.len() {
+      let rest = request.get(written..).unwrap_or_default();
+      match stream.poll_write(cx, &[IoSlice::new(rest)]) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Ok(0)) => {
+          return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
+        }
+        Poll::Ready(Ok(n)) => {
+          written = written.saturating_add(n);
+        }
+        Poll::Ready(Err(err)) => {
+          return Poll::Ready(Err(unprocessed(err)));
+        }
+      }
+    }
+
+    if !flushed {
+      match stream.poll_flush(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Ok(())) => flushed = true,
+        Poll::Ready(Err(err)) => {
+          return Poll::Ready(Err(unprocessed(err)));
+        }
+      }
+    }
+
+    loop {
+      match connect.answer(stream.filled()) {
+        Ok(Reply::Open(consumed)) => {
+          stream.consume(consumed);
+          stream.settle();
+          return Poll::Ready(Ok(()));
+        }
+        Ok(Reply::Interim(consumed)) => {
+          stream.consume(consumed);
+        }
+        Ok(Reply::Need) => match stream.poll_fill(cx, usize::MAX) {
+          Poll::Pending => {
+            stream.settle();
+            return Poll::Pending;
+          }
+          Poll::Ready(Ok(0)) => {
+            stream.settle();
+            return Poll::Ready(Err(connect.eof()));
+          }
+          Poll::Ready(Ok(_)) => {}
+          Poll::Ready(Err(err)) => {
+            stream.settle();
+            return Poll::Ready(Err(unprocessed(err)));
+          }
+        },
+        Err(err) => {
+          stream.settle();
+          return Poll::Ready(Err(err));
+        }
+      }
+    }
+  })
+  .await
+}
+
+async fn within_proxy<R: RuntimeLite, T>(
+  limit: Option<Duration>,
+  future: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+  let deadline = limit.and_then(|limit| LazyTimer::<R>::now().checked_add(limit));
+  let mut timer = LazyTimer::<R>::new();
+  let mut future = pin!(future);
+  poll_fn(|cx| {
+    if let Poll::Ready(done) = future.as_mut().poll(cx) {
+      return Poll::Ready(done);
+    }
+    if timer.poll(cx, LazyTimer::<R>::now(), deadline).is_ready() {
+      fulmar_trace::debug!(phase = "proxy", "dial timed out");
+      return Poll::Ready(Err(Error::new(
+        ErrorKind::Timeout(Phase::Proxy),
+        RetryClass::Unprocessed,
+      )));
+    }
+    Poll::Pending
+  })
+  .await
+}
+
+fn unprocessed(err: Error) -> Error {
+  if err.retry_class() == RetryClass::Unprocessed {
+    return err;
+  }
+  Error::new(err.kind(), RetryClass::Unprocessed).with_source(err)
 }
 
 struct AcceptorInner {

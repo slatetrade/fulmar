@@ -34,6 +34,12 @@ fn options_are_checked() {
     .unwrap_err();
   assert_eq!(err.option(), "connect");
 
+  let err = DialOptions::new()
+    .with_timeouts(Timeouts::client().with_proxy(Some(Duration::ZERO)))
+    .validate()
+    .unwrap_err();
+  assert_eq!(err.option(), "proxy");
+
   assert!(
     DialOptions::new()
       .with_timeouts(Timeouts::client().with_resolve(None).with_connect(None))

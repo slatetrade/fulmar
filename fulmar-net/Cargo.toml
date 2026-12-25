@@ -30,6 +30,8 @@ platform-roots = ["fulmar-tls?/platform-roots"]
 [dependencies]
 fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+h1-proto = { workspace = true, features = ["std"] }
+uri-proto = { workspace = true, features = ["std"] }
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
@@ -45,6 +47,7 @@ loom = { version = "0.7", features = ["futures"] }
 [dev-dependencies]
 proptest = "1"
 rcgen.workspace = true
+tracing = { workspace = true, features = ["std"] }
 # The peers of the tests, whichever provider is on.
 fulmar-tls = { path = "../fulmar-tls", features = ["test-harness"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

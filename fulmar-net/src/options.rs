@@ -2,7 +2,7 @@
 
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 use crate::tls::{TlsClient, TlsServer};
-use crate::{eyeballs::MIN_ATTEMPT_DELAY, resolve::Resolve};
+use crate::{eyeballs::MIN_ATTEMPT_DELAY, proxy::ProxyOptions, resolve::Resolve};
 use fulmar_proto::{OptionsError, Timeouts};
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -280,6 +280,7 @@ impl Default for TcpOptions {
 pub struct DialOptions {
   tcp: TcpOptions,
   resolver: Option<Arc<dyn Resolve>>,
+  proxy: Option<ProxyOptions>,
   family: Family,
   attempt_delay: Duration,
   timeouts: Timeouts,
@@ -296,6 +297,7 @@ impl DialOptions {
     Self {
       tcp: TcpOptions::new(),
       resolver: None,
+      proxy: None,
       family: Family::Any,
       attempt_delay: DEFAULT_ATTEMPT_DELAY,
       timeouts: Timeouts::client(),
@@ -314,6 +316,11 @@ impl DialOptions {
   /// Configured custom resolver, or `None` when [`SystemResolver`](crate::SystemResolver) is used.
   pub fn resolver(&self) -> Option<&Arc<dyn Resolve>> {
     self.resolver.as_ref()
+  }
+
+  /// Configured HTTP proxy options, if any.
+  pub const fn proxy(&self) -> Option<&ProxyOptions> {
+    self.proxy.as_ref()
   }
 
   /// Configured IP address family filter.
@@ -342,6 +349,13 @@ impl DialOptions {
   #[must_use]
   pub fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
     self.resolver = Some(resolver);
+    self
+  }
+
+  /// Sets [`proxy`](Self::proxy) options for routing origins through an HTTP proxy.
+  #[must_use]
+  pub fn with_proxy(mut self, proxy: ProxyOptions) -> Self {
+    self.proxy = Some(proxy);
     self
   }
 
@@ -411,6 +425,9 @@ impl DialOptions {
     if self.timeouts.connect().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("connect"));
     }
+    if self.timeouts.proxy().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("proxy"));
+    }
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     if self.timeouts.tls().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("tls"));
@@ -424,6 +441,7 @@ impl DialOptions {
   ) -> (
     TcpOptions,
     Option<Arc<dyn Resolve>>,
+    Option<ProxyOptions>,
     Family,
     Duration,
     Timeouts,
@@ -431,6 +449,7 @@ impl DialOptions {
     (
       self.tcp,
       self.resolver,
+      self.proxy,
       self.family,
       self.attempt_delay,
       self.timeouts,
@@ -452,6 +471,7 @@ impl fmt::Debug for DialOptions {
       .field("peer_certificates", &self.peer_certificates);
     f.field("tcp", &self.tcp)
       .field("has_custom_resolver", &self.resolver.is_some())
+      .field("proxy", &self.proxy)
       .field("family", &self.family)
       .field("attempt_delay", &self.attempt_delay)
       .field("timeouts", &self.timeouts)
