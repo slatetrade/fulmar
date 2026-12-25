@@ -215,10 +215,16 @@ async fn the_password_stays_with_the_proxy() {
           }
           log.lock().unwrap().extend_from_slice(&buf[..head_end + cl]);
           buf.drain(..head_end + cl);
+          let wants_close = head_str.lines().skip(1).any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+              k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")
+            })
+          });
           if sock
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
             .await
             .is_err()
+            || wants_close
           {
             break;
           }
@@ -554,6 +560,7 @@ async fn the_password_stays_with_the_proxy() {
         .await
         .unwrap();
       stream.flush().await.unwrap();
+      let _ = stream.close().await;
     });
 
     let tls_client = ClientHandle::new(
