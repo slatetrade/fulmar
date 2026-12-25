@@ -128,9 +128,12 @@ impl BodySender {
 
   fn end(&mut self, end: End) {
     self.has_ended = true;
-    let (reader, _replaced) = self
-      .channel
-      .with(|channel| (channel.reader.take(), channel.end.replace(end)));
+    let (reader, _own, _replaced) = self.channel.with(|channel| {
+      // A `send` or a `closed` that was dropped has left its waker, which holds the memory of its
+      // task.
+      let own = (channel.sender.take(), channel.watcher.take());
+      (channel.reader.take(), own, channel.end.replace(end))
+    });
     wake(reader);
   }
 
@@ -232,11 +235,12 @@ impl BodyReceiver {
 
 impl Drop for BodyReceiver {
   fn drop(&mut self) {
-    let (_chunks, sender, watcher) = self.channel.with(|channel| {
+    let (_own, sender, watcher) = self.channel.with(|channel| {
       channel.is_read = false;
       channel.bytes = 0;
-      let chunks = mem::take(&mut channel.chunks);
-      (chunks, channel.sender.take(), channel.watcher.take())
+      // The waker of the reader holds the memory of its task, as the chunks hold theirs.
+      let own = (mem::take(&mut channel.chunks), channel.reader.take());
+      (own, channel.sender.take(), channel.watcher.take())
     });
     wake(sender);
     wake(watcher);
