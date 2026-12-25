@@ -276,6 +276,7 @@ jobs:
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
+      - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-http --each-feature
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers

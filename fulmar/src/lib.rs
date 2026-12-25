@@ -89,6 +89,12 @@ pub mod proto {
 #[cfg_attr(docsrs, doc(cfg(feature = "trace")))]
 pub use fulmar_trace as trace;
 
+/// From a URI to a byte stream: name lookup, Happy Eyeballs, TCP options,
+/// and the connection-pool traits.
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use fulmar_net as net;
+
 /// Async HTTP/1.1 driver built over [`h1_proto`].
 #[cfg(feature = "h1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "h1")))]
@@ -209,6 +215,13 @@ mod tests {
   #[test]
   fn reexports_trace() {
     crate::trace::debug!("fulmar umbrella trace re-export");
+  }
+
+  #[cfg(feature = "net")]
+  #[test]
+  fn reexports_net() {
+    let _opts = crate::net::DialOptions::new();
+    let _watch = crate::net::Watch::new();
   }
 
   #[cfg(feature = "h1")]
