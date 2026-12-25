@@ -441,17 +441,15 @@ fn encode_basic_userinfo(userinfo: &str, option: &'static str) -> Result<Bytes, 
 
 /// Appends RFC 4648 §4 standard base64 encoding of `input` to `out`.
 pub(crate) fn encode_base64(input: &[u8], out: &mut Vec<u8>) {
-  let mut chunks = input.chunks_exact(3);
-  for chunk in &mut chunks {
-    if let [b0, b1, b2] = *chunk {
-      let n = u32::from_be_bytes([0, b0, b1, b2]);
-      push_b64(out, n.wrapping_shr(18) & 0x3f);
-      push_b64(out, n.wrapping_shr(12) & 0x3f);
-      push_b64(out, n.wrapping_shr(6) & 0x3f);
-      push_b64(out, n & 0x3f);
-    }
+  let (chunks, rem) = input.as_chunks::<3>();
+  for &[b0, b1, b2] in chunks {
+    let n = u32::from_be_bytes([0, b0, b1, b2]);
+    push_b64(out, n.wrapping_shr(18) & 0x3f);
+    push_b64(out, n.wrapping_shr(12) & 0x3f);
+    push_b64(out, n.wrapping_shr(6) & 0x3f);
+    push_b64(out, n & 0x3f);
   }
-  match chunks.remainder() {
+  match rem {
     [b0] => {
       let n = u32::from_be_bytes([0, *b0, 0, 0]);
       push_b64(out, n.wrapping_shr(18) & 0x3f);
