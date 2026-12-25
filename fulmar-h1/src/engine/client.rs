@@ -1291,6 +1291,28 @@ fn is_close_delimited_head(head_bytes: &[u8]) -> bool {
   )
 }
 
+#[cfg(test)]
+impl ClientConnection {
+  pub(super) const fn is_over_for_test(&self) -> bool {
+    matches!(
+      self.state,
+      State::Spent | State::Failed(_) | State::HandedOver
+    )
+  }
+
+  pub(super) const fn is_failed_for_test(&self) -> bool {
+    matches!(self.state, State::Failed(_))
+  }
+
+  pub(super) fn caller_has_pending_action_for_test(&self) -> bool {
+    self.output_waiting
+      || self.may_send_body()
+      || (matches!(self.state, State::Receiving)
+        && (!self.reader_waiting || !self.core.wants_read()))
+      || self.eof.is_some()
+  }
+}
+
 impl fmt::Debug for ClientConnection {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ClientConnection")

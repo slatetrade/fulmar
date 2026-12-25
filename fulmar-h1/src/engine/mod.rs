@@ -11,3 +11,6 @@ mod shared;
 pub use client::{ClientConnection, ClientEvent, RequestStart, ResponseView};
 pub use h1_proto::{HeadView, PayloadFraming, Target};
 pub use shared::{Fault, FieldList, OutError, Step, TrailerLine};
+
+#[cfg(test)]
+mod tests;
