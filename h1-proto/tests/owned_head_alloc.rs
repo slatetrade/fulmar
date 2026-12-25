@@ -387,7 +387,7 @@ fn arena_copy_views_equal_the_original() {
   let mut out = [0u8; 256];
   let resp_headers = [("Content-Length", b"0".as_slice())];
   let _ = server
-    .send_response(200, b"OK", &resp_headers, BodyPlan::None, &mut out)
+    .send_response(200, b"OK", &resp_headers[..], BodyPlan::None, &mut out)
     .unwrap();
 
   let owned_second = {
@@ -409,7 +409,7 @@ fn arena_copy_views_equal_the_original() {
   };
   let req_headers = [("Host", b"example.com".as_slice())];
   let _ = client
-    .open_request("GET", &target, &req_headers, BodyPlan::None, &mut out)
+    .open_request("GET", &target, &req_headers[..], BodyPlan::None, &mut out)
     .unwrap();
 
   let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Server: fulmar\r\n\r\n";
