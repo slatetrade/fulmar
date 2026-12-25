@@ -7,7 +7,8 @@
 - **`Connection::start_data`** gives the header of a `DATA` frame, and the caller sends the payload itself, from
   wherever it lies: no octet of it goes through the connection. It is refused while anything else waits to be sent.
 - **`Connection::grant_stream_window`** raises the window of one stream, as `grant_connection_window` does for
-  the connection. Its frame waits behind the `HEADERS` that open the stream, and not behind the stream's `DATA`.
+  the connection. Its frame waits behind the `HEADERS` of a request of ours that opens the stream, and behind
+  nothing else.
 - **`Connection::discard_data`** gives octets that nobody will read back to the connection's window alone. The
   other streams lose nothing, and a peer that goes on sending them stops at the stream's window.
 - **`Connection::inbound_state`** says whether the input ended between two frames, inside a frame, or inside a
