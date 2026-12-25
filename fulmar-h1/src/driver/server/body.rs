@@ -1,8 +1,11 @@
 //! Request [`BodySource`] and [`DirectRead`] implementation for the HTTP/1.1 server driver.
 
-use crate::driver::{
-  server::core::{BodyState, Clock, Link, Party, PumpGoal, PumpOutcome, Turn},
-  sync,
+use crate::{
+  driver::{
+    server::core::{BodyState, Clock, Link, Party, PumpGoal, PumpOutcome, Turn},
+    sync,
+  },
+  engine::ServerEvent,
 };
 use fulmar_proto::{
   BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, RetryClass,
@@ -185,6 +188,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
   fn abandon(self: Box<Self>) {
     let exchange_no = self.exchange_no;
     let began = self.begun;
+    let to_come = self.to_come;
 
     self.link.drop_party(Party::Reader, |core| {
       // Only touch `Core` and `fan.reader` if our exchange is still active.
@@ -194,11 +198,35 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
       }
       // Consume any lent bytes first so the receive window stays aligned with
       // `h1-proto` before draining or reading the next pipelined request.
+      let had_lent = core.lent > 0;
       core.consume_lent();
       if core.body_state == BodyState::Comes {
-        core.body_state = BodyState::Abandoned;
         let now = core.now_monotonic();
-        core.engine.abandon_body(now);
+        let mut ended = false;
+        if had_lent || to_come == BodyLength::Exact(0) {
+          // If the final body bytes were already parsed into `h1-proto` (e.g.
+          // held in `lent` or read directly), harvest `End` without touching
+          // any following pipelined request bytes in the window.
+          core.engine.want_body(now);
+          match core.engine.handle(now, &[]) {
+            Ok(step) if matches!(step.into_event(), Some(ServerEvent::End)) => {
+              core.body_state = BodyState::Ended;
+              ended = true;
+            }
+            Ok(_) => {}
+            Err(fault) => {
+              let err = Error::from(fault);
+              core.record_conn_error(err.clone());
+              core.fail_active_body(err);
+              core.rare = core.rare.wrapping_add(1);
+              ended = true;
+            }
+          }
+        }
+        if !ended {
+          core.body_state = BodyState::Abandoned;
+          core.engine.abandon_body(now);
+        }
       }
       (true, began, None)
     });

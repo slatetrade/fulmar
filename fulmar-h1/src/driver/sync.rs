@@ -5,10 +5,16 @@
 use std::{sync::PoisonError, task::Waker};
 
 #[cfg(fulmar_loom)]
-pub(crate) use loom::sync::{Mutex, MutexGuard};
+pub(crate) use loom::sync::{
+  Mutex, MutexGuard,
+  atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(not(fulmar_loom))]
-pub(crate) use std::sync::{Mutex, MutexGuard};
+pub(crate) use std::sync::{
+  Mutex, MutexGuard,
+  atomic::{AtomicBool, Ordering},
+};
 
 /// An atomic slot for a single [`Waker`].
 pub(crate) struct AtomicWaker {
