@@ -33,6 +33,11 @@ pub use decode::{DecodeStatus, Decoder};
 pub use encode::Encoder;
 pub use table::{DynamicTable, EntryMeta, max_entries_for_size};
 
+cfg_heap! {
+  pub(crate) use decode::OwnedDecoder;
+  pub(crate) use encode::OwnedEncoder;
+}
+
 /// Per-entry overhead in octets defined by RFC 7541 §4.1 and RFC 9113 §6.5.2.
 pub const ENTRY_OVERHEAD: usize = 32;
 
@@ -49,90 +54,6 @@ pub const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 65_536;
 /// connection ends with `ENHANCE_YOUR_CALM`, which bounds the work one block
 /// can cause.
 pub(crate) const HEADER_LIST_OVERRUN_FACTOR: usize = 4;
-
-cfg_heap! {
-  /// Capacity threshold above which reusable heap decode/assembly buffers are
-  /// shrunk once a frame or header block completes (`4 KiB`).
-  pub(crate) const IDLE_BUF_SHRINK_THRESHOLD: usize = 4_096;
-
-  /// Resizes `vec` up to `new_len` using fallible exact reservation so
-  /// allocation failure or 32-bit `isize::MAX` overflow returns
-  /// [`HpackError::Buffer`] instead of panicking and capacity never overshoots
-  /// `new_len`.
-  #[inline]
-  pub(crate) fn try_resize_exact<T: Copy>(
-    vec: &mut std::vec::Vec<T>,
-    new_len: usize,
-    fill: T,
-  ) -> Result<(), HpackError> {
-    if new_len > vec.len() {
-      if new_len > vec.capacity() {
-        let additional = new_len.saturating_sub(vec.len());
-        let cap = vec.capacity();
-        vec
-          .try_reserve_exact(additional)
-          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
-      }
-      // The room is there, so this only writes.
-      vec.resize(new_len, fill);
-    }
-    Ok(())
-  }
-
-  /// Resizes `vec` up to `new_len` using fallible amortized reservation with an
-  /// exact-fit fallback so repeated appends stay O(1) amortized while
-  /// constrained heaps and 32-bit `isize::MAX` boundaries still succeed
-  /// whenever `new_len` itself is representable and allocatable.
-  #[inline]
-  pub(crate) fn try_resize_amortized<T: Copy>(
-    vec: &mut std::vec::Vec<T>,
-    new_len: usize,
-    fill: T,
-  ) -> Result<(), HpackError> {
-    if new_len > vec.len() {
-      if new_len > vec.capacity() {
-        let additional = new_len.saturating_sub(vec.len());
-        let cap = vec.capacity();
-        if vec.try_reserve(additional).is_err() {
-          vec
-            .try_reserve_exact(additional)
-            .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(new_len, cap)))?;
-        }
-      }
-      // The room is there, so this only writes.
-      vec.resize(new_len, fill);
-    }
-    Ok(())
-  }
-
-  /// Attempts to shrink `vec` to exact capacity `target_cap` without aborting
-  /// on allocation failure.
-  ///
-  /// When `target_cap == 0` and `vec.is_empty()`, replaces `vec` with an empty
-  /// vector (deallocating without reallocating). Otherwise allocates a fresh
-  /// buffer via `try_reserve_exact`, keeping the existing buffer intact if
-  /// allocation fails.
-  #[inline]
-  pub(crate) fn try_shrink_exact<T: Copy>(vec: &mut std::vec::Vec<T>, target_cap: usize) {
-    let cap = target_cap.max(vec.len());
-    if vec.capacity() <= cap {
-      return;
-    }
-    if cap == 0 {
-      *vec = std::vec::Vec::new();
-      return;
-    }
-    let mut fresh = std::vec::Vec::new();
-    if fresh.try_reserve_exact(cap).is_ok() && vec.len() <= fresh.capacity() {
-      for &item in vec.as_slice() {
-        if fresh.len() < fresh.capacity() {
-          fresh.push(item);
-        }
-      }
-      *vec = fresh;
-    }
-  }
-}
 
 /// An HPACK encoding or decoding error (RFC 7541).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, TryUnwrap, thiserror::Error)]

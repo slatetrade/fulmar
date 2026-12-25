@@ -36,6 +36,9 @@ extern crate std;
 #[macro_use]
 mod macros;
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod block;
+
 /// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
 pub mod error;
 pub use error::{

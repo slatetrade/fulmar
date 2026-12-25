@@ -3,15 +3,21 @@
 //! / RFC 9113 §4.3.1 dynamic table size update verification.
 
 use core::fmt;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use std::alloc::{Allocator, Global};
 
 use derive_more::{IsVariant, TryUnwrap};
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use super::table::Blocks;
 use super::{
   DEFAULT_MAX_HEADER_LIST_SIZE, DynamicTable, ENTRY_OVERHEAD, EntryMeta,
-  HEADER_LIST_OVERRUN_FACTOR, HeaderField, HpackError, huffman, int, max_entries_for_size,
+  HEADER_LIST_OVERRUN_FACTOR, HeaderField, HpackError, huffman, int,
   static_table::{self, STATIC_TABLE_LEN},
-  table::validate_buffers,
+  table::{AnyTable, Memory, Table, on_table, validate_buffers},
 };
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use crate::block::Block;
 use crate::{
   DEFAULT_HEADER_TABLE_SIZE,
   error::{BufferTooSmallDetail, TruncatedDetail},
@@ -215,202 +221,73 @@ impl DecodeScratch for FixedScratch<'_> {
   }
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-struct GrowableScratch<'s>(&'s mut std::vec::Vec<u8>);
-
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-impl DecodeScratch for GrowableScratch<'_> {
-  #[inline]
-  fn as_slice(&self) -> &[u8] {
-    self.0.as_slice()
-  }
-
-  #[inline]
-  fn copy_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, HpackError> {
-    let cur_len = self.0.len();
-    let needed =
-      offset
-        .checked_add(src.len())
-        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-          usize::MAX,
-          cur_len,
-        )))?;
-    if needed > self.0.len() {
-      if needed > self.0.capacity() {
-        let additional = needed.saturating_sub(self.0.len());
-        let cap = self.0.capacity();
-        self
-          .0
-          .try_reserve(additional)
-          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(needed, cap)))?;
-      }
-      self.0.resize(needed, 0);
+cfg_heap! {
+  /// A block grows with what is written into it. When it cannot, the slice that it
+  /// is says how much is missing.
+  impl<A: Allocator> DecodeScratch for Block<u8, A> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+      self.as_slice()
     }
-    let have = self.0.len();
-    let Some(rest) = self.0.get_mut(offset..) else {
-      return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-    };
-    let Some((dst, _)) = rest.split_at_mut_checked(src.len()) else {
-      return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-    };
-    dst.copy_from_slice(src);
-    Ok(src.len())
-  }
 
-  #[inline]
-  fn decode_exact_huffman(
-    &mut self,
-    offset: usize,
-    raw: &[u8],
-    decoded_len: usize,
-  ) -> Result<(), HpackError> {
-    let cur_len = self.0.len();
-    let end =
-      offset
-        .checked_add(decoded_len)
-        .ok_or(HpackError::Buffer(BufferTooSmallDetail::new(
-          usize::MAX,
-          cur_len,
-        )))?;
-    if end > self.0.len() {
-      if end > self.0.capacity() {
-        let additional = end.saturating_sub(self.0.len());
-        let cap = self.0.capacity();
-        self
-          .0
-          .try_reserve(additional)
-          .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(end, cap)))?;
-      }
-      self.0.resize(end, 0);
+    #[inline]
+    fn copy_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, HpackError> {
+      let _ = self.ensure(offset.saturating_add(src.len()));
+      FixedScratch(self.as_mut()).copy_at(offset, src)
     }
-    let have = self.0.len();
-    let Some(dst) = self.0.get_mut(offset..end) else {
-      return Err(HpackError::Buffer(BufferTooSmallDetail::new(end, have)));
-    };
-    let _ = huffman::decode(raw, dst)?;
-    Ok(())
-  }
 
-  #[inline]
-  fn decode_huffman_at(
-    &mut self,
-    offset: usize,
-    raw: &[u8],
-    decoded_list_size: usize,
-    already_field_bytes: usize,
-    max_header_list_size: Option<usize>,
-  ) -> Result<HuffOutcome, HpackError> {
-    // If the field already overflows the header-list limit even at zero
-    // decoded octets, validate Huffman framing without allocating.
-    if field_size_exceeds(
-      decoded_list_size,
-      already_field_bytes,
-      0,
-      max_header_list_size,
-    )
-    .is_some()
-    {
-      return classify_unwritten_huffman(
-        raw,
-        offset,
-        self.0.capacity(),
+    #[inline]
+    fn decode_exact_huffman(
+      &mut self,
+      offset: usize,
+      raw: &[u8],
+      decoded_len: usize,
+    ) -> Result<(), HpackError> {
+      let _ = self.ensure(offset.saturating_add(decoded_len));
+      FixedScratch(self.as_mut()).decode_exact_huffman(offset, raw, decoded_len)
+    }
+
+    #[inline]
+    fn decode_huffman_at(
+      &mut self,
+      offset: usize,
+      raw: &[u8],
+      decoded_list_size: usize,
+      already_field_bytes: usize,
+      max_header_list_size: Option<usize>,
+    ) -> Result<HuffOutcome, HpackError> {
+      // The shortest code of RFC 7541 has 5 bits, so what comes out is never longer
+      // than twice what goes in. Nor is more written than the list still allows.
+      let already = decoded_list_size
+        .saturating_add(ENTRY_OVERHEAD)
+        .saturating_add(already_field_bytes);
+      let budget = max_header_list_size.map_or(usize::MAX, |limit| limit.saturating_sub(already));
+      let end = offset.saturating_add(raw.len().saturating_mul(2).min(budget));
+      // If the field is too long before its first octet, nothing is asked for.
+      let is_over = field_size_exceeds(
         decoded_list_size,
         already_field_bytes,
+        0,
         max_header_list_size,
-      );
-    }
-
-    // Shortest RFC 7541 Huffman code is 5 bits, so decoded length <= 8/5 * raw.len() <= 2 * raw.len().
-    let max_decoded = raw.len().checked_mul(2);
-    let capped_budget = max_header_list_size.map(|limit| {
-      limit
-        .saturating_sub(decoded_list_size)
-        .saturating_sub(ENTRY_OVERHEAD)
-        .saturating_sub(already_field_bytes)
-    });
-    let maybe_target = match (max_decoded, capped_budget) {
-      (Some(md), Some(budget)) => offset.checked_add(md.min(budget)),
-      (Some(md), None) => offset.checked_add(md),
-      (None, Some(budget)) => offset.checked_add(budget),
-      (None, None) => None,
-    };
-
-    let target_end = match maybe_target {
-      Some(end) => {
-        if end > self.0.len() {
-          if end > self.0.capacity() {
-            let additional = end.saturating_sub(self.0.len());
-            if self.0.try_reserve(additional).is_err() {
-              return classify_unwritten_huffman(
-                raw,
-                offset,
-                self.0.capacity(),
-                decoded_list_size,
-                already_field_bytes,
-                max_header_list_size,
-              );
-            }
-          }
-          self.0.resize(end, 0);
-        }
-        end
-      }
-      None => {
+      )
+      .is_some();
+      if is_over || self.ensure(end).is_err() {
         return classify_unwritten_huffman(
           raw,
           offset,
-          self.0.capacity(),
+          self.len(),
           decoded_list_size,
           already_field_bytes,
           max_header_list_size,
         );
       }
-    };
-
-    let have = self.0.len();
-    let Some(slice) = self.0.get_mut(offset..target_end) else {
-      return classify_unwritten_huffman(
-        raw,
+      FixedScratch(self.as_mut().get_mut(..end).unwrap_or(&mut [])).decode_huffman_at(
         offset,
-        have,
+        raw,
         decoded_list_size,
         already_field_bytes,
         max_header_list_size,
-      );
-    };
-    match huffman::decode(raw, slice) {
-      Ok(n) => {
-        if field_size_exceeds(
-          decoded_list_size,
-          already_field_bytes,
-          n,
-          max_header_list_size,
-        )
-        .is_some()
-        {
-          return Ok(HuffOutcome::OverBudget(n));
-        }
-        Ok(HuffOutcome::Fit(n))
-      }
-      Err(HpackError::Buffer(detail)) => {
-        let decoded_len = detail.needed();
-        if field_size_exceeds(
-          decoded_list_size,
-          already_field_bytes,
-          decoded_len,
-          max_header_list_size,
-        )
-        .is_some()
-        {
-          return Ok(HuffOutcome::OverBudget(decoded_len));
-        }
-        Ok(HuffOutcome::ScratchTooSmall {
-          decoded_len,
-          needed_scratch: offset.saturating_add(decoded_len),
-          have_scratch: have,
-        })
-      }
-      Err(err) => Err(err),
+      )
     }
   }
 }
@@ -446,8 +323,8 @@ fn classify_unwritten_huffman(
   })
 }
 
-struct DecoderCore<'a> {
-  table: DynamicTable<'a>,
+/// What a decoder knows apart from its table.
+struct DecoderState {
   wire_table_size: u32,
   protocol_max_size: u32,
   pending_min_table_size: Option<u32>,
@@ -488,20 +365,89 @@ struct DecoderCore<'a> {
 ///
 /// [`decode_into`]: Decoder::decode_into
 pub struct Decoder<'a> {
-  core: DecoderCore<'a>,
+  state: DecoderState,
+  table: DynamicTable<'a>,
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  scratch: std::vec::Vec<u8>,
+  scratch: Block<u8>,
 }
 
 impl fmt::Debug for Decoder<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Decoder")
-      .field("table", &self.core.table)
-      .field("wire_table_size", &self.core.wire_table_size)
-      .field("protocol_max_size", &self.core.protocol_max_size)
-      .field("max_header_list_size", &self.core.max_header_list_size)
-      .field("invalidated", &self.core.invalidated)
+      .field("table", &self.table)
+      .field("wire_table_size", &self.state.wire_table_size)
+      .field("protocol_max_size", &self.state.protocol_max_size)
+      .field("max_header_list_size", &self.state.max_header_list_size)
+      .field("invalidated", &self.state.invalidated)
       .finish_non_exhaustive()
+  }
+}
+
+impl DecoderState {
+  /// The state before the first block. RFC 9113 §4.3.1: the peer's table has
+  /// `4_096` octets until it says otherwise, and has to say so in its first block if
+  /// `protocol_max_size` is less.
+  const fn new(protocol_max_size: u32) -> Self {
+    Self {
+      wire_table_size: DEFAULT_HEADER_TABLE_SIZE,
+      protocol_max_size,
+      pending_min_table_size: if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
+        Some(protocol_max_size)
+      } else {
+        None
+      },
+      max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
+      invalidated: false,
+    }
+  }
+
+  /// The size of our table before the first block.
+  const fn first_table_size(protocol_max_size: u32) -> u32 {
+    if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
+      protocol_max_size
+    } else {
+      DEFAULT_HEADER_TABLE_SIZE
+    }
+  }
+
+  fn set_protocol_max_size(&mut self, new_max: u32, limit: u32) -> Result<(), HpackError> {
+    if self.invalidated {
+      return Err(HpackError::DecoderInvalidated);
+    }
+    if new_max > limit || usize::try_from(new_max).is_err() {
+      return Err(HpackError::TableCapacityExceeded);
+    }
+    if new_max < self.wire_table_size {
+      self.pending_min_table_size = Some(
+        self
+          .pending_min_table_size
+          .map_or(new_max, |prev| prev.min(new_max)),
+      );
+    }
+    self.protocol_max_size = new_max;
+    Ok(())
+  }
+
+  /// Decodes a complete header block. An error invalidates the decoder.
+  #[inline(always)]
+  fn decode<M: Memory, S: DecodeScratch, F>(
+    &mut self,
+    table: &mut Table<M>,
+    block: &[u8],
+    scratch: &mut S,
+    on_field: F,
+  ) -> Result<DecodeStatus, HpackError>
+  where
+    F: FnMut(HeaderField<'_>),
+  {
+    if self.invalidated {
+      return Err(HpackError::DecoderInvalidated);
+    }
+    let res = self.decode_block(table, block, scratch, on_field);
+    if res.is_err() {
+      self.invalidated = true;
+    }
+    res
   }
 }
 
@@ -516,16 +462,10 @@ impl Decoder<'static> {
   #[inline]
   pub const fn disabled() -> Self {
     Self {
-      core: DecoderCore {
-        table: DynamicTable::disabled(),
-        wire_table_size: DEFAULT_HEADER_TABLE_SIZE,
-        protocol_max_size: 0,
-        pending_min_table_size: Some(0),
-        max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
-        invalidated: false,
-      },
+      state: DecoderState::new(0),
+      table: DynamicTable::disabled(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      scratch: std::vec::Vec::new(),
+      scratch: Block::new(usize::MAX),
     }
   }
 }
@@ -543,26 +483,10 @@ cfg_heap! {
     /// evicts at `4_096` until the peer sends a size update raising it.
     #[inline]
     pub const fn new(protocol_max_size: u32) -> Self {
-      let initial_table_max = if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
-        protocol_max_size
-      } else {
-        DEFAULT_HEADER_TABLE_SIZE
-      };
-      let pending_min = if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
-        Some(protocol_max_size)
-      } else {
-        None
-      };
       Self {
-        core: DecoderCore {
-          table: DynamicTable::new(initial_table_max),
-          wire_table_size: DEFAULT_HEADER_TABLE_SIZE,
-          protocol_max_size,
-          pending_min_table_size: pending_min,
-          max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
-          invalidated: false,
-        },
-        scratch: std::vec::Vec::new(),
+        state: DecoderState::new(protocol_max_size),
+        table: DynamicTable::new(DecoderState::first_table_size(protocol_max_size)),
+        scratch: Block::new(usize::MAX),
       }
     }
   }
@@ -581,24 +505,84 @@ cfg_heap! {
     where
       F: FnMut(HeaderField<'_>),
     {
-      if self.core.invalidated {
-        return Err(HpackError::DecoderInvalidated);
-      }
-      let mut scratch = GrowableScratch(&mut self.scratch);
-      let res = self.core.decode::<false, _, _>(block, &mut scratch, on_field);
-      if res.is_err() {
-        self.core.invalidated = true;
-      }
-      self.scratch.clear();
-      if self.scratch.capacity() > super::IDLE_BUF_SHRINK_THRESHOLD {
-        super::try_shrink_exact(&mut self.scratch, super::IDLE_BUF_SHRINK_THRESHOLD);
-      }
+      let res = on_table!(&mut self.table.0, table => {
+        self.state.decode(table, block, &mut self.scratch, on_field)
+      });
+      self.scratch.idle();
       res
     }
 
     #[cfg(test)]
-    pub(crate) fn scratch_capacity_for_test(&self) -> usize {
-      self.scratch.capacity()
+    pub(crate) fn scratch_len(&self) -> usize {
+      self.scratch.len()
+    }
+  }
+
+  /// The decoder of a connection. Its table and its scratch come from one allocator.
+  pub(crate) struct OwnedDecoder<A: Allocator = Global> {
+    state: DecoderState,
+    table: Table<Blocks<A>>,
+    scratch: Block<u8, A>,
+  }
+
+  impl OwnedDecoder {
+    /// A decoder at the start of a connection. `SETTINGS_HEADER_TABLE_SIZE` never
+    /// goes above `largest_table`, nor a header list above `largest_list`.
+    pub(crate) const fn new(largest_table: u32, largest_list: usize) -> Self {
+      // RFC 9113 §4.3.1: a table of 4,096 octets, whatever our SETTINGS say, until
+      // the peer has acknowledged them.
+      let largest_table = if largest_table < DEFAULT_HEADER_TABLE_SIZE {
+        DEFAULT_HEADER_TABLE_SIZE
+      } else {
+        largest_table
+      };
+      // A field over the limit still has to go into the table, if it fits there.
+      let scratch = if largest_list < largest_table as usize {
+        largest_table as usize
+      } else {
+        largest_list
+      };
+      let mut state = DecoderState::new(DEFAULT_HEADER_TABLE_SIZE);
+      state.max_header_list_size = Some(largest_list);
+      Self {
+        state,
+        table: Table::<Blocks>::new(DEFAULT_HEADER_TABLE_SIZE, largest_table),
+        scratch: Block::new(scratch),
+      }
+    }
+  }
+
+  impl<A: Allocator> OwnedDecoder<A> {
+    /// The entry of the table with 0-based index `rel_index`, `0` being the newest.
+    #[cfg(test)]
+    pub(crate) fn table_entry(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
+      self.table.get(rel_index)
+    }
+
+    /// As [`Decoder::set_max_header_list_size`].
+    #[inline]
+    pub(crate) fn set_max_header_list_size(&mut self, max: Option<usize>) {
+      self.state.max_header_list_size = max;
+    }
+
+    /// As [`Decoder::set_protocol_max_size`].
+    #[inline]
+    pub(crate) fn set_protocol_max_size(&mut self, new_max: u32) -> Result<(), HpackError> {
+      let limit = self.table.limit();
+      self.state.set_protocol_max_size(new_max, limit)
+    }
+
+    /// As [`Decoder::decode`].
+    #[inline]
+    pub(crate) fn decode<F>(&mut self, block: &[u8], on_field: F) -> Result<DecodeStatus, HpackError>
+    where
+      F: FnMut(HeaderField<'_>),
+    {
+      let res = self
+        .state
+        .decode(&mut self.table, block, &mut self.scratch, on_field);
+      self.scratch.idle();
+      res
     }
   }
 }
@@ -618,34 +602,13 @@ impl<'a> Decoder<'a> {
     table_bytes: &'a mut [u8],
     table_meta: &'a mut [EntryMeta],
   ) -> Result<Self, HpackError> {
-    let proto_usize =
-      usize::try_from(protocol_max_size).map_err(|_| HpackError::TableCapacityExceeded)?;
-    if table_bytes.len() < proto_usize || table_meta.len() < max_entries_for_size(proto_usize) {
-      return Err(HpackError::TableCapacityExceeded);
-    }
-    let initial_table_max = if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
-      protocol_max_size
-    } else {
-      DEFAULT_HEADER_TABLE_SIZE
-    };
-    let pending_min = if protocol_max_size < DEFAULT_HEADER_TABLE_SIZE {
-      Some(protocol_max_size)
-    } else {
-      None
-    };
-    let (table_bytes, table_meta) = validate_buffers(initial_table_max, table_bytes, table_meta)?;
-    let table = DynamicTable::from_validated_buffers(initial_table_max, table_bytes, table_meta);
+    let (table_bytes, table_meta) = validate_buffers(protocol_max_size, table_bytes, table_meta)?;
+    let first = DecoderState::first_table_size(protocol_max_size);
     Ok(Self {
-      core: DecoderCore {
-        table,
-        wire_table_size: DEFAULT_HEADER_TABLE_SIZE,
-        protocol_max_size,
-        pending_min_table_size: pending_min,
-        max_header_list_size: Some(DEFAULT_MAX_HEADER_LIST_SIZE),
-        invalidated: false,
-      },
+      state: DecoderState::new(protocol_max_size),
+      table: DynamicTable::from_validated_buffers(first, table_bytes, table_meta),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      scratch: std::vec::Vec::new(),
+      scratch: Block::new(usize::MAX),
     })
   }
 
@@ -655,7 +618,7 @@ impl<'a> Decoder<'a> {
   /// [`HpackError::DecoderInvalidated`].
   #[inline]
   pub const fn is_invalidated(&self) -> bool {
-    self.core.invalidated
+    self.state.invalidated
   }
 
   /// Sets the decoded header-list size cap (`Σ (name.len() + value.len() + 32)`,
@@ -663,33 +626,33 @@ impl<'a> Decoder<'a> {
   #[must_use]
   #[inline]
   pub const fn with_max_header_list_size(mut self, max: Option<usize>) -> Self {
-    self.core.max_header_list_size = max;
+    self.state.max_header_list_size = max;
     self
   }
 
   /// Updates the decoded header-list size cap in place.
   #[inline]
   pub fn set_max_header_list_size(&mut self, max: Option<usize>) {
-    self.core.max_header_list_size = max;
+    self.state.max_header_list_size = max;
   }
 
   /// Returns the current decoded header-list size cap (`None` means unlimited).
   #[inline]
   pub const fn max_header_list_size(&self) -> Option<usize> {
-    self.core.max_header_list_size
+    self.state.max_header_list_size
   }
 
   /// Returns the negotiated protocol dynamic table size limit
   /// (`SETTINGS_HEADER_TABLE_SIZE`).
   #[inline]
   pub const fn protocol_max_size(&self) -> u32 {
-    self.core.protocol_max_size
+    self.state.protocol_max_size
   }
 
   /// Returns a shared reference to the underlying [`DynamicTable`].
   #[inline]
   pub const fn dynamic_table(&self) -> &DynamicTable<'a> {
-    &self.core.table
+    &self.table
   }
 
   /// Records a new acknowledged local `SETTINGS_HEADER_TABLE_SIZE` limit
@@ -701,25 +664,8 @@ impl<'a> Decoder<'a> {
   /// settings changes).
   #[inline]
   pub fn set_protocol_max_size(&mut self, new_max: u32) -> Result<(), HpackError> {
-    if self.core.invalidated {
-      return Err(HpackError::DecoderInvalidated);
-    }
-    let _ = usize::try_from(new_max).map_err(|_| HpackError::TableCapacityExceeded)?;
-    if let Some(limit) = self.core.table.max_capacity_limit()
-      && new_max > limit
-    {
-      return Err(HpackError::TableCapacityExceeded);
-    }
-    if new_max < self.core.wire_table_size {
-      self.core.pending_min_table_size = Some(
-        self
-          .core
-          .pending_min_table_size
-          .map_or(new_max, |prev| prev.min(new_max)),
-      );
-    }
-    self.core.protocol_max_size = new_max;
-    Ok(())
+    let limit = on_table!(&self.table.0, table => table.limit());
+    self.state.set_protocol_max_size(new_max, limit)
   }
 
   /// Decodes a complete HPACK header block without heap allocation using
@@ -742,22 +688,10 @@ impl<'a> Decoder<'a> {
   where
     F: FnMut(HeaderField<'_>),
   {
-    if self.core.invalidated {
-      return Err(HpackError::DecoderInvalidated);
-    }
-    let mut fixed = FixedScratch(scratch);
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let res = if self.core.table.is_borrowed_or_disabled() {
-      self.core.decode::<true, _, _>(block, &mut fixed, on_field)
-    } else {
-      self.core.decode::<false, _, _>(block, &mut fixed, on_field)
-    };
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    let res = self.core.decode::<true, _, _>(block, &mut fixed, on_field);
-    if res.is_err() {
-      self.core.invalidated = true;
-    }
-    res
+    let mut scratch = FixedScratch(scratch);
+    on_table!(&mut self.table.0, table => {
+      self.state.decode(table, block, &mut scratch, on_field)
+    })
   }
 }
 
@@ -784,10 +718,7 @@ fn split_wire_string(input: &[u8]) -> Result<(bool, &[u8], usize), HpackError> {
 }
 
 #[inline]
-fn lookup_pair<'t>(
-  table: &'t DynamicTable<'_>,
-  index: usize,
-) -> Result<(&'t [u8], &'t [u8]), HpackError> {
+fn lookup_pair<M: Memory>(table: &Table<M>, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
   if index == 0 {
     return Err(HpackError::InvalidIndex);
   }
@@ -867,22 +798,22 @@ fn add_decoded_field_size(
   Ok(next)
 }
 
-impl DecoderCore<'_> {
+impl DecoderState {
   #[inline]
-  fn insert_over_budget<const BARE_ONLY: bool, S: DecodeScratch>(
-    &mut self,
+  fn insert_over_budget<M: Memory, S: DecodeScratch>(
+    table: &mut Table<M>,
     scratch: &mut S,
     name_spec: OverBudgetName<'_>,
     val_spec: OverBudgetVal<'_>,
   ) -> Result<(), HpackError> {
     let name_len = name_spec.len();
     let val_len = val_spec.len();
-    let table_max = usize::try_from(self.table.max_size()).unwrap_or(usize::MAX);
+    let table_max = usize::try_from(table.max_size()).unwrap_or(usize::MAX);
     let entry_size = name_len
       .checked_add(val_len)
       .and_then(|n| n.checked_add(ENTRY_OVERHEAD));
     if entry_size.is_none_or(|sz| sz > table_max) {
-      self.table.clear();
+      table.clear();
       return Ok(());
     }
     let mut scratch_off = 0usize;
@@ -893,7 +824,7 @@ impl DecoderCore<'_> {
         scratch_off = n;
       }
       OverBudgetName::Dynamic(idx, _) => {
-        let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+        let (d_name, _) = table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
         let copied = scratch.copy_at(0, d_name)?;
         scratch_off = copied;
       }
@@ -921,16 +852,13 @@ impl DecoderCore<'_> {
           scratch_slice.len(),
         )))?,
     };
-    if BARE_ONLY {
-      self.table.insert_bare(name_slice, val_slice)
-    } else {
-      self.table.insert(name_slice, val_slice)
-    }
+    table.insert(name_slice, val_slice)
   }
 
   #[inline]
-  fn decode<const BARE_ONLY: bool, S: DecodeScratch, F>(
+  fn decode_block<M: Memory, S: DecodeScratch, F>(
     &mut self,
+    table: &mut Table<M>,
     block: &[u8],
     scratch: &mut S,
     mut on_field: F,
@@ -958,7 +886,7 @@ impl DecoderCore<'_> {
           .get(consumed..)
           .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
         let idx = usize::try_from(idx_u64).map_err(|_| HpackError::InvalidIndex)?;
-        let (name, value) = lookup_pair(&self.table, idx)?;
+        let (name, value) = lookup_pair(table, idx)?;
         if field_size_exceeds(
           decoded_list_size,
           name.len(),
@@ -995,11 +923,7 @@ impl DecoderCore<'_> {
         {
           return Err(HpackError::InvalidTableSizeUpdate);
         }
-        if BARE_ONLY {
-          self.table.set_max_size_bare(new_size)?;
-        } else {
-          self.table.set_max_size(new_size)?;
-        }
+        table.set_max_size(new_size)?;
         self.wire_table_size = new_size;
         self.pending_min_table_size = None;
       } else {
@@ -1039,7 +963,7 @@ impl DecoderCore<'_> {
               let (s_name, _) = static_table::entry(idx).ok_or(HpackError::InvalidIndex)?;
               OverBudgetName::Static(s_name)
             } else {
-              let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+              let (d_name, _) = table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
               OverBudgetName::Dynamic(idx, d_name.len())
             }
           };
@@ -1051,7 +975,7 @@ impl DecoderCore<'_> {
             overrun_cap,
           )?;
           if mode == LiteralMode::Index {
-            self.insert_over_budget::<BARE_ONLY, _>(scratch, name_spec, val_spec)?;
+            Self::insert_over_budget(table, scratch, name_spec, val_spec)?;
           }
           continue;
         }
@@ -1083,7 +1007,8 @@ impl DecoderCore<'_> {
                 decoded_list_size =
                   add_decoded_field_size(decoded_list_size, n, val_spec.len(), overrun_cap)?;
                 if mode == LiteralMode::Index {
-                  self.insert_over_budget::<BARE_ONLY, _>(
+                  Self::insert_over_budget(
+                    table,
                     scratch,
                     OverBudgetName::Huffman(raw_name, n),
                     val_spec,
@@ -1113,7 +1038,8 @@ impl DecoderCore<'_> {
                     overrun_cap,
                   )?;
                   if mode == LiteralMode::Index {
-                    self.insert_over_budget::<BARE_ONLY, _>(
+                    Self::insert_over_budget(
+                      table,
                       scratch,
                       OverBudgetName::Huffman(raw_name, decoded_len),
                       val_spec,
@@ -1142,7 +1068,7 @@ impl DecoderCore<'_> {
             name_spec = OverBudgetName::Static(s_name);
             (NameSrc::Static(s_name), s_name.len())
           } else {
-            let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+            let (d_name, _) = table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
             let len = d_name.len();
             if mode == LiteralMode::Index {
               // RFC 7541 §4.4: copy referenced dynamic name before inserting so
@@ -1153,7 +1079,8 @@ impl DecoderCore<'_> {
                 overflowed = true;
                 decoded_list_size =
                   add_decoded_field_size(decoded_list_size, len, val_spec.len(), overrun_cap)?;
-                self.insert_over_budget::<BARE_ONLY, _>(
+                Self::insert_over_budget(
+                  table,
                   scratch,
                   OverBudgetName::Dynamic(idx, len),
                   val_spec,
@@ -1179,7 +1106,8 @@ impl DecoderCore<'_> {
                     overflowed = true;
                     decoded_list_size =
                       add_decoded_field_size(decoded_list_size, len, val_spec.len(), overrun_cap)?;
-                    self.insert_over_budget::<BARE_ONLY, _>(
+                    Self::insert_over_budget(
+                      table,
                       scratch,
                       OverBudgetName::Dynamic(idx, len),
                       val_spec,
@@ -1223,7 +1151,8 @@ impl DecoderCore<'_> {
               decoded_list_size =
                 add_decoded_field_size(decoded_list_size, name_len, n, overrun_cap)?;
               if mode == LiteralMode::Index {
-                self.insert_over_budget::<BARE_ONLY, _>(
+                Self::insert_over_budget(
+                  table,
                   scratch,
                   name_spec,
                   OverBudgetVal::Huffman(raw_val, n),
@@ -1262,12 +1191,12 @@ impl DecoderCore<'_> {
         match mode {
           LiteralMode::Index => {
             if overflowed {
-              let table_max = usize::try_from(self.table.max_size()).unwrap_or(usize::MAX);
+              let table_max = usize::try_from(table.max_size()).unwrap_or(usize::MAX);
               let entry_size = name_len
                 .checked_add(val_len)
                 .and_then(|n| n.checked_add(ENTRY_OVERHEAD));
               if entry_size.is_none_or(|sz| sz > table_max) {
-                self.table.clear();
+                table.clear();
                 continue;
               }
             }
@@ -1296,11 +1225,7 @@ impl DecoderCore<'_> {
               }
               NameSrc::DynamicIndex(_) => return Err(HpackError::InvalidIndex),
             };
-            if BARE_ONLY {
-              self.table.insert_bare(name_slice, val_slice)?;
-            } else {
-              self.table.insert(name_slice, val_slice)?;
-            }
+            table.insert(name_slice, val_slice)?;
             if deliver {
               on_field(HeaderField::new(name_slice, val_slice));
             }
@@ -1325,7 +1250,7 @@ impl DecoderCore<'_> {
                     BufferTooSmallDetail::new(len, scratch_slice.len()),
                   ))?,
                   NameSrc::DynamicIndex(idx) => {
-                    let (d_name, _) = self.table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
+                    let (d_name, _) = table.get_hpack(idx).ok_or(HpackError::InvalidIndex)?;
                     d_name
                   }
                 };
@@ -1381,15 +1306,15 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
     matches!(r0, Ok(HuffOutcome::OverBudget(1))) && matches!(r1, Ok(HuffOutcome::OverBudget(1)));
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   let heap_ok = {
-    let mut v = std::vec::Vec::new();
-    let rh = GrowableScratch(&mut v).decode_huffman_at(
+    let mut v = Block::<u8>::new(usize::MAX);
+    let rh = v.decode_huffman_at(
       0,
       raw,
       decoded_list_size,
       already_field_bytes,
       max_header_list_size,
     );
-    matches!(rh, Ok(HuffOutcome::OverBudget(1))) && v.capacity() == 0
+    matches!(rh, Ok(HuffOutcome::OverBudget(1))) && v.len() == 0
   };
   #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
   let heap_ok = true;

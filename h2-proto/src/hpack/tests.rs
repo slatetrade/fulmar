@@ -1377,15 +1377,15 @@ mod heap_tests {
     for _ in 0..6 {
       small.insert(&payload, &payload).unwrap();
     }
-    let (bytes_cap, meta_cap) = small.owned_capacities().unwrap();
+    let (bytes_cap, meta_cap) = small.capacities();
     assert!(
       bytes_cap <= 600,
       "bytes_cap={bytes_cap} exceeded 2*max_size=600"
     );
     assert!(meta_cap <= max_entries_for_size(300));
-    // Shrinking to 0 releases both allocations completely.
+    // Going to 0 gives both allocations back.
     small.set_max_size(0).unwrap();
-    assert_eq!(small.owned_capacities().unwrap(), (0, 0));
+    assert_eq!(small.capacities(), (0, 0));
 
     // Steady-state amortized FIFO replacement at 4096.
     let mut table = DynamicTable::new(DEFAULT_HEADER_TABLE_SIZE);
@@ -1399,7 +1399,7 @@ mod heap_tests {
     }
     assert_eq!(table.len(), 91);
     assert_eq!(table.size(), 91 * (5 + 8 + 32));
-    let (bcap, mcap) = table.owned_capacities().unwrap();
+    let (bcap, mcap) = table.capacities();
     assert!(bcap <= (DEFAULT_HEADER_TABLE_SIZE as usize) * 2);
     assert!(mcap <= max_entries_for_size(DEFAULT_HEADER_TABLE_SIZE as usize));
 
@@ -1420,10 +1420,10 @@ mod heap_tests {
       assert!(drain.size() <= cur as usize);
     }
     assert!(drain.is_empty());
-    assert_eq!(drain.owned_capacities().unwrap(), (0, 0));
+    assert_eq!(drain.capacities(), (0, 0));
 
-    // Nonzero reduction from 4096 -> 64 -> 16 -> 0 shrinks fallibly and keeps
-    // surviving entries intact.
+    // Reduction from 4096 -> 64 -> 16: a table with entries keeps its memory and
+    // them, and one that is empty gives it back.
     let mut small_reduce = DynamicTable::new(DEFAULT_HEADER_TABLE_SIZE);
     small_reduce.insert(b"x-key", b"x-val").unwrap();
     small_reduce.set_max_size(64).unwrap();
@@ -1432,13 +1432,9 @@ mod heap_tests {
       small_reduce.get(0),
       Some((b"x-key".as_slice(), b"x-val".as_slice()))
     );
-    let (bcap_64, mcap_64) = small_reduce.owned_capacities().unwrap();
-    assert!(bcap_64 <= 128);
-    assert!(mcap_64 <= 2);
     small_reduce.set_max_size(16).unwrap();
     assert!(small_reduce.is_empty());
-    small_reduce.set_max_size(0).unwrap();
-    assert_eq!(small_reduce.owned_capacities().unwrap(), (0, 0));
+    assert_eq!(small_reduce.capacities(), (0, 0));
   }
 
   #[test]
@@ -1657,10 +1653,58 @@ fn heap_decoder_shrinks_scratch_to_4kib_after_large_huffman_block() {
   assert_eq!(got[0].0, b"x-large-huffman");
   assert_eq!(got[0].1, big_val);
   assert!(
-    dec.scratch_capacity_for_test() <= super::IDLE_BUF_SHRINK_THRESHOLD,
+    dec.scratch_len() <= crate::block::MOST_IDLE,
     "expected decoder scratch capacity <= 4 KiB after block completion, got {}",
-    dec.scratch_capacity_for_test()
+    dec.scratch_len()
   );
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[test]
+fn an_encoder_without_memory_sends_without_indexing() {
+  // The table may have 4,096 octets, and there is memory for one of 256. What finds
+  // no place there goes out as a literal that the peer does not keep either, so
+  // both tables stay in step.
+  let mut enc = OwnedEncoder::starved(4_096, 256);
+  let mut dec = Decoder::new(4_096);
+  let mut wire = [0u8; 256];
+  let mut kept = 0usize;
+  let mut not_kept = 0usize;
+  for i in 0..200u32 {
+    // Every third field comes back later, and is an index if it was kept.
+    let name = std::format!("x-name-{}", i % 40);
+    let value = std::format!("value {}", i % 3);
+    let before = enc.table_len();
+    let n = enc
+      .encode_field(
+        name.as_bytes(),
+        value.as_bytes(),
+        IndexingPolicy::Index,
+        &mut wire,
+      )
+      .expect("no memory is no error");
+    match wire[0] {
+      0x80.. => {}
+      0x40..0x80 => kept += 1,
+      0x00..0x10 => {
+        not_kept += 1;
+        assert_eq!(enc.table_len(), before);
+      }
+      other => panic!("{other:#x}"),
+    }
+    let mut fields = 0;
+    dec
+      .decode(&wire[..n], |field| {
+        assert_eq!(field.name(), name.as_bytes());
+        assert_eq!(field.value(), value.as_bytes());
+        fields += 1;
+      })
+      .expect("the tables are in step");
+    assert_eq!(fields, 1);
+    assert_eq!(enc.table_len(), dec.dynamic_table().len());
+  }
+  assert!(kept > 0 && not_kept > 0, "{kept} {not_kept}");
+  assert!(!enc.is_invalidated());
 }
 
 #[test]
@@ -1685,10 +1729,26 @@ fn huffman_budget_overflow_at_usize_max_matches_across_scratch_sizes() {
 #[cfg(feature = "std")]
 mod prop_tests {
   use proptest::prelude::*;
-  use std::vec::Vec;
+  use std::{collections::VecDeque, vec::Vec};
 
   use super::*;
   use crate::DEFAULT_HEADER_TABLE_SIZE;
+
+  #[derive(Debug, Clone)]
+  enum Step {
+    /// The lengths of name and value, and the octet that they are made of.
+    Insert(usize, usize, u8),
+    SetMaxSize(u32),
+    Clear,
+  }
+
+  /// RFC 7541 §4.1.
+  fn size_of(entries: &VecDeque<(Vec<u8>, Vec<u8>)>) -> usize {
+    entries
+      .iter()
+      .map(|(name, value)| name.len() + value.len() + ENTRY_OVERHEAD)
+      .sum()
+  }
 
   proptest! {
     #![proptest_config(ProptestConfig {
@@ -1718,6 +1778,73 @@ mod prop_tests {
       let mut dec = std::vec![0u8; data.len()];
       let decoded = huffman::decode(&enc[..written], &mut dec).unwrap();
       prop_assert_eq!(&dec[..decoded], data.as_slice());
+    }
+
+    // A table over blocks that grow, one over slices that are just large enough, and
+    // a list that does what RFC 7541 §4 says: they have the same entries after each
+    // step.
+    #[test]
+    fn tables_do_what_the_rfc_says(
+      first_max in 0u32..=600,
+      steps in prop::collection::vec(
+        prop_oneof![
+          12 => (0usize..=60, 0usize..=200, any::<u8>()).prop_map(|(n, v, b)| Step::Insert(n, v, b)),
+          2 => (0u32..=600).prop_map(Step::SetMaxSize),
+          1 => Just(Step::Clear),
+        ],
+        1..=60,
+      ),
+    ) {
+      let mut octets = [0u8; 600];
+      let mut entries = [EntryMeta::default(); max_entries_for_size(600)];
+      let mut slices = DynamicTable::from_buffers(600, &mut octets, &mut entries).unwrap();
+      slices.set_max_size(first_max).unwrap();
+      let mut blocks = DynamicTable::new(first_max);
+      let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
+      let mut max = first_max as usize;
+      for step in steps {
+        match step {
+          Step::Insert(name, value, octet) => {
+            let name = std::vec![octet; name];
+            let value = std::vec![!octet; value];
+            slices.insert(&name, &value).unwrap();
+            blocks.insert(&name, &value).unwrap();
+            // §4.4: evict until there is room, and an entry that is larger than the
+            // table leaves an empty one.
+            let size = name.len() + value.len() + ENTRY_OVERHEAD;
+            while !model.is_empty() && size_of(&model) + size > max {
+              model.pop_back();
+            }
+            if size <= max {
+              model.push_front((name, value));
+            }
+          }
+          Step::SetMaxSize(new) => {
+            slices.set_max_size(new).unwrap();
+            blocks.set_max_size(new).unwrap();
+            max = new as usize;
+            while size_of(&model) > max {
+              model.pop_back();
+            }
+          }
+          Step::Clear => {
+            slices.clear();
+            blocks.clear();
+            model.clear();
+          }
+        }
+        for table in [&slices, &blocks] {
+          prop_assert_eq!(table.len(), model.len());
+          prop_assert_eq!(table.size(), size_of(&model));
+          for (i, (name, value)) in model.iter().enumerate() {
+            prop_assert_eq!(table.get(i), Some((name.as_slice(), value.as_slice())));
+          }
+          prop_assert_eq!(table.get(model.len()), None);
+        }
+        // Never more memory than the largest size so far could need.
+        let (octets, places) = blocks.capacities();
+        prop_assert!(octets <= 1_200 && places <= max_entries_for_size(600));
+      }
     }
 
     #[test]

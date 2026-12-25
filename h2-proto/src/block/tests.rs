@@ -1,0 +1,58 @@
+use super::*;
+
+#[test]
+fn a_block_grows_to_twice_and_never_past_its_bound() {
+  let mut block = Block::<u8>::new(100);
+  assert_eq!((block.len(), block.as_slice()), (0, &[][..]));
+  block.ensure(0).expect("nothing");
+  assert_eq!(block.len(), 0);
+  block.ensure(10).expect("10");
+  assert_eq!(block.as_slice(), [0; 10]);
+  block.as_mut().fill(7);
+  block.ensure(10).expect("there already");
+  assert_eq!(block.len(), 10);
+  block.ensure(11).expect("11");
+  assert_eq!(block.len(), 20);
+  assert_eq!(block.as_slice()[..10], [7; 10]);
+  assert_eq!(block.as_slice()[10..], [0; 10]);
+  block.ensure(70).expect("70");
+  assert_eq!(block.len(), 70);
+  // Twice that is past the bound, so it takes the bound.
+  block.ensure(71).expect("71");
+  assert_eq!(block.len(), 100);
+  assert_eq!(block.ensure(101), Err(NoMemory));
+  assert_eq!(block.grow(usize::MAX, usize::MAX), Err(NoMemory));
+  assert_eq!(block.len(), 100);
+  assert_eq!(block.as_slice()[..10], [7; 10]);
+}
+
+#[test]
+fn a_block_gives_back_what_is_large() {
+  let mut block = Block::<u32>::new(10_000);
+  block.ensure(MOST_IDLE).expect("as much as it may keep");
+  block.idle();
+  assert_eq!(block.len(), MOST_IDLE);
+  block.ensure(MOST_IDLE + 1).expect("more");
+  block.idle();
+  assert_eq!(block.len(), 0);
+  // It is as good as new.
+  block.as_mut().fill(1);
+  block.ensure(3).expect("3");
+  assert_eq!(block.as_slice(), [0; 3]);
+}
+
+#[test]
+fn a_block_takes_what_there_is_when_twice_is_too_much() {
+  // Asked for more than its bound as a reserve, it takes the bound, and with a
+  // reserve that is less than the need it takes the need.
+  let mut block = Block::<u8>::new(50);
+  block.grow(30, 1_000).expect("30");
+  assert_eq!(block.len(), 50);
+  let mut block = Block::<u8>::new(50);
+  block.grow(30, 0).expect("30");
+  assert_eq!(block.len(), 30);
+  // There is no way to have so many.
+  let mut block = Block::<u64>::new(usize::MAX);
+  assert_eq!(block.grow(usize::MAX, usize::MAX), Err(NoMemory));
+  assert_eq!(block.len(), 0);
+}
