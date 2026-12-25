@@ -61,7 +61,7 @@ pub(crate) fn known_body(data: Bytes, trailers: Option<Fields>) -> Body {
 }
 
 /// Parses a `content-length` field value as a base-10 unsigned 64-bit integer.
-fn parse_content_length(value: Option<&[u8]>) -> Option<u64> {
+pub(crate) fn parse_content_length(value: Option<&[u8]>) -> Option<u64> {
   let text = std::str::from_utf8(value?).ok()?;
   text.parse::<u64>().ok()
 }
@@ -823,6 +823,7 @@ impl<S: Sharing> Ports<S> {
   /// Handles one inbound item emitted by the engine for a client stream.
   pub(crate) fn on_item(&mut self, item: Inbound<'_>, _info: &Arc<ConnectInfo>) {
     match item {
+      Inbound::Request(_) | Inbound::BodyTooLong(_) => {}
       Inbound::Interim(mut resp) => {
         let status = resp.head().map(|head| head.status().code());
         fulmar_trace::trace!(

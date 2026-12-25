@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `fulmar-h2` — pulled HTTP/2 server connection and driver
+
+### Added
+
+- **`ServerConnection<N>`, `Exchange`, `Responder`, and `BodyWriter`:** pull-driven HTTP/2 server
+  connection over `Owner<Server, N, Threads>` with `next_request`, `poll_next_request`,
+  `drive_with` (driving the connection behind in-place or `!Send` handlers), lock-free on-task
+  `ServerConnection::respond`, `shutdown`, `info`, and `stats`.
+- **Handler lifecycle and deferred request-body reading:** per-exchange `set_limit_for` and
+  `set_max_body` before first body poll, deferred `Begin` so `Expect: 100-continue` is sent only
+  when a handler starts reading an in-limit body, automatic `500` / `413` / `408` answers when a
+  responder is dropped unanswered, `peer_closed` cancellation notifications, `1xx` informational
+  responses via `Responder::inform`, `BodyRule::Omit` handling for `HEAD`/`204`/`304`, and
+  staged orderly close (`GOAWAY` flush -> `poll_shutdown` -> bounded 256 KiB `poll_discard` under
+  `linger` -> abort/drop).
+- **TLS feature forwarding:** weak `tls`, `tls-ring`, `tls-aws-lc-rs`, and `platform-roots`
+  feature forwarding to `fulmar-net?`.
+- **Conformance, interoperability, and test suite:** `examples/server.rs`, `ci/h2_client.go`,
+  `h2spec-driver` CI job in `.github/workflows/h2spec.yml`, `server` interop job in
+  `.github/workflows/h2-interop.yml`, and server unit, simulated, loopback (plain and TLS on
+  `tokio` and `smol`), hostile-peer, multi-worker, and `hyper`-client test suites.
+
 ## `fulmar-h2` — HTTP/2 for the pool, over TLS or without
 
 ### Added
@@ -60,6 +82,25 @@
   `fulmar-h2?/tokio` and `fulmar-h2?/smol`.
 - **Interoperability:** `.github/workflows/h2-interop.yml`, `ci/h2_echo.go`, and
   `fulmar-h2/tests/interop.rs` exercising `nghttpd`, `nginx`, and Go `net/http`.
+
+## `fulmar-h2` — server connection engine without I/O
+
+### Added
+
+- **`engine::Engine<Server, B, A>`:** Sans-I/O HTTP/2 server connection engine over `h2-proto`
+  and `fulmar-proto`, with `respond`, `inform`, `set_date`, `set_scheme`, `BodyRule`,
+  `InboundRequest`, and `Inbound::{Request, BodyTooLong}`.
+- **Concurrency and flood bounds:** peer-opened stream limits tracked across handler release
+  (defending against rapid-reset floods), fixed `2 * max_concurrent_streams` slot cap for
+  active and internal slots, bounded non-reader buffering across slow peers, coalesced
+  `SETTINGS` window walks, and `431` / `501` / `400` engine-generated responses.
+- **Priorities and graceful shutdown:** stacked RFC 9218 request/response `priority` fields
+  and early `PRIORITY_UPDATE` frames, `Scheduling::Auto` switching on the first signal,
+  two-step `GOAWAY` + `PING` graceful shutdown, `request_head` and `max_age` clocks, and
+  caller-supplied allocator support.
+- **Verification:** server engine integration and white-box test suites, two-engine
+  (`Client`–`Server`) simulated network harness (`tests/sim.rs`), server counting-allocator
+  checks (`tests/memory.rs`), and the `h2_engine_server` and `h2_engine_pair` fuzz targets.
 
 ## `fulmar-h2` — client connection engine without I/O
 

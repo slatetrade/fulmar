@@ -78,6 +78,12 @@ impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
 
+  fn before_round(_engine: &mut Engine<Self, Bytes>) {}
+
+  fn begin_cmd(_key: StreamKey) -> Option<Self::Command> {
+    None
+  }
+
   fn credit_cmd(key: StreamKey) -> Self::Command {
     Command::Credit(key)
   }
@@ -281,6 +287,7 @@ impl<S: Sharing> DriverRole<S> for Client {
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    _wake: &mut Vec<Waker>,
   ) -> bool {
     ports.feed(key, now, engine)
   }
@@ -290,6 +297,7 @@ impl<S: Sharing> DriverRole<S> for Client {
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    _wake: &mut Vec<Waker>,
   ) -> bool {
     ports.on_hungry(key, now, engine)
   }
@@ -358,7 +366,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
   }
 
-  fn has_unfinished(ports: &Self::Ports) -> bool {
+  fn has_ready(_ports: &Self::Ports) -> bool {
+    false
+  }
+
+  fn has_unfinished(ports: &Self::Ports, _engine: &Engine<Self, Bytes>) -> bool {
     ports.has_unfinished()
   }
 

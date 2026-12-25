@@ -34,12 +34,13 @@ futures-util = { workspace = true, features = ["std", "io"], optional = true }
 [dev-dependencies]
 proptest = "1"
 http-sim = { path = "../tests/http-sim", features = ["h2"] }
-fulmar-tls = { path = "../fulmar-tls" }
 rcgen.workspace = true
+# Without a version: only examples and tests need it, and cargo leaves such a line out when it publishes.
+fulmar-tls = { path = "../fulmar-tls", features = ["tls-ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 smol = "2"
-hyper = { version = "1", features = ["http2", "server"] }
+hyper = { version = "1", features = ["http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 http-body = "1"
@@ -47,6 +48,10 @@ bytes = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "pooled"
+required-features = ["tokio"]
+
+[[example]]
+name = "server"
 required-features = ["tokio"]
 
 [target.'cfg(fulmar_loom)'.dev-dependencies]

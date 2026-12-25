@@ -3,7 +3,7 @@
 use crate::{
   Reason,
   engine::{
-    Engine, KeepAliveState,
+    Engine, KeepAliveState, OwedGoAway,
     flow::MIN_WINDOW_OPEN,
     key::StreamKey,
     slot::{End, FLAG_COUNTS_WAITING, FLAG_HELD_FOR_CONTINUE, FailSpec, RecvState, SendState},
@@ -11,7 +11,7 @@ use crate::{
   },
 };
 use fulmar_proto::{ErrorKind, Phase, RetryClass, Wait};
-use h2_proto::{H2Error, Role};
+use h2_proto::{H2Error, InboundState, Role};
 use std::{
   alloc::Allocator,
   time::{Duration, Instant},
@@ -65,19 +65,32 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_clock(now);
   }
 
-  /// Transitions to `Draining`, queues `GOAWAY(NO_ERROR)`, starts `drain`, and fails queued
-  /// requests (deferred) with `reason_kind`.
+  /// Transitions to `Draining`, queues `GOAWAY(NO_ERROR)` (client) or two-step graceful shutdown
+  /// `GOAWAY(MAX_STREAM_ID) + PING` (server), starts `drain`, and fails queued requests (deferred)
+  /// with `reason_kind`.
   pub(crate) fn begin_shutdown(&mut self, now: Instant, reason_kind: ErrorKind) {
     self
       .refuse_reason
       .get_or_insert_with(|| Fault::new(reason_kind, RetryClass::Unprocessed, None));
     self.idle.stop();
+    self.max_age.stop();
     if matches!(self.stage, Stage::Handshake | Stage::Open) {
       self.stage = Stage::Draining;
     }
     if !self.local_shutdown {
       self.local_shutdown = true;
-      self.owes_goaway.get_or_insert(H2Error::NoError);
+      if Ro::IS_CLIENT {
+        self
+          .owes_goaway
+          .get_or_insert(OwedGoAway::Immediate(H2Error::NoError));
+      } else {
+        // High bit distinguishes graceful-shutdown PINGs from keepalive PINGs (high bit 0).
+        let seq = (self.next_ping_seq & 0x7FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000;
+        self.next_ping_seq = self.next_ping_seq.saturating_add(1);
+        self
+          .owes_goaway
+          .get_or_insert(OwedGoAway::BeginGraceful(seq.to_be_bytes()));
+      }
       self.drain.start(now);
       self.clocks.note(self.drain.end());
     }
@@ -113,8 +126,12 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     let end = match wait {
       Wait::ResponseHead => {
-        slot.response_head.set_limit(limit);
-        slot.response_head.end()
+        if Ro::IS_CLIENT {
+          slot.response_head.set_limit(limit);
+          slot.response_head.end()
+        } else {
+          None
+        }
       }
       Wait::Body => {
         slot.body.set_limit(limit);
@@ -179,6 +196,18 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       return Err(fault);
     }
 
+    // 2b. Server `request_head` clock: GOAWAY(ENHANCE_YOUR_CALM), `Closing`, `Timeout(RequestHead)`.
+    if !Ro::IS_CLIENT && self.request_head.has_ended(now) {
+      let fault = self.fail_connection_with_on(
+        now,
+        H2Error::EnhanceYourCalm,
+        ErrorKind::Timeout(Phase::RequestHead),
+        true,
+        &mut on,
+      );
+      return Err(fault);
+    }
+
     // 3. Keepalive quiet interval expiry: transition to `Waiting` and owe at most one PING.
     if self.ka_state == KeepAliveState::Quiet
       && let Some(ka) = self.options.keep_alive()
@@ -191,24 +220,40 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     {
       self.ka_state = KeepAliveState::Waiting { started: now };
       if self.ping_in_flight.is_none() && self.owes_ping.is_none() {
-        let opaque = self.next_ping_seq.to_be_bytes();
+        // High bit 0 keeps keepalive PING payloads disjoint from graceful-shutdown PINGs.
+        let seq = self.next_ping_seq & 0x7FFF_FFFF_FFFF_FFFF;
         self.next_ping_seq = self.next_ping_seq.saturating_add(1);
-        self.owes_ping = Some(opaque);
+        self.owes_ping = Some(seq.to_be_bytes());
       }
     }
 
-    // 4. Idle timeout: graceful shutdown with `Closed` reason.
+    // 4. Idle and server `max_age` timeouts: graceful shutdown with `Closed` reason.
     if self.idle.has_ended(now) && matches!(self.stage, Stage::Handshake | Stage::Open) {
       self.begin_shutdown(now, ErrorKind::Closed);
       self.drain_pending_failures(&mut on);
     }
+    if !Ro::IS_CLIENT
+      && self.max_age.has_ended(now)
+      && matches!(self.stage, Stage::Handshake | Stage::Open)
+    {
+      self.max_age.stop();
+      self.begin_shutdown(now, ErrorKind::Closed);
+      self.drain_pending_failures(&mut on);
+    }
 
-    // 5. Drain timeout: reset remaining streams with `Timeout(Drain)` and enter `Closing`.
+    // 5. Drain timeout: server finishes graceful shutdown, reset remaining streams with CANCEL,
+    //    and enter `Closing`.
     let drain_expired = self.drain.has_ended(now);
     if drain_expired {
       self.drain.stop();
       self.handshake.stop();
+      self.max_age.stop();
+      self.request_head.stop();
+      self.request_head_stream = None;
       self.stage = Stage::Closing;
+      if !Ro::IS_CLIENT {
+        self.owes_goaway = Some(OwedGoAway::FinishGraceful);
+      }
     }
 
     // 6. Connection send-window clock: fail every stream that has octets waiting.
@@ -305,9 +350,10 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         SlotClockAction::None => {}
       }
 
-      // Note all still-running clocks on this live slot.
+      // Note all still-running clocks on this live slot (including released server answers whose
+      // `write` clock still protects against slow-reading peers).
       if let Some(slot) = self.streams.get(key)
-        && !slot.is_dead()
+        && !slot.is_terminated()
       {
         self.clocks.note(slot.total_deadline);
         if !slot.is_encoded {
@@ -338,11 +384,14 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
+    self.update_request_head_clock(now);
     self.clocks.note(self.handshake.end());
     self.clocks.note(self.conn_write.end());
     self.clocks.note(self.conn_window_clock.end());
     self.clocks.note(self.idle.end());
     self.clocks.note(self.drain.end());
+    self.clocks.note(self.request_head.end());
+    self.clocks.note(self.max_age.end());
     self.clocks.note(self.keepalive_deadline());
 
     Ok(())
@@ -470,6 +519,42 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
   }
 
+  pub(crate) fn update_request_head_clock(&mut self, now: Instant) {
+    if Ro::IS_CLIENT {
+      return;
+    }
+    if !matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining) {
+      self.request_head.stop();
+      self.request_head_stream = None;
+      return;
+    }
+    match self.core.inbound_state() {
+      InboundState::InFieldBlock(sid) => {
+        if !self.request_head.runs() || self.request_head_stream.is_some_and(|prev| prev != sid) {
+          self.request_head.start(now);
+          self.clocks.note(self.request_head.end());
+        }
+        self.request_head_stream = Some(sid);
+      }
+      InboundState::InFrame => {
+        if !self.has_open_stream() {
+          if !self.request_head.runs() || self.request_head_stream.is_some() {
+            self.request_head.start(now);
+            self.request_head_stream = None;
+            self.clocks.note(self.request_head.end());
+          }
+        } else {
+          self.request_head.stop();
+          self.request_head_stream = None;
+        }
+      }
+      InboundState::Boundary => {
+        self.request_head.stop();
+        self.request_head_stream = None;
+      }
+    }
+  }
+
   pub(crate) fn stop_all_connection_clocks(&mut self) {
     self.clocks.begin_walk();
     self.handshake.stop();
@@ -477,6 +562,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.conn_window_clock.stop();
     self.idle.stop();
     self.drain.stop();
+    self.request_head.stop();
+    self.request_head_stream = None;
+    self.max_age.stop();
     self.ka_state = KeepAliveState::Off;
   }
 }
