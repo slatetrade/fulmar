@@ -451,6 +451,8 @@ impl InvalidFieldKind {
 }
 
 /// Why a request or a head was refused, and where. It does not say what was in it.
+///
+/// [`HeadBuilder`](crate::HeadBuilder) refuses the head of an answer and trailers with it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidRequest {
   kind: InvalidRequestKind,

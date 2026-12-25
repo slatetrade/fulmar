@@ -87,32 +87,19 @@ impl TryFrom<&Fields> for HeaderMap {
   }
 }
 
-/// The lines, with their sensitive marks. Spaces and tabs around a value are no part of it
-/// (RFC 9110 §5.5), and are not taken over.
+/// The lines, each with the sensitive mark of its value. Spaces and tabs around a value are no part
+/// of it (RFC 9110 §5.5), and are not taken over.
 impl From<&HeaderMap> for Fields {
   fn from(map: &HeaderMap) -> Self {
-    let (mut bytes, mut lines) = (0usize, 0usize);
+    let bytes = map.iter().fold(0usize, |bytes, (name, value)| {
+      let line = name.as_str().len().saturating_add(value.len());
+      bytes.saturating_add(line)
+    });
+    let mut fields = Self::with_room(bytes, map.len());
     for (name, value) in map {
-      // A mark is a name and an entry more.
-      let names = if value.is_sensitive() { 2 } else { 1 };
-      lines = lines.saturating_add(names);
-      bytes = name
-        .as_str()
-        .len()
-        .saturating_mul(names)
-        .saturating_add(value.len())
-        .saturating_add(bytes);
-    }
-    let mut fields = Self::with_room(bytes, lines);
-    for (name, value) in map {
-      let name = name.as_str().as_bytes();
-      let marked = if value.is_sensitive() {
-        fields.mark(name)
-      } else {
-        Ok(())
-      };
-      // There is room for all of it, and no line without its mark. Only a value of 4 GiB is refused.
-      let _ = marked.and_then(|()| fields.push(name, trim_ows(value.as_bytes())));
+      let (name, trimmed) = (name.as_str().as_bytes(), trim_ows(value.as_bytes()));
+      // There is room for all of it. Only a value of 4 GiB is refused.
+      let _ = fields.push(name, trimmed, value.is_sensitive());
     }
     fields
   }

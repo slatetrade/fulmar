@@ -80,6 +80,9 @@ impl Default for Want {
 /// A connection that many requests share: HTTP/2 or HTTP/3.
 ///
 /// A request that finds no free stream waits in the queue of the connection, and not in the pool.
+///
+/// A method that is added to this trait later has a default, so that what implements it today still
+/// compiles.
 pub trait Shared: Clone {
   /// The version that it speaks.
   fn version(&self) -> Version;

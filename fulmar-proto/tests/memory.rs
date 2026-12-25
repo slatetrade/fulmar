@@ -37,7 +37,7 @@ fn bytes() -> usize {
     .sum()
 }
 
-/// Feeds a request into the builder. A name with the mark is one that nobody else has marked.
+/// Feeds a request into the builder. One of its lines has a mark.
 fn feed(builder: &mut HeadBuilder) {
   builder.method(b"POST");
   builder.scheme(b"https");
@@ -120,6 +120,29 @@ fn a_head_that_is_given_away_takes_three_blocks() {
   assert_eq!(allocations(|| response(&mut builder)), (2, all));
   assert_eq!(allocations(|| trailers(&mut builder)), (2, all));
   assert_eq!(allocations(|| request(&mut builder)), (3, all));
+}
+
+/// A peer chooses the marks, and so they may not cost what was made for its lines.
+#[test]
+fn a_line_with_a_mark_takes_what_one_without_it_takes() {
+  const COUNT: usize = 100;
+  let names: Vec<_> = (0..COUNT).map(|number| format!("x-{number:03}")).collect();
+  let blocks = |mut builder: HeadBuilder, sensitive: bool| {
+    let (blocks, marked) = allocations(|| {
+      for name in &names {
+        builder.field(name.as_bytes(), b"1", sensitive);
+      }
+      let lines = builder.fields().unwrap().iter();
+      lines.filter(|line| line.is_sensitive()).count()
+    });
+    assert_eq!(marked, if sensitive { COUNT } else { 0 });
+    blocks
+  };
+  let new = || HeadBuilder::new(Version::H2);
+  let with_room = || new().with_capacity(6 * COUNT, COUNT);
+  assert!(blocks(new(), false) > 0);
+  assert_eq!(blocks(new(), true), blocks(new(), false));
+  assert_eq!(blocks(with_room(), true), 0);
 }
 
 #[test]

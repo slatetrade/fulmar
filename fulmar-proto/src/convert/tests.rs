@@ -85,9 +85,9 @@ fn fields_there_and_back() {
   let mut map = HeaderMap::try_from(&fields).unwrap();
   let mut back = Fields::from(&map);
   assert_eq!(lines(&back), together);
-  // The mark belongs to the name here too.
+  // A map has the mark on a value, and so it is on that line alone.
   back.append("x-key", "later").unwrap();
-  assert!(back.iter().last().unwrap().is_sensitive());
+  assert!(!back.iter().last().unwrap().is_sensitive());
 
   map.insert("x-a", HeaderValue::from_static(" \tspaces around \t"));
   let trimmed = Fields::from(&map);

@@ -55,11 +55,12 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
   on one.
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
-- **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself. A `Vec<u8>`, a
-  `String` and what is `'static` become a body without a copy, and with the feature `bytes` so does a
-  `bytes::Bytes`.
+- **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
+  allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature
+  `bytes` so does a `bytes::Bytes`.
 - **`Fields`,** the lines of a message in their order. Names are in lower case, lookups take any case, and
-  values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`.
+  values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`. One
+  that came with a line belongs to that line alone.
 - **`HeadBuilder`** makes a head out of what a protocol core has checked, and lends it from memory that it
   keeps. For HTTP/2 and HTTP/3 it joins split `cookie` lines (RFC 9113 §8.2.3).
 - **Memory from the caller:** `Fields`, `RequestHead`, `ResponseHead` and `HeadBuilder` have a parameter for

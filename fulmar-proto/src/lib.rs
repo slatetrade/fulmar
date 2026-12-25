@@ -72,8 +72,14 @@ pub use version::{Scheme, Version};
 /// It is as large as four machine words. The bytes never lie in it, so they stay where they are while
 /// it moves. A `Vec<u8>` becomes one through `From`, and a `&'static [u8]` through `try_from_static`,
 /// and neither is copied.
+///
+/// `A` is where the memory comes from. It lies beside the bytes and not in the handle, so that
+/// every handle is of the same size. A [`Body`] holds bytes of the global heap.
 // The crate names this type as `crate::Bytes` alone, so it is chosen here and nowhere else.
-pub type Bytes = packvec::BytesN<0>;
+pub type Bytes<A = std::alloc::Global> = packvec::BytesN<0, A>;
+
+// A driver gives the address of the bytes to the kernel, and moves the handle meanwhile.
+const _: () = assert!(<Bytes>::INLINE_CAPACITY == 0);
 
 #[cfg(test)]
 mod tests;

@@ -111,6 +111,9 @@ impl<A: Allocator> RequestHead<A> {
 
   /// Where the request goes. `None` without an authority, or with one that no client could
   /// connect to.
+  ///
+  /// Each call copies the host, and takes a block of the global heap for one of more than 23 bytes,
+  /// whatever `A` is.
   pub fn origin(&self) -> Option<Origin> {
     Origin::from_authority(self.scheme, self.authority())
   }
@@ -470,7 +473,8 @@ impl<A: Allocator> HeadBuilder<A> {
     }
   }
 
-  /// One more line. `sensitive` marks its name, as [`Fields::mark_sensitive`] does.
+  /// One more line. `sensitive` marks this line and no other: a peer says it of each line that it
+  /// sends (RFC 7541 §6.2.3), and it costs no memory. [`Fields::mark_sensitive`] marks a name.
   ///
   /// The caller vouches that `name` is a token and `value` a field value without spaces around it.
   pub fn field(&mut self, name: &[u8], value: &[u8], sensitive: bool) {
@@ -482,9 +486,7 @@ impl<A: Allocator> HeadBuilder<A> {
     if fields.has_no_memory() {
       fields.make_room(bytes, lines);
     }
-    // The mark comes first: without memory for it there must be no line that lacks it.
-    let marked = if sensitive { fields.mark(name) } else { Ok(()) };
-    let pushed = marked.and_then(|()| fields.push(name, value));
+    let pushed = fields.push(name, value, sensitive);
     self.note(pushed.map_err(InvalidRequest::field));
   }
 
