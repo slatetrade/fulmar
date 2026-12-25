@@ -387,6 +387,11 @@ jobs:
       - run: cargo test -p fulmar-trace --all-features
       - run: cargo test -p fulmar-h1 --all-features
       - run: cargo test -p fulmar-h2 --all-features
+      - name: The simulated HTTP/2 network
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          H2_SIM_SEEDS: ${{ github.event_name == 'schedule' && '100000' || '5000' }}
+        run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
       - run: cargo test -p fulmar-proto --all-features
       - run: cargo test -p fulmar-net --all-features
@@ -1030,6 +1035,7 @@ jobs:
             h3-proto/fuzz
             jsonrpc-proto/fuzz
             fulmar-tls/fuzz
+            fulmar-h2/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1074,6 +1080,12 @@ jobs:
       # and in rustls, whose debug assertions cargo-fuzz leaves on.
       - name: Fuzz both targets — fulmar-tls (bounded smoke)
         working-directory: fulmar-tls
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      - name: Fuzz all targets — fulmar-h2 (bounded smoke)
+        working-directory: fulmar-h2
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60

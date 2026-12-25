@@ -1,5 +1,20 @@
 # UNRELEASED
 
+## `fulmar-h2` — client connection engine without I/O
+
+### Added
+
+- **`engine::Engine<Client, B, A>`:** Sans-I/O HTTP/2 client connection engine built over `h2-proto`
+  and `fulmar-proto`, with request queueing (lane, urgency, age, and refusal backoff), RFC 9218
+  priorities, vectored and TLS-record-aligned `DATA` framing, connection and per-stream clocks,
+  keepalive `PING`s, flow-control credit and window growth, exact failure retry classification
+  (`Unprocessed`, `IdleClosed`, `Unknown`), and caller-supplied allocator support.
+- **`engine` vocabulary:** `Inbound`, `InboundResponse`, `InboundData`, `InboundTrailers`,
+  `StreamFailure`, `OpenRefused`, `Fault`, `InvalidHead`, `RequestSettings`, `SendRefused`,
+  `Stage`, `Stats`, `StreamKey`, `Outbound`, and `WriteOverrun`, all with secret-free `Debug`.
+- **Verification:** client engine test suite, simulated HTTP/2 network harness (`tests/sim.rs`),
+  counting-allocator verification (`tests/memory.rs`), and the `h2_engine_client` fuzz target.
+
 ## `fulmar-h2` — options and error codes
 
 ### Added

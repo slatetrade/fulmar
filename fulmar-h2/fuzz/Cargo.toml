@@ -1,0 +1,24 @@
+[package]
+name = "fulmar-h2-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+fulmar-h2 = { path = ".." }
+fulmar-proto = { path = "../../fulmar-proto" }
+http-semantics = { path = "../../http-semantics" }
+
+[[bin]]
+name = "h2_engine_client"
+path = "fuzz_targets/h2_engine_client.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]
