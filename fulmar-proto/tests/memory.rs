@@ -1,0 +1,165 @@
+//! How many blocks of memory the common paths ask for.
+
+mod common;
+
+use common::allocations;
+use fulmar_proto::{Body, Fields, HeadBuilder, Method, Request, Version, date};
+
+#[test]
+fn the_counter_counts() {
+  let (blocks, mut kept) = allocations(|| vec![1u8; 100]);
+  assert_eq!(blocks, 1);
+  assert_eq!(allocations(|| kept.reserve(1_000)).0, 1);
+  assert_eq!(allocations(|| kept.clear()).0, 0);
+}
+
+const LINES: [(&str, &str); 6] = [
+  ("Host", "api.example"),
+  ("user-agent", "a-client/1.0 (with a longer name than most)"),
+  ("accept", "application/json"),
+  ("cookie", "a=1; b=2"),
+  ("cookie", "c=3"),
+  ("x-signature", "c2lnbmVkIGJ5IHNvbWVib2R5"),
+];
+
+/// The bytes of all names and values.
+fn bytes() -> usize {
+  LINES
+    .iter()
+    .map(|(name, value)| name.len() + value.len())
+    .sum()
+}
+
+/// Feeds a request into the builder. A name with the mark is one that nobody else has marked.
+fn feed(builder: &mut HeadBuilder) {
+  builder.method(b"POST");
+  builder.scheme(b"https");
+  builder.path(b"/orders?symbol=A%2FB&side=buy&type=limit");
+  builder.authority(b"api.example:8443");
+  builder.protocol(b"websocket");
+  for (name, value) in LINES {
+    builder.field(name.as_bytes(), value.as_bytes(), name == "x-signature");
+  }
+}
+
+#[test]
+fn the_builder_keeps_its_memory() {
+  for version in [Version::Http11, Version::H2] {
+    let mut builder = HeadBuilder::new(version);
+    let turn = |builder: &mut HeadBuilder| {
+      builder.clear();
+      feed(builder);
+      let head = builder.request().unwrap();
+      assert_eq!(head.method(), &Method::POST);
+      head.fields().len()
+    };
+    let (blocks, lines) = allocations(|| turn(&mut builder));
+    assert!(blocks > 0);
+    for _ in 0..10 {
+      assert_eq!(allocations(|| turn(&mut builder)), (0, lines));
+    }
+
+    // For an answer and for trailers, out of the memory that a request has left.
+    let (blocks, ()) = allocations(|| {
+      builder.clear();
+      builder.status(b"200");
+      builder.field(b"server", b"x", false);
+      builder.response().unwrap();
+      builder.clear();
+      builder.field(b"x-checksum", b"1", false);
+      builder.fields().unwrap();
+      turn(&mut builder);
+    });
+    assert_eq!(blocks, 0);
+  }
+}
+
+#[test]
+fn a_head_that_is_given_away_takes_three_blocks() {
+  let feed_lines = |builder: &mut HeadBuilder| {
+    for (name, value) in LINES {
+      builder.field(name.as_bytes(), value.as_bytes(), false);
+    }
+  };
+  let request = |builder: &mut HeadBuilder| {
+    builder.method(b"POST");
+    builder.scheme(b"https");
+    builder.authority(b"api.example:8443");
+    builder.path(b"/orders?symbol=A%2FB&side=buy&type=limit");
+    feed_lines(builder);
+    builder.take_request().unwrap().fields().len()
+  };
+  let response = |builder: &mut HeadBuilder| {
+    builder.status(b"200");
+    feed_lines(builder);
+    builder.take_response().unwrap().fields().len()
+  };
+  let trailers = |builder: &mut HeadBuilder| {
+    feed_lines(builder);
+    builder.take_fields().unwrap().len()
+  };
+
+  let new = || HeadBuilder::new(Version::Http11).with_capacity(bytes(), LINES.len());
+  let (blocks, mut builder) = allocations(new);
+  assert_eq!(blocks, 2, "the text and the index");
+  let all = LINES.len();
+  assert_eq!(
+    allocations(|| request(&mut builder)),
+    (1, all),
+    "the target"
+  );
+  // The builder has no memory left. The room that was named comes back with the next head.
+  assert_eq!(allocations(|| request(&mut builder)), (3, all));
+  assert_eq!(allocations(|| response(&mut builder)), (2, all));
+  assert_eq!(allocations(|| trailers(&mut builder)), (2, all));
+  assert_eq!(allocations(|| request(&mut builder)), (3, all));
+}
+
+#[test]
+fn fields_take_two_blocks() {
+  let (blocks, fields) = allocations(|| {
+    let mut fields = Fields::with_capacity(bytes(), LINES.len());
+    for (name, value) in LINES {
+      fields.append(name, value).unwrap();
+    }
+    fields
+  });
+  assert_eq!(blocks, 2);
+
+  // To look at them takes none.
+  let (blocks, found) = allocations(|| {
+    let named = fields.get_all("COOKIE").count() + usize::from(fields.contains("HOST"));
+    named + fields.iter().map(|line| line.name().len()).sum::<usize>()
+  });
+  assert_eq!(blocks, 0);
+  assert!(found > 3);
+}
+
+#[test]
+fn a_field_that_is_set_for_ever_takes_none() {
+  let mut fields = Fields::new();
+  let mut turn = |turn: usize| {
+    let value = [b'v'; 64];
+    fields.set("x-signature", &value[..turn % 64]).unwrap();
+  };
+  (0..1_000).for_each(&mut turn);
+  assert_eq!(allocations(|| (0..1_000).for_each(&mut turn)).0, 0);
+}
+
+#[test]
+fn a_request_and_its_copy_share_the_body() {
+  let request = Request::get("https://h/a")
+    .unwrap()
+    .with_body(vec![7u8; 100_000]);
+  let (blocks, copy) = allocations(|| request.try_clone().unwrap());
+  // The target, and a count for the body, which has two owners from now on.
+  assert_eq!(blocks, 2);
+  assert_eq!(copy.body().length(), request.body().length());
+  assert_eq!(allocations(Body::empty).0, 0);
+}
+
+#[test]
+fn the_date_takes_none() {
+  date::with_date(|_| ());
+  assert_eq!(allocations(|| date::with_date(|date| date.len())), (0, 29));
+}
