@@ -1,5 +1,35 @@
 # UNRELEASED
 
+## `fulmar-net` — from an origin to a byte stream
+
+`fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
+same stream surface, without TLS, proxies, or the async pool yet. The `fulmar` umbrella crate
+re-exports it as `fulmar::net` behind the new `net` feature.
+
+### Added
+
+- **`Duplex`, `NetStream`, and `Progress`:** plain TCP and boxed byte streams over `fulmar-proto`'s
+  `buf::Window`, with `poll_fill`/`filled`/`consume`/`settle`, direct `poll_read` when the window
+  is empty, vectored writes (up to 64 parts) with monotonic `taken`/`exposed`/`wire` accounting,
+  `poll_shutdown`, `poll_discard`, `abort` (`SO_LINGER(0)` reset on drop), and `AsyncRead`/
+  `AsyncWrite` implementations that settle the receive window on `Pending`, EOF, error, or a ready
+  flush.
+- **`Resolve`, `ServiceHint`, `SystemResolver`, `Eyeballs`, and `Next`:** asynchronous DNS lookup
+  through `agnostic-net` and a pure-state RFC 8305 §4–§5 Happy Eyeballs attempt scheduler (at most
+  8 distinct addresses, alternating address families, 10 ms minimum spacing between starts).
+- **`Dialer`, `DialOptions`, `Family`, `TcpOptions`, `Keepalive`, `Acceptor`, and
+  `AcceptorOptions`:** IP-literal short-circuiting, family filtering, per-step `resolve` and
+  `connect` timeouts on the runtime's clock, option validation, and best-effort TCP socket options
+  (`TCP_NODELAY`, keepalive, and Linux/Android `TCP_USER_TIMEOUT` and `TCP_NOTSENT_LOWAT`). `https`
+  origins are refused with `ErrorKind::InvalidMessage` before name lookup until TLS is added.
+- **`Watch` and `LazyTimer`:** one stable per-connection waker over `AtomicWaker` (preventing
+  spurious reactor wakeups across ownership changes) and one lazily allocated runtime sleep that
+  avoids resetting the timer wheel when deadlines move later.
+- **Connection-pool traits:** `Protocol`, `Established`, `Exclusive`, `Parking`,
+  `SharedConnection`, and `Change`.
+- **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
+  `tokio`, `smol`, and `tracing` weakly.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed

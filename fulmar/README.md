@@ -99,6 +99,7 @@ let next_deadline = conn.poll_timeout();
 | `proto::uri` | [`uri-proto`] | `uri` | yes |
 | `proto::websocket` | [`websocket-proto`] | `websocket` *(default)* | yes |
 | `trace` | [`fulmar-trace`] | `trace` *(default)* | yes |
+| `net` | [`fulmar-net`] | `net` | std |
 | `h1` | [`fulmar-h1`] | `h1` | std |
 | `h2` | [`fulmar-h2`] | `h2` | std |
 | `h3` | [`fulmar-h3`] | `h3` | std |
@@ -121,12 +122,13 @@ let next_deadline = conn.poll_timeout();
 | `uri` | `proto::uri` (`uri-proto`: RFC 3986 URIs, HTTP(S)/WS(S) endpoints, strict percent-encoding) | no_std |
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
+| `net` | `net` (`fulmar-net` from a URI to a byte stream, implies `trace`, `std`) | std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
 | `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`) | std |
 | `h3` | `h3` (`fulmar-h3` async HTTP/3 driver, implies `h3-proto`, `trace`, `std`) | std |
 | `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver, implies `websocket`, `trace`, `std`) | std |
-| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` | std |
-| `smol` | `reactor` + `fulmar-reactor/smol` | std |
+| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio` when `net` is enabled) | std |
+| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol` when `net` is enabled) | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver, implies `websocket`, `trace`, `std`) | std |
 | `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`); an alias of `tls-aws-lc-rs` | std |
 | `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers | std |
@@ -155,6 +157,7 @@ Copyright (c) 2026 SlateTrade Authors.
 [`h3-proto`]: https://crates.io/crates/h3-proto
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
+[`fulmar-net`]: https://crates.io/crates/fulmar-net
 [`fulmar-h1`]: https://crates.io/crates/fulmar-h1
 [`fulmar-h2`]: https://crates.io/crates/fulmar-h2
 [`fulmar-h3`]: https://crates.io/crates/fulmar-h3
