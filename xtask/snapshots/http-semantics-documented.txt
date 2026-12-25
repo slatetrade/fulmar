@@ -422,6 +422,10 @@ http_semantics::date::separator
 http_semantics::date::time_of_day
 http_semantics::date::two_ascii_digits
 http_semantics::date::two_digits
+http_semantics::forwarding::MessageSide
+http_semantics::forwarding::MessageSide::Request
+http_semantics::forwarding::MessageSide::Response
+http_semantics::forwarding::is_connection_specific
 http_semantics::grammar
 http_semantics::grammar::BufferTooSmall
 http_semantics::grammar::BufferTooSmall.have

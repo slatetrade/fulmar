@@ -24,7 +24,7 @@
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
-//! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
+//! `forwarding::is_connection_specific`, `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
 //! `forwarding::via`, `te::SenderTe`, `grammar::validate_field_value`,
 //! `grammar::is_valid_authority`,
 //! `grammar::is_valid_path_and_query`, `grammar::is_valid_query`,
@@ -62,7 +62,9 @@
 //! tables, each a comparison of the method token against the methods RFC 9110
 //! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
 //! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
-//! second walk of the field's lines that hands its units back. And §7.6.2's
+//! second walk of the field's lines that hands its units back. And §7.6.1's
+//! `Connection`, as a comparison of a field's name with the options its lines
+//! list. And §7.6.2's
 //! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
 //! decrement and clamp. And §7.6.3's `Via` walk, whose members end at a comma
 //! the comment reader has not claimed. And §10.1.4's `TE` as a sender may write
@@ -248,7 +250,10 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
-  forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
+  forwarding::{
+    MaxForwards, MaxForwardsError, MaxForwardsValue, MessageSide, is_connection_specific,
+    parse_max_forwards, via,
+  },
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, is_valid_authority,
     is_valid_path_and_query, is_valid_query, parameterised_list, validate_field_value,
@@ -3005,6 +3010,57 @@ fn accept_ranges_is_panic_free() {
     (&[], 0),
   ] {
     assert_eq!(shim_accept_ranges(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 9110 §7.6.1's `Connection` ────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `forwarding::is_connection_specific` — the comparison of the name
+  /// by its length, `TE`'s value, and the walk over the options of every
+  /// `Connection` line.
+  fn shim_is_connection_specific(
+    side: MessageSide,
+    name: &str,
+    value: &[u8],
+    connection: &[&[u8]],
+  ) -> bool {
+    is_connection_specific(side, name, value, connection.iter().copied())
+  }
+}
+
+#[test]
+fn is_connection_specific_is_panic_free() {
+  for (side, name, value, connection, want) in [
+    (
+      MessageSide::Request,
+      "te",
+      b" trailers".as_slice(),
+      &[b"te".as_slice()][..],
+      false,
+    ),
+    (MessageSide::Response, "TE", b"trailers", &[], true),
+    (MessageSide::Request, "Keep-Alive", b"", &[], true),
+    (
+      MessageSide::Request,
+      "x-hop",
+      b"1",
+      &[b"close", b" ,X-Hop"],
+      true,
+    ),
+    (MessageSide::Response, "x-end", b"1", &[b"close, ,"], false),
+    (MessageSide::Response, "", b"", &[b""], false),
+  ] {
+    assert_eq!(
+      shim_is_connection_specific(
+        black_box(side),
+        black_box(name),
+        black_box(value),
+        black_box(connection)
+      ),
+      want,
+      "{side:?} {name}"
+    );
   }
 }
 
