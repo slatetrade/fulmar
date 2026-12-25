@@ -22,6 +22,7 @@
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_stream_first_headers` | QPACK field sections and h3-proto stream reads |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response` | h2-proto framing and HPACK decoding |
+//! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -57,6 +58,7 @@
 mod formdata;
 mod h1;
 mod h2;
+mod proto;
 mod qpack;
 mod semantics;
 mod uri;
@@ -94,6 +96,8 @@ pub enum Family {
   Uri,
   /// W10: h2-proto's framing and HPACK.
   H2,
+  /// W11: fulmar-proto's heads.
+  Proto,
 }
 
 impl Family {
@@ -110,6 +114,7 @@ impl Family {
       Self::Qpack => "W8",
       Self::Uri => "W9",
       Self::H2 => "W10",
+      Self::Proto => "W11",
     }
   }
 }
@@ -547,6 +552,28 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 6,
     hi: 12,
     run: h2::hpack_response,
+  },
+  // ── W11: fulmar-proto, n heads ──
+  Workload {
+    name: "proto_head_lent",
+    family: Family::Proto,
+    lo: 8,
+    hi: 16,
+    run: proto::head_lent,
+  },
+  Workload {
+    name: "proto_target_look",
+    family: Family::Proto,
+    lo: 32,
+    hi: 64,
+    run: proto::target_look,
+  },
+  Workload {
+    name: "proto_field_look",
+    family: Family::Proto,
+    lo: 32,
+    hi: 64,
+    run: proto::field_look,
   },
 ];
 
