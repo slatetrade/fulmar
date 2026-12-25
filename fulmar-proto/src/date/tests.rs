@@ -1,0 +1,49 @@
+use super::*;
+
+thread_local! {
+  /// How many dates this thread has formatted.
+  pub(super) static FORMATTED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[test]
+fn the_date_follows_the_clock() {
+  for (second, date) in [
+    (0, "Thu, 01 Jan 1970 00:00:00 GMT"),
+    (784_111_777, "Sun, 06 Nov 1994 08:49:37 GMT"),
+    (4_107_542_399, "Sun, 28 Feb 2100 23:59:59 GMT"),
+    (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT"),
+    (LAST, "Fri, 31 Dec 9999 23:59:59 GMT"),
+    (u64::MAX, "Fri, 31 Dec 9999 23:59:59 GMT"),
+    (1, "Thu, 01 Jan 1970 00:00:01 GMT"),
+  ] {
+    assert_eq!(str::from_utf8(&date_of(second)).unwrap(), date);
+  }
+}
+
+#[test]
+fn a_second_is_formatted_once() {
+  let before = FORMATTED.get();
+  for _ in 0..100 {
+    date_of(784_111_777);
+  }
+  assert_eq!(FORMATTED.get(), before + 1);
+  date_of(784_111_778);
+  date_of(784_111_777);
+  assert_eq!(FORMATTED.get(), before + 3);
+}
+
+#[test]
+fn the_present_is_lent() {
+  let now = || {
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_secs()
+  };
+  let from = now();
+  // A call inside of the closure is fine.
+  let (outer, inner) = with_date(|outer| (*outer, with_date(|inner| *inner)));
+  let to = now();
+  let between: Vec<_> = (from..=to).map(date_of).collect();
+  assert!(between.contains(&outer) && between.contains(&inner));
+}
