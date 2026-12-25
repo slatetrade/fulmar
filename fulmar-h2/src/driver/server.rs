@@ -2834,17 +2834,20 @@ impl<S: Sharing> ServerResponder<S> {
   pub(crate) async fn upgrade(
     mut self,
     response: Response<()>,
-  ) -> Result<TunnelInner<S>, (Error, Option<Self>)> {
+  ) -> Result<TunnelInner<S>, Box<(Error, Option<Self>)>> {
     if !self.is_connect || !response.head().status().is_success() {
-      return Err((
+      return Err(Box::new((
         Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown),
         Some(self),
-      ));
+      )));
     }
 
     let Some(inbound) = self.tunnel_inbound.take() else {
       self.answered = true;
-      return Err((Error::new(ErrorKind::Closed, RetryClass::Unknown), None));
+      return Err(Box::new((
+        Error::new(ErrorKind::Closed, RetryClass::Unknown),
+        None,
+      )));
     };
 
     let (head, (), _info) = response.into_parts();
@@ -2860,7 +2863,10 @@ impl<S: Sharing> ServerResponder<S> {
       outbound: outbound.clone(),
     }));
     if self.hub.inbox.push(cmd, None).is_err() {
-      return Err((Error::new(ErrorKind::Closed, RetryClass::Unknown), None));
+      return Err(Box::new((
+        Error::new(ErrorKind::Closed, RetryClass::Unknown),
+        None,
+      )));
     }
     Ok(TunnelInner::new_server(
       self.hub.clone(),
@@ -3229,11 +3235,14 @@ impl Responder {
   pub async fn upgrade(self, response: Response<()>) -> Result<Tunnel, UpgradeError> {
     match self.inner.upgrade(response).await {
       Ok(inner) => Ok(Tunnel::from_inner(inner)),
-      Err((error, inner)) => Err(UpgradeError::from_parts(
-        error,
-        inner.map(|r| Self { inner: r }),
-        false,
-      )),
+      Err(boxed) => {
+        let (error, inner) = *boxed;
+        Err(UpgradeError::from_parts(
+          error,
+          inner.map(|r| Self { inner: r }),
+          false,
+        ))
+      }
     }
   }
 
@@ -3303,18 +3312,21 @@ impl fmt::Debug for Responder {
   }
 }
 
+/// Boxed interior of [`UpgradeError`] so `Result<_, UpgradeError>` stays pointer-sized.
+struct UpgradeErrorInner {
+  error: Error,
+  responder: Option<Responder>,
+  #[cfg(feature = "websocket")]
+  unsupported_version: bool,
+}
+
 /// Error returned by [`Responder::upgrade`] and, with the `websocket` feature,
 /// `Responder::into_websocket`.
 ///
 /// When [`into_responder`](Self::into_responder) yields `Some`, the stream is still open and the
 /// handler may answer it with an ordinary HTTP response (such as `400 Bad Request`). When it
 /// yields `None`, the stream or connection has already failed.
-pub struct UpgradeError {
-  error: Error,
-  responder: Option<Responder>,
-  #[cfg(feature = "websocket")]
-  unsupported_version: bool,
-}
+pub struct UpgradeError(Box<UpgradeErrorInner>);
 
 impl UpgradeError {
   pub(crate) fn from_parts(
@@ -3324,23 +3336,23 @@ impl UpgradeError {
   ) -> Self {
     #[cfg(not(feature = "websocket"))]
     let _ = unsupported_version;
-    Self {
+    Self(Box::new(UpgradeErrorInner {
       error,
       responder,
       #[cfg(feature = "websocket")]
       unsupported_version,
-    }
+    }))
   }
 
   /// Why the upgrade failed.
   pub fn error(&self) -> &Error {
-    &self.error
+    &self.0.error
   }
 
   /// Returns the [`Responder`] if the request can still be answered, or `None` if the stream or
   /// connection has failed.
   pub fn into_responder(self) -> Option<Responder> {
-    self.responder
+    self.0.responder
   }
 
   /// Builds a `400 Bad Request` refusal response, adding `sec-websocket-version: 13` when an
@@ -3349,7 +3361,7 @@ impl UpgradeError {
   #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
   pub fn suggested_response(&self) -> Response {
     let mut response = Response::new(StatusCode::BAD_REQUEST);
-    if self.unsupported_version {
+    if self.0.unsupported_version {
       let _ = response
         .head_mut()
         .fields_mut()
@@ -3361,28 +3373,28 @@ impl UpgradeError {
 
 impl From<UpgradeError> for Error {
   fn from(err: UpgradeError) -> Self {
-    err.error
+    err.0.error
   }
 }
 
 impl fmt::Display for UpgradeError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Display::fmt(&self.error, f)
+    fmt::Display::fmt(&self.0.error, f)
   }
 }
 
 impl fmt::Debug for UpgradeError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("UpgradeError")
-      .field("error", &self.error)
-      .field("has_responder", &self.responder.is_some())
+      .field("error", &self.0.error)
+      .field("has_responder", &self.0.responder.is_some())
       .finish()
   }
 }
 
 impl StdError for UpgradeError {
   fn source(&self) -> Option<&(dyn StdError + 'static)> {
-    self.error.source()
+    self.0.error.source()
   }
 }
 
