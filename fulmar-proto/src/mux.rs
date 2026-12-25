@@ -3,6 +3,57 @@
 //! The owner of an HTTP/2 or HTTP/3 connection shares an [`Inbox`] with its handles. A handle pushes
 //! what it wants, with a [`Reply`] in it if it waits for an answer. The lock is a parameter:
 //! [`Threads`] for handles on any thread, and [`Local`] for those that stay on the owner's.
+//!
+//! ```
+//! use fulmar_proto::mux::{Inbox, Reply};
+//! use std::{
+//!   future::poll_fn,
+//!   pin::pin,
+//!   sync::Arc,
+//!   task::{Context, Poll, Waker},
+//! };
+//!
+//! /// A number that is to be doubled, and where the answer goes.
+//! struct Order {
+//!   number: u32,
+//!   reply: Arc<Reply<u32>>,
+//! }
+//!
+//! /// What a handle does. While 100 orders wait, a further one is refused.
+//! async fn double(inbox: &Inbox<Order>, number: u32) -> Option<u32> {
+//!   let reply = <Reply<u32>>::new();
+//!   let order = Order {
+//!     number,
+//!     reply: reply.clone(),
+//!   };
+//!   inbox.push(order, Some(100)).ok()?;
+//!   Some(poll_fn(|cx| reply.poll_take(cx)).await)
+//! }
+//!
+//! /// The owner, for one poll. It works while there are orders, and sleeps then. It keeps `orders`,
+//! /// whose memory goes back and forth between it and the inbox.
+//! fn poll_owner(inbox: &Inbox<Order>, orders: &mut Vec<Order>, cx: &mut Context<'_>) -> Poll<()> {
+//!   loop {
+//!     inbox.take(orders);
+//!     for Order { number, reply } in orders.drain(..) {
+//!       // No lock is held here, so the waiter can be woken at once.
+//!       if let Some(waiter) = reply.put(number * 2) {
+//!         waiter.wake();
+//!       }
+//!     }
+//!     if inbox.poll_park(cx).is_pending() {
+//!       return Poll::Pending;
+//!     }
+//!   }
+//! }
+//!
+//! let inbox = Inbox::new();
+//! let mut cx = Context::from_waker(Waker::noop());
+//! let mut doubled = pin!(double(&inbox, 21));
+//! assert!(doubled.as_mut().poll(&mut cx).is_pending());
+//! assert!(poll_owner(&inbox, &mut Vec::new(), &mut cx).is_pending());
+//! assert_eq!(doubled.as_mut().poll(&mut cx), Poll::Ready(Some(42)));
+//! ```
 
 use crate::sync::{Arc, AtomicBool, Mutex};
 use std::{
@@ -165,6 +216,9 @@ pub(crate) fn wake(parked: Option<Waker>) {
 /// The taker does this in a loop: it [takes](Self::take) what is there and does the work, and if
 /// there was none it [parks](Self::poll_park). It never sleeps while something waits, because the
 /// last look and the parking are one critical section.
+///
+/// **There is one taker.** A second task that parks takes the place of the first, and nobody wakes
+/// that one any more.
 pub struct Inbox<T: 'static, S: Sharing = Threads> {
   /// Whether something waits. It is set under the lock, and [`take`](Self::take) looks at it
   /// without one.
@@ -197,13 +251,14 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
 
   /// Adds an item behind all others, and wakes the taker if it sleeps.
   ///
-  /// With `most: None` the item is taken in any case, and counts for nobody. With `Some(n)` it is
-  /// refused while `n` items wait that were pushed with a limit.
+  /// With `most: None` the item is taken in any case, and counts for nobody: that is for what may not
+  /// get lost, as a cancellation. With `Some(n)` it is refused while `n` items wait that were pushed
+  /// with a limit.
   ///
   /// # Errors
   ///
   /// [`PushError::Closed`] if the taker is gone, and [`PushError::Full`] at the limit. Both give the
-  /// item back.
+  /// item back, and nobody will answer a [`Reply`] in it.
   pub fn push(&self, item: T, most: Option<usize>) -> Result<(), PushError<T>> {
     let taker = self.queue.with(|queue| {
       if queue.is_closed {
@@ -245,7 +300,7 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
   }
 
   /// Puts the taker to sleep until something is pushed. Ready if something waits already, or if the
-  /// inbox is closed.
+  /// inbox is closed. It is ready for ever then, so whoever has closed it does not park any more.
   pub fn poll_park(&self, cx: &mut Context<'_>) -> Poll<()> {
     let (state, _replaced) = self.queue.with(|queue| {
       if queue.is_closed || !queue.items.is_empty() {
@@ -258,6 +313,8 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
   }
 
   /// The taker ends. It gets what was left, and from now on every push is refused.
+  ///
+  /// If there is a [`Reply`] in one of these items, the taker answers it now. Nobody else will.
   pub fn close(&self) -> Vec<T> {
     let (rest, taker) = self.queue.with(|queue| {
       queue.is_closed = true;
@@ -316,6 +373,13 @@ impl<T> fmt::Display for PushError<T> {
 impl<T> std::error::Error for PushError<T> {}
 
 /// One value from an owner to one waiter.
+///
+/// **A waiter sleeps until the value is put,** and for ever if nobody puts one. It does not notice
+/// that the owner has dropped its reference. So an owner answers every reply that it has got, and
+/// says in its last answers that it has ended.
+///
+/// **There is one waiter,** as an [`Inbox`] has one taker. If it is dropped before the value has
+/// come, it [gives up](Self::give_up).
 pub struct Reply<T: 'static, S: Sharing = Threads> {
   state: S::Lock<Answer<T>>,
 }
@@ -330,6 +394,9 @@ struct Answer<T> {
 
 impl<T: 'static, S: Sharing> Reply<T, S> {
   /// One for which nobody waits yet.
+  ///
+  /// `<Reply<T>>::new()` makes one for [`Threads`]. Without the brackets the compiler asks which lock
+  /// is meant.
   pub fn new() -> S::Ref<Self> {
     Self::with_waiter(None)
   }
@@ -376,7 +443,8 @@ impl<T: 'static, S: Sharing> Reply<T, S> {
     value
   }
 
-  /// The waiter is gone, and no value is wanted any more. One that was already there comes back.
+  /// The waiter is gone, and no value is wanted any more. One that was already there comes back: it
+  /// may hold something that the owner has to hear of, as a stream that was opened for the waiter.
   pub fn give_up(&self) -> Option<T> {
     let (value, _waiter) = self.state.with(|state| {
       state.is_unwanted = true;

@@ -17,7 +17,7 @@ use std::{
 /// come from the task that reads the body, or that drops it, and must not wait for anything.
 pub trait BodySource: Send {
   /// The next chunk. `None` is the end, and an error is one too: neither is followed by another
-  /// call of this.
+  /// call of this. An empty chunk is not the end, and the body skips it.
   fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>>;
 
   /// The source itself, if it can fill the caller's memory in fewer steps than chunk by chunk.
@@ -42,7 +42,11 @@ pub trait BodySource: Send {
     None
   }
 
-  /// How many bytes are still to come.
+  /// How many bytes are still to come. It is asked when the body is made and after every other call,
+  /// and [`Body::length`] gives the last answer.
+  ///
+  /// Nobody counts whether that many come. A source whose peer has ended too early says so with an
+  /// error, and never with the end.
   fn length(&self) -> BodyLength {
     BodyLength::Unknown
   }
