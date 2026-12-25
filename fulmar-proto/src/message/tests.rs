@@ -241,7 +241,7 @@ fn a_message_comes_apart_and_together() {
     .unwrap()
     .with_field("x-key", "2")
     .unwrap()
-    .with_body(Body::full_with_trailers("abc", trailers));
+    .with_body(Body::full_with_trailers(b"abc".to_vec(), trailers));
   let copy = request.try_clone().unwrap();
   for request in [request, copy] {
     assert_eq!(request.body().length(), BodyLength::Exact(3));
@@ -267,7 +267,7 @@ fn a_message_comes_apart_and_together() {
     .fields_mut()
     .set("location", "/a/2")
     .unwrap();
-  *response.body_mut() = Body::full("abcde");
+  *response.body_mut() = Body::from("abcde");
   let (head, body, info) = response.with_info(info).into_parts();
   let response = Response::from_parts(head, body, info).map_body(|body| body.length());
   assert_eq!(response.status(), StatusCode::CREATED);

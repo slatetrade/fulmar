@@ -3,7 +3,7 @@
 mod common;
 
 use common::allocations;
-use fulmar_proto::{Body, Fields, HeadBuilder, Method, Request, Version, date};
+use fulmar_proto::{Body, Bytes, Fields, HeadBuilder, Method, Request, Version, date};
 
 #[test]
 fn the_counter_counts() {
@@ -144,6 +144,26 @@ fn a_field_that_is_set_for_ever_takes_none() {
   };
   (0..1_000).for_each(&mut turn);
   assert_eq!(allocations(|| (0..1_000).for_each(&mut turn)).0, 0);
+}
+
+#[test]
+fn a_body_that_is_here_already_is_not_copied() {
+  assert_eq!(allocations(|| Body::from("text")).0, 0);
+  assert_eq!(allocations(|| Body::from(&b"bytes"[..])).0, 0);
+  let text = "7".repeat(1_000);
+  assert_eq!(allocations(|| Body::from(text)).0, 0);
+
+  // The owners of a vector have to be counted somewhere: behind its bytes, if there is room for four
+  // words. Otherwise in a block, which a vector that fills its memory needs for its first clone only.
+  for (room, at_once, for_a_clone) in [(64, 0, 0), (1, 1, 0), (0, 0, 1)] {
+    let mut data = Vec::with_capacity(1_000 + room);
+    data.resize(1_000, 7u8);
+    let start = data.as_ptr();
+    let (blocks, bytes) = allocations(|| Bytes::from(data));
+    assert_eq!((blocks, bytes.as_ptr()), (at_once, start), "{room}");
+    let (blocks, copy) = allocations(|| bytes.clone());
+    assert_eq!((blocks, copy.as_ptr()), (for_a_clone, start), "{room}");
+  }
 }
 
 #[test]

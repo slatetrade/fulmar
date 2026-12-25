@@ -57,6 +57,7 @@ bytes = { version = "1", default-features = false }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 memspan = { version = "0.2.1", default-features = false }
+packvec = { version = "0.2", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"

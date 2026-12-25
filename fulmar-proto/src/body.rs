@@ -30,13 +30,13 @@ impl Body {
   /// No body.
   pub const fn empty() -> Self {
     Self {
-      data: Bytes::from_static(b""),
+      data: Bytes::new(),
       trailers: None,
     }
   }
 
-  /// These bytes. A `Vec<u8>`, a `String` and a `Bytes` are not copied, and nothing that is
-  /// `'static` either.
+  /// These bytes, and they are not copied. A `String`, a `&'static str` and a `&'static [u8]` become
+  /// a body through `From`, and are not copied either.
   pub fn full(data: impl Into<Bytes>) -> Self {
     Self {
       data: data.into(),
@@ -103,7 +103,21 @@ impl From<&'static str> for Body {
 
 impl From<&'static [u8]> for Body {
   fn from(data: &'static [u8]) -> Self {
-    Self::full(Bytes::from_static(data))
+    // Every slice fits into a handle of this size, so nothing is copied.
+    Self::full(Bytes::try_from_static(data).unwrap_or_else(|| Bytes::copy_from_slice(data)))
+  }
+}
+
+#[cfg(feature = "bytes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bytes")))]
+impl From<bytes::Bytes> for Body {
+  /// Nothing is copied. One block of memory holds on to `data`.
+  fn from(data: bytes::Bytes) -> Self {
+    if data.is_empty() {
+      return Self::empty();
+    }
+    // As with a slice that is `'static`.
+    Self::full(Bytes::try_from_owner(data).unwrap_or_else(|data| Bytes::copy_from_slice(&data)))
   }
 }
 

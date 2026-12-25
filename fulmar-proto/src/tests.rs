@@ -7,6 +7,7 @@ fn sizes() {
   assert_eq!(size_of::<Option<Error>>(), WORD);
   assert_eq!(size_of::<Result<(), Error>>(), WORD);
   assert!(size_of::<Fields>() <= 7 * WORD);
+  assert_eq!(size_of::<Bytes>(), 4 * WORD);
 }
 
 /// What an async task that may move between threads needs of them.

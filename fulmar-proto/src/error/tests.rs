@@ -54,7 +54,7 @@ fn a_send_error_gives_the_request_back() {
   assert_eq!(error_back.retry_class(), RetryClass::Unprocessed);
   let request = request.unwrap();
   assert_eq!(request.head().path(), "/a");
-  assert_eq!(request.body().length(), Body::full("abc").length());
+  assert_eq!(request.body().length(), Body::from("abc").length());
 
   let failed = SendError::new(error(), None);
   assert!(failed.into_parts().1.is_none());

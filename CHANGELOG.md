@@ -49,6 +49,9 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version`, `Scheme`, and a
   first `Body`, which is empty or has bytes that are here already, and trailers. The target of a request
   goes out byte for byte as it stood in the URI.
+- **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself. A `Vec<u8>`, a
+  `String` and what is `'static` become a body without a copy, and with the feature `bytes` so does a
+  `bytes::Bytes`.
 - **`Fields`,** the lines of a message in their order. Names are in lower case, lookups take any case, and
   values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`.
 - **`HeadBuilder`** makes a head out of what a protocol core has checked, and lends it from memory that it
