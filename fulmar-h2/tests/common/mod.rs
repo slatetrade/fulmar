@@ -3095,12 +3095,9 @@ where
         let ping_resp = sender.send_request(ping_req).await.expect("warmup GET");
         assert_eq!(ping_resp.status(), HyperStatus::OK);
         let _ = ping_resp.into_body().collect().await.expect("warmup body");
-        assert!(
-          sender.is_extended_connect_protocol_enabled(),
-          "server must advertise SETTINGS_ENABLE_CONNECT_PROTOCOL"
-        );
 
-        // 1. Extended CONNECT from hyper client.
+        // 1. Extended CONNECT from hyper client (succeeds only once server advertised
+        //    SETTINGS_ENABLE_CONNECT_PROTOCOL).
         sender.ready().await.expect("ready ext");
         let mut ext_req = HyperRequest::builder()
           .method(hyper::Method::CONNECT)

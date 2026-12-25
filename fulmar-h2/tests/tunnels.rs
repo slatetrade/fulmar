@@ -541,19 +541,29 @@ async fn a_clean_end_stays_clean() {
     srv.set_auto_release(false);
 
     // Open the tunnel.
-    let open_fut = conn.open_tunnel(
-      Request::get("http://sim.test/clean")
-        .unwrap()
-        .with_upgrade("echo")
-        .unwrap(),
-    );
-    let open_task = tokio::spawn(open_fut);
+    let open_task = tokio::spawn({
+      let conn = conn.clone();
+      async move {
+        conn
+          .open_tunnel(
+            Request::get("http://sim.test/clean")
+              .unwrap()
+              .with_upgrade("echo")
+              .unwrap(),
+          )
+          .await
+      }
+    });
 
     let mut sid = None;
     for _ in 0..40 {
       step_server(&mut srv);
-      for (&id, st) in srv.streams() {
-        if st.headers_complete && sid.is_none() {
+      if sid.is_none() {
+        let found = srv
+          .streams()
+          .iter()
+          .find_map(|(&id, st)| st.headers_complete.then_some(id));
+        if let Some(id) = found {
           sid = Some(id);
           srv.send_response_head(id, 200, &[], false).unwrap();
         }
@@ -777,19 +787,28 @@ async fn a_drop_is_a_reset() {
     );
     srv.set_auto_release(false);
 
-    let open_task = tokio::spawn(
-      conn.open_tunnel(
-        Request::get("http://sim.test/drop")
-          .unwrap()
-          .with_upgrade("echo")
-          .unwrap(),
-      ),
-    );
+    let open_task = tokio::spawn({
+      let conn = conn.clone();
+      async move {
+        conn
+          .open_tunnel(
+            Request::get("http://sim.test/drop")
+              .unwrap()
+              .with_upgrade("echo")
+              .unwrap(),
+          )
+          .await
+      }
+    });
     let mut sid = None;
     for _ in 0..30 {
       step_server(&mut srv);
-      for (&id, st) in srv.streams() {
-        if st.headers_complete && sid.is_none() {
+      if sid.is_none() {
+        let found = srv
+          .streams()
+          .iter()
+          .find_map(|(&id, st)| st.headers_complete.then_some(id));
+        if let Some(id) = found {
           sid = Some(id);
           srv.send_response_head(id, 200, &[], false).unwrap();
         }
@@ -939,12 +958,19 @@ async fn open_sim_tunnel(
     .unwrap()
     .with_upgrade("echo")
     .unwrap();
-  let task = tokio::spawn(conn.open_tunnel(req));
+  let task = tokio::spawn({
+    let conn = conn.clone();
+    async move { conn.open_tunnel(req).await }
+  });
   let mut sid = None;
   for _ in 0..30 {
     step_server(srv);
-    for (&id, st) in srv.streams() {
-      if st.headers_complete && st.path() == Some(path) && sid.is_none() {
+    if sid.is_none() {
+      let found = srv
+        .streams()
+        .iter()
+        .find_map(|(&id, st)| (st.headers_complete && st.path() == Some(path)).then_some(id));
+      if let Some(id) = found {
         sid = Some(id);
         srv.send_response_head(id, 200, &[], false).unwrap();
       }
@@ -1035,15 +1061,23 @@ async fn everybody_is_answered() {
     drop(tun_closed);
 
     // Tunnel 4a & 4b: head awaited (`open_tunnel` and `connect_to`), server never answers them.
-    let head_ext_task = tokio::spawn(
-      conn.open_tunnel(
-        Request::get("http://sim.test/await-head")
-          .unwrap()
-          .with_upgrade("echo")
-          .unwrap(),
-      ),
-    );
-    let head_plain_task = tokio::spawn(conn.connect_to("wait.example:443", Fields::new()));
+    let head_ext_task = tokio::spawn({
+      let conn = conn.clone();
+      async move {
+        conn
+          .open_tunnel(
+            Request::get("http://sim.test/await-head")
+              .unwrap()
+              .with_upgrade("echo")
+              .unwrap(),
+          )
+          .await
+      }
+    });
+    let head_plain_task = tokio::spawn({
+      let conn = conn.clone();
+      async move { conn.connect_to("wait.example:443", Fields::new()).await }
+    });
 
     // Let all 4 tasks park cleanly.
     for _ in 0..15 {
@@ -1166,14 +1200,19 @@ async fn flush_and_close_are_ready_at_once() {
     s_end,
     CoreLimits::for_server().with_enable_connect_protocol(true),
   );
-  let open_task = tokio::spawn(
-    conn.open_tunnel(
-      Request::get("http://sim.test/ready")
-        .unwrap()
-        .with_upgrade("echo")
-        .unwrap(),
-    ),
-  );
+  let open_task = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .open_tunnel(
+          Request::get("http://sim.test/ready")
+            .unwrap()
+            .with_upgrade("echo")
+            .unwrap(),
+        )
+        .await
+    }
+  });
   for _ in 0..30 {
     step_server(&mut srv);
     let ids: Vec<StreamId> = srv
@@ -1235,19 +1274,28 @@ async fn writes_are_joined() {
     s_end,
     CoreLimits::for_server().with_enable_connect_protocol(true),
   );
-  let open_task = tokio::spawn(
-    conn.open_tunnel(
-      Request::get("http://sim.test/batch")
-        .unwrap()
-        .with_upgrade("echo")
-        .unwrap(),
-    ),
-  );
+  let open_task = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .open_tunnel(
+          Request::get("http://sim.test/batch")
+            .unwrap()
+            .with_upgrade("echo")
+            .unwrap(),
+        )
+        .await
+    }
+  });
   let mut sid = None;
   for _ in 0..30 {
     step_server(&mut srv);
-    for (&id, st) in srv.streams() {
-      if st.headers_complete && sid.is_none() {
+    if sid.is_none() {
+      let found = srv
+        .streams()
+        .iter()
+        .find_map(|(&id, st)| st.headers_complete.then_some(id));
+      if let Some(id) = found {
         sid = Some(id);
         srv.send_response_head(id, 200, &[], false).unwrap();
       }
@@ -1341,19 +1389,28 @@ async fn a_full_tunnel_waits() {
   );
   srv.set_auto_release(false);
 
-  let open_task = tokio::spawn(
-    conn.open_tunnel(
-      Request::get("http://sim.test/full")
-        .unwrap()
-        .with_upgrade("echo")
-        .unwrap(),
-    ),
-  );
+  let open_task = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .open_tunnel(
+          Request::get("http://sim.test/full")
+            .unwrap()
+            .with_upgrade("echo")
+            .unwrap(),
+        )
+        .await
+    }
+  });
   let mut sid = None;
   for _ in 0..30 {
     step_server(&mut srv);
-    for (&id, st) in srv.streams() {
-      if st.headers_complete && sid.is_none() {
+    if sid.is_none() {
+      let found = srv
+        .streams()
+        .iter()
+        .find_map(|(&id, st)| st.headers_complete.then_some(id));
+      if let Some(id) = found {
         sid = Some(id);
         srv.send_response_head(id, 200, &[], false).unwrap();
       }
@@ -1678,7 +1735,10 @@ async fn a_server_without_the_setting() {
     .unwrap()
     .with_upgrade("websocket")
     .unwrap();
-  let ext_task = tokio::spawn(conn.open_tunnel(ext_req));
+  let ext_task = tokio::spawn({
+    let conn = conn.clone();
+    async move { conn.open_tunnel(ext_req).await }
+  });
   yield_rounds(5).await;
   step_server(&mut srv);
 
@@ -1693,7 +1753,14 @@ async fn a_server_without_the_setting() {
   );
 
   // A regular request queued behind it must NOT be held up by the waiting CONNECT!
-  let get_task = tokio::spawn(conn.send_request(Request::get("http://sim.test/behind").unwrap()));
+  let get_task = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .send_request(Request::get("http://sim.test/behind").unwrap())
+        .await
+    }
+  });
   for _ in 0..15 {
     yield_rounds(3).await;
     step_server(&mut srv);
@@ -1879,7 +1946,7 @@ async fn what_a_connect_must_not_have() {
   let (conn, _driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
   let mut cx = Context::from_waker(Waker::noop());
 
-  let assert_open_refused = |req: Request, label: &str| {
+  let mut assert_open_refused = |req: Request, label: &str| {
     let mut fut = pin!(conn.open_tunnel(req));
     let Poll::Ready(Err(err)) = fut.as_mut().poll(&mut cx) else {
       panic!("{label}: must be refused before push");
@@ -1956,7 +2023,7 @@ async fn what_a_connect_must_not_have() {
   assert_open_refused(req_empty_host, "empty host line");
 
   // 7. `connect_to`: any `host` line, reserved lines, or invalid authority refused before push.
-  let assert_connect_refused = |authority: &str, fields: Fields, label: &str| {
+  let mut assert_connect_refused = |authority: &str, fields: Fields, label: &str| {
     let mut fut = pin!(conn.connect_to(authority, fields));
     let Poll::Ready(Err(err)) = fut.as_mut().poll(&mut cx) else {
       panic!("{label}: connect_to must be refused before push");
