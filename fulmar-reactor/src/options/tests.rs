@@ -151,3 +151,51 @@ fn nodelay_is_on_by_default_and_with_nodelay_keeps_the_choice() {
       .nodelay()
   );
 }
+
+#[test]
+fn the_getters() {
+  let empty_client = ClientOptions::new();
+  assert!(empty_client.subprotocols().next().is_none());
+  assert!(empty_client.extra_headers().next().is_none());
+  #[cfg(feature = "deflate")]
+  assert_eq!(empty_client.deflate(), None);
+
+  let client = ClientOptions::new()
+    .with_subprotocols(["first", "second", "third"])
+    .with_extra_header("X-One", "1")
+    .with_extra_header("X-Two", "2")
+    .with_extra_header("X-One", "3");
+  let subs: Vec<&str> = client.subprotocols().collect();
+  assert_eq!(subs, vec!["first", "second", "third"]);
+  let headers: Vec<(&str, &str)> = client.extra_headers().collect();
+  assert_eq!(
+    headers,
+    vec![("X-One", "1"), ("X-Two", "2"), ("X-One", "3")]
+  );
+
+  #[cfg(feature = "deflate")]
+  {
+    let offer = websocket_proto::negotiation::DeflateOffer::new()
+      .with_server_no_context_takeover(true)
+      .with_client_max_window_bits(Some(12));
+    let client = client.with_deflate(offer);
+    assert_eq!(client.deflate(), Some(offer));
+  }
+
+  let empty_accept = AcceptOptions::new();
+  assert!(empty_accept.extra_headers().next().is_none());
+
+  let accept = AcceptOptions::new()
+    .with_extra_header("X-Server", "fulmar")
+    .with_extra_header("Set-Cookie", "a=1")
+    .with_extra_header("Set-Cookie", "b=2");
+  let accept_headers: Vec<(&str, &str)> = accept.extra_headers().collect();
+  assert_eq!(
+    accept_headers,
+    vec![
+      ("X-Server", "fulmar"),
+      ("Set-Cookie", "a=1"),
+      ("Set-Cookie", "b=2"),
+    ]
+  );
+}

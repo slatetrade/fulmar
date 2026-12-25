@@ -966,3 +966,159 @@ async fn accept_pending_exposes_authorization_and_cookie_for_accept_and_reject()
     );
   }
 }
+
+#[test]
+fn answers_are_the_same() {
+  use proptest::prelude::*;
+  use websocket_proto::handshake::connect::{
+    ConnectRequest, Scheme as ConnectScheme, validate_connect_request,
+  };
+
+  const POOL: [&str; 6] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+
+  fn ordered_subset() -> impl Strategy<Value = Vec<&'static str>> {
+    Just(POOL.to_vec())
+      .prop_shuffle()
+      .prop_flat_map(|shuffled| (0..=shuffled.len()).prop_map(move |n| shuffled[..n].to_vec()))
+  }
+
+  #[cfg(feature = "deflate")]
+  let deflate_strategy = {
+    let bits = || {
+      prop_oneof![
+        Just(None),
+        Just(Some(15u8)),
+        Just(Some(12u8)),
+        Just(Some(8u8))
+      ]
+    };
+    let client = prop::option::of((any::<bool>(), any::<bool>(), bits(), bits()));
+    let server = prop::option::of((any::<bool>(), any::<bool>()));
+    (client, server)
+  };
+  #[cfg(not(feature = "deflate"))]
+  let deflate_strategy = Just(());
+
+  let strategy = (ordered_subset(), ordered_subset(), deflate_strategy);
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .build()
+    .expect("build current-thread runtime");
+
+  let mut runner = proptest::test_runner::TestRunner::default();
+  runner
+    .run(&strategy, |(client_subs, server_subs, deflate_cfg)| {
+      #[allow(unused_mut)]
+      let mut accept_opts = AcceptOptions::new().with_supported_subprotocols(server_subs.clone());
+      #[allow(unused_mut)]
+      let mut h1_client_opts =
+        ProtoClientOptions::new("example.com", "/ws").with_subprotocols(&client_subs);
+      #[allow(unused_mut)]
+      let mut connect_req = ConnectRequest::new(ConnectScheme::Https, "example.com", "/ws")
+        .with_subprotocols(&client_subs);
+
+      #[cfg(feature = "deflate")]
+      let expected_deflate = {
+        use websocket_proto::negotiation::{DeflateOffer, ServerDeflateConfig};
+
+        let (client_deflate, server_deflate) = deflate_cfg;
+        if let Some((c_s, c_c, c_sbits, c_cbits)) = client_deflate {
+          let offer = DeflateOffer::new()
+            .with_server_no_context_takeover(c_s)
+            .with_client_no_context_takeover(c_c)
+            .with_server_max_window_bits(c_sbits)
+            .with_client_max_window_bits(c_cbits);
+          h1_client_opts = h1_client_opts.with_deflate(offer);
+          connect_req = connect_req.with_deflate(offer);
+        }
+        if let Some((s_s, s_c)) = server_deflate {
+          let cfg = ServerDeflateConfig::new()
+            .with_server_no_context_takeover(s_s)
+            .with_require_client_no_context_takeover(s_c);
+          accept_opts = accept_opts.with_deflate(cfg);
+        }
+        match (client_deflate, server_deflate) {
+          (Some((c_s, c_c, c_sbits, c_cbits)), Some((s_s, s_c)))
+            if !c_sbits.is_some_and(|bits| bits < 15) =>
+          {
+            Some((
+              c_s || s_s,
+              c_c || s_c,
+              c_sbits.unwrap_or(15),
+              c_cbits.unwrap_or(15),
+            ))
+          }
+          _ => None,
+        }
+      };
+      #[cfg(not(feature = "deflate"))]
+      let () = deflate_cfg;
+
+      // Reference rule: first client offer that the server supports.
+      let expected_sub = client_subs
+        .iter()
+        .copied()
+        .find(|offer| server_subs.contains(offer));
+
+      // Encode one h1 upgrade request for both `answer_to` and `accept`.
+      let client_hs = ClientHandshake::new(h1_client_opts, &mut rand::rng()).unwrap();
+      let mut req_buf = vec![0u8; 4096];
+      let (req_len, mut pending_client) = client_hs.encode_request(&mut req_buf).unwrap();
+
+      // 1. `AcceptOptions::answer_to` on an h1 `RequestView`.
+      let mut server_hs = ServerHandshake::new();
+      let ServerProgress::Upgrade(mut pending) = server_hs.handle(&req_buf[..req_len]).unwrap()
+      else {
+        panic!("valid request must classify as Upgrade");
+      };
+      let h1_accept = accept_opts.answer_to(&pending.request());
+      pending.validate_accept(&h1_accept).unwrap();
+      drop(pending);
+      let mut resp_buf = vec![0u8; 4096];
+      let (_resp_len, neg_h1) = server_hs
+        .encode_response(&ExtraHeaders::new(), &mut resp_buf)
+        .unwrap();
+
+      // 2. `AcceptOptions::answer_to_connect` on the same offer as an extended CONNECT.
+      let connect_headers = connect_req.headers().unwrap();
+      let pairs: Vec<(&str, &str)> = connect_headers.iter().collect();
+      let connect_view = validate_connect_request(&pairs).unwrap();
+      let connect_accept = accept_opts.answer_to_connect(&connect_view);
+      let (_connect_resp_headers, neg_connect) = connect_accept.headers_for(&connect_view).unwrap();
+
+      // 3. What `accept` writes onto the wire over a duplex stream.
+      let neg_accept = rt.block_on(async {
+        let (mut c_pipe, s_pipe) = duplex();
+        c_pipe.write_all(&req_buf[..req_len]).await.unwrap();
+        c_pipe.flush().await.unwrap();
+        let (ws, _summary) = crate::accept::<TokioRuntime, _>(s_pipe, accept_opts.clone())
+          .await
+          .unwrap();
+        drop(ws);
+        let mut resp_bytes = Vec::new();
+        c_pipe.read_to_end(&mut resp_bytes).await.unwrap();
+        match pending_client.handle(&resp_bytes).unwrap() {
+          ClientProgress::Complete { complete, .. } => complete.into_negotiated(),
+          other => panic!("expected Complete 101, got {other:?}"),
+        }
+      });
+
+      prop_assert_eq!(neg_h1, neg_connect);
+      prop_assert_eq!(neg_h1, neg_accept);
+      prop_assert_eq!(neg_h1.subprotocol(), expected_sub);
+
+      #[cfg(feature = "deflate")]
+      match expected_deflate {
+        None => prop_assert_eq!(neg_h1.deflate(), None),
+        Some((exp_s_nct, exp_c_nct, exp_s_bits, exp_c_bits)) => {
+          let got = neg_h1.deflate().expect("deflate must be negotiated");
+          prop_assert_eq!(got.server_no_context_takeover(), exp_s_nct);
+          prop_assert_eq!(got.client_no_context_takeover(), exp_c_nct);
+          prop_assert_eq!(got.server_max_window_bits(), exp_s_bits);
+          prop_assert_eq!(got.client_max_window_bits(), exp_c_bits);
+        }
+      }
+
+      Ok(())
+    })
+    .unwrap();
+}

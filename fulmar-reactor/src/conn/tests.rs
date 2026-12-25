@@ -2057,3 +2057,390 @@ async fn generic_stream_and_sink_ext_methods_are_not_shadowed() {
   check_ws::<TokioRuntime, ClientRole, Pipe>(None).await;
   check_write_half::<TokioRuntime, ClientRole, Pipe>(None).await;
 }
+
+#[tokio::test]
+async fn after_handshake() {
+  use agnostic_net::Net;
+  use futures_util::AsyncWriteExt as _;
+
+  type TokioTcp = <agnostic_net::tokio::Net as Net>::TcpStream;
+
+  // 1. Both roles over a pipe on which no HTTP was ever spoken.
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    let echo = tokio::spawn(async move {
+      while let Some(Ok(msg)) = server.next().await {
+        server.send(msg).await.unwrap();
+      }
+      assert!(server.closed().unwrap().clean());
+    });
+    client.send_text("direct").await.unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Text("direct".into())
+    );
+    client.send_binary(&[9, 8, 7]).await.unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Binary(vec![9, 8, 7].into())
+    );
+    assert!(
+      client
+        .close(CloseCode::Normal, "done")
+        .await
+        .unwrap()
+        .clean()
+    );
+    echo.await.unwrap();
+  }
+
+  // 2. Frames that lay in the stream before `after_handshake` (including
+  //    already buffered inside a `NetStream` receive window) are not lost.
+  {
+    // Masked client text frame carrying "early" with mask [0x11, 0x22, 0x33, 0x44].
+    const CLIENT_EARLY: &[u8] = &[
+      0x81,
+      0x85,
+      0x11,
+      0x22,
+      0x33,
+      0x44,
+      b'e' ^ 0x11,
+      b'a' ^ 0x22,
+      b'r' ^ 0x33,
+      b'l' ^ 0x44,
+      b'y' ^ 0x11,
+    ];
+    let (mut c_raw, s_raw) = duplex();
+    c_raw.write_all(CLIENT_EARLY).await.unwrap();
+    c_raw.flush().await.unwrap();
+    drop(c_raw);
+
+    let mut s_net =
+      crate::NetStream::<TokioTcp>::boxed(s_raw, fulmar_proto::ConnectInfo::new(None));
+    let filled = futures_util::future::poll_fn(|cx| s_net.poll_fill(cx, 64))
+      .await
+      .unwrap();
+    assert_eq!(filled, CLIENT_EARLY.len());
+    assert_eq!(s_net.filled(), CLIENT_EARLY);
+
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_net,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::Text("early".into())
+    );
+
+    // Unmasked server text frame carrying "hello" buffered in client's stream.
+    const SERVER_EARLY: &[u8] = &[0x81, 0x05, b'h', b'e', b'l', b'l', b'o'];
+    let (c_raw, mut s_raw) = duplex();
+    s_raw.write_all(SERVER_EARLY).await.unwrap();
+    s_raw.flush().await.unwrap();
+    drop(s_raw);
+
+    let mut c_net =
+      crate::NetStream::<TokioTcp>::boxed(c_raw, fulmar_proto::ConnectInfo::new(None));
+    let filled = futures_util::future::poll_fn(|cx| c_net.poll_fill(cx, 64))
+      .await
+      .unwrap();
+    assert_eq!(filled, SERVER_EARLY.len());
+    assert_eq!(c_net.filled(), SERVER_EARLY);
+
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_net,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Text("hello".into())
+    );
+  }
+
+  // 3. Deflate parameters from `Negotiated` are active on both roles.
+  #[cfg(feature = "deflate")]
+  {
+    let negotiated =
+      Negotiated::none().with_deflate(Some(websocket_proto::negotiation::DeflateParams::default()));
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &negotiated,
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &negotiated,
+      &AcceptOptions::new(),
+    );
+    let server_task = tokio::spawn(async move {
+      let msg = server.next().await.unwrap().unwrap();
+      assert_eq!(msg, Message::Text("compressed client".into()));
+      server
+        .send_binary_compressed(b"compressed server")
+        .await
+        .unwrap();
+      while server.next().await.is_some() {}
+    });
+    client
+      .send_text_compressed("compressed client")
+      .await
+      .unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Binary(b"compressed server".to_vec().into())
+    );
+    assert!(client.close(CloseCode::Normal, "").await.unwrap().clean());
+    server_task.await.unwrap();
+  }
+
+  // 4. `max_message_size` is enforced on both roles.
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new().with_max_message_size(8),
+    );
+    client.send_text("12345678").await.unwrap();
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::Text("12345678".into())
+    );
+    client.send_text("123456789").await.unwrap();
+    let err = server.next().await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(CloseCode::MessageTooBig)),
+      "server must enforce max_message_size, got {err:?}"
+    );
+  }
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new().with_max_message_size(8),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    server.send_text("123456789").await.unwrap();
+    let err = client.next().await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(CloseCode::MessageTooBig)),
+      "client must enforce max_message_size, got {err:?}"
+    );
+  }
+}
+
+#[tokio::test]
+async fn the_wrapping_changes_nothing() {
+  use futures_util::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Sink as _};
+  use std::{
+    io,
+    sync::{
+      Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
+  };
+
+  struct Wrap<S>(S);
+
+  impl<S: AsyncRead + Unpin> AsyncRead for Wrap<S> {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl<S: AsyncWrite + Unpin> AsyncWrite for Wrap<S> {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_close(cx)
+    }
+  }
+
+  // 1. Mid-fragmented message, staged unflushed outbound bytes, and liveness
+  //    timestamps all survive `map_stream`.
+  {
+    let (c_pipe, mut s_raw) = duplex();
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Unsolicited server Pong + first fragment of a text message ("hello ").
+    s_raw.write_all(&[0x8A, 0x02, b'o', b'k']).await.unwrap();
+    s_raw
+      .write_all(&[0x01, 0x06, b'h', b'e', b'l', b'l', b'o', b' '])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Poll once so the Pong and the first fragment are decoded into the
+    // connection state while the message is still incomplete.
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    let recv_at = ws.last_received();
+    let pong_at = ws.last_pong().expect("pong timestamp recorded");
+
+    // Stage an outbound message without flushing it to the transport.
+    Pin::new(&mut ws)
+      .start_send(Message::Text("staged-before-wrap".into()))
+      .unwrap();
+    assert!(!ws.inner.write_buf.is_empty());
+
+    let mut ws = ws.map_stream(Wrap);
+    let _wrapped_ref: &Wrap<Pipe> = ws.get_ref();
+    assert_eq!(ws.last_received(), recv_at);
+    assert_eq!(ws.last_pong(), Some(pong_at));
+
+    // Send the final continuation fragment ("world").
+    s_raw
+      .write_all(&[0x80, 0x05, b'w', b'o', b'r', b'l', b'd'])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Completing `next()` finishes the fragmented message AND flushes the
+    // staged outbound message.
+    assert_eq!(
+      ws.next().await.unwrap().unwrap(),
+      Message::Text("hello world".into())
+    );
+
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_raw,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::Text("staged-before-wrap".into())
+    );
+  }
+
+  // 2. Half-completed peer close (peer Close decoded, our Close echo staged
+  //    and blocked in flush) survives `map_stream` and finishes cleanly.
+  {
+    struct HoldFlushPipe {
+      pipe: Pipe,
+      allow_flush: Arc<AtomicBool>,
+      waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl AsyncRead for HoldFlushPipe {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_read(cx, buf)
+      }
+    }
+
+    impl AsyncWrite for HoldFlushPipe {
+      fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_write(cx, buf)
+      }
+
+      fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.allow_flush.load(Ordering::SeqCst) {
+          *self.waker.lock().unwrap() = Some(cx.waker().clone());
+          return Poll::Pending;
+        }
+        Pin::new(&mut self.pipe).poll_flush(cx)
+      }
+
+      fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_close(cx)
+      }
+    }
+
+    let (c_pipe, mut s_raw) = duplex();
+    let allow_flush = Arc::new(AtomicBool::new(false));
+    let flush_waker = Arc::new(Mutex::new(None::<Waker>));
+    let held = HoldFlushPipe {
+      pipe: c_pipe,
+      allow_flush: Arc::clone(&allow_flush),
+      waker: Arc::clone(&flush_waker),
+    };
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      held,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Server sends Close(1001 GoingAway, "half").
+    s_raw
+      .write_all(&[0x88, 0x06, 0x03, 0xe9, b'h', b'a', b'l', b'f'])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Poll once: peer Close is decoded into `staged_close` and our echo is
+    // queued in `write_buf`, waiting on the held flush.
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(ws.closed().is_none());
+    assert!(ws.inner.closing);
+    assert!(ws.inner.close_pending);
+    assert!(ws.inner.staged_close.is_some());
+
+    let mut ws = ws.map_stream(Wrap);
+    allow_flush.store(true, Ordering::SeqCst);
+    if let Some(w) = flush_waker.lock().unwrap().take() {
+      w.wake();
+    }
+
+    assert!(ws.next().await.is_none());
+    let closed = ws.closed().expect("close completed after map_stream");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::GoingAway);
+
+    drop(ws);
+    let mut echo = Vec::new();
+    s_raw.read_to_end(&mut echo).await.unwrap();
+    assert!(
+      echo.len() >= 6 && echo[0] == 0x88 && (echo[1] & 0x80) != 0,
+      "peer must receive our masked Close echo, got {echo:?}"
+    );
+  }
+}
