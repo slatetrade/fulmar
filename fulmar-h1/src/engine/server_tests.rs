@@ -2304,33 +2304,31 @@ fn a_request_that_is_cut_gets_no_answer() {
       let mut buf = wire[..cut].to_vec();
       conn.handle_eof(t0, InputEnd::Clean);
 
-      let mut got_fault = false;
       loop {
         match conn.handle(t0, &buf) {
           Ok(step) => {
             let consumed = step.consumed();
-            let ev = step.into_event();
-            buf.drain(..consumed);
-            match ev {
-              Some(ServerEvent::Request(_)) => {
-                conn.want_body(t0);
-              }
-              Some(ServerEvent::Data(_)) | Some(ServerEvent::Trailer(_)) => {}
+            let wants_body = match step.into_event() {
+              Some(ServerEvent::Request(_)) => true,
+              Some(ServerEvent::Data(_)) | Some(ServerEvent::Trailer(_)) => false,
               Some(ServerEvent::End) => panic!("cut request at {cut} unexpectedly ended"),
               None => {
                 assert!(consumed > 0, "stalled on cut {cut}");
+                false
               }
+            };
+            buf.drain(..consumed);
+            if wants_body {
+              conn.want_body(t0);
             }
           }
           Err(fault) => {
             assert_eq!(fault.kind(), ErrorKind::Closed, "cut={cut}");
             assert_eq!(fault.retry_class(), RetryClass::Unknown, "cut={cut}");
-            got_fault = true;
             break;
           }
         }
       }
-      assert!(got_fault, "expected Closed fault at cut {cut}");
       assert!(
         !conn.owes_output(),
         "cut request at {cut} must owe no output"

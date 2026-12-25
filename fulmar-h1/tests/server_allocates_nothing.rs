@@ -52,7 +52,9 @@ fn run_all_kinds(
       let step = conn.handle(t0, req).expect("get head");
       assert_eq!(step.consumed(), req.len());
       match step.into_event() {
-        Some(ServerEvent::Request(view)) => for _ in view.fields() {},
+        Some(ServerEvent::Request(view)) => {
+          let _ = view.fields().count();
+        }
         other => panic!("expected Request, got {other:?}"),
       }
       let n = conn
