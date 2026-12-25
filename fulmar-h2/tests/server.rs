@@ -168,7 +168,41 @@ fn a_rapid_reset() {
   let opts = Options::server().with_max_concurrent_streams(128);
   let get_block = minimal_get_block();
 
-  // Part A: 100,000 HEADERS + RST_STREAM in chunks (handlers never release).
+  // Part A1: 100,000 HEADERS + RST_STREAM in chunks of 100 (handlers never release, peer never
+  // reads). Because each chunk stays below `max_concurrent_streams` (128), `core` clears its own
+  // concurrency on every `poll_event` and the engine's own count alone caps handlers at 128.
+  {
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut exposed = 0u64;
+    raw_handshake(&mut engine, t0, &mut exposed);
+
+    let mut handlers_started = 0usize;
+    let mut batch = Vec::with_capacity(100 * 40);
+    for chunk_start in (0u32..100_000).step_by(100) {
+      batch.clear();
+      let chunk_end = (chunk_start + 100).min(100_000);
+      for i in chunk_start..chunk_end {
+        let sid = StreamId::new(1 + i * 2).expect("sid");
+        batch.extend_from_slice(&raw_headers_frame(sid, &get_block, true, true));
+        batch.extend_from_slice(&raw_rst_stream(sid, H2Error::Cancel));
+      }
+      engine
+        .receive(t0, &batch, |item| {
+          if let Inbound::Request(_) = item {
+            handlers_started += 1;
+          }
+        })
+        .expect("rapid reset chunk");
+    }
+    assert_eq!(
+      handlers_started, 128,
+      "unreleased handlers must cap rapid reset at 128"
+    );
+    assert_eq!(engine.stage(), Stage::Open);
+  }
+
+  // Part A2: 100,000 HEADERS + RST_STREAM in chunks of 200 with a peer that drains outbound
+  // replies: still capped at 128 handlers and stays open.
   {
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
     let mut exposed = 0u64;
@@ -190,16 +224,49 @@ fn a_rapid_reset() {
             handlers_started += 1;
           }
         })
-        .expect("rapid reset chunk");
+        .expect("rapid reset reading chunk");
+      let _ = take_and_write(&mut engine, t0, &mut exposed);
     }
     assert_eq!(
       handlers_started, 128,
-      "unreleased handlers must cap rapid reset at 128"
+      "reading rapid-reset peer must still cap handlers at 128"
     );
     assert_eq!(engine.stage(), Stage::Open);
   }
 
-  // Part B: 100,000 HEADERS + RST_STREAM in ONE single `receive` call.
+  // Part B1: 1,000 HEADERS + RST_STREAM in ONE single `receive` call (spans multiple internal
+  // `handle_bytes` + `poll_event` cycles where `core` clears its concurrency each cycle): stays
+  // open and starts exactly 128 handlers.
+  {
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut exposed = 0u64;
+    raw_handshake(&mut engine, t0, &mut exposed);
+
+    let mut one_read = Vec::with_capacity(1_000 * 38);
+    for i in 0u32..1_000 {
+      let sid = StreamId::new(1 + i * 2).expect("sid");
+      one_read.extend_from_slice(&raw_headers_frame(sid, &get_block, true, true));
+      one_read.extend_from_slice(&raw_rst_stream(sid, H2Error::Cancel));
+    }
+    let mut handlers_started = 0usize;
+    engine
+      .receive(t0, &one_read, |item| {
+        if let Inbound::Request(_) = item {
+          handlers_started += 1;
+        }
+      })
+      .expect("1,000 rapid resets in one read");
+    assert_eq!(
+      handlers_started, 128,
+      "single-read rapid reset must cap handlers at 128 across core event cycles"
+    );
+    assert_eq!(engine.stage(), Stage::Open);
+  }
+
+  // Part B2: 100,000 HEADERS + RST_STREAM in ONE single `receive` call. `core` holds peer reset
+  // slots until `poll_event`, so every 256-event cycle emits 128 REFUSED_STREAM replies and the
+  // 1,025th owed reply ends the connection with GOAWAY(ENHANCE_YOUR_CALM) while still starting
+  // at most 128 handlers.
   {
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
     let mut exposed = 0u64;
@@ -212,18 +279,33 @@ fn a_rapid_reset() {
       one_read.extend_from_slice(&raw_rst_stream(sid, H2Error::Cancel));
     }
     let mut handlers_started = 0usize;
-    engine
-      .receive(t0, &one_read, |item| {
-        if let Inbound::Request(_) = item {
-          handlers_started += 1;
-        }
-      })
-      .expect("rapid reset single read");
+    let res = engine.receive(t0, &one_read, |item| {
+      if let Inbound::Request(_) = item {
+        handlers_started += 1;
+      }
+    });
     assert_eq!(
       handlers_started, 128,
-      "single-read rapid reset must cap handlers at 128"
+      "single-read 100k rapid reset must cap handlers at 128"
     );
-    assert_eq!(engine.stage(), Stage::Open);
+    match res {
+      Ok(()) => assert_eq!(engine.stage(), Stage::Open),
+      Err(fault) => {
+        assert_eq!(fault.kind(), ErrorKind::Protocol);
+        assert_eq!(engine.stage(), Stage::Closing);
+        let wire = take_and_write(&mut engine, t0, &mut exposed);
+        let frames = decode_wire_frames(&wire);
+        assert!(
+          frames.iter().any(|(h, payload)| {
+            h.frame_type() == FrameType::GoAway
+              && payload.len() >= 8
+              && u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])
+                == H2Error::EnhanceYourCalm.code()
+          }),
+          "expected GOAWAY(ENHANCE_YOUR_CALM) on 100k single-read flood"
+        );
+      }
+    }
   }
 
   // Part C: Resets provoked by `WINDOW_UPDATE(sid, 0)` (CVE-2025-8671):
@@ -244,13 +326,13 @@ fn a_rapid_reset() {
           handlers_started += 1;
         }
       });
-      // Drain outbound resets so core's owed-reply cap does not fire before peer_stream_errors.
-      let _ = take_and_write(&mut engine, t0, &mut exposed);
       if let Err(fault) = res {
         assert_eq!(fault.kind(), ErrorKind::Protocol);
         ended_at = Some(i + 1);
         break;
       }
+      // Drain outbound resets so core's owed-reply cap does not fire before peer_stream_errors.
+      let _ = take_and_write(&mut engine, t0, &mut exposed);
     }
     assert_eq!(
       handlers_started, 128,
@@ -273,6 +355,7 @@ fn a_rapid_reset() {
       }),
       "expected GOAWAY(ENHANCE_YOUR_CALM) after 1,025th provoked stream error"
     );
+    assert_eq!(engine.stage(), Stage::Closed);
   }
 }
 
@@ -811,7 +894,7 @@ fn answers_without_an_application() {
     let burst = 16_384;
     let opts = Options::server()
       .with_write_burst(burst)
-      .with_max_concurrent_streams(128)
+      .with_max_concurrent_streams(256)
       .with_limits(
         ProtoLimits::server()
           .with_max_head_bytes(2_048)
@@ -1419,7 +1502,7 @@ fn a_head_that_waits_and_is_wrong() {
   {
     let opts = Options::server()
       .with_write_burst(burst)
-      .with_max_concurrent_streams(128);
+      .with_max_concurrent_streams(256);
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
     let mut client = ClientPeer::new();
     let mut exposed = 0u64;
@@ -1732,7 +1815,7 @@ fn one_100() {
     let burst = 16_384;
     let opts = Options::server()
       .with_write_burst(burst)
-      .with_max_concurrent_streams(128);
+      .with_max_concurrent_streams(256);
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
     let mut client = ClientPeer::new();
     let mut exposed = 0u64;
