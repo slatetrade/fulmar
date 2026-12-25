@@ -3,7 +3,7 @@
 use crate::{
   Options,
   engine::{
-    Client, Engine, KeepAliveState,
+    Client, Engine, HeadStep, KeepAliveState,
     clocks::{Clock, Clocks},
     head::{RequestHeaders, check_request_head},
     key::StreamKey,
@@ -13,7 +13,7 @@ use crate::{
     slot::{
       End, FLAG_END_ANNOUNCED, FLAG_EXPECTS_CONTINUE, FLAG_HELD_FOR_CONTINUE,
       FLAG_IS_EXTENDED_CONNECT, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_SHARES,
-      QueueEntry, RecvState, RefusalState, SendState, Slot,
+      QueueEntry, RecvState, RefusalState, SendState, Slot, SlotHead,
     },
     streams::Streams,
     types::{Fault, InvalidHead, OpenRefused, RequestSettings, Stage, Stats},
@@ -21,7 +21,7 @@ use crate::{
   },
 };
 use fulmar_proto::{
-  BodyLength, ErrorKind, HeadBuilder, Method, OptionsError, Phase, RequestHead, RetryClass,
+  BodyLength, ErrorKind, HeadBuilder, Method, OptionsError, Phase, RequestHead, RetryClass, Scheme,
   Version, Wait, pool::Lane,
 };
 use h2_proto::{Connection, Limits as CoreLimits, MAX_STREAM_ID, StreamId};
@@ -98,18 +98,25 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       head_fields: 0,
       head_bytes: 0,
       head_over_limit: false,
+      head_saw_authority: false,
+      head_saw_scheme: false,
       queue: Belt::new_in(alloc.clone()),
       owing: Belt::new_in(alloc.clone()),
       hungry: Belt::new_in(alloc.clone()),
       ended: Belt::new_in(alloc.clone()),
       round_discards: Belt::new_in(alloc.clone()),
-      pending_failures: Belt::new_in(alloc),
+      round_attaches: Belt::new_in(alloc.clone()),
+      pending_failures: Belt::new_in(alloc.clone()),
+      early_priorities: Belt::new_in(alloc),
       clocks: Clocks::new(),
       handshake,
       conn_write: Clock::new(options.timeouts().write()),
       conn_window_clock: Clock::new(options.timeouts().write()),
       idle,
       drain: Clock::new(options.timeouts().drain()),
+      request_head: Clock::new(None),
+      request_head_stream: None,
+      max_age: Clock::new(None),
       ka_state,
       last_recv: now,
       last_now: now,
@@ -125,21 +132,28 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
+      counted_streams: 0,
+      date: None,
+      server_scheme: Scheme::Https,
       stage: Stage::Handshake,
       settings_acked: false,
       local_shutdown: false,
       carried: false,
       is_quiet: false,
+      prio_signaled: false,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
       stats: Stats::default(),
       open: Self::open_next,
       send_priority: Self::send_priority_client,
+      send_head: Self::send_head_client_noop,
       #[cfg(test)]
       bite: None,
       #[cfg(test)]
       busy: None,
+      #[cfg(test)]
+      settings_walks: 0,
     };
 
     if engine.core.start().is_err() {
@@ -242,7 +256,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     let timeouts = self.options.timeouts();
     let slot = Slot {
-      head: None,
+      head: SlotHead::None,
       trailers: None,
       queue: Queue::default(),
       head_end: None,
@@ -312,7 +326,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     }
 
     if let Some(slot) = self.streams.get_mut(key) {
-      slot.head = Some(head);
+      slot.head = SlotHead::Request(head);
     }
 
     self.max_slot_index = self.max_slot_index.max(key.index().saturating_add(1));
@@ -411,6 +425,16 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     self.ask(|core| core.send_priority_update(id, priority))
   }
 
+  /// Function-pointer target for deferred server heads (no-op on client).
+  fn send_head_client_noop(
+    &mut self,
+    _key: StreamKey,
+    _id: StreamId,
+    _now: Option<Instant>,
+  ) -> HeadStep {
+    HeadStep::None
+  }
+
   /// Function-pointer target for opening queued client requests inside `settle`.
   ///
   /// Attempts to open the next eligible queued request and returns `true` when progress was made
@@ -444,7 +468,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       let _ = self.queue.remove(pos);
       return true;
     };
-    let Some(head) = slot.head.take() else {
+    let Some(head) = slot.head.take_request() else {
       let _ = self.queue.remove(pos);
       return true;
     };
@@ -461,7 +485,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     // Always restore `head` to the slot immediately before inspecting `res`.
     if let Some(slot) = self.streams.get_mut(key) {
-      slot.head = Some(head);
+      slot.head = SlotHead::Request(head);
     }
 
     match res {

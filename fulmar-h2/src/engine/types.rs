@@ -15,12 +15,27 @@ use std::{
   time::{Duration, Instant},
 };
 
+/// Whether the outbound response carries a message body (`Send`) or is defined to have none
+/// (`Omit`: answers to `HEAD`, `204 No Content`, and `304 Not Modified`).
+///
+/// When [`BodyRule::Omit`] is returned, `END_STREAM` is placed on the response head and any
+/// chunks passed to `send` or `finish` are accepted and discarded.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum BodyRule {
+  /// A response body and/or trailers may follow via `send` and `finish`.
+  Send,
+  /// The response carries no body (`HEAD`, `204`, or `304`); later chunks are taken and thrown away.
+  Omit,
+}
+
 /// One item delivered by [`Engine::receive`](super::Engine::receive),
 /// [`Engine::receive_end`](super::Engine::receive_end),
 /// [`Engine::handle_deadline`](super::Engine::handle_deadline), or
 /// [`Engine::abort`](super::Engine::abort).
 #[non_exhaustive]
 pub enum Inbound<'a, A: Allocator = Global> {
+  /// A new peer request head (server role).
+  Request(InboundRequest<'a, A>),
   /// An informational `1xx` response head other than `100 Continue`.
   Interim(InboundResponse<'a, A>),
   /// A final (`2xx`..=`5xx`) response head.
@@ -29,6 +44,10 @@ pub enum Inbound<'a, A: Allocator = Global> {
   Data(InboundData<'a>),
   /// Trailing fields; they end the inbound body.
   Trailers(InboundTrailers<'a, A>),
+  /// The inbound request body exceeded `max_body_bytes` (server role).
+  ///
+  /// Delivered once; remaining body octets are discarded and the application may still answer.
+  BodyTooLong(StreamKey),
   /// No `DATA` for as long as [`Wait::Body`] allows. Only the caller knows whether the application
   /// waits.
   BodyLate(StreamKey),
@@ -45,14 +64,84 @@ pub enum Inbound<'a, A: Allocator = Global> {
 impl<A: Allocator> fmt::Debug for Inbound<'_, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::Request(req) => f.debug_tuple("Request").field(req).finish(),
       Self::Interim(resp) => f.debug_tuple("Interim").field(resp).finish(),
       Self::Response(resp) => f.debug_tuple("Response").field(resp).finish(),
       Self::Data(data) => f.debug_tuple("Data").field(data).finish(),
       Self::Trailers(trailers) => f.debug_tuple("Trailers").field(trailers).finish(),
+      Self::BodyTooLong(key) => f.debug_tuple("BodyTooLong").field(key).finish(),
       Self::BodyLate(key) => f.debug_tuple("BodyLate").field(key).finish(),
       Self::Stopped(key) => f.debug_tuple("Stopped").field(key).finish(),
       Self::Failed(failure) => f.debug_tuple("Failed").field(failure).finish(),
     }
+  }
+}
+
+/// A received request head lent out of the engine's [`HeadBuilder`] (server role).
+pub struct InboundRequest<'a, A: Allocator = Global> {
+  key: StreamKey,
+  end: bool,
+  expects_continue: bool,
+  builder: Option<&'a mut HeadBuilder<A>>,
+}
+
+impl<'a, A: Allocator> InboundRequest<'a, A> {
+  #[inline]
+  pub(crate) fn new(
+    key: StreamKey,
+    end: bool,
+    expects_continue: bool,
+    builder: &'a mut HeadBuilder<A>,
+  ) -> Self {
+    Self {
+      key,
+      end,
+      expects_continue,
+      builder: Some(builder),
+    }
+  }
+
+  /// Key of the stream that received this request head.
+  #[inline]
+  pub const fn key(&self) -> StreamKey {
+    self.key
+  }
+
+  /// Whether `END_STREAM` arrived on this head (no body or trailers follow).
+  #[inline]
+  pub const fn is_end(&self) -> bool {
+    self.end
+  }
+
+  /// Whether the request expects `100 Continue` per RFC 9110 §10.1.1 and has not already ended.
+  #[inline]
+  pub const fn expects_continue(&self) -> bool {
+    self.expects_continue
+  }
+
+  /// Lends the request head, or returns `None` after [`take_head`](Self::take_head) has moved it
+  /// out.
+  pub fn head(&mut self) -> Option<&RequestHead<A>> {
+    self.builder.as_mut()?.request().ok()
+  }
+}
+
+impl<A: Allocator + Clone> InboundRequest<'_, A> {
+  /// Takes ownership of the request head out of the engine's builder. Subsequent calls to
+  /// [`head`](Self::head) and `take_head` return `None`.
+  pub fn take_head(&mut self) -> Option<RequestHead<A>> {
+    self.builder.take()?.take_request().ok()
+  }
+}
+
+impl<A: Allocator> fmt::Debug for InboundRequest<'_, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("InboundRequest")
+      .field("key", &self.key)
+      .field("is_end", &self.end)
+      .field("expects_continue", &self.expects_continue)
+      .field("has_head", &self.builder.is_some())
+      .finish()
   }
 }
 
@@ -589,15 +678,17 @@ impl RequestSettings {
   }
 }
 
-/// Reason [`Engine::send`](super::Engine::send) or [`Engine::finish`](super::Engine::finish)
-/// refused an outbound chunk or body end.
+/// Reason [`Engine::send`](super::Engine::send), [`Engine::finish`](super::Engine::finish),
+/// [`Engine::respond`](super::Engine::respond), or [`Engine::inform`](super::Engine::inform)
+/// refused an outbound head, chunk, or body end.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SendRefused {
   /// The stream has failed, been reset or released, or our sending half has already ended.
   Gone,
-  /// A chunk was offered for a request that announced `end = true`.
+  /// A head or chunk is not allowed in the current sending phase (for example, a second final
+  /// head, an interim after the final head, or a chunk before `respond` or after `end = true`).
   NotNow,
-  /// The protocol core refused the fields.
+  /// The status, framing, or fields are invalid or refused by the protocol core.
   Invalid,
 }
 

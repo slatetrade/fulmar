@@ -2,30 +2,39 @@
 //! (`class`).
 
 use crate::{
-  Options, Reason,
+  Options, Reason, Scheduling,
   engine::{
-    Engine, KeepAliveState,
-    clocks::Clocks,
+    Engine, KeepAliveState, OwedGoAway,
+    clocks::{Clock, Clocks},
     flow::discard_data_u64,
     head::feed_header_field,
     key::StreamKey,
     memory::Belt,
-    out::Outbound,
+    out::{Outbound, Queue},
+    sched::Scheduler,
     slot::{
-      End, FLAG_CANCEL_ON_RECV_END, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING, FLAG_FAILED,
-      FLAG_HELD_FOR_CONTINUE, FLAG_IN_OWING, FLAG_IN_ROUND_DISCARDS, FLAG_NEEDS_LOOK,
-      FLAG_RELEASED, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_USER_RESET, FailSpec,
-      RecvState, SendState, Slot,
+      End, FLAG_ALWAYS_SHARES, FLAG_BODY_TOO_LONG, FLAG_CANCEL_ON_RECV_END,
+      FLAG_COUNTED_CONCURRENCY, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING, FLAG_END_ANNOUNCED,
+      FLAG_END_WITH_NO_ERROR, FLAG_FAILED, FLAG_HELD_FOR_CONTINUE, FLAG_IN_OWING,
+      FLAG_IN_PENDING_FAILURES, FLAG_IN_ROUND_DISCARDS, FLAG_INTERNAL_SLOT, FLAG_NEEDS_LOOK,
+      FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED, FLAG_REQ_ANY_CONNECT,
+      FLAG_REQ_METHOD_HEAD, FLAG_SHARES, FailSpec, RecvState, SendState, Slot, SlotHead,
     },
     streams::Streams,
     types::{
-      Fault, Inbound, InboundData, InboundResponse, InboundTrailers, InvalidHead, Stage, Stats,
+      Fault, Inbound, InboundData, InboundRequest, InboundResponse, InboundTrailers, Stage, Stats,
       StreamFailure,
     },
   },
 };
-use fulmar_proto::{ErrorKind, HeadBuilder, Limit, RetryClass};
+use fulmar_proto::{
+  BodyLength, ErrorKind, HeadBuilder, InvalidRequestKind, Limit, RetryClass, Scheme, StatusCode,
+};
 use h2_proto::{Event, H2Error, InboundItem, Role, StreamId};
+use http_semantics::{
+  grammar::Expectations,
+  priority::{Priority, PriorityOverride},
+};
 use std::{alloc::Allocator, time::Instant};
 
 impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
@@ -38,6 +47,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// What a failure proves about a request. Asked once for each, when it fails.
   pub(crate) fn class(&self, slot: &Slot<A>, end: End) -> RetryClass {
+    if !Ro::IS_CLIENT {
+      return RetryClass::Unknown;
+    }
     if !slot.is_encoded {
       return RetryClass::Unprocessed; // K1
     }
@@ -80,6 +92,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
     let mut pos: usize = 0;
     let mut peer_settings_changed = false;
+    let mut last_peer_init_win = self.core.peer_settings().initial_window_size();
 
     while pos < input.len() {
       let remaining = input.get(pos..).unwrap_or_default();
@@ -97,15 +110,19 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       let mut stray_len: usize = 0;
       let mut round_ended_count: usize = 0;
       let mut round_needs_look = false;
+      let mut round_oom = false;
 
       // Step 1: feed `chunk` into `core.handle_bytes` while disjointly borrowing the rest of
       // `Engine`.
       let handle_res = {
         let mut ctx = RecvCtx {
+          is_client: Ro::IS_CLIENT,
           now,
           base_offset: pos,
+          server_scheme: self.server_scheme,
           options: &self.options,
           streams: &mut self.streams,
+          scheduler: &mut self.scheduler,
           out: &mut self.out,
           clocks: &mut self.clocks,
           head_builder: &mut self.head_builder,
@@ -113,22 +130,53 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           head_fields: &mut self.head_fields,
           head_bytes: &mut self.head_bytes,
           head_over_limit: &mut self.head_over_limit,
+          head_saw_authority: &mut self.head_saw_authority,
+          head_saw_scheme: &mut self.head_saw_scheme,
           owing: &mut self.owing,
+          hungry: &mut self.hungry,
+          ended: &mut self.ended,
           round_discards: &mut self.round_discards,
+          round_attaches: &mut self.round_attaches,
+          pending_failures: &mut self.pending_failures,
+          early_priorities: &mut self.early_priorities,
+          max_slot_index: &mut self.max_slot_index,
           streams_with_octets: &mut self.streams_with_octets,
+          counted_streams: &mut self.counted_streams,
           carried: &mut self.carried,
+          prio_signaled: &mut self.prio_signaled,
           stats: &mut self.stats,
           stray_discards: &mut stray_discards,
           stray_len: &mut stray_len,
           round_ended_count: &mut round_ended_count,
           round_needs_look: &mut round_needs_look,
+          round_oom: &mut round_oom,
         };
         self
           .core
           .handle_bytes(chunk, |item| ctx.on_item(item, &mut on))
       };
 
-      // Step 2: immediately discard octets for bodies nobody reads.
+      // Step 1b: if a server slot could not be allocated during `handle_bytes`, fail the
+      // connection silently so no stream open in `core` is forgotten.
+      if round_oom {
+        self.fail_no_memory();
+        self.drain_pending_failures(&mut on);
+        if let Some(fault) = self.fatal_fault {
+          self.fatal_fault_due = false;
+          return Err(fault);
+        }
+      }
+
+      // Step 2a: attach newly peer-opened stream indices to the core now that `handle_bytes`
+      // has released its borrow.
+      while let Some(&key) = self.round_attaches.items().first() {
+        self.round_attaches.drop_front(1);
+        if let Some(id) = self.streams.id(key) {
+          let _ = self.core.attach(id, key.index());
+        }
+      }
+
+      // Step 2b: immediately discard octets for bodies nobody reads.
       while let Some(&key) = self.round_discards.items().first() {
         self.round_discards.drop_front(1);
         let id = self.streams.id(key);
@@ -152,8 +200,10 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         }
       }
 
-      for _ in 0..round_ended_count {
-        self.on_non_refused_stream_ended();
+      if Ro::IS_CLIENT {
+        for _ in 0..round_ended_count {
+          self.on_non_refused_stream_ended();
+        }
       }
       if round_needs_look {
         let limit = self.max_slot_index;
@@ -161,14 +211,22 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           let Some(key) = self.streams.at(idx) else {
             continue;
           };
+          let core_gone = self
+            .streams
+            .id(key)
+            .is_none_or(|id| self.core.stream(id).is_none());
           let (needs_look, needs_ended, closed_in_sched) = match self.streams.get_mut(key) {
             Some(slot) if slot.flag(FLAG_NEEDS_LOOK) => {
               slot.set_flag(FLAG_NEEDS_LOOK, false);
-              let ended = !slot.is_dead()
+              if slot.flag(FLAG_INTERNAL_SLOT) && !slot.has_pending_head() && core_gone {
+                slot.pending_reset = None;
+              }
+              let ended = !slot.is_terminated()
+                && !slot.has_pending_head()
                 && !slot.flag(FLAG_HELD_FOR_CONTINUE)
                 && slot.send_state == SendState::Flush
                 && slot.queue.is_empty();
-              let close_sched = slot.is_dead() || slot.send_state == SendState::Ended;
+              let close_sched = slot.is_terminated() || slot.send_state == SendState::Ended;
               (true, ended, close_sched)
             }
             _ => (false, false, false),
@@ -191,7 +249,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       let mut events_taken: usize = 0;
       while let Some(event) = self.core.poll_event() {
         events_taken = events_taken.saturating_add(1);
-        self.handle_event(now, event, &mut peer_settings_changed, &mut on);
+        self.handle_event(
+          now,
+          event,
+          &mut peer_settings_changed,
+          &mut last_peer_init_win,
+          &mut on,
+        );
       }
 
       // Step 4: check progress and handle core errors.
@@ -241,15 +305,21 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
 
     if peer_settings_changed && !matches!(self.stage, Stage::Closed | Stage::Closing) {
+      #[cfg(test)]
+      {
+        self.settings_walks = self.settings_walks.saturating_add(1);
+      }
       let limit = self.max_slot_index;
       for idx in 0..limit {
         let Some(key) = self.streams.at(idx) else {
           continue;
         };
-        let has_octets = self
-          .streams
-          .get(key)
-          .is_some_and(|slot| !slot.is_dead() && slot.is_encoded && !slot.queue.is_empty());
+        let has_octets = self.streams.get(key).is_some_and(|slot| {
+          !slot.is_terminated()
+            && slot.is_encoded
+            && !slot.has_pending_head()
+            && !slot.queue.is_empty()
+        });
         if has_octets {
           self.look_at_stream(now, key);
         }
@@ -260,7 +330,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
+    self.update_request_head_clock(now);
     self.clocks.note(self.keepalive_deadline());
+    self.check_server_slot_bound();
 
     if let Some(fault) = self.fatal_fault {
       self.fatal_fault_due = false;
@@ -274,17 +346,22 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     now: Instant,
     event: Event,
     peer_settings_changed: &mut bool,
+    last_peer_init_win: &mut u32,
     on: &mut F,
   ) {
     match event {
-      Event::PeerSettings(_) => {
+      Event::PeerSettings(ev) => {
         if self.stage == Stage::Handshake {
           self.stage = Stage::Open;
         }
         if self.settings_acked {
           self.handshake.stop();
         }
-        *peer_settings_changed = true;
+        let init_win = ev.peer_settings().initial_window_size();
+        if init_win != *last_peer_init_win {
+          *last_peer_init_win = init_win;
+          *peer_settings_changed = true;
+        }
       }
       Event::SettingsAck => {
         self.settings_acked = true;
@@ -297,6 +374,33 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           self.update_conn_window_clock(now);
         } else if let Some(key) = resolve_stream(&self.streams, ev.stream_id(), ev.attached()) {
           self.look_at_stream(now, key);
+        }
+      }
+      Event::PriorityUpdate(ev) => {
+        if Ro::IS_CLIENT {
+          return;
+        }
+        self.note_priority_signal();
+        let prio = Priority::new(ev.priority().urgency(), ev.priority().incremental())
+          .unwrap_or(Priority::DEFAULT);
+        if let Some(key) = resolve_stream(&self.streams, ev.stream_id(), ev.attached()) {
+          let updated = if let Some(slot) = self.streams.get_mut(key) {
+            if !slot.is_terminated() && !slot.flag(FLAG_INTERNAL_SLOT) {
+              let shares = prio.incremental() || slot.flag(FLAG_ALWAYS_SHARES);
+              slot.urgency = prio.urgency();
+              slot.set_flag(FLAG_SHARES, shares);
+              Some((prio.urgency(), shares))
+            } else {
+              None
+            }
+          } else {
+            None
+          };
+          if let Some((urg, shares)) = updated {
+            self.scheduler.priority(key.index(), urg, shares);
+          }
+        } else {
+          self.record_early_priority(ev.stream_id(), prio);
         }
       }
       Event::Ping(ev) => {
@@ -317,15 +421,32 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         let Some(slot) = self.streams.get(key) else {
           return;
         };
-        if slot.flag(FLAG_FAILED | FLAG_USER_RESET) {
-          let mut count_end = false;
+        if slot.flag(FLAG_INTERNAL_SLOT) {
           if let Some(slot) = self.streams.get_mut(key) {
+            slot.head.clear();
             slot.pending_reset = None;
             slot.pending_credit = 0;
+            slot.set_flag(FLAG_FAILED, true);
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
             let unread = slot.unread;
             slot.unread = 0;
             self.stats.unread = self.stats.unread.saturating_sub(unread);
-            if !is_refused && !slot.flag(FLAG_COUNTED_ENDED) {
+          }
+          self.try_retire(key);
+          return;
+        }
+        if slot.is_terminated() {
+          let mut count_end = false;
+          if let Some(slot) = self.streams.get_mut(key) {
+            slot.head.clear();
+            slot.pending_reset = None;
+            slot.pending_credit = 0;
+            slot.set_flag(FLAG_PENDING_100, false);
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+            let unread = slot.unread;
+            slot.unread = 0;
+            self.stats.unread = self.stats.unread.saturating_sub(unread);
+            if Ro::IS_CLIENT && !is_refused && !slot.flag(FLAG_COUNTED_ENDED) {
               slot.set_flag(FLAG_COUNTED_ENDED, true);
               count_end = true;
             }
@@ -337,8 +458,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           return;
         }
 
-        // Peer answered in full and sent RST_STREAM(NO_ERROR): `Stopped`, not a failure.
-        if slot.recv_state == RecvState::Ended && code == H2Error::NoError {
+        // Client: peer answered in full and sent RST_STREAM(NO_ERROR): `Stopped`, not a failure.
+        if Ro::IS_CLIENT && slot.recv_state == RecvState::Ended && code == H2Error::NoError {
           let released = slot.flag(FLAG_RELEASED);
           let mut count_end = false;
           if let Some(slot) = self.streams.get_mut(key) {
@@ -368,6 +489,24 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           return;
         }
 
+        // Server: answer was already whole and reading had stopped; peer reset with NO_ERROR
+        // completes the exchange cleanly without emitting a failure.
+        if !Ro::IS_CLIENT
+          && slot.send_state == SendState::Ended
+          && slot.recv_state == RecvState::Discard
+          && code == H2Error::NoError
+        {
+          if let Some(slot) = self.streams.get_mut(key) {
+            slot.pending_reset = None;
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+            slot.recv_state = RecvState::Ended;
+            slot.stop_clocks();
+          }
+          self.uncount_server_slot(key);
+          self.try_retire(key);
+          return;
+        }
+
         let (kind, end) = match code {
           H2Error::RefusedStream => {
             self.stats.refused = self.stats.refused.saturating_add(1);
@@ -387,7 +526,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           },
           on,
         );
-        if !is_refused {
+        if Ro::IS_CLIENT && !is_refused {
           let mut count_end = false;
           if let Some(slot) = self.streams.get_mut(key)
             && !slot.flag(FLAG_COUNTED_ENDED)
@@ -440,13 +579,35 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if matches!(self.stage, Stage::Handshake | Stage::Open) {
           self.stage = Stage::Draining;
           self.idle.stop();
+          self.max_age.stop();
         }
         self.fail_queued_with_on(kind, Some(code), on);
       }
       Event::StreamError(ev) => {
         let Some(key) = resolve_stream(&self.streams, ev.stream_id(), ev.attached()) else {
+          if !Ro::IS_CLIENT && ev.error_code() == H2Error::RefusedStream {
+            self.stats.refused = self.stats.refused.saturating_add(1);
+          }
           return;
         };
+        if self
+          .streams
+          .get(key)
+          .is_some_and(|slot| slot.flag(FLAG_INTERNAL_SLOT))
+        {
+          if let Some(slot) = self.streams.get_mut(key) {
+            slot.head.clear();
+            slot.pending_reset = None;
+            slot.pending_credit = 0;
+            slot.set_flag(FLAG_FAILED, true);
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+            let unread = slot.unread;
+            slot.unread = 0;
+            self.stats.unread = self.stats.unread.saturating_sub(unread);
+          }
+          self.try_retire(key);
+          return;
+        }
         let kind = if ev.error_code() == H2Error::EnhanceYourCalm {
           ErrorKind::Refused(Limit::Head)
         } else {
@@ -466,15 +627,17 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           },
           on,
         );
-        let mut count_end = false;
-        if let Some(slot) = self.streams.get_mut(key)
-          && !slot.flag(FLAG_COUNTED_ENDED)
-        {
-          slot.set_flag(FLAG_COUNTED_ENDED, true);
-          count_end = true;
-        }
-        if count_end {
-          self.on_non_refused_stream_ended();
+        if Ro::IS_CLIENT {
+          let mut count_end = false;
+          if let Some(slot) = self.streams.get_mut(key)
+            && !slot.flag(FLAG_COUNTED_ENDED)
+          {
+            slot.set_flag(FLAG_COUNTED_ENDED, true);
+            count_end = true;
+          }
+          if count_end {
+            self.on_non_refused_stream_ended();
+          }
         }
         self.try_retire(key);
       }
@@ -512,14 +675,19 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.handshake.stop();
     self.idle.stop();
     self.drain.stop();
+    self.max_age.stop();
+    self.request_head.stop();
+    self.request_head_stream = None;
     self.conn_window_clock.stop();
     self.owes_ping = None;
-    self.owes_goaway = queue_goaway.then_some(code);
+    self.owes_goaway = queue_goaway.then_some(OwedGoAway::Immediate(code));
     self.head_builder.clear();
     self.head_stream = None;
     self.head_fields = 0;
     self.head_bytes = 0;
     self.head_over_limit = false;
+    self.head_saw_authority = false;
+    self.head_saw_scheme = false;
 
     self.drain_pending_failures(on);
     let limit = self.max_slot_index;
@@ -619,25 +787,35 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.clear_aux_lists_after_silence();
   }
 
-  /// Delivers every queued deferred stream failure to `on`.
+  /// Delivers every queued deferred stream failure (or server `BodyTooLong`) to `on`.
   pub(crate) fn drain_pending_failures<F: FnMut(Inbound<'_, A>)>(&mut self, on: &mut F) {
     while let Some(&key) = self.pending_failures.items().first() {
       self.pending_failures.drop_front(1);
+      let mut emit_body_too_long = false;
       let item = if let Some(slot) = self.streams.get_mut(key) {
-        slot.set_flag(crate::engine::slot::FLAG_IN_PENDING_FAILURES, false);
+        slot.set_flag(FLAG_IN_PENDING_FAILURES, false);
         if slot.flag(FLAG_RELEASED) {
+          slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
           slot.pending_failure = None;
-          slot.head = None;
+          slot.head.clear();
           None
         } else {
-          slot
-            .pending_failure
-            .take()
-            .map(|pf| StreamFailure::new(key, pf.fault, pf.cause, slot.head.take()))
+          let pf = slot.pending_failure.take();
+          if pf.is_none() && slot.flag(FLAG_PENDING_BODY_TOO_LONG) && !slot.is_terminated() {
+            slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+            emit_body_too_long = true;
+            None
+          } else {
+            slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+            pf.map(|pf| StreamFailure::new(key, pf.fault, pf.cause, slot.head.take_request()))
+          }
         }
       } else {
         None
       };
+      if emit_body_too_long {
+        on(Inbound::BodyTooLong(key));
+      }
       if let Some(failure) = item {
         on(Inbound::Failed(failure));
       }
@@ -683,9 +861,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       send_reset,
     } = spec;
     let class = match self.streams.get(key) {
-      Some(slot) if !slot.flag(FLAG_FAILED | FLAG_USER_RESET) && !slot.is_complete() => {
-        self.class(slot, end)
-      }
+      Some(slot) if !slot.is_terminated() && !slot.is_complete() => self.class(slot, end),
       _ => return,
     };
     let fault = Fault::new(kind, class, code);
@@ -697,7 +873,12 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
     if let Some(slot) = self.streams.get_mut(key) {
       slot.set_flag(FLAG_FAILED, true);
-      self.stats.failed = self.stats.failed.saturating_add(1);
+      slot.set_flag(FLAG_PENDING_100, false);
+      slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+      slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+      if !slot.flag(FLAG_INTERNAL_SLOT) {
+        self.stats.failed = self.stats.failed.saturating_add(1);
+      }
       if slot.is_encoded {
         self.carried = true;
       } else {
@@ -730,7 +911,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         need_owing = true;
       }
 
-      let head = slot.head.take();
+      let head = slot.head.take_request();
+      slot.head.clear();
       if !slot.flag(FLAG_RELEASED) {
         emit = Some(StreamFailure::new(key, fault, cause, head));
       }
@@ -773,10 +955,13 @@ pub(crate) fn resolve_stream<A: Allocator>(
 
 /// Disjoint borrow view of `Engine` fields while `core.handle_bytes` holds `&mut self.core`.
 struct RecvCtx<'e, B, A: Allocator> {
+  is_client: bool,
   now: Instant,
   base_offset: usize,
+  server_scheme: Scheme,
   options: &'e Options,
   streams: &'e mut Streams<Slot<A>, A>,
+  scheduler: &'e mut Scheduler<A>,
   out: &'e mut Outbound<B, A>,
   clocks: &'e mut Clocks,
   head_builder: &'e mut HeadBuilder<A>,
@@ -784,15 +969,26 @@ struct RecvCtx<'e, B, A: Allocator> {
   head_fields: &'e mut usize,
   head_bytes: &'e mut usize,
   head_over_limit: &'e mut bool,
+  head_saw_authority: &'e mut bool,
+  head_saw_scheme: &'e mut bool,
   owing: &'e mut Belt<StreamKey, A>,
+  hungry: &'e mut Belt<StreamKey, A>,
+  ended: &'e mut Belt<StreamKey, A>,
   round_discards: &'e mut Belt<StreamKey, A>,
+  round_attaches: &'e mut Belt<StreamKey, A>,
+  pending_failures: &'e mut Belt<StreamKey, A>,
+  early_priorities: &'e mut Belt<(StreamId, Priority), A>,
+  max_slot_index: &'e mut u32,
   streams_with_octets: &'e mut usize,
+  counted_streams: &'e mut usize,
   carried: &'e mut bool,
+  prio_signaled: &'e mut bool,
   stats: &'e mut Stats,
   stray_discards: &'e mut [(StreamId, u32); 8],
   stray_len: &'e mut usize,
   round_ended_count: &'e mut usize,
   round_needs_look: &'e mut bool,
+  round_oom: &'e mut bool,
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
@@ -802,6 +998,134 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     *self.head_fields = 0;
     *self.head_bytes = 0;
     *self.head_over_limit = false;
+    *self.head_saw_authority = false;
+    *self.head_saw_scheme = false;
+  }
+
+  /// Drops all stored early `PRIORITY_UPDATE` entries with ID `<= sid` and returns the one for
+  /// `sid` if present.
+  fn take_early_priority(&mut self, sid: StreamId) -> Option<Priority> {
+    let items = self.early_priorities.items();
+    let drop_count = items.partition_point(|&(id, _)| id <= sid);
+    if drop_count == 0 {
+      return None;
+    }
+    let found = drop_count
+      .checked_sub(1)
+      .and_then(|pos| items.get(pos))
+      .and_then(|&(id, prio)| (id == sid).then_some(prio));
+    self.early_priorities.drop_front(drop_count);
+    found
+  }
+
+  /// Inserts a server slot, reserves all per-stream structures upfront, binds `sid`, and notes it
+  /// for `core.attach` once `handle_bytes` returns. Sets `round_oom` on allocation failure.
+  fn insert_server_slot(&mut self, sid: StreamId, slot: Slot<A>) -> Option<StreamKey> {
+    let Ok(key) = self.streams.insert(slot) else {
+      *self.round_oom = true;
+      return None;
+    };
+    let slot_count = self.streams.len();
+    let sched_need = (key.index() as usize).saturating_add(1).max(slot_count);
+    let reserved = self
+      .scheduler
+      .reserve(sched_need)
+      .and_then(|()| self.owing.reserve(slot_count))
+      .and_then(|()| self.hungry.reserve(slot_count))
+      .and_then(|()| self.ended.reserve(slot_count))
+      .and_then(|()| self.round_discards.reserve(slot_count))
+      .and_then(|()| self.round_attaches.reserve(slot_count))
+      .and_then(|()| self.pending_failures.reserve(slot_count));
+    if reserved.is_err() {
+      let _ = self.streams.remove(key);
+      *self.round_oom = true;
+      return None;
+    }
+    self.streams.bind(key, sid);
+    let _ = self.round_attaches.push(key);
+    *self.max_slot_index = (*self.max_slot_index).max(key.index().saturating_add(1));
+    *self.counted_streams = self.counted_streams.saturating_add(1);
+    Some(key)
+  }
+
+  /// Creates an internal server slot that refuses `sid` with `REFUSED_STREAM`.
+  fn open_internal_refused(&mut self, sid: StreamId) {
+    self.stats.refused = self.stats.refused.saturating_add(1);
+    let slot = Slot {
+      head: SlotHead::None,
+      trailers: None,
+      queue: Queue::default(),
+      head_end: None,
+      length: BodyLength::Exact(0),
+      total_deadline: None,
+      wait_start: None,
+      response_head: Clock::new(None),
+      body: Clock::new(None),
+      write: Clock::new(None),
+      max_body: None,
+      recv_bytes: 0,
+      unread: 0,
+      arrived_since_growth: 0,
+      recv_window: self.options.stream_window(),
+      pending_credit: 0,
+      pending_discard: 0,
+      interim_count: 0,
+      pending_reset: Some(Reason::RefusedStream),
+      pending_priority: None,
+      req_priority: None,
+      pending_failure: None,
+      recv_state: RecvState::Failed,
+      send_state: SendState::Failed,
+      is_encoded: true,
+      is_answered: false,
+      urgency: Priority::DEFAULT.urgency(),
+      flags: FLAG_INTERNAL_SLOT | FLAG_RELEASED | FLAG_FAILED | FLAG_COUNTED_CONCURRENCY,
+    };
+    if let Some(key) = self.insert_server_slot(sid, slot) {
+      self.push_owing(key);
+    }
+  }
+
+  /// Creates an internal server slot that answers `sid` with `status` (`431`, `501`, or `400`),
+  /// `content-length: 0`, `END_STREAM`, and (when `!end_stream`) `RST_STREAM(NO_ERROR)` behind it.
+  fn open_internal_auto(&mut self, sid: StreamId, status: StatusCode, end_stream: bool) {
+    let slot = Slot {
+      head: SlotHead::Auto(status),
+      trailers: None,
+      queue: Queue::default(),
+      head_end: None,
+      length: BodyLength::Exact(0),
+      total_deadline: None,
+      wait_start: None,
+      response_head: Clock::new(None),
+      body: Clock::new(None),
+      write: Clock::new(None),
+      max_body: None,
+      recv_bytes: 0,
+      unread: 0,
+      arrived_since_growth: 0,
+      recv_window: self.options.stream_window(),
+      pending_credit: 0,
+      pending_discard: 0,
+      interim_count: 0,
+      pending_reset: (!end_stream).then_some(Reason::NoError),
+      pending_priority: None,
+      req_priority: None,
+      pending_failure: None,
+      recv_state: if end_stream {
+        RecvState::Ended
+      } else {
+        RecvState::Discard
+      },
+      send_state: SendState::Head,
+      is_encoded: true,
+      is_answered: false,
+      urgency: Priority::DEFAULT.urgency(),
+      flags: FLAG_INTERNAL_SLOT | FLAG_RELEASED | FLAG_END_ANNOUNCED | FLAG_COUNTED_CONCURRENCY,
+    };
+    if let Some(key) = self.insert_server_slot(sid, slot) {
+      self.push_owing(key);
+    }
   }
 
   fn queue_discard(&mut self, key: StreamKey, amount: u32) {
@@ -837,6 +1161,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     &mut self,
     key: StreamKey,
     kind: ErrorKind,
+    reset_reason: Reason,
     on: &mut F,
   ) {
     let mut emit = None;
@@ -844,11 +1169,16 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     let mut discard_amount = 0u32;
 
     if let Some(slot) = self.streams.get_mut(key) {
-      if slot.flag(FLAG_FAILED | FLAG_USER_RESET) || slot.is_complete() {
+      if slot.is_terminated() || slot.is_complete() {
         return;
       }
       slot.set_flag(FLAG_FAILED, true);
-      self.stats.failed = self.stats.failed.saturating_add(1);
+      slot.set_flag(FLAG_PENDING_100, false);
+      slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+      slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+      if !slot.flag(FLAG_INTERNAL_SLOT) {
+        self.stats.failed = self.stats.failed.saturating_add(1);
+      }
       if slot.is_encoded {
         *self.carried = true;
       }
@@ -871,18 +1201,18 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       discard_amount = u32::try_from(unread.saturating_add(pending_credit)).unwrap_or(u32::MAX);
 
       if slot.is_encoded {
-        slot.pending_reset = Some(Reason::Cancel);
+        slot.pending_reset = Some(reset_reason);
         need_owing = true;
       }
 
-      // Stream is encoded and failure is `End::Other`, so retry class is `Unknown`.
-      let class = if slot.is_encoded {
+      let class = if !self.is_client || slot.is_encoded {
         RetryClass::Unknown
       } else {
         RetryClass::Unprocessed
       };
       let fault = Fault::new(kind, class, None);
-      let head = slot.head.take();
+      let head = slot.head.take_request();
+      slot.head.clear();
       if !slot.flag(FLAG_RELEASED) {
         emit = Some(StreamFailure::new(key, fault, None, head));
       }
@@ -909,13 +1239,24 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         move_credit = slot.pending_credit;
         slot.pending_credit = 0;
       }
+      if slot.flag(FLAG_END_WITH_NO_ERROR) {
+        slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+        slot.pending_reset = None;
+      }
       if slot.flag(FLAG_CANCEL_ON_RECV_END) {
         slot.set_flag(FLAG_CANCEL_ON_RECV_END, false);
         slot.pending_reset = Some(Reason::Cancel);
         owe_cancel = true;
-      } else if slot.send_state == SendState::Ended {
+      } else if !slot.is_terminated()
+        && !slot.flag(FLAG_INTERNAL_SLOT)
+        && slot.send_state == SendState::Ended
+      {
         slot.stop_clocks();
         *self.carried = true;
+        if !self.is_client && slot.flag(FLAG_COUNTED_CONCURRENCY) {
+          slot.set_flag(FLAG_COUNTED_CONCURRENCY, false);
+          *self.counted_streams = self.counted_streams.saturating_sub(1);
+        }
         if !slot.flag(FLAG_COUNTED_ENDED) {
           slot.set_flag(FLAG_COUNTED_ENDED, true);
           *self.round_ended_count = self.round_ended_count.saturating_add(1);
@@ -932,32 +1273,44 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
   }
 
   fn on_item<F: FnMut(Inbound<'_, A>)>(&mut self, item: InboundItem<'_>, on: &mut F) {
+    if *self.round_oom {
+      return;
+    }
     match item {
       InboundItem::HeaderField(hf) => {
         if *self.head_stream != Some(hf.stream_id()) {
           self.reset_head_state();
           *self.head_stream = Some(hf.stream_id());
         }
-        let Some(key) = resolve_stream(self.streams, hf.stream_id(), hf.attached()) else {
-          return;
-        };
-        let skip = match self.streams.get_mut(key) {
-          Some(slot) => {
-            if slot.is_dead()
-              || slot.pending_reset.is_some()
-              || slot.recv_state == RecvState::Discard
-            {
-              true
-            } else {
-              if slot.recv_state == RecvState::Head {
-                slot.is_answered = true;
+        let existing = resolve_stream(self.streams, hf.stream_id(), hf.attached());
+        let is_new_server_req = !self.is_client && existing.is_none();
+
+        if let Some(key) = existing {
+          let skip = match self.streams.get_mut(key) {
+            Some(slot) => {
+              if slot.is_terminated()
+                || slot.flag(FLAG_INTERNAL_SLOT)
+                || slot.pending_reset.is_some()
+                || slot.recv_state == RecvState::Discard
+              {
+                true
+              } else {
+                if self.is_client && slot.recv_state == RecvState::Head {
+                  slot.is_answered = true;
+                }
+                false
               }
-              false
             }
+            None => true,
+          };
+          if skip {
+            return;
           }
-          None => true,
-        };
-        if skip || *self.head_over_limit {
+        } else if self.is_client {
+          return;
+        }
+
+        if *self.head_over_limit {
           return;
         }
         let field = hf.field();
@@ -969,18 +1322,199 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           *self.head_over_limit = true;
           return;
         }
-        feed_header_field(self.head_builder, field);
+        feed_header_field(
+          self.head_builder,
+          field,
+          is_new_server_req,
+          self.head_saw_authority,
+          self.head_saw_scheme,
+        );
+      }
+      InboundItem::HeadersTooLarge(htl) => {
+        self.reset_head_state();
+        if self.is_client {
+          return;
+        }
+        let sid = htl.stream_id();
+        let _ = self.take_early_priority(sid);
+        if *self.counted_streams >= (self.options.max_concurrent_streams() as usize) {
+          self.open_internal_refused(sid);
+        } else {
+          self.open_internal_auto(
+            sid,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            htl.end_stream(),
+          );
+        }
       }
       InboundItem::HeadersComplete(hc) => {
-        let key = resolve_stream(self.streams, hc.stream_id(), hc.attached());
         let over_limit = *self.head_over_limit;
+        if !self.is_client && !hc.is_trailers() {
+          let sid = hc.stream_id();
+          let early_prio = self.take_early_priority(sid);
+
+          // 1. Concurrency admission check before building or delivering the request.
+          if *self.counted_streams >= (self.options.max_concurrent_streams() as usize) {
+            self.reset_head_state();
+            self.open_internal_refused(sid);
+            return;
+          }
+
+          // 2. Engine head field / byte limits -> 431.
+          if over_limit {
+            self.reset_head_state();
+            self.open_internal_auto(
+              sid,
+              StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+              hc.end_stream(),
+            );
+            return;
+          }
+
+          // 3. Plain CONNECT carries no `:scheme`; supply the connection's scheme.
+          if !*self.head_saw_scheme && hc.meta().is_connect() {
+            let scheme_bytes: &[u8] = match self.server_scheme {
+              Scheme::Http => b"http",
+              Scheme::Https => b"https",
+              _ => b"https",
+            };
+            self.head_builder.scheme(scheme_bytes);
+          }
+
+          // 4. Validate built request head; refuse on OOM, 501 on long method, 400 otherwise.
+          let (expects_continue, prio, saw_prio_signal) = match self.head_builder.request() {
+            Ok(req_head) => {
+              let expects_continue = if hc.end_stream() {
+                false
+              } else {
+                let mut exp = Expectations::new();
+                for val in req_head.fields().get_all("expect") {
+                  exp.push(val);
+                }
+                exp.expects_continue()
+              };
+
+              let mut prio = Priority::DEFAULT;
+              let mut saw_signal = early_prio.is_some();
+              for val in req_head.fields().get_all("priority") {
+                if let Ok(ov) = PriorityOverride::parse(val) {
+                  prio = ov.apply_to(prio);
+                  saw_signal = true;
+                }
+              }
+              if let Some(frame_prio) = early_prio {
+                prio = frame_prio;
+              }
+              (expects_continue, prio, saw_signal)
+            }
+            Err(err) => {
+              let kind = err.kind();
+              self.reset_head_state();
+              match kind {
+                InvalidRequestKind::NoMemory => self.open_internal_refused(sid),
+                InvalidRequestKind::Method => {
+                  self.open_internal_auto(sid, StatusCode::NOT_IMPLEMENTED, hc.end_stream())
+                }
+                _ => self.open_internal_auto(sid, StatusCode::BAD_REQUEST, hc.end_stream()),
+              }
+              return;
+            }
+          };
+
+          if saw_prio_signal
+            && self.options.scheduling() == Scheduling::Auto
+            && !*self.prio_signaled
+          {
+            *self.prio_signaled = true;
+            self.scheduler.signal();
+          }
+
+          let mut flags = FLAG_COUNTED_CONCURRENCY;
+          if prio.incremental() {
+            flags |= FLAG_SHARES;
+          }
+          if hc.meta().method_head() {
+            flags |= FLAG_REQ_METHOD_HEAD;
+          }
+          if hc.meta().is_any_connect() {
+            flags |= FLAG_REQ_ANY_CONNECT;
+          }
+
+          let timeouts = self.options.timeouts();
+          let mut body_clock = Clock::new(timeouts.body());
+          let start_body_end = if hc.end_stream() {
+            None
+          } else {
+            body_clock.start(self.now);
+            body_clock.end()
+          };
+
+          let slot = Slot {
+            head: SlotHead::None,
+            trailers: None,
+            queue: Queue::default(),
+            head_end: None,
+            length: BodyLength::Unknown,
+            total_deadline: None,
+            wait_start: None,
+            response_head: Clock::new(None),
+            body: body_clock,
+            write: Clock::new(timeouts.write()),
+            max_body: self.options.limits().max_body_bytes(),
+            recv_bytes: 0,
+            unread: 0,
+            arrived_since_growth: 0,
+            recv_window: self.options.stream_window(),
+            pending_credit: 0,
+            pending_discard: 0,
+            interim_count: 0,
+            pending_reset: None,
+            pending_priority: None,
+            req_priority: None,
+            pending_failure: None,
+            recv_state: if hc.end_stream() {
+              RecvState::Ended
+            } else {
+              RecvState::Body
+            },
+            send_state: SendState::Head,
+            is_encoded: true,
+            is_answered: false,
+            urgency: prio.urgency(),
+            flags,
+          };
+
+          let Some(key) = self.insert_server_slot(sid, slot) else {
+            self.reset_head_state();
+            return;
+          };
+          let _ = self
+            .scheduler
+            .open(key.index(), sid, prio.urgency(), prio.incremental());
+          self.stats.opened = self.stats.opened.saturating_add(1);
+          self.clocks.note(start_body_end);
+
+          on(Inbound::Request(InboundRequest::new(
+            key,
+            hc.end_stream(),
+            expects_continue,
+            self.head_builder,
+          )));
+          self.reset_head_state();
+          return;
+        }
+
+        let key = resolve_stream(self.streams, hc.stream_id(), hc.attached());
         let Some(key) = key else {
           self.reset_head_state();
           return;
         };
         let is_dead_or_discard = match self.streams.get(key) {
           Some(slot) => {
-            slot.is_dead() || slot.pending_reset.is_some() || slot.recv_state == RecvState::Discard
+            slot.is_terminated()
+              || slot.flag(FLAG_INTERNAL_SLOT)
+              || slot.pending_reset.is_some()
+              || slot.recv_state == RecvState::Discard
           }
           None => true,
         };
@@ -988,10 +1522,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           if hc.meta().is_interim() {
             self.stats.interim_dropped = self.stats.interim_dropped.saturating_add(1);
           } else if hc.is_trailers() || hc.end_stream() {
-            let was_discard = self
-              .streams
-              .get(key)
-              .is_some_and(|slot| !slot.is_dead() && slot.recv_state == RecvState::Discard);
+            let was_discard = self.streams.get(key).is_some_and(|slot| {
+              !slot.is_terminated()
+                && !slot.flag(FLAG_INTERNAL_SLOT)
+                && slot.recv_state == RecvState::Discard
+            });
             if was_discard {
               self.on_recv_half_ended(key);
             } else {
@@ -1008,14 +1543,24 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
         if over_limit {
           self.reset_head_state();
-          self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), on);
+          let reset = if self.is_client {
+            Reason::Cancel
+          } else {
+            Reason::EnhanceYourCalm
+          };
+          self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), reset, on);
           return;
         }
 
         if hc.is_trailers() {
           if self.head_builder.fields().is_err() {
             self.reset_head_state();
-            self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), on);
+            let reset = if self.is_client {
+              Reason::Cancel
+            } else {
+              Reason::InternalError
+            };
+            self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), reset, on);
             return;
           }
           on(Inbound::Trailers(InboundTrailers::new(
@@ -1037,12 +1582,12 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           };
           if over_interim {
             self.reset_head_state();
-            self.fail_in_recv(key, ErrorKind::Protocol, on);
+            self.fail_in_recv(key, ErrorKind::Protocol, Reason::Cancel, on);
             return;
           }
           if self.head_builder.response().is_err() {
             self.reset_head_state();
-            self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), on);
+            self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), Reason::Cancel, on);
             return;
           }
           if hc.meta().status_code() == Some(100) {
@@ -1070,10 +1615,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           return;
         }
 
-        // Final response head (2xx..=5xx).
+        // Final response head (client only: 2xx..=5xx).
         if self.head_builder.response().is_err() {
           self.reset_head_state();
-          self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), on);
+          self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), Reason::Cancel, on);
           return;
         }
 
@@ -1085,7 +1630,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
         if let Some(slot) = self.streams.get_mut(key) {
           slot.response_head.stop();
-          slot.head = None;
+          slot.head.clear();
           req_head_method = slot.flag(FLAG_REQ_METHOD_HEAD);
           req_any_connect = slot.flag(FLAG_REQ_ANY_CONNECT);
           max_body = slot.max_body;
@@ -1132,7 +1677,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
             .ignores_content_length(req_head_method, req_any_connect)
           && cl > limit
         {
-          self.fail_in_recv(key, ErrorKind::Refused(Limit::Body), on);
+          self.fail_in_recv(key, ErrorKind::Refused(Limit::Body), Reason::Cancel, on);
           return;
         }
 
@@ -1163,17 +1708,22 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
         let drop_and_discard = match self.streams.get(key) {
           Some(slot) => {
-            slot.is_dead() || slot.pending_reset.is_some() || slot.recv_state == RecvState::Discard
+            slot.is_terminated()
+              || slot.flag(FLAG_INTERNAL_SLOT)
+              || slot.flag(FLAG_RELEASED)
+              || slot.pending_reset.is_some()
+              || slot.recv_state == RecvState::Discard
           }
           None => true,
         };
         if drop_and_discard {
           self.queue_discard(key, len_u32);
           if data.end_stream() {
-            let was_discard = self
-              .streams
-              .get(key)
-              .is_some_and(|slot| !slot.is_dead() && slot.recv_state == RecvState::Discard);
+            let was_discard = self.streams.get(key).is_some_and(|slot| {
+              !slot.is_terminated()
+                && !slot.flag(FLAG_INTERNAL_SLOT)
+                && slot.recv_state == RecvState::Discard
+            });
             if was_discard {
               self.on_recv_half_ended(key);
             } else {
@@ -1191,7 +1741,46 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         });
         if over_body {
           self.queue_discard(key, len_u32);
-          self.fail_in_recv(key, ErrorKind::Refused(Limit::Body), on);
+          if self.is_client {
+            self.fail_in_recv(key, ErrorKind::Refused(Limit::Body), Reason::Cancel, on);
+          } else {
+            let mut extra_discard = 0u32;
+            let mut emit_too_long = false;
+            let mut owe_no_error = false;
+            if let Some(slot) = self.streams.get_mut(key) {
+              slot.recv_state = RecvState::Discard;
+              slot.body.stop();
+              let unread = slot.unread;
+              let pending = u64::from(slot.pending_credit);
+              slot.unread = 0;
+              slot.pending_credit = 0;
+              self.stats.unread = self.stats.unread.saturating_sub(unread);
+              extra_discard = u32::try_from(unread.saturating_add(pending)).unwrap_or(u32::MAX);
+              if !slot.flag(FLAG_BODY_TOO_LONG) {
+                slot.set_flag(FLAG_BODY_TOO_LONG, true);
+                emit_too_long = true;
+              }
+              if !data.end_stream()
+                && slot.send_state == SendState::Ended
+                && !slot.is_terminated()
+                && slot.pending_reset.is_none()
+              {
+                slot.pending_reset = Some(Reason::NoError);
+                slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
+                owe_no_error = true;
+              }
+            }
+            self.queue_discard(key, extra_discard);
+            if owe_no_error {
+              self.push_owing(key);
+            }
+            if emit_too_long {
+              on(Inbound::BodyTooLong(key));
+            }
+            if data.end_stream() {
+              self.on_recv_half_ended(key);
+            }
+          }
           return;
         }
 
