@@ -2519,12 +2519,43 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     assert_eq!(eng.stats().open(), 1); // only stream 5 remains open
     assert_eq!(eng.queued(), 49);
 
-    // End stream 5 cleanly -> 0 streams open -> ALL 49 remaining go at once!
+    // End stream 5 cleanly -> 1 waiting retry goes (stream 7), keeping concurrency at 1.
     peer.send_response(StreamId::new(5).expect("s5"), "200", &[], b"", None);
     let r5 = peer.take_tx();
     eng.receive(t0, &r5, |_| {}).expect("r5");
     let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
-    assert_eq!(eng.stats().open(), 49);
+    assert_eq!(eng.stats().open(), 1);
+    assert_eq!(eng.queued(), 48);
+
+    // End stream 7 with REFUSED_STREAM -> 0 streams open and nothing released -> ALL 48 go!
+    peer.reset(StreamId::new(7).expect("s7"), H2Error::RefusedStream);
+    let r7 = peer.take_tx();
+    eng.receive(t0, &r7, |_| {}).expect("r7");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+    assert_eq!(eng.stats().open(), 48);
+    assert_eq!(eng.queued(), 0);
+  }
+
+  // Part C: idle connection (0 streams open) -> `after_refusal` requests open at once.
+  {
+    let mut eng = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("eng");
+    let mut peer = Peer::with_limits(Limits::for_server().with_max_concurrent_streams(100));
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    for i in 0..10 {
+      let _ = eng
+        .request(
+          t0,
+          get_head(&format!("https://a.example/idle-retry/{i}")),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default().with_after_refusal(true),
+        )
+        .expect("idle retry");
+    }
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+    assert_eq!(eng.stats().open(), 10);
     assert_eq!(eng.queued(), 0);
   }
 }
@@ -3094,14 +3125,29 @@ fn never_more_than_one_burst_ahead() {
     );
   }
 
-  // Half of the burst is taken and exposed: STILL no new DATA added.
+  // Half of the burst is taken and exposed: the queued `/extra` HEADERS frame may enter, while
+  // STILL no new DATA is added because `data_end > out.taken()`.
   let half = first_batch_len / 2;
   let before_half = eng.outbound().len();
   eng.taken(half).expect("half");
   exp += half as u64;
   eng.written(t0, exp, exp);
   eng.fill(t0);
-  assert_eq!(eng.outbound().len(), before_half - half);
+  let after_half = read_out(&eng);
+  let added = &after_half[before_half - half..];
+  assert!(added.len() >= FRAME_HEADER_LEN);
+  let hdr = decode_header(&added[..FRAME_HEADER_LEN]).expect("extra hdr");
+  assert_eq!(hdr.frame_type(), FrameType::Headers);
+  assert_eq!(hdr.stream_id(), StreamId::new(3).expect("s3"));
+  assert_eq!(FRAME_HEADER_LEN + hdr.length() as usize, added.len());
+
+  // Take another slice while `data_end > out.taken()`: 0 bytes added.
+  let step = 1_000usize;
+  eng.taken(step).expect("step");
+  exp += step as u64;
+  eng.written(t0, exp, exp);
+  eng.fill(t0);
+  assert_eq!(eng.outbound().len(), after_half.len() - step);
 
   // Take the rest, but do NOT expose yet: STILL no new DATA added!
   let rem = eng.outbound().len();
@@ -3561,7 +3607,20 @@ fn limits_of_an_answer() {
           vec![]
         };
         let payload = vec![b'X'; len];
-        peer.send_response(sid, "200", &hdrs, &payload, None);
+        if len <= 100 {
+          peer.send_response(sid, "200", &hdrs, &payload, None);
+        } else if announced {
+          // Leave the server's stream open so the client's `RST_STREAM(CANCEL)` is sent.
+          peer.send_response_head(sid, "200", &hdrs);
+        } else {
+          peer.send_response_head(sid, "200", &hdrs);
+          assert_eq!(
+            peer
+              .send_data_chunk(sid, &payload, false)
+              .expect("over-limit data"),
+            len
+          );
+        }
         let wire = peer.take_tx();
         let mut events = Vec::new();
         let mut recv_len = 0usize;
@@ -3971,15 +4030,17 @@ fn clocks() {
     // window still has ~190 KiB!
     let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
 
-    // At 20 s, open conn window by 1 octet -> still < 1,024!
+    // At 20 s, peer opens conn window by 1 octet -> still < 1,024!
+    peer.conn.grant_connection_window(1).expect("grant 1");
+    let wu = peer.take_tx();
     eng
-      .receive(
-        t0 + Duration::from_secs(20),
-        &raw_window_update(StreamId::ZERO, 1),
-        |_| {},
-      )
+      .receive(t0 + Duration::from_secs(20), &wu, |_| {})
       .expect("conn wu 1");
     let _ = flush_to_peer(&mut eng, &mut peer, t0 + Duration::from_secs(20), &mut exp);
+    assert_eq!(
+      peer.streams[&StreamId::new(1).expect("s1")].data.len(),
+      65_536
+    );
 
     let mut got = None;
     eng
