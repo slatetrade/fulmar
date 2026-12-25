@@ -22,6 +22,9 @@
   )
 )]
 
+/// Sans-I/O HTTP/1.1 connection engines without sockets, clocks, locks, or allocation.
+pub mod engine;
+
 /// Sans-I/O HTTP/1.1 protocol state machine re-exported from [`h1_proto`].
 pub use h1_proto as proto;
 
