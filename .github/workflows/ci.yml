@@ -382,6 +382,17 @@ jobs:
             || { echo "::error::the tree of fulmar-h1 was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::the engine of fulmar-h1 depends on" $found; exit 1; }
+      - name: fulmar-http with tokio alone does not depend on fulmar-reactor
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h1 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          if grep -qx fulmar-reactor <<<"$names"; then
+            echo "::error::fulmar-http with tokio alone depends on fulmar-reactor"
+            exit 1
+          fi
 
   test:
     strategy:

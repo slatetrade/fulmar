@@ -1,5 +1,29 @@
 # UNRELEASED
 
+## `fulmar-h1`, `fulmar-http` — WebSocket upgrade from an HTTP exchange
+
+An HTTP server can inspect an incoming request and either upgrade it in place to a WebSocket or
+answer it as an ordinary HTTP exchange on the same port and connection.
+
+### Added
+
+- **`Responder::into_websocket` and `UpgradeError::suggested_response`** behind the opt-in
+  `websocket` feature in `fulmar-h1` (returning `WebSocket<N::Runtime, ServerRole, NetStream<N::TcpStream>>`)
+  and `fulmar-http` (returning `WebSocket<N::Runtime, ServerRole, Upgraded<N>>`, re-exporting
+  `WebSocket`, `AcceptOptions`, and `ServerRole`). Validates offers with
+  `websocket_proto::handshake::h1::UpgradeOffer::from_head`, runs `ServerHandshake::adopt` /
+  `classify` / `validate_accept` / `encode_response` atomically inside the server engine's upgrade
+  critical section (emitting an owed `100 Continue` ahead of `101 Switching Protocols` in one
+  write), preserves early frames (including unopened TLS records) in the stream's receive window,
+  and hands back the responder on refusal with `426`/`400`/`500` suggestions without leaking
+  partial bytes or allocating on non-upgrade requests.
+- **Umbrella `reactor` forwarding:** `fulmar`'s `reactor` feature now forwards weakly to
+  `fulmar-h1?/websocket` and `fulmar-http?/websocket`, while `fulmar-http` with `tokio` alone
+  stays free of `fulmar-reactor`.
+- **`fulmar-http/examples/http-autobahn-server.rs`:** Autobahn echo server over `serve` and
+  `into_websocket` on `127.0.0.1:9003`, wired as the `fulmar-http` server agent in
+  `.github/workflows/autobahn.yml`.
+
 ## `fulmar-http` — unified HTTP server connection and `serve`
 
 `fulmar-http` now provides version-agnostic server types (`ServerConnection`, `Exchange`,
