@@ -2,6 +2,7 @@
 
 #[cfg(all(feature = "tokio", feature = "decompress"))]
 mod decode;
+mod redirect;
 mod retry;
 #[cfg(feature = "tokio")]
 mod sim;

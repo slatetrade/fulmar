@@ -571,3 +571,945 @@ fn each_limit_at_its_time() {
     srv.join().unwrap();
   }
 }
+
+#[test]
+fn both_clients_do_the_same() {
+  use crate::{ConnectInfo, Fields};
+  use fulmar_h1::{ClientOptions as H1ClientOptions, blocking::H1Connection};
+  use fulmar_net::blocking::NetStream;
+  use std::{
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    net::TcpStream,
+    sync::Mutex,
+  };
+
+  enum Step {
+    Answer { delay: Duration, bytes: Vec<u8> },
+    DropOnRead,
+  }
+
+  type RouteMap = Mutex<HashMap<Origin, VecDeque<Vec<Step>>>>;
+  type RecordedList = Arc<Mutex<Vec<(Origin, Vec<u8>)>>>;
+  type ThreadList = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
+
+  struct ScriptBlockingWire {
+    dials: Arc<AtomicUsize>,
+    dialed: Arc<Mutex<Vec<Origin>>>,
+    routes: RouteMap,
+    recorded: RecordedList,
+    threads: ThreadList,
+    h1_opts: H1ClientOptions,
+  }
+
+  impl ScriptBlockingWire {
+    fn new(options: &ClientOptions) -> Self {
+      Self {
+        dials: Arc::new(AtomicUsize::new(0)),
+        dialed: Arc::new(Mutex::new(Vec::new())),
+        routes: Mutex::new(HashMap::new()),
+        recorded: Arc::new(Mutex::new(Vec::new())),
+        threads: Arc::new(Mutex::new(Vec::new())),
+        h1_opts: H1ClientOptions::new()
+          .with_limits(*options.limits())
+          .with_timeouts(*options.timeouts()),
+      }
+    }
+
+    fn add_conn(&self, origin: &str, steps: Vec<Step>) {
+      let key = Origin::parse(origin).unwrap();
+      self
+        .routes
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .push_back(steps);
+    }
+
+    fn handles(&self) -> ThreadList {
+      Arc::clone(&self.threads)
+    }
+
+    fn recorded(&self) -> RecordedList {
+      Arc::clone(&self.recorded)
+    }
+
+    fn dials(&self) -> Arc<AtomicUsize> {
+      Arc::clone(&self.dials)
+    }
+
+    fn dialed(&self) -> Arc<Mutex<Vec<Origin>>> {
+      Arc::clone(&self.dialed)
+    }
+  }
+
+  fn read_http_request(sock: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      match sock.read(&mut tmp) {
+        Ok(0) | Err(_) => return None,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+      }
+    };
+    let head_bytes: Vec<u8> = buf.drain(..head_end).collect();
+    let head_str = String::from_utf8_lossy(&head_bytes).into_owned();
+
+    if head_str
+      .to_ascii_lowercase()
+      .contains("expect: 100-continue")
+      && (sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || sock.flush().is_err())
+    {
+      return None;
+    }
+
+    let is_chunked = head_str.lines().skip(1).any(|line| {
+      line.split_once(':').is_some_and(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+      })
+    });
+
+    let mut raw = head_bytes;
+    if is_chunked {
+      let mut cursor = 0usize;
+      loop {
+        let line_end = loop {
+          if let Some(pos) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+            break cursor + pos;
+          }
+          match sock.read(&mut tmp) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+          }
+        };
+        let size_str = std::str::from_utf8(&buf[cursor..line_end]).ok()?.trim();
+        let size_hex = size_str.split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        cursor = line_end + 2;
+        if size == 0 {
+          loop {
+            let tr_end = loop {
+              if let Some(pos) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                break cursor + pos;
+              }
+              match sock.read(&mut tmp) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            };
+            if tr_end == cursor {
+              cursor += 2;
+              break;
+            }
+            cursor = tr_end + 2;
+          }
+          break;
+        }
+        while buf.len() < cursor + size + 2 {
+          match sock.read(&mut tmp) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+          }
+        }
+        cursor += size + 2;
+      }
+      raw.extend(buf.drain(..cursor));
+      return Some(raw);
+    }
+
+    let content_len: usize = head_str
+      .lines()
+      .skip(1)
+      .find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+          .then(|| v.trim().parse().ok())
+          .flatten()
+      })
+      .unwrap_or(0);
+    while buf.len() < content_len {
+      match sock.read(&mut tmp) {
+        Ok(0) | Err(_) => return None,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+      }
+    }
+    raw.extend(buf.drain(..content_len));
+    Some(raw)
+  }
+
+  impl BlockingProtocol for ScriptBlockingWire {
+    type Exclusive = H1Connection<BlockingHome<Self>>;
+
+    fn connect(&self, to: &Origin, _until: Option<Instant>) -> Result<Self::Exclusive, Error> {
+      self.dials.fetch_add(1, Ordering::SeqCst);
+      self.dialed.lock().unwrap().push(to.clone());
+      let Some(steps) = self
+        .routes
+        .lock()
+        .unwrap()
+        .get_mut(to)
+        .and_then(VecDeque::pop_front)
+      else {
+        return Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let addr = listener.local_addr().unwrap();
+      let client = TcpStream::connect(addr).unwrap();
+      let (mut server, _) = listener.accept().unwrap();
+      client.set_nodelay(true).unwrap();
+      server.set_nodelay(true).unwrap();
+      server
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+      let origin = to.clone();
+      let recorded = Arc::clone(&self.recorded);
+      let handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        for step in steps {
+          match step {
+            Step::DropOnRead => {
+              let mut one = [0u8; 64];
+              let _ = server.read(&mut one);
+              return;
+            }
+            Step::Answer { delay, bytes } => {
+              let Some(raw) = read_http_request(&mut server, &mut buf) else {
+                return;
+              };
+              recorded.lock().unwrap().push((origin.clone(), raw));
+              if !delay.is_zero() {
+                thread::sleep(delay);
+              }
+              if server.write_all(&bytes).is_err() || server.flush().is_err() {
+                return;
+              }
+            }
+          }
+        }
+        // Keep the socket open until the client drops/closes it so pooled reuse sees no early EOF.
+        let mut drain = [0u8; 64];
+        while matches!(server.read(&mut drain), Ok(n) if n > 0) {}
+      });
+      self.threads.lock().unwrap().push(handle);
+
+      Ok(H1Connection::new(
+        NetStream::plain(client, ConnectInfo::new(None)),
+        &self.h1_opts,
+      ))
+    }
+  }
+
+  impl BlockingWire for ScriptBlockingWire {
+    fn exchange(
+      lease: BlockingLease<Self>,
+      request: Request<SendBody>,
+      total: Option<Instant>,
+    ) -> SendOutcome {
+      lease.connection.send_request(lease.home, request, total)
+    }
+  }
+
+  fn make_core(
+    wire: ScriptBlockingWire,
+    options: ClientOptions,
+  ) -> BlockingClientCore<ScriptBlockingWire> {
+    let (_, pool_limits, _, timeouts, config) = options.validate_and_split().unwrap();
+    let pool = BlockingPool::new(wire, pool_limits, &timeouts);
+    BlockingClientCore::new(pool, config)
+  }
+
+  fn join_all(handles: &ThreadList) {
+    let list: Vec<_> = handles.lock().unwrap().drain(..).collect();
+    for handle in list {
+      handle.join().unwrap();
+    }
+  }
+
+  fn plain_options() -> ClientOptions {
+    #[cfg(feature = "decompress")]
+    {
+      ClientOptions::new().with_decompress(false)
+    }
+    #[cfg(not(feature = "decompress"))]
+    {
+      ClientOptions::new()
+    }
+  }
+
+  fn ok_reply(body: &str) -> Vec<u8> {
+    format!(
+      "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+      body.len()
+    )
+    .into_bytes()
+  }
+
+  fn redir_reply(status: u16, location: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+      "HTTP/1.1 {status} Redirect\r\ncontent-length: {}\r\nlocation: ",
+      body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(location);
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+  }
+
+  fn ans(bytes: Vec<u8>) -> Step {
+    Step::Answer {
+      delay: Duration::ZERO,
+      bytes,
+    }
+  }
+
+  fn secret_options() -> ClientOptions {
+    let mut defaults = Fields::new();
+    defaults
+      .append("x-default-secret", "def-secret-999")
+      .unwrap();
+    defaults.mark_sensitive("x-default-secret").unwrap();
+    defaults.append("x-default-public", "def-pub-111").unwrap();
+    plain_options()
+      .with_redirects(10)
+      .with_default_fields(defaults)
+  }
+
+  fn req_with_secrets(uri: &str) -> Request {
+    let mut req = Request::get(uri)
+      .unwrap()
+      .with_field("authorization", "Bearer auth-secret-111")
+      .unwrap()
+      .with_field("cookie", "sid=cookie-secret-222")
+      .unwrap()
+      .with_field("proxy-authorization", "Basic cHJveHktc2VjcmV0LTMzMw==")
+      .unwrap()
+      .with_field("x-api-key", "api-secret-444")
+      .unwrap()
+      .with_field("x-trace", "trace-public-555")
+      .unwrap();
+    req
+      .head_mut()
+      .fields_mut()
+      .mark_sensitive("x-api-key")
+      .unwrap();
+    req
+  }
+
+  fn assert_secrets_present(raw: &[u8], label: &str) {
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    for needle in [
+      "authorization: bearer auth-secret-111\r\n",
+      "cookie: sid=cookie-secret-222\r\n",
+      "proxy-authorization: basic chjvehktc2vjcmv0ltmzmw==\r\n",
+      "x-api-key: api-secret-444\r\n",
+      "x-default-secret: def-secret-999\r\n",
+      "x-trace: trace-public-555\r\n",
+      "x-default-public: def-pub-111\r\n",
+    ] {
+      assert!(lower.contains(needle), "{label}: missing `{needle}`");
+    }
+  }
+
+  fn assert_secrets_absent(raw: &[u8], label: &str) {
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    for forbidden in [
+      "authorization",
+      "cookie",
+      "proxy-authorization",
+      "x-api-key",
+      "x-default-secret",
+      "auth-secret-111",
+      "cookie-secret-222",
+      "chjvehktc2vjcmv0ltmzmw==",
+      "api-secret-444",
+      "def-secret-999",
+    ] {
+      assert!(!lower.contains(forbidden), "{label}: leaked `{forbidden}`");
+    }
+    assert_eq!(
+      lower.matches("x-trace: trace-public-555\r\n").count(),
+      1,
+      "{label}: x-trace missing/duplicated"
+    );
+    assert_eq!(
+      lower.matches("x-default-public: def-pub-111\r\n").count(),
+      1,
+      "{label}: x-default-public missing/duplicated"
+    );
+  }
+
+  struct LocationCase {
+    loc: &'static str,
+    expected_uri: &'static str,
+    target_origin: &'static str,
+    expected_host: &'static str,
+    expected_target: &'static str,
+  }
+
+  // 1. Full `where_a_location_leads` table + invalid rows + two-hop resolution.
+  let base_url = "http://a/b/c/d;p?q";
+  let valid_cases = [
+    LocationCase {
+      loc: "g",
+      expected_uri: "http://a/b/c/g",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/g",
+    },
+    LocationCase {
+      loc: "./g",
+      expected_uri: "http://a/b/c/g",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/g",
+    },
+    LocationCase {
+      loc: "g/",
+      expected_uri: "http://a/b/c/g/",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/g/",
+    },
+    LocationCase {
+      loc: "/g",
+      expected_uri: "http://a/g",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/g",
+    },
+    LocationCase {
+      loc: "//g",
+      expected_uri: "http://g/",
+      target_origin: "http://g",
+      expected_host: "g",
+      expected_target: "/",
+    },
+    LocationCase {
+      loc: "?y",
+      expected_uri: "http://a/b/c/d;p?y",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/d;p?y",
+    },
+    LocationCase {
+      loc: "g?y",
+      expected_uri: "http://a/b/c/g?y",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/g?y",
+    },
+    LocationCase {
+      loc: "g?y#s",
+      expected_uri: "http://a/b/c/g?y",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/g?y",
+    },
+    LocationCase {
+      loc: "",
+      expected_uri: "http://a/b/c/d;p?q",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/c/d;p?q",
+    },
+    LocationCase {
+      loc: "../g",
+      expected_uri: "http://a/b/g",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/b/g",
+    },
+    LocationCase {
+      loc: "../../../g",
+      expected_uri: "http://a/g",
+      target_origin: "http://a",
+      expected_host: "a",
+      expected_target: "/g",
+    },
+    LocationCase {
+      loc: "https://b:8443/x%2Fy",
+      expected_uri: "https://b:8443/x%2Fy",
+      target_origin: "https://b:8443",
+      expected_host: "b:8443",
+      expected_target: "/x%2Fy",
+    },
+  ];
+
+  for case in &valid_cases {
+    let LocationCase {
+      loc,
+      expected_uri,
+      target_origin,
+      expected_host,
+      expected_target,
+    } = *case;
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    if target_origin == "http://a" {
+      wire.add_conn(
+        "http://a",
+        vec![
+          ans(redir_reply(302, loc.as_bytes(), b"")),
+          ans(ok_reply("ok")),
+        ],
+      );
+    } else {
+      wire.add_conn("http://a", vec![ans(redir_reply(302, loc.as_bytes(), b""))]);
+      wire.add_conn(target_origin, vec![ans(ok_reply("ok"))]);
+    }
+    let core = make_core(wire, opts);
+    let resp = core.send_request(Request::get(base_url).unwrap()).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "blocking location `{loc}`");
+    assert_eq!(resp.redirected_to(), Some(expected_uri), "location `{loc}`");
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"ok");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 2, "location `{loc}`");
+    assert_eq!(recs[1].0, Origin::parse(target_origin).unwrap());
+    let expected_wire = format!("GET {expected_target} HTTP/1.1\r\nhost: {expected_host}\r\n\r\n");
+    assert_eq!(
+      String::from_utf8(recs[1].1.clone()).unwrap(),
+      expected_wire,
+      "blocking wire mismatch for `{loc}`"
+    );
+  }
+
+  let invalid_replies: Vec<(&str, Vec<u8>)> = vec![
+    ("ftp", redir_reply(302, b"ftp://a/x", b"keep")),
+    (
+      "javascript",
+      redir_reply(302, b"javascript:alert(1)", b"keep"),
+    ),
+    ("userinfo", redir_reply(302, b"http://u:p@a/x", b"keep")),
+    ("high-raw", redir_reply(302, b"/caf\x80", b"keep")),
+    ("high-utf8", redir_reply(302, b"/caf\xc3\xa9", b"keep")),
+    (
+      "two-locs",
+      b"HTTP/1.1 302 Found\r\nlocation: /1\r\nlocation: /2\r\ncontent-length: 4\r\n\r\nkeep"
+        .to_vec(),
+    ),
+    (
+      "no-loc",
+      b"HTTP/1.1 302 Found\r\ncontent-length: 4\r\n\r\nkeep".to_vec(),
+    ),
+  ];
+  for (label, reply) in invalid_replies {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    let dials = wire.dials();
+    wire.add_conn("http://a", vec![ans(reply)]);
+    let core = make_core(wire, opts);
+    let resp = core.send_request(Request::get(base_url).unwrap()).unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND, "{label}");
+    assert_eq!(resp.redirected_to(), None, "{label}");
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"keep", "{label}");
+    assert_eq!(dials.load(Ordering::SeqCst), 1, "{label}");
+    drop(core);
+    join_all(&handles);
+  }
+
+  // Two-hop relative resolution.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![
+        ans(redir_reply(302, b"/x/y/z", b"")),
+        ans(redir_reply(302, b"w", b"")),
+        ans(ok_reply("two")),
+      ],
+    );
+    let core = make_core(wire, opts);
+    let resp = core.send_request(Request::get(base_url).unwrap()).unwrap();
+    assert_eq!(resp.redirected_to(), Some("http://a/x/y/w"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"two");
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 2. `no_secret_reaches_another_origin`: host, port-only, and scheme-only changes.
+  for &(label, origin_a, origin_b) in &[
+    ("host", "http://a:8080", "http://b:8080"),
+    ("port", "http://a:8080", "http://a:8081"),
+  ] {
+    let opts = secret_options();
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    let loc_b = format!("{origin_b}/h3");
+    let loc_a = format!("{origin_a}/h4");
+    wire.add_conn(
+      origin_a,
+      vec![
+        ans(redir_reply(302, b"/h2", b"")),
+        ans(redir_reply(302, loc_b.as_bytes(), b"")),
+        ans(ok_reply("done")),
+      ],
+    );
+    wire.add_conn(origin_b, vec![ans(redir_reply(302, loc_a.as_bytes(), b""))]);
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(req_with_secrets(&format!("{origin_a}/h1")))
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "blocking {label}");
+    assert_eq!(resp.redirected_to(), Some(loc_a.as_str()));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"done");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 4);
+    assert_secrets_present(&recs[0].1, &format!("blocking {label} A#1"));
+    assert_secrets_present(&recs[1].1, &format!("blocking {label} A#2"));
+    assert_secrets_absent(&recs[2].1, &format!("blocking {label} B"));
+    assert_secrets_absent(&recs[3].1, &format!("blocking {label} A#3"));
+  }
+
+  // Scheme-only origin change (http://a:8080 -> https://a:8080).
+  {
+    let opts = secret_options();
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a:8080",
+      vec![
+        ans(redir_reply(302, b"/h2", b"")),
+        ans(redir_reply(302, b"https://a:8080/h3", b"")),
+      ],
+    );
+    wire.add_conn("https://a:8080", vec![ans(ok_reply("tls-ok"))]);
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(req_with_secrets("http://a:8080/h1"))
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("https://a:8080/h3"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"tls-ok");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    assert_secrets_present(&recs[0].1, "blocking scheme A#1");
+    assert_secrets_present(&recs[1].1, "blocking scheme A#2");
+    assert_secrets_absent(&recs[2].1, "blocking scheme B");
+  }
+
+  // 3. `a_body_goes_again_or_not`: 307/308 known vs Reader stream, 303 with both, POST at 301.
+  for status in [307u16, 308u16] {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![
+        ans(redir_reply(status, b"/next", b"")),
+        ans(ok_reply("known-ok")),
+      ],
+    );
+    let core = make_core(wire, opts);
+    let req = Request::post("http://a/start")
+      .unwrap()
+      .with_field("content-type", "text/plain")
+      .unwrap()
+      .with_body("payload");
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"known-ok");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(
+      String::from_utf8(recs[1].1.clone()).unwrap(),
+      "POST /next HTTP/1.1\r\nhost: a\r\ncontent-length: 7\r\ncontent-type: text/plain\r\n\r\npayload"
+    );
+  }
+
+  for status in [307u16, 308u16] {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    let dials = wire.dials();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(status, b"/next", b"reader-stop"))],
+    );
+    let core = make_core(wire, opts);
+    let reader = Box::new(Cursor::new(b"streamed".to_vec()));
+    let req = Request::post("http://a/start")
+      .unwrap()
+      .map_body(|_| SendBody::Reader(reader, BodyLength::Exact(8)));
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status().code(), status);
+    assert_eq!(resp.redirected_to(), None);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"reader-stop");
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 303 with known body (+ expect-continue) and with Reader stream, and POST at 301.
+  for (status, use_reader) in [(303u16, false), (303u16, true), (301u16, false)] {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(status, b"/get", b"")), ans(ok_reply("got"))],
+    );
+    let core = make_core(wire, opts);
+    let resp = if use_reader {
+      let reader = Box::new(Cursor::new(b"streamed".to_vec()));
+      let req = Request::post("http://a/start")
+        .unwrap()
+        .with_field("content-type", "text/plain")
+        .unwrap()
+        .map_body(|_| SendBody::Reader(reader, BodyLength::Exact(8)));
+      core.send_request(req).unwrap()
+    } else {
+      let req = Request::post("http://a/start")
+        .unwrap()
+        .with_field("content-type", "text/plain")
+        .unwrap()
+        .with_expect_continue(true)
+        .with_body("payload");
+      core.send_request(req).unwrap()
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://a/get"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"got");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(
+      String::from_utf8(recs[1].1.clone()).unwrap(),
+      "GET /get HTTP/1.1\r\nhost: a\r\n\r\n"
+    );
+  }
+
+  // 4. `never_from_https_to_http`.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    let dialed = wire.dialed();
+    wire.add_conn(
+      "https://a",
+      vec![ans(redir_reply(302, b"http://a/plain", b"stay"))],
+    );
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(Request::get("https://a/start").unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.redirected_to(), None);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"stay");
+    assert_eq!(
+      *dialed.lock().unwrap(),
+      vec![Origin::parse("https://a").unwrap()]
+    );
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 5. `a_loop_ends` (most = 1 -> 2 requests, most = 10 -> 11 requests).
+  for most in [1u32, 10u32] {
+    let expected = (most as usize) + 1;
+    let opts = plain_options().with_redirects(most);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    let steps: Vec<Step> = (0..expected)
+      .map(|_| ans(redir_reply(302, b"/loop", b"loop")))
+      .collect();
+    wire.add_conn("http://a", steps);
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::get("http://a/loop").unwrap())
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TooManyRedirects);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    assert_eq!(
+      err.head().map(crate::ResponseHead::status),
+      Some(StatusCode::FOUND)
+    );
+    drop(core);
+    join_all(&handles);
+    assert_eq!(recorded.lock().unwrap().len(), expected);
+  }
+
+  // 6. `nothing_happens_by_itself`.
+  {
+    let opts = ClientOptions::new();
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(redir_reply(302, b"/next", b"raw"))]);
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(Request::get("http://a/start").unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.redirected_to(), None);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"raw");
+    drop(core);
+    join_all(&handles);
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+  }
+
+  // 7. `the_connection_is_used_again`: 200-byte 302 body drained and reused on 1 connection.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let dials = wire.dials();
+    let handles = wire.handles();
+    let body_200 = [b'r'; 200];
+    wire.add_conn(
+      "http://a",
+      vec![
+        ans(redir_reply(302, b"/final", &body_200)),
+        ans(ok_reply("reused")),
+      ],
+    );
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(Request::get("http://a/start").unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://a/final"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"reused");
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 8. `each_hop_has_its_retry`: stale idle connection on hop 2 retried cleanly.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let dials = wire.dials();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(303, b"http://b/final", b""))],
+    );
+    wire.add_conn("http://b", vec![ans(ok_reply("wb")), Step::DropOnRead]);
+    wire.add_conn("http://b", vec![ans(ok_reply("retried-hop2"))]);
+    let core = make_core(wire, opts);
+    let wb = core
+      .send_request(Request::get("http://b/warm").unwrap())
+      .unwrap();
+    assert_eq!(wb.into_body().collect(64).unwrap(), b"wb");
+
+    let resp = core
+      .send_request(Request::post("http://a/start").unwrap().with_body("x"))
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://b/final"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"retried-hop2");
+    assert_eq!(dials.load(Ordering::SeqCst), 3);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 9. `total_covers_the_chain`: 3rd server pushes elapsed time past total.
+  {
+    let total_limit = Duration::from_millis(300);
+    let opts = plain_options().with_redirects(5).with_timeouts(
+      Timeouts::client()
+        .with_response_head(Some(Duration::from_secs(5)))
+        .with_total(Some(total_limit)),
+    );
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://s1",
+      vec![Step::Answer {
+        delay: Duration::from_millis(80),
+        bytes: redir_reply(302, b"http://s2/2", b""),
+      }],
+    );
+    wire.add_conn(
+      "http://s2",
+      vec![Step::Answer {
+        delay: Duration::from_millis(80),
+        bytes: redir_reply(302, b"http://s3/3", b""),
+      }],
+    );
+    wire.add_conn(
+      "http://s3",
+      vec![Step::Answer {
+        delay: Duration::from_millis(600),
+        bytes: ok_reply("late"),
+      }],
+    );
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::get("http://s1/1").unwrap())
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 10. `redirected_to_says_where`: 0, 1, and 3 hops.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(ok_reply("zero"))]);
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(Request::get("http://a/0").unwrap())
+      .unwrap();
+    assert_eq!(resp.redirected_to(), None);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"zero");
+    drop(core);
+    join_all(&handles);
+  }
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![
+        ans(redir_reply(302, b"/h2", b"")),
+        ans(redir_reply(302, b"http://b:8080/h3", b"")),
+      ],
+    );
+    wire.add_conn(
+      "http://b:8080",
+      vec![
+        ans(redir_reply(302, b"/h4?k=v#frag", b"")),
+        ans(ok_reply("three")),
+      ],
+    );
+    let core = make_core(wire, opts);
+    let resp = core
+      .send_request(Request::get("http://a/h1").unwrap())
+      .unwrap();
+    assert_eq!(resp.redirected_to(), Some("http://b:8080/h4?k=v"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"three");
+    drop(core);
+    join_all(&handles);
+  }
+}

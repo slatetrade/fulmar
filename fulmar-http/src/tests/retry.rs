@@ -179,7 +179,9 @@ fn the_retry_table() {
 
 #[test]
 fn options_are_checked() {
-  // Default options are valid.
+  // Default options are valid, and redirects default to 0.
+  assert_eq!(ClientOptions::new().redirects(), 0);
+  assert_eq!(ClientOptions::new().with_redirects(5).redirects(), 5);
   assert!(ClientOptions::new().validate_and_split().is_ok());
 
   // Every zero timeout is refused by its option name.
