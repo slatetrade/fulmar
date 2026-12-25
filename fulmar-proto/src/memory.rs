@@ -27,6 +27,11 @@ pub(crate) fn splice<A: Allocator>(
   let len = text.len();
   let more = new.len().saturating_sub(range.len());
   reserve(text, more)?;
+  if range.start == len {
+    // Nothing stands there, and nothing behind it.
+    text.extend_from_slice(new);
+    return Ok(());
+  }
   text.resize(len.saturating_add(more), 0);
   let end = range.start.saturating_add(new.len());
   let behind = len.saturating_sub(range.end);

@@ -4,11 +4,10 @@ use crate::{
   Fields, Method, Origin, Scheme, StatusCode, Version,
   error::{InvalidFieldKind, InvalidRequest, InvalidRequestKind},
   fields::COOKIE,
-  memory::NoMemory,
+  memory::{NoMemory, reserve, splice},
   origin::endpoint,
 };
 use memspan::{ascii_str, skip_until};
-use packvec::Utf8BytesMutN;
 use std::{
   alloc::{Allocator, Global},
   fmt, mem,
@@ -21,8 +20,9 @@ use uri_proto::DefaultPort;
 /// The authority, the path and the query are kept byte for byte as they stood in the URI. Nothing
 /// is decoded, brought into a normal form or put in order, because clients sign them.
 ///
-/// They lie in one block of memory from `A`, one behind the other. To look at them costs nothing:
-/// where the path ends and the query begins is known from the start.
+/// They lie in one block of memory from `A`, as bytes. Where each part begins and ends is known from
+/// the start, and a call that gives one as a `str` looks once whether it is ASCII. That is a few
+/// instructions for a path of ordinary length.
 ///
 /// `Debug` prints the method, the version, the scheme and counts. `Clone` aborts if there is no
 /// memory, as that of a `Vec` does.
@@ -32,8 +32,9 @@ pub struct RequestHead<A: Allocator = Global> {
   version: Version,
   scheme: Scheme,
   has_protocol: bool,
-  /// The authority, the path with the query, and the protocol, one behind the other.
-  text: Utf8BytesMutN<0, A>,
+  /// The authority, the path with the query, and the protocol, one behind the other. Each of them
+  /// is UTF-8.
+  text: Vec<u8, A>,
   /// Where the path begins in `text`.
   path: usize,
   /// Where the query begins, with its `?`. Without a query it is the end of the path.
@@ -58,12 +59,11 @@ impl RequestHead {
     head.scheme = scheme;
     // One byte is for a slash that may be missing.
     let room = authority.len().saturating_add(path_and_query.len());
-    let reserved = head.text.try_reserve(room.saturating_add(1));
-    reserved.map_err(|_| NoMemory)?;
+    reserve(&mut head.text, room.saturating_add(1))?;
     head.set_authority(authority)?;
     head.set_path(path_and_query)?;
     if !path_and_query.starts_with('/') {
-      head.replace(head.path..head.path, "/")?;
+      splice(&mut head.text, head.path..head.path, b"/")?;
       head.query = head.query.saturating_add(1);
       head.end = head.end.saturating_add(1);
     }
@@ -79,7 +79,7 @@ impl<A: Allocator + Clone> RequestHead<A> {
       version,
       scheme: Scheme::Https,
       has_protocol: false,
-      text: Utf8BytesMutN::<0, _>::new_in(alloc.clone()),
+      text: Vec::new_in(alloc.clone()),
       path: 0,
       query: 0,
       end: 0,
@@ -154,15 +154,19 @@ impl<A: Allocator> RequestHead<A> {
     &mut self.fields
   }
 
-  /// A part of the text. The ends of the parts are ends of whole `str`s, so this never fails.
+  /// A part of the text. It is UTF-8, because only whole `str`s are written there, and nearly always
+  /// it is ASCII, which is found out sooner.
   fn part(&self, range: Range<usize>) -> &str {
-    self.text.as_str().get(range).unwrap_or_default()
+    let part = self.text.get(range).unwrap_or_default();
+    ascii_str(part)
+      .or_else(|| str::from_utf8(part).ok())
+      .unwrap_or_default()
   }
 
   // Each of the three puts a part into its place, whatever stands there and behind it already.
 
   fn set_authority(&mut self, authority: &str) -> Result<(), NoMemory> {
-    self.replace(0..self.path, authority)?;
+    splice(&mut self.text, 0..self.path, authority.as_bytes())?;
     let moved = |at: usize| at.saturating_sub(self.path).saturating_add(authority.len());
     (self.query, self.end) = (moved(self.query), moved(self.end));
     self.path = authority.len();
@@ -170,7 +174,7 @@ impl<A: Allocator> RequestHead<A> {
   }
 
   fn set_path(&mut self, path: &str) -> Result<(), NoMemory> {
-    self.replace(self.path..self.end, path)?;
+    splice(&mut self.text, self.path..self.end, path.as_bytes())?;
     self.end = self.path.saturating_add(path.len());
     let mark = skip_until(path.as_bytes(), b'?');
     self.query = mark.map_or(self.end, |at| self.path.saturating_add(at));
@@ -178,15 +182,10 @@ impl<A: Allocator> RequestHead<A> {
   }
 
   pub(crate) fn set_protocol(&mut self, protocol: &str) -> Result<(), NoMemory> {
-    self.replace(self.end..self.text.len(), protocol)?;
+    let old = self.end..self.text.len();
+    splice(&mut self.text, old, protocol.as_bytes())?;
     self.has_protocol = true;
     Ok(())
-  }
-
-  /// Nothing has changed after an error.
-  fn replace(&mut self, range: Range<usize>, part: &str) -> Result<(), NoMemory> {
-    let replaced = self.text.try_replace_range(range, part);
-    replaced.map_err(|_| NoMemory)
   }
 }
 
@@ -558,7 +557,7 @@ impl<A: Allocator> HeadBuilder<A> {
   ) {
     if self.request.text.capacity() == 0 {
       // Without memory for so much the part itself may still fit.
-      let _ = self.request.text.try_reserve(USUAL_TARGET);
+      let _ = self.request.text.try_reserve_exact(USUAL_TARGET);
     }
     // Nearly every part is ASCII, and that is found out sooner.
     let part = ascii_str(value).map_or_else(|| str::from_utf8(value), Ok);

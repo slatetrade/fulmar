@@ -417,9 +417,16 @@ fn letters_go_to_lower_case_wherever_they_stand() {
     for at in 0..17 {
       let mut name = *b"Ab-Cd_09z@[`{Zz\x80\xff";
       name[at] = byte;
-      let expected = name.to_ascii_lowercase();
-      lower_case(&mut name);
-      assert_eq!(name[..], expected[..], "{byte} at {at}");
+      for len in 0..=name.len() {
+        let mut text = b"Before".to_vec();
+        push_lower_case(&mut text, &name[..len]);
+        assert_eq!(text[..6], *b"Before");
+        assert_eq!(
+          text[6..],
+          name[..len].to_ascii_lowercase(),
+          "{byte} at {at}"
+        );
+      }
     }
   }
 }
