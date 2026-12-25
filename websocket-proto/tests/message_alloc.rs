@@ -849,14 +849,14 @@ fn distinct_arena_clones_free_every_block_back_to_its_own_arena() {
     inputs.push((frag, Message::text(&expected)));
   }
   inputs.push((
-    bin_frame(&vec![0x11u8; 300], true),
-    Message::binary(&vec![0x11u8; 300]),
+    bin_frame(&[0x11u8; 300], true),
+    Message::binary(&[0x11u8; 300]),
   ));
   {
-    let mut frag = bin_frame(&vec![0x22u8; 64], false);
-    frag.extend(cont_frame(&vec![0x33u8; 512], true));
+    let mut frag = bin_frame(&[0x22u8; 64], false);
+    frag.extend(cont_frame(&[0x33u8; 512], true));
     let mut expected = vec![0x22u8; 64];
-    expected.extend_from_slice(&vec![0x33u8; 512]);
+    expected.extend_from_slice(&[0x33u8; 512]);
     inputs.push((frag, Message::binary(&expected)));
   }
   inputs.push((text_frame("", true), Message::text("")));
