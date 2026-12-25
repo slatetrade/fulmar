@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `fulmar-h2` — pulled HTTP/2 server connection and driver
+
+### Added
+
+- **`ServerConnection<N>`, `Exchange`, `Responder`, and `BodyWriter`:** pull-driven HTTP/2 server
+  connection over `Owner<Server, N, Threads>` with `next_request`, `poll_next_request`,
+  `drive_with` (driving the connection behind in-place or `!Send` handlers), lock-free on-task
+  `ServerConnection::respond`, `shutdown`, `info`, and `stats`.
+- **Handler lifecycle and deferred request-body reading:** per-exchange `set_limit_for` and
+  `set_max_body` before first body poll, deferred `Begin` so `Expect: 100-continue` is sent only
+  when a handler starts reading an in-limit body, automatic `500` / `413` / `408` answers when a
+  responder is dropped unanswered, `peer_closed` cancellation notifications, `1xx` informational
+  responses via `Responder::inform`, `BodyRule::Omit` handling for `HEAD`/`204`/`304`, and
+  staged orderly close (`GOAWAY` flush -> `poll_shutdown` -> bounded 256 KiB `poll_discard` under
+  `linger` -> abort/drop).
+- **TLS feature forwarding:** weak `tls`, `tls-ring`, `tls-aws-lc-rs`, and `platform-roots`
+  feature forwarding to `fulmar-net?`.
+- **Conformance, interoperability, and test suite:** `examples/server.rs`, `ci/h2_client.go`,
+  `h2spec-driver` CI job in `.github/workflows/h2spec.yml`, `server` interop job in
+  `.github/workflows/h2-interop.yml`, and server unit, simulated, loopback (plain and TLS on
+  `tokio` and `smol`), hostile-peer, multi-worker, and `hyper`-client test suites.
+
 ## `fulmar-h2` — streamed request and response bodies and credit
 
 ### Added
