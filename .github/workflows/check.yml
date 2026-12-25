@@ -1,0 +1,63 @@
+name: Check
+
+# Compiles a branch, and runs none of its tests. A pull request waits for its
+# turn in the full CI, and a borrow that does not hold would cost it that turn.
+# This one answers in a few minutes, for any branch, and is started by hand:
+#
+#     gh workflow run check.yml -f ref=<branch>
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch or the commit to compile
+        required: true
+        type: string
+
+# Read the repository and nothing else. No job here writes through the token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+concurrency:
+  group: check-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check ${{ inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+      # `--keep-going` shows the errors of every crate, and not of the first alone.
+      - name: The workspace with every feature
+        run: cargo clippy --workspace --all-features --all-targets --keep-going -- -D warnings
+      # The tests under loom stand behind a cfg of their own.
+      - name: The tests under loom
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+        run: cargo check -p fulmar-proto -p fulmar-net --all-features --tests --release --keep-going
+      # Each fuzz crate is a workspace of its own, which the first step does not see.
+      - name: The fuzz targets
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          for manifest in */fuzz/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo check --manifest-path "$manifest" --keep-going || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
