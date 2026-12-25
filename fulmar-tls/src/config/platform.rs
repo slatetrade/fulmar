@@ -8,9 +8,16 @@ use rustls_native_certs::CertificateResult;
 use std::{env, sync::Arc};
 
 /// The configuration of a client that trusts the anchors of the system, and no
-/// others. **When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, what they name takes
-/// the place of the system's store,** on every system, as with OpenSSL, curl and
-/// Go. So whoever sets the environment of the process says whom it trusts.
+/// others.
+///
+/// **The environment can put others in their place,** on every operating system:
+/// those in the file `SSL_CERT_FILE` and in the directories of `SSL_CERT_DIR`. So
+/// whoever sets the environment of the process says whom it trusts.
+///
+/// - Once `SSL_CERT_FILE` is set, the store of the system is not read, even if the
+///   variable is empty or names no file.
+/// - The same holds once `SSL_CERT_DIR` names a directory. If it is set and empty,
+///   it changes nothing.
 ///
 /// All but the roots is as in
 /// [`default_client_config`](crate::default_client_config), which is the same with
@@ -29,6 +36,11 @@ use std::{env, sync::Arc};
 /// - [`NoRoots`](RecordIoError::NoRoots) when there is not one certificate that
 ///   can be an anchor.
 /// - [`Tls`](RecordIoError::Tls) as in `default_client_config`.
+///
+/// # Panics
+///
+/// On Windows, when the system cannot say what a certificate is good for, or
+/// whether it is valid now. The loader, `rustls-native-certs`, does not handle that.
 pub fn platform_client_config() -> Result<Arc<ClientConfig>, RecordIoError> {
   static CACHE: ConfigCache = ConfigCache::new();
   CACHE.get_or_try_init(|| {
@@ -62,7 +74,17 @@ struct Anchors {
 impl From<CertificateResult> for Anchors {
   fn from(loaded: CertificateResult) -> Self {
     let mut roots = RootCertStore::empty();
-    let (added, unparsable) = roots.add_parsable_certificates(loaded.certs);
+    let mut added = 0usize;
+    let mut unparsable = 0usize;
+    // `add_parsable_certificates` does the same, and writes each certificate that
+    // it leaves out into the log.
+    for certificate in loaded.certs {
+      let counter = match roots.add(certificate) {
+        Ok(()) => &mut added,
+        Err(_) => &mut unparsable,
+      };
+      *counter = counter.saturating_add(1);
+    }
     Self {
       roots,
       added,

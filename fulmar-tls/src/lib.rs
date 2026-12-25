@@ -62,6 +62,8 @@ mod error;
 )]
 mod wire;
 
+#[cfg(all(feature = "rustls", feature = "std"))]
+mod clock;
 #[cfg(all(feature = "std", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
 mod config;
 #[cfg(all(feature = "rustls", any(feature = "std", feature = "alloc")))]
@@ -93,6 +95,9 @@ pub mod harness;
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
 
+#[cfg(all(feature = "rustls", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "rustls", feature = "std"))))]
+pub use clock::SystemClock;
 #[cfg(all(
   feature = "platform-roots",
   feature = "std",
@@ -112,9 +117,7 @@ pub use config::platform::platform_client_config;
   docsrs,
   doc(cfg(all(feature = "std", any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))
 )]
-pub use config::{
-  SystemClock, default_client_config, default_quic_client_config, server_config_builder,
-};
+pub use config::{default_client_config, default_quic_client_config, server_config_builder};
 pub use error::{ConsumeOverrun, InvalidAlpn, RecordIoError, TlsPendingTooLarge, WindowShrunk};
 #[cfg(all(
   any(feature = "std", feature = "alloc"),

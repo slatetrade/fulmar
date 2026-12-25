@@ -46,7 +46,7 @@ fn every_refusal_has_a_text() {
     ),
     (
       RecordIoError::NoRoots,
-      "the system has no trust anchor that can be read",
+      "there is no trust anchor that can be read",
       "NoRoots",
     ),
   ];
