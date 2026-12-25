@@ -43,12 +43,18 @@ fn assert_levels_match_table(
   let write_active = output_waiting && write_clock_running && cur_write.is_some();
 
   let (exp_input_for, exp_wants_read, exp_state_deadline, exp_closing) = match snap {
-    TestStateSnapshot::Idle { first_request } => {
+    TestStateSnapshot::Idle {
+      first_request,
+      idle_running,
+    } => {
       let dl = if first_request {
         timeouts.request_head().is_some()
       } else {
-        timeouts.idle().is_some()
+        idle_running && timeouts.idle().is_some()
       };
+      if !first_request && !output_waiting {
+        assert!(idle_running, "idle clock must run once output is flushed");
+      }
       (InputFor::Head, !eof_noted, dl, None)
     }
     TestStateSnapshot::Head => (
@@ -3441,6 +3447,46 @@ fn the_write_clock_runs_in_every_state() {
     );
     assert_eq!(conn.closing(), Some(Close::Abort));
   }
+
+  // 4. Slow tail drain in Idle: write=30s, idle=75s; 1 byte every 20s for 200s keeps
+  //    the connection alive, and idle starts only once the last byte is out.
+  {
+    let slow_timeouts = Timeouts::server()
+      .with_write(Some(Duration::from_secs(30)))
+      .with_idle(Some(Duration::from_secs(75)));
+    let mut conn = ServerConnection::new(&Limits::server(), &slow_timeouts, t0);
+    let _ = conn
+      .handle(t0, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("head");
+    let n = conn
+      .respond(
+        t0,
+        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        &mut out,
+      )
+      .expect("respond");
+    assert_eq!(conn.input_for(), InputFor::Head);
+    let mut remaining = n;
+    let mut now = t0;
+    for _ in 0..10 {
+      now += Duration::from_secs(20);
+      assert_eq!(conn.handle_timeout(now), None);
+      remaining = remaining.saturating_sub(1);
+      conn.handle_sent(now, 1, remaining.max(1));
+      assert_eq!(conn.deadline(), Some(now + Duration::from_secs(30)));
+      assert_eq!(conn.closing(), None);
+    }
+    // 200 s elapsed while slowly flushing: still alive; now flush the last bytes.
+    conn.handle_sent(now, remaining.max(1), 0);
+    assert_eq!(conn.closing(), None);
+    assert_eq!(conn.deadline(), Some(now + Duration::from_secs(75)));
+    assert_eq!(conn.handle_timeout(now + Duration::from_secs(74)), None);
+    assert_eq!(
+      conn.handle_timeout(now + Duration::from_secs(75)),
+      Some(Phase::Idle)
+    );
+    assert_eq!(conn.closing(), Some(Close::Now));
+  }
 }
 
 #[test]
@@ -3675,6 +3721,100 @@ fn closing_now_or_staged() {
     assert_eq!(conn.deadline(), Some(t1 + linger));
 
     conn.handle_eof(t1, InputEnd::Clean);
+    assert_eq!(conn.closing(), Some(Close::Now));
+    assert_eq!(conn.deadline(), None);
+  }
+
+  // 3. begin_shutdown in Idle behind an exchange: Now -> Staged on offered bytes.
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    complete_get_exchange(&mut conn, t0);
+    conn.begin_shutdown(t0);
+    assert_eq!(conn.closing(), Some(Close::Now));
+    let t1 = t0 + Duration::from_secs(1);
+    let step = conn
+      .handle(t1, b"GET /late HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("bytes behind shutdown");
+    assert_eq!(step.consumed(), 0);
+    assert_eq!(conn.closing(), Some(Close::Staged));
+    assert_eq!(conn.deadline(), Some(t1 + linger));
+  }
+
+  // 4. idle deadline in Idle behind an exchange: Now -> Staged on offered bytes.
+  {
+    let idle = timeouts.idle().expect("idle");
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    complete_get_exchange(&mut conn, t0);
+    let t1 = t0 + idle;
+    assert_eq!(conn.handle_timeout(t1), Some(Phase::Idle));
+    assert_eq!(conn.closing(), Some(Close::Now));
+    let step = conn
+      .handle(t1, b"GET /late HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("bytes behind idle timeout");
+    assert_eq!(step.consumed(), 0);
+    assert_eq!(conn.closing(), Some(Close::Staged));
+    assert_eq!(conn.deadline(), Some(t1 + linger));
+  }
+
+  // 5. Drained body on a connection closing via shutdown (Settling -> Over(Now) -> Staged).
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let _ = conn
+      .handle(
+        t0,
+        b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
+      )
+      .expect("head");
+    let n = conn
+      .respond(
+        t0,
+        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        &mut out,
+      )
+      .expect("respond");
+    conn.handle_sent(t0, n, 0);
+    assert_eq!(conn.input_for(), InputFor::Drain);
+
+    conn.begin_shutdown(t0);
+    assert_eq!(conn.input_for(), InputFor::Drain);
+    let step = conn
+      .handle(t0, b"helloGET /pipelined HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("drain body");
+    assert_eq!(step.consumed(), 5);
+    assert_eq!(conn.closing(), Some(Close::Now));
+
+    // Offering the pipelined bytes behind the drained body switches Now -> Staged.
+    let t1 = t0 + Duration::from_secs(1);
+    let step = conn
+      .handle(t1, b"GET /pipelined HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("bytes behind drained closing body");
+    assert_eq!(step.consumed(), 0);
+    assert_eq!(conn.closing(), Some(Close::Staged));
+    assert_eq!(conn.deadline(), Some(t1 + linger));
+  }
+
+  // 6. Fresh connection (no exchange carried): begin_shutdown and request_head timeout stay Now.
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    conn.begin_shutdown(t0);
+    assert_eq!(conn.closing(), Some(Close::Now));
+    let step = conn
+      .handle(t0, b"GET /fresh HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("fresh shutdown ignores bytes");
+    assert_eq!(step.consumed(), 0);
+    assert_eq!(conn.closing(), Some(Close::Now));
+    assert_eq!(conn.deadline(), None);
+  }
+  {
+    let req_head = timeouts.request_head().expect("request_head");
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let t1 = t0 + req_head;
+    assert_eq!(conn.handle_timeout(t1), Some(Phase::RequestHead));
+    assert_eq!(conn.closing(), Some(Close::Now));
+    let step = conn
+      .handle(t1, b"GET /fresh HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("fresh timeout ignores bytes");
+    assert_eq!(step.consumed(), 0);
     assert_eq!(conn.closing(), Some(Close::Now));
     assert_eq!(conn.deadline(), None);
   }

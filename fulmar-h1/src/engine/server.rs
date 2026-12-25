@@ -777,14 +777,20 @@ impl ServerConnection {
     } else {
       self.output_waiting = false;
       self.write_started = None;
-      if matches!(self.state, State::Staged) && !self.owes_output() {
-        if self.eof.is_some() {
-          self.state = State::Over(OverClose::Now);
-          self.phase_started = None;
-          self.can_stage_from_now = false;
-        } else {
+      match self.state {
+        State::Idle if !self.first_request => {
           self.phase_started.get_or_insert(now);
         }
+        State::Staged if !self.owes_output() => {
+          if self.eof.is_some() {
+            self.state = State::Over(OverClose::Now);
+            self.phase_started = None;
+            self.can_stage_from_now = false;
+          } else {
+            self.phase_started.get_or_insert(now);
+          }
+        }
+        _ => {}
       }
     }
   }
@@ -839,7 +845,7 @@ impl ServerConnection {
       Phase::Idle => {
         self.state = State::Over(OverClose::Now);
         self.phase_started = None;
-        self.can_stage_from_now = false;
+        self.can_stage_from_now = !self.first_request;
         Some(Phase::Idle)
       }
       Phase::RequestHead => match self.state {
@@ -1357,18 +1363,20 @@ impl ServerConnection {
   /// If idle, closes immediately with [`Close::Now`]. If reading a request head
   /// or serving an exchange, lets the current request finish and closes behind
   /// its response without calling `h1-proto`'s `close()`.
-  pub fn begin_shutdown(&mut self, now: Instant) {
+  pub fn begin_shutdown(&mut self, _now: Instant) {
     self.shutdown = true;
     match self.state {
       State::Idle => {
         self.state = State::Over(OverClose::Now);
         self.phase_started = None;
-        self.can_stage_from_now = false;
+        self.can_stage_from_now = !self.first_request;
       }
-      State::Settling => {
-        self.enter_staged(now);
-      }
-      State::Head | State::Open | State::Staged | State::Over(_) | State::HandedOver => {}
+      State::Head
+      | State::Open
+      | State::Settling
+      | State::Staged
+      | State::Over(_)
+      | State::HandedOver => {}
     }
   }
 
@@ -1652,12 +1660,12 @@ impl ServerConnection {
     if matches!(self.state, State::Settling) {
       if self.shutdown || self.core.transport() != Transport::Live {
         self.state = State::Over(OverClose::Now);
-        self.can_stage_from_now = false;
+        self.can_stage_from_now = true;
       } else {
         self.state = State::Idle;
         self.first_request = false;
         self.drained_bytes = 0;
-        self.phase_started = Some(now);
+        self.phase_started = (!self.output_waiting).then_some(now);
       }
       return Step::none(total_consumed);
     }
@@ -1861,7 +1869,7 @@ impl ServerConnection {
         self.state = State::Idle;
         self.first_request = false;
         self.reader_waiting = false;
-        self.phase_started = Some(now);
+        self.phase_started = (!self.output_waiting).then_some(now);
       }
       RxState::Comes | RxState::Abandoned => {
         self.state = State::Settling;
@@ -1975,6 +1983,7 @@ fn write_half_head_timeout(date: &[u8; 29], out: &mut [u8]) -> Result<usize, Out
 pub(super) enum TestStateSnapshot {
   Idle {
     first_request: bool,
+    idle_running: bool,
   },
   Head,
   OpenBodyComes {
@@ -2001,6 +2010,7 @@ impl ServerConnection {
     let snap = match self.state {
       State::Idle => TestStateSnapshot::Idle {
         first_request: self.first_request,
+        idle_running: self.phase_started.is_some(),
       },
       State::Head => TestStateSnapshot::Head,
       State::Open => match self.rx {
