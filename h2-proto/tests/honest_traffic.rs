@@ -4,7 +4,8 @@
 //! either side, reads late, splits the bytes at random places in both
 //! directions, changes `SETTINGS`, raises single windows, and sends
 //! `PRIORITY_UPDATE` for idle streams. Each run has thresholds of its own for the
-//! credit that it gives back. Only the peer's concurrency limit holds the client back, and a
+//! credit that it gives back, and room for few events or many, and for few octets
+//! of its own or many. Only the peer's concurrency limit holds the client back, and a
 //! stream the server refuses is opened again, as an honest client does. At the
 //! end neither side has seen a `GOAWAY` or a connection error, every call
 //! nobody cancelled is complete on both sides, every concurrency place is free,
@@ -185,10 +186,14 @@ impl State {
 }
 
 /// `limits` for this shape, with thresholds from one octet to half a stream's
-/// window.
+/// window, and with queues that are often full.
 fn with_shape(limits: Limits, shape: Shape, rng: &mut Rng) -> Limits {
+  let events = [1, 8, 256][rng.below(3)];
+  let octets = [512, 4_096, 65_536][rng.below(3)];
   let mut threshold = || [1, 1_000, 16_384, 32_768][rng.below(4)];
   limits
+    .with_max_events(events)
+    .with_max_outbound_octets(octets)
     .with_max_concurrent_streams(shape.slots as u32)
     .with_max_header_list_size(HEADER_LIST)
     .with_stream_update_threshold(threshold())
@@ -335,8 +340,7 @@ fn take_output<Ro: Role>(
   moved
 }
 
-/// Feeds the client's inbox in random splits; stops when the client cannot
-/// take more until its own output drains.
+/// Feeds the client's inbox in random splits, and takes its events after each.
 fn feed_client(client: &mut Connection<Client>, st: &mut State, rng: &mut Rng) -> usize {
   let mut fed = 0usize;
   while !st.to_client.is_empty() {
@@ -344,15 +348,11 @@ fn feed_client(client: &mut Connection<Client>, st: &mut State, rng: &mut Rng) -
     let input = st.to_client[..n].to_vec();
     let used = match client.handle_bytes(&input, |item| on_client_item(st, item)) {
       Ok(used) => used,
-      Err(Error::WouldBlock) => 0,
       Err(e) => panic!("client handle_bytes: {e:?}"),
     };
     st.to_client.drain(..used);
     fed += used;
     client_events(client, st);
-    if used == 0 {
-      break;
-    }
   }
   fed
 }
@@ -364,15 +364,11 @@ fn feed_server(server: &mut Connection<Server>, st: &mut State, rng: &mut Rng) -
     let input = st.to_server[..n].to_vec();
     let used = match server.handle_bytes(&input, |item| on_server_item(st, item)) {
       Ok(used) => used,
-      Err(Error::WouldBlock) => 0,
       Err(e) => panic!("server handle_bytes: {e:?}"),
     };
     st.to_server.drain(..used);
     fed += used;
     server_events(server, st);
-    if used == 0 {
-      break;
-    }
   }
   fed
 }
@@ -734,7 +730,8 @@ fn run(
 fn run_heap(shape: Shape) {
   for seed in 0..shape.seeds {
     let mut rng = Rng::new(!seed);
-    let limits = with_shape(Limits::for_client(), shape, &mut rng);
+    let limits = Limits::for_client().with_max_local_streams(shape.slots as u32);
+    let limits = with_shape(limits, shape, &mut rng);
     let mut client = Connection::<Client>::new(limits);
     let limits = with_shape(Limits::for_server(), shape, &mut rng);
     let mut server = Connection::<Server>::new(limits);
