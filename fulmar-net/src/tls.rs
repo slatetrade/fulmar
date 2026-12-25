@@ -7,6 +7,8 @@ mod layer;
 mod testing;
 
 pub(crate) use layer::Layer;
+#[cfg(feature = "blocking")]
+pub(crate) use layer::Next as LayerNext;
 
 use crate::{stream::NetStream, timer::LazyTimer};
 use agnostic_lite::RuntimeLite;
@@ -164,15 +166,21 @@ impl ClientHandshake {
     })
   }
 
+  /// Builds the initial [`RecordIo`] and client hello flight for either async or blocking drivers.
+  pub(crate) fn start(self) -> Result<(RecordIo, Vec<u8>), Error> {
+    let mut hello = Vec::new();
+    let io = RecordIo::client(&self.config, self.name, Some(&self.offer), &mut hello);
+    let io = io.map_err(refused)?;
+    Ok((io, hello))
+  }
+
   /// `keeps_certificates`: whether the certificates of the server go into the stream's `ConnectInfo`.
   pub(crate) async fn run<T: TcpStream>(
     self,
     stream: NetStream<T>,
     keeps_certificates: bool,
   ) -> Result<NetStream<T>, Error> {
-    let mut hello = Vec::new();
-    let io = RecordIo::client(&self.config, self.name, Some(&self.offer), &mut hello);
-    let io = io.map_err(refused)?;
+    let (io, hello) = self.start()?;
     stream.secure(io, hello, keeps_certificates).await
   }
 }
