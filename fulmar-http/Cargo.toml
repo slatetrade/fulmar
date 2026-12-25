@@ -41,15 +41,15 @@ fulmar-trace.workspace = true
 http-semantics = { workspace = true, features = ["std"] }
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
+futures-util = { workspace = true, features = ["std", "io"] }
 
 [dev-dependencies]
 http-sim = { path = "../tests/http-sim" }
 fulmar-tls = { path = "../fulmar-tls" }
-futures-util = { workspace = true, features = ["std", "io"] }
 miniz_oxide = { workspace = true, features = ["std"] }
 proptest = "1"
 rcgen.workspace = true
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util", "signal"] }
 smol = "2"
 hyper = { version = "1", features = ["http1", "server"] }
 http-body-util = "0.1"
