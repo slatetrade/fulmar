@@ -1910,7 +1910,6 @@ fn handle_after_eof_never_stalls() {
   // Helper: after handle_eof, every handle call with the remaining slice must
   // return an event, a fault, or consume > 0 bytes (never Ok(Step { 0, None })).
   let drain_after_eof = |conn: &mut ClientConnection, mut buf: &[u8]| -> Result<bool, Fault> {
-    let mut saw_end = false;
     loop {
       let step = conn.handle(t0, buf)?;
       let consumed = step.consumed();
@@ -1924,11 +1923,9 @@ fn handle_after_eof_never_stalls() {
         conn.want_body(t0);
       }
       if matches!(ev, Some(ClientEvent::End)) {
-        saw_end = true;
-        break;
+        return Ok(true);
       }
     }
-    Ok(saw_end)
   };
 
   // 1. Waiting with empty buffer -> Fault(Closed).

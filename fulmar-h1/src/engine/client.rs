@@ -698,17 +698,23 @@ impl ClientConnection {
         None
       };
 
-      let (next_res, step_consumed) = {
+      let limit_result = {
         let mut items = self.core.handle(rest);
         if let Some(max) = limit_to_apply
           && let Err(err) = items.limit_body(max)
         {
-          drop(items);
+          Err(err)
+        } else {
+          let res = items.next();
+          let consumed = items.consumed();
+          Ok((res, consumed))
+        }
+      };
+      let (next_res, step_consumed) = match limit_result {
+        Ok(pair) => pair,
+        Err(err) => {
           return Err(self.fail(map_core_error(&err, false), FailureCause::Other));
         }
-        let res = items.next();
-        let consumed = items.consumed();
-        (res, consumed)
       };
 
       total_consumed = total_consumed.saturating_add(step_consumed);
@@ -1187,26 +1193,22 @@ impl ClientConnection {
       && self.core.transport() == Transport::Live;
 
     if reusable {
-      loop {
-        let tail = input.get(total_consumed..).unwrap_or_default();
-        let (tail_res, tail_consumed) = {
-          let mut items = self.core.handle(tail);
-          let res = items.next();
-          let consumed = items.consumed();
-          (res, consumed)
-        };
-        match tail_res {
-          Ok(None) => {
-            total_consumed = total_consumed.saturating_add(tail_consumed);
-            if self.core.transport() != Transport::Live || self.core.wants_read() {
-              reusable = false;
-            }
-            break;
-          }
-          Ok(Some(_)) | Err(_) => {
+      let tail = input.get(total_consumed..).unwrap_or_default();
+      let (tail_res, tail_consumed) = {
+        let mut items = self.core.handle(tail);
+        let res = items.next();
+        let consumed = items.consumed();
+        (res, consumed)
+      };
+      match tail_res {
+        Ok(None) => {
+          total_consumed = total_consumed.saturating_add(tail_consumed);
+          if self.core.transport() != Transport::Live || self.core.wants_read() {
             reusable = false;
-            break;
           }
+        }
+        Ok(Some(_)) | Err(_) => {
+          reusable = false;
         }
       }
     }
