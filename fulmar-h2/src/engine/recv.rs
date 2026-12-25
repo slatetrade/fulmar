@@ -19,8 +19,7 @@ use crate::{
     },
     streams::Streams,
     types::{
-      Fault, Inbound, InboundData, InboundResponse, InboundTrailers, InvalidHead, Stage, Stats,
-      StreamFailure,
+      Fault, Inbound, InboundData, InboundResponse, InboundTrailers, Stage, Stats, StreamFailure,
     },
   },
 };

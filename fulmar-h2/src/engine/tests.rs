@@ -11,8 +11,8 @@ use crate::{
   },
 };
 use fulmar_proto::{
-  BodyLength, Bytes, ErrorKind, Fields, HeadBuilder, Method, Phase, Request, RequestHead,
-  RetryClass, Timeouts, Version, Wait, pool::Lane,
+  BodyLength, Bytes, ErrorKind, Fields, HeadBuilder, Phase, Request, RequestHead, RetryClass,
+  Timeouts, Version, Wait, pool::Lane,
 };
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, FRAME_HEADER_LEN, H2Error, StreamId,
@@ -316,7 +316,7 @@ proptest! {
               FrameType::Continuation
             };
             let flags = if is_last {
-              Flags::END_HEADERS
+              Flags::from_bits(Flags::END_HEADERS)
             } else {
               Flags::EMPTY
             };
@@ -426,11 +426,11 @@ fn a_core_that_stops_short() {
               .iter()
               .map(|f| (f.name().to_string(), f.value().to_vec()))
               .collect();
-            out.interims.push((h.status().as_u16(), fs));
+            out.interims.push((h.status().code(), fs));
           }
           Inbound::Response(mut resp) => {
             let h = resp.head().expect("resp head");
-            out.status = Some(h.status().as_u16());
+            out.status = Some(h.status().code());
             out.headers = h
               .fields()
               .iter()
@@ -1349,7 +1349,7 @@ fn without_memory() {
       if !srv_bytes.is_empty() {
         let res = engine.receive(t0, &srv_bytes, |item| match item {
           Inbound::Response(mut r) => {
-            assert_eq!(r.head().expect("h").status().as_u16(), 200);
+            assert_eq!(r.head().expect("h").status().code(), 200);
             responded_keys.push(r.key());
           }
           Inbound::Data(d) => {

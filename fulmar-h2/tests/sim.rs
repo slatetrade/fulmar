@@ -1,4 +1,4 @@
-//! Simulated HTTP/2 network test (`the_simulated_network`, design §8.2).
+//! Simulated HTTP/2 network test (`the_simulated_network`).
 //!
 //! Runs the client `Engine` against `h2_proto::Connection<Server>` over a seeded virtual network
 //! with arbitrary cuts, pauses, stalls, late readers, priority updates, resets, trailers, and

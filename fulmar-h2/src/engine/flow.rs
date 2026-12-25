@@ -73,7 +73,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let piece = run.get(..n).unwrap_or_default();
       let at = self.out.end();
       if self.out.copy(piece).is_err() {
-        drop(tx);
         self.fail_no_memory();
         return DrainResult::NoMemory;
       }
@@ -190,12 +189,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
   }
 
   fn settle_one_owing(&mut self, key: StreamKey, now: Option<Instant>) -> OwingStep {
+    let id = self.streams.id(key);
     let Some(slot) = self.streams.get_mut(key) else {
       self.owing.drop_front(1);
       return OwingStep::Progress;
     };
 
-    let Some(id) = self.streams.id(key) else {
+    let Some(id) = id else {
       slot.pending_credit = 0;
       slot.pending_priority = None;
       slot.pending_reset = None;

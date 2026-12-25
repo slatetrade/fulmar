@@ -1480,7 +1480,7 @@ fn every_split_gives_the_same_items() {
           Inbound::Interim(mut r) => {
             let h = r.head().expect("h");
             snap.interims.push((
-              h.status().as_u16(),
+              h.status().code(),
               h.fields()
                 .iter()
                 .map(|f| (f.name().to_string(), f.value().to_vec()))
@@ -1489,7 +1489,7 @@ fn every_split_gives_the_same_items() {
           }
           Inbound::Response(mut r) => {
             let h = r.head().expect("h");
-            snap.status = Some(h.status().as_u16());
+            snap.status = Some(h.status().code());
             snap.headers = h
               .fields()
               .iter()
@@ -3622,7 +3622,7 @@ fn limits_of_an_answer() {
         let hdr = FrameHeader::new(
           hpack.len() as u32,
           FrameType::Headers,
-          Flags::END_HEADERS | Flags::END_STREAM,
+          Flags::from_bits(Flags::END_HEADERS | Flags::END_STREAM),
           sid,
         )
         .expect("hdr");
@@ -3720,7 +3720,7 @@ fn limits_of_an_answer() {
         Inbound::Failed(f) if f.key() == k1 => f1 = Some(f.fault().kind()),
         Inbound::Failed(f) if f.key() == k2 => f2 = Some(f.fault().kind()),
         Inbound::Response(mut r) if r.key() == k3 => {
-          r3 = Some(r.head().expect("h").status().as_u16());
+          r3 = Some(r.head().expect("h").status().code());
         }
         _ => {}
       })
@@ -3799,7 +3799,7 @@ fn limits_of_an_answer() {
         Inbound::Response(r) if r.key() == k16 => got16 = true,
         Inbound::Failed(f) if f.key() == k17 => fail17 = Some(f.fault().kind()),
         Inbound::Response(mut r) if r.key() == k100_final => {
-          assert_eq!(r.head().expect("h").status().as_u16(), 413);
+          assert_eq!(r.head().expect("h").status().code(), 413);
           got_413 = true;
         }
         Inbound::Failed(f) if f.key() == k100_final => fail_413 = true,
