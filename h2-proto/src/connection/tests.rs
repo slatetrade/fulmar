@@ -54,11 +54,17 @@ impl Captured {
         self.in_progress.clear();
         self.too_large.push(item);
       }
-      InboundItem::Data(d) => {
-        self
+      // The pieces of a body are joined as long as nothing of another one comes
+      // between them.
+      InboundItem::Data(d) => match self.data.last_mut() {
+        Some((sid, body, ended)) if *sid == d.stream_id() && !*ended => {
+          body.extend_from_slice(d.payload());
+          *ended = d.end_stream();
+        }
+        _ => self
           .data
-          .push((d.stream_id(), d.payload().to_vec(), d.end_stream()));
-      }
+          .push((d.stream_id(), d.payload().to_vec(), d.end_stream())),
+      },
       InboundItem::GoAway(ga) => {
         self.goaways.push((
           ga.last_stream_id(),
@@ -2323,16 +2329,16 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
   );
 
   // Feed across 512-byte reads so both rx_payload (split frames) and
-  // continuation (HEADERS + CONTINUATION) grow past 4 KiB. The continuation
-  // buffer shrinks back at once; rx_payload keeps its capacity while a stream
-  // is open, so the next split frame costs no allocation.
+  // continuation (HEADERS + CONTINUATION) grow past 4 KiB. Both shrink back at
+  // once, also while a stream is open.
   let mut cap = Captured::default();
   pump(&mut client, &mut server, 4096, 512, &mut cap).expect("c->s big headers");
   assert_eq!(cap.headers.len(), 1);
+  assert!(server.stream(sid).is_some());
   let kept = server.heap_rx_payload_capacity();
   assert!(
-    kept > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
-    "rx_payload shrank to {kept} while stream {sid:?} is open"
+    kept <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
+    "rx_payload stayed pinned at {kept}"
   );
   assert!(
     server.heap_continuation_capacity() <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
@@ -2349,26 +2355,9 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
   assert_eq!(
     server.heap_rx_payload_capacity(),
     kept,
-    "a DATA frame split over 24 reads must reuse the buffer"
+    "a DATA frame split over 24 reads does not touch the buffer"
   );
-  server.release_data(sid, 12_000).expect("release body");
-
-  // Once no stream is open, the next split frame shrinks the buffer.
-  server
-    .send_response(sid, &[(":status", "204")], true)
-    .expect("204");
-  pump(&mut server, &mut client, 4096, 4096, &mut cap).expect("s->c 204");
-  assert!(server.stream(sid).is_none());
-  let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
-  let pn = encode_ping(b"IDLEPING", false, &mut ping).expect("ping");
-  for byte in ping[..pn].chunks(1) {
-    server.handle_bytes(byte, |_| {}).expect("split PING");
-  }
-  assert!(
-    server.heap_rx_payload_capacity() <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
-    "rx_payload stayed pinned at {} with no stream open",
-    server.heap_rx_payload_capacity()
-  );
+  assert_eq!(cap.data, vec![(sid, big_body, true)]);
 }
 
 #[test]
@@ -4134,4 +4123,356 @@ fn check_state_at_every_octet<Ro: Role>(
       assert_eq!(conn.handle_bytes(&input[at..=at], |_| {}), Ok(1));
     }
   }
+}
+
+/// One `DATA` frame on `sid`, padded when `pad` says so.
+fn data_frame(sid: StreamId, payload: &[u8], pad: Option<u8>, end_stream: bool) -> Vec<u8> {
+  let padding = pad.map_or(0, |pad| 1 + usize::from(pad));
+  let len = (payload.len() + padding).to_be_bytes();
+  let flags = u8::from(end_stream) | if pad.is_some() { 0x08 } else { 0 };
+  let mut out = vec![len[len.len() - 3], len[len.len() - 2], len[len.len() - 1]];
+  out.extend_from_slice(&[0, flags]);
+  out.extend_from_slice(&sid.get().to_be_bytes());
+  out.extend(pad);
+  out.extend_from_slice(payload);
+  out.resize(out.len() + usize::from(pad.unwrap_or(0)), 0);
+  out
+}
+
+/// A server that has read the head of a POST on the returned stream, and has
+/// nothing to send. With `answered`, its own half of the stream has ended.
+fn server_with_upload(
+  limits: Limits,
+  content_length: Option<usize>,
+  answered: bool,
+) -> (Connection<Server>, StreamId) {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), limits, 4096);
+  let length = content_length.map(|n| std::format!("{n}"));
+  let mut head = POST_REQ.to_vec();
+  if let Some(length) = &length {
+    head.push(("content-length", length.as_str()));
+  }
+  let sid = client.send_request(&head.as_slice(), false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  if answered {
+    server
+      .send_response(sid, &[(":status", "204")], true)
+      .expect("204");
+  }
+  let _ = drain_tx(&mut server, usize::MAX);
+  while server.poll_event().is_some() {}
+  (server, sid)
+}
+
+/// What a frame has left behind.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+  body: Vec<u8>,
+  ended: bool,
+  stream: Option<StreamView>,
+  window: (i64, u64, u64),
+  streams: u32,
+  events: Vec<Event>,
+  wire: Vec<u8>,
+}
+
+/// Gives `input` to `server` in reads of `read` octets, and checks each piece:
+/// it lies in the input where it says, only the last one ends the stream, and
+/// only that one may be empty.
+fn take_in_reads(server: &mut Connection<Server>, input: &[u8], read: usize) -> Outcome {
+  let mut body = Vec::new();
+  let mut ended = false;
+  for input in input.chunks(read) {
+    let taken = server.handle_bytes(input, |item| {
+      let InboundItem::Data(data) = item else {
+        panic!("not DATA: {item:?}");
+      };
+      assert!(!ended, "a piece behind the end");
+      assert!(!data.payload().is_empty() || data.end_stream());
+      let place = &input[data.place()];
+      assert!(core::ptr::eq(place, data.payload()), "a copy");
+      body.extend_from_slice(place);
+      ended = data.end_stream();
+    });
+    assert_eq!(taken, Ok(input.len()));
+  }
+  let mut events = Vec::new();
+  while let Some(event) = server.poll_event() {
+    events.push(event);
+  }
+  Outcome {
+    body,
+    ended,
+    stream: server.stream(StreamId::new(1).expect("1")),
+    window: (
+      server.conn_recv_window_available(),
+      server.conn_recv_window_unconsumed(),
+      server.conn_recv_window_pending_update(),
+    ),
+    streams: server.active_peer_streams(),
+    events,
+    wire: drain_tx(server, usize::MAX),
+  }
+}
+
+#[test]
+fn a_frame_in_pieces_does_what_the_whole_frame_does() {
+  let payload: Vec<u8> = (0..700u16).map(|i| (i % 251) as u8).collect();
+  // The frame ends the stream or not, on a stream whose other half has ended or
+  // not, with a `Content-Length` that is right, too small, or not there. The
+  // window of the stream has room, or is full behind the frame.
+  let (pads, lens, reads) = if cfg!(miri) {
+    (&[None, Some(1)][..], &[0, 3][..], &[1, 11][..])
+  } else {
+    (
+      &[None, Some(0), Some(1), Some(255)][..],
+      &[0, 1, 700][..],
+      &[1, 2, 9, 10, 11, 300][..],
+    )
+  };
+  for &pad in pads {
+    for &len in lens {
+      let whole = len + pad.map_or(0, |pad| 1 + usize::from(pad));
+      for case in 0..16 {
+        let end_stream = case & 1 != 0;
+        let answered = case & 2 != 0;
+        let content_length = [None, Some(len), Some(len / 2), None][case >> 2];
+        let window = if case >> 2 == 3 { whole as u32 } else { 65_535 };
+        let connect = || {
+          let limits = Limits::for_server()
+            .with_initial_window_size(window)
+            .expect("window");
+          server_with_upload(limits, content_length, answered)
+        };
+        let (mut server, sid) = connect();
+        let frame = data_frame(sid, &payload[..len], pad, end_stream);
+        let want = take_in_reads(&mut server, &frame, frame.len());
+        if want.events.is_empty() {
+          assert_eq!(want.body, payload[..len]);
+          assert_eq!(want.ended, end_stream);
+        } else {
+          assert!(want.body.is_empty() && !want.ended);
+        }
+        for &read in reads {
+          let (mut server, _) = connect();
+          let got = take_in_reads(&mut server, &frame, read);
+          assert_eq!(got, want, "pad {pad:?} len {len} case {case} read {read}");
+        }
+      }
+    }
+  }
+}
+
+/// Takes the place of a callback where nothing may come.
+fn no_item(item: InboundItem<'_>) {
+  panic!("not expected: {item:?}");
+}
+
+#[test]
+fn a_frame_is_judged_by_its_header() {
+  let sid = StreamId::new(1).expect("1");
+  let idle = StreamId::new(9).expect("9");
+  let stream = |code| (None, Some(StreamErrorEvent::new(sid, code)));
+  let connection = |code| (Some(Error::Protocol(code)), None);
+  let of = |payload: usize, pad, end| data_frame(sid, &vec![b'j'; payload], pad, end);
+  // The frame, and behind how many of its octets the verdict stands.
+  for (name, frame, octets, (error, event)) in [
+    (
+      "more than Content-Length",
+      of(101, None, false),
+      9,
+      stream(H2Error::ProtocolError),
+    ),
+    (
+      "more than Content-Length, padded",
+      of(101, Some(3), false),
+      10,
+      stream(H2Error::ProtocolError),
+    ),
+    (
+      "less than Content-Length",
+      of(99, None, true),
+      9,
+      stream(H2Error::ProtocolError),
+    ),
+    (
+      "more than the stream's window",
+      of(201, None, false),
+      9,
+      stream(H2Error::FlowControlError),
+    ),
+    (
+      "more than the stream's window, padded",
+      of(100, Some(100), false),
+      9,
+      stream(H2Error::FlowControlError),
+    ),
+    (
+      "an idle stream",
+      data_frame(idle, b"idle", None, false),
+      9,
+      connection(H2Error::ProtocolError),
+    ),
+    (
+      "stream 0",
+      data_frame(StreamId::ZERO, b"zero", None, false),
+      9,
+      connection(H2Error::ProtocolError),
+    ),
+    (
+      "no room for the pad length",
+      vec![0, 0, 0, 0, 0x08, 0, 0, 0, 1],
+      9,
+      connection(H2Error::FrameSizeError),
+    ),
+    (
+      "all padding and more",
+      vec![0, 0, 5, 0, 0x08, 0, 0, 0, 1, 5, 0, 0, 0, 0],
+      10,
+      connection(H2Error::ProtocolError),
+    ),
+  ] {
+    let limits = Limits::for_server()
+      .with_initial_window_size(200)
+      .expect("window");
+    let (mut server, _) = server_with_upload(limits, Some(100), false);
+    let mut verdict = Ok(0);
+    for (i, octet) in frame[..octets].iter().enumerate() {
+      assert_eq!(verdict, Ok(usize::from(i > 0)), "{name}: octet {i}");
+      assert!(server.poll_event().is_none(), "{name}: octet {i}");
+      verdict = server.handle_bytes(&[*octet], no_item);
+    }
+    assert_eq!(verdict.err(), error, "{name}");
+    let Some(event) = event else {
+      assert!(server.is_closed());
+      continue;
+    };
+    assert_eq!(server.poll_event(), Some(Event::StreamError(event)));
+
+    // The rest is passed over, and the connection has all of its window again.
+    assert_eq!(
+      server.handle_bytes(&frame[octets..], no_item),
+      Ok(frame.len() - octets)
+    );
+    assert_eq!(server.inbound_state(), InboundState::Boundary);
+    server.flush_window_updates().expect("flush");
+    assert_eq!(server.conn_recv_window_unconsumed(), 0);
+    assert_eq!(
+      server.conn_recv_window_available(),
+      i64::from(crate::DEFAULT_CONNECTION_WINDOW_SIZE),
+      "{name}"
+    );
+  }
+}
+
+#[test]
+fn a_reset_between_two_pieces_passes_the_rest_over() {
+  let whole = i64::from(crate::DEFAULT_CONNECTION_WINDOW_SIZE);
+  for (pad, end_stream) in [
+    (None, false),
+    (None, true),
+    (Some(0), false),
+    (Some(7), true),
+  ] {
+    let (_, sid) = server_with_upload(Limits::for_server(), None, false);
+    let frame = data_frame(sid, b"twelve octet", pad, end_stream);
+    // Reset behind every octet, with what came before released or not.
+    for cut in (9..frame.len()).step_by(if cfg!(miri) { 5 } else { 1 }) {
+      for release in [false, true] {
+        let (mut server, _) = server_with_upload(Limits::for_server(), None, false);
+        let first = take_in_reads(&mut server, &frame[..cut], cut);
+        assert_eq!(server.inbound_state(), InboundState::InFrame);
+        let lent = first.body.len() as u32;
+        if release {
+          server.release_data(sid, lent).expect("release");
+        }
+        server.reset_stream(sid, H2Error::Cancel).expect("reset");
+        // Too late, and no harm.
+        server
+          .release_data(sid, lent)
+          .expect("a stream that was reset");
+
+        for octet in &frame[cut..] {
+          assert_eq!(server.handle_bytes(&[*octet], no_item), Ok(1));
+        }
+        assert_eq!(server.inbound_state(), InboundState::Boundary);
+        assert_eq!(server.active_peer_streams(), 0);
+        assert!(server.poll_event().is_none());
+        server.flush_window_updates().expect("flush");
+        assert_eq!(server.conn_recv_window_unconsumed(), 0);
+        assert_eq!(server.conn_recv_window_available(), whole, "cut {cut}");
+        // The peer may have sent more before it heard of the reset.
+        assert_eq!(
+          server.handle_bytes(&data_frame(sid, b"late", None, false), no_item),
+          Ok(13)
+        );
+        assert!(!server.is_closed());
+      }
+    }
+  }
+}
+
+#[test]
+fn a_piece_is_released_before_its_frame_has_ended() {
+  let limits = Limits::for_server()
+    .with_stream_update_threshold(1)
+    .with_connection_update_threshold(1);
+  let (mut server, sid) = server_with_upload(limits, None, false);
+  let frame = data_frame(sid, &[b'r'; 100], Some(50), false);
+  let window = i64::from(DEFAULT_INITIAL_WINDOW_SIZE);
+
+  let first = take_in_reads(&mut server, &frame[..50], 50);
+  assert_eq!(first.body.len(), 40);
+  let stream = first.stream.expect("open");
+  // The window has shrunk by the whole frame, and what is out is 40 octets.
+  assert_eq!(stream.recv_window_available(), window - 151);
+  assert_eq!(stream.recv_window_unconsumed(), 40);
+  assert!(matches!(
+    server.release_data(sid, 41),
+    Err(Error::InvalidState(_))
+  ));
+  server.release_data(sid, 30).expect("release");
+  server.discard_data(sid, 10).expect("discard");
+  let stream = server.stream(sid).expect("open");
+  assert_eq!(stream.recv_window_available(), window - 151 + 30);
+  assert_eq!(stream.recv_window_unconsumed(), 0);
+
+  // The padding comes back once, behind the frame.
+  let _ = drain_tx(&mut server, usize::MAX);
+  let rest = take_in_reads(&mut server, &frame[50..], 25);
+  assert_eq!(rest.body.len(), 60);
+  let frames = frame_headers(&rest.wire);
+  assert_eq!(frames.len(), 2, "one WINDOW_UPDATE for each window");
+  let stream = rest.stream.expect("open");
+  assert_eq!(stream.recv_window_available(), window - 151 + 30 + 51);
+  assert_eq!(stream.recv_window_unconsumed(), 60);
+}
+
+#[test]
+fn a_response_between_two_pieces_ends_the_stream_with_the_frame() {
+  let (mut server, sid) = server_with_upload(Limits::for_server(), Some(4), false);
+  let frame = data_frame(sid, b"last", Some(2), true);
+  let first = take_in_reads(&mut server, &frame[..12], 12);
+  assert_eq!((first.body.as_slice(), first.ended), (&b"la"[..], false));
+  server
+    .send_response(sid, &[(":status", "204")], true)
+    .expect("204");
+  assert_eq!(server.active_peer_streams(), 1, "the request has not ended");
+  let rest = take_in_reads(&mut server, &frame[12..], 2);
+  assert_eq!((rest.body.as_slice(), rest.ended), (&b"st"[..], true));
+  assert_eq!(rest.streams, 0);
+  assert!(rest.stream.is_none());
+  server.release_data(sid, 4).expect("unread at the end");
+  assert_eq!(server.conn_recv_window_unconsumed(), 0);
+}
+
+#[test]
+fn a_body_takes_no_room_in_the_connection() {
+  let (mut server, sid) = server_with_upload(Limits::for_server(), None, false);
+  assert_eq!(server.heap_rx_payload_capacity(), 0);
+  let frame = data_frame(sid, &[b'n'; 16_000], None, true);
+  let got = take_in_reads(&mut server, &frame, 7);
+  assert_eq!(got.body.len(), 16_000);
+  assert_eq!(server.heap_rx_payload_capacity(), 0);
 }

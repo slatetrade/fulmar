@@ -294,26 +294,29 @@ impl RecvWindow {
     self.pending_update
   }
 
-  /// Accounts for an inbound `DATA` frame's full wire payload length (including
-  /// `Pad Length` and `Padding`, RFC 9113 §6.9.1).
-  ///
-  /// Equivalent to [`RecvWindow::receive_data`] with `end_stream = false`:
-  /// rejects non-terminal frames (including zero-length `DATA` without
-  /// `END_STREAM`) while `available` is negative (RFC 9113 §6.9.2).
+  /// Charges the window for a frame that is there as a whole, and lends all of
+  /// it.
   #[cfg(any(test, feature = "test-no-panic"))]
   #[inline]
   pub const fn receive(&mut self, flow_controlled_len: u32) -> Result<(), FlowError> {
-    self.receive_data(flow_controlled_len, false)
+    if let Err(e) = self.charge(flow_controlled_len, false) {
+      return Err(e);
+    }
+    self.lend(flow_controlled_len);
+    Ok(())
   }
 
-  /// Accounts for an inbound `DATA` frame's full wire payload length, applying
-  /// the RFC 9113 §6.9.1 exception that permits a zero-length `DATA` frame
-  /// carrying `END_STREAM` even when `available` is zero or negative.
+  /// Takes the length of an inbound `DATA` frame out of the window, with its
+  /// `Pad Length` and `Padding` (RFC 9113 §6.9.1). That is done when the header
+  /// of the frame is there. Its octets follow through [`RecvWindow::lend`] and
+  /// [`RecvWindow::pass_over`].
   ///
   /// Returns [`FlowError::Underflow`] (`FLOW_CONTROL_ERROR`) without mutating
-  /// the window if `flow_controlled_len` exceeds `available`.
+  /// the window if `flow_controlled_len` exceeds `available`. That holds for an
+  /// empty frame while `available` is negative (RFC 9113 §6.9.2), but not for one
+  /// that carries `END_STREAM` (RFC 9113 §6.9.1).
   #[inline]
-  pub const fn receive_data(
+  pub const fn charge(
     &mut self,
     flow_controlled_len: u32,
     end_stream: bool,
@@ -326,12 +329,25 @@ impl RecvWindow {
       return Err(FlowError::Underflow);
     }
     self.available = self.available.saturating_sub(len);
-    self.unconsumed = self.unconsumed.saturating_add(flow_controlled_len as u64);
     Ok(())
   }
 
-  /// Marks `bytes` of previously received data (or discarded padding) as
-  /// consumed so they become eligible for `WINDOW_UPDATE` replenishment.
+  /// Notes `bytes` of a charged frame that the application was given, and has to
+  /// release.
+  #[inline]
+  pub const fn lend(&mut self, bytes: u32) {
+    self.unconsumed = self.unconsumed.saturating_add(bytes as u64);
+  }
+
+  /// Notes `bytes` of a charged frame that the application never sees, such as
+  /// its padding. They become eligible for `WINDOW_UPDATE` replenishment at once.
+  #[inline]
+  pub const fn pass_over(&mut self, bytes: u32) {
+    self.pending_update = self.pending_update.saturating_add(bytes as u64);
+  }
+
+  /// Marks `bytes` of previously received data as consumed so they become
+  /// eligible for `WINDOW_UPDATE` replenishment.
   #[inline]
   pub const fn release(&mut self, bytes: u32) -> Result<(), FlowError> {
     self.release_u64(bytes as u64)

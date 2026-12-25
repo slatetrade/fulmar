@@ -6,7 +6,7 @@
 //! only lengths, counts, flags, and identifiers, never raw header values,
 //! payloads, opaque ping bytes, or peer debug bytes.
 
-use core::fmt;
+use core::{fmt, ops::Range};
 
 use derive_more::{IsVariant, TryUnwrap};
 
@@ -547,11 +547,13 @@ impl HeadersTooLargeItem {
   }
 }
 
-/// Borrowed application `DATA` chunk delivered via [`InboundItem::Data`].
+/// A piece of a body, lent out of the input and delivered via
+/// [`InboundItem::Data`].
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct DataItem<'a> {
   stream_id: StreamId,
   payload: &'a [u8],
+  offset: usize,
   end_stream: bool,
 }
 
@@ -560,18 +562,25 @@ impl fmt::Debug for DataItem<'_> {
     f.debug_struct("DataItem")
       .field("stream_id", &self.stream_id)
       .field("payload_len", &self.payload.len())
+      .field("offset", &self.offset)
       .field("end_stream", &self.end_stream)
       .finish_non_exhaustive()
   }
 }
 
 impl<'a> DataItem<'a> {
-  /// Creates a `DATA` item.
+  /// Creates a `DATA` item whose `payload` lies at `offset` of the input.
   #[inline]
-  pub const fn new(stream_id: StreamId, payload: &'a [u8], end_stream: bool) -> Self {
+  pub const fn new(
+    stream_id: StreamId,
+    payload: &'a [u8],
+    offset: usize,
+    end_stream: bool,
+  ) -> Self {
     Self {
       stream_id,
       payload,
+      offset,
       end_stream,
     }
   }
@@ -582,13 +591,21 @@ impl<'a> DataItem<'a> {
     self.stream_id
   }
 
-  /// Returns the unpadded application payload bytes.
+  /// Returns the octets of the body, without padding.
   #[inline]
   pub const fn payload(&self) -> &'a [u8] {
     self.payload
   }
 
-  /// Returns `true` if `END_STREAM` was set on the `DATA` frame.
+  /// Returns where [`DataItem::payload`] lies in the input of the
+  /// `Connection::handle_bytes` call that delivers it. Who owns that input can
+  /// keep the octets where they are.
+  #[inline]
+  pub const fn place(&self) -> Range<usize> {
+    self.offset..self.offset.saturating_add(self.payload.len())
+  }
+
+  /// Returns `true` if the body ends behind these octets.
   #[inline]
   pub const fn end_stream(&self) -> bool {
     self.end_stream
@@ -683,9 +700,16 @@ pub enum InboundItem<'a> {
   /// `NO_ERROR` behind the answer. `DATA` and trailers that arrive before that
   /// come as those of any other request.
   HeadersTooLarge(HeadersTooLargeItem),
-  /// A validated unpadded `DATA` payload chunk. Call
-  /// `Connection::release_data(stream_id, payload.len())` once the application
-  /// has consumed the bytes to replenish flow-control windows.
+  /// Octets of a body, as they arrive: what this input holds of the payload of a
+  /// `DATA` frame. A frame that arrives in several reads is delivered in several
+  /// pieces, and each lies in the input of its own call.
+  ///
+  /// `end_stream` comes with the last octet of the frame, padding included. If the
+  /// payload ended in an earlier call, an empty piece carries it.
+  ///
+  /// Call `Connection::release_data(stream_id, payload.len())` once the
+  /// application has consumed the bytes to replenish flow-control windows, also
+  /// before the rest of the frame is there.
   Data(DataItem<'a>),
   /// A peer `GOAWAY` frame carrying its borrowed debug payload.
   GoAway(GoAwayItem<'a>),
