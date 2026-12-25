@@ -33,10 +33,14 @@ fulmar-trace.workspace = true
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
+slab = "0.4"
 socket2 = { version = "0.6", features = ["all"] }
 fulmar-tls = { version = "0.0.0", path = "../fulmar-tls", default-features = false, features = [
   "std",
 ], optional = true }
+
+[target.'cfg(fulmar_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
 
 [dev-dependencies]
 proptest = "1"
