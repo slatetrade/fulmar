@@ -267,10 +267,10 @@ cfg_heap! {
       self.slab.iter_mut().map(|(_, (id, s))| (*id, s))
     }
 
-    /// Returns the number of streams currently stored.
+    /// Returns `true` when no stream is stored.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
-      self.slab.len()
+    pub(crate) fn is_empty(&self) -> bool {
+      self.slab.is_empty()
     }
 
     /// Removes every entry satisfying `predicate` in a single O(N) pass,
@@ -317,8 +317,8 @@ cfg_heap! {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-      self.slab.is_empty()
+    fn len(&self) -> usize {
+      self.slab.len()
     }
   }
 }

@@ -1023,7 +1023,7 @@ impl<Ro: Role> Connection<Ro> {
     }
     let draining = matches!(self.core.shutdown, ShutdownState::DrainingPhase2 { .. })
       || self.core.peer_goaway_last_id.is_some();
-    draining && self.core.streams.len() == 0 && self.core.tx.is_empty()
+    draining && self.core.streams.is_empty() && self.core.tx.is_empty()
   }
 
   /// Notifies the connection that the underlying transport reached EOF.
@@ -1468,7 +1468,7 @@ impl<Ro: Role> Connection<Ro> {
           self.rx_payload.prefix(payload_len),
           &mut on_item,
         );
-        self.rx_payload.clear(self.core.streams.len() > 0);
+        self.rx_payload.clear(!self.core.streams.is_empty());
         res?;
       }
     }
