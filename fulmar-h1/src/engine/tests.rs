@@ -63,9 +63,10 @@ enum RecordedEvent {
   End,
 }
 
-fn record_view(
-  view: ResponseView<'_>,
-) -> (u16, Version, Vec<u8>, BodyLength, Vec<(String, Vec<u8>)>) {
+type RecordedHeaders = Vec<(String, Vec<u8>)>;
+type RecordedHead = (u16, Version, Vec<u8>, BodyLength, RecordedHeaders);
+
+fn record_view(view: ResponseView<'_>) -> RecordedHead {
   let headers = view
     .fields()
     .map(|(k, v)| (k.to_owned(), v.to_vec()))
@@ -1910,7 +1911,6 @@ fn handle_after_eof_never_stalls() {
   // Helper: after handle_eof, every handle call with the remaining slice must
   // return an event, a fault, or consume > 0 bytes (never Ok(Step { 0, None })).
   let drain_after_eof = |conn: &mut ClientConnection, mut buf: &[u8]| -> Result<bool, Fault> {
-    let mut saw_end = false;
     loop {
       let step = conn.handle(t0, buf)?;
       let consumed = step.consumed();
@@ -1924,11 +1924,9 @@ fn handle_after_eof_never_stalls() {
         conn.want_body(t0);
       }
       if matches!(ev, Some(ClientEvent::End)) {
-        saw_end = true;
-        break;
+        return Ok(true);
       }
     }
-    Ok(saw_end)
   };
 
   // 1. Waiting with empty buffer -> Fault(Closed).
@@ -2205,16 +2203,12 @@ fn build_chunked_with_non_payload(target_non_payload: usize) -> Vec<u8> {
       chunk_overhead
     };
     let digits = chunk_overhead - 4;
-    for _ in 0..(digits - 1) {
-      body.push(b'0');
-    }
+    body.extend(std::iter::repeat_n(b'0', digits - 1));
     body.extend_from_slice(b"1\r\na\r\n");
     rem -= chunk_overhead;
   }
   // Remaining 0..=9 bytes go as leading zeros on the final `0\r\n\r\n`.
-  for _ in 0..rem {
-    body.push(b'0');
-  }
+  body.extend(std::iter::repeat_n(b'0', rem));
   body.extend_from_slice(b"0\r\n\r\n");
   body
 }

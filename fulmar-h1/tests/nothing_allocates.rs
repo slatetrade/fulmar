@@ -25,9 +25,11 @@ fn drain_to_end(conn: &mut ClientConnection, now: Instant, wire: &[u8], eof: Opt
     let ev = step.into_event();
     rest = &rest[consumed..];
     match ev {
-      Some(ClientEvent::Interim(view)) => for _ in view.fields() {},
+      Some(ClientEvent::Interim(view)) => {
+        let _ = view.fields().count();
+      }
       Some(ClientEvent::Response(view)) => {
-        for _ in view.fields() {}
+        let _ = view.fields().count();
         conn.want_body(now);
       }
       Some(ClientEvent::Data(_)) | Some(ClientEvent::Trailer(_)) => {}
@@ -145,7 +147,7 @@ fn nothing_allocates() {
   let (blocks, ()) = allocations(|| {
     let mut conn = ClientConnection::new(&limits, &timeouts);
     let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    for i in 0..100 {
+    for i in 0usize..100 {
       let start = RequestStart::new(
         "POST",
         Target::Origin {
@@ -157,7 +159,7 @@ fn nothing_allocates() {
       .with_expect_continue(true);
       let n = conn.send_request(t0, start, &mut out).unwrap();
       conn.handle_sent(t0, n, 0, true);
-      if i % 2 == 0 {
+      if i.is_multiple_of(2) {
         let step = conn.handle(t0, b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         assert!(step.into_event().is_none());
       } else {
