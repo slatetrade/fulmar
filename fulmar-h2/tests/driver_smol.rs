@@ -69,3 +69,29 @@ fn server_against_hypers_client_tls() {
     true,
   ));
 }
+
+#[test]
+fn an_echo() {
+  smol::block_on(common::run_an_echo_loopback::<SmolNet, _>(SmolSpawner));
+}
+
+#[cfg(feature = "websocket")]
+#[test]
+fn a_host_of_its_own() {
+  smol::block_on(common::run_a_host_of_its_own_loopback::<SmolNet, _>(
+    SmolSpawner,
+  ));
+}
+
+#[cfg(feature = "websocket")]
+#[test]
+fn websocket_both_roles() {
+  smol::block_on(common::run_websocket_both_roles_loopback::<SmolNet, _>(
+    SmolSpawner,
+  ));
+}
+
+#[test]
+fn against_hyper_tunnels() {
+  smol::block_on(common::run_against_hyper_tunnels::<SmolNet, _>(SmolSpawner));
+}

@@ -7,7 +7,7 @@ mod loom;
 use crate::ClientConnection;
 #[cfg(not(fulmar_loom))]
 use crate::{
-  BodyWriter, Exchange, Responder,
+  BodyWriter, Exchange, Responder, Switch, Tunnel, UpgradeError,
   driver::{client::Command, server::ServerCommand},
 };
 use fulmar_net::SharedConnection;
@@ -22,6 +22,10 @@ fn assert_unpin<T: Unpin>() {}
 fn assert_clone<T: Clone>() {}
 fn assert_debug<T: fmt::Debug>() {}
 fn assert_shared<T: Shared + SharedConnection>() {}
+#[cfg(not(fulmar_loom))]
+fn assert_duplex<T: fulmar_net::Duplex + Unpin + Send + 'static + fmt::Debug>() {}
+#[cfg(not(fulmar_loom))]
+fn assert_error<T: std::error::Error + Send + fmt::Debug + fmt::Display>() {}
 #[cfg(all(any(feature = "tokio", feature = "smol"), not(fulmar_loom)))]
 fn assert_driver<N: agnostic_net::Net>()
 where
@@ -52,6 +56,10 @@ fn the_types() {
     assert_debug::<Responder>();
     assert_send::<BodyWriter>();
     assert_debug::<BodyWriter>();
+    assert_duplex::<Tunnel>();
+    assert_send::<Switch>();
+    assert_debug::<Switch>();
+    assert_error::<UpgradeError>();
     assert!(
       std::mem::size_of::<Command<Threads>>() <= 32,
       "Command<Threads> is {} bytes, expected <= 32",
@@ -2678,4 +2686,65 @@ mod tokio_unit {
       }
     }
   }
+}
+
+#[cfg(not(fulmar_loom))]
+#[test]
+fn outbound_cell_batches_pushes() {
+  use crate::driver::tunnel::{OUTBOUND_CAP, OUTBOUND_NOTIFY_AT, OutboundCell};
+  use std::task::{Context, Poll, Waker};
+
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // 1,000 writes of 10 octets and one flush: exactly one push.
+  let cell = OutboundCell::<Threads>::new();
+  let mut pushes = 0usize;
+  for _ in 0..1_000 {
+    let (poll, tell) = cell.poll_write(&mut cx, &[0x42; 10]);
+    assert!(matches!(poll, Poll::Ready(Ok(10))));
+    if tell {
+      pushes += 1;
+    }
+  }
+  assert_eq!(
+    pushes, 0,
+    "10,000 octets below 16 KiB must not push before flush"
+  );
+  let (flush_poll, tell) = cell.poll_flush();
+  assert!(matches!(flush_poll, Poll::Ready(Ok(()))));
+  if tell {
+    pushes += 1;
+  }
+  assert_eq!(pushes, 1, "flush must produce exactly one push");
+  let (flush_poll2, tell2) = cell.poll_flush();
+  assert!(matches!(flush_poll2, Poll::Ready(Ok(()))));
+  assert!(!tell2, "second flush before take must not push again");
+  let taken = cell.take(true).expect("take");
+  assert_eq!(taken.data.len(), 10_000);
+  assert!(!taken.ended);
+
+  // Without flush: notifies at exactly 16,384 octets.
+  let cell2 = OutboundCell::<Threads>::new();
+  let (p1, t1) = cell2.poll_write(&mut cx, &vec![0x11; OUTBOUND_NOTIFY_AT - 1]);
+  assert!(matches!(p1, Poll::Ready(Ok(n)) if n == OUTBOUND_NOTIFY_AT - 1));
+  assert!(!t1, "16,383 octets must not push");
+  let (p2, t2) = cell2.poll_write(&mut cx, &[0x11]);
+  assert!(matches!(p2, Poll::Ready(Ok(1))));
+  assert!(t2, "16,384th octet must push");
+  let taken2 = cell2.take(true).expect("take 16 KiB");
+  assert_eq!(taken2.data.len(), OUTBOUND_NOTIFY_AT);
+
+  // 64 KiB cap: 65,537th octet returns Pending and notifies once; room opens after take.
+  let cell3 = OutboundCell::<Threads>::new();
+  let (pf, tf) = cell3.poll_write(&mut cx, &vec![0x22; OUTBOUND_CAP]);
+  assert!(matches!(pf, Poll::Ready(Ok(n)) if n == OUTBOUND_CAP));
+  assert!(tf);
+  let (pw, tw) = cell3.poll_write(&mut cx, &[0x33]);
+  assert!(pw.is_pending());
+  assert!(!tw, "already told owner");
+  let taken3 = cell3.take(true).expect("take full");
+  assert_eq!(taken3.data.len(), OUTBOUND_CAP);
+  assert!(taken3.waker.is_some());
+  let (pa, _) = cell3.poll_write(&mut cx, &[0x33]);
+  assert!(matches!(pa, Poll::Ready(Ok(1))));
 }
