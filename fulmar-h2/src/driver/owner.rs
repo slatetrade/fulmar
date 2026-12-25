@@ -7,7 +7,7 @@
 
 use crate::{
   driver::body::{Collect, ReleaseKind},
-  engine::{Engine, Inbound, Role, Stage, Stats, StreamKey},
+  engine::{Engine, Fault, Inbound, Role, Stage, Stats, StreamKey},
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, Progress};
@@ -68,6 +68,7 @@ pub(crate) struct Told {
   pub(crate) state: Change,
   pub(crate) reported: Change,
   pub(crate) waker: Option<Waker>,
+  pub(crate) refuse: Option<Fault>,
 }
 
 impl Told {
@@ -76,6 +77,7 @@ impl Told {
       state: Change::Open,
       reported: Change::Open,
       waker: None,
+      refuse: None,
     }
   }
 }
@@ -1179,6 +1181,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
     self.finished = true;
     let panicking = std::thread::panicking();
+
+    // Publish any client refusal reason (such as a peer GOAWAY error code) before closing the
+    // inbox so late pushes and drained Open commands preserve ErrorKind and code().
+    if Ro::IS_CLIENT
+      && !panicking
+      && let Some(reason) = self.engine.refuse_reason
+    {
+      self.hub.change.with(|told| {
+        told.refuse.get_or_insert(reason);
+      });
+    }
 
     // 1. Close the inboxes so no new push succeeds, and collect any commands still waiting.
     let rest = self.hub.inbox.close();
