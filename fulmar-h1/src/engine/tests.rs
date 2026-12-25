@@ -63,9 +63,10 @@ enum RecordedEvent {
   End,
 }
 
-fn record_view(
-  view: ResponseView<'_>,
-) -> (u16, Version, Vec<u8>, BodyLength, Vec<(String, Vec<u8>)>) {
+type RecordedHeaders = Vec<(String, Vec<u8>)>;
+type RecordedHead = (u16, Version, Vec<u8>, BodyLength, RecordedHeaders);
+
+fn record_view(view: ResponseView<'_>) -> RecordedHead {
   let headers = view
     .fields()
     .map(|(k, v)| (k.to_owned(), v.to_vec()))
@@ -2202,16 +2203,12 @@ fn build_chunked_with_non_payload(target_non_payload: usize) -> Vec<u8> {
       chunk_overhead
     };
     let digits = chunk_overhead - 4;
-    for _ in 0..(digits - 1) {
-      body.push(b'0');
-    }
+    body.extend(std::iter::repeat_n(b'0', digits - 1));
     body.extend_from_slice(b"1\r\na\r\n");
     rem -= chunk_overhead;
   }
   // Remaining 0..=9 bytes go as leading zeros on the final `0\r\n\r\n`.
-  for _ in 0..rem {
-    body.push(b'0');
-  }
+  body.extend(std::iter::repeat_n(b'0', rem));
   body.extend_from_slice(b"0\r\n\r\n");
   body
 }
