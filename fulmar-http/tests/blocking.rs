@@ -1969,11 +1969,7 @@ mod tls_helpers {
       }
 
       match event {
-        RxEvent::NeedInput(_) => {
-          if rx.fill_from(&mut socket).is_err() {
-            return;
-          }
-        }
+        RxEvent::NeedInput(_) if rx.fill_from(&mut socket).is_err() => return,
         RxEvent::PeerClosed => {
           let _ = io.send_close_notify(&mut out);
           let _ = socket.write_all(&out);

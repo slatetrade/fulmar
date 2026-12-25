@@ -206,7 +206,7 @@ pub(crate) fn handle_engine_step(
             ),
           }
         }
-        Some(_) | None => HandleOutcome::NeedMore { consumed },
+        None => HandleOutcome::NeedMore { consumed },
       }
     }
   }

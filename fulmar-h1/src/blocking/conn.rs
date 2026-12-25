@@ -809,24 +809,18 @@ impl<H: Parking<H1Connection<H>>> Conn<H> {
     // Refuse async channels or stream sources inside `SendBody::Known`.
     let parsed_body = match send_body {
       SendBody::Known(body) => match body.into_parts() {
-        BodyParts::Known { data, trailers } => Ok(ParsedBody::Known { data, trailers }),
+        BodyParts::Known { data, trailers } => ParsedBody::Known { data, trailers },
         other => {
           let rebuilt = Body::from_source(other.into_source());
-          Err(Request::from_parts(head, SendBody::Known(rebuilt), options))
+          let req = Request::from_parts(head, SendBody::Known(rebuilt), options);
+          self.park();
+          return Err((
+            Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed),
+            Some(Box::new(req)),
+          ));
         }
       },
-      SendBody::Reader(reader, length) => Ok(ParsedBody::Reader { reader, length }),
-    };
-
-    let parsed_body = match parsed_body {
-      Ok(parsed) => parsed,
-      Err(req) => {
-        self.park();
-        return Err((
-          Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed),
-          Some(Box::new(req)),
-        ));
-      }
+      SendBody::Reader(reader, length) => ParsedBody::Reader { reader, length },
     };
 
     // Bytes already in the receive window came before this request.
