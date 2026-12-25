@@ -37,6 +37,11 @@ extern crate std;
 mod macros;
 
 /// Storage-backend alias for outbound DATA payload bytes (tier-selected).
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
 pub mod backend;
 
 /// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
@@ -61,16 +66,36 @@ pub use hpack::{DecodeStatus, HeaderField, HpackError, HuffmanMode, IndexingPoli
 pub mod headers;
 pub use headers::Headers;
 
+// `continuation`, `validate`, `flow` and `stream` serve `connection`, which a
+// build without a heap does not have: most of them has no caller there. They are
+// compiled and tested in that build all the same.
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub(crate) mod continuation;
 
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub(crate) mod validate;
 pub use validate::{ValidatedMeta, ValidationError};
 
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub(crate) mod flow;
 pub use flow::MAX_WINDOW_SIZE;
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic", test))]
 pub(crate) mod stream_store;
 
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub(crate) mod stream;
 pub use stream::{ClosedReason, StreamState};
 
@@ -90,13 +115,14 @@ pub use event::{
   StreamGoAwayEvent, Transmit, WindowUpdateEvent,
 };
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
 pub mod connection;
-pub use connection::{
-  BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client, Connection,
-  Role, Server, StreamSlot, StreamView,
-};
 cfg_heap! {
-  pub use connection::HeapConnection;
+  pub use connection::{Client, Connection, Role, Server, StreamView};
 }
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
