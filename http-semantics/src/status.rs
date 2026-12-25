@@ -9,7 +9,11 @@
 //! and it stays because `h1-proto` produces it and RFC 9110 §15 has no
 //! equivalent code.
 //!
-//! This type was `h1-proto`'s `SuggestedStatus`, named for what a failed parse
+//! [`reason_phrase`] is that catalogue, for a code that an application or a peer
+//! has chosen. It has the phrases that three other RFCs add as well, because a
+//! status line wants one table and not four.
+//!
+//! [`Status`] was `h1-proto`'s `SuggestedStatus`, named for what a failed parse
 //! suggests. That name could not hold [`Status::Ok`] or [`Status::PartialContent`]
 //! without reading as a category error, and RFC 9110 §13.2.2's algorithm produces
 //! both — which is why the move renamed it. `h1-proto` re-exports it under the
@@ -103,6 +107,70 @@ impl Status {
   }
 }
 
+/// The reason phrase of a status code, or `""` for a code that has none.
+///
+/// The phrases are those of RFC 9110 §15, 428, 429, 431 and 511 from RFC 6585,
+/// 103 from RFC 8297, and 425 from RFC 8470. 306 and 418 have none, because
+/// RFC 9110 §15 lists both as unused.
+///
+/// A phrase says nothing that the code does not. RFC 9112 §4 lets a server leave
+/// it out, and HTTP/2 and HTTP/3 have no place for it.
+pub const fn reason_phrase(code: u16) -> &'static str {
+  match code {
+    100 => "Continue",
+    101 => "Switching Protocols",
+    103 => "Early Hints",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    203 => "Non-Authoritative Information",
+    204 => "No Content",
+    205 => "Reset Content",
+    206 => "Partial Content",
+    300 => "Multiple Choices",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    305 => "Use Proxy",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    402 => "Payment Required",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    406 => "Not Acceptable",
+    407 => "Proxy Authentication Required",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    412 => "Precondition Failed",
+    413 => "Content Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    416 => "Range Not Satisfiable",
+    417 => "Expectation Failed",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Content",
+    425 => "Too Early",
+    426 => "Upgrade Required",
+    428 => "Precondition Required",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+    511 => "Network Authentication Required",
+    _ => "",
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -126,6 +194,91 @@ mod tests {
       (Status::VersionNotSupported, 505),
     ] {
       assert_eq!(status.code(), code, "{status:?}");
+    }
+  }
+
+  // The headings of RFC 9110 §15.2 to §15.6, RFC 6585 §3 to §6, RFC 8297 §2
+  // and RFC 8470 §5.2.
+  #[test]
+  fn every_code_has_its_phrase() {
+    let rfc_9110 = [
+      (100, "Continue"),
+      (101, "Switching Protocols"),
+      (200, "OK"),
+      (201, "Created"),
+      (202, "Accepted"),
+      (203, "Non-Authoritative Information"),
+      (204, "No Content"),
+      (205, "Reset Content"),
+      (206, "Partial Content"),
+      (300, "Multiple Choices"),
+      (301, "Moved Permanently"),
+      (302, "Found"),
+      (303, "See Other"),
+      (304, "Not Modified"),
+      (305, "Use Proxy"),
+      (307, "Temporary Redirect"),
+      (308, "Permanent Redirect"),
+      (400, "Bad Request"),
+      (401, "Unauthorized"),
+      (402, "Payment Required"),
+      (403, "Forbidden"),
+      (404, "Not Found"),
+      (405, "Method Not Allowed"),
+      (406, "Not Acceptable"),
+      (407, "Proxy Authentication Required"),
+      (408, "Request Timeout"),
+      (409, "Conflict"),
+      (410, "Gone"),
+      (411, "Length Required"),
+      (412, "Precondition Failed"),
+      (413, "Content Too Large"),
+      (414, "URI Too Long"),
+      (415, "Unsupported Media Type"),
+      (416, "Range Not Satisfiable"),
+      (417, "Expectation Failed"),
+      (421, "Misdirected Request"),
+      (422, "Unprocessable Content"),
+      (426, "Upgrade Required"),
+      (500, "Internal Server Error"),
+      (501, "Not Implemented"),
+      (502, "Bad Gateway"),
+      (503, "Service Unavailable"),
+      (504, "Gateway Timeout"),
+      (505, "HTTP Version Not Supported"),
+    ];
+    let rfc_6585 = [
+      (428, "Precondition Required"),
+      (429, "Too Many Requests"),
+      (431, "Request Header Fields Too Large"),
+      (511, "Network Authentication Required"),
+    ];
+    let the_other_two = [(103, "Early Hints"), (425, "Too Early")];
+    let known = || rfc_9110.iter().chain(&rfc_6585).chain(&the_other_two);
+
+    // Every code of three digits and what lies below, and numbers above whose
+    // last three digits are a code.
+    for code in (0..1_000).chain([1_200, 10_404, u16::MAX]) {
+      let phrase = known()
+        .find(|(listed, _)| *listed == code)
+        .map_or("", |(_, phrase)| *phrase);
+      assert_eq!(reason_phrase(code), phrase, "{code}");
+    }
+
+    for status in [
+      Status::Ok,
+      Status::PartialContent,
+      Status::NotModified,
+      Status::BadRequest,
+      Status::PreconditionFailed,
+      Status::ContentTooLarge,
+      Status::UriTooLong,
+      Status::RangeNotSatisfiable,
+      Status::FieldsTooLarge,
+      Status::NotImplemented,
+      Status::VersionNotSupported,
+    ] {
+      assert_eq!(reason_phrase(status.code()), status.reason(), "{status:?}");
     }
   }
 
