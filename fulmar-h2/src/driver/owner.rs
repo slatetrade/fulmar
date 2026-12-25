@@ -942,9 +942,19 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         waker.wake();
       }
 
-      // 7. closing
+      // 7. closing: on a client during an orderly shutdown (`Closing` with no error), finish
+      // writing and flushing any remaining frames in `outbound` (such as the tail
+      // `DATA(END_STREAM)` of a completing upload) before tearing down the stream.
       if Ro::IS_CLIENT {
-        if matches!(self.engine.stage(), Stage::Closing | Stage::Closed) {
+        let closing_needs_flush = self.engine.stage() == Stage::Closing
+          && self.driver_error.is_none()
+          && !self.write_failed
+          && (!self.engine.outbound().is_empty()
+            || self.unflushed
+            || self.io.as_ref().is_some_and(|io| io.waiting() > 0));
+        if self.engine.stage() == Stage::Closed
+          || (self.engine.stage() == Stage::Closing && !closing_needs_flush)
+        {
           return Poll::Ready(self.finish());
         }
       } else if self.engine.stage() == Stage::Closed {
