@@ -9,8 +9,7 @@ use crate::{
     server::{
       body::ServerBodySource,
       core::{
-        BodyState, Clock, Core, Link, Party, PumpGoal, PumpOutcome, Turn, UpgradeStageError,
-        WriterState,
+        Clock, Core, Link, Party, PumpGoal, PumpOutcome, Turn, UpgradeStageError, WriterState,
       },
     },
     sync,
@@ -459,7 +458,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     .await;
   }
 
-  pub(super) async fn respond(mut self, response: Response) -> Result<(), Error> {
+  pub(super) async fn respond(self, response: Response) -> Result<(), Error> {
     let (head, body, _info) = response.into_parts();
     match body.into_parts() {
       BodyParts::Known { data, trailers } => self.respond_known(head, data, trailers).await,
@@ -1187,17 +1186,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
                 Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(h1_err);
               return (Some(UpgradePoll::Recoverable(err)), None, false);
             }
-            Err(UpgradeStageError::Transition(refused)) => {
+            Err(UpgradeStageError::Transition) => {
               if core.engine.closing().is_none() {
-                let err =
-                  Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(refused);
+                let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
                 return (Some(UpgradePoll::Recoverable(err)), None, false);
               }
               self.armed = false;
               core.writer_done = true;
               let now = core.now_monotonic();
               core.settle_turn(now, early_turn);
-              let err = Error::new(ErrorKind::Closed, RetryClass::Unknown).with_source(refused);
+              let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
               return (Some(UpgradePoll::Fatal(err)), None, false);
             }
           }

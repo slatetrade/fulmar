@@ -1696,8 +1696,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
             "upgrade step refused",
           )))
         }
-        Err(TunnelWithRefused::Transition(refused)) => {
-          stage_err = Some(UpgradeStageError::Transition(refused));
+        Err(TunnelWithRefused::Transition(_)) => {
+          stage_err = Some(UpgradeStageError::Transition);
           Err(OutError::Refused(h1_proto::Error::InvalidState(
             "upgrade transition refused",
           )))
@@ -1768,7 +1768,7 @@ enum HeadBuildError {
 pub(super) enum UpgradeStageError {
   NoMemory,
   Invalid(h1_proto::Error),
-  Transition(h1_proto::TransitionRefused),
+  Transition,
 }
 
 /// Zero-allocation header supplier for `101 Switching Protocols` responses.

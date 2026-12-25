@@ -113,7 +113,7 @@ fn three_allocations() {
       .expect("exchange 3");
     let (req, resp) = ex.into_parts();
     poll_sync(resp.respond(answer3)).expect("respond 3");
-    req.head().path().eq("/three")
+    req.head().path() == "/three"
   });
 
   assert!(path);

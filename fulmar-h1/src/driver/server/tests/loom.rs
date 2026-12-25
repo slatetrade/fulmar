@@ -452,17 +452,18 @@ fn run_whole(faults: FaultSwitches) {
     let t_writer = thread::spawn(move || {
       block_on(async move {
         // Poll `peer_closed` once beside work, then cancel it and answer in two writes.
-        let mut pc = pin!(resp1.peer_closed());
-        let mut polled = false;
-        let _ = poll_fn(|cx| {
-          if polled {
-            return Poll::Ready(());
-          }
-          polled = true;
-          pc.as_mut().poll(cx)
-        })
-        .await;
-        drop(pc);
+        {
+          let mut pc = pin!(resp1.peer_closed());
+          let mut polled = false;
+          let _ = poll_fn(|cx| {
+            if polled {
+              return Poll::Ready(());
+            }
+            polled = true;
+            pc.as_mut().poll(cx)
+          })
+          .await;
+        }
         resp1
           .respond(Response::new(StatusCode::OK).with_body("01234567890123456789"))
           .await

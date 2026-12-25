@@ -9,7 +9,11 @@ use fulmar_h1::{
   ServerOptions,
 };
 use fulmar_proto::StatusCode;
-use std::{env, sync::Arc};
+use std::{
+  env,
+  net::{Ipv4Addr, SocketAddr},
+  sync::Arc,
+};
 
 type TokioNet = agnostic_net::tokio::Net;
 
@@ -39,7 +43,7 @@ fn has_unknown_expect(req: &Request) -> bool {
 
 async fn handle_connection(
   tcp: agnostic_net::tokio::TcpStream,
-  peer_addr: std::net::SocketAddr,
+  peer_addr: SocketAddr,
   options: Arc<ServerOptions>,
 ) {
   let _ = agnostic_net::TcpStream::set_nodelay(&tcp, true);
@@ -85,12 +89,14 @@ async fn handle_connection(
 
 #[tokio::main]
 async fn main() {
-  let port = env::args()
+  let port: u16 = env::args()
     .nth(1)
     .or_else(|| env::var("PORT").ok())
-    .unwrap_or_else(|| "8080".to_owned());
-  let addr = format!("127.0.0.1:{port}");
-  let listener = <TokioNet as Net>::TcpListener::bind(&addr)
+    .unwrap_or_else(|| "8080".to_owned())
+    .parse()
+    .expect("valid TCP port");
+  let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+  let listener = <TokioNet as Net>::TcpListener::bind(addr)
     .await
     .expect("bind h1-driver-server listener");
   let options = Arc::new(

@@ -184,7 +184,7 @@ async fn a_thousand_requests() {
         }
         // 2: written by hand via start + BodyWriter
         _ => {
-          let length = if req_trailers.is_some() || i % 2 == 0 {
+          let length = if req_trailers.is_some() || i.is_multiple_of(2) {
             BodyLength::Unknown
           } else {
             BodyLength::Exact(received.len() as u64)
@@ -969,7 +969,7 @@ async fn a_reader_goes_on_behind_its_answer() {
   let head = format!("POST /stream HTTP/1.1\r\nHost: h\r\nContent-Length: {BODY_LEN}\r\n\r\n");
   caller.send(head.as_bytes()).await.unwrap();
   // Send the first chunk so the handler can begin reading and respond.
-  caller.send(&vec![b'r'; 1024]).await.unwrap();
+  caller.send(&[b'r'; 1024]).await.unwrap();
 
   let ans = caller.answer(false).await.expect("early answer");
   assert_eq!(ans.status(), 200);
@@ -1112,14 +1112,15 @@ async fn an_idle_connection_ends() {
     let mut conn = boxed_server(server, &ServerOptions::new());
 
     caller.finish().await.unwrap();
-    let mut fut = pin!(conn.next_request());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok(None)) => {}
-      other => panic!("expected Ready(Ok(None)) in single poll on FIN, got {other:?}"),
+    {
+      let mut fut = pin!(conn.next_request());
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(None)) => {}
+        other => panic!("expected Ready(Ok(None)) in single poll on FIN, got {other:?}"),
+      }
     }
-    drop(fut);
     assert_eq!(caller.end().await, Ending::Fin);
   }
 
@@ -1152,14 +1153,15 @@ async fn an_idle_connection_ends() {
     let mut conn = boxed_server(server, &ServerOptions::new());
     conn.shutdown();
 
-    let mut fut = pin!(conn.next_request());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok(None)) => {}
-      other => panic!("expected Ready(Ok(None)) immediately after shutdown, got {other:?}"),
+    {
+      let mut fut = pin!(conn.next_request());
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(None)) => {}
+        other => panic!("expected Ready(Ok(None)) immediately after shutdown, got {other:?}"),
+      }
     }
-    drop(fut);
     assert_eq!(caller.end().await, Ending::Fin);
   }
 }
