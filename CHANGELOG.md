@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `h2-proto` — memory from the caller
+
+### Added
+
+- **`Connection<Ro, A>`** takes all its memory from an allocator of the caller. `Global` is the default, so nothing
+  changes for who names none.
+- **`Connection::new_in`** makes a connection over an allocator. It grows as it needs to.
+- **`Connection::with_reserved`** takes everything that the connection can need under its limits, or refuses with
+  `NoMemory`. After that no call allocates, and nothing goes back before the connection does.
+- **`Limits::max_memory`** says how much that is for a role: `Reserved::octets`, with each piece rounded up to 16, and
+  `Reserved::pieces`.
+
+### Changed
+
+- **What a connection answers without memory:** `Error::NoMemory` for a call that sends, `COMPRESSION_ERROR` for a
+  header block that is not decompressed for want of it (it was `INTERNAL_ERROR`), and `INTERNAL_ERROR` for what else
+  a frame of the peer needs. Credit for the peer waits until there is memory for its frame.
+- `HpackError::to_h2` says `COMPRESSION_ERROR` for a table or a scratch that is too small.
+- A stream that has just closed is found at once in the list of closed ones, and one that is new needs no search. Each
+  exchange went through all 64 of them several times.
+
 ## `h2-proto` — queues with a bound
 
 ### Removed
