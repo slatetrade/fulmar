@@ -1,4 +1,4 @@
-//! Live HTTP/1.1 echo server driving [`fulmar_http::serve`] over `tokio`.
+//! Live HTTP echo server driving [`fulmar_http::serve`] over `tokio`.
 //!
 //! Usage:
 //! - Plaintext: `http-serve [port]` (default port `8080`, or `$PORT`)
@@ -99,7 +99,11 @@ fn load_tls(cert_path: &str, key_path: &str) -> fulmar_http::TlsServer {
     .with_no_client_auth()
     .with_single_cert(identity, key)
     .expect("valid TLS server certificate and key");
-  TlsServer::from_config(config, &[Version::Http11]).expect("valid TlsServer")
+  #[cfg(feature = "h2")]
+  let versions = [Version::H2, Version::Http11];
+  #[cfg(not(feature = "h2"))]
+  let versions = [Version::Http11];
+  TlsServer::from_config(config, &versions).expect("valid TlsServer")
 }
 
 #[tokio::main]

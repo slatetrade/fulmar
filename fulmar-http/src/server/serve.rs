@@ -8,12 +8,20 @@ use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 #[cfg(all(test, feature = "tokio"))]
 use fulmar_net::NetStream;
+#[cfg(feature = "h2")]
+use fulmar_proto::Version;
 use futures_util::{
   FutureExt as _,
   future::{Either, select},
 };
 use std::{
   future::Future, io, net::SocketAddr, panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration,
+};
+#[cfg(feature = "h2")]
+use std::{
+  future::poll_fn,
+  sync::{Mutex, PoisonError},
+  task::{Poll, Waker},
 };
 
 /// Backoff after a non-transient `accept` error (such as running out of file descriptors).
@@ -225,14 +233,14 @@ async fn run_connection<N, H, F>(
   state: Arc<ServeState>,
 ) where
   N: Net,
-  H: Fn(Exchange<N>) -> F,
-  F: Future<Output = ()>,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
 {
   if state.phase() >= Phase::Stopping {
     return;
   }
 
-  let mut connection = {
+  let connection = {
     let accept_fut = pin!(accept_incoming::<N>(incoming, &server_options));
     let stop_fut = pin!(state.wait_for(Phase::Stopping));
     match select(accept_fut, stop_fut).await {
@@ -245,6 +253,24 @@ async fn run_connection<N, H, F>(
     }
   };
 
+  #[cfg(feature = "h2")]
+  if connection.version() == Version::H2 {
+    run_h2_connection(connection, handler, state).await;
+    return;
+  }
+
+  run_h1_connection(connection, handler, state).await;
+}
+
+async fn run_h1_connection<N, H, F>(
+  mut connection: ServerConnection<N>,
+  handler: H,
+  state: Arc<ServeState>,
+) where
+  N: Net,
+  H: Fn(Exchange<N>) -> F,
+  F: Future<Output = ()>,
+{
   let mut shut_down = false;
 
   loop {
@@ -330,6 +356,167 @@ async fn run_connection<N, H, F>(
       }
     }
   }
+}
+
+/// Active spawned-handler counter for one HTTP/2 connection so the connection holds its place in
+/// [`ServeState`] until both its socket and its last handler have ended.
+#[cfg(feature = "h2")]
+struct ConnHandlers {
+  inner: Mutex<(usize, Option<Waker>)>,
+}
+
+#[cfg(feature = "h2")]
+impl ConnHandlers {
+  fn new() -> Arc<Self> {
+    Arc::new(Self {
+      inner: Mutex::new((0, None)),
+    })
+  }
+
+  fn acquire(self: &Arc<Self>) -> HandlerGuard {
+    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.0 = guard.0.saturating_add(1);
+    HandlerGuard {
+      handlers: Arc::clone(self),
+    }
+  }
+
+  async fn wait_zero(&self) {
+    struct ClearWaker<'a>(&'a ConnHandlers);
+    impl Drop for ClearWaker<'_> {
+      fn drop(&mut self) {
+        let mut guard = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.1 = None;
+      }
+    }
+
+    let _clear = ClearWaker(self);
+    poll_fn(|cx| {
+      let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+      if guard.0 == 0 {
+        guard.1 = None;
+        return Poll::Ready(());
+      }
+      guard.1 = Some(cx.waker().clone());
+      Poll::Pending
+    })
+    .await;
+  }
+}
+
+#[cfg(feature = "h2")]
+struct HandlerGuard {
+  handlers: Arc<ConnHandlers>,
+}
+
+#[cfg(feature = "h2")]
+impl Drop for HandlerGuard {
+  fn drop(&mut self) {
+    let waker = {
+      let mut guard = self
+        .handlers
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+      guard.0 = guard.0.saturating_sub(1);
+      if guard.0 == 0 { guard.1.take() } else { None }
+    };
+    if let Some(waker) = waker {
+      waker.wake();
+    }
+  }
+}
+
+#[cfg(feature = "h2")]
+async fn run_h2_connection<N, H, F>(
+  mut connection: ServerConnection<N>,
+  handler: H,
+  state: Arc<ServeState>,
+) where
+  N: Net,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+{
+  let handlers = ConnHandlers::new();
+  let mut shut_down = false;
+
+  loop {
+    let phase = state.phase();
+    if phase == Phase::Over {
+      break;
+    }
+    if phase == Phase::Stopping && !shut_down {
+      connection.shutdown();
+      shut_down = true;
+    }
+
+    let next = if !shut_down {
+      let outcome = {
+        let req_fut = pin!(connection.next_request());
+        let stop_fut = pin!(state.wait_for(Phase::Stopping));
+        match select(req_fut, stop_fut).await {
+          Either::Left((res, _)) => Some(res),
+          Either::Right((sig, _)) => {
+            if sig == Phase::Over {
+              break;
+            }
+            None
+          }
+        }
+      };
+      match outcome {
+        Some(res) => res,
+        None => {
+          connection.shutdown();
+          shut_down = true;
+          continue;
+        }
+      }
+    } else {
+      let req_fut = pin!(connection.next_request());
+      let over_fut = pin!(state.wait_for(Phase::Over));
+      match select(req_fut, over_fut).await {
+        Either::Left((res, _)) => res,
+        Either::Right((_, _)) => break,
+      }
+    };
+
+    let exchange = match next {
+      Ok(Some(exchange)) => exchange,
+      Ok(None) => break,
+      Err(err) => {
+        fulmar_trace::debug!(error = %err, "server connection ended");
+        break;
+      }
+    };
+
+    // Acquire before spawning so `wait_zero` accounts for every handler even if the connection ends
+    // before the spawned task gets its first poll.
+    let handler_guard = handlers.acquire();
+    let task_state = Arc::clone(&state);
+    let handler = handler.clone();
+    N::Runtime::spawn_detach(async move {
+      // `_handler_guard` is declared first so it drops last — only after the handler future and
+      // its `Exchange`/`Responder` have dropped, even on panic or `Phase::Over`.
+      let _handler_guard = handler_guard;
+      if task_state.phase() == Phase::Over {
+        drop(exchange);
+        return;
+      }
+      let work = pin!(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
+      let over = pin!(task_state.wait_for(Phase::Over));
+      match select(work, over).await {
+        Either::Left((Err(_), _)) => {
+          fulmar_trace::warn!("server HTTP/2 handler panicked");
+        }
+        Either::Left((Ok(()), _)) | Either::Right(_) => {}
+      }
+    });
+  }
+
+  // Close the socket before waiting for every handler future to end or be dropped on `Phase::Over`.
+  drop(connection);
+  handlers.wait_zero().await;
 }
 
 async fn accept_incoming<N: Net>(

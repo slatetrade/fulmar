@@ -35,7 +35,8 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 /// Construct once and lend to every [`ServerConnection::accept`](crate::ServerConnection::accept),
 /// or wrap in [`ServeOptions`] for [`serve`](crate::serve). Cloning is cheap.
 ///
-/// To serve TLS over HTTP/1.1, configure `TlsServer::from_config` with `&[Version::Http11]`:
+/// To serve TLS over HTTP/2 (when the `h2` feature is enabled) and HTTP/1.1, pass
+/// `&[Version::H2, Version::Http11]` to `TlsServer::from_config`:
 ///
 /// ```rust,no_run
 /// # #[cfg(all(feature = "tokio", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -44,7 +45,7 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 /// # ) -> Result<fulmar_http::tokio::ServerOptions, fulmar_http::OptionsError> {
 /// use fulmar_http::{AcceptorOptions, TlsServer, Version, tokio::ServerOptions};
 ///
-/// let tls = TlsServer::from_config(config, &[Version::Http11])?;
+/// let tls = TlsServer::from_config(config, &[Version::H2, Version::Http11])?;
 /// let accept = AcceptorOptions::new().with_tls(tls);
 /// ServerOptions::new(accept)
 /// # }
@@ -56,6 +57,10 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 pub struct ServerOptions<N: Net> {
   acceptor: Acceptor<N>,
   h1: fulmar_h1::ServerOptions,
+  #[cfg(feature = "h2")]
+  h2: fulmar_h2::Options,
+  #[cfg(feature = "h2")]
+  h2_prior_knowledge: bool,
   #[cfg(all(
     test,
     feature = "tokio",
@@ -70,11 +75,20 @@ impl<N: Net> ServerOptions<N> {
   /// `accept` carries TCP socket options, optional TLS configuration, and the TLS handshake time
   /// limit. The HTTP `request_head` timeout begins once the TLS handshake completes.
   ///
+  /// When the `h2` feature is enabled and `accept` did not configure TCP options explicitly,
+  /// `fulmar_h2::tcp_options` is installed as the default TCP configuration.
+  ///
   /// # Errors
   ///
   /// Returns [`OptionsError`] if `accept` has invalid TCP keepalive settings or a zero TLS
   /// handshake timeout.
   pub fn new(accept: AcceptorOptions) -> Result<Self, OptionsError> {
+    #[cfg(feature = "h2")]
+    let accept = if accept.tcp_override().is_none() {
+      accept.with_tcp(fulmar_h2::tcp_options())
+    } else {
+      accept
+    };
     #[cfg(all(
       test,
       feature = "tokio",
@@ -85,6 +99,10 @@ impl<N: Net> ServerOptions<N> {
     Ok(Self {
       acceptor,
       h1: fulmar_h1::ServerOptions::new(),
+      #[cfg(feature = "h2")]
+      h2: fulmar_h2::Options::server(),
+      #[cfg(feature = "h2")]
+      h2_prior_knowledge: true,
       #[cfg(all(
         test,
         feature = "tokio",
@@ -98,6 +116,10 @@ impl<N: Net> ServerOptions<N> {
   #[must_use]
   pub fn with_limits(mut self, limits: Limits) -> Self {
     self.h1 = self.h1.with_limits(limits);
+    #[cfg(feature = "h2")]
+    {
+      self.h2 = self.h2.with_limits(limits);
+    }
     self
   }
 
@@ -107,7 +129,57 @@ impl<N: Net> ServerOptions<N> {
   #[must_use]
   pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
     self.h1 = self.h1.with_timeouts(timeouts);
+    #[cfg(feature = "h2")]
+    {
+      self.h2 = self.h2.with_timeouts(timeouts);
+    }
     self
+  }
+
+  /// Whether a plain connection that opens with the HTTP/2 preface is spoken to in HTTP/2 without
+  /// asking (RFC 9113 §3.3, default: `true`).
+  ///
+  /// When `false`, an HTTP/2 preface on a plain connection is handed to HTTP/1.1 and answered with
+  /// `505 HTTP Version Not Supported`.
+  #[cfg(feature = "h2")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
+  #[must_use]
+  pub fn with_h2_prior_knowledge(mut self, yes: bool) -> Self {
+    self.h2_prior_knowledge = yes;
+    self
+  }
+
+  /// Whether plain connections accept HTTP/2 with prior knowledge (default: `true`).
+  #[cfg(feature = "h2")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
+  pub const fn h2_prior_knowledge(&self) -> bool {
+    self.h2_prior_knowledge
+  }
+
+  /// Replaces the HTTP/2-specific connection options.
+  ///
+  /// Its limits and timeouts are replaced by [`limits`](Self::limits) and
+  /// [`timeouts`](Self::timeouts), and the result is validated before being accepted.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`OptionsError`] if `options` fails validation.
+  #[cfg(feature = "h2")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
+  pub fn with_h2(mut self, options: fulmar_h2::Options) -> Result<Self, OptionsError> {
+    let options = options
+      .with_limits(*self.h1.limits())
+      .with_timeouts(*self.h1.timeouts());
+    options.check()?;
+    self.h2 = options;
+    Ok(self)
+  }
+
+  /// Configured HTTP/2-specific connection options.
+  #[cfg(feature = "h2")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
+  pub const fn h2(&self) -> &fulmar_h2::Options {
+    &self.h2
   }
 
   /// Configured HTTP connection limits.
@@ -141,7 +213,7 @@ impl<N: Net> ServerOptions<N> {
     } else {
       stream
     };
-    super::ServerConnection::from_stream(stream, self)
+    super::ServerConnection::from_stream(stream, self).await
   }
 }
 
@@ -182,6 +254,10 @@ impl<N: Net> Clone for ServerOptions<N> {
     Self {
       acceptor: self.acceptor.clone(),
       h1: self.h1.clone(),
+      #[cfg(feature = "h2")]
+      h2: self.h2.clone(),
+      #[cfg(feature = "h2")]
+      h2_prior_knowledge: self.h2_prior_knowledge,
       #[cfg(all(
         test,
         feature = "tokio",
@@ -194,11 +270,14 @@ impl<N: Net> Clone for ServerOptions<N> {
 
 impl<N: Net> fmt::Debug for ServerOptions<N> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("ServerOptions")
-      .field("acceptor", &self.acceptor)
+    let mut s = f.debug_struct("ServerOptions");
+    s.field("acceptor", &self.acceptor)
       .field("limits", self.h1.limits())
-      .field("timeouts", self.h1.timeouts())
-      .finish()
+      .field("timeouts", self.h1.timeouts());
+    #[cfg(feature = "h2")]
+    s.field("h2_prior_knowledge", &self.h2_prior_knowledge)
+      .field("h2", &self.h2);
+    s.finish()
   }
 }
 
