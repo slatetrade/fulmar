@@ -427,6 +427,28 @@ impl<Ro: Role> H2Peer<Ro> {
     self.streams.get(&sid)
   }
 
+  /// Takes and clears accumulated inbound `DATA` bytes for `sid` so large streaming tests
+  /// can verify payloads incrementally without retaining the whole stream in memory.
+  pub fn take_stream_data(&mut self, sid: StreamId) -> Vec<u8> {
+    self
+      .streams
+      .get_mut(&sid)
+      .map(|st| std::mem::take(&mut st.data))
+      .unwrap_or_default()
+  }
+
+  /// Number of outbound body bytes currently queued for `sid` ahead of `start_data`.
+  pub fn queued_out_bytes(&self, sid: StreamId) -> usize {
+    self.out_bodies.get(&sid).map_or(0, |body| {
+      body
+        .chunks
+        .iter()
+        .map(Vec::len)
+        .sum::<usize>()
+        .saturating_sub(body.pos)
+    })
+  }
+
   /// All received `PING` frames as `(opaque, is_ack)`.
   pub fn pings(&self) -> &[([u8; 8], bool)] {
     &self.pings

@@ -7,8 +7,8 @@ mod common;
 use fulmar_h2::{ClientConnection, KeepAlive, Options};
 use fulmar_net::{Change, NetStream, SharedConnection};
 use fulmar_proto::{
-  Body, Bytes, ConnectInfo, ErrorKind, Fields, Limit, Method, Phase, Request, RetryClass,
-  StatusCode, Timeouts, Version,
+  Body, BodySource, Bytes, Closed, ConnectInfo, Error, ErrorKind, Fields, Limit, Limits, Method,
+  Phase, Request, RetryClass, StatusCode, Timeouts, Version,
   pool::{Lane, Shared},
 };
 use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -28,7 +28,7 @@ use std::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  task::{Context, Poll, Waker},
+  task::{Context, Poll, Wake, Waker},
   time::Duration,
 };
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
@@ -556,9 +556,11 @@ async fn a_drop_at_every_pending() {
   let s1 = StreamId::new(1).unwrap();
   assert_eq!(server.stream(s1).unwrap().reset_code, Some(H2Error::Cancel));
 
-  // (e) Drop a request AFTER response HEADERS + partial DATA have arrived -> RST_STREAM(CANCEL).
+  // (e) Drop a request AFTER response HEADERS + partial DATA have arrived:
+  // (e1) dropped before polling `send_request` (answer sits in Reply -> drops Received -> CANCEL)
+  // (e2) dropped after receiving `Response` mid-body (Body::drop -> Received::abandon -> CANCEL)
   {
-    let mut mid = std::pin::pin!(conn.send_request(Request::get("http://sim.test/mid").unwrap()));
+    let mut mid = std::pin::pin!(conn.send_request(Request::get("http://sim.test/mid1").unwrap()));
     assert!(mid.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
     step_h2_server(&mut server, |peer, ev| {
@@ -569,13 +571,36 @@ async fn a_drop_at_every_pending() {
       ScriptControl::Continue
     });
     let _ = Pin::new(&mut driver).poll(&mut cx);
-    assert!(mid.as_mut().poll(&mut cx).is_pending());
-    // Drop mid-body.
+    // Drop mid-body before polling the ready `Response` out of `Reply`.
   }
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
   let s3 = StreamId::new(3).unwrap();
   assert_eq!(server.stream(s3).unwrap().reset_code, Some(H2Error::Cancel));
+
+  {
+    let mut mid2 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/mid2").unwrap()));
+    assert!(mid2.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer.send_response_head(sid, 200, &[], false).unwrap();
+        peer.push_data(sid, b"part1".to_vec(), false);
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    let Poll::Ready(Ok(resp)) = mid2.as_mut().poll(&mut cx) else {
+      panic!("streamed response head must be ready");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Drop `Response` mid-body -> RST_STREAM(CANCEL).
+    drop(resp);
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let s5 = StreamId::new(5).unwrap();
+  assert_eq!(server.stream(s5).unwrap().reset_code, Some(H2Error::Cancel));
 
   // (f) Follow-up request succeeds on the same connection and every server slot is free at the end.
   let mut after = std::pin::pin!(conn.send_request(Request::get("http://sim.test/ok").unwrap()));
@@ -1933,8 +1958,9 @@ async fn too_large_until_bodies_stream() {
     server.into_report()
   });
 
+  let opts = Options::client().with_limits(Limits::client().with_max_body_bytes(Some(1024 * 1024)));
   let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
-  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
   let driver_task = tokio::spawn(driver);
 
   let c1 = conn.clone();
@@ -1949,13 +1975,22 @@ async fn too_large_until_bodies_stream() {
     c4.send_request(Request::get("http://sim.test/n2").unwrap()),
   );
 
-  for (label, res) in [("announced", r_ann), ("streamed", r_str)] {
-    let Err(err) = res else {
-      panic!("{label} must fail with Refused(Body)");
-    };
-    assert_eq!(err.error().kind(), ErrorKind::Refused(Limit::Body));
-    assert_eq!(err.error().retry_class(), RetryClass::Unknown);
-  }
+  let Err(ann_err) = r_ann else {
+    panic!("announced must fail with Refused(Body)");
+  };
+  assert_eq!(ann_err.error().kind(), ErrorKind::Refused(Limit::Body));
+  assert_eq!(ann_err.error().retry_class(), RetryClass::Unknown);
+
+  let str_err = match r_str {
+    Err(se) => se.into_parts().0,
+    Ok(resp) => resp
+      .into_body()
+      .collect(2 * 1024 * 1024)
+      .await
+      .expect_err("streamed oversized body must fail with Refused(Body)"),
+  };
+  assert_eq!(str_err.kind(), ErrorKind::Refused(Limit::Body));
+  assert_eq!(str_err.retry_class(), RetryClass::Unknown);
 
   for res in [r_n1, r_n2] {
     let resp = res.expect("neighbour must succeed");
@@ -2177,4 +2212,2395 @@ async fn against_hyper() {
     async move { task.await.expect("driver task") }
   })
   .await;
+}
+
+// =========================================================================
+// Exact peer window probe helper (catches even a 1-byte unread window leak)
+// =========================================================================
+
+struct ProbeState {
+  conn_win: u32,
+  stream_win: u32,
+  probe_stream: Option<StreamId>,
+  verified_conn: bool,
+  verified_stream: bool,
+}
+
+impl ProbeState {
+  fn new(opts: &Options) -> Self {
+    Self {
+      conn_win: opts.connection_window(),
+      stream_win: opts.stream_window(),
+      probe_stream: None,
+      verified_conn: false,
+      verified_stream: false,
+    }
+  }
+
+  /// Handles `/__probe_*` requests on `peer`. Returns `true` if `ev` was consumed as a probe.
+  fn handle(&mut self, peer: &mut H2Server, ev: &PeerEvent) -> bool {
+    let PeerEvent::StreamEnded(sid) = *ev else {
+      return false;
+    };
+    let path = peer
+      .stream(sid)
+      .and_then(|s| s.path())
+      .unwrap_or("")
+      .to_owned();
+    match path.as_str() {
+      "/__probe_sync" | "/__probe_conn_sync" => {
+        peer.send_response(sid, 200, &[], Vec::new(), None).unwrap();
+        true
+      }
+      "/__probe_conn" => {
+        let avail = peer.conn().conn_send_window_available();
+        let threshold = self.conn_win / 4;
+        if avail >= self.conn_win {
+          peer.send_response(sid, 200, &[], Vec::new(), None).unwrap();
+        } else {
+          let gap = self.conn_win - avail;
+          assert!(
+            gap < threshold,
+            "peer connection window leaked: avail={avail}, init={}, gap={gap} >= threshold={threshold}",
+            self.conn_win
+          );
+          let pad = (threshold - gap) as usize;
+          peer
+            .send_response(sid, 200, &[], vec![0x55u8; pad], None)
+            .unwrap();
+        }
+        true
+      }
+      "/__probe_stream_open" => {
+        let avail = peer.conn().conn_send_window_available();
+        assert!(
+          avail >= self.conn_win,
+          "peer connection window not whole after threshold probe: avail={avail}, expected >= {}",
+          self.conn_win
+        );
+        self.verified_conn = true;
+        let st = (self.stream_win / 4).max(1) as usize;
+        peer.send_response_head(sid, 200, &[], false).unwrap();
+        peer.push_data(sid, vec![0xAAu8; st], false);
+        self.probe_stream = Some(sid);
+        true
+      }
+      "/__probe_stream_check" => {
+        let psid = self.probe_stream.take().expect("probe stream open");
+        let stream_avail = peer
+          .conn()
+          .stream(psid)
+          .expect("probe stream active")
+          .send_window_available();
+        assert!(
+          stream_avail >= self.stream_win,
+          "peer stream window not whole: avail={stream_avail}, expected >= {}",
+          self.stream_win
+        );
+        self.verified_stream = true;
+        peer.push_data(psid, Vec::new(), true);
+        peer.send_response(sid, 200, &[], Vec::new(), None).unwrap();
+        true
+      }
+      _ => false,
+    }
+  }
+
+  fn assert_verified(&self) {
+    assert!(self.verified_conn, "connection window probe did not run");
+    assert!(self.verified_stream, "stream window probe did not run");
+  }
+}
+
+async fn assert_windows_whole(conn: &ClientConnection, opts: &Options) {
+  let conn_threshold = (opts.connection_window() / 4) as usize;
+  let stream_threshold = (opts.stream_window() / 4).max(1) as usize;
+
+  // Let any in-flight `Released` commands reach the owner before syncing with the peer.
+  for _ in 0..4 {
+    tokio::task::yield_now().await;
+  }
+
+  let r0 = conn
+    .send_request(Request::get("http://sim.test/__probe_sync").unwrap())
+    .await
+    .expect("probe sync");
+  assert!(r0.into_body().collect(64).await.unwrap().is_empty());
+
+  let r1 = conn
+    .send_request(Request::get("http://sim.test/__probe_conn").unwrap())
+    .await
+    .expect("probe conn");
+  let _ = r1.into_body().collect(conn_threshold).await.unwrap();
+
+  let r2 = conn
+    .send_request(Request::get("http://sim.test/__probe_conn_sync").unwrap())
+    .await
+    .expect("probe conn sync");
+  assert!(r2.into_body().collect(64).await.unwrap().is_empty());
+
+  let r3 = conn
+    .send_request(Request::get("http://sim.test/__probe_stream_open").unwrap())
+    .await
+    .expect("probe stream open");
+  let mut probe_body = r3.into_body();
+  let mut got = 0usize;
+  while got < stream_threshold {
+    let chunk = probe_body
+      .data()
+      .await
+      .expect("probe chunk")
+      .expect("probe ok");
+    got += chunk.len();
+  }
+  assert_eq!(got, stream_threshold);
+
+  // Sync so the stream credit `WINDOW_UPDATE` arrives at the peer before checking it.
+  let r4 = conn
+    .send_request(Request::get("http://sim.test/__probe_sync").unwrap())
+    .await
+    .expect("probe stream sync");
+  assert!(r4.into_body().collect(64).await.unwrap().is_empty());
+
+  let r5 = conn
+    .send_request(Request::get("http://sim.test/__probe_stream_check").unwrap())
+    .await
+    .expect("probe stream check");
+  assert!(r5.into_body().collect(64).await.unwrap().is_empty());
+
+  assert!(probe_body.data().await.is_none());
+}
+
+struct CountWaker(AtomicUsize);
+
+impl CountWaker {
+  fn new() -> (Waker, Arc<Self>) {
+    let c = Arc::new(Self(AtomicUsize::new(0)));
+    (Waker::from(Arc::clone(&c)), c)
+  }
+
+  fn get(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+
+  fn reset(&self) {
+    self.0.store(0, Ordering::SeqCst);
+  }
+}
+
+impl Wake for CountWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// Deterministic streaming [`BodySource`] generating `total` bytes in `chunk_size` slices.
+struct PatternSource {
+  stream_gen: common::ByteStream,
+  remaining: usize,
+  chunk_size: usize,
+  sent: Arc<AtomicUsize>,
+}
+
+impl PatternSource {
+  fn new(seed: usize, total: usize, chunk_size: usize, sent: Arc<AtomicUsize>) -> Self {
+    Self {
+      stream_gen: common::ByteStream::new(seed),
+      remaining: total,
+      chunk_size,
+      sent,
+    }
+  }
+}
+
+impl BodySource for PatternSource {
+  fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if self.remaining == 0 {
+      return Poll::Ready(None);
+    }
+    let n = self.remaining.min(self.chunk_size);
+    let mut buf = vec![0u8; n];
+    self.stream_gen.fill(&mut buf);
+    self.remaining -= n;
+    self.sent.fetch_add(n, Ordering::SeqCst);
+    Poll::Ready(Some(Ok(Bytes::from(buf))))
+  }
+}
+
+// =========================================================================
+// 23. every_way_of_reading (property + explicit 10 MB)
+// =========================================================================
+
+struct ReadCase {
+  seed: u64,
+  size: usize,
+  chunk_cut: usize,
+  with_cl: bool,
+  with_trailers: bool,
+  read_mode: u8,
+  read_buf_len: usize,
+  use_cuts: bool,
+}
+
+async fn run_read_case(case: ReadCase) {
+  let ReadCase {
+    seed,
+    size,
+    chunk_cut,
+    with_cl,
+    with_trailers,
+    read_mode,
+    read_buf_len,
+    use_cuts,
+  } = case;
+  let mut plan = Plan::new().with_buffer(256 * 1024);
+  if use_cuts {
+    plan = plan.with_cuts();
+  }
+  let (c_end, s_end) = link(seed, plan);
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(128 * 1024);
+  let opts_srv = opts.clone();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut probe = ProbeState::new(&opts_srv);
+    let mut stream_gen = common::ByteStream::new(seed as usize);
+    let mut active_sid: Option<StreamId> = None;
+    let mut remaining = size;
+    let cut = chunk_cut.max(1);
+
+    let refill =
+      |peer: &mut H2Server, sid: StreamId, rem: &mut usize, sgen: &mut common::ByteStream| {
+        while *rem > 0 && peer.queued_out_bytes(sid) < 256 * 1024 {
+          let n = (*rem).min(cut);
+          let mut buf = vec![0u8; n];
+          sgen.fill(&mut buf);
+          *rem -= n;
+          let is_last = *rem == 0;
+          peer.push_data(sid, buf, is_last && !with_trailers);
+          if is_last && with_trailers {
+            peer.push_trailers(sid, vec![("x-done".to_owned(), format!("len-{size}"))]);
+          }
+        }
+      };
+
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        match ev {
+          PeerEvent::StreamEnded(sid) => {
+            let cl_str = size.to_string();
+            let hdrs: Vec<(&str, &str)> = if with_cl {
+              vec![("content-length", cl_str.as_str())]
+            } else {
+              Vec::new()
+            };
+            let empty_no_tr = size == 0 && !with_trailers;
+            peer
+              .send_response_head(sid, 200, &hdrs, empty_no_tr)
+              .unwrap();
+            if !empty_no_tr {
+              active_sid = Some(sid);
+              if size == 0 {
+                peer.push_trailers(sid, vec![("x-done".to_owned(), format!("len-{size}"))]);
+              } else {
+                refill(peer, sid, &mut remaining, &mut stream_gen);
+              }
+            }
+          }
+          PeerEvent::WindowUpdate { .. } => {
+            if let Some(sid) = active_sid {
+              refill(peer, sid, &mut remaining, &mut stream_gen);
+            }
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let resp = conn
+    .send_request(Request::get("http://sim.test/read").unwrap())
+    .await
+    .expect("read head");
+  assert_eq!(resp.status(), StatusCode::OK);
+  let mut body = resp.into_body();
+  let mut verifier = common::ByteStream::new(seed as usize);
+  let mut got = 0usize;
+
+  match read_mode % 4 {
+    0 => {
+      while let Some(chunk) = body.data().await {
+        let chunk = chunk.expect("data chunk");
+        verifier.verify(&chunk);
+        got += chunk.len();
+      }
+      assert_eq!(got, size);
+      if with_trailers {
+        let tr = body.trailers().expect("trailers present");
+        assert_eq!(tr.get("x-done"), Some(format!("len-{size}").as_bytes()));
+      }
+    }
+    1 => {
+      let mut buf = vec![0u8; read_buf_len.max(1)];
+      loop {
+        let n = body.read(&mut buf).await.expect("read ok");
+        if n == 0 {
+          break;
+        }
+        verifier.verify(&buf[..n]);
+        got += n;
+      }
+      assert_eq!(got, size);
+      if with_trailers {
+        let tr = body.trailers().expect("trailers present");
+        assert_eq!(tr.get("x-done"), Some(format!("len-{size}").as_bytes()));
+      }
+    }
+    2 => {
+      let vec = body.collect(size + 1024).await.expect("collect ok");
+      assert_eq!(vec.len(), size);
+      verifier.verify(&vec);
+    }
+    _ => {
+      let mut buf = vec![0u8; read_buf_len.max(1)];
+      let mut step = 0usize;
+      while got < size / 2 {
+        if step.is_multiple_of(2) {
+          match body.data().await {
+            Some(Ok(chunk)) => {
+              verifier.verify(&chunk);
+              got += chunk.len();
+            }
+            Some(Err(err)) => panic!("mixed data err: {err:?}"),
+            None => break,
+          }
+        } else {
+          let n = body.read(&mut buf).await.expect("mixed read ok");
+          if n == 0 {
+            break;
+          }
+          verifier.verify(&buf[..n]);
+          got += n;
+        }
+        step += 1;
+      }
+      let rest = body
+        .collect(size - got + 1024)
+        .await
+        .expect("mixed collect");
+      verifier.verify(&rest);
+      got += rest.len();
+      assert_eq!(got, size);
+    }
+  }
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  let drv = driver_task.await.unwrap();
+  assert!(drv.is_ok(), "driver ok: {drv:?}");
+  server_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_way_of_reading() {
+  use proptest::{
+    prelude::*,
+    test_runner::{Config, TestRunner},
+  };
+
+  let strategy = (
+    prop_oneof![
+      Just(0usize),
+      Just(1usize),
+      Just(16_383usize),
+      Just(16_384usize),
+      Just(16_385usize),
+      Just(40_960usize),
+      Just(65_535usize),
+      0usize..=200_000usize,
+    ],
+    1usize..=20_000usize,
+    any::<bool>(),
+    any::<bool>(),
+    0u8..4u8,
+    1usize..=8_192usize,
+    any::<bool>(),
+  );
+
+  let mut runner = TestRunner::new(Config {
+    cases: 32,
+    ..Config::default()
+  });
+  let mut cases = Vec::new();
+  for idx in 0..32u64 {
+    let val = strategy.new_tree(&mut runner).unwrap().current();
+    cases.push((10_000 + idx, val));
+  }
+
+  for (seed, (size, chunk_cut, with_cl, with_trailers, read_mode, read_buf_len, use_cuts)) in cases
+  {
+    run_read_case(ReadCase {
+      seed,
+      size,
+      chunk_cut,
+      with_cl,
+      with_trailers,
+      read_mode,
+      read_buf_len,
+      use_cuts,
+    })
+    .await;
+  }
+
+  // Explicit 10 MB body cases across `data`, `read`, `collect`, and a mixture.
+  const TEN_MB: usize = 10 * 1024 * 1024;
+  for (idx, (mode, with_cl, with_tr)) in [
+    (0u8, true, true),
+    (1u8, false, true),
+    (2u8, true, false),
+    (3u8, false, false),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    run_read_case(ReadCase {
+      seed: 20_000 + idx as u64,
+      size: TEN_MB,
+      chunk_cut: 16_384,
+      with_cl,
+      with_trailers: with_tr,
+      read_mode: mode,
+      read_buf_len: 13_337,
+      use_cuts: false,
+    })
+    .await;
+  }
+}
+
+// =========================================================================
+// 24. both_ways_at_once (on tokio over http-sim)
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn both_ways_at_once() {
+  const FIFTY_MB: usize = 50 * 1024 * 1024;
+  const SIDE_STREAMS: usize = 20;
+  const SIDE_LEN: usize = 64 * 1024;
+  const UP_SEED: usize = 0x5011;
+  const DOWN_SEED: usize = 0x5022;
+
+  let (c_end, s_end) = link(24, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(2 * 1024 * 1024)
+    .with_stream_window(512 * 1024);
+  let opts_srv = opts.clone();
+  let srv_limits = CoreLimits::for_server()
+    .with_max_concurrent_streams(64)
+    .with_connection_window_size(4 * 1024 * 1024)
+    .unwrap()
+    .with_initial_window_size(1024 * 1024)
+    .unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, srv_limits);
+    server.set_max_tx_buf(256 * 1024);
+    let mut probe = ProbeState::new(&opts_srv);
+    let mut duplex_sid: Option<StreamId> = None;
+    let mut up_verifier = common::ByteStream::new(UP_SEED);
+    let mut up_received = 0usize;
+    let mut up_done = false;
+    let mut down_gen = common::ByteStream::new(DOWN_SEED);
+    let mut down_remaining = FIFTY_MB;
+    let mut sides_done = 0usize;
+
+    let refill_down =
+      |peer: &mut H2Server, sid: StreamId, rem: &mut usize, sgen: &mut common::ByteStream| {
+        while *rem > 0 && peer.queued_out_bytes(sid) < 512 * 1024 {
+          let n = (*rem).min(64 * 1024);
+          let mut buf = vec![0u8; n];
+          sgen.fill(&mut buf);
+          *rem -= n;
+          peer.push_data(sid, buf, *rem == 0);
+        }
+      };
+
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        match ev {
+          PeerEvent::Headers {
+            stream_id,
+            is_trailers: false,
+            ..
+          } => {
+            let path = peer
+              .stream(stream_id)
+              .and_then(|s| s.path())
+              .unwrap_or("")
+              .to_owned();
+            if path == "/duplex" {
+              duplex_sid = Some(stream_id);
+              peer.send_response_head(stream_id, 200, &[], false).unwrap();
+              refill_down(peer, stream_id, &mut down_remaining, &mut down_gen);
+            }
+          }
+          PeerEvent::Data {
+            stream_id,
+            end_stream,
+            ..
+          } => {
+            if duplex_sid == Some(stream_id) {
+              let chunk = peer.take_stream_data(stream_id);
+              up_verifier.verify(&chunk);
+              up_received += chunk.len();
+              if end_stream {
+                assert_eq!(up_received, FIFTY_MB);
+                up_done = true;
+              }
+              refill_down(peer, stream_id, &mut down_remaining, &mut down_gen);
+            }
+          }
+          PeerEvent::StreamEnded(sid) => {
+            if duplex_sid == Some(sid) {
+              if !up_done {
+                let chunk = peer.take_stream_data(sid);
+                up_verifier.verify(&chunk);
+                up_received += chunk.len();
+                assert_eq!(up_received, FIFTY_MB);
+                up_done = true;
+              }
+            } else {
+              let path = peer
+                .stream(sid)
+                .and_then(|s| s.path())
+                .unwrap_or("")
+                .to_owned();
+              if let Some(idx_str) = path.strip_prefix("/side/") {
+                let idx: usize = idx_str.parse().unwrap_or(0);
+                let data = peer.take_stream_data(sid);
+                assert_eq!(data.len(), SIDE_LEN);
+                common::ByteStream::new(3000 + idx).verify(&data);
+                let mut resp = vec![0u8; SIDE_LEN];
+                common::ByteStream::new(4000 + idx).fill(&mut resp);
+                peer.send_response(sid, 200, &[], resp, None).unwrap();
+                sides_done += 1;
+              }
+            }
+          }
+          PeerEvent::WindowUpdate { .. } => {
+            if let Some(sid) = duplex_sid {
+              refill_down(peer, sid, &mut down_remaining, &mut down_gen);
+            }
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    assert!(up_done, "server must receive complete 50 MB upload");
+    assert_eq!(down_remaining, 0, "server must queue complete 50 MB down");
+    assert_eq!(sides_done, SIDE_STREAMS);
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let (mut tx, up_body) = Body::channel(128 * 1024);
+  let duplex_req = Request::post("http://sim.test/duplex")
+    .unwrap()
+    .with_body(up_body);
+
+  let c_down = conn.clone();
+  let down_task = tokio::spawn(async move {
+    let resp = c_down.send_request(duplex_req).await.expect("duplex head");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut verifier = common::ByteStream::new(DOWN_SEED);
+    let mut got = 0usize;
+    while let Some(chunk) = body.data().await {
+      let chunk = chunk.expect("duplex down chunk");
+      verifier.verify(&chunk);
+      got += chunk.len();
+    }
+    assert_eq!(got, FIFTY_MB);
+  });
+
+  let up_task = tokio::spawn(async move {
+    let mut stream_gen = common::ByteStream::new(UP_SEED);
+    let mut sent = 0usize;
+    while sent < FIFTY_MB {
+      let n = (FIFTY_MB - sent).min(64 * 1024);
+      let mut buf = vec![0u8; n];
+      stream_gen.fill(&mut buf);
+      tx.send(Bytes::from(buf)).await.expect("duplex up send");
+      sent += n;
+    }
+    tx.finish(None);
+  });
+
+  let mut side_tasks = Vec::with_capacity(SIDE_STREAMS);
+  for i in 0..SIDE_STREAMS {
+    let c = conn.clone();
+    side_tasks.push(tokio::spawn(async move {
+      let mut payload = vec![0u8; SIDE_LEN];
+      common::ByteStream::new(3000 + i).fill(&mut payload);
+      let resp = c
+        .send_request(
+          Request::post(&format!("http://sim.test/side/{i}"))
+            .unwrap()
+            .with_body(payload),
+        )
+        .await
+        .expect("side head");
+      assert_eq!(resp.status(), StatusCode::OK);
+      let got = resp.into_body().collect(SIDE_LEN).await.expect("side body");
+      assert_eq!(got.len(), SIDE_LEN);
+      common::ByteStream::new(4000 + i).verify(&got);
+    }));
+  }
+
+  down_task.await.unwrap();
+  up_task.await.unwrap();
+  for t in side_tasks {
+    t.await.unwrap();
+  }
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  let drv_res = driver_task.await.unwrap();
+  assert!(drv_res.is_ok(), "duplex driver ok: {drv_res:?}");
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 25. slow_readers_hold_only_themselves
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn slow_readers_hold_only_themselves() {
+  const STREAM_WIN: u32 = 64 * 1024;
+  const CONN_WIN: u32 = 4 * 1024 * 1024;
+  const BODY_LEN: usize = 256 * 1024;
+
+  let (c_end, s_end) = link(25, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_stream_window(STREAM_WIN)
+    .with_connection_window(CONN_WIN)
+    .with_max_concurrent_streams(128)
+    .with_timeouts(Timeouts::client().with_body(None));
+  let opts_srv = opts.clone();
+  let srv_limits = CoreLimits::for_server().with_max_concurrent_streams(128);
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, srv_limits);
+    server.set_max_tx_buf(256 * 1024);
+    let mut probe = ProbeState::new(&opts_srv);
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let path = peer
+            .stream(sid)
+            .and_then(|s| s.path())
+            .unwrap_or("")
+            .to_owned();
+          if let Some(seed_str) = path
+            .strip_prefix("/slow/")
+            .or_else(|| path.strip_prefix("/fast/"))
+          {
+            let seed: usize = seed_str.parse().unwrap_or(0);
+            let mut body = vec![0u8; BODY_LEN];
+            common::ByteStream::new(seed).fill(&mut body);
+            peer.send_response(sid, 200, &[], body, None).unwrap();
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  // Open 50 slow responses and hold all 50 unread.
+  let mut slow_resps = Vec::with_capacity(50);
+  for i in 0..50usize {
+    let resp = conn
+      .send_request(Request::get(&format!("http://sim.test/slow/{i}")).unwrap())
+      .await
+      .expect("slow head");
+    assert_eq!(resp.status(), StatusCode::OK);
+    slow_resps.push((i, resp));
+  }
+
+  // Open 50 fast responses while all 50 slow bodies remain unread: all 50 fast must finish!
+  let mut fast_tasks = Vec::with_capacity(50);
+  for i in 0..50usize {
+    let c = conn.clone();
+    fast_tasks.push(tokio::spawn(async move {
+      let seed = 1000 + i;
+      let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        c.send_request(Request::get(&format!("http://sim.test/fast/{seed}")).unwrap()),
+      )
+      .await
+      .expect("fast head must not stall behind slow readers")
+      .expect("fast ok");
+      let got = tokio::time::timeout(Duration::from_secs(30), resp.into_body().collect(BODY_LEN))
+        .await
+        .expect("fast body must finish while slow readers hold their streams")
+        .expect("fast collect");
+      assert_eq!(got.len(), BODY_LEN);
+      common::ByteStream::new(seed).verify(&got);
+    }));
+  }
+
+  for t in fast_tasks {
+    t.await.unwrap();
+    assert!(
+      conn.stats().unread <= u64::from(CONN_WIN),
+      "unread octets {} exceeded connection_window {CONN_WIN}",
+      conn.stats().unread
+    );
+  }
+
+  // Now read all 50 slow bodies and verify every byte arrives cleanly.
+  let mut slow_tasks = Vec::with_capacity(50);
+  for (i, resp) in slow_resps {
+    slow_tasks.push(tokio::spawn(async move {
+      let got = tokio::time::timeout(Duration::from_secs(30), resp.into_body().collect(BODY_LEN))
+        .await
+        .expect("slow body must finish once read")
+        .expect("slow collect");
+      assert_eq!(got.len(), BODY_LEN);
+      common::ByteStream::new(i).verify(&got);
+    }));
+  }
+  for t in slow_tasks {
+    t.await.unwrap();
+  }
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  let drv = driver_task.await.unwrap();
+  assert!(drv.is_ok(), "driver ok: {drv:?}");
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 26. windows_are_whole_at_the_end
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn windows_are_whole_at_the_end() {
+  let (c_end, s_end) = link(26, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(128 * 1024);
+  let opts_srv = opts.clone();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut probe = ProbeState::new(&opts_srv);
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let path = peer
+            .stream(sid)
+            .and_then(|s| s.path())
+            .unwrap_or("")
+            .to_owned();
+          match path.as_str() {
+            "/inline" => {
+              peer
+                .send_response(sid, 200, &[], vec![b'I'; 8_192], None)
+                .unwrap();
+            }
+            "/stream-grow" => {
+              peer
+                .send_response(sid, 200, &[], vec![b'G'; 300_000], None)
+                .unwrap();
+            }
+            "/drop-early" | "/over-limit" => {
+              peer
+                .send_response(sid, 200, &[], vec![b'D'; 200_000], None)
+                .unwrap();
+            }
+            "/peer-reset" => {
+              peer.send_response_head(sid, 200, &[], false).unwrap();
+              peer.push_data(sid, vec![b'R'; 50_000], false);
+              peer.reset_stream(sid, H2Error::InternalError).unwrap();
+            }
+            _ => {
+              peer
+                .send_response(sid, 200, &[], b"ok".to_vec(), None)
+                .unwrap();
+            }
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  // 1. Inline
+  let r = conn
+    .send_request(Request::get("http://sim.test/inline").unwrap())
+    .await
+    .unwrap();
+  assert_eq!(r.into_body().collect(16_384).await.unwrap().len(), 8_192);
+
+  // 2. Streamed (> stream_window, growing window)
+  let r = conn
+    .send_request(Request::get("http://sim.test/stream-grow").unwrap())
+    .await
+    .unwrap();
+  let mut b = r.into_body();
+  let mut total = 0usize;
+  while let Some(c) = b.data().await {
+    total += c.unwrap().len();
+  }
+  assert_eq!(total, 300_000);
+
+  // 3. Dropped unread + dropped mid-read
+  let r = conn
+    .send_request(Request::get("http://sim.test/drop-early").unwrap())
+    .await
+    .unwrap();
+  drop(r);
+
+  let r = conn
+    .send_request(Request::get("http://sim.test/drop-early").unwrap())
+    .await
+    .unwrap();
+  let mut b = r.into_body();
+  let _ = b.data().await.unwrap().unwrap();
+  drop(b);
+
+  // 4. Over collect limit
+  let r = conn
+    .send_request(Request::get("http://sim.test/over-limit").unwrap())
+    .await
+    .unwrap();
+  let err = r.into_body().collect(30_000).await.unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::Refused(Limit::Collect));
+
+  // 5. Peer reset mid-body
+  let r = conn
+    .send_request(Request::get("http://sim.test/peer-reset").unwrap())
+    .await
+    .unwrap();
+  let _ = r.into_body().collect(100_000).await.unwrap_err();
+
+  // Exact verification of BOTH peer windows after every scenario above.
+  assert_windows_whole(&conn, &opts).await;
+
+  conn.shutdown();
+  drop(conn);
+  let drv = driver_task.await.unwrap();
+  assert!(drv.is_ok(), "driver ok: {drv:?}");
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 27. a_body_that_nobody_wants
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_nobody_wants() {
+  let (c_end, s_end) = link(27, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(64 * 1024);
+  let opts_srv = opts.clone();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut probe = ProbeState::new(&opts_srv);
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let path = peer
+            .stream(sid)
+            .and_then(|s| s.path())
+            .unwrap_or("")
+            .to_owned();
+          if path.starts_with("/unwanted/") {
+            peer.send_response_head(sid, 200, &[], false).unwrap();
+            // Send 256 KiB without ending the stream so dropping at any point forces CANCEL.
+            peer.push_data(sid, vec![b'U'; 256 * 1024], false);
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+    server.into_report()
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  // Point 1: drop `SendRequest` after head + data arrived in `Reply`, before polling it out.
+  {
+    let mut fut =
+      Box::pin(conn.send_request(Request::get("http://sim.test/unwanted/reply").unwrap()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(fut);
+  }
+
+  // Point 2: drop `Response` immediately without touching body.
+  {
+    let resp = conn
+      .send_request(Request::get("http://sim.test/unwanted/head").unwrap())
+      .await
+      .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(resp);
+  }
+
+  // Point 3: drop `Body` after reading one chunk via `data()`.
+  {
+    let resp = conn
+      .send_request(Request::get("http://sim.test/unwanted/data").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let _ = body.data().await.unwrap().unwrap();
+    drop(body);
+  }
+
+  // Point 4: drop `Body` after partial `read()`.
+  {
+    let resp = conn
+      .send_request(Request::get("http://sim.test/unwanted/read").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let mut small = [0u8; 100];
+    let n = body.read(&mut small).await.unwrap();
+    assert_eq!(n, 100);
+    drop(body);
+  }
+
+  // Point 5: drop `collect()` future while active in the owner.
+  {
+    let resp = conn
+      .send_request(Request::get("http://sim.test/unwanted/collect").unwrap())
+      .await
+      .unwrap();
+    let mut col = Box::pin(resp.into_body().collect(512 * 1024));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(col.as_mut().poll(&mut cx).is_pending());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(col);
+  }
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  let drv = driver_task.await.unwrap();
+  assert!(drv.is_ok(), "driver ok: {drv:?}");
+  let report = server_task.await.unwrap();
+  let cancels = report
+    .streams
+    .values()
+    .filter(|s| {
+      s.path().is_some_and(|p| p.starts_with("/unwanted/")) && s.reset_code == Some(H2Error::Cancel)
+    })
+    .count();
+  assert_eq!(cancels, 5, "all 5 abandoned bodies must send CANCEL");
+}
+
+// =========================================================================
+// 28. collect_costs_two_wakeups
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn collect_costs_two_wakeups() {
+  let (c_end, s_end) = link(28, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client();
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = H2Server::new(s_end);
+  server.set_max_tx_buf(256 * 1024);
+  let mut drv_cx = Context::from_waker(Waker::noop());
+
+  // Handshake.
+  let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Case A: 500 KB (non-power-of-two 500,000 bytes) with content-length -> exactly 2 wakeups,
+  // one vector allocated with exact capacity 500,000 that never grows.
+  {
+    const LEN: usize = 500_000;
+    let payload = common::pattern(281, LEN);
+    let (waker, wakes) = CountWaker::new();
+    let mut cx = Context::from_waker(&waker);
+
+    let mut req = Box::pin(conn.send_request(Request::get("http://sim.test/500k").unwrap()));
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.get(), 0);
+
+    // Owner sends request; server answers head + first 32 KiB.
+    let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+    let first = payload[..32_768].to_vec();
+    let cl = LEN.to_string();
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer
+          .send_response_head(sid, 200, &[("content-length", cl.as_str())], false)
+          .unwrap();
+        peer.push_data(sid, first.clone(), false);
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+    assert_eq!(wakes.get(), 1, "head arrival must wake caller once");
+
+    let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+      panic!("500 KB head must be ready");
+    };
+    let mut col = Box::pin(resp.into_body().collect(1024 * 1024));
+    assert!(col.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.get(), 1, "submitting Collect must not wake caller");
+
+    // Owner accepts `Collect` and reserves exact 500,000 bytes.
+    let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+    assert_eq!(wakes.get(), 1);
+
+    // Server streams the remaining 467,232 bytes in multiple frames + END_STREAM.
+    let sid = StreamId::new(1).unwrap();
+    let mut off = 32_768usize;
+    while off < LEN {
+      let end_off = (off + 64 * 1024).min(LEN);
+      server.push_data(sid, payload[off..end_off].to_vec(), end_off == LEN);
+      off = end_off;
+      step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+      let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+      step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    }
+
+    assert_eq!(
+      wakes.get(),
+      2,
+      "500 KB collect must wake caller twice total"
+    );
+    let Poll::Ready(Ok(got)) = col.as_mut().poll(&mut cx) else {
+      panic!("500 KB collect must be ready");
+    };
+    assert_eq!(got.len(), LEN);
+    assert_eq!(
+      got.capacity(),
+      LEN,
+      "collector vector must be allocated once at exact size and never grow"
+    );
+    assert_eq!(got, payload);
+  }
+
+  // Case B: 40 KB arriving whole with its head -> exactly 1 wakeup total.
+  {
+    const LEN: usize = 40 * 1024;
+    let payload = common::pattern(282, LEN);
+    let (waker, wakes) = CountWaker::new();
+    let mut cx = Context::from_waker(&waker);
+
+    let mut req = Box::pin(conn.send_request(Request::get("http://sim.test/40k").unwrap()));
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    wakes.reset();
+
+    let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+    let body_clone = payload.clone();
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer
+          .send_response(sid, 200, &[], body_clone.clone(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut drv_cx);
+    assert_eq!(
+      wakes.get(),
+      1,
+      "40 KB whole with head must wake caller once"
+    );
+
+    let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+      panic!("40 KB head must be ready");
+    };
+    let mut col = Box::pin(resp.into_body().collect(64 * 1024));
+    let Poll::Ready(Ok(got)) = col.as_mut().poll(&mut cx) else {
+      panic!("40 KB whole with head must complete on first collect poll");
+    };
+    assert_eq!(got, payload);
+    assert_eq!(
+      wakes.get(),
+      1,
+      "40 KB whole with head must cost 1 wakeup total"
+    );
+  }
+
+  // Verify windows whole via the running driver + server.
+  let opts_srv = opts.clone();
+  let server_task = tokio::spawn(async move {
+    let mut probe = ProbeState::new(&opts_srv);
+    server
+      .run_script(|peer, ev| {
+        let _ = probe.handle(peer, &ev);
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+  let driver_task = tokio::spawn(driver);
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  assert!(driver_task.await.unwrap().is_ok());
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 29. limits_are_exact
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn limits_are_exact() {
+  let (c_end, s_end) = link(29, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(128 * 1024);
+  let opts_srv = opts.clone();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut probe = ProbeState::new(&opts_srv);
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let path = peer
+            .stream(sid)
+            .and_then(|s| s.path())
+            .unwrap_or("")
+            .to_owned();
+          if let Some(rest) = path.strip_prefix("/exact/") {
+            let mut parts = rest.split('/');
+            let n: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+            let with_cl = parts.next() == Some("cl");
+            let cl_str = n.to_string();
+            let hdrs: Vec<(&str, &str)> = if with_cl {
+              vec![("content-length", cl_str.as_str())]
+            } else {
+              Vec::new()
+            };
+            peer
+              .send_response(sid, 200, &hdrs, common::pattern(n + 7, n), None)
+              .unwrap();
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  for n in [1usize, 4_096usize, 40_000usize] {
+    for tag in ["cl", "nocl"] {
+      let url = format!("http://sim.test/exact/{n}/{tag}");
+      let expected = common::pattern(n + 7, n);
+
+      // n - 1 -> Refused(Collect)
+      let resp = conn
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      let err = resp.into_body().collect(n - 1).await.unwrap_err();
+      assert_eq!(
+        err.kind(),
+        ErrorKind::Refused(Limit::Collect),
+        "n={n} {tag}: n-1 must fail Refused(Collect)"
+      );
+
+      // n -> Ok
+      let resp = conn
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      let got = resp.into_body().collect(n).await.expect("n must succeed");
+      assert_eq!(got, expected);
+
+      // n + 1 -> Ok
+      let resp = conn
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      let got = resp
+        .into_body()
+        .collect(n + 1)
+        .await
+        .expect("n+1 must succeed");
+      assert_eq!(got, expected);
+    }
+  }
+
+  // Also n = 0 with limit 0 and 1.
+  for tag in ["cl", "nocl"] {
+    let url = format!("http://sim.test/exact/0/{tag}");
+    for lim in [0usize, 1usize] {
+      let resp = conn
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      assert!(resp.into_body().collect(lim).await.unwrap().is_empty());
+    }
+  }
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  assert!(driver_task.await.unwrap().is_ok());
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 30. a_channel_moves_by_itself
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_moves_by_itself() {
+  const TEN_MB: usize = 10 * 1024 * 1024;
+  const SEED: usize = 0xC100;
+
+  let (c_end, s_end) = link(30, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(128 * 1024);
+  let opts_srv = opts.clone();
+  let srv_limits = CoreLimits::for_server()
+    .with_connection_window_size(2 * 1024 * 1024)
+    .unwrap()
+    .with_initial_window_size(512 * 1024)
+    .unwrap();
+
+  let (up_done_tx, up_done_rx) = tokio::sync::oneshot::channel::<usize>();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, srv_limits);
+    let mut probe = ProbeState::new(&opts_srv);
+    let mut verifier = common::ByteStream::new(SEED);
+    let mut received = 0usize;
+    let mut up_sid: Option<StreamId> = None;
+    let mut done_tx = Some(up_done_tx);
+
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        match ev {
+          PeerEvent::Headers {
+            stream_id,
+            is_trailers: false,
+            ..
+          } => {
+            if peer.stream(stream_id).and_then(|s| s.path()) == Some("/ch-10m") {
+              up_sid = Some(stream_id);
+              // Send response head + initial data right away; caller will NOT read it yet!
+              peer.send_response_head(stream_id, 200, &[], false).unwrap();
+              peer.push_data(stream_id, vec![b'R'; 32 * 1024], false);
+            }
+          }
+          PeerEvent::Data {
+            stream_id,
+            end_stream,
+            ..
+          } if up_sid == Some(stream_id) => {
+            let chunk = peer.take_stream_data(stream_id);
+            verifier.verify(&chunk);
+            received += chunk.len();
+            if end_stream {
+              if let Some(tx) = done_tx.take() {
+                let _ = tx.send(received);
+              }
+              peer.push_data(stream_id, b"done".to_vec(), true);
+            }
+          }
+          PeerEvent::StreamEnded(sid) if up_sid == Some(sid) => {
+            if let Some(tx) = done_tx.take() {
+              let chunk = peer.take_stream_data(sid);
+              verifier.verify(&chunk);
+              received += chunk.len();
+              let _ = tx.send(received);
+              peer.push_data(sid, b"done".to_vec(), true);
+            }
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let (mut tx, body) = Body::channel(128 * 1024);
+  let resp = conn
+    .send_request(
+      Request::post("http://sim.test/ch-10m")
+        .unwrap()
+        .with_body(body),
+    )
+    .await
+    .expect("head arrives immediately");
+  assert_eq!(resp.status(), StatusCode::OK);
+
+  // Hold `resp` completely UNREAD while sending all 10 MB through `BodySender`.
+  let mut stream_gen = common::ByteStream::new(SEED);
+  let mut sent = 0usize;
+  while sent < TEN_MB {
+    let n = (TEN_MB - sent).min(64 * 1024);
+    let mut buf = vec![0u8; n];
+    stream_gen.fill(&mut buf);
+    tx.send(Bytes::from(buf)).await.expect("send 10 MB");
+    sent += n;
+  }
+  tx.finish(None);
+
+  let server_got = tokio::time::timeout(Duration::from_secs(30), up_done_rx)
+    .await
+    .expect("all 10 MB must arrive while response body stays unread")
+    .unwrap();
+  assert_eq!(server_got, TEN_MB);
+
+  // Now read the response body to completion.
+  let resp_bytes = resp.into_body().collect(64 * 1024).await.unwrap();
+  assert!(resp_bytes.ends_with(b"done"));
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  assert!(driver_task.await.unwrap().is_ok());
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 31. a_source_moves_with_its_reader
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_source_moves_with_its_reader() {
+  const TWO_MB: usize = 2 * 1024 * 1024;
+  const SEED: usize = 0x5100;
+
+  let (c_end, s_end) = link(31, Plan::new().with_buffer(256 * 1024));
+  let opts = Options::client()
+    .with_connection_window(512 * 1024)
+    .with_stream_window(128 * 1024);
+  let opts_srv = opts.clone();
+  let server_received = Arc::new(AtomicUsize::new(0));
+  let server_received_srv = Arc::clone(&server_received);
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut probe = ProbeState::new(&opts_srv);
+    let mut verifier = common::ByteStream::new(SEED);
+    let mut up_sid: Option<StreamId> = None;
+
+    server
+      .run_script(|peer, ev| {
+        if probe.handle(peer, &ev) {
+          return ScriptControl::Continue;
+        }
+        match ev {
+          PeerEvent::Headers {
+            stream_id,
+            is_trailers: false,
+            ..
+          } => {
+            if peer.stream(stream_id).and_then(|s| s.path()) == Some("/src-2m") {
+              up_sid = Some(stream_id);
+              peer.send_response_head(stream_id, 200, &[], false).unwrap();
+            }
+          }
+          PeerEvent::Data {
+            stream_id,
+            end_stream,
+            ..
+          } if up_sid == Some(stream_id) => {
+            let chunk = peer.take_stream_data(stream_id);
+            verifier.verify(&chunk);
+            server_received_srv.fetch_add(chunk.len(), Ordering::SeqCst);
+            if end_stream {
+              peer.push_data(stream_id, b"src-done".to_vec(), true);
+            }
+          }
+          PeerEvent::StreamEnded(sid) if up_sid == Some(sid) => {
+            let chunk = peer.take_stream_data(sid);
+            if !chunk.is_empty() {
+              verifier.verify(&chunk);
+              server_received_srv.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+            peer.push_data(sid, b"src-done".to_vec(), true);
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    probe.assert_verified();
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let produced = Arc::new(AtomicUsize::new(0));
+  let source = PatternSource::new(SEED, TWO_MB, 16 * 1024, Arc::clone(&produced));
+  let resp = conn
+    .send_request(
+      Request::post("http://sim.test/src-2m")
+        .unwrap()
+        .with_body(Body::from_source(Box::new(source))),
+    )
+    .await
+    .expect("head arrives");
+  assert_eq!(resp.status(), StatusCode::OK);
+
+  // Hold `resp` unread: once the pump's channel buffer drains, no further chunks are polled.
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  let paused_at = server_received.load(Ordering::SeqCst);
+  tokio::time::sleep(Duration::from_millis(100)).await;
+  assert_eq!(
+    server_received.load(Ordering::SeqCst),
+    paused_at,
+    "source upload must stall while nobody polls the response body"
+  );
+  assert!(
+    paused_at < TWO_MB,
+    "2 MB upload must not finish without polling response body (got {paused_at})"
+  );
+
+  // Reading the response body drives the pump until the whole 2 MB upload finishes.
+  let got = tokio::time::timeout(Duration::from_secs(30), resp.into_body().collect(64 * 1024))
+    .await
+    .expect("reading body must drive pump to completion")
+    .expect("collect ok");
+  assert_eq!(got, b"src-done");
+  assert_eq!(server_received.load(Ordering::SeqCst), TWO_MB);
+  assert_eq!(produced.load(Ordering::SeqCst), TWO_MB);
+
+  assert_windows_whole(&conn, &opts).await;
+  conn.shutdown();
+  drop(conn);
+  assert!(driver_task.await.unwrap().is_ok());
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 32. a_source_that_fails
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_fails() {
+  use std::{error::Error as StdError, sync::Mutex};
+
+  struct FailingSource {
+    chunks_left: usize,
+    gate: Option<(Arc<AtomicBool>, Arc<Mutex<Option<Waker>>>)>,
+  }
+
+  impl BodySource for FailingSource {
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      if self.chunks_left > 0 {
+        self.chunks_left -= 1;
+        return Poll::Ready(Some(Ok(Bytes::from(vec![b'F'; 8 * 1024]))));
+      }
+      if let Some((armed, waker)) = &self.gate
+        && !armed.load(Ordering::SeqCst)
+      {
+        *waker.lock().unwrap() = Some(cx.waker().clone());
+        if !armed.load(Ordering::SeqCst) {
+          return Poll::Pending;
+        }
+      }
+      Poll::Ready(Some(Err(Error::new(ErrorKind::Io, RetryClass::Unknown))))
+    }
+  }
+
+  for after_head in [false, true] {
+    let (c_end, s_end) = link(32, Plan::new());
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::new(s_end);
+      server
+        .run_script(|peer, ev| {
+          if after_head
+            && let PeerEvent::Headers {
+              stream_id,
+              is_trailers: false,
+              ..
+            } = ev
+          {
+            peer.send_response_head(stream_id, 200, &[], false).unwrap();
+          }
+          ScriptControl::Continue
+        })
+        .await;
+      server.into_report()
+    });
+
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let gate = after_head.then(|| (Arc::clone(&armed), Arc::clone(&waker_slot)));
+    let req = Request::post("http://sim.test/fail-src")
+      .unwrap()
+      .with_body(Body::from_source(Box::new(FailingSource {
+        chunks_left: 2,
+        gate,
+      })));
+
+    let err = if after_head {
+      let resp = conn.send_request(req).await.expect("head arrives first");
+      armed.store(true, Ordering::SeqCst);
+      if let Some(w) = waker_slot.lock().unwrap().take() {
+        w.wake();
+      }
+      resp
+        .into_body()
+        .collect(64 * 1024)
+        .await
+        .expect_err("failing source after head must fail body")
+    } else {
+      conn
+        .send_request(req)
+        .await
+        .expect_err("failing source before head must fail request")
+        .into_parts()
+        .0
+    };
+    assert_eq!(err.kind(), ErrorKind::BodySource);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    assert!(
+      StdError::source(&err).is_some(),
+      "source error must be preserved on BodySource failure"
+    );
+
+    conn.shutdown();
+    drop(conn);
+    assert!(driver_task.await.unwrap().is_ok());
+    let report = server_task.await.unwrap();
+    let s1 = report.streams.get(&StreamId::new(1).unwrap()).expect("s1");
+    assert_eq!(s1.reset_code, Some(H2Error::Cancel));
+    assert!(
+      !s1.end_stream,
+      "peer must never see END_STREAM on a failed source (after_head={after_head})"
+    );
+  }
+}
+
+// =========================================================================
+// 33. a_sender_that_is_dropped
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_sender_that_is_dropped() {
+  for after_head in [false, true] {
+    let (c_end, s_end) = link(33, Plan::new());
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::new(s_end);
+      server
+        .run_script(|peer, ev| {
+          if after_head
+            && let PeerEvent::Headers {
+              stream_id,
+              is_trailers: false,
+              ..
+            } = ev
+          {
+            peer.send_response_head(stream_id, 200, &[], false).unwrap();
+          }
+          ScriptControl::Continue
+        })
+        .await;
+      server.into_report()
+    });
+
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let req = Request::post("http://sim.test/drop-tx")
+      .unwrap()
+      .with_body(body);
+
+    let err = if after_head {
+      let resp = conn.send_request(req).await.expect("head arrives");
+      tx.send(Bytes::from(vec![b'D'; 8 * 1024])).await.unwrap();
+      drop(tx);
+      resp
+        .into_body()
+        .collect(64 * 1024)
+        .await
+        .expect_err("dropped sender must fail body")
+    } else {
+      tx.send(Bytes::from(vec![b'D'; 8 * 1024])).await.unwrap();
+      drop(tx);
+      conn
+        .send_request(req)
+        .await
+        .expect_err("dropped sender must fail request")
+        .into_parts()
+        .0
+    };
+    assert_eq!(err.kind(), ErrorKind::BodySource);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+
+    conn.shutdown();
+    drop(conn);
+    assert!(driver_task.await.unwrap().is_ok());
+    let report = server_task.await.unwrap();
+    let s1 = report.streams.get(&StreamId::new(1).unwrap()).expect("s1");
+    assert_eq!(s1.reset_code, Some(H2Error::Cancel));
+    assert!(
+      !s1.end_stream,
+      "peer must never see END_STREAM when BodySender is dropped (after_head={after_head})"
+    );
+  }
+}
+
+// =========================================================================
+// 34. the_answer_comes_first
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn the_answer_comes_first() {
+  for with_rst_no_error in [true, false] {
+    for resp_len in [4 * 1024usize, 40 * 1024usize] {
+      let expected_resp = common::pattern(resp_len + usize::from(with_rst_no_error), resp_len);
+      let resp_for_srv = expected_resp.clone();
+      let upload_total = 200 * 1024usize;
+      let expected_up = common::pattern(340 + resp_len, upload_total);
+
+      let (c_end, s_end) = link(34, Plan::new().with_buffer(256 * 1024));
+      let opts = Options::client()
+        .with_connection_window(512 * 1024)
+        .with_stream_window(128 * 1024);
+      let opts_srv = opts.clone();
+
+      let server_task = tokio::spawn(async move {
+        let mut server = H2Server::new(s_end);
+        let mut probe = ProbeState::new(&opts_srv);
+        let mut answered = false;
+        server
+          .run_script(|peer, ev| {
+            if probe.handle(peer, &ev) {
+              return ScriptControl::Continue;
+            }
+            if let PeerEvent::Data {
+              stream_id, total, ..
+            } = ev
+              && !answered
+              && total >= 32 * 1024
+            {
+              answered = true;
+              peer
+                .send_response(stream_id, 200, &[], resp_for_srv.clone(), None)
+                .unwrap();
+              if with_rst_no_error {
+                peer.reset_stream(stream_id, H2Error::NoError).unwrap();
+              }
+            }
+            ScriptControl::Continue
+          })
+          .await;
+        probe.assert_verified();
+        server.into_report()
+      });
+
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+      let driver_task = tokio::spawn(driver);
+
+      let (mut tx, body) = Body::channel(64 * 1024);
+      let req_task = tokio::spawn({
+        let c = conn.clone();
+        async move {
+          c.send_request(
+            Request::post("http://sim.test/early")
+              .unwrap()
+              .with_body(body),
+          )
+          .await
+        }
+      });
+
+      // Send initial 32 KiB so the server answers mid-upload.
+      tx.send(Bytes::from(expected_up[..32 * 1024].to_vec()))
+        .await
+        .unwrap();
+
+      let resp = req_task.await.unwrap().expect("early answer must arrive");
+      assert_eq!(resp.status(), StatusCode::OK);
+      let got_resp = resp.into_body().collect(64 * 1024).await.unwrap();
+      assert_eq!(got_resp, expected_resp);
+
+      if with_rst_no_error {
+        tokio::time::timeout(Duration::from_secs(5), tx.closed())
+          .await
+          .expect("RST_STREAM(NO_ERROR) must resolve BodySender::closed()");
+        assert_eq!(
+          tx.send(Bytes::from(b"after-stop".to_vec())).await,
+          Err(Closed)
+        );
+      } else {
+        // Without RST_STREAM(NO_ERROR), the upload continues to completion cleanly.
+        let mut off = 32 * 1024;
+        while off < upload_total {
+          let end = (off + 32 * 1024).min(upload_total);
+          tx.send(Bytes::from(expected_up[off..end].to_vec()))
+            .await
+            .expect("upload continues cleanly");
+          off = end;
+        }
+        tx.finish(None);
+      }
+
+      assert_windows_whole(&conn, &opts).await;
+      conn.shutdown();
+      drop(conn);
+      assert!(driver_task.await.unwrap().is_ok());
+      let report = server_task.await.unwrap();
+      let s1 = report.streams.get(&StreamId::new(1).unwrap()).expect("s1");
+      if !with_rst_no_error {
+        assert_eq!(s1.reset_code, None, "upload must finish without reset");
+        assert!(s1.end_stream, "server must receive END_STREAM of upload");
+        assert_eq!(s1.data, expected_up);
+      }
+    }
+  }
+}
+
+// =========================================================================
+// 35. a_request_comes_back_or_not
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_request_comes_back_or_not() {
+  struct StaticSource(Option<Bytes>);
+
+  impl BodySource for StaticSource {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      Poll::Ready(self.0.take().map(Ok))
+    }
+  }
+
+  // 1. Refused by inbox push (`Full` and `Closed`): BOTH channel and source come back whole!
+  {
+    let (c_end, _s_end) = link(351, Plan::new());
+    let opts = Options::client().with_max_queued(1);
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Fill the single inbox slot without polling the driver.
+    let mut blocker = Box::pin(conn.send_request(Request::get("http://sim.test/fill").unwrap()));
+    assert!(blocker.as_mut().poll(&mut cx).is_pending());
+
+    // Channel refused by Full push -> comes back and stays usable.
+    let (mut tx, body) = Body::channel(1024);
+    let err = conn
+      .send_request(
+        Request::post("http://sim.test/full-ch")
+          .unwrap()
+          .with_body(body),
+      )
+      .await
+      .expect_err("full ch");
+    let (e, back) = err.into_parts();
+    assert_eq!(e.kind(), ErrorKind::PoolFull);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    let back = back.expect("channel comes back on Full push");
+    tx.send(Bytes::from(b"still-works".to_vec())).await.unwrap();
+    tx.finish(None);
+    assert_eq!(back.into_body().collect(64).await.unwrap(), b"still-works");
+
+    // Source refused by Full push -> comes back untouched!
+    let err = conn
+      .send_request(
+        Request::post("http://sim.test/full-src")
+          .unwrap()
+          .with_body(Body::from_source(Box::new(StaticSource(Some(
+            Bytes::from(b"src-intact".to_vec()),
+          ))))),
+      )
+      .await
+      .expect_err("full src");
+    let (e, back) = err.into_parts();
+    assert_eq!(e.kind(), ErrorKind::PoolFull);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    let back = back.expect("source comes back on Full push");
+    assert_eq!(back.into_body().collect(64).await.unwrap(), b"src-intact");
+
+    // Closed inbox -> BOTH channel and source come back!
+    drop(blocker);
+    drop(driver);
+
+    let (mut tx2, body2) = Body::channel(1024);
+    let (e, back) = conn
+      .send_request(
+        Request::post("http://sim.test/closed-ch")
+          .unwrap()
+          .with_body(body2),
+      )
+      .await
+      .expect_err("closed ch")
+      .into_parts();
+    assert_eq!(e.kind(), ErrorKind::Closed);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    let back = back.expect("channel comes back on Closed push");
+    tx2.send(Bytes::from(b"c2".to_vec())).await.unwrap();
+    tx2.finish(None);
+    assert_eq!(back.into_body().collect(64).await.unwrap(), b"c2");
+
+    let (e, back) = conn
+      .send_request(
+        Request::post("http://sim.test/closed-src")
+          .unwrap()
+          .with_body(Body::from_source(Box::new(StaticSource(Some(
+            Bytes::from(b"s2".to_vec()),
+          ))))),
+      )
+      .await
+      .expect_err("closed src")
+      .into_parts();
+    assert_eq!(e.kind(), ErrorKind::Closed);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    let back = back.expect("source comes back on Closed push");
+    assert_eq!(back.into_body().collect(64).await.unwrap(), b"s2");
+  }
+
+  // 2. Refused by the engine (`shutdown` while draining): channel comes back, source does NOT.
+  {
+    let (c_end, s_end) = link(352, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Keep one stream open so `shutdown` moves engine to `Draining` (not `Closed`).
+    let mut open = Box::pin(conn.send_request(Request::get("http://sim.test/hold").unwrap()));
+    assert!(open.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    conn.shutdown();
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let (mut tx, ch_body) = Body::channel(1024);
+    let mut ch_req = Box::pin(
+      conn.send_request(
+        Request::post("http://sim.test/eng-ch")
+          .unwrap()
+          .with_body(ch_body),
+      ),
+    );
+    let mut src_req = Box::pin(
+      conn.send_request(Request::post("http://sim.test/eng-src").unwrap().with_body(
+        Body::from_source(Box::new(StaticSource(Some(Bytes::from(
+          b"no-back".to_vec(),
+        ))))),
+      )),
+    );
+    assert!(ch_req.as_mut().poll(&mut cx).is_pending());
+    assert!(src_req.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let Poll::Ready(Err(ch_se)) = ch_req.as_mut().poll(&mut cx) else {
+      panic!("engine must refuse ch_req");
+    };
+    let (e, back) = ch_se.into_parts();
+    assert_eq!(e.kind(), ErrorKind::ShutDown);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    let back = back.expect("channel refused by engine before chunk comes back");
+    tx.send(Bytes::from(b"eng-ok".to_vec())).await.unwrap();
+    tx.finish(None);
+    assert_eq!(back.into_body().collect(64).await.unwrap(), b"eng-ok");
+
+    let Poll::Ready(Err(src_se)) = src_req.as_mut().poll(&mut cx) else {
+      panic!("engine must refuse src_req");
+    };
+    let (e, back) = src_se.into_parts();
+    assert_eq!(e.kind(), ErrorKind::ShutDown);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    assert!(
+      back.is_none(),
+      "source pump already created on push acceptance: does not come back on engine refusal"
+    );
+    drop(open);
+    drop(driver);
+  }
+
+  // 3. Refused by REFUSED_STREAM and GOAWAY(0): channel before chunk -> back; channel after
+  // chunk -> None; source (before or after) -> None.
+  for mode in ["refused_stream", "goaway"] {
+    for case in ["ch_before", "ch_after", "src_before", "src_after"] {
+      let (c_end, s_end) = link(353, Plan::new());
+      let server_task = tokio::spawn(async move {
+        let mut server = H2Server::new(s_end);
+        let mut acted = false;
+        server
+          .run_script(|peer, ev| {
+            let trigger = match case {
+              "ch_after" | "src_after" => matches!(ev, PeerEvent::Data { .. }),
+              _ => matches!(
+                ev,
+                PeerEvent::Headers {
+                  is_trailers: false,
+                  ..
+                }
+              ),
+            };
+            if trigger && !acted {
+              acted = true;
+              let sid = match ev {
+                PeerEvent::Headers { stream_id, .. } | PeerEvent::Data { stream_id, .. } => {
+                  stream_id
+                }
+                _ => unreachable!(),
+              };
+              if mode == "refused_stream" {
+                peer.reset_stream(sid, H2Error::RefusedStream).unwrap();
+              } else {
+                peer.send_raw(&raw_goaway(StreamId::ZERO, H2Error::NoError));
+                return ScriptControl::FlushAndClose;
+              }
+            }
+            ScriptControl::Continue
+          })
+          .await;
+      });
+
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+      let driver_task = tokio::spawn(driver);
+
+      let mut keep_tx = None;
+      let body = match case {
+        "ch_before" => {
+          let (tx, b) = Body::channel(1024);
+          keep_tx = Some(tx);
+          b
+        }
+        "ch_after" => {
+          let (mut tx, b) = Body::channel(1024);
+          tx.send(Bytes::from(b"chunk-1".to_vec())).await.unwrap();
+          keep_tx = Some(tx);
+          b
+        }
+        "src_before" => {
+          struct NeverReady;
+          impl BodySource for NeverReady {
+            fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+              Poll::Pending
+            }
+          }
+          Body::from_source(Box::new(NeverReady))
+        }
+        _ => {
+          struct OneChunkThenPending(Option<Bytes>);
+          impl BodySource for OneChunkThenPending {
+            fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+              match self.0.take() {
+                Some(b) => Poll::Ready(Some(Ok(b))),
+                None => Poll::Pending,
+              }
+            }
+          }
+          Body::from_source(Box::new(OneChunkThenPending(Some(Bytes::from(
+            b"src-chunk-1".to_vec(),
+          )))))
+        }
+      };
+
+      let err = conn
+        .send_request(
+          Request::post("http://sim.test/refuse")
+            .unwrap()
+            .with_body(body),
+        )
+        .await
+        .expect_err("must be refused");
+      let (e, back) = err.into_parts();
+      assert_eq!(e.retry_class(), RetryClass::Unprocessed, "{mode}/{case}");
+
+      if case == "ch_before" {
+        let back = back.expect("channel before first chunk must come back");
+        let mut tx = keep_tx.take().unwrap();
+        tx.send(Bytes::from(b"retried".to_vec())).await.unwrap();
+        tx.finish(None);
+        assert_eq!(back.into_body().collect(64).await.unwrap(), b"retried");
+      } else {
+        assert!(
+          back.is_none(),
+          "{mode}/{case}: request must not come back once chunk taken or pump started"
+        );
+      }
+
+      conn.shutdown();
+      drop(conn);
+      let _ = driver_task.await.unwrap();
+      server_task.await.unwrap();
+    }
+  }
+}
+
+// =========================================================================
+// 36. a_reader_that_does_not_wait_has_time
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_does_not_wait_has_time() {
+  // Subcases A (`data()`) and B (`collect()`): 65 s quiet while unread -> nothing; then reader
+  // starts and gets a full 30 s before `Timeout(Body)` + `CANCEL`.
+  for use_collect in [false, true] {
+    let (c_end, s_end) = link(36, Plan::new());
+    let opts = Options::client().with_timeouts(
+      Timeouts::client()
+        .with_body(Some(Duration::from_secs(30)))
+        .with_idle(None),
+    );
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::new(s_end);
+      server
+        .run_script(|peer, ev| {
+          if let PeerEvent::StreamEnded(sid) = ev {
+            peer.send_response_head(sid, 200, &[], false).unwrap();
+          }
+          ScriptControl::Continue
+        })
+        .await;
+      server.into_report()
+    });
+
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    let resp = conn
+      .send_request(Request::get("http://sim.test/quiet").unwrap())
+      .await
+      .expect("head arrives");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 65 seconds with no DATA while nobody reads: stream stays alive.
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert!(conn.is_open());
+
+    let mut body = resp.into_body();
+    if use_collect {
+      let mut fut = Box::pin(body.collect(64 * 1024));
+      assert!(
+        tokio::time::timeout(Duration::from_secs(29), &mut fut)
+          .await
+          .is_err(),
+        "collect must still have time at 29 s"
+      );
+      let err = tokio::time::timeout(Duration::from_secs(2), &mut fut)
+        .await
+        .expect("collect must time out at 30 s")
+        .expect_err("collect timeout err");
+      assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
+      assert_eq!(err.retry_class(), RetryClass::Unknown);
+    } else {
+      let mut fut = Box::pin(body.data());
+      assert!(
+        tokio::time::timeout(Duration::from_secs(29), &mut fut)
+          .await
+          .is_err(),
+        "data() must still have time at 29 s"
+      );
+      let err = tokio::time::timeout(Duration::from_secs(2), &mut fut)
+        .await
+        .expect("data() must time out at 30 s")
+        .expect("Some(Err)")
+        .expect_err("data timeout err");
+      assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
+      assert_eq!(err.retry_class(), RetryClass::Unknown);
+    }
+
+    conn.shutdown();
+    drop(conn);
+    assert!(driver_task.await.unwrap().is_ok());
+    let report = server_task.await.unwrap();
+    let s1 = report.streams.get(&StreamId::new(1).unwrap()).expect("s1");
+    assert_eq!(s1.reset_code, Some(H2Error::Cancel));
+  }
+
+  // Subcase C: `Wait::Body` off -> 3 hours without DATA succeeds.
+  {
+    let (c_end, s_end) = link(361, Plan::new());
+    let opts = Options::client().with_timeouts(Timeouts::client().with_body(None).with_idle(None));
+    let (send_tx, send_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::new(s_end);
+      let mut sid_opt = None;
+      let mut send_rx = Some(send_rx);
+      loop {
+        tokio::select! {
+          events = server.next_events() => {
+            let mut eof = false;
+            for ev in events {
+              match ev {
+                PeerEvent::StreamEnded(sid) => {
+                  sid_opt = Some(sid);
+                  server.send_response_head(sid, 200, &[], false).unwrap();
+                  let _ = server.flush().await;
+                }
+                PeerEvent::Eof => eof = true,
+                _ => {}
+              }
+            }
+            if eof {
+              break;
+            }
+          }
+          Ok(()) = async {
+            match send_rx.as_mut() {
+              Some(rx) => rx.await,
+              None => std::future::pending().await,
+            }
+          } => {
+            send_rx = None;
+            let sid = sid_opt.expect("stream open");
+            server.push_data(sid, b"after-3-hours".to_vec(), true);
+            let _ = server.flush().await;
+          }
+        }
+      }
+    });
+
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    let resp = conn
+      .send_request(Request::get("http://sim.test/hours").unwrap())
+      .await
+      .unwrap();
+    let body = resp.into_body();
+    let reader = tokio::spawn(async move { body.collect(64).await });
+
+    tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+    assert!(!reader.is_finished(), "must wait cleanly for 3 hours");
+    let _ = send_tx.send(());
+
+    let got = reader.await.unwrap().expect("arrives after 3 hours");
+    assert_eq!(got, b"after-3-hours");
+
+    conn.shutdown();
+    drop(conn);
+    assert!(driver_task.await.unwrap().is_ok());
+    server_task.await.unwrap();
+  }
+}
+
+// =========================================================================
+// 37. an_upload_through_small_windows
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_through_small_windows() {
+  const TEN_MB: usize = 10 * 1024 * 1024;
+
+  for (idx, use_source) in [false, true].into_iter().enumerate() {
+    let seed = 370 + idx;
+    let (c_end, s_end) = link(37 + idx as u64, Plan::new().with_buffer(128 * 1024));
+    let opts = Options::client()
+      .with_connection_window(512 * 1024)
+      .with_stream_window(128 * 1024);
+    let opts_srv = opts.clone();
+    // Peer opens BOTH windows one frame (16 KiB) at a time with threshold = 1.
+    let srv_limits = CoreLimits::for_server()
+      .with_connection_window_size(65_535)
+      .unwrap()
+      .with_initial_window_size(16_384)
+      .unwrap()
+      .with_connection_update_threshold(1)
+      .with_stream_update_threshold(1);
+
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::with_limits(s_end, srv_limits);
+      server.set_auto_release(false);
+      let mut probe = ProbeState::new(&opts_srv);
+      let mut verifier = common::ByteStream::new(seed);
+      let mut received = 0usize;
+      let mut upload_sid: Option<StreamId> = None;
+
+      server
+        .run_script(|peer, ev| {
+          if probe.handle(peer, &ev) {
+            return ScriptControl::Continue;
+          }
+          match ev {
+            PeerEvent::Headers {
+              stream_id,
+              is_trailers: false,
+              ..
+            } => {
+              if peer.stream(stream_id).and_then(|s| s.path()) == Some("/upload") {
+                upload_sid = Some(stream_id);
+              }
+            }
+            PeerEvent::Data {
+              stream_id,
+              len,
+              end_stream,
+              ..
+            } if upload_sid == Some(stream_id) => {
+              let chunk = peer.take_stream_data(stream_id);
+              verifier.verify(&chunk);
+              received += chunk.len();
+              if len > 0 {
+                // Release strictly one frame at a time on both windows.
+                let _ = peer.release_data(stream_id, len as u32);
+              }
+              if end_stream {
+                assert_eq!(received, TEN_MB);
+                peer
+                  .send_response(stream_id, 200, &[], b"uploaded-10m".to_vec(), None)
+                  .unwrap();
+              }
+            }
+            PeerEvent::StreamEnded(sid) => {
+              if upload_sid != Some(sid) {
+                peer
+                  .send_response(sid, 200, &[], b"ready".to_vec(), None)
+                  .unwrap();
+              }
+            }
+            _ => {}
+          }
+          ScriptControl::Continue
+        })
+        .await;
+      assert_eq!(received, TEN_MB);
+      probe.assert_verified();
+    });
+
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let driver_task = tokio::spawn(driver);
+
+    // Complete handshake first so server's 16 KiB `INITIAL_WINDOW_SIZE` is active before upload.
+    let ready = conn
+      .send_request(Request::get("http://sim.test/ready").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(ready.into_body().collect(64).await.unwrap(), b"ready");
+
+    let resp = if use_source {
+      let produced = Arc::new(AtomicUsize::new(0));
+      let source = PatternSource::new(seed, TEN_MB, 32 * 1024, Arc::clone(&produced));
+      let resp = conn
+        .send_request(
+          Request::post("http://sim.test/upload")
+            .unwrap()
+            .with_body(Body::from_source(Box::new(source))),
+        )
+        .await
+        .expect("source upload response");
+      assert_eq!(produced.load(Ordering::SeqCst), TEN_MB);
+      resp
+    } else {
+      let (mut tx, body) = Body::channel(64 * 1024);
+      let req_fut = conn.send_request(
+        Request::post("http://sim.test/upload")
+          .unwrap()
+          .with_body(body),
+      );
+      let up_fut = async move {
+        let mut stream_gen = common::ByteStream::new(seed);
+        let mut sent = 0usize;
+        while sent < TEN_MB {
+          let n = (TEN_MB - sent).min(32 * 1024);
+          let mut buf = vec![0u8; n];
+          stream_gen.fill(&mut buf);
+          tx.send(Bytes::from(buf)).await.expect("small-win send");
+          sent += n;
+        }
+        tx.finish(None);
+      };
+      let (res, ()) = tokio::join!(req_fut, up_fut);
+      res.expect("channel upload response")
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"uploaded-10m");
+
+    assert_windows_whole(&conn, &opts).await;
+    conn.shutdown();
+    drop(conn);
+    assert!(driver_task.await.unwrap().is_ok());
+    server_task.await.unwrap();
+  }
 }
