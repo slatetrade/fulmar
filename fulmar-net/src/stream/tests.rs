@@ -120,8 +120,9 @@ proptest! {
         state.read_steps.push_back(ReadStep::Data(step));
         remaining -= step;
       }
+      // The end is no step of its own. One read spends a step, also when it has room for only a part
+      // of it. Behind the last step the mock gives what is left, and only then the end.
       state.read_steps.push_back(ReadStep::Pending);
-      state.read_steps.push_back(ReadStep::Eof);
     };
 
     // Plain TCP stream.
