@@ -11,6 +11,7 @@ use crate::{
     credit::{self, EngineCredit},
     owner::{DriverRole, Hub, Owner, OwnerParts, Published},
     ports::{known_body, parse_content_length},
+    tunnel::{OutboundCell, Tunnel, TunnelInner},
   },
   engine::{BodyRule, Engine, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
 };
@@ -18,12 +19,13 @@ use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, BodySender, Bytes, ConnectInfo, Error, ErrorKind,
-  Fields, Limit, OptionsError, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
-  RetryClass, Scheme, StatusCode, Version, Wait, date,
+  Fields, Limit, Method, OptionsError, Phase, Request, RequestHead, RequestOptions, Response,
+  ResponseHead, RetryClass, Scheme, StatusCode, Version, Wait, date,
   mux::{InboundCell, Reply, Sharing, Threads},
 };
 use std::{
   collections::VecDeque,
+  error::Error as StdError,
   fmt,
   future::{Future, poll_fn},
   hash::{BuildHasher, RandomState},
@@ -95,9 +97,17 @@ pub(crate) struct SetMaxBodyCmd {
   octets: Option<u64>,
 }
 
-/// Command sent from a server exchange, responder, or request body reader to the owner.
+/// Boxed payload for [`ServerCommand::Upgrade`].
+pub(crate) struct UpgradeCmd<S: Sharing> {
+  key: StreamKey,
+  head: ResponseHead,
+  outbound: S::Ref<OutboundCell<S>>,
+}
+
+/// Command sent from a server exchange, responder, tunnel, or request body reader to the owner.
 pub(crate) enum ServerCommand<S: Sharing> {
   Respond(Box<RespondCmd>),
+  Upgrade(Box<UpgradeCmd<S>>),
   Inform(Box<InformCmd>),
   Reset(StreamKey, Reason),
   SetLimit(Box<SetLimitCmd>),
@@ -107,6 +117,7 @@ pub(crate) enum ServerCommand<S: Sharing> {
   Unanswered(StreamKey),
   Credit(StreamKey),
   Collect(Box<Collect<S>>),
+  Wrote(StreamKey),
   Released(StreamKey, ReleaseKind),
 }
 
@@ -121,17 +132,21 @@ struct Collecting<S: Sharing> {
   started: Instant,
 }
 
-/// Outbound response body state owned by one live server port.
-enum ServerOutgoing {
+/// Outbound response body or tunnel write state owned by one live server port.
+enum ServerOutgoing<S: Sharing> {
   None,
   Channel {
     receiver: BodyReceiver,
     waker: Waker,
     wants: bool,
   },
+  Tunnel {
+    cell: S::Ref<OutboundCell<S>>,
+    wants: bool,
+  },
 }
 
-impl ServerOutgoing {
+impl<S: Sharing> ServerOutgoing<S> {
   #[inline]
   const fn has_receiver(&self) -> bool {
     matches!(self, Self::Channel { .. })
@@ -144,21 +159,25 @@ impl ServerOutgoing {
         waker,
         wants,
       } => Some((receiver, waker, wants)),
-      Self::None => None,
+      Self::None | Self::Tunnel { .. } => None,
     }
   }
 
   fn set_wants(&mut self, value: bool) {
-    if let Self::Channel { wants, .. } = self {
-      *wants = value;
+    match self {
+      Self::Channel { wants, .. } | Self::Tunnel { wants, .. } => *wants = value,
+      Self::None => {}
     }
   }
 }
 
-/// State held by the owner for one live server exchange.
+/// State held by the owner for one live server exchange or tunnel.
 pub(crate) struct ServerPort<S: Sharing> {
   key: StreamKey,
   head: Option<RequestHead>,
+  is_connect: bool,
+  is_tunnel: bool,
+  fail_outbound: bool,
   expects_continue: bool,
   announced_len: Option<u64>,
   max_body: Option<u64>,
@@ -183,7 +202,7 @@ pub(crate) struct ServerPort<S: Sharing> {
   send_ended: bool,
   reads: bool,
   writes: bool,
-  outgoing: ServerOutgoing,
+  outgoing: ServerOutgoing<S>,
   received_in_call: usize,
   in_news: bool,
   in_consumed: bool,
@@ -200,10 +219,18 @@ impl<S: Sharing> ServerPort<S> {
     max_body: Option<u64>,
     body_limit: Option<Duration>,
   ) -> Self {
-    let announced_len = parse_content_length(head.fields().get("content-length"));
+    let is_connect = head.method() == &Method::CONNECT;
+    let announced_len = if is_connect {
+      None
+    } else {
+      parse_content_length(head.fields().get("content-length"))
+    };
     Self {
       key,
       head: Some(head),
+      is_connect,
+      is_tunnel: false,
+      fail_outbound: false,
       expects_continue,
       announced_len,
       max_body,
@@ -448,6 +475,21 @@ impl<S: Sharing> ServerPorts<S> {
     }
   }
 
+  fn fail_tunnel_outgoing(&mut self, key: StreamKey, wake: &mut Vec<Waker>) {
+    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+      return;
+    };
+    port.fail_outbound = false;
+    if let ServerOutgoing::Tunnel { cell, .. } =
+      mem::replace(&mut port.outgoing, ServerOutgoing::None)
+    {
+      port.writes = false;
+      if let Some(waker) = cell.fail() {
+        wake.push(waker);
+      }
+    }
+  }
+
   fn take_outgoing_trailers_and_drop(&mut self, key: StreamKey) -> Option<Fields> {
     let port = Self::slot_mut(&mut self.slots, key)?;
     if port.outgoing.has_receiver() {
@@ -457,7 +499,7 @@ impl<S: Sharing> ServerPorts<S> {
     let mut outgoing = mem::replace(&mut port.outgoing, ServerOutgoing::None);
     match &mut outgoing {
       ServerOutgoing::Channel { receiver, .. } => receiver.trailers(),
-      ServerOutgoing::None => None,
+      ServerOutgoing::None | ServerOutgoing::Tunnel { .. } => None,
     }
   }
 
@@ -576,6 +618,26 @@ impl<S: Sharing> ServerPorts<S> {
       let Some(head) = port.head.take() else {
         continue;
       };
+
+      if port.is_connect {
+        let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
+        #[cfg(feature = "websocket")]
+        let connect_head = head.protocol().is_some().then(|| head.clone());
+        port.cell = Some(cell.clone());
+        port.reads = true;
+        port.responder_held = true;
+        let request = Request::from_parts(head, Body::empty(), RequestOptions::default());
+        let responder = ServerResponder::new_connect(
+          hub.clone(),
+          key,
+          max_interim,
+          cell,
+          tell_at,
+          #[cfg(feature = "websocket")]
+          connect_head,
+        );
+        return Some(ServerExchange { request, responder });
+      }
 
       let inline_ok = matches!(port.end, Some(Ok(_)))
         && port.arrived_bytes <= INLINE_BODY_LIMIT
@@ -697,7 +759,7 @@ impl<S: Sharing> ServerPorts<S> {
       body,
     } = cmd;
 
-    let peer_failed = match Self::slot_mut(&mut self.slots, key) {
+    let (peer_failed, is_connect) = match Self::slot_mut(&mut self.slots, key) {
       Some(port) => {
         port.responder_held = false;
         port.watch = None;
@@ -707,7 +769,14 @@ impl<S: Sharing> ServerPorts<S> {
           return;
         }
         port.responded = true;
-        port.peer_failed
+        let connect = port.is_connect;
+        if connect && !port.begun && port.cell.is_some() {
+          port.clear_arrived();
+          port.recv_ended = true;
+          port.cell = None;
+          port.reads = false;
+        }
+        (port.peer_failed, connect)
       }
       None => {
         drop(body);
@@ -715,9 +784,26 @@ impl<S: Sharing> ServerPorts<S> {
       }
     };
 
+    if is_connect {
+      engine.stop_reading(now, key);
+    }
+
     if peer_failed {
       drop(body);
       self.try_retire(key, now, engine);
+      return;
+    }
+
+    // Only `upgrade` may accept a `CONNECT` with a 2xx status.
+    if is_connect && head.status().is_success() {
+      fulmar_trace::warn!(
+        slot = key.index(),
+        "handler answered CONNECT with 2xx outside upgrade; answering 500"
+      );
+      drop(body);
+      let fallback = ResponseHead::new(StatusCode::INTERNAL_SERVER_ERROR);
+      let _ = engine.respond(now, key, fallback, BodyLength::Exact(0), true);
+      self.on_answer_whole(key, now, engine, wake);
       return;
     }
 
@@ -801,7 +887,99 @@ impl<S: Sharing> ServerPorts<S> {
     self.on_answer_whole(key, now, engine, wake);
   }
 
-  /// Feeds outbound chunks from `key`'s channel receiver (or drains an omit sink) into `engine`.
+  /// Carries out one `UpgradeCmd`, answering the `CONNECT` with a `2xx` head, disabling stream
+  /// body/write timeouts and `max_body`, and attaching the tunnel's outbound cell.
+  fn handle_upgrade(
+    &mut self,
+    cmd: UpgradeCmd<S>,
+    now: Instant,
+    engine: &mut Engine<Server, Bytes>,
+    wake: &mut Vec<Waker>,
+  ) {
+    let UpgradeCmd {
+      key,
+      head,
+      outbound,
+    } = cmd;
+
+    let peer_failed = match Self::slot_mut(&mut self.slots, key) {
+      Some(port) => {
+        port.responder_held = false;
+        port.watch = None;
+        if port.responded || !port.is_connect || !head.status().is_success() {
+          if let Some(waker) = outbound.fail() {
+            wake.push(waker);
+          }
+          self.try_retire(key, now, engine);
+          return;
+        }
+        port.responded = true;
+        port.peer_failed
+      }
+      None => {
+        if let Some(waker) = outbound.fail() {
+          wake.push(waker);
+        }
+        return;
+      }
+    };
+
+    if peer_failed {
+      if let Some(waker) = outbound.fail() {
+        wake.push(waker);
+      }
+      if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+        port.begun = true;
+        port.is_tunnel = true;
+        Self::mark_port_news(port, &mut self.news_keys);
+      }
+      self.try_retire(key, now, engine);
+      return;
+    }
+
+    match engine.respond(now, key, head, BodyLength::Unknown, false) {
+      Ok(_) => {
+        engine.set_limit_for(now, key, Wait::ResponseHead, None);
+        engine.set_limit_for(now, key, Wait::Body, None);
+        engine.set_limit_for(now, key, Wait::Write, None);
+        engine.set_max_body(key, None);
+        if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+          port.begun = true;
+          port.is_tunnel = true;
+          port.body_limit = None;
+          port.max_body = None;
+          port.outgoing = ServerOutgoing::Tunnel {
+            cell: outbound,
+            wants: true,
+          };
+          port.writes = true;
+          if !port.arrived_is_empty() || port.end.is_some() {
+            Self::mark_port_news(port, &mut self.news_keys);
+          }
+        }
+        let _ = self.feed(key, now, engine, wake);
+      }
+      Err(_) => {
+        if let Some(waker) = outbound.fail() {
+          wake.push(waker);
+        }
+        if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+          port.begun = true;
+          port.is_tunnel = true;
+          if !port.recv_ended {
+            port.clear_arrived();
+            port.recv_ended = true;
+            port.end = Some(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)));
+          }
+          Self::mark_port_news(port, &mut self.news_keys);
+        }
+        self.try_retire(key, now, engine);
+      }
+    }
+  }
+
+  /// Feeds outbound chunks from `key`'s channel receiver or tunnel cell (or drains an omit sink)
+  /// into `engine`.
   pub(crate) fn feed(
     &mut self,
     key: StreamKey,
@@ -811,6 +989,54 @@ impl<S: Sharing> ServerPorts<S> {
   ) -> bool {
     if self.omit_sinks.iter().any(|s| s.key == key) {
       return self.drain_omit_sink(key);
+    }
+
+    let is_tunnel = Self::slot_mut(&mut self.slots, key)
+      .is_some_and(|port| matches!(port.outgoing, ServerOutgoing::Tunnel { .. }));
+    if is_tunnel {
+      let Some(taken) = ({
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+          return false;
+        };
+        let ServerOutgoing::Tunnel { cell, wants } = &port.outgoing else {
+          return false;
+        };
+        cell.take(*wants)
+      }) else {
+        return false;
+      };
+
+      if let Some(waker) = taken.waker {
+        wake.push(waker);
+      }
+
+      let mut did_work = false;
+      if !taken.data.is_empty() {
+        did_work = true;
+        match engine.send(now, key, Bytes::from(taken.data)) {
+          Ok(more) => {
+            if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+              port.outgoing.set_wants(more);
+            }
+          }
+          Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
+            self.fail_tunnel_outgoing(key, wake);
+            self.try_retire(key, now, engine);
+            return true;
+          }
+        }
+      }
+      if taken.ended {
+        did_work = true;
+        if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+          port.outgoing = ServerOutgoing::None;
+          port.writes = false;
+          port.send_ended = true;
+        }
+        let _ = engine.finish(now, key, None);
+        self.try_retire(key, now, engine);
+      }
+      return did_work;
     }
 
     let mut did_work = false;
@@ -1089,15 +1315,23 @@ impl<S: Sharing> ServerPorts<S> {
     });
   }
 
-  /// Handles `Released(key, kind)` when a request body reader completes or abandons its stream.
+  /// Handles `Released(key, kind)` when a request body reader or tunnel completes or abandons its
+  /// stream.
   fn handle_released(
     &mut self,
     key: StreamKey,
     kind: ReleaseKind,
     now: Instant,
     engine: &mut Engine<Server, Bytes>,
+    wake: &mut Vec<Waker>,
   ) {
-    let (should_stop_reading, should_retire) = {
+    enum ReleaseAction {
+      Body { stop: bool, retire: bool },
+      TunnelClosed,
+      TunnelCut,
+    }
+
+    let action = {
       let Some(port) = Self::slot_mut(&mut self.slots, key) else {
         return;
       };
@@ -1112,21 +1346,57 @@ impl<S: Sharing> ServerPorts<S> {
       port.collecting = None;
       port.clear_arrived();
       port.reads = false;
-      let stop = if kind == ReleaseKind::Cut && !port.recv_ended {
-        port.recv_ended = true;
-        true
+      if port.is_tunnel {
+        match kind {
+          ReleaseKind::Closed | ReleaseKind::Whole => ReleaseAction::TunnelClosed,
+          ReleaseKind::Cut => ReleaseAction::TunnelCut,
+        }
       } else {
-        false
-      };
-      (stop, port.can_retire())
+        let stop = if kind == ReleaseKind::Cut && !port.recv_ended {
+          port.recv_ended = true;
+          true
+        } else {
+          false
+        };
+        ReleaseAction::Body {
+          stop,
+          retire: port.can_retire(),
+        }
+      }
     };
 
-    if should_stop_reading {
-      engine.stop_reading(now, key);
-    }
-    if should_retire {
-      let _ = self.remove(key);
-      engine.release(now, key);
+    match action {
+      ReleaseAction::Body { stop, retire } => {
+        if stop {
+          engine.stop_reading(now, key);
+        }
+        if retire {
+          let _ = self.remove(key);
+          engine.release(now, key);
+        }
+      }
+      ReleaseAction::TunnelClosed => {
+        if let Some(mut port) = self.remove(key)
+          && let ServerOutgoing::Tunnel { cell, .. } =
+            mem::replace(&mut port.outgoing, ServerOutgoing::None)
+        {
+          let taken = cell.drain_for_close();
+          if let Some(waker) = taken.waker {
+            wake.push(waker);
+          }
+          if !taken.data.is_empty() {
+            let _ = engine.send(now, key, Bytes::from(taken.data));
+          }
+          let _ = engine.finish(now, key, None);
+        }
+        engine.release(now, key);
+      }
+      ReleaseAction::TunnelCut => {
+        self.fail_tunnel_outgoing(key, wake);
+        let _ = self.remove(key);
+        engine.reset(now, key, Reason::Cancel);
+        engine.release(now, key);
+      }
     }
   }
 
@@ -1256,10 +1526,18 @@ impl<S: Sharing> ServerPorts<S> {
       }
       Inbound::Failed(failure) => {
         let key = failure.key();
-        if Self::slot_mut(&mut self.slots, key).is_none() {
+        let Some(is_tunnel_out) = Self::slot_mut(&mut self.slots, key)
+          .map(|port| matches!(port.outgoing, ServerOutgoing::Tunnel { .. }))
+        else {
           return;
+        };
+        if is_tunnel_out {
+          if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+            port.fail_outbound = true;
+          }
+        } else {
+          self.drop_port_outgoing(key);
         }
-        self.drop_port_outgoing(key);
         let err = Error::from(failure);
         if let Some(port) = Self::slot_mut(&mut self.slots, key) {
           port.peer_failed = true;
@@ -1411,6 +1689,19 @@ impl<S: Sharing> ServerPorts<S> {
           continue;
         };
         port.in_news = false;
+
+        if port.fail_outbound {
+          port.fail_outbound = false;
+          if let ServerOutgoing::Tunnel { cell, .. } =
+            mem::replace(&mut port.outgoing, ServerOutgoing::None)
+          {
+            port.writes = false;
+            if let Some(waker) = cell.fail() {
+              wake.push(waker);
+            }
+            did_work = true;
+          }
+        }
 
         // A request reset/failed before `next_request` handed it out: remove from list and release.
         if port.peer_failed
@@ -1712,8 +2003,13 @@ impl<S: Sharing> ServerPorts<S> {
       let Some(mut port) = slot.take() else {
         continue;
       };
-      // Drop outbound receiver so `BodyWriter::send`, `BodySender::closed`, and source pumps wake.
-      port.outgoing = ServerOutgoing::None;
+      // Drop outbound receiver or fail any live tunnel outbound cell so waiting writers wake.
+      if let ServerOutgoing::Tunnel { cell, .. } =
+        mem::replace(&mut port.outgoing, ServerOutgoing::None)
+        && let Some(waker) = cell.fail()
+      {
+        wake.push(waker);
+      }
       port.writes = false;
 
       if let Some(watch) = port.watch.take()
@@ -1838,21 +2134,42 @@ impl<S: Sharing> DriverRole<S> for Server {
         ports.handle_respond(*respond, now, engine, hub, wake);
         true
       }
+      ServerCommand::Upgrade(upgrade) => {
+        ports.handle_upgrade(*upgrade, now, engine, wake);
+        true
+      }
       ServerCommand::Inform(inform) => {
         let InformCmd { key, head } = *inform;
         let _ = engine.inform(key, &head);
         true
       }
       ServerCommand::Reset(key, reason) => {
-        if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
-          port.responder_held = false;
-          port.responded = true;
-          port.watch = None;
+        let detach_tunnel_or_connect =
+          if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
+            port.responder_held = false;
+            port.responded = true;
+            port.watch = None;
+            port.is_tunnel || port.is_connect
+          } else {
+            false
+          };
+        if detach_tunnel_or_connect {
+          ports.fail_tunnel_outgoing(key, wake);
+          ports.drop_port_outgoing(key);
+          engine.reset(now, key, reason);
+          ports.fail_inbound_locally(key, wake);
+          if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
+            port.cell = None;
+            port.reads = false;
+          }
+          let _ = ports.remove(key);
+          engine.release(now, key);
+        } else {
+          ports.drop_port_outgoing(key);
+          engine.reset(now, key, reason);
+          ports.fail_inbound_locally(key, wake);
+          ports.try_retire(key, now, engine);
         }
-        ports.drop_port_outgoing(key);
-        engine.reset(now, key, reason);
-        ports.fail_inbound_locally(key, wake);
-        ports.try_retire(key, now, engine);
         true
       }
       ServerCommand::SetLimit(set) => {
@@ -1917,8 +2234,12 @@ impl<S: Sharing> DriverRole<S> for Server {
         ports.handle_collect(*collect, now, engine, wake);
         true
       }
+      ServerCommand::Wrote(key) => {
+        ports.feed(key, now, engine, wake);
+        true
+      }
       ServerCommand::Released(key, kind) => {
-        ports.handle_released(key, kind, now, engine);
+        ports.handle_released(key, kind, now, engine, wake);
         true
       }
     }
@@ -2020,6 +2341,11 @@ impl<S: Sharing> DriverRole<S> for Server {
         ServerCommand::Respond(respond) => {
           drop(respond);
         }
+        ServerCommand::Upgrade(upgrade) => {
+          if let Some(waker) = upgrade.outbound.fail() {
+            wake.push(waker);
+          }
+        }
         ServerCommand::Inform(_)
         | ServerCommand::Reset(_, _)
         | ServerCommand::SetLimit(_)
@@ -2027,6 +2353,7 @@ impl<S: Sharing> DriverRole<S> for Server {
         | ServerCommand::Begin(_)
         | ServerCommand::Unanswered(_)
         | ServerCommand::Credit(_)
+        | ServerCommand::Wrote(_)
         | ServerCommand::Released(_, _) => {}
       }
     }
@@ -2205,6 +2532,26 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     }
 
+    if responder.is_connect && response.head().status().is_success() {
+      responder.answered = true;
+      if let Some(reply) = responder.watch.take() {
+        let _ = reply.give_up();
+      }
+      let now = (self.owner.hub().clock)();
+      let OwnerParts {
+        engine,
+        ports,
+        wake,
+        ..
+      } = self.owner.parts_mut();
+      date::with_date(|d| engine.set_date(*d));
+      ports.handle_unanswered(responder.key, false, now, engine, wake);
+      for waker in wake.drain(..) {
+        waker.wake();
+      }
+      return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
+    }
+
     let length = response.body().length();
     let (head, body, _info) = response.into_parts();
     let respond_body = match body.into_parts() {
@@ -2339,6 +2686,11 @@ pub(crate) struct ServerResponder<S: Sharing> {
   max_interim: u32,
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
+  is_connect: bool,
+  tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
+  tell_at: usize,
+  #[cfg(feature = "websocket")]
+  connect_head: Option<RequestHead>,
 }
 
 impl<S: Sharing> ServerResponder<S> {
@@ -2351,10 +2703,57 @@ impl<S: Sharing> ServerResponder<S> {
       max_interim,
       watch: None,
       peer_gone: false,
+      is_connect: false,
+      tunnel_inbound: None,
+      tell_at: 1,
+      #[cfg(feature = "websocket")]
+      connect_head: None,
     }
   }
 
+  fn new_connect(
+    hub: S::Ref<Hub<Server, S>>,
+    key: StreamKey,
+    max_interim: u32,
+    inbound: S::Ref<InboundCell<S>>,
+    tell_at: usize,
+    #[cfg(feature = "websocket")] connect_head: Option<RequestHead>,
+  ) -> Self {
+    Self {
+      hub,
+      key,
+      answered: false,
+      interim_sent: 0,
+      max_interim,
+      watch: None,
+      peer_gone: false,
+      is_connect: true,
+      tunnel_inbound: Some(inbound),
+      tell_at,
+      #[cfg(feature = "websocket")]
+      connect_head,
+    }
+  }
+
+  #[cfg(feature = "websocket")]
+  #[inline]
+  pub(crate) const fn connect_head(&self) -> Option<&RequestHead> {
+    self.connect_head.as_ref()
+  }
+
   pub(crate) async fn respond(mut self, response: Response) -> Result<(), Error> {
+    if self.is_connect && response.head().status().is_success() {
+      self.answered = true;
+      if let Some(reply) = self.watch.take() {
+        let _ = reply.give_up();
+      }
+      let _ = self
+        .hub
+        .inbox
+        .push(ServerCommand::Unanswered(self.key), None);
+      return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
+    }
+
     let length = response.body().length();
     let (head, body, _info) = response.into_parts();
     let (respond_body, pump_parts) = match body.into_parts() {
@@ -2399,6 +2798,18 @@ impl<S: Sharing> ServerResponder<S> {
     response: Response<()>,
     length: BodyLength,
   ) -> Result<BodyWriter, Error> {
+    if self.is_connect && response.head().status().is_success() {
+      self.answered = true;
+      if let Some(reply) = self.watch.take() {
+        let _ = reply.give_up();
+      }
+      let _ = self
+        .hub
+        .inbox
+        .push(ServerCommand::Unanswered(self.key), None);
+      return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
+    }
+
     let (head, (), _info) = response.into_parts();
     let (sender, ch_body) = Body::channel(self.hub.send_high_water);
     let BodyParts::Channel(receiver) = ch_body.into_parts() else {
@@ -2419,6 +2830,46 @@ impl<S: Sharing> ServerResponder<S> {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     }
     Ok(BodyWriter { sender })
+  }
+
+  pub(crate) async fn upgrade(
+    mut self,
+    response: Response<()>,
+  ) -> Result<TunnelInner<S>, (Error, Option<Self>)> {
+    if !self.is_connect || !response.head().status().is_success() {
+      return Err((
+        Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown),
+        Some(self),
+      ));
+    }
+
+    let Some(inbound) = self.tunnel_inbound.take() else {
+      self.answered = true;
+      return Err((Error::new(ErrorKind::Closed, RetryClass::Unknown), None));
+    };
+
+    let (head, (), _info) = response.into_parts();
+    let outbound = OutboundCell::<S>::new();
+
+    self.answered = true;
+    if let Some(reply) = self.watch.take() {
+      let _ = reply.give_up();
+    }
+    let cmd = ServerCommand::Upgrade(Box::new(UpgradeCmd {
+      key: self.key,
+      head,
+      outbound: outbound.clone(),
+    }));
+    if self.hub.inbox.push(cmd, None).is_err() {
+      return Err((Error::new(ErrorKind::Closed, RetryClass::Unknown), None));
+    }
+    Ok(TunnelInner::new_server(
+      self.hub.clone(),
+      self.key,
+      inbound,
+      outbound,
+      self.tell_at,
+    ))
   }
 
   pub(crate) async fn inform(&mut self, status: StatusCode, fields: &Fields) -> Result<(), Error> {
@@ -2758,25 +3209,62 @@ pub struct Responder {
 }
 
 impl Responder {
+  #[cfg(feature = "websocket")]
+  #[inline]
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.inner.connect_head()
+  }
+
+  /// Accepts a `CONNECT` request, with a `:protocol` or without, answering with a `2xx` head and
+  /// switching the stream into a bidirectional byte [`Tunnel`].
+  ///
+  /// The response carries no `content-length`. If the request is not a `CONNECT` or `response` is
+  /// not `2xx`, returns [`UpgradeError`] carrying this responder back so the handler can still
+  /// send a regular HTTP response.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`UpgradeError`] with [`ErrorKind::InvalidMessage`] and the responder still attached
+  /// when the request or response cannot be upgraded, or [`ErrorKind::Closed`] with `None` if the
+  /// connection has ended.
+  pub async fn upgrade(self, response: Response<()>) -> Result<Tunnel, UpgradeError> {
+    match self.inner.upgrade(response).await {
+      Ok(inner) => Ok(Tunnel::from_inner(inner)),
+      Err((error, inner)) => Err(UpgradeError::from_parts(
+        error,
+        inner.map(|r| Self { inner: r }),
+        false,
+      )),
+    }
+  }
+
   /// Sends the whole answer.
   ///
   /// Resolves when the connection has all of it. The socket may get it later, and `Ok` does not
   /// say that the client got it. A request body that nobody has begun to read by then cannot be
   /// read any more.
   ///
+  /// A `2xx` answer to a `CONNECT` request is refused with [`ErrorKind::InvalidMessage`] and the
+  /// client receives `500 Internal Server Error`; use [`upgrade`](Self::upgrade) instead.
+  ///
   /// # Errors
   ///
   /// Returns [`ErrorKind::Closed`] if the connection or stream ended before the answer could be
-  /// handed over, or the error produced by a [`BodySource`](fulmar_proto::BodySource).
+  /// handed over, [`ErrorKind::InvalidMessage`] on a `2xx` answer to a `CONNECT`, or the error
+  /// produced by a [`BodySource`](fulmar_proto::BodySource).
   pub async fn respond(self, response: Response) -> Result<(), Error> {
     self.inner.respond(response).await
   }
 
   /// Sends the head now and returns a [`BodyWriter`] to stream the body by hand.
   ///
+  /// A `2xx` answer to a `CONNECT` request is refused with [`ErrorKind::InvalidMessage`] and the
+  /// client receives `500 Internal Server Error`; use [`upgrade`](Self::upgrade) instead.
+  ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] if the connection has already ended.
+  /// Returns [`ErrorKind::Closed`] if the connection has already ended, or
+  /// [`ErrorKind::InvalidMessage`] on a `2xx` answer to a `CONNECT`.
   pub async fn start(
     self,
     response: Response<()>,
@@ -2813,6 +3301,89 @@ impl Responder {
 impl fmt::Debug for Responder {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     self.inner.fmt(f)
+  }
+}
+
+/// Error returned by [`Responder::upgrade`] and, with the `websocket` feature,
+/// `Responder::into_websocket`.
+///
+/// When [`into_responder`](Self::into_responder) yields `Some`, the stream is still open and the
+/// handler may answer it with an ordinary HTTP response (such as `400 Bad Request`). When it
+/// yields `None`, the stream or connection has already failed.
+pub struct UpgradeError {
+  error: Error,
+  responder: Option<Responder>,
+  #[cfg(feature = "websocket")]
+  unsupported_version: bool,
+}
+
+impl UpgradeError {
+  pub(crate) fn from_parts(
+    error: Error,
+    responder: Option<Responder>,
+    unsupported_version: bool,
+  ) -> Self {
+    #[cfg(not(feature = "websocket"))]
+    let _ = unsupported_version;
+    Self {
+      error,
+      responder,
+      #[cfg(feature = "websocket")]
+      unsupported_version,
+    }
+  }
+
+  /// Why the upgrade failed.
+  pub fn error(&self) -> &Error {
+    &self.error
+  }
+
+  /// Returns the [`Responder`] if the request can still be answered, or `None` if the stream or
+  /// connection has failed.
+  pub fn into_responder(self) -> Option<Responder> {
+    self.responder
+  }
+
+  /// Builds a `400 Bad Request` refusal response, adding `sec-websocket-version: 13` when an
+  /// unsupported or missing WebSocket version caused the error.
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub fn suggested_response(&self) -> Response {
+    let mut response = Response::new(StatusCode::BAD_REQUEST);
+    if self.unsupported_version {
+      let _ = response
+        .head_mut()
+        .fields_mut()
+        .append("sec-websocket-version", "13");
+    }
+    response
+  }
+}
+
+impl From<UpgradeError> for Error {
+  fn from(err: UpgradeError) -> Self {
+    err.error
+  }
+}
+
+impl fmt::Display for UpgradeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.error, f)
+  }
+}
+
+impl fmt::Debug for UpgradeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UpgradeError")
+      .field("error", &self.error)
+      .field("has_responder", &self.responder.is_some())
+      .finish()
+  }
+}
+
+impl StdError for UpgradeError {
+  fn source(&self) -> Option<&(dyn StdError + 'static)> {
+    self.error.source()
   }
 }
 

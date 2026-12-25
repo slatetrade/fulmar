@@ -11,12 +11,13 @@ use crate::{
     body::{Collect, CollectAnswer, Received, ReleaseKind, refused_collect},
     credit::{self, EngineCredit},
     owner::Hub,
+    tunnel::{OutboundCell, TunnelInner},
   },
   engine::{Client, Engine, Inbound, SendRefused, Stage, StreamKey},
 };
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase,
-  Request, RequestOptions, Response, ResponseHead, RetryClass, SendError, Wait,
+  Request, RequestHead, RequestOptions, Response, ResponseHead, RetryClass, SendError, Wait,
   mux::{InboundCell, Reply, Sharing},
 };
 use std::{
@@ -36,7 +37,18 @@ const JOINED_CHUNK_SIZE: usize = 4 * 1024;
 /// Extra capacity reserved on joined buffers so `Bytes::from(Vec<u8>)` needs no second allocation.
 const PACKVEC_HEADER_ROOM: usize = 64;
 
-/// Successful response delivered from the owner to [`SendRequest`](super::client::SendRequest).
+/// Opening mode for a client port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenMode {
+  /// Ordinary HTTP request/response exchange.
+  Request,
+  /// RFC 8441 extended `CONNECT` opened via `open_tunnel`.
+  ExtendedTunnel,
+  /// Plain `CONNECT` opened via `connect_to`.
+  PlainConnect,
+}
+
+/// Successful response delivered from the owner to a waiting client future.
 pub(crate) enum ResponseAnswer<S: Sharing> {
   /// Whole response carried inline (head + end + at most 16 KiB body).
   Inline { response: Response, key: StreamKey },
@@ -45,6 +57,11 @@ pub(crate) enum ResponseAnswer<S: Sharing> {
     head: ResponseHead,
     info: Arc<ConnectInfo>,
     received: Box<Received<Client, S>>,
+  },
+  /// Accepted tunnel (`2xx` to an extended or plain `CONNECT`).
+  Tunnel {
+    head: ResponseHead,
+    tunnel: TunnelInner<S>,
   },
 }
 
@@ -74,8 +91,8 @@ pub(crate) struct Collecting<S: Sharing> {
   started: Instant,
 }
 
-/// Outbound request body state owned by one live port.
-pub(crate) enum Outgoing {
+/// Outbound request body or tunnel write state owned by one live port.
+pub(crate) enum Outgoing<S: Sharing> {
   None,
   Known {
     data: Bytes,
@@ -92,9 +109,13 @@ pub(crate) enum Outgoing {
     waker: Waker,
     wants: bool,
   },
+  Tunnel {
+    cell: S::Ref<OutboundCell<S>>,
+    wants: bool,
+  },
 }
 
-impl Outgoing {
+impl<S: Sharing> Outgoing<S> {
   #[inline]
   const fn has_receiver(&self) -> bool {
     matches!(self, Self::Channel { .. } | Self::Pumped { .. })
@@ -113,7 +134,7 @@ impl Outgoing {
         waker,
         wants,
       } => Some((receiver, waker, wants)),
-      Self::None | Self::Known { .. } => None,
+      Self::None | Self::Known { .. } | Self::Tunnel { .. } => None,
     }
   }
 
@@ -125,18 +146,24 @@ impl Outgoing {
 
   fn set_wants(&mut self, value: bool) {
     match self {
-      Self::Channel { wants, .. } | Self::Pumped { wants, .. } => *wants = value,
+      Self::Channel { wants, .. } | Self::Pumped { wants, .. } | Self::Tunnel { wants, .. } => {
+        *wants = value;
+      }
       Self::None | Self::Known { .. } => {}
     }
   }
 }
 
-/// State held by the owner for one live client exchange.
+/// State held by the owner for one live client exchange or tunnel.
 pub(crate) struct Port<S: Sharing> {
   key: StreamKey,
   reply: Option<S::Ref<Reply<Answer<S>, S>>>,
   options: RequestOptions,
+  open_mode: OpenMode,
+  orig_head: Option<RequestHead>,
   is_head: bool,
+  is_tunnel: bool,
+  fail_outbound: bool,
   head: Option<ResponseHead>,
   announced_len: Option<u64>,
   arrived: VecDeque<Bytes>,
@@ -149,7 +176,7 @@ pub(crate) struct Port<S: Sharing> {
   recv_ended: bool,
   collecting: Option<Collecting<S>>,
   body_limit: Option<Duration>,
-  outgoing: Outgoing,
+  outgoing: Outgoing<S>,
   reads: bool,
   writes: bool,
   ready_err: Option<SendError>,
@@ -166,7 +193,7 @@ impl<S: Sharing> Port<S> {
   pub(crate) fn new(
     key: StreamKey,
     reply: S::Ref<Reply<Answer<S>, S>>,
-    outgoing: Outgoing,
+    outgoing: Outgoing<S>,
     options: RequestOptions,
     is_head: bool,
     default_body_limit: Option<Duration>,
@@ -177,7 +204,11 @@ impl<S: Sharing> Port<S> {
       key,
       reply: Some(reply),
       options,
+      open_mode: OpenMode::Request,
+      orig_head: None,
       is_head,
+      is_tunnel: false,
+      fail_outbound: false,
       head: None,
       announced_len: None,
       arrived: VecDeque::new(),
@@ -193,6 +224,50 @@ impl<S: Sharing> Port<S> {
       outgoing,
       reads: false,
       writes,
+      ready_err: None,
+      received_in_call: 0,
+      in_news: false,
+      in_consumed: false,
+      in_late: false,
+      in_flushing_retire: false,
+      needs_reset: false,
+    }
+  }
+
+  /// Creates a port for an extended or plain `CONNECT` waiting on its final response head.
+  pub(crate) fn new_tunnel_open(
+    key: StreamKey,
+    reply: S::Ref<Reply<Answer<S>, S>>,
+    options: RequestOptions,
+    default_body_limit: Option<Duration>,
+    open_mode: OpenMode,
+    orig_head: Option<RequestHead>,
+  ) -> Self {
+    let body_limit = options.limit_for(Wait::Body).unwrap_or(default_body_limit);
+    Self {
+      key,
+      reply: Some(reply),
+      options,
+      open_mode,
+      orig_head,
+      is_head: false,
+      is_tunnel: false,
+      fail_outbound: false,
+      head: None,
+      announced_len: None,
+      arrived: VecDeque::new(),
+      arrived_small: Vec::new(),
+      arrived_bytes: 0,
+      cell: None,
+      in_cell: 0,
+      cell_ended: false,
+      end: None,
+      recv_ended: false,
+      collecting: None,
+      body_limit,
+      outgoing: Outgoing::None,
+      reads: false,
+      writes: false,
       ready_err: None,
       received_in_call: 0,
       in_news: false,
@@ -444,7 +519,7 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  fn take_port_outgoing(&mut self, key: StreamKey) -> Outgoing {
+  fn take_port_outgoing(&mut self, key: StreamKey) -> Outgoing<S> {
     let Some(port) = Self::slot_mut(&mut self.slots, key) else {
       return Outgoing::None;
     };
@@ -455,11 +530,24 @@ impl<S: Sharing> Ports<S> {
     mem::replace(&mut port.outgoing, Outgoing::None)
   }
 
+  fn fail_tunnel_outgoing(&mut self, key: StreamKey, wake: &mut Vec<Waker>) {
+    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+      return;
+    };
+    port.fail_outbound = false;
+    if let Outgoing::Tunnel { cell, .. } = mem::replace(&mut port.outgoing, Outgoing::None) {
+      port.writes = false;
+      if let Some(waker) = cell.fail() {
+        wake.push(waker);
+      }
+    }
+  }
+
   fn take_outgoing_trailers_and_drop(&mut self, key: StreamKey) -> Option<Fields> {
     let mut outgoing = self.take_port_outgoing(key);
     match &mut outgoing {
       Outgoing::Channel { receiver, .. } | Outgoing::Pumped { receiver, .. } => receiver.trailers(),
-      Outgoing::None | Outgoing::Known { .. } => None,
+      Outgoing::None | Outgoing::Known { .. } | Outgoing::Tunnel { .. } => None,
     }
   }
 
@@ -476,13 +564,62 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  /// Feeds outbound chunks from `key`'s channel receiver into `engine` while the engine wants more.
+  /// Feeds outbound chunks from `key`'s channel receiver or tunnel cell into `engine`.
   pub(crate) fn feed(
     &mut self,
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Client, Bytes>,
+    wake: &mut Vec<Waker>,
   ) -> bool {
+    let is_tunnel = self
+      .get_mut(key)
+      .is_some_and(|port| matches!(port.outgoing, Outgoing::Tunnel { .. }));
+    if is_tunnel {
+      let Some(taken) = ({
+        let Some(port) = self.get_mut(key) else {
+          return false;
+        };
+        let Outgoing::Tunnel { cell, wants } = &port.outgoing else {
+          return false;
+        };
+        cell.take(*wants)
+      }) else {
+        return false;
+      };
+
+      if let Some(waker) = taken.waker {
+        wake.push(waker);
+      }
+
+      let mut did_work = false;
+      if !taken.data.is_empty() {
+        did_work = true;
+        match engine.send(now, key, Bytes::from(taken.data)) {
+          Ok(more) => {
+            if let Some(port) = self.get_mut(key) {
+              port.outgoing.set_wants(more);
+            }
+          }
+          Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
+            self.fail_tunnel_outgoing(key, wake);
+            self.mark_news(key);
+            return true;
+          }
+        }
+      }
+      if taken.ended {
+        did_work = true;
+        if let Some(port) = self.get_mut(key) {
+          port.outgoing = Outgoing::None;
+          port.writes = false;
+        }
+        let _ = engine.finish(now, key, None);
+        self.mark_news(key);
+      }
+      return did_work;
+    }
+
     let mut did_work = false;
     loop {
       let poll = {
@@ -548,11 +685,12 @@ impl<S: Sharing> Ports<S> {
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Client, Bytes>,
+    wake: &mut Vec<Waker>,
   ) -> bool {
     if let Some(port) = self.get_mut(key) {
       port.outgoing.set_wants(true);
     }
-    self.feed(key, now, engine)
+    self.feed(key, now, engine, wake)
   }
 
   fn fail_from_body_source(&mut self, key: StreamKey, failure: Error) {
@@ -715,18 +853,42 @@ impl<S: Sharing> Ports<S> {
     });
   }
 
-  /// Handles `Released(key, kind)` when a body reader completes or abandons its stream.
+  /// Handles `Reset(key, reason)` from `Tunnel::reset`.
+  pub(crate) fn handle_reset(
+    &mut self,
+    key: StreamKey,
+    reason: Reason,
+    now: Instant,
+    engine: &mut Engine<Client, Bytes>,
+    wake: &mut Vec<Waker>,
+  ) {
+    self.fail_tunnel_outgoing(key, wake);
+    if let Some(mut port) = self.remove(key)
+      && let Some(cell) = port.cell.take()
+      && !port.cell_ended
+      && let Some(waker) = cell.end(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)))
+    {
+      wake.push(waker);
+    }
+    engine.reset(now, key, reason);
+    engine.release(now, key);
+  }
+
+  /// Handles `Released(key, kind)` when a body reader or tunnel completes or abandons its stream.
   pub(crate) fn handle_released(
     &mut self,
     key: StreamKey,
     kind: ReleaseKind,
     now: Instant,
     engine: &mut Engine<Client, Bytes>,
+    wake: &mut Vec<Waker>,
   ) {
     enum ReleaseAction {
       None,
       Immediate,
       WhenOver,
+      TunnelClosed,
+      TunnelCut,
     }
     let action = {
       let Some(port) = self.get_mut(key) else {
@@ -739,12 +901,19 @@ impl<S: Sharing> Ports<S> {
       }
       port.cell = None;
       port.reads = false;
-      match kind {
-        ReleaseKind::Whole if port.can_retire() => ReleaseAction::WhenOver,
-        ReleaseKind::Whole => ReleaseAction::None,
-        ReleaseKind::Cut => {
-          port.collecting = None;
-          ReleaseAction::Immediate
+      if port.is_tunnel {
+        match kind {
+          ReleaseKind::Closed | ReleaseKind::Whole => ReleaseAction::TunnelClosed,
+          ReleaseKind::Cut => ReleaseAction::TunnelCut,
+        }
+      } else {
+        match kind {
+          ReleaseKind::Whole | ReleaseKind::Closed if port.can_retire() => ReleaseAction::WhenOver,
+          ReleaseKind::Whole | ReleaseKind::Closed => ReleaseAction::None,
+          ReleaseKind::Cut => {
+            port.collecting = None;
+            ReleaseAction::Immediate
+          }
         }
       }
     };
@@ -757,6 +926,27 @@ impl<S: Sharing> Ports<S> {
       }
       ReleaseAction::WhenOver => {
         let _ = self.retire_or_defer(key, now, engine);
+      }
+      ReleaseAction::TunnelClosed => {
+        if let Some(mut port) = self.remove(key)
+          && let Outgoing::Tunnel { cell, .. } = mem::replace(&mut port.outgoing, Outgoing::None)
+        {
+          let taken = cell.drain_for_close();
+          if let Some(waker) = taken.waker {
+            wake.push(waker);
+          }
+          if !taken.data.is_empty() {
+            let _ = engine.send(now, key, Bytes::from(taken.data));
+          }
+          let _ = engine.finish(now, key, None);
+        }
+        engine.release(now, key);
+      }
+      ReleaseAction::TunnelCut => {
+        self.fail_tunnel_outgoing(key, wake);
+        let _ = self.remove(key);
+        engine.reset(now, key, Reason::Cancel);
+        engine.release(now, key);
       }
     }
   }
@@ -857,7 +1047,8 @@ impl<S: Sharing> Ports<S> {
         if matches!(port.outgoing, Outgoing::Known { .. }) {
           port.outgoing = Outgoing::None;
         }
-        port.announced_len = if port.is_head {
+        port.orig_head = None;
+        port.announced_len = if port.is_head || port.open_mode != OpenMode::Request {
           None
         } else {
           parse_content_length(head.fields().get("content-length"))
@@ -950,6 +1141,13 @@ impl<S: Sharing> Ports<S> {
       }
       Inbound::Stopped(key) => {
         fulmar_trace::trace!(slot = key.index(), "peer stopped request upload");
+        if let Some(port) = Self::slot_mut(&mut self.slots, key)
+          && matches!(port.outgoing, Outgoing::Tunnel { .. })
+        {
+          port.fail_outbound = true;
+          Self::mark_port_news(port, &mut self.news_keys);
+          return;
+        }
         self.drop_port_outgoing(key);
         self.mark_news(key);
       }
@@ -968,28 +1166,43 @@ impl<S: Sharing> Ports<S> {
           }
           let outgoing = self.take_port_outgoing(key);
           let returned = failure.take_head().and_then(|head| {
-            let body = match outgoing {
-              Outgoing::Known { data, trailers } => known_body(data, trailers),
-              Outgoing::Channel {
-                receiver,
-                chunk_taken: false,
-                ..
-              } => Body::from_source(BodyParts::Channel(receiver).into_source()),
-              Outgoing::Channel {
-                chunk_taken: true, ..
+            let port_ref = Self::slot_mut(&mut self.slots, key)?;
+            match port_ref.open_mode {
+              OpenMode::PlainConnect => None,
+              OpenMode::ExtendedTunnel => {
+                let ret_head = port_ref.orig_head.take().unwrap_or(head);
+                let options = mem::take(&mut port_ref.options);
+                Some(Box::new(Request::from_parts(
+                  ret_head,
+                  Body::empty(),
+                  options,
+                )))
               }
-              | Outgoing::Pumped { .. }
-              | Outgoing::None => return None,
-            };
-            let options = Self::slot_mut(&mut self.slots, key)
-              .map(|p| mem::take(&mut p.options))
-              .unwrap_or_default();
-            Some(Box::new(Request::from_parts(head, body, options)))
+              OpenMode::Request => {
+                let body = match outgoing {
+                  Outgoing::Known { data, trailers } => known_body(data, trailers),
+                  Outgoing::Channel {
+                    receiver,
+                    chunk_taken: false,
+                    ..
+                  } => Body::from_source(BodyParts::Channel(receiver).into_source()),
+                  Outgoing::Channel {
+                    chunk_taken: true, ..
+                  }
+                  | Outgoing::Pumped { .. }
+                  | Outgoing::Tunnel { .. }
+                  | Outgoing::None => return None,
+                };
+                let options = mem::take(&mut port_ref.options);
+                Some(Box::new(Request::from_parts(head, body, options)))
+              }
+            }
           });
           let error = Error::from(failure);
           if let Some(port) = Self::slot_mut(&mut self.slots, key) {
             port.clear_arrived();
             port.head = None;
+            port.orig_head = None;
             port.received_in_call = 0;
             port.needs_reset = false;
             port.recv_ended = true;
@@ -997,7 +1210,15 @@ impl<S: Sharing> Ports<S> {
           }
           self.mark_news(key);
         } else {
-          self.drop_port_outgoing(key);
+          let is_tunnel_out = Self::slot_mut(&mut self.slots, key)
+            .is_some_and(|p| matches!(p.outgoing, Outgoing::Tunnel { .. }));
+          if is_tunnel_out {
+            if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+              port.fail_outbound = true;
+            }
+          } else {
+            self.drop_port_outgoing(key);
+          }
           if let Some(port) = Self::slot_mut(&mut self.slots, key) {
             if !port.recv_ended {
               port.end = Some(Err(Error::from(failure)));
@@ -1144,6 +1365,17 @@ impl<S: Sharing> Ports<S> {
         };
         port.in_news = false;
 
+        if port.fail_outbound {
+          port.fail_outbound = false;
+          if let Outgoing::Tunnel { cell, .. } = mem::replace(&mut port.outgoing, Outgoing::None) {
+            port.writes = false;
+            if let Some(waker) = cell.fail() {
+              wake.push(waker);
+            }
+            did_work = true;
+          }
+        }
+
         if let Some(err) = port.ready_err.take() {
           if let Some(reply) = port.reply.take()
             && let Some(waker) = reply.put(Err(err))
@@ -1152,6 +1384,150 @@ impl<S: Sharing> Ports<S> {
           }
           did_work = true;
           StepAction::RetireImmediate
+        } else if port.head.is_some() && port.open_mode != OpenMode::Request {
+          let is_success = port.head.as_ref().is_some_and(|h| h.status().is_success());
+          if is_success {
+            if let Some(head) = port.head.take() {
+              engine.set_limit_for(now, key, Wait::ResponseHead, None);
+              engine.set_limit_for(now, key, Wait::Body, None);
+              engine.set_limit_for(now, key, Wait::Write, None);
+              port.body_limit = None;
+              port.open_mode = OpenMode::Request;
+
+              let inbound = InboundCell::<S>::new(usize::MAX, hub.clock);
+              let outbound = OutboundCell::<S>::new();
+              port.flush_small();
+              let added = port.arrived_bytes;
+              if !port.arrived.is_empty() {
+                let _ = inbound.push(&mut port.arrived, 0);
+                port.arrived_bytes = 0;
+                port.in_cell = added;
+              }
+              if port.arrived.is_empty()
+                && let Some(end) = port.end.take()
+              {
+                port.cell_ended = true;
+                let _ = inbound.end(end);
+              }
+
+              let tunnel = TunnelInner::new_client(
+                hub.clone(),
+                key,
+                inbound.clone(),
+                outbound.clone(),
+                tell_at,
+              );
+              port.cell = Some(inbound);
+              port.reads = true;
+              port.outgoing = Outgoing::Tunnel {
+                cell: outbound,
+                wants: true,
+              };
+              port.writes = true;
+              port.is_tunnel = true;
+              if let Some(reply) = port.reply.take()
+                && let Some(waker) = reply.put(Ok(ResponseAnswer::Tunnel { head, tunnel }))
+              {
+                wake.push(waker);
+              }
+              did_work = true;
+            }
+            StepAction::None
+          } else {
+            let mode = port.open_mode;
+            port.open_mode = OpenMode::Request;
+            let _ = engine.finish(now, key, None);
+            if mode == OpenMode::PlainConnect {
+              if let Some(head) = port.head.take() {
+                port.clear_arrived();
+                let err = Error::new(ErrorKind::ProxyRefused, RetryClass::Unknown).with_head(head);
+                if let Some(reply) = port.reply.take()
+                  && let Some(waker) = reply.put(Err(SendError::new(err, None)))
+                {
+                  wake.push(waker);
+                }
+                did_work = true;
+              }
+              if port.recv_ended {
+                StepAction::RetireWhenOver
+              } else {
+                StepAction::RetireImmediate
+              }
+            } else {
+              // Extended CONNECT refusal: deliver the full response with its body (`Switch::Refused`).
+              if let Some(head) = port.head.as_ref() {
+                port.announced_len = parse_content_length(head.fields().get("content-length"));
+              }
+              let is_inline =
+                matches!(port.end, Some(Ok(_))) && port.arrived_bytes <= INLINE_BODY_LIMIT;
+              if is_inline {
+                if let Some(head) = port.head.take() {
+                  let trailers = match port.end.take() {
+                    Some(Ok(tr)) => tr,
+                    _ => None,
+                  };
+                  let total = port.arrived_bytes;
+                  let data = port.take_arrived_single();
+                  let body = known_body(data, trailers);
+                  let response = Response::from_parts(head, body, Some(Arc::clone(&hub.info)));
+                  if let Some(reply) = port.reply.take()
+                    && let Some(waker) = reply.put(Ok(ResponseAnswer::Inline { response, key }))
+                  {
+                    wake.push(waker);
+                  }
+                  if total > 0 {
+                    engine.consumed(now, key, total, true);
+                  }
+                  did_work = true;
+                }
+                if port.can_retire() {
+                  StepAction::RetireWhenOver
+                } else {
+                  StepAction::None
+                }
+              } else if let Some(head) = port.head.take() {
+                let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
+                port.flush_small();
+                let added = port.arrived_bytes;
+                if !port.arrived.is_empty() {
+                  let _ = cell.push(&mut port.arrived, 0);
+                  port.arrived_bytes = 0;
+                  port.in_cell = added;
+                }
+                if port.arrived.is_empty()
+                  && let Some(end) = port.end.take()
+                {
+                  port.cell_ended = true;
+                  let _ = cell.end(end);
+                }
+                let length = port
+                  .announced_len
+                  .map_or(BodyLength::Unknown, BodyLength::Exact);
+                let received = Box::new(Received::new(
+                  hub.clone(),
+                  key,
+                  cell.clone(),
+                  tell_at,
+                  length,
+                ));
+                port.cell = Some(cell);
+                port.reads = true;
+                if let Some(reply) = port.reply.take()
+                  && let Some(waker) = reply.put(Ok(ResponseAnswer::Streamed {
+                    head,
+                    info: Arc::clone(&hub.info),
+                    received,
+                  }))
+                {
+                  wake.push(waker);
+                }
+                did_work = true;
+                StepAction::None
+              } else {
+                StepAction::None
+              }
+            }
+          }
         } else if port.head.is_some() {
           let is_inline =
             matches!(port.end, Some(Ok(_))) && port.arrived_bytes <= INLINE_BODY_LIMIT;
@@ -1468,8 +1844,12 @@ impl<S: Sharing> Ports<S> {
       let Some(mut port) = slot.take() else {
         continue;
       };
-      // Drop any open outbound channel receiver so `BodySender::send` and `closed` resolve.
-      port.outgoing = Outgoing::None;
+      // Drop any open outbound channel receiver or fail any live tunnel outbound cell.
+      if let Outgoing::Tunnel { cell, .. } = mem::replace(&mut port.outgoing, Outgoing::None)
+        && let Some(waker) = cell.fail()
+      {
+        wake.push(waker);
+      }
       port.writes = false;
 
       if let Some(reply) = port.reply.take() {
@@ -1478,6 +1858,56 @@ impl<S: Sharing> Ports<S> {
             Error::new(ErrorKind::Internal, RetryClass::Unknown),
             None,
           ))
+        } else if port.open_mode != OpenMode::Request {
+          if let Some(head) = port.head.take() {
+            if head.status().is_success() {
+              // The connection has already ended, so no live tunnel can be returned.
+              Err(SendError::new(fallback_err(), None))
+            } else if port.open_mode == OpenMode::PlainConnect {
+              Err(SendError::new(
+                Error::new(ErrorKind::ProxyRefused, RetryClass::Unknown).with_head(head),
+                None,
+              ))
+            } else if let Some(Ok(trailers)) = port.end.take() {
+              if port.arrived_bytes <= INLINE_BODY_LIMIT {
+                let data = port.take_arrived_single();
+                let body = known_body(data, trailers);
+                let response = Response::from_parts(head, body, Some(Arc::clone(&hub.info)));
+                Ok(ResponseAnswer::Inline {
+                  response,
+                  key: port.key,
+                })
+              } else {
+                let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
+                port.flush_small();
+                if !port.arrived.is_empty() {
+                  let _ = cell.push(&mut port.arrived, 0);
+                }
+                let _ = cell.end(Ok(trailers));
+                let length = port
+                  .announced_len
+                  .map_or(BodyLength::Unknown, BodyLength::Exact);
+                let received = Box::new(Received::new(
+                  hub.clone(),
+                  port.key,
+                  cell,
+                  self.tell_at,
+                  length,
+                ));
+                Ok(ResponseAnswer::Streamed {
+                  head,
+                  info: Arc::clone(&hub.info),
+                  received,
+                })
+              }
+            } else {
+              Err(SendError::new(fallback_err(), None))
+            }
+          } else if let Some(err) = port.ready_err.take() {
+            Err(err)
+          } else {
+            Err(SendError::new(fallback_err(), None))
+          }
         } else if let Some(head) = port.head.take()
           && let Some(Ok(trailers)) = port.end.take()
         {

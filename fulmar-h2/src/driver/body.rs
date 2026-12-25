@@ -26,13 +26,15 @@ const MAX_EMPTY_CHUNKS: usize = 32;
 /// Answer delivered through a collector's [`Reply`].
 pub(crate) type CollectAnswer = Result<(Vec<u8>, Option<Fields>), Error>;
 
-/// How a reader finished with its received body.
+/// How a reader or tunnel finished with its stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseKind {
   /// Read cleanly to its end.
   Whole,
   /// Abandoned, failed, or dropped before its end.
   Cut,
+  /// Tunnel dropped after `poll_close`: drain queued outbound bytes, `finish`, then `release`.
+  Closed,
 }
 
 /// Request sent from [`Received::poll_collect`] to ask the owner to gather the rest of a body

@@ -20,7 +20,20 @@ tls = ["fulmar-net?/tls"]
 tls-ring = ["fulmar-net?/tls-ring"]
 tls-aws-lc-rs = ["fulmar-net?/tls-aws-lc-rs"]
 platform-roots = ["fulmar-net?/platform-roots"]
-tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
+websocket = [
+  "net",
+  "dep:fulmar-reactor",
+  "dep:websocket-proto",
+  "dep:uri-proto",
+  "dep:agnostic-lite",
+]
+deflate = ["fulmar-reactor?/deflate", "websocket-proto?/deflate"]
+tracing = [
+  "fulmar-trace/tracing",
+  "fulmar-proto/tracing",
+  "fulmar-net?/tracing",
+  "fulmar-reactor?/tracing",
+]
 
 [dependencies]
 h2-proto = { workspace = true, features = ["std"] }
@@ -30,6 +43,10 @@ http-semantics.workspace = true
 fulmar-net = { workspace = true, optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
 futures-util = { workspace = true, features = ["std", "io"], optional = true }
+fulmar-reactor = { workspace = true, optional = true }
+websocket-proto = { workspace = true, features = ["std"], optional = true }
+uri-proto = { workspace = true, features = ["std"], optional = true }
+agnostic-lite = { workspace = true, features = ["std"], optional = true }
 
 [dev-dependencies]
 proptest = "1"
