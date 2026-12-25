@@ -392,7 +392,7 @@ impl<A: Allocator> Fields<A> {
     // Both blocks are asked for before anything is written, so a refusal changes nothing.
     reserve(&mut self.text, entry.len())?;
     reserve(&mut self.index, 1)?;
-    push_lower_case(&mut self.text, name);
+    self.text.extend(name.iter().map(u8::to_ascii_lowercase));
     self.text.extend_from_slice(value);
     self.index.push(entry);
     Ok(())
@@ -532,41 +532,6 @@ fn is_named(text: &[u8], place: Range<usize>, name: &[u8]) -> bool {
 #[inline]
 fn is_same(known: &[u8], name: &[u8]) -> bool {
   known == name || known.eq_ignore_ascii_case(name)
-}
-
-/// Appends a name in lower case, eight bytes at a time. There is room for it.
-///
-/// It reads the name and never what it has just written: a load that covers two fresh stores waits
-/// until both have reached the cache.
-fn push_lower_case<A: Allocator>(text: &mut Vec<u8, A>, name: &[u8]) {
-  let (words, rest) = name.as_chunks::<8>();
-  for word in words {
-    text.extend_from_slice(&lower_case(*word));
-  }
-  match name.last_chunk::<8>() {
-    None => text.extend(rest.iter().map(u8::to_ascii_lowercase)),
-    // The last eight bytes once more, and of those the ones that are still missing.
-    Some(last) => {
-      let known = last.len().saturating_sub(rest.len());
-      text.extend_from_slice(lower_case(*last).get(known..).unwrap_or_default());
-    }
-  }
-}
-
-/// Eight bytes with their letters in lower case.
-const fn lower_case(bytes: [u8; 8]) -> [u8; 8] {
-  const EACH: u64 = u64::MAX / 0xFF;
-  const TOP: u64 = EACH * 0x80;
-  /// Lifts a byte below 0x80 into the top bit if it is `A` or greater.
-  const FROM_A: u64 = EACH * (0x80 - b'A' as u64);
-  /// The same, if it is greater than `Z`.
-  const PAST_Z: u64 = EACH * (0x7F - b'Z' as u64);
-  let word = u64::from_ne_bytes(bytes);
-  // The top bits are off, so no sum carries into the next byte.
-  let low = word & !TOP;
-  let capitals = low.wrapping_add(FROM_A) & !low.wrapping_add(PAST_Z) & !word & TOP;
-  // 0x20 is what a small letter has more than its capital.
-  (word | (capitals >> 2)).to_ne_bytes()
 }
 
 /// Brings the pieces in `text` to its front, and says how many bytes they have. Their order stays,
