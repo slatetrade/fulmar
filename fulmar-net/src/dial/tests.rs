@@ -305,10 +305,23 @@ mod tokio_dial {
     )
     .unwrap();
 
-    for uri in ["https://example.com", "https://127.0.0.1:443"] {
+    // With TLS it is a host that no certificate can be for, and a version that has no name in ALPN.
+    let has_tls = cfg!(any(feature = "tls-aws-lc-rs", feature = "tls-ring"));
+    let refused = if has_tls {
+      [
+        ("https://ex~ample.com", Version::Http11),
+        ("https://example.com", Version::H3),
+      ]
+    } else {
+      [
+        ("https://example.com", Version::Http11),
+        ("https://127.0.0.1:443", Version::H2),
+      ]
+    };
+    for (uri, version) in refused {
       let origin = Origin::parse(uri).unwrap();
       let err = dialer
-        .dial(&origin, &[Version::H2, Version::Http11])
+        .dial(&origin, &[Version::Http11, version])
         .await
         .unwrap_err();
       assert_eq!(err.kind(), ErrorKind::InvalidMessage);
