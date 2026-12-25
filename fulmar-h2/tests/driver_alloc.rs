@@ -299,7 +299,8 @@ fn one_allocation_for_a_channel() {
 
   // Complete handshake with one warm-up GET.
   {
-    let mut warm_get = Box::pin(conn.send_request(Request::get("http://sim.test/warm").unwrap()));
+    let mut warm_get =
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/warm").unwrap()));
     loop {
       let _ = Pin::new(&mut driver).poll(&mut noop_cx);
       if let Poll::Ready(res) = warm_get.as_mut().poll(&mut noop_cx) {
@@ -311,59 +312,37 @@ fn one_allocation_for_a_channel() {
     }
   }
 
-  let chunk = Bytes::from(vec![0x42u8; CHUNK_LEN]);
-  let (mut tx, body) = Body::channel(64 * 1024);
-  let mut req = Box::pin(
-    conn.send_request(
-      Request::post("http://sim.test/alloc")
-        .unwrap()
-        .with_body(body),
-    ),
-  );
-  assert!(req.as_mut().poll(&mut noop_cx).is_pending());
-  let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+  {
+    let chunk = Bytes::from(vec![0x42u8; CHUNK_LEN]);
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let mut req = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/alloc")
+          .unwrap()
+          .with_body(body),
+      )
+    );
+    assert!(req.as_mut().poll(&mut noop_cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut noop_cx);
 
-  // Warm up the channel, pulls inbox, outbound batch, and window updates with a full burst so
-  // every queue and buffer reaches steady-state capacity before measuring 1,000 chunks.
-  for _ in 0..64usize {
-    let mut send_fut = std::pin::pin!(tx.send(chunk.clone()));
-    loop {
-      if let Poll::Ready(res) = send_fut.as_mut().poll(&mut noop_cx) {
-        res.expect("warm burst send");
-        break;
-      }
-      let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-      thread::yield_now();
-    }
-  }
-  for _ in 64..WARM_CHUNKS {
-    let mut send_fut = std::pin::pin!(tx.send(chunk.clone()));
-    loop {
-      if let Poll::Ready(res) = send_fut.as_mut().poll(&mut noop_cx) {
-        res.expect("warm send");
-        break;
-      }
-      let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-      thread::yield_now();
-    }
-    let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-  }
-  while server_received.load(Ordering::SeqCst) < WARM_CHUNKS * CHUNK_LEN {
-    let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-    thread::sleep(Duration::from_micros(50));
-  }
-  for _ in 0..4 {
-    let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-    thread::sleep(Duration::from_micros(50));
-  }
-
-  // Count allocations across 1,000 chunks pushed through the channel and sent by the driver.
-  let (allocs, ()) = common::allocations(|| {
-    for _ in 0..MEASURED_CHUNKS {
+    // Warm up the channel, pulls inbox, outbound batch, and window updates with a full burst so
+    // every queue and buffer reaches steady-state capacity before measuring 1,000 chunks.
+    for _ in 0..64usize {
       let mut send_fut = std::pin::pin!(tx.send(chunk.clone()));
       loop {
         if let Poll::Ready(res) = send_fut.as_mut().poll(&mut noop_cx) {
-          res.expect("measured send");
+          res.expect("warm burst send");
+          break;
+        }
+        let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+        thread::yield_now();
+      }
+    }
+    for _ in 64..WARM_CHUNKS {
+      let mut send_fut = std::pin::pin!(tx.send(chunk.clone()));
+      loop {
+        if let Poll::Ready(res) = send_fut.as_mut().poll(&mut noop_cx) {
+          res.expect("warm send");
           break;
         }
         let _ = Pin::new(&mut driver).poll(&mut noop_cx);
@@ -371,26 +350,50 @@ fn one_allocation_for_a_channel() {
       }
       let _ = Pin::new(&mut driver).poll(&mut noop_cx);
     }
-  });
-  assert_eq!(
-    allocs, 0,
-    "1,000 chunks through a Body::channel must allocate 0 blocks per chunk, got {allocs}"
-  );
-
-  tx.finish(None);
-  loop {
-    let _ = Pin::new(&mut driver).poll(&mut noop_cx);
-    if let Poll::Ready(res) = req.as_mut().poll(&mut noop_cx) {
-      let resp = res.expect("alloc POST response");
-      assert_eq!(resp.status(), StatusCode::OK);
-      break;
+    while server_received.load(Ordering::SeqCst) < WARM_CHUNKS * CHUNK_LEN {
+      let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+      thread::sleep(Duration::from_micros(50));
     }
-    thread::sleep(Duration::from_micros(50));
+    for _ in 0..4 {
+      let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+      thread::sleep(Duration::from_micros(50));
+    }
+
+    // Count allocations across 1,000 chunks pushed through the channel and sent by the driver.
+    let (allocs, ()) = common::allocations(|| {
+      for _ in 0..MEASURED_CHUNKS {
+        let mut send_fut = std::pin::pin!(tx.send(chunk.clone()));
+        loop {
+          if let Poll::Ready(res) = send_fut.as_mut().poll(&mut noop_cx) {
+            res.expect("measured send");
+            break;
+          }
+          let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+          thread::yield_now();
+        }
+        let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+      }
+    });
+    assert_eq!(
+      allocs, 0,
+      "1,000 chunks through a Body::channel must allocate 0 blocks per chunk, got {allocs}"
+    );
+
+    tx.finish(None);
+    loop {
+      let _ = Pin::new(&mut driver).poll(&mut noop_cx);
+      if let Poll::Ready(res) = req.as_mut().poll(&mut noop_cx) {
+        let resp = res.expect("alloc POST response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        break;
+      }
+      thread::sleep(Duration::from_micros(50));
+    }
+    assert_eq!(
+      server_received.load(Ordering::SeqCst),
+      (WARM_CHUNKS + MEASURED_CHUNKS) * CHUNK_LEN
+    );
   }
-  assert_eq!(
-    server_received.load(Ordering::SeqCst),
-    (WARM_CHUNKS + MEASURED_CHUNKS) * CHUNK_LEN
-  );
 
   conn.shutdown();
   drop(conn);

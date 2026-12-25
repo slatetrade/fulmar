@@ -640,6 +640,7 @@ mod tokio_unit {
   type BoxedCollectFut = Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send>>;
   type BoxedSendFut = Pin<Box<dyn Future<Output = Result<(), Closed>> + Send>>;
   type BoxedClosedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+  type CollectSlot = Arc<Mutex<Option<Result<Vec<u8>, Error>>>>;
 
   struct BodySleepers {
     data_fut: BoxedDataFut,
@@ -868,7 +869,7 @@ mod tokio_unit {
       let (mut tx, ch_body) = Body::channel(1024);
       let mut ch_closed: BoxedClosedFut = Box::pin(async move { tx.closed().await });
       assert!(ch_closed.as_mut().poll(&mut cx).is_pending());
-      let mut ch_req = Box::pin(send_owned(
+      let mut ch_req = std::pin::pin!(send_owned(
         conn.clone(),
         Request::post("http://sim.test/r1-ch")
           .unwrap()
@@ -877,7 +878,7 @@ mod tokio_unit {
       assert!(ch_req.as_mut().poll(&mut cx).is_pending());
 
       let abandoned = Arc::new(AtomicBool::new(false));
-      let mut src_req = Box::pin(send_owned(
+      let mut src_req = std::pin::pin!(send_owned(
         conn.clone(),
         Request::post("http://sim.test/r1-src")
           .unwrap()
@@ -1175,8 +1176,7 @@ mod tokio_unit {
       let late_collect_resp_hook = Arc::clone(&late_collect_resp);
       let late_collect_fut: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
       let late_collect_fut_hook = Arc::clone(&late_collect_fut);
-      let late_collect_ready: Arc<Mutex<Option<Result<Vec<u8>, Error>>>> =
-        Arc::new(Mutex::new(None));
+      let late_collect_ready: CollectSlot = Arc::new(Mutex::new(None));
       let late_collect_ready_hook = Arc::clone(&late_collect_ready);
       let conn_slot: Arc<Mutex<Option<ClientConnection>>> = Arc::new(Mutex::new(None));
       let conn_slot_hook = Arc::clone(&conn_slot);
@@ -1294,8 +1294,7 @@ mod tokio_unit {
       let late_collect_resp_hook = Arc::clone(&late_collect_resp);
       let late_collect_fut: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
       let late_collect_fut_hook = Arc::clone(&late_collect_fut);
-      let late_collect_ready: Arc<Mutex<Option<Result<Vec<u8>, Error>>>> =
-        Arc::new(Mutex::new(None));
+      let late_collect_ready: CollectSlot = Arc::new(Mutex::new(None));
       let late_collect_ready_hook = Arc::clone(&late_collect_ready);
       let conn_for_hook: Arc<Mutex<Option<ClientConnection>>> = Arc::new(Mutex::new(None));
       let conn_for_hook2 = Arc::clone(&conn_for_hook);
@@ -1799,7 +1798,7 @@ mod tokio_unit {
       let eof_resp_hook = Arc::clone(&eof_resp);
       let eof_col: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
       let eof_col_hook = Arc::clone(&eof_col);
-      let eof_ready: Arc<Mutex<Option<Result<Vec<u8>, Error>>>> = Arc::new(Mutex::new(None));
+      let eof_ready: CollectSlot = Arc::new(Mutex::new(None));
       let eof_ready_hook = Arc::clone(&eof_ready);
 
       let wrapped = EofHookEnd {
@@ -1836,7 +1835,7 @@ mod tokio_unit {
       let mut expected = prefix.clone();
       expected.extend_from_slice(&tail);
 
-      let mut req = Box::pin(send_owned(
+      let mut req = std::pin::pin!(send_owned(
         conn.clone(),
         Request::get("http://sim.test/eof-collect").unwrap(),
       ));

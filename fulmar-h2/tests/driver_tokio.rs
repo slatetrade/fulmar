@@ -2984,9 +2984,9 @@ async fn slow_readers_hold_only_themselves() {
   for t in fast_tasks {
     t.await.unwrap();
     assert!(
-      conn.stats().unread <= u64::from(CONN_WIN),
+      conn.stats().unread() <= u64::from(CONN_WIN),
       "unread octets {} exceeded connection_window {CONN_WIN}",
-      conn.stats().unread
+      conn.stats().unread()
     );
   }
 
@@ -3183,11 +3183,10 @@ async fn a_body_that_nobody_wants() {
   // Point 1: drop `SendRequest` after head + data arrived in `Reply`, before polling it out.
   {
     let mut fut =
-      Box::pin(conn.send_request(Request::get("http://sim.test/unwanted/reply").unwrap()));
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/unwanted/reply").unwrap()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
     tokio::time::sleep(Duration::from_millis(10)).await;
-    drop(fut);
   }
 
   // Point 2: drop `Response` immediately without touching body.
@@ -3230,11 +3229,10 @@ async fn a_body_that_nobody_wants() {
       .send_request(Request::get("http://sim.test/unwanted/collect").unwrap())
       .await
       .unwrap();
-    let mut col = Box::pin(resp.into_body().collect(512 * 1024));
+    let mut col = std::pin::pin!(resp.into_body().collect(512 * 1024));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(col.as_mut().poll(&mut cx).is_pending());
     tokio::time::sleep(Duration::from_millis(10)).await;
-    drop(col);
   }
 
   assert_windows_whole(&conn, &opts).await;
@@ -3281,7 +3279,7 @@ async fn collect_costs_two_wakeups() {
     let (waker, wakes) = CountWaker::new();
     let mut cx = Context::from_waker(&waker);
 
-    let mut req = Box::pin(conn.send_request(Request::get("http://sim.test/500k").unwrap()));
+    let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/500k").unwrap()));
     assert!(req.as_mut().poll(&mut cx).is_pending());
     assert_eq!(wakes.get(), 0);
 
@@ -3304,7 +3302,7 @@ async fn collect_costs_two_wakeups() {
     let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
       panic!("500 KB head must be ready");
     };
-    let mut col = Box::pin(resp.into_body().collect(1024 * 1024));
+    let mut col = std::pin::pin!(resp.into_body().collect(1024 * 1024));
     assert!(col.as_mut().poll(&mut cx).is_pending());
     assert_eq!(wakes.get(), 1, "submitting Collect must not wake caller");
 
@@ -3348,7 +3346,7 @@ async fn collect_costs_two_wakeups() {
     let (waker, wakes) = CountWaker::new();
     let mut cx = Context::from_waker(&waker);
 
-    let mut req = Box::pin(conn.send_request(Request::get("http://sim.test/40k").unwrap()));
+    let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/40k").unwrap()));
     assert!(req.as_mut().poll(&mut cx).is_pending());
     wakes.reset();
 
@@ -3372,7 +3370,7 @@ async fn collect_costs_two_wakeups() {
     let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
       panic!("40 KB head must be ready");
     };
-    let mut col = Box::pin(resp.into_body().collect(64 * 1024));
+    let mut col = std::pin::pin!(resp.into_body().collect(64 * 1024));
     let Poll::Ready(Ok(got)) = col.as_mut().poll(&mut cx) else {
       panic!("40 KB whole with head must complete on first collect poll");
     };
@@ -4069,46 +4067,48 @@ async fn a_request_comes_back_or_not() {
     let mut cx = Context::from_waker(Waker::noop());
 
     // Fill the single inbox slot without polling the driver.
-    let mut blocker = Box::pin(conn.send_request(Request::get("http://sim.test/fill").unwrap()));
-    assert!(blocker.as_mut().poll(&mut cx).is_pending());
+    {
+      let mut blocker =
+        std::pin::pin!(conn.send_request(Request::get("http://sim.test/fill").unwrap()));
+      assert!(blocker.as_mut().poll(&mut cx).is_pending());
 
-    // Channel refused by Full push -> comes back and stays usable.
-    let (mut tx, body) = Body::channel(1024);
-    let err = conn
-      .send_request(
-        Request::post("http://sim.test/full-ch")
-          .unwrap()
-          .with_body(body),
-      )
-      .await
-      .expect_err("full ch");
-    let (e, back) = err.into_parts();
-    assert_eq!(e.kind(), ErrorKind::PoolFull);
-    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
-    let back = back.expect("channel comes back on Full push");
-    tx.send(Bytes::from(b"still-works".to_vec())).await.unwrap();
-    tx.finish(None);
-    assert_eq!(back.into_body().collect(64).await.unwrap(), b"still-works");
+      // Channel refused by Full push -> comes back and stays usable.
+      let (mut tx, body) = Body::channel(1024);
+      let err = conn
+        .send_request(
+          Request::post("http://sim.test/full-ch")
+            .unwrap()
+            .with_body(body),
+        )
+        .await
+        .expect_err("full ch");
+      let (e, back) = err.into_parts();
+      assert_eq!(e.kind(), ErrorKind::PoolFull);
+      assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+      let back = back.expect("channel comes back on Full push");
+      tx.send(Bytes::from(b"still-works".to_vec())).await.unwrap();
+      tx.finish(None);
+      assert_eq!(back.into_body().collect(64).await.unwrap(), b"still-works");
 
-    // Source refused by Full push -> comes back untouched!
-    let err = conn
-      .send_request(
-        Request::post("http://sim.test/full-src")
-          .unwrap()
-          .with_body(Body::from_source(Box::new(StaticSource(Some(
-            Bytes::from(b"src-intact".to_vec()),
-          ))))),
-      )
-      .await
-      .expect_err("full src");
-    let (e, back) = err.into_parts();
-    assert_eq!(e.kind(), ErrorKind::PoolFull);
-    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
-    let back = back.expect("source comes back on Full push");
-    assert_eq!(back.into_body().collect(64).await.unwrap(), b"src-intact");
+      // Source refused by Full push -> comes back untouched!
+      let err = conn
+        .send_request(
+          Request::post("http://sim.test/full-src")
+            .unwrap()
+            .with_body(Body::from_source(Box::new(StaticSource(Some(
+              Bytes::from(b"src-intact".to_vec()),
+            ))))),
+        )
+        .await
+        .expect_err("full src");
+      let (e, back) = err.into_parts();
+      assert_eq!(e.kind(), ErrorKind::PoolFull);
+      assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+      let back = back.expect("source comes back on Full push");
+      assert_eq!(back.into_body().collect(64).await.unwrap(), b"src-intact");
+    }
 
     // Closed inbox -> BOTH channel and source come back!
-    drop(blocker);
     drop(driver);
 
     let (mut tx2, body2) = Body::channel(1024);
@@ -4158,54 +4158,56 @@ async fn a_request_comes_back_or_not() {
     let _ = Pin::new(&mut driver).poll(&mut cx);
 
     // Keep one stream open so `shutdown` moves engine to `Draining` (not `Closed`).
-    let mut open = Box::pin(conn.send_request(Request::get("http://sim.test/hold").unwrap()));
-    assert!(open.as_mut().poll(&mut cx).is_pending());
-    let _ = Pin::new(&mut driver).poll(&mut cx);
-    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
-    conn.shutdown();
-    let _ = Pin::new(&mut driver).poll(&mut cx);
+    {
+      let mut open =
+        std::pin::pin!(conn.send_request(Request::get("http://sim.test/hold").unwrap()));
+      assert!(open.as_mut().poll(&mut cx).is_pending());
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+      conn.shutdown();
+      let _ = Pin::new(&mut driver).poll(&mut cx);
 
-    let (mut tx, ch_body) = Body::channel(1024);
-    let mut ch_req = Box::pin(
-      conn.send_request(
-        Request::post("http://sim.test/eng-ch")
-          .unwrap()
-          .with_body(ch_body),
-      ),
-    );
-    let mut src_req = Box::pin(
-      conn.send_request(Request::post("http://sim.test/eng-src").unwrap().with_body(
-        Body::from_source(Box::new(StaticSource(Some(Bytes::from(
-          b"no-back".to_vec(),
-        ))))),
-      )),
-    );
-    assert!(ch_req.as_mut().poll(&mut cx).is_pending());
-    assert!(src_req.as_mut().poll(&mut cx).is_pending());
-    let _ = Pin::new(&mut driver).poll(&mut cx);
+      let (mut tx, ch_body) = Body::channel(1024);
+      let mut ch_req = std::pin::pin!(
+        conn.send_request(
+          Request::post("http://sim.test/eng-ch")
+            .unwrap()
+            .with_body(ch_body),
+        )
+      );
+      let mut src_req = std::pin::pin!(
+        conn.send_request(Request::post("http://sim.test/eng-src").unwrap().with_body(
+          Body::from_source(Box::new(StaticSource(Some(Bytes::from(
+            b"no-back".to_vec(),
+          ))))),
+        ))
+      );
+      assert!(ch_req.as_mut().poll(&mut cx).is_pending());
+      assert!(src_req.as_mut().poll(&mut cx).is_pending());
+      let _ = Pin::new(&mut driver).poll(&mut cx);
 
-    let Poll::Ready(Err(ch_se)) = ch_req.as_mut().poll(&mut cx) else {
-      panic!("engine must refuse ch_req");
-    };
-    let (e, back) = ch_se.into_parts();
-    assert_eq!(e.kind(), ErrorKind::ShutDown);
-    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
-    let back = back.expect("channel refused by engine before chunk comes back");
-    tx.send(Bytes::from(b"eng-ok".to_vec())).await.unwrap();
-    tx.finish(None);
-    assert_eq!(back.into_body().collect(64).await.unwrap(), b"eng-ok");
+      let Poll::Ready(Err(ch_se)) = ch_req.as_mut().poll(&mut cx) else {
+        panic!("engine must refuse ch_req");
+      };
+      let (e, back) = ch_se.into_parts();
+      assert_eq!(e.kind(), ErrorKind::ShutDown);
+      assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+      let back = back.expect("channel refused by engine before chunk comes back");
+      tx.send(Bytes::from(b"eng-ok".to_vec())).await.unwrap();
+      tx.finish(None);
+      assert_eq!(back.into_body().collect(64).await.unwrap(), b"eng-ok");
 
-    let Poll::Ready(Err(src_se)) = src_req.as_mut().poll(&mut cx) else {
-      panic!("engine must refuse src_req");
-    };
-    let (e, back) = src_se.into_parts();
-    assert_eq!(e.kind(), ErrorKind::ShutDown);
-    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
-    assert!(
-      back.is_none(),
-      "source pump already created on push acceptance: does not come back on engine refusal"
-    );
-    drop(open);
+      let Poll::Ready(Err(src_se)) = src_req.as_mut().poll(&mut cx) else {
+        panic!("engine must refuse src_req");
+      };
+      let (e, back) = src_se.into_parts();
+      assert_eq!(e.kind(), ErrorKind::ShutDown);
+      assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+      assert!(
+        back.is_none(),
+        "source pump already created on push acceptance: does not come back on engine refusal"
+      );
+    }
     drop(driver);
   }
 
@@ -4367,7 +4369,7 @@ async fn a_reader_that_does_not_wait_has_time() {
 
     let mut body = resp.into_body();
     if use_collect {
-      let mut fut = Box::pin(body.collect(64 * 1024));
+      let mut fut = std::pin::pin!(body.collect(64 * 1024));
       assert!(
         tokio::time::timeout(Duration::from_secs(29), &mut fut)
           .await
@@ -4381,7 +4383,7 @@ async fn a_reader_that_does_not_wait_has_time() {
       assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
       assert_eq!(err.retry_class(), RetryClass::Unknown);
     } else {
-      let mut fut = Box::pin(body.data());
+      let mut fut = std::pin::pin!(body.data());
       assert!(
         tokio::time::timeout(Duration::from_secs(29), &mut fut)
           .await
