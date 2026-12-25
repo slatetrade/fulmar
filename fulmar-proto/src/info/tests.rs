@@ -13,7 +13,10 @@ fn a_connection_says_what_it_was_told() {
   assert_eq!((tls.server_name(), tls.is_resumed()), (None, false));
   assert!(tls.peer_certificates().is_empty());
 
-  let certificates = [Bytes::from_static(b"leaf"), Bytes::from_static(b"root")];
+  let certificates = [
+    Bytes::copy_from_slice(b"leaf"),
+    Bytes::copy_from_slice(b"root"),
+  ];
   let info = ConnectInfo::new(peer)
     .with_local(local)
     .with_version(Version::H2)

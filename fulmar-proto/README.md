@@ -82,6 +82,7 @@ assert_eq!(builder.response()?.status().code(), 200);
 
 | Feature | What it adds |
 |---|---|
+| `bytes` | a `Bytes` of the crate [`bytes`](https://docs.rs/bytes) becomes a body, and the `Bytes` of this crate becomes one of those, without a copy |
 | `tracing` | turns on [`tracing`](https://docs.rs/tracing) in `fulmar-trace` |
 
 ## License
