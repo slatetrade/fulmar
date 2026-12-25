@@ -23,6 +23,7 @@ struct Captured {
   headers: Vec<CapturedHeaders>,
   in_progress: Vec<(Vec<u8>, Vec<u8>)>,
   rejected: Vec<StreamErrorEvent>,
+  too_large: Vec<HeadersTooLargeItem>,
   data: Vec<(StreamId, Vec<u8>, bool)>,
   goaways: Vec<(StreamId, H2Error, Vec<u8>)>,
 }
@@ -48,6 +49,10 @@ impl Captured {
       InboundItem::HeadersRejected(ev) => {
         self.in_progress.clear();
         self.rejected.push(ev);
+      }
+      InboundItem::HeadersTooLarge(item) => {
+        self.in_progress.clear();
+        self.too_large.push(item);
       }
       InboundItem::Data(d) => {
         self
@@ -120,8 +125,12 @@ fn handshake_pair(
 fn loopback_handshake_one_byte_chunks_get_post_1xx_trailers_and_hpack_sync() {
   // 1-byte split TX and 1-byte split RX across preface, SETTINGS, HEADERS, DATA, trailers!
   let (mut client, mut server) = handshake_pair(
-    Limits::for_client().with_auto_window_update_threshold(1),
-    Limits::for_server().with_auto_window_update_threshold(1),
+    Limits::for_client()
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
+    Limits::for_server()
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
     1,
   );
 
@@ -332,7 +341,9 @@ fn continuation_splitting_and_non_interleaving_of_control_frames() {
 fn flow_control_negative_window_settings_reduction_and_recovery() {
   let (mut client, mut server) = handshake_pair(
     Limits::for_client(),
-    Limits::for_server().with_auto_window_update_threshold(1),
+    Limits::for_server()
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
     1024,
   );
   let sid = client
@@ -1618,7 +1629,9 @@ fn unknown_frames_with_window_updates_keep_connection_open() {
 fn reset_stream_returns_unread_bytes_on_event_drain_and_release_is_noop() {
   let (mut client, mut server) = handshake_pair(
     Limits::for_client(),
-    Limits::for_server().with_auto_window_update_threshold(1),
+    Limits::for_server()
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
     4096,
   );
   let s1 = client.send_request(&POST_REQ, false).expect("s1");
@@ -1737,7 +1750,7 @@ fn ten_thousand_open_and_cancel_rounds_with_and_without_event_drain() {
 }
 
 #[test]
-fn oversized_header_list_resets_stream_only_and_keeps_hpack_synced() {
+fn oversized_header_list_opens_its_stream_and_keeps_hpack_synced() {
   let (_c, mut srv) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
   while srv.poll_event().is_some() {}
 
@@ -1786,24 +1799,14 @@ fn oversized_header_list_resets_stream_only_and_keeps_hpack_synced() {
   let mut cap1 = Captured::default();
   srv
     .handle_bytes(&h1[..n1], |item| cap1.push_item(item))
-    .expect("oversized list resets stream only, not connection");
+    .expect("an oversized list ends nothing");
   assert!(!srv.is_closed());
   assert!(cap1.headers.is_empty());
-  assert_eq!(cap1.rejected.len(), 1);
-  assert_eq!(cap1.rejected[0].stream_id(), s1);
-  assert_eq!(cap1.rejected[0].error_code(), H2Error::EnhanceYourCalm);
-
-  let mut saw_stream_err = false;
-  while let Some(ev) = srv.poll_event() {
-    if let Event::StreamError(se) = ev
-      && se.stream_id() == s1
-      && se.error_code() == H2Error::EnhanceYourCalm
-    {
-      saw_stream_err = true;
-    }
-  }
-  assert!(saw_stream_err);
-  let _ = drain_tx(&mut srv, usize::MAX);
+  assert!(cap1.rejected.is_empty());
+  assert_eq!(cap1.too_large, [HeadersTooLargeItem::new(s1, true)]);
+  assert_eq!(srv.active_peer_streams(), 1);
+  assert!(srv.poll_event().is_none());
+  assert!(srv.poll_transmit().is_none());
 
   // Stream 3 references index 62 (`x-post-limit: still-synced`) and must succeed.
   let s3 = StreamId::new(3).expect("3");
@@ -2021,7 +2024,9 @@ fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_data() {
   // RST_STREAM passes other streams' DATA while staying after its own HEADERS.
   let (mut client, mut server) = handshake_pair(
     Limits::for_client(),
-    Limits::for_server().with_auto_window_update_threshold(1),
+    Limits::for_server()
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
     16_384,
   );
   let s1 = client.send_request(&POST_REQ, false).expect("s1");
@@ -2924,8 +2929,7 @@ fn evicted_finished_streams_return_their_window_when_released() {
 #[test]
 fn header_lists_over_the_advisory_limit_do_not_use_up_the_error_budget() {
   // RFC 9113 §10.5.1: SETTINGS_MAX_HEADER_LIST_SIZE is advisory, so lists
-  // over it end their stream without counting as stream errors the peer
-  // caused.
+  // over it do not count as stream errors the peer caused.
   #[cfg(miri)]
   const BUDGET: u32 = 16;
   #[cfg(not(miri))]
@@ -2958,11 +2962,14 @@ fn header_lists_over_the_advisory_limit_do_not_use_up_the_error_budget() {
     let mut cap = Captured::default();
     srv
       .handle_bytes(&frame[..n], |item| cap.push_item(item))
-      .expect("an over-limit list ends only its stream");
-    assert_eq!(cap.rejected.len(), 1);
+      .expect("an over-limit list ends nothing");
+    assert_eq!(cap.too_large, [HeadersTooLargeItem::new(sid, true)]);
+    srv
+      .send_response(sid, &[(":status", "431")], true)
+      .expect("431");
     let _ = drain_tx(&mut srv, usize::MAX);
-    while srv.poll_event().is_some() {}
   }
+  assert_eq!(srv.active_peer_streams(), 0);
   assert!(!srv.is_closed());
 }
 
@@ -3161,7 +3168,9 @@ fn credit_released_while_64_window_updates_wait_goes_out_as_the_transport_drains
   for (threshold, flush) in [(1u32, false), (32_768, true)] {
     let (mut client, mut server) = handshake_pair(
       Limits::for_client(),
-      Limits::for_server().with_auto_window_update_threshold(threshold),
+      Limits::for_server()
+        .with_stream_update_threshold(threshold)
+        .with_connection_update_threshold(threshold),
       1024,
     );
     let sid = client.send_request(&POST_REQ, false).expect("post");
@@ -3363,4 +3372,766 @@ fn no_request_opens_after_the_peers_goaway() {
   assert_eq!(client.send_request(&GET_REQ, true), Err(Error::GoingAway));
   assert!(client.poll_transmit().is_none());
   assert!(!client.is_closed());
+}
+
+/// Raises our own windows until 64 `WINDOW_UPDATE` frames wait.
+fn fill_with_window_updates<Ro: Role>(conn: &mut Connection<Ro>, sid: StreamId) {
+  for i in 0..64 {
+    if i % 2 == 0 {
+      conn.grant_connection_window(1).expect("connection grant");
+    } else {
+      conn.grant_stream_window(sid, 1).expect("stream grant");
+    }
+  }
+  assert_eq!(conn.core.tx.queued_window_updates(), 64);
+}
+
+/// The position in `frames` of the first frame of this type on `sid`.
+fn position(frames: &[FrameHeader], ty: FrameType, sid: StreamId) -> usize {
+  frames
+    .iter()
+    .position(|h| h.frame_type() == ty && h.stream_id() == sid)
+    .unwrap_or_else(|| panic!("no {ty:?} on {sid:?}"))
+}
+
+#[test]
+fn start_data_waits_for_the_queue() {
+  // Whatever waits for transmission has to go first, also what is left of a
+  // frame. Until then nothing changes.
+  for case in 0..5 {
+    let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+    let sid = client.send_request(&POST_REQ, false).expect("post");
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+    match case {
+      0 => {
+        let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
+        let n = encode_ping(b"ANSWERME", false, &mut ping).expect("ping");
+        client.handle_bytes(&ping[..n], |_| {}).expect("ping");
+      }
+      1 => {
+        client.send_request(&GET_REQ, true).expect("get");
+      }
+      2 => client.grant_connection_window(1).expect("grant"),
+      3 => {
+        client.send_ping(*b"HALFSENT").expect("ping");
+        assert!(client.poll_transmit().is_some());
+        client.consume_transmit(16).expect("all but one octet");
+      }
+      _ => {
+        assert_eq!(client.send_data(sid, b"queued", false).expect("data"), 6);
+      }
+    }
+    let conn_window = client.conn_send_window();
+    let stream = client.stream(sid).expect("stream");
+    assert_eq!(
+      client.start_data(sid, 100, true),
+      Err(Error::WouldBlock),
+      "case {case}"
+    );
+    assert_eq!(client.conn_send_window(), conn_window);
+    assert_eq!(client.stream(sid), Some(stream));
+
+    let _ = drain_tx(&mut client, usize::MAX);
+    let start = client.start_data(sid, 100, true).expect("start_data");
+    assert_eq!((start.len(), start.end_stream()), (100, true));
+    assert!(!start.is_empty());
+    assert_eq!(client.conn_send_window(), conn_window - 100);
+  }
+}
+
+#[test]
+fn a_started_frame_survives_a_reset() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+
+  let start = client.start_data(sid, 1000, false).expect("start_data");
+  client.reset_stream(sid, H2Error::Cancel).expect("reset");
+  let mut wire = start.header().to_vec();
+  wire.extend_from_slice(&[b's'; 1000]);
+  wire.extend_from_slice(&drain_tx(&mut client, usize::MAX));
+  let frames = frame_headers(&wire);
+  assert_eq!(frames.len(), 2);
+  assert_eq!(frames[0].frame_type(), FrameType::Data);
+  assert_eq!(frames[1].frame_type(), FrameType::RstStream);
+
+  server
+    .handle_bytes(&wire, |item| cap.push_item(item))
+    .expect("DATA, then RST_STREAM");
+  assert_eq!(cap.data, vec![(sid, vec![b's'; 1000], false)]);
+  while server.poll_event().is_some() {}
+  server.flush_window_updates().expect("flush");
+  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
+  let whole = i64::from(crate::DEFAULT_CONNECTION_WINDOW_SIZE);
+  assert_eq!(server.conn_recv_window_available(), whole);
+  assert_eq!(client.conn_send_window(), whole);
+}
+
+#[test]
+fn a_window_update_waits_for_its_own_headers() {
+  // RFC 9113 §5.1: before its HEADERS a stream is idle for the peer, and a
+  // WINDOW_UPDATE for an idle stream is a connection error. The peer here is a
+  // real one, so it would say so.
+  let long = std::string::String::from_utf8(vec![b'~'; 20_000]).expect("ascii");
+  for (big_head, half_sent, data_first) in [
+    (false, false, false),
+    (false, false, true),
+    (false, true, false),
+    (true, false, false),
+    (true, true, true),
+  ] {
+    let (mut client, mut server) = handshake_pair(
+      Limits::for_client(),
+      Limits::for_server().with_max_header_list_size(64 * 1024),
+      16_384,
+    );
+    let mut cap = Captured::default();
+    let other = client.send_request(&POST_REQ, false).expect("other");
+    pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("c->s");
+    if !half_sent {
+      client.send_data(other, b"other", false).expect("DATA");
+    }
+    let mut head = POST_REQ.to_vec();
+    if big_head {
+      head.push(("x-long", long.as_str()));
+    }
+    let sid = client.send_request(&head.as_slice(), false).expect("post");
+    let mut wire = Vec::new();
+    if half_sent {
+      wire.extend_from_slice(&client.poll_transmit().expect("HEADERS").bytes()[..5]);
+      client.consume_transmit(5).expect("half of HEADERS");
+      client.send_data(other, b"other", false).expect("DATA");
+    }
+    if data_first {
+      client.send_data(sid, b"own", false).expect("DATA");
+    }
+    client.grant_stream_window(sid, 1000).expect("grant");
+    if !data_first {
+      client.send_data(sid, b"own", false).expect("DATA");
+    }
+    wire.extend_from_slice(&drain_tx(&mut client, usize::MAX));
+
+    let frames = frame_headers(&wire);
+    let head_end = if big_head {
+      position(&frames, FrameType::Continuation, sid)
+    } else {
+      position(&frames, FrameType::Headers, sid)
+    };
+    let update = position(&frames, FrameType::WindowUpdate, sid);
+    assert_eq!(update, head_end + 1);
+    assert!(update < position(&frames, FrameType::Data, sid));
+
+    server
+      .handle_bytes(&wire, |item| cap.push_item(item))
+      .expect("the peer knows the stream");
+    assert_eq!(
+      server.stream(sid).expect("open").send_window(),
+      i64::from(DEFAULT_INITIAL_WINDOW_SIZE) + 1000
+    );
+  }
+}
+
+#[test]
+fn a_window_update_does_not_wait_for_trailers() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  server
+    .send_response(sid, &[(":status", "200")], false)
+    .expect("200");
+  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
+  server.send_data(sid, b"body", false).expect("DATA");
+  server
+    .send_trailers(sid, &[("x-end", "1")])
+    .expect("trailers");
+  server.grant_stream_window(sid, 1).expect("grant");
+  let frames = frame_headers(&drain_tx(&mut server, usize::MAX));
+  let kinds: Vec<FrameType> = frames.iter().map(|h| h.frame_type()).collect();
+  assert_eq!(
+    kinds,
+    [FrameType::WindowUpdate, FrameType::Data, FrameType::Headers]
+  );
+}
+
+#[test]
+fn a_reset_goes_behind_its_window_update() {
+  // RST_STREAM ends the stream for the peer, and so it comes last, also where
+  // it passes the DATA of another stream.
+  for opened in [true, false] {
+    let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+    let mut cap = Captured::default();
+    let other = client.send_request(&POST_REQ, false).expect("other");
+    let mut sid = StreamId::ZERO;
+    if opened {
+      sid = client.send_request(&POST_REQ, false).expect("post");
+    }
+    pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+    client.send_data(other, b"other", false).expect("DATA");
+    if !opened {
+      sid = client.send_request(&POST_REQ, false).expect("post");
+    }
+    client.grant_stream_window(sid, 1000).expect("grant");
+    client.reset_stream(sid, H2Error::Cancel).expect("reset");
+    let wire = drain_tx(&mut client, usize::MAX);
+    let frames = frame_headers(&wire);
+    let update = position(&frames, FrameType::WindowUpdate, sid);
+    assert!(update < position(&frames, FrameType::RstStream, sid));
+    if opened {
+      assert!(
+        position(&frames, FrameType::RstStream, sid) < position(&frames, FrameType::Data, other)
+      );
+    }
+    server
+      .handle_bytes(&wire, |item| cap.push_item(item))
+      .expect("the peer takes all of it");
+  }
+}
+
+#[test]
+fn grants_are_refused_where_nothing_can_come() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let mut cap = Captured::default();
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let ended = client.send_request(&GET_REQ, true).expect("get");
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+
+  let idle = StreamId::new(99).expect("99");
+  assert!(matches!(
+    server.grant_stream_window(idle, 1),
+    Err(Error::InvalidState(_))
+  ));
+  assert!(matches!(
+    server.grant_stream_window(StreamId::ZERO, 1),
+    Err(Error::InvalidState(_))
+  ));
+  // The peer has ended this one.
+  assert!(matches!(
+    server.grant_stream_window(ended, 1),
+    Err(Error::InvalidState(_))
+  ));
+  server
+    .send_response(ended, &[(":status", "204")], true)
+    .expect("204");
+  let _ = drain_tx(&mut server, usize::MAX);
+  assert_eq!(server.grant_stream_window(ended, 1), Err(Error::Closed));
+
+  let most = crate::MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE;
+  for increment in [0, most + 1, u32::MAX] {
+    assert!(matches!(
+      server.grant_stream_window(sid, increment),
+      Err(Error::InvalidState(_))
+    ));
+  }
+  assert!(server.poll_transmit().is_none());
+  assert_eq!(
+    server.stream(sid).expect("open").recv_window_available(),
+    i64::from(DEFAULT_INITIAL_WINDOW_SIZE)
+  );
+  server.grant_stream_window(sid, most).expect("up to 2^31-1");
+  assert_eq!(
+    server.stream(sid).expect("open").recv_window_available(),
+    i64::from(crate::MAX_WINDOW_SIZE)
+  );
+}
+
+#[test]
+fn discarded_data_gives_the_stream_nothing() {
+  // Both windows are 65,535 octets, so that one stream can take all of the
+  // connection's.
+  let whole = DEFAULT_INITIAL_WINDOW_SIZE;
+  let limits = Limits::for_server()
+    .with_connection_window_size(whole)
+    .expect("window");
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), limits, 16_384);
+  let mut cap = Captured::default();
+  let s1 = client.send_request(&POST_REQ, false).expect("s1");
+  let s3 = client.send_request(&POST_REQ, false).expect("s3");
+  let fill = |client: &mut Connection<Client>, server: &mut Connection<Server>, sid, len| {
+    let body = vec![b'f'; len];
+    let mut sent = 0usize;
+    while sent < len {
+      sent += client.send_data(sid, &body[sent..], false).expect("DATA");
+      pump(client, server, 16_384, 16_384, &mut Captured::default()).expect("c->s");
+    }
+  };
+  fill(&mut client, &mut server, s1, whole as usize);
+
+  // Too many octets, or a stream that never was: as `release_data`.
+  assert!(matches!(
+    server.discard_data(s1, whole + 1),
+    Err(Error::InvalidState(_))
+  ));
+  assert!(matches!(
+    server.discard_data(StreamId::new(99).expect("99"), 1),
+    Err(Error::InvalidState(_))
+  ));
+  assert_eq!(server.conn_recv_window_unconsumed(), u64::from(whole));
+
+  server.discard_data(s1, whole).expect("discard");
+  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
+  let stream = server.stream(s1).expect("s1");
+  assert_eq!(stream.recv_window_available(), 0);
+  assert_eq!(stream.recv_window_unconsumed(), 0);
+  assert_eq!(stream.recv_window_pending_update(), 0);
+  assert_eq!(
+    client.send_data(s1, b"more", false),
+    Err(Error::FlowControlBlocked)
+  );
+  assert_eq!(client.conn_send_window_available(), whole);
+
+  // The other stream has all of the connection's window. Of what it sends, a
+  // part is read and a part is not.
+  fill(&mut client, &mut server, s3, whole as usize);
+  server.release_data(s3, 40_000).expect("release");
+  server.discard_data(s3, whole - 40_000).expect("discard");
+  server.flush_window_updates().expect("flush");
+  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
+  assert_eq!(client.conn_send_window_available(), whole);
+  assert_eq!(
+    client.stream(s3).expect("s3").send_window_available(),
+    40_000
+  );
+
+  // After the end, with octets unread, and after a reset whose event waits.
+  assert_eq!(client.send_data(s3, b"end", true).expect("end"), 3);
+  let s5 = client.send_request(&POST_REQ, false).expect("s5");
+  assert_eq!(client.send_data(s5, b"reset", false).expect("DATA"), 5);
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  server
+    .send_response(s3, &[(":status", "204")], true)
+    .expect("204");
+  assert!(server.stream(s3).is_none());
+  server.discard_data(s3, 3).expect("a stream that has ended");
+  client.reset_stream(s5, H2Error::Cancel).expect("reset");
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  server.discard_data(s5, 5).expect("a stream that was reset");
+  while server.poll_event().is_some() {}
+  server
+    .discard_data(s5, 5)
+    .expect("nothing is left of it to give back");
+  server.flush_window_updates().expect("flush");
+  assert_eq!(server.conn_recv_window_unconsumed(), 0);
+  assert_eq!(server.conn_recv_window_available(), i64::from(whole));
+}
+
+#[test]
+fn a_request_head_over_the_limit_can_be_answered() {
+  // More of them than the budget for stream errors holds, and with every way in
+  // which a request goes on behind its head.
+  #[cfg(miri)]
+  const REQUESTS: u32 = 24;
+  #[cfg(not(miri))]
+  const REQUESTS: u32 = 1_100;
+
+  #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+  enum Rest {
+    None,
+    Body,
+    BodyAndTrailers,
+    ComesAfterTheReset,
+  }
+
+  let (_c, mut srv) = handshake_pair(
+    Limits::for_client(),
+    Limits::for_server().with_max_header_list_size(1_024),
+    4096,
+  );
+  while srv.poll_event().is_some() {}
+  let mut enc = HpackEncoder::new(4096);
+  let mut buf = vec![0u8; 8_192];
+  for i in 0..REQUESTS {
+    let rest = [
+      Rest::None,
+      Rest::Body,
+      Rest::BodyAndTrailers,
+      Rest::ComesAfterTheReset,
+    ][i as usize % 4];
+    let sid = StreamId::new(1 + 4 * i).expect("sid");
+    let mut cap = Captured::default();
+    let mut take = |srv: &mut Connection<Server>, frame: &[u8]| {
+      assert_eq!(
+        srv.handle_bytes(frame, |item| cap.push_item(item)),
+        Ok(frame.len())
+      );
+    };
+
+    // 2,000 octets of cookie in a list of 1,024, and behind them a field that
+    // the decoder's table has to keep.
+    let mut head = vec![0x82, 0x87, 0x84];
+    enc
+      .encode_field_vec(
+        b"cookie",
+        &[b'c'; 2_000],
+        IndexingPolicy::WithoutIndexing,
+        &mut head,
+      )
+      .expect("cookie");
+    let mark = std::format!("kept-{i}");
+    enc
+      .encode_field_vec(b"x-mark", mark.as_bytes(), IndexingPolicy::Index, &mut head)
+      .expect("x-mark");
+    let ends = rest == Rest::None;
+    let n = encode_headers(sid, &head, ends, true, None, &mut buf).expect("HEADERS");
+    take(&mut srv, &buf[..n]);
+    assert_eq!(srv.active_peer_streams(), 1);
+
+    let body = [b'b'; 700];
+    if matches!(rest, Rest::Body | Rest::BodyAndTrailers) {
+      let n = encode_data(sid, &body, rest == Rest::Body, &mut buf).expect("DATA");
+      take(&mut srv, &buf[..n]);
+      srv.discard_data(sid, 700).expect("nobody reads it");
+    }
+    if rest == Rest::BodyAndTrailers {
+      let mut trailers = Vec::new();
+      enc
+        .encode_field_vec(b"x-end", b"1", IndexingPolicy::Index, &mut trailers)
+        .expect("x-end");
+      let n = encode_headers(sid, &trailers, true, true, None, &mut buf).expect("trailers");
+      take(&mut srv, &buf[..n]);
+    }
+    srv
+      .send_response(sid, &[(":status", "431")], true)
+      .expect("431");
+    if rest == Rest::ComesAfterTheReset {
+      srv.reset_stream(sid, H2Error::NoError).expect("reset");
+      let n = encode_data(sid, &body, true, &mut buf).expect("DATA");
+      take(&mut srv, &buf[..n]);
+    }
+    assert_eq!(srv.active_peer_streams(), 0, "{rest:?}");
+    let wire = drain_tx(&mut srv, usize::MAX);
+    let frames = frame_headers(&wire);
+    let answer = position(&frames, FrameType::Headers, sid);
+    assert!(frames[answer].flags().contains(Flags::END_STREAM));
+    assert_eq!(
+      frames
+        .iter()
+        .any(|h| h.frame_type() == FrameType::RstStream),
+      rest == Rest::ComesAfterTheReset
+    );
+
+    // The next request takes the field out of the table.
+    let next = StreamId::new(3 + 4 * i).expect("sid");
+    let mut head = vec![0x82, 0x87, 0x84];
+    enc
+      .encode_field_vec(b"x-mark", mark.as_bytes(), IndexingPolicy::Index, &mut head)
+      .expect("x-mark");
+    assert_eq!(head.len(), 4, "one index");
+    let n = encode_headers(next, &head, true, true, None, &mut buf).expect("HEADERS");
+    take(&mut srv, &buf[..n]);
+    srv
+      .send_response(next, &[(":status", "204")], true)
+      .expect("204");
+    let _ = drain_tx(&mut srv, usize::MAX);
+    assert!(srv.poll_event().is_none(), "{rest:?}");
+
+    assert_eq!(cap.too_large, [HeadersTooLargeItem::new(sid, ends)]);
+    assert!(cap.rejected.is_empty());
+    let trailers = usize::from(rest == Rest::BodyAndTrailers);
+    assert_eq!(cap.headers.len(), 1 + trailers);
+    let last = cap.headers.last().expect("the next request");
+    assert_eq!(last.stream_id, next);
+    assert!(
+      last
+        .fields
+        .contains(&(b"x-mark".to_vec(), mark.clone().into_bytes()))
+    );
+  }
+  assert!(!srv.is_closed());
+  srv.flush_window_updates().expect("flush");
+  assert_eq!(srv.conn_recv_window_unconsumed(), 0);
+  assert_eq!(
+    srv.conn_recv_window_available(),
+    i64::from(crate::DEFAULT_CONNECTION_WINDOW_SIZE)
+  );
+}
+
+#[test]
+fn a_response_head_over_the_limit_is_reset() {
+  // On a client nobody can be answered, so the stream ends. The code tells a
+  // head over the limit from a malformed one.
+  let (mut client, _server) = handshake_pair(
+    Limits::for_client().with_max_header_list_size(1_024),
+    Limits::for_server(),
+    1024,
+  );
+  let mut enc = HpackEncoder::new(4096);
+  let mut buf = vec![0u8; 8_192];
+  for (name, value, code) in [
+    (
+      &b"set-cookie"[..],
+      vec![b'c'; 2_000],
+      H2Error::EnhanceYourCalm,
+    ),
+    (b"X-Upper", b"1".to_vec(), H2Error::ProtocolError),
+  ] {
+    let sid = client.send_request(&GET_REQ, true).expect("get");
+    let _ = drain_tx(&mut client, usize::MAX);
+    let mut block = vec![0x88];
+    enc
+      .encode_field_vec(name, &value, IndexingPolicy::WithoutIndexing, &mut block)
+      .expect("field");
+    let n = encode_headers(sid, &block, false, true, None, &mut buf).expect("HEADERS");
+    let mut cap = Captured::default();
+    client
+      .handle_bytes(&buf[..n], |item| cap.push_item(item))
+      .expect("one stream");
+    assert!(cap.headers.is_empty());
+    assert!(cap.too_large.is_empty());
+    assert_eq!(cap.rejected, [StreamErrorEvent::new(sid, code)]);
+    let wire = drain_tx(&mut client, usize::MAX);
+    let (_, raw) = crate::frame::decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("frame");
+    assert!(matches!(
+      raw,
+      RawFrame::RstStream(r) if r.stream_id() == sid && r.error_code() == code
+    ));
+    assert!(!client.is_closed());
+  }
+}
+
+#[test]
+fn trailers_over_the_limit_are_reset() {
+  let (mut client, mut server) = handshake_pair(
+    Limits::for_client(),
+    Limits::for_server().with_max_header_list_size(1_024),
+    1024,
+  );
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  let mut block = Vec::new();
+  HpackEncoder::disabled()
+    .encode_field_vec(
+      b"x-long",
+      &[b'l'; 2_000],
+      IndexingPolicy::WithoutIndexing,
+      &mut block,
+    )
+    .expect("field");
+  let mut frame = vec![0u8; FRAME_HEADER_LEN + block.len()];
+  let n = encode_headers(sid, &block, true, true, None, &mut frame).expect("trailers");
+  server
+    .handle_bytes(&frame[..n], |item| cap.push_item(item))
+    .expect("one stream");
+  assert!(cap.too_large.is_empty());
+  assert_eq!(
+    cap.rejected,
+    [StreamErrorEvent::new(sid, H2Error::EnhanceYourCalm)]
+  );
+}
+
+#[test]
+fn each_threshold_is_its_own() {
+  for (stream, connection) in [(1, 1), (1, 30_000), (30_000, 1), (30_000, 30_000)] {
+    let limits = Limits::for_server()
+      .with_stream_update_threshold(stream)
+      .with_connection_update_threshold(connection);
+    assert_eq!(limits.stream_update_threshold(), stream);
+    assert_eq!(limits.connection_update_threshold(), connection);
+    let (mut client, mut server) = handshake_pair(Limits::for_client(), limits, 1024);
+    let sid = client.send_request(&POST_REQ, false).expect("post");
+    client.send_data(sid, &[b't'; 100], false).expect("DATA");
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+    server.release_data(sid, 100).expect("release");
+    let frames = frame_headers(&drain_tx(&mut server, usize::MAX));
+    let updated = |id: StreamId| frames.iter().any(|h| h.stream_id() == id);
+    assert_eq!(updated(sid), stream == 1, "{stream} {connection}");
+    assert_eq!(
+      updated(StreamId::ZERO),
+      connection == 1,
+      "{stream} {connection}"
+    );
+  }
+  let zero = Limits::for_client()
+    .with_stream_update_threshold(0)
+    .with_connection_update_threshold(0);
+  assert_eq!(zero.stream_update_threshold(), 1);
+  assert_eq!(zero.connection_update_threshold(), 1);
+}
+
+#[test]
+fn waiting_updates_stop_nothing_else() {
+  // 64 of our WINDOW_UPDATE frames wait, and nobody takes them. Every frame of
+  // the peer is taken in full and answered all the same.
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  fill_with_window_updates(&mut server, sid);
+  let stream = server.stream(sid).expect("stream");
+  assert_eq!(server.grant_stream_window(sid, 1), Err(Error::WouldBlock));
+  assert_eq!(server.grant_connection_window(1), Err(Error::WouldBlock));
+  assert_eq!(server.stream(sid), Some(stream));
+
+  feed_ping_and_settings(&mut server);
+  client.send_data(sid, b"taken", false).expect("DATA");
+  let next = client.send_request(&GET_REQ, true).expect("get");
+  let flight = drain_tx(&mut client, usize::MAX);
+  let mut cap = Captured::default();
+  assert_eq!(
+    server.handle_bytes(&flight, |item| cap.push_item(item)),
+    Ok(flight.len())
+  );
+  assert_eq!(cap.data, vec![(sid, b"taken".to_vec(), false)]);
+  assert_eq!(cap.headers.len(), 1);
+  assert_eq!(cap.headers[0].stream_id, next);
+  server
+    .reset_stream(sid, H2Error::Cancel)
+    .expect("a reset has room");
+
+  let frames = frame_headers(&drain_tx(&mut server, usize::MAX));
+  assert!(has_ack(&frames, FrameType::Ping));
+  assert!(has_ack(&frames, FrameType::Settings));
+  assert!(position(&frames, FrameType::RstStream, sid) > 0);
+}
+
+#[test]
+fn deferred_updates_all_go_out() {
+  // 200 streams release their octets at once, three times what may wait. The
+  // transport takes frame after frame, and no credit is lost.
+  const STREAMS: usize = 200;
+  let (mut client, mut server) = handshake_pair(
+    Limits::for_client().with_max_outbound_frames(2 * STREAMS),
+    Limits::for_server()
+      .with_max_concurrent_streams(STREAMS as u32)
+      .with_stream_update_threshold(1)
+      .with_connection_update_threshold(1),
+    16_384,
+  );
+  let mut sids = Vec::new();
+  for _ in 0..STREAMS {
+    let sid = client.send_request(&POST_REQ, false).expect("post");
+    client.send_data(sid, b"1234", false).expect("DATA");
+    sids.push(sid);
+  }
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("c->s");
+  for &sid in &sids {
+    server.release_data(sid, 4).expect("release");
+    assert!(server.core.tx.queued_window_updates() <= 64);
+  }
+  while let Some(tx) = server.poll_transmit() {
+    let frame = tx.bytes().to_vec();
+    server.consume_transmit(frame.len()).expect("consume");
+    assert!(server.core.tx.queued_window_updates() <= 64);
+    client.handle_bytes(&frame, |_| {}).expect("WINDOW_UPDATE");
+    while client.poll_event().is_some() {}
+  }
+  let whole = i64::from(DEFAULT_INITIAL_WINDOW_SIZE);
+  for &sid in &sids {
+    let ours = server.stream(sid).expect("open");
+    assert_eq!(ours.recv_window_available(), whole);
+    assert_eq!(ours.recv_window_pending_update(), 0);
+    assert_eq!(client.stream(sid).expect("open").send_window(), whole);
+  }
+  let whole = i64::from(crate::DEFAULT_CONNECTION_WINDOW_SIZE);
+  assert_eq!(server.conn_recv_window_available(), whole);
+  assert_eq!(client.conn_send_window(), whole);
+}
+
+/// Where a parser that starts over at every octet stands behind `input`.
+fn state_after(input: &[u8], is_server: bool) -> InboundState {
+  let mut rest = input;
+  if is_server {
+    if rest.len() < CLIENT_CONNECTION_PREFACE.len() {
+      return if rest.is_empty() {
+        InboundState::Boundary
+      } else {
+        InboundState::InFrame
+      };
+    }
+    rest = &rest[CLIENT_CONNECTION_PREFACE.len()..];
+  }
+  let mut block = None;
+  while !rest.is_empty() {
+    let whole = rest.len() >= FRAME_HEADER_LEN && {
+      let header = decode_header(&rest[..FRAME_HEADER_LEN]).expect("header");
+      rest.len() >= FRAME_HEADER_LEN + header.length() as usize
+    };
+    if !whole {
+      return block.map_or(InboundState::InFrame, InboundState::InFieldBlock);
+    }
+    let header = decode_header(&rest[..FRAME_HEADER_LEN]).expect("header");
+    if matches!(
+      header.frame_type(),
+      FrameType::Headers | FrameType::Continuation
+    ) {
+      let ends = header.flags().contains(Flags::END_HEADERS);
+      block = (!ends).then_some(header.stream_id());
+    }
+    rest = &rest[FRAME_HEADER_LEN + header.length() as usize..];
+  }
+  block.map_or(InboundState::Boundary, InboundState::InFieldBlock)
+}
+
+#[test]
+fn inbound_state_at_every_octet() {
+  let sid = StreamId::new(1).expect("1");
+  // A header block in three frames, one of them empty, DATA with padding, an
+  // empty frame, and frames of the connection between them.
+  let exchange = |opening: &[u8]| -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    let n = encode_settings_params(&[Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 7)], &mut buf)
+      .expect("SETTINGS");
+    out.extend_from_slice(&buf[..n]);
+    let n = encode_settings_ack(&mut buf).expect("ACK");
+    out.extend_from_slice(&buf[..n]);
+    let n = encode_headers(sid, &opening[..1], false, false, None, &mut buf).expect("HEADERS");
+    out.extend_from_slice(&buf[..n]);
+    let n = encode_continuation(sid, &[], false, &mut buf).expect("CONTINUATION");
+    out.extend_from_slice(&buf[..n]);
+    let n = encode_continuation(sid, &opening[1..], true, &mut buf).expect("CONTINUATION");
+    out.extend_from_slice(&buf[..n]);
+    out.extend_from_slice(&[
+      0, 0, 8, 0x00, 0x08, 0, 0, 0, 1, 3, b'd', b'a', b't', b'a', 0, 0, 0,
+    ]);
+    let n = encode_ping(b"BETWEEN!", false, &mut buf).expect("PING");
+    out.extend_from_slice(&buf[..n]);
+    let n = encode_data(sid, b"", true, &mut buf).expect("DATA");
+    out.extend_from_slice(&buf[..n]);
+    out
+  };
+
+  // GET is no method with a body, but nothing forbids one.
+  let mut to_server = CLIENT_CONNECTION_PREFACE.to_vec();
+  to_server.extend_from_slice(&exchange(&[0x82, 0x87, 0x84]));
+  check_state_at_every_octet(&to_server, true, || {
+    let mut server = Connection::<Server>::new(Limits::for_server());
+    server.start().expect("start");
+    server
+  });
+  check_state_at_every_octet(&exchange(&[0x88, 0x5f, 0x01, b'x']), false, || {
+    let mut client = Connection::<Client>::new(Limits::for_client());
+    client.start().expect("start");
+    assert_eq!(client.send_request(&POST_REQ, false), Ok(sid));
+    client
+  });
+}
+
+fn check_state_at_every_octet<Ro: Role>(
+  input: &[u8],
+  is_server: bool,
+  connect: impl Fn() -> Connection<Ro>,
+) {
+  let mut conn = connect();
+  for at in 0..=input.len() {
+    let want = state_after(&input[..at], is_server);
+    assert_eq!(conn.inbound_state(), want, "behind {at} octets");
+
+    let mut ended = connect();
+    assert_eq!(ended.handle_bytes(&input[..at], |_| {}), Ok(at));
+    assert_eq!(ended.inbound_state(), want, "{at} octets in one read");
+    assert_eq!(
+      ended.handle_eof().is_ok(),
+      want == InboundState::Boundary,
+      "the input ends behind {at} octets"
+    );
+    if at < input.len() {
+      assert_eq!(conn.handle_bytes(&input[at..=at], |_| {}), Ok(1));
+    }
+  }
 }

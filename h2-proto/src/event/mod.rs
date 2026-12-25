@@ -515,6 +515,38 @@ impl HeadersCompleteItem {
   }
 }
 
+/// A request whose header list is over the limit, delivered via
+/// [`InboundItem::HeadersTooLarge`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct HeadersTooLargeItem {
+  stream_id: StreamId,
+  end_stream: bool,
+}
+
+impl HeadersTooLargeItem {
+  /// Creates a notice of a request head over the limit.
+  #[inline]
+  pub const fn new(stream_id: StreamId, end_stream: bool) -> Self {
+    Self {
+      stream_id,
+      end_stream,
+    }
+  }
+
+  /// Returns the stream of the request. It is open and waits for an answer.
+  #[inline]
+  pub const fn stream_id(&self) -> StreamId {
+    self.stream_id
+  }
+
+  /// Returns `true` if `END_STREAM` was set on the opening `HEADERS` frame, so
+  /// that no body follows.
+  #[inline]
+  pub const fn end_stream(&self) -> bool {
+    self.end_stream
+  }
+}
+
 /// Borrowed application `DATA` chunk delivered via [`InboundItem::Data`].
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct DataItem<'a> {
@@ -621,8 +653,8 @@ pub enum InboundItem<'a> {
   /// One decoded HPACK header field belonging to an in-progress header block.
   ///
   /// Commit the block only upon receiving [`InboundItem::HeadersComplete`];
-  /// discard accumulated fields on [`InboundItem::HeadersRejected`] or a fatal
-  /// connection error.
+  /// discard accumulated fields on [`InboundItem::HeadersRejected`],
+  /// [`InboundItem::HeadersTooLarge`] or a fatal connection error.
   ///
   /// Per RFC 9113 §8.2.3, split `cookie` header fields are delivered one by one
   /// in wire order; callers that pass decoded headers into non-HTTP/2 contexts
@@ -636,7 +668,21 @@ pub enum InboundItem<'a> {
   /// The preceding sequence of [`InboundItem::HeaderField`] items failed
   /// stream-scoped semantic or state validation; the stream was reset with
   /// `RST_STREAM` and the caller should discard any buffered fields for it.
+  ///
+  /// The code `ENHANCE_YOUR_CALM` says that the header list was over the limit:
+  /// a response on a client, or trailers on either side. No other cause has it.
   HeadersRejected(StreamErrorEvent),
+  /// The header list of a new request is over
+  /// `Limits::max_header_list_size` (server only). The stream was not reset: it
+  /// is open, counts as one of the peer's streams, and waits for an answer.
+  ///
+  /// The caller discards the [`InboundItem::HeaderField`] items of this block,
+  /// which are the ones that fit. It answers with 431 (Request Header Fields Too
+  /// Large) and `END_STREAM`, and without a body, because the request may have
+  /// been a `HEAD`. If the request has not ended, it resets the stream with
+  /// `NO_ERROR` behind the answer. `DATA` and trailers that arrive before that
+  /// come as those of any other request.
+  HeadersTooLarge(HeadersTooLargeItem),
   /// A validated unpadded `DATA` payload chunk. Call
   /// `Connection::release_data(stream_id, payload.len())` once the application
   /// has consumed the bytes to replenish flow-control windows.

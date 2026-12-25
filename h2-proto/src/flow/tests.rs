@@ -138,3 +138,16 @@ fn recv_window_negative_local_settings_caps_single_update_to_max_window() {
   assert_eq!(r.available(), 0);
   assert_eq!(r.pending_update(), 0);
 }
+
+#[test]
+fn discarded_octets_are_no_credit() {
+  let mut r = RecvWindow::default_initial();
+  r.receive(1_000).expect("receive");
+  r.release(300).expect("release");
+  assert_eq!(r.discard(701).unwrap_err(), FlowError::ExcessiveRelease);
+  assert_eq!(r.unconsumed(), 700);
+  r.discard(700).expect("discard");
+  assert_eq!(r.unconsumed(), 0);
+  assert_eq!(r.available(), 64_535);
+  assert_eq!(r.pending_update(), 300);
+}

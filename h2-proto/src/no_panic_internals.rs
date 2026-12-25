@@ -303,6 +303,7 @@ pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32
 
   let mut rw = RecvWindow::new(initial).unwrap_or_default();
   let _ = rw.receive(consume);
+  let _ = rw.discard(update);
   let _ = rw.release(consume);
   let inc = rw.take_window_update(1).unwrap_or(0);
   let _ = rw.apply_local_settings_delta(initial, new_initial);

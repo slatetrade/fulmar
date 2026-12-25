@@ -270,7 +270,8 @@ pub enum Error {
   #[error("connection or stream closed")]
   Closed,
   /// An outbound queue or prerequisite handshake step is not ready; drain
-  /// transmits or feed more inbound bytes and retry.
+  /// transmits or feed more inbound bytes and retry. The call has changed
+  /// nothing.
   #[error("operation would block; drain transmits or feed inbound bytes and retry")]
   WouldBlock,
   /// A caller-provided output buffer was too small.
@@ -293,7 +294,8 @@ pub enum Error {
   /// The connection or stream send flow-control window has no available credit.
   #[error("send flow-control window exhausted")]
   FlowControlBlocked,
-  /// Opening another stream would exceed `SETTINGS_MAX_CONCURRENT_STREAMS`.
+  /// Opening another stream would exceed the peer's
+  /// `SETTINGS_MAX_CONCURRENT_STREAMS`, or a limit of our own.
   #[error("maximum concurrent streams limit reached")]
   MaxConcurrentStreams,
   /// Outbound or inbound HTTP/2 header fields violated RFC 9113 §8 or RFC 8441

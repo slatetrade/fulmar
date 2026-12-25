@@ -7,6 +7,9 @@
 //!   under earlier peer limits (RFC 9113 §6.5.3 / RFC 7541 §4.2);
 //! - `PING ACK` and `WINDOW_UPDATE` jump ahead of queued `DATA`/`HEADERS` right
 //!   after any locked front entry, never splitting a header block;
+//! - a stream's own `WINDOW_UPDATE` stays behind that stream's opening `HEADERS`
+//!   while they are queued: before them the stream is idle for the peer, and the
+//!   frame would be a connection error (RFC 9113 §5.1);
 //! - `RST_STREAM` jumps ahead of other streams' `DATA` while staying after any
 //!   locked front entry and after any remaining queued frames of its own stream
 //!   (RFC 9113 §6.4 / §8.1);
@@ -37,6 +40,7 @@ pub(crate) const MAX_QUEUED_WINDOW_UPDATES: usize = 64;
 enum QueuePlacement {
   Tail,
   Urgent,
+  WindowUpdate(StreamId),
   RstStream(StreamId),
 }
 
@@ -214,15 +218,21 @@ impl PushMeta {
     placement: QueuePlacement::Urgent,
   };
 
-  const WINDOW_UPDATE: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: true,
-    is_rst: false,
-    is_window_update: true,
-    peer_response: false,
-    is_shutdown_ping: false,
-    placement: QueuePlacement::Urgent,
-  };
+  const fn window_update(stream_id: StreamId) -> Self {
+    Self {
+      stream_id,
+      is_urgent: true,
+      is_rst: false,
+      is_window_update: true,
+      peer_response: false,
+      is_shutdown_ping: false,
+      placement: if stream_id.is_zero() {
+        QueuePlacement::Urgent
+      } else {
+        QueuePlacement::WindowUpdate(stream_id)
+      },
+    }
+  }
 
   const fn rst_stream(stream_id: StreamId, peer_response: bool) -> Self {
     Self {
@@ -356,10 +366,15 @@ impl TxEngine {
     Ok(())
   }
 
-  /// Inserts a `WINDOW_UPDATE` right after the locked front entry (and any
-  /// prior urgent entries), ahead of queued `DATA` and `HEADERS`.
-  pub(crate) fn queue_window_update(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(bytes, &[], PushMeta::WINDOW_UPDATE)
+  /// Inserts a `WINDOW_UPDATE` for `stream_id` right after the locked front entry
+  /// (and any prior urgent entries), ahead of queued `DATA` and `HEADERS`, but
+  /// behind the opening `HEADERS` of its own stream.
+  pub(crate) fn queue_window_update(
+    &mut self,
+    stream_id: StreamId,
+    bytes: &[u8],
+  ) -> Result<(), Error> {
+    self.push_bytes_entry(bytes, &[], PushMeta::window_update(stream_id))
   }
 
   /// Inserts a locally initiated `RST_STREAM` for `stream_id` after the locked
@@ -698,16 +713,21 @@ impl TxEngine {
 fn insert_index(items: &std::collections::VecDeque<Entry>, placement: QueuePlacement) -> usize {
   match placement {
     QueuePlacement::Tail => items.len(),
-    QueuePlacement::Urgent => {
-      let mut idx = 0usize;
-      while let Some(entry) = items.get(idx) {
-        if (idx == 0 && entry.locked) || entry.is_urgent {
-          idx = idx.saturating_add(1);
-        } else {
-          break;
-        }
+    QueuePlacement::Urgent => urgent_end(items),
+    QueuePlacement::WindowUpdate(target_sid) => {
+      let front = urgent_end(items);
+      // An opening header block is the first of its stream's entries. A block
+      // that stands behind DATA of its stream is trailers, and nothing waits
+      // for those.
+      let first = items
+        .iter()
+        .enumerate()
+        .skip(front)
+        .find(|(_, entry)| entry.stream_id == target_sid);
+      match first {
+        Some((idx, entry)) if entry.is_headers => idx.saturating_add(1),
+        _ => front,
       }
-      idx
     }
     QueuePlacement::RstStream(target_sid) => {
       let mut min_idx = 0usize;
@@ -732,8 +752,21 @@ fn insert_index(items: &std::collections::VecDeque<Entry>, placement: QueuePlace
   }
 }
 
+/// The index behind the locked front entry and the urgent entries that follow it.
+fn urgent_end(items: &std::collections::VecDeque<Entry>) -> usize {
+  let mut idx = 0usize;
+  while let Some(entry) = items.get(idx) {
+    if (idx == 0 && entry.locked) || entry.is_urgent {
+      idx = idx.saturating_add(1);
+    } else {
+      break;
+    }
+  }
+  idx
+}
+
 #[inline]
-fn build_data_header(
+pub(crate) fn build_data_header(
   stream_id: StreamId,
   payload_len: usize,
   end_stream: bool,

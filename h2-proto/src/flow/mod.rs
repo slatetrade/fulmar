@@ -349,6 +349,18 @@ impl RecvWindow {
     Ok(())
   }
 
+  /// Marks `bytes` of previously received data as consumed and gives no credit
+  /// for them: the window stays as small as they have left it.
+  #[inline]
+  pub const fn discard(&mut self, bytes: u32) -> Result<(), FlowError> {
+    let bytes = bytes as u64;
+    if bytes > self.unconsumed {
+      return Err(FlowError::ExcessiveRelease);
+    }
+    self.unconsumed = self.unconsumed.saturating_sub(bytes);
+    Ok(())
+  }
+
   /// Claims a valid non-zero `WINDOW_UPDATE` increment when `pending_update`
   /// reaches at least `min_threshold`, capping the returned increment so
   /// `available` never exceeds `2^31 - 1`.
