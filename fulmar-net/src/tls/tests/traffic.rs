@@ -2,6 +2,11 @@
 
 use super::*;
 use crate::{testing::counting_waker, tls::testing::Random};
+use fulmar_tls::rustls::{
+  self,
+  crypto::cipher::{OutboundPlain, Record, RecordEncrypter},
+  enums::ContentType,
+};
 use std::{
   sync::{Mutex, atomic::Ordering},
   thread,
@@ -143,6 +148,81 @@ fn data_behind_the_last_flight() {
     assert!(stream.filled().is_empty());
     assert_eq!(done(poll_fill(&mut stream)), 5);
     assert_eq!(stream.filled(), b"early");
+  }
+}
+
+/// The encrypter of a server that asks for a new handshake after its first word: a HelloRequest, which
+/// is four zeros (RFC 5246 §7.4.1.1). The first record that it seals is the server's Finished.
+struct Asking {
+  inner: Box<dyn RecordEncrypter>,
+  seq: u64,
+}
+
+impl Asking {
+  fn seal(
+    &mut self,
+    record: Record<OutboundPlain<'_>>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), rustls::Error> {
+    self.seq += 1;
+    self.inner.encrypt(record, self.seq - 1, out)
+  }
+}
+
+impl RecordEncrypter for Asking {
+  fn encrypt(
+    &mut self,
+    record: Record<OutboundPlain<'_>>,
+    _: u64,
+    out: &mut Vec<u8>,
+  ) -> Result<(), rustls::Error> {
+    if self.seq == 2 {
+      let request = OutboundPlain::from(&[0; 4]);
+      let request = Record::new(ContentType::Handshake, record.version, request);
+      self.seal(request, out)?;
+    }
+    self.seal(record, out)
+  }
+
+  fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+    self.inner.encrypted_payload_len(payload_len)
+  }
+}
+
+/// rustls refuses a new handshake with a warning, and goes on reading. The warning goes out with the
+/// call that has brought it, also if that call has something else to say: data, or the end.
+#[test]
+fn a_refusal_goes_out_at_once() {
+  for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
+    let asking = Suite {
+      provider: peer::with_encrypter(&suite.provider, |inner, _| {
+        Box::new(Asking { inner, seq: 0 })
+      }),
+      ..suite.clone()
+    };
+    for closes in [false, true] {
+      let link = Link::new();
+      let mut server = plain(Role::Client, &asking);
+      let stream = meet(handshake(Role::Client, &suite, &link), &link, &mut *server);
+      let mut stream = stream.unwrap();
+      link.deliver(&server.write(b"first"));
+      link.deliver(&if closes {
+        server.close()
+      } else {
+        server.write(b"second")
+      });
+      assert_eq!(done(poll_fill(&mut stream)), 5);
+      assert!(link.take_sent().is_empty());
+
+      let second = done(poll_fill(&mut stream));
+      assert_eq!(second, if closes { 0 } else { 6 });
+      assert_eq!(stream.waiting(), 0);
+      let warning = link.take_sent();
+      let overhead = RECORD - stream.record_plaintext().unwrap().get();
+      assert_eq!(warning.len(), 2 + overhead);
+      server.read(&warning);
+      assert_eq!(server.error(), None);
+    }
   }
 }
 

@@ -562,6 +562,9 @@ fn default_clients() {
   let first = TlsClient::default_roots().unwrap();
   let second = TlsClient::default_roots().unwrap();
   assert!(Arc::ptr_eq(first.config(), second.config()));
+  assert!(Arc::ptr_eq(first.quic_config(), second.quic_config()));
+  let h3 = [ApplicationProtocol::Http3];
+  assert_eq!(first.quic_config().alpn_protocols, h3);
   assert_eq!(format!("{first:?}"), "TlsClient { .. }");
   // This machine may have a store of its own or none.
   #[cfg(feature = "platform-roots")]

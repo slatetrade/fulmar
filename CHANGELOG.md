@@ -17,7 +17,8 @@ An `https` origin gives the same `NetStream` as an `http` one, and so does a cli
 ### Changed
 
 - `Dialer::dial` refuses an `https` origin with `ErrorKind::InvalidMessage` only without a provider feature, for a host that no certificate can be for, or for a version of HTTP that does not run over TLS and TCP.
-- `AcceptorOptions` is no longer `Copy`, `PartialEq` and `Eq`, because it can hold a `TlsServer`.
+- `NetStream::poll_discard` before `poll_shutdown` is `ErrorKind::Internal`, on every stream. Over TLS no closure alert could follow it.
+- `AsyncRead` for `NetStream` ends with `UnexpectedEof` when TLS has ended without a closure alert.
 
 ## `fulmar-net` — from an origin to a byte stream
 

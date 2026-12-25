@@ -51,7 +51,7 @@ CONNECT proxies and the async connection pool layer on top of these types.
   nobody can open a part of one. So a request whose first record was cut off can go to another
   connection.
 - `abort` writes nothing more, no closure alert either. Without that alert a stream ends as
-  `InputEnd::Truncated`.
+  `InputEnd::Truncated`, and `AsyncRead` says `UnexpectedEof`.
 
 ## Features
 

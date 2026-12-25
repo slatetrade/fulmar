@@ -50,16 +50,22 @@ struct ClientInner {
 impl TlsClient {
   /// Trusts Mozilla's roots, as this crate was built with them, and does not look at the system's.
   ///
-  /// The configuration is made once for the process, so all such clients remember the same sessions.
+  /// The configuration is made once for the process, and so is its copy for HTTP/3. So all such
+  /// clients remember the same sessions.
   ///
   /// # Errors
   ///
   /// [`ErrorKind::Tls`] if rustls refuses the crypto provider. It refuses neither of the two that a
   /// feature of this crate brings.
   pub fn default_roots() -> Result<Self, Error> {
-    match fulmar_tls::default_client_config() {
-      Ok(config) => Ok(Self::from_config(config)),
-      Err(error) => Err(refused(RecordIoError::Tls(error))),
+    let config = fulmar_tls::default_client_config();
+    let quic = fulmar_tls::default_quic_client_config();
+    match (config, quic) {
+      (Ok(config), Ok(quic)) => Ok(Self(Arc::new(ClientInner {
+        config,
+        quic: OnceLock::from(quic),
+      }))),
+      (Err(error), _) | (_, Err(error)) => Err(refused(RecordIoError::Tls(error))),
     }
   }
 

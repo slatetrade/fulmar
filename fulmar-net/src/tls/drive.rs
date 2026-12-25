@@ -124,8 +124,10 @@ impl Layer {
     let mut reads = 0usize;
     loop {
       let next = self.open(room);
-      if matches!(next, Ok(Next::Read(_)) | Err(_)) {
-        // A flight of a handshake, or an alert. If our side has failed, the peer can still be read.
+      // A flight of a handshake, or an alert, whatever else the call has come to. Before a read the
+      // transport is flushed in any case: it may hold a flight back, for which the peer waits. If
+      // our side has failed, the peer can still be read.
+      if !self.unsent().is_empty() || matches!(next, Ok(Next::Read(_)) | Err(_)) {
         let _ = self.poll_flush(stream, cx);
       }
       let len = match next? {

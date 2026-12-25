@@ -38,6 +38,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
 
 /// How far the output of a [`NetStream`] has come.
 ///
+/// Each stream counts what it has taken itself. So one that is made over another, with
+/// [`NetStream::boxed`] or by TLS over TLS, begins at zero.
+///
 /// The three counts only grow. **Always `exposed <= taken`, and they are equal whenever
 /// [`NetStream::waiting`] is 0.** Only after an [`abort`](NetStream::abort) over TLS nothing waits and
 /// they can differ: what waited is thrown away, and the peer never reads it.
@@ -586,8 +589,12 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
   }
 
-  /// After [`poll_shutdown`](Self::poll_shutdown): reads and throws away incoming bytes without
-  /// opening TLS records.
+  /// Once [`poll_shutdown`](Self::poll_shutdown) has begun: reads and throws away incoming bytes
+  /// without opening TLS records.
+  ///
+  /// **While our side is open this is a fault of the driver,** [`ErrorKind::Internal`], and nothing is
+  /// read or thrown away. Over TLS no closure alert could follow it, and the peer would have to take
+  /// our last bytes for cut. It is refused without TLS too, so that a driver finds the mistake there.
   ///
   /// First discards any bytes still buffered in the window and reports how many were there, then
   /// reads into spare memory without committing. Returns `Ok(0)` once the peer has closed, and
@@ -596,6 +603,9 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.aborted {
       self.window.settle();
       return Poll::Ready(Err(closed_error()));
+    }
+    if self.can_send() {
+      return Poll::Ready(Err(internal_error()));
     }
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     if let Some(rest) = self.tls.as_mut().and_then(|layer| layer.discard()) {
@@ -645,6 +655,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
         Poll::Ready(Err(err))
       }
     }
+  }
+
+  /// Whether our side is open: nobody has begun to shut it, and it has not failed.
+  fn can_send(&self) -> bool {
+    let is_open = self.write_end == WriteEnd::Open && self.write_error.is_none();
+    through_tls!(layer = &self.tls => is_open && layer.write_error().is_none());
+    is_open
   }
 
   /// Aborts the stream: nothing waiting is ever written, and the drop that follows resets the TCP
@@ -744,11 +761,14 @@ impl<T: agnostic_net::TcpStream> AsyncRead for NetStream<T> {
         this.settle();
         Poll::Pending
       }
+      Poll::Ready(Ok(0)) if buf.is_empty() => Poll::Ready(Ok(0)),
       Poll::Ready(Ok(0)) => {
-        if !buf.is_empty() {
-          this.settle();
-        }
-        Poll::Ready(Ok(0))
+        this.settle();
+        // Whoever reads through this trait cannot ask how the input has ended.
+        Poll::Ready(match this.input_end() {
+          Some(InputEnd::Truncated) => Err(io::ErrorKind::UnexpectedEof.into()),
+          _ => Ok(0),
+        })
       }
       Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
       Poll::Ready(Err(err)) => {

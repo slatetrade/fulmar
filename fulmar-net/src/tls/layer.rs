@@ -6,11 +6,13 @@
 //!
 //! ```text
 //! open(room)   Filled(n)     `filled` has n bytes more
-//!              Read(len)     send what waits, without waiting for it. Then read once into
-//!                            `spare(len)`, and say `received(n)`
-//!              Established   the handshake is done. Send what waits, and say `begin`
+//!              Read(len)     read once into `spare(len)`, and say `received(n)`
+//!              Established   the handshake is done. When all that waits is out, say `begin`
 //!              End           `input_end` says how
-//!              an error      send what waits, if that goes at once: it can end with an alert
+//!              an error      it stays
+//!
+//!              Each can leave something in `unsent`: a flight of the handshake, or an alert.
+//!              That is to be sent at once, as far as the transport takes it.
 //!
 //! seal(parts)  n             the first n bytes of `parts` are in records now, which wait
 //! unsent()                   what waits. `sent(n)`: the transport says that it has taken n bytes
@@ -52,7 +54,7 @@ const PARTS: usize = 64;
 pub(crate) enum Next {
   /// [`Layer::filled`] has this many bytes more.
   Filled(NonZeroUsize),
-  /// No whole record is here. What waits is to be sent, and then this many bytes are to be read.
+  /// No whole record is here, and this many bytes are to be read.
   Read(usize),
   /// The handshake is done on this side. It is over when what waits is out.
   Established,

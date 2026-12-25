@@ -1,6 +1,9 @@
 //! How a stream ends, on either side.
 
 use super::*;
+use crate::InputEnd;
+use futures_util::AsyncRead;
+use std::{io, pin::Pin};
 
 /// The transport stalls inside the first record, and comes back after the abort. What waited is the
 /// rest of a request that may go out over another connection already.
@@ -111,10 +114,102 @@ fn shutdown_and_discard() {
   }
 }
 
+/// Nothing is thrown away before our own end, on no stream: a driver that has the order wrong hears of
+/// it without TLS too. The right order works then, and over TLS the alert is in front of the FIN.
+#[test]
+fn a_discard_before_our_end_is_a_fault() {
+  fn in_order(stream: &mut Stream, link: &Link) {
+    let cx = &mut context();
+    link.deliver(b"more");
+    for _ in 0..2 {
+      let error = failed(stream.poll_discard(cx));
+      assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+    assert_eq!(stream.filled(), b"said");
+    assert!(!link.is_shut());
+    done(stream.poll_shutdown(cx));
+    assert!(link.is_shut());
+    // What was read and not consumed, with the tag behind it if there is one. Then the rest.
+    assert!(done(stream.poll_discard(cx)) >= 4);
+    assert_eq!(done(stream.poll_discard(cx)), 4);
+  }
+
+  let link = Link::new();
+  let mut stream = over(&link);
+  link.deliver(b"said");
+  assert_eq!(done(poll_fill(&mut stream)), 4);
+  in_order(&mut stream, &link);
+
+  for suite in suites() {
+    for role in ROLES {
+      let Connected {
+        mut stream,
+        link,
+        mut peer,
+      } = connected(role, &suite);
+      link.deliver(&peer.write(b"said"));
+      assert_eq!(done(poll_fill(&mut stream)), 4);
+      in_order(&mut stream, &link);
+      peer.read(&link.take_sent());
+      assert!(peer.is_closed());
+    }
+  }
+}
+
+/// Whoever reads through `AsyncRead` cannot ask how the input has ended. So a stream that was cut
+/// does not end like one that is whole, neither there nor for a stream that is made over it.
+#[test]
+fn a_cut_stream_has_no_quiet_end() {
+  let read = |stream: &mut Stream| {
+    let mut into = [0; 9];
+    match AsyncRead::poll_read(Pin::new(stream), &mut context(), &mut into) {
+      Poll::Ready(read) => read.map_err(|error| error.kind()),
+      Poll::Pending => panic!("nothing yet"),
+    }
+  };
+  for suite in suites() {
+    for role in ROLES {
+      for (closes, end) in [(true, Ok(0)), (false, Err(io::ErrorKind::UnexpectedEof))] {
+        let said = || {
+          let Connected {
+            stream,
+            link,
+            mut peer,
+          } = connected(role, &suite);
+          link.deliver(&peer.write(b"said"));
+          if closes {
+            link.deliver(&peer.close());
+          }
+          link.end();
+          stream
+        };
+
+        let mut stream = said();
+        assert_eq!(read(&mut stream), Ok(4));
+        assert_eq!([read(&mut stream), read(&mut stream)], [end, end]);
+
+        let mut above: Stream = NetStream::boxed(said(), ConnectInfo::new(None));
+        assert_eq!(done(poll_fill(&mut above)), 4);
+        for _ in 0..2 {
+          match poll_fill(&mut above) {
+            Poll::Ready(Ok(0)) => assert!(closes),
+            fill => {
+              assert!(!closes);
+              assert_eq!(failed(fill).kind(), ErrorKind::Closed);
+            }
+          }
+        }
+        let above_end = closes.then_some(InputEnd::Clean);
+        assert_eq!(above.input_end(), above_end);
+      }
+    }
+  }
+}
+
 #[cfg(any(feature = "tokio", feature = "smol"))]
 mod loopback {
   use super::*;
-  use crate::{Acceptor, AcceptorOptions, DialOptions, Dialer, InputEnd, Origin};
+  use crate::{Acceptor, AcceptorOptions, DialOptions, Dialer, Origin};
   use agnostic_net::{Net, TcpListener as _};
   use std::{
     io::{Read, Write},
