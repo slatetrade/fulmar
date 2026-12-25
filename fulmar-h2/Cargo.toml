@@ -9,14 +9,20 @@ repository.workspace = true
 documentation = "https://docs.rs/fulmar-h2"
 keywords = ["http", "http2", "h2", "async", "websocket"]
 categories = ["network-programming", "asynchronous", "web-programming"]
+exclude = ["src/engine/sched/vectors.txt"]
 
 [features]
 default = []
-tracing = ["fulmar-trace/tracing"]
+tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing"]
 
 [dependencies]
 h2-proto = { workspace = true, features = ["std"] }
+fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+http-semantics.workspace = true
+
+[dev-dependencies]
+proptest = "1"
 
 [package.metadata.docs.rs]
 all-features = true
