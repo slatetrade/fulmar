@@ -53,7 +53,7 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
   A `BodySource` hears whether its body was read to the end or given up, and `Body::channel` lets another
   task send one.
 - **`buf::Window`:** the memory that a connection receives into. It follows its content: an idle one has none, a
-  waiting one has little, and a busy one reads into a large buffer that its thread lends.
+  busy one reads into a large buffer that its thread lends, and one that waits with a rest has a buffer of its own.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
   on one.
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.

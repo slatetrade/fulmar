@@ -2,6 +2,11 @@ use super::*;
 use proptest::{collection::vec, prelude::*};
 use std::{cell::RefCell, sync::mpsc, thread};
 
+thread_local! {
+  /// How many bytes the windows of this thread have moved.
+  pub(super) static MOVED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Bytes that count on, so one that is lost, or comes twice, or changes its place, shows.
 fn counting(from: usize, len: usize) -> Vec<u8> {
   (from..from + len).map(|at| (at % 251) as u8).collect()
@@ -396,6 +401,27 @@ fn a_filled_window_grows_and_a_gap_closes() {
 }
 
 #[test]
+fn content_that_stands_at_the_front_does_not_move() {
+  // The largest size, and less than 4 KiB to spare. A peer that sends byte by byte asks for room
+  // with each of them.
+  let mut window = own(Window::LARGEST, Window::LARGEST - 100);
+  let moved = MOVED.get();
+  for _ in 0..100 {
+    offer(&mut window, &[9]);
+    window.commit(1);
+  }
+  assert_eq!(window.len(), Window::LARGEST);
+  assert_eq!(MOVED.get(), moved);
+
+  // A gap closes, and once.
+  window.consume(1);
+  for _ in 0..2 {
+    assert_eq!(window.spare().len(), 1);
+    assert_eq!(MOVED.get() - moved, Window::LARGEST - 1);
+  }
+}
+
+#[test]
 fn a_thread_keeps_four() {
   on_a_new_thread(|| {
     assert_eq!(kept(), 0);
@@ -522,16 +548,13 @@ fn receive_an_answer(arriving: usize) -> (usize, usize, usize, usize) {
 
   let mut window = Window::new();
   let (mut got, mut sent, mut used) = (0, 0, 0);
-  let (mut polls, mut reads, mut moved, mut largest) = (0, 0, 0, 0);
+  let (mut polls, mut reads, mut largest) = (0, 0, 0);
+  let moved = MOVED.get();
   while got < total {
     polls += 1;
     sent = (sent + arriving).min(total);
     loop {
-      let before = window.filled().as_ptr();
       let room = window.spare().len();
-      if window.filled().as_ptr() != before {
-        moved += window.len();
-      }
       let len = room.min(sent - got);
       if len == 0 {
         break;
@@ -549,15 +572,11 @@ fn receive_an_answer(arriving: usize) -> (usize, usize, usize, usize) {
         break;
       }
     }
-    let before = window.filled().as_ptr();
     window.settle();
-    if window.filled().as_ptr() != before {
-      moved += window.len();
-    }
     largest = largest.max(window.capacity());
   }
   assert!(window.is_empty());
-  (polls, reads, moved, largest)
+  (polls, reads, MOVED.get() - moved, largest)
 }
 
 #[test]

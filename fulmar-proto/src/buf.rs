@@ -5,9 +5,14 @@
 //!
 //! - **An idle window has no memory.** What it reads next goes into a large buffer that the thread
 //!   keeps and lends.
-//! - **A window that waits with a rest in it has little,** in a buffer of its own that is large
-//!   enough for the rest and one more read.
-//! - **A window that a read has filled grows,** because more is waiting then.
+//! - **A window that waits with a rest in it gives that buffer back.** The rest goes into one of its
+//!   own, the smallest that has room for it and for one more read.
+//! - **A buffer of its own grows when a read has filled it,** because more is waiting then: up to
+//!   68 KiB, and to 132 KiB for content that needs so much. It does not shrink, and is freed when the
+//!   window is empty.
+//!
+//! So a server has to reckon with nothing for a connection that is idle, and with 8 to 132 KiB for
+//! one that waits in the middle of something.
 //!
 //! ```
 //! use fulmar_proto::buf::Window;
@@ -225,8 +230,9 @@ impl Window {
   /// Gives a buffer of the thread back. Call it at the end of a poll: until then the connection has
   /// memory that others could use. To forget it costs that memory, and nothing else.
   ///
-  /// Afterwards an empty window has no memory. The content of any other one is in a buffer of its
-  /// own that has 4 KiB to spare, or the largest size.
+  /// Afterwards an empty window has no memory. Content that lay in a buffer of the thread is in one
+  /// of the window's own, which has 4 KiB to spare, or the largest size. A buffer that was its own
+  /// before stays as it is: it can be larger than its content needs, and it can be full.
   pub fn settle(&mut self) {
     self.is_offered = false;
     if self.is_empty() {
@@ -253,8 +259,14 @@ impl Window {
   ///
   /// This is the only place where content moves. It moves whole and in order.
   fn move_content(&mut self, size: Option<usize>) {
+    if size.is_none() && self.start == 0 {
+      // It stands there already. A window that is nearly full comes here with every `spare`.
+      return;
+    }
     let content = self.start..self.end;
     let len = self.len();
+    #[cfg(test)]
+    tests::MOVED.set(tests::MOVED.get().saturating_add(len));
     if let Some(size) = size {
       let mut new = zeroed(size);
       if let Some(front) = new.get_mut(..len) {
