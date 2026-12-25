@@ -244,9 +244,7 @@ impl DecodeScratch for GrowableScratch<'_> {
           .try_reserve(additional)
           .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(needed, cap)))?;
       }
-      while self.0.len() < needed && self.0.len() < self.0.capacity() {
-        self.0.push(0);
-      }
+      self.0.resize(needed, 0);
     }
     let have = self.0.len();
     let Some(rest) = self.0.get_mut(offset..) else {
@@ -283,9 +281,7 @@ impl DecodeScratch for GrowableScratch<'_> {
           .try_reserve(additional)
           .map_err(|_| HpackError::Buffer(BufferTooSmallDetail::new(end, cap)))?;
       }
-      while self.0.len() < end && self.0.len() < self.0.capacity() {
-        self.0.push(0);
-      }
+      self.0.resize(end, 0);
     }
     let have = self.0.len();
     let Some(dst) = self.0.get_mut(offset..end) else {
@@ -355,9 +351,7 @@ impl DecodeScratch for GrowableScratch<'_> {
               );
             }
           }
-          while self.0.len() < end && self.0.len() < self.0.capacity() {
-            self.0.push(0);
-          }
+          self.0.resize(end, 0);
         }
         end
       }
