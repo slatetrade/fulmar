@@ -29,6 +29,24 @@ its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-h
   and `tracing`), plus `.github/workflows/http-interop.yml` and `ci/h1_server.mjs` testing against
   nginx (plain, TLS 1.2, TLS 1.3, gzip) and Node.js.
 
+## `fulmar-h1` — caller-driven HTTP/1.1 server driver
+
+### Added
+
+- **`ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `ServerOptions`, and `UpgradeError`:**
+  caller-driven HTTP/1.1 server driver behind the `net` feature (with `tokio` and `smol` runtime
+  features), with no background connection task. Three independent parties — the connection loop,
+  the request `Body` reader, and the `Responder`/`BodyWriter` — share one connection through a
+  three-slot fan-out waker (`FanOut`) and a turn discipline so at most one response waits on the
+  wire while the application reads and answers on any task. Supports `drive_with`, per-exchange
+  limit and timeout overrides, interim `1xx` responses, `Expect: 100-continue`, `peer_closed`
+  read-ahead, bounded unread-body draining, staged close (RFC 9112 §9.6), and `101 Switching
+  Protocols` upgrades returning `Upgraded` with early bytes preserved.
+- **`examples/h1-driver-server.rs` and `ci/h1_clients.sh`:** live echo server example added to
+  the `http1-conformance` matrix (`h1spec`, TCP wire probes, nginx, HAProxy, and keep-alive client
+  suites), plus `loom-h1` three-party interleaving verification in CI and `http-sim`'s standalone
+  `Caller` harness.
+
 ## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
 
 ### Added
@@ -111,6 +129,19 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 server connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 server engine (`ServerConnection`) over
+  `h1-proto` and `fulmar-proto`, with borrowed request views (`RequestView`, `ServerEvent`), outbound
+  response configuration (`ResponseStart`), ownership and closing levels (`InputFor`, `Close`,
+  `UpgradeRefused`), monotonic wait clocks (`request_head`, `idle`, `body`, `write`, `linger`),
+  automatic `100 Continue`, head-error, half-head `408`, and dropped-responder refusals, keep-alive
+  and HTTP/1.0/1.1 framing decisions, per-exchange body and non-payload limits, bounded unread-body
+  draining, staged close (RFC 9112 §9.6), and reversible tunnel handover (`upgrade`).
+- **`fulmar-h1/fuzz`:** `h1_server_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
 
 ## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
 
