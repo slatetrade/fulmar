@@ -3,18 +3,22 @@
 //! Every test is `#[ignore]`d and runs in `.github/workflows/http-interop.yml`.
 
 #![cfg(all(
-  feature = "tokio",
+  any(feature = "tokio", feature = "blocking"),
   feature = "decompress",
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
-use fulmar_http::{
-  ClientOptions, DialOptions, Request, StatusCode, TlsClient, TlsVersion, tokio::ClientHandle,
-};
+#[cfg(feature = "blocking")]
+use fulmar_http::blocking::Client as BlockingClient;
+#[cfg(feature = "tokio")]
+use fulmar_http::tokio::ClientHandle;
+use fulmar_http::{ClientOptions, DialOptions, Request, StatusCode, TlsClient, TlsVersion};
 use fulmar_tls::{
   SystemClock,
   rustls::{ClientConfig, RootCertStore, crypto::CryptoProvider, pki_types::CertificateDer},
 };
+#[cfg(feature = "blocking")]
+use std::io::Read as _;
 use std::{fs, io::Write as _, sync::Arc};
 
 /// Decodes PEM-encoded X.509 certificates (`-----BEGIN CERTIFICATE-----`) into DER without
@@ -97,6 +101,7 @@ fn expected_nginx_rows_json() -> Vec<u8> {
   out
 }
 
+#[cfg(feature = "tokio")]
 async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Option<TlsVersion>) {
   let expected_json = expected_nginx_rows_json();
   let mut first_large: Option<Vec<u8>> = None;
@@ -151,6 +156,7 @@ async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Opti
   }
 }
 
+#[cfg(feature = "tokio")]
 fn assert_one_connection(client: &ClientHandle) {
   let stats = client.stats();
   let total = stats.dialing() + stats.busy() + stats.idle();
@@ -160,6 +166,7 @@ fn assert_one_connection(client: &ClientHandle) {
   );
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn nginx_plain() {
@@ -167,6 +174,7 @@ async fn nginx_plain() {
   run_nginx_suite(&client, "http://127.0.0.1:8080", None).await;
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn nginx_tls_12() {
@@ -187,6 +195,7 @@ async fn nginx_tls_12() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn nginx_tls_13() {
@@ -207,6 +216,7 @@ async fn nginx_tls_13() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn node_keeps_one_connection() {
@@ -235,6 +245,7 @@ async fn node_keeps_one_connection() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn node_trailers() {
@@ -256,6 +267,7 @@ async fn node_trailers() {
   assert_eq!(trailers.get("x-count"), Some(b"2500".as_slice()));
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn node_gzip() {
@@ -281,5 +293,190 @@ async fn node_gzip() {
   assert!(gz_resp.fields().get("content-encoding").is_none());
   assert!(gz_resp.fields().get("content-length").is_none());
   let gz_body = gz_resp.into_body().collect(2 * 1024 * 1024).await.unwrap();
+  assert_eq!(gz_body, plain_body);
+}
+
+#[cfg(feature = "blocking")]
+fn run_blocking_nginx_suite(
+  client: &BlockingClient,
+  origin: &str,
+  expected_tls: Option<TlsVersion>,
+) {
+  let expected_json = expected_nginx_rows_json();
+  let mut first_large: Option<Vec<u8>> = None;
+
+  for _round in 0..30 {
+    let resp = client
+      .send_request(Request::get(&format!("{origin}/small")).unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    if let Some(ver) = expected_tls {
+      assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
+    }
+    let small = resp.into_body().collect(1024).unwrap();
+    assert_eq!(small, b"hello");
+    assert_one_blocking_connection(client);
+
+    let resp = client
+      .send_request(Request::get(&format!("{origin}/large")).unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    if let Some(ver) = expected_tls {
+      assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
+    }
+    let large = resp.into_body().collect(2 * 1024 * 1024).unwrap();
+    assert_eq!(large.len(), 1_048_576);
+    match &first_large {
+      Some(prev) => assert_eq!(&large, prev),
+      None => first_large = Some(large),
+    }
+    assert_one_blocking_connection(client);
+
+    let resp = client
+      .send_request(Request::get(&format!("{origin}/rows.json")).unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+      resp.fields().get("content-encoding").is_none(),
+      "content-encoding must be stripped after decoding"
+    );
+    if let Some(ver) = expected_tls {
+      assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
+    }
+    let json = resp.into_body().collect(2 * 1024 * 1024).unwrap();
+    assert_eq!(json, expected_json);
+    assert_one_blocking_connection(client);
+  }
+}
+
+#[cfg(feature = "blocking")]
+fn assert_one_blocking_connection(client: &BlockingClient) {
+  let stats = client.stats();
+  let total = stats.dialing() + stats.busy() + stats.idle();
+  assert!(
+    total <= 1,
+    "expected at most 1 pooled connection, stats={stats:?}"
+  );
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_nginx_plain() {
+  let client = BlockingClient::new(ClientOptions::new().with_decompress(true)).unwrap();
+  run_blocking_nginx_suite(&client, "http://127.0.0.1:8080", None);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_nginx_tls_12() {
+  for provider in enabled_providers() {
+    let roots = load_interop_roots();
+    let config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+    let tls = TlsClient::from_config(Arc::new(config));
+    let client = BlockingClient::new(
+      ClientOptions::new()
+        .with_decompress(true)
+        .with_dial(DialOptions::new().with_tls(tls)),
+    )
+    .unwrap();
+    run_blocking_nginx_suite(&client, "https://127.0.0.1:8442", Some(TlsVersion::Tls12));
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_nginx_tls_13() {
+  for provider in enabled_providers() {
+    let roots = load_interop_roots();
+    let config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+    let tls = TlsClient::from_config(Arc::new(config));
+    let client = BlockingClient::new(
+      ClientOptions::new()
+        .with_decompress(true)
+        .with_dial(DialOptions::new().with_tls(tls)),
+    )
+    .unwrap();
+    run_blocking_nginx_suite(&client, "https://127.0.0.1:8443", Some(TlsVersion::Tls13));
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_node_keeps_one_connection() {
+  let client = BlockingClient::new(ClientOptions::new().with_decompress(true)).unwrap();
+  let mut first_port: Option<Vec<u8>> = None;
+
+  for i in 0..100usize {
+    let len = (i * 70_000) / 99;
+    let payload: Vec<u8> = (0..len).map(|b| ((b + i) & 0xff) as u8).collect();
+    let req = Request::post("http://127.0.0.1:8090/echo")
+      .unwrap()
+      .with_body(payload.clone());
+    let resp = client.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let port = resp
+      .fields()
+      .get("x-port")
+      .expect("node server returns x-port")
+      .to_vec();
+    match &first_port {
+      Some(expected) => assert_eq!(&port, expected, "connection changed on POST {i}"),
+      None => first_port = Some(port),
+    }
+    let echoed = resp.into_body().collect(128 * 1024).unwrap();
+    assert_eq!(echoed, payload);
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_node_trailers() {
+  let client = BlockingClient::new(ClientOptions::new().with_decompress(true)).unwrap();
+  let payload = vec![b't'; 2_500];
+  let req = Request::post("http://127.0.0.1:8090/trailers")
+    .unwrap()
+    .with_body(payload.clone());
+  let resp = client.send_request(req).unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+
+  let mut body = resp.into_body();
+  let mut received = Vec::new();
+  body.read_to_end(&mut received).unwrap();
+  assert_eq!(received, payload);
+  let trailers = body.trailers().expect("expected trailers from node server");
+  assert_eq!(trailers.get("x-count"), Some(b"2500".as_slice()));
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_node_gzip() {
+  let client = BlockingClient::new(ClientOptions::new().with_decompress(true)).unwrap();
+
+  let plain_resp = client
+    .send_request(Request::get("http://127.0.0.1:8090/json").unwrap())
+    .unwrap();
+  assert_eq!(plain_resp.status(), StatusCode::OK);
+  let plain_body = plain_resp.into_body().collect(2 * 1024 * 1024).unwrap();
+  assert!(!plain_body.is_empty());
+
+  let gz_resp = client
+    .send_request(Request::get("http://127.0.0.1:8090/gzip").unwrap())
+    .unwrap();
+  assert_eq!(gz_resp.status(), StatusCode::OK);
+  assert!(gz_resp.fields().get("content-encoding").is_none());
+  assert!(gz_resp.fields().get("content-length").is_none());
+  let gz_body = gz_resp.into_body().collect(2 * 1024 * 1024).unwrap();
   assert_eq!(gz_body, plain_body);
 }
