@@ -3045,3 +3045,28 @@ proptest! {
     }
   }
 }
+
+#[test]
+fn proxy_authorization_is_last_line_and_redacted() {
+  let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+  let fields: &[(&str, &[u8])] = &[("x-a", b"1"), ("x-b", b"2")];
+  let start = RequestStart::new(
+    "GET",
+    Target::Absolute {
+      uri: "http://h/a%2fb?q",
+    },
+  )
+  .with_host("h")
+  .with_fields(FieldList::from(fields))
+  .with_proxy_authorization(b"Basic s3cret");
+
+  let dbg = format!("{start:?} {start:#?}");
+  assert!(!dbg.contains("s3cret"));
+
+  let mut out = [0u8; 256];
+  let n = conn.send_request(Instant::now(), start, &mut out).unwrap();
+  assert_eq!(
+    &out[..n],
+    b"GET http://h/a%2fb?q HTTP/1.1\r\nhost: h\r\nx-a: 1\r\nx-b: 2\r\nproxy-authorization: Basic s3cret\r\n\r\n"
+  );
+}
