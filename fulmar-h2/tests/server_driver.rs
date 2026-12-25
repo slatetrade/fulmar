@@ -744,10 +744,10 @@ async fn every_drop_leaves_a_whole_or_a_reset() {
     assert!(stalled.as_mut().poll(&mut cx).is_pending());
   }
   drop(bw5);
-  client.set_auto_release(true);
   pump(&mut server, &mut client);
   let st5 = client.stream(sid5).unwrap();
   assert_eq!(st5.reset_code, Some(H2Error::InternalError));
+  client.set_auto_release(true);
 
   // Row 6: Drop `BodySender` of `Body::channel` without `finish` -> INTERNAL_ERROR.
   let sid6 = client
@@ -2264,26 +2264,21 @@ async fn the_end_in_stages() {
     };
     let (_req, responder) = ex.into_parts();
 
-    // Initiate graceful shutdown, answer the last request on-task, and let client keep sending.
+    // Phase 1 of RFC 9113 §6.8 graceful shutdown: server sends GOAWAY(MAX_STREAM_ID) + PING.
     server.shutdown();
+    assert!(server.poll_next_request(&mut cx).is_pending());
+    // Client reads phase-1 GOAWAY + PING and puts PING ACK on the wire.
+    step_h2_client(&mut client);
+    // Client also queues trailing traffic behind PING ACK while the server closes.
+    client.send_raw(&raw_frame(0x01, 0x05, 3, hpack_get_root()));
+
+    // Answer the last request on-task: the next poll reads PING ACK (queuing final
+    // GOAWAY(sid, NO_ERROR)) and writes BOTH "final-answer" AND final GOAWAY in ONE write.
     let writes_before = s_trace.writes().len();
     server
       .respond(
         responder,
         Response::new(StatusCode::OK).with_body("final-answer"),
-      )
-      .unwrap();
-
-    // Client sends another request right while server closes.
-    let _late_sid = client
-      .send_request(
-        "GET",
-        "http",
-        "sim.test",
-        "/too-late",
-        &[],
-        Vec::new(),
-        None,
       )
       .unwrap();
 
@@ -2295,9 +2290,23 @@ async fn the_end_in_stages() {
       );
     });
 
+    let mut got_final_goaway = false;
+    let mut got_stream_end = false;
     client
       .run_script(|_, ev| {
-        if matches!(ev, PeerEvent::GoAway { .. }) {
+        if let PeerEvent::GoAway {
+          last_stream_id,
+          code,
+        } = ev
+          && last_stream_id == sid
+          && code == H2Error::NoError
+        {
+          got_final_goaway = true;
+        }
+        if matches!(ev, PeerEvent::StreamEnded(id) if id == sid) {
+          got_stream_end = true;
+        }
+        if got_final_goaway && got_stream_end {
           ScriptControl::FlushAndClose
         } else {
           ScriptControl::Continue
@@ -2315,8 +2324,9 @@ async fn the_end_in_stages() {
       report
         .goaways
         .iter()
-        .any(|&(_, code)| code == H2Error::NoError),
-      "client must receive GOAWAY(NO_ERROR)"
+        .any(|&(last, code)| last == sid && code == H2Error::NoError),
+      "client must receive final GOAWAY(sid, NO_ERROR): {:?}",
+      report.goaways
     );
     // Final answer + final GOAWAY left together in one write before shutdown.
     assert_eq!(
@@ -3026,7 +3036,7 @@ async fn connections_do_not_end_together() {
 }
 
 // =========================================================================
-// 20. slow_and_hostile (real loopback sockets, Design §5.11 & §5.15)
+// 20. slow_and_hostile (real loopback sockets)
 // =========================================================================
 
 async fn run_hostile_case(
@@ -3076,7 +3086,7 @@ fn connect_raw_attacker(addr: std::net::SocketAddr) -> std::net::TcpStream {
   let tcp = std::net::TcpStream::connect(addr).expect("attacker connect");
   let _ = tcp.set_nodelay(true);
   let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
-  let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+  let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
   tcp
 }
 
@@ -3158,31 +3168,102 @@ async fn slow_and_hostile() {
     );
   }
 
-  // 3. Rapid reset flood (HEADERS + RST_STREAM) -> Protocol (ENHANCE_YOUR_CALM).
+  // 3a. Provoked rapid-reset flood (CVE-2025-8671: HEADERS + WINDOW_UPDATE(sid, 0)) -> Protocol.
   {
-    let res = run_hostile_case("rapid_reset", fast_opts(), |addr| {
+    let res = run_hostile_case("provoked_rapid_reset", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let _ = tcp.set_nonblocking(true);
-      let mut drain = [0u8; 4096];
-      for i in 0..5_000u32 {
-        let sid = 1 + i * 2;
-        let mut pair = raw_frame(0x01, 0x05, sid, hpack_get_root());
-        pair.extend_from_slice(&raw_frame(0x03, 0x00, sid, &8u32.to_be_bytes()));
-        let _ = tcp.read(&mut drain);
-        match tcp.write_all(&pair) {
-          Ok(()) => {}
-          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            std::thread::sleep(Duration::from_millis(1));
-          }
-          Err(_) => break,
+      let mut batch = Vec::with_capacity(64 * 40);
+      for chunk in (0..2_000u32).step_by(64) {
+        batch.clear();
+        for i in chunk..(chunk + 64).min(2_000) {
+          let sid = 1 + i * 2;
+          // HEADERS without END_STREAM (0x04), followed by zero-increment WINDOW_UPDATE.
+          batch.extend_from_slice(&raw_frame(0x01, 0x04, sid, hpack_get_root()));
+          batch.extend_from_slice(&raw_frame(0x08, 0x00, sid, &0u32.to_be_bytes()));
+        }
+        if tcp.write_all(&batch).is_err() {
+          break;
+        }
+      }
+      let mut buf = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut buf) {
+        if n == 0 {
+          break;
         }
       }
     })
     .await;
     assert!(
       matches!(&res, Err(e) if e.kind() == ErrorKind::Protocol),
-      "rapid reset must fail with Protocol, got {res:?}"
+      "provoked rapid reset must fail with Protocol, got {res:?}"
+    );
+  }
+
+  // 3b. Rapid reset (CVE-2023-44487: HEADERS + RST_STREAM) with held handlers + non-reader GET flood:
+  // handler count stays capped at max_concurrent_streams and the connection ends with error.
+  {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind rapid reset listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let max_conc = fast_opts().max_concurrent_streams() as usize;
+
+    let attacker = std::thread::spawn(move || {
+      let mut tcp = connect_raw_attacker(addr);
+      write_preface_and_settings(&mut tcp, true);
+      let mut batch = Vec::new();
+      for i in 0..256u32 {
+        let sid = 1 + i * 2;
+        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+        batch.extend_from_slice(&raw_frame(0x03, 0x00, sid, &8u32.to_be_bytes()));
+      }
+      if tcp.write_all(&batch).is_err() {
+        return;
+      }
+      batch.clear();
+      for i in 256..4_000u32 {
+        let sid = 1 + i * 2;
+        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+        if batch.len() >= 16 * 1024 {
+          if tcp.write_all(&batch).is_err() {
+            return;
+          }
+          batch.clear();
+        }
+      }
+      let _ = tcp.write_all(&batch);
+      std::thread::sleep(Duration::from_secs(1));
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept rapid reset");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let mut server = ServerConnection::<TokioNet>::new(stream, &fast_opts()).unwrap();
+    let mut held = Vec::new();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => held.push(ex),
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
+      }
+    })
+    .await
+    .expect("rapid reset with held handlers must end within 10s");
+    let _ = attacker.join();
+    assert!(
+      held.len() <= max_conc,
+      "rapid reset must cap held handlers at {max_conc}, got {}",
+      held.len()
+    );
+    assert!(
+      matches!(&outcome, Err(e) if matches!(e.kind(), ErrorKind::Protocol | ErrorKind::Timeout(_))),
+      "rapid reset + GET flood must end with Protocol/Timeout, got {outcome:?}"
     );
   }
 
@@ -3195,12 +3276,20 @@ async fn slow_and_hostile() {
       let mut pad_payload = vec![0u8; 201];
       pad_payload[0] = 200;
       let frame = raw_frame(0x00, 0x08, 1, &pad_payload);
-      let mut drain = [0u8; 1024];
-      for _ in 0..5_000 {
-        if tcp.write_all(&frame).is_err() {
+      let mut batch = Vec::with_capacity(frame.len() * 64);
+      for _ in 0..64 {
+        batch.extend_from_slice(&frame);
+      }
+      for _ in 0..80 {
+        if tcp.write_all(&batch).is_err() {
           break;
         }
-        let _ = tcp.read(&mut drain);
+      }
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
+          break;
+        }
       }
     })
     .await;
@@ -3227,6 +3316,12 @@ async fn slow_and_hostile() {
           break;
         }
       }
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
+          break;
+        }
+      }
     })
     .await;
     assert!(
@@ -3240,17 +3335,20 @@ async fn slow_and_hostile() {
     let res = run_hostile_case("settings_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let _ = tcp.set_nonblocking(true);
       let frame = raw_frame(0x04, 0x00, 0, &[]);
+      let mut batch = Vec::with_capacity(frame.len() * 256);
+      for _ in 0..256 {
+        batch.extend_from_slice(&frame);
+      }
+      for _ in 0..25 {
+        if tcp.write_all(&batch).is_err() {
+          break;
+        }
+      }
       let mut drain = [0u8; 4096];
-      for _ in 0..5_000 {
-        let _ = tcp.read(&mut drain);
-        match tcp.write_all(&frame) {
-          Ok(()) => {}
-          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            std::thread::sleep(Duration::from_millis(1));
-          }
-          Err(_) => break,
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
+          break;
         }
       }
     })

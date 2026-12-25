@@ -1478,7 +1478,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
 /// both ways, concurrency 1..=100) from a `ClientConnection`.
 pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 
@@ -1830,7 +1830,7 @@ async fn drive_hyper_client_thousand(
   base: &str,
 ) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 

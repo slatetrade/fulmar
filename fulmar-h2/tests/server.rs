@@ -1326,11 +1326,11 @@ fn what_came_in_is_what_was_sent() {
     assert_eq!(
       tokens,
       [
-        (b"public-part".as_slice(), true),
+        (b"public-part".as_slice(), false),
         (b"secret-part".as_slice(), true),
-        (b"after-part".as_slice(), true),
+        (b"after-part".as_slice(), false),
       ],
-      "never-indexed mark on one line marks every line of that name"
+      "never-indexed mark is preserved per field line"
     );
   }
 }
