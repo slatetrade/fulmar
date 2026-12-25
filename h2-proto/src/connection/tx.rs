@@ -1,23 +1,25 @@
-//! Unified ordered HTTP/2 transmission queue (`TxEngine`).
+//! What waits for the transport: one queue of octets (`TxEngine`), and what each
+//! frame in it is.
 //!
-//! Coordinates outbound frames (`SETTINGS`, `SETTINGS ACK`, `PING`, `PING ACK`,
-//! `GOAWAY`, `RST_STREAM`, `WINDOW_UPDATE`, `PRIORITY_UPDATE`, and indivisible
-//! `HEADERS` + `CONTINUATION*` blocks). `DATA` never stands in it: the driver
-//! sends that itself, while the queue is empty.
+//! Outbound frames (`SETTINGS`, `SETTINGS ACK`, `PING`, `PING ACK`, `GOAWAY`,
+//! `RST_STREAM`, `WINDOW_UPDATE`, `PRIORITY_UPDATE`, and indivisible `HEADERS` +
+//! `CONTINUATION*` blocks) lie one behind the other, so that the transport takes all
+//! of them with one call. A header block is encoded where it lies. `DATA` never
+//! stands in the queue: the driver sends that itself, while the queue is empty.
 //!
 //! - `SETTINGS ACK` stays strictly FIFO so it never overtakes frames encoded
 //!   under earlier peer limits (RFC 9113 §6.5.3 / RFC 7541 §4.2);
-//! - `PING ACK` and `WINDOW_UPDATE` jump ahead of queued `HEADERS` right after any
-//!   locked front entry, never splitting a header block;
+//! - `PING ACK` and `WINDOW_UPDATE` jump ahead of queued `HEADERS`, never splitting
+//!   a header block. The octets behind them move on;
 //! - the `WINDOW_UPDATE` of a stream that we open stays behind the `HEADERS` that
 //!   open it while they are queued: before them the stream is idle for the peer,
 //!   and the frame would be a connection error (RFC 9113 §5.1). A response and
 //!   trailers do not hold it back;
 //! - `RST_STREAM` jumps ahead of other streams' `HEADERS` while staying after any
-//!   locked front entry and after any remaining queued frames of its own stream
-//!   (RFC 9113 §6.4 / §8.1);
-//! - `poll_transmit(&mut self)` locks the head entry so subsequent enqueues
-//!   never redirect `consume_transmit` onto a different frame;
+//!   remaining queued frames of its own stream (RFC 9113 §6.4 / §8.1);
+//! - nothing jumps ahead of what `poll_transmit` has offered until
+//!   `consume_transmit` says how much of it is gone, nor ahead of a frame that has
+//!   gone in part;
 //! - the entry queued by `Connection::start` (client preface, initial
 //!   `SETTINGS`, and its connection `WINDOW_UPDATE`) is urgent, so no later
 //!   reply is ever placed in front of it (RFC 9113 §3.4);
@@ -29,241 +31,192 @@
 //!   `WINDOW_UPDATE` frames wait at once; further credit stays pending in the
 //!   connection until the transport takes the queued ones.
 
+use std::collections::VecDeque;
+
 use crate::{
   FRAME_HEADER_LEN,
+  block::Block,
   error::{BufferTooSmallDetail, Error, FrameError, H2Error},
   event::Transmit,
-  frame::{Flags, FrameHeader, FrameType, encode_header},
+  frame::{Flags, FrameHeader, FrameType, PING_PAYLOAD_LEN, encode_header},
+  limits::Limits,
   stream_id::StreamId,
 };
 
-/// Maximum locally generated `WINDOW_UPDATE` frames waiting in the transmit
-/// queue. Without a bound, a peer that never reads can make the queue grow by
-/// one frame for each padded `DATA` frame it sends into an empty window.
+#[cfg(test)]
+mod tests;
+
+/// How many locally generated `WINDOW_UPDATE` frames may wait in the queue.
 pub(crate) const MAX_QUEUED_WINDOW_UPDATES: usize = 64;
 
+/// How many octets the queue takes first.
+const FIRST_OCTETS: usize = 512;
+
+/// What a frame in the queue is. It says where the frame goes, and what it counts
+/// against.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum QueuePlacement {
-  Tail,
-  Urgent,
-  WindowUpdate(StreamId),
-  RstStream(StreamId),
+pub(crate) enum Kind {
+  /// What opens the connection: our preface and `SETTINGS`.
+  Start,
+  /// A control frame of ours that waits its turn.
+  Own,
+  /// The `GOAWAY` and `PING` that begin a graceful shutdown.
+  Shutdown,
+  /// A whole header block. `opens` says that its stream is idle before it.
+  Head { opens: bool },
+  /// A `RST_STREAM` of ours.
+  Reset,
+  /// A `RST_STREAM` that a frame of the peer has called for.
+  ResetReply,
+  /// A frame that answers one of the peer, in the order of those.
+  Reply,
+  /// The answer to a `PING`.
+  PingAck,
+  /// Credit for the peer.
+  WindowUpdate,
+  /// The `GOAWAY` of a connection that has failed. It has room of its own.
+  LastGoAway,
 }
 
-/// One control frame, the frames of `Connection::start` or of a graceful
-/// shutdown, or an indivisible `HEADERS` + `CONTINUATION*` block.
-#[derive(Debug)]
-struct Entry {
-  data: std::vec::Vec<u8>,
-  /// Octets of `data` that the transport has taken.
-  pos: usize,
-  stream_id: StreamId,
-  is_headers: bool,
-  /// A header block of ours that opens its stream. Until the peer has it, the
-  /// stream is idle there.
-  opens_stream: bool,
-  is_urgent: bool,
-  is_rst: bool,
-  is_window_update: bool,
-  peer_response: bool,
-  is_shutdown_ping: bool,
-  /// Its octets count against `max_own_octets`.
-  is_own: bool,
-  locked: bool,
-}
+impl Kind {
+  /// Whether the frame counts against the octets that ours may have.
+  #[inline]
+  const fn is_own(self) -> bool {
+    matches!(
+      self,
+      Self::Start | Self::Own | Self::Shutdown | Self::Head { .. } | Self::Reset
+    )
+  }
 
-impl Entry {
-  fn rest(&self) -> &[u8] {
-    self.data.get(self.pos..).unwrap_or(&[])
+  /// Whether a frame of the peer has called for this one.
+  #[inline]
+  const fn is_reply(self) -> bool {
+    matches!(self, Self::ResetReply | Self::Reply | Self::PingAck)
+  }
+
+  /// Whether the frame goes ahead of all that is not urgent.
+  #[inline]
+  const fn is_urgent(self) -> bool {
+    matches!(self, Self::Start | Self::PingAck | Self::WindowUpdate)
+  }
+
+  #[inline]
+  const fn is_reset(self) -> bool {
+    matches!(self, Self::Reset | Self::ResetReply)
   }
 }
 
+/// One frame of the queue, or a header block, which is never split.
 #[derive(Debug, Copy, Clone)]
-struct PushMeta {
+struct Entry {
+  len: usize,
   stream_id: StreamId,
-  is_urgent: bool,
-  is_rst: bool,
-  is_window_update: bool,
-  peer_response: bool,
-  is_shutdown_ping: bool,
-  /// A frame that the driver has asked for. It has to fit into `max_own_octets`,
-  /// while replies, `WINDOW_UPDATE` and the last `GOAWAY` have room of their own.
-  is_own: bool,
-  placement: QueuePlacement,
+  kind: Kind,
 }
 
-impl PushMeta {
-  const CTRL_LOCAL: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: false,
-    is_rst: false,
-    is_window_update: false,
-    peer_response: false,
-    is_shutdown_ping: false,
-    is_own: true,
-    placement: QueuePlacement::Tail,
-  };
-
-  /// The handshake entry of `Connection::start`: urgent, so every later urgent
-  /// or `RST_STREAM` insertion stays behind it.
-  const START: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: true,
-    is_rst: false,
-    is_window_update: false,
-    peer_response: false,
-    is_shutdown_ping: false,
-    is_own: true,
-    placement: QueuePlacement::Urgent,
-  };
-
-  /// The `GOAWAY` with which a connection fails.
-  const LAST_GOAWAY: Self = Self {
-    is_own: false,
-    ..Self::CTRL_LOCAL
-  };
-
-  const CTRL_SHUTDOWN_PHASE1: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: false,
-    is_rst: false,
-    is_window_update: false,
-    peer_response: false,
-    is_shutdown_ping: true,
-    is_own: true,
-    placement: QueuePlacement::Tail,
-  };
-
-  const CTRL_PEER: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: false,
-    is_rst: false,
-    is_window_update: false,
-    peer_response: true,
-    is_shutdown_ping: false,
-    is_own: false,
-    placement: QueuePlacement::Tail,
-  };
-
-  const PING_ACK: Self = Self {
-    stream_id: StreamId::ZERO,
-    is_urgent: true,
-    is_rst: false,
-    is_window_update: false,
-    peer_response: true,
-    is_shutdown_ping: false,
-    is_own: false,
-    placement: QueuePlacement::Urgent,
-  };
-
-  const fn window_update(stream_id: StreamId) -> Self {
-    Self {
-      stream_id,
-      is_urgent: true,
-      is_rst: false,
-      is_window_update: true,
-      peer_response: false,
-      is_shutdown_ping: false,
-      is_own: false,
-      placement: if stream_id.is_zero() {
-        QueuePlacement::Urgent
-      } else {
-        QueuePlacement::WindowUpdate(stream_id)
-      },
-    }
-  }
-
-  const fn rst_stream(stream_id: StreamId, peer_response: bool) -> Self {
-    Self {
-      stream_id,
-      is_urgent: false,
-      is_rst: true,
-      is_window_update: false,
-      peer_response,
-      is_shutdown_ping: false,
-      is_own: !peer_response,
-      placement: QueuePlacement::RstStream(stream_id),
-    }
-  }
-}
-
-/// Ordered HTTP/2 transmit scheduler for control frames and header blocks. No
-/// octet of a payload ever stands in it.
-#[derive(Debug)]
+/// The queue of outbound octets.
 pub(crate) struct TxEngine {
-  items: std::collections::VecDeque<Entry>,
+  /// What waits lies in `start..end`.
+  octets: Block<u8>,
+  start: usize,
+  end: usize,
+  /// What that is, in the same order.
+  entries: VecDeque<Entry>,
+  /// How much of the first entry is gone.
+  taken: usize,
+  /// So many entries at the front stay where they are.
+  fixed: usize,
   queued_header_blocks: usize,
   max_header_blocks: usize,
-  /// Octets of the queued entries that the driver has asked for.
   own_octets: usize,
   max_own_octets: usize,
   queued_window_updates: usize,
-  peer_triggered_pending: u32,
-  max_pending_ctrl: u32,
+  replies: u32,
+  max_replies: u32,
+  /// The `PING` of a graceful shutdown waits, and nobody has seen it yet.
+  shutdown_ping_waits: bool,
   shutdown_ping_transmitted: bool,
 }
 
 impl TxEngine {
+  /// The most octets that the queue ever holds: ours, and the room for replies that
+  /// [`Limits::with_max_outbound_octets`] promises.
+  pub(crate) const fn most_octets(limits: &Limits) -> usize {
+    let reply = FRAME_HEADER_LEN + PING_PAYLOAD_LEN;
+    let replies = reply.saturating_mul(limits.max_pending_control_frames() as usize);
+    let credit = (FRAME_HEADER_LEN + 4) * MAX_QUEUED_WINDOW_UPDATES;
+    let last_goaway = FRAME_HEADER_LEN + 8;
+    limits
+      .max_outbound_octets()
+      .saturating_add(replies)
+      .saturating_add(credit + last_goaway)
+  }
+
+  /// An empty queue with the bounds of `limits`.
   #[inline]
-  pub(crate) fn new(
-    max_outbound_frames: usize,
-    max_outbound_octets: usize,
-    max_pending_ctrl: u32,
-  ) -> Self {
+  pub(crate) fn new(limits: &Limits) -> Self {
     Self {
-      items: std::collections::VecDeque::new(),
+      octets: Block::new(Self::most_octets(limits)),
+      start: 0,
+      end: 0,
+      entries: VecDeque::new(),
+      taken: 0,
+      fixed: 0,
       queued_header_blocks: 0,
-      max_header_blocks: max_outbound_frames.max(1),
+      max_header_blocks: limits.max_outbound_frames().max(1),
       own_octets: 0,
-      max_own_octets: max_outbound_octets,
+      max_own_octets: limits.max_outbound_octets(),
       queued_window_updates: 0,
-      peer_triggered_pending: 0,
-      max_pending_ctrl,
+      replies: 0,
+      max_replies: limits.max_pending_control_frames(),
+      shutdown_ping_waits: false,
       shutdown_ping_transmitted: false,
     }
   }
 
-  /// Returns the current count of queued peer-triggered control responses.
-  #[inline]
-  pub(crate) const fn peer_triggered_pending(&self) -> u32 {
-    self.peer_triggered_pending
-  }
-
-  /// Returns `true` once the phase-1 graceful shutdown `GOAWAY + PING` entry
-  /// has been offered by [`TxEngine::poll_transmit`] (or finished draining).
+  /// Returns `true` once the `PING` of a graceful shutdown was offered by
+  /// `poll_transmit`. A driver that hears of the end of a write later than of the
+  /// answer to it must not miss that answer.
   #[inline]
   pub(crate) const fn shutdown_ping_transmitted(&self) -> bool {
     self.shutdown_ping_transmitted
   }
 
-  /// Returns `true` when no outbound frames remain queued.
+  /// Returns `true` if nothing waits.
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
-    self.items.is_empty()
+    self.entries.is_empty()
   }
 
-  /// Returns `true` if one more locally generated `WINDOW_UPDATE` frame may be
-  /// queued now.
-  ///
-  /// Asked only before queueing our own `WINDOW_UPDATE` frames, and bounds them
+  /// Returns whether one more `WINDOW_UPDATE` frame may wait. The queue stops
   /// at `MAX_QUEUED_WINDOW_UPDATES`. When it says no, the credit stays pending
-  /// in the receive window and is flushed as [`TxEngine::consume_transmit`]
-  /// drains the queue.
+  /// until the transport takes one.
   #[inline]
-  pub(crate) fn can_enqueue_window_update(&self) -> bool {
+  pub(crate) const fn can_enqueue_window_update(&self) -> bool {
     self.queued_window_updates < MAX_QUEUED_WINDOW_UPDATES
   }
 
-  /// Returns the number of locally generated `WINDOW_UPDATE` frames waiting in
-  /// the transmit queue.
+  /// Returns how many `WINDOW_UPDATE` frames wait.
   #[cfg(test)]
-  pub(crate) fn queued_window_updates(&self) -> usize {
+  pub(crate) const fn queued_window_updates(&self) -> usize {
     self.queued_window_updates
   }
 
-  /// Asks whether `octets` of ours find room now. [`Error::WouldBlock`] is a no
-  /// that passes when the transport takes what waits, and
-  /// [`Error::BufferTooSmall`] one that does not.
+  /// Returns the octets that wait in the queue, whoever has asked for them.
+  #[cfg(test)]
+  pub(crate) const fn queued_octets(&self) -> usize {
+    self.end.saturating_sub(self.start)
+  }
+
+  /// Returns how much memory the octets have.
+  #[cfg(test)]
+  pub(crate) fn memory(&self) -> usize {
+    self.octets.len()
+  }
+
+  /// Asks whether a frame of ours with `octets` finds room now.
+  /// [`Error::WouldBlock`] says that it will once the transport has taken enough,
+  /// [`Error::BufferTooSmall`] that it never will.
   #[inline]
   pub(crate) fn ask_room(&self, octets: usize) -> Result<(), Error> {
     if octets <= self.max_own_octets.saturating_sub(self.own_octets) {
@@ -282,323 +235,320 @@ impl TxEngine {
     }
   }
 
-  /// Returns the octets that wait in the queue, whoever has asked for them.
-  #[cfg(test)]
-  pub(crate) fn queued_octets(&self) -> usize {
-    self.items.iter().map(|entry| entry.data.len()).sum()
+  /// Asks whether one more frame may answer the peer. A peer that wants more
+  /// answers than it takes loses the connection.
+  #[inline]
+  pub(crate) const fn ask_reply(&self) -> Result<(), Error> {
+    if self.replies < self.max_replies {
+      Ok(())
+    } else {
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    }
   }
 
-  /// Asks whether a header block (`HEADERS` + `CONTINUATION*`) of at most `octets`
-  /// finds room now, as [`TxEngine::ask_room`] does.
-  #[inline]
-  pub(crate) fn ask_header_block_room(&self, octets: usize) -> Result<(), Error> {
+  /// Queues a frame that lies in two pieces, or in one. On an error nothing has
+  /// changed.
+  pub(crate) fn queue(
+    &mut self,
+    kind: Kind,
+    stream_id: StreamId,
+    frame: &[u8],
+    more: &[u8],
+  ) -> Result<(), Error> {
+    let len = frame.len().saturating_add(more.len());
+    if len == 0 {
+      return Ok(());
+    }
+    if kind.is_own() {
+      self.ask_room(len)?;
+    }
+    if kind.is_reply() {
+      self.ask_reply()?;
+    }
+    self.ask_memory(len)?;
+
+    let at = self.place_of(kind, stream_id);
+    // No entry behind that place has gone in part.
+    let behind = self
+      .entries
+      .iter()
+      .skip(at)
+      .fold(0usize, |sum, entry| sum.saturating_add(entry.len));
+    let from = self.end.saturating_sub(behind);
+    let octets = self.octets.as_mut();
+    move_on(octets, from, behind, len);
+    if let Some(room) = octets.get_mut(from..)
+      && let Some((first, room)) = room.split_at_mut_checked(frame.len())
+      && let Some((second, _)) = room.split_at_mut_checked(more.len())
+    {
+      first.copy_from_slice(frame);
+      second.copy_from_slice(more);
+    }
+    self.end = self.end.saturating_add(len);
+    let entry = Entry {
+      len,
+      stream_id,
+      kind,
+    };
+    self.entries.insert(at, entry);
+    self.count(entry);
+    Ok(())
+  }
+
+  /// Asks for all that a header block of at most `most` octets needs, before its
+  /// first field is encoded: a place in the queue, room for the frames, and memory.
+  /// Returns where the block goes. Nothing has changed until
+  /// [`TxEngine::end_header_block`].
+  pub(crate) fn begin_header_block(
+    &mut self,
+    most: usize,
+    max_frag: usize,
+  ) -> Result<&mut [u8], Error> {
+    let framed = framed_header_block_len(most, max_frag)?;
     if self.queued_header_blocks >= self.max_header_blocks {
       return Err(Error::WouldBlock);
     }
-    self.ask_room(octets)
+    self.ask_room(framed)?;
+    self.ask_memory(framed)?;
+    let from = self.end.saturating_add(FRAME_HEADER_LEN);
+    let octets = self.octets.as_mut();
+    Ok(
+      octets
+        .get_mut(from..from.saturating_add(most))
+        .unwrap_or(&mut []),
+    )
   }
 
-  /// Queues the handshake entry of `Connection::start` (`a` followed by `b`,
-  /// either may be empty) as an urgent entry, so that no `PING ACK`,
-  /// `WINDOW_UPDATE` or `RST_STREAM` queued later is placed in front of it.
-  pub(crate) fn queue_start(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(a, b, PushMeta::START)
-  }
-
-  /// Appends a locally initiated control frame in FIFO order.
-  pub(crate) fn queue_control_local(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(bytes, &[], PushMeta::CTRL_LOCAL)
-  }
-
-  /// Atomically appends a locally initiated control frame formed from two
-  /// contiguous slices (e.g. `GOAWAY` fixed header + debug data).
-  pub(crate) fn queue_control_local_pair(&mut self, a: &[u8], b: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(a, b, PushMeta::CTRL_LOCAL)
-  }
-
-  /// Appends the `GOAWAY` with which a connection fails. Its room is kept for it.
-  pub(crate) fn queue_last_goaway(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(bytes, &[], PushMeta::LAST_GOAWAY)
-  }
-
-  /// Atomically appends the phase-1 graceful shutdown `GOAWAY + PING` pair and
-  /// resets [`TxEngine::shutdown_ping_transmitted`] until the entry drains.
-  pub(crate) fn queue_shutdown_phase1(&mut self, goaway: &[u8], ping: &[u8]) -> Result<(), Error> {
-    self.push_bytes_entry(goaway, ping, PushMeta::CTRL_SHUTDOWN_PHASE1)?;
-    self.shutdown_ping_transmitted = false;
-    Ok(())
-  }
-
-  /// Appends a FIFO peer-triggered control response (`SETTINGS ACK`, or the second
-  /// `GOAWAY` of a graceful shutdown), enforcing `max_pending_control_frames`.
-  pub(crate) fn queue_control_peer_response(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    if self.peer_triggered_pending >= self.max_pending_ctrl {
-      return Err(Error::Protocol(H2Error::EnhanceYourCalm));
-    }
-    self.push_bytes_entry(bytes, &[], PushMeta::CTRL_PEER)?;
-    self.peer_triggered_pending = self.peer_triggered_pending.saturating_add(1);
-    Ok(())
-  }
-
-  /// Inserts a peer-triggered `PING ACK` right after the locked front entry
-  /// (and any prior urgent entries), ahead of queued `HEADERS`.
-  pub(crate) fn queue_ping_ack_peer_response(&mut self, bytes: &[u8]) -> Result<(), Error> {
-    if self.peer_triggered_pending >= self.max_pending_ctrl {
-      return Err(Error::Protocol(H2Error::EnhanceYourCalm));
-    }
-    self.push_bytes_entry(bytes, &[], PushMeta::PING_ACK)?;
-    self.peer_triggered_pending = self.peer_triggered_pending.saturating_add(1);
-    Ok(())
-  }
-
-  /// Inserts a `WINDOW_UPDATE` for `stream_id` right after the locked front entry
-  /// (and any prior urgent entries), ahead of queued `HEADERS`, but behind those
-  /// with which we open its stream.
-  pub(crate) fn queue_window_update(
+  /// Queues the header block of `len` octets that lies where
+  /// [`TxEngine::begin_header_block`] has said.
+  pub(crate) fn end_header_block(
     &mut self,
     stream_id: StreamId,
-    bytes: &[u8],
-  ) -> Result<(), Error> {
-    self.push_bytes_entry(bytes, &[], PushMeta::window_update(stream_id))
-  }
-
-  /// Inserts a locally initiated `RST_STREAM` for `stream_id` after the locked
-  /// front entry and after any remaining queued frames of `stream_id`, ahead of
-  /// other streams' `HEADERS`.
-  pub(crate) fn queue_rst_stream_local(
-    &mut self,
-    stream_id: StreamId,
-    bytes: &[u8],
-  ) -> Result<(), Error> {
-    self.push_bytes_entry(bytes, &[], PushMeta::rst_stream(stream_id, false))
-  }
-
-  /// Inserts a peer-triggered `RST_STREAM` for `stream_id` after the locked
-  /// front entry and after any remaining queued frames of `stream_id`,
-  /// enforcing `max_pending_control_frames`.
-  pub(crate) fn queue_rst_stream_peer_response(
-    &mut self,
-    stream_id: StreamId,
-    bytes: &[u8],
-  ) -> Result<(), Error> {
-    if self.peer_triggered_pending >= self.max_pending_ctrl {
-      return Err(Error::Protocol(H2Error::EnhanceYourCalm));
-    }
-    self.push_bytes_entry(bytes, &[], PushMeta::rst_stream(stream_id, true))?;
-    self.peer_triggered_pending = self.peer_triggered_pending.saturating_add(1);
-    Ok(())
-  }
-
-  /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` sequence using a
-  /// caller-preallocated `Vec<u8>` (so enqueueing cannot fail allocation after
-  /// HPACK dynamic-table mutation). Its room was asked for before the block was
-  /// encoded, with [`TxEngine::ask_header_block_room`]. `opens_stream` marks the
-  /// block of a request of ours.
-  pub(crate) fn queue_header_block_preallocated(
-    &mut self,
-    stream_id: StreamId,
-    encoded_block: &[u8],
-    opens_stream: bool,
+    len: usize,
+    max_frag: usize,
+    opens: bool,
     end_stream: bool,
-    peer_max_frame_size: u32,
-    mut prealloc: std::vec::Vec<u8>,
   ) -> Result<(), Error> {
-    let max_frag = usize::try_from(peer_max_frame_size)
-      .unwrap_or(16_384)
-      .max(1);
-    let total_len = framed_header_block_len(encoded_block.len(), max_frag)?;
-    if prealloc.capacity() < total_len {
-      let cap = prealloc.capacity();
-      prealloc
-        .try_reserve_exact(total_len.saturating_sub(prealloc.len()))
-        .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total_len, cap)))?;
-    }
-    prealloc.resize(total_len, 0);
-    let written = write_header_block_frames(
+    let framed = framed_header_block_len(len, max_frag)?;
+    let end = self.end.saturating_add(framed);
+    let octets = self
+      .octets
+      .as_mut()
+      .get_mut(self.end..end)
+      .ok_or(Error::InvalidState("header block out of bounds"))?;
+    frame_header_block(octets, stream_id, len, max_frag, end_stream)?;
+    self.end = end;
+    let entry = Entry {
+      len: framed,
       stream_id,
-      encoded_block,
-      end_stream,
-      max_frag,
-      prealloc.as_mut_slice(),
-    )?;
-    prealloc.truncate(written);
-    self.own_octets = self.own_octets.saturating_add(prealloc.len());
-    self.items.push_back(Entry {
-      data: prealloc,
-      pos: 0,
-      stream_id,
-      is_headers: true,
-      opens_stream,
-      is_urgent: false,
-      is_rst: false,
-      is_window_update: false,
-      peer_response: false,
-      is_shutdown_ping: false,
-      is_own: true,
-      locked: false,
-    });
-    self.queued_header_blocks = self.queued_header_blocks.saturating_add(1);
+      kind: Kind::Head { opens },
+    };
+    self.entries.push_back(entry);
+    self.count(entry);
     Ok(())
   }
 
-  /// Offers the next wire transmit and locks the head entry so subsequent
-  /// enqueues cannot displace it before [`TxEngine::consume_transmit`].
+  /// Returns all that waits, in one run. Until `consume_transmit` says how much of
+  /// it is gone, whatever is queued goes behind it.
+  #[inline]
   pub(crate) fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
-    let front = self.items.front_mut()?;
-    front.locked = true;
-    if front.is_shutdown_ping {
+    if self.entries.is_empty() {
+      return None;
+    }
+    self.fixed = self.entries.len();
+    if self.shutdown_ping_waits {
+      self.shutdown_ping_waits = false;
       self.shutdown_ping_transmitted = true;
     }
-    let rest = front.rest();
-    if rest.is_empty() {
-      None
-    } else {
-      Some(Transmit::new(rest))
-    }
+    self
+      .octets
+      .as_slice()
+      .get(self.start..self.end)
+      .map(Transmit::new)
   }
 
-  /// Advances the currently offered head entry by `written` bytes.
+  /// Takes `written` octets from the front of the queue.
   pub(crate) fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
     if written == 0 {
       return Ok(());
     }
-    let Some(front) = self.items.front_mut() else {
+    if self.entries.is_empty() {
       return Err(Error::InvalidState("no pending transmit to consume"));
-    };
-    let left = front.rest().len();
-    if written > left {
+    }
+    if written > self.end.saturating_sub(self.start) {
       return Err(Error::InvalidState(
-        "consumed more bytes than offered by poll_transmit",
+        "consumed more octets than poll_transmit has offered",
       ));
     }
-    front.locked = true;
-    front.pos = front.pos.saturating_add(written);
-    if written == left
-      && let Some(popped) = self.items.pop_front()
+    self.start = self.start.saturating_add(written);
+    let mut gone = self.taken.saturating_add(written);
+    while let Some(front) = self.entries.front().copied()
+      && front.len <= gone
     {
-      if popped.peer_response {
-        self.peer_triggered_pending = self.peer_triggered_pending.saturating_sub(1);
+      gone = gone.saturating_sub(front.len);
+      let _ = self.entries.pop_front();
+      self.uncount(front);
+    }
+    self.taken = gone;
+    self.fixed = usize::from(gone > 0);
+    if self.entries.is_empty() {
+      self.start = 0;
+      self.end = 0;
+      self.octets.idle();
+    }
+    Ok(())
+  }
+
+  #[inline]
+  fn count(&mut self, entry: Entry) {
+    if entry.kind.is_own() {
+      self.own_octets = self.own_octets.saturating_add(entry.len);
+    }
+    if entry.kind.is_reply() {
+      self.replies = self.replies.saturating_add(1);
+    }
+    match entry.kind {
+      Kind::Head { .. } => {
+        self.queued_header_blocks = self.queued_header_blocks.saturating_add(1);
       }
-      if popped.is_shutdown_ping {
-        self.shutdown_ping_transmitted = true;
+      Kind::WindowUpdate => {
+        self.queued_window_updates = self.queued_window_updates.saturating_add(1);
       }
-      if popped.is_own {
-        self.own_octets = self.own_octets.saturating_sub(popped.data.len());
+      Kind::Shutdown => {
+        self.shutdown_ping_waits = true;
+        self.shutdown_ping_transmitted = false;
       }
-      if popped.is_headers {
+      _ => {}
+    }
+  }
+
+  #[inline]
+  fn uncount(&mut self, entry: Entry) {
+    if entry.kind.is_own() {
+      self.own_octets = self.own_octets.saturating_sub(entry.len);
+    }
+    if entry.kind.is_reply() {
+      self.replies = self.replies.saturating_sub(1);
+    }
+    match entry.kind {
+      Kind::Head { .. } => {
         self.queued_header_blocks = self.queued_header_blocks.saturating_sub(1);
       }
-      if popped.is_window_update {
+      Kind::WindowUpdate => {
         self.queued_window_updates = self.queued_window_updates.saturating_sub(1);
       }
+      Kind::Shutdown => {
+        self.shutdown_ping_waits = false;
+        self.shutdown_ping_transmitted = true;
+      }
+      _ => {}
+    }
+  }
+
+  /// Makes sure that one more entry with `more` octets has its memory.
+  #[inline]
+  fn ask_memory(&mut self, more: usize) -> Result<(), Error> {
+    if self.entries.try_reserve(1).is_err()
+      || (self.octets.len().saturating_sub(self.end) < more && !self.make_room(more))
+    {
+      return Err(Error::NoMemory);
     }
     Ok(())
   }
 
-  /// Queues one control entry of `a` followed by `b`. An entry of ours asks for its
-  /// room first, and without it nothing changes.
-  fn push_bytes_entry(&mut self, a: &[u8], b: &[u8], meta: PushMeta) -> Result<(), Error> {
-    let Some(total) = a.len().checked_add(b.len()) else {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        usize::MAX,
-        0,
-      )));
-    };
-    if total == 0 {
-      return Ok(());
-    }
-    if meta.is_own {
-      self.ask_room(total)?;
-    }
-    let mut data = std::vec::Vec::new();
-    data
-      .try_reserve_exact(total)
-      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(total, 0)))?;
-    data.extend_from_slice(a);
-    data.extend_from_slice(b);
-    if self.items.try_reserve(1).is_err() {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        self.items.len().saturating_add(1),
-        self.items.capacity(),
-      )));
-    }
-    let insert_idx = insert_index(&self.items, meta.placement);
-    self.items.insert(
-      insert_idx,
-      Entry {
-        data,
-        pos: 0,
-        stream_id: meta.stream_id,
-        is_headers: false,
-        opens_stream: false,
-        is_urgent: meta.is_urgent,
-        is_rst: meta.is_rst,
-        is_window_update: meta.is_window_update,
-        peer_response: meta.peer_response,
-        is_shutdown_ping: meta.is_shutdown_ping,
-        is_own: meta.is_own,
-        locked: false,
-      },
-    );
-    if meta.is_own {
-      self.own_octets = self.own_octets.saturating_add(total);
-    }
-    if meta.is_window_update {
-      self.queued_window_updates = self.queued_window_updates.saturating_add(1);
-    }
-    Ok(())
-  }
-}
-
-fn insert_index(items: &std::collections::VecDeque<Entry>, placement: QueuePlacement) -> usize {
-  match placement {
-    QueuePlacement::Tail => items.len(),
-    QueuePlacement::Urgent => urgent_end(items),
-    QueuePlacement::WindowUpdate(target_sid) => {
-      let front = urgent_end(items);
-      items
-        .iter()
-        .enumerate()
-        .skip(front)
-        .find(|(_, entry)| entry.opens_stream && entry.stream_id == target_sid)
-        .map_or(front, |(idx, _)| idx.saturating_add(1))
-    }
-    QueuePlacement::RstStream(target_sid) => {
-      let mut min_idx = 0usize;
-      while let Some(entry) = items.get(min_idx) {
-        if (min_idx == 0 && entry.locked) || entry.is_urgent || entry.is_rst {
-          min_idx = min_idx.saturating_add(1);
-        } else {
-          break;
-        }
+  /// Makes room for `more` octets behind the last one.
+  #[cold]
+  fn make_room(&mut self, more: usize) -> bool {
+    let waiting = self.end.saturating_sub(self.start);
+    let have = self.octets.len();
+    // Once as much is gone as still waits, a move to the front pays for itself.
+    if self.start < waiting || waiting.saturating_add(more) > have {
+      let ample = have.saturating_mul(2).max(FIRST_OCTETS);
+      if self
+        .octets
+        .grow(self.end.saturating_add(more), ample)
+        .is_ok()
+      {
+        return true;
       }
-      let mut after_same = min_idx;
-      for (idx, entry) in items.iter().enumerate() {
-        if entry.stream_id == target_sid {
-          let candidate = idx.saturating_add(1);
-          if candidate > after_same {
-            after_same = candidate;
-          }
-        }
+    }
+    if let Some(octets) = self.octets.as_mut().get_mut(..self.end)
+      && self.start > 0
+      && self.start <= octets.len()
+    {
+      octets.copy_within(self.start.., 0);
+      self.start = 0;
+      self.end = waiting;
+    }
+    self
+      .octets
+      .grow(waiting.saturating_add(more), have.saturating_mul(2))
+      .is_ok()
+  }
+
+  /// Where in the order of the entries a new one goes.
+  #[inline]
+  fn place_of(&self, kind: Kind, stream_id: StreamId) -> usize {
+    match kind {
+      Kind::Own | Kind::Shutdown | Kind::Head { .. } | Kind::Reply | Kind::LastGoAway => {
+        self.entries.len()
       }
-      after_same
+      Kind::Start | Kind::PingAck => self.behind(Kind::is_urgent),
+      Kind::WindowUpdate => {
+        let first = self.behind(Kind::is_urgent);
+        if stream_id.is_zero() {
+          return first;
+        }
+        self
+          .entries
+          .iter()
+          .enumerate()
+          .skip(first)
+          .find(|(_, entry)| {
+            entry.kind == Kind::Head { opens: true } && entry.stream_id == stream_id
+          })
+          .map_or(first, |(at, _)| at.saturating_add(1))
+      }
+      Kind::Reset | Kind::ResetReply => {
+        let first = self.behind(|kind| kind.is_urgent() || kind.is_reset());
+        self
+          .entries
+          .iter()
+          .enumerate()
+          .skip(first)
+          .rfind(|(_, entry)| entry.stream_id == stream_id)
+          .map_or(first, |(at, _)| at.saturating_add(1))
+      }
     }
+  }
+
+  /// Returns the place behind the entries that stay where they are, and behind
+  /// those of the same kind that follow them.
+  #[inline]
+  fn behind(&self, is_same: impl Fn(Kind) -> bool) -> usize {
+    self
+      .entries
+      .iter()
+      .enumerate()
+      .skip(self.fixed)
+      .find(|(_, entry)| !is_same(entry.kind))
+      .map_or(self.entries.len(), |(at, _)| at)
   }
 }
 
-/// The index behind the locked front entry and the urgent entries that follow it.
-fn urgent_end(items: &std::collections::VecDeque<Entry>) -> usize {
-  let mut idx = 0usize;
-  while let Some(entry) = items.get(idx) {
-    if (idx == 0 && entry.locked) || entry.is_urgent {
-      idx = idx.saturating_add(1);
-    } else {
-      break;
-    }
+/// Moves the `len` octets at `from` on by `by`.
+#[inline]
+fn move_on(octets: &mut [u8], from: usize, len: usize, by: usize) {
+  let end = from.saturating_add(len).saturating_add(by);
+  if len > 0
+    && by > 0
+    && let Some(window) = octets.get_mut(from..end)
+  {
+    window.copy_within(..len, by);
   }
-  idx
 }
 
+/// Returns the header of a `DATA` frame.
 #[inline]
 pub(crate) fn build_data_header(
   stream_id: StreamId,
@@ -638,76 +588,45 @@ pub(crate) fn framed_header_block_len(block_len: usize, max_frag: usize) -> Resu
     .ok_or(Error::HeaderListTooLarge)
 }
 
-fn write_header_block_frames(
+/// Writes the headers of the frames around a header block of `len` octets, which
+/// lies in `octets` behind the room for the first of them.
+fn frame_header_block(
+  octets: &mut [u8],
   stream_id: StreamId,
-  encoded_block: &[u8],
-  end_stream: bool,
+  len: usize,
   max_frag: usize,
-  dst: &mut [u8],
-) -> Result<usize, Error> {
-  let dst_len = dst.len();
+  end_stream: bool,
+) -> Result<(), Error> {
   let max_frag = max_frag.max(1);
-  let mut at = 0usize;
-  if encoded_block.is_empty() {
-    let mut flags = Flags::EMPTY.with(Flags::END_HEADERS);
-    if end_stream {
+  let last = len.saturating_sub(1).checked_div(max_frag).unwrap_or(0);
+  // From the last frame to the first, so that each piece has moved before the
+  // header of the frame in front of it is written.
+  for number in (0..=last).rev() {
+    let sent = number.saturating_mul(max_frag);
+    let headers = number.saturating_mul(FRAME_HEADER_LEN);
+    let frag = len.saturating_sub(sent).min(max_frag);
+    move_on(octets, sent.saturating_add(FRAME_HEADER_LEN), frag, headers);
+    let frame_type = if number == 0 {
+      FrameType::Headers
+    } else {
+      FrameType::Continuation
+    };
+    let mut flags = Flags::EMPTY;
+    if number == 0 && end_stream {
       flags = flags.with(Flags::END_STREAM);
     }
-    let hdr =
-      FrameHeader::new(0, FrameType::Headers, flags, stream_id).map_err(frame_err_to_conn_err)?;
-    let hdr_dst = dst
-      .get_mut(..FRAME_HEADER_LEN)
-      .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        FRAME_HEADER_LEN,
-        dst_len,
-      )))?;
-    return encode_header(hdr, hdr_dst).map_err(frame_err_to_conn_err);
-  }
-
-  let mut offset = 0usize;
-  let mut first = true;
-  while offset < encoded_block.len() {
-    let rem = encoded_block.len().saturating_sub(offset);
-    let take = rem.min(max_frag);
-    let is_last = offset.saturating_add(take) >= encoded_block.len();
-    let frag = encoded_block
-      .get(offset..offset.saturating_add(take))
-      .ok_or(Error::InvalidState("header fragment slice out of bounds"))?;
-    let take_u32 = u32::try_from(take).map_err(|_| Error::Protocol(H2Error::FrameSizeError))?;
-    let (ty, mut flags) = if first {
-      let mut f = Flags::EMPTY;
-      if end_stream {
-        f = f.with(Flags::END_STREAM);
-      }
-      (FrameType::Headers, f)
-    } else {
-      (FrameType::Continuation, Flags::EMPTY)
-    };
-    if is_last {
+    if number == last {
       flags = flags.with(Flags::END_HEADERS);
     }
-    let hdr = FrameHeader::new(take_u32, ty, flags, stream_id).map_err(frame_err_to_conn_err)?;
-    let hdr_end = at.saturating_add(FRAME_HEADER_LEN);
-    let body_end = hdr_end.saturating_add(take);
-    let hdr_dst =
-      dst
-        .get_mut(at..hdr_end)
-        .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          body_end, dst_len,
-        )))?;
-    let _ = encode_header(hdr, hdr_dst).map_err(frame_err_to_conn_err)?;
-    let body_dst =
-      dst
-        .get_mut(hdr_end..body_end)
-        .ok_or(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          body_end, dst_len,
-        )))?;
-    body_dst.copy_from_slice(frag);
-    at = body_end;
-    offset = offset.saturating_add(take);
-    first = false;
+    let frag = u32::try_from(frag).map_err(|_| Error::Protocol(H2Error::FrameSizeError))?;
+    let header =
+      FrameHeader::new(frag, frame_type, flags, stream_id).map_err(frame_err_to_conn_err)?;
+    let room = octets
+      .get_mut(sent.saturating_add(headers)..)
+      .ok_or(Error::InvalidState("header block out of bounds"))?;
+    let _ = encode_header(header, room).map_err(frame_err_to_conn_err)?;
   }
-  Ok(at)
+  Ok(())
 }
 
 #[inline]

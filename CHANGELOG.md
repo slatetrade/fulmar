@@ -1,5 +1,16 @@
 # UNRELEASED
 
+## `h2-proto` — one run of octets
+
+### Changed
+
+- **`Connection::poll_transmit` offers all that waits in one run.** It was one frame at a time. Whatever is queued
+  before the next `consume_transmit` goes behind the run, urgent or not. After it only a frame that has gone in part
+  stays in front.
+- **A header block is encoded where it waits.** It went through a scratch and into a vector of its own. A small answer
+  no longer asks for memory once the queue has some.
+- A call that finds no memory for its frame answers `Error::NoMemory`. It was `Error::BufferTooSmall`.
+
 ## `h2-proto` — streams in slots
 
 ### Added

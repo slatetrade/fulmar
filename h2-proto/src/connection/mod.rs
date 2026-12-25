@@ -4,9 +4,9 @@
 //! [`Connection`] owns no sockets, clocks, or async runtime. A transport driver:
 //! 1. Calls [`Connection::start`] to enqueue the 24-octet client connection
 //!    preface (client role) and initial `SETTINGS` frame (both roles).
-//! 2. Drains outbound wire slices via [`Connection::poll_transmit`] +
-//!    [`Connection::consume_transmit`] (supporting partial writes down to 1
-//!    octet).
+//! 2. Sends what [`Connection::poll_transmit`] offers, which is all that waits in
+//!    one run of octets, and says with [`Connection::consume_transmit`] how much of
+//!    it is gone, down to 1 octet.
 //! 3. Feeds inbound transport bytes (arbitrary chunking, including 1-octet
 //!    reads) via [`Connection::handle_bytes`], receiving borrowed headers,
 //!    `DATA` chunks, and `GOAWAY` debug payloads through the callback and
@@ -72,7 +72,7 @@ mod tests;
 
 use core::{fmt, marker::PhantomData};
 
-use tx::{TxEngine, build_data_header, framed_header_block_len};
+use tx::{Kind, TxEngine, build_data_header};
 
 use crate::{
   CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
@@ -924,7 +924,6 @@ struct Core<Ro: Role> {
 
   hpack_decoder: OwnedDecoder,
   hpack_encoder: OwnedEncoder,
-  hpack_tx_scratch: Block<u8>,
 
   tx: TxEngine,
   events: EventQueue,
@@ -1044,12 +1043,7 @@ impl<Ro: Role> Connection<Ro> {
         forced_wu_flush: false,
         hpack_decoder: decoder,
         hpack_encoder: encoder,
-        hpack_tx_scratch: Block::new(limits.max_outbound_octets()),
-        tx: TxEngine::new(
-          limits.max_outbound_frames(),
-          limits.max_outbound_octets(),
-          limits.max_pending_control_frames(),
-        ),
+        tx: TxEngine::new(&limits),
         events: EventQueue::new(limits.max_events()),
         peer_stream_errors: 0,
         peer_held_reset_slots: 0,
@@ -1163,8 +1157,8 @@ impl<Ro: Role> Connection<Ro> {
   }
 
   #[cfg(test)]
-  pub(crate) fn heap_tx_scratch_capacity(&self) -> usize {
-    self.core.hpack_tx_scratch.len()
+  pub(crate) fn heap_tx_capacity(&self) -> usize {
+    self.core.tx.memory()
   }
 
   /// Returns the terminal connection error code, if closed by error.
@@ -1297,16 +1291,17 @@ impl<Ro: Role> Connection<Ro> {
     self.core.id_tracker.last_local_id()
   }
 
-  /// Returns the next wire [`Transmit`] to write onto the transport,
-  /// locking the offered head entry until [`Connection::consume_transmit`]
-  /// finishes advancing past it.
+  /// Returns all the octets that wait for the transport, in one run.
+  ///
+  /// Whatever is queued before the next [`Connection::consume_transmit`] goes behind
+  /// them, urgent or not.
   #[inline]
   pub fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
     self.core.tx.poll_transmit()
   }
 
-  /// Advances the currently offered transmit by `written` bytes, flushing
-  /// deferred receive-window updates when transmit space frees up.
+  /// Says that the first `written` octets of the run are gone, and flushes
+  /// deferred receive-window updates when that has made room for them.
   #[inline]
   pub fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
     self.core.tx.consume_transmit(written)?;
@@ -1871,9 +1866,11 @@ impl<Ro: Role> Core<Ro> {
       let out = preface_and_settings
         .get(..total)
         .ok_or(Error::InvalidState("preface slice out of bounds"))?;
-      self.tx.queue_start(out, wu_slice)?;
+      self.tx.queue(Kind::Start, StreamId::ZERO, out, wu_slice)?;
     } else {
-      self.tx.queue_start(settings_slice, wu_slice)?;
+      self
+        .tx
+        .queue(Kind::Start, StreamId::ZERO, settings_slice, wu_slice)?;
     }
     self.conn_recv_window = conn_win_copy;
     self.pending_local_settings.push(initial)?;
@@ -1910,7 +1907,7 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     self.pending_local_pings.record_sent(opaque_data);
     Ok(())
   }
@@ -2001,7 +1998,7 @@ impl<Ro: Role> Core<Ro> {
     if !self.pending_local_settings.has_place() {
       return Err(Error::WouldBlock);
     }
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     self.pending_local_settings.push(effective_next)
   }
 
@@ -2036,7 +2033,9 @@ impl<Ro: Role> Core<Ro> {
       .get(..p_len)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
     let prior_matching = self.pending_local_pings.count_matching(ping_opaque);
-    self.tx.queue_shutdown_phase1(g_src, p_src)?;
+    self
+      .tx
+      .queue(Kind::Shutdown, StreamId::ZERO, g_src, p_src)?;
     self.local_goaway_last_id = Some(phase1_last_id);
     self.shutdown = ShutdownState::DrainingPhase1 {
       ping_opaque,
@@ -2054,7 +2053,7 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("GOAWAY slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     self.local_goaway_last_id = Some(last_id);
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
@@ -2093,7 +2092,7 @@ impl<Ro: Role> Core<Ro> {
     }
     self
       .tx
-      .queue_control_local_pair(&header_and_fixed, debug_data)?;
+      .queue(Kind::Own, StreamId::ZERO, &header_and_fixed, debug_data)?;
     self.local_goaway_last_id = Some(last_id);
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
@@ -2290,7 +2289,7 @@ impl<Ro: Role> Core<Ro> {
           let mut buf = [0u8; FRAME_HEADER_LEN + 4];
           if let Ok(n) = encode_window_update(sid, inc, &mut buf)
             && let Some(slice) = buf.get(..n)
-            && tx.queue_window_update(sid, slice).is_ok()
+            && tx.queue(Kind::WindowUpdate, sid, slice, &[]).is_ok()
           {
             *entry.recv_window_mut() = win_copy;
             if entry.recv_window().pending_update() > 0 {
@@ -2551,9 +2550,9 @@ impl<Ro: Role> Core<Ro> {
     if frame.param_count() > (self.limits.max_settings_params_per_frame() as usize) {
       return self.fail_connection(H2Error::EnhanceYourCalm);
     }
-    // Check peer-response budget before mutating peer settings or HPACK.
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
+    // Asked before the peer's settings and HPACK change.
+    if let Err(err) = self.tx.ask_reply() {
+      return self.fail_reply(err);
     }
 
     let mut connect_enabled = self.peer_settings.enable_connect_protocol();
@@ -2649,11 +2648,7 @@ impl<Ro: Role> Core<Ro> {
     let is_initial = !self.peer_settings_received;
     let mut ack = [0u8; FRAME_HEADER_LEN];
     let _ = encode_settings_ack(&mut ack);
-    match self.tx.queue_control_peer_response(&ack) {
-      Ok(()) => {}
-      Err(Error::Protocol(code)) => return self.fail_connection(code),
-      Err(_) => return self.fail_connection(H2Error::InternalError),
-    }
+    self.queue_reply(Kind::Reply, StreamId::ZERO, &ack)?;
     self.peer_settings_received = true;
     self.events.push(Event::PeerSettings(SettingsEvent::new(
       self.peer_settings,
@@ -2725,11 +2720,7 @@ impl<Ro: Role> Core<Ro> {
           .get(..n)
           .ok_or(Error::Protocol(H2Error::InternalError))?;
         // A reply like any other: the peer's PING ACK has called for it.
-        match self.tx.queue_control_peer_response(slice) {
-          Ok(()) => {}
-          Err(Error::Protocol(code)) => return self.fail_connection(code),
-          Err(_) => return self.fail_connection(H2Error::InternalError),
-        }
+        self.queue_reply(Kind::Reply, StreamId::ZERO, slice)?;
         self.local_goaway_last_id = Some(last_id);
         self.shutdown = ShutdownState::DrainingPhase2 {
           last_peer_stream_id: last_id,
@@ -2743,16 +2734,9 @@ impl<Ro: Role> Core<Ro> {
       self.events.push(Event::Ping(PingEvent::new(opaque, true)));
       return Ok(());
     }
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
     let mut ack = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let _ = encode_ping(&opaque, true, &mut ack);
-    match self.tx.queue_ping_ack_peer_response(&ack) {
-      Ok(()) => {}
-      Err(Error::Protocol(code)) => return self.fail_connection(code),
-      Err(_) => return self.fail_connection(H2Error::InternalError),
-    }
+    self.queue_reply(Kind::PingAck, StreamId::ZERO, &ack)?;
     self.events.push(Event::Ping(PingEvent::new(opaque, false)));
     Ok(())
   }
@@ -3229,6 +3213,9 @@ impl<Ro: Role> Core<Ro> {
         if self.id_tracker.accept_peer_open(promised).is_err() {
           return self.fail_connection::<HeaderPlan>(H2Error::ProtocolError);
         }
+        // Refused, always. A connection that takes pushes has streams of both sides,
+        // and `StreamStore` needs a list for each: it counts on identifiers that
+        // only rise.
         Ok(HeaderPlan::RefusePush(promised))
       }
       HeadersKind::Headers => {
@@ -3574,22 +3561,9 @@ impl<Ro: Role> Core<Ro> {
   ) -> Result<(), Error> {
     let peer_max_frame = self.peer_settings.max_frame_size();
     let max_frag = usize::try_from(peer_max_frame).unwrap_or(16_384).max(1);
-    let max_tx_bytes = framed_header_block_len(encoded_upper, max_frag)?;
-    self.tx.ask_header_block_room(max_tx_bytes)?;
-
-    // Both memories are there BEFORE `hpack_encoder` changes, so nothing can fail
-    // for want of them after the dynamic table has moved.
-    let mut prealloc_framed = std::vec::Vec::new();
-    prealloc_framed
-      .try_reserve_exact(max_tx_bytes)
-      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(max_tx_bytes, 0)))?;
-    if self.hpack_tx_scratch.ensure(encoded_upper).is_err() {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        encoded_upper,
-        self.hpack_tx_scratch.len(),
-      )));
-    }
-    let out = self.hpack_tx_scratch.as_mut();
+    // All that the block needs is there BEFORE `hpack_encoder` changes, so nothing can
+    // fail for want of it after the dynamic table has moved.
+    let out = self.tx.begin_header_block(encoded_upper, max_frag)?;
     let mut at = 0usize;
     let mut enc_err: Option<HpackError> = None;
     let mut seen_digest = FieldDigest::new();
@@ -3614,7 +3588,6 @@ impl<Ro: Role> Core<Ro> {
       }
     });
     if iter_res.is_err() || enc_err.is_some() {
-      self.hpack_tx_scratch.idle();
       if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
@@ -3623,7 +3596,6 @@ impl<Ro: Role> Core<Ro> {
       return enc_err.map_or(Ok(()), |e| Err(hpack_encode_err(e)));
     }
     if count_exceeded || seen_digest != expected_digest {
-      self.hpack_tx_scratch.idle();
       if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
@@ -3633,24 +3605,15 @@ impl<Ro: Role> Core<Ro> {
       ));
     }
     if at == 0 {
-      match self.hpack_encoder.flush_table_size_updates(out) {
-        Ok(written) => at = written,
-        Err(e) => {
-          self.hpack_tx_scratch.idle();
-          return Err(hpack_encode_err(e));
-        }
-      }
+      at = self
+        .hpack_encoder
+        .flush_table_size_updates(out)
+        .map_err(hpack_encode_err)?;
     }
-    let queue_res = self.tx.queue_header_block_preallocated(
-      stream_id,
-      out.get(..at).unwrap_or(&[]),
-      opens_stream,
-      end_stream,
-      peer_max_frame,
-      prealloc_framed,
-    );
-    self.hpack_tx_scratch.idle();
-    if let Err(err) = queue_res {
+    let queued = self
+      .tx
+      .end_header_block(stream_id, at, max_frag, opens_stream, end_stream);
+    if let Err(err) = queued {
       if at > 0 {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
@@ -3777,7 +3740,7 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("WINDOW_UPDATE slice out of bounds"))?;
-    self.tx.queue_window_update(sid, slice)
+    self.tx.queue(Kind::WindowUpdate, sid, slice, &[])
   }
 
   fn queue_rst_stream_local(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
@@ -3787,23 +3750,35 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("RST_STREAM slice out of bounds"))?;
-    self.tx.queue_rst_stream_local(sid, slice)
+    self.tx.queue(Kind::Reset, sid, slice, &[])
   }
 
   fn queue_rst_stream_peer_response(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
     let mut buf = [0u8; FRAME_HEADER_LEN + 4];
     let n = encode_rst_stream(sid, code, &mut buf)
       .map_err(|_| Error::InvalidState("RST_STREAM encoding failed"))?;
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("RST_STREAM slice out of bounds"))?;
-    match self.tx.queue_rst_stream_peer_response(sid, slice) {
+    self.queue_reply(Kind::ResetReply, sid, slice)
+  }
+
+  /// Queues a frame that a frame of the peer has called for. If it finds no place,
+  /// the connection ends.
+  fn queue_reply(&mut self, kind: Kind, sid: StreamId, frame: &[u8]) -> Result<(), Error> {
+    match self.tx.queue(kind, sid, frame, &[]) {
       Ok(()) => Ok(()),
-      Err(Error::Protocol(c)) => self.fail_connection(c),
-      Err(_) => self.fail_connection(H2Error::InternalError),
+      Err(err) => self.fail_reply(err),
+    }
+  }
+
+  /// Ends the connection because of a reply that cannot be queued: the peer wants
+  /// more of them than it takes, or there is no memory.
+  #[cold]
+  fn fail_reply(&mut self, err: Error) -> Result<(), Error> {
+    match err {
+      Error::Protocol(code) => self.fail_connection(code),
+      _ => self.fail_connection(H2Error::InternalError),
     }
   }
 
@@ -3816,7 +3791,7 @@ impl<Ro: Role> Core<Ro> {
       if let Ok(n) = encode_goaway(last_id, code, &[], &mut buf)
         && let Some(slice) = buf.get(..n)
       {
-        let _ = self.tx.queue_last_goaway(slice);
+        let _ = self.tx.queue(Kind::LastGoAway, StreamId::ZERO, slice, &[]);
         self.local_goaway_last_id = Some(last_id);
       }
       self.events.push_terminal_error(ConnErrorEvent::new(code));
@@ -3965,7 +3940,7 @@ impl Core<Client> {
     let slice = frame_buf
       .get(..frame_len)
       .ok_or(Error::InvalidState("PRIORITY_UPDATE slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     if track_idle {
       self.prioritized_idle.insert_new(stream_id);
     }

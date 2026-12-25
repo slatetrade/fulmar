@@ -955,9 +955,9 @@ fn partial_ping_ack_drain_decrements_pending_and_update_settings_clears_limits()
   srv.handle_bytes(&pbuf[..pn], |_| {}).expect("ping 1");
   srv.handle_bytes(&pbuf[..pn], |_| {}).expect("ping 2");
   // Drain exactly 1 PING ACK (17 bytes).
-  let tx_len = srv.poll_transmit().expect("ack 1").len();
-  assert_eq!(tx_len, FRAME_HEADER_LEN + 8);
-  srv.consume_transmit(tx_len).expect("consume ack 1");
+  let tx_len = srv.poll_transmit().expect("both").len();
+  assert_eq!(tx_len, 2 * (FRAME_HEADER_LEN + 8));
+  srv.consume_transmit(tx_len / 2).expect("consume ack 1");
   // Now 3rd PING fits because pending dropped from 2 -> 1!
   srv.handle_bytes(&pbuf[..pn], |_| {}).expect("ping 3 ok");
   assert!(!srv.is_closed());
@@ -2063,7 +2063,7 @@ fn reset_no_error_after_complete_response_keeps_the_body() {
 
 #[test]
 fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_heads() {
-  // PING ACK and WINDOW_UPDATE go right behind the locked front entry.
+  // PING ACK and WINDOW_UPDATE go right behind the frame that has gone in part.
   // RST_STREAM passes the HEADERS of other streams, and stays behind its own.
   let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 16_384);
   let open = client.send_request(&POST_REQ, false).expect("open");
@@ -2071,11 +2071,12 @@ fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_heads() {
   pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("open");
   let _ = drain_tx(&mut client, usize::MAX);
 
-  // Five heads wait, and the transport has been offered the first.
+  // Five heads wait, and the transport has taken an octet of the first.
   let queued: Vec<StreamId> = (0..5)
     .map(|_| client.send_request(&POST_REQ, false).expect("head"))
     .collect();
-  assert!(client.poll_transmit().is_some());
+  let mut wire = client.poll_transmit().expect("five heads").bytes()[..1].to_vec();
+  client.consume_transmit(1).expect("one octet");
 
   let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
   let n = encode_ping(b"URGENT01", false, &mut ping).expect("ping");
@@ -2086,7 +2087,8 @@ fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_heads() {
     .reset_stream(queued[2], H2Error::Cancel)
     .expect("queued");
 
-  let frames = frame_headers(&drain_tx(&mut client, usize::MAX));
+  wire.extend_from_slice(&drain_tx(&mut client, usize::MAX));
+  let frames = frame_headers(&wire);
   let order: Vec<(FrameType, StreamId)> = frames
     .iter()
     .map(|h| (h.frame_type(), h.stream_id()))
@@ -2260,10 +2262,9 @@ fn encoder_table_size_is_independent_of_the_header_table_size() {
 }
 
 #[test]
-fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchange() {
-  // Large split frames, CONTINUATION blocks, and outbound HPACK
-  // encoding grow heap buffers during processing and shrink them back to <= 4 KiB
-  // once idle.
+fn heap_buffers_shrink_to_4kib_after_large_exchange() {
+  // Large split frames, CONTINUATION blocks, and the send queue grow heap buffers
+  // during processing and shrink them back to <= 4 KiB once idle.
   let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
   let big_hdr = vec![b'h'; 20_000];
   let fields = [
@@ -2274,11 +2275,7 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
     HeaderField::new(b"x-big-hdr", &big_hdr),
   ];
   let sid = client.send_request(&fields, false).expect("send big");
-  assert!(
-    client.heap_tx_scratch_capacity() <= crate::block::MOST_IDLE,
-    "tx scratch stayed pinned at {}",
-    client.heap_tx_scratch_capacity()
-  );
+  assert!(client.heap_tx_capacity() > 10_000);
 
   // Feed across 512-byte reads so both rx_payload (split frames) and
   // continuation (HEADERS + CONTINUATION) grow past 4 KiB. Both shrink back at
@@ -2286,6 +2283,11 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
   let mut cap = Captured::default();
   pump(&mut client, &mut server, 4096, 512, &mut cap).expect("c->s big headers");
   assert_eq!(cap.headers.len(), 1);
+  let kept = client.heap_tx_capacity();
+  assert!(
+    kept <= crate::block::MOST_IDLE,
+    "the send queue kept {kept}"
+  );
   assert!(server.stream(sid).is_some());
   let kept = server.heap_rx_payload_capacity();
   assert!(
@@ -4450,7 +4452,8 @@ fn ask_for_every_frame<Ro: Role>(
 /// Queues octets of ours, no real frames, until `left` more find no room.
 fn fill_send_queue<Ro: Role>(conn: &mut Connection<Ro>, left: usize) {
   while conn.core.tx.ask_room(left).is_ok() {
-    conn.core.tx.queue_control_local(&[0; 1]).expect("filler");
+    let filler = conn.core.tx.queue(Kind::Own, StreamId::ZERO, &[0], &[]);
+    filler.expect("filler");
   }
 }
 
@@ -4538,6 +4541,7 @@ fn replies_find_room_behind_our_own_frames() {
   // What `Limits::with_max_outbound_octets` promises, to the octet.
   let most = 200 + 17 * REPLIES as usize + 64 * 13 + 17;
   assert_eq!(server.core.tx.queued_octets(), most);
+  assert_eq!(TxEngine::most_octets(&limits), most);
 }
 
 #[test]
