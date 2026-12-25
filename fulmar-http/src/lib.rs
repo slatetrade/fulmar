@@ -55,6 +55,9 @@ pub use fulmar_proto::{
   RetryClass, Scheme, SendError, StatusCode, Timeouts, TlsInfo, TlsVersion, Version, Wait,
   pool::{Lane, PoolLimits, PoolStats},
 };
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
 pub use options::ClientOptions;
 pub use server::{
   BodyWriter, Exchange, Responder, ServeOptions, ServerConnection, ServerOptions, UpgradeError,

@@ -32,8 +32,9 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
 - **Unified pull server and `serve`:** accept sockets with [`ServerConnection::accept`] (applying
   TCP options, optional TLS via `TlsServer`, and ALPN), pull [`Exchange`]s with
   [`ServerConnection::next_request`], drive `!Send` handlers in place with
-  [`ServerConnection::drive_with`], switch protocols to [`Upgraded`], or delegate accepting,
-  per-address/total limits, and graceful drain to [`serve`].
+  [`ServerConnection::drive_with`], switch protocols to [`Upgraded`] (or upgrade directly to a
+  `WebSocket` via `Responder::into_websocket` behind the `websocket` feature), or delegate
+  accepting, per-address/total limits, and graceful drain to [`serve`].
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
 
@@ -117,6 +118,62 @@ let still_open = fulmar_http::serve::<agnostic_net::tokio::Net, _, _, _>(
 # fn main() {
 #   #[cfg(feature = "tokio")]
 #   let _ = run_serve;
+# }
+```
+
+## HTTP and WebSocket on One Port
+
+With the `websocket` feature enabled, a handler inspects a request as usual, checks its `Origin`
+(or credentials), and either upgrades it in place with `Responder::into_websocket` or answers with
+an ordinary HTTP status:
+
+```rust,no_run
+# #[cfg(all(feature = "tokio", feature = "websocket"))]
+# async fn run_one_port(
+#   listener: agnostic_net::tokio::TcpListener,
+#   options: fulmar_http::tokio::ServeOptions,
+#   stop: std::future::Pending<()>,
+# ) -> usize {
+use fulmar_http::{AcceptOptions, Response, StatusCode};
+
+fulmar_http::serve::<agnostic_net::tokio::Net, _, _, _>(
+  listener,
+  options,
+  |exchange| async move {
+    let (request, responder) = exchange.into_parts();
+    if request.head().path() == "/ws" {
+      if request.head().fields().get("origin") != Some(b"https://example.com".as_slice()) {
+        let _ = responder.respond(Response::new(StatusCode::FORBIDDEN)).await;
+        return;
+      }
+      let mut ws = match responder.into_websocket(AcceptOptions::new()).await {
+        Ok(ws) => ws,
+        Err(err) => {
+          let answer = err.suggested_response();
+          if let Some(responder) = err.into_responder() {
+            let _ = responder.respond(answer).await;
+          }
+          return;
+        }
+      };
+      while let Some(Ok(message)) = ws.next().await {
+        if ws.send(message).await.is_err() {
+          break;
+        }
+      }
+      return;
+    }
+    let _ = responder
+      .respond(Response::new(StatusCode::OK).with_body("hello"))
+      .await;
+  },
+  stop,
+)
+.await
+# }
+# fn main() {
+#   #[cfg(all(feature = "tokio", feature = "websocket"))]
+#   let _ = run_one_port;
 # }
 ```
 

@@ -83,7 +83,14 @@ http = ["dep:fulmar-http", "trace", "std"]
 h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
 h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
 h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
-reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
+reactor = [
+  "dep:fulmar-reactor",
+  "websocket",
+  "trace",
+  "std",
+  "fulmar-h1?/websocket",
+  "fulmar-http?/websocket",
+]
 tokio = [
   "reactor",
   "fulmar-reactor/tokio",
