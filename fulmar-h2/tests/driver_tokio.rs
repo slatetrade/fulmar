@@ -1,0 +1,2184 @@
+#![cfg(feature = "tokio")]
+
+//! Integration tests for the `fulmar-h2` client driver over `http-sim` and `hyper`.
+
+mod common;
+
+use fulmar_h2::{ClientConnection, KeepAlive, Options};
+use fulmar_net::{Change, NetStream, SharedConnection};
+use fulmar_proto::{
+  Body, Bytes, ConnectInfo, ErrorKind, Fields, Limit, Method, Phase, Request, RetryClass,
+  StatusCode, Timeouts, Version,
+  pool::{Lane, Shared},
+};
+use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use h2_proto::{H2Error, Limits as CoreLimits, StreamId};
+use http_semantics::priority::Priority;
+use http_sim::{
+  End, Plan, Side,
+  h2::{H2Server, PeerEvent, ScriptControl, raw_goaway},
+  link,
+};
+use std::{
+  collections::VecDeque,
+  future::{Future, poll_fn},
+  io,
+  pin::Pin,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
+use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
+
+type TokioNet = agnostic_net::tokio::Net;
+type TokioTcp = agnostic_net::tokio::TcpStream;
+
+// =========================================================================
+// Helper stream wrappers for fault injection, buffering, drop observation
+// =========================================================================
+
+struct DropFlagEnd {
+  inner: End,
+  dropped: Arc<AtomicBool>,
+}
+
+impl DropFlagEnd {
+  fn new(inner: End) -> (Self, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    (
+      Self {
+        inner,
+        dropped: Arc::clone(&dropped),
+      },
+      dropped,
+    )
+  }
+}
+
+impl Drop for DropFlagEnd {
+  fn drop(&mut self) {
+    self.dropped.store(true, Ordering::SeqCst);
+  }
+}
+
+impl AsyncRead for DropFlagEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for DropFlagEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_write(cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+/// Boxed stream that hands half of one targeted `poll_write` to the peer and returns `Err`.
+struct HalfFailEnd {
+  inner: End,
+  arm_fail: Arc<AtomicBool>,
+  fail_without_sending: bool,
+  failed: bool,
+}
+
+impl HalfFailEnd {
+  fn new(inner: End, arm_fail: Arc<AtomicBool>, fail_without_sending: bool) -> Self {
+    Self {
+      inner,
+      arm_fail,
+      fail_without_sending,
+      failed: false,
+    }
+  }
+}
+
+impl AsyncRead for HalfFailEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for HalfFailEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    if self.failed {
+      return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+    }
+    if self.arm_fail.load(Ordering::SeqCst) {
+      self.failed = true;
+      if !self.fail_without_sending {
+        let half = (buf.len() / 2).max(1);
+        let _ = Pin::new(&mut self.inner).poll_write(cx, &buf[..half]);
+      }
+      return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+    }
+    Pin::new(&mut self.inner).poll_write(cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+/// Boxed stream that buffers all writes in `poll_write` and only forwards them on `poll_flush`,
+/// returning `Poll::Pending` for the first `pending_flushes` flush calls after each write.
+struct BufferedFlushEnd {
+  inner: End,
+  pending_out: VecDeque<u8>,
+  pending_flushes_left: usize,
+  per_write_pending: usize,
+  sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl BufferedFlushEnd {
+  fn new(inner: End, per_write_pending: usize) -> Self {
+    Self {
+      inner,
+      pending_out: VecDeque::new(),
+      pending_flushes_left: 0,
+      per_write_pending,
+      sleep: None,
+    }
+  }
+}
+
+impl AsyncRead for BufferedFlushEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for BufferedFlushEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    self.pending_out.extend(buf.iter().copied());
+    self.pending_flushes_left = self.per_write_pending;
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    if self.pending_flushes_left > 0 {
+      if let Some(sleep) = self.sleep.as_mut() {
+        if sleep.as_mut().poll(cx).is_pending() {
+          return Poll::Pending;
+        }
+        self.sleep = None;
+        self.pending_flushes_left -= 1;
+        if self.pending_flushes_left > 0 {
+          let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_millis(5)));
+          let _ = s.as_mut().poll(cx);
+          self.sleep = Some(s);
+          return Poll::Pending;
+        }
+      } else {
+        let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_millis(5)));
+        let _ = s.as_mut().poll(cx);
+        self.sleep = Some(s);
+        return Poll::Pending;
+      }
+    }
+
+    while !self.pending_out.is_empty() {
+      let (front, _) = self.pending_out.as_slices();
+      match Pin::new(&mut self.inner).poll_write(cx, front) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Ok(0)) => {
+          return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        Poll::Ready(Ok(n)) => {
+          self.pending_out.drain(..n);
+        }
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+      }
+    }
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    if self.as_mut().poll_flush(cx).is_pending() {
+      return Poll::Pending;
+    }
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+/// Boxed stream that writes 1..=1000 seeded bytes per `poll_write` with periodic `Pending` pauses.
+struct TrickleWriteEnd {
+  inner: End,
+  rng: u64,
+  sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl TrickleWriteEnd {
+  fn new(inner: End, seed: u64) -> Self {
+    Self {
+      inner,
+      rng: seed ^ 0x9E37_79B9_7F4A_7C15,
+      sleep: None,
+    }
+  }
+
+  fn next_u64(&mut self) -> u64 {
+    self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+}
+
+impl AsyncRead for TrickleWriteEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for TrickleWriteEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    if let Some(sleep) = self.sleep.as_mut() {
+      if sleep.as_mut().poll(cx).is_pending() {
+        return Poll::Pending;
+      }
+      self.sleep = None;
+    } else if (self.next_u64() & 7) == 0 {
+      let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_millis(1)));
+      let _ = s.as_mut().poll(cx);
+      self.sleep = Some(s);
+      return Poll::Pending;
+    }
+    let cap = 1 + (self.next_u64() as usize % 1_000);
+    let take = buf.len().min(cap);
+    Pin::new(&mut self.inner).poll_write(cx, &buf[..take])
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+/// Boxed stream that allows normal writes until `arm` is set, then forwards `allow_bytes`
+/// of the next write and stalls all further writes for `stall_duration`.
+struct StallOnNextWriteEnd {
+  inner: End,
+  arm: Arc<AtomicBool>,
+  allow_bytes: usize,
+  stall_duration: Duration,
+  stall_until: Option<TokioInstant>,
+  stall_done: bool,
+  sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl StallOnNextWriteEnd {
+  fn new(inner: End, arm: Arc<AtomicBool>, allow_bytes: usize, stall_duration: Duration) -> Self {
+    Self {
+      inner,
+      arm,
+      allow_bytes,
+      stall_duration,
+      stall_until: None,
+      stall_done: false,
+      sleep: None,
+    }
+  }
+}
+
+impl AsyncRead for StallOnNextWriteEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for StallOnNextWriteEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    if !self.stall_done && self.arm.load(Ordering::SeqCst) {
+      if self.allow_bytes > 0 {
+        let take = buf.len().min(self.allow_bytes);
+        let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..take]);
+        if let Poll::Ready(Ok(n)) = res {
+          self.allow_bytes = self.allow_bytes.saturating_sub(n);
+        }
+        return res;
+      }
+      let now = TokioInstant::now();
+      let end = *self
+        .stall_until
+        .get_or_insert_with(|| now + self.stall_duration);
+      if now < end {
+        if let Some(sleep) = self.sleep.as_mut() {
+          if sleep.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+          }
+        } else {
+          let mut s = Box::pin(sleep_until(end));
+          if s.as_mut().poll(cx).is_pending() {
+            self.sleep = Some(s);
+            return Poll::Pending;
+          }
+        }
+      }
+      self.stall_done = true;
+      self.sleep = None;
+    }
+    Pin::new(&mut self.inner).poll_write(cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+fn step_h2_server(
+  server: &mut H2Server,
+  mut on_ev: impl FnMut(&mut H2Server, PeerEvent) -> ScriptControl,
+) {
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut fut = std::pin::pin!(server.run_script(&mut on_ev));
+  let _ = fut.as_mut().poll(&mut cx);
+}
+
+// =========================================================================
+// 1. a_thousand_requests (over http-sim with cuts and delays)
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_requests() {
+  let (c_end, s_end) = link(
+    42,
+    Plan::new()
+      .with_cuts()
+      .with_delays(Duration::from_millis(1)..Duration::from_millis(5))
+      .with_buffer(128 * 1024),
+  );
+  let limits = CoreLimits::for_server()
+    .with_max_concurrent_streams(200)
+    .with_connection_window_size(8 * 1024 * 1024)
+    .unwrap()
+    .with_initial_window_size(2 * 1024 * 1024)
+    .unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, limits);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let st = peer.stream(sid).unwrap().clone();
+          let method = st.method().unwrap_or("GET").to_owned();
+          let path = st.path().unwrap_or("/").to_owned();
+          let want_tr = st.header("x-want-trailers").is_some();
+          let seed: usize = st
+            .header("x-seed")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+          if method == "HEAD" {
+            let len = path.strip_prefix("/head/").unwrap_or("0");
+            peer
+              .send_response(sid, 200, &[("content-length", len)], Vec::new(), None)
+              .unwrap();
+          } else if method == "GET" {
+            let len: usize = path
+              .strip_prefix("/get/")
+              .and_then(|s| s.parse().ok())
+              .unwrap_or(0);
+            let body = common::pattern(seed, len);
+            let trailers =
+              want_tr.then(|| vec![("x-resp-tr".to_owned(), format!("get-{seed}-{len}"))]);
+            peer.send_response(sid, 200, &[], body, trailers).unwrap();
+          } else {
+            let req_tr = st
+              .trailer("x-req-tr")
+              .and_then(|v| std::str::from_utf8(v).ok())
+              .map(ToOwned::to_owned);
+            let trailers = if want_tr || req_tr.is_some() {
+              Some(vec![(
+                "x-resp-tr".to_owned(),
+                req_tr.unwrap_or_else(|| "echo".to_owned()),
+              )])
+            } else {
+              None
+            };
+            peer
+              .send_response(sid, 200, &[], st.data, trailers)
+              .unwrap();
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  common::drive_thousand_workload(&conn, "http://sim.test").await;
+
+  conn.shutdown();
+  drop(conn);
+  let drv_res = driver_task.await.unwrap();
+  assert!(drv_res.is_ok(), "driver failed: {drv_res:?}");
+  let report = server_task.await.unwrap();
+  assert_eq!(report.open_streams, 0);
+}
+
+// =========================================================================
+// 2. a_drop_at_every_pending
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_at_every_pending() {
+  let (c_end, s_end) = link(2, Plan::new());
+  let trace = c_end.trace();
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // (a) Dropped before first poll: nothing sent.
+  let sent_before = trace.sent().len();
+  {
+    let _fut = conn.send_request(Request::get("http://sim.test/never-polled").unwrap());
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  assert_eq!(trace.sent().len(), sent_before);
+
+  // (b) Dropped after first poll (still in inbox before owner runs): nothing goes out!
+  {
+    let mut fut =
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/in-inbox").unwrap()));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(
+    trace.sent().len(),
+    sent_before,
+    "cancelled request still in inbox must send zero octets"
+  );
+  assert!(server.streams().is_empty());
+
+  // (c) Fill the single server stream with `blocker`, then drop a queued request in engine queue:
+  // nothing goes out for the queued request!
+  let mut blocker =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/blocker").unwrap()));
+  assert!(blocker.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+  let sent_with_blocker = trace.sent().len();
+
+  {
+    let mut queued =
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/queued").unwrap()));
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert_eq!(conn.queued(), 1);
+    // Drop while queued in engine.
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(
+    trace.sent().len(),
+    sent_with_blocker,
+    "dropping a request in the engine queue must send zero octets"
+  );
+  assert_eq!(conn.queued(), 0);
+
+  // (d) Drop `blocker` while waiting for response head -> server sees RST_STREAM(CANCEL).
+  drop(blocker);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let s1 = StreamId::new(1).unwrap();
+  assert_eq!(server.stream(s1).unwrap().reset_code, Some(H2Error::Cancel));
+
+  // (e) Drop a request AFTER response HEADERS + partial DATA have arrived -> RST_STREAM(CANCEL).
+  {
+    let mut mid = std::pin::pin!(conn.send_request(Request::get("http://sim.test/mid").unwrap()));
+    assert!(mid.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer.send_response_head(sid, 200, &[], false).unwrap();
+        peer.push_data(sid, b"part1".to_vec(), false);
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert!(mid.as_mut().poll(&mut cx).is_pending());
+    // Drop mid-body.
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let s3 = StreamId::new(3).unwrap();
+  assert_eq!(server.stream(s3).unwrap().reset_code, Some(H2Error::Cancel));
+
+  // (f) Follow-up request succeeds on the same connection and every server slot is free at the end.
+  let mut after = std::pin::pin!(conn.send_request(Request::get("http://sim.test/ok").unwrap()));
+  assert!(after.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::StreamEnded(sid) = ev {
+      peer
+        .send_response(sid, 200, &[], b"alive".to_vec(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  let Poll::Ready(Ok(resp)) = after.as_mut().poll(&mut cx) else {
+    panic!("follow-up request must succeed");
+  };
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"alive");
+  assert_eq!(server.open_stream_count(), 0);
+}
+
+// =========================================================================
+// 3. a_call_that_fails_half_way
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_fails_half_way() {
+  let (c_end, s_end) = link(3, Plan::new());
+  let arm = Arc::new(AtomicBool::new(false));
+  let half = HalfFailEnd::new(c_end, Arc::clone(&arm), false);
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+  let stream = NetStream::<TokioTcp>::boxed(half, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Handshake succeeds before arming the failure.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Arm half-way failure on the next write carrying R1 & R2 (while R3 waits for a stream slot).
+  arm.store(true, Ordering::SeqCst);
+  let mut r1 = std::pin::pin!(
+    conn.send_request(
+      Request::post("http://sim.test/1")
+        .unwrap()
+        .with_body("payload-one")
+    )
+  );
+  let mut r2 = std::pin::pin!(
+    conn.send_request(
+      Request::post("http://sim.test/2")
+        .unwrap()
+        .with_body("payload-two")
+    )
+  );
+  let mut r3 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/3").unwrap()));
+  assert!(r1.as_mut().poll(&mut cx).is_pending());
+  assert!(r2.as_mut().poll(&mut cx).is_pending());
+  assert!(r3.as_mut().poll(&mut cx).is_pending());
+
+  let drv_res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+  assert!(drv_res.is_err());
+
+  let Poll::Ready(Err(e1)) = r1.as_mut().poll(&mut cx) else {
+    panic!("r1 must fail");
+  };
+  let Poll::Ready(Err(e2)) = r2.as_mut().poll(&mut cx) else {
+    panic!("r2 must fail");
+  };
+  let Poll::Ready(Err(e3)) = r3.as_mut().poll(&mut cx) else {
+    panic!("r3 must fail");
+  };
+
+  assert_eq!(e1.error().retry_class(), RetryClass::Unknown);
+  assert_eq!(e2.error().retry_class(), RetryClass::Unknown);
+  let (err3, back3) = e3.into_parts();
+  assert_eq!(err3.retry_class(), RetryClass::Unprocessed);
+  assert!(back3.is_some());
+}
+
+// =========================================================================
+// 4. a_stream_that_was_used_before
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_was_used_before() {
+  // Part A: 100 proxy-prelude octets went through NetStream before ClientConnection::new,
+  // then run the exact `a_call_that_fails_half_way` scenario.
+  {
+    let (c_end, mut s_end) = link(4, Plan::new());
+    let arm = Arc::new(AtomicBool::new(false));
+    let half = HalfFailEnd::new(c_end, Arc::clone(&arm), false);
+    let mut stream = NetStream::<TokioTcp>::boxed(half, ConnectInfo::new(None));
+
+    // Send 100 bytes through the NetStream as through a proxy before handing it to HTTP/2.
+    stream.write_all(&[b'P'; 100]).await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(stream.progress().taken(), 100);
+    assert_eq!(stream.progress().exposed(), 100);
+    assert_eq!(stream.progress().wire(), 100);
+
+    // Drain the 100 proxy bytes on the peer end before handing it to H2Server.
+    let mut prelude = [0u8; 100];
+    futures_util::AsyncReadExt::read_exact(&mut s_end, &mut prelude)
+      .await
+      .unwrap();
+    assert_eq!(&prelude[..], &[b'P'; 100]);
+
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    arm.store(true, Ordering::SeqCst);
+    let mut r1 = std::pin::pin!(
+      conn.send_request(Request::post("http://sim.test/1").unwrap().with_body("aaa"))
+    );
+    let mut r2 = std::pin::pin!(
+      conn.send_request(Request::post("http://sim.test/2").unwrap().with_body("bbb"))
+    );
+    let mut r3 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/3").unwrap()));
+    assert!(r1.as_mut().poll(&mut cx).is_pending());
+    assert!(r2.as_mut().poll(&mut cx).is_pending());
+    assert!(r3.as_mut().poll(&mut cx).is_pending());
+
+    let _ = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+    let Poll::Ready(Err(e1)) = r1.as_mut().poll(&mut cx) else {
+      panic!("r1");
+    };
+    let Poll::Ready(Err(e2)) = r2.as_mut().poll(&mut cx) else {
+      panic!("r2");
+    };
+    let Poll::Ready(Err(e3)) = r3.as_mut().poll(&mut cx) else {
+      panic!("r3");
+    };
+
+    assert_eq!(e1.error().retry_class(), RetryClass::Unknown);
+    assert_eq!(e2.error().retry_class(), RetryClass::Unknown);
+    assert_eq!(e3.error().retry_class(), RetryClass::Unprocessed);
+    assert!(e3.into_parts().1.is_some());
+  }
+
+  // Part B: 200 prior bytes on NetStream; request encoded into outbound batch (< 200 bytes)
+  // fails on peer EOF BEFORE any write of the request occurs -> must still be Unprocessed
+  // (catches forgetting to subtract `base.taken()` from `exposed`).
+  {
+    let (c_end, mut s_end) = link(40, Plan::new());
+    let mut stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    stream.write_all(&[b'X'; 200]).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut prelude = [0u8; 200];
+    futures_util::AsyncReadExt::read_exact(&mut s_end, &mut prelude)
+      .await
+      .unwrap();
+
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Push request, then close peer BEFORE driver ever writes anything.
+    let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/small").unwrap()));
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    s_end.close().await.unwrap();
+    drop(s_end);
+
+    let _ = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+    let Poll::Ready(Err(se)) = req.as_mut().poll(&mut cx) else {
+      panic!("req must fail");
+    };
+    let (err, back) = se.into_parts();
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert!(back.is_some());
+  }
+}
+
+// =========================================================================
+// 5. nothing_goes_out_after_the_verdict
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn nothing_goes_out_after_the_verdict() {
+  // (a) `write` timeout expires in the very poll where the link stall ends.
+  {
+    let (c_end, s_end) = link(51, Plan::new());
+    let trace = c_end.trace();
+    let arm = Arc::new(AtomicBool::new(false));
+    let stalled = StallOnNextWriteEnd::new(c_end, Arc::clone(&arm), 16, Duration::from_millis(500));
+    let opts = Options::client()
+      .with_timeouts(Timeouts::client().with_write(Some(Duration::from_millis(500))));
+    let stream = NetStream::<TokioTcp>::boxed(stalled, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake cleanly before arming the stall.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let hs_len = trace.sent().len();
+
+    // Arm stall 16 bytes into the request header block, stalling for 500 ms.
+    arm.store(true, Ordering::SeqCst);
+    let mut req1 = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/stalled")
+          .unwrap()
+          .with_field("x-pad", "a".repeat(200))
+          .unwrap()
+          .with_body(vec![b'b'; 4096])
+      )
+    );
+    assert!(req1.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    let sent_at_stall = trace.sent().len();
+    assert_eq!(sent_at_stall, hs_len + 16);
+
+    // Advance exactly 500 ms: BOTH the stall AND the write timeout expire in this very poll!
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let drv_res = Pin::new(&mut driver).poll(&mut cx);
+    assert!(
+      matches!(drv_res, Poll::Ready(Err(ref e)) if e.kind() == ErrorKind::Timeout(Phase::Write)),
+      "expected Timeout(Write), got {drv_res:?}"
+    );
+    // Not a single octet may leave after the verdict!
+    assert_eq!(
+      trace.sent().len(),
+      sent_at_stall,
+      "octets left after write timeout verdict!"
+    );
+
+    let Poll::Ready(Err(se)) = req1.as_mut().poll(&mut cx) else {
+      panic!("req1 must fail");
+    };
+    assert_eq!(se.error().kind(), ErrorKind::Timeout(Phase::Write));
+    assert_eq!(se.error().retry_class(), RetryClass::Unprocessed);
+    assert!(se.into_parts().1.is_some());
+  }
+
+  // (b) `keepalive` timeout expires in the very poll where the link stall ends.
+  {
+    let (c_end, s_end) = link(52, Plan::new());
+    let trace = c_end.trace();
+    let arm = Arc::new(AtomicBool::new(false));
+    // Keepalive timeout is 300 ms starting at t = 200 ms, so stall duration = 300 ms
+    // means BOTH expire at t = 500 ms in the very same poll!
+    let stalled = StallOnNextWriteEnd::new(c_end, Arc::clone(&arm), 16, Duration::from_millis(300));
+    let opts = Options::client()
+      .with_keep_alive(Some(
+        KeepAlive::new(Duration::from_millis(200))
+          .with_timeout(Duration::from_millis(300))
+          .with_while_idle(true),
+      ))
+      .with_timeouts(Timeouts::client().with_write(Some(Duration::from_secs(30))));
+    let stream = NetStream::<TokioTcp>::boxed(stalled, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let hs_len = trace.sent().len();
+
+    // At t = 200 ms, arm stall and queue a request as keepalive sends its PING.
+    tokio::time::advance(Duration::from_millis(200)).await;
+    arm.store(true, Ordering::SeqCst);
+    let mut req = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/ka-stall")
+          .unwrap()
+          .with_field("x-pad", "z".repeat(200))
+          .unwrap()
+          .with_body("body")
+      )
+    );
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    let sent_at_stall = trace.sent().len();
+    assert_eq!(sent_at_stall, hs_len + 16);
+
+    // Advance 300 ms -> keepalive timeout fires at t = 500 ms in the same poll the stall ends!
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let drv_res = Pin::new(&mut driver).poll(&mut cx);
+    assert!(
+      matches!(drv_res, Poll::Ready(Err(ref e)) if e.kind() == ErrorKind::Timeout(Phase::KeepAlive)),
+      "expected Timeout(KeepAlive), got {drv_res:?}"
+    );
+    assert_eq!(
+      trace.sent().len(),
+      sent_at_stall,
+      "octets left after keepalive timeout verdict!"
+    );
+
+    let Poll::Ready(Err(se)) = req.as_mut().poll(&mut cx) else {
+      panic!("req must fail");
+    };
+    assert_eq!(se.error().kind(), ErrorKind::Timeout(Phase::KeepAlive));
+    assert_eq!(se.error().retry_class(), RetryClass::Unprocessed);
+    assert!(se.into_parts().1.is_some());
+  }
+
+  // (c) Dropped driver mid-batch: nothing more goes out after drop.
+  {
+    let (c_end, s_end) = link(53, Plan::new());
+    let trace = c_end.trace();
+    let arm = Arc::new(AtomicBool::new(false));
+    let stalled = StallOnNextWriteEnd::new(c_end, Arc::clone(&arm), 16, Duration::from_millis(500));
+    let stream = NetStream::<TokioTcp>::boxed(stalled, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    let hs_len = trace.sent().len();
+
+    arm.store(true, Ordering::SeqCst);
+    let mut req = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/drop-stall")
+          .unwrap()
+          .with_field("x-pad", "d".repeat(200))
+          .unwrap()
+          .with_body("body")
+      )
+    );
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    let sent_before_drop = trace.sent().len();
+    assert_eq!(sent_before_drop, hs_len + 16);
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    drop(driver);
+    assert_eq!(trace.sent().len(), sent_before_drop);
+    let Poll::Ready(Err(se)) = req.as_mut().poll(&mut cx) else {
+      panic!("req must fail on drop");
+    };
+    assert_eq!(se.error().retry_class(), RetryClass::Unprocessed);
+  }
+}
+
+// =========================================================================
+// 6. nobody_hears_before_the_stream_is_gone
+// =========================================================================
+
+#[tokio::test]
+async fn nobody_hears_before_the_stream_is_gone() {
+  for mode in ["eof", "reset", "write_timeout", "keepalive_timeout", "drop"] {
+    let plan = match mode {
+      "write_timeout" => Plan::new().with_stall(Side::Left, 150, Duration::from_secs(10)),
+      _ => Plan::new(),
+    };
+    let (c_end, s_end) = link(60, plan);
+    let (flagged, dropped) = DropFlagEnd::new(c_end);
+
+    let mut opts = Options::client();
+    if mode == "write_timeout" {
+      opts = opts.with_timeouts(Timeouts::client().with_write(Some(Duration::from_millis(40))));
+    } else if mode == "keepalive_timeout" {
+      opts = opts.with_keep_alive(Some(
+        KeepAlive::new(Duration::from_millis(20))
+          .with_timeout(Duration::from_millis(30))
+          .with_while_idle(true),
+      ));
+    }
+
+    let stream = NetStream::<TokioTcp>::boxed(flagged, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+
+    // Complete handshake first.
+    {
+      let mut cx = Context::from_waker(Waker::noop());
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    }
+
+    // Spawn 4 callers on dedicated OS threads of their own!
+    let mut threads = Vec::new();
+    let ready_count = Arc::new(AtomicUsize::new(0));
+    for i in 0..4usize {
+      let c = conn.clone();
+      let flag = Arc::clone(&dropped);
+      let ready = Arc::clone(&ready_count);
+      let m = mode;
+      threads.push(std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+          .enable_all()
+          .build()
+          .unwrap();
+        rt.block_on(async move {
+          let req = Request::post(&format!("http://sim.test/t/{i}"))
+            .unwrap()
+            .with_field("x-pad", "v".repeat(200))
+            .unwrap()
+            .with_body("payload");
+          let mut fut = std::pin::pin!(c.send_request(req));
+          // First poll pushes into inbox, then signal ready.
+          let first = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+          ready.fetch_add(1, Ordering::SeqCst);
+          let res = match first {
+            Poll::Ready(r) => r,
+            Poll::Pending => fut.await,
+          };
+          assert!(res.is_err(), "{m}: caller {i} must fail");
+          assert!(
+            flag.load(Ordering::SeqCst),
+            "{m}: caller {i} heard failure BEFORE stream Drop ran!"
+          );
+        });
+      }));
+    }
+
+    while ready_count.load(Ordering::SeqCst) < 4 {
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    match mode {
+      "eof" => {
+        let drv = tokio::spawn(driver);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+        let _ = server.close().await;
+        drop(server);
+        let _ = drv.await.unwrap();
+      }
+      "reset" => {
+        let drv = tokio::spawn(driver);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Leave client bytes unread in flight so dropping `server` triggers TCP reset.
+        server.set_stop_reading(true);
+        drop(server);
+        let _ = drv.await.unwrap();
+      }
+      "write_timeout" | "keepalive_timeout" => {
+        let drv = tokio::spawn(driver);
+        let _ = drv.await.unwrap();
+        drop(server);
+      }
+      "drop" => {
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        drop(driver);
+        drop(server);
+      }
+      _ => {}
+    }
+
+    for t in threads {
+      t.join().expect("caller thread panicked");
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+  }
+}
+
+// =========================================================================
+// 8. a_stream_that_keeps_what_it_is_given
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_keeps_what_it_is_given() {
+  let (c_end, s_end) = link(8, Plan::new());
+  let buffered = BufferedFlushEnd::new(c_end, 2);
+  let stream = NetStream::<TokioTcp>::boxed(buffered, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let data = peer.stream(sid).unwrap().data.clone();
+          peer.send_response(sid, 200, &[], data, None).unwrap();
+          return ScriptControl::FlushAndClose;
+        }
+        ScriptControl::Continue
+      })
+      .await;
+  });
+
+  let driver_task = tokio::spawn(driver);
+  let resp = tokio::time::timeout(
+    Duration::from_secs(5),
+    conn.send_request(
+      Request::post("http://sim.test/flush")
+        .unwrap()
+        .with_body("must-flush-after-two-pendings"),
+    ),
+  )
+  .await
+  .expect("must not stall waiting for flush")
+  .expect("request must succeed");
+
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    resp.into_body().collect(128).await.unwrap(),
+    b"must-flush-after-two-pendings"
+  );
+  let _ = driver_task.await.unwrap();
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 9. it_reads_before_it_looks_at_the_clock
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn it_reads_before_it_looks_at_the_clock() {
+  // (a) `response_head` = 500 ms, answer arrives at 50 ms, owner polled at 600 ms -> answer arrives!
+  {
+    let (c_end, s_end) = link(91, Plan::new());
+    let opts = Options::client()
+      .with_timeouts(Timeouts::client().with_response_head(Some(Duration::from_millis(500))));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Handshake.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Send request at t = 0.
+    let mut fut = std::pin::pin!(conn.send_request(Request::get("http://sim.test/fast").unwrap()));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+    // At t = 50 ms, server receives request and writes answer into the link.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer
+          .send_response(sid, 200, &[], b"on-time".to_vec(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+
+    // Do NOT poll owner until t = 600 ms (past the 500 ms response_head timeout!).
+    tokio::time::advance(Duration::from_millis(550)).await;
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+    let Poll::Ready(Ok(resp)) = fut.as_mut().poll(&mut cx) else {
+      panic!("answer sitting in socket must win over expired response_head clock");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"on-time");
+  }
+
+  // (b) Keepalive: PING sent at t = 200 ms, timeout 300 ms (due at 500 ms), PING ACK arrives at 250 ms,
+  // owner not polled until t = 600 ms -> connection stays alive!
+  {
+    let (c_end, s_end) = link(92, Plan::new());
+    let opts = Options::client().with_keep_alive(Some(
+      KeepAlive::new(Duration::from_millis(200))
+        .with_timeout(Duration::from_millis(300))
+        .with_while_idle(true),
+    ));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Handshake at t = 0.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    // At t = 200 ms, client sends keepalive PING.
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+    // At t = 250 ms, server receives PING and automatically queues & sends PING ACK.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert!(!server.pings().is_empty());
+
+    // Do NOT poll owner until t = 600 ms (past the t = 500 ms keepalive timeout!).
+    tokio::time::advance(Duration::from_millis(350)).await;
+    assert!(
+      Pin::new(&mut driver).poll(&mut cx).is_pending(),
+      "PING ACK sitting in socket must prevent keepalive timeout"
+    );
+    assert!(conn.is_open());
+
+    // Follow-up exchange proves the connection is healthy.
+    let mut fut = std::pin::pin!(conn.send_request(Request::get("http://sim.test/alive").unwrap()));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        peer
+          .send_response(sid, 200, &[], b"ok".to_vec(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    let Poll::Ready(Ok(resp)) = fut.as_mut().poll(&mut cx) else {
+      panic!("connection must remain usable after keepalive read-before-clock");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+  }
+}
+
+// =========================================================================
+// 10. a_request_whose_time_ran_out_in_the_inbox
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_time_ran_out_in_the_inbox() {
+  let (c_end, s_end) = link(10, Plan::new());
+  let trace = c_end.trace();
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Handshake first so we know exact baseline bytes sent.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let sent_before = trace.sent().len();
+
+  // Push request with total_timeout = 200 ms at t = 0.
+  let req = Request::post("http://sim.test/expired")
+    .unwrap()
+    .with_total_timeout(Duration::from_millis(200))
+    .with_body("never-sent");
+  let mut fut = std::pin::pin!(conn.send_request(req));
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+  // Poll owner only after 250 ms.
+  tokio::time::advance(Duration::from_millis(250)).await;
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let Poll::Ready(Err(se)) = fut.as_mut().poll(&mut cx) else {
+    panic!("expired inbox request must fail");
+  };
+  let (err, back) = se.into_parts();
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  assert!(back.is_some());
+  assert_eq!(
+    trace.sent().len(),
+    sent_before,
+    "peer must see zero octets of a request that timed out in the inbox"
+  );
+  assert!(server.streams().is_empty());
+}
+
+// =========================================================================
+// 11. an_answer_behind_a_failed_write
+// =========================================================================
+
+async fn run_413_case(
+  with_front_answers: bool,
+  close_at: Option<u64>,
+) -> (u64, StatusCode, Vec<Vec<u8>>) {
+  let mut plan = Plan::new().with_buffer(512 * 1024);
+  if let Some(at) = close_at {
+    plan = plan.with_close(Side::Right, at);
+  }
+  let (c_end, s_end) = link(11, plan);
+  let limits = CoreLimits::for_server()
+    .with_max_concurrent_streams(100)
+    .with_connection_window_size(4 * 1024 * 1024)
+    .unwrap()
+    .with_initial_window_size(2 * 1024 * 1024)
+    .unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, limits);
+    server.set_max_tx_buf(512 * 1024);
+    let mut held_front: Vec<StreamId> = Vec::new();
+    let mut answered_413 = false;
+    server
+      .run_script(|peer, ev| {
+        match ev {
+          PeerEvent::StreamEnded(sid) => {
+            if let Some(st) = peer.stream(sid)
+              && st.path().is_some_and(|p| p.starts_with("/front/"))
+            {
+              held_front.push(sid);
+            }
+          }
+          PeerEvent::Data {
+            stream_id, total, ..
+          } => {
+            if !answered_413 && total >= 100_000 {
+              answered_413 = true;
+              // Put all 300 KB of other answers into tx_buf strictly IN FRONT of the 413 frame.
+              for (idx, fsid) in held_front.drain(..).enumerate() {
+                peer
+                  .send_response(fsid, 200, &[], common::pattern(idx + 1, 100 * 1024), None)
+                  .unwrap();
+              }
+              peer
+                .send_response(stream_id, 413, &[], Vec::new(), None)
+                .unwrap();
+              return ScriptControl::FlushAndClose;
+            }
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let mut front_tasks = Vec::new();
+  if with_front_answers {
+    for i in 0..3usize {
+      let c = conn.clone();
+      front_tasks.push(tokio::spawn(async move {
+        let resp = c
+          .send_request(Request::get(&format!("http://sim.test/front/{i}")).unwrap())
+          .await
+          .expect("front answer must arrive");
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect(256 * 1024).await.unwrap()
+      }));
+    }
+    for _ in 0..4 {
+      tokio::task::yield_now().await;
+    }
+  }
+
+  let upload = vec![b'U'; 1024 * 1024];
+  let resp = conn
+    .send_request(
+      Request::post("http://sim.test/upload")
+        .unwrap()
+        .with_body(upload),
+    )
+    .await
+    .expect("413 answer behind failed write must arrive");
+  let status = resp.status();
+
+  let mut front_bodies = Vec::new();
+  for h in front_tasks {
+    front_bodies.push(h.await.unwrap());
+  }
+
+  let _ = driver_task.await.unwrap();
+  let report = server_task.await.unwrap();
+  (report.total_tx as u64, status, front_bodies)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_behind_a_failed_write() {
+  // Subcase A: 413 alone, closed cleanly right behind the 413 frame via `Plan::with_close`.
+  let (close_at, status_a, _) = run_413_case(false, None).await;
+  assert_eq!(status_a, StatusCode::CONTENT_TOO_LARGE);
+  let (_, status_a2, _) = run_413_case(false, Some(close_at)).await;
+  assert_eq!(status_a2, StatusCode::CONTENT_TOO_LARGE);
+
+  // Subcase B: 300 KB of other answers in front of the 413, closed behind it via `Plan::with_close`.
+  let (close_at_b, status_b, bodies_b) = run_413_case(true, None).await;
+  assert_eq!(status_b, StatusCode::CONTENT_TOO_LARGE);
+  assert_eq!(bodies_b.len(), 3);
+  let (_, status_b2, bodies_b2) = run_413_case(true, Some(close_at_b)).await;
+  assert_eq!(status_b2, StatusCode::CONTENT_TOO_LARGE);
+  for (idx, body) in bodies_b2.iter().enumerate() {
+    assert_eq!(body, &common::pattern(idx + 1, 100 * 1024));
+  }
+}
+
+// =========================================================================
+// 12. a_socket_that_takes_little
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_takes_little() {
+  let (c_end, s_end) = link(12, Plan::new().with_buffer(64 * 1024));
+  let trickle = TrickleWriteEnd::new(c_end, 12_345);
+  let limits = CoreLimits::for_server()
+    .with_connection_window_size(2 * 1024 * 1024)
+    .unwrap()
+    .with_initial_window_size(2 * 1024 * 1024)
+    .unwrap();
+
+  let payload = common::pattern(99, 1024 * 1024);
+  let expected = payload.clone();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, limits);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let got = peer.stream(sid).unwrap().data.clone();
+          assert_eq!(got, expected);
+          peer
+            .send_response(sid, 200, &[], b"received-1mb".to_vec(), None)
+            .unwrap();
+          return ScriptControl::FlushAndClose;
+        }
+        ScriptControl::Continue
+      })
+      .await;
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(trickle, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let resp = conn
+    .send_request(
+      Request::post("http://sim.test/1mb")
+        .unwrap()
+        .with_body(payload),
+    )
+    .await
+    .expect("1 MB upload over trickle socket");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"received-1mb");
+  let _ = driver_task.await.unwrap();
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 13. a_driver_that_has_ended_and_is_kept
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_driver_that_has_ended_and_is_kept() {
+  let (c_end, s_end) = link(13, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Handshake.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // Close peer AND put a request in the inbox right as the driver ends.
+  let _ = server.close().await;
+  drop(server);
+  let mut in_inbox =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/at-end").unwrap()));
+  assert!(in_inbox.as_mut().poll(&mut cx).is_pending());
+
+  // Poll driver to Ready, and KEEP `driver` alive without dropping it!
+  let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+    .await
+    .expect_err("EOF with request open returns Closed");
+  assert_eq!(err.kind(), ErrorKind::Closed);
+
+  // Request that lay in the inbox at that moment fails immediately with its request.
+  let Poll::Ready(Err(se1)) = in_inbox.as_mut().poll(&mut cx) else {
+    panic!("request in inbox at end must resolve immediately");
+  };
+  let (e1, req1) = se1.into_parts();
+  assert_eq!(e1.kind(), ErrorKind::Closed);
+  assert_eq!(e1.retry_class(), RetryClass::Unprocessed);
+  assert!(req1.is_some());
+
+  // A new send_request while `driver` is still kept fails immediately on its first poll!
+  let mut after =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/after-end").unwrap()));
+  let Poll::Ready(Err(se2)) = after.as_mut().poll(&mut cx) else {
+    panic!("send_request on ended driver must fail immediately on first poll");
+  };
+  let (e2, req2) = se2.into_parts();
+  assert_eq!(e2.kind(), ErrorKind::Closed);
+  assert_eq!(e2.retry_class(), RetryClass::Unprocessed);
+  assert!(req2.is_some());
+
+  // Polling the kept driver once more returns Ready(Ok(())).
+  let second = Pin::new(&mut driver).poll(&mut cx);
+  assert!(matches!(second, Poll::Ready(Ok(()))));
+  drop(driver);
+}
+
+// =========================================================================
+// 14. what_the_pool_sees
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn what_the_pool_sees() {
+  // (a) GOAWAY with an open stream: NotOpen, then Ended ONLY after socket is closed; plus the 3 numbers.
+  {
+    let (c_end, s_end) = link(141, Plan::new());
+    let (flagged, dropped) = DropFlagEnd::new(c_end);
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+    let stream = NetStream::<TokioTcp>::boxed(flagged, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert_eq!(conn.version(), Version::H2);
+    assert!(conn.is_open());
+    assert!(conn.poll_change(&mut cx).is_pending());
+
+    // Handshake: server announces max_concurrent_streams = 2.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert_eq!(conn.free_streams(), 2);
+    assert_eq!(conn.queued(), 0);
+
+    // Open 2 streams + queue 1.
+    let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/1").unwrap()));
+    let mut r2 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/2").unwrap()));
+    let mut r3 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/3").unwrap()));
+    let _ = r1.as_mut().poll(&mut cx);
+    let _ = r2.as_mut().poll(&mut cx);
+    let _ = r3.as_mut().poll(&mut cx);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(conn.free_streams(), 0);
+    assert_eq!(conn.queued(), 1);
+    assert!(conn.is_open());
+
+    // Server sends GOAWAY(NO_ERROR) -> r3 (queued) fails, r1 & r2 stay open -> NotOpen!
+    server.send_goaway(H2Error::NoError, &[]).unwrap();
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert!(!conn.is_open());
+    assert_eq!(conn.free_streams(), 0);
+    assert_eq!(conn.queued(), 0);
+    assert_eq!(conn.poll_change(&mut cx), Poll::Ready(Change::NotOpen));
+    assert!(conn.poll_change(&mut cx).is_pending());
+    assert!(!dropped.load(Ordering::SeqCst), "socket must still be open");
+
+    // Answer r1 and r2 -> driver finishes -> socket drops -> Ended!
+    server
+      .send_response(StreamId::new(1).unwrap(), 200, &[], b"1".to_vec(), None)
+      .unwrap();
+    server
+      .send_response(StreamId::new(3).unwrap(), 200, &[], b"2".to_vec(), None)
+      .unwrap();
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+    assert!(res.is_ok());
+    assert_eq!(conn.poll_change(&mut cx), Poll::Ready(Change::Ended));
+    assert!(
+      dropped.load(Ordering::SeqCst),
+      "Ended only after socket is closed"
+    );
+  }
+
+  // (b) `shutdown` with an open stream: NotOpen, then Ended after socket drop.
+  {
+    let (c_end, s_end) = link(142, Plan::new());
+    let (flagged, dropped) = DropFlagEnd::new(c_end);
+    let stream = NetStream::<TokioTcp>::boxed(flagged, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/s").unwrap()));
+    let _ = r1.as_mut().poll(&mut cx);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    conn.shutdown();
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert_eq!(conn.poll_change(&mut cx), Poll::Ready(Change::NotOpen));
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    server
+      .send_response(StreamId::new(1).unwrap(), 200, &[], b"ok".to_vec(), None)
+      .unwrap();
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+    assert!(res.is_ok());
+    assert_eq!(conn.poll_change(&mut cx), Poll::Ready(Change::Ended));
+    assert!(dropped.load(Ordering::SeqCst));
+  }
+
+  // (c) `idle` timeout and failure: Ended only after socket is closed; Ended alone if ended before first poll_change.
+  for case in ["idle", "failure", "ended_before_first_poll"] {
+    let (c_end, s_end) = link(143, Plan::new());
+    let (flagged, dropped) = DropFlagEnd::new(c_end);
+    let opts = Options::client()
+      .with_timeouts(Timeouts::client().with_idle(Some(Duration::from_millis(200))));
+    let stream = NetStream::<TokioTcp>::boxed(flagged, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    if case != "ended_before_first_poll" {
+      assert!(conn.poll_change(&mut cx).is_pending());
+    }
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    match case {
+      "idle" => {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+        assert!(res.is_ok());
+      }
+      "failure" => {
+        // Send invalid HTTP/2 frame (frame length > max_frame_size on stream 0 SETTINGS ACK with non-zero len).
+        server.send_raw(&[0, 0, 1, 0x04, 0x01, 0, 0, 0, 0, 0]);
+        step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+        let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+        assert!(res.is_err());
+      }
+      "ended_before_first_poll" => {
+        conn.shutdown();
+        let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+        assert!(res.is_ok());
+      }
+      _ => {}
+    }
+
+    assert!(!conn.is_open());
+    assert_eq!(conn.poll_change(&mut cx), Poll::Ready(Change::Ended));
+    assert!(
+      dropped.load(Ordering::SeqCst),
+      "{case}: Ended before socket drop"
+    );
+  }
+}
+
+// =========================================================================
+// 16. a_goaway_and_a_refusal_give_the_request_back
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_goaway_and_a_refusal_give_the_request_back() {
+  for mode in ["refused_stream", "goaway"] {
+    let (c_end, s_end) = link(16, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+
+    let server_task = tokio::spawn(async move {
+      let mut server = H2Server::new(s_end);
+      server
+        .run_script(|peer, ev| {
+          if let PeerEvent::Headers {
+            stream_id,
+            is_trailers: false,
+            ..
+          } = ev
+          {
+            if mode == "refused_stream" {
+              peer
+                .reset_stream(stream_id, H2Error::RefusedStream)
+                .unwrap();
+            } else {
+              // GOAWAY with last_stream_id = 0 excludes stream 1.
+              peer.send_raw(&raw_goaway(StreamId::ZERO, H2Error::NoError));
+              return ScriptControl::FlushAndClose;
+            }
+          }
+          ScriptControl::Continue
+        })
+        .await;
+    });
+
+    let driver_task = tokio::spawn(driver);
+
+    let mut req_trailers = Fields::new();
+    req_trailers.append("x-tr-a", b"val-a").unwrap();
+    let mut req = Request::post("https://api.example:8443/v1/orders?k=1&b=2")
+      .unwrap()
+      .with_field("x-custom", "hello")
+      .unwrap()
+      .with_field("x-secret-mark", "top-secret")
+      .unwrap()
+      .with_idempotent(true)
+      .with_retry(false)
+      .with_lane(Lane::Urgent)
+      .with_priority(Priority::new(1, true).unwrap())
+      .with_total_timeout(Duration::from_secs(12))
+      .with_max_body(Some(42_000))
+      .with_body(Body::full_with_trailers(
+        Bytes::from(b"order-payload".to_vec()),
+        req_trailers,
+      ));
+    req
+      .head_mut()
+      .fields_mut()
+      .mark_sensitive("x-secret-mark")
+      .unwrap();
+
+    let err = conn.send_request(req).await.expect_err("must be refused");
+    let (error, returned) = err.into_parts();
+    assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+    let back = returned.expect("request must be returned whole");
+
+    assert_eq!(back.head().method(), &Method::POST);
+    assert_eq!(back.head().authority(), "api.example:8443");
+    assert_eq!(back.head().path_and_query(), "/v1/orders?k=1&b=2");
+    assert_eq!(
+      back.head().fields().get("x-custom"),
+      Some(b"hello".as_slice())
+    );
+    assert_eq!(
+      back.head().fields().get("x-secret-mark"),
+      Some(b"top-secret".as_slice())
+    );
+    let secret_line = back
+      .head()
+      .fields()
+      .iter()
+      .find(|f| f.name() == "x-secret-mark")
+      .expect("secret line preserved");
+    assert!(
+      secret_line.is_sensitive(),
+      "sensitive mark must be preserved"
+    );
+    assert!(back.options().is_idempotent());
+    assert!(!back.options().retries());
+    assert_eq!(back.options().lane(), Lane::Urgent);
+    assert_eq!(
+      back.options().priority(),
+      Some(Priority::new(1, true).unwrap())
+    );
+    assert_eq!(
+      back.options().total_timeout(),
+      Some(Duration::from_secs(12))
+    );
+    assert_eq!(back.options().max_body(), Some(Some(42_000)));
+
+    let mut body = back.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+      bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(bytes, b"order-payload");
+    let tr = body.trailers().expect("trailers preserved");
+    assert_eq!(tr.get("x-tr-a"), Some(b"val-a".as_slice()));
+
+    conn.shutdown();
+    drop(conn);
+    let _ = driver_task.await.unwrap();
+    server_task.await.unwrap();
+  }
+}
+
+// =========================================================================
+// 17. a_repeat_after_a_refusal_waits
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_after_a_refusal_waits() {
+  let (c_end, s_end) = link(17, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Handshake.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // Request 1 opens on stream 1 and stays open.
+  let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/first").unwrap()));
+  assert!(r1.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+
+  // Request 2 has `after_refusal = true`: must wait until stream 1 ends!
+  let mut req2 = Request::get("http://sim.test/retry").unwrap();
+  req2.options_mut().set_after_refusal(true);
+  let mut r2 = std::pin::pin!(conn.send_request(req2));
+  assert!(r2.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(
+    server.streams().len(),
+    1,
+    "after_refusal request must wait until another stream ends"
+  );
+  assert_eq!(conn.queued(), 1);
+
+  // Finish stream 1 -> now Request 2 opens and completes!
+  server
+    .send_response(
+      StreamId::new(1).unwrap(),
+      200,
+      &[],
+      b"done-1".to_vec(),
+      None,
+    )
+    .unwrap();
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::StreamEnded(sid) = ev {
+      peer
+        .send_response(sid, 200, &[], b"done-2".to_vec(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  let Poll::Ready(Ok(resp1)) = r1.as_mut().poll(&mut cx) else {
+    panic!("r1");
+  };
+  let Poll::Ready(Ok(resp2)) = r2.as_mut().poll(&mut cx) else {
+    panic!("r2");
+  };
+  assert_eq!(resp1.into_body().collect(64).await.unwrap(), b"done-1");
+  assert_eq!(resp2.into_body().collect(64).await.unwrap(), b"done-2");
+}
+
+// =========================================================================
+// 18. gathered_answers_do_not_close_the_window
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn gathered_answers_do_not_close_the_window() {
+  let (c_end, s_end) = link(18, Plan::new().with_buffer(256 * 1024));
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(64);
+  let one_mib = 1024 * 1024;
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut pending: Vec<StreamId> = Vec::new();
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          pending.push(sid);
+          if pending.len() == 20 {
+            // Interleave 1 MiB bodies across all 20 streams simultaneously so none finishes
+            // before all 20 have delivered > 19 MiB total (far exceeding the 8 MiB connection window).
+            for &s in &pending {
+              peer.send_response_head(s, 200, &[], false).unwrap();
+            }
+            let chunk_size = 64 * 1024;
+            let num_chunks = one_mib / chunk_size;
+            for c in 0..num_chunks {
+              let end = c + 1 == num_chunks;
+              for (idx, &s) in pending.iter().enumerate() {
+                let byte = (idx as u8).wrapping_add(c as u8);
+                peer.push_data(s, vec![byte; chunk_size], end);
+              }
+            }
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let mut tasks = Vec::with_capacity(20);
+  for i in 0..20usize {
+    let c = conn.clone();
+    tasks.push(tokio::spawn(async move {
+      let resp = tokio::time::timeout(
+        Duration::from_secs(60),
+        c.send_request(Request::get(&format!("http://sim.test/big/{i}")).unwrap()),
+      )
+      .await
+      .expect("20 x 1 MiB answers must not deadlock connection window")
+      .expect("response ok");
+      assert_eq!(resp.status(), StatusCode::OK);
+      let body = resp.into_body().collect(one_mib).await.unwrap();
+      assert_eq!(body.len(), one_mib);
+      // Verify first and last chunks match interleaved byte pattern.
+      let chunk_size = 64 * 1024;
+      for c_idx in 0..(one_mib / chunk_size) {
+        let expected = (i as u8).wrapping_add(c_idx as u8);
+        assert_eq!(body[c_idx * chunk_size], expected);
+        assert_eq!(body[(c_idx + 1) * chunk_size - 1], expected);
+      }
+    }));
+  }
+
+  for t in tasks {
+    t.await.unwrap();
+  }
+
+  conn.shutdown();
+  drop(conn);
+  let res = driver_task.await.unwrap();
+  assert!(res.is_ok(), "driver failed: {res:?}");
+  server_task.await.unwrap();
+}
+
+// =========================================================================
+// 19. too_large_until_bodies_stream
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn too_large_until_bodies_stream() {
+  let one_mib_plus_one = 1024 * 1024 + 1;
+  let (c_end, s_end) = link(19, Plan::new().with_buffer(256 * 1024));
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(64);
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, limits);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          let path = peer.stream(sid).unwrap().path().unwrap_or("").to_owned();
+          match path.as_str() {
+            "/too-big-announced" => {
+              let cl = one_mib_plus_one.to_string();
+              peer
+                .send_response(
+                  sid,
+                  200,
+                  &[("content-length", cl.as_str())],
+                  vec![b'A'; one_mib_plus_one],
+                  None,
+                )
+                .unwrap();
+            }
+            "/too-big-streamed" => {
+              peer
+                .send_response(sid, 200, &[], vec![b'B'; one_mib_plus_one], None)
+                .unwrap();
+            }
+            _ => {
+              peer
+                .send_response(sid, 200, &[], b"neighbour-ok".to_vec(), None)
+                .unwrap();
+            }
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let c1 = conn.clone();
+  let c2 = conn.clone();
+  let c3 = conn.clone();
+  let c4 = conn.clone();
+
+  let (r_ann, r_str, r_n1, r_n2) = tokio::join!(
+    c1.send_request(Request::get("http://sim.test/too-big-announced").unwrap()),
+    c2.send_request(Request::get("http://sim.test/too-big-streamed").unwrap()),
+    c3.send_request(Request::get("http://sim.test/n1").unwrap()),
+    c4.send_request(Request::get("http://sim.test/n2").unwrap()),
+  );
+
+  for (label, res) in [("announced", r_ann), ("streamed", r_str)] {
+    let err = res.expect_err(&format!("{label} must fail with Refused(Body)"));
+    assert_eq!(err.error().kind(), ErrorKind::Refused(Limit::Body));
+    assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+  }
+
+  for res in [r_n1, r_n2] {
+    let resp = res.expect("neighbour must succeed");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"neighbour-ok");
+  }
+
+  conn.shutdown();
+  drop(conn);
+  let drv_res = driver_task.await.unwrap();
+  assert!(drv_res.is_ok(), "driver stays healthy: {drv_res:?}");
+  let report = server_task.await.unwrap();
+  let cancels = report
+    .streams
+    .values()
+    .filter(|s| s.reset_code == Some(H2Error::Cancel))
+    .count();
+  assert_eq!(
+    cancels, 2,
+    "both oversized streams must be reset with CANCEL"
+  );
+}
+
+// =========================================================================
+// 21. how_the_driver_ends
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn how_the_driver_ends() {
+  // 1. `shutdown()` -> Ok(())
+  {
+    let (c_end, s_end) = link(210, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    conn.shutdown();
+    assert!(driver.await.is_ok());
+    srv.await.unwrap();
+  }
+
+  // 2. `idle` timeout -> Ok(())
+  {
+    let (c_end, s_end) = link(211, Plan::new());
+    let opts = Options::client()
+      .with_timeouts(Timeouts::client().with_idle(Some(Duration::from_millis(150))));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    assert!(driver.await.is_ok());
+    srv.await.unwrap();
+  }
+
+  // 3. Last handle dropped -> Ok(())
+  {
+    let (c_end, s_end) = link(212, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    drop(conn);
+    assert!(driver.await.is_ok());
+    srv.await.unwrap();
+  }
+
+  // 4. Transport EOF while idle -> Ok(())
+  {
+    let (c_end, mut s_end) = link(213, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    s_end.close().await.unwrap();
+    drop(s_end);
+    assert!(driver.await.is_ok());
+  }
+
+  // 5. Transport reset while idle -> Ok(())
+  {
+    let (c_end, s_end) = link(214, Plan::new().with_reset(Side::Left, 1));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    drop(s_end);
+    assert!(driver.await.is_ok());
+  }
+
+  // 6. Transport EOF while a request is open -> Err(Closed)
+  {
+    let (c_end, s_end) = link(215, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, ev| {
+        if matches!(ev, PeerEvent::StreamEnded(_)) {
+          return ScriptControl::FlushAndClose;
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    });
+    let req = tokio::spawn(async move {
+      conn
+        .send_request(Request::get("http://sim.test/eof").unwrap())
+        .await
+    });
+    let err = driver.await.expect_err("EOF while request open must fail");
+    assert_eq!(err.kind(), ErrorKind::Closed);
+    assert!(req.await.unwrap().is_err());
+    srv.await.unwrap();
+  }
+
+  // 7. Transport reset while a request is open -> Err(Closed | Io)
+  {
+    let (c_end, s_end) = link(216, Plan::new().with_reset(Side::Left, 200));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    let req = tokio::spawn(async move {
+      conn
+        .send_request(
+          Request::post("http://sim.test/rst")
+            .unwrap()
+            .with_body(vec![b'x'; 512]),
+        )
+        .await
+    });
+    let err = driver
+      .await
+      .expect_err("reset while request open must fail");
+    assert!(matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io));
+    assert!(req.await.unwrap().is_err());
+    srv.await.unwrap();
+  }
+
+  // 8. Peer protocol error -> Err(Protocol)
+  {
+    let (c_end, mut s_end) = link(217, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    // Invalid SETTINGS ACK with non-zero payload length (1).
+    s_end
+      .write_all(&[0, 0, 1, 0x04, 0x01, 0, 0, 0, 0, 0])
+      .await
+      .unwrap();
+    s_end.flush().await.unwrap();
+    let err = driver.await.expect_err("protocol error must fail");
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+  }
+
+  // 9. Handshake timeout -> Err(Timeout(Handshake))
+  {
+    let (c_end, _s_end) = link(218, Plan::new());
+    let opts = Options::client().with_handshake(Some(Duration::from_millis(100)));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let err = driver.await.expect_err("handshake timeout must fail");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Handshake));
+  }
+
+  // 10. Keepalive timeout -> Err(Timeout(KeepAlive))
+  {
+    let (c_end, s_end) = link(219, Plan::new());
+    let opts = Options::client().with_keep_alive(Some(
+      KeepAlive::new(Duration::from_millis(100))
+        .with_timeout(Duration::from_millis(100))
+        .with_while_idle(true),
+    ));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      // Complete handshake then stop reading so keepalive PING gets no ACK.
+      s.run_script(|peer, ev| {
+        if matches!(ev, PeerEvent::SettingsAck) {
+          peer.set_stop_reading(true);
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    });
+    let err = driver.await.expect_err("keepalive timeout must fail");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::KeepAlive));
+    srv.abort();
+  }
+
+  // 11. Connection write timeout -> Err(Timeout(Write))
+  {
+    let (c_end, _s_end) = link(
+      220,
+      Plan::new().with_stall(Side::Left, 0, Duration::from_secs(10)),
+    );
+    let opts = Options::client()
+      .with_handshake(None)
+      .with_timeouts(Timeouts::client().with_write(Some(Duration::from_millis(100))));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (_conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let err = driver.await.expect_err("write timeout must fail");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+  }
+}
+
+// =========================================================================
+// 22. against_hyper (on tokio)
+// =========================================================================
+
+#[tokio::test]
+async fn against_hyper() {
+  common::run_against_hyper::<TokioNet, _, _>(|driver| {
+    let task = tokio::spawn(driver);
+    async move { task.await.expect("driver task") }
+  })
+  .await;
+}

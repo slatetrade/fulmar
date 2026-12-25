@@ -4,4 +4,7 @@ mod client;
 mod owner;
 mod ports;
 
+#[cfg(test)]
+mod tests;
+
 pub use client::{ClientConnection, ClientDriver};
