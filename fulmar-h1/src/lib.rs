@@ -22,9 +22,25 @@
   )
 )]
 
+#[cfg(feature = "net")]
+mod driver;
 /// Sans-I/O HTTP/1.1 connection engines without sockets, clocks, locks, or allocation.
 pub mod engine;
 
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use agnostic_net::Net;
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use driver::{ClientConnection, ClientOptions, H1Connection, Switch, Upgraded};
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use fulmar_net::{Duplex, Exclusive, NetStream, Parking};
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use fulmar_proto::{
+  ConnectInfo, Error, ErrorKind, Limits, Request, Response, ResponseHead, SendError, Timeouts,
+};
 /// Sans-I/O HTTP/1.1 protocol state machine re-exported from [`h1_proto`].
 pub use h1_proto as proto;
 
