@@ -1,7 +1,7 @@
 use super::{
   Client, SendBody,
   client::{BlockingClientCore, BlockingWire, SendOutcome},
-  pool::{BlockingExclusive, BlockingLease, BlockingPool, BlockingProtocol},
+  pool::{BlockingExclusive, BlockingHome, BlockingLease, BlockingPool, BlockingProtocol},
 };
 use crate::{
   BodyLength, ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, PoolLimits,
