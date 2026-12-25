@@ -53,3 +53,37 @@ jobs:
           trap 'kill "$node_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
           for port in 8080 8442 8443 8090; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
           FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress --test interop -- --ignored --nocapture --test-threads=1
+
+  h1-proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run HTTP/1.1 proxy interoperability tests against tinyproxy and squid
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx tinyproxy squid
+          sudo systemctl stop nginx tinyproxy squid || true
+          mkdir -p interop/www && cd interop && printf hello > www/small
+          new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
+          new -x509 -days 2 -subj /CN=interop-ca -keyout ca.key -out ca.pem
+          new -subj /CN=localhost -keyout key.pem -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' > leaf.ext
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out cert.pem 2>/dev/null
+          printf 'user root; pid /tmp/nginx.pid; events {} http { access_log %s/origin.log; root %s/www; ssl_certificate %s/cert.pem; ssl_certificate_key %s/key.pem; server { listen 8080; } server { listen 8443 ssl; } }' "$PWD" "$PWD" "$PWD" "$PWD" > nginx.conf
+          sudo nginx -c "$PWD/nginx.conf"
+          printf 'Port 8888\nListen 127.0.0.1\nAllow 127.0.0.1\nConnectPort 8443\nLogFile "/tmp/tinyproxy.log"\n' > tinyproxy.conf
+          tinyproxy -d -c tinyproxy.conf &
+          tinyproxy_pid=$!
+          printf 'user:%s\n' "$(openssl passwd -apr1 secret)" > passwords
+          printf 'http_port 127.0.0.1:3129\nauth_param basic program /usr/lib/squid/basic_ncsa_auth %s/passwords\nacl known proxy_auth REQUIRED\nacl tls port 8443\nacl CONNECT method CONNECT\nhttp_access deny CONNECT !tls\nhttp_access allow known\nhttp_access deny all\ncache deny all\naccess_log none\ncache_log /dev/stdout\npid_filename none\ncoredump_dir /tmp\n' "$PWD" > squid.conf
+          squid -N -f squid.conf &
+          squid_pid=$!
+          trap 'kill "$tinyproxy_pid" "$squid_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
+          cd ..
+          for port in 8080 8443 8888 3129; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
+          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs --test interop_proxy -- --ignored --nocapture --test-threads=1

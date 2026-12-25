@@ -1,5 +1,31 @@
 # UNRELEASED
 
+## `fulmar-net`, `fulmar-h1`, `fulmar-http` — HTTP proxy support (`CONNECT` tunnels and forward proxies)
+
+Origins can now be reached through an HTTP proxy with one `ProxyOptions` setting on `DialOptions`,
+working across `fulmar-http` (`https://` through `CONNECT` tunnels and plain `http://` in
+absolute-form) and `fulmar-reactor` (`ws://` and `wss://` through `CONNECT`). Proxy credentials
+are never printed in `Debug`, errors, or traces, and are never written into `Request::fields` or
+sent to origin servers.
+
+### Added
+
+- **`ProxyOptions`, `Forward<N>`, `DialOptions::with_proxy`, and `Dialer::{dial_forward, is_proxied}` (`fulmar-net`):**
+  HTTP proxy routing with `ProxyOptions::new`, `ProxyOptions::from_env` (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in uppercase/lowercase, refusing CGI `HTTP_PROXY` when
+  `REQUEST_METHOD` is set and refusing non-`http://` schemes), `with_authorization`, strict
+  `with_no_proxy` matching (wildcard `*`, dot-bounded domains, IPv4/IPv6 literals, CIDR blocks,
+  and `:port` restrictions, rejecting malformed entries with their list position), and a Sans-I/O
+  `CONNECT` handshake over `h1-proto` rejecting plaintext bytes buffered behind `2xx` before TLS.
+- **`ClientOptions::with_forward_proxy` and `engine::RequestStart::with_proxy_authorization` (`fulmar-h1`):**
+  absolute-form HTTP/1.1 request encoding (`Target::Absolute`) for connections ending at a forward
+  proxy, emitting `proxy-authorization` as the last line of the head without mutating the request's
+  `Fields` and preserving caller-supplied `proxy-authorization` values.
+- **Forward-proxy routing in `fulmar-http` and interoperability coverage:** `Protocol::connect`
+  prefers `Dialer::dial_forward` for proxied `http://` origins (re-exporting `ProxyOptions`),
+  plus the `connect_reply` fuzz target in `fulmar-net/fuzz` and the `h1-proxy` interoperability job
+  in `.github/workflows/http-interop.yml` against `tinyproxy` and `squid`.
+
 ## `fulmar-http` — pooled HTTP/1.1 client with TLS and response decompression
 
 `fulmar-http` now provides `ClientHandle` and `ClientOptions` over `fulmar-net`'s connection pool
