@@ -763,6 +763,7 @@ h1_proto::head::view::HeadView::key_value
 h1_proto::head::view::HeadView::new
 h1_proto::head::view::HeadView::request_line
 h1_proto::head::view::HeadView::start_line_bytes
+h1_proto::head::view::HeadView::to_owned_in
 h1_proto::head::view::HeadView::with_exchange
 h1_proto::head::view::OwnedHead
 h1_proto::head::view::OwnedHead.block
@@ -770,8 +771,8 @@ h1_proto::head::view::OwnedHead.exchange
 h1_proto::head::view::OwnedHead.field_count
 h1_proto::head::view::OwnedHead.key
 h1_proto::head::view::OwnedHead.start_line_end
-h1_proto::head::view::OwnedHead::fmt
-h1_proto::head::view::OwnedHead::view
+h1_proto::head::view::OwnedHead<A>::fmt
+h1_proto::head::view::OwnedHead<A>::view
 h1_proto::macros
 h1_proto::macros::cfg_heap
 h1_proto::media
