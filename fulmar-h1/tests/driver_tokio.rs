@@ -3019,7 +3019,7 @@ async fn a_connection_waits_for_its_last_body() {
     let (c, s) = link(142, Plan::new().with_buffer(256 * 1024));
     let server = tokio::spawn(
       Script::new(s)
-        .answer(response_counted(200, "", &vec![b'x'; 128 * 1024]))
+        .answer(response_counted(200, "", &make_payload(142, 128 * 1024)))
         .run(),
     );
     let mut conn = boxed_client(c, &opts);
