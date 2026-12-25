@@ -175,7 +175,7 @@ async fn a_thousand_requests() {
             for chunk in payload.chunks(512) {
               tx.send(Bytes::copy_from_slice(chunk)).await.unwrap();
             }
-            tx.finish(trailers).await;
+            tx.finish(trailers);
           });
           resp
             .respond(Response::new(StatusCode::OK).with_body(stream_body))
@@ -367,12 +367,12 @@ async fn a_peer_that_hardly_reads() {
 
 #[tokio::test(start_paused = true)]
 async fn the_peer_dies_at_every_byte() {
-  let requests: [&[u8]; 2] = [
+  let requests: [&'static [u8]; 2] = [
     b"POST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n0123456789",
     b"POST /k HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
   ];
 
-  for (idx, req) in requests.iter().enumerate() {
+  for (idx, req) in requests.into_iter().enumerate() {
     let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     for k in 0..req.len() {
       for is_reset in [false, true] {
@@ -667,8 +667,10 @@ async fn a_drop_at_every_pending() {
               .await
               .unwrap();
             w.send(Bytes::from(vec![b'c'; 65 * 1024])).await.unwrap();
-            let fut = pin!(w.send(Bytes::from_static(b"dropped-above-mark")));
-            let _ = poll_n_times(fut, drop_after_polls).await;
+            {
+              let fut = pin!(w.send(b"dropped-above-mark".to_vec()));
+              let _ = poll_n_times(fut, drop_after_polls).await;
+            }
             drop(w);
           }
           // 4: BodyWriter::send dropped while pending above high-water, then finished cleanly
@@ -682,10 +684,10 @@ async fn a_drop_at_every_pending() {
               .unwrap();
             w.send(Bytes::from(vec![b'e'; 65 * 1024])).await.unwrap();
             {
-              let fut = pin!(w.send(Bytes::from_static(b"maybe-queued")));
+              let fut = pin!(w.send(b"maybe-queued".to_vec()));
               let _ = poll_n_times(fut, drop_after_polls).await;
             }
-            w.send(Bytes::from_static(b"tail")).await.unwrap();
+            w.send(b"tail".to_vec()).await.unwrap();
             w.finish(None).await.unwrap();
           }
           // 5: BodyWriter::finish dropped at poll `drop_after_polls`
@@ -1277,19 +1279,21 @@ async fn peer_closed_hears() {
     let (req, mut resp) = ex.into_parts();
     let mut body = req.into_body();
 
-    let mut pc = pin!(resp.peer_closed());
-    // With > 16 KiB unread, `peer_closed` must stay Pending.
-    assert!(poll_n_times(pc.as_mut(), 2).await.is_err());
+    {
+      let mut pc = pin!(resp.peer_closed());
+      // With > 16 KiB unread, `peer_closed` must stay Pending.
+      assert!(poll_n_times(pc.as_mut(), 2).await.is_err());
 
-    // Reader drains the body -> window drops below 16 KiB -> `peer_closed` resolves at once.
-    let mut buf = vec![0u8; 24 * 1024];
-    let mut total = 0usize;
-    while total < body_bytes.len() {
-      let n = body.read(&mut buf).await.unwrap();
-      assert!(n > 0);
-      total += n;
+      // Reader drains the body -> window drops below 16 KiB -> `peer_closed` resolves at once.
+      let mut buf = vec![0u8; 24 * 1024];
+      let mut total = 0usize;
+      while total < body_bytes.len() {
+        let n = body.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        total += n;
+      }
+      pc.await;
     }
-    pc.await;
     resp.respond(Response::new(StatusCode::OK)).await.unwrap();
     assert_eq!(caller.answer(false).await.unwrap().status(), 200);
     assert!(conn.next_request().await.unwrap().is_none());
@@ -1732,8 +1736,8 @@ async fn no_body_where_none_belongs() {
             )
             .await
             .unwrap();
-          w.send("ignored-piece-1").await.unwrap();
-          w.send("ignored-piece-2").await.unwrap();
+          w.send(b"ignored-piece-1".to_vec()).await.unwrap();
+          w.send(b"ignored-piece-2".to_vec()).await.unwrap();
           w.finish(None).await.unwrap();
         }
       }
@@ -1796,11 +1800,11 @@ async fn lengths_are_kept() {
       )
       .await
       .unwrap();
-    w.send("hi").await.unwrap();
-    let err = w.send("1234").await.unwrap_err();
+    w.send(b"hi".to_vec()).await.unwrap();
+    let err = w.send(b"1234".to_vec()).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidMessage);
     // Still usable because the over-long piece was not queued.
-    w.send("123").await.unwrap();
+    w.send(b"123".to_vec()).await.unwrap();
     w.finish(None).await.unwrap();
     let ans = caller.answer(false).await.unwrap();
     assert_eq!(ans.body(), b"hi123");
@@ -1824,7 +1828,7 @@ async fn lengths_are_kept() {
       )
       .await
       .unwrap();
-    w.send("short").await.unwrap();
+    w.send(b"short".to_vec()).await.unwrap();
     let err = w.finish(None).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidMessage);
     assert!(caller.answer(false).await.is_none());
@@ -1871,7 +1875,7 @@ async fn lengths_are_kept() {
       .await
       .unwrap();
     assert_eq!(
-      w.send("x").await.unwrap_err().kind(),
+      w.send(b"x".to_vec()).await.unwrap_err().kind(),
       ErrorKind::InvalidMessage
     );
     w.finish(None).await.unwrap();
@@ -2615,13 +2619,15 @@ async fn nobody_is_polled_in_vain() {
         .unwrap();
       // Fill above the 64 KiB high-water mark so the next `send` parks in `fan.writer`.
       w.send(Bytes::from(vec![b'w'; 65 * 1024])).await.unwrap();
-      let send_fut = pin!(w.send(Bytes::from_static(b"tail")));
-      PollCounter {
-        inner: send_fut,
-        polls: wp,
+      {
+        let send_fut = pin!(w.send(b"tail".to_vec()));
+        PollCounter {
+          inner: send_fut,
+          polls: wp,
+        }
+        .await
+        .unwrap();
       }
-      .await
-      .unwrap();
       w.finish(None).await.unwrap();
     });
 

@@ -120,7 +120,7 @@ where
         .await
         .expect("send channel");
     }
-    tx.finish(None).await;
+    tx.finish(None);
   }));
 
   // Task 2: writer task streams the echoed response back.
@@ -204,7 +204,10 @@ pub async fn run_an_abort_is_seen_at_once<N: Net>() {
     )
     .await
     .expect("start");
-  writer.send("partial").await.expect("send partial");
+  writer
+    .send(b"partial".to_vec())
+    .await
+    .expect("send partial");
   drop(writer);
 
   // Wait for peer to observe the reset BEFORE dropping `req` or `conn`.
