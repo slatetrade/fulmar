@@ -1388,56 +1388,62 @@ fn every_way_of_reading() {
             .send_request(Request::get("http://example.com/read").unwrap())
             .await
             .expect("send_request");
-          let mut body = resp.into_body();
+          let mut body = Some(resp.into_body());
           let mut got = Vec::with_capacity(body_len);
-          let mut collected = false;
 
           for op in &ops {
             match op {
               ReadOp::Data => {
-                if let Some(chunk) = body.data().await {
+                let Some(b) = body.as_mut() else {
+                  break;
+                };
+                if let Some(chunk) = b.data().await {
                   got.extend_from_slice(&chunk.expect("data"));
                 } else {
                   break;
                 }
               }
               ReadOp::Read(buf_size) => {
+                let Some(b) = body.as_mut() else {
+                  break;
+                };
                 let mut buf = vec![0u8; *buf_size];
-                let n = body.read(&mut buf).await.expect("read");
+                let n = b.read(&mut buf).await.expect("read");
                 if n == 0 {
                   break;
                 }
                 got.extend_from_slice(&buf[..n]);
               }
               ReadOp::Collect => {
-                let rest = body.collect(body_len + 1024).await.expect("collect");
-                got.extend_from_slice(&rest);
-                collected = true;
+                if let Some(b) = body.take() {
+                  let rest = b.collect(body_len + 1024).await.expect("collect");
+                  got.extend_from_slice(&rest);
+                }
                 break;
               }
             }
           }
 
-          if !collected {
+          if let Some(mut b) = body {
             // Drain any remainder alternating `read` and `data`.
             let mut toggle = false;
             loop {
               toggle = !toggle;
               if toggle {
                 let mut buf = [0u8; 4096];
-                let n = body.read(&mut buf).await.expect("tail read");
+                let n = b.read(&mut buf).await.expect("tail read");
                 if n == 0 {
                   break;
                 }
                 got.extend_from_slice(&buf[..n]);
-              } else if let Some(chunk) = body.data().await {
+              } else if let Some(chunk) = b.data().await {
                 got.extend_from_slice(&chunk.expect("tail data"));
               } else {
                 break;
               }
             }
             if want_trailer {
-              let tr = body.trailers().expect("expected trailer");
+              let tr = b.trailers().expect("expected trailer");
               assert_eq!(tr.get("x-sum"), Some(b"ok".as_slice()));
             }
           }

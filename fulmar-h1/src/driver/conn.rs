@@ -645,9 +645,6 @@ impl<N: Net, H> Conn<N, H> {
           consumed: usize,
           head: Result<ResponseHead, ErrorKind>,
         },
-        Unexpected {
-          consumed: usize,
-        },
         NeedMore {
           consumed: usize,
         },
@@ -698,7 +695,6 @@ impl<N: Net, H> Conn<N, H> {
                 head_view.headers(),
               ),
             },
-            Some(_) => HandleOutcome::Unexpected { consumed },
             None => HandleOutcome::NeedMore { consumed },
           }
         }
@@ -752,14 +748,6 @@ impl<N: Net, H> Conn<N, H> {
             Ok(head) => PumpExit::Switched(head),
             Err(kind) => PumpExit::Err(Error::new(kind, engine.retry_class())),
           });
-          break;
-        }
-        HandleOutcome::Unexpected { consumed } => {
-          io.consume(consumed);
-          result = Some(PumpExit::Err(Error::new(
-            ErrorKind::Internal,
-            engine.retry_class(),
-          )));
           break;
         }
         HandleOutcome::NeedMore { consumed } => {
@@ -1096,7 +1084,13 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     self.saved = Some(saved);
 
     let stage_result = {
-      let (head_ref, options_ref) = match self.saved.as_ref() {
+      let Self {
+        engine,
+        output,
+        saved,
+        ..
+      } = &mut *self;
+      let (head_ref, options_ref) = match saved.as_ref() {
         Some(SavedRequest::Known { head, options, .. })
         | Some(SavedRequest::Streamed { head, options }) => (head, options),
         None => {
@@ -1125,7 +1119,6 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         start = start.with_upgrade(protocol);
       }
 
-      let Self { engine, output, .. } = &mut *self;
       let res = output.write_with(|buf| engine.send_request(now, start, buf));
       if res.is_ok() {
         for wait in [Wait::ResponseHead, Wait::Body, Wait::Write] {

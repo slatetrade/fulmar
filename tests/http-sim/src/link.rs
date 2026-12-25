@@ -651,8 +651,8 @@ impl AsyncWrite for End {
           cap
         };
 
-        let delay = match &state.plan.delays {
-          Some(range) => state.rng.delay(range),
+        let delay = match state.plan.delays.clone() {
+          Some(range) => state.rng.delay(&range),
           None => Duration::ZERO,
         };
         let target = now + delay;
