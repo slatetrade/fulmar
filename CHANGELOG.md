@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-h2` — options and error codes
+
+### Added
+
+- **`Options`, `Scheduling` and `KeepAlive`:** HTTP/2 connection options with defaults for clients
+  and servers, and `Options::check` to reject values that contradict each other or cannot be
+  announced.
+- **`Reason`:** HTTP/2 error code re-exported from `h2_proto::H2Error`.
+
 ## `h2-proto` — memory from the caller
 
 ### Added
