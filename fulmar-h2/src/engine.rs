@@ -1,4 +1,4 @@
-//! Internal building blocks of the HTTP/2 engine.
+//! Sans-I/O HTTP/2 connection engine and its internal building blocks.
 
 pub(crate) mod clocks;
 pub(crate) mod key;
@@ -6,3 +6,330 @@ pub(crate) mod memory;
 pub(crate) mod out;
 pub(crate) mod sched;
 pub(crate) mod streams;
+
+mod client;
+mod flow;
+mod head;
+mod recv;
+mod slot;
+mod time;
+mod types;
+mod walk;
+
+#[cfg(test)]
+mod tests;
+
+pub use h2_proto::{Client, Role, Server};
+pub use key::StreamKey;
+pub use out::{Outbound, WriteOverrun};
+pub use types::{
+  Fault, Inbound, InboundData, InboundResponse, InboundTrailers, InvalidHead, OpenRefused,
+  RequestSettings, SendRefused, Stage, Stats, StreamFailure,
+};
+
+use crate::{
+  Options, Reason,
+  engine::{
+    clocks::{Clock, Clocks},
+    memory::Belt,
+    sched::Scheduler,
+    slot::{QueueEntry, Slot},
+    streams::Streams,
+    walk::Walk,
+  },
+};
+use fulmar_proto::{Bytes, Fields, HeadBuilder, Wait};
+use h2_proto::{Connection, StreamId};
+use http_semantics::priority::Priority;
+use std::{
+  alloc::{Allocator, Global},
+  fmt,
+  num::NonZeroUsize,
+  time::{Duration, Instant},
+};
+
+/// State of the connection keepalive state machine.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum KeepAliveState {
+  Off,
+  Quiet,
+  Waiting { started: Instant },
+}
+
+/// One HTTP/2 connection without I/O.
+///
+/// `B`: a chunk of an outbound body. It need not be `Clone`. `A`: where the engine's own memory
+/// comes from, and that of the heads it gives out.
+pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
+  pub(crate) options: Options,
+  pub(crate) core: Connection<Ro, A>,
+  pub(crate) streams: Streams<Slot<A>, A>,
+  pub(crate) scheduler: Scheduler<A>,
+  pub(crate) out: Outbound<B, A>,
+  pub(crate) walk: Walk,
+  pub(crate) head_builder: HeadBuilder<A>,
+  pub(crate) head_stream: Option<StreamId>,
+  pub(crate) head_fields: usize,
+  pub(crate) head_bytes: usize,
+  pub(crate) head_over_limit: bool,
+  pub(crate) queue: Belt<QueueEntry, A>,
+  pub(crate) owing: Belt<StreamKey, A>,
+  pub(crate) hungry: Belt<StreamKey, A>,
+  pub(crate) ended: Belt<StreamKey, A>,
+  pub(crate) round_discards: Belt<StreamKey, A>,
+  pub(crate) pending_failures: Belt<StreamKey, A>,
+  pub(crate) clocks: Clocks,
+  pub(crate) handshake: Clock,
+  pub(crate) conn_write: Clock,
+  pub(crate) conn_window_clock: Clock,
+  pub(crate) idle: Clock,
+  pub(crate) drain: Clock,
+  pub(crate) ka_state: KeepAliveState,
+  pub(crate) last_recv: Instant,
+  pub(crate) last_now: Instant,
+  pub(crate) ping_in_flight: Option<([u8; 8], Instant)>,
+  pub(crate) owes_ping: Option<[u8; 8]>,
+  pub(crate) owes_goaway: Option<Reason>,
+  pub(crate) next_ping_seq: u64,
+  pub(crate) next_queue_seq: u64,
+  pub(crate) exposed: u64,
+  pub(crate) wire: u64,
+  pub(crate) conn_write_wire_base: u64,
+  pub(crate) data_end: u64,
+  pub(crate) record_size: Option<NonZeroUsize>,
+  pub(crate) max_slot_index: u32,
+  pub(crate) streams_with_octets: usize,
+  pub(crate) stage: Stage,
+  pub(crate) settings_acked: bool,
+  pub(crate) local_shutdown: bool,
+  pub(crate) carried: bool,
+  pub(crate) is_quiet: bool,
+  pub(crate) refuse_reason: Option<Fault>,
+  pub(crate) fatal_fault: Option<Fault>,
+  pub(crate) fatal_fault_due: bool,
+  pub(crate) stats: Stats,
+  pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
+  pub(crate) send_priority:
+    fn(&mut Engine<Ro, B, A>, StreamId, h2_proto::Priority) -> Result<(), h2_proto::Error>,
+  #[cfg(test)]
+  pub(crate) bite: Option<usize>,
+  #[cfg(test)]
+  pub(crate) busy: Option<(usize, h2_proto::Error)>,
+}
+
+impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Engine")
+      .field("is_client", &Ro::IS_CLIENT)
+      .field("stage", &self.stage)
+      .field("streams", &self.streams.len())
+      .field("queued", &self.queue.len())
+      .field("outbound", &self.out)
+      .field("exposed", &self.exposed)
+      .field("wire", &self.wire)
+      .field("fatal_fault", &self.fatal_fault)
+      .finish()
+  }
+}
+
+impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
+  /// Feeds inbound octets cut anywhere. All of `input` is consumed unless the connection fails.
+  pub fn receive<F: FnMut(Inbound<'_, A>)>(
+    &mut self,
+    now: Instant,
+    input: &[u8],
+    on: F,
+  ) -> Result<(), Fault> {
+    self.receive_impl(now, input, on)
+  }
+
+  /// Notifies the engine that the transport has ended.
+  ///
+  /// `failed` distinguishes a transport I/O error from a clean EOF. Every stream fails and
+  /// nothing more goes out.
+  pub fn receive_end<F: FnMut(Inbound<'_, A>)>(&mut self, now: Instant, failed: bool, on: F) {
+    self.receive_end_impl(now, failed, on);
+  }
+
+  /// Adds `DATA` frames to [`outbound`](Self::outbound), behind what already lies there.
+  ///
+  /// Call this before every write. It adds no `DATA` while `DATA` from the previous call still
+  /// waits in the batch, or while the transport has not yet exposed all octets it has taken.
+  pub fn fill(&mut self, now: Instant) {
+    self.fill_impl(now);
+  }
+
+  /// Current outbound write batch.
+  #[inline]
+  pub fn outbound(&self) -> &Outbound<B, A> {
+    &self.out
+  }
+
+  /// Reports that the transport took `octets` from the front of [`outbound`](Self::outbound).
+  ///
+  /// Those octets are forgotten from the batch. Always call [`written`](Self::written) behind it.
+  pub fn taken(&mut self, octets: usize) -> Result<(), WriteOverrun> {
+    self.taken_impl(octets)
+  }
+
+  /// Reports how far the transport has progressed since this connection began.
+  ///
+  /// `exposed`: the peer may have read at most this many octets. `wire`: any monotonic count that
+  /// grows whenever the socket accepts octets. Without TLS both equal the number of octets taken.
+  /// Call this after every write and flush, **including after one that failed**: failure retry
+  /// classification rests on it.
+  pub fn written(&mut self, now: Instant, exposed: u64, wire: u64) {
+    self.written_impl(now, exposed, wire);
+  }
+
+  /// Configures the plaintext size carried by one TLS record so `DATA` frames align with record
+  /// boundaries.
+  #[inline]
+  pub fn set_record_size(&mut self, octets: Option<NonZeroUsize>) {
+    self.record_size = octets;
+  }
+
+  /// Selects whether outbound large chunks are kept as separate slices (`true`, default) or copied
+  /// into the single contiguous batch buffer (`false`) for transports that write one slice at a
+  /// time.
+  #[inline]
+  pub fn set_vectored(&mut self, yes: bool) {
+    self.out.set_vectored(yes);
+  }
+
+  /// Next instant at which [`handle_deadline`](Self::handle_deadline) should be called, if any.
+  pub fn deadline(&self) -> Option<Instant> {
+    self.deadline_impl()
+  }
+
+  /// Drives expired clocks and delivers any failures recorded during calls without a callback.
+  ///
+  /// Harmless when called before [`deadline`](Self::deadline).
+  pub fn handle_deadline<F: FnMut(Inbound<'_, A>)>(
+    &mut self,
+    now: Instant,
+    on: F,
+  ) -> Result<(), Fault> {
+    self.handle_deadline_impl(now, on)
+  }
+
+  /// Queues a body chunk for `stream`.
+  ///
+  /// Returns `Ok(true)` when fewer than 32 KiB of this stream wait queued so the caller may send
+  /// more, or `Ok(false)` once 32 KiB or more wait.
+  pub fn send(&mut self, now: Instant, stream: StreamKey, chunk: B) -> Result<bool, SendRefused> {
+    self.send_impl(now, stream, chunk)
+  }
+
+  /// Marks the outbound body of `stream` complete, with optional trailing fields.
+  pub fn finish(
+    &mut self,
+    now: Instant,
+    stream: StreamKey,
+    trailers: Option<Fields<A>>,
+  ) -> Result<(), SendRefused> {
+    self.finish_impl(now, stream, trailers)
+  }
+
+  /// Returns a stream whose queued outbound body has dropped below 32 KiB after [`send`](Self::send)
+  /// previously returned `Ok(false)`. Each crossing is reported once.
+  pub fn next_hungry(&mut self) -> Option<StreamKey> {
+    self.next_hungry_impl()
+  }
+
+  /// Resets `stream` with `reason`.
+  ///
+  /// No [`Inbound::Failed`] is emitted because the caller initiated the reset. A queued request
+  /// simply leaves the queue.
+  pub fn reset(&mut self, now: Instant, stream: StreamKey, reason: Reason) {
+    self.reset_impl(now, stream, reason);
+  }
+
+  /// Reports that the application has consumed `octets` of `stream`'s inbound body.
+  ///
+  /// `caught_up` indicates that nothing further remains buffered for the application to read.
+  pub fn consumed(&mut self, now: Instant, stream: StreamKey, octets: usize, caught_up: bool) {
+    self.consumed_impl(now, stream, octets, caught_up);
+  }
+
+  /// Discards any unread and future inbound body octets for `stream` back to the connection window
+  /// without replenishing the stream window.
+  pub fn stop_reading(&mut self, now: Instant, stream: StreamKey) {
+    self.stop_reading_impl(now, stream);
+  }
+
+  /// Restarts the [`Wait::Body`] clock of `stream` from `from` in answer to [`Inbound::BodyLate`].
+  pub fn wait_longer(&mut self, stream: StreamKey, from: Instant) {
+    self.wait_longer_impl(stream, from);
+  }
+
+  /// Releases the application's handle to `stream`.
+  ///
+  /// Every issued [`StreamKey`] must eventually be released. An exchange that has not ended is
+  /// reset with `CANCEL`, and unread octets are returned to the connection window.
+  pub fn release(&mut self, now: Instant, stream: StreamKey) {
+    self.release_impl(now, stream);
+  }
+
+  /// Updates the RFC 9218 priority of `stream` in the scheduler or request queue, and queues a
+  /// `PRIORITY_UPDATE` frame if the stream is already open.
+  pub fn set_priority(&mut self, stream: StreamKey, priority: Priority) {
+    self.set_priority_impl(stream, priority);
+  }
+
+  /// Overrides one per-wait timeout for `stream`, preserving any running clock's start instant.
+  pub fn set_limit_for(
+    &mut self,
+    now: Instant,
+    stream: StreamKey,
+    wait: Wait,
+    limit: Option<Duration>,
+  ) {
+    self.set_limit_for_impl(now, stream, wait, limit);
+  }
+
+  /// Overrides the maximum inbound body length in octets for `stream`.
+  pub fn set_max_body(&mut self, stream: StreamKey, octets: Option<u64>) {
+    if let Some(slot) = self.streams.get_mut(stream)
+      && !slot.is_dead()
+    {
+      slot.max_body = octets;
+    }
+  }
+
+  /// Returns `true` when the peer has less than half of the connection receive window left.
+  pub fn window_is_low(&self) -> bool {
+    let half = i64::from(self.options.connection_window().checked_div(2).unwrap_or(0));
+    self.core.conn_recv_window_available() < half
+  }
+
+  /// Begins graceful shutdown: queues `GOAWAY(NO_ERROR)`, fails queued requests with `ShutDown`,
+  /// and starts the `drain` clock for open streams.
+  pub fn shutdown(&mut self, now: Instant) {
+    self.shutdown_impl(now);
+  }
+
+  /// Ends the connection immediately: silences all outbound bytes and fails every stream with
+  /// `Closed`.
+  pub fn abort<F: FnMut(Inbound<'_, A>)>(&mut self, on: F) {
+    self.abort_impl(on);
+  }
+
+  /// Current lifecycle stage of the connection.
+  #[inline]
+  pub fn stage(&self) -> Stage {
+    self.stage
+  }
+
+  /// Snapshot of connection counters and measurements.
+  pub fn stats(&self) -> Stats {
+    let open = (self.core.active_local_streams() as usize)
+      .saturating_add(self.core.active_peer_streams() as usize);
+    Stats {
+      open,
+      queued: self.queue.len(),
+      sent: self.out.taken(),
+      ..self.stats
+    }
+  }
+}
