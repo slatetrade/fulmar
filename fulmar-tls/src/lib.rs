@@ -62,8 +62,17 @@ mod error;
 )]
 mod wire;
 
+#[cfg(all(feature = "std", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+mod config;
 #[cfg(all(feature = "rustls", any(feature = "std", feature = "alloc")))]
 mod input;
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+mod provider;
+#[cfg(all(feature = "rustls", feature = "std"))]
+mod quic;
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod record_io;
 mod rx;
@@ -84,7 +93,44 @@ pub mod harness;
 #[path = "no_panic_internals.rs"]
 pub mod __no_panic_internals;
 
+#[cfg(all(
+  feature = "platform-roots",
+  feature = "std",
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "platform-roots",
+    feature = "std",
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+  )))
+)]
+pub use config::platform::platform_client_config;
+#[cfg(all(feature = "std", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "std", any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))
+)]
+pub use config::{
+  SystemClock, default_client_config, default_quic_client_config, server_config_builder,
+};
 pub use error::{ConsumeOverrun, InvalidAlpn, RecordIoError, TlsPendingTooLarge, WindowShrunk};
+#[cfg(all(
+  any(feature = "std", feature = "alloc"),
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    any(feature = "std", feature = "alloc"),
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+  )))
+)]
+pub use provider::default_provider;
+#[cfg(all(feature = "rustls", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "rustls", feature = "std"))))]
+pub use quic::{quic_client_config, quic_server_config};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use record_io::{Passthrough, RecordIo, Sealed};
