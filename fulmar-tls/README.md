@@ -7,8 +7,8 @@ records inside the caller's own buffer, and seals plaintext into records at the 
 `Vec`. In the steady state it does not allocate, and a record that the protocol core consumes whole
 is never copied. A plaintext connection has the same interface.
 
-**Not published:** a release waits for rustls 0.24 to be stable. The client is here. A default
-configuration and the server side follow.
+**Not published:** a release waits for rustls 0.24 to be stable. The client and the server are here.
+Default configurations follow.
 
 ## Receiving
 
@@ -23,6 +23,18 @@ window, only `RecordIo` advances its front, and a move copies the whole window.
 
 After every call, also after one that failed, send what `out` gained. It always ends with a whole
 record.
+
+## A server
+
+`RecordIo::server` takes the caller's `rustls::ServerConfig`. Its documentation says who the client
+is on a resumed session, and three things follow from that and from rustls:
+
+- Configurations with different client verifiers, or with different certificates, never share a
+  session store or a ticketer.
+- A certificate that is revoked goes on working for a client that keeps resuming. Who cannot accept
+  that turns resumption off, or lets the verifier give each identity an `expiry`.
+- A configuration that allows early data is refused, because rustls would drop that data without a
+  word.
 
 ## Features
 
