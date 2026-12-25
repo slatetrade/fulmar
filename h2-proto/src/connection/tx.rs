@@ -157,11 +157,17 @@ pub(crate) const fn most_octets(limits: &Limits) -> usize {
     .saturating_add(GOAWAY_LEN)
 }
 
+/// The most header blocks that wait at once. A limit of none counts as one.
+const fn most_header_blocks(limits: &Limits) -> usize {
+  match limits.max_outbound_frames() {
+    0 => 1,
+    most => most,
+  }
+}
+
 /// The most frames that wait at once. None of ours is shorter than its header.
 const fn most_entries(limits: &Limits) -> usize {
-  let own = limits
-    .max_outbound_frames()
-    .saturating_add(MAX_QUEUED_CONTROL);
+  let own = most_header_blocks(limits).saturating_add(MAX_QUEUED_CONTROL);
   let own = match limits.max_outbound_octets().checked_div(FRAME_HEADER_LEN) {
     Some(fit) if fit < own => fit,
     _ => own,
@@ -220,7 +226,7 @@ impl<A: Allocator + Clone> TxEngine<A> {
       fixed: 0,
       moved_octets: 0,
       queued_header_blocks: 0,
-      max_header_blocks: limits.max_outbound_frames().max(1),
+      max_header_blocks: most_header_blocks(limits),
       own_octets: 0,
       max_own_octets: limits.max_outbound_octets(),
       queued_control: 0,

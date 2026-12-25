@@ -145,6 +145,29 @@ fn small_control_frames_have_a_bound_of_their_own() {
   tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
 }
 
+#[test]
+fn the_last_goaway_has_a_place_when_every_bound_is_reached() {
+  let zero = StreamId::ZERO;
+  // A limit of no header blocks still lets one wait.
+  let limits = limits().with_max_outbound_octets(1 << 16);
+  let limits = limits.with_max_outbound_frames(0);
+  let mut tx = TxEngine::new_in(&limits, Global);
+  queue_head(&mut tx, sid(1), b"block", 0, 100, true, true).expect("head");
+  for _ in 0..MAX_QUEUED_CONTROL {
+    tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
+  }
+  for _ in 0..MAX_QUEUED_WINDOW_UPDATES {
+    tx.queue(Kind::WindowUpdate, zero, &[0; 13], b"")
+      .expect("credit");
+  }
+  for _ in 0..limits.max_pending_control_frames() {
+    tx.queue(Kind::Reply, zero, &[0; 9], b"").expect("reply");
+  }
+  tx.queue(Kind::LastGoAway, zero, &[7; 17], b"")
+    .expect("GOAWAY");
+  assert!(offered(&mut tx).ends_with(&[7; 17]));
+}
+
 /// A queue with a `Vec` for each frame.
 struct Model {
   frames: Vec<(Kind, StreamId, Vec<u8>)>,
