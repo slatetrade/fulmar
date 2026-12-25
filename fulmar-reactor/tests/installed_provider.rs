@@ -53,14 +53,14 @@ fn x25519_only_provider() -> CryptoProvider {
   #[cfg(feature = "tls-aws-lc-rs")]
   {
     CryptoProvider {
-      kx_groups: Cow::Borrowed(&[fulmar_tls::rustls_aws_lc_rs::kx_group::X25519]),
+      kx_groups: Cow::Owned(vec![fulmar_tls::rustls_aws_lc_rs::kx_group::X25519]),
       ..fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER
     }
   }
   #[cfg(not(feature = "tls-aws-lc-rs"))]
   {
     CryptoProvider {
-      kx_groups: Cow::Borrowed(&[fulmar_tls::rustls_ring::kx_group::X25519]),
+      kx_groups: Cow::Owned(vec![fulmar_tls::rustls_ring::kx_group::X25519]),
       ..fulmar_tls::rustls_ring::DEFAULT_PROVIDER
     }
   }
@@ -107,6 +107,7 @@ async fn an_installed_provider_is_not_used() {
   {
     let mut roots_23 = rustls_0_23::RootCertStore::empty();
     roots_23.add(cert_der.clone()).unwrap();
+    #[allow(deprecated)] // Intentionally exercises the rustls 0.23 process-default provider.
     let config_23 = rustls_0_23::ClientConfig::builder()
       .with_root_certificates(roots_23)
       .with_no_client_auth();
@@ -120,7 +121,9 @@ async fn an_installed_provider_is_not_used() {
     let client = async {
       let tcp = <N as Net>::TcpStream::connect(addr).await.unwrap();
       let domain = rustls_0_23::pki_types::ServerName::try_from("localhost").unwrap();
-      let err = connector_23.connect(domain, tcp).await.unwrap_err();
+      let Err(err) = connector_23.connect(domain, tcp).await else {
+        panic!("expected rustls 0.23 handshake failure");
+      };
       let verdict = err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls_0_23::Error>());

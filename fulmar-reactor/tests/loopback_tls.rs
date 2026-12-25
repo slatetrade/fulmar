@@ -196,7 +196,7 @@ async fn the_default_connector_answers_an_unknown_certificate_without_panicking(
 #[cfg(feature = "tls-aws-lc-rs")]
 fn mlkem_only_provider() -> CryptoProvider {
   CryptoProvider {
-    kx_groups: Cow::Borrowed(&[fulmar_tls::rustls_aws_lc_rs::kx_group::X25519MLKEM768]),
+    kx_groups: Cow::Owned(vec![fulmar_tls::rustls_aws_lc_rs::kx_group::X25519MLKEM768]),
     ..fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER
   }
 }
@@ -307,14 +307,14 @@ fn secp384r1_only_provider() -> CryptoProvider {
   #[cfg(feature = "tls-aws-lc-rs")]
   {
     CryptoProvider {
-      kx_groups: Cow::Borrowed(&[fulmar_tls::rustls_aws_lc_rs::kx_group::SECP384R1]),
+      kx_groups: Cow::Owned(vec![fulmar_tls::rustls_aws_lc_rs::kx_group::SECP384R1]),
       ..fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER
     }
   }
   #[cfg(not(feature = "tls-aws-lc-rs"))]
   {
     CryptoProvider {
-      kx_groups: Cow::Borrowed(&[fulmar_tls::rustls_ring::kx_group::SECP384R1]),
+      kx_groups: Cow::Owned(vec![fulmar_tls::rustls_ring::kx_group::SECP384R1]),
       ..fulmar_tls::rustls_ring::DEFAULT_PROVIDER
     }
   }

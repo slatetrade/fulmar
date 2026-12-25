@@ -993,7 +993,7 @@ async fn symmetric_large_sends_do_not_deadlock() {
 // the default case is the one a missing `set_nodelay` call fails.
 #[tokio::test]
 async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
-  use agnostic_net::{Net, TcpListener as _, TcpStream as _};
+  use agnostic_net::{Net, TcpListener as _};
   use std::{io, net::SocketAddr, sync::Mutex};
 
   type TokioNet = agnostic_net::tokio::Net;

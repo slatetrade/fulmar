@@ -1067,13 +1067,14 @@ fn answers_are_the_same() {
 
       // 1. `AcceptOptions::answer_to` on an h1 `RequestView`.
       let mut server_hs = ServerHandshake::new();
-      let ServerProgress::Upgrade(mut pending) = server_hs.handle(&req_buf[..req_len]).unwrap()
-      else {
-        panic!("valid request must classify as Upgrade");
-      };
-      let h1_accept = accept_opts.answer_to(&pending.request());
-      pending.validate_accept(&h1_accept).unwrap();
-      drop(pending);
+      {
+        let ServerProgress::Upgrade(mut pending) = server_hs.handle(&req_buf[..req_len]).unwrap()
+        else {
+          panic!("valid request must classify as Upgrade");
+        };
+        let h1_accept = accept_opts.answer_to(&pending.request());
+        pending.validate_accept(&h1_accept).unwrap();
+      }
       let mut resp_buf = vec![0u8; 4096];
       let (_resp_len, neg_h1) = server_hs
         .encode_response(&ExtraHeaders::new(), &mut resp_buf)
