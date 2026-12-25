@@ -1307,10 +1307,16 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
       }
       out
     } else {
-      match body.collect(2 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(_) => return,
+      let mut out = Vec::new();
+      let mut buf = [0u8; 8 * 1024];
+      loop {
+        match body.read(&mut buf).await {
+          Ok(0) => break,
+          Ok(n) => out.extend_from_slice(&buf[..n]),
+          Err(_) => return,
+        }
       }
+      out
     };
     let tr = body.trailers().and_then(|fields| {
       fields
