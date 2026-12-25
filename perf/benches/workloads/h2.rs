@@ -7,6 +7,10 @@
 //! - `h2_hpack_request` and `h2_hpack_response` decode `n` HPACK-encoded
 //!   request or response header fields via [`h2_proto::hpack::Decoder::decode_into`]
 //!   into a caller-owned scratch buffer.
+//! - `h2_hpack_literals` encodes `n` request header fields into a `Vec` and
+//!   decodes them with the decoder's own scratch, the two calls that a connection
+//!   makes. Both have their dynamic tables off, so whatever the static table does
+//!   not hold travels with all of its octets.
 //! - `h2_exchange` runs `n` requests, one after the other, over a client and a
 //!   server whose handshake is done: a GET, a 200, and a body of 64 octets.
 //! - `h2_upload` and `h2_download` send one body of `n` frames of 16 KiB, a
@@ -155,6 +159,33 @@ fn hpack_decode_corpus(fields: &[(&[u8], &[u8])], region: &mut Region<'_>) {
     })
     .expect("decode_into");
     black_box(seen);
+  });
+}
+
+pub(super) fn hpack_literals(n: usize, region: &mut Region<'_>) {
+  let fields = &REQUEST_HEADERS[..n];
+  let mut encoder = Encoder::disabled();
+  let mut decoder = Decoder::disabled();
+  let mut block = Vec::new();
+  let mut there_and_back = |fields: &[(&[u8], &[u8])]| {
+    block.clear();
+    for &(name, value) in fields {
+      encoder
+        .encode_field_vec(name, value, IndexingPolicy::WithoutIndexing, &mut block)
+        .expect("encode_field_vec");
+    }
+    let mut at = 0usize;
+    decoder
+      .decode(&block, |field| {
+        assert!((field.name(), field.value()) == fields[at]);
+        at += 1;
+      })
+      .expect("decode");
+    at
+  };
+  assert_eq!(there_and_back(fields), n);
+  region(&mut || {
+    black_box(there_and_back(black_box(fields)));
   });
 }
 
