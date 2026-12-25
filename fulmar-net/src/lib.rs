@@ -22,17 +22,110 @@
   )
 )]
 
+mod dial;
+mod eyeballs;
+mod options;
 mod protocol;
+mod resolve;
 mod stream;
 #[cfg(test)]
 mod testing;
 mod timer;
 mod watch;
 
+pub use dial::{Acceptor, Dialer};
+pub use eyeballs::{Eyeballs, Next};
 pub use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, InputEnd, OptionsError, Origin, Timeouts, Version,
 };
+pub use options::{AcceptorOptions, DialOptions, Family, Keepalive, TcpOptions};
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
+pub use resolve::{Resolve, ServiceHint, SystemResolver};
 pub use stream::{Duplex, NetStream, Progress};
 pub use timer::LazyTimer;
 pub use watch::Watch;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::testing::{MockTcp, counting_waker};
+  use std::{
+    future::{Future, ready},
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+  };
+
+  struct SecretResolver {
+    secret: String,
+  }
+
+  impl Resolve for SecretResolver {
+    fn resolve(
+      &self,
+      _host: &str,
+      _port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+      let _ = &self.secret;
+      Box::pin(ready(Ok(Vec::new())))
+    }
+  }
+
+  #[test]
+  fn debug_withholds_secrets() {
+    let secret_bytes = b"SECRET-PAYLOAD-BYTES-999";
+    let secret_host = "secret-target.internal.example";
+    let secret_resolver = "SECRET-RESOLVER-TOKEN-777";
+
+    let (tcp, state) = MockTcp::new(true);
+    state.lock().unwrap().incoming.extend(secret_bytes);
+    let mut stream = NetStream::plain(tcp, ConnectInfo::new(None));
+    let (waker, _) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+      stream.poll_fill(&mut cx, secret_bytes.len()),
+      Poll::Ready(Ok(n)) if n == secret_bytes.len()
+    ));
+
+    let stream_dbg = format!("{stream:?} {stream:#?}");
+    assert!(!stream_dbg.contains("SECRET-PAYLOAD"));
+
+    let hint = ServiceHint::new()
+      .with_versions([Version::H3])
+      .with_port(443)
+      .with_target(secret_host)
+      .with_addresses([SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 443))]);
+    let hint_dbg = format!("{hint:?} {hint:#?}");
+    assert!(!hint_dbg.contains(secret_host));
+
+    let dial_opts = DialOptions::new().with_resolver(Arc::new(SecretResolver {
+      secret: secret_resolver.to_owned(),
+    }));
+    let opts_dbg = format!("{dial_opts:?} {dial_opts:#?}");
+    assert!(!opts_dbg.contains(secret_resolver));
+
+    let eb = Eyeballs::new(
+      [SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(192, 0, 2, 77),
+        80,
+      ))],
+      Duration::from_millis(250),
+      Instant::now(),
+    );
+    let eb_dbg = format!("{eb:?} {eb:#?}");
+    assert!(!eb_dbg.contains("192.0.2.77"));
+
+    #[cfg(feature = "tokio")]
+    {
+      let dialer = Dialer::<agnostic_net::tokio::Net>::new(dial_opts).unwrap();
+      let dialer_dbg = format!("{dialer:?} {dialer:#?}");
+      assert!(!dialer_dbg.contains(secret_resolver));
+
+      let acceptor = Acceptor::<agnostic_net::tokio::Net>::new(AcceptorOptions::new()).unwrap();
+      let _ = format!("{acceptor:?}");
+    }
+  }
+}

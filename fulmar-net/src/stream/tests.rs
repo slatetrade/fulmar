@@ -693,10 +693,14 @@ fn discard_begins_with_the_window() {
 #[cfg(any(feature = "tokio", feature = "smol"))]
 async fn run_abort_vs_shutdown<N: agnostic_net::Net>() {
   use agnostic_net::{TcpListener as _, TcpStream as _};
-  use std::future::poll_fn;
+  use std::{
+    future::poll_fn,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+  };
 
   // Part 1: `poll_shutdown` sends FIN; peer reads 0 cleanly.
-  let listener = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let listener = N::TcpListener::bind(bind_v4).await.unwrap();
   let addr = listener.local_addr().unwrap();
   let (client_tcp, (server_tcp, _)) =
     futures_util::future::try_join(N::TcpStream::connect(addr), listener.accept())
