@@ -1,10 +1,11 @@
 name: HTTP/1.1 Conformance (h1spec + wire probe)
 
 # Runs the pinned `uNetworking/h1spec` cases and a TCP probe for request
-# smuggling, pipelining and protocol errors against both
-# `h1-proto/examples/h1-conformance-server.rs` and
-# `fulmar-h1/examples/h1-driver-server.rs`, plus nginx, HAProxy, and keep-alive
-# client checks against `h1-driver-server`.
+# smuggling, pipelining and protocol errors against
+# `h1-proto/examples/h1-conformance-server.rs`,
+# `fulmar-h1/examples/h1-driver-server.rs`, and
+# `fulmar-http/examples/http-serve.rs`, plus nginx, HAProxy, keep-alive
+# client checks, and h2load/TLS checks for `http-serve`.
 on:
   push:
     branches:
@@ -14,6 +15,7 @@ on:
       - 'http-semantics/**'
       - 'uri-proto/**'
       - 'fulmar-h1/**'
+      - 'fulmar-http/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
       - 'ci/h1_clients.sh'
@@ -27,6 +29,7 @@ on:
       - 'http-semantics/**'
       - 'uri-proto/**'
       - 'fulmar-h1/**'
+      - 'fulmar-http/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
       - 'ci/h1_clients.sh'
@@ -58,6 +61,7 @@ jobs:
         include:
           - { server: h1-conformance-server, package: h1-proto, features: "std,memspan" }
           - { server: h1-driver-server, package: fulmar-h1, features: "tokio" }
+          - { server: http-serve, package: fulmar-http, features: "tokio,tls-ring" }
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -126,7 +130,7 @@ jobs:
         run: python3 .github/workflows/h1_wire_probe.py 127.0.0.1 8080
 
       - name: Run nginx, HAProxy, and keep-alive clients
-        if: matrix.server == 'h1-driver-server'
+        if: matrix.server != 'h1-conformance-server'
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx haproxy
@@ -136,6 +140,28 @@ jobs:
           sudo nginx -c "$PWD/interop/nginx.conf"
           haproxy -D -f interop/haproxy.cfg
           for port in 8080 8081 8082; do bash ci/h1_clients.sh "$port"; done
+
+      - name: Run h2load and TLS keep-alive against http-serve
+        if: matrix.server == 'http-serve'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends nghttp2-client
+          mkdir -p tls && cd tls
+          new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
+          new -x509 -days 2 -subj /CN=interop-ca -keyout ca.key -out ca.pem
+          new -subj /CN=localhost -keyout key.pem -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' > leaf.ext
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out cert.pem 2>/dev/null
+          cd ..
+          h2load --h1 -n 10000 -c 16 http://127.0.0.1:8080/ | tee h2load.log
+          grep -q '10000 succeeded, 0 failed, 0 errored, 0 timeout' h2load.log
+          ./target/release/examples/http-serve 8443 tls/cert.pem tls/key.pem > serve.log & pid=$!
+          timeout 60 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null; do sleep 0.25; done'
+          for version in 1.2 1.3; do
+            curl -sS --fail --cacert tls/ca.pem "--tlsv$version" --tls-max "$version" -d hello -w ' %{num_connects} %{http_code}\n' "https://localhost:8443/[1-100]" | sort | uniq -c | awk '{$1=$1; print}' > curl.log
+            printf '99 hello 0 200\n1 hello 1 200\n' | cmp - curl.log
+          done
+          kill -INT "$pid"; wait "$pid"; grep -qx 0 serve.log
 
       - name: Stop ${{ matrix.server }}
         if: always()

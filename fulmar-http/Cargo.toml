@@ -58,6 +58,10 @@ http-body-util = "0.1"
 name = "signed_api"
 required-features = ["tokio"]
 
+[[example]]
+name = "http-serve"
+required-features = ["tokio"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
