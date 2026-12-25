@@ -127,6 +127,10 @@ A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/
   - `seal` gathers plaintext slices into records at the end of the caller's `Vec`, without an allocation when that has `sealed_capacity` bytes to spare. When a record cannot be sealed, what it left there is removed and wiped.
   - `plaintext_in` says how much of a sealed stream the peer can have read.
 - **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
+- **Configurations,** with `std` and a provider:
+  - `default_client_config` trusts Mozilla's roots, and is built once for the process. `platform_client_config` (feature `platform-roots`, `rustls-native-certs` 0.8.5) trusts the anchors of the system, or those that `SSL_CERT_FILE` and `SSL_CERT_DIR` name. A system without one is an error, `RecordIoError::NoRoots`.
+  - `default_provider` is aws-lc-rs when both providers are on. `SystemClock` answers a clock before 1970 with an error, and never panics. `server_config_builder` begins a server's configuration with both.
+  - `quic_client_config`, `quic_server_config` and `default_quic_client_config` are copies for HTTP/3. A copy offers `h3` alone, and never shares a session store with its original.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
 ## `h1-proto` — stateless chunked body and trailer parsers

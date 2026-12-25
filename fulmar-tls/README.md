@@ -7,8 +7,8 @@ records inside the caller's own buffer, and seals plaintext into records at the 
 `Vec`. In the steady state it does not allocate, and a record that the protocol core consumes whole
 is never copied. A plaintext connection has the same interface.
 
-**Not published:** a release waits for rustls 0.24 to be stable. The client is here. A default
-configuration and the server side follow.
+**Not published:** a release waits for rustls 0.24 to be stable. The client is here, with its default
+configurations. The server side follows.
 
 ## Receiving
 
@@ -24,12 +24,28 @@ window, only `RecordIo` advances its front, and a move copies the whole window.
 After every call, also after one that failed, send what `out` gained. It always ends with a whole
 record.
 
+## Configurations
+
+- `default_client_config` is for a client that has no wishes of its own: Mozilla's roots, TLS 1.2 and
+  1.3, and one session store for the process.
+- `platform_client_config` trusts the anchors of the system instead, or those that `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` name, if one of them is set.
+- `server_config_builder` begins the configuration of a server. A server with many new connections
+  should set a `ticketer`, which needs no store. One ticketer for each configuration, unless two of
+  them have the same verifier and the same certificates.
+- `quic_client_config` and `quic_server_config` make a copy for HTTP/3, which never shares a session
+  store with its original.
+
+Any other configuration of rustls will do as well. `default_provider` and `SystemClock` help to build
+one.
+
 ## Features
 
 | Feature | What it adds |
 |---|---|
 | `std` (default), `alloc` | `RecordIo` and `VecRx`. Without either, there are only the types of the receive side, the errors and the constants |
 | `rustls` | TLS, with a configuration that the caller builds, and the re-export of `rustls` |
-| `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported |
+| `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported, and with `std` the default configurations. aws-lc-rs wins if both are on |
+| `platform-roots` | `platform_client_config`, with `std` and a provider |
 | `tracing` | the diagnostics of rustls |
 | `test-harness` | tests for crates that write their own receive window. No part of what the API promises |
