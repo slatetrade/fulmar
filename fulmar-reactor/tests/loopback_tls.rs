@@ -251,11 +251,13 @@ enum ObservedAlpn {
   Some(Vec<Vec<u8>>),
 }
 
+type ObservedGroups = Arc<Mutex<Option<Vec<NamedGroup>>>>;
+
 #[derive(Debug)]
 struct RecordingResolver {
   inner: SingleCredential,
   alpn: Arc<Mutex<ObservedAlpn>>,
-  named_groups: Arc<Mutex<Option<Vec<NamedGroup>>>>,
+  named_groups: ObservedGroups,
 }
 
 impl ServerCredentialResolver for RecordingResolver {
@@ -273,11 +275,7 @@ impl ServerCredentialResolver for RecordingResolver {
 fn recording_acceptor<N: Net>(
   cert_der: CertificateDer<'static>,
   key_der: PrivateKeyDer<'static>,
-) -> (
-  Acceptor<N>,
-  Arc<Mutex<ObservedAlpn>>,
-  Arc<Mutex<Option<Vec<NamedGroup>>>>,
-) {
+) -> (Acceptor<N>, Arc<Mutex<ObservedAlpn>>, ObservedGroups) {
   let provider = fulmar_tls::default_provider();
   let identity = Arc::new(Identity::from_cert_chain(vec![cert_der]).unwrap());
   let credentials = Credentials::from_der(identity, key_der, &provider).unwrap();
