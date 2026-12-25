@@ -4451,9 +4451,15 @@ fn ask_for_every_frame<Ro: Role>(
 
 /// Queues octets of ours, no real frames, until `left` more find no room.
 fn fill_send_queue<Ro: Role>(conn: &mut Connection<Ro>, left: usize) {
-  while conn.core.tx.ask_room(left).is_ok() {
-    let filler = conn.core.tx.queue(Kind::Own, StreamId::ZERO, &[0], &[]);
-    filler.expect("filler");
+  let tx = &mut conn.core.tx;
+  let free = (0..)
+    .take_while(|&octets| tx.ask_room(octets).is_ok())
+    .count()
+    - 1;
+  if free >= left {
+    let filler = vec![0; free - left + 1];
+    tx.queue(Kind::Own, StreamId::ZERO, &filler, &[])
+      .expect("filler");
   }
 }
 
@@ -4490,7 +4496,7 @@ fn a_full_send_queue_refuses_our_frames_and_changes_nothing() {
   assert_eq!(client.conn_send_window(), window);
   assert_eq!(client.active_local_streams(), 1);
   assert!(!client.is_going_away());
-  assert!(client.core.pending_local_pings.sent.is_empty());
+  assert!(client.core.pending_local_pings.as_slice().is_empty());
   assert_eq!(client.core.pending_local_settings.len, 0);
   assert_eq!(client.core.prioritized_idle.len_u32(), 0);
   assert_eq!(client.core.tx.queued_octets(), 200);

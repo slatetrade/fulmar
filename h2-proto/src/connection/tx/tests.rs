@@ -125,6 +125,26 @@ fn a_queue_that_never_empties_reuses_its_memory() {
   assert!(tx.memory() <= 2 * FIRST_OCTETS, "{}", tx.memory());
 }
 
+#[test]
+fn small_control_frames_have_a_bound_of_their_own() {
+  let zero = StreamId::ZERO;
+  let mut tx = TxEngine::new(&limits().with_max_outbound_octets(1 << 16));
+  for _ in 0..MAX_QUEUED_CONTROL {
+    tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
+  }
+  for kind in [Kind::Own, Kind::Reset, Kind::Shutdown] {
+    assert_eq!(tx.queue(kind, zero, &[0; 9], b""), Err(Error::WouldBlock));
+  }
+  // What has a bound of its own does not wait for these.
+  queue_head(&mut tx, sid(1), b"block", 0, 100, true, true).expect("head");
+  tx.queue(Kind::Reply, zero, &[0; 9], b"").expect("reply");
+  tx.queue(Kind::WindowUpdate, zero, &[0; 13], b"")
+    .expect("credit");
+  assert!(!offered(&mut tx).is_empty());
+  tx.consume_transmit(13 + 9).expect("one of them");
+  tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
+}
+
 /// A queue with a `Vec` for each frame.
 struct Model {
   frames: Vec<(Kind, StreamId, Vec<u8>)>,

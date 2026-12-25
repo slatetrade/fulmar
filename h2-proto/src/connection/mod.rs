@@ -12,7 +12,7 @@
 //!    `DATA` chunks, and `GOAWAY` debug payloads through the callback and
 //!    draining lifecycle notices via [`Connection::poll_event`].
 //!
-//! Needs a heap: the module is there with `std`, `alloc` or `no-atomic`.
+//! Needs a heap: the module is there with `std` or `alloc`.
 //!
 //! # Driver Integration Notes
 //!
@@ -101,6 +101,7 @@ use crate::{
   },
   limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
+  ring::Ring,
   stream::{
     AbsentStreamState, ClosedReason, ConcurrencyTracker, RecvDisposition, ResponsePhase,
     StreamEntry, StreamError, StreamIdTracker, StreamState,
@@ -344,14 +345,21 @@ struct QueuedEvent {
   reset_release: Option<PendingResetRelease>,
 }
 
+impl Default for QueuedEvent {
+  /// What stands in a place that nothing waits in.
+  #[inline]
+  fn default() -> Self {
+    Self {
+      event: Event::SettingsAck,
+      reset_release: None,
+    }
+  }
+}
+
 /// The events that wait for the driver. Every place is asked for before the frame
 /// is taken that may need it, so none is ever dropped.
-#[derive(Debug)]
 struct EventQueue {
-  queued: std::collections::VecDeque<QueuedEvent>,
-  most: usize,
-  /// How many of the `most` places have their memory already.
-  ready: usize,
+  queued: Ring<QueuedEvent>,
   terminal_error: Option<ConnErrorEvent>,
 }
 
@@ -359,9 +367,7 @@ impl EventQueue {
   #[inline]
   const fn new(most: usize) -> Self {
     Self {
-      queued: std::collections::VecDeque::new(),
-      most,
-      ready: 0,
+      queued: Ring::new(most),
       terminal_error: None,
     }
   }
@@ -370,29 +376,18 @@ impl EventQueue {
   /// frame.
   #[inline]
   fn has_places(&mut self, places: usize) -> bool {
-    self.queued.len().saturating_add(places) <= self.ready || self.make_places(places)
-  }
-
-  #[cold]
-  fn make_places(&mut self, places: usize) -> bool {
-    if self.queued.len().saturating_add(places) > self.most
-      || self.queued.try_reserve(places).is_err()
-    {
-      return false;
-    }
-    self.ready = self.queued.capacity().min(self.most);
-    true
+    self.queued.has_places(places)
   }
 
   fn push(&mut self, event: Event) {
-    self.queued.push_back(QueuedEvent {
+    let _ = self.queued.push_back(QueuedEvent {
       event,
       reset_release: None,
     });
   }
 
   fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) {
-    self.queued.push_back(QueuedEvent {
+    let _ = self.queued.push_back(QueuedEvent {
       event,
       reset_release: Some(release),
     });
@@ -423,8 +418,9 @@ impl EventQueue {
   /// pending reset release in the queue.
   fn release_pending_reset_bytes(&mut self, stream_id: StreamId, bytes: u32) -> Option<u64> {
     let want = u64::from(bytes);
-    for entry in self.queued.iter_mut() {
-      if let Some(ref mut rel) = entry.reset_release
+    for at in 0..self.queued.len() {
+      if let Some(queued) = self.queued.get_mut(at)
+        && let Some(rel) = &mut queued.reset_release
         && rel.stream_id == stream_id
       {
         let take = want.min(rel.unread_bytes);
@@ -749,33 +745,41 @@ impl ClosedHistory {
 /// Tracks unacknowledged locally sent `PING` payloads exactly so
 /// `begin_graceful_shutdown` never confuses an earlier `send_ping` ACK with
 /// phase-1 completion and never suffers false overflow matches.
-#[derive(Debug)]
 struct PendingLocalPings {
-  sent: std::vec::Vec<[u8; PING_PAYLOAD_LEN]>,
-  most: usize,
+  sent: Block<[u8; PING_PAYLOAD_LEN]>,
+  /// How many of `sent` wait for their answer.
+  len: usize,
 }
 
 impl PendingLocalPings {
   #[inline]
   const fn new(most: usize) -> Self {
     Self {
-      sent: std::vec::Vec::new(),
-      most,
+      sent: Block::new(most),
+      len: 0,
     }
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[[u8; PING_PAYLOAD_LEN]] {
+    self.sent.as_slice().get(..self.len).unwrap_or(&[])
   }
 
   /// Makes sure that one more can be recorded.
   fn has_place(&mut self) -> bool {
-    self.sent.len() < self.most && self.sent.try_reserve(1).is_ok()
+    self.sent.ensure(self.len.saturating_add(1)).is_ok()
   }
 
   fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    self.sent.push(opaque);
+    if let Some(place) = self.sent.as_mut().get_mut(self.len) {
+      *place = opaque;
+      self.len = self.len.saturating_add(1);
+    }
   }
 
   fn count_matching(&self, opaque: [u8; PING_PAYLOAD_LEN]) -> u32 {
     let mut count = 0u32;
-    for &item in &self.sent {
+    for &item in self.as_slice() {
       if item == opaque {
         count = count.saturating_add(1);
       }
@@ -784,8 +788,14 @@ impl PendingLocalPings {
   }
 
   fn acknowledge(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    if let Some(pos) = self.sent.iter().position(|&item| item == opaque) {
-      let _ = self.sent.swap_remove(pos);
+    let sent = self.as_slice();
+    if let Some(at) = sent.iter().position(|&item| item == opaque)
+      && let Some(&last) = sent.last()
+      && let Some(place) = self.sent.as_mut().get_mut(at)
+    {
+      // Their order does not matter.
+      *place = last;
+      self.len = self.len.saturating_sub(1);
     }
   }
 }

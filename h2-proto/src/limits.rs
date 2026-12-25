@@ -347,7 +347,8 @@ impl Limits {
 
   /// Sets how many octets of our own frames may wait in the send queue (default
   /// `64 KiB`; less than `128` counts as `128`). A call that finds no room for its
-  /// frame answers [`Error::WouldBlock`].
+  /// frame answers [`Error::WouldBlock`]. So does the 257th control frame of ours
+  /// that would wait, whatever this number is.
   ///
   /// It is also the largest header block that can go out, counted as it would be
   /// without compression. A larger one is [`Error::BufferTooSmall`].

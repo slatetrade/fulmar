@@ -27,11 +27,12 @@
 //!   Replies to the peer do not count against it: they are at most
 //!   `max_pending_control_frames`, and the peer that wants more loses the
 //!   connection. So every frame of the peer finds room for its reply;
+//! - at most `MAX_QUEUED_CONTROL` (256) control frames of ours wait at once, or a
+//!   queue of small ones would need more memory for what they are than for their
+//!   octets;
 //! - at most `MAX_QUEUED_WINDOW_UPDATES` (64) locally generated
 //!   `WINDOW_UPDATE` frames wait at once; further credit stays pending in the
 //!   connection until the transport takes the queued ones.
-
-use std::collections::VecDeque;
 
 use crate::{
   FRAME_HEADER_LEN,
@@ -40,6 +41,7 @@ use crate::{
   event::Transmit,
   frame::{Flags, FrameHeader, FrameType, PING_PAYLOAD_LEN, encode_header},
   limits::Limits,
+  ring::Ring,
   stream_id::StreamId,
 };
 
@@ -48,6 +50,9 @@ mod tests;
 
 /// How many locally generated `WINDOW_UPDATE` frames may wait in the queue.
 pub(crate) const MAX_QUEUED_WINDOW_UPDATES: usize = 64;
+
+/// How many control frames of ours may wait in the queue.
+pub(crate) const MAX_QUEUED_CONTROL: usize = 256;
 
 /// How many octets the queue takes first.
 const FIRST_OCTETS: usize = 512;
@@ -114,6 +119,18 @@ struct Entry {
   kind: Kind,
 }
 
+impl Default for Entry {
+  /// What stands in a place that nothing waits in.
+  #[inline]
+  fn default() -> Self {
+    Self {
+      len: 0,
+      stream_id: StreamId::ZERO,
+      kind: Kind::Own,
+    }
+  }
+}
+
 /// The queue of outbound octets.
 pub(crate) struct TxEngine {
   /// What waits lies in `start..end`.
@@ -121,7 +138,7 @@ pub(crate) struct TxEngine {
   start: usize,
   end: usize,
   /// What that is, in the same order.
-  entries: VecDeque<Entry>,
+  entries: Ring<Entry>,
   /// How much of the first entry is gone.
   taken: usize,
   /// So many entries at the front stay where they are.
@@ -130,6 +147,7 @@ pub(crate) struct TxEngine {
   max_header_blocks: usize,
   own_octets: usize,
   max_own_octets: usize,
+  queued_control: usize,
   queued_window_updates: usize,
   replies: u32,
   max_replies: u32,
@@ -152,6 +170,21 @@ impl TxEngine {
       .saturating_add(credit + last_goaway)
   }
 
+  /// The most frames that wait at once. None of ours is shorter than its header.
+  pub(crate) const fn most_entries(limits: &Limits) -> usize {
+    let own = limits
+      .max_outbound_frames()
+      .saturating_add(MAX_QUEUED_CONTROL);
+    let own = match limits.max_outbound_octets().checked_div(FRAME_HEADER_LEN) {
+      Some(fit) if fit < own => fit,
+      _ => own,
+    };
+    own
+      .saturating_add(limits.max_pending_control_frames() as usize)
+      .saturating_add(MAX_QUEUED_WINDOW_UPDATES)
+      .saturating_add(1)
+  }
+
   /// An empty queue with the bounds of `limits`.
   #[inline]
   pub(crate) fn new(limits: &Limits) -> Self {
@@ -159,13 +192,14 @@ impl TxEngine {
       octets: Block::new(Self::most_octets(limits)),
       start: 0,
       end: 0,
-      entries: VecDeque::new(),
+      entries: Ring::new(Self::most_entries(limits)),
       taken: 0,
       fixed: 0,
       queued_header_blocks: 0,
       max_header_blocks: limits.max_outbound_frames().max(1),
       own_octets: 0,
       max_own_octets: limits.max_outbound_octets(),
+      queued_control: 0,
       queued_window_updates: 0,
       replies: 0,
       max_replies: limits.max_pending_control_frames(),
@@ -261,6 +295,9 @@ impl TxEngine {
     }
     if kind.is_own() {
       self.ask_room(len)?;
+      if self.queued_control >= MAX_QUEUED_CONTROL {
+        return Err(Error::WouldBlock);
+      }
     }
     if kind.is_reply() {
       self.ask_reply()?;
@@ -269,10 +306,8 @@ impl TxEngine {
 
     let at = self.place_of(kind, stream_id);
     // No entry behind that place has gone in part.
-    let behind = self
-      .entries
-      .iter()
-      .skip(at)
+    let behind = (at..self.entries.len())
+      .filter_map(|at| self.entries.get(at))
       .fold(0usize, |sum, entry| sum.saturating_add(entry.len));
     let from = self.end.saturating_sub(behind);
     let octets = self.octets.as_mut();
@@ -290,7 +325,7 @@ impl TxEngine {
       stream_id,
       kind,
     };
-    self.entries.insert(at, entry);
+    let _ = self.entries.insert(at, entry);
     self.count(entry);
     Ok(())
   }
@@ -343,7 +378,7 @@ impl TxEngine {
       stream_id,
       kind: Kind::Head { opens },
     };
-    self.entries.push_back(entry);
+    let _ = self.entries.push_back(entry);
     self.count(entry);
     Ok(())
   }
@@ -382,7 +417,7 @@ impl TxEngine {
     }
     self.start = self.start.saturating_add(written);
     let mut gone = self.taken.saturating_add(written);
-    while let Some(front) = self.entries.front().copied()
+    while let Some(&front) = self.entries.get(0)
       && front.len <= gone
     {
       gone = gone.saturating_sub(front.len);
@@ -414,11 +449,14 @@ impl TxEngine {
       Kind::WindowUpdate => {
         self.queued_window_updates = self.queued_window_updates.saturating_add(1);
       }
-      Kind::Shutdown => {
-        self.shutdown_ping_waits = true;
-        self.shutdown_ping_transmitted = false;
+      kind if kind.is_own() => {
+        self.queued_control = self.queued_control.saturating_add(1);
       }
       _ => {}
+    }
+    if entry.kind == Kind::Shutdown {
+      self.shutdown_ping_waits = true;
+      self.shutdown_ping_transmitted = false;
     }
   }
 
@@ -437,18 +475,21 @@ impl TxEngine {
       Kind::WindowUpdate => {
         self.queued_window_updates = self.queued_window_updates.saturating_sub(1);
       }
-      Kind::Shutdown => {
-        self.shutdown_ping_waits = false;
-        self.shutdown_ping_transmitted = true;
+      kind if kind.is_own() => {
+        self.queued_control = self.queued_control.saturating_sub(1);
       }
       _ => {}
+    }
+    if entry.kind == Kind::Shutdown {
+      self.shutdown_ping_waits = false;
+      self.shutdown_ping_transmitted = true;
     }
   }
 
   /// Makes sure that one more entry with `more` octets has its memory.
   #[inline]
   fn ask_memory(&mut self, more: usize) -> Result<(), Error> {
-    if self.entries.try_reserve(1).is_err()
+    if !self.entries.has_places(1)
       || (self.octets.len().saturating_sub(self.end) < more && !self.make_room(more))
     {
       return Err(Error::NoMemory);
@@ -499,25 +540,13 @@ impl TxEngine {
         if stream_id.is_zero() {
           return first;
         }
-        self
-          .entries
-          .iter()
-          .enumerate()
-          .skip(first)
-          .find(|(_, entry)| {
-            entry.kind == Kind::Head { opens: true } && entry.stream_id == stream_id
-          })
-          .map_or(first, |(at, _)| at.saturating_add(1))
+        self.behind_last(first, |entry| {
+          entry.kind == Kind::Head { opens: true } && entry.stream_id == stream_id
+        })
       }
       Kind::Reset | Kind::ResetReply => {
         let first = self.behind(|kind| kind.is_urgent() || kind.is_reset());
-        self
-          .entries
-          .iter()
-          .enumerate()
-          .skip(first)
-          .rfind(|(_, entry)| entry.stream_id == stream_id)
-          .map_or(first, |(at, _)| at.saturating_add(1))
+        self.behind_last(first, |entry| entry.stream_id == stream_id)
       }
     }
   }
@@ -526,13 +555,23 @@ impl TxEngine {
   /// those of the same kind that follow them.
   #[inline]
   fn behind(&self, is_same: impl Fn(Kind) -> bool) -> usize {
-    self
-      .entries
-      .iter()
-      .enumerate()
-      .skip(self.fixed)
-      .find(|(_, entry)| !is_same(entry.kind))
-      .map_or(self.entries.len(), |(at, _)| at)
+    (self.fixed..self.entries.len())
+      .find(|&at| {
+        self
+          .entries
+          .get(at)
+          .is_none_or(|entry| !is_same(entry.kind))
+      })
+      .unwrap_or(self.entries.len())
+  }
+
+  /// Returns the place behind the last of the entries from `first` on that `holds`,
+  /// or `first`.
+  #[inline]
+  fn behind_last(&self, first: usize, holds: impl Fn(&Entry) -> bool) -> usize {
+    (first..self.entries.len())
+      .rfind(|&at| self.entries.get(at).is_some_and(&holds))
+      .map_or(first, |at| at.saturating_add(1))
   }
 }
 

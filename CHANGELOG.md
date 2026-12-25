@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `h2-proto` — queues with a bound
+
+### Removed
+
+- **Breaking: the feature `no-atomic`.** `alloc` needs no atomics, so it takes its place on a Cortex-M0+.
+
+### Changed
+
+- The events, the frames that wait and the `PING`s without an answer lie in memory that can be refused, up to bounds
+  that follow from `Limits`.
+- **At most 256 control frames of ours wait at once,** besides the header blocks. The next is `Error::WouldBlock`.
+  Many small ones would otherwise need more memory than `Limits::max_outbound_octets` says.
+
 ## `h2-proto` — one run of octets
 
 ### Changed
