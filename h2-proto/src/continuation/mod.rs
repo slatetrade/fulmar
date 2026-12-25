@@ -17,12 +17,15 @@
 //!   returning [`H2Error::EnhanceYourCalm`] on overflow to guard against
 //!   unbounded continuation streams).
 //!
-//! A connection reassembles on the heap (`ContinuationAssembler::new`). The
-//! link-time proof that no input makes the assembler panic runs over a borrowed
-//! slice (`ContinuationAssembler::from_buffer`).
+//! A connection reassembles in a block of the heap. The link-time proof that no
+//! input makes the assembler panic runs over a borrowed slice.
 
 use core::fmt;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use std::alloc::Allocator;
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use crate::block::Block;
 use crate::{
   error::{BufferTooSmallDetail, H2Error},
   frame::{ContinuationFrame, HeadersFrame, PushPromiseFrame, RawFrame},
@@ -187,95 +190,63 @@ struct ActiveBlock {
   len: usize,
 }
 
-enum Storage<'a> {
-  // Made by the link-time proof and by tests alone.
-  #[allow(dead_code)]
-  Borrowed(&'a mut [u8]),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Owned(std::vec::Vec<u8>),
+/// Where a [`ContinuationAssembler`] puts the fragments of a block.
+pub(crate) trait Store {
+  /// Writes `src` at `offset`, behind what is there already, and returns where it
+  /// ends.
+  fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, ContinuationError>;
+
+  fn as_slice(&self) -> &[u8];
 }
 
-impl Storage<'_> {
-  #[cfg(test)]
-  #[inline]
-  fn clear(&mut self) {
-    match self {
-      Self::Borrowed(_) => {}
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Owned(vec) => vec.clear(),
-    }
-  }
-
+impl Store for &mut [u8] {
   #[inline]
   fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, ContinuationError> {
-    let end = offset
-      .checked_add(src.len())
-      .ok_or(ContinuationError::HeaderBlockTooLarge(usize::MAX))?;
-    match self {
-      Self::Borrowed(buf) => {
-        let have = buf.len();
-        let Some(rest) = buf.get_mut(offset..) else {
-          return Err(ContinuationError::Buffer(BufferTooSmallDetail::new(
-            end, have,
-          )));
-        };
-        let Some((dst, _)) = rest.split_at_mut_checked(src.len()) else {
-          return Err(ContinuationError::Buffer(BufferTooSmallDetail::new(
-            end, have,
-          )));
-        };
-        dst.copy_from_slice(src);
-        Ok(end)
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Owned(vec) => {
-        if offset == 0 {
-          vec.clear();
-        } else if vec.len() != offset {
-          vec.truncate(offset);
-        }
-        if !src.is_empty() {
-          if vec.try_reserve(src.len()).is_err() {
-            let cap = vec.capacity();
-            vec
-              .try_reserve_exact(src.len())
-              .map_err(|_| ContinuationError::Buffer(BufferTooSmallDetail::new(end, cap)))?;
-          }
-          vec.extend_from_slice(src);
-        }
-        Ok(end)
-      }
-    }
+    let have = self.len();
+    let end = offset.saturating_add(src.len());
+    let Some(dst) = self.get_mut(offset..end) else {
+      return Err(ContinuationError::Buffer(BufferTooSmallDetail::new(
+        end, have,
+      )));
+    };
+    dst.copy_from_slice(src);
+    Ok(end)
   }
 
   #[inline]
-  fn prefix(&self, len: usize) -> Result<&[u8], ContinuationError> {
-    let slice: &[u8] = match self {
-      Self::Borrowed(buf) => buf,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Owned(vec) => vec.as_slice(),
-    };
-    slice
-      .get(..len)
-      .ok_or(ContinuationError::Buffer(BufferTooSmallDetail::new(
-        len,
-        slice.len(),
-      )))
+  fn as_slice(&self) -> &[u8] {
+    self
+  }
+}
+
+cfg_heap! {
+  /// A block that grows with the fragments.
+  impl<A: Allocator> Store for Block<u8, A> {
+    #[inline]
+    fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<usize, ContinuationError> {
+      // If it cannot grow, the slice says how much is missing.
+      let _ = self.ensure(offset.saturating_add(src.len()));
+      Store::write_at(&mut self.as_mut(), offset, src)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+      self.as_slice()
+    }
   }
 }
 
 /// Stateful RFC 9113 §6.10 `CONTINUATION` reassembler.
 ///
-/// Works identically over a borrowed slice ([`ContinuationAssembler::from_buffer`])
-/// and on the heap (`ContinuationAssembler::new`).
-pub struct ContinuationAssembler<'a> {
-  storage: Storage<'a>,
+/// Works identically over a borrowed slice and over a block of the heap.
+pub struct ContinuationAssembler<S> {
+  store: S,
   active: Option<ActiveBlock>,
   max_header_block_bytes: usize,
   max_continuation_frames: u32,
 }
 
-impl fmt::Debug for ContinuationAssembler<'_> {
+impl<S> fmt::Debug for ContinuationAssembler<S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ContinuationAssembler")
       .field("in_progress", &self.active.is_some())
@@ -288,73 +259,41 @@ impl fmt::Debug for ContinuationAssembler<'_> {
 }
 
 cfg_heap! {
-  impl ContinuationAssembler<'static> {
-    /// Creates a heap-backed `CONTINUATION` assembler with default limits
-    /// ([`DEFAULT_MAX_HEADER_BLOCK_BYTES`] and [`DEFAULT_MAX_CONTINUATION_FRAMES`]).
+  impl<A: Allocator> ContinuationAssembler<Block<u8, A>> {
+    /// Gives the memory of a large block back once it is decoded, so that one
+    /// `CONTINUATION` sequence does not pin it for the lifetime of the connection.
     #[inline]
-    pub const fn new() -> Self {
-      Self {
-        storage: Storage::Owned(std::vec::Vec::new()),
-        active: None,
-        max_header_block_bytes: DEFAULT_MAX_HEADER_BLOCK_BYTES,
-        max_continuation_frames: DEFAULT_MAX_CONTINUATION_FRAMES,
-      }
-    }
-  }
-
-  impl Default for ContinuationAssembler<'static> {
-    #[inline]
-    fn default() -> Self {
-      Self::new()
-    }
-  }
-
-  impl ContinuationAssembler<'_> {
-    /// Releases any retained heap buffer when idle.
-    #[cfg(test)]
-    #[inline]
-    pub fn release_idle_buffer(&mut self) {
-      if self.active.is_none()
-        && let Storage::Owned(vec) = &mut self.storage
-      {
-        *vec = std::vec::Vec::new();
-      }
-    }
-
-    /// Shrinks the retained heap reassembly buffer back to `4 KiB` once a
-    /// header block finishes so a single large `CONTINUATION` sequence does not
-    /// pin memory for the lifetime of the connection.
-    #[inline]
-    pub(crate) fn shrink_idle_buffer(&mut self) {
-      if self.active.is_none()
-        && let Storage::Owned(vec) = &mut self.storage
-      {
-        vec.clear();
-        if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-          crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
-        }
+    pub(crate) fn idle(&mut self) {
+      if self.active.is_none() {
+        self.store.idle();
       }
     }
 
     #[cfg(test)]
-    pub(crate) fn buffer_capacity_for_test(&self) -> usize {
-      match &self.storage {
-        Storage::Owned(vec) => vec.capacity(),
-        Storage::Borrowed(buf) => buf.len(),
-      }
+    pub(crate) fn store_len(&self) -> usize {
+      self.store.len()
     }
   }
 }
 
-impl<'a> ContinuationAssembler<'a> {
-  /// Creates a zero-allocation `CONTINUATION` assembler backed by caller-owned
-  /// `buf` with default limits ([`DEFAULT_MAX_HEADER_BLOCK_BYTES`] and
-  /// [`DEFAULT_MAX_CONTINUATION_FRAMES`]).
+impl<'a> ContinuationAssembler<&'a mut [u8]> {
+  /// Creates an assembler over a slice of the caller, for the link-time proof and
+  /// for tests.
   #[allow(dead_code)]
   #[inline]
-  pub fn from_buffer(buf: &'a mut [u8]) -> Self {
+  pub const fn from_buffer(buf: &'a mut [u8]) -> Self {
+    Self::new(buf)
+  }
+}
+
+impl<S> ContinuationAssembler<S> {
+  /// Creates a `CONTINUATION` assembler that puts its fragments into `store`, with
+  /// default limits ([`DEFAULT_MAX_HEADER_BLOCK_BYTES`] and
+  /// [`DEFAULT_MAX_CONTINUATION_FRAMES`]).
+  #[inline]
+  pub const fn new(store: S) -> Self {
     Self {
-      storage: Storage::Borrowed(buf),
+      store,
       active: None,
       max_header_block_bytes: DEFAULT_MAX_HEADER_BLOCK_BYTES,
       max_continuation_frames: DEFAULT_MAX_CONTINUATION_FRAMES,
@@ -415,14 +354,15 @@ impl<'a> ContinuationAssembler<'a> {
     }
   }
 
-  /// Resets the assembler to the idle state and clears buffered fragments.
+  /// Resets the assembler to the idle state.
   #[cfg(test)]
   #[inline]
   pub fn reset(&mut self) {
     self.active = None;
-    self.storage.clear();
   }
+}
 
+impl<S: Store> ContinuationAssembler<S> {
   /// Feeds any decoded [`RawFrame`] into the assembler, enforcing RFC 9113
   /// §4.3 / §6.10 frame-contiguity rules across all frame types.
   #[inline]
@@ -510,13 +450,19 @@ impl<'a> ContinuationAssembler<'a> {
     if new_len > self.max_header_block_bytes {
       return Err(ContinuationError::HeaderBlockTooLarge(new_len));
     }
-    let end = self.storage.write_at(active.len, fragment)?;
+    let end = self.store.write_at(active.len, fragment)?;
     active.continuations = active.continuations.saturating_add(1);
     active.len = end;
 
     if frame.end_headers() {
       self.active = None;
-      let block = self.storage.prefix(end)?;
+      let whole = self.store.as_slice();
+      let block = whole
+        .get(..end)
+        .ok_or(ContinuationError::Buffer(BufferTooSmallDetail::new(
+          end,
+          whole.len(),
+        )))?;
       Ok(AssemblyOutput::Complete(AssembledBlock {
         stream_id: active.stream_id,
         kind: active.kind,
@@ -556,7 +502,7 @@ impl<'a> ContinuationAssembler<'a> {
         block: fragment,
       }));
     }
-    let end = self.storage.write_at(0, fragment)?;
+    let end = self.store.write_at(0, fragment)?;
     self.active = Some(ActiveBlock {
       stream_id,
       kind,

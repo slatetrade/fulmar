@@ -75,8 +75,8 @@ use core::{fmt, marker::PhantomData};
 use tx::{TxEngine, build_data_header, framed_header_block_len};
 
 use crate::{
-  CLIENT_CONNECTION_PREFACE, DEFAULT_HEADER_TABLE_SIZE, DEFAULT_INITIAL_WINDOW_SIZE,
-  FRAME_HEADER_LEN,
+  CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
+  block::Block,
   continuation::{AssembledBlock, AssemblyOutput, ContinuationAssembler, HeadersKind},
   error::{BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error},
   event::{
@@ -96,8 +96,8 @@ use crate::{
   },
   headers::Headers,
   hpack::{
-    DecodeStatus, Decoder as HpackDecoder, ENTRY_OVERHEAD, Encoder as HpackEncoder, HeaderField,
-    HpackError, IndexingPolicy, int as hpack_int,
+    DecodeStatus, ENTRY_OVERHEAD, HeaderField, HpackError, IndexingPolicy, OwnedDecoder,
+    OwnedEncoder, int as hpack_int,
   },
   limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
@@ -289,58 +289,6 @@ pub enum InboundState {
   /// A header block of this stream has begun, and the `CONTINUATION` frame that
   /// ends it has not arrived.
   InFieldBlock(StreamId),
-}
-
-/// The payload of a frame that arrives in several reads.
-struct RxPayloadBuf(std::vec::Vec<u8>);
-
-impl RxPayloadBuf {
-  /// Copies `src` to `offset` of the payload of one frame of `total` octets.
-  /// The first chunk of a frame reserves room for all `total` octets, so a frame
-  /// that arrives in several reads costs at most one allocation.
-  fn write_slice(&mut self, offset: usize, src: &[u8], total: usize) -> Result<(), Error> {
-    let Self(vec) = self;
-    let end = offset
-      .checked_add(src.len())
-      .ok_or(Error::Protocol(H2Error::FrameSizeError))?;
-    if offset == 0 {
-      vec.clear();
-      let want = total.max(src.len());
-      if want > vec.capacity() {
-        let cap = vec.capacity();
-        vec
-          .try_reserve_exact(want)
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(want, cap)))?;
-      }
-    } else if vec.len() != offset {
-      vec.truncate(offset);
-    }
-    if !src.is_empty() {
-      let cap = vec.capacity();
-      if vec.try_reserve(src.len()).is_err() {
-        vec
-          .try_reserve_exact(src.len())
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(end, cap)))?;
-      }
-      vec.extend_from_slice(src);
-    }
-    Ok(())
-  }
-
-  fn prefix(&self, len: usize) -> &[u8] {
-    self.0.get(..len).unwrap_or(&[])
-  }
-
-  /// Empties the buffer after a split frame was dispatched, and shrinks it to the
-  /// idle size. A frame that is longer than that is a header block or a `GOAWAY`,
-  /// and seldom has another one behind it.
-  fn clear(&mut self) {
-    let Self(vec) = self;
-    vec.clear();
-    if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-      crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
-    }
-  }
 }
 
 /// A `DATA` frame whose header has been checked, and whose octets go out as they
@@ -960,9 +908,9 @@ struct Core<Ro: Role> {
   deferred_stream_wu: bool,
   forced_wu_flush: bool,
 
-  hpack_decoder: HpackDecoder<'static>,
-  hpack_encoder: HpackEncoder<'static>,
-  hpack_tx_scratch: std::vec::Vec<u8>,
+  hpack_decoder: OwnedDecoder,
+  hpack_encoder: OwnedEncoder,
+  hpack_tx_scratch: Block<u8>,
 
   tx: TxEngine,
   events: EventQueue,
@@ -991,9 +939,9 @@ pub struct Connection<Ro: Role> {
   /// The header of any other frame that is arriving. Its payload is collected in
   /// `rx_payload`.
   rx_active_header: Option<FrameHeader>,
-  rx_payload: RxPayloadBuf,
+  rx_payload: Block<u8>,
   rx_payload_pos: usize,
-  continuation: ContinuationAssembler<'static>,
+  continuation: ContinuationAssembler<Block<u8>>,
 }
 
 impl<Ro: Role> fmt::Debug for Connection<Ro> {
@@ -1030,11 +978,13 @@ impl<Ro: Role> fmt::Debug for Connection<Ro> {
 impl<Ro: Role> Connection<Ro> {
   /// Constructs an HTTP/2 connection configured with `limits`.
   pub fn new(limits: Limits) -> Self {
-    let decoder = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE)
-      .with_max_header_list_size(Some(limits.max_header_list_size() as usize));
-    let encoder = HpackEncoder::new(limits.encoder_table_size());
+    let decoder = OwnedDecoder::new(
+      limits.header_table_size(),
+      limits.max_header_list_size() as usize,
+    );
+    let encoder = OwnedEncoder::new(limits.encoder_table_size());
     let (block_cap, cont_cap) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
-    let continuation = ContinuationAssembler::new()
+    let continuation = ContinuationAssembler::new(Block::new(block_cap))
       .with_max_header_block_bytes(block_cap)
       .with_max_continuation_frames(cont_cap);
     Self {
@@ -1073,7 +1023,7 @@ impl<Ro: Role> Connection<Ro> {
         forced_wu_flush: false,
         hpack_decoder: decoder,
         hpack_encoder: encoder,
-        hpack_tx_scratch: std::vec::Vec::new(),
+        hpack_tx_scratch: Block::new(limits.max_outbound_octets()),
         tx: TxEngine::new(
           limits.max_outbound_frames(),
           limits.max_outbound_octets(),
@@ -1090,7 +1040,7 @@ impl<Ro: Role> Connection<Ro> {
       rx_header_pos: 0,
       rx_data: None,
       rx_active_header: None,
-      rx_payload: RxPayloadBuf(std::vec::Vec::new()),
+      rx_payload: Block::new(limits.max_frame_size() as usize),
       rx_payload_pos: 0,
       continuation,
     }
@@ -1183,17 +1133,17 @@ impl<Ro: Role> Connection<Ro> {
 
   #[cfg(test)]
   pub(crate) fn heap_rx_payload_capacity(&self) -> usize {
-    self.rx_payload.0.capacity()
+    self.rx_payload.len()
   }
 
   #[cfg(test)]
   pub(crate) fn heap_continuation_capacity(&self) -> usize {
-    self.continuation.buffer_capacity_for_test()
+    self.continuation.store_len()
   }
 
   #[cfg(test)]
   pub(crate) fn heap_tx_scratch_capacity(&self) -> usize {
-    self.core.hpack_tx_scratch.capacity()
+    self.core.hpack_tx_scratch.len()
   }
 
   /// Returns the terminal connection error code, if closed by error.
@@ -1656,15 +1606,17 @@ impl<Ro: Role> Connection<Ro> {
         let need = payload_len.saturating_sub(self.rx_payload_pos);
         let take = remaining.len().min(need);
         if take > 0 {
-          let chunk = remaining.get(..take).unwrap_or(&[]);
-          if self
-            .rx_payload
-            .write_slice(self.rx_payload_pos, chunk, payload_len)
-            .is_err()
-          {
+          // The first chunk of a frame makes room for all of it.
+          if self.rx_payload.grow(payload_len, payload_len).is_err() {
             return self.core.fail_connection(H2Error::InternalError);
           }
-          self.rx_payload_pos = self.rx_payload_pos.saturating_add(take);
+          let end = self.rx_payload_pos.saturating_add(take);
+          if let Some(dst) = self.rx_payload.as_mut().get_mut(self.rx_payload_pos..end)
+            && let Some(src) = remaining.get(..take)
+          {
+            dst.copy_from_slice(src);
+          }
+          self.rx_payload_pos = end;
           offset = offset.saturating_add(take);
         }
         if self.rx_payload_pos < payload_len {
@@ -1676,10 +1628,10 @@ impl<Ro: Role> Connection<Ro> {
           &mut self.core,
           &mut self.continuation,
           header,
-          self.rx_payload.prefix(payload_len),
+          self.rx_payload.as_slice().get(..payload_len).unwrap_or(&[]),
           &mut on_item,
         );
-        self.rx_payload.clear();
+        self.rx_payload.idle();
         res?;
       }
     }
@@ -1779,7 +1731,7 @@ impl Connection<Server> {
 /// `continuation` borrowed disjointly from `payload`.
 fn dispatch_payload<Ro: Role, F>(
   core: &mut Core<Ro>,
-  continuation: &mut ContinuationAssembler<'_>,
+  continuation: &mut ContinuationAssembler<Block<u8>>,
   header: FrameHeader,
   payload: &[u8],
   on_item: &mut F,
@@ -1822,7 +1774,7 @@ where
         Ok(AssemblyOutput::InProgress | AssemblyOutput::NotHeaderFrame) => return Ok(()),
         Err(ce) => core.fail_connection(ce.to_h2()),
       };
-      continuation.shrink_idle_buffer();
+      continuation.idle();
       res
     }
   }
@@ -3571,15 +3523,20 @@ impl<Ro: Role> Core<Ro> {
     let max_tx_bytes = framed_header_block_len(encoded_upper, max_frag)?;
     self.tx.ask_header_block_room(max_tx_bytes)?;
 
-    let vec = &mut self.hpack_tx_scratch;
-    // Pre-reserve BOTH the final framed transmit buffer and the scratch
-    // buffer BEFORE mutating `hpack_encoder` so framing cannot fail after
-    // dynamic table changes!
+    // Both memories are there BEFORE `hpack_encoder` changes, so nothing can fail
+    // for want of them after the dynamic table has moved.
     let mut prealloc_framed = std::vec::Vec::new();
     prealloc_framed
       .try_reserve_exact(max_tx_bytes)
       .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(max_tx_bytes, 0)))?;
-    vec.clear();
+    if self.hpack_tx_scratch.ensure(encoded_upper).is_err() {
+      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
+        encoded_upper,
+        self.hpack_tx_scratch.len(),
+      )));
+    }
+    let out = self.hpack_tx_scratch.as_mut();
+    let mut at = 0usize;
     let mut enc_err: Option<HpackError> = None;
     let mut seen_digest = FieldDigest::new();
     let mut count_exceeded = false;
@@ -3593,29 +3550,27 @@ impl<Ro: Role> Core<Ro> {
         return;
       }
       let policy = outbound_indexing_policy(field);
-      if let Err(e) = self
+      let rest = out.get_mut(at..).unwrap_or(&mut []);
+      match self
         .hpack_encoder
-        .encode_field_vec(field.name(), field.value(), policy, vec)
+        .encode_field(field.name(), field.value(), policy, rest)
       {
-        enc_err = Some(e);
+        Ok(written) => at = at.saturating_add(written),
+        Err(e) => enc_err = Some(e),
       }
     });
     if iter_res.is_err() || enc_err.is_some() {
-      let had_bytes = !vec.is_empty();
-      shrink_tx_scratch(vec);
-      if had_bytes || self.hpack_encoder.is_invalidated() {
+      self.hpack_tx_scratch.idle();
+      if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
       iter_res?;
-      if let Some(e) = enc_err {
-        return Err(hpack_encode_err(e));
-      }
+      return enc_err.map_or(Ok(()), |e| Err(hpack_encode_err(e)));
     }
     if count_exceeded || seen_digest != expected_digest {
-      let had_bytes = !vec.is_empty();
-      shrink_tx_scratch(vec);
-      if had_bytes || self.hpack_encoder.is_invalidated() {
+      self.hpack_tx_scratch.idle();
+      if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
@@ -3623,34 +3578,26 @@ impl<Ro: Role> Core<Ro> {
         "Headers::for_each yielded different fields between passes",
       ));
     }
-    if vec.is_empty() {
-      let mut upd_buf = [0u8; 16];
-      match self.hpack_encoder.flush_table_size_updates(&mut upd_buf) {
-        Ok(written) => {
-          if let Some(slice) = upd_buf.get(..written)
-            && !slice.is_empty()
-          {
-            vec.extend_from_slice(slice);
-          }
-        }
+    if at == 0 {
+      match self.hpack_encoder.flush_table_size_updates(out) {
+        Ok(written) => at = written,
         Err(e) => {
-          shrink_tx_scratch(vec);
+          self.hpack_tx_scratch.idle();
           return Err(hpack_encode_err(e));
         }
       }
     }
-    let had_bytes = !vec.is_empty();
     let queue_res = self.tx.queue_header_block_preallocated(
       stream_id,
-      vec.as_slice(),
+      out.get(..at).unwrap_or(&[]),
       opens_stream,
       end_stream,
       peer_max_frame,
       prealloc_framed,
     );
-    shrink_tx_scratch(vec);
+    self.hpack_tx_scratch.idle();
     if let Err(err) = queue_res {
-      if had_bytes {
+      if at > 0 {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
@@ -4031,7 +3978,7 @@ enum HeaderDecodeOutcome {
 }
 
 fn decode_and_validate_block<F>(
-  decoder: &mut HpackDecoder<'_>,
+  decoder: &mut OwnedDecoder,
   block: &[u8],
   sid: StreamId,
   plan: HeaderPlan,
@@ -4234,14 +4181,6 @@ fn outbound_indexing_policy(field: HeaderField<'_>) -> IndexingPolicy {
     IndexingPolicy::NeverIndex
   } else {
     IndexingPolicy::Index
-  }
-}
-
-#[inline]
-fn shrink_tx_scratch(vec: &mut std::vec::Vec<u8>) {
-  vec.clear();
-  if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-    crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
   }
 }
 

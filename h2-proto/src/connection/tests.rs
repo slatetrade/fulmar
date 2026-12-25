@@ -8,6 +8,7 @@ use crate::{
     encode_continuation, encode_data, encode_headers, encode_ping, encode_priority_update,
     encode_push_promise, encode_rst_stream, encode_settings_params, encode_window_update,
   },
+  hpack::Encoder as HpackEncoder,
 };
 
 struct CapturedHeaders {
@@ -1914,16 +1915,13 @@ fn never_indexed_flag_is_preserved_on_the_wire_and_forwarded() {
   assert!(saw_auth_never);
   assert!(server.stream(sid).is_some());
   // Neither sensitive field may be stored in the HPACK dynamic table.
-  for i in 0..server.core.hpack_decoder.dynamic_table().len() {
-    let (n, _) = server
-      .core
-      .hpack_decoder
-      .dynamic_table()
-      .get(i)
-      .expect("entry");
-    assert_ne!(n, b"x-api-key");
-    assert_ne!(n, b"authorization");
+  let mut entries = 0;
+  while let Some((name, _)) = server.core.hpack_decoder.table_entry(entries) {
+    assert_ne!(name, b"x-api-key");
+    assert_ne!(name, b"authorization");
+    entries += 1;
   }
+  assert!(entries > 0);
 }
 
 #[test]
@@ -2258,7 +2256,7 @@ fn encoder_table_size_is_independent_of_the_header_table_size() {
     .expect("req1");
   let mut cap = Captured::default();
   pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
-  assert!(!client.core.hpack_encoder.dynamic_table().is_empty());
+  assert!(client.core.hpack_encoder.table_len() > 0);
 }
 
 #[test]
@@ -2277,7 +2275,7 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
   ];
   let sid = client.send_request(&fields, false).expect("send big");
   assert!(
-    client.heap_tx_scratch_capacity() <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
+    client.heap_tx_scratch_capacity() <= crate::block::MOST_IDLE,
     "tx scratch stayed pinned at {}",
     client.heap_tx_scratch_capacity()
   );
@@ -2291,11 +2289,11 @@ fn heap_rx_payload_continuation_and_tx_scratch_shrink_to_4kib_after_large_exchan
   assert!(server.stream(sid).is_some());
   let kept = server.heap_rx_payload_capacity();
   assert!(
-    kept <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
+    kept <= crate::block::MOST_IDLE,
     "rx_payload stayed pinned at {kept}"
   );
   assert!(
-    server.heap_continuation_capacity() <= crate::hpack::IDLE_BUF_SHRINK_THRESHOLD,
+    server.heap_continuation_capacity() <= crate::block::MOST_IDLE,
     "continuation stayed pinned at {}",
     server.heap_continuation_capacity()
   );
