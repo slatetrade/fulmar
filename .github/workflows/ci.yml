@@ -636,7 +636,8 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
       - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
       - run: cargo test -p h1-proto --no-default-features --features memspan
-      # h2-proto bare tier: no std, no alloc, and no-atomic Cortex-M0+ support.
+      # h2-proto: the frames and HPACK over slices without any allocator, and the
+      # whole crate with `alloc` and, for Cortex-M0+, `no-atomic`.
       - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
