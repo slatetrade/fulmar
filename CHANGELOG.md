@@ -64,6 +64,33 @@
 
 - A request whose `Transfer-Encoding` names no `chunked` at all, such as `gzip` or `gzip, deflate`, suggested a 501. RFC 9112 §6.3 item 4 requires a 400 and a closed connection, so it is now `H1Error::Framing`. `gzip, chunked` is still `H1Error::UnsupportedCoding` (501), and a response is framed as before.
 
+## `fulmar-proto` — what the HTTP drivers share
+
+A new workspace crate for `fulmar-h1`, `fulmar-h2` and `fulmar-h3`, with the types that mean the same in
+every version of HTTP. It has no I/O, no runtime and no `unsafe`, and no async crate under it. With it
+come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
+
+### Added
+
+- **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version`, `Scheme`, and a
+  first `Body`, which is empty or has bytes that are here already, and trailers. The target of a request
+  goes out byte for byte as it stood in the URI.
+- **`Fields`,** the lines of a message in their order. Names are in lower case, lookups take any case, and
+  values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`.
+- **`HeadBuilder`** makes a head out of what a protocol core has checked, and lends it from memory that it
+  keeps. For HTTP/2 and HTTP/3 it joins split `cookie` lines (RFC 9113 §8.2.3).
+- **Memory from the caller:** `Fields`, `RequestHead`, `ResponseHead` and `HeadBuilder` have a parameter for
+  an allocator, the global heap by default. A call for which there is no memory is an error of the kind
+  `NoMemory`, and has changed nothing.
+- **`Error`,** one word, with an `ErrorKind` and a `RetryClass` that says whether a repeat is safe.
+- **`Limits`, `Timeouts` and `pool::PoolLimits`,** with defaults for a client and for a server.
+- **`Origin`, `ConnectInfo`, `TlsInfo`,** and `date::with_date`, the present time as an HTTP date, which is
+  formatted at most once a second for each thread.
+- **`http_semantics::status::reason_phrase`:** the phrase of a status code, from RFC 9110 §15, RFC 6585,
+  RFC 8297 and RFC 8470.
+
+No `Debug` and no `Display` of these prints a value of a field, a path or a body.
+
 ## Rust 1.100 for every crate
 
 ### Changed

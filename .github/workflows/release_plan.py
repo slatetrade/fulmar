@@ -445,6 +445,9 @@ class SelfTest(unittest.TestCase):
             member("h2-proto", ["http-semantics"]),
             member("fulmar-h3", ["h3-proto", "fulmar-trace"]),
             member("h3-proto"),
+            member("fulmar-proto", ["http-semantics", "uri-proto", "fulmar-trace"]),
+            member("fulmar-net"),
+            member("fulmar-http"),
             member("fulmar-reactor", ["websocket-proto", "uri-proto", "fulmar-trace"]),
             member("xtask", publish=[]),
             member("auth-corpus", ["http-semantics"], publish=[]),
@@ -454,8 +457,9 @@ class SelfTest(unittest.TestCase):
         ]
         self.assertEqual(
             [name for name, _ in publish_order(packages)],
-            ["fulmar-trace", "h3-proto", "jsonrpc-proto", "uri-proto",
-             "fulmar-h3", "fulmar-jsonrpc", "http-semantics", "formdata-proto", "h1-proto", "h2-proto",
+            ["fulmar-http", "fulmar-net", "fulmar-trace", "h3-proto", "jsonrpc-proto", "uri-proto",
+             "fulmar-h3", "fulmar-jsonrpc", "http-semantics",
+             "formdata-proto", "fulmar-proto", "h1-proto", "h2-proto",
              "fulmar-h1", "fulmar-h2", "websocket-proto",
              "fulmar-compio", "fulmar-reactor",
              "fulmar"],
