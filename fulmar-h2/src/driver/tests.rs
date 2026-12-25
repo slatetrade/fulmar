@@ -2759,3 +2759,86 @@ fn outbound_cell_batches_pushes() {
   let (pa, _) = cell3.poll_write(&mut cx, &[0x33]);
   assert!(matches!(pa, Poll::Ready(Ok(1))));
 }
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn send_request_until_enforces_absolute_deadline_and_ignores_request_timeout() {
+  use crate::Options;
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::{LazyTimer, NetStream};
+  use fulmar_proto::{ConnectInfo, ErrorKind, Phase, Request, RetryClass, StatusCode};
+  use http_sim::{
+    Plan,
+    h2::{H2Server, PeerEvent, ScriptControl},
+    link,
+  };
+  use std::time::Duration;
+
+  type TokioRuntime = <TokioNet as agnostic_net::Net>::Runtime;
+
+  let (c_end, s_end) = link(
+    77,
+    Plan::new().with_delays(Duration::from_millis(25)..Duration::from_millis(26)),
+  );
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let srv = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev
+          && let Some(st) = peer.stream(sid)
+          && st.path() == Some("/delayed")
+        {
+          // Answer only after caller's request timeout (50 ms) would have elapsed.
+          let _ = peer.send_response(sid, 200, &[], b"ok".to_vec(), None);
+        }
+        ScriptControl::Continue
+      })
+      .await;
+  });
+
+  // 1. Already-expired `total` fails immediately with Timeout(Total) + Unprocessed and returns the
+  //    request without touching the wire.
+  let now = LazyTimer::<TokioRuntime>::now();
+  let req = Request::get("http://sim.test/past")
+    .unwrap()
+    .with_total_timeout(Duration::from_secs(60));
+  let (err, returned) = conn
+    .send_request_until(req, Some(now))
+    .await
+    .unwrap_err()
+    .into_parts();
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  assert!(returned.is_some());
+
+  // 2. `total = None` ignores a very short `request.with_total_timeout(1 ms)`.
+  let req_none = Request::get("http://sim.test/delayed")
+    .unwrap()
+    .with_total_timeout(Duration::from_millis(1));
+  tokio::time::advance(Duration::from_millis(20)).await;
+  let resp = conn.send_request_until(req_none, None).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+
+  // 3. Explicit `total` bounds a hanging response even when `request` sets a much longer timeout.
+  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(250);
+  let req_hang = Request::get("http://sim.test/hang")
+    .unwrap()
+    .with_total_timeout(Duration::from_secs(600));
+  let mut fut = std::pin::pin!(conn.send_request_until(req_hang, Some(deadline)));
+  tokio::select! {
+    res = &mut fut => panic!("expected hang before deadline, got {res:?}"),
+    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+  }
+  let (err, _) = fut.await.unwrap_err().into_parts();
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+
+  conn.shutdown();
+  drop(conn);
+  let _ = drv.await;
+  srv.abort();
+}

@@ -14,8 +14,8 @@ use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, SharedConnection};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields,
-  HeadBuilder, Method, OptionsError, Request, RequestHead, RequestOptions, Response, ResponseHead,
-  RetryClass, SendError, Version,
+  HeadBuilder, Method, OptionsError, Phase, Request, RequestHead, RequestOptions, Response,
+  ResponseHead, RetryClass, SendError, Version,
   mux::{Lock, PushError, Reply, Sharing, Threads},
   pool::Shared,
 };
@@ -666,6 +666,24 @@ impl<S: Sharing> Handle<S> {
     SendRequest {
       hub: self.guard.hub.clone(),
       request: Some(request),
+      deadline: DeadlineMode::FromRequest,
+      reply: None,
+      pump: None,
+    }
+  }
+
+  /// Creates the future for one request bounded by an absolute total-exchange deadline `total`.
+  ///
+  /// The request's own `total_timeout` is ignored. Nothing is sent until the first poll.
+  pub(crate) fn send_request_until(
+    &self,
+    request: Request,
+    total: Option<Instant>,
+  ) -> SendRequest<S> {
+    SendRequest {
+      hub: self.guard.hub.clone(),
+      request: Some(request),
+      deadline: DeadlineMode::Absolute(total),
       reply: None,
       pump: None,
     }
@@ -732,11 +750,21 @@ impl<S: Sharing> Handle<S> {
   }
 }
 
+/// How a [`SendRequest`] future computes its total-exchange deadline.
+#[derive(Clone, Copy)]
+enum DeadlineMode {
+  /// Derive the deadline from `request.options().total_timeout()` on the first poll.
+  FromRequest,
+  /// Use the caller-supplied absolute instant, ignoring `request.options().total_timeout()`.
+  Absolute(Option<Instant>),
+}
+
 /// Request future backed by [`Hub::inbox`], a per-request [`Reply`], and an optional
 /// caller-polled request body [`Pump`].
 pub(crate) struct SendRequest<S: Sharing> {
   hub: S::Ref<Hub<Client, S>>,
   request: Option<Request>,
+  deadline: DeadlineMode,
   reply: Option<S::Ref<Reply<Answer<S>, S>>>,
   pump: Option<Pump>,
 }
@@ -757,7 +785,21 @@ where
         return Poll::Ready(Err(SendError::new(err, Some(Box::new(request)))));
       }
 
-      // 2. Inspect body length before splitting into known, channel, or caller-pumped source.
+      // 2. Resolve the total-exchange deadline on the driver's clock before splitting the body.
+      let now = (self.hub.clock)();
+      let deadline = match self.deadline {
+        DeadlineMode::FromRequest => request
+          .options()
+          .total_timeout()
+          .and_then(|limit| now.checked_add(limit)),
+        DeadlineMode::Absolute(at) => at,
+      };
+      if deadline.is_some_and(|at| now >= at) {
+        let err = Error::new(ErrorKind::Timeout(Phase::Total), RetryClass::Unprocessed);
+        return Poll::Ready(Err(SendError::new(err, Some(Box::new(request)))));
+      }
+
+      // 3. Inspect body length before splitting into known, channel, or caller-pumped source.
       let length = request.body().length();
       let (head, body, options) = request.into_parts();
       let (open_body, pending_source) = match body.into_parts() {
@@ -774,11 +816,6 @@ where
           (OpenBody::Pumped(receiver), Some((sender, source)))
         }
       };
-
-      // 3. Turn relative `total_timeout` into an absolute deadline on the driver's clock.
-      let deadline = options
-        .total_timeout()
-        .and_then(|limit| (self.hub.clock)().checked_add(limit));
 
       // 4. Create reply with caller's waker already registered and push into inbox.
       let reply = Reply::<Answer<S>, S>::waiting(cx.waker());
@@ -1138,6 +1175,23 @@ impl ClientConnection {
   /// [`BodySource`](fulmar_proto::BodySource) comes back only if the queue refused the push).
   pub async fn send_request(&self, request: Request) -> Result<Response, SendError> {
     self.handle.send_request(request).await
+  }
+
+  /// As [`send_request`](Self::send_request), for a caller that has begun to count already.
+  ///
+  /// `total`: when all of it has to be over, the body included. `None`: no limit. The request's
+  /// own `total_timeout` is not looked at.
+  ///
+  /// # Errors
+  ///
+  /// As [`send_request`](Self::send_request), with [`ErrorKind::Timeout`] ([`Phase::Total`])
+  /// whenever `total` passes before the exchange and its body end.
+  pub async fn send_request_until(
+    &self,
+    request: Request,
+    total: Option<Instant>,
+  ) -> Result<Response, SendError> {
+    self.handle.send_request_until(request, total).await
   }
 
   /// Opens a protocol tunnel over RFC 8441 Extended `CONNECT`.
