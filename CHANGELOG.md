@@ -111,6 +111,9 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
   `NoMemory`, and has changed nothing.
 - **`Error`,** one word, with an `ErrorKind` and a `RetryClass` that says whether a repeat is safe.
 - **`Limits`, `Timeouts` and `pool::PoolLimits`,** with defaults for a client and for a server.
+- **`pool::Pool`:** the rules by which a request gets a connection, as a machine for one origin. It knows
+  connections that carry one request and those that carry many, dials, urgent requests and draining connections,
+  and says who goes on, and with what. It has no lock, no clock and no I/O. The docs have the rules as a table.
 - **`Origin`, `ConnectInfo`, `TlsInfo`,** and `date::with_date`, the present time as an HTTP date, which is
   formatted at most once a second for each thread.
 - **`http_semantics::status::reason_phrase`:** the phrase of a status code, from RFC 9110 §15, RFC 6585,
