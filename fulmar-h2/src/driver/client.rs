@@ -1,19 +1,21 @@
 //! Client-role commands, handle, [`ClientConnection`], and [`ClientDriver`].
 
 use crate::{
-  Options,
+  Options, Reason,
   driver::{
     body::{Collect, Pump, Received, ReleaseKind, make_pull_waker, make_pump},
     owner::{DriverRole, Hub, Owner, Published, park_waker},
-    ports::{Answer, Outgoing, Port, Ports, ResponseAnswer, known_body},
+    ports::{Answer, OpenMode, Outgoing, Port, Ports, ResponseAnswer, known_body},
+    tunnel::{Switch, Tunnel, TunnelInner},
   },
   engine::{Client, Engine, Inbound, RequestSettings, Stage, Stats, StreamKey},
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, SharedConnection};
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Method,
-  OptionsError, Request, RequestHead, RequestOptions, Response, RetryClass, SendError, Version,
+  Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields,
+  HeadBuilder, Method, OptionsError, Request, RequestHead, RequestOptions, Response, ResponseHead,
+  RetryClass, SendError, Version,
   mux::{Lock, PushError, Reply, Sharing, Threads},
   pool::Shared,
 };
@@ -27,6 +29,134 @@ use std::{
   time::Instant,
 };
 
+/// Reserved fields refused on `CONNECT` requests before queueing.
+const RESERVED_FIELDS: [&str; 4] = ["content-length", "transfer-encoding", "expect", "upgrade"];
+
+/// Returns `true` when `authority` is a valid RFC 9113 §8.5 `CONNECT` target (`host:port` with a
+/// port in `1..=65535`).
+fn is_valid_connect_authority(authority: &str) -> bool {
+  if !http_semantics::grammar::is_valid_authority(authority) {
+    return false;
+  }
+  let Some((host, port_str)) = authority.rsplit_once(':') else {
+    return false;
+  };
+  if host.is_empty() || port_str.is_empty() {
+    return false;
+  }
+  if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+    return false;
+  }
+  port_str.bytes().all(|b| b.is_ascii_digit())
+    && port_str.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// Validates an extended-`CONNECT` request and rebuilds its head with `CONNECT` and `Version::H2`,
+/// returning `(connect_head, original_head, options)` or restoring the original [`Request`] inside
+/// [`SendError`].
+fn prepare_extended_connect(
+  request: Request,
+) -> Result<(RequestHead, RequestHead, RequestOptions), SendError> {
+  let refuse = |req: Request| {
+    SendError::new(
+      Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed),
+      Some(Box::new(req)),
+    )
+  };
+
+  let Some(protocol_owned) = request
+    .head()
+    .protocol()
+    .filter(|p| !p.is_empty())
+    .map(str::to_owned)
+  else {
+    return Err(refuse(request));
+  };
+  let mut host_seen = false;
+  let mut bad_fields = false;
+  for field in request.head().fields().iter() {
+    let name = field.name();
+    if RESERVED_FIELDS
+      .iter()
+      .any(|known| name.eq_ignore_ascii_case(known))
+    {
+      bad_fields = true;
+      break;
+    }
+    if name.eq_ignore_ascii_case("host") {
+      if host_seen || field.value().is_empty() {
+        bad_fields = true;
+        break;
+      }
+      host_seen = true;
+    }
+  }
+  if bad_fields {
+    return Err(refuse(request));
+  }
+
+  let (orig_head, body, options) = request.into_parts();
+  match body.into_parts() {
+    BodyParts::Known { data, trailers } if data.is_empty() && trailers.is_none() => {}
+    BodyParts::Known { data, trailers } => {
+      let restored = Request::from_parts(orig_head, known_body(data, trailers), options);
+      return Err(refuse(restored));
+    }
+    other => {
+      let restored =
+        Request::from_parts(orig_head, Body::from_source(other.into_source()), options);
+      return Err(refuse(restored));
+    }
+  }
+
+  let mut builder = HeadBuilder::new(Version::H2);
+  builder.method(b"CONNECT");
+  builder.scheme(orig_head.scheme().as_str().as_bytes());
+  builder.authority(orig_head.authority().as_bytes());
+  let path = orig_head.path_and_query();
+  builder.path(if path.is_empty() {
+    b"/"
+  } else {
+    path.as_bytes()
+  });
+  builder.protocol(protocol_owned.as_bytes());
+  for field in orig_head.fields().iter() {
+    builder.field(field.name().as_bytes(), field.value(), field.is_sensitive());
+  }
+  let Ok(connect_head) = builder.take_request() else {
+    let restored = Request::from_parts(orig_head, Body::empty(), options);
+    return Err(refuse(restored));
+  };
+  Ok((connect_head, orig_head, options))
+}
+
+/// Validates a plain `CONNECT` authority and fields and builds its [`RequestHead`].
+fn prepare_plain_connect(authority: &str, fields: &Fields) -> Result<RequestHead, Error> {
+  let refuse = || Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed);
+  if !is_valid_connect_authority(authority) {
+    return Err(refuse());
+  }
+  for field in fields.iter() {
+    let name = field.name();
+    if name.eq_ignore_ascii_case("host")
+      || RESERVED_FIELDS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+      return Err(refuse());
+    }
+  }
+
+  let mut builder = HeadBuilder::new(Version::H2);
+  builder.method(b"CONNECT");
+  builder.scheme(b"https");
+  builder.authority(authority.as_bytes());
+  for field in fields.iter() {
+    builder.field(field.name().as_bytes(), field.value(), field.is_sensitive());
+  }
+  builder.take_request().map_err(|_| refuse())
+}
+
 /// Request body variant carried inside [`Open`].
 pub(crate) enum OpenBody {
   Known {
@@ -37,6 +167,8 @@ pub(crate) enum OpenBody {
   /// Channel receiver backed by a caller-polled [`Pump`]. Never restored into a [`Request`]
   /// once the [`Open`] push has been accepted.
   Pumped(BodyReceiver),
+  /// Extended or plain `CONNECT` tunnel; cells are created once the server answers `2xx`.
+  Tunnel,
 }
 
 /// Client request queued for the owner through [`Hub::inbox`].
@@ -47,6 +179,8 @@ pub(crate) struct Open<S: Sharing> {
   pub(crate) options: RequestOptions,
   pub(crate) deadline: Option<Instant>,
   pub(crate) reply: S::Ref<Reply<Answer<S>, S>>,
+  pub(crate) mode: OpenMode,
+  pub(crate) orig_head: Option<RequestHead>,
 }
 
 impl<S: Sharing> Open<S> {
@@ -55,17 +189,28 @@ impl<S: Sharing> Open<S> {
       OpenBody::Known { data, trailers } => known_body(data, trailers),
       OpenBody::Channel(receiver) => Body::from_source(BodyParts::Channel(receiver).into_source()),
       OpenBody::Pumped(_) => return None,
+      OpenBody::Tunnel => {
+        return match self.mode {
+          OpenMode::ExtendedTunnel => {
+            let head = self.orig_head.unwrap_or(self.head);
+            Some(Request::from_parts(head, Body::empty(), self.options))
+          }
+          OpenMode::PlainConnect | OpenMode::Request => None,
+        };
+      }
     };
     Some(Request::from_parts(self.head, body, self.options))
   }
 }
 
-/// Command sent from a client handle or response body reader to the owner.
+/// Command sent from a client handle, response body reader, or tunnel to the owner.
 pub(crate) enum Command<S: Sharing> {
   Open(Box<Open<S>>),
   Cancel(S::Ref<Reply<Answer<S>, S>>),
   Credit(StreamKey),
   Collect(Box<Collect<S>>),
+  Wrote(StreamKey),
+  Reset(StreamKey, Reason),
   Released(StreamKey, ReleaseKind),
   Shutdown,
   HandlesGone,
@@ -77,6 +222,12 @@ const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
+
+  fn before_round(_engine: &mut Engine<Self, Bytes>) {}
+
+  fn begin_cmd(_key: StreamKey) -> Option<Self::Command> {
+    None
+  }
 
   fn credit_cmd(key: StreamKey) -> Self::Command {
     Command::Credit(key)
@@ -131,6 +282,8 @@ impl<S: Sharing> DriverRole<S> for Client {
           options,
           deadline,
           reply,
+          mode,
+          orig_head,
         } = *open;
         let is_head = head.method() == &Method::HEAD;
         let (req_length, end) = match &body {
@@ -139,6 +292,7 @@ impl<S: Sharing> DriverRole<S> for Client {
             data.is_empty() && trailers.is_none(),
           ),
           OpenBody::Channel(_) | OpenBody::Pumped(_) => (length, false),
+          OpenBody::Tunnel => (BodyLength::Unknown, false),
         };
         let mut settings = RequestSettings::from(&options);
         if let Some(at) = deadline {
@@ -183,7 +337,7 @@ impl<S: Sharing> DriverRole<S> for Client {
                   default_body_limit,
                 );
                 ports.insert(key, port);
-                let _ = ports.feed(key, now, engine);
+                let _ = ports.feed(key, now, engine, wake);
               }
               OpenBody::Pumped(receiver) => {
                 let waker = make_pull_waker(key, &hub.pulls);
@@ -200,7 +354,12 @@ impl<S: Sharing> DriverRole<S> for Client {
                   default_body_limit,
                 );
                 ports.insert(key, port);
-                let _ = ports.feed(key, now, engine);
+                let _ = ports.feed(key, now, engine, wake);
+              }
+              OpenBody::Tunnel => {
+                let port =
+                  Port::new_tunnel_open(key, reply, options, default_body_limit, mode, orig_head);
+                ports.insert(key, port);
               }
             }
           }
@@ -218,6 +377,14 @@ impl<S: Sharing> DriverRole<S> for Client {
                 options,
               ))),
               OpenBody::Pumped(_) => None,
+              OpenBody::Tunnel => match mode {
+                OpenMode::ExtendedTunnel => Some(Box::new(Request::from_parts(
+                  orig_head.unwrap_or(head),
+                  Body::empty(),
+                  options,
+                ))),
+                OpenMode::PlainConnect | OpenMode::Request => None,
+              },
             };
             if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
               wake.push(waker);
@@ -246,8 +413,22 @@ impl<S: Sharing> DriverRole<S> for Client {
         ports.handle_collect(*collect, now, engine, wake);
         true
       }
+      Command::Wrote(key) => {
+        ports.feed(key, now, engine, wake);
+        true
+      }
+      Command::Reset(key, reason) => {
+        ports.handle_reset(key, reason, now, engine, wake);
+        if *handles_gone
+          && ports.is_empty()
+          && matches!(engine.stage(), Stage::Handshake | Stage::Open)
+        {
+          engine.shutdown(now);
+        }
+        true
+      }
       Command::Released(key, kind) => {
-        ports.handle_released(key, kind, now, engine);
+        ports.handle_released(key, kind, now, engine, wake);
         if *handles_gone
           && ports.is_empty()
           && matches!(engine.stage(), Stage::Handshake | Stage::Open)
@@ -281,8 +462,9 @@ impl<S: Sharing> DriverRole<S> for Client {
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    wake: &mut Vec<Waker>,
   ) -> bool {
-    ports.feed(key, now, engine)
+    ports.feed(key, now, engine, wake)
   }
 
   fn on_hungry(
@@ -290,8 +472,9 @@ impl<S: Sharing> DriverRole<S> for Client {
     key: StreamKey,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    wake: &mut Vec<Waker>,
   ) -> bool {
-    ports.on_hungry(key, now, engine)
+    ports.on_hungry(key, now, engine, wake)
   }
 
   fn retire_flushed(
@@ -358,7 +541,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
   }
 
-  fn has_unfinished(ports: &Self::Ports) -> bool {
+  fn has_ready(_ports: &Self::Ports) -> bool {
+    false
+  }
+
+  fn has_unfinished(ports: &Self::Ports, _engine: &Engine<Self, Bytes>) -> bool {
     ports.has_unfinished()
   }
 
@@ -393,6 +580,8 @@ impl<S: Sharing> DriverRole<S> for Client {
         }
         Command::Cancel(_)
         | Command::Credit(_)
+        | Command::Wrote(_)
+        | Command::Reset(_, _)
         | Command::Released(_, _)
         | Command::Shutdown
         | Command::HandlesGone => {}
@@ -479,6 +668,24 @@ impl<S: Sharing> Handle<S> {
       request: Some(request),
       reply: None,
       pump: None,
+    }
+  }
+
+  /// Creates the future for one RFC 8441 extended `CONNECT`. Nothing is sent until its first poll.
+  pub(crate) fn open_tunnel(&self, request: Request) -> OpenTunnel<S> {
+    OpenTunnel {
+      hub: self.guard.hub.clone(),
+      request: Some(request),
+      reply: None,
+    }
+  }
+
+  /// Creates the future for one plain `CONNECT` tunnel. Nothing is sent until its first poll.
+  pub(crate) fn connect_to(&self, authority: &str, fields: &Fields) -> ConnectTo<S> {
+    ConnectTo {
+      hub: self.guard.hub.clone(),
+      pending: Some(prepare_plain_connect(authority, fields)),
+      reply: None,
     }
   }
 
@@ -582,6 +789,8 @@ where
         options,
         deadline,
         reply: reply.clone(),
+        mode: OpenMode::Request,
+        orig_head: None,
       }));
       match self.hub.inbox.push(cmd, Some(self.hub.max_queued)) {
         Ok(()) => {
@@ -647,6 +856,12 @@ where
           let body = Body::from_source(received);
           Poll::Ready(Ok(Response::from_parts(head, body, Some(info))))
         }
+        Poll::Ready(Ok(ResponseAnswer::Tunnel { .. })) => {
+          self.reply = None;
+          self.pump = None;
+          let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+          Poll::Ready(Err(SendError::new(err, None)))
+        }
         Poll::Ready(Err(send_err)) => {
           self.reply = None;
           self.pump = None;
@@ -663,6 +878,196 @@ where
 impl<S: Sharing> Drop for SendRequest<S> {
   fn drop(&mut self) {
     self.pump = None;
+    if let Some(reply) = self.reply.take() {
+      if let Some(answer) = reply.give_up() {
+        drop(answer);
+      } else {
+        let _ = self.hub.inbox.push(Command::Cancel(reply), None);
+      }
+    }
+  }
+}
+
+/// Generic internal switch outcome returned by [`OpenTunnel`].
+pub(crate) enum SwitchInner<S: Sharing> {
+  Switched(ResponseHead, TunnelInner<S>),
+  Refused(Response),
+}
+
+/// Future for [`ClientConnection::open_tunnel`]. Nothing is sent until its first poll.
+pub(crate) struct OpenTunnel<S: Sharing> {
+  hub: S::Ref<Hub<Client, S>>,
+  request: Option<Request>,
+  reply: Option<S::Ref<Reply<Answer<S>, S>>>,
+}
+
+impl<S: Sharing> Unpin for OpenTunnel<S> {}
+
+impl<S: Sharing> Future for OpenTunnel<S>
+where
+  Received<Client, S>: Send,
+{
+  type Output = Result<SwitchInner<S>, SendError>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if let Some(request) = self.request.take() {
+      let (head, orig_head, options) = match prepare_extended_connect(request) {
+        Ok(parts) => parts,
+        Err(err) => return Poll::Ready(Err(err)),
+      };
+      let deadline = options
+        .total_timeout()
+        .and_then(|limit| (self.hub.clock)().checked_add(limit));
+
+      let reply = Reply::<Answer<S>, S>::waiting(cx.waker());
+      let cmd = Command::Open(Box::new(Open {
+        head,
+        length: BodyLength::Unknown,
+        body: OpenBody::Tunnel,
+        options,
+        deadline,
+        reply: reply.clone(),
+        mode: OpenMode::ExtendedTunnel,
+        orig_head: Some(orig_head),
+      }));
+      match self.hub.inbox.push(cmd, Some(self.hub.max_queued)) {
+        Ok(()) => {
+          self.reply = Some(reply);
+          return Poll::Pending;
+        }
+        Err(err) => {
+          let (kind, cmd) = match err {
+            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
+            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          };
+          let returned = match cmd {
+            Command::Open(open) => open.into_request().map(Box::new),
+            _ => None,
+          };
+          let err = Error::new(kind, RetryClass::Unprocessed);
+          return Poll::Ready(Err(SendError::new(err, returned)));
+        }
+      }
+    }
+
+    if let Some(reply) = &self.reply {
+      match reply.poll_take(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Ok(ResponseAnswer::Tunnel { head, tunnel })) => {
+          self.reply = None;
+          Poll::Ready(Ok(SwitchInner::Switched(head, tunnel)))
+        }
+        Poll::Ready(Ok(ResponseAnswer::Inline { response, .. })) => {
+          self.reply = None;
+          Poll::Ready(Ok(SwitchInner::Refused(response)))
+        }
+        Poll::Ready(Ok(ResponseAnswer::Streamed {
+          head,
+          info,
+          received,
+        })) => {
+          self.reply = None;
+          let body = Body::from_source(received);
+          Poll::Ready(Ok(SwitchInner::Refused(Response::from_parts(
+            head,
+            body,
+            Some(info),
+          ))))
+        }
+        Poll::Ready(Err(send_err)) => {
+          self.reply = None;
+          Poll::Ready(Err(send_err))
+        }
+      }
+    } else {
+      let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+      Poll::Ready(Err(SendError::new(err, None)))
+    }
+  }
+}
+
+impl<S: Sharing> Drop for OpenTunnel<S> {
+  fn drop(&mut self) {
+    if let Some(reply) = self.reply.take() {
+      if let Some(answer) = reply.give_up() {
+        drop(answer);
+      } else {
+        let _ = self.hub.inbox.push(Command::Cancel(reply), None);
+      }
+    }
+  }
+}
+
+/// Future for [`ClientConnection::connect_to`]. Nothing is sent until its first poll.
+pub(crate) struct ConnectTo<S: Sharing> {
+  hub: S::Ref<Hub<Client, S>>,
+  pending: Option<Result<RequestHead, Error>>,
+  reply: Option<S::Ref<Reply<Answer<S>, S>>>,
+}
+
+impl<S: Sharing> Unpin for ConnectTo<S> {}
+
+impl<S: Sharing> Future for ConnectTo<S> {
+  type Output = Result<(ResponseHead, TunnelInner<S>), Error>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if let Some(pending) = self.pending.take() {
+      let head = match pending {
+        Ok(head) => head,
+        Err(err) => return Poll::Ready(Err(err)),
+      };
+      let reply = Reply::<Answer<S>, S>::waiting(cx.waker());
+      let cmd = Command::Open(Box::new(Open {
+        head,
+        length: BodyLength::Unknown,
+        body: OpenBody::Tunnel,
+        options: RequestOptions::default(),
+        deadline: None,
+        reply: reply.clone(),
+        mode: OpenMode::PlainConnect,
+        orig_head: None,
+      }));
+      match self.hub.inbox.push(cmd, Some(self.hub.max_queued)) {
+        Ok(()) => {
+          self.reply = Some(reply);
+          return Poll::Pending;
+        }
+        Err(PushError::Full(_)) => {
+          return Poll::Ready(Err(Error::new(
+            ErrorKind::PoolFull,
+            RetryClass::Unprocessed,
+          )));
+        }
+        Err(PushError::Closed(_)) => {
+          return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
+        }
+      }
+    }
+
+    if let Some(reply) = &self.reply {
+      match reply.poll_take(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Ok(ResponseAnswer::Tunnel { head, tunnel })) => {
+          self.reply = None;
+          Poll::Ready(Ok((head, tunnel)))
+        }
+        Poll::Ready(Ok(_)) => {
+          self.reply = None;
+          Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)))
+        }
+        Poll::Ready(Err(send_err)) => {
+          self.reply = None;
+          Poll::Ready(Err(Error::from(send_err)))
+        }
+      }
+    } else {
+      Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)))
+    }
+  }
+}
+
+impl<S: Sharing> Drop for ConnectTo<S> {
+  fn drop(&mut self) {
     if let Some(reply) = self.reply.take() {
       if let Some(answer) = reply.give_up() {
         drop(answer);
@@ -733,6 +1138,49 @@ impl ClientConnection {
   /// [`BodySource`](fulmar_proto::BodySource) comes back only if the queue refused the push).
   pub async fn send_request(&self, request: Request) -> Result<Response, SendError> {
     self.handle.send_request(request).await
+  }
+
+  /// Opens a protocol tunnel over RFC 8441 Extended `CONNECT`.
+  ///
+  /// The request names the target protocol with [`Request::with_upgrade`] and is sent as an
+  /// extended `CONNECT` regardless of its original method. A `host` field replaces the `:authority`
+  /// pseudo-header, just as in [`send_request`](Self::send_request).
+  ///
+  /// Waits in the engine until the server's initial `SETTINGS` arrive without holding up ordinary
+  /// requests behind it; if the server does not advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL`, this
+  /// fails with [`ErrorKind::InvalidMessage`] without sending anything.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SendError`] carrying the original [`Request`] when validation fails before sending
+  /// (missing `protocol()`, non-empty body, a reserved header, an empty `host` line, or two `host`
+  /// lines), when the server does not support Extended `CONNECT`, or when the request fails before
+  /// leaving the connection.
+  pub async fn open_tunnel(&self, request: Request) -> Result<Switch, SendError> {
+    match self.handle.open_tunnel(request).await? {
+      SwitchInner::Switched(head, inner) => Ok(Switch::Switched(head, Tunnel::from_inner(inner))),
+      SwitchInner::Refused(response) => Ok(Switch::Refused(response)),
+    }
+  }
+
+  /// Opens a plain HTTP/2 `CONNECT` tunnel to `authority` (`host:port`, RFC 9113 §8.5).
+  ///
+  /// Any `host` or reserved field in `fields` is refused with [`ErrorKind::InvalidMessage`] before
+  /// anything is queued. Any final response status outside `2xx` fails with
+  /// [`ErrorKind::ProxyRefused`] carrying the response head in [`Error::head`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::InvalidMessage`] if `authority` or `fields` is invalid,
+  /// [`ErrorKind::ProxyRefused`] with the response head on a non-`2xx` answer, or the underlying
+  /// connection or stream error.
+  pub async fn connect_to(
+    &self,
+    authority: &str,
+    fields: Fields,
+  ) -> Result<(ResponseHead, Tunnel), Error> {
+    let (head, inner) = self.handle.connect_to(authority, &fields).await?;
+    Ok((head, Tunnel::from_inner(inner)))
   }
 
   /// Connection metadata shared with every response delivered over this connection.

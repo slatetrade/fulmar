@@ -20,7 +20,20 @@ tls = ["tls-aws-lc-rs", "fulmar-net?/tls"]
 tls-aws-lc-rs = ["fulmar-net?/tls-aws-lc-rs"]
 tls-ring = ["fulmar-net?/tls-ring"]
 platform-roots = ["fulmar-net?/platform-roots"]
-tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
+websocket = [
+  "net",
+  "dep:fulmar-reactor",
+  "dep:websocket-proto",
+  "dep:uri-proto",
+  "dep:agnostic-lite",
+]
+deflate = ["fulmar-reactor?/deflate", "websocket-proto?/deflate"]
+tracing = [
+  "fulmar-trace/tracing",
+  "fulmar-proto/tracing",
+  "fulmar-net?/tracing",
+  "fulmar-reactor?/tracing",
+]
 
 [dependencies]
 h2-proto = { workspace = true, features = ["std"] }
@@ -30,16 +43,21 @@ http-semantics.workspace = true
 fulmar-net = { workspace = true, optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
 futures-util = { workspace = true, features = ["std", "io"], optional = true }
+fulmar-reactor = { workspace = true, optional = true }
+websocket-proto = { workspace = true, features = ["std"], optional = true }
+uri-proto = { workspace = true, features = ["std"], optional = true }
+agnostic-lite = { workspace = true, features = ["std"], optional = true }
 
 [dev-dependencies]
 proptest = "1"
 http-sim = { path = "../tests/http-sim", features = ["h2"] }
-fulmar-tls = { path = "../fulmar-tls" }
 rcgen.workspace = true
+# Without a version: only examples and tests need it, and cargo leaves such a line out when it publishes.
+fulmar-tls = { path = "../fulmar-tls", features = ["tls-ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 smol = "2"
-hyper = { version = "1", features = ["http2", "server"] }
+hyper = { version = "1", features = ["http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 http-body = "1"
@@ -49,6 +67,13 @@ bytes = { workspace = true, features = ["std"] }
 name = "pooled"
 required-features = ["tokio"]
 
+[[example]]
+name = "server"
+required-features = ["tokio"]
+
+[[example]]
+name = "autobahn-bridge"
+required-features = ["tokio", "websocket", "deflate"]
 [target.'cfg(fulmar_loom)'.dev-dependencies]
 loom = { version = "0.7", features = ["futures"] }
 

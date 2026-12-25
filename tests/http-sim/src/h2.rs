@@ -39,6 +39,8 @@ pub struct DecodedField {
 /// Complete inbound record for one HTTP/2 stream observed by [`H2Peer`].
 #[derive(Clone, Debug, Default)]
 pub struct ReceivedStream {
+  /// Decoded informational `1xx` header blocks received before the final response headers.
+  pub interims: Vec<Vec<DecodedField>>,
   /// Decoded initial header block (pseudo-headers and regular headers).
   pub headers: Vec<DecodedField>,
   /// Whether the initial header block arrived completely.
@@ -86,6 +88,21 @@ impl ReceivedStream {
   /// Returns the `:path` pseudo-header as UTF-8, if present.
   pub fn path(&self) -> Option<&str> {
     std::str::from_utf8(self.header(":path")?).ok()
+  }
+
+  /// Returns the `:authority` pseudo-header as UTF-8, if present.
+  pub fn authority(&self) -> Option<&str> {
+    std::str::from_utf8(self.header(":authority")?).ok()
+  }
+
+  /// Returns the `:scheme` pseudo-header as UTF-8, if present.
+  pub fn scheme(&self) -> Option<&str> {
+    std::str::from_utf8(self.header(":scheme")?).ok()
+  }
+
+  /// Returns the `:protocol` pseudo-header as UTF-8, if present.
+  pub fn protocol(&self) -> Option<&str> {
+    std::str::from_utf8(self.header(":protocol")?).ok()
   }
 
   /// Returns the `:status` pseudo-header as UTF-8, if present.
@@ -761,10 +778,17 @@ impl<Ro: Role> H2Peer<Ro> {
           let st = self.streams.entry(sid).or_default();
           let is_trailers = hc.is_trailers();
           let end_stream = hc.end_stream() || is_trailers;
+          let is_interim = Ro::IS_CLIENT
+            && !is_trailers
+            && fields
+              .iter()
+              .any(|f| f.name == b":status" && f.value.len() == 3 && f.value[0] == b'1');
           if is_trailers {
             st.trailers = fields;
             st.trailers_complete = true;
             st.end_stream = true;
+          } else if is_interim {
+            st.interims.push(fields);
           } else {
             st.headers = fields;
             st.headers_complete = true;
@@ -1102,6 +1126,68 @@ impl H2Peer<Server> {
 }
 
 impl H2Peer<Client> {
+  /// Sends a plain `CONNECT` request head (`:method` `CONNECT`, `:authority`, and extra headers)
+  /// without ending the stream, returning the new stream ID.
+  pub fn send_connect(
+    &mut self,
+    authority: &str,
+    headers: &[(&str, &str)],
+  ) -> Result<StreamId, h2_proto::Error> {
+    let mut hdrs = Vec::with_capacity(2 + headers.len());
+    hdrs.push((b":method".to_vec(), b"CONNECT".to_vec()));
+    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
+    for (k, v) in headers {
+      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+    }
+    let owned = OwnedHeaders(hdrs);
+    self.retry_on_would_block(|conn| conn.send_request(&owned, false))
+  }
+
+  /// Sends an RFC 8441 Extended `CONNECT` request head (`:method` `CONNECT`, `:protocol`,
+  /// `:scheme`, `:authority`, `:path`, and extra headers) without ending the stream.
+  pub fn send_extended_connect(
+    &mut self,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    protocol: &str,
+    headers: &[(&str, &str)],
+  ) -> Result<StreamId, h2_proto::Error> {
+    let mut hdrs = Vec::with_capacity(5 + headers.len());
+    hdrs.push((b":method".to_vec(), b"CONNECT".to_vec()));
+    hdrs.push((b":protocol".to_vec(), protocol.as_bytes().to_vec()));
+    hdrs.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
+    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
+    hdrs.push((b":path".to_vec(), path.as_bytes().to_vec()));
+    for (k, v) in headers {
+      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+    }
+    let owned = OwnedHeaders(hdrs);
+    self.retry_on_would_block(|conn| conn.send_request(&owned, false))
+  }
+
+  /// Sends a request head without queueing any body yet, returning the new stream ID.
+  pub fn send_request_head(
+    &mut self,
+    method: &str,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    end_stream: bool,
+  ) -> Result<StreamId, h2_proto::Error> {
+    let mut hdrs = Vec::with_capacity(4 + headers.len());
+    hdrs.push((b":method".to_vec(), method.as_bytes().to_vec()));
+    hdrs.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
+    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
+    hdrs.push((b":path".to_vec(), path.as_bytes().to_vec()));
+    for (k, v) in headers {
+      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+    }
+    let owned = OwnedHeaders(hdrs);
+    self.retry_on_would_block(|conn| conn.send_request(&owned, end_stream))
+  }
+
   /// Sends a request head, body (framed via `start_data`), and optional trailers, returning the new stream ID.
   #[allow(clippy::too_many_arguments)]
   pub fn send_request(
@@ -1114,17 +1200,8 @@ impl H2Peer<Client> {
     body: Vec<u8>,
     trailers: Option<Vec<(String, String)>>,
   ) -> Result<StreamId, h2_proto::Error> {
-    let mut hdrs = Vec::with_capacity(4 + headers.len());
-    hdrs.push((b":method".to_vec(), method.as_bytes().to_vec()));
-    hdrs.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
-    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
-    hdrs.push((b":path".to_vec(), path.as_bytes().to_vec()));
-    for (k, v) in headers {
-      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
-    }
     let end_head = body.is_empty() && trailers.is_none();
-    let owned = OwnedHeaders(hdrs);
-    let sid = self.retry_on_would_block(|conn| conn.send_request(&owned, end_head))?;
+    let sid = self.send_request_head(method, scheme, authority, path, headers, end_head)?;
     if !end_head {
       let encoded_trailers = trailers.map(|t| {
         t.into_iter()

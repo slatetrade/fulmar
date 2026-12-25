@@ -192,6 +192,55 @@ its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-h
   classification, abort silence, backpressure, alignment, 413 behind a failed write, clean
   `close_notify` shutdown, and post-handshake session tickets.
 
+## `fulmar-h2` — tunnels and WebSocket over HTTP/2
+
+### Added
+
+- **Bidirectional HTTP/2 tunnels (`Tunnel`, `Switch`, `UpgradeError`):** `Tunnel` implements
+  `futures_io::AsyncRead`, `futures_io::AsyncWrite`, `reset(reason)`, and `fulmar_net::Duplex`
+  (`Unpin + Send + 'static`), backed by `InboundCell` and a 64 KiB `OutboundCell` that batches
+  small writes until `poll_flush` or 16 KiB.
+- **Client and server tunnel entry points:** `ClientConnection::open_tunnel` (RFC 8441 Extended
+  `CONNECT` with `Switch::Switched` / `Switch::Refused`), `ClientConnection::connect_to` (plain
+  RFC 9113 §8.5 `CONNECT` with `ErrorKind::ProxyRefused`), and `Responder::upgrade` (returning
+  `UpgradeError` with the responder still usable when refused; `respond` and `start` reject `2xx`
+  answers to `CONNECT` with `ErrorKind::InvalidMessage` and send `500`).
+- **Tunnel lifecycle and scheduling:** accepted `CONNECT` streams enable incremental sharing in
+  the scheduler, disable `total`, `max_body`, and stream wait timeouts while open, reset with
+  `Reason::Cancel` when dropped before `poll_close`, and drain remaining octets and `END_STREAM`
+  (bounded by the connection `write` timeout, then a 5 s grace period for the peer's `END_STREAM`)
+  when dropped after `poll_close`.
+- **WebSocket over HTTP/2 (`websocket` and `deflate` features):** `ClientConnection::connect_websocket`,
+  `Responder::into_websocket`, and `UpgradeError::suggested_response` wired to `fulmar-reactor`'s
+  `WebSocket::after_handshake` and `websocket-proto`'s `handshake::connect`, with umbrella
+  forwarding from `fulmar`'s `reactor` and `deflate` features.
+- **Autobahn bridge and tests:** `fulmar-h2/examples/autobahn-bridge.rs` and `fulmar-h2` server
+  and client agents in `.github/workflows/autobahn.yml`, plus `loom` (`a_writer_never_sleeps_on_room`),
+  property (`an_echo`, `two_doors_answer_the_same`), `hyper` tunnel interop, and `tokio`/`smol`
+  integration suites.
+
+## `fulmar-h2` — pulled HTTP/2 server connection and driver
+
+### Added
+
+- **`ServerConnection<N>`, `Exchange`, `Responder`, and `BodyWriter`:** pull-driven HTTP/2 server
+  connection over `Owner<Server, N, Threads>` with `next_request`, `poll_next_request`,
+  `drive_with` (driving the connection behind in-place or `!Send` handlers), lock-free on-task
+  `ServerConnection::respond`, `shutdown`, `info`, and `stats`.
+- **Handler lifecycle and deferred request-body reading:** per-exchange `set_limit_for` and
+  `set_max_body` before first body poll, deferred `Begin` so `Expect: 100-continue` is sent only
+  when a handler starts reading an in-limit body, automatic `500` / `413` / `408` answers when a
+  responder is dropped unanswered, `peer_closed` cancellation notifications, `1xx` informational
+  responses via `Responder::inform`, `BodyRule::Omit` handling for `HEAD`/`204`/`304`, and
+  staged orderly close (`GOAWAY` flush -> `poll_shutdown` -> bounded 256 KiB `poll_discard` under
+  `linger` -> abort/drop).
+- **TLS feature forwarding:** weak `tls`, `tls-ring`, `tls-aws-lc-rs`, and `platform-roots`
+  feature forwarding to `fulmar-net?`.
+- **Conformance, interoperability, and test suite:** `examples/server.rs`, `ci/h2_client.go`,
+  `h2spec-driver` CI job in `.github/workflows/h2spec.yml`, `server` interop job in
+  `.github/workflows/h2-interop.yml`, and server unit, simulated, loopback (plain and TLS on
+  `tokio` and `smol`), hostile-peer, multi-worker, and `hyper`-client test suites.
+
 ## `fulmar-h2` — streamed request and response bodies and credit
 
 ### Added
@@ -231,6 +280,25 @@ its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-h
   `fulmar-h2?/tokio` and `fulmar-h2?/smol`.
 - **Interoperability:** `.github/workflows/h2-interop.yml`, `ci/h2_echo.go`, and
   `fulmar-h2/tests/interop.rs` exercising `nghttpd`, `nginx`, and Go `net/http`.
+
+## `fulmar-h2` — server connection engine without I/O
+
+### Added
+
+- **`engine::Engine<Server, B, A>`:** Sans-I/O HTTP/2 server connection engine over `h2-proto`
+  and `fulmar-proto`, with `respond`, `inform`, `set_date`, `set_scheme`, `BodyRule`,
+  `InboundRequest`, and `Inbound::{Request, BodyTooLong}`.
+- **Concurrency and flood bounds:** peer-opened stream limits tracked across handler release
+  (defending against rapid-reset floods), fixed `2 * max_concurrent_streams` slot cap for
+  active and internal slots, bounded non-reader buffering across slow peers, coalesced
+  `SETTINGS` window walks, and `431` / `501` / `400` engine-generated responses.
+- **Priorities and graceful shutdown:** stacked RFC 9218 request/response `priority` fields
+  and early `PRIORITY_UPDATE` frames, `Scheduling::Auto` switching on the first signal,
+  two-step `GOAWAY` + `PING` graceful shutdown, `request_head` and `max_age` clocks, and
+  caller-supplied allocator support.
+- **Verification:** server engine integration and white-box test suites, two-engine
+  (`Client`–`Server`) simulated network harness (`tests/sim.rs`), server counting-allocator
+  checks (`tests/memory.rs`), and the `h2_engine_server` and `h2_engine_pair` fuzz targets.
 
 ## `fulmar-h2` — client connection engine without I/O
 
@@ -558,6 +626,14 @@ re-exports it as `fulmar::net` behind the new `net` feature.
 - **It compiles for 32-bit x86,** such as `i686-unknown-linux-gnu` and `i686-linux-android`, and so do the
   crates over it. A `u64` is aligned to 4 there, and four checks of a size at compile time asked for the
   sizes of targets that align it to 8.
+
+## `websocket-proto` — a screen for the extra fields of an extended CONNECT
+
+### Added
+
+- **`handshake::connect::validate_connect_extras`** screens what a caller adds to an extended CONNECT, or to the
+  answer to one: names and values as over HTTP/1.1, no field that the handshake writes itself, `host` among
+  them, and none that has no place on HTTP/2 and HTTP/3. What passes it passes `validate_connect_request`.
 
 ## `h2-proto` — one storage for a connection
 

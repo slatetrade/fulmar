@@ -93,6 +93,12 @@ impl Clock {
     self.started
   }
 
+  /// Whether this clock has a duration limit configured.
+  #[inline]
+  pub(crate) const fn has_limit(&self) -> bool {
+    self.limit.is_some()
+  }
+
   /// Replaces the duration limit while preserving the start instant if the clock is running.
   #[inline]
   pub(crate) fn set_limit(&mut self, limit: Option<Duration>) {

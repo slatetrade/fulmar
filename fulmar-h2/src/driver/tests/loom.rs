@@ -2,9 +2,12 @@
 //! [`Inbox`], shared low-window flag, and [`crate::driver::credit`] functions under `loom`.
 
 use crate::{
-  driver::credit::{
-    CreditSink, Fault, LatePark, collect_credit, collect_on_credit, owner_poll_park, push_credit,
-    reader_poll_take, set_fault, update_low_window,
+  driver::{
+    credit::{
+      CreditSink, Fault, LatePark, collect_credit, collect_on_credit, owner_poll_park, push_credit,
+      reader_poll_take, set_fault, update_low_window,
+    },
+    tunnel::{OUTBOUND_CAP, OutboundCell},
   },
   engine::StreamKey,
 };
@@ -404,4 +407,132 @@ fn each_rule_is_needed() {
       start.elapsed().as_secs_f64()
     );
   }
+}
+
+#[test]
+fn a_writer_never_sleeps_on_room() {
+  let start = Instant::now();
+  for start_hungry in [true, false] {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound.get_or_insert(3);
+    builder.check(move || {
+      let inbox = Arc::new(Inbox::<StreamKey, Threads>::new());
+      let cell = OutboundCell::<Threads>::new();
+      let key = StreamKey::new(0, 0);
+
+      let w_inbox = Arc::clone(&inbox);
+      let w_cell = Arc::clone(&cell);
+      let writer = thread::spawn(move || {
+        let first = vec![0xABu8; OUTBOUND_CAP];
+        let mut off = 0usize;
+        while off < first.len() {
+          let n = block_on(poll_fn(|cx| {
+            let (poll, tell) = w_cell.poll_write(cx, &first[off..]);
+            if tell {
+              let _ = w_inbox.push(key, None);
+            }
+            poll
+          }))
+          .expect("first write");
+          off += n;
+        }
+
+        let second = vec![0xCDu8; 4 * 1024];
+        let mut off2 = 0usize;
+        while off2 < second.len() {
+          let n = block_on(poll_fn(|cx| {
+            let (poll, tell) = w_cell.poll_write(cx, &second[off2..]);
+            if tell {
+              let _ = w_inbox.push(key, None);
+            }
+            poll
+          }))
+          .expect("second write");
+          off2 += n;
+        }
+
+        let (close_poll, tell) = w_cell.poll_close();
+        assert!(matches!(close_poll, std::task::Poll::Ready(Ok(()))));
+        if tell {
+          let _ = w_inbox.push(key, None);
+        }
+      });
+
+      let mut taken_cmds = Vec::new();
+      let mut got = 0usize;
+      let mut wants = start_hungry;
+      let mut hungry_flips = 0usize;
+      let mut ended = false;
+
+      loop {
+        let mut did_work = false;
+        inbox.take(&mut taken_cmds);
+        for _k in taken_cmds.drain(..) {
+          did_work = true;
+          if let Some(taken) = cell.take(wants) {
+            if let Some(waker) = taken.waker {
+              waker.wake();
+            }
+            got += taken.data.len();
+            if taken.ended {
+              ended = true;
+            }
+            if !taken.data.is_empty() && wants {
+              wants = false;
+            }
+          }
+        }
+
+        if ended {
+          break;
+        }
+
+        if !wants && hungry_flips < 3 {
+          // Simulate `Engine::next_hungry()` waking a previously backpressured stream.
+          hungry_flips += 1;
+          wants = true;
+          if let Some(taken) = cell.take(true) {
+            did_work = true;
+            if let Some(waker) = taken.waker {
+              waker.wake();
+            }
+            got += taken.data.len();
+            if taken.ended {
+              ended = true;
+              break;
+            }
+            if !taken.data.is_empty() {
+              wants = false;
+            }
+          }
+        }
+
+        if !did_work {
+          let mut parked = false;
+          block_on(poll_fn(|cx| {
+            if !parked {
+              inbox.take(&mut taken_cmds);
+              if !taken_cmds.is_empty() {
+                return std::task::Poll::Ready(());
+              }
+              parked = true;
+              if inbox.poll_park(cx).is_ready() {
+                return std::task::Poll::Ready(());
+              }
+              return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(())
+          }));
+        }
+      }
+
+      writer.join().expect("writer thread panicked");
+      assert_eq!(got, OUTBOUND_CAP + 4 * 1024);
+      assert!(ended);
+    });
+  }
+  eprintln!(
+    "loom a_writer_never_sleeps_on_room ok in {:.3}s",
+    start.elapsed().as_secs_f64()
+  );
 }

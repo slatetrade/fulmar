@@ -11,7 +11,10 @@
 //! available on every storage tier.
 
 use crate::{
-  handshake::fields::{ConnectRequestFields, ConnectResponseFields},
+  handshake::{
+    ExtraHeaders,
+    fields::{ConnectRequestFields, ConnectResponseFields, has_no_place_on_connect},
+  },
   negotiation::{Negotiated, NegotiationError},
 };
 use derive_more::{Display, IsVariant, TryUnwrap};
@@ -649,6 +652,47 @@ pub fn validate_connect_request<'a>(
   Ok(view)
 }
 
+/// The refusal of an extra field that no extended CONNECT has.
+const NO_PLACE_ON_CONNECT: &str = "extra header has no place on an extended CONNECT";
+
+/// Screens a caller's extra fields for an extended CONNECT, or for the answer to
+/// one. The HTTP stack sends them beside the list of
+/// [`ConnectRequest::headers`] or [`ConnectAccept::headers_for`].
+///
+/// - Each name is a token, so none is a pseudo-header.
+/// - No value has CR, LF or another control character.
+/// - `origin` stands there once at most.
+/// - No name is one that the handshake writes itself: `host`, `upgrade`,
+///   `connection` and the `sec-websocket-*` fields.
+/// - No name is one that has no place on these transports: `keep-alive`,
+///   `proxy-connection`, `transfer-encoding`, `http2-settings`, `te` and
+///   `content-length`.
+///
+/// So what passes here also passes [`validate_connect_request`], in the list of
+/// a valid request.
+///
+/// ```
+/// use websocket_proto::handshake::connect::validate_connect_extras;
+///
+/// let extras = [("origin", "https://example.com"), ("authorization", "Bearer t0ken")];
+/// assert!(validate_connect_extras((&extras).into()).is_ok());
+/// assert!(validate_connect_extras((&[("Host", "example.com")]).into()).is_err());
+/// ```
+///
+/// # Errors
+///
+/// [`ConnectRequestError::InvalidField`] with the reason.
+pub fn validate_connect_extras(extras: ExtraHeaders<'_, '_>) -> Result<(), ConnectRequestError> {
+  extras
+    .validate()
+    .and_then(|()| extras.validate_no_managed_collision(&[]))
+    .map_err(ConnectRequestError::InvalidField)?;
+  if extras.iter().any(|(name, _)| has_no_place_on_connect(name)) {
+    return Err(ConnectRequestError::InvalidField(NO_PLACE_ON_CONNECT));
+  }
+  Ok(())
+}
+
 /// Accept configuration for the CONNECT response (the 2xx itself belongs to
 /// the HTTP stack; we contribute the `sec-websocket-*` response headers).
 ///
@@ -956,6 +1000,7 @@ pub fn validate_connect_response(
 #[cfg(all(test, feature = "std"))]
 mod tests {
   use super::*;
+  use proptest::{collection::vec, prelude::*, sample::select};
 
   fn find<'a, I>(headers: I, name: &str) -> Option<&'a str>
   where
@@ -1673,6 +1718,126 @@ mod tests {
         ),
         "{name}"
       );
+    }
+  }
+
+  /// The reason for which these extra fields are refused, or `""`.
+  fn refusal(extras: &[(&str, &str)]) -> &'static str {
+    match validate_connect_extras(extras.into()) {
+      Ok(()) => "",
+      Err(ConnectRequestError::InvalidField(reason)) => reason,
+      Err(other) => panic!("{other:?}"),
+    }
+  }
+
+  /// The names that no extra field may have, and the reason that a caller hears.
+  const NOT_FOR_A_CALLER: [(&str, &str); 14] = [
+    ("host", "extra header collides with a managed header"),
+    ("upgrade", "extra header collides with a managed header"),
+    ("connection", "extra header collides with a managed header"),
+    (
+      "sec-websocket-key",
+      "extra header collides with a managed header",
+    ),
+    (
+      "sec-websocket-version",
+      "extra header collides with a managed header",
+    ),
+    (
+      "sec-websocket-protocol",
+      "extra header collides with a managed header",
+    ),
+    (
+      "sec-websocket-extensions",
+      "extra header collides with a managed header",
+    ),
+    (
+      "sec-websocket-accept",
+      "extra header collides with a managed header",
+    ),
+    ("te", NO_PLACE_ON_CONNECT),
+    ("keep-alive", NO_PLACE_ON_CONNECT),
+    ("proxy-connection", NO_PLACE_ON_CONNECT),
+    ("transfer-encoding", NO_PLACE_ON_CONNECT),
+    ("http2-settings", NO_PLACE_ON_CONNECT),
+    ("content-length", NO_PLACE_ON_CONNECT),
+  ];
+
+  #[test]
+  fn an_extra_field_cannot_be_one_of_the_handshake_or_the_transport() {
+    for (name, reason) in NOT_FOR_A_CALLER {
+      let mut capitals = name.to_owned();
+      let words: Vec<_> = name.match_indices('-').map(|(at, _)| at + 1).collect();
+      for at in [0].into_iter().chain(words) {
+        capitals[at..=at].make_ascii_uppercase();
+      }
+      for name in [name.to_owned(), name.to_ascii_uppercase(), capitals] {
+        // It is the one value with which our own gate takes a `TE`.
+        let extras = [("x-a", "1"), (name.as_str(), "trailers")];
+        assert_eq!(refusal(&extras), reason, "{name}");
+      }
+    }
+  }
+
+  #[test]
+  fn extra_fields_are_screened_as_over_http_1() {
+    assert_eq!(refusal(&[]), "");
+    assert_eq!(refusal(&[("Origin", "https://a.example")]), "");
+    assert_eq!(
+      refusal(&[("authorization", "Bearer t"), ("x-a", "1"), ("x-a", "2")]),
+      ""
+    );
+
+    let twice = [
+      ("origin", "https://a.example"),
+      ("Origin", "https://b.example"),
+    ];
+    assert_eq!(refusal(&twice), "extra header repeats a field name");
+    for name in ["x a", "", ":path", "x-a\n"] {
+      assert_eq!(refusal(&[(name, "1")]), "extra header name is not a token");
+    }
+    for value in ["a\nb", "a\r\nx-b: c", "\0", "\x7f"] {
+      let reason = refusal(&[("x-a", value)]);
+      assert_eq!(reason, "extra header value contains control bytes");
+    }
+    let too_many = crate::handshake::ExtraHeadersBuilder::<1>::with_capacity()
+      .with_header("x-a", "1")
+      .with_header("x-b", "2");
+    let refused = validate_connect_extras((&too_many).into()).unwrap_err();
+    let reason = "extra headers exceeded the builder capacity";
+    assert_eq!(refused, ConnectRequestError::InvalidField(reason));
+  }
+
+  /// An extra field. Many of the names are refused, and more are not.
+  fn extra_field() -> impl Strategy<Value = (String, String)> {
+    let refused = select(NOT_FOR_A_CALLER.to_vec()).prop_map(|(name, _)| name.to_owned());
+    let name = prop_oneof![
+      1 => refused,
+      1 => Just("Origin".to_owned()),
+      5 => "[a-zA-Z-]{1,8}",
+      1 => "[ -~]{0,4}",
+    ];
+    (
+      name,
+      prop_oneof![6 => "[ -~]{0,8}", 1 => "[\\x00-\\x7f]{0,4}"],
+    )
+  }
+
+  proptest! {
+    /// What passes the screen is taken by both of our own gates.
+    #[test]
+    fn extra_fields_that_pass_are_taken(extras in vec(extra_field(), 0..5)) {
+      let extras = extras.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+      let extras: Vec<(&str, &str)> = extras.collect();
+      let request = ConnectRequest::new(Scheme::Https, "a.example", "/chat")
+        .with_subprotocols(&["chat"]);
+      if refusal(&extras).is_empty() {
+        let headers = request.headers().unwrap();
+        let mut list: Vec<(&str, &str)> = headers.iter().collect();
+        list.extend(&extras);
+        prop_assert!(validate_connect_request(&list).is_ok());
+        prop_assert!(validate_connect_response(&extras, &request).is_ok());
+      }
     }
   }
 
