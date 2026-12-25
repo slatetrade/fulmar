@@ -27,7 +27,7 @@ an exchange can fail. This crate has the types for that:
 | `Limits`, `Timeouts` | how much and how long, on a client and on a server |
 | `Origin`, `ConnectInfo` | where a request goes, and what is known about its connection |
 | `BodySource`, `BodySender` | where the bytes of a body come from, if they are not here yet |
-| `HeadBuilder`, `mux`, `date`, `pool` | for the drivers |
+| `HeadBuilder`, `buf`, `mux`, `date`, `pool` | for the drivers |
 
 It has no I/O, no runtime and no `unsafe`, and no async crate is among its dependencies.
 

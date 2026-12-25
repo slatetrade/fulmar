@@ -26,6 +26,7 @@
 mod macros;
 
 mod body;
+pub mod buf;
 #[cfg(feature = "http")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 mod convert;
