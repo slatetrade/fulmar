@@ -45,8 +45,8 @@
   no longer asks for memory once the queue has some.
 - A call that finds no memory for its frame answers `Error::NoMemory`. It was `Error::BufferTooSmall`.
 - **What goes in front has a budget.** A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` move what they go in front
-  of. Once more than `Limits::max_outbound_octets` have moved since the last `consume_transmit` that took something,
-  they wait behind all of it, so a peer cannot make a connection move its queue over and over.
+  of, at most `Limits::max_outbound_octets` more than the transport has taken in the meantime. Beyond that they wait
+  behind all of it, so a peer cannot make a connection move its queue over and over.
 
 ## `h2-proto` — streams in slots
 

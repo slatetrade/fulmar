@@ -365,11 +365,11 @@ impl Limits {
   /// both defaults, or a little less than 82 KiB.
   ///
   /// A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` go in front of what waits,
-  /// and the octets behind them move on. The peer says how often, so once more
-  /// than this number have moved since the transport last took some, every frame
-  /// goes behind all that waits. So for each write that the peer lets through,
-  /// the queue moves at most this number of octets and, once more, all that it
-  /// holds, however many frames the peer sends.
+  /// and the octets behind them move on. The peer says how often, so that has a
+  /// budget of this number of octets, and what the transport takes gives as much
+  /// of it back. While it is used up, every frame goes behind all that waits. So
+  /// the queue never moves more octets than the transport has taken, this number,
+  /// and once more all that it holds, however many frames the peer sends.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_octets(mut self, max: usize) -> Self {

@@ -2167,6 +2167,33 @@ fn pings_move_what_waits_no_further_than_the_budget() {
 }
 
 #[test]
+fn what_the_transport_takes_gives_the_budget_back() {
+  let (mut server, _) = server_whose_client_does_not_read();
+  let own = server.core.limits.max_outbound_octets();
+  let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
+  let n = encode_ping(b"AGAIN&AG", false, &mut ping).expect("ping");
+  while server.core.tx.moved_octets() <= own {
+    server.handle_bytes(&ping[..n], |_| {}).expect("ping");
+  }
+  let moved = server.core.tx.moved_octets();
+
+  // A peer that takes one octet at a time makes nothing move.
+  for taken in 1..=9 {
+    assert!(server.poll_transmit().is_some());
+    server.consume_transmit(1).expect("one octet");
+    server.handle_bytes(&ping[..n], |_| {}).expect("ping");
+    assert_eq!(server.core.tx.moved_octets(), moved - taken);
+  }
+
+  // When as much is gone as has moved above the budget, a frame goes in front again.
+  let rest = moved - 9 - own;
+  assert!(rest <= server.poll_transmit().expect("heads").bytes().len());
+  server.consume_transmit(rest).expect("the rest");
+  server.handle_bytes(&ping[..n], |_| {}).expect("ping");
+  assert!(server.core.tx.moved_octets() > own);
+}
+
+#[test]
 fn window_updates_move_what_waits_no_further_than_the_budget() {
   let (mut server, first) = server_whose_client_does_not_read();
   for _ in 0..64 {
@@ -2236,7 +2263,7 @@ fn what_waits_behind_for_the_budget_arrives_once_and_in_order() {
   client
     .reset_stream(open, H2Error::Cancel)
     .expect("open stream");
-  // The transport takes one more, and the next answer goes in front again.
+  // One more octet does not bring the budget back, so the next answer goes behind.
   wire.push(client.poll_transmit().expect("all").bytes()[0]);
   client.consume_transmit(1).expect("one more");
   client.handle_bytes(&ping[..n], |_| {}).expect("ping");
@@ -2253,7 +2280,6 @@ fn what_waits_behind_for_the_budget_arrives_once_and_in_order() {
       (FrameType::Headers, queued[0]),
       (FrameType::Ping, zero),
       (FrameType::Ping, zero),
-      (FrameType::Ping, zero),
       (FrameType::Headers, queued[1]),
       (FrameType::Headers, queued[2]),
       (FrameType::Headers, queued[3]),
@@ -2265,6 +2291,7 @@ fn what_waits_behind_for_the_budget_arrives_once_and_in_order() {
       (FrameType::RstStream, queued[2]),
       (FrameType::WindowUpdate, open),
       (FrameType::RstStream, open),
+      (FrameType::Ping, zero),
     ]
   );
 

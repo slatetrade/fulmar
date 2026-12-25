@@ -241,7 +241,7 @@ impl Model {
   }
 
   fn consume(&mut self, written: usize) {
-    self.moved = 0;
+    self.moved = self.moved.saturating_sub(written);
     self.taken += written;
     while let Some((_, _, frame)) = self.frames.first()
       && frame.len() <= self.taken
