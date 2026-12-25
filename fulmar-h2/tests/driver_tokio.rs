@@ -4543,12 +4543,10 @@ async fn an_upload_through_small_windows() {
                   .unwrap();
               }
             }
-            PeerEvent::StreamEnded(sid) => {
-              if upload_sid != Some(sid) {
-                peer
-                  .send_response(sid, 200, &[], b"ready".to_vec(), None)
-                  .unwrap();
-              }
+            PeerEvent::StreamEnded(sid) if upload_sid != Some(sid) => {
+              peer
+                .send_response(sid, 200, &[], b"ready".to_vec(), None)
+                .unwrap();
             }
             _ => {}
           }
