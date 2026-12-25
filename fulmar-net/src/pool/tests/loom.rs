@@ -371,6 +371,32 @@ fn assert_clean_stats(pool: &PoolCore<LoomTasks, LoomProto>, counts: &Counts, ch
   }
 }
 
+/// One-shot signal resistant to spurious wakeups from `loom::sync::Notify`.
+struct Latch {
+  ready: AtomicBool,
+  notify: Notify,
+}
+
+impl Latch {
+  fn new() -> Arc<Self> {
+    Arc::new(Self {
+      ready: AtomicBool::new(false),
+      notify: Notify::new(),
+    })
+  }
+
+  fn set(&self) {
+    self.ready.store(true, Ordering::Release);
+    self.notify.notify();
+  }
+
+  fn wait(&self) {
+    while !self.ready.load(Ordering::Acquire) {
+      self.notify.wait();
+    }
+  }
+}
+
 fn run_hand_over_against_a_drop(faults: Faults) {
   check_model(move || {
     let counts = Counts::new();
@@ -391,7 +417,7 @@ fn run_hand_over_against_a_drop(faults: Faults) {
       panic!("expected exclusive lease");
     };
 
-    let queued = Arc::new(Notify::new());
+    let queued = Latch::new();
     let waiter = {
       let pool = pool.clone();
       let target = Arc::clone(&target);
@@ -400,7 +426,7 @@ fn run_hand_over_against_a_drop(faults: Faults) {
         let mut fut = pin!(pool.checkout(&target, Want::new()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(fut.as_mut().poll(&mut cx).is_pending());
-        queued.notify();
+        queued.set();
         drop(fut);
       })
     };
@@ -433,10 +459,10 @@ fn run_order_to_dial_against_a_drop(faults: Faults) {
       PoolCore::<LoomTasks, LoomProto>::new_with_faults(proto, limits, &no_timeouts(), faults);
     let target = Arc::new(origin("dial-drop.example"));
 
-    let dial1_started = Arc::new(Notify::new());
-    let w2_queued = Arc::new(Notify::new());
-    let w3_queued_for_d1 = Arc::new(Notify::new());
-    let w3_queued_for_w2 = Arc::new(Notify::new());
+    let dial1_started = Latch::new();
+    let w2_queued = Latch::new();
+    let w3_queued_for_d1 = Latch::new();
+    let w3_queued_for_w2 = Latch::new();
 
     let t1 = {
       let pool = pool.clone();
@@ -447,7 +473,7 @@ fn run_order_to_dial_against_a_drop(faults: Faults) {
         let mut fut = pin!(pool.checkout(&target, Want::new()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(fut.as_mut().poll(&mut cx).is_pending());
-        dial1_started.notify();
+        dial1_started.set();
         w3_queued_for_d1.wait();
         drop(fut);
       })
@@ -464,7 +490,7 @@ fn run_order_to_dial_against_a_drop(faults: Faults) {
         let mut fut = pin!(pool.checkout(&target, Want::new()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(fut.as_mut().poll(&mut cx).is_pending());
-        w2_queued.notify();
+        w2_queued.set();
         w3_queued_for_w2.wait();
         drop(fut);
       })
@@ -475,8 +501,8 @@ fn run_order_to_dial_against_a_drop(faults: Faults) {
       let mut fut3 = pin!(pool.checkout(&target, Want::new()));
       let mut cx = Context::from_waker(Waker::noop());
       assert!(fut3.as_mut().poll(&mut cx).is_pending());
-      w3_queued_for_d1.notify();
-      w3_queued_for_w2.notify();
+      w3_queued_for_d1.set();
+      w3_queued_for_w2.set();
       block_on(fut3).unwrap()
     };
     t1.join().unwrap();

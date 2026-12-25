@@ -46,7 +46,7 @@ futures-util = { workspace = true, features = ["std", "io"] }
 [dev-dependencies]
 http-sim = { path = "../tests/http-sim" }
 fulmar-tls = { path = "../fulmar-tls" }
-miniz_oxide = { workspace = true, features = ["std"] }
+miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util", "signal"] }

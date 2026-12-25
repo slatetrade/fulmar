@@ -332,7 +332,7 @@ fn the_janitor_closes_the_old_and_the_dead_smol() {
     let o_shared = origin("smol-janitor-s.example");
     let o_excl = origin("smol-janitor-e.example");
 
-    let _ls = pool.checkout(&o_shared, Want::new()).await.unwrap();
+    let ls = pool.checkout(&o_shared, Want::new()).await.unwrap();
     let want_h1 = Want::new().with_at_most(Version::Http11);
     let Lease::Exclusive {
       connection: conn_old,
@@ -409,6 +409,7 @@ fn the_janitor_closes_the_old_and_the_dead_smol() {
     assert!(c_old.is_closed(), "idle connection must expire on smol");
     assert_eq!(pool.stats().idle(), 0);
 
+    drop(ls);
     drop(pool);
     for _ in 0..50 {
       if counts.opened() == counts.closed() {
