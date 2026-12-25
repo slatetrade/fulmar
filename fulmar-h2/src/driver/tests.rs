@@ -851,12 +851,14 @@ mod tokio_unit {
 
   #[tokio::test(start_paused = true)]
   async fn everybody_is_answered() {
-    let opts_big_queue = || {
+    fn opts_big_queue() -> Options {
       Options::client()
         .with_max_concurrent_streams(106)
         .with_max_queued(400)
-    };
-    let srv_limits = || CoreLimits::for_server().with_max_concurrent_streams(106);
+    }
+    fn srv_limits() -> CoreLimits {
+      CoreLimits::for_server().with_max_concurrent_streams(106)
+    }
 
     // Row 1: drop before its first poll — 100 in inbox + channel + pending source.
     {
@@ -985,7 +987,7 @@ mod tokio_unit {
     }
 
     // Row 2c: drop after its runtime has gone (plain-thread check within 10 s real time).
-    {
+    std::thread::spawn(|| {
       let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1072,7 +1074,9 @@ mod tokio_unit {
         |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
         |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
       );
-    }
+    })
+    .join()
+    .unwrap();
 
     // Row 3: peer close, peer reset, and GOAWAY followed by peer close.
     for mode in ["close", "reset", "goaway_close"] {

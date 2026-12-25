@@ -236,7 +236,7 @@ async fn handle_hyper_h2(
 /// trailers both ways, concurrency 1..=100) against `conn` pointing at `base`.
 pub async fn drive_thousand_workload(conn: &ClientConnection, base: &str) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 

@@ -1453,10 +1453,11 @@ async fn a_driver_that_has_ended_and_is_kept() {
   let mut server = H2Server::new(s_end);
   let mut cx = Context::from_waker(Waker::noop());
 
-  // Handshake.
+  // Handshake (let the server read the client's SETTINGS ACK so close is a clean EOF, not a reset).
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
   let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
 
   // Close peer AND put a request in the inbox right as the driver ends.
   let _ = server.close().await;
@@ -1931,19 +1932,15 @@ async fn too_large_until_bodies_stream() {
             "/too-big-announced" => {
               let cl = one_mib_plus_one.to_string();
               peer
-                .send_response(
-                  sid,
-                  200,
-                  &[("content-length", cl.as_str())],
-                  vec![b'A'; one_mib_plus_one],
-                  None,
-                )
+                .send_response_head(sid, 200, &[("content-length", cl.as_str())], false)
                 .unwrap();
+              peer.push_data(sid, vec![b'A'; one_mib_plus_one], false);
             }
             "/too-big-streamed" => {
-              peer
-                .send_response(sid, 200, &[], vec![b'B'; one_mib_plus_one], None)
-                .unwrap();
+              // Keep `end_stream = false` on the crossing frame so the stream is still open
+              // when the client rejects the 1 MiB + 1 octet body and sends `RST_STREAM(CANCEL)`.
+              peer.send_response_head(sid, 200, &[], false).unwrap();
+              peer.push_data(sid, vec![b'B'; one_mib_plus_one], false);
             }
             _ => {
               peer
