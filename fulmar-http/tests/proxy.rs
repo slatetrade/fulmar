@@ -202,9 +202,11 @@ async fn the_password_stays_with_the_proxy() {
             .lines()
             .find_map(|l| {
               let (k, v) = l.split_once(':')?;
-              k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())
-                .flatten()
+              if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+              } else {
+                None
+              }
             })
             .unwrap_or(0);
           while buf.len() < head_end + cl {
@@ -273,9 +275,11 @@ async fn the_password_stays_with_the_proxy() {
             .lines()
             .find_map(|l| {
               let (k, v) = l.split_once(':')?;
-              k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())
-                .flatten()
+              if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+              } else {
+                None
+              }
             })
             .unwrap_or(0);
           while pending.len() < head_end + cl {

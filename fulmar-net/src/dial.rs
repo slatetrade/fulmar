@@ -4,7 +4,7 @@
 use crate::tls::{ClientHandshake, TlsClient, TlsServer, within};
 use crate::{
   eyeballs::{Eyeballs, Next},
-  options::{AcceptorOptions, DialOptions, Family, TcpOptions},
+  options::{AcceptorOptions, DialOptions, DialParts, Family, TcpOptions},
   proxy::{
     Forward, ProxyOptions,
     connect::{Connect, Reply},
@@ -153,7 +153,14 @@ impl<N: Net> Dialer<N> {
       .map_or_else(OnceLock::new, OnceLock::from);
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     let peer_certificates = options.peer_certificates();
-    let (tcp, resolver, proxy, family, attempt_delay, timeouts) = options.into_parts();
+    let DialParts {
+      tcp,
+      resolver,
+      proxy,
+      family,
+      attempt_delay,
+      timeouts,
+    } = options.into_parts();
     let resolver = resolver.unwrap_or_else(|| Arc::new(SystemResolver::<N>::new()));
     Ok(Self {
       inner: Arc::new(DialerInner {

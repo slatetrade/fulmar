@@ -217,22 +217,20 @@ impl ProxyOptions {
       return Ok(None);
     }
 
-    let same_all_proxy = match (&http_var, &https_var) {
-      (Some((a, _)), Some((b, _))) => *a == *b,
-      _ => false,
-    };
+    let same_all_proxy = http_var
+      .as_ref()
+      .zip(https_var.as_ref())
+      .is_some_and(|((a, _), (b, _))| a == b);
 
-    let http = match http_var {
-      Some((name, uri)) => Some(Arc::new(parse_proxy_uri(&uri, name)?)),
-      None => None,
-    };
+    let http = http_var
+      .map(|(name, uri)| parse_proxy_uri(&uri, name).map(Arc::new))
+      .transpose()?;
     let https = if same_all_proxy {
       http.clone()
     } else {
-      match https_var {
-        Some((name, uri)) => Some(Arc::new(parse_proxy_uri(&uri, name)?)),
-        None => None,
-      }
+      https_var
+        .map(|(name, uri)| parse_proxy_uri(&uri, name).map(Arc::new))
+        .transpose()?
     };
 
     let no_proxy = match first_non_empty(&lookup, &["NO_PROXY", "no_proxy"]) {
@@ -260,10 +258,11 @@ impl ProxyOptions {
       return Err(OptionsError::new("authorization"));
     }
     let auth = Some(Bytes::copy_from_slice(bytes));
-    let shared = match (&self.http, &self.https) {
-      (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-      _ => false,
-    };
+    let shared = self
+      .http
+      .as_ref()
+      .zip(self.https.as_ref())
+      .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
     if let Some(ep) = self.http.as_mut() {
       Arc::make_mut(ep).authorization = auth.clone();
     }
@@ -297,6 +296,7 @@ impl ProxyOptions {
     match to.scheme() {
       Scheme::Http => self.http.as_deref(),
       Scheme::Https => self.https.as_deref(),
+      _ => None,
     }
   }
 }
@@ -398,10 +398,10 @@ fn parse_proxy_uri(uri: &str, option: &'static str) -> Result<ProxyEndpoint, Opt
     None => DEFAULT_HTTP_PORT,
   };
 
-  let authorization = match authority.userinfo() {
-    Some(userinfo) => Some(encode_basic_userinfo(userinfo, option)?),
-    None => None,
-  };
+  let authorization = authority
+    .userinfo()
+    .map(|userinfo| encode_basic_userinfo(userinfo, option))
+    .transpose()?;
 
   Ok(ProxyEndpoint {
     host,

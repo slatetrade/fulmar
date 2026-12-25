@@ -50,11 +50,10 @@ where
           }
           Poll::Pending => {}
         }
-      } else if a_eof && ab_pos == ab_len && !b_closed {
-        if Pin::new(&mut b).poll_close(cx).is_ready() {
-          b_closed = true;
-          moved = true;
-        }
+      } else if a_eof && ab_pos == ab_len && !b_closed && Pin::new(&mut b).poll_close(cx).is_ready()
+      {
+        b_closed = true;
+        moved = true;
       }
 
       if ba_pos == ba_len && !b_eof {
@@ -86,11 +85,10 @@ where
           }
           Poll::Pending => {}
         }
-      } else if b_eof && ba_pos == ba_len && !a_closed {
-        if Pin::new(&mut a).poll_close(cx).is_ready() {
-          a_closed = true;
-          moved = true;
-        }
+      } else if b_eof && ba_pos == ba_len && !a_closed && Pin::new(&mut a).poll_close(cx).is_ready()
+      {
+        a_closed = true;
+        moved = true;
       }
 
       if a_closed && b_closed {

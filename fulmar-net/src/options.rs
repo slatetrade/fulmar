@@ -436,25 +436,25 @@ impl DialOptions {
     Ok(())
   }
 
-  pub(crate) fn into_parts(
-    self,
-  ) -> (
-    TcpOptions,
-    Option<Arc<dyn Resolve>>,
-    Option<ProxyOptions>,
-    Family,
-    Duration,
-    Timeouts,
-  ) {
-    (
-      self.tcp,
-      self.resolver,
-      self.proxy,
-      self.family,
-      self.attempt_delay,
-      self.timeouts,
-    )
+  pub(crate) fn into_parts(self) -> DialParts {
+    DialParts {
+      tcp: self.tcp,
+      resolver: self.resolver,
+      proxy: self.proxy,
+      family: self.family,
+      attempt_delay: self.attempt_delay,
+      timeouts: self.timeouts,
+    }
   }
+}
+
+pub(crate) struct DialParts {
+  pub(crate) tcp: TcpOptions,
+  pub(crate) resolver: Option<Arc<dyn Resolve>>,
+  pub(crate) proxy: Option<ProxyOptions>,
+  pub(crate) family: Family,
+  pub(crate) attempt_delay: Duration,
+  pub(crate) timeouts: Timeouts,
 }
 
 impl Default for DialOptions {
