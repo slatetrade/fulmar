@@ -7,6 +7,7 @@ use std::{alloc::Allocator, ops::Range};
 pub(crate) struct NoMemory;
 
 /// Makes room for `more` items behind those that are there.
+#[inline]
 pub(crate) fn reserve<T, A: Allocator>(vec: &mut Vec<T, A>, more: usize) -> Result<(), NoMemory> {
   // The first way takes twice what there is, so that the next items do not move everything again. A
   // small arena may have no more than what is needed.

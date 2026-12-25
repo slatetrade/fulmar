@@ -4,9 +4,11 @@ use crate::{
   Fields, Method, Origin, Scheme, StatusCode, Version,
   error::{InvalidFieldKind, InvalidRequest, InvalidRequestKind},
   fields::COOKIE,
-  memory::{NoMemory, splice},
+  memory::NoMemory,
   origin::endpoint,
 };
+use memspan::{ascii_str, skip_until};
+use packvec::Utf8BytesMutN;
 use std::{
   alloc::{Allocator, Global},
   fmt, mem,
@@ -19,9 +21,8 @@ use uri_proto::DefaultPort;
 /// The authority, the path and the query are kept byte for byte as they stood in the URI. Nothing
 /// is decoded, brought into a normal form or put in order, because clients sign them.
 ///
-/// **What it costs to look at them.** They lie in one block of memory from `A`, as bytes. Each call
-/// that gives a part of them as a `str` goes over that part once, two machine words at a time while
-/// it is ASCII, to show that it is one. Who needs a part more than once keeps the `str`.
+/// They lie in one block of memory from `A`, one behind the other. To look at them costs nothing:
+/// where the path ends and the query begins is known from the start.
 ///
 /// `Debug` prints the method, the version, the scheme and counts. `Clone` aborts if there is no
 /// memory, as that of a `Vec` does.
@@ -30,13 +31,15 @@ pub struct RequestHead<A: Allocator = Global> {
   method: Method,
   version: Version,
   scheme: Scheme,
-  /// The authority, the path with the query, and the protocol, one behind the other. Each of them
-  /// is UTF-8.
-  text: Vec<u8, A>,
+  has_protocol: bool,
+  /// The authority, the path with the query, and the protocol, one behind the other.
+  text: Utf8BytesMutN<0, A>,
   /// Where the path begins in `text`.
   path: usize,
-  /// Where the protocol begins in `text`, if there is one.
-  protocol: Option<usize>,
+  /// Where the query begins, with its `?`. Without a query it is the end of the path.
+  query: usize,
+  /// Where path and query end, and where the protocol begins if there is one.
+  end: usize,
   fields: Fields<A>,
 }
 
@@ -49,24 +52,21 @@ impl RequestHead {
     let (scheme, endpoint) = endpoint(uri)?;
     let authority = endpoint.host_header(DefaultPort::Keep);
     let path_and_query = endpoint.path_and_query();
-    let slash = if path_and_query.starts_with('/') {
-      ""
-    } else {
-      "/"
-    };
 
     let mut head = Self::blank_in(Version::Http11, Global);
     head.method = method;
     head.scheme = scheme;
-    let parts = [authority, slash, path_and_query];
-    let room = head
-      .text
-      .try_reserve_exact(parts.iter().map(|part| part.len()).sum());
-    room.map_err(|_| NoMemory)?;
-    for part in parts {
-      head.text.extend_from_slice(part.as_bytes());
+    // One byte is for a slash that may be missing.
+    let room = authority.len().saturating_add(path_and_query.len());
+    let reserved = head.text.try_reserve(room.saturating_add(1));
+    reserved.map_err(|_| NoMemory)?;
+    head.set_authority(authority)?;
+    head.set_path(path_and_query)?;
+    if !path_and_query.starts_with('/') {
+      head.replace(head.path..head.path, "/")?;
+      head.query = head.query.saturating_add(1);
+      head.end = head.end.saturating_add(1);
     }
-    head.path = authority.len();
     Ok(head)
   }
 }
@@ -78,9 +78,11 @@ impl<A: Allocator + Clone> RequestHead<A> {
       method: Method::GET,
       version,
       scheme: Scheme::Https,
-      text: Vec::new_in(alloc.clone()),
+      has_protocol: false,
+      text: Utf8BytesMutN::<0, _>::new_in(alloc.clone()),
       path: 0,
-      protocol: None,
+      query: 0,
+      end: 0,
       fields: Fields::new_in(alloc),
     }
   }
@@ -118,26 +120,26 @@ impl<A: Allocator> RequestHead<A> {
   /// The path, without the query. It is `*` for an OPTIONS request that means the whole server,
   /// and empty for a CONNECT that asks for a tunnel.
   pub fn path(&self) -> &str {
-    let target = self.path_and_query();
-    target.split_once('?').map_or(target, |(path, _)| path)
+    self.part(self.path..self.query)
   }
 
   /// What stands behind the first `?`. An empty query is not the same as none.
   pub fn query(&self) -> Option<&str> {
-    let target = self.path_and_query();
-    target.split_once('?').map(|(_, query)| query)
+    let behind_the_mark = self.query.saturating_add(1);
+    (self.query < self.end).then(|| self.part(behind_the_mark..self.end))
   }
 
   /// The path, and `?` and the query if there is one: what goes out as the target.
   pub fn path_and_query(&self) -> &str {
-    self.part(self.path..self.path_end())
+    self.part(self.path..self.end)
   }
 
   /// The protocol that this request wants to go over to: what an `upgrade` asks for over HTTP/1.1,
   /// and an extended CONNECT over HTTP/2 and HTTP/3.
   pub fn protocol(&self) -> Option<&str> {
-    let begin = self.protocol?;
-    Some(self.part(begin..self.text.len()))
+    self
+      .has_protocol
+      .then(|| self.part(self.end..self.text.len()))
   }
 
   /// The fields.
@@ -152,41 +154,39 @@ impl<A: Allocator> RequestHead<A> {
     &mut self.fields
   }
 
-  /// A part of the text. It is UTF-8, because only whole `str`s are written there.
+  /// A part of the text. The ends of the parts are ends of whole `str`s, so this never fails.
   fn part(&self, range: Range<usize>) -> &str {
-    let bytes = self.text.get(range).unwrap_or_default();
-    str::from_utf8(bytes).unwrap_or_default()
-  }
-
-  fn path_end(&self) -> usize {
-    self.protocol.unwrap_or(self.text.len())
+    self.text.as_str().get(range).unwrap_or_default()
   }
 
   // Each of the three puts a part into its place, whatever stands there and behind it already.
 
   fn set_authority(&mut self, authority: &str) -> Result<(), NoMemory> {
-    splice(&mut self.text, 0..self.path, authority.as_bytes())?;
-    let old = mem::replace(&mut self.path, authority.len());
-    self.protocol = self
-      .protocol
-      .map(|begin| begin.saturating_sub(old).saturating_add(authority.len()));
+    self.replace(0..self.path, authority)?;
+    let moved = |at: usize| at.saturating_sub(self.path).saturating_add(authority.len());
+    (self.query, self.end) = (moved(self.query), moved(self.end));
+    self.path = authority.len();
     Ok(())
   }
 
   fn set_path(&mut self, path: &str) -> Result<(), NoMemory> {
-    let old = self.path..self.path_end();
-    let end = old.start.saturating_add(path.len());
-    splice(&mut self.text, old, path.as_bytes())?;
-    self.protocol = self.protocol.map(|_| end);
+    self.replace(self.path..self.end, path)?;
+    self.end = self.path.saturating_add(path.len());
+    let mark = skip_until(path.as_bytes(), b'?');
+    self.query = mark.map_or(self.end, |at| self.path.saturating_add(at));
     Ok(())
   }
 
   pub(crate) fn set_protocol(&mut self, protocol: &str) -> Result<(), NoMemory> {
-    let old = self.path_end()..self.text.len();
-    let begin = old.start;
-    splice(&mut self.text, old, protocol.as_bytes())?;
-    self.protocol = Some(begin);
+    self.replace(self.end..self.text.len(), protocol)?;
+    self.has_protocol = true;
     Ok(())
+  }
+
+  /// Nothing has changed after an error.
+  fn replace(&mut self, range: Range<usize>, part: &str) -> Result<(), NoMemory> {
+    let replaced = self.text.try_replace_range(range, part);
+    replaced.map_err(|_| NoMemory)
   }
 }
 
@@ -199,7 +199,7 @@ impl<A: Allocator> fmt::Debug for RequestHead<A> {
       .field("authority_len", &self.path)
       .field("path_len", &self.path().len())
       .field("query_len", &self.query().map(str::len))
-      .field("has_protocol", &self.protocol.is_some())
+      .field("has_protocol", &self.has_protocol)
       .field("fields", &self.fields)
       .finish()
   }
@@ -403,13 +403,15 @@ impl<A: Allocator> HeadBuilder<A> {
   pub fn method(&mut self, value: &[u8]) {
     if value.len() > LONGEST_METHOD {
       let error = InvalidRequest::new(InvalidRequestKind::Method, LONGEST_METHOD);
-      return self.note(Err(error));
+      return self.note(error);
     }
-    let method = Method::from_wire(value).map(|method| {
-      self.request.method = method;
-      self.has_method = true;
-    });
-    self.note(method);
+    match Method::from_wire(value) {
+      Ok(method) => {
+        self.request.method = method;
+        self.has_method = true;
+      }
+      Err(error) => self.note(error),
+    }
   }
 
   /// The scheme, `http` or `https`. Where the version does not send one, it is up to the driver to
@@ -421,7 +423,7 @@ impl<A: Allocator> HeadBuilder<A> {
       Scheme::Https
     } else {
       let error = InvalidRequest::new(InvalidRequestKind::Scheme, 0);
-      return self.note(Err(error));
+      return self.note(error);
     };
     self.has_scheme = true;
   }
@@ -456,7 +458,7 @@ impl<A: Allocator> HeadBuilder<A> {
       self.response.status = status;
       self.has_status = true;
     } else {
-      self.note(Err(INCOMPLETE));
+      self.note(INCOMPLETE);
     }
   }
 
@@ -474,8 +476,9 @@ impl<A: Allocator> HeadBuilder<A> {
     }
     // The mark comes first: without memory for it there must be no line that lacks it.
     let marked = if sensitive { fields.mark(name) } else { Ok(()) };
-    let pushed = marked.and_then(|()| fields.push(name, value));
-    self.note(pushed.map_err(InvalidRequest::field));
+    if let Err(error) = marked.and_then(|()| fields.push(name, value)) {
+      self.note(InvalidRequest::field(error));
+    }
   }
 
   /// Lends the head of a request.
@@ -527,8 +530,8 @@ impl<A: Allocator> HeadBuilder<A> {
   /// Forgets everything but the version, and keeps the memory.
   pub fn clear(&mut self) {
     self.request.text.clear();
-    self.request.path = 0;
-    self.request.protocol = None;
+    self.request.has_protocol = false;
+    (self.request.path, self.request.query, self.request.end) = (0, 0, 0);
     self.fields_in_place().clear();
     self.has_method = false;
     self.has_scheme = false;
@@ -555,25 +558,31 @@ impl<A: Allocator> HeadBuilder<A> {
   ) {
     if self.request.text.capacity() == 0 {
       // Without memory for so much the part itself may still fit.
-      let _ = self.request.text.try_reserve_exact(USUAL_TARGET);
+      let _ = self.request.text.try_reserve(USUAL_TARGET);
     }
-    let written = match str::from_utf8(value) {
+    // Nearly every part is ASCII, and that is found out sooner.
+    let part = ascii_str(value).map_or_else(|| str::from_utf8(value), Ok);
+    let written = match part {
       Ok(part) => set(&mut self.request, part).map_err(InvalidRequest::from),
       Err(error) => Err(InvalidRequest::new(kind, error.valid_up_to())),
     };
-    self.note(written);
+    if let Err(error) = written {
+      self.note(error);
+    }
   }
 
   /// Keeps the first error.
-  fn note(&mut self, result: Result<(), InvalidRequest>) {
-    self.fault = self.fault.or(result.err());
+  #[cold]
+  fn note(&mut self, error: InvalidRequest) {
+    self.fault.get_or_insert(error);
   }
 
   /// What every head needs before it leaves: one line of cookies, and no fault.
   fn finish(&mut self) -> Result<(), InvalidRequest> {
     if self.cookies > 1 {
-      let joined = self.fields_in_place().join_cookies();
-      self.note(joined.map_err(InvalidRequest::field));
+      if let Err(error) = self.fields_in_place().join_cookies() {
+        self.note(InvalidRequest::field(error));
+      }
       self.cookies = 1;
     }
     self.fault.map_or(Ok(()), Err)
@@ -586,7 +595,7 @@ impl<A: Allocator> HeadBuilder<A> {
     if !(self.has_method && self.has_scheme) {
       return Err(INCOMPLETE);
     }
-    let is_tunnel = head.method == Method::CONNECT && head.protocol.is_none();
+    let is_tunnel = head.method == Method::CONNECT && !head.has_protocol;
     let fits = if is_tunnel {
       path.is_empty()
     } else {

@@ -5,6 +5,7 @@ use crate::{
   memory::{reserve, splice},
 };
 use http_semantics::grammar;
+use memspan::ascii_str;
 use std::{
   alloc::{Allocator, Global},
   fmt,
@@ -84,8 +85,10 @@ impl Entry {
     })
   }
 
+  /// How many bytes of the text are its own. All of them together are no more than a vector can
+  /// have, so no sum of these wraps.
   const fn len(&self) -> usize {
-    (self.name_len as usize).saturating_add(self.value_len as usize)
+    (self.name_len as usize).wrapping_add(self.value_len as usize)
   }
 }
 
@@ -145,10 +148,8 @@ impl<A: Allocator> Fields<A> {
 
   /// The value of the first line with this name.
   pub fn get(&self, name: &str) -> Option<&[u8]> {
-    self
-      .iter()
-      .find(|line| line.is_named(name.as_bytes()))
-      .map(|line| line.value)
+    let (_, value) = self.first(Kind::Line, name.as_bytes())?;
+    self.text.get(value)
   }
 
   /// The values of all lines with this name, in their order.
@@ -175,13 +176,14 @@ impl<A: Allocator> Fields<A> {
 
   /// Whether there is a line with this name.
   pub fn contains(&self, name: &str) -> bool {
-    self.get(name).is_some()
+    self.first(Kind::Line, name.as_bytes()).is_some()
   }
 
   /// The lines, in their order.
   pub fn iter(&self) -> impl ExactSizeIterator<Item = Field<'_>> + Clone {
     Lines {
-      walk: self.walk(),
+      text: &self.text,
+      index: self.index.iter(),
       left: self.len(),
     }
   }
@@ -211,7 +213,7 @@ impl<A: Allocator> Fields<A> {
     let (name, value) = (name.as_bytes(), value.as_ref());
     check_name(name)?;
     check_value(value)?;
-    let Some((first, old)) = self.first(name) else {
+    let Some((first, old)) = self.first(Kind::Line, name) else {
       return self.push(name, value);
     };
     let Entry { value_len, .. } = Entry::new(Kind::Line, name.len(), value.len())?;
@@ -309,7 +311,7 @@ impl<A: Allocator> Fields<A> {
   /// A line without a value adds nothing, no separator either: the value would end with a space
   /// otherwise, and be none.
   pub(crate) fn join_cookies(&mut self) -> Result<(), InvalidField> {
-    let Some((first, value)) = self.first(COOKIE) else {
+    let Some((first, value)) = self.first(Kind::Line, COOKIE) else {
       return Ok(());
     };
     let len = self.get_all("cookie").fold(0usize, |len, value| {
@@ -360,21 +362,18 @@ impl<A: Allocator> Fields<A> {
     Ok(())
   }
 
-  fn walk(&self) -> Walk<'_> {
-    Walk {
-      text: &self.text,
-      index: self.index.iter(),
-    }
-  }
-
-  /// The first line with this name: its place in the index, and that of its value in the text.
-  fn first(&self, name: &[u8]) -> Option<(usize, Range<usize>)> {
+  /// The first entry of this kind with this name: its place in the index, and that of its value in
+  /// the text.
+  fn first(&self, kind: Kind, name: &[u8]) -> Option<(usize, Range<usize>)> {
     let mut start = 0usize;
     for (at, entry) in self.index.iter().enumerate() {
-      let value = start.saturating_add(entry.name_len as usize);
-      let end = start.saturating_add(entry.len());
-      if entry.kind == Kind::Line && is_named(&self.text, start..value, name) {
-        return Some((at, value..end));
+      let end = start.wrapping_add(entry.len());
+      // Most entries are passed by their length, and nobody looks at their text.
+      if entry.name_len as usize == name.len() && entry.kind == kind {
+        let value = start.wrapping_add(name.len());
+        if is_named(&self.text, start..value, name) {
+          return Some((at, value..end));
+        }
       }
       start = end;
     }
@@ -382,13 +381,10 @@ impl<A: Allocator> Fields<A> {
   }
 
   fn is_sensitive(&self, name: &[u8]) -> bool {
-    let is_marked = |(entry, known, _): (&Entry, &[u8], &[u8])| {
-      entry.kind == Kind::Mark && known.eq_ignore_ascii_case(name)
-    };
     SENSITIVE
       .iter()
       .any(|known| known.eq_ignore_ascii_case(name))
-      || (self.marks > 0 && self.walk().any(is_marked))
+      || (self.marks > 0 && self.first(Kind::Mark, name).is_some())
   }
 
   /// Adds an entry behind all others.
@@ -396,7 +392,9 @@ impl<A: Allocator> Fields<A> {
     // Both blocks are asked for before anything is written, so a refusal changes nothing.
     reserve(&mut self.text, entry.len())?;
     reserve(&mut self.index, 1)?;
-    self.text.extend(name.iter().map(u8::to_ascii_lowercase));
+    let start = self.text.len();
+    self.text.extend_from_slice(name);
+    lower_case(self.text.get_mut(start..).unwrap_or_default());
     self.text.extend_from_slice(value);
     self.index.push(entry);
     Ok(())
@@ -441,45 +439,37 @@ impl<A: Allocator> fmt::Debug for Fields<A> {
   }
 }
 
-/// Goes over the entries, and gives each with its name and its value.
-#[derive(Clone)]
-struct Walk<'a> {
-  text: &'a [u8],
-  index: slice::Iter<'a, Entry>,
-}
-
-impl<'a> Iterator for Walk<'a> {
-  type Item = (&'a Entry, &'a [u8], &'a [u8]);
-
-  fn next(&mut self) -> Option<Self::Item> {
-    let entry = self.index.next()?;
-    let (name, behind) = self.text.split_at_checked(entry.name_len as usize)?;
-    let (value, behind) = behind.split_at_checked(entry.value_len as usize)?;
-    self.text = behind;
-    Some((entry, name, value))
-  }
-}
-
 /// Goes over the entries that are lines.
 #[derive(Clone)]
 struct Lines<'a> {
-  walk: Walk<'a>,
+  /// The text of the entries that are left.
+  text: &'a [u8],
+  index: slice::Iter<'a, Entry>,
   left: usize,
 }
 
 impl<'a> Iterator for Lines<'a> {
   type Item = Field<'a>;
 
+  #[inline]
   fn next(&mut self) -> Option<Field<'a>> {
-    let (entry, name, value) = self.walk.find(|(entry, ..)| entry.kind == Kind::Line)?;
-    self.left = self.left.saturating_sub(1);
-    Some(Field {
-      name,
-      value,
-      is_sensitive: entry.is_sensitive,
-    })
+    loop {
+      let entry = self.index.next()?;
+      let (line, behind) = self.text.split_at_checked(entry.len())?;
+      self.text = behind;
+      if entry.kind == Kind::Line {
+        let (name, value) = line.split_at_checked(entry.name_len as usize)?;
+        self.left = self.left.saturating_sub(1);
+        return Some(Field {
+          name,
+          value,
+          is_sensitive: entry.is_sensitive,
+        });
+      }
+    }
   }
 
+  #[inline]
   fn size_hint(&self) -> (usize, Option<usize>) {
     (self.left, Some(self.left))
   }
@@ -499,23 +489,27 @@ pub struct Field<'a> {
 
 impl<'a> Field<'a> {
   /// The name, in lower case.
+  #[inline]
   pub fn name(&self) -> &'a str {
     // A name is a token, and so it is ASCII.
-    str::from_utf8(self.name).unwrap_or_default()
+    ascii_str(self.name).unwrap_or_default()
   }
 
   /// The value, byte for byte as it was given.
+  #[inline]
   pub const fn value(&self) -> &'a [u8] {
     self.value
   }
 
   /// Whether the name of this line has the sensitive mark.
+  #[inline]
   pub const fn is_sensitive(&self) -> bool {
     self.is_sensitive
   }
 
+  #[inline]
   fn is_named(&self, name: &[u8]) -> bool {
-    self.name.eq_ignore_ascii_case(name)
+    is_same(self.name, name)
   }
 }
 
@@ -530,10 +524,41 @@ impl fmt::Debug for Field<'_> {
 }
 
 /// Whether `name` stands in this place of the text, in any case.
+#[inline]
 fn is_named(text: &[u8], place: Range<usize>, name: &[u8]) -> bool {
-  text
-    .get(place)
-    .is_some_and(|known| known.eq_ignore_ascii_case(name))
+  text.get(place).is_some_and(|known| is_same(known, name))
+}
+
+/// Whether two names are the same, in any case. Nearly everybody writes a name as it is kept, and
+/// that is found out by one comparison of memory.
+#[inline]
+fn is_same(known: &[u8], name: &[u8]) -> bool {
+  known == name || known.eq_ignore_ascii_case(name)
+}
+
+/// Brings a name to lower case, eight bytes at a time.
+#[inline]
+fn lower_case(name: &mut [u8]) {
+  let (words, rest) = name.as_chunks_mut::<8>();
+  for word in words {
+    *word = lower_case_of(u64::from_ne_bytes(*word)).to_ne_bytes();
+  }
+  rest.make_ascii_lowercase();
+}
+
+/// The same for the eight bytes of a word, in whichever order they are.
+const fn lower_case_of(word: u64) -> u64 {
+  const EACH: u64 = u64::MAX / 0xFF;
+  const TOP: u64 = EACH * 0x80;
+  /// Lifts a byte below 0x80 into the top bit if it is `A` or greater.
+  const FROM_A: u64 = EACH * (0x80 - b'A' as u64);
+  /// The same, if it is greater than `Z`.
+  const PAST_Z: u64 = EACH * (0x7F - b'Z' as u64);
+  // The top bits are off, so no sum carries into the next byte.
+  let low = word & !TOP;
+  let capitals = low.wrapping_add(FROM_A) & !low.wrapping_add(PAST_Z) & !word & TOP;
+  // 0x20 is what a small letter has more than its capital.
+  word | (capitals >> 2)
 }
 
 /// Brings the pieces in `text` to its front, and says how many bytes they have. Their order stays,

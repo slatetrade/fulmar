@@ -410,3 +410,16 @@ fn the_index_says_what_it_cannot_count() {
   assert!(Entry::new(Kind::Line, 0xffff, 0xffff_ffff).is_ok());
   assert_eq!(size_of::<Entry>(), 8);
 }
+
+#[test]
+fn letters_go_to_lower_case_wherever_they_stand() {
+  for byte in 0..=u8::MAX {
+    for at in 0..17 {
+      let mut name = *b"Ab-Cd_09z@[`{Zz\x80\xff";
+      name[at] = byte;
+      let expected = name.to_ascii_lowercase();
+      lower_case(&mut name);
+      assert_eq!(name[..], expected[..], "{byte} at {at}");
+    }
+  }
+}
