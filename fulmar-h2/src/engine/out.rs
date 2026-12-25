@@ -86,7 +86,7 @@ enum Part {
 ///
 /// Small pieces (under 2 KiB, or all pieces when vectored writes are off) are copied into one
 /// contiguous buffer so neighboring headers and small payloads form a single [`IoSlice`]. Large
-/// chunks are referenced in place and dropped as soon as neither their [`Queue`] nor any batch
+/// chunks are referenced in place and dropped as soon as neither their `Queue` nor any batch
 /// part refers to them.
 ///
 /// `Debug` prints only lengths and counts, never payload octets.
