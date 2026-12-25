@@ -1449,6 +1449,9 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-net --lib --release loom
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
   uri-corpus:
     runs-on: ubuntu-latest

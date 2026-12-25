@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `fulmar-net` — the pool of a client on a work-stealing runtime
+
+`fulmar-net` now provides the asynchronous client connection pool over `fulmar_proto::pool::Pool`
+for every HTTP version, with one background janitor task per client and zero-allocation warm
+checkouts.
+
+### Added
+
+- **`ClientPool`, `WeakClientPool`, `Lease`, and `Home`:** per-origin locked pool slots over
+  `fulmar_proto::pool::Pool` with global `max_connections` permits and `max_idle` eviction across
+  all origins, drop-safe checkout/wait/dial futures, detached background dials for lost exclusive
+  races, `offer` for out-of-band shared connections, and weak handles (`WeakClientPool` and `Home`)
+  so dropping the last client handle immediately closes idle connections and ends the janitor.
+- **Background janitor task:** started on first checkout and restarted automatically if a client
+  outlives its runtime, polling only marked idle or shared connections through their own `Mark`
+  waker and enforcing idle and peer-hint deadlines.
+
 ## `fulmar-net` — from an origin to a byte stream
 
 `fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
