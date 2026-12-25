@@ -1,6 +1,10 @@
 //! Byte streams and output progress accounting.
 
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use crate::tls::{Layer, agreed};
 use fulmar_proto::{ConnectInfo, Error, ErrorKind, InputEnd, RetryClass, buf::Window};
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use fulmar_tls::RecordIo;
 use futures_util::{AsyncRead, AsyncWrite};
 use std::{
   fmt,
@@ -11,9 +15,21 @@ use std::{
   task::{Context, Poll},
   time::Duration,
 };
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use std::{future::poll_fn, task::ready};
 
 /// Maximum number of `IoSlice` parts inspected in one vectored write.
 const MAX_WRITE_PARTS: usize = 64;
+
+/// Hands a call over to the record layer, if the stream has one. Without TLS it is nothing.
+macro_rules! through_tls {
+  ($layer:ident = $tls:expr => $call:expr) => {
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some($layer) = $tls {
+      return $call;
+    }
+  };
+}
 
 /// Any byte stream. Implemented for everything that fits, as `fulmar_reactor::Duplex` is today.
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -23,16 +39,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
 /// How far the output of a [`NetStream`] has come.
 ///
 /// The three counts only grow. **Always `exposed <= taken`, and they are equal whenever
-/// [`NetStream::waiting`] is 0.**
+/// [`NetStream::waiting`] is 0.** Only after an [`abort`](NetStream::abort) over TLS nothing waits and
+/// they can differ: what waited is thrown away, and the peer never reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
-  taken: u64,
-  exposed: u64,
-  wire: u64,
+  pub(crate) taken: u64,
+  pub(crate) exposed: u64,
+  pub(crate) wire: u64,
 }
 
 impl Progress {
-  const fn zero() -> Self {
+  pub(crate) const fn zero() -> Self {
     Self {
       taken: 0,
       exposed: 0,
@@ -77,6 +94,36 @@ enum Transport<T> {
   Boxed(Box<dyn Duplex>),
 }
 
+/// What the record layer sees of the transport.
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+impl<T: agnostic_net::TcpStream> AsyncRead for Transport<T> {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    poll_transport_read(self.get_mut(), cx, buf)
+  }
+}
+
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+impl<T: agnostic_net::TcpStream> AsyncWrite for Transport<T> {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    match self.get_mut() {
+      Self::Tcp(tcp) => AsyncWrite::poll_write(Pin::new(tcp), cx, buf),
+      Self::Boxed(stream) => AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, buf),
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    poll_transport_flush(self.get_mut(), cx)
+  }
+
+  fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    poll_transport_close(self.get_mut(), cx)
+  }
+}
+
 /// Progress of the outbound shutdown sequence.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteEnd {
@@ -93,6 +140,10 @@ enum WriteEnd {
 pub struct NetStream<T> {
   transport: Transport<T>,
   info: Arc<ConnectInfo>,
+  /// The record layer. While it opens records, it has the window, the counts and the errors, and
+  /// those below are not used.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls: Option<Box<Layer>>,
   window: Window,
   input_end: Option<InputEnd>,
   read_error: Option<Error>,
@@ -104,9 +155,17 @@ pub struct NetStream<T> {
 
 impl<T> fmt::Debug for NetStream<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("NetStream")
-      .field("is_boxed", &matches!(self.transport, Transport::Boxed(_)))
-      .field("filled_len", &self.window.len())
+    let mut f = f.debug_struct("NetStream");
+    f.field("is_boxed", &matches!(self.transport, Transport::Boxed(_)));
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(layer) = &self.tls {
+      return f
+        .field("tls", layer)
+        .field("shutdown", &(self.write_end == WriteEnd::Done))
+        .field("aborted", &self.aborted)
+        .finish();
+    }
+    f.field("filled_len", &self.window.len())
       .field("window_capacity", &self.window.capacity())
       .field("input_end", &self.input_end)
       .field("has_read_error", &self.read_error.is_some())
@@ -133,6 +192,8 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     Self {
       transport,
       info: Arc::new(info),
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      tls: None,
       window: Window::new(),
       input_end: None,
       read_error: None,
@@ -163,6 +224,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
+    through_tls!(layer = &mut self.tls => layer.poll_fill(&mut self.transport, cx, room));
     if let Some(err) = &self.read_error {
       return Poll::Ready(Err(err.clone()));
     }
@@ -209,11 +271,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   ///
   /// Mutable so callers such as WebSocket can unmask payload bytes in place.
   pub fn filled(&mut self) -> &mut [u8] {
+    through_tls!(layer = &mut self.tls => layer.filled());
     self.window.filled_mut()
   }
 
   /// Drops `bytes` from the front of [`filled`](Self::filled).
   pub fn consume(&mut self, bytes: usize) {
+    through_tls!(layer = &mut self.tls => layer.consume(bytes));
     self.window.consume(bytes);
   }
 
@@ -225,6 +289,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
+    through_tls!(layer = &mut self.tls => layer.poll_read(&mut self.transport, cx, into));
     if let Some(err) = &self.read_error {
       return Poll::Ready(Err(err.clone()));
     }
@@ -273,11 +338,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// Returns `true` if the next [`poll_read`](Self::poll_read) reads directly into the caller's
   /// buffer without copying through the receive window.
   pub fn reads_directly(&self) -> bool {
+    through_tls!(_layer = &self.tls => false);
     self.window.is_empty()
   }
 
   /// How the peer's input side ended, once observed.
   pub fn input_end(&self) -> Option<InputEnd> {
+    through_tls!(layer = &self.tls => layer.input_end());
     self.input_end
   }
 
@@ -285,6 +352,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   ///
   /// Call this before your poll returns. Forgetting it costs memory and nothing else.
   pub fn settle(&mut self) {
+    through_tls!(layer = &mut self.tls => layer.settle());
     self.window.settle();
   }
 
@@ -308,6 +376,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.write_end != WriteEnd::Open {
       return Poll::Ready(Err(closed_error()));
     }
+    through_tls!(layer = &mut self.tls => layer.poll_write(&mut self.transport, cx, parts));
 
     match &mut self.transport {
       Transport::Tcp(tcp) if agnostic_net::TcpStream::is_write_vectored(tcp) => {
@@ -424,6 +493,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.write_end == WriteEnd::Done {
       return Poll::Ready(Ok(()));
     }
+    through_tls!(layer = &mut self.tls => layer.poll_flush(&mut self.transport, cx));
 
     match poll_transport_flush(&mut self.transport, cx) {
       Poll::Pending => Poll::Pending,
@@ -439,6 +509,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// Returns `true` if one [`poll_write`](Self::poll_write) call passes multiple parts to the
   /// underlying stream in one system call. Always `true` with TLS, `false` for a boxed stream.
   pub fn is_write_vectored(&self) -> bool {
+    through_tls!(_layer = &self.tls => true);
     match &self.transport {
       Transport::Tcp(tcp) => agnostic_net::TcpStream::is_write_vectored(tcp),
       Transport::Boxed(_) => false,
@@ -447,16 +518,19 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
 
   /// How many plaintext bytes one full TLS record carries. `None` without TLS.
   pub fn record_plaintext(&self) -> Option<NonZeroUsize> {
+    through_tls!(layer = &self.tls => layer.record_plaintext());
     None
   }
 
   /// Sealed bytes waiting in the stream that the socket has not taken yet. `0` without TLS.
   pub fn waiting(&self) -> usize {
+    through_tls!(layer = &self.tls => layer.unsent().len());
     0
   }
 
   /// How far outbound writing has progressed.
   pub fn progress(&self) -> Progress {
+    through_tls!(layer = &self.tls => layer.progress());
     self.progress
   }
 
@@ -472,6 +546,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if let Some(err) = &self.write_error {
       return Poll::Ready(Err(err.clone()));
     }
+    through_tls!(layer = &mut self.tls => {
+      if self.write_end != WriteEnd::Done {
+        self.write_end = WriteEnd::Closing;
+        ready!(layer.poll_shutdown(&mut self.transport, cx))?;
+        self.write_end = WriteEnd::Done;
+      }
+      Poll::Ready(Ok(()))
+    });
 
     loop {
       match self.write_end {
@@ -514,6 +596,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     if self.aborted {
       self.window.settle();
       return Poll::Ready(Err(closed_error()));
+    }
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(rest) = self.tls.as_mut().and_then(|layer| layer.discard()) {
+      // Nothing is opened from here on. What is left is thrown away as it is.
+      self.window = rest.window;
+      self.input_end = rest.has_ended.then_some(InputEnd::Clean);
+      self.read_error = rest.error;
     }
     if let Some(err) = &self.read_error {
       self.window.settle();
@@ -569,6 +658,10 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
       return;
     }
     self.aborted = true;
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(layer) = &mut self.tls {
+      layer.abort();
+    }
     let buffered = self.window.len();
     if buffered > 0 {
       self.window.consume(buffered);
@@ -584,6 +677,58 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   #[cfg(test)]
   pub(crate) const fn window_capacity(&self) -> usize {
     self.window.capacity()
+  }
+}
+
+/// TLS between the transport and whoever has the stream.
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+impl<T: agnostic_net::TcpStream> NetStream<T> {
+  /// Runs the handshake of `io` over this stream, which carries its records from then on.
+  ///
+  /// `flight` is what `io` has to say already. `keeps_certificates`: whether the peer's certificates
+  /// go into [`info`](Self::info).
+  pub(crate) async fn secure(
+    mut self,
+    io: RecordIo,
+    flight: Vec<u8>,
+    keeps_certificates: bool,
+  ) -> Result<Self, Error> {
+    let refused = |kind| Err(Error::new(kind, RetryClass::Unprocessed));
+    // It was received in plaintext, and must not pass for something that came through TLS.
+    if !self.filled().is_empty() {
+      return refused(ErrorKind::Protocol);
+    }
+    if self.aborted
+      || self.input_end().is_some()
+      || self.write_end != WriteEnd::Open
+      || self.read_error.is_some()
+      || self.write_error.is_some()
+    {
+      return refused(ErrorKind::Closed);
+    }
+    if self.tls.is_some() {
+      // A second layer goes over the whole of the first one, as over any other stream.
+      let info = ConnectInfo::clone(&self.info);
+      self = Self::boxed(self, info);
+    }
+
+    self.window.settle();
+    let loses_count = matches!(self.transport, Transport::Boxed(_));
+    let layer = Layer::new(io, flight, self.progress, loses_count);
+    self.tls = Some(Box::new(layer));
+    poll_fn(|cx| match &mut self.tls {
+      Some(layer) => layer.poll_handshake(&mut self.transport, cx),
+      None => Poll::Ready(Err(internal_error())),
+    })
+    .await?;
+
+    let io = self.tls.as_ref().and_then(|layer| layer.record_io());
+    let Some((version, tls)) = io.and_then(|io| agreed(io, keeps_certificates)) else {
+      return refused(ErrorKind::Internal);
+    };
+    let info = ConnectInfo::clone(&self.info);
+    self.info = Arc::new(info.with_version(version).with_tls(tls));
+    Ok(self)
   }
 }
 
