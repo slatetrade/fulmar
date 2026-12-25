@@ -222,6 +222,10 @@ async fn ws_and_wss_through_proxy<N: Net>() {
     let origin_task = async {
       let (tcp, _) = origin_listener.accept().await.unwrap();
       let tls = acceptor.accept(tcp).await.unwrap();
+      assert_eq!(
+        tls.info().tls().unwrap().server_name(),
+        Some("wss-origin.example")
+      );
       let (mut ws, summary) = accept::<N::Runtime, _>(tls, AcceptOptions::new())
         .await
         .unwrap();
@@ -244,10 +248,7 @@ async fn ws_and_wss_through_proxy<N: Net>() {
       );
       let (mut ws, _resp) = connect::<N>(&url, opts).await.unwrap();
       assert_eq!(ws.get_ref().info().peer(), Some(proxy_addr));
-      assert_eq!(
-        ws.get_ref().info().tls().unwrap().server_name(),
-        Some("wss-origin.example")
-      );
+      assert!(ws.get_ref().info().tls().is_some());
       ws.send_text("hello wss through proxy").await.unwrap();
       assert_eq!(
         ws.next().await.unwrap().unwrap(),

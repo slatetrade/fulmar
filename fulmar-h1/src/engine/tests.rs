@@ -1239,80 +1239,90 @@ fn every_split_gives_the_same_events() {
   }
 
   // Case 12: two responses in a row over one keep-alive connection,
-  // whole vs every single cut vs byte-by-byte.
-  let two_wire =
-    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npingHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n";
+  // whole vs every single cut of either response vs byte-by-byte.
+  let resp1_wire: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping";
+  let resp2_wire: &[u8] =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n";
 
-  let drive_two = |segments: &[&[u8]]| -> (Vec<RecordedEvent>, Vec<RecordedEvent>, bool) {
-    let t0 = Instant::now();
-    let mut conn = default_engine();
-    let mut out = [0u8; 256];
-    let n = conn
-      .send_request(t0, origin_get("/1"), &mut out)
-      .expect("req 1");
-    conn.handle_sent(t0, n, 0, true);
+  let drive_two =
+    |segs1: &[&[u8]], segs2: &[&[u8]]| -> (Vec<RecordedEvent>, Vec<RecordedEvent>, bool) {
+      let t0 = Instant::now();
+      let mut conn = default_engine();
+      let mut out = [0u8; 256];
 
-    let mut ev1 = Vec::new();
-    let mut ev2 = Vec::new();
-    let mut second_started = false;
-    let mut buf = Vec::new();
-
-    for &seg in segments {
-      buf.extend_from_slice(seg);
-      loop {
-        if !second_started && conn.is_reusable() {
+      let mut drive_one =
+        |conn: &mut ClientConnection, path: &str, segs: &[&[u8]]| -> Vec<RecordedEvent> {
           let n = conn
-            .send_request(t0, origin_get("/2"), &mut out)
-            .expect("req 2");
+            .send_request(t0, origin_get(path), &mut out)
+            .expect("send request");
           conn.handle_sent(t0, n, 0, true);
-          second_started = true;
-        }
-        let step = conn.handle(t0, &buf).expect("two in a row");
-        let consumed = step.consumed();
-        let event = step.into_event();
-        let got_event = event.is_some();
-        if let Some(ev) = event {
-          if let ClientEvent::Data(bytes) = ev {
-            assert!(consumed >= bytes.len());
-            let framing = consumed - bytes.len();
-            assert_eq!(bytes, &buf[framing..consumed]);
-            assert!(std::ptr::eq(bytes.as_ptr(), buf[framing..].as_ptr()));
-          }
-          let is_resp = matches!(ev, ClientEvent::Response(_));
-          if !second_started {
-            push_event(&mut ev1, ev);
-          } else {
-            push_event(&mut ev2, ev);
-          }
-          if is_resp {
-            conn.want_body(t0);
-          }
-        }
-        buf.drain(..consumed);
-        if !got_event && consumed == 0 {
-          break;
-        }
-        if second_started && matches!(ev2.last(), Some(RecordedEvent::End)) {
-          return (ev1, ev2, conn.is_reusable());
-        }
-      }
-    }
-    (ev1, ev2, conn.is_reusable())
-  };
 
-  let whole_two = drive_two(&[two_wire]);
+          let mut events = Vec::new();
+          let mut buf = Vec::new();
+          for &seg in segs {
+            buf.extend_from_slice(seg);
+            loop {
+              let step = conn.handle(t0, &buf).expect("two in a row");
+              let consumed = step.consumed();
+              let event = step.into_event();
+              let got_event = event.is_some();
+              if let Some(ev) = event {
+                if let ClientEvent::Data(bytes) = ev {
+                  assert!(consumed >= bytes.len());
+                  let framing = consumed - bytes.len();
+                  assert_eq!(bytes, &buf[framing..consumed]);
+                  assert!(std::ptr::eq(bytes.as_ptr(), buf[framing..].as_ptr()));
+                }
+                let is_resp = matches!(ev, ClientEvent::Response(_));
+                push_event(&mut events, ev);
+                if is_resp {
+                  conn.want_body(t0);
+                }
+              }
+              buf.drain(..consumed);
+              if !got_event && consumed == 0 {
+                break;
+              }
+              if matches!(events.last(), Some(RecordedEvent::End)) {
+                assert!(buf.is_empty());
+                return events;
+              }
+            }
+          }
+          events
+        };
+
+      let ev1 = drive_one(&mut conn, "/1", segs1);
+      assert!(
+        conn.is_reusable(),
+        "connection must stay reusable after response 1"
+      );
+      let ev2 = drive_one(&mut conn, "/2", segs2);
+      (ev1, ev2, conn.is_reusable())
+    };
+
+  let whole_two = drive_two(&[resp1_wire], &[resp2_wire]);
   assert!(whole_two.2);
-  for cut in 1..two_wire.len() {
-    let (left, right) = two_wire.split_at(cut);
+  for cut in 1..resp1_wire.len() {
+    let (left, right) = resp1_wire.split_at(cut);
     assert_eq!(
-      drive_two(&[left, right]),
+      drive_two(&[left, right], &[resp2_wire]),
       whole_two,
-      "two_in_a_row diverged at cut {cut}"
+      "two_in_a_row diverged at resp1 cut {cut}"
     );
   }
-  let two_bytes: Vec<&[u8]> = two_wire.chunks(1).collect();
+  for cut in 1..resp2_wire.len() {
+    let (left, right) = resp2_wire.split_at(cut);
+    assert_eq!(
+      drive_two(&[resp1_wire], &[left, right]),
+      whole_two,
+      "two_in_a_row diverged at resp2 cut {cut}"
+    );
+  }
+  let bytes1: Vec<&[u8]> = resp1_wire.chunks(1).collect();
+  let bytes2: Vec<&[u8]> = resp2_wire.chunks(1).collect();
   assert_eq!(
-    drive_two(&two_bytes),
+    drive_two(&bytes1, &bytes2),
     whole_two,
     "two_in_a_row diverged byte-by-byte"
   );

@@ -47,7 +47,7 @@ agnostic-lite = { workspace = true, features = ["std", "time"] }
 http-sim = { path = "../tests/http-sim" }
 fulmar-tls = { path = "../fulmar-tls" }
 futures-util = { workspace = true, features = ["std", "io"] }
-miniz_oxide = { workspace = true, features = ["std"] }
+miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
 tracing = { workspace = true, features = ["std"] }
