@@ -23,7 +23,7 @@ use std::{
   sync::{Arc, LazyLock},
   task::{Context, Poll, Waker},
 };
-use testing::{Link, Peer, Suite, data, suites};
+use testing::{Link, Suite, data, suites};
 
 /// No socket is behind it. The type only says of which runtime one would be.
 type Stream = NetStream<<tokio::Net as Net>::TcpStream>;

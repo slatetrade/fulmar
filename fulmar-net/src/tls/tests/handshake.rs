@@ -77,12 +77,19 @@ fn a_host_that_is_no_name_is_refused() {
   }
 }
 
+/// What a client offers, what the server's list has, and what they agree on.
+type Agreement = (
+  &'static [Version],
+  &'static [Version],
+  Result<Option<Version>, ()>,
+);
+
 /// Each offer against each list. The server's order counts.
 #[test]
 fn alpn_says_the_version() {
   const H1: Version = Version::Http11;
   const H2: Version = Version::H2;
-  let cases: [(&[Version], &[Version], Result<Option<Version>, ()>); 11] = [
+  let cases: [Agreement; 11] = [
     (&[], &[], Ok(None)),
     (&[], &[H2, H1], Ok(None)),
     (&[H2, H1], &[], Ok(None)),

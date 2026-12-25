@@ -24,7 +24,9 @@ fn a_buffer_comes_back() {
     let again = lend().unwrap();
     assert_eq!(again.as_ptr(), address);
     assert!(again.is_empty());
-    assert_ne!(lend().unwrap().as_ptr(), address);
+    // It is lent now, so whoever asks next gets another one.
+    let other = lend().unwrap();
+    assert_ne!(other.as_ptr(), again.as_ptr());
   });
 }
 
