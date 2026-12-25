@@ -6,12 +6,10 @@
 //! invariants.
 #![no_main]
 
+use arbitrary::{Arbitrary, Unstructured};
 use fulmar_h1::engine::{ClientConnection, ClientEvent, FieldList, RequestStart, Target};
 use fulmar_proto::{BodyLength, ErrorKind, InputEnd, Limits, Phase, RetryClass, Timeouts, Wait};
-use libfuzzer_sys::{
-  arbitrary::{Arbitrary, Unstructured},
-  fuzz_target,
-};
+use libfuzzer_sys::fuzz_target;
 use std::time::{Duration, Instant};
 
 #[derive(Arbitrary, Debug)]
