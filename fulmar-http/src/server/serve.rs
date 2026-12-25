@@ -55,7 +55,7 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 /// # async fn example(
 /// #   listener: agnostic_net::tokio::TcpListener,
 /// #   options: fulmar_http::tokio::ServeOptions,
-/// #   stop: impl std::future::Future<Output = ()> + Send,
+/// #   stop: std::future::Pending<()>,
 /// # ) -> usize {
 /// #   async fn route(_req: fulmar_http::Request) -> fulmar_http::Response {
 /// #     fulmar_http::Response::new(fulmar_http::StatusCode::OK)

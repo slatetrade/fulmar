@@ -1,5 +1,31 @@
 # UNRELEASED
 
+## `fulmar-http` — unified HTTP server connection and `serve`
+
+`fulmar-http` now provides version-agnostic server types (`ServerConnection`, `Exchange`,
+`Responder`, `BodyWriter`, `UpgradeError`, `Upgraded`, `ServerOptions`, `ServeOptions`) and the
+`serve` helper over `fulmar-net`'s `Acceptor`/`TlsServer` and `fulmar-h1`'s server driver.
+
+### Added
+
+- **Unified server connection API:** `ServerConnection<N>`, `Exchange<N>`, `Responder<N>`,
+  `BodyWriter<N>`, `UpgradeError<N>`, and `Upgraded<N>` (each wrapping a private single-variant
+  enum so HTTP/2 and HTTP/3 join without signature changes), plus `ServerOptions<N>`,
+  `ServeOptions<N>`, `AcceptorOptions`/`TlsServer` re-exports, and `tokio`/`smol` type aliases.
+  Supports TLS with ALPN version selection (`http/1.1` or no ALPN selects HTTP/1.1; other
+  negotiated ALPN protocols return `ErrorKind::Protocol`), `drive_with` for `!Send` handlers,
+  `Upgraded` implementing `fulmar_net::Duplex`, and plaintext `505` refusal for HTTP/2 prefaces.
+- **`serve` accept loop and graceful drain:** bounds total concurrent connections
+  (`max_connections`, default 10,000) with RAII slot guards held until socket closure including
+  lingering, enforces optional `max_per_address` limits per canonical IPv4 address or IPv6 `/64`
+  prefix, ignores transient accept errors while backing off 1 s on descriptor exhaustion, isolates
+  handler panics per connection, interrupts `drive_with` at `stop` to call `shutdown()` without
+  dropping in-flight handlers, enforces `drain`, and cuts all tasks immediately if `serve` is
+  dropped early.
+- **`examples/http-serve.rs` and conformance matrix:** plaintext and PEM TLS echo server driven
+  through `serve` with `Ctrl-C` graceful shutdown, wired into `.github/workflows/http1-conformance.yml`
+  for `h1spec`, wire probes, nginx, HAProxy, keep-alive clients, `h2load`, and TLS 1.2/1.3 checks.
+
 ## `fulmar-http` — pooled HTTP/1.1 client with TLS and response decompression
 
 `fulmar-http` now provides `ClientHandle` and `ClientOptions` over `fulmar-net`'s connection pool

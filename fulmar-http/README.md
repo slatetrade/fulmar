@@ -9,7 +9,7 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**One HTTP client over pooled connections for HTTP/1.1, with TLS and bounded decompression.**
+**One HTTP client and one HTTP server over HTTP/1.1, with TLS, graceful drain, and bounded decompression.**
 
 </div>
 
@@ -17,8 +17,8 @@
 
 ## Overview
 
-`fulmar-http` provides one cloneable [`ClientHandle`] backed by a shared connection pool. Every
-clone shares the same pool, and all idle connections close when the last clone is dropped.
+`fulmar-http` provides one cloneable [`ClientHandle`] backed by a shared connection pool and one
+unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP version.
 
 - **Exact wire preservation:** the request target and caller-supplied field lines go out in order,
   byte for byte, adding only the framing lines, optional default fields, optional `User-Agent`, and
@@ -29,10 +29,15 @@ clone shares the same pool, and all idle connections close when the last clone i
   pass `Request::with_retry(false)`.
 - **Bounded decompression (`decompress` feature):** streams `gzip` and `deflate` responses directly
   into caller buffers under `max_decoded_bytes` and `max_expansion` limits.
+- **Unified pull server and `serve`:** accept sockets with [`ServerConnection::accept`] (applying
+  TCP options, optional TLS via `TlsServer`, and ALPN), pull [`Exchange`]s with
+  [`ServerConnection::next_request`], drive `!Send` handlers in place with
+  [`ServerConnection::drive_with`], switch protocols to [`Upgraded`], or delegate accepting,
+  per-address/total limits, and graceful drain to [`serve`].
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
 
-## Example
+## Client Example
 
 ```rust,no_run
 #[cfg(feature = "tokio")]
@@ -54,6 +59,65 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let _ = (status, body);
   Ok(())
 }
+```
+
+## Server Example
+
+Accepting connections and pulling exchanges directly (spawning each handler so the loop keeps
+polling the connection):
+
+```rust,no_run
+# #[cfg(feature = "tokio")]
+# async fn run_connection(
+#   tcp: agnostic_net::tokio::TcpStream,
+#   options: fulmar_http::tokio::ServerOptions,
+# ) -> Result<(), fulmar_http::Error> {
+#   async fn route(_req: fulmar_http::Request) -> fulmar_http::Response {
+#     fulmar_http::Response::new(fulmar_http::StatusCode::OK)
+#   }
+let mut connection = fulmar_http::tokio::ServerConnection::accept(tcp, &options).await?;
+while let Some(exchange) = connection.next_request().await? {
+  tokio::spawn(async move {
+    let (request, responder) = exchange.into_parts();
+    let _ = responder.respond(route(request).await).await;
+  });
+}
+#   Ok(())
+# }
+# fn main() {
+#   #[cfg(feature = "tokio")]
+#   let _ = run_connection;
+# }
+```
+
+The same server with [`serve`], which handles accepting, connection limits, and graceful drain:
+
+```rust,no_run
+# #[cfg(feature = "tokio")]
+# async fn run_serve(
+#   listener: agnostic_net::tokio::TcpListener,
+#   options: fulmar_http::tokio::ServeOptions,
+#   stop: std::future::Pending<()>,
+# ) -> usize {
+#   async fn route(_req: fulmar_http::Request) -> fulmar_http::Response {
+#     fulmar_http::Response::new(fulmar_http::StatusCode::OK)
+#   }
+let still_open = fulmar_http::serve::<agnostic_net::tokio::Net, _, _, _>(
+  listener,
+  options,
+  |exchange| async move {
+    let (request, responder) = exchange.into_parts();
+    let _ = responder.respond(route(request).await).await;
+  },
+  stop,
+)
+.await;
+#   still_open
+# }
+# fn main() {
+#   #[cfg(feature = "tokio")]
+#   let _ = run_serve;
+# }
 ```
 
 ## License
