@@ -4,15 +4,15 @@
 
 #![allow(unused_macros)]
 
-/// Items that need a heap allocator and a refcounted DATA buffer — the
-/// `alloc` / `std` / `no-atomic` tiers (excludes bare `no_std`).
+/// Items that need a heap allocator: the `alloc` and `std` tiers
+/// (excludes bare `no_std`).
 macro_rules! cfg_heap {
   ($($item:item)*) => {
     $(
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      #[cfg(any(feature = "alloc", feature = "std"))]
       #[cfg_attr(
         docsrs,
-        doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+        doc(cfg(any(feature = "alloc", feature = "std")))
       )]
       $item
     )*

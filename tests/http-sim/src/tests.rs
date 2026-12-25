@@ -389,3 +389,147 @@ async fn caller_decodes_counted_chunked_trailers_head_and_endings() {
   assert_eq!(caller.end().await, Ending::Reset);
   srv_task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn with_stop_and_eof_pauses_writes_and_delivers_read_eof() {
+  let (mut left, mut right) = link(21, Plan::new().with_stop_and_eof(Side::Left, 6));
+  right.write_all(b"reply").await.unwrap();
+
+  let (waker, _) = counting_waker();
+  let mut cx = Context::from_waker(&waker);
+  let Poll::Ready(Ok(6)) = Pin::new(&mut left).poll_write(&mut cx, b"0123456789") else {
+    panic!("expected exact 6-byte write");
+  };
+  assert!(
+    Pin::new(&mut left)
+      .poll_write(&mut cx, b"6789")
+      .is_pending()
+  );
+
+  // Left reads the buffered reply followed by clean EOF.
+  let mut back = Vec::new();
+  left.read_to_end(&mut back).await.unwrap();
+  assert_eq!(back, b"reply");
+
+  // Right reads all 6 accepted bytes followed by clean EOF.
+  let mut got = Vec::new();
+  right.read_to_end(&mut got).await.unwrap();
+  assert_eq!(got, b"012345");
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_write_error_fails_writes_while_reads_continue() {
+  let (mut left, mut right) = link(22, Plan::new().with_write_error(Side::Left, 4));
+  assert_eq!(left.write(b"abcdefgh").await.unwrap(), 4);
+  assert_eq!(
+    left.write(b"efgh").await.unwrap_err().kind(),
+    io::ErrorKind::BrokenPipe
+  );
+
+  right.write_all(b"413").await.unwrap();
+  right.close().await.unwrap();
+  let mut ans = Vec::new();
+  left.read_to_end(&mut ans).await.unwrap();
+  assert_eq!(ans, b"413");
+
+  let mut got = [0u8; 4];
+  right.read_exact(&mut got).await.unwrap();
+  assert_eq!(&got, b"abcd");
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test(start_paused = true)]
+async fn h2_peers_exchange_out_of_order_and_trailers() {
+  use crate::h2::{H2Client, H2Server, PeerEvent, ScriptControl};
+  use h2_proto::{H2Error, StreamId};
+
+  let (c_end, s_end) = link(
+    11,
+    Plan::new()
+      .with_cuts()
+      .with_delays(Duration::from_millis(1)..Duration::from_millis(5)),
+  );
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut held: Vec<StreamId> = Vec::new();
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          held.push(sid);
+          if held.len() == 2 {
+            let second = held.pop().unwrap();
+            let first = held.pop().unwrap();
+            let b2 = peer.stream(second).unwrap().data.clone();
+            peer
+              .send_response(
+                second,
+                200,
+                &[("x-order", "second")],
+                b2,
+                Some(vec![("x-tr".into(), "s2".into())]),
+              )
+              .unwrap();
+            let b1 = peer.stream(first).unwrap().data.clone();
+            peer
+              .send_response(first, 200, &[("x-order", "first")], b1, None)
+              .unwrap();
+            return ScriptControl::FlushAndClose;
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let mut client = H2Client::new(c_end);
+  let s1 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/one",
+      &[],
+      b"alpha".to_vec(),
+      None,
+    )
+    .unwrap();
+  let s2 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/two",
+      &[],
+      b"beta".to_vec(),
+      Some(vec![("x-req-tr".into(), "r2".into())]),
+    )
+    .unwrap();
+
+  let mut order = Vec::new();
+  client
+    .run_script(|peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        order.push(sid);
+        if order.len() == 2 {
+          let _ = peer.send_goaway(H2Error::NoError, &[]);
+          return ScriptControl::FlushAndClose;
+        }
+      }
+      ScriptControl::Continue
+    })
+    .await;
+
+  let c_rep = client.into_report();
+  let s_rep = server_task.await.unwrap();
+  assert_eq!(order, vec![s2, s1]);
+  assert_eq!(c_rep.streams[&s1].data, b"alpha");
+  assert_eq!(c_rep.streams[&s2].data, b"beta");
+  assert_eq!(c_rep.streams[&s2].trailer("x-tr"), Some(b"s2".as_slice()));
+  assert_eq!(
+    s_rep.streams[&s2].trailer("x-req-tr"),
+    Some(b"r2".as_slice())
+  );
+  assert_eq!(s_rep.open_streams, 0);
+}

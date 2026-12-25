@@ -553,6 +553,8 @@ pub struct StreamEntry {
   resp_phase: ResponsePhase,
   send_window: SendWindow,
   recv_window: RecvWindow,
+  /// What the driver has attached.
+  attached: Option<u32>,
 }
 
 impl StreamEntry {
@@ -581,7 +583,20 @@ impl StreamEntry {
       resp_phase: ResponsePhase::AwaitingHeaders,
       send_window,
       recv_window,
+      attached: None,
     })
+  }
+
+  /// Returns the number that the driver has attached.
+  #[inline]
+  pub const fn attached(&self) -> Option<u32> {
+    self.attached
+  }
+
+  /// Keeps a number for the driver.
+  #[inline]
+  pub const fn attach(&mut self, number: u32) {
+    self.attached = Some(number);
   }
 
   /// Returns the current RFC 9113 §5.1 stream state.
@@ -964,52 +979,21 @@ impl StreamEntry {
     Ok(self.state)
   }
 
-  /// Transitions the stream on receiving a `DATA` frame carrying `payload_len`
-  /// unpadded application octets and `flow_controlled_len` wire octets
-  /// (including padding per RFC 9113 §6.9.1).
-  pub const fn on_recv_data(
+  /// Takes the header of a `DATA` frame: checks the state of the stream, and
+  /// takes the whole length of the frame out of the receive window.
+  ///
+  /// On [`RecvDisposition::Process`], [`StreamEntry::on_data_length`] follows as
+  /// soon as the length of the payload is known, and [`StreamEntry::on_data_end`]
+  /// behind the last octet of a frame with `END_STREAM`.
+  pub const fn on_data_header(
     &mut self,
-    is_client: bool,
-    payload_len: u32,
     flow_controlled_len: u32,
     end_stream: bool,
   ) -> Result<RecvDisposition, StreamError> {
-    if flow_controlled_len < payload_len {
-      return Err(StreamError::ProtocolError);
-    }
     match self.state {
       StreamState::Open | StreamState::HalfClosedLocal => {
-        if !(flow_controlled_len == 0 && end_stream)
-          && (flow_controlled_len as i64) > self.recv_window.available()
-        {
-          return Err(StreamError::Flow(FlowError::Underflow));
-        }
-        let next_resp = if is_client {
-          match advance_response_data(self.resp_phase, payload_len, end_stream) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-          }
-        } else {
-          self.resp_phase
-        };
-        let next_req = if !is_client {
-          match advance_request_data(self.req_phase, payload_len, end_stream, false) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-          }
-        } else {
-          self.req_phase
-        };
-        if let Err(fe) = self
-          .recv_window
-          .receive_data(flow_controlled_len, end_stream)
-        {
+        if let Err(fe) = self.recv_window.charge(flow_controlled_len, end_stream) {
           return Err(StreamError::Flow(fe));
-        }
-        self.resp_phase = next_resp;
-        self.req_phase = next_req;
-        if end_stream {
-          self.state = close_remote_half(self.state);
         }
         Ok(RecvDisposition::Process)
       }
@@ -1022,6 +1006,64 @@ impl StreamEntry {
       }
       StreamState::Closed(_) => Err(StreamError::StreamClosedConnection),
     }
+  }
+
+  /// Checks a `DATA` frame with `payload_len` octets of payload against the phase
+  /// of the message and its `Content-Length`, and moves the phase on.
+  pub const fn on_data_length(
+    &mut self,
+    is_client: bool,
+    payload_len: u32,
+    end_stream: bool,
+  ) -> Result<(), StreamError> {
+    if is_client {
+      match advance_response_data(self.resp_phase, payload_len, end_stream) {
+        Ok(next) => self.resp_phase = next,
+        Err(e) => return Err(e),
+      }
+    } else {
+      match advance_request_data(self.req_phase, payload_len, end_stream, false) {
+        Ok(next) => self.req_phase = next,
+        Err(e) => return Err(e),
+      }
+    }
+    Ok(())
+  }
+
+  /// Ends the peer's half of the stream, behind the last octet of a `DATA` frame
+  /// with `END_STREAM`, and returns the new state.
+  pub const fn on_data_end(&mut self) -> StreamState {
+    self.state = close_remote_half(self.state);
+    self.state
+  }
+
+  /// Takes a `DATA` frame that is there as a whole, and lends its payload. An
+  /// error changes nothing.
+  #[cfg(any(test, feature = "test-no-panic"))]
+  pub const fn on_recv_data(
+    &mut self,
+    is_client: bool,
+    payload_len: u32,
+    flow_controlled_len: u32,
+    end_stream: bool,
+  ) -> Result<RecvDisposition, StreamError> {
+    let mut copy = *self;
+    match copy.on_data_header(flow_controlled_len, end_stream) {
+      Ok(RecvDisposition::Process) => {}
+      other => return other,
+    }
+    if let Err(e) = copy.on_data_length(is_client, payload_len, end_stream) {
+      return Err(e);
+    }
+    copy.recv_window.lend(payload_len);
+    copy
+      .recv_window
+      .pass_over(flow_controlled_len.saturating_sub(payload_len));
+    if end_stream {
+      copy.on_data_end();
+    }
+    *self = copy;
+    Ok(RecvDisposition::Process)
   }
 
   /// Transitions the stream on sending `RST_STREAM` (RFC 9113 §5.1 / §6.4).

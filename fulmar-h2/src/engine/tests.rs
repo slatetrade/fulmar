@@ -1,0 +1,1896 @@
+//! Unit, hook, OOM, redaction, size, and property tests for `fulmar_h2::engine`.
+
+#[path = "../../tests/peer/mod.rs"]
+mod peer;
+
+use crate::{
+  KeepAlive, Options, Reason, Scheduling,
+  engine::{
+    Client, Engine, Fault, Inbound, InvalidHead, RequestSettings, SendRefused, Stage, StreamKey,
+    memory, slot::Slot, walk::Walk,
+  },
+};
+use fulmar_proto::{
+  BodyLength, Bytes, ErrorKind, Fields, HeadBuilder, Phase, Request, RequestHead, RetryClass,
+  Timeouts, Version, Wait, pool::Lane,
+};
+use h2_proto::{
+  CLIENT_CONNECTION_PREFACE, FRAME_HEADER_LEN, H2Error, StreamId,
+  frame::{Flags, FrameHeader, FrameType, encode_header},
+};
+use http_semantics::priority::Priority;
+use peer::{Peer, raw_ping};
+use proptest::prelude::*;
+use std::{
+  alloc::Global,
+  io::IoSlice,
+  num::NonZeroUsize,
+  time::{Duration, Instant},
+};
+
+fn read_out<B: AsRef<[u8]>>(engine: &Engine<Client, B>) -> Vec<u8> {
+  let mut buf = Vec::with_capacity(engine.outbound().len());
+  let mut slices = [IoSlice::new(&[]); 64];
+  let n = engine.outbound().slices(&mut slices);
+  for s in &slices[..n] {
+    buf.extend_from_slice(s);
+  }
+  buf
+}
+
+fn take_and_write<B: AsRef<[u8]>>(
+  engine: &mut Engine<Client, B>,
+  now: Instant,
+  exposed: &mut u64,
+) -> Vec<u8> {
+  let bytes = read_out(engine);
+  if !bytes.is_empty() {
+    engine.taken(bytes.len()).expect("taken");
+    *exposed += bytes.len() as u64;
+    engine.written(now, *exposed, *exposed);
+  }
+  bytes
+}
+
+fn flush_to_peer(
+  engine: &mut Engine<Client, Bytes>,
+  peer: &mut Peer,
+  now: Instant,
+  exposed: &mut u64,
+) {
+  loop {
+    engine.fill(now);
+    let bytes = take_and_write(engine, now, exposed);
+    if bytes.is_empty() {
+      break;
+    }
+    peer.feed(&bytes).expect("peer feed");
+  }
+}
+
+fn handshake(engine: &mut Engine<Client, Bytes>, peer: &mut Peer, now: Instant, exposed: &mut u64) {
+  flush_to_peer(engine, peer, now, exposed);
+  let srv = peer.take_tx();
+  engine.receive(now, &srv, |_| {}).expect("handshake recv");
+  flush_to_peer(engine, peer, now, exposed);
+  let srv2 = peer.take_tx();
+  if !srv2.is_empty() {
+    engine
+      .receive(now, &srv2, |_| {})
+      .expect("handshake recv 2");
+  }
+}
+
+fn get_head(uri: &str) -> RequestHead {
+  Request::get(uri).expect("req").into_parts().0
+}
+
+fn post_head(uri: &str) -> RequestHead {
+  Request::post(uri).expect("req").into_parts().0
+}
+
+type HeaderPairs = Vec<(String, Vec<u8>)>;
+type InterimList = Vec<(u16, HeaderPairs)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedOutcome {
+  interims: InterimList,
+  status: Option<u16>,
+  headers: HeaderPairs,
+  body: Vec<u8>,
+  trailers: Option<HeaderPairs>,
+  stopped: bool,
+  failed: Option<Fault>,
+}
+
+impl RecordedOutcome {
+  fn new() -> Self {
+    Self {
+      interims: Vec::new(),
+      status: None,
+      headers: Vec::new(),
+      body: Vec::new(),
+      trailers: None,
+      stopped: false,
+      failed: None,
+    }
+  }
+}
+
+/// Builds 12 distinct recorded server responses (wire bytes behind the initial handshake) along
+/// with whether the request had a body (`end = false`) so the client engine expects matching frames.
+fn build_twelve_recorded_answers() -> Vec<(bool, Vec<u8>)> {
+  let mut cases: Vec<(bool, Vec<u8>)> = Vec::new();
+  let t0 = Instant::now();
+
+  let record = |with_body: bool, script: &dyn Fn(&mut Peer, StreamId)| -> (bool, Vec<u8>) {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+    let head = if with_body {
+      post_head("https://a.example/upload")
+    } else {
+      get_head("https://a.example/item")
+    };
+    let len = if with_body {
+      BodyLength::Unknown
+    } else {
+      BodyLength::Exact(0)
+    };
+    let _k = engine
+      .request(t0, head, len, !with_body, RequestSettings::default())
+      .expect("req");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let _ = peer.take_tx();
+
+    let sid = StreamId::new(1).expect("sid");
+    script(&mut peer, sid);
+    let wire = peer.take_tx();
+    (with_body, wire)
+  };
+
+  // 1. 204 No Content (head with END_STREAM).
+  cases.push(record(false, &|p, sid| {
+    p.send_response(sid, "204", &[], b"", None);
+  }));
+
+  // 2. 200 small body.
+  cases.push(record(false, &|p, sid| {
+    p.send_response(sid, "200", &[("x-case", "small")], b"hello world", None);
+  }));
+
+  // 3. 200 multi-frame body (40 KiB -> 3 DATA frames).
+  cases.push(record(false, &|p, sid| {
+    let body = vec![b'A'; 40_000];
+    p.send_response(sid, "200", &[("content-length", "40000")], &body, None);
+  }));
+
+  // 4. 103 Early Hints + 200 + body.
+  cases.push(record(false, &|p, sid| {
+    p.send_interim(sid, "103", &[("link", "</a.css>; rel=preload")]);
+    p.send_response(
+      sid,
+      "200",
+      &[("content-type", "text/html")],
+      b"<html>",
+      None,
+    );
+  }));
+
+  // 5. 100 Continue + 103 + 200 + body.
+  cases.push(record(true, &|p, sid| {
+    p.send_interim(sid, "100", &[]);
+    p.send_interim(sid, "103", &[("link", "</b.js>; rel=preload")]);
+    p.send_response(sid, "200", &[], b"continued", None);
+  }));
+
+  // 6. 200 + body + trailers.
+  cases.push(record(false, &|p, sid| {
+    p.send_response(
+      sid,
+      "200",
+      &[("content-type", "application/grpc")],
+      b"payload-bytes",
+      Some(&[("grpc-status", "0"), ("grpc-message", "ok")]),
+    );
+  }));
+
+  // 7. 200 empty body + trailers.
+  cases.push(record(false, &|p, sid| {
+    p.send_response(
+      sid,
+      "200",
+      &[("x-empty", "yes")],
+      b"",
+      Some(&[("x-trailer", "done")]),
+    );
+  }));
+
+  // 8. 200 with multiple chunks sent separately + empty final DATA(END_STREAM).
+  cases.push(record(false, &|p, sid| {
+    p.send_response_head(sid, "200", &[("x-stream", "1")]);
+    p.send_data_chunk(sid, b"part1-", false).expect("d1");
+    p.send_data_chunk(sid, b"part2-", false).expect("d2");
+    p.send_data_chunk(sid, b"part3", false).expect("d3");
+    p.send_data_chunk(sid, b"", true).expect("d4");
+  }));
+
+  // 9. 200 with repeated headers and split cookies.
+  cases.push(record(false, &|p, sid| {
+    p.send_response(
+      sid,
+      "200",
+      &[
+        ("set-cookie", "a=1"),
+        ("set-cookie", "b=2"),
+        ("x-dup", "one"),
+        ("x-dup", "two"),
+      ],
+      b"cookies-body",
+      None,
+    );
+  }));
+
+  // 10. 404 with body and custom header.
+  cases.push(record(false, &|p, sid| {
+    p.send_response(sid, "404", &[("x-err", "missing")], b"not found", None);
+  }));
+
+  // 11. 200 interleaved with server PING and body chunks.
+  cases.push(record(false, &|p, sid| {
+    p.send_response_head(sid, "200", &[("x-ping", "mid")]);
+    p.send_data_chunk(sid, b"before-ping", false).expect("d1");
+    p.send_ping(*b"12345678");
+    p.send_data_chunk(sid, b"after-ping", true).expect("d2");
+  }));
+
+  // 12. 200 full answer + RST_STREAM(NO_ERROR) on request with body -> Stopped.
+  cases.push(record(true, &|p, sid| {
+    p.send_response(sid, "200", &[("x-early", "1")], b"early-done", None);
+    p.reset(sid, H2Error::NoError);
+  }));
+
+  assert_eq!(cases.len(), 12);
+  cases
+}
+
+// =========================================================================
+// 1. a_walk_does_not_depend_on_the_cuts (property)
+// =========================================================================
+
+#[derive(Clone, Debug)]
+struct GenFrame {
+  kind: u8,
+  stream_id: u32,
+  payload_len: usize,
+  cont_lens: Vec<usize>,
+}
+
+fn gen_frames_strategy() -> impl Strategy<Value = (u64, Vec<GenFrame>, Vec<usize>)> {
+  let frame = (
+    0u8..9u8,
+    1u32..50u32,
+    prop_oneof![Just(0usize), 1usize..64usize, 64usize..512usize],
+    prop::collection::vec(prop_oneof![Just(0usize), 1usize..64usize], 0..=3),
+  )
+    .prop_map(|(kind, sid_raw, payload_len, cont_lens)| GenFrame {
+      kind,
+      stream_id: (sid_raw * 2) | 1,
+      payload_len,
+      cont_lens,
+    });
+  (
+    0u64..10_000u64,
+    prop::collection::vec(frame, 1..=40),
+    prop::collection::vec(1usize..128usize, 1..=64),
+  )
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig::with_cases(128))]
+
+  #[test]
+  fn a_walk_does_not_depend_on_the_cuts(
+    (base_at, frames, cuts) in gen_frames_strategy()
+  ) {
+    let mut wire = Vec::new();
+    wire.extend_from_slice(CLIENT_CONNECTION_PREFACE);
+    let mut expected: Vec<(StreamId, u64)> = Vec::new();
+
+    for f in &frames {
+      let sid = StreamId::new(f.stream_id).expect("odd sid");
+      match f.kind {
+        // Header block in 1..=4 frames (HEADERS + 0..=3 CONTINUATIONs).
+        0..=3 => {
+          let total_parts = 1 + f.cont_lens.len();
+          for part_idx in 0..total_parts {
+            let is_first = part_idx == 0;
+            let is_last = part_idx + 1 == total_parts;
+            let len = if is_first {
+              f.payload_len
+            } else {
+              f.cont_lens[part_idx - 1]
+            };
+            let ftype = if is_first {
+              FrameType::Headers
+            } else {
+              FrameType::Continuation
+            };
+            let flags = if is_last {
+              Flags::from_bits(Flags::END_HEADERS)
+            } else {
+              Flags::EMPTY
+            };
+            let hdr = FrameHeader::new(len as u32, ftype, flags, sid).expect("hdr");
+            let mut hbuf = [0u8; FRAME_HEADER_LEN];
+            encode_header(hdr, &mut hbuf).expect("encode");
+            wire.extend_from_slice(&hbuf);
+            wire.resize(wire.len() + len, 0xAB);
+            if is_last {
+              expected.push((sid, base_at + wire.len() as u64));
+            }
+          }
+        }
+        // Non-header frames (DATA, SETTINGS, PING, WINDOW_UPDATE, RST_STREAM).
+        other => {
+          let (ftype, fsid, len) = match other {
+            4 => (FrameType::Data, sid, f.payload_len),
+            5 => (FrameType::Settings, StreamId::ZERO, 0),
+            6 => (FrameType::Ping, StreamId::ZERO, 8),
+            7 => (FrameType::WindowUpdate, sid, 4),
+            _ => (FrameType::RstStream, sid, 4),
+          };
+          let hdr = FrameHeader::new(len as u32, ftype, Flags::EMPTY, fsid).expect("hdr");
+          let mut hbuf = [0u8; FRAME_HEADER_LEN];
+          encode_header(hdr, &mut hbuf).expect("encode");
+          wire.extend_from_slice(&hbuf);
+          wire.resize(wire.len() + len, 0xCD);
+        }
+      }
+    }
+
+    // 1. Whole stream in one piece (explicitly tests head_end != end of piece when frames follow).
+    let mut whole_found = Vec::new();
+    let mut w1 = Walk::new(true);
+    w1.go(base_at, &wire, |id, pos| whole_found.push((id, pos)));
+    prop_assert_eq!(&whole_found, &expected);
+
+    // 2. Octet by octet.
+    let mut byte_found = Vec::new();
+    let mut w2 = Walk::new(true);
+    for (i, b) in wire.iter().enumerate() {
+      w2.go(base_at + i as u64, std::slice::from_ref(b), |id, pos| {
+        byte_found.push((id, pos));
+      });
+    }
+    prop_assert_eq!(&byte_found, &expected);
+
+    // 3. Random cuts.
+    let mut cut_found = Vec::new();
+    let mut w3 = Walk::new(true);
+    let mut pos = 0usize;
+    let mut ci = 0usize;
+    while pos < wire.len() {
+      let step = cuts[ci % cuts.len()];
+      ci += 1;
+      let end = (pos + step).min(wire.len());
+      w3.go(base_at + pos as u64, &wire[pos..end], |id, end_pos| {
+        cut_found.push((id, end_pos));
+      });
+      pos = end;
+    }
+    prop_assert_eq!(&cut_found, &expected);
+  }
+}
+
+// =========================================================================
+// 2. a_core_that_stops_short
+// =========================================================================
+
+#[test]
+fn a_core_that_stops_short() {
+  let answers = build_twelve_recorded_answers();
+  let t0 = Instant::now();
+
+  for (case_idx, (with_body, wire)) in answers.iter().enumerate() {
+    let mut baseline: Option<(RecordedOutcome, i64, Option<i64>)> = None;
+
+    for bite in [None, Some(1), Some(9), Some(10), Some(100)] {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+      let head = if *with_body {
+        post_head("https://a.example/upload")
+      } else {
+        get_head("https://a.example/item")
+      };
+      let len = if *with_body {
+        BodyLength::Unknown
+      } else {
+        BodyLength::Exact(0)
+      };
+      let key = engine
+        .request(t0, head, len, !with_body, RequestSettings::default())
+        .expect("req");
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+      engine.bite = bite;
+      let mut out = RecordedOutcome::new();
+      engine
+        .receive(t0, wire, |item| match item {
+          Inbound::Interim(mut resp) => {
+            let h = resp.head().expect("interim head");
+            let fs = h
+              .fields()
+              .iter()
+              .map(|f| (f.name().to_string(), f.value().to_vec()))
+              .collect();
+            out.interims.push((h.status().code(), fs));
+          }
+          Inbound::Response(mut resp) => {
+            let h = resp.head().expect("resp head");
+            out.status = Some(h.status().code());
+            out.headers = h
+              .fields()
+              .iter()
+              .map(|f| (f.name().to_string(), f.value().to_vec()))
+              .collect();
+          }
+          Inbound::Data(d) => {
+            assert_eq!(d.key(), key);
+            assert_eq!(
+              &wire[d.place()],
+              d.payload(),
+              "case {case_idx} bite {bite:?}: place mismatch"
+            );
+            out.body.extend_from_slice(d.payload());
+          }
+          Inbound::Trailers(mut tr) => {
+            let fs = tr
+              .fields()
+              .expect("trailers")
+              .iter()
+              .map(|f| (f.name().to_string(), f.value().to_vec()))
+              .collect();
+            out.trailers = Some(fs);
+          }
+          Inbound::Stopped(k) => {
+            assert_eq!(k, key);
+            out.stopped = true;
+          }
+          Inbound::Failed(f) => {
+            out.failed = Some(f.fault());
+          }
+          _ => {}
+        })
+        .expect("receive");
+
+      let conn_win = engine.core.conn_recv_window_available();
+      let stream_win = engine
+        .core
+        .stream(StreamId::new(1).expect("sid"))
+        .map(|v| v.recv_window_available());
+
+      if let Some((ref base_out, base_conn, base_stream)) = baseline {
+        assert_eq!(&out, base_out, "case {case_idx} bite {bite:?}: outcome");
+        assert_eq!(
+          conn_win, base_conn,
+          "case {case_idx} bite {bite:?}: conn win"
+        );
+        assert_eq!(
+          stream_win, base_stream,
+          "case {case_idx} bite {bite:?}: stream win"
+        );
+      } else {
+        baseline = Some((out, conn_win, stream_win));
+      }
+    }
+  }
+
+  // `bite = Some(0)` -> core consumes 0 bytes and emits 0 events -> Internal fault, returns.
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+  let k = engine
+    .request(
+      t0,
+      get_head("https://a.example/stall"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("req");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  engine.bite = Some(0);
+  let mut failed = None;
+  let err = engine
+    .receive(t0, &answers[1].1, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k
+      {
+        failed = Some(f.fault());
+      }
+    })
+    .expect_err("bite=0 must fail with Internal");
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  assert_eq!(failed.expect("stream failed").kind(), ErrorKind::Internal);
+}
+
+// =========================================================================
+// 3. a_core_that_is_full
+// =========================================================================
+
+#[test]
+fn a_core_that_is_full() {
+  let t0 = Instant::now();
+
+  for count in [1usize, 2, 5] {
+    // 1. Request (`send_request`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+      // Single request with exact `count` WouldBlocks.
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      let k1 = engine
+        .request(
+          t0,
+          get_head("https://a.example/req1"),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .expect("req1");
+      assert_eq!(engine.queued(), 1);
+      for _ in 1..count {
+        engine.written(t0, exposed, exposed);
+        assert_eq!(engine.queued(), 1);
+      }
+      engine.written(t0, exposed, exposed);
+      assert_eq!(engine.queued(), 0);
+
+      // Second request behind it goes out in order.
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      let k2 = engine
+        .request(
+          t0,
+          get_head("https://a.example/req2"),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .expect("req2");
+      assert_eq!(engine.queued(), 1);
+      for _ in 0..count {
+        engine.written(t0, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      assert_eq!(engine.queued(), 0);
+      assert!(peer.streams.contains_key(&StreamId::new(1).expect("s1")));
+      assert!(peer.streams.contains_key(&StreamId::new(3).expect("s3")));
+      assert_eq!(
+        peer.streams[&StreamId::new(1).expect("s1")]
+          .headers
+          .iter()
+          .find(|f| f.name == b":path")
+          .expect("path")
+          .value,
+        b"/req1"
+      );
+      assert_eq!(
+        peer.streams[&StreamId::new(3).expect("s3")]
+          .headers
+          .iter()
+          .find(|f| f.name == b":path")
+          .expect("path")
+          .value,
+        b"/req2"
+      );
+      engine.release(t0, k1);
+      engine.release(t0, k2);
+    }
+
+    // 2. Reset (`reset_stream`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+      let k = engine
+        .request(
+          t0,
+          post_head("https://a.example/rst"),
+          BodyLength::Unknown,
+          false,
+          RequestSettings::default(),
+        )
+        .expect("req");
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      engine.reset(t0, k, Reason::Cancel);
+      for _ in 0..=count {
+        engine.written(t0, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      assert_eq!(
+        peer.streams[&StreamId::new(1).expect("s1")].reset_code,
+        Some(H2Error::Cancel)
+      );
+      let rst_events = peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, h2_proto::Event::RstStream(_)))
+        .count();
+      assert_eq!(rst_events, 1);
+    }
+
+    // 3. PRIORITY_UPDATE (`send_priority_update`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+      let k = engine
+        .request(
+          t0,
+          get_head("https://a.example/prio"),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .expect("req");
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      let p = Priority::new(1, true).expect("prio");
+      engine.set_priority(k, p);
+      for _ in 0..=count {
+        engine.written(t0, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      let prios = &peer.streams[&StreamId::new(1).expect("s1")].priorities;
+      assert_eq!(prios.len(), 1);
+      assert_eq!(prios[0].urgency(), 1);
+      assert!(prios[0].incremental());
+    }
+
+    // 4. PING (`send_ping`).
+    {
+      let opts = Options::client()
+        .with_keep_alive(Some(
+          KeepAlive::new(Duration::from_secs(10))
+            .with_timeout(Duration::from_secs(5))
+            .with_while_idle(true),
+        ))
+        .with_timeouts(Timeouts::client().with_idle(None));
+      let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      let t1 = t0 + Duration::from_secs(10);
+      engine.handle_deadline(t1, |_| {}).expect("ka");
+      for _ in 0..=count {
+        engine.written(t1, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+      let client_pings = peer
+        .pings_received
+        .iter()
+        .filter(|(_, is_ack)| !*is_ack)
+        .count();
+      assert_eq!(client_pings, 1);
+    }
+
+    // 5. GOAWAY (`go_away`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      engine.shutdown(t0);
+      for _ in 0..=count {
+        engine.written(t0, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      assert_eq!(peer.goaways_received.len(), 1);
+      assert_eq!(peer.goaways_received[0].1, H2Error::NoError);
+    }
+
+    // 6. Credit (`release_data` + `grant_stream_window`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+      let k = engine
+        .request(
+          t0,
+          get_head("https://a.example/credit"),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .expect("req");
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      let sid = StreamId::new(1).expect("s1");
+      peer.send_response_head(sid, "200", &[]);
+      let chunk = vec![b'X'; 16_384];
+      for _ in 0..32 {
+        peer.send_data_chunk(sid, &chunk, false).expect("chunk");
+      }
+      let wire = peer.take_tx();
+      engine.receive(t0, &wire, |_| {}).expect("recv 512k");
+
+      // Busy on `release_data`.
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      engine.consumed(t0, k, 524_288, false);
+      for _ in 0..=count {
+        engine.written(t0, exposed, exposed);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      assert_eq!(engine.stats().unread(), 0);
+
+      // Now busy on `grant_stream_window`.
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      for _ in 0..=count {
+        engine.consumed(t0, k, 0, true);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      let swin = peer
+        .conn
+        .stream(sid)
+        .expect("srv stream")
+        .send_window_available();
+      assert_eq!(swin, 2 * 1024 * 1024);
+    }
+
+    // 7. Trailers (`send_trailers`).
+    {
+      let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+      let mut peer = Peer::new();
+      let mut exposed = 0u64;
+      handshake(&mut engine, &mut peer, t0, &mut exposed);
+      let k = engine
+        .request(
+          t0,
+          post_head("https://a.example/tr"),
+          BodyLength::Unknown,
+          false,
+          RequestSettings::default(),
+        )
+        .expect("req");
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      let mut tr = Fields::new();
+      tr.append("x-end", b"yes").expect("append");
+      engine.finish(t0, k, Some(tr)).expect("finish");
+
+      engine.busy = Some((count, h2_proto::Error::WouldBlock));
+      for _ in 0..=count {
+        engine.fill(t0);
+      }
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+      let pst = &peer.streams[&StreamId::new(1).expect("s1")];
+      assert!(pst.trailers_complete);
+      assert_eq!(pst.trailers.len(), 1);
+      assert_eq!(pst.trailers[0].name, b"x-end");
+      assert_eq!(pst.trailers[0].value, b"yes");
+    }
+  }
+}
+
+// =========================================================================
+// 4. a_core_without_memory
+// =========================================================================
+
+#[test]
+fn a_core_without_memory() {
+  let t0 = Instant::now();
+
+  // 1. `send_request` -> ONLY that request fails (Internal, Unprocessed, no cause); connection
+  //    stays Open and the request behind it goes out right.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    let k1 = engine
+      .request(
+        t0,
+        get_head("https://a.example/oom-req"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k1 queued");
+    let k2 = engine
+      .request(
+        t0,
+        get_head("https://a.example/good-req"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k2 queued");
+    assert_eq!(engine.stage(), Stage::Open);
+    assert!(engine.deadline().is_some_and(|d| d <= t0));
+
+    let mut failed_k1 = None;
+    engine
+      .handle_deadline(t0, |item| {
+        if let Inbound::Failed(mut f) = item
+          && f.key() == k1
+        {
+          failed_k1 = Some((f.fault(), f.cause().cloned(), f.take_head().is_some()));
+        }
+      })
+      .expect("conn stays alive");
+    let (fault, cause, got_head) = failed_k1.expect("k1 failed");
+    assert_eq!(fault.kind(), ErrorKind::Internal);
+    assert_eq!(fault.retry_class(), RetryClass::Unprocessed);
+    assert!(cause.is_none());
+    assert!(got_head);
+
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid = StreamId::new(1).expect("s1");
+    assert!(peer.streams[&sid].headers_complete);
+    assert_eq!(
+      peer.streams[&sid]
+        .headers
+        .iter()
+        .find(|f| f.name == b":path")
+        .expect("path")
+        .value,
+      b"/good-req"
+    );
+    engine.release(t0, k1);
+    engine.release(t0, k2);
+  }
+
+  // 2. `grant_stream_window` -> treated as WouldBlock; connection lives, next credit grows window,
+  //    and a request behind it goes out right.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k1 = engine
+      .request(
+        t0,
+        get_head("https://a.example/grow"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k1");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid = StreamId::new(1).expect("s1");
+    peer.send_response_head(sid, "200", &[]);
+    let chunk = vec![b'G'; 16_384];
+    for _ in 0..32 {
+      peer.send_data_chunk(sid, &chunk, false).expect("chunk");
+    }
+    let wire = peer.take_tx();
+    engine.receive(t0, &wire, |_| {}).expect("recv 512k");
+    engine.consumed(t0, k1, 524_288, false);
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+    // Inject NoMemory into `grant_stream_window`.
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.consumed(t0, k1, 0, true);
+    assert_eq!(engine.stage(), Stage::Open);
+    assert_eq!(
+      peer.conn.stream(sid).expect("s1").send_window_available(),
+      1024 * 1024
+    );
+
+    // Next credit succeeds and grows the window; new request goes out right.
+    engine.consumed(t0, k1, 0, true);
+    let k2 = engine
+      .request(
+        t0,
+        get_head("https://a.example/after-grow"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k2");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    assert_eq!(
+      peer.conn.stream(sid).expect("s1").send_window_available(),
+      2 * 1024 * 1024
+    );
+    assert!(peer.streams[&StreamId::new(3).expect("s3")].headers_complete);
+    engine.release(t0, k1);
+    engine.release(t0, k2);
+  }
+
+  // 3. All other calls (`reset_stream`, `send_priority_update`, `send_ping`, `go_away`,
+  //    `release_data`, `send_trailers`) -> Closed, empty outbound, Internal.
+  let assert_silent_oom = |engine: &mut Engine<Client, Bytes>, open_key: Option<StreamKey>| {
+    assert_eq!(engine.stage(), Stage::Closed);
+    assert!(engine.outbound().is_empty());
+    assert!(engine.deadline().is_some_and(|d| d <= t0));
+    let mut saw_stream_fail = None;
+    let err = engine
+      .handle_deadline(t0, |item| {
+        if let Inbound::Failed(f) = item
+          && open_key == Some(f.key())
+        {
+          saw_stream_fail = Some(f.fault());
+        }
+      })
+      .expect_err("fatal Internal");
+    assert_eq!(err.kind(), ErrorKind::Internal);
+    if open_key.is_some() {
+      assert_eq!(
+        saw_stream_fail.expect("stream failed").kind(),
+        ErrorKind::Internal
+      );
+    }
+  };
+
+  // 3a. reset_stream.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        post_head("https://a.example/r"),
+        BodyLength::Unknown,
+        false,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.reset(t0, k, Reason::Cancel);
+    assert_silent_oom(&mut engine, None);
+  }
+
+  // 3b. send_priority_update.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/p"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.set_priority(k, Priority::new(1, false).expect("prio"));
+    assert_silent_oom(&mut engine, Some(k));
+  }
+
+  // 3c. send_ping.
+  {
+    let opts = Options::client()
+      .with_keep_alive(Some(
+        KeepAlive::new(Duration::from_secs(10))
+          .with_timeout(Duration::from_secs(5))
+          .with_while_idle(true),
+      ))
+      .with_timeouts(Timeouts::client().with_idle(None));
+    let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/ping"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    let t1 = t0 + Duration::from_secs(10);
+    let mut saw_k = None;
+    let err = engine
+      .handle_deadline(t1, |item| {
+        if let Inbound::Failed(f) = item
+          && f.key() == k
+        {
+          saw_k = Some(f.fault());
+        }
+      })
+      .expect_err("ping NoMemory");
+    assert_eq!(err.kind(), ErrorKind::Internal);
+    assert_eq!(engine.stage(), Stage::Closed);
+    assert!(engine.outbound().is_empty());
+    assert_eq!(saw_k.expect("k failed").kind(), ErrorKind::Internal);
+  }
+
+  // 3d. go_away.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/ga"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.shutdown(t0);
+    assert_silent_oom(&mut engine, Some(k));
+  }
+
+  // 3e. release_data.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/rd"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid = StreamId::new(1).expect("s1");
+    peer.send_response_head(sid, "200", &[]);
+    peer.send_data_chunk(sid, b"hello", false).expect("d");
+    let wire = peer.take_tx();
+    engine.receive(t0, &wire, |_| {}).expect("recv");
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.consumed(t0, k, 5, false);
+    assert_silent_oom(&mut engine, Some(k));
+  }
+
+  // 3f. send_trailers.
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+    let k = engine
+      .request(
+        t0,
+        post_head("https://a.example/tr"),
+        BodyLength::Unknown,
+        false,
+        RequestSettings::default(),
+      )
+      .expect("k");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let mut tr = Fields::new();
+    tr.append("x-t", b"1").expect("append");
+    engine.finish(t0, k, Some(tr)).expect("finish");
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.fill(t0);
+    assert_silent_oom(&mut engine, Some(k));
+  }
+}
+
+// =========================================================================
+// 5. a_ping_without_an_answer
+// =========================================================================
+
+#[test]
+fn a_ping_without_an_answer() {
+  let t0 = Instant::now();
+  let opts = Options::client()
+    .with_keep_alive(Some(
+      KeepAlive::new(Duration::from_secs(60))
+        .with_timeout(Duration::from_secs(20))
+        .with_while_idle(true),
+    ))
+    // An answer may take as long as it likes here: its limit of 60 s would end the request first.
+    .with_timeouts(Timeouts::client().with_idle(None).with_response_head(None));
+
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let mut now = t0;
+  let mut client_pings_sent = 0usize;
+
+  // 40 rounds: peer never answers our PING, and sends one of its own 5 s after each of ours
+  // would be due.
+  for round in 0u64..40 {
+    now += Duration::from_secs(60);
+    engine.handle_deadline(now, |_| {}).expect("ka interval");
+
+    let out = take_and_write(&mut engine, now, &mut exposed);
+    // Count outgoing PING frames (type 0x06, non-ACK) without feeding them to `Peer` so `Peer`
+    // never sends a PING ACK back.
+    let mut p = 0;
+    while p + FRAME_HEADER_LEN <= out.len() {
+      let hdr = h2_proto::frame::decode_header(&out[p..p + FRAME_HEADER_LEN]).expect("hdr");
+      if hdr.frame_type() == FrameType::Ping && !hdr.flags().contains(Flags::ACK) {
+        client_pings_sent += 1;
+      }
+      p += FRAME_HEADER_LEN + hdr.length() as usize;
+    }
+
+    // 5 s later, peer sends its own PING (not an ACK).
+    now += Duration::from_secs(5);
+    let peer_ping = raw_ping(round.to_be_bytes(), false);
+    engine
+      .receive(now, &peer_ping, |_| {})
+      .expect("peer ping received");
+    // Drain our PING ACK out of outbound.
+    let _ = take_and_write(&mut engine, now, &mut exposed);
+  }
+
+  assert_eq!(
+    client_pings_sent, 1,
+    "at most one unacknowledged PING of ours may go out"
+  );
+  assert_eq!(engine.stage(), Stage::Open);
+
+  // A new request goes out at once (not blocked behind 16 unacknowledged PINGs).
+  let k = engine
+    .request(
+      now,
+      get_head("https://a.example/after-40-rounds"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("request opens at once");
+  assert_eq!(engine.queued(), 0);
+  let req_wire = take_and_write(&mut engine, now, &mut exposed);
+  assert!(!req_wire.is_empty(), "request must go out at once");
+
+  // Peer falls silent after `now` (its last octet): Timeout(KeepAlive) 80 s later.
+  let last_octet = now;
+  let at_60 = last_octet + Duration::from_secs(60);
+  engine
+    .handle_deadline(at_60, |_| {})
+    .expect("alive at 60 s");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(
+    engine.deadline(),
+    Some(last_octet + Duration::from_secs(80))
+  );
+
+  let at_79 = last_octet + Duration::from_secs(79);
+  engine
+    .handle_deadline(at_79, |_| {})
+    .expect("alive at 79 s");
+  assert_eq!(engine.stage(), Stage::Open);
+
+  let at_80 = last_octet + Duration::from_secs(80);
+  let mut stream_fault = None;
+  let err = engine
+    .handle_deadline(at_80, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k
+      {
+        stream_fault = Some(f.fault());
+      }
+    })
+    .expect_err("must time out at 80 s");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::KeepAlive));
+  assert_eq!(engine.stage(), Stage::Closed);
+  assert!(engine.outbound().is_empty());
+  assert_eq!(
+    stream_fault.expect("stream failed").kind(),
+    ErrorKind::Timeout(Phase::KeepAlive)
+  );
+}
+
+// =========================================================================
+// 6. without_memory
+// =========================================================================
+
+#[test]
+fn without_memory() {
+  let _guard = memory::AllowOnDrop;
+  let t0 = Instant::now();
+
+  let mut reached_clean_run = false;
+
+  for refuse_at in 0usize..400 {
+    memory::refuse_after(refuse_at);
+
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("new");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+
+    if engine.stage() == Stage::Closed {
+      assert!(engine.outbound().is_empty());
+      let err = engine.handle_deadline(t0, |_| {}).expect_err("oom start");
+      assert_eq!(err.kind(), ErrorKind::Internal);
+      continue;
+    }
+
+    // Complete handshake.
+    let mut conn_failed = false;
+    let init_bytes = take_and_write(&mut engine, t0, &mut exposed);
+    if !init_bytes.is_empty() {
+      peer.feed(&init_bytes).expect("peer init");
+    }
+    let srv_init = peer.take_tx();
+    if engine.receive(t0, &srv_init, |_| {}).is_err() {
+      assert_eq!(engine.stage(), Stage::Closed);
+      assert!(engine.outbound().is_empty());
+      continue;
+    }
+
+    // 10 exchanges: GETs, POSTs with bodies both ways, trailers, and one reset.
+    let mut keys: Vec<(StreamKey, bool, Vec<u8>)> = Vec::new();
+    let mut any_refusal = false;
+
+    for i in 0usize..10 {
+      if engine.stage() == Stage::Closed {
+        conn_failed = true;
+        any_refusal = true;
+        break;
+      }
+      let has_req_body = i % 3 == 1;
+      let has_req_trailers = i == 4;
+      let will_reset = i == 7;
+      let head = if has_req_body || has_req_trailers {
+        post_head(&format!("https://a.example/oom/{i}"))
+      } else {
+        get_head(&format!("https://a.example/oom/{i}"))
+      };
+      let end = !has_req_body && !has_req_trailers;
+      match engine.request(
+        t0,
+        head,
+        BodyLength::Unknown,
+        end,
+        RequestSettings::default(),
+      ) {
+        Ok(k) => {
+          if has_req_body {
+            let chunk = Bytes::from(vec![b'a' + (i as u8); 128]);
+            match engine.send(t0, k, chunk) {
+              Ok(_) => {
+                let _ = engine.finish(t0, k, None);
+              }
+              Err(SendRefused::Gone) => {
+                any_refusal = true;
+                keys.push((k, true, Vec::new()));
+                continue;
+              }
+              Err(other) => panic!("unexpected send err: {other:?}"),
+            }
+          } else if has_req_trailers {
+            let mut tr = Fields::new();
+            tr.append("x-tr", b"v").expect("tr");
+            let _ = engine.finish(t0, k, Some(tr));
+          }
+          if will_reset {
+            engine.reset(t0, k, Reason::Cancel);
+          }
+          keys.push((k, will_reset, Vec::new()));
+        }
+        Err(refused) => {
+          any_refusal = true;
+          assert_eq!(refused.fault().retry_class(), RetryClass::Unprocessed);
+          assert!(matches!(
+            refused.fault().kind(),
+            ErrorKind::PoolFull | ErrorKind::Closed
+          ));
+        }
+      }
+    }
+
+    // Drive client <-> peer until quiescent or Closed, bounded so it never hangs.
+    let mut failed_keys: Vec<StreamKey> = Vec::new();
+    let mut responded_keys: Vec<StreamKey> = Vec::new();
+
+    for _step in 0..80 {
+      if engine.stage() == Stage::Closed {
+        conn_failed = true;
+        any_refusal = true;
+        break;
+      }
+      engine.fill(t0);
+      if engine.stage() == Stage::Closed {
+        conn_failed = true;
+        any_refusal = true;
+        break;
+      }
+      let out = take_and_write(&mut engine, t0, &mut exposed);
+      if !out.is_empty() {
+        peer.feed(&out).expect("peer feed");
+      }
+
+      // Server answers every complete non-reset request once.
+      let ready_sids: Vec<StreamId> = peer
+        .streams
+        .iter()
+        .filter(|(_, st)| st.end_stream && st.reset_code.is_none())
+        .map(|(sid, _)| *sid)
+        .collect();
+      for sid in ready_sids {
+        if peer.conn.stream(sid).is_some() {
+          let payload = format!("resp-{}", sid.get()).into_bytes();
+          let tr = if sid.get() % 4 == 1 {
+            Some([("x-s-tr", "ok")].as_slice())
+          } else {
+            None
+          };
+          peer.send_response(sid, "200", &[("x-ok", "1")], &payload, tr);
+        }
+      }
+
+      let srv_bytes = peer.take_tx();
+      let mut progressed = !out.is_empty() || !srv_bytes.is_empty();
+      if !srv_bytes.is_empty() {
+        let res = engine.receive(t0, &srv_bytes, |item| match item {
+          Inbound::Response(mut r) => {
+            assert_eq!(r.head().expect("h").status().code(), 200);
+            responded_keys.push(r.key());
+          }
+          Inbound::Data(d) => {
+            if let Some(entry) = keys.iter_mut().find(|e| e.0 == d.key()) {
+              entry.2.extend_from_slice(d.payload());
+            }
+          }
+          Inbound::Failed(f) => {
+            failed_keys.push(f.key());
+          }
+          _ => {}
+        });
+        if res.is_err() {
+          conn_failed = true;
+          any_refusal = true;
+          break;
+        }
+      }
+      if engine.deadline().is_some_and(|d| d <= t0) {
+        progressed = true;
+        let res = engine.handle_deadline(t0, |item| {
+          if let Inbound::Failed(f) = item {
+            failed_keys.push(f.key());
+          }
+        });
+        if res.is_err() {
+          conn_failed = true;
+          any_refusal = true;
+          break;
+        }
+      }
+      if !progressed {
+        break;
+      }
+    }
+
+    if conn_failed {
+      assert_eq!(engine.stage(), Stage::Closed);
+      assert!(engine.outbound().is_empty());
+      let _ = engine.handle_deadline(t0, |item| {
+        if let Inbound::Failed(f) = item {
+          failed_keys.push(f.key());
+        }
+      });
+    } else {
+      // Every non-reset, non-failed stream got its right response and body.
+      for (k, was_reset, body) in &keys {
+        if !was_reset && !failed_keys.contains(k) {
+          assert!(
+            responded_keys.contains(k),
+            "refuse_at={refuse_at}: missing response"
+          );
+          assert!(
+            body.starts_with(b"resp-"),
+            "refuse_at={refuse_at}: bad body"
+          );
+        }
+      }
+    }
+
+    for (k, _, _) in &keys {
+      engine.release(t0, *k);
+    }
+
+    if !any_refusal && !conn_failed {
+      reached_clean_run = true;
+      break;
+    }
+  }
+
+  memory::allow_all();
+  assert!(
+    reached_clean_run,
+    "program did not finish cleanly within 400 growing allocations"
+  );
+}
+
+// =========================================================================
+// 7. sizes
+// =========================================================================
+
+#[test]
+fn sizes() {
+  let slot_size = std::mem::size_of::<Slot<Global>>();
+  assert!(
+    slot_size <= 640,
+    "Slot<Global> is {slot_size} bytes, exceeding the 640-byte budget"
+  );
+}
+
+// =========================================================================
+// 8. nothing_secret_is_printed
+// =========================================================================
+
+#[test]
+fn nothing_secret_is_printed() {
+  let secret_name = "x-secret-name-sentinel";
+  let secret_val = "secret-value-sentinel-9911";
+  let secret_path = "/secret-path-sentinel";
+  let secret_query = "secret-query-sentinel=1";
+  let secret_host = "secret-host.example";
+  let secret_body = "SECRET-BODY-OCTETS-SENTINEL";
+  let sentinels = [
+    secret_name,
+    secret_val,
+    secret_path,
+    secret_query,
+    secret_host,
+    secret_body,
+  ];
+
+  let check_redacted = |label: &str, text: &str| {
+    for s in sentinels {
+      assert!(
+        !text.contains(s),
+        "{label} leaked sentinel `{s}` in Debug output: {text}"
+      );
+    }
+  };
+
+  let t0 = Instant::now();
+  let opts = Options::client().with_keep_alive(Some(KeepAlive::new(Duration::from_secs(30))));
+  check_redacted("Options", &format!("{opts:?}"));
+  check_redacted("KeepAlive", &format!("{:?}", opts.keep_alive()));
+  check_redacted("Scheduling", &format!("{:?}", Scheduling::Auto));
+
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // OpenRefused with secret head.
+  let mut bad_req = Request::get(&format!(
+    "https://{secret_host}{secret_path}?{secret_query}"
+  ))
+  .expect("req")
+  .into_parts()
+  .0;
+  bad_req
+    .fields_mut()
+    .append("content-length", b"5")
+    .expect("cl");
+  bad_req
+    .fields_mut()
+    .append(secret_name, secret_val.as_bytes())
+    .expect("sf");
+  let open_refused = engine
+    .request(
+      t0,
+      bad_req,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect_err("reserved refused");
+  check_redacted("OpenRefused", &format!("{open_refused:?}"));
+
+  // Live request with secret head, body, trailers, interim, response, data, failure.
+  let mut req = Request::post(&format!(
+    "https://{secret_host}{secret_path}?{secret_query}"
+  ))
+  .expect("req")
+  .into_parts()
+  .0;
+  req
+    .fields_mut()
+    .append(secret_name, secret_val.as_bytes())
+    .expect("sf");
+  let settings = RequestSettings::default()
+    .with_lane(Lane::Urgent)
+    .with_priority(Priority::new(2, true).expect("prio"))
+    .with_deadline(t0 + Duration::from_secs(60));
+  check_redacted("RequestSettings", &format!("{settings:?}"));
+
+  let k = engine
+    .request(t0, req, BodyLength::Unknown, false, settings)
+    .expect("k");
+  check_redacted("StreamKey", &format!("{k:?}"));
+  let _ = engine
+    .send(t0, k, Bytes::from(secret_body.as_bytes().to_vec()))
+    .expect("send");
+  check_redacted("Engine", &format!("{engine:?}"));
+  check_redacted("Outbound", &format!("{:?}", engine.outbound()));
+  check_redacted("Stats", &format!("{:?}", engine.stats()));
+  check_redacted("Stage", &format!("{:?}", engine.stage()));
+  check_redacted(
+    "WriteOverrun",
+    &format!("{:?}", engine.taken(usize::MAX).expect_err("overrun")),
+  );
+  check_redacted("SendRefused", &format!("{:?}", SendRefused::NotNow));
+  check_redacted(
+    "InvalidHead",
+    &format!(
+      "{:?} {:?} {:?} {:?}",
+      InvalidHead::Reserved,
+      InvalidHead::Host,
+      InvalidHead::Protocol,
+      InvalidHead::Core(h2_proto::Error::Closed)
+    ),
+  );
+
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let sid = StreamId::new(1).expect("s1");
+  peer.send_interim(sid, "103", &[(secret_name, secret_val)]);
+  peer.send_response(
+    sid,
+    "200",
+    &[(secret_name, secret_val)],
+    secret_body.as_bytes(),
+    Some(&[(secret_name, secret_val)]),
+  );
+  let srv_wire = peer.take_tx();
+  engine
+    .receive(t0, &srv_wire, |item| {
+      check_redacted("Inbound", &format!("{item:?}"));
+      match item {
+        Inbound::Interim(r) | Inbound::Response(r) => {
+          check_redacted("InboundResponse", &format!("{r:?}"));
+        }
+        Inbound::Data(d) => {
+          check_redacted("InboundData", &format!("{d:?}"));
+        }
+        Inbound::Trailers(t) => {
+          check_redacted("InboundTrailers", &format!("{t:?}"));
+        }
+        _ => {}
+      }
+    })
+    .expect("recv");
+
+  // StreamFailure with secret head still attached (queued request aborted).
+  let mut req2 = Request::get(&format!(
+    "https://{secret_host}{secret_path}?{secret_query}"
+  ))
+  .expect("req2")
+  .into_parts()
+  .0;
+  req2
+    .fields_mut()
+    .append(secret_name, secret_val.as_bytes())
+    .expect("sf2");
+  let _k2 = engine
+    .request(
+      t0,
+      req2,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k2");
+  engine.abort(|item| {
+    check_redacted("Inbound::Failed", &format!("{item:?}"));
+    if let Inbound::Failed(f) = item {
+      check_redacted("StreamFailure", &format!("{f:?}"));
+      check_redacted("Fault", &format!("{:?}", f.fault()));
+    }
+  });
+}
+
+// =========================================================================
+// 9. random_calls_never_hang (property)
+// =========================================================================
+
+#[derive(Clone, Debug)]
+enum Op {
+  Request {
+    end: bool,
+    with_deadline: bool,
+  },
+  Receive(Vec<u8>),
+  Fill,
+  Taken {
+    fraction: u8,
+    expose_all: bool,
+  },
+  AdvanceTime(u8),
+  HandleDeadline,
+  Send {
+    idx: u8,
+    len: u16,
+  },
+  Finish {
+    idx: u8,
+    with_trailers: bool,
+  },
+  NextHungry,
+  Reset(u8),
+  Consumed {
+    idx: u8,
+    octets: u16,
+    caught_up: bool,
+  },
+  StopReading(u8),
+  WaitLonger(u8),
+  Release(u8),
+  SetPriority {
+    idx: u8,
+    urgency: u8,
+    inc: bool,
+  },
+  SetLimit(u8),
+  SetMaxBody {
+    idx: u8,
+    cap: Option<u16>,
+  },
+  SetRecordSize(Option<u16>),
+  SetVectored(bool),
+  Shutdown,
+  ReceiveEnd(bool),
+  Abort,
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+  prop_oneof![
+    (any::<bool>(), any::<bool>())
+      .prop_map(|(end, with_deadline)| Op::Request { end, with_deadline }),
+    prop::collection::vec(any::<u8>(), 0..=48).prop_map(Op::Receive),
+    Just(Op::Fill),
+    (any::<u8>(), any::<bool>()).prop_map(|(fraction, expose_all)| Op::Taken {
+      fraction,
+      expose_all,
+    }),
+    (0u8..=40u8).prop_map(Op::AdvanceTime),
+    Just(Op::HandleDeadline),
+    (any::<u8>(), 0u16..=4096u16).prop_map(|(idx, len)| Op::Send { idx, len }),
+    (any::<u8>(), any::<bool>()).prop_map(|(idx, with_trailers)| Op::Finish { idx, with_trailers }),
+    Just(Op::NextHungry),
+    any::<u8>().prop_map(Op::Reset),
+    (any::<u8>(), any::<u16>(), any::<bool>()).prop_map(|(idx, octets, caught_up)| Op::Consumed {
+      idx,
+      octets,
+      caught_up,
+    }),
+    any::<u8>().prop_map(Op::StopReading),
+    any::<u8>().prop_map(Op::WaitLonger),
+    any::<u8>().prop_map(Op::Release),
+    (any::<u8>(), 0u8..=7u8, any::<bool>()).prop_map(|(idx, urgency, inc)| Op::SetPriority {
+      idx,
+      urgency,
+      inc,
+    }),
+    any::<u8>().prop_map(Op::SetLimit),
+    (any::<u8>(), prop::option::of(0u16..=4096u16))
+      .prop_map(|(idx, cap)| Op::SetMaxBody { idx, cap }),
+    prop::option::of(1024u16..=16_384u16).prop_map(Op::SetRecordSize),
+    any::<bool>().prop_map(Op::SetVectored),
+    Just(Op::Shutdown),
+    any::<bool>().prop_map(Op::ReceiveEnd),
+    Just(Op::Abort),
+  ]
+}
+
+fn assert_engine_never_hangs(engine: &mut Engine<Client, Bytes>, now: Instant) {
+  engine.fill(now);
+  if engine.stage() == Stage::Closed {
+    return;
+  }
+  if !engine.outbound().is_empty() {
+    return;
+  }
+  if engine.deadline().is_some_and(|d| d <= now) {
+    return;
+  }
+  // If transport has not exposed what it has taken, `fill` intentionally withholds DATA.
+  if engine.exposed < engine.out.taken() {
+    return;
+  }
+  // Otherwise, nothing the engine can do by itself may still be pending.
+  assert!(
+    engine.core.poll_transmit().is_none(),
+    "outbound empty yet core has queued transmit"
+  );
+  assert!(
+    engine.owes_goaway.is_none(),
+    "outbound empty yet GOAWAY still owed"
+  );
+  assert!(
+    engine.owing.is_empty(),
+    "outbound empty yet per-stream work still owed"
+  );
+  if matches!(engine.stage(), Stage::Handshake | Stage::Open)
+    && (engine.core.active_local_streams() as usize) < engine.max_open_streams()
+  {
+    assert!(
+      engine.pick_openable_queue_index(now).is_none(),
+      "outbound empty yet an eligible queued request did not open"
+    );
+  }
+  if engine.stage() != Stage::Closing && engine.core.conn_send_window_available() > 0 {
+    assert!(
+      engine.scheduler.is_empty(),
+      "outbound empty with open connection window yet ready streams wait in scheduler"
+    );
+  }
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig::with_cases(64))]
+
+  #[test]
+  fn random_calls_never_hang(ops in prop::collection::vec(op_strategy(), 1..=60)) {
+    let mut now = Instant::now();
+    let opts = Options::client()
+      .with_max_concurrent_streams(8)
+      .with_max_queued(16)
+      .with_keep_alive(Some(
+        KeepAlive::new(Duration::from_secs(20))
+          .with_timeout(Duration::from_secs(10))
+          .with_while_idle(true),
+      ));
+    let mut engine = Engine::<Client, Bytes>::new(&opts, now).expect("engine");
+    let mut keys: Vec<StreamKey> = Vec::new();
+    let mut exposed = 0u64;
+    let mut wire = 0u64;
+
+    for op in ops {
+      match op {
+        Op::Request { end, with_deadline } => {
+          let mut b = HeadBuilder::new(Version::H2);
+          b.method(if end { b"GET" } else { b"POST" });
+          b.scheme(b"https");
+          b.authority(b"a.example");
+          b.path(b"/rand");
+          let head = b.take_request().expect("head");
+          let mut settings = RequestSettings::default();
+          if with_deadline {
+            settings = settings.with_deadline(now + Duration::from_secs(15));
+          }
+          if let Ok(k) = engine.request(now, head, BodyLength::Unknown, end, settings) {
+            keys.push(k);
+          }
+        }
+        Op::Receive(bytes) => {
+          let _ = engine.receive(now, &bytes, |_| {});
+        }
+        Op::Fill => {
+          engine.fill(now);
+        }
+        Op::Taken { fraction, expose_all } => {
+          let len = engine.outbound().len();
+          if len > 0 {
+            let take = ((len * (fraction as usize + 1)) / 256).max(1).min(len);
+            engine.taken(take).expect("taken");
+            wire += take as u64;
+            if expose_all {
+              exposed = engine.out.taken();
+            } else {
+              exposed = exposed.max(engine.out.taken().saturating_sub(1));
+            }
+            engine.written(now, exposed, wire);
+          }
+        }
+        Op::AdvanceTime(secs) => {
+          now += Duration::from_secs(u64::from(secs));
+        }
+        Op::HandleDeadline => {
+          let _ = engine.handle_deadline(now, |_| {});
+        }
+        Op::Send { idx, len } => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            let _ = engine.send(now, k, Bytes::from(vec![b'z'; len as usize]));
+          }
+        }
+        Op::Finish { idx, with_trailers } => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            let tr = if with_trailers {
+              let mut f = Fields::new();
+              let _ = f.append("x-t", b"1");
+              Some(f)
+            } else {
+              None
+            };
+            let _ = engine.finish(now, k, tr);
+          }
+        }
+        Op::NextHungry => {
+          let _ = engine.next_hungry();
+        }
+        Op::Reset(idx) => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.reset(now, k, Reason::Cancel);
+          }
+        }
+        Op::Consumed { idx, octets, caught_up } => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.consumed(now, k, octets as usize, caught_up);
+          }
+        }
+        Op::StopReading(idx) => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.stop_reading(now, k);
+          }
+        }
+        Op::WaitLonger(idx) => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.wait_longer(k, now);
+          }
+        }
+        Op::Release(idx) => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.release(now, k);
+          }
+        }
+        Op::SetPriority { idx, urgency, inc } => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1))
+            && let Ok(p) = Priority::new(urgency, inc)
+          {
+            engine.set_priority(k, p);
+          }
+        }
+        Op::SetLimit(idx) => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.set_limit_for(now, k, Wait::Body, Some(Duration::from_secs(5)));
+          }
+        }
+        Op::SetMaxBody { idx, cap } => {
+          if let Some(&k) = keys.get(idx as usize % keys.len().max(1)) {
+            engine.set_max_body(k, cap.map(u64::from));
+          }
+        }
+        Op::SetRecordSize(sz) => {
+          engine.set_record_size(sz.and_then(|v| NonZeroUsize::new(v as usize)));
+        }
+        Op::SetVectored(yes) => {
+          engine.set_vectored(yes);
+        }
+        Op::Shutdown => {
+          engine.shutdown(now);
+        }
+        Op::ReceiveEnd(failed) => {
+          engine.receive_end(now, failed, |_| {});
+        }
+        Op::Abort => {
+          engine.abort(|_| {});
+        }
+      }
+      assert_engine_never_hangs(&mut engine, now);
+    }
+  }
+}

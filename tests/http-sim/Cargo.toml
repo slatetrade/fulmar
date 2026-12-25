@@ -4,8 +4,13 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = []
+h2 = ["dep:h2-proto"]
+
 [dependencies]
 futures-util = { workspace = true, features = ["std", "io"] }
+h2-proto = { workspace = true, features = ["std"], optional = true }
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]

@@ -7,6 +7,8 @@
 #![deny(missing_docs)]
 
 mod caller;
+#[cfg(feature = "h2")]
+pub mod h2;
 mod link;
 mod script;
 #[cfg(test)]

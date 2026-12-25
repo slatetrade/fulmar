@@ -1,0 +1,1914 @@
+//! Unit tests for the `fulmar-h2` client driver that access internal types, lock counting,
+//! handle drop ordering, and the `panic_after` test hook.
+
+#[cfg(fulmar_loom)]
+mod loom;
+
+use crate::ClientConnection;
+#[cfg(not(fulmar_loom))]
+use crate::driver::client::Command;
+use fulmar_net::SharedConnection;
+#[cfg(not(fulmar_loom))]
+use fulmar_proto::mux::Threads;
+use fulmar_proto::pool::Shared;
+use std::fmt;
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+fn assert_unpin<T: Unpin>() {}
+fn assert_clone<T: Clone>() {}
+fn assert_debug<T: fmt::Debug>() {}
+fn assert_shared<T: Shared + SharedConnection>() {}
+#[cfg(all(any(feature = "tokio", feature = "smol"), not(fulmar_loom)))]
+fn assert_driver<N: agnostic_net::Net>()
+where
+  crate::ClientDriver<N>:
+    std::future::Future<Output = Result<(), fulmar_proto::Error>> + Send + Unpin + fmt::Debug,
+{
+}
+
+#[test]
+fn the_types() {
+  assert_clone::<ClientConnection>();
+  assert_send::<ClientConnection>();
+  assert_sync::<ClientConnection>();
+  assert_unpin::<ClientConnection>();
+  assert_debug::<ClientConnection>();
+  assert_shared::<ClientConnection>();
+  #[cfg(not(fulmar_loom))]
+  assert!(
+    std::mem::size_of::<Command<Threads>>() <= 32,
+    "Command<Threads> is {} bytes, expected <= 32",
+    std::mem::size_of::<Command<Threads>>()
+  );
+
+  #[cfg(all(feature = "tokio", not(fulmar_loom)))]
+  {
+    assert_driver::<agnostic_net::tokio::Net>();
+    tokio_type_and_debug_checks();
+  }
+  #[cfg(all(feature = "smol", not(fulmar_loom)))]
+  {
+    assert_driver::<agnostic_net::smol::Net>();
+  }
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+fn tokio_type_and_debug_checks() {
+  use crate::Options;
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, ErrorKind, Request, RetryClass};
+  use std::task::Context;
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .expect("rt");
+  rt.block_on(async {
+    let (c_end, _s_end) = http_sim::link(1, http_sim::Plan::new());
+    let stream = NetStream::<agnostic_net::tokio::TcpStream>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) =
+      ClientConnection::new::<agnostic_net::tokio::Net>(stream, &Options::client())
+        .expect("client new");
+
+    let secret_path = "SECRET-PATH-MARKER-991";
+    let secret_val = "SECRET-HEADER-VALUE-773";
+    let secret_body = "SECRET-BODY-PAYLOAD-559";
+
+    // Send a request into the inbox (first poll) and check Debug output withholds secrets.
+    {
+      let req = Request::post(&format!("http://secret-host-441.example/{secret_path}"))
+        .unwrap()
+        .with_field("x-secret", secret_val)
+        .unwrap()
+        .with_body(secret_body);
+      let mut fut = std::pin::pin!(conn.send_request(req));
+      let mut cx = Context::from_waker(std::task::Waker::noop());
+      assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+      let conn_dbg = format!("{conn:?} {conn:#?}");
+      let drv_dbg = format!("{driver:?} {driver:#?}");
+      for marker in [secret_path, secret_val, secret_body, "secret-host-441"] {
+        assert!(
+          !conn_dbg.contains(marker),
+          "ClientConnection Debug leaked {marker}"
+        );
+        assert!(
+          !drv_dbg.contains(marker),
+          "ClientDriver Debug leaked {marker}"
+        );
+      }
+    }
+
+    // Upgrade request refused on first poll with InvalidMessage + Unprocessed + request back.
+    let up = Request::get("http://example.test/ws")
+      .unwrap()
+      .with_upgrade("websocket")
+      .unwrap();
+    let err = conn.send_request(up).await.expect_err("upgrade refused");
+    let (e, back) = err.into_parts();
+    assert_eq!(e.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(e.retry_class(), RetryClass::Unprocessed);
+    assert!(back.is_some());
+
+    drop(driver);
+  });
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+mod tokio_unit {
+  use crate::{ClientConnection, Options, driver::client::Handle};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{
+    Body, BodySource, Bytes, Closed, ConnectInfo, Error, ErrorKind, Phase, Request, Response,
+    RetryClass, SendError, StatusCode, Timeouts,
+    mux::{Lock, Sharing, Threads},
+  };
+  use futures_util::{AsyncRead, AsyncWrite};
+  use h2_proto::{H2Error, Limits as CoreLimits};
+  use http_sim::{
+    End, Plan,
+    h2::{H2Server, PeerEvent, ScriptControl},
+    link,
+  };
+  use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+      Arc, Mutex, PoisonError, TryLockError,
+      atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    time::Duration,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+  type TokioTcp = agnostic_net::tokio::TcpStream;
+
+  // --- Counting Sharing implementation for `the_counts` ---
+
+  static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+  struct CountingLock<T>(Mutex<T>);
+
+  impl<T> Lock<T> for CountingLock<T> {
+    fn new(value: T) -> Self {
+      Self(Mutex::new(value))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+      LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+      f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+      LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+      match self.0.try_lock() {
+        Ok(mut guard) => Some(f(&mut guard)),
+        Err(TryLockError::Poisoned(err)) => Some(f(&mut err.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
+      }
+    }
+  }
+
+  enum CountingSharing {}
+
+  impl Sharing for CountingSharing {
+    type Ref<T: 'static> = Arc<T>;
+    type Lock<T: 'static> = CountingLock<T>;
+    type Flag = AtomicBool;
+  }
+
+  struct IoCounters {
+    read_bytes_calls: AtomicUsize,
+    write_calls: AtomicUsize,
+  }
+
+  impl IoCounters {
+    fn new() -> Arc<Self> {
+      Arc::new(Self {
+        read_bytes_calls: AtomicUsize::new(0),
+        write_calls: AtomicUsize::new(0),
+      })
+    }
+
+    fn reset(&self) {
+      self.read_bytes_calls.store(0, Ordering::SeqCst);
+      self.write_calls.store(0, Ordering::SeqCst);
+    }
+  }
+
+  struct CountingEnd {
+    inner: End,
+    counters: Arc<IoCounters>,
+  }
+
+  impl AsyncRead for CountingEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+      if let Poll::Ready(Ok(n)) = poll
+        && n > 0
+      {
+        self
+          .counters
+          .read_bytes_calls
+          .fetch_add(1, Ordering::SeqCst);
+      }
+      poll
+    }
+  }
+
+  impl AsyncWrite for CountingEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+      if let Poll::Ready(Ok(n)) = poll
+        && n > 0
+      {
+        self.counters.write_calls.fetch_add(1, Ordering::SeqCst);
+      }
+      poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  struct FlagWaker(AtomicBool);
+
+  impl FlagWaker {
+    fn new() -> (Waker, Arc<Self>) {
+      let flag = Arc::new(Self(AtomicBool::new(false)));
+      (Waker::from(Arc::clone(&flag)), flag)
+    }
+
+    fn take(&self) -> bool {
+      self.0.swap(false, Ordering::SeqCst)
+    }
+  }
+
+  impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn the_counts() {
+    let (c_end, s_end) = link(7, Plan::new());
+    let io_counters = IoCounters::new();
+    let wrapped = CountingEnd {
+      inner: c_end,
+      counters: Arc::clone(&io_counters),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<CountingSharing>::new::<TokioNet>(stream, &Options::client()).expect("handle new");
+
+    let mut server = H2Server::new(s_end);
+    let (owner_waker, owner_woken) = FlagWaker::new();
+    let mut owner_cx = Context::from_waker(&owner_waker);
+
+    let step_server = |srv: &mut H2Server, resp_body: &[u8]| {
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut fut = std::pin::pin!(srv.run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          peer
+            .send_response(sid, 200, &[], resp_body.to_vec(), None)
+            .expect("send_response");
+        }
+        ScriptControl::Continue
+      }));
+      let _ = fut.as_mut().poll(&mut cx);
+    };
+
+    // Complete handshake and one warm-up exchange first.
+    let _ = owner.poll(&mut owner_cx);
+    step_server(&mut server, b"warmup");
+    let _ = owner.poll(&mut owner_cx);
+    step_server(&mut server, b"warmup");
+
+    {
+      let mut warm = handle.send_request(Request::get("http://sim.test/warm").unwrap());
+      let (cw, _) = FlagWaker::new();
+      let mut ccx = Context::from_waker(&cw);
+      assert!(Pin::new(&mut warm).poll(&mut ccx).is_pending());
+      assert!(owner.poll(&mut owner_cx).is_pending());
+      step_server(&mut server, b"warmup");
+      assert!(owner.poll(&mut owner_cx).is_pending());
+      let Poll::Ready(Ok(resp)) = Pin::new(&mut warm).poll(&mut ccx) else {
+        panic!("warm exchange must complete");
+      };
+      assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 1. Single GET and single POST with 400 octets: 6 locks, 3 woken polls, 1 poll_fill, 1 poll_write.
+    let resp_400 = vec![b'r'; 400];
+    for (label, req) in [
+      ("GET", Request::get("http://sim.test/one").unwrap()),
+      (
+        "POST-400",
+        Request::post("http://sim.test/post")
+          .unwrap()
+          .with_body(vec![b'p'; 400]),
+      ),
+    ] {
+      let _ = owner_woken.take();
+      io_counters.reset();
+      LOCK_COUNT.store(0, Ordering::SeqCst);
+
+      let mut fut = handle.send_request(req);
+      let (caller_waker, caller_woken) = FlagWaker::new();
+      let mut caller_cx = Context::from_waker(&caller_waker);
+
+      let mut woken_polls = 0usize;
+
+      // Initial poll pushes into inbox and wakes owner.
+      assert!(Pin::new(&mut fut).poll(&mut caller_cx).is_pending());
+      assert!(owner_woken.take(), "{label}: push must wake owner");
+
+      // Woken poll #1: owner drains inbox, writes head (+ body) in 1 poll_write, parks.
+      woken_polls += 1;
+      assert!(owner.poll(&mut owner_cx).is_pending());
+
+      // Server receives request and sends 400-byte response, waking owner via socket.
+      step_server(&mut server, &resp_400);
+      assert!(owner_woken.take(), "{label}: socket must wake owner");
+
+      // Woken poll #2: owner reads in 1 poll_fill, puts reply (waking caller), parks.
+      woken_polls += 1;
+      assert!(owner.poll(&mut owner_cx).is_pending());
+      assert!(caller_woken.take(), "{label}: reply must wake caller");
+
+      // Woken poll #3: caller polls and takes Ready(Ok(resp)).
+      woken_polls += 1;
+      let Poll::Ready(Ok(resp)) = Pin::new(&mut fut).poll(&mut caller_cx) else {
+        panic!("{label}: expected ready response");
+      };
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(resp.into_body().collect(1024).await.unwrap(), resp_400);
+
+      let locks = LOCK_COUNT.load(Ordering::SeqCst);
+      let reads = io_counters.read_bytes_calls.load(Ordering::SeqCst);
+      let writes = io_counters.write_calls.load(Ordering::SeqCst);
+      assert_eq!(locks, 6, "{label}: expected 6 locks, got {locks}");
+      assert_eq!(
+        woken_polls, 3,
+        "{label}: expected 3 woken polls, got {woken_polls}"
+      );
+      assert_eq!(
+        reads, 1,
+        "{label}: expected 1 poll_fill with octets, got {reads}"
+      );
+      assert_eq!(writes, 1, "{label}: expected 1 poll_write, got {writes}");
+    }
+
+    // 2. 16 requests pushed before the owner is polled: at most 4 locks each, 1 poll_write.
+    let _ = owner_woken.take();
+    io_counters.reset();
+    LOCK_COUNT.store(0, Ordering::SeqCst);
+
+    let mut futs = Vec::with_capacity(16);
+    let mut wakers = Vec::with_capacity(16);
+    for i in 0..16usize {
+      let mut fut = handle.send_request(Request::get(&format!("http://sim.test/b/{i}")).unwrap());
+      let (w, f) = FlagWaker::new();
+      let mut cx = Context::from_waker(&w);
+      assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+      futs.push(fut);
+      wakers.push((w, f));
+    }
+
+    // Owner takes all 16 in one batch and writes all 16 in ONE poll_write.
+    assert!(owner.poll(&mut owner_cx).is_pending());
+    assert_eq!(
+      io_counters.write_calls.load(Ordering::SeqCst),
+      1,
+      "all 16 requests must leave in one poll_write"
+    );
+
+    step_server(&mut server, b"ok");
+    assert!(owner.poll(&mut owner_cx).is_pending());
+
+    for (fut, (w, _)) in futs.iter_mut().zip(wakers.iter()) {
+      let mut cx = Context::from_waker(w);
+      let Poll::Ready(Ok(resp)) = Pin::new(fut).poll(&mut cx) else {
+        panic!("batched request must be ready");
+      };
+      assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let total_locks = LOCK_COUNT.load(Ordering::SeqCst);
+    assert!(
+      total_locks <= 16 * 4,
+      "16 batched requests used {total_locks} locks (> 64 = 4 each)"
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn the_last_handle_goes() {
+    // 1. With an answer still under way: it arrives even past `drain`, then GOAWAY, then end.
+    {
+      let (c_end, s_end) = link(21, Plan::new());
+      let opts = Options::client()
+        .with_timeouts(Timeouts::client().with_drain(Some(Duration::from_millis(200))));
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (handle, mut owner) =
+        Handle::<fulmar_proto::mux::Threads>::new::<TokioNet>(stream, &opts).expect("new");
+
+      let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+      let (seen_req_tx, seen_req_rx) = tokio::sync::oneshot::channel::<()>();
+
+      let server_task = tokio::spawn(async move {
+        let mut server = H2Server::new(s_end);
+        let mut req_sid = None;
+        let mut notified = Some(seen_req_tx);
+        let mut answer_rx = Some(answer_rx);
+
+        loop {
+          tokio::select! {
+            events = server.next_events() => {
+              let mut eof = false;
+              for ev in events {
+                if let PeerEvent::StreamEnded(sid) = ev {
+                  req_sid = Some(sid);
+                  if let Some(tx) = notified.take() {
+                    let _ = tx.send(());
+                  }
+                } else if matches!(ev, PeerEvent::Eof) {
+                  eof = true;
+                }
+              }
+              if eof {
+                break;
+              }
+            }
+            Ok(()) = async {
+              match answer_rx.as_mut() {
+                Some(rx) => rx.await,
+                None => std::future::pending().await,
+              }
+            } => {
+              answer_rx = None;
+              let sid = req_sid.expect("stream arrived");
+              server.send_response(sid, 200, &[], b"arrived".to_vec(), None).unwrap();
+              let _ = server.flush().await;
+            }
+          }
+        }
+        server.into_report()
+      });
+
+      let driver_task =
+        tokio::spawn(async move { std::future::poll_fn(|cx| owner.poll(cx)).await });
+
+      let req_fut = handle.send_request(Request::get("http://sim.test/slow").unwrap());
+      let req_task = tokio::spawn(req_fut);
+      seen_req_rx.await.expect("server saw request");
+
+      // Drop the LAST handle while the request is still in flight.
+      drop(handle);
+
+      // Advance well past `drain` (200 ms): `drain` must NOT have started while a port is open.
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      assert!(
+        !req_task.is_finished(),
+        "request must still wait for answer"
+      );
+
+      // Now let the server answer.
+      let _ = answer_tx.send(());
+      let resp = req_task.await.unwrap().expect("answer must arrive");
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(resp.into_body().collect(64).await.unwrap(), b"arrived");
+
+      let drv_res = driver_task.await.unwrap();
+      assert!(drv_res.is_ok(), "driver must end cleanly: {drv_res:?}");
+
+      let report = server_task.await.unwrap();
+      assert!(
+        report
+          .goaways
+          .iter()
+          .any(|&(_, code)| code == H2Error::NoError),
+        "client must send GOAWAY(NO_ERROR) after last answer arrives"
+      );
+    }
+
+    // 2. Without any open request: ends immediately with GOAWAY.
+    {
+      let (c_end, s_end) = link(22, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, driver) =
+        ClientConnection::new::<TokioNet>(stream, &Options::client()).expect("new");
+
+      let server_task = tokio::spawn(async move {
+        let mut server = H2Server::new(s_end);
+        server.run_script(|_, _| ScriptControl::Continue).await;
+        server.into_report()
+      });
+      let driver_task = tokio::spawn(driver);
+
+      tokio::task::yield_now().await;
+      drop(conn);
+
+      let drv_res = driver_task.await.unwrap();
+      assert!(
+        drv_res.is_ok(),
+        "idle last-handle drop ends Ok: {drv_res:?}"
+      );
+      let report = server_task.await.unwrap();
+      assert!(
+        report
+          .goaways
+          .iter()
+          .any(|&(_, code)| code == H2Error::NoError)
+      );
+    }
+  }
+
+  /// Wrapper around `End` that can panic or run a hook when armed or on the N-th `poll_write`.
+  struct HookEnd {
+    inner: End,
+    writes: Arc<AtomicUsize>,
+    armed: Arc<AtomicBool>,
+    hook: Option<Box<dyn FnOnce() + Send>>,
+    panic_on_armed: bool,
+  }
+
+  impl HookEnd {
+    fn new(inner: End, writes: Arc<AtomicUsize>, armed: Arc<AtomicBool>) -> Self {
+      Self {
+        inner,
+        writes,
+        armed,
+        hook: None,
+        panic_on_armed: false,
+      }
+    }
+  }
+
+  impl AsyncRead for HookEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for HookEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+      if self.armed.load(Ordering::SeqCst) {
+        if let Some(hook) = self.hook.take() {
+          hook();
+        }
+        if self.panic_on_armed {
+          panic!("simulated stream panic on poll_write #{n}");
+        }
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  async fn spawn_100(
+    conn: &ClientConnection,
+    tag: &'static str,
+  ) -> Vec<tokio::task::JoinHandle<Result<fulmar_proto::Response, fulmar_proto::SendError>>> {
+    let mut handles = Vec::with_capacity(100);
+    for i in 0..100usize {
+      let c = conn.clone();
+      handles.push(tokio::spawn(async move {
+        let req = Request::get(&format!("http://sim.test/{tag}/{i}")).unwrap();
+        tokio::time::timeout(Duration::from_secs(3600), c.send_request(req))
+          .await
+          .expect("caller must not hang")
+      }));
+    }
+    // Yield so every spawned task performs its first poll and pushes into the inbox.
+    for _ in 0..8 {
+      tokio::task::yield_now().await;
+    }
+    handles
+  }
+
+  struct PendingSource(Arc<AtomicBool>);
+
+  impl BodySource for PendingSource {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      Poll::Pending
+    }
+
+    fn abandon(self: Box<Self>) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  type BoxedReqFut = Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send>>;
+  type BoxedDataFut = Pin<Box<dyn Future<Output = Option<Result<Bytes, Error>>> + Send>>;
+  type BoxedCollectFut = Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send>>;
+  type BoxedSendFut = Pin<Box<dyn Future<Output = Result<(), Closed>> + Send>>;
+  type BoxedClosedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+  type CollectSlot = Arc<Mutex<Option<Result<Vec<u8>, Error>>>>;
+
+  struct BodySleepers {
+    data_fut: BoxedDataFut,
+    collect_active_fut: BoxedCollectFut,
+    collect_inbox_resp: Option<Response>,
+    collect_inbox_fut: Option<BoxedCollectFut>,
+    collect_inbox_ready: Option<Result<Vec<u8>, Error>>,
+    ch_send_fut: BoxedSendFut,
+    ch_closed_fut: BoxedClosedFut,
+    ch_send_req_fut: BoxedReqFut,
+    ch_closed_req_fut: BoxedReqFut,
+    src_req_fut: BoxedReqFut,
+    src_abandoned: Arc<AtomicBool>,
+  }
+
+  impl BodySleepers {
+    fn arm_collect_inbox(&mut self, cx: &mut Context<'_>) {
+      if let Some(resp) = self.collect_inbox_resp.take() {
+        let mut fut: BoxedCollectFut = Box::pin(resp.into_body().collect(64 * 1024));
+        assert!(
+          fut.as_mut().poll(cx).is_pending(),
+          "collect_inbox must stay pending until teardown"
+        );
+        self.collect_inbox_fut = Some(fut);
+      }
+    }
+
+    fn take_collect_inbox_resp(&mut self) -> Response {
+      self
+        .collect_inbox_resp
+        .take()
+        .expect("collect_inbox_resp present")
+    }
+
+    fn assert_all_answered(
+      &mut self,
+      cx: &mut Context<'_>,
+      label: &str,
+      check_err: impl Fn(&Error, &str),
+      check_collect_inbox_err: impl Fn(&Error, &str),
+    ) {
+      let Poll::Ready(Some(Err(e))) = self.data_fut.as_mut().poll(cx) else {
+        panic!("{label}: data sleeper must resolve with error");
+      };
+      check_err(&e, "data");
+
+      let Poll::Ready(Err(e)) = self.collect_active_fut.as_mut().poll(cx) else {
+        panic!("{label}: active collect sleeper must resolve with error");
+      };
+      check_err(&e, "collect_active");
+
+      if let Some(res) = self.collect_inbox_ready.take() {
+        let Err(e) = res else {
+          panic!("{label}: inbox collect sleeper must resolve with error");
+        };
+        check_collect_inbox_err(&e, "collect_inbox");
+      } else if let Some(fut) = self.collect_inbox_fut.as_mut() {
+        let Poll::Ready(Err(e)) = fut.as_mut().poll(cx) else {
+          panic!("{label}: inbox collect sleeper must resolve with error");
+        };
+        check_collect_inbox_err(&e, "collect_inbox");
+      }
+
+      let Poll::Ready(Err(Closed)) = self.ch_send_fut.as_mut().poll(cx) else {
+        panic!("{label}: BodySender::send must resolve with Closed");
+      };
+      let Poll::Ready(()) = self.ch_closed_fut.as_mut().poll(cx) else {
+        panic!("{label}: BodySender::closed must resolve");
+      };
+
+      let Poll::Ready(Err(se)) = self.ch_send_req_fut.as_mut().poll(cx) else {
+        panic!("{label}: ch_send request must resolve with error");
+      };
+      check_err(se.error(), "ch_send_req");
+
+      let Poll::Ready(Err(se)) = self.ch_closed_req_fut.as_mut().poll(cx) else {
+        panic!("{label}: ch_closed request must resolve with error");
+      };
+      check_err(se.error(), "ch_closed_req");
+
+      let Poll::Ready(Err(se)) = self.src_req_fut.as_mut().poll(cx) else {
+        panic!("{label}: pending-source request must resolve with error");
+      };
+      check_err(se.error(), "src_req");
+      assert!(
+        self.src_abandoned.load(Ordering::SeqCst),
+        "{label}: pending BodySource must be abandoned"
+      );
+    }
+  }
+
+  fn setup_body_sleepers(
+    make_req: &mut impl FnMut(Request) -> BoxedReqFut,
+    poll_drv: &mut impl FnMut(&mut Context<'_>),
+    server: &mut H2Server,
+    cx: &mut Context<'_>,
+  ) -> BodySleepers {
+    server.set_auto_release(false);
+
+    let step_heads = |srv: &mut H2Server, cx: &mut Context<'_>| {
+      let mut f = std::pin::pin!(srv.run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev
+          && let Some(st) = peer.stream(sid)
+          && st.path().is_some_and(|p| p.starts_with("/sl/"))
+        {
+          peer.send_response_head(sid, 200, &[], false).unwrap();
+        }
+        ScriptControl::Continue
+      }));
+      let _ = f.as_mut().poll(cx);
+    };
+
+    let mut r_data = make_req(Request::get("http://sim.test/sl/data").unwrap());
+    let mut r_col_act = make_req(Request::get("http://sim.test/sl/collect-active").unwrap());
+    let mut r_col_inb = make_req(Request::get("http://sim.test/sl/collect-inbox").unwrap());
+    assert!(r_data.as_mut().poll(cx).is_pending());
+    assert!(r_col_act.as_mut().poll(cx).is_pending());
+    assert!(r_col_inb.as_mut().poll(cx).is_pending());
+
+    for _ in 0..4 {
+      poll_drv(cx);
+      step_heads(server, cx);
+    }
+
+    let Poll::Ready(Ok(resp_data)) = r_data.as_mut().poll(cx) else {
+      panic!("sl/data head must arrive");
+    };
+    let Poll::Ready(Ok(resp_col_act)) = r_col_act.as_mut().poll(cx) else {
+      panic!("sl/collect-active head must arrive");
+    };
+    let Poll::Ready(Ok(resp_col_inb)) = r_col_inb.as_mut().poll(cx) else {
+      panic!("sl/collect-inbox head must arrive");
+    };
+
+    let mut data_fut: BoxedDataFut = Box::pin(async move {
+      let mut b = resp_data.into_body();
+      b.data().await
+    });
+    assert!(data_fut.as_mut().poll(cx).is_pending());
+
+    let mut collect_active_fut: BoxedCollectFut =
+      Box::pin(resp_col_act.into_body().collect(64 * 1024));
+    assert!(collect_active_fut.as_mut().poll(cx).is_pending());
+
+    // Open the quiet channel and pending-source requests first and flush their HEADERS onto the
+    // link before `sl/ch-send` fills the peer stream window and link buffer.
+    let (mut tx_closed, body_closed) = Body::channel(1024);
+    let mut ch_closed_req_fut = make_req(
+      Request::post("http://sim.test/sl/ch-closed")
+        .unwrap()
+        .with_body(body_closed),
+    );
+    assert!(ch_closed_req_fut.as_mut().poll(cx).is_pending());
+
+    let src_abandoned = Arc::new(AtomicBool::new(false));
+    let mut src_req_fut = make_req(Request::post("http://sim.test/sl/src").unwrap().with_body(
+      Body::from_source(Box::new(PendingSource(Arc::clone(&src_abandoned)))),
+    ));
+    assert!(src_req_fut.as_mut().poll(cx).is_pending());
+
+    for _ in 0..2 {
+      poll_drv(cx);
+      step_heads(server, cx);
+    }
+
+    // Channel whose sender blocks on `send` because the engine holds > 32 KiB behind the
+    // un-released 65,535-byte peer stream window and the channel buffer (`most = 1`) is full.
+    let (mut tx_send, body_send) = Body::channel(1);
+    {
+      let mut fill1 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'x'; 128 * 1024])));
+      assert!(matches!(fill1.as_mut().poll(cx), Poll::Ready(Ok(()))));
+    }
+    let mut ch_send_req_fut = make_req(
+      Request::post("http://sim.test/sl/ch-send")
+        .unwrap()
+        .with_body(body_send),
+    );
+    assert!(ch_send_req_fut.as_mut().poll(cx).is_pending());
+
+    for _ in 0..4 {
+      poll_drv(cx);
+      step_heads(server, cx);
+    }
+
+    // Channel is now empty while `engine` holds > 62 KiB -> `wants == false`. Fill channel once
+    // (`bytes = 16 >= 1`), then the second `send` must park.
+    {
+      let mut fill2 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'a'; 16])));
+      assert!(matches!(fill2.as_mut().poll(cx), Poll::Ready(Ok(()))));
+    }
+    let mut ch_send_fut: BoxedSendFut =
+      Box::pin(async move { tx_send.send(Bytes::from(vec![b'b'; 16])).await });
+    assert!(
+      ch_send_fut.as_mut().poll(cx).is_pending(),
+      "ch_send_fut must park on full channel"
+    );
+
+    let mut ch_closed_fut: BoxedClosedFut = Box::pin(async move { tx_closed.closed().await });
+    assert!(ch_closed_fut.as_mut().poll(cx).is_pending());
+
+    BodySleepers {
+      data_fut,
+      collect_active_fut,
+      collect_inbox_resp: Some(resp_col_inb),
+      collect_inbox_fut: None,
+      collect_inbox_ready: None,
+      ch_send_fut,
+      ch_closed_fut,
+      ch_send_req_fut,
+      ch_closed_req_fut,
+      src_req_fut,
+      src_abandoned,
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn everybody_is_answered() {
+    fn opts_big_queue() -> Options {
+      Options::client()
+        .with_max_concurrent_streams(106)
+        .with_max_queued(400)
+    }
+    fn srv_limits() -> CoreLimits {
+      CoreLimits::for_server().with_max_concurrent_streams(106)
+    }
+
+    // Row 1: drop before its first poll — 100 in inbox + channel + pending source.
+    {
+      let (c_end, _s_end) = link(101, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+      let inbox_tasks = spawn_100(&conn, "r1-inbox").await;
+
+      let mut cx = Context::from_waker(Waker::noop());
+      let (mut tx, ch_body) = Body::channel(1024);
+      let mut ch_closed: BoxedClosedFut = Box::pin(async move { tx.closed().await });
+      assert!(ch_closed.as_mut().poll(&mut cx).is_pending());
+      let mut ch_req = std::pin::pin!(send_owned(
+        conn.clone(),
+        Request::post("http://sim.test/r1-ch")
+          .unwrap()
+          .with_body(ch_body),
+      ));
+      assert!(ch_req.as_mut().poll(&mut cx).is_pending());
+
+      let abandoned = Arc::new(AtomicBool::new(false));
+      let mut src_req = std::pin::pin!(send_owned(
+        conn.clone(),
+        Request::post("http://sim.test/r1-src")
+          .unwrap()
+          .with_body(Body::from_source(Box::new(PendingSource(Arc::clone(
+            &abandoned,
+          ))))),
+      ));
+      assert!(src_req.as_mut().poll(&mut cx).is_pending());
+
+      drop(driver);
+      for h in inbox_tasks {
+        let (err, req) = h.await.unwrap().expect_err("must fail").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      let Poll::Ready(Err(ch_se)) = ch_req.as_mut().poll(&mut cx) else {
+        panic!("r1 channel must fail");
+      };
+      let (ch_err, ch_back) = ch_se.into_parts();
+      assert_eq!(ch_err.kind(), ErrorKind::Closed);
+      assert_eq!(ch_err.retry_class(), RetryClass::Unprocessed);
+      drop(ch_back.expect("channel request returned before any chunk taken"));
+      assert!(matches!(ch_closed.as_mut().poll(&mut cx), Poll::Ready(())));
+
+      let Poll::Ready(Err(src_se)) = src_req.as_mut().poll(&mut cx) else {
+        panic!("r1 pending source must fail");
+      };
+      assert_eq!(src_se.error().kind(), ErrorKind::Closed);
+      assert_eq!(src_se.error().retry_class(), RetryClass::Unprocessed);
+      assert!(abandoned.load(Ordering::SeqCst));
+    }
+
+    // Row 2a & 2b: drop in the middle, and drop on a plain thread.
+    for on_plain_thread in [false, true] {
+      let (c_end, s_end) = link(102, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, mut driver) =
+        ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+      let mut server = H2Server::with_limits(s_end, srv_limits());
+
+      let mut cx = Context::from_waker(Waker::noop());
+      // Handshake
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+
+      let mut sleepers = setup_body_sleepers(
+        &mut |req| Box::pin(send_owned(conn.clone(), req)),
+        &mut |cx| {
+          let _ = Pin::new(&mut driver).poll(cx);
+        },
+        &mut server,
+        &mut cx,
+      );
+
+      // 100 open + 100 in engine queue
+      let open_tasks = spawn_100(&conn, "r2-open").await;
+      let queued_tasks = spawn_100(&conn, "r2-queued").await;
+      // Poll driver to move first 100 onto wire and next 100 into engine queue.
+      for _ in 0..4 {
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      // 100 requests + 1 Collect sitting in inbox (driver NOT polled after this!)
+      let inbox_tasks = spawn_100(&conn, "r2-inbox").await;
+      sleepers.arm_collect_inbox(&mut cx);
+
+      if on_plain_thread {
+        std::thread::spawn(move || drop(driver)).join().unwrap();
+      } else {
+        drop(driver);
+      }
+
+      for h in inbox_tasks {
+        let (err, req) = h.await.unwrap().expect_err("inbox").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in queued_tasks {
+        let (err, req) = h.await.unwrap().expect_err("queued").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in open_tasks {
+        let (err, req) = h.await.unwrap().expect_err("open").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        if err.retry_class() == RetryClass::Unprocessed {
+          assert!(req.is_some());
+        }
+      }
+      sleepers.assert_all_answered(
+        &mut cx,
+        if on_plain_thread { "r2b" } else { "r2a" },
+        |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
+        |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
+      );
+    }
+
+    // Row 2c: drop after its runtime has gone (plain-thread check within 10 s real time).
+    std::thread::spawn(|| {
+      let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+      let (driver, mut open_futs, mut queued_futs, mut inbox_futs, mut sleepers, _conn) = rt
+        .block_on(async {
+          let (c_end, s_end) = link(103, Plan::new());
+          let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+          let (conn, mut driver) =
+            ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+          let mut server = H2Server::with_limits(s_end, srv_limits());
+          let mut cx = Context::from_waker(Waker::noop());
+          let _ = Pin::new(&mut driver).poll(&mut cx);
+          {
+            let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+            let _ = f.as_mut().poll(&mut cx);
+          }
+          let _ = Pin::new(&mut driver).poll(&mut cx);
+
+          let mut sleepers = setup_body_sleepers(
+            &mut |req| Box::pin(send_owned(conn.clone(), req)),
+            &mut |cx| {
+              let _ = Pin::new(&mut driver).poll(cx);
+            },
+            &mut server,
+            &mut cx,
+          );
+
+          let make_100 = |c: &ClientConnection, tag: &str, cx: &mut Context<'_>| {
+            let mut v = Vec::with_capacity(100);
+            for i in 0..100usize {
+              let req = Request::get(&format!("http://sim.test/{tag}/{i}")).unwrap();
+              let mut fut = Box::pin(send_owned(c.clone(), req));
+              let _ = fut.as_mut().poll(cx);
+              v.push(fut);
+            }
+            v
+          };
+          let open_futs = make_100(&conn, "r2c-open", &mut cx);
+          let queued_futs = make_100(&conn, "r2c-queued", &mut cx);
+          for _ in 0..4 {
+            let _ = Pin::new(&mut driver).poll(&mut cx);
+            let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+            let _ = f.as_mut().poll(&mut cx);
+          }
+          let inbox_futs = make_100(&conn, "r2c-inbox", &mut cx);
+          sleepers.arm_collect_inbox(&mut cx);
+          (driver, open_futs, queued_futs, inbox_futs, sleepers, conn)
+        });
+      // Destroy the runtime completely BEFORE dropping `driver`.
+      drop(rt);
+      let start = std::time::Instant::now();
+      drop(driver);
+      assert!(start.elapsed() < Duration::from_secs(10));
+
+      let mut cx = Context::from_waker(Waker::noop());
+      for f in &mut inbox_futs {
+        let Poll::Ready(Err(se)) = f.as_mut().poll(&mut cx) else {
+          panic!("inbox future must resolve after drop");
+        };
+        let (err, req) = se.into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for f in &mut queued_futs {
+        let Poll::Ready(Err(se)) = f.as_mut().poll(&mut cx) else {
+          panic!("queued future must resolve after drop");
+        };
+        let (err, req) = se.into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for f in &mut open_futs {
+        let Poll::Ready(Err(se)) = f.as_mut().poll(&mut cx) else {
+          panic!("open future must resolve after drop");
+        };
+        assert_eq!(se.error().kind(), ErrorKind::Closed);
+      }
+      sleepers.assert_all_answered(
+        &mut cx,
+        "r2c",
+        |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
+        |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
+      );
+    })
+    .join()
+    .unwrap();
+
+    // Row 3: peer close, peer reset, and GOAWAY followed by peer close.
+    for mode in ["close", "reset", "goaway_close"] {
+      let (c_end, s_end) = link(104, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (conn, mut driver) =
+        ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+      let mut server = H2Server::with_limits(s_end, srv_limits());
+      let mut cx = Context::from_waker(Waker::noop());
+
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+
+      let mut sleepers = setup_body_sleepers(
+        &mut |req| Box::pin(send_owned(conn.clone(), req)),
+        &mut |cx| {
+          let _ = Pin::new(&mut driver).poll(cx);
+        },
+        &mut server,
+        &mut cx,
+      );
+
+      let open_tasks = spawn_100(&conn, "r3-open").await;
+      let queued_tasks = spawn_100(&conn, "r3-queued").await;
+      if mode == "reset" {
+        // Stop reading on server before polling client writes so unread bytes stay in flight,
+        // causing `drop(server)` to trigger a TCP reset (`ConnectionReset`).
+        server.set_stop_reading(true);
+      }
+      for _ in 0..4 {
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        if mode != "reset" {
+          let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+          let _ = f.as_mut().poll(&mut cx);
+        }
+      }
+
+      sleepers.arm_collect_inbox(&mut cx);
+
+      match mode {
+        "close" => {
+          let _ = server.close().await;
+          drop(server);
+        }
+        "reset" => {
+          drop(server);
+        }
+        "goaway_close" => {
+          let _ = server.send_goaway(H2Error::NoError, &[]);
+          let _ = server.close().await;
+          drop(server);
+        }
+        _ => {}
+      }
+
+      // Drive driver to completion, then verify inbox push fails Closed + Unprocessed.
+      let _ = std::future::poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+      let inbox_tasks = spawn_100(&conn, "r3-inbox").await;
+
+      for h in inbox_tasks {
+        let (err, req) = h.await.unwrap().expect_err("r3 inbox").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in queued_tasks {
+        let (err, req) = h.await.unwrap().expect_err("r3 queued").into_parts();
+        assert!(matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io));
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in open_tasks {
+        let (err, req) = h.await.unwrap().expect_err("r3 open").into_parts();
+        assert!(matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io));
+        if err.retry_class() == RetryClass::Unprocessed {
+          assert!(req.is_some());
+        }
+      }
+      sleepers.assert_all_answered(
+        &mut cx,
+        mode,
+        |e, _| assert!(matches!(e.kind(), ErrorKind::Closed | ErrorKind::Io)),
+        |e, _| assert!(matches!(e.kind(), ErrorKind::Closed | ErrorKind::Io)),
+      );
+    }
+
+    // Row 4: `shutdown` with a `drain` that runs out.
+    {
+      let (c_end, s_end) = link(106, Plan::new());
+      let opts = opts_big_queue()
+        .with_timeouts(Timeouts::client().with_drain(Some(Duration::from_millis(200))));
+      let writes = Arc::new(AtomicUsize::new(0));
+      let armed = Arc::new(AtomicBool::new(false));
+      let late_inbox: Arc<Mutex<Vec<BoxedReqFut>>> = Arc::new(Mutex::new(Vec::new()));
+      let late_inbox_hook = Arc::clone(&late_inbox);
+      let late_collect_resp: Arc<Mutex<Option<Response>>> = Arc::new(Mutex::new(None));
+      let late_collect_resp_hook = Arc::clone(&late_collect_resp);
+      let late_collect_fut: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
+      let late_collect_fut_hook = Arc::clone(&late_collect_fut);
+      let late_collect_ready: CollectSlot = Arc::new(Mutex::new(None));
+      let late_collect_ready_hook = Arc::clone(&late_collect_ready);
+      let conn_slot: Arc<Mutex<Option<ClientConnection>>> = Arc::new(Mutex::new(None));
+      let conn_slot_hook = Arc::clone(&conn_slot);
+
+      let mut hook_end = HookEnd::new(c_end, Arc::clone(&writes), Arc::clone(&armed));
+      hook_end.hook = Some(Box::new(move || {
+        let c = conn_slot_hook.lock().unwrap().clone().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut list = late_inbox_hook.lock().unwrap();
+        for i in 0..100usize {
+          let req = Request::get(&format!("http://sim.test/r4-inbox/{i}")).unwrap();
+          let mut fut: BoxedReqFut = Box::pin(send_owned(c.clone(), req));
+          let _ = fut.as_mut().poll(&mut cx);
+          list.push(fut);
+        }
+        if let Some(resp) = late_collect_resp_hook.lock().unwrap().take() {
+          let mut fut: BoxedCollectFut = Box::pin(resp.into_body().collect(64 * 1024));
+          match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => *late_collect_ready_hook.lock().unwrap() = Some(res),
+            Poll::Pending => *late_collect_fut_hook.lock().unwrap() = Some(fut),
+          }
+        }
+      }));
+
+      let stream = NetStream::<TokioTcp>::boxed(hook_end, ConnectInfo::new(None));
+      let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+      *conn_slot.lock().unwrap() = Some(conn.clone());
+
+      let mut server = H2Server::with_limits(s_end, srv_limits());
+      let mut cx = Context::from_waker(Waker::noop());
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+
+      let mut sleepers = setup_body_sleepers(
+        &mut |req| Box::pin(send_owned(conn.clone(), req)),
+        &mut |cx| {
+          let _ = Pin::new(&mut driver).poll(cx);
+        },
+        &mut server,
+        &mut cx,
+      );
+      *late_collect_resp.lock().unwrap() = Some(sleepers.take_collect_inbox_resp());
+
+      let open_tasks = spawn_100(&conn, "r4-open").await;
+      let queued_tasks = spawn_100(&conn, "r4-queued").await;
+      for _ in 0..4 {
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+
+      conn.shutdown();
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+
+      // Queued 100 fail with ShutDown, Unprocessed, with request.
+      for h in queued_tasks {
+        let (err, req) = h.await.unwrap().expect_err("r4 queued").into_parts();
+        assert_eq!(err.kind(), ErrorKind::ShutDown);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+
+      // Arm hook so step 6 (writing RST_STREAM on drain expiry) pushes 100 + Collect into inbox
+      // right before step 7 finish().
+      armed.store(true, Ordering::SeqCst);
+      tokio::time::advance(Duration::from_millis(250)).await;
+      let res = std::future::poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+      assert!(res.is_ok(), "shutdown + drain expiry returns Ok: {res:?}");
+
+      let mut inbox_futs = std::mem::take(&mut *late_inbox.lock().unwrap());
+      assert_eq!(inbox_futs.len(), 100);
+      for f in &mut inbox_futs {
+        let Poll::Ready(Err(se)) = f.as_mut().poll(&mut cx) else {
+          panic!("r4 inbox must be answered");
+        };
+        let (err, req) = se.into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in open_tasks {
+        let (err, _) = h.await.unwrap().expect_err("r4 open").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Drain));
+        assert_eq!(err.retry_class(), RetryClass::Unknown);
+      }
+      sleepers.collect_inbox_fut = late_collect_fut.lock().unwrap().take();
+      sleepers.collect_inbox_ready = late_collect_ready.lock().unwrap().take();
+      assert!(sleepers.collect_inbox_fut.is_some() || sleepers.collect_inbox_ready.is_some());
+      sleepers.assert_all_answered(
+        &mut cx,
+        "r4",
+        |e, _| assert_eq!(e.kind(), ErrorKind::Timeout(Phase::Drain)),
+        |e, _| {
+          assert!(matches!(
+            e.kind(),
+            ErrorKind::Timeout(Phase::Drain) | ErrorKind::Closed
+          ))
+        },
+      );
+    }
+
+    // Row 5: stream panics in `poll_write` -> inbox: Closed/Unprocessed, engine queue & open &
+    // bodies: Internal/Unknown.
+    {
+      let (c_end, s_end) = link(107, Plan::new());
+      let writes = Arc::new(AtomicUsize::new(0));
+      let armed = Arc::new(AtomicBool::new(false));
+      let inbox_holder: Arc<Mutex<Vec<BoxedReqFut>>> = Arc::new(Mutex::new(Vec::new()));
+      let inbox_holder_hook = Arc::clone(&inbox_holder);
+      let late_collect_resp: Arc<Mutex<Option<Response>>> = Arc::new(Mutex::new(None));
+      let late_collect_resp_hook = Arc::clone(&late_collect_resp);
+      let late_collect_fut: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
+      let late_collect_fut_hook = Arc::clone(&late_collect_fut);
+      let late_collect_ready: CollectSlot = Arc::new(Mutex::new(None));
+      let late_collect_ready_hook = Arc::clone(&late_collect_ready);
+      let conn_for_hook: Arc<Mutex<Option<ClientConnection>>> = Arc::new(Mutex::new(None));
+      let conn_for_hook2 = Arc::clone(&conn_for_hook);
+
+      let mut hook_end = HookEnd::new(c_end, Arc::clone(&writes), Arc::clone(&armed));
+      hook_end.panic_on_armed = true;
+      hook_end.hook = Some(Box::new(move || {
+        let c = conn_for_hook2.lock().unwrap().clone().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut list = inbox_holder_hook.lock().unwrap();
+        for i in 0..100usize {
+          let req = Request::get(&format!("http://sim.test/r5-inbox/{i}")).unwrap();
+          let mut fut: BoxedReqFut = Box::pin(send_owned(c.clone(), req));
+          let _ = fut.as_mut().poll(&mut cx);
+          list.push(fut);
+        }
+        if let Some(resp) = late_collect_resp_hook.lock().unwrap().take() {
+          let mut fut: BoxedCollectFut = Box::pin(resp.into_body().collect(64 * 1024));
+          match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => *late_collect_ready_hook.lock().unwrap() = Some(res),
+            Poll::Pending => *late_collect_fut_hook.lock().unwrap() = Some(fut),
+          }
+        }
+      }));
+
+      let stream = NetStream::<TokioTcp>::boxed(hook_end, ConnectInfo::new(None));
+      let (conn, mut driver) =
+        ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+      *conn_for_hook.lock().unwrap() = Some(conn.clone());
+
+      let mut server = H2Server::with_limits(s_end, srv_limits());
+      let mut cx = Context::from_waker(Waker::noop());
+
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+
+      let mut sleepers = setup_body_sleepers(
+        &mut |req| Box::pin(send_owned(conn.clone(), req)),
+        &mut |cx| {
+          let _ = Pin::new(&mut driver).poll(cx);
+        },
+        &mut server,
+        &mut cx,
+      );
+      *late_collect_resp.lock().unwrap() = Some(sleepers.take_collect_inbox_resp());
+
+      let open_tasks = spawn_100(&conn, "r5-open").await;
+      let queued_tasks = spawn_100(&conn, "r5-queued").await;
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      let writes_before = writes.load(Ordering::SeqCst);
+      assert!(writes_before >= 2);
+
+      // Arm panic for the next poll_write (answering peer PING).
+      armed.store(true, Ordering::SeqCst);
+      let _ = server.send_ping([1, 2, 3, 4, 5, 6, 7, 8]);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut d = driver;
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = Pin::new(&mut d).poll(&mut cx);
+      }));
+      assert!(panicked.is_err(), "armed poll_write must panic");
+      assert_eq!(writes.load(Ordering::SeqCst), writes_before + 1);
+
+      let mut inbox_futs = std::mem::take(&mut *inbox_holder.lock().unwrap());
+      assert_eq!(inbox_futs.len(), 100);
+      for f in &mut inbox_futs {
+        let Poll::Ready(Err(se)) = f.as_mut().poll(&mut cx) else {
+          panic!("r5 inbox must be answered");
+        };
+        let (err, req) = se.into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      for h in queued_tasks {
+        let (err, _) = h.await.unwrap().expect_err("r5 queued").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(err.retry_class(), RetryClass::Unknown);
+      }
+      for h in open_tasks {
+        let (err, _) = h.await.unwrap().expect_err("r5 open").into_parts();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(err.retry_class(), RetryClass::Unknown);
+      }
+      sleepers.collect_inbox_fut = late_collect_fut.lock().unwrap().take();
+      sleepers.collect_inbox_ready = late_collect_ready.lock().unwrap().take();
+      assert!(sleepers.collect_inbox_fut.is_some());
+      sleepers.assert_all_answered(
+        &mut cx,
+        "r5",
+        |e, _| {
+          assert_eq!(e.kind(), ErrorKind::Internal);
+          assert_eq!(e.retry_class(), RetryClass::Unknown);
+        },
+        |e, _| {
+          assert_eq!(e.kind(), ErrorKind::Internal);
+          assert_eq!(e.retry_class(), RetryClass::Unknown);
+        },
+      );
+    }
+
+    // Row 6: panic in command processing via `panic_after` -> remaining commands (including a
+    // `Collect` sitting in `owner.commands`) and all open sleepers are answered.
+    {
+      let (c_end, s_end) = link(108, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (handle, mut owner) =
+        Handle::<Threads>::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+      let mut server = H2Server::with_limits(s_end, srv_limits());
+      let mut cx = Context::from_waker(Waker::noop());
+
+      let _ = owner.poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = owner.poll(&mut cx);
+
+      let mut sleepers = setup_body_sleepers(
+        &mut |req| Box::pin(handle.send_request(req)),
+        &mut |cx| {
+          let _ = owner.poll(cx);
+        },
+        &mut server,
+        &mut cx,
+      );
+
+      owner.panic_after = Some(100);
+
+      let mut carried = Vec::with_capacity(100);
+      let mut left_in_commands = Vec::with_capacity(100);
+      for i in 0..100usize {
+        let mut f =
+          handle.send_request(Request::get(&format!("http://sim.test/r6-a/{i}")).unwrap());
+        let _ = Pin::new(&mut f).poll(&mut cx);
+        carried.push(f);
+      }
+      // Put `Command::Collect` into the inbox behind the 100th command so it sits in
+      // `owner.commands` when `panic_after` triggers.
+      sleepers.arm_collect_inbox(&mut cx);
+      for i in 0..100usize {
+        let mut f =
+          handle.send_request(Request::get(&format!("http://sim.test/r6-b/{i}")).unwrap());
+        let _ = Pin::new(&mut f).poll(&mut cx);
+        left_in_commands.push(f);
+      }
+
+      let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut o = owner;
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = o.poll(&mut cx);
+      }));
+      assert!(panicked.is_err(), "panic_after must trigger");
+
+      for f in &mut carried {
+        let Poll::Ready(Err(se)) = Pin::new(f).poll(&mut cx) else {
+          panic!("r6 carried must be answered");
+        };
+        assert_eq!(se.error().kind(), ErrorKind::Internal);
+        assert_eq!(se.error().retry_class(), RetryClass::Unknown);
+      }
+      for f in &mut left_in_commands {
+        let Poll::Ready(Err(se)) = Pin::new(f).poll(&mut cx) else {
+          panic!("r6 commands must be answered");
+        };
+        let (err, req) = se.into_parts();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(req.is_some());
+      }
+      sleepers.assert_all_answered(
+        &mut cx,
+        "r6",
+        |e, _| {
+          assert_eq!(e.kind(), ErrorKind::Internal);
+          assert_eq!(e.retry_class(), RetryClass::Unknown);
+        },
+        |e, _| {
+          assert_eq!(e.kind(), ErrorKind::Internal);
+          assert_eq!(e.retry_class(), RetryClass::Unknown);
+        },
+      );
+    }
+  }
+
+  // --- GateSharing for deterministic `InboundCell::push` refusal testing ---
+
+  static GATE_REFUSE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+  struct GateLock<const TAG: usize, T>(Mutex<T>);
+
+  impl<const TAG: usize, T> Lock<T> for GateLock<TAG, T> {
+    fn new(value: T) -> Self {
+      Self(Mutex::new(value))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+      f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+      let prev =
+        GATE_REFUSE[TAG].try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+      if prev.is_ok() {
+        return None;
+      }
+      match self.0.try_lock() {
+        Ok(mut guard) => Some(f(&mut guard)),
+        Err(TryLockError::Poisoned(err)) => Some(f(&mut err.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
+      }
+    }
+  }
+
+  enum GateSharing<const TAG: usize> {}
+
+  impl<const TAG: usize> Sharing for GateSharing<TAG> {
+    type Ref<T: 'static> = Arc<T>;
+    type Lock<T: 'static> = GateLock<TAG, T>;
+    type Flag = AtomicBool;
+  }
+
+  struct EofHookEnd {
+    inner: End,
+    on_eof: Option<Box<dyn FnOnce() + Send>>,
+  }
+
+  impl AsyncRead for EofHookEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+      if matches!(poll, Poll::Ready(Ok(0)))
+        && let Some(hook) = self.on_eof.take()
+      {
+        hook();
+      }
+      poll
+    }
+  }
+
+  impl AsyncWrite for EofHookEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  fn unit_pattern(seed: usize, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut x = (seed as u64)
+      .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+      .wrapping_add(1);
+    for _ in 0..len {
+      x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+      out.push((x >> 56) as u8);
+    }
+    out
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn the_last_octets_of_a_body_arrive_at_once() {
+    let (c_end, s_end) = link(301, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<GateSharing<0>>::new::<TokioNet>(stream, &Options::client()).expect("new");
+    let mut server = H2Server::new(s_end);
+    let (owner_waker, owner_woken) = FlagWaker::new();
+    let mut owner_cx = Context::from_waker(&owner_waker);
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    let step = |srv: &mut H2Server, cx: &mut Context<'_>| {
+      let mut f = std::pin::pin!(srv.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(cx);
+    };
+
+    // Handshake.
+    let _ = owner.poll(&mut owner_cx);
+    step(&mut server, &mut noop_cx);
+    let _ = owner.poll(&mut owner_cx);
+    step(&mut server, &mut noop_cx);
+
+    for (refusals, path, sid_raw, tail) in [
+      (1usize, "/one-refuse", 1u32, b"final-octets-1".as_slice()),
+      (4usize, "/four-refuse", 3u32, b"final-octets-4".as_slice()),
+    ] {
+      GATE_REFUSE[0].store(0, Ordering::SeqCst);
+      let mut req = handle.send_request(Request::get(&format!("http://sim.test{path}")).unwrap());
+      assert!(Pin::new(&mut req).poll(&mut noop_cx).is_pending());
+      let _ = owner.poll(&mut owner_cx);
+      let sid = h2_proto::StreamId::new(sid_raw).unwrap();
+      {
+        let mut f = std::pin::pin!(server.run_script(|peer, ev| {
+          if let PeerEvent::StreamEnded(s) = ev {
+            peer.send_response_head(s, 200, &[], false).unwrap();
+            peer.push_data(s, b"first-part".to_vec(), false);
+          }
+          ScriptControl::Continue
+        }));
+        let _ = f.as_mut().poll(&mut noop_cx);
+      }
+      let _ = owner.poll(&mut owner_cx);
+      let Poll::Ready(Ok(resp)) = Pin::new(&mut req).poll(&mut noop_cx) else {
+        panic!("{path}: response head must arrive");
+      };
+      let mut body = resp.into_body();
+      let first = body.data().await.expect("first chunk").expect("ok");
+      assert_eq!(&first[..], b"first-part");
+
+      // Reader now parks waiting for the final DATA, and server sends it with END_STREAM.
+      server.push_data(sid, tail.to_vec(), true);
+      step(&mut server, &mut noop_cx);
+
+      // Simulate the reader holding the cell lock when the last DATA arrives.
+      GATE_REFUSE[0].store(refusals, Ordering::SeqCst);
+      let _ = owner_woken.take();
+      let t0 = tokio::time::Instant::now();
+
+      assert!(owner.poll(&mut owner_cx).is_pending());
+      if refusals >= 4 {
+        // All 4 rounds of one poll were refused: owner must self-wake (not park for 30 s)
+        // and deliver on its very next poll at t = 0.
+        assert!(
+          owner_woken.take(),
+          "owner must self-wake when refused push exhausts MAX_ROUNDS"
+        );
+        assert!(owner.poll(&mut owner_cx).is_pending());
+      }
+      assert_eq!(GATE_REFUSE[0].load(Ordering::SeqCst), 0);
+      assert_eq!(
+        tokio::time::Instant::now(),
+        t0,
+        "delivery must happen immediately at t = 0, never after a timer"
+      );
+
+      let Poll::Ready(Some(Ok(last))) = body.poll_data(&mut noop_cx) else {
+        panic!("{path}: last octets must arrive at once");
+      };
+      assert_eq!(&last[..], tail);
+      assert!(matches!(body.poll_data(&mut noop_cx), Poll::Ready(None)));
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_length_is_only_a_word() {
+    let stream_window = 64 * 1024;
+    let opts = Options::client()
+      .with_stream_window(stream_window)
+      .with_max_concurrent_streams(128);
+    let srv_limits = CoreLimits::for_server().with_max_concurrent_streams(128);
+    let (c_end, s_end) = link(302, Plan::new().with_buffer(256 * 1024));
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (handle, mut owner) = Handle::<Threads>::new::<TokioNet>(stream, &opts).expect("new");
+    let mut server = H2Server::with_limits(s_end, srv_limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Handshake.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+
+    let one_gib = (1024u64 * 1024 * 1024).to_string();
+    let two_gib = 2usize * 1024 * 1024 * 1024;
+
+    let mut reqs = Vec::with_capacity(100);
+    for i in 0..100usize {
+      let mut fut = handle.send_request(Request::get(&format!("http://sim.test/lie/{i}")).unwrap());
+      assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+      reqs.push(fut);
+    }
+
+    for _ in 0..8 {
+      let _ = owner.poll(&mut cx);
+      let mut f = std::pin::pin!(server.run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          peer
+            .send_response_head(sid, 200, &[("content-length", one_gib.as_str())], false)
+            .unwrap();
+        }
+        ScriptControl::Continue
+      }));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+
+    let mut collectors = Vec::with_capacity(100);
+    for mut fut in reqs {
+      let Poll::Ready(Ok(resp)) = Pin::new(&mut fut).poll(&mut cx) else {
+        panic!("announced response head must arrive");
+      };
+      let mut col = Box::pin(resp.into_body().collect(two_gib));
+      assert!(col.as_mut().poll(&mut cx).is_pending());
+      collectors.push(col);
+    }
+
+    // Drive owner so all 100 `Collect` commands are carried out.
+    let _ = owner.poll(&mut cx);
+
+    let caps = owner.ports().collecting_capacities();
+    assert_eq!(caps.len(), 100, "all 100 collectors must be active");
+    for (idx, cap) in caps.iter().enumerate() {
+      assert_eq!(
+        *cap, stream_window as usize,
+        "collector {idx} reserved {cap} bytes, expected stream_window ({stream_window})"
+      );
+    }
+
+    drop(collectors);
+    drop(handle);
+    drop(owner);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn an_answer_whose_connection_ends_behind_it() {
+    // Subcase A: 100 KB, END_STREAM, and EOF in one read while reader holds the cell lock
+    // (3 refused `cell.push` calls during `finish()`).
+    {
+      GATE_REFUSE[1].store(0, Ordering::SeqCst);
+      let (c_end, s_end) = link(303, Plan::new().with_buffer(512 * 1024));
+      let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+      let (handle, mut owner) =
+        Handle::<GateSharing<1>>::new::<TokioNet>(stream, &Options::client()).expect("new");
+      let mut server = H2Server::new(s_end);
+      let mut cx = Context::from_waker(Waker::noop());
+
+      let _ = owner.poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = owner.poll(&mut cx);
+
+      let mut req = handle.send_request(Request::get("http://sim.test/eof-lock").unwrap());
+      assert!(Pin::new(&mut req).poll(&mut cx).is_pending());
+      let _ = owner.poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|peer, ev| {
+          if let PeerEvent::StreamEnded(sid) = ev {
+            peer.send_response_head(sid, 200, &[], false).unwrap();
+            peer.push_data(sid, b"head".to_vec(), false);
+          }
+          ScriptControl::Continue
+        }));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = owner.poll(&mut cx);
+      let Poll::Ready(Ok(resp)) = Pin::new(&mut req).poll(&mut cx) else {
+        panic!("head must arrive");
+      };
+      let mut body = resp.into_body();
+      assert_eq!(&body.data().await.unwrap().unwrap()[..], b"head");
+
+      // Queue 100 KB + END_STREAM + EOF all at once on the link.
+      let payload = unit_pattern(17, 100_000);
+      let sid = h2_proto::StreamId::new(1).unwrap();
+      server.set_max_tx_buf(512 * 1024);
+      server.push_data(sid, payload.clone(), true);
+      let _ = server.close().await;
+      drop(server);
+
+      // Refuse the first 3 `cell.push` calls so `finish()` must retry with yield_now().
+      GATE_REFUSE[1].store(3, Ordering::SeqCst);
+      let _ = std::future::poll_fn(|cx| owner.poll(cx)).await;
+      assert_eq!(GATE_REFUSE[1].load(Ordering::SeqCst), 0);
+
+      let mut got = Vec::with_capacity(payload.len());
+      while let Some(chunk) = body.data().await {
+        got.extend_from_slice(&chunk.expect("answer must be whole behind EOF"));
+      }
+      assert_eq!(got, payload);
+    }
+
+    // Subcase B: 100 KB, END_STREAM, and EOF in one read while `Collect` lies in the inbox
+    // (both before the turn starts and pushed right as EOF is read before `finish()`).
+    for push_at_eof in [false, true] {
+      let (c_end, s_end) = link(304, Plan::new().with_buffer(512 * 1024));
+      let eof_resp: Arc<Mutex<Option<Response>>> = Arc::new(Mutex::new(None));
+      let eof_resp_hook = Arc::clone(&eof_resp);
+      let eof_col: Arc<Mutex<Option<BoxedCollectFut>>> = Arc::new(Mutex::new(None));
+      let eof_col_hook = Arc::clone(&eof_col);
+      let eof_ready: CollectSlot = Arc::new(Mutex::new(None));
+      let eof_ready_hook = Arc::clone(&eof_ready);
+
+      let wrapped = EofHookEnd {
+        inner: c_end,
+        on_eof: push_at_eof.then(|| {
+          Box::new(move || {
+            if let Some(resp) = eof_resp_hook.lock().unwrap().take() {
+              let mut fut: BoxedCollectFut = Box::pin(resp.into_body().collect(256 * 1024));
+              let mut cx = Context::from_waker(Waker::noop());
+              match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => *eof_ready_hook.lock().unwrap() = Some(res),
+                Poll::Pending => *eof_col_hook.lock().unwrap() = Some(fut),
+              }
+            }
+          }) as Box<dyn FnOnce() + Send>
+        }),
+      };
+
+      let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+      let (conn, mut driver) =
+        ClientConnection::new::<TokioNet>(stream, &Options::client()).expect("new");
+      let mut server = H2Server::new(s_end);
+      let mut cx = Context::from_waker(Waker::noop());
+
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+
+      let prefix = unit_pattern(18, 4_000);
+      let tail = unit_pattern(19, 96_000);
+      let mut expected = prefix.clone();
+      expected.extend_from_slice(&tail);
+
+      let mut req = std::pin::pin!(send_owned(
+        conn.clone(),
+        Request::get("http://sim.test/eof-collect").unwrap(),
+      ));
+      assert!(req.as_mut().poll(&mut cx).is_pending());
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      {
+        let prefix_clone = prefix.clone();
+        let mut f = std::pin::pin!(server.run_script(|peer, ev| {
+          if let PeerEvent::StreamEnded(sid) = ev {
+            peer.send_response_head(sid, 200, &[], false).unwrap();
+            peer.push_data(sid, prefix_clone.clone(), false);
+          }
+          ScriptControl::Continue
+        }));
+        let _ = f.as_mut().poll(&mut cx);
+      }
+      let _ = Pin::new(&mut driver).poll(&mut cx);
+      let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+        panic!("head must arrive");
+      };
+
+      let sid = h2_proto::StreamId::new(1).unwrap();
+      server.set_max_tx_buf(512 * 1024);
+      server.push_data(sid, tail, true);
+      let _ = server.close().await;
+      drop(server);
+
+      let mut direct_col: Option<BoxedCollectFut> = if push_at_eof {
+        *eof_resp.lock().unwrap() = Some(resp);
+        None
+      } else {
+        let mut fut: BoxedCollectFut = Box::pin(resp.into_body().collect(256 * 1024));
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        Some(fut)
+      };
+
+      let _ = std::future::poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+      let got = if push_at_eof {
+        if let Some(res) = eof_ready.lock().unwrap().take() {
+          res.expect("eof collect ready ok")
+        } else {
+          let mut col = eof_col.lock().unwrap().take().expect("eof collect created");
+          let Poll::Ready(Ok(got)) = col.as_mut().poll(&mut cx) else {
+            panic!("collect (push_at_eof=true) must deliver whole 100 KB behind EOF");
+          };
+          got
+        }
+      } else {
+        let mut col = direct_col.take().expect("direct collect");
+        let Poll::Ready(Ok(got)) = col.as_mut().poll(&mut cx) else {
+          panic!("collect (push_at_eof=false) must deliver whole 100 KB behind EOF");
+        };
+        got
+      };
+      assert_eq!(got, expected);
+    }
+  }
+
+  async fn send_owned(
+    conn: ClientConnection,
+    req: Request,
+  ) -> Result<fulmar_proto::Response, fulmar_proto::SendError> {
+    conn.send_request(req).await
+  }
+}

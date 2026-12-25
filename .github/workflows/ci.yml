@@ -177,7 +177,6 @@ jobs:
       - run: cargo clippy -p h1-proto --no-default-features --features no-atomic,memspan -- -D warnings
       - run: cargo clippy -p h2-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h2-proto --no-default-features --features alloc -- -D warnings
-      - run: cargo clippy -p h2-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
       # fulmar-tls: the core and `alloc` tiers, `alloc` with rustls, and `std`.
@@ -293,6 +292,7 @@ jobs:
       - run: cargo hack test -p fulmar-h1 --each-feature
       - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack build -p fulmar-h2 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
@@ -402,6 +402,15 @@ jobs:
             echo "::error::fulmar-http with tokio alone depends on fulmar-reactor"
             exit 1
           fi
+      - name: the engine of fulmar-h2 stands on no async crate and on no TLS
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h2 -e normal --no-default-features --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx h2-proto <<<"$names" \
+            || { echo "::error::the tree of fulmar-h2 was not read"; exit 1; }
+          found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the engine of fulmar-h2 depends on" $found; exit 1; }
 
   test:
     strategy:
@@ -456,10 +465,15 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h1 --all-features
         if: ${{ !cancelled() }}
-      - run: cargo test -p http-sim
+      - run: cargo test -p http-sim --all-features
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h2 --all-features
         if: ${{ !cancelled() }}
+      - name: The simulated HTTP/2 network
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          H2_SIM_SEEDS: ${{ github.event_name == 'schedule' && '100000' || '5000' }}
+        run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
@@ -743,12 +757,12 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
       - run: cargo test -p h1-proto --no-default-features --features memspan
       # h2-proto: the frames and HPACK over slices without any allocator, and the
-      # whole crate with `alloc` and, for Cortex-M0+, `no-atomic`.
+      # whole crate with `alloc`, which needs no atomics, so also for Cortex-M0+.
       - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
-      - run: cargo check -p h2-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p h2-proto --no-default-features
       # h3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
       # the Connection state machine must compile without any allocator.
@@ -1255,6 +1269,7 @@ jobs:
             fulmar-tls/fuzz
             fulmar-net/fuzz
             fulmar-h1/fuzz
+            fulmar-h2/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1313,6 +1328,12 @@ jobs:
           done
       - name: Fuzz all targets — fulmar-h1 (bounded smoke)
         working-directory: fulmar-h1
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      - name: Fuzz all targets — fulmar-h2 (bounded smoke)
+        working-directory: fulmar-h2
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
@@ -1688,6 +1709,10 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 3
       - run: cargo test -p fulmar-net --lib --release loom
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom

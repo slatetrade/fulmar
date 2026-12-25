@@ -53,6 +53,8 @@ pub struct Plan {
   half_close: [Option<u64>; 2],
   close: [Option<u64>; 2],
   reset: [Option<u64>; 2],
+  stop_and_eof: [Option<u64>; 2],
+  write_error: [Option<u64>; 2],
 }
 
 impl Default for Plan {
@@ -72,6 +74,8 @@ impl Plan {
       half_close: [None, None],
       close: [None, None],
       reset: [None, None],
+      stop_and_eof: [None, None],
+      write_error: [None, None],
     }
   }
 
@@ -128,6 +132,25 @@ impl Plan {
   #[must_use]
   pub fn with_reset(mut self, side: Side, at: u64) -> Self {
     self.reset[side.index()] = Some(at);
+    self
+  }
+
+  /// Stops accepting writes from `side` once `side` has written `at` bytes
+  /// (`poll_write` returns `Poll::Pending`, never an error) and closes the
+  /// peer's write half so `side`'s `poll_read` sees EOF behind any bytes
+  /// already sent. The peer still reads all `at` bytes, then EOF.
+  #[must_use]
+  pub fn with_stop_and_eof(mut self, side: Side, at: u64) -> Self {
+    self.stop_and_eof[side.index()] = Some(at);
+    self
+  }
+
+  /// Fails further writes from `side` with `BrokenPipe` once `side` has
+  /// written `at` bytes, without closing `side`'s read direction or resetting
+  /// bytes in flight from the peer.
+  #[must_use]
+  pub fn with_write_error(mut self, side: Side, at: u64) -> Self {
+    self.write_error[side.index()] = Some(at);
     self
   }
 }
@@ -195,6 +218,8 @@ struct Direction {
   written: u64,
   last_deliver_at: Option<TokioInstant>,
   write_closed: bool,
+  stop_writes: bool,
+  fail_writes: bool,
   full_close_arrives_at: Option<TokioInstant>,
   stall_until: Option<TokioInstant>,
   stall_done: bool,
@@ -210,6 +235,8 @@ impl Direction {
       written: 0,
       last_deliver_at: None,
       write_closed: false,
+      stop_writes: false,
+      fail_writes: false,
       full_close_arrives_at: None,
       stall_until: None,
       stall_done: false,
@@ -295,6 +322,8 @@ impl LinkState {
       self.plan.half_close[idx],
       self.plan.close[idx],
       self.plan.reset[idx],
+      self.plan.stop_and_eof[idx],
+      self.plan.write_error[idx],
     ] {
       if let Some(at) = maybe_at
         && at > written
@@ -317,6 +346,14 @@ impl LinkState {
       self.trigger_reset(to_wake);
     } else if self.plan.close[idx].is_some_and(|at| written >= at) {
       self.trigger_full_close(side, deliver_at, to_wake);
+    } else if self.plan.stop_and_eof[idx].is_some_and(|at| written >= at) {
+      let peer_idx = side.other().index();
+      self.dirs[idx].stop_writes = true;
+      self.dirs[peer_idx].write_closed = true;
+      Self::push_waker(to_wake, self.dirs[idx].read_waker.take());
+      Self::push_waker(to_wake, self.dirs[peer_idx].read_waker.take());
+    } else if self.plan.write_error[idx].is_some_and(|at| written >= at) {
+      self.dirs[idx].fail_writes = true;
     } else if self.plan.half_close[idx].is_some_and(|at| written >= at) {
       self.dirs[idx].write_closed = true;
       Self::push_waker(to_wake, self.dirs[idx].read_waker.take());
@@ -527,6 +564,7 @@ impl AsyncRead for End {
             return Poll::Ready(Ok(copied));
           }
         } else if state.dirs[peer_idx].write_closed
+          || state.dirs[peer_idx].stop_writes
           || state.dirs[side.index()].full_close_arrives_at.is_some()
         {
           return Poll::Ready(Ok(0));
@@ -557,8 +595,12 @@ impl AsyncWrite for End {
         if state.reset {
           return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
         }
-        if state.dirs[side_idx].write_closed {
+        if state.dirs[side_idx].write_closed || state.dirs[side_idx].fail_writes {
           return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        if state.dirs[side_idx].stop_writes {
+          state.dirs[side_idx].write_waker = Some(cx.waker().clone());
+          return Poll::Pending;
         }
 
         let now = TokioInstant::now();
@@ -727,6 +769,12 @@ pub fn link(seed: u64, plan: Plan) -> (End, End) {
       state.trigger_reset(&mut unused_wakers);
     } else if state.plan.close[idx] == Some(0) {
       state.trigger_full_close(side, now, &mut unused_wakers);
+    } else if state.plan.stop_and_eof[idx] == Some(0) {
+      let peer_idx = side.other().index();
+      state.dirs[idx].stop_writes = true;
+      state.dirs[peer_idx].write_closed = true;
+    } else if state.plan.write_error[idx] == Some(0) {
+      state.dirs[idx].fail_writes = true;
     } else if state.plan.half_close[idx] == Some(0) {
       state.dirs[idx].write_closed = true;
     }

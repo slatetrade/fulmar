@@ -118,6 +118,15 @@ fn alpn_says_the_version() {
       let result = meet(connecting, &link, &mut *testing::server(config));
       let agreed = result.as_ref().map(|stream| stream.info().version());
       assert_eq!(agreed.map_err(|_| ()), expected, "{offer:?} to {list:?}");
+      if let Err(error) = result {
+        assert_eq!(error.kind(), ErrorKind::OtherVersion);
+        assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+        let alert = AlertDescription::NoApplicationProtocol;
+        assert_eq!(
+          cause(&error),
+          &RecordIoError::Tls(rustls::Error::AlertReceived(alert))
+        );
+      }
 
       // Our server, and a plain client.
       let config = peer::server_config(suite.provider.clone(), &[64]).unwrap();
@@ -129,7 +138,13 @@ fn alpn_says_the_version() {
       let result = meet(server.accept(over(&link)), &link, &mut *client);
       let agreed = result.as_ref().map(|stream| stream.info().version());
       assert_eq!(agreed.map_err(|_| ()), expected, "{offer:?} to {list:?}");
-      if expected.is_err() {
+      if let Err(error) = result {
+        assert_eq!(error.kind(), ErrorKind::OtherVersion);
+        assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+        assert_eq!(
+          cause(&error),
+          &RecordIoError::Tls(rustls::Error::NoApplicationProtocol)
+        );
         let alert = AlertDescription::NoApplicationProtocol;
         let refused = rustls::Error::AlertReceived(alert);
         assert_eq!(client.error(), Some(&refused));
