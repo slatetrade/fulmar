@@ -94,12 +94,11 @@ impl Protocol for DemoProtocol {
   }
 }
 
-/// A connection that was given back, and how long its server keeps it.
-type Parked = Option<(DemoExclusive, Option<Duration>)>;
+type ParkedSlot = Arc<Mutex<Option<(DemoExclusive, Option<Duration>)>>>;
 
 struct DemoHome {
   reused: bool,
-  parked: Arc<Mutex<Parked>>,
+  parked: ParkedSlot,
 }
 
 impl Parking<DemoExclusive> for DemoHome {
