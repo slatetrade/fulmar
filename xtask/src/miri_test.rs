@@ -329,14 +329,10 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// `formdata-proto` joined after that run, so none of those test figures
 /// counts it.
 ///
-/// On `main`'s last single-job run (`48738711837`), wall clock per step across
-/// those five crates was: `http-semantics` 1420 s, `websocket-proto` 1055 s,
-/// `h1-proto` 792 s, `h3-proto` 329 s, `formdata-proto` 71 s — which the
-/// split divided into `miri` (`http-semantics`, `h3-proto`, `formdata-proto`,
-/// about 1820 s) and `miri-2` (`websocket-proto`, `h1-proto`, about 1847 s).
-/// `jsonrpc-proto` joined `miri-2` as the sixth crate (`152 s` wall clock,
-/// `132.3 s` of test time in run `49967513994`), bringing both jobs to three
-/// crates each, and `uri-proto` joins `miri` as the seventh.
+/// The eight pure crates are divided across the six jobs in [`MIRI_JOBS`]:
+/// `miri` runs `h1-proto`, `miri-2` runs `websocket-proto`, `miri-3` runs
+/// `http-semantics`, `miri-4` runs `h3-proto`, `miri-5` runs `h2-proto`, and
+/// `miri-6` runs `formdata-proto`, `jsonrpc-proto` and `uri-proto`.
 ///
 /// # What it is a budget ON
 ///
@@ -367,7 +363,14 @@ const JOB_LIMIT: f64 = 21600.0;
 /// fails the other way, on a crate REMOVED from a job, and that is deliberate:
 /// the constant is a mirror, and a mirror that only tracked one direction
 /// would let a job quietly stop interpreting a crate.
-const MIRI_JOBS: &[(&str, usize)] = &[("miri", 4), ("miri-2", 4)];
+const MIRI_JOBS: &[(&str, usize)] = &[
+  ("miri", 1),
+  ("miri-2", 1),
+  ("miri-3", 1),
+  ("miri-4", 1),
+  ("miri-5", 1),
+  ("miri-6", 3),
+];
 
 /// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
 /// [`ALLOTTED_SHARE`] of [`JOB_LIMIT`]:
@@ -1280,7 +1283,7 @@ jobs:
 
   // The split must not drop any pure crate: parse the crate argument out of
   // every `miri-test` step across `MIRI_JOBS` and compare the set against all
-  // seven pure crates (the six existing crates plus `uri-proto`).
+  // eight pure crates.
   #[test]
   fn miri_jobs_cover_every_crate_the_single_job_ran() {
     let root = crate::workspace_root().expect("workspace root");
