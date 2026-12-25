@@ -1,5 +1,39 @@
 # UNRELEASED
 
+## `h2-proto` — what a driver asks of a connection
+
+### Added
+
+- **`Connection::start_data`** gives the header of a `DATA` frame, and the caller sends the payload itself, from
+  wherever it lies: no octet of it goes through the connection. It is refused while anything else waits to be sent.
+- **`Connection::grant_stream_window`** raises the window of one stream, as `grant_connection_window` does for
+  the connection. Its frame waits behind the `HEADERS` that open the stream, and not behind the stream's `DATA`.
+- **`Connection::discard_data`** gives octets that nobody will read back to the connection's window alone. The
+  other streams lose nothing, and a peer that goes on sending them stops at the stream's window.
+- **`Connection::inbound_state`** says whether the input ended between two frames, inside a frame, or inside a
+  header block.
+
+### Changed
+
+- **Breaking: a request whose header list is over the limit can be answered.** Its stream is open, and
+  `InboundItem::HeadersTooLarge` asks for a 431. It was reset with `ENHANCE_YOUR_CALM`. Trailers over the limit,
+  and a response over it, are reset as before.
+- **Breaking: two thresholds for `WINDOW_UPDATE` in place of one:** `Limits::with_stream_update_threshold` and
+  `Limits::with_connection_update_threshold`. `with_auto_window_update_threshold`, its getter and
+  `DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD` are gone. Both are 32 KiB, as the one was.
+- **The contract of a connection with bounds,** which it does not have yet: `handle_bytes` may take less than it
+  was given, and `send_ping`, `reset_stream`, `send_priority_update` and `go_away` may answer
+  `Error::WouldBlock`. A driver that follows the documentation needs no change when the bounds come.
+- HPACK fills a buffer that it grows with one write, where it pushed octet after octet.
+
+## `http-semantics` — which fields belong to a connection
+
+### Added
+
+- **`forwarding::is_connection_specific`** says whether a field line stays out of an HTTP/2 or HTTP/3 message, and
+  out of one that is sent on (RFC 9110 §7.6.1, RFC 9113 §8.2.2): the five names, `TE` unless a request says
+  `trailers`, and what `Connection` lists.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
