@@ -2314,7 +2314,7 @@ mod tokio_unit {
       stream_ids.push(sid);
       let ex = pull_one(srv, client, cx);
       let (_req, resp) = ex.into_parts();
-      let (tx, body) = Body::channel(1024);
+      let (mut tx, body) = Body::channel(1024);
       let mut r = std::pin::pin!(resp.respond(Response::new(StatusCode::OK).with_body(body)));
       assert!(matches!(r.as_mut().poll(cx), Poll::Ready(Ok(()))));
       let mut f: BoxedClosedFut = Box::pin(async move {
@@ -2390,7 +2390,7 @@ mod tokio_unit {
       stream_ids.push(sid);
       let ex = pull_one(srv, client, cx);
       let (_req, mut resp) = ex.into_parts();
-      let mut f: BoxedWatchFut = Box::pin(async move {
+      let f: BoxedWatchFut = Box::pin(async move {
         resp.peer_closed().await;
       });
       watch_inbox.push(f);

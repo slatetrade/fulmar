@@ -380,6 +380,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> fmt::Debug for Owner<Ro, N, S> {
   }
 }
 
+/// Disjoint mutable borrow of an [`Owner`]'s internals for direct on-task server actions.
+pub(crate) struct OwnerParts<'a, Ro: DriverRole<S>, S: Sharing> {
+  pub(crate) engine: &'a mut Engine<Ro, Bytes>,
+  pub(crate) ports: &'a mut Ro::Ports,
+  pub(crate) hub: &'a S::Ref<Hub<Ro, S>>,
+  pub(crate) wake: &'a mut Vec<Waker>,
+}
+
 impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   /// Constructs an owner over an already-initialized engine, stream, hub, and ports.
   pub(crate) fn new(
@@ -446,15 +454,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
   /// Disjointly borrows engine, ports, hub, and wake buffer for direct on-task server actions.
   #[inline]
-  pub(crate) fn parts_mut(
-    &mut self,
-  ) -> (
-    &mut Engine<Ro, Bytes>,
-    &mut Ro::Ports,
-    &S::Ref<Hub<Ro, S>>,
-    &mut Vec<Waker>,
-  ) {
-    (&mut self.engine, &mut self.ports, &self.hub, &mut self.wake)
+  pub(crate) fn parts_mut(&mut self) -> OwnerParts<'_, Ro, S> {
+    OwnerParts {
+      engine: &mut self.engine,
+      ports: &mut self.ports,
+      hub: &self.hub,
+      wake: &mut self.wake,
+    }
   }
 
   /// Number of octets currently queued in the engine's outbound batch.

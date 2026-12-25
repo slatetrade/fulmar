@@ -285,6 +285,12 @@ impl AsyncWrite for TrickleWriteEnd {
   }
 }
 
+struct Observed {
+  read_bytes: Arc<AtomicUsize>,
+  closed_write: Arc<AtomicBool>,
+  dropped: Arc<AtomicBool>,
+}
+
 /// Boxed stream counting total bytes read and observing `poll_close` (for `the_end_in_stages`).
 struct ObservingEnd {
   inner: End,
@@ -294,7 +300,7 @@ struct ObservingEnd {
 }
 
 impl ObservingEnd {
-  fn new(inner: End) -> (Self, Arc<AtomicUsize>, Arc<AtomicBool>, Arc<AtomicBool>) {
+  fn new(inner: End) -> (Self, Observed) {
     let read_bytes = Arc::new(AtomicUsize::new(0));
     let closed_write = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
@@ -305,9 +311,11 @@ impl ObservingEnd {
         closed_write: Arc::clone(&closed_write),
         dropped: Arc::clone(&dropped),
       },
-      read_bytes,
-      closed_write,
-      dropped,
+      Observed {
+        read_bytes,
+        closed_write,
+        dropped,
+      },
     )
   }
 }
@@ -552,7 +560,7 @@ async fn a_thousand_exchanges() {
           expected.push((sid, payload, Some(tag)));
         }
       }
-      if (id + 1) % 25 == 0 {
+      if (id + 1).is_multiple_of(25) {
         let target = id + 1;
         client
           .run_script(|peer, _| {
@@ -1440,7 +1448,7 @@ async fn a_handler_can_raise_the_limit() {
     }
   };
 
-  for &size in &[10 * 1024usize, 100 * 1024usize] {
+  for size in [10 * 1024usize, 100 * 1024usize] {
     let payload = common::pattern(size, size);
 
     // Without raising the limit: head + whole body arrive in the same read -> Refused(Body).
@@ -2359,7 +2367,14 @@ async fn the_end_in_stages() {
     let (c_end, s_end) = link(13_004, Plan::new());
     let opts = Options::server()
       .with_timeouts(Timeouts::server().with_linger(Some(Duration::from_millis(250))));
-    let (obs, _read_bytes, closed_write, dropped) = ObservingEnd::new(s_end);
+    let (
+      obs,
+      Observed {
+        closed_write,
+        dropped,
+        ..
+      },
+    ) = ObservingEnd::new(s_end);
     let srv_stream = NetStream::<TokioTcp>::boxed(obs, ConnectInfo::new(None));
     let mut server = ServerConnection::<TokioNet>::new(srv_stream, &opts).unwrap();
     let mut client = H2Client::new(c_end);
@@ -2413,7 +2428,14 @@ async fn the_end_in_stages() {
         .with_write(Some(Duration::from_millis(200)))
         .with_linger(Some(Duration::from_millis(50))),
     );
-    let (obs, _read_bytes, closed_write, dropped) = ObservingEnd::new(s_end);
+    let (
+      obs,
+      Observed {
+        closed_write,
+        dropped,
+        ..
+      },
+    ) = ObservingEnd::new(s_end);
     let srv_stream = NetStream::<TokioTcp>::boxed(obs, ConnectInfo::new(None));
     let mut server = ServerConnection::<TokioNet>::new(srv_stream, &opts).unwrap();
     let mut client = H2Client::new(c_end);
@@ -2457,7 +2479,14 @@ async fn the_end_in_stages() {
     let (c_end, s_end) = link(13_006, Plan::new().with_buffer(64 * 1024));
     let opts = Options::server()
       .with_timeouts(Timeouts::server().with_linger(Some(Duration::from_secs(10))));
-    let (obs, read_bytes, closed_write, dropped) = ObservingEnd::new(s_end);
+    let (
+      obs,
+      Observed {
+        read_bytes,
+        closed_write,
+        dropped,
+      },
+    ) = ObservingEnd::new(s_end);
     let srv_stream = NetStream::<TokioTcp>::boxed(obs, ConnectInfo::new(None));
     let mut server = ServerConnection::<TokioNet>::new(srv_stream, &opts).unwrap();
     let mut client = H2Client::new(c_end);

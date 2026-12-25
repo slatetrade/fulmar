@@ -9,7 +9,7 @@ use crate::{
       refused_collect,
     },
     credit::{self, EngineCredit},
-    owner::{DriverRole, Hub, Owner, Published},
+    owner::{DriverRole, Hub, Owner, OwnerParts, Published},
     ports::{known_body, parse_content_length},
   },
   engine::{BodyRule, Engine, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
@@ -2128,7 +2128,9 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       return None;
     }
     let now = (self.owner.hub().clock)();
-    let (engine, ports, hub, _wake) = self.owner.parts_mut();
+    let OwnerParts {
+      engine, ports, hub, ..
+    } = self.owner.parts_mut();
     ports.pop_ready(now, engine, hub)
   }
 
@@ -2215,7 +2217,12 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
           let _ = reply.give_up();
         }
         let now = (self.owner.hub().clock)();
-        let (engine, ports, _hub, wake) = self.owner.parts_mut();
+        let OwnerParts {
+          engine,
+          ports,
+          wake,
+          ..
+        } = self.owner.parts_mut();
         date::with_date(|d| engine.set_date(*d));
         ports.handle_unanswered(responder.key, false, now, engine, wake);
         for waker in wake.drain(..) {
@@ -2230,7 +2237,12 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       let _ = reply.give_up();
     }
     let now = (self.owner.hub().clock)();
-    let (engine, ports, hub, wake) = self.owner.parts_mut();
+    let OwnerParts {
+      engine,
+      ports,
+      hub,
+      wake,
+    } = self.owner.parts_mut();
     date::with_date(|d| engine.set_date(*d));
     ports.handle_respond(
       RespondCmd {
