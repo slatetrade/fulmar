@@ -277,11 +277,14 @@ pub fn tls13_provider() -> CryptoProvider {
   let base = fulmar_tls::rustls_aws_lc_rs::DEFAULT_TLS13_PROVIDER;
   #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
   let base = fulmar_tls::rustls_ring::DEFAULT_TLS13_PROVIDER;
-  // Pin to the single first TLS 1.3 suite (AES-128-GCM) so record sizes never vary.
+  // Pin to one TLS 1.3 cipher suite (AES-128-GCM) and one key-exchange group so handshake and
+  // record sizes never vary across connections.
   let suite = base.tls13_cipher_suites[0];
+  let kx_group = base.kx_groups[0];
   CryptoProvider {
     tls13_cipher_suites: vec![suite].into(),
     tls12_cipher_suites: vec![].into(),
+    kx_groups: vec![kx_group].into(),
     ..base
   }
 }

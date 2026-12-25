@@ -18,7 +18,7 @@ use fulmar_proto::{
   Timeouts, Version,
   pool::{PoolLimits, Shared, Want},
 };
-use fulmar_tls::rustls::server::Tls13Tickets;
+use fulmar_tls::rustls::{client::Resumption, server::Tls13Tickets};
 use h2_proto::{
   Connection as CoreConn, Event, H2Error, HeaderField, Headers, InboundItem, Limits as CoreLimits,
   Server as CoreServer, StreamId,
@@ -377,7 +377,12 @@ impl TlsH2Server {
 fn tls_pair_configs(tickets: Tls13Tickets) -> (TlsClient, TlsServer) {
   let authority = pooled_common::Authority::new("fulmar-h2-tls-records");
   let provider = pooled_common::tls13_provider();
-  let cli_cfg = pooled_common::client_config(&provider, &authority);
+  let mut cli_cfg = pooled_common::client_config(&provider, &authority);
+  if tickets.default == 0 {
+    // Disable client session storage (including `kx_hint`) so every connection sends an identical
+    // `ClientHello` length when deterministic wire offsets are measured across connections.
+    cli_cfg.resumption = Resumption::disabled();
+  }
   let srv_cfg = pooled_common::server_config(&provider, authority.issue("127.0.0.1"), tickets);
   (
     TlsClient::from_config(Arc::new(cli_cfg)),
