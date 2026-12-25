@@ -26,7 +26,8 @@ an exchange can fail. This crate has the types for that:
 | `Error`, `RetryClass`, `SendError` | what went wrong, and whether a repeat is safe |
 | `Limits`, `Timeouts` | how much and how long, on a client and on a server |
 | `Origin`, `ConnectInfo` | where a request goes, and what is known about its connection |
-| `HeadBuilder`, `date`, `pool` | for the drivers |
+| `BodySource`, `BodySender` | where the bytes of a body come from, if they are not here yet |
+| `HeadBuilder`, `mux`, `date`, `pool` | for the drivers |
 
 It has no I/O, no runtime and no `unsafe`, and no async crate is among its dependencies.
 
@@ -83,6 +84,7 @@ assert_eq!(builder.response()?.status().code(), 200);
 | Feature | What it adds |
 |---|---|
 | `bytes` | a `Bytes` of the crate [`bytes`](https://docs.rs/bytes) becomes a body, and the `Bytes` of this crate becomes one of those, without a copy |
+| `http` | conversions to and from the types of [`http`](https://docs.rs/http) and [`http-body`](https://docs.rs/http-body), and `bytes` with them |
 | `tracing` | turns on [`tracing`](https://docs.rs/tracing) in `fulmar-trace` |
 
 ## License

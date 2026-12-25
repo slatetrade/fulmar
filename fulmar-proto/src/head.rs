@@ -162,6 +162,11 @@ impl<A: Allocator> RequestHead<A> {
     self.protocol.unwrap_or(self.text.len())
   }
 
+  #[cfg(feature = "http")]
+  pub(crate) const fn set_version(&mut self, version: Version) {
+    self.version = version;
+  }
+
   // Each of the three puts a part into its place, whatever stands there and behind it already.
 
   fn set_authority(&mut self, authority: &str) -> Result<(), NoMemory> {
@@ -257,6 +262,11 @@ impl<A: Allocator> ResponseHead<A> {
   /// The fields, to change them.
   pub const fn fields_mut(&mut self) -> &mut Fields<A> {
     &mut self.fields
+  }
+
+  #[cfg(feature = "http")]
+  pub(crate) const fn set_version(&mut self, version: Version) {
+    self.version = version;
   }
 }
 

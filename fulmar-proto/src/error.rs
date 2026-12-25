@@ -54,8 +54,12 @@ impl Error {
 
   /// Adds the error that is behind this one.
   #[must_use]
-  pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Self {
-    self.0.source = Some(Arc::new(source));
+  pub fn with_source(self, source: impl StdError + Send + Sync + 'static) -> Self {
+    self.with_shared_source(Arc::new(source))
+  }
+
+  pub(crate) fn with_shared_source(mut self, source: Arc<dyn StdError + Send + Sync>) -> Self {
+    self.0.source = Some(source);
     self
   }
 

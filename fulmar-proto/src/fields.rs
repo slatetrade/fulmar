@@ -103,6 +103,17 @@ impl Fields {
   pub fn with_capacity(bytes: usize, fields: usize) -> Self {
     Self::with_capacity_in(bytes, fields, Global)
   }
+
+  /// [`with_capacity`](Self::with_capacity), for who cannot say that there is no memory: it aborts
+  /// then, as `Clone` does.
+  #[cfg(feature = "http")]
+  pub(crate) fn with_room(bytes: usize, fields: usize) -> Self {
+    Self {
+      text: Vec::with_capacity(bytes),
+      index: Vec::with_capacity(fields),
+      marks: 0,
+    }
+  }
 }
 
 impl Default for Fields {

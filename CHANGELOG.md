@@ -46,9 +46,15 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 
 ### Added
 
-- **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version`, `Scheme`, and a
-  first `Body`, which is empty or has bytes that are here already, and trailers. The target of a request
-  goes out byte for byte as it stood in the URI.
+- **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version` and `Scheme`. The
+  target of a request goes out byte for byte as it stood in the URI.
+- **`Body`:** nothing, bytes that are here already, or a stream of them, with trailers. It is read chunk by
+  chunk, into the caller's memory without a copy where the source can do that, or as a whole up to a limit.
+  A `BodySource` hears whether its body was read to the end or given up, and `Body::channel` lets another
+  task send one.
+- **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
+  on one.
+- **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
 - **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself. A `Vec<u8>`, a
   `String` and what is `'static` become a body without a copy, and with the feature `bytes` so does a
   `bytes::Bytes`.
