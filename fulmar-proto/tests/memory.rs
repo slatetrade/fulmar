@@ -5,7 +5,7 @@ mod common;
 use common::allocations;
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, HeadBuilder, Limit, Method,
-  Request, Version, date,
+  Request, Version, buf::Window, date,
 };
 use std::{
   pin::pin,
@@ -269,4 +269,25 @@ fn a_small_read_takes_none() {
   let mut cx = Context::from_waker(Waker::noop());
   let mut read = || body.poll_read(&mut cx, &mut [0; 3]).is_ready();
   assert_eq!(allocations(|| (0..34).all(|_| read())), (0, true));
+}
+
+#[test]
+fn polls_allocate_nothing() {
+  let mut window = Window::new();
+  let mut poll = || {
+    for _ in 0..3 {
+      let spare = window.spare();
+      let len = spare.len() / 2;
+      spare[..len].fill(1);
+      window.commit(len);
+      window.consume(len);
+    }
+    window.settle();
+    window.capacity()
+  };
+  poll();
+  assert_eq!(
+    allocations(|| (0..1_000).map(|_| poll()).sum::<usize>()),
+    (0, 0)
+  );
 }
