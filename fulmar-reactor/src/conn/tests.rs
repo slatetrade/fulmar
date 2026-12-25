@@ -610,6 +610,55 @@ async fn close_surfaces_transport_shutdown_error() {
   srv.abort();
 }
 
+#[tokio::test]
+async fn close_treats_not_connected_shutdown_as_clean() {
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::io;
+
+  struct NotConnectedOnClose(Pipe);
+
+  impl AsyncRead for NotConnectedOnClose {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for NotConnectedOnClose {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)))
+    }
+  }
+
+  let (c, s) = duplex();
+  let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    NotConnectedOnClose(c),
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  let mut server = server_over(s);
+  let srv = tokio::spawn(async move { while server.next().await.is_some() {} });
+  let closed = client.close(CloseCode::Normal, "bye").await.unwrap();
+  assert!(closed.clean());
+  assert_eq!(closed.code(), CloseCode::Normal);
+  srv.abort();
+}
+
 #[test]
 fn backpressured_send_fails_when_peer_close_arrives() {
   // A send parked at the soft-cap gate must observe a peer-initiated
