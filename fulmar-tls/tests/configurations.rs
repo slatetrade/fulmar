@@ -98,7 +98,9 @@ fn visit(config: &ClientConfig, mut server: Server) -> Result<HandshakeKind, Rec
   let mut out = Vec::new();
   let mut rx = VecRx::new();
   let mut io = RecordIo::client(&Arc::new(config.clone()), name, None, &mut out)?;
-  for _ in 0..2 {
+  // Until the client has nothing more to say. A server that asks for another key
+  // share takes a round more.
+  while !out.is_empty() {
     rx.extend_from_slice(&server.read(mem::take(&mut out)));
     loop {
       match io.process(&mut rx, &mut out)? {
@@ -155,11 +157,20 @@ fn sessions_are_resumed_through_the_default_configuration() {
       Err(RecordIoError::Tls(Error::InvalidCertificate(_)))
     ));
 
-    for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
+    let [first, second] = [(); 2].map(|()| {
       let config = default_client_config().unwrap();
-      let config = trusting(&config, &certificate);
-      assert_eq!(visit(&config, server()), Ok(kind));
-    }
+      visit(&trusting(&config, &certificate), server())
+    });
+    // The client offers the group alone that the last server under this name has
+    // taken. The older one may not have it, and then asks for another.
+    assert!(
+      matches!(
+        first,
+        Ok(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+      ),
+      "{first:?}"
+    );
+    assert_eq!(second, Ok(HandshakeKind::Resumed));
   }
 }
 

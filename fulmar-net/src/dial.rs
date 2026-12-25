@@ -1,5 +1,7 @@
 //! Client dialling and server socket acceptance.
 
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use crate::tls::{ClientHandshake, TlsClient, TlsServer, within};
 use crate::{
   eyeballs::{Eyeballs, Next},
   options::{AcceptorOptions, DialOptions, Family, TcpOptions},
@@ -11,6 +13,8 @@ use agnostic_net::Net;
 use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version,
 };
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use std::sync::OnceLock;
 use std::{
   fmt,
   future::{Future, poll_fn},
@@ -80,6 +84,13 @@ struct DialerInner<N: Net> {
   attempt_delay: Duration,
   resolve_timeout: Option<Duration>,
   connect_timeout: Option<Duration>,
+  /// Empty until the first `https` origin is dialled, if the options had none.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls: OnceLock<TlsClient>,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls_timeout: Option<Duration>,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  peer_certificates: bool,
 }
 
 /// Turns an [`Origin`] into a [`NetStream`] via name lookup, Happy Eyeballs, and TCP options.
@@ -97,8 +108,11 @@ impl<N: Net> Clone for Dialer<N> {
 
 impl<N: Net> fmt::Debug for Dialer<N> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Dialer")
-      .field("tcp", &self.inner.tcp)
+    let mut f = f.debug_struct("Dialer");
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    f.field("tls_timeout", &self.inner.tls_timeout)
+      .field("peer_certificates", &self.inner.peer_certificates);
+    f.field("tcp", &self.inner.tcp)
       .field("family", &self.inner.family)
       .field("attempt_delay", &self.inner.attempt_delay)
       .field("resolve_timeout", &self.inner.resolve_timeout)
@@ -112,8 +126,8 @@ impl<N: Net> Dialer<N> {
   ///
   /// # Errors
   ///
-  /// Returns [`OptionsError`] if `attempt_delay` is below 10 ms, if `resolve` or `connect` timeout
-  /// is zero, or if `keepalive` has a zero duration or count.
+  /// Returns [`OptionsError`] if `attempt_delay` is below 10 ms, if the `resolve`, `connect` or `tls`
+  /// timeout is zero, or if `keepalive` has a zero duration or count.
   pub fn new(options: DialOptions) -> Result<Self, OptionsError> {
     Self::with_opener(options, Arc::new(TcpOpen::<N>(PhantomData)))
   }
@@ -123,6 +137,13 @@ impl<N: Net> Dialer<N> {
     opener: Arc<dyn Open<N::TcpStream>>,
   ) -> Result<Self, OptionsError> {
     options.validate()?;
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    let tls = options
+      .tls()
+      .cloned()
+      .map_or_else(OnceLock::new, OnceLock::from);
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    let peer_certificates = options.peer_certificates();
     let (tcp, resolver, family, attempt_delay, timeouts) = options.into_parts();
     let resolver = resolver.unwrap_or_else(|| Arc::new(SystemResolver::<N>::new()));
     Ok(Self {
@@ -134,14 +155,24 @@ impl<N: Net> Dialer<N> {
         attempt_delay,
         resolve_timeout: timeouts.resolve(),
         connect_timeout: timeouts.connect(),
+        #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+        tls,
+        #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+        tls_timeout: timeouts.tls(),
+        #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+        peer_certificates,
       }),
     })
   }
 
-  /// Connects to `to` and returns a configured [`NetStream`].
+  /// Connects to `to` and returns a configured [`NetStream`], with TLS for an `https` origin.
   ///
-  /// `offer` is for ALPN, and has no effect without TLS. An `https` origin is refused with
-  /// [`ErrorKind::InvalidMessage`] before anything is resolved.
+  /// `offer` is what the server may choose from by ALPN, the best one first, and has no effect
+  /// without TLS. The version that was agreed on is in the stream's [`info`](NetStream::info).
+  ///
+  /// Nothing is resolved for an `https` origin that is refused with [`ErrorKind::InvalidMessage`]:
+  /// if no certificate can be for its host, if `offer` has a version that does not run over TLS and
+  /// TCP, or if this crate was built without the features `tls-aws-lc-rs` and `tls-ring`.
   ///
   /// Every failure returned by `dial` has retry class [`RetryClass::Unprocessed`].
   pub async fn dial(
@@ -149,12 +180,21 @@ impl<N: Net> Dialer<N> {
     to: &Origin,
     offer: &[Version],
   ) -> Result<NetStream<N::TcpStream>, Error> {
-    let _ = offer;
-    if to.is_tls() {
-      return Err(Error::new(
-        ErrorKind::InvalidMessage,
-        RetryClass::Unprocessed,
-      ));
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    let handshake = if to.is_tls() {
+      Some(ClientHandshake::new(self.tls()?, to.host(), offer)?)
+    } else {
+      None
+    };
+    #[cfg(not(any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    {
+      let _ = offer;
+      if to.is_tls() {
+        return Err(Error::new(
+          ErrorKind::InvalidMessage,
+          RetryClass::Unprocessed,
+        ));
+      }
     }
 
     let mut addrs = self.resolve_origin(to).await?;
@@ -166,7 +206,23 @@ impl<N: Net> Dialer<N> {
     let tcp = self.connect_addresses(addrs).await?;
     self.inner.tcp.apply(&tcp);
     let info = connect_info(&tcp);
-    Ok(NetStream::plain(tcp, info))
+    let stream = NetStream::plain(tcp, info);
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(handshake) = handshake {
+      let secured = handshake.run(stream, self.inner.peer_certificates);
+      return within::<N::Runtime, _>(self.inner.tls_timeout, secured).await;
+    }
+    Ok(stream)
+  }
+
+  /// What `https` origins are dialled with.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  fn tls(&self) -> Result<&TlsClient, Error> {
+    if let Some(tls) = self.inner.tls.get() {
+      return Ok(tls);
+    }
+    let tls = TlsClient::default_roots()?;
+    Ok(self.inner.tls.get_or_init(|| tls))
   }
 
   async fn resolve_origin(&self, to: &Origin) -> Result<Vec<SocketAddr>, Error> {
@@ -341,6 +397,10 @@ fn connect_info<T: agnostic_net::TcpStream>(tcp: &T) -> ConnectInfo {
 
 struct AcceptorInner {
   tcp: TcpOptions,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls: Option<TlsServer>,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls_timeout: Option<Duration>,
 }
 
 /// The server's side: turns an accepted TCP socket into a configured [`NetStream`].
@@ -360,9 +420,11 @@ impl<N: Net> Clone for Acceptor<N> {
 
 impl<N: Net> fmt::Debug for Acceptor<N> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Acceptor")
-      .field("tcp", &self.inner.tcp)
-      .finish()
+    let mut f = f.debug_struct("Acceptor");
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    f.field("has_tls", &self.inner.tls.is_some())
+      .field("tls_timeout", &self.inner.tls_timeout);
+    f.field("tcp", &self.inner.tcp).finish()
   }
 }
 
@@ -371,22 +433,44 @@ impl<N: Net> Acceptor<N> {
   ///
   /// # Errors
   ///
-  /// Returns [`OptionsError`] if `keepalive` has a zero duration or count.
+  /// Returns [`OptionsError`] if `keepalive` has a zero duration or count, or if `tls_timeout` is
+  /// zero.
   pub fn new(options: AcceptorOptions) -> Result<Self, OptionsError> {
     options.tcp().validate()?;
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if options.tls_timeout().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("tls_timeout"));
+    }
     Ok(Self {
       inner: Arc::new(AcceptorInner {
         tcp: *options.tcp(),
+        #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+        tls: options.tls().cloned(),
+        #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+        tls_timeout: options.tls_timeout(),
       }),
       _net: PhantomData,
     })
   }
 
-  /// Applies TCP options to `tcp` and wraps it in a [`NetStream`].
+  /// Applies TCP options to `tcp` and wraps it in a [`NetStream`]. If the options have TLS, it is
+  /// ready when the handshake is over and all that it had to say is out, session tickets included.
+  ///
+  /// It limits the time of a handshake and not their number: whoever accepts connections counts them,
+  /// and those in a handshake count too.
+  ///
+  /// # Errors
+  ///
+  /// [`ErrorKind::Tls`] if the handshake fails, and [`ErrorKind::Timeout`] if it takes too long.
   pub async fn accept(&self, tcp: N::TcpStream) -> Result<NetStream<N::TcpStream>, Error> {
     self.inner.tcp.apply(&tcp);
     let info = connect_info(&tcp);
-    Ok(NetStream::plain(tcp, info))
+    let stream = NetStream::plain(tcp, info);
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(tls) = &self.inner.tls {
+      return within::<N::Runtime, _>(self.inner.tls_timeout, tls.accept(stream)).await;
+    }
+    Ok(stream)
   }
 }
 
