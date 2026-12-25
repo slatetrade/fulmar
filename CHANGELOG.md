@@ -166,6 +166,8 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
   on one, and an `InboundCell` for the bytes of one body on their way to its reader.
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
+- **`Response::redirected_to`,** the URI that has answered where redirects were followed to it, which a driver
+  sets with `Response::with_redirected_to`.
 - **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
   allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature
   `bytes` so does a `bytes::Bytes`.

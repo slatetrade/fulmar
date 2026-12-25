@@ -183,8 +183,8 @@ impl<B> From<http::Response<B>> for Response<B> {
   }
 }
 
-/// [`Response::info`] goes into the extensions, as an `Arc<ConnectInfo>`. It is an error if the other
-/// side cannot hold the fields.
+/// [`Response::info`] goes into the extensions, as an `Arc<ConnectInfo>`, and
+/// [`Response::redirected_to`] is lost. It is an error if the other side cannot hold the fields.
 impl<B> TryFrom<Response<B>> for http::Response<B> {
   type Error = http::Error;
 
