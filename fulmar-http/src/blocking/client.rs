@@ -56,13 +56,17 @@ impl BlockingProtocol for BlockingHttp {
   }
 }
 
+/// Result of one blocking HTTP/1.1 exchange attempt, returning the request when it can still be
+/// retried.
+pub(super) type SendOutcome = Result<Response<BodyReader>, (Error, Option<Box<Request<SendBody>>>)>;
+
 /// Private exchange seam so unit tests can drive [`BlockingClientCore`] with scripted transports.
 pub(super) trait BlockingWire: BlockingProtocol + Sized {
   fn exchange(
     lease: BlockingLease<Self>,
     request: Request<SendBody>,
     total: Option<Instant>,
-  ) -> Result<Response<BodyReader>, (Error, Option<Box<Request<SendBody>>>)>;
+  ) -> SendOutcome;
 }
 
 impl BlockingWire for BlockingHttp {
@@ -70,7 +74,7 @@ impl BlockingWire for BlockingHttp {
     lease: BlockingLease<Self>,
     request: Request<SendBody>,
     total: Option<Instant>,
-  ) -> Result<Response<BodyReader>, (Error, Option<Box<Request<SendBody>>>)> {
+  ) -> SendOutcome {
     lease.connection.send_request(lease.home, request, total)
   }
 }

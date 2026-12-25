@@ -1,11 +1,11 @@
 use super::{
-  BodyReader, Client, SendBody,
-  client::{BlockingClientCore, BlockingWire},
+  Client, SendBody,
+  client::{BlockingClientCore, BlockingWire, SendOutcome},
   pool::{BlockingExclusive, BlockingLease, BlockingPool, BlockingProtocol},
 };
 use crate::{
   BodyLength, ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, PoolLimits,
-  ProxyOptions, Request, Response, RetryClass, StatusCode, Timeouts,
+  ProxyOptions, Request, RetryClass, StatusCode, Timeouts,
 };
 use fulmar_net::Parking;
 use fulmar_proto::pool::Want;
@@ -236,7 +236,7 @@ fn each_limit_at_its_time() {
         _lease: BlockingLease<Self>,
         _request: Request<SendBody>,
         _total: Option<Instant>,
-      ) -> Result<Response<BodyReader>, (Error, Option<Box<Request<SendBody>>>)> {
+      ) -> SendOutcome {
         unreachable!("connect always times out")
       }
     }

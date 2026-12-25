@@ -14,7 +14,6 @@ use std::{
   any::Any,
   collections::HashMap,
   marker::PhantomData,
-  mem,
   sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
