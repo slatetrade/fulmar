@@ -1021,6 +1021,10 @@ async fn run_tls_through_the_tunnel<N: agnostic_net::Net>() {
       let (tcp, _) = origin_listener.accept().await.unwrap();
       let mut server = acceptor.accept(tcp).await.unwrap();
       assert_eq!(server.info().version(), Some(Version::H2));
+      assert_eq!(
+        server.info().tls().unwrap().server_name(),
+        Some("origin.example")
+      );
       let got = exchange_one_megabyte(&mut server, &server_data).await;
       assert_eq!(got, client_data);
       assert_eq!(server.input_end(), Some(InputEnd::Clean));
@@ -1040,10 +1044,7 @@ async fn run_tls_through_the_tunnel<N: agnostic_net::Net>() {
         .unwrap();
       assert_eq!(stream.info().peer(), Some(proxy_addr));
       assert_eq!(stream.info().version(), Some(Version::H2));
-      assert_eq!(
-        stream.info().tls().unwrap().server_name(),
-        Some("origin.example")
-      );
+      assert!(stream.info().tls().is_some());
       let got = exchange_one_megabyte(&mut stream, &client_data).await;
       assert_eq!(got, server_data);
       assert_eq!(stream.input_end(), Some(InputEnd::Clean));
