@@ -1,0 +1,15 @@
+[package]
+name = "http-sim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures-util = { workspace = true, features = ["std", "io"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true
