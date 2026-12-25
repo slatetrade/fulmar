@@ -63,6 +63,27 @@ impl<'a> Transmit<'a> {
   }
 }
 
+/// What the items and events of a stream have in common: the number that the driver
+/// has attached to it.
+macro_rules! attached_number {
+  () => {
+    /// The same with the number that belongs to the stream.
+    #[inline]
+    #[must_use]
+    pub const fn with_attached(mut self, attached: Option<u32>) -> Self {
+      self.attached = attached;
+      self
+    }
+
+    /// Returns the number that `Connection::attach` had given to the stream when
+    /// this was noticed.
+    #[inline]
+    pub const fn attached(&self) -> Option<u32> {
+      self.attached
+    }
+  };
+}
+
 /// Payload for [`Event::PeerSettings`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct SettingsEvent {
@@ -178,6 +199,7 @@ impl GoAwayEvent {
 pub struct StreamGoAwayEvent {
   stream_id: StreamId,
   error_code: H2Error,
+  attached: Option<u32>,
 }
 
 impl StreamGoAwayEvent {
@@ -187,8 +209,11 @@ impl StreamGoAwayEvent {
     Self {
       stream_id,
       error_code,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the locally initiated stream identifier excluded by `GOAWAY`.
   #[inline]
@@ -215,6 +240,7 @@ impl StreamGoAwayEvent {
 pub struct RstStreamEvent {
   stream_id: StreamId,
   error_code: H2Error,
+  attached: Option<u32>,
 }
 
 impl RstStreamEvent {
@@ -224,8 +250,11 @@ impl RstStreamEvent {
     Self {
       stream_id,
       error_code,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the reset stream identifier.
   #[inline]
@@ -245,6 +274,7 @@ impl RstStreamEvent {
 pub struct WindowUpdateEvent {
   stream_id: StreamId,
   increment: u32,
+  attached: Option<u32>,
 }
 
 impl WindowUpdateEvent {
@@ -254,8 +284,11 @@ impl WindowUpdateEvent {
     Self {
       stream_id,
       increment,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the updated stream identifier (`StreamId::ZERO` for connection
   /// flow control).
@@ -276,6 +309,7 @@ impl WindowUpdateEvent {
 pub struct PriorityUpdateEvent {
   stream_id: StreamId,
   priority: Priority,
+  attached: Option<u32>,
 }
 
 impl PriorityUpdateEvent {
@@ -285,8 +319,11 @@ impl PriorityUpdateEvent {
     Self {
       stream_id,
       priority,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the prioritized client request stream identifier.
   #[inline]
@@ -306,6 +343,7 @@ impl PriorityUpdateEvent {
 pub struct StreamErrorEvent {
   stream_id: StreamId,
   error_code: H2Error,
+  attached: Option<u32>,
 }
 
 impl StreamErrorEvent {
@@ -315,8 +353,11 @@ impl StreamErrorEvent {
     Self {
       stream_id,
       error_code,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the affected stream identifier.
   #[inline]
@@ -395,6 +436,7 @@ pub enum Event {
 pub struct HeaderFieldItem<'a> {
   stream_id: StreamId,
   field: HeaderField<'a>,
+  attached: Option<u32>,
 }
 
 impl fmt::Debug for HeaderFieldItem<'_> {
@@ -412,8 +454,14 @@ impl<'a> HeaderFieldItem<'a> {
   /// Creates a decoded header-field item.
   #[inline]
   pub const fn new(stream_id: StreamId, field: HeaderField<'a>) -> Self {
-    Self { stream_id, field }
+    Self {
+      stream_id,
+      field,
+      attached: None,
+    }
   }
+
+  attached_number!();
 
   /// Returns the stream carrying this header field.
   #[inline]
@@ -436,6 +484,7 @@ pub struct HeadersCompleteItem {
   meta: ValidatedMeta,
   end_stream: bool,
   is_trailers: bool,
+  attached: Option<u32>,
 }
 
 impl HeadersCompleteItem {
@@ -452,8 +501,11 @@ impl HeadersCompleteItem {
       meta,
       end_stream,
       is_trailers,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the stream identifier.
   #[inline]
@@ -521,6 +573,7 @@ pub struct DataItem<'a> {
   payload: &'a [u8],
   offset: usize,
   end_stream: bool,
+  attached: Option<u32>,
 }
 
 impl fmt::Debug for DataItem<'_> {
@@ -548,8 +601,11 @@ impl<'a> DataItem<'a> {
       payload,
       offset,
       end_stream,
+      attached: None,
     }
   }
+
+  attached_number!();
 
   /// Returns the stream identifier.
   #[inline]

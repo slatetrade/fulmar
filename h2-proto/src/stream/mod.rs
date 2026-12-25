@@ -553,6 +553,8 @@ pub struct StreamEntry {
   resp_phase: ResponsePhase,
   send_window: SendWindow,
   recv_window: RecvWindow,
+  /// What the driver has attached.
+  attached: Option<u32>,
 }
 
 impl StreamEntry {
@@ -581,7 +583,20 @@ impl StreamEntry {
       resp_phase: ResponsePhase::AwaitingHeaders,
       send_window,
       recv_window,
+      attached: None,
     })
+  }
+
+  /// Returns the number that the driver has attached.
+  #[inline]
+  pub const fn attached(&self) -> Option<u32> {
+    self.attached
+  }
+
+  /// Keeps a number for the driver.
+  #[inline]
+  pub const fn attach(&mut self, number: u32) {
+    self.attached = Some(number);
   }
 
   /// Returns the current RFC 9113 §5.1 stream state.

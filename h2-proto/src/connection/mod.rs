@@ -161,6 +161,7 @@ pub struct StreamView {
   recv_window_available: i64,
   recv_window_unconsumed: u64,
   recv_window_pending_update: u64,
+  attached: Option<u32>,
 }
 
 impl StreamView {
@@ -174,6 +175,7 @@ impl StreamView {
       recv_window_available: entry.recv_window().available(),
       recv_window_unconsumed: entry.recv_window().unconsumed(),
       recv_window_pending_update: entry.recv_window().pending_update(),
+      attached: entry.attached(),
     }
   }
 
@@ -220,6 +222,12 @@ impl StreamView {
   #[inline]
   pub const fn recv_window_pending_update(&self) -> u64 {
     self.recv_window_pending_update
+  }
+
+  /// Returns the number that [`Connection::attach`] has given to the stream.
+  #[inline]
+  pub const fn attached(&self) -> Option<u32> {
+    self.attached
   }
 }
 
@@ -1241,6 +1249,28 @@ impl<Ro: Role> Connection<Ro> {
   #[inline]
   pub fn stream(&self, id: StreamId) -> Option<StreamView> {
     self.core.streams.get(id).map(StreamView::from_entry)
+  }
+
+  /// Gives a stream a number of the caller's choice, such as the place where it
+  /// keeps its own state of the stream. Each [`InboundItem`] and [`Event`] of the
+  /// stream carries the number from then on, so nobody has to look the stream up
+  /// by its identifier.
+  ///
+  /// A stream that the peer opens has no number yet in the call that brings its
+  /// first header block. What the same call delivers for it further on has none
+  /// either.
+  pub fn attach(&mut self, stream_id: StreamId, number: u32) -> Result<(), Error> {
+    match self.core.streams.get_mut(stream_id) {
+      Some(entry) => {
+        entry.attach(number);
+        Ok(())
+      }
+      None => Err(
+        self
+          .core
+          .missing_stream_error(stream_id, "cannot attach a number to an idle stream"),
+      ),
+    }
   }
 
   /// Returns the count of active locally initiated streams.
@@ -2756,7 +2786,10 @@ impl<Ro: Role> Core<Ro> {
       return Ok(());
     }
     // RFC 9218 §7.2: ignore PRIORITY_UPDATE for already-closed streams.
-    if self.streams.get(element_id).is_none()
+    let stream = self.streams.get(element_id);
+    let attached = stream.and_then(StreamEntry::attached);
+    let is_live = stream.is_some();
+    if !is_live
       && (self.closed_history.get(element_id).is_some()
         || self.id_tracker.classify_absent(element_id).is_closed())
     {
@@ -2781,11 +2814,9 @@ impl<Ro: Role> Core<Ro> {
         }
       }
     }
-    self
-      .events
-      .push(Event::PriorityUpdate(PriorityUpdateEvent::new(
-        element_id, priority,
-      )));
+    self.events.push(Event::PriorityUpdate(
+      PriorityUpdateEvent::new(element_id, priority).with_attached(attached),
+    ));
     Ok(())
   }
 
@@ -2826,7 +2857,9 @@ impl<Ro: Role> Core<Ro> {
           0,
         ));
         returned_unread = returned_unread.saturating_add(unread);
-        events.push(Event::StreamGoAway(StreamGoAwayEvent::new(sid, err_code)));
+        events.push(Event::StreamGoAway(
+          StreamGoAwayEvent::new(sid, err_code).with_attached(entry.attached()),
+        ));
       },
     );
     self.evicted_unread = self.evicted_unread.saturating_add(evicted_unread);
@@ -2857,6 +2890,7 @@ impl<Ro: Role> Core<Ro> {
       let before = entry.state();
       let initiated_by_peer = entry.initiated_by_peer();
       let unread = entry.recv_window().unconsumed();
+      let attached = entry.attached();
       match entry.on_recv_rst() {
         Ok(RecvDisposition::Process) => {
           let _ = self.streams.remove(sid);
@@ -2864,7 +2898,7 @@ impl<Ro: Role> Core<Ro> {
           // Keep concurrency slot and unread connection-window bytes held until
           // `poll_event` hands out `Event::RstStream` to the driver.
           self.push_reset_event(
-            Event::RstStream(RstStreamEvent::new(sid, frame.error_code())),
+            Event::RstStream(RstStreamEvent::new(sid, frame.error_code()).with_attached(attached)),
             PendingResetRelease {
               stream_id: sid,
               initiated_by_peer,
@@ -2906,11 +2940,12 @@ impl<Ro: Role> Core<Ro> {
     }
 
     if let Some(entry) = self.streams.get_mut(sid) {
+      let attached = entry.attached();
       match entry.on_recv_window_update(increment) {
         Ok(RecvDisposition::Process) => {
-          self
-            .events
-            .push(Event::WindowUpdate(WindowUpdateEvent::new(sid, increment)));
+          self.events.push(Event::WindowUpdate(
+            WindowUpdateEvent::new(sid, increment).with_attached(attached),
+          ));
           return Ok(());
         }
         Ok(RecvDisposition::Ignore) => return Ok(()),
@@ -3103,6 +3138,7 @@ impl<Ro: Role> Core<Ro> {
       return Ok(taken);
     };
 
+    let attached = entry.attached();
     entry.recv_window_mut().lend(len);
     self.conn_recv_window.lend(len);
     if has_ended {
@@ -3135,12 +3171,9 @@ impl<Ro: Role> Core<Ro> {
     }
     let end_stream = has_ended && data.end_stream;
     if len > 0 || end_stream {
-      on_item(InboundItem::Data(DataItem::new(
-        sid,
-        payload,
-        payload_offset,
-        end_stream,
-      )));
+      on_item(InboundItem::Data(
+        DataItem::new(sid, payload, payload_offset, end_stream).with_attached(attached),
+      ));
     }
     Ok(taken)
   }
@@ -3209,6 +3242,7 @@ impl<Ro: Role> Core<Ro> {
               msg_kind: MessageKind::Trailers,
               is_trailers: true,
               response_to_connect: false,
+              attached: entry.attached(),
             }),
             (
               true,
@@ -3223,6 +3257,7 @@ impl<Ro: Role> Core<Ro> {
                 },
                 is_trailers: !awaiting,
                 response_to_connect: entry.req_any_connect(),
+                attached: entry.attached(),
               })
             }
             (_, StreamState::HalfClosedRemote) => Ok(HeaderPlan::DecodeThenResetStream {
@@ -3375,11 +3410,11 @@ impl<Ro: Role> Core<Ro> {
               sid, end_stream,
             )));
           }
-          HeaderPlan::Existing { .. } => {
+          HeaderPlan::Existing { attached, .. } => {
             self.reset_active_stream(sid, code)?;
-            on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-              sid, code,
-            )));
+            on_item(InboundItem::HeadersRejected(
+              StreamErrorEvent::new(sid, code).with_attached(attached),
+            ));
           }
           _ => {}
         }
@@ -3392,11 +3427,11 @@ impl<Ro: Role> Core<Ro> {
             self.record_peer_stream_error()?;
             self.reject_new_request(sid, end_stream, code, on_item)?;
           }
-          HeaderPlan::Existing { .. } => {
+          HeaderPlan::Existing { attached, .. } => {
             self.reset_active_stream_on_wire_error(sid, code)?;
-            on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-              sid, code,
-            )));
+            on_item(InboundItem::HeadersRejected(
+              StreamErrorEvent::new(sid, code).with_attached(attached),
+            ));
           }
           _ => {}
         }
@@ -3439,7 +3474,11 @@ impl<Ro: Role> Core<Ro> {
             }
           }
         }
-        HeaderPlan::Existing { is_trailers, .. } => {
+        HeaderPlan::Existing {
+          is_trailers,
+          attached,
+          ..
+        } => {
           let Some(entry) = self.streams.get_mut(sid) else {
             return Ok(());
           };
@@ -3453,12 +3492,10 @@ impl<Ro: Role> Core<Ro> {
                 .concurrency
                 .record_transition(initiated_by_peer, before, after);
               self.retire_if_closed(sid, after, unread);
-              on_item(InboundItem::HeadersComplete(HeadersCompleteItem::new(
-                sid,
-                meta,
-                end_stream,
-                is_trailers,
-              )));
+              on_item(InboundItem::HeadersComplete(
+                HeadersCompleteItem::new(sid, meta, end_stream, is_trailers)
+                  .with_attached(attached),
+              ));
               return Ok(());
             }
             Ok(RecvDisposition::Ignore) => return Ok(()),
@@ -3469,9 +3506,9 @@ impl<Ro: Role> Core<Ro> {
                 None => H2Error::ProtocolError,
               };
               self.reset_active_stream_on_wire_error(sid, code)?;
-              on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-                sid, code,
-              )));
+              on_item(InboundItem::HeadersRejected(
+                StreamErrorEvent::new(sid, code).with_attached(attached),
+              ));
               return Ok(());
             }
           }
@@ -3657,7 +3694,9 @@ impl<Ro: Role> Core<Ro> {
   /// event is taken.
   fn reset_active_stream(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
     let mut pending_release: Option<PendingResetRelease> = None;
+    let mut attached = None;
     if let Some(entry) = self.streams.get_mut(sid) {
+      attached = entry.attached();
       let before = entry.state();
       let initiated_by_peer = entry.initiated_by_peer();
       let unread = entry.recv_window().unconsumed();
@@ -3675,7 +3714,7 @@ impl<Ro: Role> Core<Ro> {
       });
     }
     self.queue_rst_stream_peer_response(sid, code)?;
-    let ev = Event::StreamError(StreamErrorEvent::new(sid, code));
+    let ev = Event::StreamError(StreamErrorEvent::new(sid, code).with_attached(attached));
     if let Some(rel) = pending_release {
       self.push_reset_event(ev, rel);
     } else {
@@ -3995,6 +4034,7 @@ enum HeaderPlan {
     msg_kind: MessageKind,
     is_trailers: bool,
     response_to_connect: bool,
+    attached: Option<u32>,
   },
 }
 
@@ -4049,13 +4089,16 @@ where
     HeaderPlan::Existing {
       msg_kind,
       response_to_connect,
+      attached,
       ..
     } => {
       let cfg = ValidationConfig::inbound().with_response_to_connect(response_to_connect);
       let mut validator = HeaderValidator::new(msg_kind, cfg);
       let res = decoder.decode(block, |field| {
         validator.observe(field.name(), field.value());
-        on_item(InboundItem::HeaderField(HeaderFieldItem::new(sid, field)));
+        on_item(InboundItem::HeaderField(
+          HeaderFieldItem::new(sid, field).with_attached(attached),
+        ));
       });
       match res {
         Ok(DecodeStatus::Complete) => {}
