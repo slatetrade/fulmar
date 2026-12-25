@@ -63,31 +63,29 @@ fn plan_decode(
 /// [`ResponseAction::Decode`], stripping `content-encoding` and `content-length`.
 ///
 /// Any other action or planning error returns `response` untouched with its original fields.
-pub(crate) fn maybe_decode(response: Response, method: &Method, limits: &Limits) -> Response {
-  let (mut head, body, info) = response.into_parts();
-  let Some((coding, limits)) = plan_decode(&mut head, method, limits) else {
-    return Response::from_parts(head, body, info);
+pub(crate) fn maybe_decode(mut response: Response, method: &Method, limits: &Limits) -> Response {
+  let Some((coding, limits)) = plan_decode(response.head_mut(), method, limits) else {
+    return response;
   };
-  let decoded = Body::from_source(build_decode_source(body, coding, limits));
-  Response::from_parts(head, decoded, info)
+  response.map_body(|body| Body::from_source(build_decode_source(body, coding, limits)))
 }
 
 /// Blocking counterpart of [`maybe_decode`], driving the same [`Decoder`] over a
 /// [`fulmar_h1::blocking::BodyReader`].
 #[cfg(feature = "blocking")]
 pub(crate) fn maybe_decode_blocking(
-  response: Response<fulmar_h1::blocking::BodyReader>,
+  mut response: Response<fulmar_h1::blocking::BodyReader>,
   method: &Method,
   limits: &Limits,
 ) -> Response<fulmar_h1::blocking::BodyReader> {
-  let (mut head, body, info) = response.into_parts();
-  let Some((coding, limits)) = plan_decode(&mut head, method, limits) else {
-    return Response::from_parts(head, body, info);
+  let Some((coding, limits)) = plan_decode(response.head_mut(), method, limits) else {
+    return response;
   };
-  let decoded = fulmar_h1::blocking::BodyReader::__from_source(Box::new(DecodeBodyStream::new(
-    body, coding, limits,
-  )));
-  Response::from_parts(head, decoded, info)
+  response.map_body(|body| {
+    fulmar_h1::blocking::BodyReader::__from_source(Box::new(DecodeBodyStream::new(
+      body, coding, limits,
+    )))
+  })
 }
 
 /// Allocates the boxed [`DecodeSource`] out-of-line so the ~10 KiB inline [`Decompressor`] is

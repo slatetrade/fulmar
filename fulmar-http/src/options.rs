@@ -13,7 +13,7 @@ const RESERVED_REQUEST_FIELDS: [&str; 4] =
 ///
 /// Defaults: [`Limits::client`], [`Timeouts::client`] (no `total` timeout),
 /// [`PoolLimits::default`], decompression enabled when the `decompress` feature is on, no
-/// `User-Agent`, and plain `http` origins allowed.
+/// `User-Agent`, plain `http` origins allowed, and automatic redirects disabled (`0`).
 ///
 /// `Debug` prints counts, flags, and lengths — never field values or the `User-Agent` text.
 #[derive(Clone)]
@@ -26,6 +26,7 @@ pub struct ClientOptions {
   user_agent: Option<String>,
   decompress: bool,
   https_only: bool,
+  redirects: u32,
 }
 
 impl ClientOptions {
@@ -40,6 +41,7 @@ impl ClientOptions {
       user_agent: None,
       decompress: cfg!(feature = "decompress"),
       https_only: false,
+      redirects: 0,
     }
   }
 
@@ -83,6 +85,11 @@ impl ClientOptions {
   /// Whether plain `http` origins are refused before name resolution.
   pub const fn https_only(&self) -> bool {
     self.https_only
+  }
+
+  /// Maximum number of redirects followed automatically (default: `0`).
+  pub const fn redirects(&self) -> u32 {
+    self.redirects
   }
 
   /// Sets dial options (TLS, resolver, TCP socket options, address family).
@@ -165,6 +172,20 @@ impl ClientOptions {
     self
   }
 
+  /// Sets the maximum number of redirects to follow automatically (default: `0`).
+  ///
+  /// Redirects are off by default because a server that may redirect decides whom this client
+  /// talks to: a signed request or one carrying credentials belongs to one origin unless the
+  /// caller explicitly opts in. With `0`, every `3xx` answer is returned directly without copying
+  /// the request. When one or more redirects are followed,
+  /// [`Response::redirected_to`](crate::Response::redirected_to) names the last URI that
+  /// answered.
+  #[must_use]
+  pub fn with_redirects(mut self, most: u32) -> Self {
+    self.redirects = most;
+    self
+  }
+
   /// Validates all client options and decomposes them into dial, pool, protocol, and client config.
   pub(crate) fn validate_and_split(
     self,
@@ -200,6 +221,7 @@ impl ClientOptions {
       user_agent: self.user_agent,
       decompress: self.decompress,
       https_only: self.https_only,
+      redirects: self.redirects,
     };
     Ok((dial, self.pool, self.limits, self.timeouts, config))
   }
@@ -222,6 +244,7 @@ impl fmt::Debug for ClientOptions {
       .field("user_agent_len", &self.user_agent.as_ref().map(String::len))
       .field("decompress", &self.decompress)
       .field("https_only", &self.https_only)
+      .field("redirects", &self.redirects)
       .finish()
   }
 }
@@ -235,6 +258,7 @@ pub(crate) struct ClientConfig {
   pub(crate) user_agent: Option<String>,
   pub(crate) decompress: bool,
   pub(crate) https_only: bool,
+  pub(crate) redirects: u32,
 }
 
 fn validate_timeouts(timeouts: &Timeouts) -> Result<(), OptionsError> {
