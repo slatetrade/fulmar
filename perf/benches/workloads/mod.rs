@@ -286,8 +286,8 @@ pub const WORKLOADS: &[Workload] = &[
   Workload {
     name: "ws_recv_text_1k",
     family: Family::WsFrames,
-    lo: 4,
-    hi: 8,
+    lo: 2,
+    hi: 4,
     run: websocket::recv_text::<1024>,
   },
   Workload {
@@ -314,8 +314,8 @@ pub const WORKLOADS: &[Workload] = &[
   Workload {
     name: "ws_recv_binary_1k",
     family: Family::WsFrames,
-    lo: 4,
-    hi: 8,
+    lo: 2,
+    hi: 4,
     run: websocket::recv_binary::<1024>,
   },
   Workload {
@@ -328,8 +328,8 @@ pub const WORKLOADS: &[Workload] = &[
   Workload {
     name: "ws_recv_utf8_1k",
     family: Family::WsFrames,
-    lo: 4,
-    hi: 8,
+    lo: 2,
+    hi: 4,
     run: websocket::recv_utf8::<1024>,
   },
   Workload {
