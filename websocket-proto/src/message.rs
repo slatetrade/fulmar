@@ -829,10 +829,10 @@ impl<A: Allocator + Clone> MessageAssembler<A> {
         } else {
           match start.kind() {
             MessageKind::Text => {
-              AssemblerState::InText(packvec::Utf8BytesMutN::new_in(self.alloc.clone()))
+              AssemblerState::InText(packvec::Utf8BytesMutN::<0, _>::new_in(self.alloc.clone()))
             }
             MessageKind::Binary => {
-              AssemblerState::InBinary(packvec::BytesMutN::new_in(self.alloc.clone()))
+              AssemblerState::InBinary(packvec::BytesMutN::<0, _>::new_in(self.alloc.clone()))
             }
           }
         };
