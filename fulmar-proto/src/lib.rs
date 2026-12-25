@@ -26,6 +26,9 @@
 mod macros;
 
 mod body;
+#[cfg(feature = "http")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+mod convert;
 pub mod date;
 mod error;
 mod fields;
@@ -35,13 +38,20 @@ mod limits;
 mod memory;
 mod message;
 mod method;
+pub mod mux;
 mod origin;
 pub mod pool;
 mod status;
+mod sync;
+#[cfg(test)]
+mod testing;
 mod timeouts;
 mod version;
 
-pub use body::{Body, BodyLength, RequestBody, ResponseBody};
+pub use body::{
+  Body, BodyLength, BodyParts, BodyReceiver, BodySender, BodySource, DirectRead, RequestBody,
+  ResponseBody,
+};
 pub use error::{
   Closed, Error, ErrorKind, InputEnd, InvalidField, InvalidFieldKind, InvalidRequest,
   InvalidRequestKind, Limit, OptionsError, Phase, Repeated, RetryClass, SendError,

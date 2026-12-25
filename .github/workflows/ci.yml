@@ -1426,6 +1426,21 @@ jobs:
             exit 1
           }
 
+  # What handles and the owner of a connection share, in every order in which their
+  # threads can run. `loom` takes the place of the types of `std::sync` under this cfg.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-proto --release --test loom_mux
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+
   uri-corpus:
     runs-on: ubuntu-latest
     timeout-minutes: 20
