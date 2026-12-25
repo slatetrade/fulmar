@@ -9,6 +9,7 @@ on:
       - 'fulmar-proto/**'
       - 'ci/h2_echo.go'
       - 'ci/h2_client.go'
+      - 'tests/grpc-probe/**'
       - '.github/workflows/h2-interop.yml'
   workflow_dispatch:
 
@@ -93,3 +94,54 @@ jobs:
           curl -sf --http2-prior-knowledge --data-binary @body http://127.0.0.1:8090/echo | cmp - body
           [ "$(curl -sf --http2 --cacert cert.pem https://localhost:8490/size/5 -o /dev/null -w '%{http_version} %{size_download}')" = '2 5' ]
           go run ci/h2_client.go 127.0.0.1:8090
+
+  grpc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Run gRPC interoperability tests against grpc-go
+        run: |
+          set -euo pipefail
+          GOBIN="$PWD/bin" go install google.golang.org/grpc/interop/client@v1.86.0 google.golang.org/grpc/interop/server@v1.86.0
+          cargo build -p grpc-probe --release && probe=./target/release/grpc-probe
+          $probe certificate cert.pem key.pem
+          ./bin/server --port 10001 >/tmp/grpc-go-h2c.log 2>&1 &
+          go_h2c_pid=$!
+          ./bin/server --port 10002 --use_tls --tls_cert_file cert.pem --tls_key_file key.pem >/tmp/grpc-go-h2s.log 2>&1 &
+          go_h2s_pid=$!
+          $probe server 127.0.0.1:10003 >/tmp/grpc-probe-h2c.log 2>&1 &
+          probe_h2c_pid=$!
+          $probe server 127.0.0.1:10004 cert.pem key.pem >/tmp/grpc-probe-h2s.log 2>&1 &
+          probe_h2s_pid=$!
+          cleanup() {
+            rc=$?
+            kill "$go_h2c_pid" "$go_h2s_pid" "$probe_h2c_pid" "$probe_h2s_pid" 2>/dev/null || true
+            if [ "$rc" -ne 0 ]; then
+              for log in /tmp/grpc-go-h2c.log /tmp/grpc-go-h2s.log /tmp/grpc-probe-h2c.log /tmp/grpc-probe-h2s.log; do
+                echo "=== $log ==="
+                cat "$log" 2>/dev/null || true
+              done
+            fi
+          }
+          trap cleanup EXIT
+          for port in 10001 10002 10003 10004; do
+            timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"
+          done
+          for case in empty_unary large_unary client_streaming server_streaming ping_pong cancel_after_begin cancel_after_first_response \
+                      timeout_on_sleeping_server status_code_and_message special_status_message custom_metadata; do
+            $probe client http://localhost:10001 "$case"
+            $probe client https://localhost:10002 "$case" cert.pem
+            ./bin/client --server_port 10003 --test_case "$case"
+            ./bin/client --server_port 10004 --use_tls --ca_file cert.pem --test_case "$case"
+            echo "$case: 4 of 4"
+          done
+          $probe client http://localhost:10001 keepalive_and_its_policy

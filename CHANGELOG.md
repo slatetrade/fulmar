@@ -1,5 +1,25 @@
 # UNRELEASED
 
+## `fulmar-h2` — gRPC interoperability proof and documentation
+
+### Added
+
+- **Crate documentation (`For a gRPC layer`):** mapped every gRPC requirement onto the public API
+  of `fulmar-h2`, `fulmar-net`, and `fulmar-proto`, highlighting Trailers-Only status in response
+  heads and disabling `Wait::Write` for slow or pausing readers.
+- **`tests/grpc-probe` and CI interoperability:** test-only gRPC probe built strictly over the
+  public API with hand-rolled framing, percent-encoded status handling, `grpc-timeout`, minimal
+  protobuf codec, and `rcgen` certificates, exercised against `grpc-go` (`v1.86.0`) in the new
+  `grpc` job of `.github/workflows/h2-interop.yml` and by 14 simulated integration and property
+  tests over `http-sim` in `.github/workflows/ci.yml`.
+
+### Fixed
+
+- **Preserved peer `GOAWAY` error codes after client driver close:** retained the engine's refusal
+  fault in the client hub when the driver closes its inbox so subsequent `ClientConnection::send_request`
+  calls still report the peer's HTTP/2 error code (such as `ENHANCE_YOUR_CALM`) through
+  `Error::code()`.
+
 ## `fulmar-h2` — pulled HTTP/2 server connection and driver
 
 ### Added
