@@ -58,7 +58,7 @@ development; the public API may still change before 1.0.
 | [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
 | [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response, request-target parts and the §3.3 target URI, and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
-| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, no-alloc capable, panic-free; *scaffold*) |
+| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, frames and HPACK also without `alloc`, panic-free; *scaffold*) |
 | [`h3-proto`](h3-proto) | Sans-I/O HTTP/3 Extended-CONNECT tunnel & request/response core — RFC 9114 / RFC 9204 / RFC 9220 (`no_std`, no-alloc capable, panic-free) |
 | [`websocket-proto`](websocket-proto) | Sans-I/O WebSocket protocol state machines — RFC 6455 client & server, RFC 7692 permessage-deflate, RFC 8441 / RFC 9220 negotiation (`no_std`, no-alloc capable, panic-free) |
 | [`fulmar-h1`](fulmar-h1) | async HTTP/1.1 driver over [`h1-proto`] (*scaffold*) |
@@ -88,7 +88,8 @@ development; the public API may still change before 1.0.
 - **Panic-free by construction**: `forbid(unsafe_code)` paired with a crate-wide panic-freedom
   clippy lint wall (`deny(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing, ...)`) and
   release-mode `no-panic` link-time proofs over opaque `black_box` inputs.
-- **Four portability tiers**: bare `no_std` (no allocator, stack-only), `no_std + alloc`,
+- **Four portability tiers**: bare `no_std` (no allocator, stack-only; an HTTP/2 `Connection` needs
+  one of the other three), `no_std + alloc`,
   `no_std + no-atomic` (via `portable-atomic` for targets without native atomic CAS such as
   Cortex-M0+ / `thumbv6m`), and `std`.
 - **Pluggable async drivers**: [`fulmar-reactor`](fulmar-reactor) (caller-driven split full-duplex

@@ -1,5 +1,20 @@
 # UNRELEASED
 
+## `h2-proto` — one storage for a connection
+
+### Removed
+
+- **Breaking: a connection needs a heap,** so one of the features `std`, `alloc` and `no-atomic`. The storage
+  in buffers of the caller is gone: `Connection::with_buffers`, `BareConnection`, `BareBuffers`,
+  `BareRxBuffers`, `BareTxBuffers`, `BareHpackBuffers`, `StreamSlot` and `backend::DataBufMarker`. Without
+  an allocator the crate still has the frames, `priority`, and HPACK over slices with its table in memory of
+  the caller.
+
+### Changed
+
+- **Breaking: `Connection<'a, Ro>` is `Connection<Ro>`,** and `HeapConnection<Ro>`, the same type now, is gone.
+  A connection does and answers what a `HeapConnection` did, and its limits have the same defaults.
+
 ## `h1-proto` — one exact scanner for all heads
 
 ### Changed
