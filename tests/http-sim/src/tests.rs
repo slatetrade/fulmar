@@ -1,4 +1,4 @@
-use crate::{Plan, Script, Side, link};
+use crate::{Caller, Ending, Plan, Script, Side, link};
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::{
   future::poll_fn,
@@ -320,4 +320,72 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
 
   let seen = server_task.await.unwrap();
   assert_eq!(seen[0], req1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn caller_decodes_counted_chunked_trailers_head_and_endings() {
+  let (client, mut server) = link(23, Plan::new().with_cuts());
+  let mut caller = Caller::new(client);
+
+  let server_task = tokio::spawn(async move {
+    let mut buf = [0u8; 256];
+    let _ = server.read(&mut buf).await.unwrap();
+    server
+      .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+      .await
+      .unwrap();
+    server
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+      .await
+      .unwrap();
+    server
+      .write_all(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nX-End: yes\r\n\r\n",
+      )
+      .await
+      .unwrap();
+    server
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")
+      .await
+      .unwrap();
+    server.close().await.unwrap();
+  });
+
+  caller
+    .send(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+    .await
+    .unwrap();
+  let a100 = caller.answer(false).await.unwrap();
+  assert_eq!(a100.status(), 100);
+  assert!(a100.body().is_empty());
+
+  let a1 = caller.answer(false).await.unwrap();
+  assert_eq!(a1.status(), 200);
+  assert_eq!(a1.body(), b"hello");
+
+  let a2 = caller.answer(false).await.unwrap();
+  assert_eq!(a2.status(), 200);
+  assert_eq!(a2.body(), b"abcde");
+  assert_eq!(a2.trailers(), b"X-End: yes\r\n");
+
+  let a3 = caller.answer(true).await.unwrap();
+  assert_eq!(a3.status(), 200);
+  assert!(a3.body().is_empty());
+
+  assert!(caller.answer(false).await.is_none());
+  assert_eq!(caller.end().await, Ending::Fin);
+  server_task.await.unwrap();
+
+  // Reset case.
+  let (client, server) = link(29, Plan::new().with_reset(Side::Right, 10));
+  let mut caller = Caller::new(client);
+  let mut srv = server;
+  let srv_task = tokio::spawn(async move {
+    let _ = srv
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npart")
+      .await;
+  });
+  assert!(caller.answer(false).await.is_none());
+  assert_eq!(caller.end().await, Ending::Reset);
+  srv_task.await.unwrap();
 }
