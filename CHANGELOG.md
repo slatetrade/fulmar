@@ -101,6 +101,15 @@ re-exports it as `fulmar::net` behind the new `net` feature.
 - `Message::text`, `Message::binary`, `Message::try_text_in`, and `Message::try_binary_in`.
 - Opt-in `bytes` feature on `websocket-proto`, forwarding to `packvec/bytes`.
 
+## `h1-proto` — `OwnedHead` in the caller's allocator
+
+### Added
+
+- **`OwnedHead<A: Allocator = Global>` and `HeadView::to_owned_in`:** `OwnedHead` takes an allocator
+  parameter that defaults to `Global`, and `HeadView::to_owned_in(&self, alloc)` copies the head
+  block into `alloc` in one request for its exact length, returning `Err(AllocError)` with nothing
+  changed when `alloc` refuses. `From<HeadView<'_>> for OwnedHead` stays as before.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
