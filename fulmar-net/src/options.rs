@@ -1,5 +1,7 @@
 //! Options for dialling, accepting, and configuring TCP sockets.
 
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use crate::tls::{TlsClient, TlsServer};
 use crate::{eyeballs::MIN_ATTEMPT_DELAY, resolve::Resolve};
 use fulmar_proto::{OptionsError, Timeouts};
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
@@ -281,6 +283,10 @@ pub struct DialOptions {
   family: Family,
   attempt_delay: Duration,
   timeouts: Timeouts,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls: Option<TlsClient>,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  peer_certificates: bool,
 }
 
 impl DialOptions {
@@ -293,6 +299,10 @@ impl DialOptions {
       family: Family::Any,
       attempt_delay: DEFAULT_ATTEMPT_DELAY,
       timeouts: Timeouts::client(),
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      tls: None,
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      peer_certificates: false,
     }
   }
 
@@ -316,7 +326,7 @@ impl DialOptions {
     self.attempt_delay
   }
 
-  /// Configured timeouts (of which dialling uses `resolve` and `connect`).
+  /// Configured timeouts (of which dialling uses `resolve`, `connect` and `tls`).
   pub const fn timeouts(&self) -> &Timeouts {
     &self.timeouts
   }
@@ -350,10 +360,44 @@ impl DialOptions {
   }
 
   /// Sets [`timeouts`](Self::timeouts) (default: [`Timeouts::client`]). Of these, dialling uses
-  /// `resolve` and `connect`.
+  /// `resolve`, `connect` and `tls`.
   #[must_use]
   pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
     self.timeouts = timeouts;
+    self
+  }
+
+  /// What an `https` origin is dialled with. `None`: the first one takes
+  /// [`TlsClient::default_roots`].
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  pub const fn tls(&self) -> Option<&TlsClient> {
+    self.tls.as_ref()
+  }
+
+  /// Sets [`tls`](Self::tls).
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  #[must_use]
+  pub fn with_tls(mut self, tls: TlsClient) -> Self {
+    self.tls = Some(tls);
+    self
+  }
+
+  /// Whether the certificates of a server are copied into the stream's
+  /// [`ConnectInfo`](crate::ConnectInfo) (default: `false`).
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  pub const fn peer_certificates(&self) -> bool {
+    self.peer_certificates
+  }
+
+  /// Sets [`peer_certificates`](Self::peer_certificates).
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  #[must_use]
+  pub fn with_peer_certificates(mut self, yes: bool) -> Self {
+    self.peer_certificates = yes;
     self
   }
 
@@ -366,6 +410,10 @@ impl DialOptions {
     }
     if self.timeouts.connect().is_some_and(Duration::is_zero) {
       return Err(OptionsError::new("connect"));
+    }
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if self.timeouts.tls().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("tls"));
     }
     self.tcp.validate()?;
     Ok(())
@@ -398,8 +446,11 @@ impl Default for DialOptions {
 
 impl fmt::Debug for DialOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("DialOptions")
-      .field("tcp", &self.tcp)
+    let mut f = f.debug_struct("DialOptions");
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    f.field("has_tls", &self.tls.is_some())
+      .field("peer_certificates", &self.peer_certificates);
+    f.field("tcp", &self.tcp)
       .field("has_custom_resolver", &self.resolver.is_some())
       .field("family", &self.family)
       .field("attempt_delay", &self.attempt_delay)
@@ -412,13 +463,21 @@ impl fmt::Debug for DialOptions {
 #[derive(Debug, Clone)]
 pub struct AcceptorOptions {
   tcp: TcpOptions,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls: Option<TlsServer>,
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  tls_timeout: Option<Duration>,
 }
 
 impl AcceptorOptions {
-  /// Default acceptor options with default [`TcpOptions`].
+  /// Default acceptor options with default [`TcpOptions`], and without TLS.
   pub fn new() -> Self {
     Self {
       tcp: TcpOptions::new(),
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      tls: None,
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      tls_timeout: Timeouts::server().tls(),
     }
   }
 
@@ -431,6 +490,38 @@ impl AcceptorOptions {
   #[must_use]
   pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
     self.tcp = tcp;
+    self
+  }
+
+  /// What every client is served with. `None`: clients speak without TLS.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  pub const fn tls(&self) -> Option<&TlsServer> {
+    self.tls.as_ref()
+  }
+
+  /// Sets [`tls`](Self::tls).
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  #[must_use]
+  pub fn with_tls(mut self, tls: TlsServer) -> Self {
+    self.tls = Some(tls);
+    self
+  }
+
+  /// How long a handshake may take: 10 s. `None`: as long as it likes.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  pub const fn tls_timeout(&self) -> Option<Duration> {
+    self.tls_timeout
+  }
+
+  /// Sets [`tls_timeout`](Self::tls_timeout).
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  #[must_use]
+  pub fn with_tls_timeout(mut self, limit: Option<Duration>) -> Self {
+    self.tls_timeout = limit;
     self
   }
 }
