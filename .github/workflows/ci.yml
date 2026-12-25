@@ -1023,6 +1023,7 @@ jobs:
             h3-proto/fuzz
             jsonrpc-proto/fuzz
             fulmar-tls/fuzz
+            fulmar-h1/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1067,6 +1068,12 @@ jobs:
       # and in rustls, whose debug assertions cargo-fuzz leaves on.
       - name: Fuzz both targets — fulmar-tls (bounded smoke)
         working-directory: fulmar-tls
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      - name: Fuzz all targets — fulmar-h1 (bounded smoke)
+        working-directory: fulmar-h1
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
