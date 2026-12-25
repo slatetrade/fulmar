@@ -282,38 +282,40 @@ fn to_owned_in_makes_one_request_for_the_exact_block_length() {
 fn to_owned_in_refusal_changes_nothing() {
   let req = b"GET /items HTTP/1.1\r\nHost: example.com\r\nAccept: application/json\r\n\r\n";
   let mut conn = Connection::<Server, General>::new();
-  let mut items = conn.handle(req);
-  let Some(Item::Head { view, .. }) = items.next().unwrap() else {
-    panic!("expected request head");
-  };
-
-  let failing = CountingAlloc::refusing_at(0);
-  let err = view
-    .to_owned_in(&failing)
-    .expect_err("refusing allocator must return AllocError");
-  assert_eq!(err, AllocError);
-  assert_eq!(failing.allocations.get(), 1);
-  assert_eq!(failing.deallocations.get(), 0);
-  assert_eq!(failing.live_blocks.get(), 0);
-  assert_eq!(
-    failing.requests(),
-    [Layout::from_size_align(req.len(), 1).unwrap()]
-  );
-
-  // Also fails cleanly when an arena simply lacks enough remaining bytes.
-  let tiny_arena = BumpArena::<16>::new();
-  assert_eq!(view.to_owned_in(&tiny_arena).unwrap_err(), AllocError);
-  assert_eq!(tiny_arena.live_blocks(), 0);
-
-  // Nothing on `view` or `conn` changed: every accessor and binding check still holds,
-  // and a subsequent copy into a sufficiently sized arena succeeds.
-  assert_eq!(view.field_count(), 2);
-  assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
-  assert_eq!(view.header("accept"), Some(b"application/json".as_slice()));
   let working = BumpArena::<256>::new();
-  let owned = view.to_owned_in(&working).expect("working arena succeeds");
-  assert_views_equal(view, owned.view());
-  drop(items);
+  let owned = {
+    let mut items = conn.handle(req);
+    let Some(Item::Head { view, .. }) = items.next().unwrap() else {
+      panic!("expected request head");
+    };
+
+    let failing = CountingAlloc::refusing_at(0);
+    let err = view
+      .to_owned_in(&failing)
+      .expect_err("refusing allocator must return AllocError");
+    assert_eq!(err, AllocError);
+    assert_eq!(failing.allocations.get(), 1);
+    assert_eq!(failing.deallocations.get(), 0);
+    assert_eq!(failing.live_blocks.get(), 0);
+    assert_eq!(
+      failing.requests(),
+      [Layout::from_size_align(req.len(), 1).unwrap()]
+    );
+
+    // Also fails cleanly when an arena simply lacks enough remaining bytes.
+    let tiny_arena = BumpArena::<16>::new();
+    assert_eq!(view.to_owned_in(&tiny_arena).unwrap_err(), AllocError);
+    assert_eq!(tiny_arena.live_blocks(), 0);
+
+    // Nothing on `view` or `conn` changed: every accessor and binding check still holds,
+    // and a subsequent copy into a sufficiently sized arena succeeds.
+    assert_eq!(view.field_count(), 2);
+    assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
+    assert_eq!(view.header("accept"), Some(b"application/json".as_slice()));
+    let owned = view.to_owned_in(&working).expect("working arena succeeds");
+    assert_views_equal(view, owned.view());
+    owned
+  };
   assert!(conn.head_is_current(&owned.view()));
 
   // Same guarantee on a tunnel upgrade head and `head_binding`.
@@ -346,28 +348,28 @@ fn arena_copy_views_equal_the_original() {
   let first_raw = b"GET /chat?room=general HTTP/1.1\r\nHost: example.com\r\nX-Multi: one\r\nX-Raw: \t caf\xC3\xA9\x80 \r\nx-multi: two\r\n\r\n";
   let second_raw = b"GET /chat?room=general HTTP/1.1\r\nHost: example.com\r\nX-Multi: one\r\nX-Raw: \t caf\xC3\xA9\x80 \r\nx-multi: two\r\n\r\n";
 
-  let mut wire = first_raw.to_vec();
   let mut server = Connection::<Server, General>::new();
-  let mut slots = HeaderSlots::<16>::new();
   let owned_first: OwnedHead<&BumpArena<32768>> = {
-    let mut items = server.handle_into(&wire, &mut slots);
-    let Some(Item::Head { view, .. }) = items.next().unwrap() else {
-      panic!("expected first request head");
+    let mut wire = first_raw.to_vec();
+    let mut slots = HeaderSlots::<16>::new();
+    let copy = {
+      let mut items = server.handle_into(&wire, &mut slots);
+      let Some(Item::Head { view, .. }) = items.next().unwrap() else {
+        panic!("expected first request head");
+      };
+      let copy = view.to_owned_in(&arena).expect("arena copy succeeds");
+      assert_views_equal(view, copy.view());
+      while items.next().unwrap().is_some() {}
+      copy
     };
-    let copy = view.to_owned_in(&arena).expect("arena copy succeeds");
-    assert_views_equal(view, copy.view());
-    while items.next().unwrap().is_some() {}
+    // Clobber the original input buffer before both `wire` and `slots` go out of
+    // scope so the arena copy is proven independent of both.
+    wire.fill(0xAA);
     copy
   };
   assert_eq!(arena.allocations(), 1);
   assert_eq!(arena.live_blocks(), 1);
   assert!(server.head_is_current(&owned_first.view()));
-
-  // Clobber and drop the original input buffer and slots to verify the arena copy
-  // depends solely on the arena's memory.
-  wire.fill(0xAA);
-  drop(wire);
-  drop(slots);
 
   assert_eq!(
     owned_first.view().header("x-raw"),
