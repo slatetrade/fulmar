@@ -2,4 +2,5 @@
 
 pub(crate) mod key;
 pub(crate) mod memory;
+pub(crate) mod sched;
 pub(crate) mod streams;
