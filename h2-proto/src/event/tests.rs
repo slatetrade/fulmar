@@ -59,10 +59,11 @@ fn event_and_inbound_item_accessors() {
   let pu = PriorityUpdateEvent::new(sid, Priority::new(1, true).expect("p"));
   assert_eq!((pu.stream_id(), pu.priority().urgency()), (sid, 1));
 
-  let data = DataItem::new(sid, b"hello", true);
+  let data = DataItem::new(sid, b"hello", 9, true);
   assert_eq!(
     (data.stream_id(), data.payload(), data.end_stream()),
     (sid, &b"hello"[..], true)
   );
+  assert_eq!(data.place(), 9..14);
   assert!(InboundItem::Data(data).is_data());
 }

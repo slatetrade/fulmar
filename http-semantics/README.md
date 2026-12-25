@@ -74,7 +74,9 @@ so that a caller acting as one can obey them, and they are not enforced here.
 RFC 9110 §12.5.5's "A proxy MUST NOT generate "*" in a Vary field value." is one
 such rule, stated at `negotiation::VaryMember::Wildcard`. The one exception is
 what an intermediary READS: `forwarding` serves one with readers of §7.6.2's
-`Max-Forwards` and §7.6.3's `Via`, and with §7.6.2's forwarding rule.
+`Max-Forwards` and §7.6.3's `Via`, with §7.6.2's forwarding rule, and with the
+answer to which fields §7.6.1's `Connection` keeps to one connection, which a
+writer of HTTP/2 or HTTP/3 messages needs as well.
 
 Enforcing one of them would mean shipping half an intermediary. This crate
 writes no `Vary`, no `Via` and no `Max-Forwards`, and it strips no hop-by-hop

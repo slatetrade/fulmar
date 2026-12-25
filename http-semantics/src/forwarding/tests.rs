@@ -1,6 +1,113 @@
 use super::*;
 use crate::grammar::MAX_COMMENT_DEPTH;
 
+// ── RFC 9110 §7.6.1: Connection ───────────────────────────────────────────────
+
+// What belongs to a connection: the five names of RFC 9113 §8.2.2 on either
+// side, `TE` by its value and never by what `Connection` lists, and any other
+// field by what `Connection` lists.
+#[test]
+fn what_belongs_to_a_connection() {
+  const SIDES: [MessageSide; 2] = [MessageSide::Request, MessageSide::Response];
+  const NONE: [&[u8]; 0] = [];
+
+  for side in SIDES {
+    for name in [
+      "connection",
+      "CONNECTION",
+      "Connection",
+      "proxy-connection",
+      "PROXY-CONNECTION",
+      "Proxy-Connection",
+      "keep-alive",
+      "KEEP-ALIVE",
+      "Keep-Alive",
+      "transfer-encoding",
+      "TRANSFER-ENCODING",
+      "Transfer-Encoding",
+      "upgrade",
+      "UPGRADE",
+      "Upgrade",
+    ] {
+      assert!(
+        is_connection_specific(side, name, b"x", NONE),
+        "{side:?} {name}"
+      );
+    }
+    // As long as one of the five, and none of them.
+    for name in [
+      "expires",
+      "user-agent",
+      "accept-encodings",
+      "transfer-encodinh",
+      "x-long-name-for-a-field",
+      "a",
+      "",
+    ] {
+      assert!(
+        !is_connection_specific(side, name, b"x", NONE),
+        "{side:?} {name}"
+      );
+    }
+  }
+
+  for name in ["te", "TE", "Te"] {
+    for (value, stays) in [
+      (b"trailers".as_slice(), true),
+      (b" \tTrailers ", true),
+      (b"TRAILERS", true),
+      (b"gzip", false),
+      (b"trailers, gzip", false),
+      (b"trailers;q=0.5", false),
+      (b"", false),
+    ] {
+      for connection in [&NONE[..], &[b"TE"], &[b"close, te"]] {
+        let connection = connection.iter().copied();
+        assert_eq!(
+          is_connection_specific(MessageSide::Request, name, value, connection.clone()),
+          !stays,
+          "{name}: {value:?}"
+        );
+        assert!(
+          is_connection_specific(MessageSide::Response, name, value, connection),
+          "{name}: {value:?}"
+        );
+      }
+    }
+  }
+
+  for side in SIDES {
+    for (connection, listed) in [
+      (&[b"x-hop".as_slice()][..], true),
+      (&[b"X-HOP"], true),
+      (&[b"close, x-hop"], true),
+      (&[b"close", b"x-hop"], true),
+      (&[b", ,\tx-hop ,"], true),
+      (&[b"x-ho"], false),
+      (&[b"x-hop-2"], false),
+      (&[b"x hop"], false),
+      (&[b"close"], false),
+      (&[b""], false),
+      (&NONE, false),
+    ] {
+      for name in ["x-hop", "X-HOP", "X-Hop"] {
+        assert_eq!(
+          is_connection_specific(side, name, b"1", connection.iter().copied()),
+          listed,
+          "{side:?} {name}: {connection:?}"
+        );
+      }
+      // What it lists besides says nothing about another field.
+      assert!(!is_connection_specific(
+        side,
+        "accept",
+        b"*/*",
+        connection.iter().copied()
+      ));
+    }
+  }
+}
+
 // ── RFC 9110 §7.6.2: Max-Forwards ─────────────────────────────────────────────
 
 // `Max-Forwards = 1*DIGIT`, read as the decimal count §7.6.2 makes it. RFC 9110

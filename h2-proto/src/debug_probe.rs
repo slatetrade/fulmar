@@ -256,7 +256,7 @@ mod tests {
     assert_withholds_all(&pe, &ping_bytes, &["NONCE-99"]);
     assert_withholds_all(&Event::Ping(pe), &ping_bytes, &["NONCE-99"]);
 
-    let di = DataItem::new(sid1, secret, true);
+    let di = DataItem::new(sid1, secret, 9, true);
     assert_withholds_all(&di, secret, &["PAYLOAD-SECRET-42"]);
     assert_withholds_all(&InboundItem::Data(di), secret, &["PAYLOAD-SECRET-42"]);
 

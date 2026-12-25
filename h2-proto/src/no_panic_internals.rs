@@ -303,6 +303,10 @@ pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32
 
   let mut rw = RecvWindow::new(initial).unwrap_or_default();
   let _ = rw.receive(consume);
+  if rw.charge(update, true).is_ok() {
+    rw.pass_over(update);
+  }
+  let _ = rw.discard(update);
   let _ = rw.release(consume);
   let inc = rw.take_window_update(1).unwrap_or(0);
   let _ = rw.apply_local_settings_delta(initial, new_initial);
@@ -340,6 +344,7 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
       let _ = entry.on_send_headers(true, meta, false);
     }
     let _ = entry.on_recv_window_update(wu_inc);
+    let _ = entry.on_recv_data(is_client, data_len, wu_inc, wu_inc == 0);
     let _ = entry.on_send_data(true, data_len, data_len, true);
     conc.record_transition(entry.initiated_by_peer(), before, entry.state());
   }
