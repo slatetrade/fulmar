@@ -388,7 +388,7 @@ async fn bombs() {
   // 1. `max_decoded_bytes`: n - 1 fails with `Refused(Decoded)`, n and n + 1 succeed.
   let n: u64 = 100_000;
   let plain_n = vec![b'a'; n as usize];
-  let (gz_n, payload_len) = gzip_member(&plain_n);
+  let (gz_n, _) = gzip_member(&plain_n);
   let wire_n = coded_response("gzip", &gz_n);
 
   for (limit, should_pass) in [(n - 1, false), (n, true), (n + 1, true)] {
@@ -457,32 +457,69 @@ async fn bombs() {
   }
 
   // 2. `max_expansion`: just met succeeds, just passed fails with `Refused(Decoded)`.
-  // `n = 100_000 > 65_536` (the 64 KiB ratio floor).
-  let ratio_met = u32::try_from((n as usize).div_ceil(payload_len)).unwrap();
-  assert!(ratio_met >= 2, "compressible zeros should exceed 2:1 ratio");
-  for (ratio, should_pass) in [(ratio_met, true), (ratio_met - 1, false)] {
-    let opts = ClientOptions::new().with_decompress(true).with_limits(
-      Limits::client()
-        .with_max_decoded_bytes(None)
-        .with_max_expansion(Some(ratio)),
-    );
-    let (c, s) = http_sim::link(201, Plan::new());
-    let _srv = tokio::spawn(Script::new(s).answer(wire_n.clone()).run());
-    let client = make_client([c], opts);
+  // Use a two-member gzip stream whose first member contributes incompressible payload bytes
+  // below the 64 KiB ratio floor, followed by a compressible member reaching 100,000 bytes.
+  // Because member 1 finishes before member 2 begins, `payload_input` is already >= `payload1`
+  // throughout member 2, so the instantaneous ratio never exceeds `ratio_met` mid-stream while
+  // the final total exceeds `(ratio_met - 1) * total_payload`.
+  {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut member1 = Vec::with_capacity(10_100);
+    for _ in 0..10_100 {
+      state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+      let mut z = state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+      z ^= z >> 31;
+      member1.push((z & 0xff) as u8);
+    }
+    let member2 = vec![b'a'; 89_900];
+    let total_out = member1.len() + member2.len();
+    assert_eq!(total_out, 100_000);
 
-    let resp = client
-      .send_request(Request::get("http://h/ratio").unwrap())
-      .await
-      .unwrap();
-    let res = resp.into_body().collect(200_000).await;
-    if should_pass {
-      assert_eq!(res.unwrap().len(), n as usize);
-      assert_eq!(client.stats().idle(), 1);
-    } else {
-      let err = res.unwrap_err();
-      assert_eq!(err.kind(), ErrorKind::Refused(Limit::Decoded));
-      assert!(std::error::Error::source(&err).is_some());
-      assert_eq!(client.stats().busy(), 0);
+    let (gz1, payload1) = gzip_member(&member1);
+    let (gz2, payload2) = gzip_member(&member2);
+    let total_payload = payload1 + payload2;
+    let ratio_met = u32::try_from(total_out.div_ceil(total_payload)).unwrap();
+    assert!(ratio_met >= 2, "two-member stream should exceed 2:1 ratio");
+    assert!(
+      usize::try_from(ratio_met).unwrap() * payload1 >= total_out,
+      "first member payload must keep instantaneous ratio within ratio_met"
+    );
+    assert!(
+      usize::try_from(ratio_met - 1).unwrap() * total_payload < total_out,
+      "ratio_met - 1 must strictly reject the final decoded output"
+    );
+
+    let mut gz_ratio = Vec::with_capacity(gz1.len() + gz2.len());
+    gz_ratio.extend_from_slice(&gz1);
+    gz_ratio.extend_from_slice(&gz2);
+    let wire_ratio = coded_response("gzip", &gz_ratio);
+
+    for (ratio, should_pass) in [(ratio_met, true), (ratio_met - 1, false)] {
+      let opts = ClientOptions::new().with_decompress(true).with_limits(
+        Limits::client()
+          .with_max_decoded_bytes(None)
+          .with_max_expansion(Some(ratio)),
+      );
+      let (c, s) = http_sim::link(201, Plan::new());
+      let _srv = tokio::spawn(Script::new(s).answer(wire_ratio.clone()).run());
+      let client = make_client([c], opts);
+
+      let resp = client
+        .send_request(Request::get("http://h/ratio").unwrap())
+        .await
+        .unwrap();
+      let res = resp.into_body().collect(200_000).await;
+      if should_pass {
+        assert_eq!(res.unwrap().len(), total_out);
+        assert_eq!(client.stats().idle(), 1);
+      } else {
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Refused(Limit::Decoded));
+        assert!(std::error::Error::source(&err).is_some());
+        assert_eq!(client.stats().busy(), 0);
+      }
     }
   }
 
