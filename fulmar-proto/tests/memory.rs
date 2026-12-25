@@ -1,12 +1,17 @@
 //! How many blocks of memory the common paths ask for.
 
 mod common;
+#[path = "common/keeper.rs"]
+mod keeper;
+#[path = "common/random.rs"]
+mod random;
 
 use common::allocations;
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, HeadBuilder, Limit, Method,
   Request, Version, buf::Window, date,
 };
+use keeper::Keeper;
 use std::{
   pin::pin,
   task::{Context, Poll, Waker},
@@ -290,4 +295,19 @@ fn polls_allocate_nothing() {
     allocations(|| (0..1_000).map(|_| poll()).sum::<usize>()),
     (0, 0)
   );
+}
+
+#[test]
+fn reserved_queues_never_grow() {
+  for seed in 0..10 {
+    let calls = |reserved| {
+      let mut keeper = Keeper::new(seed, reserved);
+      let (blocks, ()) = allocations(|| (0..10_000).for_each(|_| keeper.step()));
+      keeper.check();
+      blocks
+    };
+    assert_eq!(calls(true), 0);
+    // The same calls find a machine that has to ask for its memory.
+    assert!(calls(false) > 0);
+  }
 }
