@@ -236,6 +236,12 @@ impl Output {
     self.staged.settle();
   }
 
+  /// Allocated capacity of the internal staging window, for idle-memory assertions.
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) const fn staged_capacity(&self) -> usize {
+    self.staged.capacity()
+  }
+
   fn can_append_staged(&self) -> bool {
     matches!(self.parts.back(), None | Some(Part::Staged(_)))
   }
