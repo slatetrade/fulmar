@@ -2536,7 +2536,9 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     assert_eq!(eng.queued(), 0);
   }
 
-  // Part C: idle connection (0 streams open) -> `after_refusal` requests open at once.
+  // Part C: idle connection (0 streams open):
+  // - submitting one-by-one opens the first immediately; subsequent ones wait behind it;
+  // - multiple `after_refusal` requests already queued at 0 open all open together once allowed.
   {
     let mut eng = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("eng");
     let mut peer = Peer::with_limits(Limits::for_server().with_max_concurrent_streams(100));
@@ -2554,6 +2556,33 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
         )
         .expect("idle retry");
     }
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+    assert_eq!(eng.stats().open(), 1);
+    assert_eq!(eng.queued(), 9);
+  }
+  {
+    let mut eng = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("eng");
+    let mut peer = Peer::with_limits(Limits::for_server().with_max_concurrent_streams(0));
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    for i in 0..10 {
+      let _ = eng
+        .request(
+          t0,
+          get_head(&format!("https://a.example/queued-zero/{i}")),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default().with_after_refusal(true),
+        )
+        .expect("queued zero");
+    }
+    assert_eq!(eng.stats().open(), 0);
+    assert_eq!(eng.queued(), 10);
+
+    peer.update_settings(SettingsUpdate::new().with_max_concurrent_streams(Some(100)));
+    let srv100 = peer.take_tx();
+    eng.receive(t0, &srv100, |_| {}).expect("recv 100");
     let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
     assert_eq!(eng.stats().open(), 10);
     assert_eq!(eng.queued(), 0);
