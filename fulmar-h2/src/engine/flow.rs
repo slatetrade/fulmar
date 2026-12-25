@@ -12,9 +12,9 @@ use crate::{
       End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING,
       FLAG_END_ANNOUNCED, FLAG_END_WITH_NO_ERROR, FLAG_FAILED, FLAG_HELD_FOR_CONTINUE,
       FLAG_IN_ENDED, FLAG_IN_HUNGRY, FLAG_IN_OWING, FLAG_IN_PENDING_FAILURES, FLAG_INTERNAL_SLOT,
-      FLAG_OMIT_BODY, FLAG_OMIT_FINISHED, FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG,
-      FLAG_RELEASED, FLAG_SHARES, FLAG_USER_RESET, FLAG_WAS_FULL, PendingFailure, RecvState,
-      RefusalState, SendState,
+      FLAG_IS_TUNNEL, FLAG_OMIT_BODY, FLAG_OMIT_FINISHED, FLAG_PENDING_100,
+      FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED, FLAG_SHARES, FLAG_TUNNEL_CLOSING, FLAG_USER_RESET,
+      FLAG_WAS_FULL, PendingFailure, RecvState, RefusalState, SendState,
     },
     types::{Fault, InvalidHead, SendRefused, Stage},
   },
@@ -22,7 +22,13 @@ use crate::{
 use fulmar_proto::{ErrorKind, Fields, RetryClass};
 use h2_proto::{Connection, FRAME_HEADER_LEN, H2Error, StreamId};
 use http_semantics::priority::Priority;
-use std::{alloc::Allocator, time::Instant};
+use std::{
+  alloc::Allocator,
+  time::{Duration, Instant},
+};
+
+/// Grace period for the peer's `END_STREAM` after a released tunnel has framed its own.
+pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Below this queued payload size a stream is considered hungry for more chunks.
 const HUNGRY_LIMIT: usize = 32 * 1024;
@@ -799,6 +805,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
   /// or finishing the exchange when the remote half has already ended.
   pub(crate) fn on_send_half_ended(&mut self, now: Instant, key: StreamKey) {
     let mut start_resp_head = None;
+    let mut start_tunnel_end = None;
     let mut exchange_over = false;
     let mut owe_no_error = false;
     if let Some(slot) = self.streams.get_mut(key) {
@@ -821,7 +828,11 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           slot.set_flag(FLAG_COUNTED_ENDED, true);
         }
         RecvState::Discard => {
-          if !Ro::IS_CLIENT && !slot.is_terminated() && slot.pending_reset.is_none() {
+          if slot.flag(FLAG_TUNNEL_CLOSING) {
+            let end = now.checked_add(TUNNEL_END_TIMEOUT);
+            slot.tunnel_end = end;
+            start_tunnel_end = end;
+          } else if !Ro::IS_CLIENT && !slot.is_terminated() && slot.pending_reset.is_none() {
             slot.pending_reset = Some(Reason::NoError);
             slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
             owe_no_error = true;
@@ -832,6 +843,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
     self.scheduler.close(key.index());
     self.clocks.note(start_resp_head);
+    self.clocks.note(start_tunnel_end);
     if owe_no_error {
       self.push_owing(key);
     }
@@ -1155,6 +1167,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let mut need_owing = false;
     let mut close_sched = false;
     let mut remove_queued = false;
+    let mut need_look_tunnel = false;
+    let mut note_tunnel_end = None;
     let mut discard_total = 0u64;
 
     {
@@ -1177,7 +1191,74 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let was_encoded = slot.is_encoded;
       let already_terminated = slot.is_terminated();
 
-      if Ro::IS_CLIENT {
+      if slot.flag(FLAG_IS_TUNNEL) {
+        if already_terminated || slot.is_complete() {
+          slot.stop_clocks();
+          self.out.clear(&mut slot.queue);
+          slot.head.clear();
+          slot.trailers = None;
+          slot.pending_priority = None;
+          if slot.flag(FLAG_COUNTS_WAITING) {
+            slot.set_flag(FLAG_COUNTS_WAITING, false);
+            self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+          }
+          if !already_terminated {
+            discard_total = unread.saturating_add(pending_credit);
+          }
+          close_sched = true;
+        } else if was_encoded && matches!(slot.send_state, SendState::Flush | SendState::Ended) {
+          // Clean end of a tunnel after `finish`: drain the queue and END_STREAM with the
+          // connection's write timeout re-enabled, discard incoming octets to the connection
+          // window alone, then give the peer 5 s for its own END_STREAM before resetting.
+          slot.set_flag(FLAG_TUNNEL_CLOSING, true);
+          slot.body.stop();
+          slot.response_head.stop();
+          slot.total_deadline = None;
+          slot.pending_priority = None;
+          discard_total = unread.saturating_add(pending_credit);
+          if slot.recv_state == RecvState::Body {
+            slot.recv_state = RecvState::Discard;
+          }
+          if slot.send_state == SendState::Flush {
+            slot.write.stop();
+            slot.write.set_limit(self.options.timeouts().write());
+            need_look_tunnel = true;
+          } else {
+            close_sched = true;
+            if slot.recv_state != RecvState::Ended {
+              let end = now.checked_add(TUNNEL_END_TIMEOUT);
+              slot.tunnel_end = end;
+              note_tunnel_end = end;
+            }
+          }
+        } else {
+          // Dropped before `finish`: reset with CANCEL (RFC 8441 §5).
+          slot.stop_clocks();
+          self.out.clear(&mut slot.queue);
+          slot.head.clear();
+          slot.trailers = None;
+          slot.pending_priority = None;
+          slot.set_flag(FLAG_PENDING_100 | FLAG_END_WITH_NO_ERROR, false);
+          if slot.flag(FLAG_COUNTS_WAITING) {
+            slot.set_flag(FLAG_COUNTS_WAITING, false);
+            self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+          }
+          close_sched = true;
+          if !was_encoded {
+            remove_queued = true;
+          } else {
+            discard_total = unread.saturating_add(pending_credit);
+            slot.set_flag(FLAG_USER_RESET, true);
+            slot.send_state = SendState::Failed;
+            slot.recv_state = RecvState::Failed;
+            if id.is_some_and(|id| self.core.stream(id).is_some()) {
+              self.carried = true;
+              slot.pending_reset = Some(Reason::Cancel);
+              need_owing = true;
+            }
+          }
+        }
+      } else if Ro::IS_CLIENT {
         slot.stop_clocks();
         self.out.clear(&mut slot.queue);
         slot.head.clear();
@@ -1269,6 +1350,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if close_sched {
       self.scheduler.close(stream.index());
     }
+    self.clocks.note(note_tunnel_end);
+    if need_look_tunnel {
+      self.look_at_stream(now, stream);
+    }
     self.try_retire(stream);
     self.settle(Some(now));
     self.update_conn_write_clock(now);
@@ -1287,7 +1372,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       if slot.is_dead() {
         return;
       }
-      shares = priority.incremental() || (!Ro::IS_CLIENT && slot.flag(FLAG_ALWAYS_SHARES));
+      shares = priority.incremental() || slot.flag(FLAG_ALWAYS_SHARES);
       slot.urgency = priority.urgency();
       slot.set_flag(FLAG_SHARES, shares);
       slot.req_priority = Some(priority);

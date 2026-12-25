@@ -185,6 +185,8 @@ pub(crate) const FLAG_PENDING_BODY_TOO_LONG: u32 = 1 << 26;
 pub(crate) const FLAG_END_WITH_NO_ERROR: u32 = 1 << 27;
 pub(crate) const FLAG_COUNTED_CONCURRENCY: u32 = 1 << 28;
 pub(crate) const FLAG_ALWAYS_SHARES: u32 = 1 << 29;
+pub(crate) const FLAG_IS_TUNNEL: u32 = 1 << 30;
+pub(crate) const FLAG_TUNNEL_CLOSING: u32 = 1 << 31;
 
 /// State held for one HTTP/2 exchange in the engine's stream table.
 pub(crate) struct Slot<A: Allocator> {
@@ -194,6 +196,8 @@ pub(crate) struct Slot<A: Allocator> {
   pub(crate) head_end: Option<u64>,
   pub(crate) length: BodyLength,
   pub(crate) total_deadline: Option<Instant>,
+  /// Deadline for the peer's `END_STREAM` after a released tunnel has framed its own.
+  pub(crate) tunnel_end: Option<Instant>,
   /// Start of `pool_wait` while queued, or `continue_wait` while held for `100 Continue`.
   pub(crate) wait_start: Option<Instant>,
   pub(crate) response_head: Clock,
@@ -237,6 +241,7 @@ impl<A: Allocator> Slot<A> {
   /// Stops every per-stream clock on this slot.
   pub(crate) fn stop_clocks(&mut self) {
     self.total_deadline = None;
+    self.tunnel_end = None;
     self.wait_start = None;
     self.response_head.stop();
     self.body.stop();

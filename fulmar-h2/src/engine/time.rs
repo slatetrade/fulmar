@@ -290,9 +290,11 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         } else if slot.response_head.has_ended(now) {
           SlotClockAction::Fail(Phase::ResponseHead)
         } else if slot.write.has_ended(now)
-          || (conn_window_expired && slot.flag(FLAG_COUNTS_WAITING))
+          || (conn_window_expired && slot.flag(FLAG_COUNTS_WAITING) && slot.write.has_limit())
         {
           SlotClockAction::Fail(Phase::Write)
+        } else if slot.tunnel_end.is_some_and(|d| now >= d) {
+          SlotClockAction::TunnelEnd
         } else if slot.is_encoded
           && slot.flag(FLAG_HELD_FOR_CONTINUE)
           && let (Some(start), Some(lim)) = (slot.wait_start, continue_wait_limit)
@@ -318,6 +320,23 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
               code: None,
               cause: None,
               send_reset,
+            },
+            &mut on,
+          );
+          continue;
+        }
+        SlotClockAction::TunnelEnd => {
+          if let Some(slot) = self.streams.get_mut(key) {
+            slot.tunnel_end = None;
+          }
+          self.fail_stream_with_on(
+            key,
+            FailSpec {
+              kind: ErrorKind::Closed,
+              end: End::Other,
+              code: None,
+              cause: None,
+              send_reset: Some(Reason::Cancel),
             },
             &mut on,
           );
@@ -368,6 +387,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         self.clocks.note(slot.response_head.end());
         self.clocks.note(slot.body.end());
         self.clocks.note(slot.write.end());
+        self.clocks.note(slot.tunnel_end);
       }
     }
 
@@ -572,6 +592,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 enum SlotClockAction {
   None,
   Fail(Phase),
+  TunnelEnd,
   ReleaseContinue,
   BodyLate,
 }
