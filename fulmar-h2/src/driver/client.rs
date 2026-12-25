@@ -3,16 +3,17 @@
 use crate::{
   Options,
   driver::{
+    body::{Collect, Pump, Received, ReleaseKind, make_pull_waker, make_pump},
     owner::{DriverRole, Hub, Owner, Published, park_waker},
-    ports::{Answer, Port, Ports, known_body},
+    ports::{Answer, Outgoing, Port, Ports, ResponseAnswer, known_body},
   },
-  engine::{Client, Engine, Inbound, RequestSettings, Stage, Stats},
+  engine::{Client, Engine, Inbound, RequestSettings, Stage, Stats, StreamKey},
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, SharedConnection};
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, Bytes, ConnectInfo, Error, ErrorKind, Fields, Method, OptionsError,
-  Request, RequestHead, RequestOptions, Response, RetryClass, SendError, Version,
+  Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Method,
+  OptionsError, Request, RequestHead, RequestOptions, Response, RetryClass, SendError, Version,
   mux::{Lock, PushError, Reply, Sharing, Threads},
   pool::Shared,
 };
@@ -26,40 +27,79 @@ use std::{
   time::Instant,
 };
 
+/// Request body variant carried inside [`Open`].
+pub(crate) enum OpenBody {
+  Known {
+    data: Bytes,
+    trailers: Option<Fields>,
+  },
+  Channel(BodyReceiver),
+  /// Channel receiver backed by a caller-polled [`Pump`]. Never restored into a [`Request`]
+  /// once the [`Open`] push has been accepted.
+  Pumped(BodyReceiver),
+}
+
 /// Client request queued for the owner through [`Hub::inbox`].
 pub(crate) struct Open<S: Sharing> {
   pub(crate) head: RequestHead,
-  pub(crate) body: Bytes,
-  pub(crate) trailers: Option<Fields>,
+  pub(crate) length: BodyLength,
+  pub(crate) body: OpenBody,
   pub(crate) options: RequestOptions,
   pub(crate) deadline: Option<Instant>,
-  pub(crate) reply: S::Ref<Reply<Answer, S>>,
+  pub(crate) reply: S::Ref<Reply<Answer<S>, S>>,
 }
 
 impl<S: Sharing> Open<S> {
-  pub(crate) fn into_request(self) -> Request {
-    let body = known_body(self.body, self.trailers);
-    Request::from_parts(self.head, body, self.options)
+  pub(crate) fn into_request(self) -> Option<Request> {
+    let body = match self.body {
+      OpenBody::Known { data, trailers } => known_body(data, trailers),
+      OpenBody::Channel(receiver) => Body::from_source(BodyParts::Channel(receiver).into_source()),
+      OpenBody::Pumped(_) => return None,
+    };
+    Some(Request::from_parts(self.head, body, self.options))
   }
 }
 
-/// Command sent from a client handle to the owner.
+/// Command sent from a client handle or response body reader to the owner.
 pub(crate) enum Command<S: Sharing> {
   Open(Box<Open<S>>),
-  Cancel(S::Ref<Reply<Answer, S>>),
+  Cancel(S::Ref<Reply<Answer<S>, S>>),
+  Credit(StreamKey),
+  Collect(Box<Collect<S>>),
+  Released(StreamKey, ReleaseKind),
   Shutdown,
   HandlesGone,
 }
 
+#[cfg(not(fulmar_loom))]
 const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
 
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
 
+  fn credit_cmd(key: StreamKey) -> Self::Command {
+    Command::Credit(key)
+  }
+
+  fn collect_cmd(collect: Box<Collect<S>>) -> Self::Command {
+    Command::Collect(collect)
+  }
+
+  fn into_collect(cmd: Self::Command) -> Option<Box<Collect<S>>> {
+    match cmd {
+      Command::Collect(collect) => Some(collect),
+      _ => None,
+    }
+  }
+
+  fn released_cmd(key: StreamKey, kind: ReleaseKind) -> Self::Command {
+    Command::Released(key, kind)
+  }
+
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
     if let Command::Cancel(cancel_reply) = cmd {
-      let target: *const Reply<Answer, S> = &*cancel_reply;
+      let target: *const Reply<Answer<S>, S> = &*cancel_reply;
       if let Some(pos) = commands.iter().position(|queued| match queued {
         Command::Open(open) => std::ptr::eq(&*open.reply, target),
         _ => false,
@@ -78,6 +118,7 @@ impl<S: Sharing> DriverRole<S> for Client {
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
     ports: &mut Self::Ports,
+    hub: &S::Ref<Hub<Self, S>>,
     handles_gone: &mut bool,
     wake: &mut Vec<Waker>,
   ) -> bool {
@@ -85,35 +126,100 @@ impl<S: Sharing> DriverRole<S> for Client {
       Command::Open(open) => {
         let Open {
           head,
+          length,
           body,
-          trailers,
           options,
           deadline,
           reply,
         } = *open;
         let is_head = head.method() == &Method::HEAD;
-        let length = BodyLength::Exact(body.len() as u64);
-        let end = body.is_empty() && trailers.is_none();
+        let (req_length, end) = match &body {
+          OpenBody::Known { data, trailers } => (
+            BodyLength::Exact(data.len() as u64),
+            data.is_empty() && trailers.is_none(),
+          ),
+          OpenBody::Channel(_) | OpenBody::Pumped(_) => (length, false),
+        };
         let mut settings = RequestSettings::from(&options);
         if let Some(at) = deadline {
           settings = settings.with_deadline(at);
         }
-        match engine.request(now, head, length, end, settings) {
+        match engine.request(now, head, req_length, end, settings) {
           Ok(key) => {
-            let body_for_engine = body.clone();
-            let trailers_for_engine = trailers.clone();
-            ports.insert(key, Port::new(key, reply, body, trailers, options, is_head));
-            if !end {
-              if !body_for_engine.is_empty() {
-                let _ = engine.send(now, key, body_for_engine);
+            let default_body_limit = ports.default_body_limit();
+            match body {
+              OpenBody::Known { data, trailers } => {
+                let data_for_engine = data.clone();
+                let trailers_for_engine = trailers.clone();
+                let port = Port::new(
+                  key,
+                  reply,
+                  Outgoing::Known { data, trailers },
+                  options,
+                  is_head,
+                  default_body_limit,
+                );
+                ports.insert(key, port);
+                if !end {
+                  if !data_for_engine.is_empty() {
+                    let _ = engine.send(now, key, data_for_engine);
+                  }
+                  let _ = engine.finish(now, key, trailers_for_engine);
+                }
               }
-              let _ = engine.finish(now, key, trailers_for_engine);
+              OpenBody::Channel(receiver) => {
+                let waker = make_pull_waker(key, &hub.pulls);
+                let port = Port::new(
+                  key,
+                  reply,
+                  Outgoing::Channel {
+                    receiver,
+                    waker,
+                    wants: true,
+                    chunk_taken: false,
+                  },
+                  options,
+                  is_head,
+                  default_body_limit,
+                );
+                ports.insert(key, port);
+                let _ = ports.feed(key, now, engine);
+              }
+              OpenBody::Pumped(receiver) => {
+                let waker = make_pull_waker(key, &hub.pulls);
+                let port = Port::new(
+                  key,
+                  reply,
+                  Outgoing::Pumped {
+                    receiver,
+                    waker,
+                    wants: true,
+                  },
+                  options,
+                  is_head,
+                  default_body_limit,
+                );
+                ports.insert(key, port);
+                let _ = ports.feed(key, now, engine);
+              }
             }
           }
           Err(refused) => {
             let (err, head) = refused.into_parts();
-            let req = Request::from_parts(head, known_body(body, trailers), options);
-            if let Some(waker) = reply.put(Err(SendError::new(err, Some(Box::new(req))))) {
+            let returned = match body {
+              OpenBody::Known { data, trailers } => Some(Box::new(Request::from_parts(
+                head,
+                known_body(data, trailers),
+                options,
+              ))),
+              OpenBody::Channel(receiver) => Some(Box::new(Request::from_parts(
+                head,
+                Body::from_source(BodyParts::Channel(receiver).into_source()),
+                options,
+              ))),
+              OpenBody::Pumped(_) => None,
+            };
+            if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
               wake.push(waker);
             }
           }
@@ -129,6 +235,24 @@ impl<S: Sharing> DriverRole<S> for Client {
           {
             engine.shutdown(now);
           }
+        }
+        true
+      }
+      Command::Credit(key) => {
+        ports.handle_credit(key, now, engine);
+        true
+      }
+      Command::Collect(collect) => {
+        ports.handle_collect(*collect, now, engine, wake);
+        true
+      }
+      Command::Released(key, kind) => {
+        ports.handle_released(key, kind, now, engine);
+        if *handles_gone
+          && ports.is_empty()
+          && matches!(engine.stage(), Stage::Handshake | Stage::Open)
+        {
+          engine.shutdown(now);
         }
         true
       }
@@ -148,6 +272,36 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
   }
 
+  fn has_open_receivers(ports: &Self::Ports) -> bool {
+    ports.has_open_receivers()
+  }
+
+  fn feed(
+    ports: &mut Self::Ports,
+    key: StreamKey,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
+  ) -> bool {
+    ports.feed(key, now, engine)
+  }
+
+  fn on_hungry(
+    ports: &mut Self::Ports,
+    key: StreamKey,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
+  ) -> bool {
+    ports.on_hungry(key, now, engine)
+  }
+
+  fn retire_flushed(
+    ports: &mut Self::Ports,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
+  ) -> bool {
+    ports.retire_flushed(now, engine)
+  }
+
   fn on_item(ports: &mut Self::Ports, item: Inbound<'_>, info: &Arc<ConnectInfo>) {
     ports.on_item(item, info);
   }
@@ -160,9 +314,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports: &mut Self::Ports,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    hub: &S::Ref<Hub<Self, S>>,
+    was_low: &mut bool,
     wake: &mut Vec<Waker>,
   ) -> bool {
-    ports.hand_over(now, engine, wake)
+    ports.hand_over(now, engine, hub, was_low, wake)
   }
 
   fn publish_hub(
@@ -217,27 +373,32 @@ impl<S: Sharing> DriverRole<S> for Client {
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
+    hub: &S::Ref<Hub<Self, S>>,
+    conn_error: Option<&Error>,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
-    ports.finish_all(panicking, wake);
     while let Some(cmd) = commands.pop_front() {
-      if let Command::Open(open) = cmd {
-        let Open {
-          head,
-          body,
-          trailers,
-          options,
-          reply,
-          ..
-        } = *open;
-        let req = Request::from_parts(head, known_body(body, trailers), options);
-        let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
-        if let Some(waker) = reply.put(Err(SendError::new(err, Some(Box::new(req))))) {
-          wake.push(waker);
+      match cmd {
+        Command::Open(open) => {
+          let reply = open.reply.clone();
+          let returned = open.into_request().map(Box::new);
+          let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+          if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
+            wake.push(waker);
+          }
         }
+        Command::Collect(collect) => {
+          ports.finish_collect(*collect, conn_error, panicking, wake);
+        }
+        Command::Cancel(_)
+        | Command::Credit(_)
+        | Command::Released(_, _)
+        | Command::Shutdown
+        | Command::HandlesGone => {}
       }
     }
+    ports.finish_all(hub, conn_error, panicking, wake);
   }
 }
 
@@ -280,29 +441,24 @@ impl<S: Sharing> Handle<S> {
     } else {
       Arc::clone(stream.info())
     };
-    let open = engine.is_open();
-    let free = engine.free_streams();
-    let queued = engine.queued();
+    let published = Published {
+      open: engine.is_open(),
+      free: engine.free_streams(),
+      queued: engine.queued(),
+    };
     let stats = engine.stats();
 
     let hub = <S::Ref<Hub<Client, S>>>::from(Hub::new(
-      open,
-      free,
-      queued,
+      published,
       options.max_queued(),
+      options.limits().send_high_water(),
       stats,
       info,
       clock,
     ));
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
-    let owner = Owner::new(
-      engine,
-      stream,
-      now,
-      hub,
-      Ports::new(),
-      Published { open, free, queued },
-    );
+    let ports = Ports::new(options.stream_window(), options.timeouts().body());
+    let owner = Owner::new(engine, stream, now, hub, ports, published);
     Ok((Self { guard }, owner))
   }
 
@@ -312,6 +468,7 @@ impl<S: Sharing> Handle<S> {
       hub: self.guard.hub.clone(),
       request: Some(request),
       reply: None,
+      pump: None,
     }
   }
 
@@ -358,17 +515,22 @@ impl<S: Sharing> Handle<S> {
   }
 }
 
-/// Request future backed by [`Hub::inbox`] and a per-request [`Reply`].
+/// Request future backed by [`Hub::inbox`], a per-request [`Reply`], and an optional
+/// caller-polled request body [`Pump`].
 pub(crate) struct SendRequest<S: Sharing> {
   hub: S::Ref<Hub<Client, S>>,
   request: Option<Request>,
-  reply: Option<S::Ref<Reply<Answer, S>>>,
+  reply: Option<S::Ref<Reply<Answer<S>, S>>>,
+  pump: Option<Pump>,
 }
 
 impl<S: Sharing> Unpin for SendRequest<S> {}
 
-impl<S: Sharing> Future for SendRequest<S> {
-  type Output = Answer;
+impl<S: Sharing> Future for SendRequest<S>
+where
+  Received<Client, S>: Send,
+{
+  type Output = Result<Response, SendError>;
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     if let Some(request) = self.request.take() {
@@ -378,14 +540,21 @@ impl<S: Sharing> Future for SendRequest<S> {
         return Poll::Ready(Err(SendError::new(err, Some(Box::new(request)))));
       }
 
-      // 2. Refuse channel and source bodies until streaming bodies are supported.
+      // 2. Inspect body length before splitting into known, channel, or caller-pumped source.
+      let length = request.body().length();
       let (head, body, options) = request.into_parts();
-      let (data, trailers) = match body.into_parts() {
-        BodyParts::Known { data, trailers } => (data, trailers),
+      let (open_body, pending_source) = match body.into_parts() {
+        BodyParts::Known { data, trailers } => (OpenBody::Known { data, trailers }, None),
+        BodyParts::Channel(receiver) => (OpenBody::Channel(receiver), None),
         other => {
-          let restored = Request::from_parts(head, Body::from_source(other.into_source()), options);
-          let err = Error::new(ErrorKind::Internal, RetryClass::Unprocessed);
-          return Poll::Ready(Err(SendError::new(err, Some(Box::new(restored)))));
+          let source = other.into_source();
+          let (sender, ch_body) = Body::channel(self.hub.send_high_water);
+          let BodyParts::Channel(receiver) = ch_body.into_parts() else {
+            let restored = Request::from_parts(head, Body::from_source(source), options);
+            let err = Error::new(ErrorKind::Internal, RetryClass::Unprocessed);
+            return Poll::Ready(Err(SendError::new(err, Some(Box::new(restored)))));
+          };
+          (OpenBody::Pumped(receiver), Some((sender, source)))
         }
       };
 
@@ -395,11 +564,11 @@ impl<S: Sharing> Future for SendRequest<S> {
         .and_then(|limit| (self.hub.clock)().checked_add(limit));
 
       // 4. Create reply with caller's waker already registered and push into inbox.
-      let reply = Reply::<Answer, S>::waiting(cx.waker());
+      let reply = Reply::<Answer<S>, S>::waiting(cx.waker());
       let cmd = Command::Open(Box::new(Open {
         head,
-        body: data,
-        trailers,
+        length,
+        body: open_body,
         options,
         deadline,
         reply: reply.clone(),
@@ -407,33 +576,71 @@ impl<S: Sharing> Future for SendRequest<S> {
       match self.hub.inbox.push(cmd, Some(self.hub.max_queued)) {
         Ok(()) => {
           self.reply = Some(reply);
+          if let Some((sender, source)) = pending_source {
+            let mut pump = make_pump(source, sender);
+            if pump.as_mut().poll(cx).is_pending() {
+              self.pump = Some(pump);
+            }
+          }
           return Poll::Pending;
         }
-        Err(PushError::Full(cmd)) => {
-          let returned = match cmd {
-            Command::Open(open) => Some(Box::new(open.into_request())),
+        Err(err) => {
+          let (kind, cmd) = match err {
+            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
+            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          };
+          let returned = match (cmd, pending_source) {
+            (Command::Open(open), Some((_sender, source))) => {
+              // Drop the unused channel endpoints and restore the caller's source untouched.
+              let Open { head, options, .. } = *open;
+              Some(Box::new(Request::from_parts(
+                head,
+                Body::from_source(source),
+                options,
+              )))
+            }
+            (Command::Open(open), None) => open.into_request().map(Box::new),
             _ => None,
           };
-          let err = Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed);
-          return Poll::Ready(Err(SendError::new(err, returned)));
-        }
-        Err(PushError::Closed(cmd)) => {
-          let returned = match cmd {
-            Command::Open(open) => Some(Box::new(open.into_request())),
-            _ => None,
-          };
-          let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+          let err = Error::new(kind, RetryClass::Unprocessed);
           return Poll::Ready(Err(SendError::new(err, returned)));
         }
       }
     }
 
+    if let Some(pump) = self.pump.as_mut()
+      && pump.as_mut().poll(cx).is_ready()
+    {
+      self.pump = None;
+    }
+
     if let Some(reply) = &self.reply {
       match reply.poll_take(cx) {
         Poll::Pending => Poll::Pending,
-        Poll::Ready(answer) => {
+        Poll::Ready(Ok(ResponseAnswer::Inline { response, key })) => {
           self.reply = None;
-          Poll::Ready(answer)
+          if self.pump.take().is_some() {
+            let _ = self
+              .hub
+              .inbox
+              .push(Command::Released(key, ReleaseKind::Cut), None);
+          }
+          Poll::Ready(Ok(response))
+        }
+        Poll::Ready(Ok(ResponseAnswer::Streamed {
+          head,
+          info,
+          mut received,
+        })) => {
+          self.reply = None;
+          received.attach_pump(self.pump.take());
+          let body = Body::from_source(received);
+          Poll::Ready(Ok(Response::from_parts(head, body, Some(info))))
+        }
+        Poll::Ready(Err(send_err)) => {
+          self.reply = None;
+          self.pump = None;
+          Poll::Ready(Err(send_err))
         }
       }
     } else {
@@ -445,6 +652,7 @@ impl<S: Sharing> Future for SendRequest<S> {
 
 impl<S: Sharing> Drop for SendRequest<S> {
   fn drop(&mut self) {
+    self.pump = None;
     if let Some(reply) = self.reply.take() {
       if let Some(answer) = reply.give_up() {
         drop(answer);
@@ -483,16 +691,26 @@ impl ClientConnection {
     Ok((Self { handle }, ClientDriver { owner }))
   }
 
-  /// Resolves with the response to `request`.
+  /// Resolves with the response's head.
   ///
-  /// **Nothing is sent before the first poll.** Dropping the returned future before completion
-  /// cancels the request (without transmitting anything if it is still queued, or by sending
-  /// `RST_STREAM(CANCEL)` once opened).
+  /// **Nothing is sent before the first poll.** A caller that keeps this future unpolled and
+  /// waits for something else — for example, for room in the
+  /// [`BodySender`](fulmar_proto::BodySender) of this very request — waits forever. Poll both,
+  /// or spawn one of them.
+  ///
+  /// **A body from [`Body::channel`] moves by itself** once queued. A
+  /// [`BodySource`](fulmar_proto::BodySource) moves only while this future or the response's
+  /// body is polled.
+  ///
+  /// Dropping the returned future before completion cancels the request (without transmitting
+  /// anything if it is still queued, or by sending `RST_STREAM(CANCEL)` once opened). A
+  /// request with [`Request::with_upgrade`] is refused with [`ErrorKind::InvalidMessage`].
   ///
   /// # Errors
   ///
   /// Returns [`SendError`] carrying the original [`Request`] whenever the error is classified as
-  /// [`RetryClass::Unprocessed`] and the request body was not consumed.
+  /// [`RetryClass::Unprocessed`] and no chunk was taken from the request body (a
+  /// [`BodySource`](fulmar_proto::BodySource) comes back only if the queue refused the push).
   pub async fn send_request(&self, request: Request) -> Result<Response, SendError> {
     self.handle.send_request(request).await
   }

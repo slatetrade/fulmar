@@ -5,12 +5,15 @@
 //! stream progress accounting (`account`), and orderly/abortive teardown (`finish`) are
 //! written once for both client and server roles.
 
-use crate::engine::{Engine, Inbound, Role, Stage, Stats};
+use crate::{
+  driver::body::{Collect, ReleaseKind},
+  engine::{Engine, Inbound, Role, Stage, Stats, StreamKey},
+};
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, Progress};
 use fulmar_proto::{
   Bytes, ConnectInfo, Error, ErrorKind, RetryClass,
-  mux::{Inbox, Lock, Sharing},
+  mux::{Flag, Inbox, Lock, Sharing, Threads},
 };
 use std::{
   collections::VecDeque,
@@ -137,13 +140,19 @@ impl HubStats {
   }
 }
 
-/// Shared state visible to handles and the owner.
+/// Shared state visible to handles, body readers, stream pull wakers, and the owner.
 pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) inbox: Inbox<Ro::Command, S>,
+  /// Second small inbox for outbound channel readiness notifications. Always uses [`Threads`]
+  /// because a [`Waker`] must be `Send`.
+  pub(crate) pulls: Arc<Inbox<StreamKey, Threads>>,
+  /// Whether the peer has less than half of the connection receive window left.
+  pub(crate) low: S::Flag,
   pub(crate) open: AtomicBool,
   pub(crate) free: AtomicUsize,
   pub(crate) queued: AtomicUsize,
   pub(crate) max_queued: usize,
+  pub(crate) send_high_water: usize,
   pub(crate) stats: HubStats,
   pub(crate) change: S::Lock<Told>,
   pub(crate) info: Arc<ConnectInfo>,
@@ -152,20 +161,22 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
 
 impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   pub(crate) fn new(
-    open: bool,
-    free: usize,
-    queued: usize,
+    published: Published,
     max_queued: usize,
+    send_high_water: usize,
     stats: Stats,
     info: Arc<ConnectInfo>,
     clock: fn() -> Instant,
   ) -> Self {
     Self {
       inbox: Inbox::new(),
-      open: AtomicBool::new(open),
-      free: AtomicUsize::new(free),
-      queued: AtomicUsize::new(queued),
+      pulls: Arc::new(Inbox::new()),
+      low: Flag::new(false),
+      open: AtomicBool::new(published.open),
+      free: AtomicUsize::new(published.free),
+      queued: AtomicUsize::new(published.queued),
       max_queued,
+      send_high_water,
       stats: HubStats::new(stats),
       change: Lock::new(Told::new()),
       info,
@@ -175,6 +186,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
 }
 
 /// Tracks last-published pool counters so unchanged rounds touch no atomics or locks.
+#[derive(Clone, Copy)]
 pub(crate) struct Published {
   pub(crate) open: bool,
   pub(crate) free: usize,
@@ -183,10 +195,22 @@ pub(crate) struct Published {
 
 /// Role-specific behavior plugged into [`Owner`].
 pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
-  /// Command sent from handles to the owner through [`Hub::inbox`].
+  /// Command sent from handles and body readers to the owner through [`Hub::inbox`].
   type Command: 'static;
   /// Per-stream state held beside [`Engine`].
   type Ports;
+
+  /// Builds a credit-collection command for `key`.
+  fn credit_cmd(key: StreamKey) -> Self::Command;
+
+  /// Builds a boxed collect command.
+  fn collect_cmd(collect: Box<Collect<S>>) -> Self::Command;
+
+  /// Recovers a collect command after an inbox push refusal.
+  fn into_collect(cmd: Self::Command) -> Option<Box<Collect<S>>>;
+
+  /// Builds a body-release command for `key`.
+  fn released_cmd(key: StreamKey, kind: ReleaseKind) -> Self::Command;
 
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
@@ -197,21 +221,50 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
     ports: &mut Self::Ports,
+    hub: &S::Ref<Hub<Self, S>>,
     handles_gone: &mut bool,
     wake: &mut Vec<Waker>,
+  ) -> bool;
+
+  /// Returns `true` while at least one outbound channel receiver is open on a live port.
+  fn has_open_receivers(ports: &Self::Ports) -> bool;
+
+  /// Polls the outbound channel receiver for `key` and feeds chunks into `engine`.
+  fn feed(
+    ports: &mut Self::Ports,
+    key: StreamKey,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
+  ) -> bool;
+
+  /// Marks `key` hungry again and feeds it from its outbound channel receiver.
+  fn on_hungry(
+    ports: &mut Self::Ports,
+    key: StreamKey,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
+  ) -> bool;
+
+  /// Retires any completed ports whose outbound body finished flushing in `engine`.
+  fn retire_flushed(
+    ports: &mut Self::Ports,
+    now: Instant,
+    engine: &mut Engine<Self, Bytes>,
   ) -> bool;
 
   /// Handles one inbound item emitted by the engine while the engine is borrowed.
   fn on_item(ports: &mut Self::Ports, item: Inbound<'_>, info: &Arc<ConnectInfo>);
 
-  /// Applies credit and resets noted in `ports` during the preceding engine call.
+  /// Applies credit, body-late checks, and resets noted in `ports` during the preceding engine call.
   fn apply_notes(ports: &mut Self::Ports, now: Instant, engine: &mut Engine<Self, Bytes>);
 
-  /// Hands over finished answers from `ports`, collecting wakers and releasing streams.
+  /// Hands over responses, body chunks, endings, collectors, and low-window sweeps.
   fn hand_over(
     ports: &mut Self::Ports,
     now: Instant,
     engine: &mut Engine<Self, Bytes>,
+    hub: &S::Ref<Hub<Self, S>>,
+    was_low: &mut bool,
     wake: &mut Vec<Waker>,
   ) -> bool;
 
@@ -223,7 +276,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     wake: &mut Vec<Waker>,
   );
 
-  /// Returns `true` if any active exchange has not yet received a complete answer or error.
+  /// Returns `true` if any active exchange has not yet finished on the wire.
   fn has_unfinished(ports: &Self::Ports) -> bool;
 
   /// Returns `true` if no ports remain live.
@@ -232,10 +285,12 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
-  /// Answers all remaining ports and queued commands during [`Owner::finish`].
+  /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`].
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
+    hub: &S::Ref<Hub<Self, S>>,
+    conn_error: Option<&Error>,
     panicking: bool,
     wake: &mut Vec<Waker>,
   );
@@ -262,6 +317,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   driver_error: Option<Error>,
   handles_gone: bool,
   finished: bool,
+  was_low: bool,
   last_now: Instant,
   published: Published,
   timer: LazyTimer<N::Runtime>,
@@ -269,6 +325,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   ports: Ro::Ports,
   commands: VecDeque<Ro::Command>,
   taken: Vec<Ro::Command>,
+  pulled: Vec<StreamKey>,
   wake: Vec<Waker>,
   #[cfg(test)]
   pub(crate) panic_after: Option<usize>,
@@ -320,6 +377,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       driver_error: None,
       handles_gone: false,
       finished: false,
+      was_low: false,
       last_now: now,
       published,
       timer: LazyTimer::new(),
@@ -327,10 +385,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       ports,
       commands: VecDeque::new(),
       taken: Vec::new(),
+      pulled: Vec::new(),
       wake: Vec::new(),
       #[cfg(test)]
       panic_after: None,
     }
+  }
+
+  /// Borrows the port table for internal unit tests.
+  #[cfg(test)]
+  pub(crate) fn ports(&self) -> &Ro::Ports {
+    &self.ports
   }
 
   /// Advances the connection through at most [`MAX_ROUNDS`] rounds.
@@ -345,7 +410,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       let stage_before = self.engine.stage();
       let mut did_work = false;
 
-      // 1. commands
+      // 1. commands (and `pulls` while any outbound channel receiver is open)
       self.hub.inbox.take(&mut self.taken);
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
@@ -371,6 +436,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           now,
           &mut self.engine,
           &mut self.ports,
+          &self.hub,
           &mut self.handles_gone,
           &mut self.wake,
         ) {
@@ -378,6 +444,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
         if self.engine.stage() == Stage::Closed {
           return Poll::Ready(self.finish());
+        }
+      }
+      if Ro::has_open_receivers(&self.ports) {
+        self.hub.pulls.take(&mut self.pulled);
+        for key in self.pulled.drain(..) {
+          if Ro::feed(&mut self.ports, key, now, &mut self.engine) {
+            did_work = true;
+          }
+          if self.engine.stage() == Stage::Closed {
+            return Poll::Ready(self.finish());
+          }
         }
       }
 
@@ -500,7 +577,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
 
       // 5. hand over
-      if Ro::hand_over(&mut self.ports, now, &mut self.engine, &mut self.wake) {
+      if Ro::hand_over(
+        &mut self.ports,
+        now,
+        &mut self.engine,
+        &self.hub,
+        &mut self.was_low,
+        &mut self.wake,
+      ) {
         did_work = true;
       }
       if self.engine.stage() == Stage::Closed {
@@ -557,9 +641,29 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
           let mut written_in_round: usize = 0;
           while written_in_round < WRITE_ROUND_LIMIT {
+            while let Some(key) = self.engine.next_hungry() {
+              if Ro::on_hungry(&mut self.ports, key, now, &mut self.engine) {
+                did_work = true;
+              }
+              if self.engine.stage() == Stage::Closed {
+                return Poll::Ready(self.finish());
+              }
+            }
             self.engine.fill(now);
             if self.engine.stage() == Stage::Closed {
               return Poll::Ready(self.finish());
+            }
+            if Ro::retire_flushed(&mut self.ports, now, &mut self.engine) {
+              did_work = true;
+              if self.handles_gone
+                && Ro::is_ports_empty(&self.ports)
+                && matches!(self.engine.stage(), Stage::Handshake | Stage::Open)
+              {
+                self.engine.shutdown(now);
+              }
+              if self.engine.stage() == Stage::Closed {
+                return Poll::Ready(self.finish());
+              }
             }
             if self.engine.outbound().is_empty() {
               break;
@@ -643,7 +747,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         } else {
           self.hub.inbox.poll_park(cx).is_ready()
         };
-        if !timer_ready && !inbox_ready {
+        let pulls_ready = if timer_ready || inbox_ready || !Ro::has_open_receivers(&self.ports) {
+          false
+        } else {
+          self.hub.pulls.poll_park(cx).is_ready()
+        };
+        if !timer_ready && !inbox_ready && !pulls_ready {
           if let Some(io) = self.io.as_mut() {
             io.settle();
           }
@@ -695,9 +804,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.driver_error.get_or_insert(err);
   }
 
-  /// Ends the connection: closes the inbox, drops the stream first, aborts the engine
-  /// (unless unwinding from a panic), answers every remaining port and queued command,
-  /// publishes `Change::Ended`, and wakes every waiter.
+  /// Ends the connection: closes the inboxes, drops the stream first, aborts the engine
+  /// (unless unwinding from a panic), answers every remaining port, cell, collector, and
+  /// queued command, publishes `Change::Ended`, and wakes every waiter.
   fn finish(&mut self) -> Result<(), Error> {
     if self.finished {
       return Ok(());
@@ -705,9 +814,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.finished = true;
     let panicking = std::thread::panicking();
 
-    // 1. Close the inbox so no new push succeeds, and collect any items still waiting.
+    // 1. Close the inboxes so no new push succeeds, and collect any commands still waiting.
     let rest = self.hub.inbox.close();
     self.commands.extend(rest);
+    let _ = self.hub.pulls.close();
 
     // 2. Drop the stream BEFORE aborting the engine, filling replies, or publishing `Ended`.
     if self.io.is_some() {
@@ -752,10 +862,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
-    // 4. Answer every remaining port and every remaining command.
+    // 4. Answer every remaining port, cell, collector, and queued command.
     Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
+      &self.hub,
+      self.driver_error.as_ref(),
       panicking,
       &mut self.wake,
     );
