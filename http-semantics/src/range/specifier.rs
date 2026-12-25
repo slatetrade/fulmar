@@ -60,6 +60,11 @@ pub const MAX_RANGE_SPECS: usize = 8;
 // the `other_range_set` slice and `len` round `RangesSpecifier` to 296 on a
 // 64-bit target and 280 on a 32-bit one. Both widths are pinned rather than
 // bounded, because a bound set well above a value asserts nothing about it.
+//
+// Those are the figures where a `u64` is aligned to 8, as on every 64-bit
+// target, ARM and wasm32. 32-bit x86, but for Windows, aligns it to 4: a `Pos`
+// and all that holds one are smaller there, and the 32-bit figures are upper
+// bounds.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Option<Pos>>() == 16);
 #[cfg(target_pointer_width = "64")]
@@ -68,11 +73,18 @@ const _: () = assert!(core::mem::size_of::<Option<RangeSpec>>() == 32);
 const _: () = assert!(core::mem::size_of::<RangesSpecifier<'_>>() == 296);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<Pos>>() == 16);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<RangeSpec>>() == 32);
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<RangesSpecifier<'_>>() == 280);
+const _: () = {
+  use core::mem::{align_of, size_of};
+
+  let pos = size_of::<Option<Pos>>();
+  let spec = size_of::<Option<RangeSpec>>();
+  let specifier = size_of::<RangesSpecifier<'_>>();
+  if align_of::<u64>() == 8 {
+    assert!(pos == 16 && spec == 32 && specifier == 280);
+  } else {
+    assert!(pos <= 16 && spec <= 32 && specifier <= 280);
+  }
+};
 
 /// A `first-pos`, `last-pos` or `suffix-length` as written.
 ///

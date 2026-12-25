@@ -581,7 +581,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown
+          targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown, i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -733,6 +733,17 @@ jobs:
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
       - run: cargo check -p fulmar --no-default-features --features http-semantics,decompress --target thumbv6m-none-eabi
+      # 32-bit x86, but for Windows, aligns a `u64` to 4 and not to 8 as the
+      # targets above do, so types are smaller there and a size asserted at
+      # compile time can fail on it alone.
+      - run: cargo check -p http-semantics --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p http-semantics --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p h1-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p h2-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p websocket-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p websocket-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).
