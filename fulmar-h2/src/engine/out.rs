@@ -187,7 +187,13 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
     let max_parts = if batch == 0 && copied == 0 {
       0
     } else {
-      (batch / SMALL_LIMIT).saturating_mul(2).saturating_add(1)
+      // Up to `batch / SMALL_LIMIT` full chunk parts, one leading chunk part shortened by
+      // `advance`, and alternating runs of small octets between/behind them.
+      batch
+        .checked_div(SMALL_LIMIT)
+        .unwrap_or(0)
+        .saturating_mul(2)
+        .saturating_add(2)
     };
     self.parts.reserve(max_parts)
   }

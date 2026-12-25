@@ -25,8 +25,8 @@ pub(crate) struct Streams<S, A: Allocator = Global> {
   free_head: Option<u32>,
   by_id: Belt<(StreamId, u32), A>,
   len: usize,
-  /// Starting generation for slots allocated after [`shrink`](Self::shrink) clears the slab,
-  /// ensuring keys issued before a shrink never match slots created afterwards.
+  /// Starting generation for slots allocated after `shrink` clears the slab, ensuring keys issued
+  /// before a shrink never match slots created afterwards.
   base_generation: u32,
 }
 
