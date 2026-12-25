@@ -40,6 +40,11 @@ fn every_refusal_has_a_text() {
       "InvalidAlpn { index: 2, len: 256 }",
     ),
     (
+      RecordIoError::EarlyDataEnabled,
+      "the server's configuration allows early data",
+      "EarlyDataEnabled",
+    ),
+    (
       RecordIoError::NoRoots,
       "the system has no trust anchor that can be read",
       "NoRoots",

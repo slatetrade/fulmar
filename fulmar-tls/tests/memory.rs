@@ -8,10 +8,15 @@
 mod common;
 
 use common::{
-  Client, connected_over, data,
-  failing::{FAULTS, SECRET, contains, fail_after, failing, secret},
+  Local, Peer, connected_over, data,
+  failing::{FAULTS, Fault, SECRET, contains, fail_after, failing, failing_server, secret},
+  serving_over,
 };
-use fulmar_tls::{RecordIoError, RxEvent, rustls::Error, sealed_capacity};
+use fulmar_tls::{
+  RecordIoError, RxEvent,
+  rustls::{Error, SideData, SupportedCipherSuite},
+  sealed_capacity,
+};
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   cell::Cell,
@@ -79,15 +84,15 @@ fn the_counter_counts() {
 
 /// Receives `sealed`, and consumes all but three bytes of each plaintext, so
 /// that every record finds a leftover to join.
-fn receive(client: &mut Client, sealed: &[u8]) {
-  client.rx.extend_from_slice(sealed);
+fn receive(local: &mut Local, sealed: &[u8]) {
+  local.rx.extend_from_slice(sealed);
   loop {
-    match client.io.process(&mut client.rx, &mut client.out).unwrap() {
+    match local.io.process(&mut local.rx, &mut local.out).unwrap() {
       RxEvent::Plaintext => {
-        let len = client.io.plaintext_len();
-        client
+        let len = local.io.plaintext_len();
+        local
           .io
-          .consume(&mut client.rx, len.saturating_sub(3))
+          .consume(&mut local.rx, len.saturating_sub(3))
           .unwrap();
       }
       RxEvent::NeedInput(_) => return,
@@ -99,50 +104,58 @@ fn receive(client: &mut Client, sealed: &[u8]) {
 #[test]
 fn a_record_is_opened_without_an_allocation() {
   for (suite, provider) in common::suites() {
-    let (mut client, mut server) = connected_over(&provider);
-    let lens = [1, 100, 1_500, 16_000, 40_000];
-    let wire: Vec<Vec<u8>> = (0..50)
-      .map(|turn| server.seal(&data(lens[turn % lens.len()])))
-      .collect();
-    // The window grows until it has held each size once.
-    let (first, rest) = wire.split_at(2 * lens.len());
-    for sealed in first {
-      receive(&mut client, sealed);
-    }
-    let blocks = allocations(|| {
-      for sealed in rest {
-        receive(&mut client, sealed);
-      }
-    });
-    assert_eq!(blocks, 0, "{suite:?}");
-    assert_eq!(client.io.plaintext_len(), 3);
-    assert!(client.out.is_empty());
+    opened(suite, connected_over(&provider));
+    opened(suite, serving_over(&provider));
   }
+}
+
+fn opened<S: SideData>(suite: SupportedCipherSuite, (mut local, mut peer): (Local, Peer<S>)) {
+  let lens = [1, 100, 1_500, 16_000, 40_000];
+  let wire: Vec<Vec<u8>> = (0..50)
+    .map(|turn| peer.seal(&data(lens[turn % lens.len()])))
+    .collect();
+  // The window grows until it has held each size once.
+  let (first, rest) = wire.split_at(2 * lens.len());
+  for sealed in first {
+    receive(&mut local, sealed);
+  }
+  let blocks = allocations(|| {
+    for sealed in rest {
+      receive(&mut local, sealed);
+    }
+  });
+  assert_eq!(blocks, 0, "{suite:?}");
+  assert_eq!(local.io.plaintext_len(), 3);
+  assert!(local.out.is_empty());
 }
 
 /// `sealed_capacity` is enough, for every suite and any length.
 #[test]
 fn a_record_is_sealed_without_an_allocation() {
   for (suite, provider) in common::suites() {
-    let (mut client, _) = connected_over(&provider);
-    for len in [
-      1, 100, 16_360, 16_361, 16_367, 16_368, 16_369, 65_536, 200_000,
-    ] {
-      let bytes = data(len);
-      let (head, body) = bytes.split_at(len / 3);
-      let mut out = b"unsent".to_vec();
-      out.reserve_exact(sealed_capacity(len));
-      let blocks = allocations(|| {
-        for _ in 0..20 {
-          out.truncate(6);
-          let _ = client.io.seal(&[head, body], &mut out).unwrap();
-          out.truncate(6);
-          let _ = client.io.seal(&[&bytes], &mut out).unwrap();
-        }
-      });
-      assert_eq!(blocks, 0, "{suite:?} with {len} bytes");
-      assert!(out.len() > len);
-    }
+    sealed(suite, connected_over(&provider).0);
+    sealed(suite, serving_over(&provider).0);
+  }
+}
+
+fn sealed(suite: SupportedCipherSuite, mut local: Local) {
+  for len in [
+    1, 100, 16_360, 16_361, 16_367, 16_368, 16_369, 65_536, 200_000,
+  ] {
+    let bytes = data(len);
+    let (head, body) = bytes.split_at(len / 3);
+    let mut out = b"unsent".to_vec();
+    out.reserve_exact(sealed_capacity(len));
+    let blocks = allocations(|| {
+      for _ in 0..20 {
+        out.truncate(6);
+        let _ = local.io.seal(&[head, body], &mut out).unwrap();
+        out.truncate(6);
+        let _ = local.io.seal(&[&bytes], &mut out).unwrap();
+      }
+    });
+    assert_eq!(blocks, 0, "{suite:?} with {len} bytes");
+    assert!(out.len() > len);
   }
 }
 
@@ -150,24 +163,27 @@ fn a_record_is_sealed_without_an_allocation() {
 /// the caller goes on using the buffer.
 #[test]
 fn what_is_cut_off_is_wiped() {
-  const LEN: usize = 100_000;
   for (suite, provider) in common::suites() {
     for fault in FAULTS {
-      let (mut client, _) = failing(&provider);
-      let mut out = vec![0u8; LEN];
-      out.clear();
-      let start = out.as_ptr();
-      fail_after(1, fault);
-      let error = RecordIoError::Tls(Error::EncryptError);
-      assert_eq!(client.io.seal(&[&secret(40_000)], &mut out), Err(error));
-      assert_eq!(out.as_ptr(), start, "the buffer has moved");
-
-      // SAFETY: the block has at least `LEN` bytes, because `out` was made with
-      // that length and has not been reallocated since. All of them were
-      // initialized then, and only bytes have been written there. `out` is not
-      // used while `all` lives.
-      let all = unsafe { slice::from_raw_parts(out.as_ptr(), LEN) };
-      assert!(!contains(all, SECRET), "{suite:?} {fault:?}");
+      wiped(suite, fault, failing(&provider).0);
+      wiped(suite, fault, failing_server(&provider).0);
     }
   }
+}
+
+fn wiped(suite: SupportedCipherSuite, fault: Fault, mut local: Local) {
+  const LEN: usize = 100_000;
+  let mut out = vec![0u8; LEN];
+  out.clear();
+  let start = out.as_ptr();
+  fail_after(1, fault);
+  let error = RecordIoError::Tls(Error::EncryptError);
+  assert_eq!(local.io.seal(&[&secret(40_000)], &mut out), Err(error));
+  assert_eq!(out.as_ptr(), start, "the buffer has moved");
+
+  // SAFETY: the block has at least `LEN` bytes, because `out` was made with that
+  // length and has not been reallocated since. All of them were initialized then,
+  // and only bytes have been written there. `out` is not used while `all` lives.
+  let all = unsafe { slice::from_raw_parts(out.as_ptr(), LEN) };
+  assert!(!contains(all, SECRET), "{suite:?} {fault:?}");
 }

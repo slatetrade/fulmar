@@ -304,6 +304,9 @@ jobs:
       - run: cargo check -p fulmar-tls --no-default-features --features platform-roots,alloc,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-aws-lc-rs
+      # OpenSSL's `s_client` and curl against a server on `RecordIo`. This runner
+      # has both programs.
+      - run: cargo test -p fulmar-tls --features tls-ring --test foreign_clients -- --ignored
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
       # and its two providers through that crate alone, and the drivers stay on
       # 0.23. A move of the pins moves the versions written here.
