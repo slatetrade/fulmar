@@ -160,8 +160,12 @@ fn a_resolver_that_hangs() {
   let resolve_limit = Duration::from_millis(250);
   let options =
     DialOptions::new().with_timeouts(Timeouts::client().with_resolve(Some(resolve_limit)));
-  let dialer =
-    Dialer::with_seams(options, Arc::clone(&resolver), Arc::new(StdOpenForTest)).unwrap();
+  let dialer = Dialer::with_seams(
+    options,
+    Arc::clone(&resolver) as Arc<dyn BlockingResolve>,
+    Arc::new(StdOpenForTest),
+  )
+  .unwrap();
   let origin = Origin::parse("http://hangs.example").unwrap();
 
   // Start 4 lookups that block in the resolver, occupying all 4 slots.
@@ -269,7 +273,7 @@ fn a_dead_address_in_front() {
   let dialer = Dialer::with_seams(
     options,
     Arc::new(TwoAddrs(vec![dead_addr, live_addr])),
-    Arc::clone(&opener),
+    Arc::clone(&opener) as Arc<dyn BlockingOpen>,
   )
   .unwrap();
 

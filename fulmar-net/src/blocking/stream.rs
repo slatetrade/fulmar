@@ -33,7 +33,7 @@ const TIMEOUT_STEP_NANOS: u32 = 10_000_000;
 const TLS_MAX_NO_PLAINTEXT_READS: usize = 4;
 
 /// Restores blocking mode on drop so the socket is never left nonblocking on any exit path.
-struct NonblockingGuard<'a>(&'a TcpStream);
+struct NonblockingGuard<'a>(&'a mut TcpStream);
 
 impl Drop for NonblockingGuard<'_> {
   fn drop(&mut self) {
@@ -476,9 +476,9 @@ impl NetStream {
     if let Some(layer) = &mut self.tls {
       layer.close();
       if self.tcp.set_nonblocking(true).is_ok() {
-        let _guard = NonblockingGuard(&self.tcp);
+        let mut guard = NonblockingGuard(&mut self.tcp);
         while !layer.unsent().is_empty() {
-          match self.tcp.write(layer.unsent()) {
+          match guard.0.write(layer.unsent()) {
             Ok(0) => break,
             Ok(n) => {
               if layer.sent(n).is_err() {
@@ -490,7 +490,7 @@ impl NetStream {
           }
         }
         if layer.unsent().is_empty() && layer.write_error().is_none() {
-          let _ = self.tcp.shutdown(Shutdown::Write);
+          let _ = guard.0.shutdown(Shutdown::Write);
         }
       }
       layer.settle();
@@ -601,8 +601,8 @@ fn socket_read(
     let nonblocking = prepare_read_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let _guard = NonblockingGuard(tcp);
-      tcp.read(dst)
+      let mut guard = NonblockingGuard(&mut *tcp);
+      guard.0.read(dst)
     } else {
       tcp.read(dst)
     };
@@ -633,8 +633,8 @@ fn socket_write(
     let nonblocking = prepare_write_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let _guard = NonblockingGuard(tcp);
-      write_slices(tcp, bufs)
+      let mut guard = NonblockingGuard(&mut *tcp);
+      write_slices(guard.0, bufs)
     } else {
       write_slices(tcp, bufs)
     };
@@ -664,8 +664,8 @@ fn socket_flush(
     let nonblocking = prepare_write_timeout(tcp, cached_timeout, until)?;
     let res = if nonblocking {
       tcp.set_nonblocking(true)?;
-      let _guard = NonblockingGuard(tcp);
-      tcp.flush()
+      let mut guard = NonblockingGuard(&mut *tcp);
+      guard.0.flush()
     } else {
       tcp.flush()
     };

@@ -202,7 +202,7 @@ fn each_limit_at_its_time() {
     struct SilentDial {
       phase: Phase,
       step_limit: Duration,
-      dials: AtomicUsize,
+      dials: Arc<AtomicUsize>,
     }
     struct UnusedConn;
     impl BlockingExclusive for UnusedConn {
@@ -242,10 +242,11 @@ fn each_limit_at_its_time() {
     }
 
     let (_, pool_limits, _, timeouts, config) = ClientOptions::new().validate_and_split().unwrap();
+    let dials = Arc::new(AtomicUsize::new(0));
     let proto = SilentDial {
       phase,
       step_limit: limit,
-      dials: AtomicUsize::new(0),
+      dials: Arc::clone(&dials),
     };
     let pool = BlockingPool::new(proto, pool_limits, &timeouts);
     let core = BlockingClientCore::new(pool, config);
@@ -255,6 +256,7 @@ fn each_limit_at_its_time() {
       .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Timeout(phase));
     assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
     assert_wait_window(&format!("{phase:?}"), t0.elapsed(), limit);
   }
 

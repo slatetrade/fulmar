@@ -244,13 +244,16 @@ impl<P: BlockingProtocol> Slot<P> {
   }
 }
 
+/// Map of active origin pool slots.
+type OriginMap<P> = HashMap<Origin, Arc<Slot<P>>>;
+
 /// Shared pool interior behind `Arc`.
 struct Inner<P: BlockingProtocol> {
   protocol: P,
   limits: PoolLimits,
   pool_wait: Option<Duration>,
   idle_time: Option<Duration>,
-  origins: RwLock<HashMap<Origin, Arc<Slot<P>>>>,
+  origins: RwLock<OriginMap<P>>,
   permits: Arc<Permits>,
   idle: AtomicUsize,
   born: Instant,

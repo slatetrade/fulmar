@@ -197,6 +197,7 @@ fn both_clients_say_the_same() {
   }
 
   type Outcome = Result<Answer, (ErrorKind, RetryClass)>;
+  type RecordedRequests = Arc<Mutex<Vec<Vec<u8>>>>;
 
   fn normalize_wire(raw: &[u8], addr: SocketAddr) -> Vec<u8> {
     let needle = format!("host: {addr}\r\n");
@@ -206,7 +207,7 @@ fn both_clients_say_the_same() {
 
   fn spawn_recording_server() -> (
     SocketAddr,
-    Arc<Mutex<Vec<Vec<u8>>>>,
+    RecordedRequests,
     Arc<AtomicBool>,
     thread::JoinHandle<()>,
   ) {
@@ -462,7 +463,7 @@ fn both_clients_say_the_same() {
       if i % 3 == 0 {
         let mut tr = Fields::new();
         tr.append("x-req-trailer", "yes").unwrap();
-        let body = Body::full_with_trailers(format!("body-with-trailer-{i}"), tr);
+        let body = Body::full_with_trailers(format!("body-with-trailer-{i}").into_bytes(), tr);
         reqs.push(
           Request::post(&url(&format!("/r{i}")))
             .unwrap()
