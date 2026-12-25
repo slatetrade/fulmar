@@ -73,6 +73,7 @@ fn load_interop_roots() -> RootCertStore {
   roots
 }
 
+// Either or both crypto providers may be enabled, which `vec!` cannot express.
 #[allow(clippy::vec_init_then_push)]
 fn enabled_providers() -> Vec<CryptoProvider> {
   let mut providers = Vec::new();

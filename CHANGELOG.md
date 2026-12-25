@@ -1,5 +1,34 @@
 # UNRELEASED
 
+## `fulmar-http` — pooled HTTP/1.1 client with TLS and response decompression
+
+`fulmar-http` now provides `ClientHandle` and `ClientOptions` over `fulmar-net`'s connection pool
+and `fulmar-h1`'s caller-driven HTTP/1.1 driver, with bounded `gzip`/`deflate` response decoding,
+explicit single-retry safety rules, and `fulmar::http` re-export in the umbrella crate. **Because
+its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-http` carries
+`publish = false` until rustls 0.24.0 is stable.**
+
+### Added
+
+- **`ClientHandle<N>` and `ClientOptions`:** cloneable pooled HTTP client (`tokio` and `smol`
+  type aliases, `stats()`, redacted `Debug`, strict `OptionsError` validation, `https_only`,
+  `default_fields` preserving sensitive marks, `user_agent`, and total per-exchange deadlines
+  covering pool waits, resolution, dialling, TLS handshakes, exchanges, bodies, and decoding).
+- **Single-retry policy and `417 Expectation Failed` fallback:** retries at most once, only for
+  explicitly safe failure classes (unprocessed reused-connection failures, idle-closed reused
+  connections for idempotent requests, peer stream refusals/GOAWAYs with `after_refusal`,
+  lower-version fallbacks, and a single `417` retry without `expect: 100-continue` for known
+  bodies), while never repeating unknown-outcome or dial/timeout failures.
+- **Bounded streaming decompression (`decompress` feature):** transparent `gzip` and `deflate`
+  decoding over `http-semantics` with `BodySource` and `DirectRead`, `max_decoded_bytes` (`None`
+  mapped to `u64::MAX`) and `max_expansion` enforcement, out-of-line boxed decompressor state so
+  `send_request` futures stay below 2 KiB, and clean connection reuse only after draining the inner
+  body.
+- **Umbrella `http` feature and interoperability workflow:** `fulmar` re-exports `fulmar_http as
+  http` behind `http` (forwarding `tokio`, `smol`, TLS features, `platform-roots`, `decompress`,
+  and `tracing`), plus `.github/workflows/http-interop.yml` and `ci/h1_server.mjs` testing against
+  nginx (plain, TLS 1.2, TLS 1.3, gzip) and Node.js.
+
 ## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
 
 ### Added

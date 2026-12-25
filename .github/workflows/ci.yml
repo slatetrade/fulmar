@@ -280,6 +280,7 @@ jobs:
       # `tls` only turns on `tls-aws-lc-rs`, and `default` only `tokio`.
       - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps --exclude-features tls,default
       - run: cargo hack test -p fulmar-http --each-feature
+      - run: cargo hack build -p fulmar-http --each-feature --no-dev-deps
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
       # at once) escape an each-feature pass. Two aliases are excluded, since a

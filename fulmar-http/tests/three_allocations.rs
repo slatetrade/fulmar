@@ -49,12 +49,10 @@ fn three_allocations() {
     .build()
     .unwrap();
 
-  #[allow(unused_mut)]
-  let mut options = ClientOptions::new();
   #[cfg(feature = "decompress")]
-  {
-    options = options.with_decompress(false);
-  }
+  let options = ClientOptions::new().with_decompress(false);
+  #[cfg(not(feature = "decompress"))]
+  let options = ClientOptions::new();
   let client = ClientHandle::new(options).unwrap();
   let url = format!("http://{addr}/");
 

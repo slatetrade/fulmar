@@ -176,13 +176,14 @@ fn h1_opts(options: &ClientOptions) -> H1ClientOptions {
 }
 
 fn plain_options() -> ClientOptions {
-  #[allow(unused_mut)]
-  let mut opts = ClientOptions::new();
   #[cfg(feature = "decompress")]
   {
-    opts = opts.with_decompress(false);
+    ClientOptions::new().with_decompress(false)
   }
-  opts
+  #[cfg(not(feature = "decompress"))]
+  {
+    ClientOptions::new()
+  }
 }
 
 fn ok_response(body: &str) -> Vec<u8> {
@@ -416,6 +417,7 @@ mod tls_sim {
     }
   }
 
+  // Either or both crypto providers may be enabled, which `vec!` cannot express.
   #[allow(clippy::vec_init_then_push)]
   fn enabled_providers() -> Vec<fulmar_tls::rustls::crypto::CryptoProvider> {
     let mut providers = Vec::new();
@@ -1619,15 +1621,12 @@ async fn what_goes_out_is_what_was_given() {
   defaults.append("accept", "*/*").unwrap();
 
   let client_a = {
-    #[allow(unused_mut)]
-    let mut opts = ClientOptions::new()
+    let opts = ClientOptions::new()
       .with_default_fields(defaults)
       .with_user_agent("a/1")
       .unwrap();
     #[cfg(feature = "decompress")]
-    {
-      opts = opts.with_decompress(true);
-    }
+    let opts = opts.with_decompress(true);
     opts
   };
 
