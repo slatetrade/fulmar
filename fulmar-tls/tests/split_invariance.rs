@@ -16,8 +16,9 @@ use fulmar_tls::{
 fn every_session_with_every_script() {
   for provider in common::providers() {
     let sessions = Session::record_all(&provider).unwrap();
-    // Four conversations for each of the three record formats.
-    assert_eq!(sessions.len(), 12);
+    // Four conversations for each of the three record formats, once with a server
+    // as the peer and once with a client.
+    assert_eq!(sessions.len(), 24);
     harness::check(&sessions, VecRx::new).unwrap();
   }
 }
@@ -99,8 +100,8 @@ fn a_window_that_breaks_the_contract_fails() {
   }
 }
 
-/// Whatever is done to the bytes on their way, the client accepts nothing that
-/// the server did not send, in the order in which it was sent.
+/// Whatever is done to the bytes on their way, `RecordIo` accepts nothing that the
+/// peer did not send, in the order in which it was sent.
 #[test]
 fn a_changed_wire_never_changes_the_plaintext() {
   for provider in common::providers() {

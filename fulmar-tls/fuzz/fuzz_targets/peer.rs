@@ -1,8 +1,8 @@
-//! Fuzz: a server whose bytes were changed on their way, and a driver that cuts
-//! them, consumes and moves its window as it likes.
+//! Fuzz: a peer, server or client, whose bytes were changed on their way, and a
+//! driver that cuts them, consumes and moves its window as it likes.
 //!
-//! The client may refuse, with a typed error. It never panics, and never hands
-//! out a byte that the server did not send, or one out of its order.
+//! `RecordIo` may refuse, with a typed error. It never panics, and never hands out
+//! a byte that the peer did not send, or one out of its order.
 #![no_main]
 
 #[path = "../common.rs"]

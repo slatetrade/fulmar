@@ -276,7 +276,8 @@ jobs:
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
-      - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps
+      # `tls` only turns on `tls-aws-lc-rs`, and `default` only `tokio`.
+      - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps --exclude-features tls,default
       - run: cargo hack test -p fulmar-http --each-feature
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
@@ -297,9 +298,17 @@ jobs:
       # and tracing. `tls` and `default` are aliases, and the other three only
       # serve tests. The tests that play a TLS peer want the harness and a
       # provider: they run with each provider alone here, and with both in `test`.
-      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default,test-harness,test-no-panic,test-no-panic-lie
+      # `platform-roots` adds one function where `std` and a provider are, and
+      # nothing elsewhere, so it has rows of its own and does not double this one.
+      - run: cargo hack test -p fulmar-tls --feature-powerset --exclude-features tls,default,platform-roots,test-harness,test-no-panic,test-no-panic-lie
+      - run: cargo test -p fulmar-tls --features platform-roots,tls-ring
+      - run: cargo check -p fulmar-tls --no-default-features --features platform-roots
+      - run: cargo check -p fulmar-tls --no-default-features --features platform-roots,alloc,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-ring
       - run: cargo test -p fulmar-tls --features test-harness,tls-aws-lc-rs
+      # OpenSSL's `s_client` and curl against a server on `RecordIo`. This runner
+      # has both programs.
+      - run: cargo test -p fulmar-tls --features tls-ring --test foreign_clients -- --ignored
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
       # and its two providers through that crate alone, and the drivers stay on
       # 0.23. A move of the pins moves the versions written here.
@@ -390,6 +399,9 @@ jobs:
           POOL_RUNS: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
         run: cargo test -p fulmar-proto --release --lib --test pool_model
       - run: cargo test -p fulmar-net --all-features
+      # OpenSSL's `s_server` and `s_client` against the streams of this crate.
+      - run: cargo test -p fulmar-net --all-features --lib against_openssl -- --ignored
+        if: runner.os == 'Linux'
       - run: cargo test -p fulmar-http --all-features
       - run: cargo test -p fulmar-tls --all-features
       - run: cargo test -p fulmar-compio --all-features
@@ -1030,6 +1042,7 @@ jobs:
             h3-proto/fuzz
             jsonrpc-proto/fuzz
             fulmar-tls/fuzz
+            fulmar-net/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1078,6 +1091,11 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
+      # A stream with TLS, from its transport to whoever has it. This crate has no
+      # `unsafe` either.
+      - name: Fuzz the target — fulmar-net (bounded smoke)
+        working-directory: fulmar-net
+        run: cargo fuzz run net_records --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and

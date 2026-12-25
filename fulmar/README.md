@@ -130,9 +130,10 @@ let next_deadline = conn.poll_timeout();
 | `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio` when `net` is enabled) | std |
 | `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol` when `net` is enabled) | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver, implies `websocket`, `trace`, `std`) | std |
-| `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`); an alias of `tls-aws-lc-rs` | std |
-| `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers | std |
-| `tls-ring` | rustls with the ring crypto provider, on enabled drivers; with both on, aws-lc-rs is chosen | std |
+| `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for the streams of `fulmar-net`; an alias of `tls-aws-lc-rs` | std |
+| `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers and `fulmar-net` | std |
+| `tls-ring` | rustls with the ring crypto provider, on enabled drivers and `fulmar-net`; with both on, aws-lc-rs is chosen | std |
+| `platform-roots` | the system's trust anchors for the clients of `fulmar-net` | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
 | `assert-contracts` | opt-in panic on caller-contract violations in `websocket-proto` | no_std |

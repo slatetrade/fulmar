@@ -1,10 +1,10 @@
 //! A provider that fails to seal a record, when a test tells it to.
 
-use super::{Client, Server, connected};
+use super::{Local, Peer, Server, connected, serving};
 use fulmar_tls::{
   harness::peer::{client_config, server_config, with_encrypter},
   rustls::{
-    Error,
+    ClientSide, Error,
     crypto::{
       CryptoProvider,
       cipher::{OutboundPlain, Record, RecordEncrypter, encode_record_header},
@@ -118,11 +118,19 @@ pub fn secret(len: usize) -> Vec<u8> {
 }
 
 /// A client whose provider can fail, and its server, which has another one.
-pub fn failing(provider: &CryptoProvider) -> (Client, Server) {
+pub fn failing(provider: &CryptoProvider) -> (Local, Server) {
   reset();
   let client = client_config(with_encrypter(provider, Failing::wrap)).unwrap();
   let server = server_config(provider.clone(), &[64]).unwrap();
   connected(client, server)
+}
+
+/// A server whose provider can fail, and its client, which has another one.
+pub fn failing_server(provider: &CryptoProvider) -> (Local, Peer<ClientSide>) {
+  reset();
+  let server = server_config(with_encrypter(provider, Failing::wrap), &[64]).unwrap();
+  let client = client_config(provider.clone()).unwrap();
+  serving(server, client)
 }
 
 /// Lets one record fail with `error`, and every later one succeed.
