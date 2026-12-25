@@ -1,5 +1,21 @@
 # UNRELEASED
 
+## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
+
+### Added
+
+- **`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`:** caller-driven
+  HTTP/1.1 client driver behind the `net` feature (with `tokio` and `smol` runtime features),
+  with no background connection task. One party drives the connection at a time: first the request
+  future, then the response `Body`, parking reusable connections back into their `Parking` home
+  and closing connections through `Drop`. Supports direct reads into caller memory, vectored and
+  coalesced outbound staging (`Output`), bounded `abandon` draining without touching the runtime
+  timer, `Exclusive::poll_spoiled`, and `101 Switching Protocols` upgrades preserving early bytes.
+- **`tests/http-sim`:** deterministic seeded in-memory network simulator (`link`, `End`, `Trace`,
+  `Plan`, `Side`) and standalone scripted HTTP/1.1 peer (`Script`) over `tokio`'s paused clock.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
+
 ## `fulmar-net` — from an origin to a byte stream
 
 `fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
