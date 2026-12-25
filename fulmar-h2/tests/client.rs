@@ -26,7 +26,7 @@ use peer::{
 };
 use proptest::prelude::*;
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, HashMap},
   io::IoSlice,
   num::NonZeroUsize,
   time::{Duration, Instant},
@@ -819,7 +819,7 @@ fn a_burst_on_a_dead_connection() {
         .expect("peer ping");
     }
 
-    let mut classes = BTreeMap::new();
+    let mut classes = HashMap::new();
     eng.receive_end(t0, false, |item| {
       if let Inbound::Failed(f) = item {
         classes.insert(f.key(), f.fault().retry_class());
@@ -1998,8 +1998,8 @@ proptest! {
 
     let mut keys = Vec::new();
     let mut sids = Vec::new();
-    let mut unread: BTreeMap<StreamKey, usize> = BTreeMap::new();
-    let mut stopped_or_reset: BTreeMap<StreamKey, bool> = BTreeMap::new();
+    let mut unread: HashMap<StreamKey, usize> = HashMap::new();
+    let mut stopped_or_reset: HashMap<StreamKey, bool> = HashMap::new();
 
     for (i, plan) in plans.iter().enumerate() {
       let k = eng
@@ -2355,7 +2355,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     let _ = handshake(&mut eng, &mut peer, now, &mut exp);
 
     let mut tries: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut key_to_id: BTreeMap<StreamKey, usize> = BTreeMap::new();
+    let mut key_to_id: HashMap<StreamKey, usize> = HashMap::new();
     let mut sid_to_finish: BTreeMap<StreamId, Instant> = BTreeMap::new();
     let mut served = 0usize;
     let mut handled_sids = std::collections::BTreeSet::new();
@@ -2381,7 +2381,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       let new_sids: Vec<StreamId> = peer
         .streams
         .iter()
-        .filter(|(sid, st)| st.headers_complete && !handled_sids.contains(sid))
+        .filter(|(&sid, st)| st.headers_complete && !handled_sids.contains(&sid))
         .map(|(&sid, _)| sid)
         .collect();
       for sid in new_sids {
@@ -2571,7 +2571,7 @@ fn a_goaway_sorts_the_streams() {
       assert_eq!(eng.queued(), 2);
 
       // First GOAWAY with last_stream_id = 5: keys[3] (s7), keys[4] (s9), keys[5], keys[6] fail.
-      let mut failed: BTreeMap<StreamKey, Fault> = BTreeMap::new();
+      let mut failed: HashMap<StreamKey, Fault> = HashMap::new();
       eng
         .receive(
           t0,

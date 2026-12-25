@@ -15,7 +15,7 @@ use h2_proto::{H2Error, Limits, SettingsUpdate, StreamId};
 use http_semantics::priority::Priority;
 use peer::Peer;
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::{BTreeMap, BTreeSet, HashMap},
   io::IoSlice,
   num::NonZeroUsize,
   time::{Duration, Instant},
@@ -179,7 +179,8 @@ fn run_seed(seed: u64) -> u64 {
 
   let target_requests = 4 + rng.below(24);
   let mut next_req_id = 1u64;
-  let mut tracks: BTreeMap<StreamKey, ClientTrack> = BTreeMap::new();
+  let mut tracks: HashMap<StreamKey, ClientTrack> = HashMap::new();
+  let mut track_order: Vec<StreamKey> = Vec::new();
   let mut server_plans: BTreeMap<StreamId, ServerReplyPlan> = BTreeMap::new();
   let mut server_seen_req_ids: BTreeSet<u64> = BTreeSet::new();
   let mut unprocessed_req_ids: BTreeSet<u64> = BTreeSet::new();
@@ -243,6 +244,7 @@ fn run_seed(seed: u64) -> u64 {
       match engine.request(now, req, blen, end, settings) {
         Ok(key) => {
           mix(&mut trace_hash, req_id);
+          track_order.push(key);
           tracks.insert(
             key,
             ClientTrack {
@@ -278,9 +280,8 @@ fn run_seed(seed: u64) -> u64 {
       }
     }
 
-    // 2. Drive per-stream application actions.
-    let active_keys: Vec<StreamKey> = tracks.keys().copied().collect();
-    for key in active_keys {
+    // 2. Drive per-stream application actions in deterministic insertion order.
+    for &key in &track_order {
       let Some(tr) = tracks.get_mut(&key) else {
         continue;
       };
@@ -692,7 +693,10 @@ fn run_seed(seed: u64) -> u64 {
   if !transport_ended {
     for _ in 0..400 {
       now += Duration::from_millis(50);
-      for (&key, tr) in &mut tracks {
+      for &key in &track_order {
+        let Some(tr) = tracks.get_mut(&key) else {
+          continue;
+        };
         if tr.released {
           continue;
         }
@@ -855,7 +859,10 @@ fn run_seed(seed: u64) -> u64 {
         });
       }
 
-      for (&key, tr) in &mut tracks {
+      for &key in &track_order {
+        let Some(tr) = tracks.get_mut(&key) else {
+          continue;
+        };
         if !tr.released && tr.is_done() {
           record_outcome(&mut outcomes_per_req, tr);
           engine.release(now, key);
