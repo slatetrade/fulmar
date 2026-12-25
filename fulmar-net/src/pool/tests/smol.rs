@@ -517,10 +517,7 @@ fn a_checkout_wakes_nobody() {
     let target = Origin::parse(&format!("http://{addr}")).unwrap();
 
     // Dial once, park on the smol reactor through `Watch`, and let the janitor settle to sleep.
-    let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap()
-    else {
-      panic!("expected exclusive loopback connection");
-    };
+    let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap();
     let _server_sock = accept_task.await;
     home.park(connection, None);
 
@@ -542,10 +539,7 @@ fn a_checkout_wakes_nobody() {
 
     // Checkout polls the socket via `Watch`; because the socket never sees a different waker,
     // smol's reactor must NOT wake the janitor.
-    let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap()
-    else {
-      panic!("expected warm exclusive loopback connection");
-    };
+    let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap();
     assert!(home.is_reused());
 
     ::smol::Timer::after(Duration::from_millis(40)).await;

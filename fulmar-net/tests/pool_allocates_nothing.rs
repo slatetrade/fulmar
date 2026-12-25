@@ -85,10 +85,7 @@ async fn a_warm_checkout_allocates_nothing() {
   let target = Origin::parse("http://warm.example").unwrap();
 
   // Warmup: insert origin slot, start janitor, dial one connection, and park it idle.
-  let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap()
-  else {
-    panic!("expected exclusive lease");
-  };
+  let Lease::Exclusive { connection, home } = pool.checkout(&target, Want::new()).await.unwrap();
   home.park(connection, None);
 
   // Let the janitor finish its initial round and publish its 30 s sleep deadline.
@@ -97,7 +94,7 @@ async fn a_warm_checkout_allocates_nothing() {
     tokio::task::yield_now().await;
   }
 
-  let (blocks, ()) = common::allocations(|| {
+  let blocks = common::allocations(|| {
     let mut cx = Context::from_waker(Waker::noop());
     let mut fut = pin!(pool.checkout(&target, Want::new()));
     let Poll::Ready(Ok(Lease::Exclusive { connection, home })) = fut.as_mut().poll(&mut cx) else {
@@ -105,7 +102,8 @@ async fn a_warm_checkout_allocates_nothing() {
     };
     assert!(home.is_reused());
     home.park(connection, None);
-  });
+  })
+  .0;
 
   assert_eq!(
     blocks, 0,

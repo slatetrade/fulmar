@@ -758,7 +758,7 @@ async fn a_dead_connection_costs_no_turn() {
 
   // The later waiter is still waiting until a connection is released.
   assert_eq!(pool.stats().waiting(), 1);
-  let mut later = waiter_later_fut.lock().unwrap().take().unwrap();
+  let later = waiter_later_fut.lock().unwrap().take().unwrap();
   won_home.park(won, None);
   let later_lease = later.await;
   drop(later_lease);
@@ -2115,10 +2115,7 @@ async fn the_types_can_name_each_other() {
   let Lease::Exclusive {
     mut connection,
     home,
-  } = fut.await.unwrap()
-  else {
-    panic!("expected exclusive");
-  };
+  } = fut.await.unwrap();
   connection.home = Some(home);
   let home = connection.home.take().unwrap();
   home.park(connection, None);

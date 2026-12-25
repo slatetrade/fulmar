@@ -3,8 +3,8 @@
 use super::{
   Home, Lease, Tasks,
   state::{
-    AfterLock, Entry, Inner, Kept, Mark, Permit, PoolGo, Pooled, Slot, State, finish_cs,
-    park_waker, tell_waiter,
+    AfterLock, Entry, Inner, Kept, Mark, Permit, Pooled, Slot, State, finish_cs, park_waker,
+    tell_waiter,
   },
   sync::Ordering,
 };
@@ -1235,28 +1235,28 @@ fn settle_dial_detached<P: Protocol>(guard: DialGuard<P>, result: Result<Establi
 fn drop_waiter<P: Protocol>(slot: &Arc<Slot<P>>, inner: &Inner<P>, want: Want, key: usize) {
   let now = (inner.now)();
   let mut after = AfterLock::new();
-  let mut k3: Option<(Arc<Mark>, Option<Instant>)> = None;
 
-  {
+  let post_park = {
     let mut guard = slot.lock_state();
     let state = &mut *guard;
     let idle_before = state.pool.idle();
 
     state.pool.cancel(key);
-    k3 = cleanup_entry_in_lock(state, inner, now, want, key, &mut after);
+    let mut post_park = cleanup_entry_in_lock(state, inner, now, want, key, &mut after);
 
     finish_cs(state, inner, now, idle_before, &mut after);
-    if let Some((mark, _)) = &k3 {
+    if let Some((mark, _)) = &post_park {
       if state.pool.idle() == 0 || after.will_close_mark(mark) {
-        k3 = None;
+        post_park = None;
       } else {
-        k3 = Some((Arc::clone(mark), state.pool.deadline()));
+        post_park = Some((Arc::clone(mark), state.pool.deadline()));
       }
     }
-  }
+    post_park
+  };
 
   after.run(slot, inner);
-  if let Some((mark, deadline)) = k3 {
+  if let Some((mark, deadline)) = post_park {
     after_park_idle(inner, now, &mark, deadline);
   }
 }
