@@ -1112,7 +1112,8 @@ fn a_ping_without_an_answer() {
         .with_timeout(Duration::from_secs(20))
         .with_while_idle(true),
     ))
-    .with_timeouts(Timeouts::client().with_idle(None));
+    // An answer may take as long as it likes here: its limit of 60 s would end the request first.
+    .with_timeouts(Timeouts::client().with_idle(None).with_response_head(None));
 
   let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
   let mut peer = Peer::new();
