@@ -23,7 +23,6 @@ use std::{
   alloc::Global,
   fmt,
   future::Future,
-  mem,
   pin::Pin,
   sync::Arc,
   task::{Context, Poll, Waker},
@@ -1412,25 +1411,17 @@ impl<N: Net, H> fmt::Debug for Conn<N, H> {
 }
 
 /// Future driving a regular HTTP/1.1 request until the final response head arrives.
-enum ExchangeFuture<N: Net, H> {
-  Start {
-    conn: Box<Conn<N, H>>,
-    request: Request,
-    total: Option<Instant>,
-  },
-  Pumping {
-    conn: Box<Conn<N, H>>,
-  },
-  Done,
+struct ExchangeFuture<N: Net, H> {
+  conn: Option<Box<Conn<N, H>>>,
+  start: Option<(Request, Option<Instant>)>,
 }
 
 impl<N: Net, H> ExchangeFuture<N, H> {
   fn new(mut conn: Box<Conn<N, H>>, home: H, request: Request, total: Option<Instant>) -> Self {
     conn.home = Some(home);
-    Self::Start {
-      conn,
-      request,
-      total,
+    Self {
+      conn: Some(conn),
+      start: Some((request, total)),
     }
   }
 }
@@ -1440,67 +1431,49 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Future for ExchangeFuture<N, H> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    loop {
-      match mem::replace(this, Self::Done) {
-        Self::Start {
-          mut conn,
-          request,
-          total,
-        } => {
-          let home = conn.home.take();
-          match conn.begin(home, request, total, ExchangeMode::Request) {
-            Ok(conn) => {
-              *this = Self::Pumping { conn };
-            }
-            Err(err) => return Poll::Ready(Err(err)),
-          }
-        }
-        Self::Pumping { mut conn } => match conn.pump(cx, Goal::Head) {
-          PumpExit::Pending => {
-            *this = Self::Pumping { conn };
-            return Poll::Pending;
-          }
-          PumpExit::Response(head) => return Poll::Ready(conn.finish_response_head(head)),
-          PumpExit::Err(err) => {
-            let recovered = conn.take_recoverable_request();
-            return Poll::Ready(Err(SendError::new(err, recovered)));
-          }
-          PumpExit::Switched(_) | PumpExit::Bytes(_) | PumpExit::Direct(_) | PumpExit::End => {
-            let recovered = conn.take_recoverable_request();
-            let err = Error::new(ErrorKind::Protocol, conn.engine.retry_class());
-            return Poll::Ready(Err(SendError::new(err, recovered)));
-          }
-        },
-        Self::Done => {
-          return Poll::Ready(Err(SendError::new(
-            Error::new(ErrorKind::Internal, RetryClass::Unknown),
-            None,
-          )));
-        }
+    let Some(mut conn) = this.conn.take() else {
+      return Poll::Ready(Err(SendError::new(
+        Error::new(ErrorKind::Internal, RetryClass::Unknown),
+        None,
+      )));
+    };
+    if let Some((request, total)) = this.start.take() {
+      let home = conn.home.take();
+      conn = match conn.begin(home, request, total, ExchangeMode::Request) {
+        Ok(conn) => conn,
+        Err(err) => return Poll::Ready(Err(err)),
+      };
+    }
+    match conn.pump(cx, Goal::Head) {
+      PumpExit::Pending => {
+        this.conn = Some(conn);
+        Poll::Pending
+      }
+      PumpExit::Response(head) => Poll::Ready(conn.finish_response_head(head)),
+      PumpExit::Err(err) => {
+        let recovered = conn.take_recoverable_request();
+        Poll::Ready(Err(SendError::new(err, recovered)))
+      }
+      PumpExit::Switched(_) | PumpExit::Bytes(_) | PumpExit::Direct(_) | PumpExit::End => {
+        let recovered = conn.take_recoverable_request();
+        let err = Error::new(ErrorKind::Protocol, conn.engine.retry_class());
+        Poll::Ready(Err(SendError::new(err, recovered)))
       }
     }
   }
 }
 
 /// Future driving an upgrade request until `101 Switching Protocols` or a final refusal.
-enum UpgradeFuture<N: Net, H> {
-  Start {
-    conn: Box<Conn<N, H>>,
-    request: Request,
-    total: Option<Instant>,
-  },
-  Pumping {
-    conn: Box<Conn<N, H>>,
-  },
-  Done,
+struct UpgradeFuture<N: Net, H> {
+  conn: Option<Box<Conn<N, H>>>,
+  start: Option<(Request, Option<Instant>)>,
 }
 
 impl<N: Net, H> UpgradeFuture<N, H> {
   fn new(conn: Box<Conn<N, H>>, request: Request, total: Option<Instant>) -> Self {
-    Self::Start {
-      conn,
-      request,
-      total,
+    Self {
+      conn: Some(conn),
+      start: Some((request, total)),
     }
   }
 }
@@ -1510,52 +1483,42 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Future for UpgradeFuture<N, H> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    loop {
-      match mem::replace(this, Self::Done) {
-        Self::Start {
-          conn,
-          request,
-          total,
-        } => match conn.begin(None, request, total, ExchangeMode::Upgrade) {
-          Ok(conn) => {
-            *this = Self::Pumping { conn };
-          }
-          Err(err) => return Poll::Ready(Err(err)),
-        },
-        Self::Pumping { mut conn } => match conn.pump(cx, Goal::Head) {
-          PumpExit::Pending => {
-            *this = Self::Pumping { conn };
-            return Poll::Pending;
-          }
-          PumpExit::Switched(head) => {
-            conn.saved = None;
-            let Some(mut stream) = conn.io.take() else {
-              let err = Error::new(ErrorKind::Internal, conn.engine.retry_class());
-              return Poll::Ready(Err(SendError::new(err, None)));
-            };
-            stream.settle();
-            let info = Arc::clone(&conn.info);
-            return Poll::Ready(Ok(Switch::Switched(head, Upgraded::new(stream, info))));
-          }
-          PumpExit::Response(head) => {
-            return Poll::Ready(conn.finish_response_head(head).map(Switch::Refused));
-          }
-          PumpExit::Err(err) => {
-            let recovered = conn.take_recoverable_request();
-            return Poll::Ready(Err(SendError::new(err, recovered)));
-          }
-          PumpExit::Bytes(_) | PumpExit::Direct(_) | PumpExit::End => {
-            let recovered = conn.take_recoverable_request();
-            let err = Error::new(ErrorKind::Internal, conn.engine.retry_class());
-            return Poll::Ready(Err(SendError::new(err, recovered)));
-          }
-        },
-        Self::Done => {
-          return Poll::Ready(Err(SendError::new(
-            Error::new(ErrorKind::Internal, RetryClass::Unknown),
-            None,
-          )));
-        }
+    let Some(mut conn) = this.conn.take() else {
+      return Poll::Ready(Err(SendError::new(
+        Error::new(ErrorKind::Internal, RetryClass::Unknown),
+        None,
+      )));
+    };
+    if let Some((request, total)) = this.start.take() {
+      conn = match conn.begin(None, request, total, ExchangeMode::Upgrade) {
+        Ok(conn) => conn,
+        Err(err) => return Poll::Ready(Err(err)),
+      };
+    }
+    match conn.pump(cx, Goal::Head) {
+      PumpExit::Pending => {
+        this.conn = Some(conn);
+        Poll::Pending
+      }
+      PumpExit::Switched(head) => {
+        conn.saved = None;
+        let Some(mut stream) = conn.io.take() else {
+          let err = Error::new(ErrorKind::Internal, conn.engine.retry_class());
+          return Poll::Ready(Err(SendError::new(err, None)));
+        };
+        stream.settle();
+        let info = Arc::clone(&conn.info);
+        Poll::Ready(Ok(Switch::Switched(head, Upgraded::new(stream, info))))
+      }
+      PumpExit::Response(head) => Poll::Ready(conn.finish_response_head(head).map(Switch::Refused)),
+      PumpExit::Err(err) => {
+        let recovered = conn.take_recoverable_request();
+        Poll::Ready(Err(SendError::new(err, recovered)))
+      }
+      PumpExit::Bytes(_) | PumpExit::Direct(_) | PumpExit::End => {
+        let recovered = conn.take_recoverable_request();
+        let err = Error::new(ErrorKind::Internal, conn.engine.retry_class());
+        Poll::Ready(Err(SendError::new(err, recovered)))
       }
     }
   }

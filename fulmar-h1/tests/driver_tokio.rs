@@ -545,15 +545,14 @@ async fn the_link_dies_at_every_byte() {
     arm_before_second: Option<&'static str>,
   }
 
-  // Helper: prepares an H1Connection ready for exchange 1 or exchange 2.
-  async fn run_target(
-    spec: TargetSpec,
-    opts: &ClientOptions,
-  ) -> (
+  type TargetOutcome = (
     Result<Response, fulmar_h1::SendError>,
     Arc<HomeRecord>,
     tokio::task::JoinHandle<Vec<Vec<u8>>>,
-  ) {
+  );
+
+  // Helper: prepares an H1Connection ready for exchange 1 or exchange 2.
+  async fn run_target(spec: TargetSpec, opts: &ClientOptions) -> TargetOutcome {
     let (client_end, server_end) = link(101, spec.plan);
     let mut script = Script::new(server_end);
     if spec.exchange == 2 {
