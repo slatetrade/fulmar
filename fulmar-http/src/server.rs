@@ -8,6 +8,9 @@ mod options;
 mod serve;
 mod signal;
 
+#[cfg(all(test, feature = "tokio"))]
+mod tests;
+
 pub use connection::{BodyWriter, Exchange, Responder, ServerConnection, UpgradeError, Upgraded};
 pub use options::{ServeOptions, ServerOptions};
 pub use serve::serve;
