@@ -74,6 +74,55 @@ sent to origin servers.
   prefers `Dialer::dial_forward` for proxied `http://` origins (re-exporting `ProxyOptions`),
   plus the `connect_reply` fuzz target in `fulmar-net/fuzz` and the `h1-proxy` interoperability job
   in `.github/workflows/http-interop.yml` against `tinyproxy` and `squid`.
+## `fulmar-h1`, `fulmar-http` — WebSocket upgrade from an HTTP exchange
+
+An HTTP server can inspect an incoming request and either upgrade it in place to a WebSocket or
+answer it as an ordinary HTTP exchange on the same port and connection.
+
+### Added
+
+- **`Responder::into_websocket` and `UpgradeError::suggested_response`** behind the opt-in
+  `websocket` feature in `fulmar-h1` (returning `WebSocket<N::Runtime, ServerRole, NetStream<N::TcpStream>>`)
+  and `fulmar-http` (returning `WebSocket<N::Runtime, ServerRole, Upgraded<N>>`, re-exporting
+  `WebSocket`, `AcceptOptions`, and `ServerRole`). Validates offers with
+  `websocket_proto::handshake::h1::UpgradeOffer::from_head`, runs `ServerHandshake::adopt` /
+  `classify` / `validate_accept` / `encode_response` atomically inside the server engine's upgrade
+  critical section (emitting an owed `100 Continue` ahead of `101 Switching Protocols` in one
+  write), preserves early frames (including unopened TLS records) in the stream's receive window,
+  and hands back the responder on refusal with `426`/`400`/`500` suggestions without leaking
+  partial bytes or allocating on non-upgrade requests.
+- **Umbrella `reactor` forwarding:** `fulmar`'s `reactor` feature now forwards weakly to
+  `fulmar-h1?/websocket` and `fulmar-http?/websocket`, while `fulmar-http` with `tokio` alone
+  stays free of `fulmar-reactor`.
+- **`fulmar-http/examples/http-autobahn-server.rs`:** Autobahn echo server over `serve` and
+  `into_websocket` on `127.0.0.1:9003`, wired as the `fulmar-http` server agent in
+  `.github/workflows/autobahn.yml`.
+
+## `fulmar-http` — unified HTTP server connection and `serve`
+
+`fulmar-http` now provides version-agnostic server types (`ServerConnection`, `Exchange`,
+`Responder`, `BodyWriter`, `UpgradeError`, `Upgraded`, `ServerOptions`, `ServeOptions`) and the
+`serve` helper over `fulmar-net`'s `Acceptor`/`TlsServer` and `fulmar-h1`'s server driver.
+
+### Added
+
+- **Unified server connection API:** `ServerConnection<N>`, `Exchange<N>`, `Responder<N>`,
+  `BodyWriter<N>`, `UpgradeError<N>`, and `Upgraded<N>` (each wrapping a private single-variant
+  enum so HTTP/2 and HTTP/3 join without signature changes), plus `ServerOptions<N>`,
+  `ServeOptions<N>`, `AcceptorOptions`/`TlsServer` re-exports, and `tokio`/`smol` type aliases.
+  Supports TLS with ALPN version selection (`http/1.1` or no ALPN selects HTTP/1.1; other
+  negotiated ALPN protocols return `ErrorKind::Protocol`), `drive_with` for `!Send` handlers,
+  `Upgraded` implementing `fulmar_net::Duplex`, and plaintext `505` refusal for HTTP/2 prefaces.
+- **`serve` accept loop and graceful drain:** bounds total concurrent connections
+  (`max_connections`, default 10,000) with RAII slot guards held until socket closure including
+  lingering, enforces optional `max_per_address` limits per canonical IPv4 address or IPv6 `/64`
+  prefix, ignores transient accept errors while backing off 1 s on descriptor exhaustion, isolates
+  handler panics per connection, interrupts `drive_with` at `stop` to call `shutdown()` without
+  dropping in-flight handlers, enforces `drain`, and cuts all tasks immediately if `serve` is
+  dropped early.
+- **`examples/http-serve.rs` and conformance matrix:** plaintext and PEM TLS echo server driven
+  through `serve` with `Ctrl-C` graceful shutdown, wired into `.github/workflows/http1-conformance.yml`
+  for `h1spec`, wire probes, nginx, HAProxy, keep-alive clients, `h2load`, and TLS 1.2/1.3 checks.
 
 ## `fulmar-http` — pooled HTTP/1.1 client with TLS and response decompression
 
@@ -103,6 +152,24 @@ its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-h
   http` behind `http` (forwarding `tokio`, `smol`, TLS features, `platform-roots`, `decompress`,
   and `tracing`), plus `.github/workflows/http-interop.yml` and `ci/h1_server.mjs` testing against
   nginx (plain, TLS 1.2, TLS 1.3, gzip) and Node.js.
+
+## `fulmar-h1` — caller-driven HTTP/1.1 server driver
+
+### Added
+
+- **`ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `ServerOptions`, and `UpgradeError`:**
+  caller-driven HTTP/1.1 server driver behind the `net` feature (with `tokio` and `smol` runtime
+  features), with no background connection task. Three independent parties — the connection loop,
+  the request `Body` reader, and the `Responder`/`BodyWriter` — share one connection through a
+  three-slot fan-out waker (`FanOut`) and a turn discipline so at most one response waits on the
+  wire while the application reads and answers on any task. Supports `drive_with`, per-exchange
+  limit and timeout overrides, interim `1xx` responses, `Expect: 100-continue`, `peer_closed`
+  read-ahead, bounded unread-body draining, staged close (RFC 9112 §9.6), and `101 Switching
+  Protocols` upgrades returning `Upgraded` with early bytes preserved.
+- **`examples/h1-driver-server.rs` and `ci/h1_clients.sh`:** live echo server example added to
+  the `http1-conformance` matrix (`h1spec`, TCP wire probes, nginx, HAProxy, and keep-alive client
+  suites), plus `loom-h1` three-party interleaving verification in CI and `http-sim`'s standalone
+  `Caller` harness.
 
 ## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
 
@@ -136,6 +203,7 @@ checkouts.
 - **Background janitor task:** started on first checkout and restarted automatically if a client
   outlives its runtime, polling only marked idle or shared connections through their own `Mark`
   waker and enforcing idle and peer-hint deadlines.
+
 ## `fulmar-reactor` — dialing and TLS through `fulmar-net`
 
 `fulmar-reactor` now dials TCP and speaks TLS through `fulmar-net` and `fulmar-tls` (rustls 0.24), gaining Happy Eyeballs, per-step dialing limits, large TLS reads, and shared TLS session caching while dropping its direct dependency on `futures-rustls` and rustls 0.23. **Because `fulmar-reactor` now depends on `fulmar-net` (pre-release rustls 0.24), it is marked `publish = false` until rustls 0.24.0 is stable.**
@@ -205,6 +273,19 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 server connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 server engine (`ServerConnection`) over
+  `h1-proto` and `fulmar-proto`, with borrowed request views (`RequestView`, `ServerEvent`), outbound
+  response configuration (`ResponseStart`), ownership and closing levels (`InputFor`, `Close`,
+  `UpgradeRefused`), monotonic wait clocks (`request_head`, `idle`, `body`, `write`, `linger`),
+  automatic `100 Continue`, head-error, half-head `408`, and dropped-responder refusals, keep-alive
+  and HTTP/1.0/1.1 framing decisions, per-exchange body and non-payload limits, bounded unread-body
+  draining, staged close (RFC 9112 §9.6), and reversible tunnel handover (`upgrade`).
+- **`fulmar-h1/fuzz`:** `h1_server_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
 
 ## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
 

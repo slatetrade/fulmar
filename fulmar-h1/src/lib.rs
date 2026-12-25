@@ -41,7 +41,10 @@ mod output;
 pub use agnostic_net::Net;
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
-pub use driver::{ClientConnection, H1Connection, Switch, Upgraded};
+pub use driver::{
+  BodyWriter, ClientConnection, Exchange, H1Connection, Responder, ServerConnection, ServerOptions,
+  Switch, UpgradeError, Upgraded,
+};
 #[cfg(any(feature = "net", feature = "blocking"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "net", feature = "blocking"))))]
 pub use fulmar_net::Parking;

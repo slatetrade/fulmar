@@ -34,6 +34,7 @@ mod options;
 mod prepare;
 mod redirect;
 mod retry;
+mod server;
 mod wire;
 
 #[cfg(test)]
@@ -45,12 +46,13 @@ use fulmar_net::{ClientPool, Dialer};
 use http1::Http;
 use std::{fmt, future::Future, sync::Arc};
 
+pub use fulmar_net::{
+  AcceptorOptions, DialOptions, Family, Keepalive, ProxyOptions, Resolve, ServiceHint,
+  SystemResolver, TcpOptions,
+};
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
-pub use fulmar_net::TlsClient;
-pub use fulmar_net::{
-  DialOptions, Family, Keepalive, ProxyOptions, Resolve, ServiceHint, SystemResolver, TcpOptions,
-};
+pub use fulmar_net::{TlsClient, TlsServer};
 pub use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, BodySender, BodySource, Bytes, Closed, ConnectInfo,
   DirectRead, Error, ErrorKind, Field, Fields, InputEnd, InvalidField, InvalidFieldKind,
@@ -59,7 +61,14 @@ pub use fulmar_proto::{
   RetryClass, Scheme, SendError, StatusCode, Timeouts, TlsInfo, TlsVersion, Version, Wait,
   pool::{Lane, PoolLimits, PoolStats},
 };
+#[cfg(feature = "websocket")]
+#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+pub use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
 pub use options::ClientOptions;
+pub use server::{
+  BodyWriter, Exchange, Responder, ServeOptions, ServerConnection, ServerOptions, UpgradeError,
+  Upgraded, serve,
+};
 
 /// A cloneable HTTP client backed by a shared connection pool.
 ///
@@ -139,6 +148,20 @@ impl<N: Net> fmt::Debug for ClientHandle<N> {
 pub mod tokio {
   /// HTTP client handle running on `tokio`.
   pub type ClientHandle = super::ClientHandle<agnostic_net::tokio::Net>;
+  /// HTTP server connection running on `tokio`.
+  pub type ServerConnection = super::ServerConnection<agnostic_net::tokio::Net>;
+  /// Incoming HTTP exchange running on `tokio`.
+  pub type Exchange = super::Exchange<agnostic_net::tokio::Net>;
+  /// Response handle running on `tokio`.
+  pub type Responder = super::Responder<agnostic_net::tokio::Net>;
+  /// Streaming response body writer running on `tokio`.
+  pub type BodyWriter = super::BodyWriter<agnostic_net::tokio::Net>;
+  /// Byte stream behind a protocol upgrade running on `tokio`.
+  pub type Upgraded = super::Upgraded<agnostic_net::tokio::Net>;
+  /// Shared server connection options running on `tokio`.
+  pub type ServerOptions = super::ServerOptions<agnostic_net::tokio::Net>;
+  /// Options for [`serve`](super::serve) running on `tokio`.
+  pub type ServeOptions = super::ServeOptions<agnostic_net::tokio::Net>;
 }
 
 /// Type aliases bound to the `smol` runtime.
@@ -147,4 +170,18 @@ pub mod tokio {
 pub mod smol {
   /// HTTP client handle running on `smol`.
   pub type ClientHandle = super::ClientHandle<agnostic_net::smol::Net>;
+  /// HTTP server connection running on `smol`.
+  pub type ServerConnection = super::ServerConnection<agnostic_net::smol::Net>;
+  /// Incoming HTTP exchange running on `smol`.
+  pub type Exchange = super::Exchange<agnostic_net::smol::Net>;
+  /// Response handle running on `smol`.
+  pub type Responder = super::Responder<agnostic_net::smol::Net>;
+  /// Streaming response body writer running on `smol`.
+  pub type BodyWriter = super::BodyWriter<agnostic_net::smol::Net>;
+  /// Byte stream behind a protocol upgrade running on `smol`.
+  pub type Upgraded = super::Upgraded<agnostic_net::smol::Net>;
+  /// Shared server connection options running on `smol`.
+  pub type ServerOptions = super::ServerOptions<agnostic_net::smol::Net>;
+  /// Options for [`serve`](super::serve) running on `smol`.
+  pub type ServeOptions = super::ServeOptions<agnostic_net::smol::Net>;
 }

@@ -1,0 +1,124 @@
+//! Unit tests for the HTTP/1.1 server driver, including `idle_is_small` and
+//! `cfg(fulmar_loom)` exhaustive interleaving tests.
+
+#[cfg(all(feature = "tokio", fulmar_loom))]
+mod loom;
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+mod idle {
+  use super::super::{
+    BodyWriter, Exchange, Responder, ServerConnection, ServerOptions, UpgradeError,
+    core::{Link, NetClock},
+  };
+  use crate::driver::sync;
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, Response, StatusCode};
+  use http_sim::{Caller, Plan, link};
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  fn assert_send<T: Send>() {}
+  fn assert_send_static<T: Send + 'static>() {}
+
+  #[tokio::test(start_paused = true)]
+  async fn idle_is_small() {
+    assert_send::<ServerConnection<TokioNet>>();
+    assert_send_static::<Exchange<TokioNet>>();
+    assert_send_static::<Responder<TokioNet>>();
+    assert_send_static::<BodyWriter<TokioNet>>();
+    assert_send_static::<UpgradeError<TokioNet>>();
+
+    let link_size = std::mem::size_of::<Link<agnostic_net::tokio::TcpStream, NetClock<TokioNet>>>();
+    assert!(
+      link_size <= 1024,
+      "idle Arc<Link> inner size must be at most 1024 bytes, got {link_size}"
+    );
+
+    let (client, server) = link(1, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(server, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+
+    // Check freshly constructed idle connection holds no window memory.
+    {
+      let core = sync::lock(&conn.inner.link.core);
+      assert_eq!(core.output.staged_capacity(), 0);
+      let io_dbg = format!("{:?}", core.io);
+      assert!(
+        io_dbg.contains("window_capacity: 0"),
+        "expected empty receive window on fresh idle connection, got {io_dbg}"
+      );
+    }
+
+    // Complete one keep-alive exchange and verify both windows return to 0 capacity.
+    caller
+      .send(b"GET /idle HTTP/1.1\r\nHost: example.com\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.expect("answer");
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"ok");
+
+    {
+      let core = sync::lock(&conn.inner.link.core);
+      assert_eq!(
+        core.output.staged_capacity(),
+        0,
+        "staging window must have no allocated memory when idle"
+      );
+      let io_dbg = format!("{:?}", core.io);
+      assert!(
+        io_dbg.contains("window_capacity: 0"),
+        "receive window must have no allocated memory when idle, got {io_dbg}"
+      );
+    }
+  }
+
+  #[cfg(feature = "websocket")]
+  #[tokio::test(start_paused = true)]
+  async fn http_arc_dropped_after_websocket_handover() {
+    use fulmar_reactor::AcceptOptions;
+    use std::sync::Arc;
+
+    let (client, server) = link(2, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(server, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let weak = Arc::downgrade(&conn.inner.link);
+
+    caller
+      .send(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      )
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (_req, resp) = ex.into_parts();
+    let _ws = resp
+      .into_websocket(AcceptOptions::new())
+      .await
+      .expect("into_websocket");
+
+    let ans = caller.answer(false).await.expect("101");
+    assert_eq!(ans.status(), 101);
+
+    assert!(conn.next_request().await.unwrap().is_none());
+    drop(conn);
+    assert!(
+      weak.upgrade().is_none(),
+      "HTTP connection Arc must be gone once the loop sees None and exits"
+    );
+  }
+}

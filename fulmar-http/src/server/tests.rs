@@ -1,0 +1,805 @@
+//! Paused-clock and simulated-network tests for [`serve`](super::serve).
+//!
+//! Runs over `http-sim` and a private [`AcceptSource`] on `tokio`'s paused clock so timeouts,
+//! lingering slots, per-address caps, accept-error backoff, and drain expiration execute
+//! deterministically to the millisecond.
+
+use super::{
+  Exchange, ServeOptions, ServerOptions,
+  serve::{AcceptSource, Incoming, serve_with},
+};
+use fulmar_net::{AcceptorOptions, NetStream};
+use fulmar_proto::{BodyLength, Bytes, ConnectInfo, Response, StatusCode};
+use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use http_sim::{End, Plan, link};
+use std::{
+  collections::VecDeque,
+  future::{pending, poll_fn},
+  io,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  pin::Pin,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  },
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
+use tokio::sync::oneshot;
+
+type TokioNet = agnostic_net::tokio::Net;
+type TokioTcp = <TokioNet as agnostic_net::Net>::TcpStream;
+
+struct MockAcceptInner {
+  items: VecDeque<io::Result<(Incoming<TokioNet>, SocketAddr)>>,
+  delivered: usize,
+  waker: Option<Waker>,
+}
+
+#[derive(Clone)]
+struct MockAccept {
+  inner: Arc<Mutex<MockAcceptInner>>,
+}
+
+impl MockAccept {
+  fn new() -> Self {
+    Self {
+      inner: Arc::new(Mutex::new(MockAcceptInner {
+        items: VecDeque::new(),
+        delivered: 0,
+        waker: None,
+      })),
+    }
+  }
+
+  fn push(&self, item: io::Result<(Incoming<TokioNet>, SocketAddr)>) {
+    let waker = {
+      let mut inner = self.inner.lock().unwrap();
+      inner.items.push_back(item);
+      inner.waker.take()
+    };
+    if let Some(waker) = waker {
+      waker.wake();
+    }
+  }
+
+  fn push_sim(&self, addr: SocketAddr, seed: u64) -> End {
+    let (client, server) = link(seed, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(server, ConnectInfo::new(Some(addr)));
+    self.push(Ok((Incoming::Boxed(stream), addr)));
+    client
+  }
+
+  fn delivered(&self) -> usize {
+    self.inner.lock().unwrap().delivered
+  }
+}
+
+impl AcceptSource<TokioNet> for MockAccept {
+  async fn accept_next(&mut self) -> io::Result<(Incoming<TokioNet>, SocketAddr)> {
+    poll_fn(|cx| {
+      let mut inner = self.inner.lock().unwrap();
+      if let Some(item) = inner.items.pop_front() {
+        inner.delivered += 1;
+        return Poll::Ready(item);
+      }
+      inner.waker = Some(cx.waker().clone());
+      Poll::Pending
+    })
+    .await
+  }
+}
+
+/// Yields enough times for spawned tasks woken by a paused clock step or in-memory write to settle
+/// without blocking on I/O (which would trigger tokio's timer auto-advance).
+async fn settle() {
+  for _ in 0..48 {
+    tokio::task::yield_now().await;
+  }
+}
+
+fn try_read_now<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+  let mut cx = Context::from_waker(Waker::noop());
+  Pin::new(reader).poll_read(&mut cx, buf)
+}
+
+async fn ok_handler(exchange: Exchange<TokioNet>) {
+  let (_req, resp) = exchange.into_parts();
+  let _ = resp
+    .respond(Response::new(StatusCode::OK).with_body("ok"))
+    .await;
+}
+
+async fn read_to_eof_str<R: AsyncRead + Unpin>(reader: &mut R) -> String {
+  let mut out = Vec::new();
+  let mut buf = [0u8; 4096];
+  loop {
+    match reader.read(&mut buf).await {
+      Ok(0) | Err(_) => break,
+      Ok(n) => out.extend_from_slice(&buf[..n]),
+    }
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn read_one_response<R: AsyncRead + Unpin>(reader: &mut R, body_len: usize) -> String {
+  let mut out = Vec::new();
+  let mut buf = [0u8; 512];
+  loop {
+    if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n")
+      && out.len() >= pos + 4 + body_len
+    {
+      break;
+    }
+    let n = reader.read(&mut buf).await.unwrap();
+    assert!(n > 0, "unexpected EOF while reading response");
+    out.extend_from_slice(&buf[..n]);
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn write_all_and_flush<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) {
+  writer.write_all(bytes).await.unwrap();
+  writer.flush().await.unwrap();
+}
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+fn build_tls_pair() -> (fulmar_net::TlsClient, fulmar_net::TlsServer) {
+  use fulmar_net::{TlsClient, TlsServer};
+  use fulmar_proto::Version;
+  use fulmar_tls::{
+    SystemClock,
+    rustls::{
+      ClientConfig, RootCertStore, ServerConfig,
+      crypto::{CryptoProvider, Identity},
+      pki_types::{CertificateDer, PrivateKeyDer},
+    },
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+
+  #[cfg(feature = "tls-aws-lc-rs")]
+  let provider: CryptoProvider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  let provider: CryptoProvider = fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "server-test-ca");
+  let ca_key = KeyPair::generate().unwrap();
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+  let leaf_params =
+    CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+  let leaf_key = KeyPair::generate().unwrap();
+  let leaf_cert: CertificateDer<'static> =
+    leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+  let identity = Arc::new(Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+
+  let provider = Arc::new(provider);
+  let client_cfg = ClientConfig::builder_with_details(Arc::clone(&provider), Arc::new(SystemClock))
+    .with_root_certificates(roots)
+    .with_no_client_auth()
+    .unwrap();
+  let server_cfg = ServerConfig::builder_with_details(provider, Arc::new(SystemClock))
+    .with_no_client_auth()
+    .with_single_cert(identity, PrivateKeyDer::from(leaf_key))
+    .unwrap();
+
+  (
+    TlsClient::from_config(Arc::new(client_cfg)),
+    TlsServer::from_config(server_cfg, &[Version::Http11]).unwrap(),
+  )
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_clients() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001);
+
+  // 1. Plaintext: nothing sent after TCP -> closed at 30,000 ms (`request_head`), place freed.
+  {
+    let mock = MockAccept::new();
+    let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap())
+      .with_max_connections(1);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+      let _ = stop_rx.await;
+    }));
+
+    let mut silent = mock.push_sim(addr, 1);
+    let mut next_client = mock.push_sim(addr, 2);
+    settle().await;
+    assert_eq!(mock.delivered(), 1);
+
+    let mut buf = [0u8; 256];
+    tokio::time::advance(Duration::from_millis(29_999)).await;
+    settle().await;
+    assert!(
+      try_read_now(&mut silent, &mut buf).is_pending(),
+      "silent plaintext client must stay open at 29,999 ms"
+    );
+    assert_eq!(mock.delivered(), 1, "place must still be held at 29,999 ms");
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle().await;
+    assert!(
+      matches!(
+        try_read_now(&mut silent, &mut buf),
+        Poll::Ready(Ok(0)) | Poll::Ready(Err(_))
+      ),
+      "silent plaintext client must close at 30,000 ms"
+    );
+    assert_eq!(
+      mock.delivered(),
+      2,
+      "place must be free after silent plaintext client closes"
+    );
+
+    write_all_and_flush(
+      &mut next_client,
+      b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let resp = read_to_eof_str(&mut next_client).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    assert!(resp.ends_with("\r\n\r\nok"), "{resp}");
+
+    let _ = stop_tx.send(());
+    assert_eq!(srv.await.unwrap(), 0);
+  }
+
+  // 2. TLS: half a ClientHello -> closed at 10,000 ms (`tls`), place freed.
+  // 3. TLS: nothing sent after TLS handshake completes -> closed at 30,000 ms (`request_head`),
+  //    place freed.
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  {
+    use fulmar_proto::Version;
+
+    let (tls_client, tls_server) = build_tls_pair();
+
+    // Half a ClientHello.
+    {
+      let mock = MockAccept::new();
+      let accept = AcceptorOptions::new().with_tls(tls_server.clone());
+      let options = ServeOptions::new(ServerOptions::new(accept).unwrap()).with_max_connections(1);
+      let (stop_tx, stop_rx) = oneshot::channel::<()>();
+      let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+        let _ = stop_rx.await;
+      }));
+
+      let mut half_hello = mock.push_sim(addr, 11);
+      let next_raw = mock.push_sim(addr, 12);
+      settle().await;
+      assert_eq!(mock.delivered(), 1);
+
+      // TLS record header claiming 64 bytes of handshake payload, with only 4 bytes delivered.
+      write_all_and_flush(
+        &mut half_hello,
+        &[0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c],
+      )
+      .await;
+      settle().await;
+
+      let mut buf = [0u8; 256];
+      tokio::time::advance(Duration::from_millis(9_999)).await;
+      settle().await;
+      assert!(
+        try_read_now(&mut half_hello, &mut buf).is_pending(),
+        "half ClientHello must still be open at 9,999 ms"
+      );
+      assert_eq!(mock.delivered(), 1);
+
+      tokio::time::advance(Duration::from_millis(1)).await;
+      settle().await;
+      assert!(
+        matches!(
+          try_read_now(&mut half_hello, &mut buf),
+          Poll::Ready(Ok(0)) | Poll::Ready(Err(_))
+        ),
+        "half ClientHello must close at 10,000 ms"
+      );
+      assert_eq!(
+        mock.delivered(),
+        2,
+        "place must be free after TLS handshake timeout"
+      );
+
+      let mut next_tls = tls_client
+        .connect(
+          NetStream::<TokioTcp>::boxed(next_raw, ConnectInfo::new(None)),
+          "localhost",
+          &[Version::Http11],
+        )
+        .await
+        .unwrap();
+      write_all_and_flush(
+        &mut next_tls,
+        b"GET /after-tls-timeout HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      )
+      .await;
+      let resp = read_to_eof_str(&mut next_tls).await;
+      assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+
+      let _ = stop_tx.send(());
+      assert_eq!(srv.await.unwrap(), 0);
+    }
+
+    // Complete TLS handshake, then send nothing -> closed at 30,000 ms (`request_head`).
+    {
+      let mock = MockAccept::new();
+      let accept = AcceptorOptions::new().with_tls(tls_server);
+      let options = ServeOptions::new(ServerOptions::new(accept).unwrap()).with_max_connections(1);
+      let (stop_tx, stop_rx) = oneshot::channel::<()>();
+      let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+        let _ = stop_rx.await;
+      }));
+
+      let silent_raw = mock.push_sim(addr, 21);
+      let next_raw = mock.push_sim(addr, 22);
+      settle().await;
+      assert_eq!(mock.delivered(), 1);
+
+      let mut silent_tls = tls_client
+        .connect(
+          NetStream::<TokioTcp>::boxed(silent_raw, ConnectInfo::new(None)),
+          "localhost",
+          &[Version::Http11],
+        )
+        .await
+        .unwrap();
+      settle().await;
+
+      let mut buf = [0u8; 256];
+      tokio::time::advance(Duration::from_millis(29_999)).await;
+      settle().await;
+      assert!(
+        try_read_now(&mut silent_tls, &mut buf).is_pending(),
+        "silent post-TLS client must stay open at 29,999 ms"
+      );
+      assert_eq!(mock.delivered(), 1);
+
+      tokio::time::advance(Duration::from_millis(1)).await;
+      settle().await;
+      assert!(
+        matches!(
+          try_read_now(&mut silent_tls, &mut buf),
+          Poll::Ready(Ok(0)) | Poll::Ready(Err(_))
+        ),
+        "silent post-TLS client must close at 30,000 ms"
+      );
+      assert_eq!(
+        mock.delivered(),
+        2,
+        "place must be free after post-TLS request_head timeout"
+      );
+
+      let mut next_tls = tls_client
+        .connect(
+          NetStream::<TokioTcp>::boxed(next_raw, ConnectInfo::new(None)),
+          "localhost",
+          &[Version::Http11],
+        )
+        .await
+        .unwrap();
+      write_all_and_flush(
+        &mut next_tls,
+        b"GET /after-post-tls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      )
+      .await;
+      let resp = read_to_eof_str(&mut next_tls).await;
+      assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+
+      let _ = stop_tx.send(());
+      assert_eq!(srv.await.unwrap(), 0);
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_place_is_held_until_the_socket_is_closed() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41002);
+  let mock = MockAccept::new();
+  let options =
+    ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap()).with_max_connections(2);
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  // Answer `/reject` immediately without reading the request body so the server enters staged
+  // close and lingers (5,000 ms) while the peer keeps its write half open.
+  let handler = |exchange: Exchange<TokioNet>| async move {
+    let (req, resp) = exchange.into_parts();
+    if req.head().path() == "/reject" {
+      let answer = Response::new(StatusCode::UNAUTHORIZED)
+        .with_field("connection", "close")
+        .unwrap()
+        .with_body("no");
+      let _ = resp.respond(answer).await;
+    } else {
+      let _ = resp
+        .respond(Response::new(StatusCode::OK).with_body("ok"))
+        .await;
+    }
+  };
+
+  let srv = tokio::spawn(serve_with(mock.clone(), options, handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  let mut c1 = mock.push_sim(addr, 101);
+  let mut c2 = mock.push_sim(addr, 102);
+  let mut c3 = mock.push_sim(addr, 103);
+  settle().await;
+  assert_eq!(mock.delivered(), 2, "only 2 connections fit at once");
+
+  // Keep `c2` open as a live keep-alive connection.
+  write_all_and_flush(&mut c2, b"GET /alive HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+  settle().await;
+  let resp2 = read_one_response(&mut c2, 2).await;
+  assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp2}");
+  assert!(resp2.ends_with("\r\n\r\nok"), "{resp2}");
+
+  // On `c1`, send a request with an unread body and `Connection: close`, then keep `c1`'s write
+  // half open after reading the full `401` answer + server FIN so the server lingers.
+  write_all_and_flush(
+    &mut c1,
+    b"POST /reject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npart",
+  )
+  .await;
+  let resp1 = read_to_eof_str(&mut c1).await;
+  assert!(
+    resp1.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+    "{resp1}"
+  );
+  assert!(resp1.ends_with("\r\n\r\nno"), "{resp1}");
+  settle().await;
+  assert_eq!(
+    mock.delivered(),
+    2,
+    "place must not be freed when the last answer is sent while lingering"
+  );
+
+  // Still lingering at 4,999 ms: `c3` must still wait.
+  tokio::time::advance(Duration::from_millis(4_999)).await;
+  settle().await;
+  assert_eq!(
+    mock.delivered(),
+    2,
+    "place must remain held at 4,999 ms of linger"
+  );
+
+  // At 5,000 ms, linger completes, `c1`'s socket closes, and `c3` is accepted and served.
+  tokio::time::advance(Duration::from_millis(1)).await;
+  settle().await;
+  assert_eq!(
+    mock.delivered(),
+    3,
+    "third client must be accepted once lingering socket closes"
+  );
+
+  write_all_and_flush(
+    &mut c3,
+    b"GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp3 = read_to_eof_str(&mut c3).await;
+  assert!(resp3.starts_with("HTTP/1.1 200 OK\r\n"), "{resp3}");
+  assert!(resp3.ends_with("\r\n\r\nok"), "{resp3}");
+
+  drop(c1);
+  drop(c2);
+  drop(c3);
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_many_from_one_address() {
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap())
+    .with_max_connections(16)
+    .with_max_per_address(2);
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+  let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50001);
+  let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50002);
+  let v4_mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 50003);
+  let v6_1 = SocketAddr::new(
+    IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+    50004,
+  );
+  let v6_2 = SocketAddr::new(
+    IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap()),
+    50005,
+  );
+  let v6_3 = SocketAddr::new(
+    IpAddr::V6("2001:db8::3".parse::<Ipv6Addr>().unwrap()),
+    50006,
+  );
+  let v6_other_prefix = SocketAddr::new(
+    IpAddr::V6("2001:db8:0:1::1".parse::<Ipv6Addr>().unwrap()),
+    50007,
+  );
+
+  // Two IPv4 connections from 127.0.0.1 succeed and stay open.
+  let mut c_v4_1 = mock.push_sim(v4, 201);
+  let mut c_v4_2 = mock.push_sim(v4_b, 202);
+  settle().await;
+  for c in [&mut c_v4_1, &mut c_v4_2] {
+    write_all_and_flush(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    settle().await;
+    let resp = read_one_response(c, 2).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+  }
+
+  // Third from `::ffff:127.0.0.1` maps to canonical `127.0.0.1` -> closed immediately, no answer.
+  let mut c_v4_mapped = mock.push_sim(v4_mapped, 203);
+  settle().await;
+  assert_eq!(read_to_eof_str(&mut c_v4_mapped).await, "");
+
+  // Two IPv6 connections in `2001:db8::/64` succeed and stay open.
+  let mut c_v6_1 = mock.push_sim(v6_1, 204);
+  let mut c_v6_2 = mock.push_sim(v6_2, 205);
+  settle().await;
+  for c in [&mut c_v6_1, &mut c_v6_2] {
+    write_all_and_flush(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    settle().await;
+    let resp = read_one_response(c, 2).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+  }
+
+  // Third in the same `/64` (`2001:db8::3`) -> closed immediately without an answer.
+  let mut c_v6_3 = mock.push_sim(v6_3, 206);
+  settle().await;
+  assert_eq!(read_to_eof_str(&mut c_v6_3).await, "");
+
+  // Different `/64` (`2001:db8:0:1::1`) -> NOT blocked.
+  let mut c_v6_other = mock.push_sim(v6_other_prefix, 207);
+  settle().await;
+  write_all_and_flush(
+    &mut c_v6_other,
+    b"GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp_other = read_to_eof_str(&mut c_v6_other).await;
+  assert!(
+    resp_other.starts_with("HTTP/1.1 200 OK\r\n"),
+    "{resp_other}"
+  );
+
+  // Once one `127.0.0.1` connection closes, `::ffff:127.0.0.1` is accepted again.
+  drop(c_v4_1);
+  settle().await;
+  let mut c_v4_again = mock.push_sim(v4_mapped, 208);
+  settle().await;
+  write_all_and_flush(
+    &mut c_v4_again,
+    b"GET /again HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp_again = read_to_eof_str(&mut c_v4_again).await;
+  assert!(
+    resp_again.starts_with("HTTP/1.1 200 OK\r\n"),
+    "{resp_again}"
+  );
+
+  drop(c_v4_2);
+  drop(c_v6_1);
+  drop(c_v6_2);
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_errors() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41004);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  // 1,000 aborted accepts followed by one real connection: must cost zero virtual time.
+  for _ in 0..1_000 {
+    mock.push(Err(io::Error::from(io::ErrorKind::ConnectionAborted)));
+  }
+  let mut first_client = mock.push_sim(addr, 301);
+
+  let t0 = tokio::time::Instant::now();
+  let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  write_all_and_flush(
+    &mut first_client,
+    b"GET /after-aborted HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp1 = read_to_eof_str(&mut first_client).await;
+  assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "{resp1}");
+  assert_eq!(mock.delivered(), 1_001);
+  assert_eq!(
+    tokio::time::Instant::now().duration_since(t0),
+    Duration::ZERO,
+    "1,000 aborted accepts must cost no time"
+  );
+
+  // Ten "too many open files" errors in a row followed by one connection: must cost 10 seconds
+  // and 11 calls.
+  let before_emfile_calls = mock.delivered();
+  let t1 = tokio::time::Instant::now();
+  for _ in 0..10 {
+    mock.push(Err(io::Error::other("too many open files")));
+  }
+  let mut second_client = mock.push_sim(addr, 302);
+  settle().await;
+  assert_eq!(mock.delivered() - before_emfile_calls, 1);
+
+  // Step through the first 9 one-second backoffs so each subsequent `accept` runs at its exact
+  // 1-second boundary, then verify the 10th backoff holds until 10,000 ms.
+  for step in 1..=9usize {
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+      mock.delivered() - before_emfile_calls,
+      step + 1,
+      "expected {} accept calls after {step}s",
+      step + 1
+    );
+  }
+  tokio::time::advance(Duration::from_millis(999)).await;
+  settle().await;
+  assert_eq!(
+    mock.delivered() - before_emfile_calls,
+    10,
+    "11th accept must not run before 10 seconds have elapsed"
+  );
+
+  // At exactly 10,000 ms, the 11th accept succeeds and serves the client.
+  tokio::time::advance(Duration::from_millis(1)).await;
+  settle().await;
+  assert_eq!(mock.delivered() - before_emfile_calls, 11);
+  assert_eq!(
+    tokio::time::Instant::now().duration_since(t1),
+    Duration::from_secs(10)
+  );
+
+  write_all_and_flush(
+    &mut second_client,
+    b"GET /after-emfile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp2 = read_to_eof_str(&mut second_client).await;
+  assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp2}");
+
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_ends() {
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41005);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let entered = Arc::new(AtomicUsize::new(0));
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let entered_h = Arc::clone(&entered);
+  let dropped_h = Arc::clone(&dropped);
+
+  let handler = move |exchange: Exchange<TokioNet>| {
+    let entered = Arc::clone(&entered_h);
+    let dropped = Arc::clone(&dropped_h);
+    async move {
+      let _drop_guard = DropCounter(dropped);
+      let (req, resp) = exchange.into_parts();
+      entered.fetch_add(1, Ordering::SeqCst);
+      if req.head().path() == "/hang" {
+        // Never answers; holds `resp` until `drain` cuts it.
+        let _keep = resp;
+        pending::<()>().await;
+      } else {
+        // Writes chunked body forever until `drain` cuts it.
+        let head = Response::new(StatusCode::OK).map_body(|_| ());
+        let Ok(mut writer) = resp.start(head, BodyLength::Unknown).await else {
+          return;
+        };
+        let chunk = Bytes::from(b"chunk".to_vec());
+        loop {
+          if writer.send(chunk.clone()).await.is_err() {
+            return;
+          }
+          tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+      }
+    }
+  };
+
+  let srv = tokio::spawn(serve_with(mock.clone(), options, handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  let mut hang_client = mock.push_sim(addr, 401);
+  let mut stream_client = mock.push_sim(addr, 402);
+
+  write_all_and_flush(
+    &mut hang_client,
+    b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+  write_all_and_flush(
+    &mut stream_client,
+    b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+  settle().await;
+  assert_eq!(entered.load(Ordering::SeqCst), 2);
+
+  // Drain incoming bytes on `stream_client` in a background task so the writer never stalls on
+  // backpressure before `drain` expires.
+  let stream_reader = tokio::spawn(async move {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+      match stream_client.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => out.extend_from_slice(&buf[..n]),
+      }
+    }
+    out
+  });
+  settle().await;
+
+  let t_stop = tokio::time::Instant::now();
+  let _ = stop_tx.send(());
+  settle().await;
+
+  // Step through 29,999 ms after `stop` so the streaming handler keeps writing periodically, and
+  // verify both handlers are still running and `serve` is still waiting at 29,999 ms.
+  for _ in 0..5 {
+    tokio::time::advance(Duration::from_secs(5)).await;
+    settle().await;
+  }
+  tokio::time::advance(Duration::from_millis(4_999)).await;
+  settle().await;
+  assert!(!srv.is_finished(), "serve must not cut before 30,000 ms");
+  assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+  let mut buf = [0u8; 256];
+  assert!(try_read_now(&mut hang_client, &mut buf).is_pending());
+
+  // At 30,000 ms after `stop`, both are cut and `serve` returns 2.
+  tokio::time::advance(Duration::from_millis(1)).await;
+  settle().await;
+  let still_open = srv.await.unwrap();
+  assert_eq!(still_open, 2);
+  assert_eq!(
+    tokio::time::Instant::now().duration_since(t_stop),
+    Duration::from_secs(30)
+  );
+  assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+  // `hang_client` closed with no answer; `stream_client` was cut mid-chunked body.
+  assert_eq!(read_to_eof_str(&mut hang_client).await, "");
+  let streamed = stream_reader.await.unwrap();
+  let streamed_str = String::from_utf8_lossy(&streamed);
+  assert!(
+    streamed_str.starts_with("HTTP/1.1 200 OK\r\n"),
+    "{streamed_str}"
+  );
+  assert!(
+    !streamed_str.ends_with("\r\n0\r\n\r\n"),
+    "streamed answer must be cut without a final 0-length chunk: {streamed_str}"
+  );
+}

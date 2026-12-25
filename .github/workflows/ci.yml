@@ -391,6 +391,17 @@ jobs:
             || { echo "::error::the tree of fulmar-h1 was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::the engine of fulmar-h1 depends on" $found; exit 1; }
+      - name: fulmar-http with tokio alone does not depend on fulmar-reactor
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h1 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          if grep -qx fulmar-reactor <<<"$names"; then
+            echo "::error::fulmar-http with tokio alone depends on fulmar-reactor"
+            exit 1
+          fi
 
   test:
     strategy:
@@ -1680,6 +1691,21 @@ jobs:
       - run: cargo test -p fulmar-net --lib --release loom
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+
+  # The three parties of one server connection, in every order in which their threads can run.
+  loom-h1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-h1 --features tokio --lib --release loom
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
 
   uri-corpus:
     runs-on: ubuntu-latest

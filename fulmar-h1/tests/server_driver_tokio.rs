@@ -1,0 +1,2742 @@
+#![cfg(feature = "tokio")]
+
+//! Deterministic `http-sim`, unit-property, and tokio loopback integration tests
+//! for `fulmar-h1`'s caller-driven HTTP/1.1 server driver.
+
+mod server_common;
+
+use fulmar_h1::{
+  ConnectInfo, Error, ErrorKind, NetStream, ServerConnection, ServerOptions, Timeouts,
+};
+use fulmar_proto::{
+  Body, BodyLength, BodySource, Bytes, Fields, Limit, Phase, Response, RetryClass, Scheme,
+  StatusCode, Version, Wait,
+};
+use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use http_sim::{Caller, End, Ending, Plan, Side, link};
+use std::{
+  future::{Future, poll_fn},
+  pin::{Pin, pin},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  task::{Context, Poll, Waker},
+  thread,
+  time::Duration,
+};
+use tokio::time::Instant as TokioInstant;
+
+type TokioNet = agnostic_net::tokio::Net;
+
+fn boxed_server(end: End, options: &ServerOptions) -> ServerConnection<TokioNet> {
+  ServerConnection::new(NetStream::boxed(end, ConnectInfo::new(None)), options)
+}
+
+fn make_payload(seed: u64, len: usize) -> Vec<u8> {
+  let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+  let mut out = Vec::with_capacity(len);
+  for _ in 0..len {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    out.push((z ^ (z >> 31)) as u8);
+  }
+  out
+}
+
+fn format_chunked_request(
+  path: &str,
+  body: &[u8],
+  chunk_size: usize,
+  trailers: &[(&str, &[u8])],
+) -> Vec<u8> {
+  let mut out =
+    format!("POST {path} HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n")
+      .into_bytes();
+  let step = chunk_size.max(1);
+  for chunk in body.chunks(step) {
+    out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+    out.extend_from_slice(chunk);
+    out.extend_from_slice(b"\r\n");
+  }
+  out.extend_from_slice(b"0\r\n");
+  for &(name, val) in trailers {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(val);
+    out.extend_from_slice(b"\r\n");
+  }
+  out.extend_from_slice(b"\r\n");
+  out
+}
+
+/// Counts how many times an inner future is polled.
+struct PollCounter<F> {
+  inner: F,
+  polls: Arc<AtomicUsize>,
+}
+
+impl<F: Future + Unpin> Future for PollCounter<F> {
+  type Output = F::Output;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    this.polls.fetch_add(1, Ordering::SeqCst);
+    Pin::new(&mut this.inner).poll(cx)
+  }
+}
+
+/// A `BodySource` that never returns `Poll::Pending`, yielding `total` bytes in
+/// `piece` chunks (and optionally reporting a declared length or failing).
+struct AlwaysReadySource {
+  remaining: usize,
+  piece: usize,
+  declared: BodyLength,
+  byte: u8,
+  fail_after: Option<usize>,
+  produced: usize,
+}
+
+impl AlwaysReadySource {
+  fn new(total: usize, piece: usize, declared: BodyLength, byte: u8) -> Self {
+    Self {
+      remaining: total,
+      piece: piece.max(1),
+      declared,
+      byte,
+      fail_after: None,
+      produced: 0,
+    }
+  }
+}
+
+impl BodySource for AlwaysReadySource {
+  fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if let Some(at) = self.fail_after
+      && self.produced >= at
+    {
+      return Poll::Ready(Some(Err(Error::new(ErrorKind::Io, RetryClass::Unknown))));
+    }
+    if self.remaining == 0 {
+      return Poll::Ready(None);
+    }
+    let n = self.remaining.min(self.piece);
+    self.remaining -= n;
+    self.produced += n;
+    Poll::Ready(Some(Ok(Bytes::from(vec![self.byte; n]))))
+  }
+
+  fn length(&self) -> BodyLength {
+    self.declared
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_requests() {
+  let plan = Plan::new()
+    .with_cuts()
+    .with_delays(Duration::from_millis(0)..Duration::from_millis(3));
+  let (client, server) = link(1001, plan);
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let server_task = tokio::spawn(async move {
+    let mut i = 0usize;
+    while let Some(ex) = conn.next_request().await.expect("next_request") {
+      let (req, resp) = ex.into_parts();
+      let mut body = req.into_body();
+      let mut received = Vec::new();
+      while let Some(piece) = body.data().await {
+        received.extend_from_slice(&piece.expect("body data"));
+      }
+      let req_trailers = body.trailers();
+
+      match i % 3 {
+        // 0: known body (with trailers when the request had trailers)
+        0 => {
+          let answer_body = if let Some(tr) = req_trailers {
+            Body::full_with_trailers(received, tr)
+          } else {
+            Body::full(received)
+          };
+          resp
+            .respond(Response::new(StatusCode::OK).with_body(answer_body))
+            .await
+            .expect("respond known");
+        }
+        // 1: streamed body via channel
+        1 => {
+          let (mut tx, stream_body) = Body::channel(2048);
+          let payload = received;
+          let trailers = req_trailers;
+          tokio::spawn(async move {
+            for chunk in payload.chunks(512) {
+              tx.send(Bytes::copy_from_slice(chunk)).await.unwrap();
+            }
+            tx.finish(trailers);
+          });
+          resp
+            .respond(Response::new(StatusCode::OK).with_body(stream_body))
+            .await
+            .expect("respond streamed");
+        }
+        // 2: written by hand via start + BodyWriter
+        _ => {
+          let length = if req_trailers.is_some() || i.is_multiple_of(2) {
+            BodyLength::Unknown
+          } else {
+            BodyLength::Exact(received.len() as u64)
+          };
+          let mut writer = resp
+            .start(Response::new(StatusCode::OK).map_body(|_| ()), length)
+            .await
+            .expect("start");
+          for chunk in received.chunks(333) {
+            writer.send(Bytes::copy_from_slice(chunk)).await.unwrap();
+          }
+          writer.finish(req_trailers.as_ref()).await.unwrap();
+        }
+      }
+      i += 1;
+    }
+    i
+  });
+
+  for i in 0..1000usize {
+    let (wire, expected_body, expected_trailer) = match i % 4 {
+      0 => (
+        format!("GET /r/{i} HTTP/1.1\r\nHost: example.com\r\n\r\n").into_bytes(),
+        Vec::new(),
+        Vec::new(),
+      ),
+      1 => {
+        let data = make_payload(i as u64, (i * 19) % 1500 + 1);
+        let mut req = format!(
+          "POST /r/{i} HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\n\r\n",
+          data.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&data);
+        (req, data, Vec::new())
+      }
+      2 => {
+        let data = make_payload(i as u64, (i * 23) % 1200 + 1);
+        let req = format_chunked_request(&format!("/r/{i}"), &data, (i % 97) + 1, &[]);
+        (req, data, Vec::new())
+      }
+      _ => {
+        let data = make_payload(i as u64, (i * 13) % 900 + 1);
+        let tag = format!("v{i}");
+        let req = format_chunked_request(
+          &format!("/r/{i}"),
+          &data,
+          (i % 61) + 1,
+          &[("x-tag", tag.as_bytes())],
+        );
+        let tr = format!("x-tag: {tag}\r\n").into_bytes();
+        (req, data, tr)
+      }
+    };
+
+    caller.send(&wire).await.expect("send req");
+    let ans = caller.answer(false).await.expect("answer");
+    assert_eq!(ans.status(), 200, "request {i}");
+    assert_eq!(ans.body(), expected_body.as_slice(), "body {i}");
+    if !expected_trailer.is_empty() {
+      assert_eq!(ans.trailers(), expected_trailer.as_slice(), "trailers {i}");
+    }
+  }
+
+  caller.finish().await.unwrap();
+  assert_eq!(caller.end().await, Ending::Fin);
+  assert_eq!(server_task.await.unwrap(), 1000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_hardly_reads() {
+  const COUNT: usize = 1000;
+  let (mut client, server) = link(1002, Plan::new().with_buffer(64));
+  let mut conn = boxed_server(server, &ServerOptions::new());
+  let taken = Arc::new(AtomicUsize::new(0));
+  let answered = Arc::new(AtomicUsize::new(0));
+  let taken_s = Arc::clone(&taken);
+  let answered_s = Arc::clone(&answered);
+
+  let server_task = tokio::spawn(async move {
+    let mut n = 0usize;
+    while let Some(ex) = conn.next_request().await.expect("next_request") {
+      let cur_taken = taken_s.fetch_add(1, Ordering::SeqCst) + 1;
+      let cur_answered = answered_s.load(Ordering::SeqCst);
+      assert!(
+        cur_taken - cur_answered <= 1,
+        "at most one answer may wait (taken={cur_taken}, answered={cur_answered})"
+      );
+      let (_req, resp) = ex.into_parts();
+      // Response (~110 bytes) exceeds the 64-byte link buffer so the writer
+      // must wait for the slow reader before the turn returns.
+      resp
+        .respond(
+          Response::new(StatusCode::OK).with_body("0123456789012345678901234567890123456789"),
+        )
+        .await
+        .expect("respond must not be cut when peer reads 1 byte every 20s");
+      answered_s.fetch_add(1, Ordering::SeqCst);
+      n += 1;
+    }
+    n
+  });
+
+  // Separate sender future pushing all 1,000 pipelined requests while reader
+  // drains 1 byte every 20 seconds (below the 30s write timeout).
+  let req_bytes = b"GET /p HTTP/1.1\r\nHost: h\r\n\r\n";
+  let mut all_reqs = Vec::with_capacity(req_bytes.len() * COUNT);
+  for _ in 0..COUNT {
+    all_reqs.extend_from_slice(req_bytes);
+  }
+  let mut sent = 0usize;
+  let mut shut = false;
+  let mut total_read = 0usize;
+  let mut responses_seen = 0usize;
+  let mut tail_match = Vec::new();
+  let mut saw_sender_stalled = false;
+
+  loop {
+    // Try to push as much of the 1,000 requests as the 64-byte inbound buffer accepts.
+    while sent < all_reqs.len() {
+      let res = poll_fn(
+        |cx| match Pin::new(&mut client).poll_write(cx, &all_reqs[sent..]) {
+          Poll::Ready(r) => Poll::Ready(Some(r)),
+          Poll::Pending => Poll::Ready(None),
+        },
+      )
+      .await;
+      match res {
+        Some(Ok(n)) => sent += n,
+        Some(Err(err)) => panic!("unexpected write error: {err}"),
+        None => {
+          if sent < all_reqs.len() {
+            saw_sender_stalled = true;
+          }
+          break;
+        }
+      }
+    }
+    if sent == all_reqs.len() && !shut {
+      let closed = poll_fn(|cx| match Pin::new(&mut client).poll_close(cx) {
+        Poll::Ready(r) => Poll::Ready(Some(r)),
+        Poll::Pending => Poll::Ready(None),
+      })
+      .await;
+      if let Some(r) = closed {
+        r.unwrap();
+        shut = true;
+      }
+    }
+
+    // Read 1 byte every 20 seconds.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut byte = [0u8; 1];
+    let n = client
+      .read(&mut byte)
+      .await
+      .expect("slow read must not reset");
+    if n == 0 {
+      break;
+    }
+    total_read += 1;
+    tail_match.push(byte[0]);
+    if tail_match.len() > 15 {
+      tail_match.remove(0);
+    }
+    if tail_match.as_slice() == b"HTTP/1.1 200 OK" {
+      responses_seen += 1;
+    }
+  }
+
+  assert!(
+    saw_sender_stalled,
+    "peer sender must stall under backpressure"
+  );
+  assert_eq!(sent, all_reqs.len());
+  assert_eq!(responses_seen, COUNT);
+  assert!(total_read > COUNT * 80);
+  assert_eq!(server_task.await.unwrap(), COUNT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_peer_dies_at_every_byte() {
+  let requests: [&'static [u8]; 2] = [
+    b"POST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n0123456789",
+    b"POST /k HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+  ];
+
+  for (idx, req) in requests.into_iter().enumerate() {
+    let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    for k in 0..req.len() {
+      for is_reset in [false, true] {
+        // For `is_reset && k > 0`, arm the reset at `k + 1` bytes so `req[..k]`
+        // stays intact until the server reads it, then trigger the reset with 1
+        // extra byte.
+        let plan = if is_reset {
+          let at = if k == 0 { 0 } else { (k + 1) as u64 };
+          Plan::new().with_reset(Side::Left, at)
+        } else {
+          Plan::new()
+        };
+        let (client, server) = link((idx as u64) * 1000 + k as u64, plan);
+        let server_trace = server.trace();
+        let server_trace_c = server_trace.clone();
+        let ready_to_kill = Arc::new(AtomicBool::new(false));
+        let ready_to_kill_c = Arc::clone(&ready_to_kill);
+        let mut caller = Caller::new(client);
+        let mut conn = boxed_server(server, &ServerOptions::new());
+
+        let client_task = tokio::spawn(async move {
+          if k > 0 {
+            let _ = caller.send(&req[..k]).await;
+            if is_reset {
+              if k < head_end {
+                while server_trace_c
+                  .read_into()
+                  .iter()
+                  .map(|&(_, n)| n)
+                  .sum::<usize>()
+                  < k
+                {
+                  tokio::task::yield_now().await;
+                }
+              } else {
+                while !ready_to_kill_c.load(Ordering::SeqCst) {
+                  tokio::task::yield_now().await;
+                }
+              }
+              let _ = caller.send(b"x").await;
+            } else {
+              let _ = caller.finish().await;
+            }
+          } else if !is_reset {
+            let _ = caller.finish().await;
+          }
+          let ans = caller.answer(false).await;
+          let ending = caller.end().await;
+          (ans, ending)
+        });
+
+        let first = conn.next_request().await;
+        if k == 0 {
+          // Idle connection ending (FIN or RST): no error, no answer.
+          assert!(
+            first.expect("idle end is not an error").is_none(),
+            "k=0 reset={is_reset}"
+          );
+          assert!(server_trace.sent().is_empty());
+        } else if k < head_end {
+          // Half a request head: no answer goes out, loop hears Closed then None.
+          let err = first.expect_err("half-head must error");
+          assert_eq!(err.kind(), ErrorKind::Closed, "k={k} reset={is_reset}");
+          assert!(conn.next_request().await.unwrap().is_none());
+          assert!(
+            server_trace.sent().is_empty(),
+            "no answer for half request at k={k}"
+          );
+        } else {
+          // Head arrived whole, body was cut short (S11 / S25).
+          let ex = first.expect("head ok").expect("exchange");
+          ready_to_kill.store(true, Ordering::SeqCst);
+          let (r, resp) = ex.into_parts();
+          let body_err = r.into_body().collect(1024).await.unwrap_err();
+          assert_eq!(
+            body_err.kind(),
+            ErrorKind::Closed,
+            "reader k={k} reset={is_reset}"
+          );
+          let resp_err = resp
+            .respond(Response::new(StatusCode::OK).with_body("no"))
+            .await
+            .unwrap_err();
+          assert_eq!(
+            resp_err.kind(),
+            ErrorKind::Closed,
+            "writer k={k} reset={is_reset}"
+          );
+          let loop_err = conn.next_request().await.unwrap_err();
+          assert_eq!(
+            loop_err.kind(),
+            ErrorKind::Closed,
+            "loop k={k} reset={is_reset}"
+          );
+          assert!(conn.next_request().await.unwrap().is_none());
+          assert!(
+            server_trace.sent().is_empty(),
+            "no answer on truncated body at k={k}"
+          );
+        }
+
+        let (ans, _ending) = client_task.await.unwrap();
+        if k < head_end {
+          assert!(
+            ans.is_none(),
+            "half request must receive no answer at k={k}"
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Polls `fut` exactly `n` times (returning `Err(fut)` if still pending after
+/// `n` polls, or `Ok(output)` if it completed within `n` polls).
+async fn poll_n_times<F: Future + Unpin>(mut fut: F, n: usize) -> Result<F::Output, F> {
+  for _ in 0..n {
+    let step = poll_fn(|cx| match Pin::new(&mut fut).poll(cx) {
+      Poll::Ready(out) => Poll::Ready(Some(out)),
+      Poll::Pending => Poll::Ready(None),
+    })
+    .await;
+    if let Some(out) = step {
+      return Ok(out);
+    }
+    tokio::task::yield_now().await;
+  }
+  Err(fut)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_at_every_pending() {
+  // 1. Dropping `next_request` at Pending loses nothing.
+  {
+    let (client, server) = link(2001, Plan::new().with_cuts());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    {
+      let fut = pin!(conn.next_request());
+      let _ = poll_n_times(fut, 1).await;
+    }
+    caller
+      .send(b"GET /after-cancel HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex.request().head().path(), "/after-cancel");
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"ok");
+  }
+
+  // 2. Dropping `Body::data` and `Body::read` at Pending loses no bytes.
+  {
+    let (client, server) = link(2002, Plan::new().with_cuts());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\n\r\nhello")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let mut body = req.into_body();
+    let mut got = Vec::new();
+    while got.len() < 5 {
+      let piece = body.data().await.unwrap().unwrap();
+      got.extend_from_slice(&piece);
+    }
+    assert_eq!(got, b"hello");
+    // Cancel `data()` while pending, then cancel `read()` while pending.
+    {
+      let fut = pin!(body.data());
+      assert!(poll_n_times(fut, 1).await.is_err());
+    }
+    {
+      let mut tmp = [0u8; 8];
+      let fut = pin!(body.read(&mut tmp));
+      assert!(poll_n_times(fut, 1).await.is_err());
+    }
+    caller.send(b" world!").await.unwrap();
+    let mut tmp = [0u8; 16];
+    loop {
+      let n = body.read(&mut tmp).await.unwrap();
+      if n == 0 {
+        break;
+      }
+      got.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(got, b"hello world!");
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+  }
+
+  // 3. Body dropped with bytes `lent` (after partial `read`) does not corrupt
+  //    the pipelined request behind it (must NOT be 400).
+  {
+    let (client, server) = link(2003, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(
+        b"POST /lent HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n0123456789GET /second HTTP/1.1\r\nHost: h\r\n\r\n",
+      )
+      .await
+      .unwrap();
+    let ex1 = conn.next_request().await.unwrap().unwrap();
+    let (req1, resp1) = ex1.into_parts();
+    let mut body1 = req1.into_body();
+    let mut partial = [0u8; 3];
+    assert_eq!(body1.read(&mut partial).await.unwrap(), 3);
+    assert_eq!(&partial, b"012");
+    // Drop body while 7 bytes remain lent in the receive window.
+    drop(body1);
+    resp1
+      .respond(Response::new(StatusCode::OK).with_body("one"))
+      .await
+      .unwrap();
+    let ans1 = caller.answer(false).await.unwrap();
+    assert_eq!(ans1.status(), 200);
+    assert_eq!(ans1.body(), b"one");
+
+    let ex2 = conn
+      .next_request()
+      .await
+      .unwrap()
+      .expect("second request must parse cleanly");
+    assert_eq!(ex2.request().head().path(), "/second");
+    let (_req2, resp2) = ex2.into_parts();
+    resp2
+      .respond(Response::new(StatusCode::OK).with_body("two"))
+      .await
+      .unwrap();
+    let ans2 = caller.answer(false).await.unwrap();
+    assert_eq!(ans2.status(), 200);
+    assert_eq!(ans2.body(), b"two");
+  }
+
+  // 4. Responder::respond (known), respond (streamed), start, BodyWriter::send
+  //    (both dropped writer and continued writer), BodyWriter::finish, inform,
+  //    and peer_closed dropped at every k Pending polls.
+  for case in 0..7u8 {
+    for drop_after_polls in 0..6usize {
+      let (client, server) = link(
+        2100 + u64::from(case) * 100 + drop_after_polls as u64,
+        Plan::new().with_cuts().with_buffer(128),
+      );
+      let mut caller = Caller::new(client);
+      let mut conn = boxed_server(server, &ServerOptions::new());
+
+      let payload = vec![b'a'; 512];
+      let server_task = tokio::spawn(async move {
+        let ex = conn.next_request().await.unwrap().unwrap();
+        let (_req, mut resp) = ex.into_parts();
+        match case {
+          // 0: known body respond dropped at poll `drop_after_polls`
+          0 => {
+            let fut = pin!(resp.respond(Response::new(StatusCode::OK).with_body(payload)));
+            let _ = poll_n_times(fut, drop_after_polls).await;
+          }
+          // 1: streamed body respond dropped at poll `drop_after_polls`
+          1 => {
+            let src = AlwaysReadySource::new(100 * 1024, 8 * 1024, BodyLength::Unknown, b'b');
+            let fut = pin!(
+              resp
+                .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            );
+            let _ = poll_n_times(fut, drop_after_polls).await;
+          }
+          // 2: start dropped at poll `drop_after_polls`
+          2 => {
+            let fut = pin!(resp.start(
+              Response::new(StatusCode::OK).map_body(|_| ()),
+              BodyLength::Exact(512),
+            ));
+            let _ = poll_n_times(fut, drop_after_polls).await;
+          }
+          // 3: BodyWriter::send dropped while pending above high-water, then writer dropped
+          3 => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Unknown,
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(vec![b'c'; 65 * 1024])).await.unwrap();
+            {
+              let fut = pin!(w.send(b"dropped-above-mark".to_vec()));
+              let _ = poll_n_times(fut, drop_after_polls).await;
+            }
+            drop(w);
+          }
+          // 4: BodyWriter::send dropped while pending above high-water, then finished cleanly
+          4 => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Unknown,
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(vec![b'e'; 65 * 1024])).await.unwrap();
+            {
+              let fut = pin!(w.send(b"maybe-queued".to_vec()));
+              let _ = poll_n_times(fut, drop_after_polls).await;
+            }
+            w.send(b"tail".to_vec()).await.unwrap();
+            w.finish(None).await.unwrap();
+          }
+          // 5: BodyWriter::finish dropped at poll `drop_after_polls`
+          5 => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Unknown,
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(vec![b'd'; 64])).await.unwrap();
+            let fut = pin!(w.finish(None));
+            let _ = poll_n_times(fut, drop_after_polls).await;
+          }
+          // 6: inform & peer_closed dropped at pending, then answered normally
+          _ => {
+            let mut f = Fields::new();
+            f.append("link", "</a.css>; rel=preload").unwrap();
+            {
+              let fut = pin!(resp.inform(StatusCode::EARLY_HINTS, &f));
+              let _ = poll_n_times(fut, drop_after_polls).await;
+            }
+            {
+              let fut = pin!(resp.peer_closed());
+              let _ = poll_n_times(fut, drop_after_polls).await;
+            }
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("fine"))
+              .await
+              .unwrap();
+          }
+        }
+        // Drive connection to completion (sends left-over answer or 500, or closes).
+        while let Ok(Some(_)) = conn.next_request().await {}
+      });
+
+      caller
+        .send(b"GET /drop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+      let mut final_ans = None;
+      while let Some(ans) = caller.answer(false).await {
+        if ans.status() >= 200 {
+          final_ans = Some(ans);
+          break;
+        }
+      }
+      let ending = caller.end().await;
+      server_task.await.unwrap();
+
+      match (case, drop_after_polls) {
+        (0, 0) => {
+          let ans = final_ans.expect("dropped before 1st poll -> 500");
+          assert_eq!(ans.status(), 500);
+          assert_eq!(ending, Ending::Fin);
+        }
+        (0, _) => {
+          let ans = final_ans.expect("known respond after 1st poll -> whole 200");
+          assert_eq!(ans.status(), 200);
+          assert_eq!(ans.body().len(), 512);
+          assert_eq!(ending, Ending::Fin);
+        }
+        (1, 0) | (2, 0) => {
+          let ans = final_ans.expect("dropped before head -> 500");
+          assert_eq!(ans.status(), 500);
+          assert_eq!(ending, Ending::Fin);
+        }
+        (1, _) => {
+          // Either whole 200 (if finished within k polls) or cut (never looks whole).
+          if let Some(ans) = final_ans {
+            assert_eq!(ans.status(), 200);
+            assert_eq!(ans.body().len(), 100 * 1024);
+          }
+        }
+        (2, _) | (3, _) => {
+          assert!(final_ans.is_none(), "cut body must not look whole");
+        }
+        (4, _) => {
+          // Never half a chunk on a connection that goes on: whole chunked body
+          // ends cleanly with either the dropped piece absent or whole + "tail".
+          let ans = final_ans.expect("continued writer must finish cleanly");
+          assert_eq!(ans.status(), 200);
+          let expected_without = 65 * 1024 + b"tail".len();
+          let expected_with = expected_without + b"maybe-queued".len();
+          assert!(
+            ans.body().len() == expected_without || ans.body().len() == expected_with,
+            "unexpected chunked length after send cancel: {}",
+            ans.body().len()
+          );
+          assert!(ans.body().ends_with(b"tail"));
+          assert_eq!(ending, Ending::Fin);
+        }
+        (5, 0) => {
+          assert!(
+            final_ans.is_none(),
+            "cut body before finish must not look whole"
+          );
+        }
+        (5, _) => {
+          let ans = final_ans.expect("finish queued at 1st poll -> whole 200");
+          assert_eq!(ans.status(), 200);
+          assert_eq!(ans.body().len(), 64);
+          assert_eq!(ending, Ending::Fin);
+        }
+        (_, _) => {
+          let ans = final_ans.expect("inform/peer_closed cancel -> 200");
+          assert_eq!(ans.status(), 200);
+          assert_eq!(ans.body(), b"fine");
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_is_always_ready() {
+  const TOTAL: usize = 20 * 1024 * 1024;
+  const PIECE: usize = 8 * 1024;
+
+  for (label, plan) in [
+    ("fast", Plan::new().with_buffer(256 * 1024)),
+    (
+      "slow",
+      Plan::new()
+        .with_buffer(8 * 1024)
+        .with_delays(Duration::from_millis(0)..Duration::from_millis(1)),
+    ),
+  ] {
+    let (client, server) = link(3001, plan);
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let server_task = tokio::spawn(async move {
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      let src = AlwaysReadySource::new(TOTAL, PIECE, BodyLength::Exact(TOTAL as u64), b's');
+      resp
+        .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+        .await
+        .expect("always-ready 20 MB stream");
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    caller
+      .send(b"GET /big HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.expect(label);
+    assert_eq!(ans.status(), 200, "{label}");
+    assert_eq!(ans.body().len(), TOTAL, "{label}");
+    assert!(ans.body().iter().all(|&b| b == b's'), "{label}");
+    assert_eq!(caller.end().await, Ending::Fin, "{label}");
+    server_task.await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn two_tasks_echo() {
+  server_common::run_two_tasks_echo::<TokioNet, _>(|fut| {
+    tokio::spawn(fut);
+  })
+  .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_before_the_upload_is_read() {
+  const UPLOAD: u64 = 1024 * 1024 * 1024;
+  const LINK_BUF: usize = 16 * 1024;
+  let (client, server) = link(4001, Plan::new().with_buffer(LINK_BUF));
+  let client_trace = client.trace();
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let server_task = tokio::spawn(async move {
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::CONTENT_TOO_LARGE).with_body("too large"))
+      .await
+      .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  let head = format!("POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: {UPLOAD}\r\n\r\n");
+  caller.send(head.as_bytes()).await.unwrap();
+
+  // Stream upload chunks concurrently with the server's staged close until the
+  // server stops discarding at 256 KiB and the client's sender stalls.
+  let chunk = vec![b'u'; 16 * 1024];
+  let mut uploaded = 0usize;
+  let mut pending_streak = 0usize;
+  while uploaded < 1024 * 1024 {
+    let wrote = poll_fn(
+      |cx| match Pin::new(caller.end_mut()).poll_write(cx, &chunk) {
+        Poll::Ready(r) => Poll::Ready(Some(r)),
+        Poll::Pending => Poll::Ready(None),
+      },
+    )
+    .await;
+    match wrote {
+      Some(Ok(n)) => {
+        uploaded += n;
+        pending_streak = 0;
+      }
+      Some(Err(_)) => break,
+      None => {
+        pending_streak += 1;
+        if pending_streak >= 16 {
+          break;
+        }
+        tokio::task::yield_now().await;
+      }
+    }
+  }
+
+  let ans = caller
+    .answer(false)
+    .await
+    .expect("client must receive whole 413 before any reset");
+  assert_eq!(ans.status(), 413);
+  assert_eq!(ans.body(), b"too large");
+
+  server_task.await.unwrap();
+  let _ = caller.end().await;
+
+  // Staged close discards up to 256 KiB (plus link buffer), then stops reading.
+  let total_sent = client_trace.sent().len();
+  assert!(
+    uploaded >= 256 * 1024,
+    "expected staged close to discard up to 256 KiB, only uploaded {uploaded}"
+  );
+  assert!(
+    total_sent <= head.len() + 256 * 1024 + LINK_BUF + 16 * 1024,
+    "staged close discarded too much: {total_sent} bytes"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_goes_on_behind_its_answer() {
+  const BODY_LEN: usize = 1024 * 1024;
+  let (client, server) = link(5001, Plan::new().with_buffer(32 * 1024));
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let server_task = tokio::spawn(async move {
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let mut body = req.into_body();
+
+    // Begin reading so the body stays attached even behind a `Connection: close` answer.
+    let mut first = [0u8; 64];
+    let n = body.read(&mut first).await.unwrap();
+    assert!(n > 0);
+    let mut read_total = n;
+
+    // Answer with `Connection: close` while nearly 1 MB of the body still waits.
+    let answer = Response::new(StatusCode::OK)
+      .with_field("connection", "close")
+      .unwrap()
+      .with_body("early-ok");
+    resp.respond(answer).await.unwrap();
+
+    // Continue reading the rest of the 1 MB body behind the completed answer.
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+      let n = body.read(&mut buf).await.unwrap();
+      if n == 0 {
+        break;
+      }
+      assert!(buf[..n].iter().all(|&b| b == b'r'));
+      read_total += n;
+    }
+    assert_eq!(read_total, BODY_LEN);
+
+    // Only after the body ends does the connection close.
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  let head = format!("POST /stream HTTP/1.1\r\nHost: h\r\nContent-Length: {BODY_LEN}\r\n\r\n");
+  caller.send(head.as_bytes()).await.unwrap();
+  // Send the first chunk so the handler can begin reading and respond.
+  caller.send(&[b'r'; 1024]).await.unwrap();
+
+  let ans = caller.answer(false).await.expect("early answer");
+  assert_eq!(ans.status(), 200);
+  assert_eq!(ans.body(), b"early-ok");
+  assert!(
+    String::from_utf8_lossy(ans.head())
+      .to_ascii_lowercase()
+      .contains("connection: close")
+  );
+
+  // Now send the remaining bytes of the 1 MB body.
+  let remaining = BODY_LEN - 1024;
+  let chunk = vec![b'r'; 16 * 1024];
+  let mut left = remaining;
+  while left > 0 {
+    let take = left.min(chunk.len());
+    caller.send(&chunk[..take]).await.unwrap();
+    left -= take;
+  }
+
+  assert_eq!(caller.end().await, Ending::Fin);
+  server_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn expect_100() {
+  // 1. Read: one 100, and only when the body is read.
+  {
+    let (client, server) = link(6001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"POST /e1 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+
+    // No 100 before body is read.
+    let no_100 = poll_fn(|cx| {
+      let mut tmp = [0u8; 64];
+      Poll::Ready(
+        Pin::new(caller.end_mut())
+          .poll_read(cx, &mut tmp)
+          .is_pending(),
+      )
+    })
+    .await;
+    assert!(no_100, "100 must not be sent before the body is read");
+
+    let reader = tokio::spawn(async move {
+      let data = req.into_body().collect(64).await.unwrap();
+      assert_eq!(data, b"hello");
+      resp
+        .respond(Response::new(StatusCode::OK).with_body("got"))
+        .await
+        .unwrap();
+    });
+
+    let interim = caller.answer(false).await.unwrap();
+    assert_eq!(interim.status(), 100);
+    caller.send(b"hello").await.unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"got");
+    assert!(
+      !String::from_utf8_lossy(ans.head())
+        .to_ascii_lowercase()
+        .contains("connection: close")
+    );
+    reader.await.unwrap();
+  }
+
+  // 2. Not read: no 100, and the answer says `connection: close`.
+  {
+    let (client, server) = link(6002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"POST /e2 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::UNAUTHORIZED).with_body("no"))
+      .await
+      .unwrap();
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 401);
+    assert!(
+      String::from_utf8_lossy(ans.head())
+        .to_ascii_lowercase()
+        .contains("connection: close")
+    );
+    caller.finish().await.unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+
+  // 3. Body already arrived behind the head: no 100 sent.
+  {
+    let (client, server) = link(6003, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(
+        b"POST /e3 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello",
+      )
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let data = req.into_body().collect(64).await.unwrap();
+    assert_eq!(data, b"hello");
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("fast"))
+      .await
+      .unwrap();
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200, "no 100 when body is already here");
+    assert_eq!(ans.body(), b"fast");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_connection_ends() {
+  // 1. Peer FIN on idle connection -> `None` in the single poll that sees it, socket closed.
+  {
+    let (client, server) = link(7001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller.finish().await.unwrap();
+    {
+      let mut fut = pin!(conn.next_request());
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(None)) => {}
+        other => panic!("expected Ready(Ok(None)) in single poll on FIN, got {other:?}"),
+      }
+    }
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+
+  // 2. Idle timeout at 75,000 ms after an exchange -> `None` in the poll that sees it.
+  {
+    let (client, server) = link(7002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+
+    let t0 = TokioInstant::now();
+    assert!(conn.next_request().await.unwrap().is_none());
+    let elapsed = TokioInstant::now() - t0;
+    assert_eq!(elapsed, Duration::from_millis(75_000));
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+
+  // 3. `shutdown()` on idle connection -> `None` in the next poll, socket closed.
+  {
+    let (client, server) = link(7003, Plan::new());
+    let caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    conn.shutdown();
+
+    {
+      let mut fut = pin!(conn.next_request());
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(None)) => {}
+        other => panic!("expected Ready(Ok(None)) immediately after shutdown, got {other:?}"),
+      }
+    }
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_half_closed_peer_is_answered() {
+  let (client, server) = link(8001, Plan::new());
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  caller
+    .send(b"POST /half HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nping")
+    .await
+    .unwrap();
+  caller.finish().await.unwrap();
+
+  let ex = conn.next_request().await.unwrap().unwrap();
+  let (req, resp) = ex.into_parts();
+  let body = req.into_body().collect(64).await.unwrap();
+  assert_eq!(body, b"ping");
+  resp
+    .respond(Response::new(StatusCode::OK).with_body("pong"))
+    .await
+    .unwrap();
+
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 200);
+  assert_eq!(ans.body(), b"pong");
+  assert!(conn.next_request().await.unwrap().is_none());
+  assert_eq!(caller.end().await, Ending::Fin);
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_closed_hears() {
+  // 1. Nothing in the window.
+  {
+    let (client, server) = link(9001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, mut resp) = ex.into_parts();
+
+    let pc = tokio::spawn(async move {
+      resp.peer_closed().await;
+      // Calling `peer_closed` again is immediately ready.
+      resp.peer_closed().await;
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    });
+
+    tokio::task::yield_now().await;
+    caller.finish().await.unwrap();
+    pc.await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // 2. Pipelined request in window + FIN: `peer_closed` hears FIN, and the
+  //    pipelined request is still delivered afterwards.
+  {
+    let (client, server) = link(9002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    caller.finish().await.unwrap();
+
+    let ex1 = conn.next_request().await.unwrap().unwrap();
+    let (_req1, mut resp1) = ex1.into_parts();
+    resp1.peer_closed().await;
+    resp1
+      .respond(Response::new(StatusCode::OK).with_body("A"))
+      .await
+      .unwrap();
+
+    let ex2 = conn.next_request().await.unwrap().expect("pipelined /b");
+    assert_eq!(ex2.request().head().path(), "/b");
+    let (_req2, resp2) = ex2.into_parts();
+    resp2
+      .respond(Response::new(StatusCode::OK).with_body("B"))
+      .await
+      .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"A");
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"B");
+  }
+
+  // 3. More than a head's worth unread: sees nothing until reader consumes it.
+  {
+    let (client, server) = link(9003, Plan::new().with_buffer(64 * 1024));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let body_bytes = vec![b'x'; 24 * 1024];
+    let mut wire = format!(
+      "POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
+      body_bytes.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(&body_bytes);
+    caller.send(&wire).await.unwrap();
+    caller.finish().await.unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, mut resp) = ex.into_parts();
+    let mut body = req.into_body();
+
+    {
+      let mut pc = pin!(resp.peer_closed());
+      // With > 16 KiB unread, `peer_closed` must stay Pending.
+      assert!(poll_n_times(pc.as_mut(), 2).await.is_err());
+
+      // Reader drains the body -> window drops below 16 KiB -> `peer_closed` resolves at once.
+      let mut buf = vec![0u8; 24 * 1024];
+      let mut total = 0usize;
+      while total < body_bytes.len() {
+        let n = body.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        total += n;
+      }
+      pc.await;
+      assert_eq!(body.read(&mut buf).await.unwrap(), 0);
+    }
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // 4. 60,000-byte body + FIN all present at 0 ms; another task drops the body
+  //    unread at 1,000 ms -> `peer_closed` hears at 1,000 ms.
+  {
+    let (client, server) = link(9004, Plan::new().with_buffer(128 * 1024));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let mut wire = b"POST /drop60k HTTP/1.1\r\nHost: h\r\nContent-Length: 60000\r\n\r\n".to_vec();
+    wire.extend(std::iter::repeat_n(b'z', 60_000));
+    caller.send(&wire).await.unwrap();
+    caller.finish().await.unwrap();
+
+    let t0 = TokioInstant::now();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, mut resp) = ex.into_parts();
+
+    let dropper = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(1000)).await;
+      drop(req);
+    });
+
+    resp.peer_closed().await;
+    let heard_at = TokioInstant::now() - t0;
+    assert_eq!(heard_at, Duration::from_millis(1000));
+
+    dropper.await.unwrap();
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_sends_first() {
+  let (client, server) = link(10_001, Plan::new().with_buffer(16 * 1024));
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+  let t0 = TokioInstant::now();
+
+  let server_task = tokio::spawn(async move {
+    // Exchange 1: handler on its own task.
+    let ex1 = conn.next_request().await.unwrap().unwrap();
+    let (req1, resp1) = ex1.into_parts();
+
+    let handler = tokio::spawn(async move {
+      let mut body = req1.into_body();
+      let mut buf = vec![0u8; 4096];
+      let mut read = 0usize;
+      while read < 20_000 {
+        let n = body.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        read += n;
+      }
+
+      // Queue a 200,000-byte known response, poll once, and drop the future.
+      let ans_body = vec![b'A'; 200_000];
+      {
+        let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(ans_body)));
+        let _ = poll_n_times(fut, 1).await;
+      }
+
+      // Sleep 10 ms so the loop is asleep too, then drop the remaining 60,000-byte body.
+      tokio::time::sleep(Duration::from_millis(10)).await;
+      drop(body);
+    });
+
+    // Exchange 2 on the same keep-alive connection.
+    let ex2 = conn
+      .next_request()
+      .await
+      .expect("next_request 2")
+      .expect("second request must arrive on same connection");
+    assert_eq!(ex2.request().head().path(), "/second");
+    let (_req2, resp2) = ex2.into_parts();
+    resp2
+      .respond(Response::new(StatusCode::OK).with_body("second-ok"))
+      .await
+      .unwrap();
+
+    handler.await.unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  // Caller sends the ENTIRE 80,000-byte POST before reading anything.
+  let mut req1 = b"POST /first HTTP/1.1\r\nHost: h\r\nContent-Length: 80000\r\n\r\n".to_vec();
+  req1.extend(std::iter::repeat_n(b'q', 80_000));
+  caller.send(&req1).await.unwrap();
+
+  let ans1 = caller.answer(false).await.expect("whole 200k answer");
+  let elapsed = TokioInstant::now() - t0;
+  assert_eq!(ans1.status(), 200);
+  assert_eq!(ans1.body().len(), 200_000);
+  assert!(ans1.body().iter().all(|&b| b == b'A'));
+  assert_eq!(elapsed, Duration::from_millis(10));
+
+  // Second request on the same connection succeeds.
+  caller
+    .send(b"GET /second HTTP/1.1\r\nHost: h\r\n\r\n")
+    .await
+    .unwrap();
+  let ans2 = caller.answer(false).await.expect("second answer");
+  assert_eq!(ans2.status(), 200);
+  assert_eq!(ans2.body(), b"second-ok");
+
+  caller.finish().await.unwrap();
+  assert_eq!(caller.end().await, Ending::Fin);
+  server_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_peers() {
+  // 1. First request head byte by byte -> 408 at 30,000 ms from connection start.
+  {
+    let (client, server) = link(11_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let t0 = TokioInstant::now();
+
+    let client_task = tokio::spawn(async move {
+      let partial = b"GET /slow HTTP";
+      for &b in partial {
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        caller.send(&[b]).await.unwrap();
+      }
+      let ans = caller.answer(false).await;
+      let got_at = TokioInstant::now() - t0;
+      let _ = caller.finish().await;
+      (ans, got_at, caller.end().await)
+    });
+
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+    assert!(conn.next_request().await.unwrap().is_none());
+
+    let (ans, got_at, ending) = client_task.await.unwrap();
+    let ans = ans.expect("408 refusal");
+    assert_eq!(ans.status(), 408);
+    assert_eq!(got_at, Duration::from_millis(30_000));
+    assert_eq!(ending, Ending::Fin);
+  }
+
+  // 2. Second request head byte by byte -> 408 at 30,000 ms from its first byte.
+  {
+    let (client, server) = link(11_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex1 = conn.next_request().await.unwrap().unwrap();
+    let (_r1, resp1) = ex1.into_parts();
+    resp1.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+
+    // Stay idle for 10 s, then send the second request head byte by byte.
+    let server_task = tokio::spawn(async move {
+      let err = conn.next_request().await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let first_byte_at = TokioInstant::now();
+    let partial = b"GET /slow2 HTT";
+    for (idx, &b) in partial.iter().enumerate() {
+      if idx > 0 {
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+      }
+      caller.send(&[b]).await.unwrap();
+    }
+    let ans = caller.answer(false).await.expect("408 on second head");
+    let got_408_at = TokioInstant::now() - first_byte_at;
+    assert_eq!(ans.status(), 408);
+    assert_eq!(got_408_at, Duration::from_millis(30_000));
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+    server_task.await.unwrap();
+  }
+
+  // 3. Body with pause of 29 s -> whole; pause of 31 s -> Timeout(Body) at 30,000 ms.
+  {
+    let (client, server) = link(11_003, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let client_task = tokio::spawn(async move {
+      caller
+        .send(b"POST /ok29 HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabc")
+        .await
+        .unwrap();
+      tokio::time::sleep(Duration::from_secs(29)).await;
+      caller.send(b"def").await.unwrap();
+      assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+
+      caller
+        .send(b"POST /slow31 HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabc")
+        .await
+        .unwrap();
+      tokio::time::sleep(Duration::from_secs(31)).await;
+      let _ = caller.send(b"def").await;
+      let ans = caller.answer(false).await.unwrap();
+      assert_eq!(ans.status(), 408);
+      let _ = caller.finish().await;
+      assert_eq!(caller.end().await, Ending::Fin);
+    });
+
+    // Request 1: succeeds after 29 s pause.
+    let mut ex1 = conn.next_request().await.unwrap().unwrap();
+    ex1.set_limit_for(Wait::Body, Some(Duration::from_secs(30)));
+    ex1.set_max_body(Some(1024));
+    let (req1, resp1) = ex1.into_parts();
+    assert_eq!(req1.into_body().collect(64).await.unwrap(), b"abcdef");
+    resp1.respond(Response::new(StatusCode::OK)).await.unwrap();
+
+    // Request 2: times out at 30,000 ms.
+    let ex2 = conn.next_request().await.unwrap().unwrap();
+    let (req2, resp2) = ex2.into_parts();
+    let mut body2 = req2.into_body();
+    let first = body2.data().await.unwrap().unwrap();
+    assert_eq!(first.as_slice(), b"abc");
+    let wait_start = TokioInstant::now();
+    let err = body2.data().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
+    assert_eq!(
+      TokioInstant::now() - wait_start,
+      Duration::from_millis(30_000)
+    );
+    drop(resp2);
+    let conn_err = conn.next_request().await.unwrap_err();
+    assert_eq!(conn_err.kind(), ErrorKind::Timeout(Phase::Body));
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+  }
+
+  // 4. Peer that reads nothing -> cut at 30,000 ms.
+  {
+    let (client, server) = link(11_004, Plan::new().with_buffer(128));
+    let server_trace = server.trace();
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /stall HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let t0 = TokioInstant::now();
+    let err = resp
+      .respond(Response::new(StatusCode::OK).with_body(vec![b'w'; 8192]))
+      .await
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    assert_eq!(TokioInstant::now() - t0, Duration::from_millis(30_000));
+    let loop_err = conn.next_request().await.unwrap_err();
+    assert_eq!(loop_err.kind(), ErrorKind::Timeout(Phase::Write));
+    assert!(conn.next_request().await.unwrap().is_none());
+    assert!(server_trace.sent().len() < 8192);
+    assert!(caller.answer(false).await.is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refusal_comes_before_the_error() {
+  let cases: [(&str, Vec<u8>, u16, ErrorKind); 3] = [
+    (
+      "bad head",
+      b"GET / HTTP/1.1\r\nHost: h\r\nBad Header : 1\r\n\r\n".to_vec(),
+      400,
+      ErrorKind::Protocol,
+    ),
+    (
+      "late head",
+      b"GET /partial HTTP/1.1\r\nHost: h\r\n".to_vec(),
+      408,
+      ErrorKind::Timeout(Phase::RequestHead),
+    ),
+    (
+      "too large head",
+      {
+        let mut v = b"GET /".to_vec();
+        v.extend(std::iter::repeat_n(b'a', 17_000));
+        v.extend_from_slice(b" HTTP/1.1\r\nHost: h\r\n\r\n");
+        v
+      },
+      414,
+      ErrorKind::Refused(Limit::Head),
+    ),
+  ];
+
+  for (idx, (label, payload, expected_status, expected_kind)) in cases.into_iter().enumerate() {
+    let (client, server) = link(12_000 + idx as u64, Plan::new().with_buffer(4096));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let saw_refusal = Arc::new(AtomicUsize::new(0));
+    let saw_refusal_c = Arc::clone(&saw_refusal);
+
+    let client_task = tokio::spawn(async move {
+      let _ = caller.send(&payload).await;
+      let ans = caller.answer(false).await.expect(label);
+      assert_eq!(ans.status(), expected_status, "{label}");
+      saw_refusal_c.store(1, Ordering::SeqCst);
+      let _ = caller.finish().await;
+      assert_eq!(caller.end().await, Ending::Fin, "{label}");
+    });
+
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), expected_kind, "{label}");
+    assert_eq!(
+      saw_refusal.load(Ordering::SeqCst),
+      1,
+      "{label}: refusal must arrive before next_request returns Err"
+    );
+    assert!(conn.next_request().await.unwrap().is_none(), "{label}");
+    client_task.await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_answers() {
+  // 1. Responder dropped while reader waits.
+  {
+    let (client, server) = link(13_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"POST /na1 HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+
+    let reader = tokio::spawn(async move {
+      let err = req.into_body().collect(256).await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Closed);
+    });
+    tokio::task::yield_now().await;
+    drop(resp);
+
+    let loop_task = tokio::spawn(async move {
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 500);
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+    reader.await.unwrap();
+    loop_task.await.unwrap();
+  }
+
+  // 2. Responder dropped while reader has taken part of a piece (bytes still `lent`).
+  {
+    let (client, server) = link(13_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"POST /na2 HTTP/1.1\r\nHost: h\r\nContent-Length: 20\r\n\r\n01234567890123456789")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let mut body = req.into_body();
+
+    // Read 4 bytes of the 20-byte piece, leaving 16 bytes `lent`.
+    let mut partial = [0u8; 4];
+    assert_eq!(body.read(&mut partial).await.unwrap(), 4);
+    assert_eq!(&partial, b"0123");
+
+    drop(resp);
+
+    // Loop runs staged close (which empties the window via `poll_discard`).
+    let loop_task = tokio::spawn(async move {
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 500);
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+    loop_task.await.unwrap();
+
+    // Reader must see `Closed`, never bytes from an emptied window.
+    let err = body.read(&mut partial).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Closed);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_body_where_none_belongs() {
+  let (client, server) = link(14_001, Plan::new());
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let server_task = tokio::spawn(async move {
+    let mut step = 0usize;
+    while let Some(ex) = conn.next_request().await.unwrap() {
+      let (_req, resp) = ex.into_parts();
+      if step == 9 {
+        resp
+          .respond(Response::new(StatusCode::OK).with_body("after"))
+          .await
+          .unwrap();
+        break;
+      }
+      let status = match step / 3 {
+        0 => StatusCode::OK,           // HEAD
+        1 => StatusCode::NO_CONTENT,   // 204
+        _ => StatusCode::NOT_MODIFIED, // 304
+      };
+      match step % 3 {
+        // Known body (must not go out on wire)
+        0 => {
+          resp
+            .respond(Response::new(status).with_body("ignored-known"))
+            .await
+            .unwrap();
+        }
+        // Streamed body (source must be dropped without sending)
+        1 => {
+          let src = AlwaysReadySource::new(100, 10, BodyLength::Exact(100), b'x');
+          resp
+            .respond(Response::new(status).with_body(Body::from_source(Box::new(src))))
+            .await
+            .unwrap();
+        }
+        // BodyWriter (pieces must be thrown away)
+        _ => {
+          let mut w = resp
+            .start(
+              Response::new(status).map_body(|_| ()),
+              BodyLength::Exact(100),
+            )
+            .await
+            .unwrap();
+          w.send(b"ignored-piece-1".to_vec()).await.unwrap();
+          w.send(b"ignored-piece-2".to_vec()).await.unwrap();
+          w.finish(None).await.unwrap();
+        }
+      }
+      step += 1;
+    }
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  // 3 HEADs, 3 204s, 3 304s, then 1 final GET to prove framing stayed clean.
+  for _ in 0..3 {
+    caller
+      .send(b"HEAD /h HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans = caller.answer(true).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert!(ans.body().is_empty());
+  }
+  for expected in [204u16, 304u16] {
+    for _ in 0..3 {
+      caller
+        .send(b"GET /n HTTP/1.1\r\nHost: h\r\n\r\n")
+        .await
+        .unwrap();
+      let ans = caller.answer(false).await.unwrap();
+      assert_eq!(ans.status(), expected);
+      assert!(ans.body().is_empty());
+    }
+  }
+  caller
+    .send(b"GET /after HTTP/1.1\r\nHost: h\r\n\r\n")
+    .await
+    .unwrap();
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 200);
+  assert_eq!(ans.body(), b"after");
+
+  caller.finish().await.unwrap();
+  assert_eq!(caller.end().await, Ending::Fin);
+  server_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lengths_are_kept() {
+  // Way 1: BodyWriter overflow is `InvalidMessage` and not queued; exact rest succeeds.
+  {
+    let (client, server) = link(15_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(5),
+      )
+      .await
+      .unwrap();
+    w.send(b"hi".to_vec()).await.unwrap();
+    let err = w.send(b"1234".to_vec()).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    // Still usable because the over-long piece was not queued.
+    w.send(b"123".to_vec()).await.unwrap();
+    w.finish(None).await.unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.body(), b"hi123");
+  }
+
+  // Way 1b: BodyWriter underflow cuts the answer with a reset.
+  {
+    let (client, server) = link(15_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /2 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(10),
+      )
+      .await
+      .unwrap();
+    w.send(b"short".to_vec()).await.unwrap();
+    let err = w.finish(None).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert!(caller.answer(false).await.is_none());
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // Way 2: Streamed `respond` overflow and underflow.
+  for (seed, actual, declared) in [(15_003, 12usize, 8u64), (15_004, 4, 8), (15_005, 3, 0)] {
+    let (client, server) = link(seed, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /s HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let src = AlwaysReadySource::new(actual, 4, BodyLength::Exact(declared), b'z');
+    let err = resp
+      .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+      .await
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert!(caller.answer(false).await.is_none());
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // Way 3: BodyWriter with Exact(0) refuses non-empty send and succeeds on empty finish.
+  {
+    let (client, server) = link(15_006, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /z HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(0),
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      w.send(b"x".to_vec()).await.unwrap_err().kind(),
+      ErrorKind::InvalidMessage
+    );
+    w.finish(None).await.unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert!(ans.body().is_empty());
+  }
+
+  // Rule 6 check: failing BodySource cuts response with BodySource and Reset.
+  {
+    let (client, server) = link(15_007, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /fail-src HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let mut src = AlwaysReadySource::new(100, 10, BodyLength::Unknown, b'x');
+    src.fail_after = Some(20);
+    let err = resp
+      .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+      .await
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BodySource);
+    assert_eq!(
+      conn.next_request().await.unwrap_err().kind(),
+      ErrorKind::BodySource
+    );
+    assert!(caller.answer(false).await.is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_at_every_step() {
+  // 1. Mid-head shutdown: request finishes, answer says `connection: close`, then ends.
+  {
+    let (client, server) = link(16_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller.send(b"GET /half-head ").await.unwrap();
+    {
+      let fut = pin!(conn.next_request());
+      assert!(poll_n_times(fut, 1).await.is_err());
+    }
+    conn.shutdown();
+    caller
+      .send(b"HTTP/1.1\r\nHost: h\r\n\r\nGET /never HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+
+    let ex = conn
+      .next_request()
+      .await
+      .unwrap()
+      .expect("in-progress head completes");
+    assert_eq!(ex.request().head().path(), "/half-head");
+    let (_r, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("answered"))
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"answered");
+    assert!(
+      String::from_utf8_lossy(ans.head())
+        .to_ascii_lowercase()
+        .contains("connection: close")
+    );
+    caller.finish().await.unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+
+  // 2. Shutdown while exchange is out: answered whole, then connection closes.
+  {
+    let (client, server) = link(16_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /out HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    conn.shutdown();
+    let (_r, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("whole"))
+      .await
+      .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"whole");
+    assert!(
+      String::from_utf8_lossy(ans.head())
+        .to_ascii_lowercase()
+        .contains("connection: close")
+    );
+    assert_eq!(caller.end().await, Ending::Fin);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_goes_out_is_what_was_given() {
+  // 1. Odd order, repeated, empty, obs-text (>0x7F), exactly one date, 1000-byte body in 1 write.
+  {
+    let (client, server) = link(17_001, Plan::new());
+    let server_trace = server.trace();
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /exact HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+
+    let answer = Response::new(StatusCode::OK)
+      .with_field("x-z", "last-first")
+      .unwrap()
+      .with_field("x-rep", "one")
+      .unwrap()
+      .with_field("x-empty", "")
+      .unwrap()
+      .with_field("x-rep", "two")
+      .unwrap()
+      .with_field("x-obs", b"hi-\x80-\xff")
+      .unwrap()
+      .with_body(vec![b'm'; 1000]);
+    resp.respond(answer).await.unwrap();
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body().len(), 1000);
+    let head = ans.head();
+    let date_count = head
+      .windows(6)
+      .filter(|w| w.eq_ignore_ascii_case(b"\r\ndate"))
+      .count();
+    assert_eq!(date_count, 1, "expected exactly one date header");
+
+    // Verify exact order and byte-for-byte field preservation.
+    let expected_subseq: &[&[u8]] = &[
+      b"x-z: last-first\r\n",
+      b"x-rep: one\r\n",
+      b"x-empty: \r\n",
+      b"x-rep: two\r\n",
+      b"x-obs: hi-\x80-\xff\r\n",
+    ];
+    let mut cursor = 0usize;
+    for needle in expected_subseq {
+      let rel = head[cursor..]
+        .windows(needle.len())
+        .position(|w| w == *needle)
+        .unwrap_or_else(|| {
+          panic!(
+            "missing {:?} in {:?}",
+            needle,
+            String::from_utf8_lossy(head)
+          )
+        });
+      cursor += rel + needle.len();
+    }
+
+    assert_eq!(
+      server_trace.writes().len(),
+      1,
+      "1000-byte answer must leave in one write, got {:?}",
+      server_trace.writes()
+    );
+  }
+
+  // 2. Caller-provided `date` is preserved without adding a second `date`.
+  {
+    let (client, server) = link(17_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /date HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_r, resp) = ex.into_parts();
+    let answer = Response::new(StatusCode::OK)
+      .with_field("date", "Sun, 06 Nov 1994 08:49:37 GMT")
+      .unwrap();
+    resp.respond(answer).await.unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    let head = ans.head();
+    let date_count = head
+      .windows(6)
+      .filter(|w| w.eq_ignore_ascii_case(b"\r\ndate"))
+      .count();
+    assert_eq!(date_count, 1);
+    assert!(
+      head
+        .windows(b"date: Sun, 06 Nov 1994 08:49:37 GMT".len())
+        .any(|w| w == b"date: Sun, 06 Nov 1994 08:49:37 GMT")
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_came_in_is_what_is_seen() {
+  // Rows 1 through 6: valid requests without TLS.
+  let rows = [
+    (
+      "origin form",
+      "GET /a%2Fb//c?x=1&x=2 HTTP/1.1",
+      Some("h:8080"),
+      "h:8080",
+      "/a%2Fb//c?x=1&x=2",
+      Version::Http11,
+    ),
+    (
+      "absolute overrides host",
+      "GET http://e.org:81/p?q HTTP/1.1",
+      Some("other"),
+      "e.org:81",
+      "/p?q",
+      Version::Http11,
+    ),
+    (
+      "absolute https empty path",
+      "GET https://e.org HTTP/1.1",
+      Some("e.org"),
+      "e.org",
+      "/",
+      Version::Http11,
+    ),
+    (
+      "absolute bare query",
+      "GET http://e.org?q HTTP/1.1",
+      Some("e.org"),
+      "e.org",
+      "/?q",
+      Version::Http11,
+    ),
+    (
+      "options asterisk",
+      "OPTIONS * HTTP/1.1",
+      Some("h"),
+      "h",
+      "*",
+      Version::Http11,
+    ),
+    (
+      "http10 without host",
+      "GET / HTTP/1.0",
+      None,
+      "",
+      "/",
+      Version::Http10,
+    ),
+  ];
+
+  for (idx, (label, req_line, host, exp_auth, exp_pq, exp_ver)) in rows.into_iter().enumerate() {
+    let (client, server) = link(18_000 + idx as u64, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let wire = match host {
+      Some(h) => format!("{req_line}\r\nHost: {h}\r\n\r\n"),
+      None => format!("{req_line}\r\n\r\n"),
+    };
+    caller.send(wire.as_bytes()).await.unwrap();
+
+    let mut ex = conn.next_request().await.expect(label).expect(label);
+    assert!(ex.info().tls().is_none());
+    let head = ex.request_mut().head();
+    assert_eq!(head.scheme(), Scheme::Http, "{label}");
+    assert_eq!(head.authority(), exp_auth, "{label}");
+    assert_eq!(head.path_and_query(), exp_pq, "{label}");
+    assert_eq!(head.version(), exp_ver, "{label}");
+
+    let (_r, resp) = ex.into_parts();
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200, "{label}");
+  }
+
+  // Row 7: 24-letter method -> 501, connection: close, Err(Protocol), None.
+  {
+    let (client, server) = link(18_099, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"ABCDEFGHIJKLMNOPQRSTUVWX / HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+
+    let client_task = tokio::spawn(async move {
+      let ans = caller.answer(false).await.expect("501 refusal");
+      assert_eq!(ans.status(), 501);
+      assert!(
+        String::from_utf8_lossy(ans.head())
+          .to_ascii_lowercase()
+          .contains("connection: close")
+      );
+      let _ = caller.finish().await;
+      assert_eq!(caller.end().await, Ending::Fin);
+    });
+
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn an_abort_is_seen_at_once() {
+  server_common::run_an_abort_is_seen_at_once::<TokioNet>().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_switches_or_gives_back() {
+  // 1. Early bytes preserved behind 101 + connection: upgrade added automatically.
+  {
+    let (client, server) = link(19_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\nEARLY")
+      .await
+      .unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex.request().head().protocol(), Some("demo/1"));
+    let (_req, resp) = ex.into_parts();
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let mut upgraded = resp.upgrade(up_resp).await.expect("upgrade ok");
+
+    // Loop sees None after handover.
+    assert!(conn.next_request().await.unwrap().is_none());
+
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 101);
+    assert!(
+      String::from_utf8_lossy(ans.head())
+        .to_ascii_lowercase()
+        .contains("connection: upgrade")
+    );
+
+    let mut early = [0u8; 5];
+    upgraded.read_exact(&mut early).await.unwrap();
+    assert_eq!(&early, b"EARLY");
+    upgraded.write_all(b"HELLO").await.unwrap();
+    upgraded.flush().await.unwrap();
+
+    let (mut client_end, mut buf) = caller.into_parts();
+    while buf.len() < 5 {
+      let mut tmp = [0u8; 16];
+      let n = client_end.read(&mut tmp).await.unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[..5], b"HELLO");
+  }
+
+  // 2. No offer -> gives responder back, request can still be answered 200.
+  {
+    let (client, server) = link(19_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /plain HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex.request().head().protocol(), None);
+    let (_req, resp) = ex.into_parts();
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let err = resp.upgrade(up_resp).await.unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+    let resp = err
+      .into_responder()
+      .expect("responder returned on no-offer");
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("still-http"))
+      .await
+      .unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"still-http");
+  }
+
+  // 3. Unread body -> gives responder back; reading body then lets upgrade succeed.
+  {
+    let (client, server) = link(19_003, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"POST /up HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\nContent-Length: 3\r\n\r\nabc")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let err = resp.upgrade(up_resp).await.unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+    let resp = err
+      .into_responder()
+      .expect("responder returned on unread body");
+
+    assert_eq!(req.into_body().collect(64).await.unwrap(), b"abc");
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let _upgraded = resp
+      .upgrade(up_resp)
+      .await
+      .expect("upgrade succeeds after body");
+    assert_eq!(caller.answer(false).await.unwrap().status(), 101);
+  }
+
+  // 4. `inform(103)` before upgrade + `Connection: close` refusing upgrade while returning responder.
+  {
+    let (client, server) = link(19_004, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /close-up HTTP/1.1\r\nHost: h\r\nConnection: close, Upgrade\r\nUpgrade: demo/1\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, mut resp) = ex.into_parts();
+    let mut f = Fields::new();
+    f.append("link", "</x>; rel=preload").unwrap();
+    resp.inform(StatusCode::EARLY_HINTS, &f).await.unwrap();
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let err = resp.upgrade(up_resp).await.unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+    let resp = err.into_responder().expect("responder returned");
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 103);
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+  }
+
+  // 5. A 100 that is owed (`Expect: 100-continue` + `Upgrade`): sends 100 then 101.
+  {
+    let (client, server) = link(19_005, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(
+        b"POST /up100 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n",
+      )
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let up_resp = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let _upgraded = resp.upgrade(up_resp).await.expect("100 + 101 upgrade");
+    let a100 = caller.answer(false).await.unwrap();
+    assert_eq!(a100.status(), 100);
+    let a101 = caller.answer(false).await.unwrap();
+    assert_eq!(a101.status(), 101);
+  }
+
+  // 6. Status 200 passed to `upgrade`: `InvalidMessage`, gives responder back.
+  {
+    let (client, server) = link(19_006, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"GET /200 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let bad = Response::new(StatusCode::OK)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let err = resp.upgrade(bad).await.unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+    let resp = err.into_responder().expect("responder returned on 200");
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("recovered"))
+      .await
+      .unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"recovered");
+  }
+
+  // 7. Upgrade future dropped BEFORE 101 queued -> 500 + close;
+  //    dropped AFTER 101 queued (while pending on tiny buffer) -> socket closes.
+  {
+    let (client, server) = link(19_007, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(
+        b"GET /drop-before HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
+      )
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let fut = resp.upgrade(up);
+    drop(fut);
+    let loop_task = tokio::spawn(async move {
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+    assert_eq!(caller.answer(false).await.unwrap().status(), 500);
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+    loop_task.await.unwrap();
+  }
+  {
+    let (client, server) = link(19_008, Plan::new().with_buffer(8));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let client_task = tokio::spawn(async move {
+      caller
+        .send(
+          b"GET /drop-after HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+      assert!(caller.answer(false).await.is_none());
+    });
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    {
+      let fut = pin!(resp.upgrade(up));
+      assert!(poll_n_times(fut, 1).await.is_err());
+    }
+    // Dropped after 101 was queued -> socket closes immediately with incomplete 101.
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+  }
+
+  // 8. Socket fails while 101 waits -> no responder comes back (`into_responder().is_none()`).
+  {
+    let (client, server) = link(
+      19_009,
+      Plan::new().with_buffer(8).with_reset(Side::Right, 10),
+    );
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let client_task = tokio::spawn(async move {
+      caller
+        .send(
+          b"GET /fail-101 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+      assert!(caller.answer(false).await.is_none());
+    });
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let err = resp.upgrade(up).await.unwrap_err();
+    assert!(
+      err.into_responder().is_none(),
+      "no responder may come back once 101 failed mid-write"
+    );
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drive_with_finishes_what_was_left() {
+  let (client, server) = link(20_001, Plan::new().with_buffer(4096));
+  let mut caller = Caller::new(client);
+  let options =
+    ServerOptions::new().with_timeouts(Timeouts::server().with_idle(Some(Duration::from_secs(2))));
+  let mut conn = boxed_server(server, &options);
+  let t0 = TokioInstant::now();
+
+  let client_task = tokio::spawn(async move {
+    let mut req1 = b"POST /dw1 HTTP/1.1\r\nHost: h\r\nContent-Length: 10000\r\n\r\n".to_vec();
+    req1.extend(std::iter::repeat_n(b'd', 10_000));
+    caller.send(&req1).await.unwrap();
+
+    let ans1 = caller
+      .answer(false)
+      .await
+      .expect("answer 1 during drive_with");
+    let got_ans1_at = TokioInstant::now() - t0;
+    assert_eq!(ans1.status(), 200);
+    assert_eq!(ans1.body().len(), 32_768);
+    // Finished immediately without waiting for the 10-second work!
+    assert!(
+      got_ans1_at < Duration::from_secs(1),
+      "answer 1 must not wait for 10s handler work (took {got_ans1_at:?})"
+    );
+
+    // Send request 2 AFTER the 2-second idle timeout has passed while the
+    // handler is still working inside `drive_with`.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    caller
+      .send(b"GET /dw2 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans2 = caller.answer(false).await.expect("answer 2 after 10s work");
+    assert_eq!(ans2.status(), 200);
+    assert_eq!(ans2.body(), b"after-idle");
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+  });
+
+  let ex1 = conn.next_request().await.unwrap().unwrap();
+  let (req1, resp1) = ex1.into_parts();
+
+  conn
+    .drive_with(async move {
+      {
+        let fut = pin!(resp1.respond(Response::new(StatusCode::OK).with_body(vec![b'x'; 32_768])));
+        let _ = poll_n_times(fut, 1).await;
+      }
+      drop(req1);
+      // Work for 10 seconds (> 2s idle timeout!).
+      tokio::time::sleep(Duration::from_secs(10)).await;
+    })
+    .await;
+
+  // Request 2 arrived during `drive_with` and must be returned even though 10s > 2s idle!
+  let ex2 = conn
+    .next_request()
+    .await
+    .expect("next_request must read waiting request before checking idle")
+    .expect("request 2");
+  assert_eq!(ex2.request().head().path(), "/dw2");
+  let (_r2, resp2) = ex2.into_parts();
+  resp2
+    .respond(Response::new(StatusCode::OK).with_body("after-idle"))
+    .await
+    .unwrap();
+  assert!(conn.next_request().await.unwrap().is_none());
+  client_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_is_polled_in_vain() {
+  // 1. A GET in one task: `next_request` twice (Pending + Ready), `respond` once.
+  {
+    let (client, server) = link(21_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let next_polls = Arc::new(AtomicUsize::new(0));
+    let respond_polls = Arc::new(AtomicUsize::new(0));
+    let np = Arc::clone(&next_polls);
+    let rp = Arc::clone(&respond_polls);
+
+    let server_task = tokio::spawn(async move {
+      let next_fut = pin!(conn.next_request());
+      let ex = PollCounter {
+        inner: next_fut,
+        polls: np,
+      }
+      .await
+      .unwrap()
+      .unwrap();
+      let (_req, resp) = ex.into_parts();
+      let resp_fut = pin!(resp.respond(Response::new(StatusCode::OK).with_body("ok")));
+      PollCounter {
+        inner: resp_fut,
+        polls: rp,
+      }
+      .await
+      .unwrap();
+    });
+
+    // Let `next_request` poll once and park.
+    tokio::task::yield_now().await;
+    caller
+      .send(b"GET /once HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    server_task.await.unwrap();
+
+    assert_eq!(
+      next_polls.load(Ordering::SeqCst),
+      2,
+      "next_request polled twice"
+    );
+    assert_eq!(
+      respond_polls.load(Ordering::SeqCst),
+      1,
+      "respond polled once"
+    );
+  }
+
+  // 2. An echo on two tasks: the writer is not polled for the reader's pieces.
+  {
+    let (client, server) = link(21_002, Plan::new().with_buffer(128));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller
+      .send(b"POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 400\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+
+    // Writer starts response and fills above high-water mark (tiny high-water = 128) so
+    // it parks in `BodyWriter::send` while the reader reads 10 separate pieces.
+    let writer_polls = Arc::new(AtomicUsize::new(0));
+    let wp = Arc::clone(&writer_polls);
+    let writer_task = tokio::spawn(async move {
+      let mut w = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Unknown,
+        )
+        .await
+        .unwrap();
+      // Fill above the 64 KiB high-water mark so the next `send` parks in `fan.writer`.
+      w.send(Bytes::from(vec![b'w'; 65 * 1024])).await.unwrap();
+      {
+        let send_fut = pin!(w.send(b"tail".to_vec()));
+        PollCounter {
+          inner: send_fut,
+          polls: wp,
+        }
+        .await
+        .unwrap();
+      }
+      w.finish(None).await.unwrap();
+    });
+
+    let reader_task = tokio::spawn(async move {
+      let mut body = req.into_body();
+      let mut total = 0usize;
+      while let Some(piece) = body.data().await {
+        total += piece.unwrap().len();
+      }
+      assert_eq!(total, 400);
+    });
+
+    // Let writer park in `send("tail")`.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    let polls_before_reads = writer_polls.load(Ordering::SeqCst);
+
+    // Send 10 separate body pieces for the reader to read while writer stays parked.
+    for _ in 0..10 {
+      caller.send(&[b'r'; 40]).await.unwrap();
+      tokio::task::yield_now().await;
+      tokio::task::yield_now().await;
+    }
+
+    let polls_after_reads = writer_polls.load(Ordering::SeqCst);
+    assert_eq!(
+      polls_after_reads, polls_before_reads,
+      "writer must not be polled for the reader's pieces"
+    );
+
+    // Now let caller read the response so writer finishes cleanly.
+    let ans = caller.answer(false).await.unwrap();
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body().len(), 65 * 1024 + 4);
+    reader_task.await.unwrap();
+    writer_task.await.unwrap();
+    caller.finish().await.unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_without_a_runtime() {
+  // 1. Drop body, responder, and connection on a plain thread.
+  {
+    let (client, server) = link(22_001, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"POST /d1 HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nhello")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+
+    thread::spawn(move || {
+      drop(req);
+      drop(resp);
+      drop(conn);
+    })
+    .join()
+    .expect("dropping body, responder, and connection on a plain thread must not panic");
+  }
+
+  // 2. Drop body, body writer, and connection on a plain thread.
+  {
+    let (client, server) = link(22_002, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    caller
+      .send(b"POST /d2 HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nhello")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let writer = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(200),
+      )
+      .await
+      .unwrap();
+
+    thread::spawn(move || {
+      drop(req);
+      drop(writer);
+      drop(conn);
+    })
+    .join()
+    .expect("dropping body, writer, and connection on a plain thread must not panic");
+  }
+}
+
+#[tokio::test]
+async fn against_hyper() {
+  server_common::run_against_hyper::<TokioNet>().await;
+}

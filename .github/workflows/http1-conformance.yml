@@ -2,7 +2,10 @@ name: HTTP/1.1 Conformance (h1spec + wire probe)
 
 # Runs the pinned `uNetworking/h1spec` cases and a TCP probe for request
 # smuggling, pipelining and protocol errors against
-# `h1-proto/examples/h1-conformance-server.rs`.
+# `h1-proto/examples/h1-conformance-server.rs`,
+# `fulmar-h1/examples/h1-driver-server.rs`, and
+# `fulmar-http/examples/http-serve.rs`, plus nginx, HAProxy, keep-alive
+# client checks, and h2load/TLS checks for `http-serve`.
 on:
   push:
     branches:
@@ -11,6 +14,11 @@ on:
       - 'h1-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
+      - 'fulmar-h1/**'
+      - 'fulmar-http/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
+      - 'ci/h1_clients.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/http1-conformance.yml'
@@ -20,6 +28,11 @@ on:
       - 'h1-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
+      - 'fulmar-h1/**'
+      - 'fulmar-http/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
+      - 'ci/h1_clients.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/http1-conformance.yml'
@@ -42,6 +55,13 @@ env:
 
 jobs:
   http1-conformance:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { server: h1-conformance-server, package: h1-proto, features: "std,memspan" }
+          - { server: h1-driver-server, package: fulmar-h1, features: "tokio" }
+          - { server: http-serve, package: fulmar-http, features: "tokio,tls-ring" }
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -54,8 +74,8 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Build h1-conformance-server (release)
-        run: cargo build -p h1-proto --release --features std,memspan --example h1-conformance-server
+      - name: Build ${{ matrix.server }} (release)
+        run: cargo build -p ${{ matrix.package }} --release --features ${{ matrix.features }} --example ${{ matrix.server }}
 
       - name: Checkout pinned uNetworking/h1spec
         run: |
@@ -66,16 +86,16 @@ jobs:
           git -C h1spec-src checkout --detach FETCH_HEAD
           echo "${H1SPEC_SHA256}  h1spec-src/http_test.ts" | sha256sum -c -
 
-      - name: Start h1-conformance-server
+      - name: Start ${{ matrix.server }}
         run: |
           set -euo pipefail
-          ./target/release/examples/h1-conformance-server 8080 &
+          ./target/release/examples/${{ matrix.server }} 8080 &
           pid=$!
           echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
           ready=0
           for _ in $(seq 1 40); do
             if ! kill -0 "$pid" 2>/dev/null; then
-              echo "::error::h1-conformance-server exited prematurely during startup"
+              echo "::error::${{ matrix.server }} exited prematurely during startup"
               exit 1
             fi
             if (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; then
@@ -86,7 +106,7 @@ jobs:
             sleep 0.25
           done
           if [ "$ready" -ne 1 ]; then
-            echo "::error::h1-conformance-server did not open 127.0.0.1:8080 within 10s"
+            echo "::error::${{ matrix.server }} did not open 127.0.0.1:8080 within 10s"
             kill "$pid" 2>/dev/null || true
             exit 1
           fi
@@ -109,6 +129,40 @@ jobs:
       - name: Run the TCP wire probe
         run: python3 .github/workflows/h1_wire_probe.py 127.0.0.1 8080
 
-      - name: Stop h1-conformance-server
+      - name: Run nginx, HAProxy, and keep-alive clients
+        if: matrix.server != 'h1-conformance-server'
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx haproxy
+          mkdir -p interop
+          printf 'user root; pid /tmp/nginx.pid; events {} http { access_log off; upstream h1 { server 127.0.0.1:8080; keepalive 4; } server { listen 8081; client_max_body_size 2m; location / { proxy_pass http://h1; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_request_buffering off; } } }' > interop/nginx.conf
+          printf 'defaults\n  mode http\n  timeout connect 5s\n  timeout client 30s\n  timeout server 30s\nfrontend f\n  bind 127.0.0.1:8082\n  default_backend b\nbackend b\n  http-reuse always\n  server s 127.0.0.1:8080\n' > interop/haproxy.cfg
+          sudo nginx -c "$PWD/interop/nginx.conf"
+          haproxy -D -f interop/haproxy.cfg
+          for port in 8080 8081 8082; do bash ci/h1_clients.sh "$port"; done
+
+      - name: Run h2load and TLS keep-alive against http-serve
+        if: matrix.server == 'http-serve'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends nghttp2-client
+          mkdir -p tls && cd tls
+          new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
+          new -x509 -days 2 -subj /CN=interop-ca -keyout ca.key -out ca.pem
+          new -subj /CN=localhost -keyout key.pem -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' > leaf.ext
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out cert.pem 2>/dev/null
+          cd ..
+          h2load --h1 -n 10000 -c 16 http://127.0.0.1:8080/ | tee h2load.log
+          grep -q '10000 succeeded, 0 failed, 0 errored, 0 timeout' h2load.log
+          ./target/release/examples/http-serve 8443 tls/cert.pem tls/key.pem > serve.log & pid=$!
+          timeout 60 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null; do sleep 0.25; done'
+          for version in 1.2 1.3; do
+            curl -sS --fail --cacert tls/ca.pem "--tlsv$version" --tls-max "$version" -d hello -w ' %{num_connects} %{http_code}\n' "https://localhost:8443/[1-100]" | sort | uniq -c | awk '{$1=$1; print}' > curl.log
+            printf '99 hello 0 200\n1 hello 1 200\n' | cmp - curl.log
+          done
+          kill -INT "$pid"; wait "$pid"; grep -qx 0 serve.log
+
+      - name: Stop ${{ matrix.server }}
         if: always()
         run: kill "$SERVER_PID" 2>/dev/null || true
