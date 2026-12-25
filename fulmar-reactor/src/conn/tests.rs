@@ -994,13 +994,326 @@ async fn symmetric_large_sends_do_not_deadlock() {
 #[tokio::test]
 async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
   use agnostic_net::{Net, TcpListener as _, TcpStream as _};
-  type N = agnostic_net::tokio::Net;
+  use std::{io, net::SocketAddr, sync::Mutex};
+
+  type TokioNet = agnostic_net::tokio::Net;
+  type TokioTcp = <TokioNet as Net>::TcpStream;
+  type TokioListener = <TokioNet as Net>::TcpListener;
+
+  static OBSERVED_NODELAY: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+  struct SpyTcpStream(TokioTcp);
+
+  struct SpyReuniteError(<TokioTcp as agnostic_net::TcpStream>::ReuniteError);
+
+  impl std::fmt::Debug for SpyReuniteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      std::fmt::Debug::fmt(&self.0, f)
+    }
+  }
+
+  impl std::fmt::Display for SpyReuniteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      std::fmt::Display::fmt(&self.0, f)
+    }
+  }
+
+  impl std::error::Error for SpyReuniteError {}
+
+  impl agnostic_net::ReuniteError<SpyTcpStream> for SpyReuniteError {
+    fn into_components(
+      self,
+    ) -> (
+      <TokioTcp as agnostic_net::TcpStream>::OwnedReadHalf,
+      <TokioTcp as agnostic_net::TcpStream>::OwnedWriteHalf,
+    ) {
+      agnostic_net::ReuniteError::into_components(self.0)
+    }
+  }
+
+  impl TryFrom<std::net::TcpStream> for SpyTcpStream {
+    type Error = io::Error;
+
+    fn try_from(stream: std::net::TcpStream) -> io::Result<Self> {
+      TokioTcp::try_from(stream).map(Self)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsFd for SpyTcpStream {
+    fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+      agnostic_net::os::AsFd::as_fd(&self.0)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsRawFd for SpyTcpStream {
+    fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+      agnostic_net::os::AsRawFd::as_raw_fd(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsSocket for SpyTcpStream {
+    fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+      agnostic_net::os::AsSocket::as_socket(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsRawSocket for SpyTcpStream {
+    fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+      agnostic_net::os::AsRawSocket::as_raw_socket(&self.0)
+    }
+  }
+
+  impl futures_util::AsyncRead for SpyTcpStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncRead::poll_read(Pin::new(&mut self.0), cx, buf)
+    }
+  }
+
+  impl futures_util::AsyncWrite for SpyTcpStream {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_write_vectored(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      futures_util::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      futures_util::AsyncWrite::poll_close(Pin::new(&mut self.0), cx)
+    }
+  }
+
+  impl tokio::io::AsyncRead for SpyTcpStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+      tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, buf)
+    }
+  }
+
+  impl tokio::io::AsyncWrite for SpyTcpStream {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_write_vectored(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+      tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+      tokio::io::AsyncWrite::is_write_vectored(&self.0)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+    }
+  }
+
+  impl agnostic_net::TcpStream for SpyTcpStream {
+    type Runtime = TokioRuntime;
+    type OwnedReadHalf = <TokioTcp as agnostic_net::TcpStream>::OwnedReadHalf;
+    type OwnedWriteHalf = <TokioTcp as agnostic_net::TcpStream>::OwnedWriteHalf;
+    type ReuniteError = SpyReuniteError;
+
+    async fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
+      TokioTcp::connect(addr).await.map(Self)
+    }
+
+    async fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Self> {
+      TokioTcp::connect_timeout(addr, timeout).await.map(Self)
+    }
+
+    async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.peek(buf).await
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+      self.0.peer_addr()
+    }
+
+    fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+      self.0.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> io::Result<u32> {
+      self.0.ttl()
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+      self.0.set_nodelay(nodelay)?;
+      let actual = self.0.nodelay()?;
+      OBSERVED_NODELAY.lock().unwrap().push(actual);
+      Ok(())
+    }
+
+    fn nodelay(&self) -> io::Result<bool> {
+      self.0.nodelay()
+    }
+
+    fn is_write_vectored(&self) -> bool {
+      agnostic_net::TcpStream::is_write_vectored(&self.0)
+    }
+
+    fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
+      self.0.into_split()
+    }
+
+    fn reunite(
+      read: Self::OwnedReadHalf,
+      write: Self::OwnedWriteHalf,
+    ) -> Result<Self, Self::ReuniteError> {
+      TokioTcp::reunite(read, write)
+        .map(Self)
+        .map_err(SpyReuniteError)
+    }
+  }
+
+  struct EmptyIncoming;
+
+  impl Stream for EmptyIncoming {
+    type Item = io::Result<SpyTcpStream>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      Poll::Ready(None)
+    }
+  }
+
+  struct SpyTcpListener(TokioListener);
+
+  impl TryFrom<std::net::TcpListener> for SpyTcpListener {
+    type Error = io::Error;
+
+    fn try_from(listener: std::net::TcpListener) -> io::Result<Self> {
+      TokioListener::try_from(listener).map(Self)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsFd for SpyTcpListener {
+    fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+      agnostic_net::os::AsFd::as_fd(&self.0)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsRawFd for SpyTcpListener {
+    fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+      agnostic_net::os::AsRawFd::as_raw_fd(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsSocket for SpyTcpListener {
+    fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+      agnostic_net::os::AsSocket::as_socket(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsRawSocket for SpyTcpListener {
+    fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+      agnostic_net::os::AsRawSocket::as_raw_socket(&self.0)
+    }
+  }
+
+  impl agnostic_net::TcpListener for SpyTcpListener {
+    type Runtime = TokioRuntime;
+    type Stream = SpyTcpStream;
+    type Incoming<'a> = EmptyIncoming;
+
+    async fn bind<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
+      TokioListener::bind(addr).await.map(Self)
+    }
+
+    async fn accept(&self) -> io::Result<(Self::Stream, SocketAddr)> {
+      self
+        .0
+        .accept()
+        .await
+        .map(|(tcp, addr)| (SpyTcpStream(tcp), addr))
+    }
+
+    fn incoming(&self) -> Self::Incoming<'_> {
+      EmptyIncoming
+    }
+
+    fn into_incoming(self) -> impl Stream<Item = io::Result<Self::Stream>> + Send {
+      EmptyIncoming
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+      self.0.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> io::Result<u32> {
+      self.0.ttl()
+    }
+  }
+
+  struct SpyNet;
+
+  impl Net for SpyNet {
+    type Runtime = TokioRuntime;
+    type TcpListener = SpyTcpListener;
+    type TcpStream = SpyTcpStream;
+    type UdpSocket = <TokioNet as Net>::UdpSocket;
+  }
 
   for (options, expected) in [
     (ClientOptions::new(), true),
-    (ClientOptions::new().with_nodelay(false), false),
+    (
+      ClientOptions::new().with_dial(
+        crate::DialOptions::new().with_tcp(crate::net::TcpOptions::new().with_nodelay(false)),
+      ),
+      false,
+    ),
   ] {
-    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    OBSERVED_NODELAY.lock().unwrap().clear();
+    let listener = <TokioNet as Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
     let server = async {
       let (tcp, _peer) = listener.accept().await.unwrap();
@@ -1008,14 +1321,10 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
         .await
         .unwrap()
     };
-    let (client, _server) = futures_util::join!(crate::connect::<N>(&url, options), server);
-    let (client, _response) = client.unwrap();
-    let nodelay = match &client.inner.stream {
-      crate::MaybeTls::Plain(tcp) => tcp.nodelay().unwrap(),
-      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-      crate::MaybeTls::Tls(_) => unreachable!("a ws:// URL dials plain TCP"),
-    };
-    assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
+    let (client, _server) = futures_util::join!(crate::connect::<SpyNet>(&url, options), server);
+    let (_client, _response) = client.unwrap();
+    let observed = OBSERVED_NODELAY.lock().unwrap().clone();
+    assert_eq!(observed, vec![expected], "TCP_NODELAY on the dialed socket");
   }
 }
 

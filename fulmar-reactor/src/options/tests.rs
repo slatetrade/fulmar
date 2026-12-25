@@ -16,19 +16,15 @@ const INPUT: &[u8] = b"Sec-WebSocket-Protocol: OFFER-MARKER\r\n\
   Authorization: Bearer AUTH-MARKER\r\n\
   X-NAME-MARKER: s=COOKIE-MARKER\r\n";
 
-/// What the `deflate` and TLS features add to the end of a client's `Debug`.
-fn client_tail(deflate: bool, tls: bool) -> String {
-  #[allow(unused_mut)]
-  let mut tail = String::new();
+/// What the `deflate` feature adds to the end of a client's `Debug`.
+fn client_tail(deflate: bool) -> String {
   #[cfg(feature = "deflate")]
-  tail.push_str(&format!(", deflate_offered: {deflate}"));
+  return format!(", deflate_offered: {deflate}");
   #[cfg(not(feature = "deflate"))]
-  let _ = deflate;
-  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-  tail.push_str(&format!(", tls: {tls}"));
-  #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
-  let _ = tls;
-  tail
+  {
+    let _ = deflate;
+    String::new()
+  }
 }
 
 /// What the `deflate` feature adds to the end of a server's `Debug`.
@@ -42,10 +38,10 @@ fn accept_tail(deflate: bool) -> String {
   }
 }
 
-// The client options print how many offers and extra headers are set, the
-// timers and the cap, and whether a deflate offer and a TLS connector are set.
-// They print no offer, no header name and no header value: the extras are the
-// caller's `Authorization` and `Cookie`.
+// The client options print how many offers and extra headers are set, the cap,
+// the redacted dial options, and whether a deflate offer is set. They print no
+// offer, no header name and no header value: the extras are the caller's
+// `Authorization` and `Cookie`.
 #[test]
 fn client_options_debug_prints_counts_and_flags_and_no_name_or_header() {
   let options = ClientOptions::new()
@@ -58,20 +54,21 @@ fn client_options_debug_prints_counts_and_flags_and_no_name_or_header() {
     shows(&options.subprotocols, "OFFER-MARKER") && shows(&options.extra_headers, "COOKIE-MARKER"),
     "the control: the options hold them"
   );
+  let dial_dbg = format!("{:?}", DialOptions::new());
   assert_eq!(
     format!("{options:?}"),
     format!(
       "ClientOptions {{ subprotocol_count: 2, extra_header_count: 2, \
-       max_message_size: Some(4096){}, .. }}",
-      client_tail(false, false)
+       max_message_size: Some(4096), dial: {dial_dbg}{}, .. }}",
+      client_tail(false)
     )
   );
   assert_eq!(
     format!("{:?}", ClientOptions::new()),
     format!(
       "ClientOptions {{ subprotocol_count: 0, extra_header_count: 0, \
-       max_message_size: None{}, .. }}",
-      client_tail(false, false)
+       max_message_size: None, dial: {dial_dbg}{}, .. }}",
+      client_tail(false)
     )
   );
 }
@@ -120,22 +117,37 @@ fn the_deflate_flags_read_as_flags() {
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 #[test]
 fn a_tls_connector_reads_as_a_flag() {
-  let connector = crate::tls::default_tls_connector().expect("the default configuration builds");
-  let options = ClientOptions::new().with_tls_connector(connector);
-  assert!(format!("{options:?}").contains("tls: true"), "{options:?}");
+  let tls = fulmar_net::TlsClient::default_roots().expect("the default configuration builds");
+  let options = ClientOptions::new().with_dial(DialOptions::new().with_tls(tls));
+  assert!(options.dial.tls().is_some());
+  assert!(
+    format!("{options:?}").contains("has_tls: true"),
+    "{options:?}"
+  );
 }
 
-// `TCP_NODELAY` is on unless the caller turns it off, through `new` and
-// `Default` alike, and `with_nodelay` keeps whichever choice came last.
+// `TCP_NODELAY` is on unless the caller turns it off through `with_dial`,
+// through `new` and `Default` alike, and `with_dial` keeps whichever choice
+// came last.
 #[test]
 fn nodelay_is_on_by_default_and_with_nodelay_keeps_the_choice() {
-  assert!(ClientOptions::new().nodelay());
-  assert!(ClientOptions::default().nodelay());
-  assert!(!ClientOptions::new().with_nodelay(false).nodelay());
+  use fulmar_net::TcpOptions;
+
+  assert!(ClientOptions::new().dial.tcp().nodelay());
+  assert!(ClientOptions::default().dial.tcp().nodelay());
+  assert!(
+    !ClientOptions::new()
+      .with_dial(DialOptions::new().with_tcp(TcpOptions::new().with_nodelay(false)))
+      .dial
+      .tcp()
+      .nodelay()
+  );
   assert!(
     ClientOptions::new()
-      .with_nodelay(false)
-      .with_nodelay(true)
+      .with_dial(DialOptions::new().with_tcp(TcpOptions::new().with_nodelay(false)))
+      .with_dial(DialOptions::new().with_tcp(TcpOptions::new().with_nodelay(true)))
+      .dial
+      .tcp()
       .nodelay()
   );
 }

@@ -1,70 +1,76 @@
 //! Connection options for [`connect`](crate::connect) and
 //! [`accept`](crate::accept).
 //!
-//! Parity contract: the library imposes no autonomous liveness, write, or close
-//! deadlines — the caller bounds those with `timeout(..)`, a ping loop reading
-//! [`WebSocket::last_received`](crate::WebSocket::last_received) and
-//! [`WebSocket::last_pong`](crate::WebSocket::last_pong) (also exposed on
+//! Parity contract: on an established connection (and during the WebSocket
+//! opening handshake itself), the library imposes no autonomous liveness,
+//! write, or close deadlines — the caller bounds those with `timeout(..)`, a
+//! ping loop reading [`WebSocket::last_received`](crate::WebSocket::last_received)
+//! and [`WebSocket::last_pong`](crate::WebSocket::last_pong) (also exposed on
 //! [`ReadHalf`](crate::ReadHalf) and [`WriteHalf`](crate::WriteHalf)), or OS TCP
-//! keepalive. So these options carry only negotiation + sizing knobs, plus the
-//! `TCP_NODELAY` choice for the socket [`connect`](crate::connect) dials.
+//! keepalive. Dialing in [`connect`](crate::connect) uses [`DialOptions`] from
+//! `fulmar-net`, which applies per-step resolve, connect, and TLS limits by
+//! default.
 
+use fulmar_net::DialOptions;
 use smol_str::SmolStr;
+use websocket_proto::{
+  handshake::{
+    connect::{ConnectAccept, ConnectRequestView},
+    h1,
+  },
+  negotiation::select_subprotocol,
+};
 
 /// Client options for [`connect`](crate::connect) / [`client`](crate::client).
 ///
-/// `Debug` prints counts and flags: how many subprotocols and extra headers are
-/// set, the cap, and whether a deflate offer and a TLS connector are set. It
-/// prints no subprotocol name and no header, because the extra headers are the
-/// caller's `Authorization` and `Cookie`.
+/// `Debug` prints counts, flags, and [`DialOptions`]'s redacted summary: how
+/// many subprotocols and extra headers are set, the cap, the dial options, and
+/// whether a deflate offer is set. It prints no subprotocol name and no header,
+/// because the extra headers are the caller's `Authorization` and `Cookie`.
 #[derive(Clone)]
 pub struct ClientOptions {
   pub(crate) subprotocols: Vec<SmolStr>,
   pub(crate) extra_headers: Vec<(SmolStr, SmolStr)>,
   pub(crate) max_message_size: Option<usize>,
-  pub(crate) nodelay: bool,
+  pub(crate) dial: DialOptions,
   #[cfg(feature = "deflate")]
   pub(crate) deflate: Option<websocket_proto::negotiation::DeflateOffer>,
-  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-  pub(crate) tls: Option<futures_rustls::TlsConnector>,
 }
 
 impl Default for ClientOptions {
-  /// Every knob at its default: `TCP_NODELAY` on, everything else unset.
+  /// Every knob at its default: [`DialOptions::new`], 64 MiB cap, everything
+  /// else unset.
   fn default() -> Self {
     Self {
       subprotocols: Vec::new(),
       extra_headers: Vec::new(),
       max_message_size: None,
-      nodelay: true,
+      dial: DialOptions::new(),
       #[cfg(feature = "deflate")]
       deflate: None,
-      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-      tls: None,
     }
   }
 }
 
 impl core::fmt::Debug for ClientOptions {
-  /// The subprotocol and extra-header counts, the cap, and whether a deflate
-  /// offer and a TLS connector are set; never a name or a header.
+  /// The subprotocol and extra-header counts, the cap, the dial options, and
+  /// whether a deflate offer is set; never a name or a header.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let mut debug = f.debug_struct("ClientOptions");
     debug
       .field("subprotocol_count", &self.subprotocols.len())
       .field("extra_header_count", &self.extra_headers.len())
-      .field("max_message_size", &self.max_message_size);
+      .field("max_message_size", &self.max_message_size)
+      .field("dial", &self.dial);
     #[cfg(feature = "deflate")]
     debug.field("deflate_offered", &self.deflate.is_some());
-    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-    debug.field("tls", &self.tls.is_some());
     debug.finish_non_exhaustive()
   }
 }
 
 impl ClientOptions {
   /// Options with every knob at its default (no subprotocols, no extras,
-  /// 64 MiB cap, `TCP_NODELAY` on).
+  /// 64 MiB cap, [`DialOptions::new`]).
   pub fn new() -> Self {
     Self::default()
   }
@@ -97,29 +103,15 @@ impl ClientOptions {
     self
   }
 
-  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
-  /// dials; on by default.
+  /// How to dial: TCP options, resolver, TLS, and a limit for each step.
+  /// Default: [`DialOptions::new`].
   ///
-  /// On, each write goes to the wire as soon as it is made. Off keeps Nagle's
-  /// algorithm, which holds a small write back while an earlier segment is
-  /// unacknowledged; against a peer's delayed ACK that stalls a small frame
-  /// for tens to hundreds of milliseconds.
-  ///
-  /// Best effort: a socket that refuses the option is reported as a warning
-  /// (under the `tracing` feature) and the connection goes on, because a
-  /// slower socket is not a failed connection. A stream the caller dials and
-  /// hands to [`client`](crate::client) is the caller's to configure; this
-  /// option does not touch it.
+  /// Applies only to [`connect`](crate::connect); a stream the caller dials and
+  /// hands to [`client`](crate::client) is used as given.
   #[must_use]
-  pub fn with_nodelay(mut self, nodelay: bool) -> Self {
-    self.nodelay = nodelay;
+  pub fn with_dial(mut self, options: DialOptions) -> Self {
+    self.dial = options;
     self
-  }
-
-  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
-  /// dials; `true` unless [`with_nodelay`](Self::with_nodelay) turned it off.
-  pub fn nodelay(&self) -> bool {
-    self.nodelay
   }
 
   /// Offer permessage-deflate.
@@ -131,19 +123,30 @@ impl ClientOptions {
     self
   }
 
-  /// TLS connector for `wss://`, in place of the default.
+  /// Subprotocols this client offers, in preference order.
   ///
-  /// The default trusts the webpki (Mozilla) roots over the crypto provider
-  /// [`connect`](crate::connect) describes, and is one configuration shared by
-  /// every default connection in the process. A connector of the caller's own
-  /// is how to trust other roots, use another provider, or keep this
-  /// connection's TLS sessions apart from the others.
-  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
-  #[must_use]
-  pub fn with_tls_connector(mut self, connector: futures_rustls::TlsConnector) -> Self {
-    self.tls = Some(connector);
+  /// For drivers that send the WebSocket opening offer themselves.
+  pub fn subprotocols(&self) -> impl Iterator<Item = &str> {
+    self.subprotocols.iter().map(SmolStr::as_str)
+  }
+
+  /// Extra request headers appended to the opening offer, in order.
+  ///
+  /// For drivers that send the WebSocket opening offer themselves.
+  pub fn extra_headers(&self) -> impl Iterator<Item = (&str, &str)> {
     self
+      .extra_headers
+      .iter()
+      .map(|(name, value)| (name.as_str(), value.as_str()))
+  }
+
+  /// The configured permessage-deflate offer, if any.
+  ///
+  /// For drivers that send the WebSocket opening offer themselves.
+  #[cfg(feature = "deflate")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
+  pub fn deflate(&self) -> Option<websocket_proto::negotiation::DeflateOffer> {
+    self.deflate
   }
 }
 
@@ -177,6 +180,14 @@ impl core::fmt::Debug for AcceptOptions {
     debug.field("deflate_configured", &self.deflate.is_some());
     debug.finish_non_exhaustive()
   }
+}
+
+/// Transport-independent server negotiation choice shared by HTTP/1.1 upgrade
+/// and extended-CONNECT answers.
+struct Decided<'a> {
+  subprotocol: Option<&'a str>,
+  #[cfg(feature = "deflate")]
+  deflate: Option<websocket_proto::negotiation::DeflateResponse>,
 }
 
 impl AcceptOptions {
@@ -218,6 +229,79 @@ impl AcceptOptions {
   pub fn with_deflate(mut self, config: websocket_proto::negotiation::ServerDeflateConfig) -> Self {
     self.deflate = Some(config);
     self
+  }
+
+  /// Chooses the subprotocol (first client offer this server supports) and
+  /// permessage-deflate grant (via `accept_deflate_offer`) from one request's
+  /// offer iterators.
+  // Anonymous lifetimes in `impl Trait` argument position are unstable when
+  // `deflate` is off, leaving `'r` used once.
+  #[allow(single_use_lifetimes)]
+  fn decide<'a, 'r>(
+    &'a self,
+    offered_subprotocols: impl IntoIterator<Item = &'r str>,
+    #[cfg(feature = "deflate")] offered_extensions: impl IntoIterator<Item = &'r [u8]>,
+  ) -> Decided<'a> {
+    let supported: Vec<&'a str> = self
+      .supported_subprotocols
+      .iter()
+      .map(SmolStr::as_str)
+      .collect();
+    let subprotocol = select_subprotocol(offered_subprotocols, &supported);
+    #[cfg(feature = "deflate")]
+    let deflate = self.deflate.as_ref().and_then(|config| {
+      websocket_proto::negotiation::accept_deflate_offer(offered_extensions, config)
+        .map(|(_, response)| response)
+    });
+    Decided {
+      subprotocol,
+      #[cfg(feature = "deflate")]
+      deflate,
+    }
+  }
+
+  /// What this server answers to an offer: the subprotocol, and compression if
+  /// both sides want it. For drivers that write the 101 themselves.
+  pub fn answer_to<'a>(&'a self, request: &h1::RequestView<'_>) -> h1::Accept<'a> {
+    let decided = self.decide(
+      request.subprotocols(),
+      #[cfg(feature = "deflate")]
+      request.extensions(),
+    );
+    #[allow(unused_mut)]
+    let mut accept = h1::Accept::new().with_subprotocol(decided.subprotocol);
+    #[cfg(feature = "deflate")]
+    {
+      accept = accept.with_deflate(decided.deflate);
+    }
+    accept
+  }
+
+  /// What this server answers to an extended-CONNECT offer: the subprotocol,
+  /// and compression if both sides want it.
+  pub fn answer_to_connect<'a>(&'a self, request: &ConnectRequestView<'_>) -> ConnectAccept<'a> {
+    let decided = self.decide(
+      request.subprotocols(),
+      #[cfg(feature = "deflate")]
+      request.extensions().map(str::as_bytes),
+    );
+    #[allow(unused_mut)]
+    let mut accept = ConnectAccept::new().with_subprotocol(decided.subprotocol);
+    #[cfg(feature = "deflate")]
+    {
+      accept = accept.with_deflate(decided.deflate);
+    }
+    accept
+  }
+
+  /// Extra response headers appended to the upgrade answer, in order.
+  ///
+  /// For drivers that write the upgrade response themselves.
+  pub fn extra_headers(&self) -> impl Iterator<Item = (&str, &str)> {
+    self
+      .extra_headers
+      .iter()
+      .map(|(name, value)| (name.as_str(), value.as_str()))
   }
 }
 

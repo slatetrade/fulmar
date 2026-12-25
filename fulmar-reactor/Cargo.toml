@@ -9,44 +9,35 @@ documentation = "https://docs.rs/fulmar-reactor"
 license.workspace = true
 keywords = ["websocket", "tokio", "smol", "client", "server"]
 categories = ["network-programming", "asynchronous", "web-programming::websocket"]
+# Its dialing and TLS stand on fulmar-net / fulmar-tls (a pre-release of rustls
+# 0.24): this crate is released only after rustls 0.24.0 is stable.
+publish = false
 
 [features]
 default = ["tokio"]
-tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
-smol = ["agnostic-net/smol", "agnostic-lite/smol"]
-# `wss://`. Each TLS feature names rustls's crypto provider: `tls` is the
-# aws-lc-rs alias, and `tls-ring` serves builds that cannot compile aws-lc. With
-# both providers on and no process default installed, the default connector
-# uses aws-lc-rs.
+tokio = ["agnostic-net/tokio", "agnostic-lite/tokio", "fulmar-net/tokio"]
+smol = ["agnostic-net/smol", "agnostic-lite/smol", "fulmar-net/smol"]
+# `wss://`. Each TLS feature names rustls's crypto provider through `fulmar-net`:
+# `tls` is the aws-lc-rs alias, and `tls-ring` serves builds that cannot compile
+# aws-lc. With both providers on, aws-lc-rs is chosen.
 tls = ["tls-aws-lc-rs"]
-tls-ring = [
-  "dep:futures-rustls",
-  "dep:rustls",
-  "dep:webpki-roots",
-  "rustls/ring",
-  "futures-rustls/ring",
-]
-tls-aws-lc-rs = [
-  "dep:futures-rustls",
-  "dep:rustls",
-  "dep:webpki-roots",
-  "rustls/aws_lc_rs",
-  "futures-rustls/aws-lc-rs",
-]
+tls-ring = ["fulmar-net/tls-ring"]
+tls-aws-lc-rs = ["fulmar-net/tls-aws-lc-rs"]
+# The system's trust anchors (`net::TlsClient::platform_roots`), where there is TLS.
+platform-roots = ["fulmar-net/platform-roots"]
 deflate = ["websocket-proto/deflate"]
-tracing = ["fulmar-trace/tracing"]
+tracing = ["fulmar-trace/tracing", "fulmar-net/tracing"]
 
 [dependencies]
 websocket-proto = { workspace = true, features = ["std"] }
 uri-proto = { workspace = true, features = ["std"] }
+fulmar-proto.workspace = true
+fulmar-net.workspace = true
 fulmar-trace.workspace = true
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std", "sink"] }
 futures-util = { workspace = true, features = ["std", "async-await", "async-await-macro", "io", "sink"] }
-futures-rustls = { workspace = true, optional = true }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12"] }
-webpki-roots = { version = "1", optional = true }
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 thiserror = { workspace = true, features = ["std"] }
 smol_str = { workspace = true, features = ["std"] }
@@ -55,7 +46,16 @@ bytes = { workspace = true, features = ["std"] }
 [dev-dependencies]
 agnostic-net = { workspace = true, features = ["std", "tokio", "smol"] }
 agnostic-lite = { workspace = true, features = ["std", "time", "tokio", "smol"] }
+fulmar-tls = { path = "../fulmar-tls" }
+futures-rustls = { workspace = true, features = ["ring", "aws-lc-rs"] }
 http-semantics = { workspace = true, features = ["std"] }
+proptest = "1"
+rustls_0_23 = { package = "rustls", version = "0.23", default-features = false, features = [
+  "std",
+  "tls12",
+  "ring",
+  "aws_lc_rs",
+] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 smol = "2"
 rcgen.workspace = true

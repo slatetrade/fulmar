@@ -1,6 +1,7 @@
 use super::*;
 use crate::duplex::{Pipe, duplex};
 use agnostic_lite::tokio::TokioRuntime;
+use websocket_proto::handshake::h1::Accept;
 
 // The driver layer is covered here, over the in-memory duplex, including the
 // `accept_pending` accept and reject round-trips; tests/loopback.rs drives the
