@@ -321,3 +321,100 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
   let seen = server_task.await.unwrap();
   assert_eq!(seen[0], req1);
 }
+
+#[cfg(feature = "h2")]
+#[tokio::test(start_paused = true)]
+async fn h2_peers_exchange_out_of_order_and_trailers() {
+  use crate::h2::{H2Client, H2Server, PeerEvent, ScriptControl};
+  use h2_proto::{H2Error, StreamId};
+
+  let (c_end, s_end) = link(
+    11,
+    Plan::new()
+      .with_cuts()
+      .with_delays(Duration::from_millis(1)..Duration::from_millis(5)),
+  );
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut held: Vec<StreamId> = Vec::new();
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          held.push(sid);
+          if held.len() == 2 {
+            let second = held.pop().unwrap();
+            let first = held.pop().unwrap();
+            let b2 = peer.stream(second).unwrap().data.clone();
+            peer
+              .send_response(
+                second,
+                200,
+                &[("x-order", "second")],
+                b2,
+                Some(vec![("x-tr".into(), "s2".into())]),
+              )
+              .unwrap();
+            let b1 = peer.stream(first).unwrap().data.clone();
+            peer
+              .send_response(first, 200, &[("x-order", "first")], b1, None)
+              .unwrap();
+            return ScriptControl::FlushAndClose;
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let mut client = H2Client::new(c_end);
+  let s1 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/one",
+      &[],
+      b"alpha".to_vec(),
+      None,
+    )
+    .unwrap();
+  let s2 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/two",
+      &[],
+      b"beta".to_vec(),
+      Some(vec![("x-req-tr".into(), "r2".into())]),
+    )
+    .unwrap();
+
+  let mut order = Vec::new();
+  client
+    .run_script(|peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        order.push(sid);
+        if order.len() == 2 {
+          let _ = peer.send_goaway(H2Error::NoError, &[]);
+          return ScriptControl::FlushAndClose;
+        }
+      }
+      ScriptControl::Continue
+    })
+    .await;
+
+  let c_rep = client.into_report();
+  let s_rep = server_task.await.unwrap();
+  assert_eq!(order, vec![s2, s1]);
+  assert_eq!(c_rep.streams[&s1].data, b"alpha");
+  assert_eq!(c_rep.streams[&s2].data, b"beta");
+  assert_eq!(c_rep.streams[&s2].trailer("x-tr"), Some(b"s2".as_slice()));
+  assert_eq!(
+    s_rep.streams[&s2].trailer("x-req-tr"),
+    Some(b"r2".as_slice())
+  );
+  assert_eq!(s_rep.open_streams, 0);
+}
