@@ -122,6 +122,22 @@ async fn read_to_eof_str<R: AsyncRead + Unpin>(reader: &mut R) -> String {
   String::from_utf8_lossy(&out).into_owned()
 }
 
+async fn read_one_response<R: AsyncRead + Unpin>(reader: &mut R, body_len: usize) -> String {
+  let mut out = Vec::new();
+  let mut buf = [0u8; 512];
+  loop {
+    if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n")
+      && out.len() >= pos + 4 + body_len
+    {
+      break;
+    }
+    let n = reader.read(&mut buf).await.unwrap();
+    assert!(n > 0, "unexpected EOF while reading response");
+    out.extend_from_slice(&buf[..n]);
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn write_all_and_flush<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) {
   writer.write_all(bytes).await.unwrap();
   writer.flush().await.unwrap();
@@ -421,9 +437,9 @@ async fn the_place_is_held_until_the_socket_is_closed() {
   // Keep `c2` open as a live keep-alive connection.
   write_all_and_flush(&mut c2, b"GET /alive HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
   settle().await;
-  let mut tmp = [0u8; 512];
-  let n = c2.read(&mut tmp).await.unwrap();
-  assert!(String::from_utf8_lossy(&tmp[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+  let resp2 = read_one_response(&mut c2, 2).await;
+  assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp2}");
+  assert!(resp2.ends_with("\r\n\r\nok"), "{resp2}");
 
   // On `c1`, send a request with an unread body and `Connection: close`, then keep `c1`'s write
   // half open after reading the full `401` answer + server FIN so the server lingers.
@@ -517,9 +533,8 @@ async fn too_many_from_one_address() {
   for c in [&mut c_v4_1, &mut c_v4_2] {
     write_all_and_flush(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     settle().await;
-    let mut buf = [0u8; 512];
-    let n = c.read(&mut buf).await.unwrap();
-    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+    let resp = read_one_response(c, 2).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
   }
 
   // Third from `::ffff:127.0.0.1` maps to canonical `127.0.0.1` -> closed immediately, no answer.
@@ -534,9 +549,8 @@ async fn too_many_from_one_address() {
   for c in [&mut c_v6_1, &mut c_v6_2] {
     write_all_and_flush(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     settle().await;
-    let mut buf = [0u8; 512];
-    let n = c.read(&mut buf).await.unwrap();
-    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+    let resp = read_one_response(c, 2).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
   }
 
   // Third in the same `/64` (`2001:db8::3`) -> closed immediately without an answer.
@@ -624,8 +638,19 @@ async fn accept_errors() {
   settle().await;
   assert_eq!(mock.delivered() - before_emfile_calls, 1);
 
-  // After 9,999 ms, all 10 EMFILE calls have occurred and the 10th backoff is still pending.
-  tokio::time::advance(Duration::from_millis(9_999)).await;
+  // Step through the first 9 one-second backoffs so each subsequent `accept` runs at its exact
+  // 1-second boundary, then verify the 10th backoff holds until 10,000 ms.
+  for step in 1..=9usize {
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+      mock.delivered() - before_emfile_calls,
+      step + 1,
+      "expected {} accept calls after {step}s",
+      step + 1
+    );
+  }
+  tokio::time::advance(Duration::from_millis(999)).await;
   settle().await;
   assert_eq!(
     mock.delivered() - before_emfile_calls,
@@ -740,8 +765,13 @@ async fn drain_ends() {
   let _ = stop_tx.send(());
   settle().await;
 
-  // At 29,999 ms after `stop`, both handlers must still be running and `serve` still waiting.
-  tokio::time::advance(Duration::from_millis(29_999)).await;
+  // Step through 29,999 ms after `stop` so the streaming handler keeps writing periodically, and
+  // verify both handlers are still running and `serve` is still waiting at 29,999 ms.
+  for _ in 0..5 {
+    tokio::time::advance(Duration::from_secs(5)).await;
+    settle().await;
+  }
+  tokio::time::advance(Duration::from_millis(4_999)).await;
   settle().await;
   assert!(!srv.is_finished(), "serve must not cut before 30,000 ms");
   assert_eq!(dropped.load(Ordering::SeqCst), 0);

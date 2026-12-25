@@ -581,9 +581,19 @@ fn a_handler_that_is_not_send() {
       .write_all(b"POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
       .await
       .unwrap();
+    let mut r1_bytes = Vec::new();
     let mut buf = [0u8; 512];
-    let n = client.read(&mut buf).await.unwrap();
-    let r1 = String::from_utf8_lossy(&buf[..n]);
+    loop {
+      if let Some(pos) = r1_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+        && r1_bytes.len() >= pos + 5
+      {
+        break;
+      }
+      let n = client.read(&mut buf).await.unwrap();
+      assert!(n > 0, "unexpected EOF on first response");
+      r1_bytes.extend_from_slice(&buf[..n]);
+    }
+    let r1 = String::from_utf8_lossy(&r1_bytes);
     assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
     assert!(r1.ends_with("\r\n\r\n5"), "{r1}");
 
@@ -691,15 +701,31 @@ async fn a_panic_ends_one_connection() {
     },
   ));
 
+  async fn read_ok_response(sock: &mut tokio::net::TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+      if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n")
+        && out.len() >= pos + 6
+      {
+        break;
+      }
+      let n = sock.read(&mut buf).await.unwrap();
+      assert!(n > 0, "unexpected EOF while reading 200 OK response");
+      out.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+  }
+
   // Connection 1 stays open and healthy.
   let mut healthy = tokio::net::TcpStream::connect(addr).await.unwrap();
   healthy
     .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
     .await
     .unwrap();
-  let mut buf = [0u8; 512];
-  let n = healthy.read(&mut buf).await.unwrap();
-  assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+  let r1 = read_ok_response(&mut healthy).await;
+  assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
+  assert!(r1.ends_with("\r\n\r\nok"), "{r1}");
 
   // Connection 2 triggers a handler panic and closes.
   let mut panicking = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -716,8 +742,9 @@ async fn a_panic_ends_one_connection() {
     .write_all(b"GET /still-ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
     .await
     .unwrap();
-  let n = healthy.read(&mut buf).await.unwrap();
-  assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+  let r2 = read_ok_response(&mut healthy).await;
+  assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "{r2}");
+  assert!(r2.ends_with("\r\n\r\nok"), "{r2}");
 
   // Connection 2's slot was returned (max_connections == 2): connection 3 is served while
   // connection 1 is still open.
