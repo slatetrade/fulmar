@@ -149,7 +149,7 @@ impl<T: Copy + Default, A: Allocator> Block<T, A> {
     let ample = ample.max(need).min(self.most);
     let target = if self.reserve(ample) {
       ample
-    } else if self.reserve(need) {
+    } else if need < ample && self.reserve(need) {
       need
     } else {
       return Err(NoMemory);

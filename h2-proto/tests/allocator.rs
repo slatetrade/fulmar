@@ -10,8 +10,8 @@ use std::{
 };
 
 use h2_proto::{
-  Client, Connection, Error, Event, H2Error, InboundItem, Limits, NoMemory, Priority, Role, Server,
-  SettingsUpdate, StreamId,
+  Client, Connection, Error, Event, H2Error, HeaderField, Headers, InboundItem, Limits, NoMemory,
+  Priority, Role, Server, SettingsUpdate, StreamId,
   frame::{encode_headers, encode_ping, encode_window_update},
 };
 use proptest::prelude::*;
@@ -97,11 +97,26 @@ fn sid(id: u32) -> StreamId {
   StreamId::new(id).expect("stream id")
 }
 
-fn owned(fields: &[(&str, &str)]) -> Fields {
+fn owned(fields: &impl Headers) -> Fields {
+  let mut owned = Fields::new();
+  let all = fields.for_each(&mut |field| {
+    owned.push((field.name().to_vec(), field.value().to_vec()));
+  });
+  all.expect("fields");
+  owned
+}
+
+/// The head of a request with `more` fields. The tables take none of the others.
+fn request<'a>(method: &'a str, more: &[(&'a str, &'a str)]) -> Vec<HeaderField<'a>> {
+  let mut fields = vec![
+    HeaderField::new(b":method", method.as_bytes()),
+    HeaderField::new(b":scheme", b"https"),
+    HeaderField::new(b":path", b"/"),
+    HeaderField::never_indexed(b":authority", b"memory.example"),
+  ];
+  let more = more.iter();
+  fields.extend(more.map(|(name, value)| HeaderField::new(name.as_bytes(), value.as_bytes())));
   fields
-    .iter()
-    .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-    .collect()
 }
 
 /// One end with its driver.
@@ -261,13 +276,6 @@ fn handshake(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: u
   }
 }
 
-const GET: [(&str, &str); 3] = [(":method", "GET"), (":scheme", "https"), (":path", "/")];
-
-/// `GET` and one more field.
-fn get_with(name: &'static str, value: &'static str) -> [(&'static str, &'static str); 4] {
-  [GET[0], GET[1], GET[2], (name, value)]
-}
-
 const REQUESTS: usize = 6;
 
 /// Six requests with bodies and answers, a head of several frames, pings,
@@ -301,7 +309,7 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
     client.send(|conn| conn.send_priority_update(idle, Priority::default()));
     let stream = client.send(|conn| conn.send_request(&head.as_slice(), false));
     if let Some(stream) = stream {
-      asked.insert(stream, owned(&head));
+      asked.insert(stream, owned(&head.as_slice()));
       let _ = client.conn.attach(stream, i as u32);
       client.send_body(stream, 100, false);
       if i == 3 {
@@ -500,8 +508,9 @@ fn a_connection_that_has_reserved_asks_for_nothing_more() {
     let mut client = End::around(client, &heaps.0);
     let mut server = End::around(server, &heaps.1);
     handshake(&mut client, &mut server, usize::MAX);
-    let head = [GET[1], GET[2], (":method", "POST")];
-    let stream = client.conn.send_request(&head, false).expect("request");
+    let head = request("POST", &[]);
+    let stream = client.conn.send_request(&head.as_slice(), false);
+    let stream = stream.expect("request");
     transfer(&mut client, &mut server, stream, len);
     let answer = server
       .conn
@@ -671,8 +680,8 @@ proptest! {
       // Every answer is right here, but for a panic.
       match step {
         Step::Request { octets, ends } => {
-          let head = [GET[0], GET[1], GET[2], ("x-text", &text[..octets])];
-          if let Ok(stream) = client.conn.send_request(&head, ends) {
+          let head = request("GET", &[("x-text", &text[..octets])]);
+          if let Ok(stream) = client.conn.send_request(&head.as_slice(), ends) {
             streams.push(stream);
           }
         }
@@ -746,15 +755,19 @@ fn a_request_without_a_slot_is_refused_and_the_tables_stay_in_step() {
   let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
   // As many streams as the first slots, and two entries in the table.
   for _ in 0..8 {
-    let stream = client.conn.send_request(&get_with("x-a", "1"), true);
+    let head = request("GET", &[("x-a", "1")]);
+    let stream = client.conn.send_request(&head.as_slice(), true);
     stream.expect("request");
   }
   carry(&mut client, &mut server, usize::MAX);
   assert_eq!(server.heads.len(), 8);
 
   heaps.1.refuse();
-  let head = get_with("x-b", "2");
-  let refused = client.conn.send_request(&head, true).expect("request");
+  let head = request("GET", &[("x-b", "2")]);
+  let refused = client
+    .conn
+    .send_request(&head.as_slice(), true)
+    .expect("request");
   carry(&mut client, &mut server, usize::MAX);
   assert_eq!(server.fatal(), None);
   assert!(heaps.1.refusals.get() > 0);
@@ -773,9 +786,12 @@ fn a_request_without_a_slot_is_refused_and_the_tables_stay_in_step() {
 
   // The client names the field of the refused request by its index.
   heaps.1.allow();
-  let next = client.conn.send_request(&head, true).expect("request");
+  let next = client
+    .conn
+    .send_request(&head.as_slice(), true)
+    .expect("request");
   carry(&mut client, &mut server, usize::MAX);
-  assert_eq!(server.heads.last(), Some(&(next, owned(&head))));
+  assert_eq!(server.heads.last(), Some(&(next, owned(&head.as_slice()))));
 }
 
 #[test]
@@ -795,10 +811,15 @@ fn a_block_that_cannot_be_decoded_ends_the_connection() {
     let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
     let wire = wire.unwrap_or_else(|| {
       // The slots are there, and the table has never been used.
-      client.conn.send_request(&GET, true).expect("request");
+      let head = request("GET", &[]);
+      let warm = client.conn.send_request(&head.as_slice(), true);
+      warm.expect("request");
       carry(&mut client, &mut server, usize::MAX);
-      let head = get_with("x-a", "1");
-      client.conn.send_request(&head, true).expect("request");
+      let head = request("GET", &[("x-a", "1")]);
+      client
+        .conn
+        .send_request(&head.as_slice(), true)
+        .expect("request");
       client.drain();
       core::mem::take(&mut client.out)
     });
@@ -868,21 +889,35 @@ fn a_frame_waits_for_the_places_that_are_there() {
 fn an_encoder_without_memory_sends_without_indexing() {
   let heaps = (Heap::default(), Heap::default());
   let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
-  client.conn.send_request(&GET, true).expect("request");
+  let head = request("GET", &[]);
+  let warm = client.conn.send_request(&head.as_slice(), true);
+  warm.expect("request");
   carry(&mut client, &mut server, usize::MAX);
   heaps.0.refuse();
-  let head = get_with("x-a", "1");
+  let head = request("GET", &[("x-a", "1")]);
   for _ in 0..3 {
-    let stream = client.conn.send_request(&head, true).expect("request");
+    let stream = client
+      .conn
+      .send_request(&head.as_slice(), true)
+      .expect("request");
     carry(&mut client, &mut server, usize::MAX);
-    assert_eq!(server.heads.last(), Some(&(stream, owned(&head))));
+    assert_eq!(
+      server.heads.last(),
+      Some(&(stream, owned(&head.as_slice())))
+    );
   }
   assert!(heaps.0.refusals.get() > 0);
   heaps.0.allow();
   for _ in 0..3 {
-    let stream = client.conn.send_request(&head, true).expect("request");
+    let stream = client
+      .conn
+      .send_request(&head.as_slice(), true)
+      .expect("request");
     carry(&mut client, &mut server, usize::MAX);
-    assert_eq!(server.heads.last(), Some(&(stream, owned(&head))));
+    assert_eq!(
+      server.heads.last(),
+      Some(&(stream, owned(&head.as_slice())))
+    );
   }
 }
 
@@ -901,29 +936,34 @@ fn a_call_without_memory_changes_nothing() {
   let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
   let priority =
     |conn: &mut Conn<'_, Client>| conn.send_priority_update(sid(9), Priority::default());
+  let get = request("GET", &[]);
   heaps.0.refuse();
   let before = client.look();
   assert_eq!(client.conn.send_ping(*b"ARE YOU?"), Err(Error::NoMemory));
   assert_eq!(priority(&mut client.conn), Err(Error::NoMemory));
-  assert_eq!(client.conn.send_request(&GET, true), Err(Error::NoMemory));
+  assert_eq!(
+    client.conn.send_request(&get.as_slice(), true),
+    Err(Error::NoMemory)
+  );
   assert_eq!(client.look(), before);
   assert!(client.conn.poll_transmit().is_none());
 
   heaps.0.allow();
   client.conn.send_ping(*b"ARE YOU?").expect("ping");
   priority(&mut client.conn).expect("priority");
-  assert_eq!(client.conn.send_request(&GET, true), Ok(sid(1)));
+  assert_eq!(client.conn.send_request(&get.as_slice(), true), Ok(sid(1)));
   carry(&mut client, &mut server, usize::MAX);
   assert_eq!(server.events.len(), 2);
-  assert_eq!(server.heads, [(sid(1), owned(&GET))]);
+  assert_eq!(server.heads, [(sid(1), owned(&get.as_slice()))]);
 }
 
 #[test]
 fn credit_waits_for_memory() {
   let heaps = (Heap::default(), Heap::default());
   let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
-  let head = [GET[1], GET[2], (":method", "POST")];
-  let stream = client.conn.send_request(&head, false).expect("request");
+  let head = request("POST", &[]);
+  let stream = client.conn.send_request(&head.as_slice(), false);
+  let stream = stream.expect("request");
   for _ in 0..3 {
     client.send_body(stream, 13_000, false).expect("body");
   }
