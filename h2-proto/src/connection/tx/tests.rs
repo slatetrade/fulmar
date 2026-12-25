@@ -150,6 +150,7 @@ struct Model {
   frames: Vec<(Kind, StreamId, Vec<u8>)>,
   taken: usize,
   fixed: usize,
+  moved: usize,
 }
 
 impl Model {
@@ -197,6 +198,13 @@ impl Model {
         at = at.max(i + 1);
       }
     }
+    if self.moved > 1_000 {
+      at = self.frames.len();
+    }
+    self.moved += self.frames[at..]
+      .iter()
+      .map(|(_, _, frame)| frame.len())
+      .sum::<usize>();
     self.frames.insert(at, (kind, stream_id, frame));
   }
 
@@ -210,6 +218,7 @@ impl Model {
   }
 
   fn consume(&mut self, written: usize) {
+    self.moved = 0;
     self.taken += written;
     while let Some((_, _, frame)) = self.frames.first()
       && frame.len() <= self.taken
@@ -280,7 +289,7 @@ proptest! {
   fn the_run_is_what_a_queue_of_frames_gives(steps in prop::collection::vec(step(), 1..=80)) {
     let limits = limits();
     let mut tx = TxEngine::new_in(&limits, Global);
-    let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0 };
+    let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0, moved: 0 };
     for (number, step) in (0u8..).zip(steps) {
       match step {
         Step::Queue(kind, stream, len) => {
@@ -322,6 +331,7 @@ proptest! {
         }
       }
       prop_assert_eq!(tx.queued_octets(), model.run().len());
+      prop_assert_eq!(tx.moved_octets(), model.moved);
       prop_assert_eq!(tx.is_empty(), model.frames.is_empty());
       prop_assert_eq!(tx.queued_window_updates(), model.count(|kind| kind == Kind::WindowUpdate));
       prop_assert!(tx.memory() <= most_octets(&limits));

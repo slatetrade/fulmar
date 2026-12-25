@@ -2109,6 +2109,179 @@ fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_heads() {
   );
 }
 
+/// A server that has answered the 128 requests of a client that does not read:
+/// the heads wait, about 62,000 of the 65,536 octets that they may have, and the
+/// transport has taken an octet of the first. Returns that octet too.
+fn server_whose_client_does_not_read() -> (Driven<Server>, u8) {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 16_384);
+  let streams: Vec<StreamId> = (0..crate::limits::DEFAULT_MAX_CONCURRENT_STREAMS)
+    .map(|_| client.send_request(&GET_REQ, true).expect("get"))
+    .collect();
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("c->s");
+  let fill = [b'~'; 470];
+  let head = [
+    HeaderField::new(b":status", b"200"),
+    HeaderField::never_indexed(b"x-fill", &fill),
+  ];
+  for sid in streams {
+    server
+      .send_response(sid, &head.as_slice(), false)
+      .expect("head");
+  }
+  let first = server.poll_transmit().expect("heads").bytes()[0];
+  server.consume_transmit(1).expect("one octet");
+  (server, first)
+}
+
+/// Until the transport takes more, frames in front move what our own frames may
+/// have, and once more all that waits.
+fn assert_moved_within_the_budget(server: &Connection<Server>) {
+  let own = server.core.limits.max_outbound_octets();
+  let moved = server.core.tx.moved_octets();
+  assert!(moved > own, "the budget was not used up: {moved}");
+  let most = own + server.core.tx.queued_octets();
+  assert!(moved <= most, "{moved} octets moved, {most} at most");
+}
+
+/// Drains what waits behind `first`, and counts its heads and its frames of `ty`.
+fn heads_and(server: &mut Driven<Server>, first: u8, ty: FrameType) -> (usize, usize) {
+  let mut wire = vec![first];
+  wire.extend_from_slice(&drain_tx(server, usize::MAX));
+  let frames = frame_headers(&wire);
+  let count = |ty: FrameType| frames.iter().filter(|h| h.frame_type() == ty).count();
+  (count(FrameType::Headers), count(ty))
+}
+
+#[test]
+fn pings_move_what_waits_no_further_than_the_budget() {
+  let (mut server, first) = server_whose_client_does_not_read();
+  let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
+  let n = encode_ping(b"AGAIN&AG", false, &mut ping).expect("ping");
+  for _ in 0..1_024 {
+    assert_eq!(server.handle_bytes(&ping[..n], |_| {}), Ok(n));
+    while server.poll_event().is_some() {}
+  }
+  assert_moved_within_the_budget(&server);
+  assert_eq!(heads_and(&mut server, first, FrameType::Ping), (128, 1_024));
+}
+
+#[test]
+fn window_updates_move_what_waits_no_further_than_the_budget() {
+  let (mut server, first) = server_whose_client_does_not_read();
+  for _ in 0..64 {
+    server.grant_connection_window(1).expect("64 may wait");
+  }
+  assert_moved_within_the_budget(&server);
+  assert_eq!(
+    heads_and(&mut server, first, FrameType::WindowUpdate),
+    (128, 64)
+  );
+}
+
+#[test]
+fn refused_streams_move_what_waits_no_further_than_the_budget() {
+  // 128 streams are open, and the client opens 256 more.
+  let (mut server, first) = server_whose_client_does_not_read();
+  for i in 128..384u32 {
+    let request = raw_get(1 + 2 * i, true);
+    assert_eq!(server.handle_bytes(&request, |_| {}), Ok(request.len()));
+    while server.poll_event().is_some() {}
+  }
+  assert_eq!(server.active_peer_streams(), 128);
+  assert_moved_within_the_budget(&server);
+  assert_eq!(
+    heads_and(&mut server, first, FrameType::RstStream),
+    (128, 256)
+  );
+}
+
+#[test]
+fn what_waits_behind_for_the_budget_arrives_once_and_in_order() {
+  let limits = Limits::for_client().with_max_outbound_octets(2_000);
+  let (mut client, mut server) = handshake_pair(limits, Limits::for_server(), 16_384);
+  let open = client.send_request(&POST_REQ, false).expect("open");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("open");
+
+  // Five heads of about 300 octets wait, and the transport has taken an octet.
+  let fill = [b'~'; 280];
+  let head = [
+    HeaderField::new(b":method", b"POST"),
+    HeaderField::new(b":scheme", b"https"),
+    HeaderField::new(b":authority", b"a.example"),
+    HeaderField::new(b":path", b"/"),
+    HeaderField::never_indexed(b"x-fill", &fill),
+  ];
+  let queued: Vec<StreamId> = (0..5)
+    .map(|_| client.send_request(&head.as_slice(), false).expect("head"))
+    .collect();
+  let mut wire = vec![client.poll_transmit().expect("heads").bytes()[0]];
+  client.consume_transmit(1).expect("one octet");
+
+  // Two answers go in front, and each moves four heads: that is the budget.
+  let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
+  let n = encode_ping(b"FROMPEER", false, &mut ping).expect("ping");
+  for _ in 0..4 {
+    client.handle_bytes(&ping[..n], |_| {}).expect("ping");
+  }
+  client
+    .grant_stream_window(queued[4], 1)
+    .expect("queued stream");
+  client.grant_connection_window(1).expect("connection");
+  client
+    .reset_stream(queued[2], H2Error::Cancel)
+    .expect("queued stream");
+  client.grant_stream_window(open, 1).expect("open stream");
+  client
+    .reset_stream(open, H2Error::Cancel)
+    .expect("open stream");
+  // The transport takes one more, and the next answer goes in front again.
+  wire.push(client.poll_transmit().expect("all").bytes()[0]);
+  client.consume_transmit(1).expect("one more");
+  client.handle_bytes(&ping[..n], |_| {}).expect("ping");
+  wire.extend_from_slice(&drain_tx(&mut client, usize::MAX));
+
+  let order: Vec<(FrameType, StreamId)> = frame_headers(&wire)
+    .iter()
+    .map(|h| (h.frame_type(), h.stream_id()))
+    .collect();
+  let zero = StreamId::ZERO;
+  assert_eq!(
+    order,
+    [
+      (FrameType::Headers, queued[0]),
+      (FrameType::Ping, zero),
+      (FrameType::Ping, zero),
+      (FrameType::Ping, zero),
+      (FrameType::Headers, queued[1]),
+      (FrameType::Headers, queued[2]),
+      (FrameType::Headers, queued[3]),
+      (FrameType::Headers, queued[4]),
+      (FrameType::Ping, zero),
+      (FrameType::Ping, zero),
+      (FrameType::WindowUpdate, queued[4]),
+      (FrameType::WindowUpdate, zero),
+      (FrameType::RstStream, queued[2]),
+      (FrameType::WindowUpdate, open),
+      (FrameType::RstStream, open),
+    ]
+  );
+
+  // The peer takes all of it.
+  let mut cap = Captured::default();
+  assert_eq!(
+    server.handle_bytes(&wire, |item| cap.push_item(item)),
+    Ok(wire.len())
+  );
+  assert_eq!(cap.headers.len(), 5);
+  // A stream that the peer reset has its place until the event is taken.
+  while server.poll_event().is_some() {}
+  assert!(server.stream(open).is_none());
+  assert!(server.stream(queued[2]).is_none());
+  assert_eq!(server.active_peer_streams(), 4);
+}
+
 #[test]
 fn consecutive_update_settings_compose_without_reverting_unnamed_fields() {
   // Two consecutive update_settings calls before ACK keep both changes.
