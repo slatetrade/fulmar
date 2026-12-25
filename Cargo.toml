@@ -63,4 +63,4 @@ packvec = { version = "0.2", default-features = false }
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(fulmar_loom)', 'cfg(fuzzing)'] }

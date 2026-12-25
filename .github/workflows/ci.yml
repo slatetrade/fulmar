@@ -394,6 +394,13 @@ jobs:
         run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
       - run: cargo test -p fulmar-proto --all-features
+      # The rules of the pool in a small world, at random: 20,000 runs, and a
+      # million once a month. In a debug build, as above, it is 500. The unit
+      # tests come along for those that only an optimised build has.
+      - name: The pool of fulmar-proto in its model
+        env:
+          POOL_RUNS: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
+        run: cargo test -p fulmar-proto --release --lib --test pool_model
       - run: cargo test -p fulmar-net --all-features
       - run: cargo test -p fulmar-http --all-features
       - run: cargo test -p fulmar-tls --all-features
@@ -1446,6 +1453,21 @@ jobs:
             echo "::error::the index has not run at simd128"
             exit 1
           }
+
+  # What handles and the owner of a connection share, in every order in which their
+  # threads can run. `loom` takes the place of the types of `std::sync` under this cfg.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-proto --release --test loom_mux
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
   uri-corpus:
     runs-on: ubuntu-latest

@@ -315,6 +315,31 @@ fn a_mark_belongs_to_its_name() {
   }
 }
 
+#[test]
+fn a_mark_that_came_with_a_line_stays_on_it() {
+  let mut fields = Fields::new();
+  for (value, sensitive) in [(b"1", true), (b"2", false), (b"3", true)] {
+    fields.push(b"x-key", value, sensitive).unwrap();
+  }
+  assert_eq!(text(&fields), ["!x-key: 1", "x-key: 2", "!x-key: 3"]);
+  assert_eq!(fields.marks, 0);
+
+  // The values live as long as the fields, and the name need not.
+  let values: Vec<_> = fields.get_all(&"x-key".to_ascii_uppercase()).collect();
+  assert_eq!(values, [b"1", b"2", b"3"]);
+
+  // By hand it is the name that is marked, and so the line between them too.
+  let mut by_hand = fields.clone();
+  by_hand.mark_sensitive("x-key").unwrap();
+  assert_eq!(text(&by_hand), ["!x-key: 1", "!x-key: 2", "!x-key: 3"]);
+
+  // `set` changes the first line, which keeps its mark. A later line has none.
+  fields.set("x-key", "4").unwrap();
+  assert_eq!(text(&fields), ["!x-key: 4"]);
+  fields.append("x-key", "5").unwrap();
+  assert_eq!(text(&fields), ["!x-key: 4", "x-key: 5"]);
+}
+
 /// The lines as text, a mark in front of the sensitive ones.
 fn text(fields: &Fields) -> Vec<String> {
   let line = |line: Field<'_>| {
