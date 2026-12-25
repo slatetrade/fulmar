@@ -368,7 +368,7 @@ where
 {
   use h2_proto::{Connection, Event, HeaderField, Headers, InboundItem, Limits, Server, StreamId};
   use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io::{Read, Write},
     net::TcpListener,
   };

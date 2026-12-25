@@ -132,7 +132,7 @@ impl AsyncWrite for HalfFailEnd {
     }
     if self.arm_fail.load(Ordering::SeqCst) {
       self.failed = true;
-      if !self.fail_without_sending {
+      if !self.fail_without_sending && !buf.is_empty() {
         let half = (buf.len() / 2).max(1);
         let _ = Pin::new(&mut self.inner).poll_write(cx, &buf[..half]);
       }
@@ -1956,7 +1956,9 @@ async fn too_large_until_bodies_stream() {
   );
 
   for (label, res) in [("announced", r_ann), ("streamed", r_str)] {
-    let err = res.expect_err(&format!("{label} must fail with Refused(Body)"));
+    let Err(err) = res else {
+      panic!("{label} must fail with Refused(Body)");
+    };
     assert_eq!(err.error().kind(), ErrorKind::Refused(Limit::Body));
     assert_eq!(err.error().retry_class(), RetryClass::Unknown);
   }

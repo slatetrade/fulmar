@@ -206,7 +206,7 @@ impl<S: Sharing> Ports<S> {
       Inbound::Response(mut resp) => {
         let key = resp.key();
         let is_end = resp.is_end();
-        let Some(port) = self.get_mut(key) else {
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
           return;
         };
         if port.ready.is_some() || port.needs_reset {
@@ -251,7 +251,7 @@ impl<S: Sharing> Ports<S> {
         let key = data.key();
         let is_end = data.is_end();
         let payload = data.payload();
-        let Some(port) = self.get_mut(key) else {
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
           return;
         };
         if port.ready.is_some() || port.needs_reset {
@@ -298,7 +298,7 @@ impl<S: Sharing> Ports<S> {
       }
       Inbound::Trailers(mut trailers) => {
         let key = trailers.key();
-        let Some(port) = self.get_mut(key) else {
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
           return;
         };
         if port.ready.is_some() || port.needs_reset {
@@ -320,7 +320,7 @@ impl<S: Sharing> Ports<S> {
         }
       }
       Inbound::BodyLate(key) => {
-        let Some(port) = self.get_mut(key) else {
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
           return;
         };
         if port.ready.is_some() || port.needs_reset {
@@ -340,7 +340,7 @@ impl<S: Sharing> Ports<S> {
       }
       Inbound::Failed(mut failure) => {
         let key = failure.key();
-        let Some(port) = self.get_mut(key) else {
+        let Some(port) = Self::slot_mut(&mut self.slots, key) else {
           return;
         };
         // A complete response (or an earlier failure already recorded on this port) takes precedence.
@@ -363,7 +363,6 @@ impl<S: Sharing> Ports<S> {
         port.needs_reset = false;
         port.set_ready(Err(SendError::new(error, returned)), &mut self.ready_keys);
       }
-      _ => {}
     }
   }
 
@@ -472,13 +471,13 @@ impl<S: Sharing> Ports<S> {
     self.shrink();
   }
 
-  fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S>> {
+  fn slot_mut(slots: &mut [Option<Port<S>>], key: StreamKey) -> Option<&mut Port<S>> {
     let idx = usize::try_from(key.index()).ok()?;
-    self
-      .slots
-      .get_mut(idx)?
-      .as_mut()
-      .filter(|port| port.key == key)
+    slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
+  }
+
+  fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S>> {
+    Self::slot_mut(&mut self.slots, key)
   }
 
   fn shrink(&mut self) {

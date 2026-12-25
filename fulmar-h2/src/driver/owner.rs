@@ -182,7 +182,7 @@ pub(crate) struct Published {
 }
 
 /// Role-specific behavior plugged into [`Owner`].
-pub(crate) trait DriverRole<S: Sharing>: Role + Sized {
+pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Command sent from handles to the owner through [`Hub::inbox`].
   type Command: 'static;
   /// Per-stream state held beside [`Engine`].

@@ -311,22 +311,16 @@ mod tokio_unit {
     let mut owner_cx = Context::from_waker(&owner_waker);
 
     let step_server = |srv: &mut H2Server, resp_body: &[u8]| {
-      let w = Waker::noop();
-      let mut cx = Context::from_waker(w);
-      let mut polled_any = true;
-      while polled_any {
-        polled_any = false;
-        let _ = srv.conn();
-        let mut fut = std::pin::pin!(srv.run_script(|peer, ev| {
-          if let PeerEvent::StreamEnded(sid) = ev {
-            peer
-              .send_response(sid, 200, &[], resp_body.to_vec(), None)
-              .expect("send_response");
-          }
-          ScriptControl::Continue
-        }));
-        let _ = fut.as_mut().poll(&mut cx);
-      }
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut fut = std::pin::pin!(srv.run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          peer
+            .send_response(sid, 200, &[], resp_body.to_vec(), None)
+            .expect("send_response");
+        }
+        ScriptControl::Continue
+      }));
+      let _ = fut.as_mut().poll(&mut cx);
     };
 
     // Complete handshake and one warm-up exchange first.
@@ -739,41 +733,40 @@ mod tokio_unit {
         .enable_all()
         .build()
         .unwrap();
-      let (mut driver, mut open_futs, mut queued_futs, mut inbox_futs, _conn) =
-        rt.block_on(async {
-          let (c_end, s_end) = link(103, Plan::new());
-          let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
-          let (conn, mut driver) =
-            ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
-          let mut server = H2Server::with_limits(s_end, srv_limits());
-          let mut cx = Context::from_waker(Waker::noop());
-          let _ = Pin::new(&mut driver).poll(&mut cx);
-          {
-            let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
-            let _ = f.as_mut().poll(&mut cx);
-          }
-          let _ = Pin::new(&mut driver).poll(&mut cx);
+      let (driver, mut open_futs, mut queued_futs, mut inbox_futs, _conn) = rt.block_on(async {
+        let (c_end, s_end) = link(103, Plan::new());
+        let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+        let (conn, mut driver) =
+          ClientConnection::new::<TokioNet>(stream, &opts_big_queue()).unwrap();
+        let mut server = H2Server::with_limits(s_end, srv_limits());
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        {
+          let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+          let _ = f.as_mut().poll(&mut cx);
+        }
+        let _ = Pin::new(&mut driver).poll(&mut cx);
 
-          let make_100 = |c: &ClientConnection, tag: &str| {
-            let mut v = Vec::with_capacity(100);
-            for i in 0..100usize {
-              let req = Request::get(&format!("http://sim.test/{tag}/{i}")).unwrap();
-              let mut fut = Box::pin(c.clone_send(req));
-              let _ = fut.as_mut().poll(&mut cx);
-              v.push(fut);
-            }
-            v
-          };
-          let open_futs = make_100(&conn, "r2c-open");
-          let queued_futs = make_100(&conn, "r2c-queued");
-          for _ in 0..4 {
-            let _ = Pin::new(&mut driver).poll(&mut cx);
-            let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
-            let _ = f.as_mut().poll(&mut cx);
+        let make_100 = |c: &ClientConnection, tag: &str, cx: &mut Context<'_>| {
+          let mut v = Vec::with_capacity(100);
+          for i in 0..100usize {
+            let req = Request::get(&format!("http://sim.test/{tag}/{i}")).unwrap();
+            let mut fut = Box::pin(send_owned(c.clone(), req));
+            let _ = fut.as_mut().poll(cx);
+            v.push(fut);
           }
-          let inbox_futs = make_100(&conn, "r2c-inbox");
-          (driver, open_futs, queued_futs, inbox_futs, conn)
-        });
+          v
+        };
+        let open_futs = make_100(&conn, "r2c-open", &mut cx);
+        let queued_futs = make_100(&conn, "r2c-queued", &mut cx);
+        for _ in 0..4 {
+          let _ = Pin::new(&mut driver).poll(&mut cx);
+          let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+          let _ = f.as_mut().poll(&mut cx);
+        }
+        let inbox_futs = make_100(&conn, "r2c-inbox", &mut cx);
+        (driver, open_futs, queued_futs, inbox_futs, conn)
+      });
       // Destroy the runtime completely BEFORE dropping `driver`.
       drop(rt);
       let start = std::time::Instant::now();
@@ -901,7 +894,7 @@ mod tokio_unit {
         let mut list = late_inbox_hook.lock().unwrap();
         for i in 0..100usize {
           let req = Request::get(&format!("http://sim.test/r4-inbox/{i}")).unwrap();
-          let mut fut = Box::pin(c.clone_send(req));
+          let mut fut: BoxedReqFut = Box::pin(send_owned(c.clone(), req));
           let _ = fut.as_mut().poll(&mut cx);
           list.push(fut);
         }
@@ -984,7 +977,7 @@ mod tokio_unit {
         let mut list = inbox_holder_hook.lock().unwrap();
         for i in 0..100usize {
           let req = Request::get(&format!("http://sim.test/r5-inbox/{i}")).unwrap();
-          let mut fut = Box::pin(c.clone_send(req));
+          let mut fut: BoxedReqFut = Box::pin(send_owned(c.clone(), req));
           let _ = fut.as_mut().poll(&mut cx);
           list.push(fut);
         }
@@ -1103,21 +1096,10 @@ mod tokio_unit {
     }
   }
 
-  trait CloneSendExt {
-    fn clone_send(
-      &self,
-      req: Request,
-    ) -> impl Future<Output = Result<fulmar_proto::Response, fulmar_proto::SendError>> + Send + 'static;
-  }
-
-  impl CloneSendExt for ClientConnection {
-    fn clone_send(
-      &self,
-      req: Request,
-    ) -> impl Future<Output = Result<fulmar_proto::Response, fulmar_proto::SendError>> + Send + 'static
-    {
-      let conn = self.clone();
-      async move { conn.send_request(req).await }
-    }
+  async fn send_owned(
+    conn: ClientConnection,
+    req: Request,
+  ) -> Result<fulmar_proto::Response, fulmar_proto::SendError> {
+    conn.send_request(req).await
   }
 }
