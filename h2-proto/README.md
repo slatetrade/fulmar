@@ -11,7 +11,7 @@
 
 **Sans-I/O HTTP/2 protocol core for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
 
-`no_std`-capable (including `no-atomic` targets), `#![forbid(unsafe_code)]`, panic-free (with fat-LTO `no-panic` link proofs), and owns no sockets, clocks, or async runtime. Implements RFC 9113 HTTP/2 framing, multiplexing, flow control, and semantic validation, RFC 7541 HPACK header compression, RFC 8441 Extended `CONNECT`, and RFC 9218 `PRIORITY_UPDATE`.
+`no_std`-capable (including targets without atomics), `#![forbid(unsafe_code)]`, panic-free (with fat-LTO `no-panic` link proofs), and owns no sockets, clocks, or async runtime. Implements RFC 9113 HTTP/2 framing, multiplexing, flow control, and semantic validation, RFC 7541 HPACK header compression, RFC 8441 Extended `CONNECT`, and RFC 9218 `PRIORITY_UPDATE`.
 
 </div>
 
@@ -43,8 +43,7 @@
 ## Features
 
 - `std` *(default)*: enables `std` support on `http-semantics` and `thiserror`, and `Connection`.
-- `alloc`: `no_std` + `alloc`, with `Connection`.
-- `no-atomic`: the same as `alloc` for cores without native atomic CAS.
+- `alloc`: `no_std` + `alloc`, with `Connection`. It needs no atomics.
 - None of them (`--no-default-features`): `no_std` without an allocator. The frame codecs, HPACK over slices and tables of the caller (`Encoder::from_buffers`, `Decoder::from_buffers`) and `priority` are there; `Connection` is not.
 
 ## License

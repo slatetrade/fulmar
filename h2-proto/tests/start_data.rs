@@ -1,5 +1,5 @@
 //! `Connection::start_data`: a `DATA` frame whose payload the caller sends itself.
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#![cfg(any(feature = "alloc", feature = "std"))]
 
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, Client, Connection, Error, Limits, Role, Server, StreamId,

@@ -382,7 +382,7 @@ fn bare_encoder_and_decoder_roundtrip_and_atomic_buffer_checks() {
   );
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 mod heap_tests {
   use std::vec::Vec;
 
@@ -1624,7 +1624,7 @@ fn bare_scratch_failure_latches_decoder_invalidated() {
   );
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn heap_decoder_shrinks_scratch_to_4kib_after_large_huffman_block() {
   // Decoding a large Huffman literal grows scratch, then shrinks
@@ -1659,7 +1659,7 @@ fn heap_decoder_shrinks_scratch_to_4kib_after_large_huffman_block() {
   );
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn an_encoder_without_memory_sends_without_indexing() {
   // The table may have 4,096 octets, and there is memory for one of 256. What finds

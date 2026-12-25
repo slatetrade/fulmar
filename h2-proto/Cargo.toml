@@ -16,12 +16,9 @@ std = [
   "thiserror/default",
   "http-semantics/std",
 ]
-alloc = ["http-semantics/alloc"]
-# `no-atomic`: the alloc tier for cores without native atomic CAS (Cortex-M0+ /
-# thumbv6m / RP2040). This crate itself needs no atomics on any tier.
-no-atomic = [
-  "http-semantics/no-atomic",
-]
+# Takes nothing from a dependency, and needs no atomics: it builds for a Cortex-M0+
+# as it is.
+alloc = []
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to

@@ -583,7 +583,7 @@ impl SettingsUpdate {
 
   /// Applies all explicitly set changes onto `base`, leaving unnamed settings
   /// untouched.
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) const fn apply_to(self, mut base: Settings) -> Settings {
     if let Some(v) = self.header_table_size {

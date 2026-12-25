@@ -3,10 +3,10 @@
 //! size update emission.
 
 use core::fmt;
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use super::table::Blocks;
 use super::{
   DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,

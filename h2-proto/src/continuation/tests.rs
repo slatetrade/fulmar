@@ -168,7 +168,7 @@ fn bare_buffer_too_small_checked_after_protocol_limits() {
   assert!(!asm.is_in_progress());
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn a_block_grows_with_the_fragments_and_goes_back_when_it_is_large() {
   let mut asm = ContinuationAssembler::new(Block::<u8>::new(20_000));

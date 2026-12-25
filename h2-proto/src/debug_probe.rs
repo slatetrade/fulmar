@@ -268,7 +268,7 @@ mod tests {
     assert_withholds_all(&tx, secret, &["PAYLOAD-SECRET-42"]);
   }
 
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[test]
   fn debug_redaction_covers_the_connection() {
     use crate::{Client, Connection, Limits};

@@ -31,7 +31,8 @@ default = ["std", "websocket", "trace", "tokio"]
 
 # Capability tiers, forwarded weakly to whichever protocol cores are enabled.
 # `std`, `alloc`, and `no-atomic` mirror the cores' own tier flags so callers
-# use one vocabulary across the whole family.
+# use one vocabulary across the whole family. `h2-proto` needs no atomics, so its
+# `alloc` serves `no-atomic` too.
 std = [
   "http-semantics?/std",
   "formdata-proto?/std",
@@ -56,7 +57,7 @@ no-atomic = [
   "http-semantics?/no-atomic",
   "formdata-proto?/no-atomic",
   "h1-proto?/no-atomic",
-  "h2-proto?/no-atomic",
+  "h2-proto?/alloc",
   "h3-proto?/no-atomic",
   "uri-proto?/no-atomic",
   "websocket-proto?/no-atomic",

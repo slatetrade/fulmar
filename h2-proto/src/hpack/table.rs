@@ -9,11 +9,11 @@
 //! an entry goes in.
 
 use core::fmt;
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
 use super::{ENTRY_OVERHEAD, HpackError, static_table::STATIC_TABLE_LEN};
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
 
 /// Metadata descriptor for one entry stored in a [`DynamicTable`].
@@ -531,7 +531,7 @@ impl<M: Memory> Table<M> {
   }
 
   /// How many entries there are.
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
   pub(super) fn len(&self) -> usize {
     self.state.count
   }
@@ -623,7 +623,7 @@ impl<M: Memory> Table<M> {
 /// - [`DynamicTable::disabled`]: zero-size table (`max_size == 0`, zero memory).
 /// - [`DynamicTable::from_buffers`]: bare `no_std` table backed by caller
 ///   slices with zero heap allocation.
-/// - `DynamicTable::new` (on `std`, `alloc`, and `no-atomic` tiers): lazy heap
+/// - `DynamicTable::new` (on `std` and `alloc` tiers): lazy heap
 ///   storage that allocates nothing until entries are inserted and never
 ///   exceeds `max_size`.
 pub struct DynamicTable<'a>(pub(super) AnyTable<'a>);
@@ -632,7 +632,7 @@ pub struct DynamicTable<'a>(pub(super) AnyTable<'a>);
 /// it once, and work on one of the two then.
 pub(super) enum AnyTable<'a> {
   Slices(Table<Slices<'a>>),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   Blocks(Table<Blocks>),
 }
 
@@ -641,7 +641,7 @@ macro_rules! on_table {
   ($table:expr, $inner:ident => $body:expr) => {
     match $table {
       AnyTable::Slices($inner) => $body,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      #[cfg(any(feature = "alloc", feature = "std"))]
       AnyTable::Blocks($inner) => $body,
     }
   };
@@ -779,7 +779,7 @@ impl<'a> DynamicTable<'a> {
   }
 
   /// How many octets, and places for entries, there is memory for.
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
   pub(crate) fn capacities(&self) -> (usize, usize) {
     let (octets, entries) = on_table!(&self.0, table => table.memory.parts());
     (octets.len(), entries.len())

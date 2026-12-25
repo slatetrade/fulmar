@@ -21,10 +21,10 @@
 //! input makes the assembler panic runs over a borrowed slice.
 
 use core::fmt;
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::Allocator;
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
 use crate::{
   error::{BufferTooSmallDetail, H2Error},

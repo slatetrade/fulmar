@@ -1,8 +1,7 @@
 //! RFC 7541 HPACK header compression for HTTP/2.
 //!
-//! Provides complete RFC 7541 compression and decompression across all four
-//! capability tiers (`std`, `alloc`, `no-atomic`, and bare zero-alloc
-//! `no_std`):
+//! Provides complete RFC 7541 compression and decompression across all
+//! capability tiers (`std`, `alloc`, and bare zero-alloc `no_std`):
 //! - [`int`]: RFC 7541 §5.1 prefixed integer codec (`1..=8`-bit prefix).
 //! - [`huffman`]: RFC 7541 Appendix B 4-bit nibble DFA Huffman decoder and
 //!   canonical MSB-first encoder.

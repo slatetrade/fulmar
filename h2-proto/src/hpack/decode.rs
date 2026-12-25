@@ -3,12 +3,12 @@
 //! / RFC 9113 §4.3.1 dynamic table size update verification.
 
 use core::fmt;
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
 use derive_more::{IsVariant, TryUnwrap};
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use super::table::Blocks;
 use super::{
   DEFAULT_MAX_HEADER_LIST_SIZE, DynamicTable, ENTRY_OVERHEAD, EntryMeta,
@@ -16,7 +16,7 @@ use super::{
   static_table::{self, STATIC_TABLE_LEN},
   table::{AnyTable, Memory, Table, on_table, validate_buffers},
 };
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
 use crate::{
   DEFAULT_HEADER_TABLE_SIZE,
@@ -294,7 +294,7 @@ cfg_heap! {
 
 /// Validates Huffman input without allocating and classifies whether the valid
 /// decoded length exceeds the header-list limit or merely scratch capacity.
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[cold]
 #[inline(never)]
 fn classify_unwritten_huffman(
@@ -367,7 +367,7 @@ struct DecoderState {
 pub struct Decoder<'a> {
   state: DecoderState,
   table: DynamicTable<'a>,
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   scratch: Block<u8>,
 }
 
@@ -464,7 +464,7 @@ impl Decoder<'static> {
     Self {
       state: DecoderState::new(0),
       table: DynamicTable::disabled(),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      #[cfg(any(feature = "alloc", feature = "std"))]
       scratch: Block::new(usize::MAX),
     }
   }
@@ -607,7 +607,7 @@ impl<'a> Decoder<'a> {
     Ok(Self {
       state: DecoderState::new(protocol_max_size),
       table: DynamicTable::from_validated_buffers(first, table_bytes, table_meta),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      #[cfg(any(feature = "alloc", feature = "std"))]
       scratch: Block::new(usize::MAX),
     })
   }
@@ -1304,7 +1304,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
   );
   let fixed_ok =
     matches!(r0, Ok(HuffOutcome::OverBudget(1))) && matches!(r1, Ok(HuffOutcome::OverBudget(1)));
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   let heap_ok = {
     let mut v = Block::<u8>::new(usize::MAX);
     let rh = v.decode_huffman_at(
@@ -1316,7 +1316,7 @@ pub(crate) fn check_huffman_overflow_precedence_for_test(
     );
     matches!(rh, Ok(HuffOutcome::OverBudget(1))) && v.len() == 0
   };
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(not(any(feature = "alloc", feature = "std")))]
   let heap_ok = true;
   fixed_ok && heap_ok
 }

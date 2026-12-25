@@ -1,6 +1,6 @@
 //! `DATA` is lent as it arrives: no octet of a body is copied, wherever the
 //! reads of the transport cut its frames.
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#![cfg(any(feature = "alloc", feature = "std"))]
 
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, Client, Connection, Event, InboundItem, Limits, Role, Server,

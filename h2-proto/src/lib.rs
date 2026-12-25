@@ -24,9 +24,9 @@
   )
 )]
 
-// Aliased so heap-gated modules can name heap items via `std::` on `std`,
-// `no_std + alloc`, and `no-atomic` tiers.
-#[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
+// Aliased so heap-gated modules can name heap items via `std::` on `std` and
+// `no_std + alloc` tiers.
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
 extern crate alloc as std;
 
 #[cfg(feature = "std")]
@@ -36,7 +36,7 @@ extern crate std;
 #[macro_use]
 mod macros;
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) mod block;
 
 /// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
@@ -64,35 +64,23 @@ pub use headers::Headers;
 // `continuation`, `validate`, `flow` and `stream` serve `connection`, which a
 // build without a heap does not have: most of them has no caller there. They are
 // compiled and tested in that build all the same.
-#[cfg_attr(
-  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
-  allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "alloc", feature = "std")), allow(dead_code))]
 pub(crate) mod continuation;
 
-#[cfg_attr(
-  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
-  allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "alloc", feature = "std")), allow(dead_code))]
 pub(crate) mod validate;
 pub use validate::{ValidatedMeta, ValidationError};
 
-#[cfg_attr(
-  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
-  allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "alloc", feature = "std")), allow(dead_code))]
 pub(crate) mod flow;
 pub use flow::MAX_WINDOW_SIZE;
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) mod ring;
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) mod stream_store;
 
-#[cfg_attr(
-  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
-  allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "alloc", feature = "std")), allow(dead_code))]
 pub(crate) mod stream;
 pub use stream::{ClosedReason, StreamState};
 
@@ -112,11 +100,8 @@ pub use event::{
   StreamErrorEvent, StreamGoAwayEvent, Transmit, WindowUpdateEvent,
 };
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-#[cfg_attr(
-  docsrs,
-  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
-)]
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
 pub mod connection;
 cfg_heap! {
   pub use connection::{Client, Connection, DataStart, InboundState, Role, Server, StreamView};

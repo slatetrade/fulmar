@@ -12,7 +12,7 @@
 //! and both connection receive windows are full again.
 //!
 //! The traffic comes in three shapes ([`Shape`]).
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#![cfg(any(feature = "alloc", feature = "std"))]
 
 use std::collections::BTreeMap;
 
