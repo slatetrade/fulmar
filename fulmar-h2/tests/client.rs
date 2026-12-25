@@ -1714,7 +1714,7 @@ fn what_goes_out_is_what_was_given() {
     h.fields_mut().append("X-A", b"1").expect("f");
     h.fields_mut().append("accept", b"y").expect("f");
     h.fields_mut().append("X-A", b"").expect("f");
-    h.fields_mut().append("x-b", &[0xE9]).expect("f");
+    h.fields_mut().append("x-b", [0xE9]).expect("f");
     let got = send_and_decode(h, BodyLength::Exact(0), true, RequestSettings::default());
     assert_eq!(
       pairs(&got),
@@ -2228,9 +2228,7 @@ fn requests_wait_for_a_stream() {
           settings = settings
             .with_lane(Lane::Urgent)
             .with_priority(Priority::new(2, false).expect("p"));
-        } else if i == 130 {
-          settings = settings.with_priority(Priority::new(0, false).expect("p"));
-        } else if i == 131 {
+        } else if i == 130 || i == 131 {
           settings = settings.with_priority(Priority::new(0, false).expect("p"));
         }
       }
@@ -4249,7 +4247,7 @@ fn a_server_that_never_reads() {
     let (at_idx, fault) = ended.expect("must end once core reaches 1,025th pending reply");
     assert_eq!(fault.kind(), ErrorKind::Protocol);
     // Outbound holds ~64 KiB of replies (~4,000–5,500 frames) + 1,024 in core before 1,025th fails.
-    assert!(at_idx >= 1_024 && at_idx < 10_000, "ended at {at_idx}");
+    assert!((1_024..10_000).contains(&at_idx), "ended at {at_idx}");
   }
 
   // 2. Fewer than 1,025 pending replies, socket takes nothing -> `write` clock ends after 30 s.
