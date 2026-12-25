@@ -372,7 +372,13 @@ impl<S: Sharing> ServerPorts<S> {
 
   #[inline]
   pub(crate) fn has_ready(&self) -> bool {
-    !self.ready.is_empty()
+    self.ready.iter().any(|&key| {
+      usize::try_from(key.index())
+        .ok()
+        .and_then(|idx| self.slots.get(idx))
+        .and_then(Option::as_ref)
+        .is_some_and(|port| port.key == key && !port.peer_failed && port.head.is_some())
+    })
   }
 
   #[inline]
