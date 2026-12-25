@@ -39,7 +39,7 @@ async fn ws_loopback_echo() {
 
   ws.send_text("ping").await.unwrap();
   let m = ws.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("ping".into()));
+  assert_eq!(m, Message::text("ping"));
 
   ws.send_binary(&[1, 2, 3]).await.unwrap();
   let m = ws.next().await.unwrap().unwrap();
@@ -103,10 +103,7 @@ async fn head_rejection_and_liveness_across_handles_over_tcp() {
     assert_eq!(ws.last_pong(), None);
     ws.ping(b"hb").await.unwrap();
     ws.send_text("echo").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("echo".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("echo"));
     let recv_at = ws.last_received();
     let pong_at = ws.last_pong();
     assert!(recv_at >= t0);
@@ -229,9 +226,9 @@ async fn split_write_half_compressed_sends_over_tcp() {
     assert_eq!(
       got,
       vec![
-        Message::Text("".into()),
-        Message::Text("a".into()),
-        Message::Text(expect_big.as_str().into()),
+        Message::text(""),
+        Message::text("a"),
+        Message::text(expect_big.as_str()),
         Message::Binary(Vec::new().into()),
         Message::Binary(vec![b'a'].into()),
         Message::Binary(expect_big.into_bytes().into()),

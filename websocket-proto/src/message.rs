@@ -19,7 +19,9 @@
 //! [`Connection::handle`]: crate::connection::Connection::handle
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-use std::{string::String, vec::Vec};
+use core::alloc::{AllocError, Allocator};
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use std::alloc::Global;
 
 use crate::connection::{Event, MessageKind};
 
@@ -71,11 +73,17 @@ pub enum AssembleError {
   /// (the protocol machine prevents this; this is a defensive guard).
   #[error("MessageStart received while a message was already assembling")]
   Desequenced,
+
+  /// The allocator refused memory while growing or freezing a message buffer
+  /// in [`MessageAssembler`].
+  #[error("allocator refused memory while assembling message")]
+  OutOfMemory,
 }
 
 /// Reassembly state shared by both folders: idle, or mid-message of a kind
 /// with `len` bytes accumulated so far. `SliceAssembler` keeps the bytes in the
-/// buffer it owns; `MessageAssembler` keeps them in an owned `String`/`Vec`.
+/// buffer it owns; `MessageAssembler` keeps them in an owned `packvec` mutable
+/// buffer.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum FoldState {
   Idle,
@@ -447,27 +455,137 @@ impl<S> core::fmt::Debug for SliceAssembler<S> {
 }
 
 cfg_heap! {
-  /// Owned text payload: [`smol_str::SmolStr`] on the `alloc`/`std` tiers,
-  /// `portable_atomic_util::Arc<str>` on `no-atomic`. O(1) clone on every tier.
-  pub type TextBuf = crate::backend::TextBufInner;
-  /// Owned binary payload: [`bytes::Bytes`] on the `alloc`/`std` tiers,
-  /// `portable_atomic_util::Arc<[u8]>` on `no-atomic`. O(1) clone on every tier.
-  pub type BinaryBuf = crate::backend::BinaryBufInner;
+  /// Owned text payload backed by [`packvec::Utf8BytesN`] with zero inline
+  /// budget (4 words on every heap tier, O(1) clone).
+  pub type TextBuf<A = Global> = packvec::Utf8BytesN<0, A>;
+  /// Owned binary payload backed by [`packvec::BytesN`] with zero inline
+  /// budget (4 words on every heap tier, O(1) clone).
+  pub type BinaryBuf<A = Global> = packvec::BytesN<0, A>;
 }
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+const _: () = {
+  assert!(core::mem::size_of::<TextBuf>() == 4usize.saturating_mul(core::mem::size_of::<usize>()));
+  assert!(
+    core::mem::size_of::<BinaryBuf>() == 4usize.saturating_mul(core::mem::size_of::<usize>())
+  );
+};
 
 cfg_heap! {
   /// An owned assembled WebSocket message.
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub enum Message {
+  pub enum Message<A: Allocator = Global> {
     /// A complete text message (valid UTF-8 by construction).
-    Text(TextBuf),
+    Text(TextBuf<A>),
     /// A complete binary message.
-    Binary(BinaryBuf),
+    Binary(BinaryBuf<A>),
   }
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+struct BytesDebug<'a>(&'a [u8]);
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl core::fmt::Debug for BytesDebug<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str("b\"")?;
+    for &b in self.0 {
+      if b == b'\n' {
+        f.write_str("\\n")?;
+      } else if b == b'\r' {
+        f.write_str("\\r")?;
+      } else if b == b'\t' {
+        f.write_str("\\t")?;
+      } else if b == b'\\' || b == b'"' {
+        f.write_str("\\")?;
+        core::fmt::Write::write_char(f, b as char)?;
+      } else if b == b'\0' {
+        f.write_str("\\0")?;
+      } else if (0x20..0x7f).contains(&b) {
+        core::fmt::Write::write_char(f, b as char)?;
+      } else {
+        write!(f, "\\x{b:02x}")?;
+      }
+    }
+    f.write_str("\"")
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator> core::fmt::Debug for Message<A> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Text(text) => f.debug_tuple("Text").field(&text.as_str()).finish(),
+      Self::Binary(bytes) => f
+        .debug_tuple("Binary")
+        .field(&BytesDebug(bytes.as_slice()))
+        .finish(),
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator> Clone for Message<A> {
+  fn clone(&self) -> Self {
+    match self {
+      Self::Text(text) => Self::Text(text.clone()),
+      Self::Binary(bytes) => Self::Binary(bytes.clone()),
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator, B: Allocator> PartialEq<Message<B>> for Message<A> {
+  fn eq(&self, other: &Message<B>) -> bool {
+    match (self, other) {
+      (Self::Text(lhs), Message::Text(rhs)) => lhs == rhs,
+      (Self::Binary(lhs), Message::Binary(rhs)) => lhs == rhs,
+      _ => false,
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator> Eq for Message<A> {}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 impl Message {
+  /// Copies `text` into an owned text message in [`Global`].
+  pub fn text(text: &str) -> Self {
+    Self::Text(TextBuf::copy_from_str(text))
+  }
+
+  /// Copies `bytes` into an owned binary message in [`Global`].
+  pub fn binary(bytes: &[u8]) -> Self {
+    Self::Binary(BinaryBuf::copy_from_slice(bytes))
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator> Message<A> {
+  /// Copies `text` into an owned text message in `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the allocation or if the payload
+  /// and block header exceed `isize::MAX` bytes.
+  pub fn try_text_in(text: &str, alloc: A) -> Result<Self, AllocError> {
+    TextBuf::try_copy_from_str_in(text, alloc)
+      .map(Self::Text)
+      .map_err(|_| AllocError)
+  }
+
+  /// Copies `bytes` into an owned binary message in `alloc`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`AllocError`] if `alloc` refuses the allocation or if the payload
+  /// and block header exceed `isize::MAX` bytes.
+  pub fn try_binary_in(bytes: &[u8], alloc: A) -> Result<Self, AllocError> {
+    BinaryBuf::try_copy_from_slice_in(bytes, alloc)
+      .map(Self::Binary)
+      .map_err(|_| AllocError)
+  }
+
   /// The [`MessageKind`] of this message.
   pub fn kind(&self) -> MessageKind {
     match self {
@@ -561,14 +679,15 @@ cfg_heap! {
   /// [`Connection::handle`]: crate::connection::Connection::handle
   /// [`Connection::observe`]: crate::connection::Connection::observe
   /// [`MessageStart::skipped`]: crate::connection::MessageStart::skipped
-  pub struct MessageAssembler {
+  pub struct MessageAssembler<A: Allocator = Global> {
     max_message_size: usize,
-    state: AssemblerState,
+    state: AssemblerState<A>,
+    alloc: A,
   }
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-impl core::fmt::Debug for MessageAssembler {
+impl<A: Allocator> core::fmt::Debug for MessageAssembler<A> {
   /// The size cap and the state: idle, a text or binary message with the
   /// length held so far, or discarding. Never the message held.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -580,10 +699,10 @@ impl core::fmt::Debug for MessageAssembler {
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-enum AssemblerState {
+enum AssemblerState<A: Allocator> {
   Idle,
-  InText(String),
-  InBinary(Vec<u8>),
+  InText(packvec::Utf8BytesMutN<0, A>),
+  InBinary(packvec::BytesMutN<0, A>),
   /// Inside a message whose data is being thrown away, waiting for its final
   /// frame. A distinct state rather than `Idle`, because a message half of
   /// which is already gone must not start being assembled part-way through:
@@ -592,7 +711,7 @@ enum AssemblerState {
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-impl core::fmt::Debug for AssemblerState {
+impl<A: Allocator> core::fmt::Debug for AssemblerState<A> {
   /// The state's name, and for a message in progress the length held so far;
   /// never the text or the bytes.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -608,14 +727,14 @@ impl core::fmt::Debug for AssemblerState {
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 impl MessageAssembler {
   /// Creates a new assembler that rejects messages larger than
-  /// `max_message_size` bytes.
+  /// `max_message_size` bytes, allocating message buffers in [`Global`].
   pub fn new(max_message_size: usize) -> Self {
-    Self {
-      max_message_size,
-      state: AssemblerState::Idle,
-    }
+    Self::new_in(max_message_size, Global)
   }
+}
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator> MessageAssembler<A> {
   /// How many payload bytes the in-progress message is holding right now.
   ///
   /// Zero between messages. A caller that has to bound what an inbound stream
@@ -658,6 +777,20 @@ impl MessageAssembler {
   pub fn reset(&mut self) {
     self.state = AssemblerState::Idle;
   }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl<A: Allocator + Clone> MessageAssembler<A> {
+  /// Creates a new assembler that rejects messages larger than
+  /// `max_message_size` bytes and allocates each message buffer in a clone of
+  /// `alloc`.
+  pub fn new_in(max_message_size: usize, alloc: A) -> Self {
+    Self {
+      max_message_size,
+      state: AssemblerState::Idle,
+      alloc,
+    }
+  }
 
   /// Pushes one event into the assembler.
   ///
@@ -677,9 +810,12 @@ impl MessageAssembler {
   /// - `Err(AssembleError::Desequenced)` when a `MessageStart` arrives while
   ///   a message is already in progress (defensive; the protocol machine
   ///   normally prevents this).
+  /// - `Err(AssembleError::OutOfMemory)` when the allocator refuses memory
+  ///   while growing or freezing the message buffer. The in-progress buffer is
+  ///   dropped and the assembler resets to idle, matching `TooLarge`.
   ///
   /// [`MessageStart::skipped`]: crate::connection::MessageStart::skipped
-  pub fn push(&mut self, event: &Event<'_>) -> Result<Option<Message>, AssembleError> {
+  pub fn push(&mut self, event: &Event<'_>) -> Result<Option<Message<A>>, AssembleError> {
     match event {
       Event::MessageStart(start) => {
         if !matches!(self.state, AssemblerState::Idle) {
@@ -692,8 +828,12 @@ impl MessageAssembler {
           AssemblerState::Discarding
         } else {
           match start.kind() {
-            MessageKind::Text => AssemblerState::InText(String::new()),
-            MessageKind::Binary => AssemblerState::InBinary(Vec::new()),
+            MessageKind::Text => {
+              AssemblerState::InText(packvec::Utf8BytesMutN::new_in(self.alloc.clone()))
+            }
+            MessageKind::Binary => {
+              AssemblerState::InBinary(packvec::BytesMutN::new_in(self.alloc.clone()))
+            }
           }
         };
         Ok(None)
@@ -707,16 +847,25 @@ impl MessageAssembler {
         };
         let prefix = chunk.prefix();
         let body = chunk.body();
-        let new_len = buf
-          .len()
-          .saturating_add(prefix.len())
-          .saturating_add(body.len());
+        let Some(added) = prefix.len().checked_add(body.len()) else {
+          self.state = AssemblerState::Idle;
+          return Err(AssembleError::TooLarge);
+        };
+        let Some(new_len) = buf.len().checked_add(added) else {
+          self.state = AssemblerState::Idle;
+          return Err(AssembleError::TooLarge);
+        };
         if new_len > self.max_message_size {
           self.state = AssemblerState::Idle;
           return Err(AssembleError::TooLarge);
         }
-        buf.push_str(prefix);
-        buf.push_str(body);
+        if buf.try_reserve(added).is_err()
+          || buf.try_push_str(prefix).is_err()
+          || buf.try_push_str(body).is_err()
+        {
+          self.state = AssemblerState::Idle;
+          return Err(AssembleError::OutOfMemory);
+        }
         Ok(None)
       }
 
@@ -724,23 +873,39 @@ impl MessageAssembler {
         let AssemblerState::InBinary(ref mut buf) = self.state else {
           return Ok(None);
         };
-        let new_len = buf.len().saturating_add(bytes.len());
+        let Some(new_len) = buf.len().checked_add(bytes.len()) else {
+          self.state = AssemblerState::Idle;
+          return Err(AssembleError::TooLarge);
+        };
         if new_len > self.max_message_size {
           self.state = AssemblerState::Idle;
           return Err(AssembleError::TooLarge);
         }
-        buf.extend_from_slice(bytes);
+        if buf.try_extend_from_slice(bytes).is_err() {
+          self.state = AssemblerState::Idle;
+          return Err(AssembleError::OutOfMemory);
+        }
         Ok(None)
       }
 
       Event::MessageEnd => {
         let finished = core::mem::replace(&mut self.state, AssemblerState::Idle);
         let msg = match finished {
-          // Seal the owned accumulator into the cheap-clone backing: `Bytes`
-          // adopts the `Vec` in O(1); `SmolStr` copies once for text past its
-          // inline capacity (the no-atomic `Arc<str>` always allocates once).
-          AssemblerState::InText(s) => Message::Text(crate::backend::text_from_string(s)),
-          AssemblerState::InBinary(b) => Message::Binary(crate::backend::binary_from_vec(b)),
+          // Freeze the mutable buffer into a shared handle without copying its
+          // payload bytes; on refusal the buffer drops into its own allocator
+          // and the assembler stays idle.
+          AssemblerState::InText(text) => {
+            let Ok(frozen) = text.try_freeze() else {
+              return Err(AssembleError::OutOfMemory);
+            };
+            Message::Text(frozen)
+          }
+          AssemblerState::InBinary(bytes) => {
+            let Ok(frozen) = bytes.try_freeze() else {
+              return Err(AssembleError::OutOfMemory);
+            };
+            Message::Binary(frozen)
+          }
           // Nothing was accumulated, either because no message was open or
           // because this one was discarded. Both end at `Idle`, which is what
           // lets the next `MessageStart` be assembled normally.
@@ -832,7 +997,7 @@ mod tests {
     while let Some(ev) = events.next() {
       result = asm.push(&ev).unwrap();
     }
-    assert_eq!(result, Some(Message::Text("hello world".into())));
+    assert_eq!(result, Some(Message::text("hello world")));
   }
 
   // ── T4-2: unfragmented binary assembly ────────────────────────────────────
@@ -868,7 +1033,7 @@ mod tests {
         results.push(msg);
       }
     }
-    assert_eq!(results, [Message::Text("Hello, world".into())]);
+    assert_eq!(results, [Message::text("Hello, world")]);
   }
 
   // ── T4-4: fragmented binary assembly ──────────────────────────────────────
@@ -971,7 +1136,7 @@ mod tests {
       }
     }
     assert_eq!(pings, 1, "expected one ping event");
-    assert_eq!(messages, [Message::Text("foobar".into())]);
+    assert_eq!(messages, [Message::text("foobar")]);
   }
 
   // ── T4-7: prefix+body text joins (split-mid-char) ─────────────────────────
@@ -1017,7 +1182,7 @@ mod tests {
         messages.push(msg);
       }
     }
-    assert_eq!(messages, [Message::Text("é".into())]);
+    assert_eq!(messages, [Message::text("é")]);
   }
 
   // ── T4-8: Desequenced error ────────────────────────────────────────────────
@@ -1066,7 +1231,7 @@ mod tests {
     while let Some(ev) = events.next() {
       got = asm.push(&ev).unwrap();
     }
-    assert_eq!(got, Some(Message::Text("ok".into())));
+    assert_eq!(got, Some(Message::text("ok")));
   }
 
   // ── T4-9: closed event returns Ok(None) ───────────────────────────────────
@@ -1090,7 +1255,7 @@ mod tests {
 
   #[test]
   fn message_kind_and_len_accessors() {
-    let t = Message::Text("hello".into());
+    let t = Message::text("hello");
     assert_eq!(t.kind(), MessageKind::Text);
     assert_eq!(t.len(), 5);
     assert!(!t.is_empty());
@@ -1909,7 +2074,7 @@ mod tests {
     );
     assert_eq!(
       feed(&mut conn, &mut asm, &mut text_frame("next", true)),
-      Some(Message::Text("next".into())),
+      Some(Message::text("next")),
       "and the NEXT message assembles whole"
     );
   }
@@ -2022,7 +2187,7 @@ mod tests {
     );
     assert_eq!(
       feed(&mut conn, &mut asm, &mut text_frame("next", true)),
-      Some(Message::Text("next".into())),
+      Some(Message::text("next")),
       "and the next whole message assembles"
     );
 
@@ -2114,7 +2279,7 @@ mod tests {
     );
     assert_eq!(
       feed(&mut conn, &mut asm, &mut text_frame("after", true)),
-      Some(Message::Text("after".into())),
+      Some(Message::text("after")),
       "and the next message assembles whole"
     );
 
@@ -2122,7 +2287,7 @@ mod tests {
     assert_eq!(asm.push(&Event::MessageAbandoned).unwrap(), None);
     assert_eq!(
       feed(&mut conn, &mut asm, &mut text_frame("whole", true)),
-      Some(Message::Text("whole".into())),
+      Some(Message::text("whole")),
       "a notice while idle leaves the next message assembling normally"
     );
   }
@@ -2232,7 +2397,7 @@ mod tests {
     );
     assert_eq!(
       feed(&mut conn, &mut asm, &mut text_frame("after", true)),
-      Some(Message::Text("after".into())),
+      Some(Message::text("after")),
       "and a whole message after it is assembled normally"
     );
   }

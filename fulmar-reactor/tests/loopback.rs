@@ -31,10 +31,7 @@ async fn echo_suite<N: Net>() {
     let (mut ws, resp) = connect::<N>(&url, opts).await.unwrap();
     assert_eq!(resp.subprotocol(), Some("echo.v1"));
     ws.send_text("hello").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("hello".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("hello"));
     ws.send_binary(&[1, 2, 3]).await.unwrap();
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
@@ -88,8 +85,8 @@ async fn deflate_round_trip() {
     ws.send_text_compressed("").await.unwrap();
     ws.send_text_compressed("a").await.unwrap();
     ws.send_text_compressed(&text).await.unwrap();
-    assert_eq!(ws.next().await.unwrap().unwrap(), Message::Text("".into()));
-    assert_eq!(ws.next().await.unwrap().unwrap(), Message::Text("a".into()));
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(""));
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("a"));
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
       Message::Text(expect.into())
@@ -156,10 +153,7 @@ async fn head_rejection_and_liveness_across_handles_over_tcp() {
     assert_eq!(ws.last_pong(), None);
     ws.ping(b"hb").await.unwrap();
     ws.send_text("echo").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("echo".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("echo"));
     let recv_at = ws.last_received();
     let pong_at = ws.last_pong();
     assert!(recv_at >= t0);

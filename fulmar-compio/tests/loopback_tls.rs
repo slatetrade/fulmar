@@ -98,7 +98,7 @@ async fn wss_loopback_echo_body() {
 
   ws.send_text("over tls").await.unwrap();
   let m = ws.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("over tls".into()));
+  assert_eq!(m, Message::text("over tls"));
 
   let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
   assert!(closed.clean());

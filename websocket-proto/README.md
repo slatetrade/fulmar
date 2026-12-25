@@ -53,9 +53,10 @@ pings) are queued internally and drained via [`Connection::poll_transmit`].
 
 | Feature | Default | Enables |
 |---------|:-------:|---------|
-| `std` | ✅ | `alloc`; an [`Instant`] impl for `std::time::Instant`; `rand` std conveniences when `rand` is also on |
-| `alloc` | | owned [`Message`] assembly ([`MessageAssembler`]) with cheap-clone `bytes::Bytes` / `smol_str::SmolStr` payloads, `SmolStr`-backed negotiated strings; multi-pong queuing |
-| `no-atomic` | | the heap tier for cores **without** native atomic CAS (Cortex-M0+ / thumbv6m / RP2040): same [`Message`] / [`Negotiated`] storage as `alloc`, but the refcounted text / binary buffers use `portable_atomic_util::Arc` (clone via a `critical-section` impl the final binary provides) instead of `smol_str` + `bytes`. Pick one heap tier; `deflate` is **not** available here (the combination is a compile error) |
+| `std` | ✅ | owned [`Message`] assembly ([`MessageAssembler`]) on `packvec/std`; an [`Instant`] impl for `std::time::Instant`; `rand` std conveniences when `rand` is also on |
+| `alloc` | | owned [`Message`] assembly ([`MessageAssembler`]) with zero-inline-budget `packvec` handles (O(1) clone, single payload copy on freeze, custom allocator support via `new_in` / `try_*_in`); multi-pong queuing |
+| `no-atomic` | | the heap tier for cores **without** native atomic CAS (Cortex-M0+ / thumbv6m / RP2040): same `packvec`-backed [`Message`] storage as `alloc`, forwarding to `packvec/extra-platforms`. Pick one heap tier; `deflate` is **not** available here (the combination is a compile error) |
+| `bytes` | | `bytes::Bytes` interoperability on [`TextBuf`] and [`BinaryBuf`] via `packvec/bytes` when a heap tier is enabled |
 | `deflate` | | RFC 7692 permessage-deflate (implies `alloc`; pulls in `miniz_oxide`) |
 | `rand` | | a default `RngCore` for client mask keys (std-tier convenience; opt in explicitly) |
 | `assert-contracts` | | **caller-contract** violations panic instead of returning an error — a `now` that went backwards, and other ways a caller can break this API as the audit reaches them. **Protocol** errors (anything a peer's bytes can cause) never panic under any feature: a peer-triggerable panic is a denial-of-service entrance. For a **final binary**, not a library — cargo unifies features across the build graph, so a library enabling it decides this for every dependent |
@@ -467,6 +468,8 @@ Copyright (c) 2026 SlateTrade Authors.
 [`Events`]: https://docs.rs/websocket-proto/latest/websocket_proto/connection/struct.Events.html
 [`Instant`]: https://docs.rs/websocket-proto/latest/websocket_proto/time/trait.Instant.html
 [`Message`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/enum.Message.html
+[`TextBuf`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/type.TextBuf.html
+[`BinaryBuf`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/type.BinaryBuf.html
 [`MessageAssembler`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/struct.MessageAssembler.html
 [`SliceAssembler`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/struct.SliceAssembler.html
 [`MessageRef`]: https://docs.rs/websocket-proto/latest/websocket_proto/message/enum.MessageRef.html

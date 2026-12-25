@@ -17,7 +17,7 @@
 //! | W3 | `field_value_long`, `accept_ranges`, `cache_control`, `content_type` | field grammar |
 //! | W4 | `multipart_binary` | the multipart framer over a binary upload |
 //! | W5 | `form_dispositions`, `form_fields_and_file` | formdata-proto reads a whole form |
-//! | W6 | `ws_recv_*`, `ws_send_*`, `ws_send_in_place_*` | WebSocket frames read (unmasked) or written (copying or in place) |
+//! | W6 | `ws_recv_*`, `ws_assemble_*`, `ws_send_*`, `ws_send_in_place_*` | WebSocket frames read (unmasked), assembled into owned messages, or written (copying or in place) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_stream_first_headers` | QPACK field sections and h3-proto stream reads |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
@@ -333,6 +333,27 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 1,
     hi: 2,
     run: websocket::recv_utf8::<65536>,
+  },
+  Workload {
+    name: "ws_assemble_text_1k",
+    family: Family::WsFrames,
+    lo: 2,
+    hi: 4,
+    run: websocket::assemble_text::<1024>,
+  },
+  Workload {
+    name: "ws_assemble_utf8_1k",
+    family: Family::WsFrames,
+    lo: 2,
+    hi: 4,
+    run: websocket::assemble_utf8::<1024>,
+  },
+  Workload {
+    name: "ws_assemble_binary_1k",
+    family: Family::WsFrames,
+    lo: 2,
+    hi: 4,
+    run: websocket::assemble_binary::<1024>,
   },
   Workload {
     name: "ws_send_text_16",
