@@ -56,6 +56,10 @@ pub(crate) enum KeepAliveState {
   Waiting { started: Instant },
 }
 
+/// Role hook for sending an RFC 9218 priority update.
+pub(crate) type SendPriorityFn<Ro, B, A> =
+  fn(&mut Engine<Ro, B, A>, StreamId, h2_proto::Priority) -> Result<(), h2_proto::Error>;
+
 /// One HTTP/2 connection without I/O.
 ///
 /// `B`: a chunk of an outbound body. It need not be `Clone`. `A`: where the engine's own memory
@@ -109,8 +113,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) fatal_fault_due: bool,
   pub(crate) stats: Stats,
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
-  pub(crate) send_priority:
-    fn(&mut Engine<Ro, B, A>, StreamId, h2_proto::Priority) -> Result<(), h2_proto::Error>,
+  pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
   #[cfg(test)]
   pub(crate) bite: Option<usize>,
   #[cfg(test)]

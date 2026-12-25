@@ -186,8 +186,6 @@ fn run_seed(seed: u64) -> u64 {
   let mut outcomes_per_req: BTreeMap<u64, usize> = BTreeMap::new();
   let mut closed_wire_frozen_at: Option<u64> = None;
 
-  let mut slices = [IoSlice::new(&[]); 64];
-
   for step in 0usize..600 {
     let dt_ms = if rng.chance(85) {
       10 + rng.below(150) as u64
@@ -377,14 +375,17 @@ fn run_seed(seed: u64) -> u64 {
         } else {
           (1 + rng.below(out_len)).min(out_len)
         };
-        let n_slices = engine.outbound().slices(&mut slices);
         let mut collected = Vec::with_capacity(take);
-        for s in &slices[..n_slices] {
-          let need = take - collected.len();
-          if need == 0 {
-            break;
+        {
+          let mut slices = [IoSlice::new(&[]); 64];
+          let n_slices = engine.outbound().slices(&mut slices);
+          for s in &slices[..n_slices] {
+            let need = take - collected.len();
+            if need == 0 {
+              break;
+            }
+            collected.extend_from_slice(&s[..s.len().min(need)]);
           }
-          collected.extend_from_slice(&s[..s.len().min(need)]);
         }
         assert_eq!(collected.len(), take);
         engine.taken(take).expect("taken");
@@ -725,9 +726,12 @@ fn run_seed(seed: u64) -> u64 {
       engine.fill(now);
       let out_len = engine.outbound().len();
       if out_len > 0 {
-        let n_slices = engine.outbound().slices(&mut slices);
-        for s in &slices[..n_slices] {
-          c2s_buf.extend_from_slice(s);
+        {
+          let mut slices = [IoSlice::new(&[]); 64];
+          let n_slices = engine.outbound().slices(&mut slices);
+          for s in &slices[..n_slices] {
+            c2s_buf.extend_from_slice(s);
+          }
         }
         engine.taken(out_len).expect("taken");
         c2s_taken += out_len as u64;

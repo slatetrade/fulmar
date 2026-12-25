@@ -45,7 +45,6 @@ fuzz_target!(|data: &[u8]| {
   let mut total_taken: u64 = 0;
   let mut exposed: u64 = 0;
   let mut wire: u64 = 0;
-  let mut slices = [IoSlice::new(&[]); 64];
 
   for _ in 0..128 {
     let Ok(op) = u.int_in_range(0u8..=21) else {
@@ -87,7 +86,10 @@ fuzz_target!(|data: &[u8]| {
       4 | 5 => {
         let len = engine.outbound().len();
         if len > 0 {
-          let _ = engine.outbound().slices(&mut slices);
+          {
+            let mut slices = [IoSlice::new(&[]); 64];
+            let _ = engine.outbound().slices(&mut slices);
+          }
           let take = u.int_in_range(1usize..=len).unwrap_or(len);
           engine.taken(take).expect("taken in range");
           total_taken = total_taken.saturating_add(take as u64);

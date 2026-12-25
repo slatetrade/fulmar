@@ -160,6 +160,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// Queues a request. It opens when there is a stream for it.
   ///
   /// `length` gives the `content-length`. `end`: neither octets nor trailers follow.
+  #[allow(clippy::result_large_err)] // OpenRefused returns RequestHead by value per API contract without heap allocation
   pub fn request(
     &mut self,
     now: Instant,
@@ -570,10 +571,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       {
         return false;
       }
-      if slot.flag(FLAG_IS_EXTENDED_CONNECT) && !peer_settings_here {
-        return false;
-      }
-      true
+      !(slot.flag(FLAG_IS_EXTENDED_CONNECT) && !peer_settings_here)
     };
 
     // First look for the oldest ReleasedRefusal entry.

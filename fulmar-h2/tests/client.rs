@@ -1346,13 +1346,16 @@ fn whole_records() {
 // 9. every_split_gives_the_same_items
 // =========================================================================
 
+type HeaderPairs = Vec<(String, Vec<u8>)>;
+type InterimList = Vec<(u16, HeaderPairs)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AnswerSnapshot {
-  interims: Vec<(u16, Vec<(String, Vec<u8>)>)>,
+  interims: InterimList,
   status: Option<u16>,
-  headers: Vec<(String, Vec<u8>)>,
+  headers: HeaderPairs,
   body: Vec<u8>,
-  trailers: Option<Vec<(String, Vec<u8>)>>,
+  trailers: Option<HeaderPairs>,
   stopped: bool,
 }
 

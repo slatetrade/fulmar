@@ -89,13 +89,16 @@ fn post_head(uri: &str) -> RequestHead {
   Request::post(uri).expect("req").into_parts().0
 }
 
+type HeaderPairs = Vec<(String, Vec<u8>)>;
+type InterimList = Vec<(u16, HeaderPairs)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedOutcome {
-  interims: Vec<(u16, Vec<(String, Vec<u8>)>)>,
+  interims: InterimList,
   status: Option<u16>,
-  headers: Vec<(String, Vec<u8>)>,
+  headers: HeaderPairs,
   body: Vec<u8>,
-  trailers: Option<Vec<(String, Vec<u8>)>>,
+  trailers: Option<HeaderPairs>,
   stopped: bool,
   failed: Option<Fault>,
 }
