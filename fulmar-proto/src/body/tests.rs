@@ -678,6 +678,32 @@ fn either_end_may_go_at_any_step() {
   assert!(run(body.data()).is_none());
 }
 
+/// A waker holds the memory of its task.
+#[test]
+fn a_half_that_is_gone_leaves_no_waker() {
+  let (bell, waker) = task();
+  let mut cx = Context::from_waker(&waker);
+  let own = Arc::strong_count(&bell);
+
+  // The reader has slept, and the sender lives on.
+  let (sender, mut body) = Body::channel(1);
+  assert!(body.poll_data(&mut cx).is_pending());
+  assert!(Arc::strong_count(&bell) > own);
+  drop(body);
+  assert_eq!(Arc::strong_count(&bell), own);
+  drop(sender);
+
+  // A `send` and a `closed` have slept and were dropped, and the reader lives on.
+  let (mut sender, body) = Body::channel(1);
+  run(sender.send(fixed(b"a"))).unwrap();
+  assert!(step(&mut Box::pin(sender.send(fixed(b"b"))), &waker).is_pending());
+  assert!(step(&mut Box::pin(sender.closed()), &waker).is_pending());
+  assert!(Arc::strong_count(&bell) > own);
+  sender.finish(None);
+  assert_eq!(Arc::strong_count(&bell), own);
+  drop(body);
+}
+
 #[test]
 fn body_is_send_and_sync() {
   fn check<T: Send + Sync + Unpin + 'static>() {}
