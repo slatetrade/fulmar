@@ -47,11 +47,13 @@ An item belongs here when BOTH hold:
 An item satisfying neither is a defect here, not a judgement call.
 
 An item satisfying exactly ONE of the two is neither admitted nor excluded by
-that rule, and it stays only with the exception written at its own site:
-`Status::FieldsTooLarge` is this crate's one resident of that band — RFC 6585
+that rule, and it stays only with the exception written at its own site. This
+crate has two residents of that band. `Status::FieldsTooLarge` is one — RFC 6585
 §5's rule, which RFC 9110 §19.2 lists as an informative reference rather than a
 specification it builds on, while its answer is a function of the input like
 every other member — and the `status` module doc and the variant both say so.
+`status::reason_phrase` is the other: beside the phrases of RFC 9110 §15 it has
+those of RFC 6585, RFC 8297 and RFC 8470, and its own doc names them.
 This is an exception class, not a third clause: an item in the band that names
 no such exception is still a defect.
 

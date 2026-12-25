@@ -64,6 +64,9 @@ development; the public API may still change before 1.0.
 | [`fulmar-h1`](fulmar-h1) | async HTTP/1.1 driver over [`h1-proto`] (*scaffold*) |
 | [`fulmar-h2`](fulmar-h2) | async HTTP/2 & RFC 8441 Extended-CONNECT driver over [`h2-proto`] (*scaffold*) |
 | [`fulmar-h3`](fulmar-h3) | async HTTP/3 & RFC 9220 Extended-CONNECT driver over [`h3-proto`] (*scaffold*) |
+| [`fulmar-proto`](fulmar-proto) | what the HTTP drivers share: requests, responses, fields, bodies, errors that say whether a repeat is safe, limits and timeouts, the same for every version (no I/O, no runtime) |
+| [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, dialling, TLS, proxies and the connection pool (*empty*) |
+| [`fulmar-http`](fulmar-http) | one HTTP client and one HTTP server over the drivers of the three versions (*empty*) |
 | [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`agnostic`]) — split-transport full duplex, `tls` / `deflate` / `tracing` |
 | [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async h1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
 | [`fulmar-trace`](fulmar-trace) | zero-cost tracing shim (`no_std`) |
@@ -206,6 +209,9 @@ Copyright (c) 2026 SlateTrade Authors.
 [`fulmar-h1`]: https://crates.io/crates/fulmar-h1
 [`fulmar-h2`]: https://crates.io/crates/fulmar-h2
 [`fulmar-h3`]: https://crates.io/crates/fulmar-h3
+[`fulmar-proto`]: https://crates.io/crates/fulmar-proto
+[`fulmar-net`]: https://crates.io/crates/fulmar-net
+[`fulmar-http`]: https://crates.io/crates/fulmar-http
 [`fulmar-reactor`]: https://crates.io/crates/fulmar-reactor
 [`fulmar-compio`]: https://crates.io/crates/fulmar-compio
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
