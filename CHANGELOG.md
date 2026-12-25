@@ -1,5 +1,23 @@
 # UNRELEASED
 
+## `fulmar-h2` — shared HTTP/2 client connection and owner driver
+
+### Added
+
+- **`ClientConnection` and `ClientDriver<N>`** behind the new `net`, `tokio`, and `smol`
+  features (engine-only remains the default with no async or network dependencies): one owner task
+  drives the `Engine`, `NetStream`, `LazyTimer`, and slot-indexed `Ports` while cloned handles send
+  requests with known bodies through a shared `mux::Inbox`, gather response bodies inline up to
+  1 MiB with immediate flow-control crediting, implement `fulmar_proto::pool::Shared` and
+  `fulmar_net::SharedConnection`, reconcile `NetStream::progress()` after every stream call, and
+  drop the stream before delivering connection-ending verdicts or `Change::Ended`.
+- **`tests/http-sim` (`h2` feature):** standalone bare `h2-proto` peer (`H2Peer`, `H2Server`,
+  `H2Client`) over `End` for both roles, using `start_data` exclusively.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h2?/tokio` and `fulmar-h2?/smol`.
+- **Interoperability:** `.github/workflows/h2-interop.yml`, `ci/h2_echo.go`, and
+  `fulmar-h2/tests/interop.rs` exercising `nghttpd`, `nginx`, and Go `net/http`.
+
 ## `fulmar-h2` — client connection engine without I/O
 
 ### Added
