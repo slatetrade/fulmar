@@ -25,6 +25,7 @@
 mod dial;
 mod eyeballs;
 mod options;
+mod pool;
 mod protocol;
 mod resolve;
 mod stream;
@@ -39,6 +40,7 @@ pub use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, InputEnd, OptionsError, Origin, Timeouts, Version,
 };
 pub use options::{AcceptorOptions, DialOptions, Family, Keepalive, TcpOptions};
+pub use pool::{ClientPool, Home, Lease, WeakClientPool};
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
 pub use resolve::{Resolve, ServiceHint, SystemResolver};
 pub use stream::{Duplex, NetStream, Progress};
