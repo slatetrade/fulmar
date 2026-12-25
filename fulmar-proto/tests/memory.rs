@@ -3,7 +3,14 @@
 mod common;
 
 use common::allocations;
-use fulmar_proto::{Body, Bytes, Fields, HeadBuilder, Method, Request, Version, date};
+use fulmar_proto::{
+  Body, BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, HeadBuilder, Limit, Method,
+  Request, Version, date,
+};
+use std::{
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 
 #[test]
 fn the_counter_counts() {
@@ -182,4 +189,61 @@ fn a_request_and_its_copy_share_the_body() {
 fn the_date_takes_none() {
   date::with_date(|_| ());
   assert_eq!(allocations(|| date::with_date(|date| date.len())), (0, 29));
+}
+
+/// A source that says how much is to come, and that nobody may read.
+struct Promises(u64);
+
+impl BodySource for Promises {
+  fn poll_data(&mut self, _: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    panic!("nobody should ask");
+  }
+
+  fn length(&self) -> BodyLength {
+    BodyLength::Exact(self.0)
+  }
+}
+
+#[test]
+fn collect_checks_before_it_allocates() {
+  for length in [1_025, u64::MAX] {
+    let body = Body::from_source(Box::new(Promises(length)));
+    let mut collect = pin!(body.collect(1_024));
+    let mut cx = Context::from_waker(Waker::noop());
+    let (blocks, result) = allocations(|| collect.as_mut().poll(&mut cx));
+    let Poll::Ready(Err(error)) = result else {
+      panic!("{length} bytes are too many");
+    };
+    assert_eq!(error.kind(), ErrorKind::Refused(Limit::Collect));
+    assert_eq!(blocks, 1, "the error, and nothing else");
+  }
+}
+
+#[test]
+fn an_echo_allocates_nothing_for_a_chunk() {
+  let (mut there, mut request) = Body::channel(4);
+  let (mut back, mut answer) = Body::channel(4);
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut chunk = Bytes::from(vec![7u8; 100]);
+  let mut echo = || {
+    assert!(pin!(there.send(chunk.clone())).poll(&mut cx).is_ready());
+    let Poll::Ready(Some(Ok(data))) = request.poll_data(&mut cx) else {
+      panic!("it was sent");
+    };
+    assert!(pin!(back.send(data)).poll(&mut cx).is_ready());
+    let Poll::Ready(Some(Ok(data))) = answer.poll_data(&mut cx) else {
+      panic!("it was sent back");
+    };
+    chunk = data;
+  };
+  echo();
+  assert_eq!(allocations(|| (0..1_000).for_each(|_| echo())).0, 0);
+}
+
+#[test]
+fn a_small_read_takes_none() {
+  let mut body = Body::from(vec![7u8; 100]);
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut read = || body.poll_read(&mut cx, &mut [0; 3]).is_ready();
+  assert_eq!(allocations(|| (0..34).all(|_| read())), (0, true));
 }
