@@ -1,5 +1,4 @@
-//! Honest traffic between a client and a server joined in memory, on the heap
-//! tier and on the bare `no_std` tier.
+//! Honest traffic between a client and a server joined in memory.
 //!
 //! A seeded generator opens parallel calls, answers them, cancels some from
 //! either side, reads late, splits the bytes at random places in both
@@ -10,14 +9,14 @@
 //! nobody cancelled is complete on both sides, every concurrency place is free,
 //! and both connection receive windows are full again.
 //!
-//! The traffic comes in three shapes ([`Shape`]), each run on both tiers.
+//! The traffic comes in three shapes ([`Shape`]).
+#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 
 use std::collections::BTreeMap;
 
 use h2_proto::{
-  BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client, Connection,
-  DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, Error, Event, H2Error, InboundItem, Limits,
-  Priority, Role, Server, SettingsUpdate, StreamId, StreamSlot, hpack::EntryMeta,
+  Client, Connection, DEFAULT_CONNECTION_WINDOW_SIZE, Error, Event, H2Error, InboundItem, Limits,
+  Priority, Role, Server, SettingsUpdate, StreamId,
 };
 
 /// A run that has not finished after this many steps has stalled.
@@ -28,12 +27,11 @@ const HEADER_LIST: u32 = 4_096;
 /// What one kind of traffic looks like. Miri runs fewer and smaller seeds.
 #[derive(Clone, Copy)]
 struct Shape {
-  /// Seeds per tier.
   seeds: u64,
   calls: usize,
   /// Largest body the generator picks.
   max_body: usize,
-  /// Concurrent streams both sides allow, and the bare tier's stream slots.
+  /// Concurrent streams both sides allow.
   slots: usize,
   /// The limit a `SETTINGS` change may lower the server's to.
   low_limit: u32,
@@ -257,7 +255,7 @@ fn on_server_item(st: &mut State, item: InboundItem<'_>) {
   }
 }
 
-fn client_events(client: &mut Connection<'_, Client>, st: &mut State) {
+fn client_events(client: &mut Connection<Client>, st: &mut State) {
   while let Some(ev) = client.poll_event() {
     match ev {
       Event::RstStream(r) => {
@@ -290,7 +288,7 @@ fn client_events(client: &mut Connection<'_, Client>, st: &mut State) {
   }
 }
 
-fn server_events(server: &mut Connection<'_, Server>, st: &mut State) {
+fn server_events(server: &mut Connection<Server>, st: &mut State) {
   while let Some(ev) = server.poll_event() {
     match ev {
       Event::RstStream(r) => {
@@ -319,7 +317,7 @@ fn server_events(server: &mut Connection<'_, Server>, st: &mut State) {
 /// Moves up to `budget` octets out of `src`, taking each transmit in a random
 /// prefix.
 fn take_output<Ro: Role>(
-  src: &mut Connection<'_, Ro>,
+  src: &mut Connection<Ro>,
   inbox: &mut Vec<u8>,
   rng: &mut Rng,
   budget: usize,
@@ -343,7 +341,7 @@ fn take_output<Ro: Role>(
 
 /// Feeds the client's inbox in random splits; stops when the client cannot
 /// take more until its own output drains.
-fn feed_client(client: &mut Connection<'_, Client>, st: &mut State, rng: &mut Rng) -> usize {
+fn feed_client(client: &mut Connection<Client>, st: &mut State, rng: &mut Rng) -> usize {
   let mut fed = 0usize;
   while !st.to_client.is_empty() {
     let n = 1 + rng.below(st.to_client.len());
@@ -363,7 +361,7 @@ fn feed_client(client: &mut Connection<'_, Client>, st: &mut State, rng: &mut Rn
   fed
 }
 
-fn feed_server(server: &mut Connection<'_, Server>, st: &mut State, rng: &mut Rng) -> usize {
+fn feed_server(server: &mut Connection<Server>, st: &mut State, rng: &mut Rng) -> usize {
   let mut fed = 0usize;
   while !st.to_server.is_empty() {
     let n = 1 + rng.below(st.to_server.len());
@@ -383,7 +381,7 @@ fn feed_server(server: &mut Connection<'_, Server>, st: &mut State, rng: &mut Rn
   fed
 }
 
-fn open_call(client: &mut Connection<'_, Client>, st: &mut State, idx: usize) {
+fn open_call(client: &mut Connection<Client>, st: &mut State, idx: usize) {
   let call = &st.calls[idx];
   let label = idx.to_string();
   let method = if call.req_body > 0 { "POST" } else { "GET" };
@@ -407,7 +405,7 @@ fn open_call(client: &mut Connection<'_, Client>, st: &mut State, idx: usize) {
   }
 }
 
-fn upload(client: &mut Connection<'_, Client>, st: &mut State, idx: usize, rng: &mut Rng) {
+fn upload(client: &mut Connection<Client>, st: &mut State, idx: usize, rng: &mut Rng) {
   let call = &mut st.calls[idx];
   let Some(sid) = call.sid else {
     return;
@@ -428,7 +426,7 @@ fn upload(client: &mut Connection<'_, Client>, st: &mut State, idx: usize, rng: 
   }
 }
 
-fn answer(server: &mut Connection<'_, Server>, st: &mut State, idx: usize, rng: &mut Rng) {
+fn answer(server: &mut Connection<Server>, st: &mut State, idx: usize, rng: &mut Rng) {
   let call = &mut st.calls[idx];
   let Some(sid) = call.sid else {
     return;
@@ -472,7 +470,7 @@ fn answer(server: &mut Connection<'_, Server>, st: &mut State, idx: usize, rng: 
 }
 
 fn release_some<Ro: Role>(
-  conn: &mut Connection<'_, Ro>,
+  conn: &mut Connection<Ro>,
   unread: &mut BTreeMap<u32, u32>,
   rng: &mut Rng,
   read_percent: usize,
@@ -492,8 +490,8 @@ fn release_some<Ro: Role>(
 }
 
 fn change_settings(
-  client: &mut Connection<'_, Client>,
-  server: &mut Connection<'_, Server>,
+  client: &mut Connection<Client>,
+  server: &mut Connection<Server>,
   rng: &mut Rng,
   shape: Shape,
 ) {
@@ -519,7 +517,7 @@ fn change_settings(
   }
 }
 
-fn prioritize_idle(client: &mut Connection<'_, Client>, rng: &mut Rng) {
+fn prioritize_idle(client: &mut Connection<Client>, rng: &mut Rng) {
   let last = client.last_local_stream_id().get();
   let base = if last == 0 { 1 } else { last + 2 };
   let id = base + 2 * rng.below(2) as u32;
@@ -533,8 +531,8 @@ fn prioritize_idle(client: &mut Connection<'_, Client>, rng: &mut Rng) {
 /// One seeded run; `conn_window` is the connection receive window both sides
 /// start with.
 fn run(
-  client: &mut Connection<'_, Client>,
-  server: &mut Connection<'_, Server>,
+  client: &mut Connection<Client>,
+  server: &mut Connection<Server>,
   shape: Shape,
   seed: u64,
   conn_window: u32,
@@ -553,7 +551,6 @@ fn run(
   client.start().expect("client start");
   server.start().expect("server start");
   if shape.ping_first {
-    // Queued before any request: later `DATA` can leave the bare tier no room.
     client.send_ping(*b"honestly").expect("client ping");
   }
 
@@ -693,119 +690,31 @@ fn run(
   assert_eq!(server.conn_send_window(), full, "seed {seed}");
 }
 
-/// Caller-owned buffers of one bare connection.
-struct BareStore {
-  rx_frame: Vec<u8>,
-  continuation: Vec<u8>,
-  hpack_rx: Vec<u8>,
-  tx: Vec<u8>,
-  tx_hpack: Vec<u8>,
-  dec_bytes: Vec<u8>,
-  dec_meta: Vec<EntryMeta>,
-  enc_bytes: Vec<u8>,
-  enc_meta: Vec<EntryMeta>,
-  streams: Vec<StreamSlot>,
-}
-
-impl BareStore {
-  fn new(slots: usize) -> Self {
-    Self {
-      rx_frame: vec![0; DEFAULT_MAX_FRAME_SIZE as usize],
-      continuation: vec![0; HEADER_LIST as usize],
-      hpack_rx: vec![0; 4_096],
-      tx: vec![0; 8_192],
-      tx_hpack: vec![0; 1_024],
-      dec_bytes: vec![0; 4_096],
-      dec_meta: vec![EntryMeta::default(); 128],
-      enc_bytes: vec![0; 4_096],
-      enc_meta: vec![EntryMeta::default(); 128],
-      streams: vec![StreamSlot::EMPTY; slots],
-    }
-  }
-
-  fn connect<Ro: Role>(&mut self, limits: Limits) -> BareConnection<'_, Ro> {
-    BareConnection::<Ro>::with_buffers(
-      limits,
-      BareBuffers::new(
-        BareRxBuffers::new(
-          &mut self.rx_frame,
-          &mut self.continuation,
-          &mut self.hpack_rx,
-        ),
-        BareTxBuffers::new(&mut self.tx, &mut self.tx_hpack),
-        BareHpackBuffers::new(
-          &mut self.dec_bytes,
-          &mut self.dec_meta,
-          &mut self.enc_bytes,
-          &mut self.enc_meta,
-        ),
-        &mut self.streams,
-      ),
-    )
-    .expect("bare connection")
-  }
-}
-
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 fn run_heap(shape: Shape) {
   for seed in 0..shape.seeds {
-    let mut client = h2_proto::HeapConnection::<Client>::new(client_limits(shape));
-    let mut server = h2_proto::HeapConnection::<Server>::new(server_limits(shape));
+    let mut client = Connection::<Client>::new(client_limits(shape));
+    let mut server = Connection::<Server>::new(server_limits(shape));
     run(
       &mut client,
       &mut server,
       shape,
       seed,
-      h2_proto::DEFAULT_CONNECTION_WINDOW_SIZE,
+      DEFAULT_CONNECTION_WINDOW_SIZE,
     );
   }
 }
 
-fn run_bare(shape: Shape) {
-  for seed in 0..shape.seeds {
-    let mut c_store = BareStore::new(shape.slots);
-    let mut s_store = BareStore::new(shape.slots);
-    let mut client = c_store.connect::<Client>(client_limits(shape));
-    let mut server = s_store.connect::<Server>(server_limits(shape));
-    run(
-      &mut client,
-      &mut server,
-      shape,
-      seed ^ 0xba4e_0000,
-      DEFAULT_INITIAL_WINDOW_SIZE,
-    );
-  }
-}
-
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[test]
 fn honest_traffic_heap() {
   run_heap(FEW_CALLS);
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[test]
 fn honest_bursts_heap() {
   run_heap(BURSTS);
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[test]
 fn honest_churn_heap() {
   run_heap(CHURN);
-}
-
-#[test]
-fn honest_traffic_bare() {
-  run_bare(FEW_CALLS);
-}
-
-#[test]
-fn honest_bursts_bare() {
-  run_bare(BURSTS);
-}
-
-#[test]
-fn honest_churn_bare() {
-  run_bare(CHURN);
 }
