@@ -3,7 +3,14 @@
 mod common;
 
 use common::allocations;
-use fulmar_proto::{Body, Bytes, Fields, HeadBuilder, Method, Request, Version, date};
+use fulmar_proto::{
+  Body, BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, HeadBuilder, Limit, Method,
+  Request, Version, buf::Window, date,
+};
+use std::{
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 
 #[test]
 fn the_counter_counts() {
@@ -30,7 +37,7 @@ fn bytes() -> usize {
     .sum()
 }
 
-/// Feeds a request into the builder. A name with the mark is one that nobody else has marked.
+/// Feeds a request into the builder. One of its lines has a mark.
 fn feed(builder: &mut HeadBuilder) {
   builder.method(b"POST");
   builder.scheme(b"https");
@@ -115,6 +122,29 @@ fn a_head_that_is_given_away_takes_three_blocks() {
   assert_eq!(allocations(|| request(&mut builder)), (3, all));
 }
 
+/// A peer chooses the marks, and so they may not cost what was made for its lines.
+#[test]
+fn a_line_with_a_mark_takes_what_one_without_it_takes() {
+  const COUNT: usize = 100;
+  let names: Vec<_> = (0..COUNT).map(|number| format!("x-{number:03}")).collect();
+  let blocks = |mut builder: HeadBuilder, sensitive: bool| {
+    let (blocks, marked) = allocations(|| {
+      for name in &names {
+        builder.field(name.as_bytes(), b"1", sensitive);
+      }
+      let lines = builder.fields().unwrap().iter();
+      lines.filter(|line| line.is_sensitive()).count()
+    });
+    assert_eq!(marked, if sensitive { COUNT } else { 0 });
+    blocks
+  };
+  let new = || HeadBuilder::new(Version::H2);
+  let with_room = || new().with_capacity(6 * COUNT, COUNT);
+  assert!(blocks(new(), false) > 0);
+  assert_eq!(blocks(new(), true), blocks(new(), false));
+  assert_eq!(blocks(with_room(), true), 0);
+}
+
 #[test]
 fn fields_take_two_blocks() {
   let (blocks, fields) = allocations(|| {
@@ -182,4 +212,82 @@ fn a_request_and_its_copy_share_the_body() {
 fn the_date_takes_none() {
   date::with_date(|_| ());
   assert_eq!(allocations(|| date::with_date(|date| date.len())), (0, 29));
+}
+
+/// A source that says how much is to come, and that nobody may read.
+struct Promises(u64);
+
+impl BodySource for Promises {
+  fn poll_data(&mut self, _: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    panic!("nobody should ask");
+  }
+
+  fn length(&self) -> BodyLength {
+    BodyLength::Exact(self.0)
+  }
+}
+
+#[test]
+fn collect_checks_before_it_allocates() {
+  for length in [1_025, u64::MAX] {
+    let body = Body::from_source(Box::new(Promises(length)));
+    let mut collect = pin!(body.collect(1_024));
+    let mut cx = Context::from_waker(Waker::noop());
+    let (blocks, result) = allocations(|| collect.as_mut().poll(&mut cx));
+    let Poll::Ready(Err(error)) = result else {
+      panic!("{length} bytes are too many");
+    };
+    assert_eq!(error.kind(), ErrorKind::Refused(Limit::Collect));
+    assert_eq!(blocks, 1, "the error, and nothing else");
+  }
+}
+
+#[test]
+fn an_echo_allocates_nothing_for_a_chunk() {
+  let (mut there, mut request) = Body::channel(4);
+  let (mut back, mut answer) = Body::channel(4);
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut chunk = Bytes::from(vec![7u8; 100]);
+  let mut echo = || {
+    assert!(pin!(there.send(chunk.clone())).poll(&mut cx).is_ready());
+    let Poll::Ready(Some(Ok(data))) = request.poll_data(&mut cx) else {
+      panic!("it was sent");
+    };
+    assert!(pin!(back.send(data)).poll(&mut cx).is_ready());
+    let Poll::Ready(Some(Ok(data))) = answer.poll_data(&mut cx) else {
+      panic!("it was sent back");
+    };
+    chunk = data;
+  };
+  echo();
+  assert_eq!(allocations(|| (0..1_000).for_each(|_| echo())).0, 0);
+}
+
+#[test]
+fn a_small_read_takes_none() {
+  let mut body = Body::from(vec![7u8; 100]);
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut read = || body.poll_read(&mut cx, &mut [0; 3]).is_ready();
+  assert_eq!(allocations(|| (0..34).all(|_| read())), (0, true));
+}
+
+#[test]
+fn polls_allocate_nothing() {
+  let mut window = Window::new();
+  let mut poll = || {
+    for _ in 0..3 {
+      let spare = window.spare();
+      let len = spare.len() / 2;
+      spare[..len].fill(1);
+      window.commit(len);
+      window.consume(len);
+    }
+    window.settle();
+    window.capacity()
+  };
+  poll();
+  assert_eq!(
+    allocations(|| (0..1_000).map(|_| poll()).sum::<usize>()),
+    (0, 0)
+  );
 }
