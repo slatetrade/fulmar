@@ -331,8 +331,8 @@ jobs:
       # has both programs.
       - run: cargo test -p fulmar-tls --features tls-ring --test foreign_clients -- --ignored
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
-      # and its two providers through that crate alone, and the drivers stay on
-      # 0.23. A move of the pins moves the versions written here.
+      # and its two providers through that crate alone, and fulmar-compio alone
+      # stays on 0.23. A move of the pins moves the versions written here.
       - name: rustls 0.24 is reached through fulmar-tls alone
         run: |
           set -euo pipefail
@@ -346,15 +346,20 @@ jobs:
           check rustls@0.24.0-dev.4 'fulmar-tls rustls-aws-lc-rs rustls-ring'
           check rustls-ring@0.24.0-dev.3 'fulmar-tls'
           check rustls-aws-lc-rs@0.24.0-dev.4 'fulmar-tls'
-          # rustls is in the workspace in two versions: the drivers' and this.
+          # rustls is in the workspace in two versions: fulmar-compio's and this.
           versions="$(tree --workspace --prefix none --format '{p}' \
             | awk '$1 == "rustls" {print $2}' | sort -u | paste -sd' ' -)"
           [[ "$versions" =~ ^v0\.23\.[0-9]+\ v0\.24\.0-dev\.4$ ]] \
             || { echo "::error::the workspace holds rustls '$versions'"; exit 1; }
-          # fulmar-reactor resolves rustls 0.23, and nothing of the 0.24 line.
-          reactor="$(tree -p fulmar-reactor --prefix none --format '{p}' \
+          # fulmar-compio stays on rustls 0.23, and nothing of the 0.24 line is under it.
+          compio="$(tree -p fulmar-compio --prefix none --format '{p}' \
             | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
-          [[ "$reactor" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
+          [[ "$compio" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
+            || { echo "::error::fulmar-compio resolves '$compio'"; exit 1; }
+          # fulmar-reactor has left it. Its tests still bring a TLS stream of 0.23, so they are not looked at.
+          reactor="$(tree -p fulmar-reactor -e normal --prefix none --format '{p}' \
+            | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
+          [ "$reactor" = "rustls v0.24.0-dev.4 rustls-aws-lc-rs v0.24.0-dev.4 rustls-ring v0.24.0-dev.3" ] \
             || { echo "::error::fulmar-reactor resolves '$reactor'"; exit 1; }
       # What every driver shares has to run under any of them: on a runtime, on
       # io_uring, or behind an FFI. So no async crate is under fulmar-proto, not

@@ -66,8 +66,8 @@ development; the public API may still change before 1.0.
 | [`fulmar-h3`](fulmar-h3) | async HTTP/3 & RFC 9220 Extended-CONNECT driver over [`h3-proto`] (*scaffold*) |
 | [`fulmar-proto`](fulmar-proto) | what the HTTP drivers share: requests, responses, fields, bodies, errors that say whether a repeat is safe, limits and timeouts, the same for every version (no I/O, no runtime) |
 | [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, Happy Eyeballs, TCP options, TLS, `NetStream`, `Watch`, `LazyTimer`, and the connection-pool traits (proxies and the async pool come next) |
-| [`fulmar-http`](fulmar-http) | pooled async HTTP client (HTTP/1.1 with TLS, bounded response decompression, and safe single-retry semantics) over `fulmar-net` and `fulmar-h1` |
-| [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`agnostic`]) — split-transport full duplex, `tls` / `deflate` / `tracing` |
+| [`fulmar-http`](fulmar-http) | pooled async HTTP client (HTTP/1.1 with TLS, bounded response decompression, and safe single-retry semantics) and unified HTTP server over `fulmar-net` and `fulmar-h1` |
+| [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`fulmar-net`] and [`agnostic`]) — split-transport full duplex, `tls` / `platform-roots` / `deflate` / `tracing` |
 | [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async h1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
 | [`fulmar-trace`](fulmar-trace) | zero-cost tracing shim (`no_std`) |
 
@@ -183,7 +183,7 @@ let next_deadline = conn.poll_timeout();
 | `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-http/smol` when enabled) | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver; implies `websocket`, `trace`, `std`) | std |
 | `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for `fulmar-net` and `fulmar-http` | std |
-| `platform-roots` | the system's trust anchors for the clients of `fulmar-net` and `fulmar-http` | std |
+| `platform-roots` | the system's trust anchors for the clients of `fulmar-net`, `fulmar-http`, and `fulmar-reactor` | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
 | `decompress` | bounded streaming `gzip`/`deflate` response decompression in `http-semantics` and `fulmar-http` | no_std (core) / std (`fulmar-http`) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
