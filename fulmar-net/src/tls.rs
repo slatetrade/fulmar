@@ -128,7 +128,8 @@ impl TlsClient {
   /// - [`ErrorKind::Protocol`] if bytes wait in the stream. A server says nothing before our hello, so
   ///   they come from somebody on the way, and must not pass for something that came through TLS.
   /// - [`ErrorKind::Closed`] if one side of the stream is closed already.
-  /// - [`ErrorKind::Tls`] if the handshake fails, whatever the reason.
+  /// - [`ErrorKind::OtherVersion`] if the peer refuses every protocol offered by ALPN.
+  /// - [`ErrorKind::Tls`] if the handshake fails for any other reason.
   pub async fn connect<T: TcpStream>(
     &self,
     stream: NetStream<T>,
@@ -240,7 +241,8 @@ impl TlsServer {
   ///
   /// - [`ErrorKind::Protocol`] if bytes wait in the stream: somebody has read them as plaintext.
   /// - [`ErrorKind::Closed`] if one side of the stream is closed already.
-  /// - [`ErrorKind::Tls`] if the handshake fails, whatever the reason.
+  /// - [`ErrorKind::OtherVersion`] if no offered ALPN protocol matches `versions`.
+  /// - [`ErrorKind::Tls`] if the handshake fails for any other reason.
   pub async fn accept<T: TcpStream>(&self, stream: NetStream<T>) -> Result<NetStream<T>, Error> {
     let io = RecordIo::server(&self.0.config).map_err(refused)?;
     stream.secure(io, Vec::new(), true).await
