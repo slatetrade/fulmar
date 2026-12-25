@@ -422,12 +422,12 @@ proptest! {
             next_id += 2;
             let at = scrambled_index(step);
             step += 1;
-            if !idx_to_id.contains_key(&at) {
+            idx_to_id.entry(at).or_insert_with(|| {
               sched.open(at, sid(id), urgency, shares).unwrap();
               reference.open(id, usize::from(urgency.min(7)), shares);
               live.push((id, at));
-              idx_to_id.insert(at, id);
-            }
+              id
+            });
           }
         }
         RefOp::Close(pick) => {

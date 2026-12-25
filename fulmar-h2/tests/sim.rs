@@ -1,4 +1,4 @@
-//! Simulated HTTP/2 network test (`the_simulated_network`, design §8.2).
+//! Simulated HTTP/2 network test (`the_simulated_network`).
 //!
 //! Runs the client `Engine` against `h2_proto::Connection<Server>` over a seeded virtual network
 //! with arbitrary cuts, pauses, stalls, late readers, priority updates, resets, trailers, and
@@ -182,14 +182,13 @@ fn run_seed(seed: u64) -> u64 {
 
   let target_requests = 4 + rng.below(24);
   let mut next_req_id = 1u64;
-  let mut tracks: BTreeMap<StreamKey, ClientTrack> = BTreeMap::new();
+  let mut tracks: HashMap<StreamKey, ClientTrack> = HashMap::new();
+  let mut track_order: Vec<StreamKey> = Vec::new();
   let mut server_plans: BTreeMap<StreamId, ServerReplyPlan> = BTreeMap::new();
   let mut server_seen_req_ids: BTreeSet<u64> = BTreeSet::new();
   let mut unprocessed_req_ids: BTreeSet<u64> = BTreeSet::new();
   let mut outcomes_per_req: BTreeMap<u64, usize> = BTreeMap::new();
   let mut closed_wire_frozen_at: Option<u64> = None;
-
-  let mut slices = [IoSlice::new(&[]); 64];
 
   for step in 0usize..600 {
     let dt_ms = if rng.chance(85) {
@@ -248,6 +247,7 @@ fn run_seed(seed: u64) -> u64 {
       match engine.request(now, req, blen, end, settings) {
         Ok(key) => {
           mix(&mut trace_hash, req_id);
+          track_order.push(key);
           tracks.insert(
             key,
             ClientTrack {
@@ -283,9 +283,8 @@ fn run_seed(seed: u64) -> u64 {
       }
     }
 
-    // 2. Drive per-stream application actions.
-    let active_keys: Vec<StreamKey> = tracks.keys().copied().collect();
-    for key in active_keys {
+    // 2. Drive per-stream application actions in deterministic insertion order.
+    for &key in &track_order {
       let Some(tr) = tracks.get_mut(&key) else {
         continue;
       };
@@ -380,14 +379,17 @@ fn run_seed(seed: u64) -> u64 {
         } else {
           (1 + rng.below(out_len)).min(out_len)
         };
-        let n_slices = engine.outbound().slices(&mut slices);
         let mut collected = Vec::with_capacity(take);
-        for s in &slices[..n_slices] {
-          let need = take - collected.len();
-          if need == 0 {
-            break;
+        {
+          let mut slices = [IoSlice::new(&[]); 64];
+          let n_slices = engine.outbound().slices(&mut slices);
+          for s in &slices[..n_slices] {
+            let need = take - collected.len();
+            if need == 0 {
+              break;
+            }
+            collected.extend_from_slice(&s[..s.len().min(need)]);
           }
-          collected.extend_from_slice(&s[..s.len().min(need)]);
         }
         assert_eq!(collected.len(), take);
         engine.taken(take).expect("taken");
@@ -694,7 +696,10 @@ fn run_seed(seed: u64) -> u64 {
   if !transport_ended {
     for _ in 0..400 {
       now += Duration::from_millis(50);
-      for (&key, tr) in &mut tracks {
+      for &key in &track_order {
+        let Some(tr) = tracks.get_mut(&key) else {
+          continue;
+        };
         if tr.released {
           continue;
         }
@@ -728,9 +733,12 @@ fn run_seed(seed: u64) -> u64 {
       engine.fill(now);
       let out_len = engine.outbound().len();
       if out_len > 0 {
-        let n_slices = engine.outbound().slices(&mut slices);
-        for s in &slices[..n_slices] {
-          c2s_buf.extend_from_slice(s);
+        {
+          let mut slices = [IoSlice::new(&[]); 64];
+          let n_slices = engine.outbound().slices(&mut slices);
+          for s in &slices[..n_slices] {
+            c2s_buf.extend_from_slice(s);
+          }
         }
         engine.taken(out_len).expect("taken");
         c2s_taken += out_len as u64;
@@ -854,7 +862,10 @@ fn run_seed(seed: u64) -> u64 {
         });
       }
 
-      for (&key, tr) in &mut tracks {
+      for &key in &track_order {
+        let Some(tr) = tracks.get_mut(&key) else {
+          continue;
+        };
         if !tr.released && tr.is_done() {
           record_outcome(&mut outcomes_per_req, tr);
           engine.release(now, key);

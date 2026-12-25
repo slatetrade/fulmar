@@ -26,7 +26,7 @@ use peer::{
 };
 use proptest::prelude::*;
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, HashMap},
   io::IoSlice,
   num::NonZeroUsize,
   time::{Duration, Instant},
@@ -819,7 +819,7 @@ fn a_burst_on_a_dead_connection() {
         .expect("peer ping");
     }
 
-    let mut classes = BTreeMap::new();
+    let mut classes = HashMap::new();
     eng.receive_end(t0, false, |item| {
       if let Inbound::Failed(f) = item {
         classes.insert(f.key(), f.fault().retry_class());
@@ -1346,13 +1346,16 @@ fn whole_records() {
 // 9. every_split_gives_the_same_items
 // =========================================================================
 
+type HeaderPairs = Vec<(String, Vec<u8>)>;
+type InterimList = Vec<(u16, HeaderPairs)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AnswerSnapshot {
-  interims: Vec<(u16, Vec<(String, Vec<u8>)>)>,
+  interims: InterimList,
   status: Option<u16>,
-  headers: Vec<(String, Vec<u8>)>,
+  headers: HeaderPairs,
   body: Vec<u8>,
-  trailers: Option<Vec<(String, Vec<u8>)>>,
+  trailers: Option<HeaderPairs>,
   stopped: bool,
 }
 
@@ -1480,7 +1483,7 @@ fn every_split_gives_the_same_items() {
           Inbound::Interim(mut r) => {
             let h = r.head().expect("h");
             snap.interims.push((
-              h.status().as_u16(),
+              h.status().code(),
               h.fields()
                 .iter()
                 .map(|f| (f.name().to_string(), f.value().to_vec()))
@@ -1489,7 +1492,7 @@ fn every_split_gives_the_same_items() {
           }
           Inbound::Response(mut r) => {
             let h = r.head().expect("h");
-            snap.status = Some(h.status().as_u16());
+            snap.status = Some(h.status().code());
             snap.headers = h
               .fields()
               .iter()
@@ -1711,7 +1714,7 @@ fn what_goes_out_is_what_was_given() {
     h.fields_mut().append("X-A", b"1").expect("f");
     h.fields_mut().append("accept", b"y").expect("f");
     h.fields_mut().append("X-A", b"").expect("f");
-    h.fields_mut().append("x-b", &[0xE9]).expect("f");
+    h.fields_mut().append("x-b", [0xE9]).expect("f");
     let got = send_and_decode(h, BodyLength::Exact(0), true, RequestSettings::default());
     assert_eq!(
       pairs(&got),
@@ -1995,8 +1998,8 @@ proptest! {
 
     let mut keys = Vec::new();
     let mut sids = Vec::new();
-    let mut unread: BTreeMap<StreamKey, usize> = BTreeMap::new();
-    let mut stopped_or_reset: BTreeMap<StreamKey, bool> = BTreeMap::new();
+    let mut unread: HashMap<StreamKey, usize> = HashMap::new();
+    let mut stopped_or_reset: HashMap<StreamKey, bool> = HashMap::new();
 
     for (i, plan) in plans.iter().enumerate() {
       let k = eng
@@ -2225,9 +2228,7 @@ fn requests_wait_for_a_stream() {
           settings = settings
             .with_lane(Lane::Urgent)
             .with_priority(Priority::new(2, false).expect("p"));
-        } else if i == 130 {
-          settings = settings.with_priority(Priority::new(0, false).expect("p"));
-        } else if i == 131 {
+        } else if i == 130 || i == 131 {
           settings = settings.with_priority(Priority::new(0, false).expect("p"));
         }
       }
@@ -2352,7 +2353,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     let _ = handshake(&mut eng, &mut peer, now, &mut exp);
 
     let mut tries: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut key_to_id: BTreeMap<StreamKey, usize> = BTreeMap::new();
+    let mut key_to_id: HashMap<StreamKey, usize> = HashMap::new();
     let mut sid_to_finish: BTreeMap<StreamId, Instant> = BTreeMap::new();
     let mut served = 0usize;
     let mut handled_sids = std::collections::BTreeSet::new();
@@ -2378,7 +2379,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       let new_sids: Vec<StreamId> = peer
         .streams
         .iter()
-        .filter(|(sid, st)| st.headers_complete && !handled_sids.contains(sid))
+        .filter(|&(sid, st)| st.headers_complete && !handled_sids.contains(sid))
         .map(|(&sid, _)| sid)
         .collect();
       for sid in new_sids {
@@ -2393,7 +2394,7 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       // Complete any work whose 1 s has elapsed.
       let ready: Vec<StreamId> = sid_to_finish
         .iter()
-        .filter(|(_, &end_t)| now >= end_t)
+        .filter(|&(_, end_t)| now >= *end_t)
         .map(|(&sid, _)| sid)
         .collect();
       for sid in ready {
@@ -2568,7 +2569,7 @@ fn a_goaway_sorts_the_streams() {
       assert_eq!(eng.queued(), 2);
 
       // First GOAWAY with last_stream_id = 5: keys[3] (s7), keys[4] (s9), keys[5], keys[6] fail.
-      let mut failed: BTreeMap<StreamKey, Fault> = BTreeMap::new();
+      let mut failed: HashMap<StreamKey, Fault> = HashMap::new();
       eng
         .receive(
           t0,
@@ -3622,7 +3623,7 @@ fn limits_of_an_answer() {
         let hdr = FrameHeader::new(
           hpack.len() as u32,
           FrameType::Headers,
-          Flags::END_HEADERS | Flags::END_STREAM,
+          Flags::from_bits(Flags::END_HEADERS | Flags::END_STREAM),
           sid,
         )
         .expect("hdr");
@@ -3720,7 +3721,7 @@ fn limits_of_an_answer() {
         Inbound::Failed(f) if f.key() == k1 => f1 = Some(f.fault().kind()),
         Inbound::Failed(f) if f.key() == k2 => f2 = Some(f.fault().kind()),
         Inbound::Response(mut r) if r.key() == k3 => {
-          r3 = Some(r.head().expect("h").status().as_u16());
+          r3 = Some(r.head().expect("h").status().code());
         }
         _ => {}
       })
@@ -3799,7 +3800,7 @@ fn limits_of_an_answer() {
         Inbound::Response(r) if r.key() == k16 => got16 = true,
         Inbound::Failed(f) if f.key() == k17 => fail17 = Some(f.fault().kind()),
         Inbound::Response(mut r) if r.key() == k100_final => {
-          assert_eq!(r.head().expect("h").status().as_u16(), 413);
+          assert_eq!(r.head().expect("h").status().code(), 413);
           got_413 = true;
         }
         Inbound::Failed(f) if f.key() == k100_final => fail_413 = true,
@@ -4246,7 +4247,7 @@ fn a_server_that_never_reads() {
     let (at_idx, fault) = ended.expect("must end once core reaches 1,025th pending reply");
     assert_eq!(fault.kind(), ErrorKind::Protocol);
     // Outbound holds ~64 KiB of replies (~4,000–5,500 frames) + 1,024 in core before 1,025th fails.
-    assert!(at_idx >= 1_024 && at_idx < 10_000, "ended at {at_idx}");
+    assert!((1_024..10_000).contains(&at_idx), "ended at {at_idx}");
   }
 
   // 2. Fewer than 1,025 pending replies, socket takes nothing -> `write` clock ends after 30 s.

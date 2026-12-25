@@ -43,7 +43,6 @@ fn drain_to_peer<A: Allocator + Clone>(
   now: Instant,
   exposed: &mut u64,
 ) {
-  let mut slices = [IoSlice::new(&[]); 64];
   let mut wire = Vec::new();
   loop {
     engine.fill(now);
@@ -51,9 +50,12 @@ fn drain_to_peer<A: Allocator + Clone>(
       break;
     }
     wire.clear();
-    let n = engine.outbound().slices(&mut slices);
-    for s in &slices[..n] {
-      wire.extend_from_slice(s);
+    {
+      let mut slices = [IoSlice::new(&[]); 64];
+      let n = engine.outbound().slices(&mut slices);
+      for s in &slices[..n] {
+        wire.extend_from_slice(s);
+      }
     }
     let len = wire.len();
     engine.taken(len).expect("taken");
@@ -69,14 +71,16 @@ fn drain_zero_alloc<A: Allocator + Clone>(
   now: Instant,
   exposed: &mut u64,
 ) {
-  let mut slices = [IoSlice::new(&[]); 64];
   loop {
     engine.fill(now);
     let len = engine.outbound().len();
     if len == 0 {
       break;
     }
-    let _ = engine.outbound().slices(&mut slices);
+    {
+      let mut slices = [IoSlice::new(&[]); 64];
+      let _ = engine.outbound().slices(&mut slices);
+    }
     engine.taken(len).expect("taken");
     *exposed += len as u64;
     engine.written(now, *exposed, *exposed);

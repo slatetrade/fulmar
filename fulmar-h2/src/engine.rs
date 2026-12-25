@@ -93,7 +93,6 @@ pub(crate) type SendPriorityFn<Ro, B, A> =
 /// Role-dispatched hook to flush a deferred server response head inside `settle`.
 pub(crate) type SendHeadFn<Ro, B, A> =
   fn(&mut Engine<Ro, B, A>, StreamKey, StreamId, Option<Instant>) -> HeadStep;
-
 /// One HTTP/2 connection without I/O.
 ///
 /// `B`: a chunk of an outbound body. It need not be `Clone`. `A`: where the engine's own memory
