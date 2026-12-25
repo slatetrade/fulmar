@@ -1,9 +1,8 @@
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-
 use std::{vec, vec::Vec};
 
 use super::*;
 use crate::{
+  DEFAULT_MAX_FRAME_SIZE,
   backend::copy_from_slice,
   frame::{
     encode_continuation, encode_data, encode_headers, encode_ping, encode_priority_update,
@@ -66,7 +65,7 @@ impl Captured {
   }
 }
 
-fn drain_tx<Ro: Role>(conn: &mut HeapConnection<Ro>, step: usize) -> Vec<u8> {
+fn drain_tx<Ro: Role>(conn: &mut Connection<Ro>, step: usize) -> Vec<u8> {
   let mut out = Vec::new();
   while let Some(tx) = conn.poll_transmit() {
     let mut flat = Vec::with_capacity(tx.len());
@@ -81,8 +80,8 @@ fn drain_tx<Ro: Role>(conn: &mut HeapConnection<Ro>, step: usize) -> Vec<u8> {
 }
 
 fn pump<RoA: Role, RoB: Role>(
-  src: &mut HeapConnection<RoA>,
-  dst: &mut HeapConnection<RoB>,
+  src: &mut Connection<RoA>,
+  dst: &mut Connection<RoB>,
   tx_step: usize,
   rx_step: usize,
   cap: &mut Captured,
@@ -102,9 +101,9 @@ fn handshake_pair(
   c_limits: Limits,
   s_limits: Limits,
   chunk: usize,
-) -> (HeapConnection<Client>, HeapConnection<Server>) {
-  let mut client = HeapConnection::<Client>::new(c_limits);
-  let mut server = HeapConnection::<Server>::new(s_limits);
+) -> (Connection<Client>, Connection<Server>) {
+  let mut client = Connection::<Client>::new(c_limits);
+  let mut server = Connection::<Server>::new(s_limits);
   client.start().expect("client start");
   server.start().expect("server start");
   let mut cap = Captured::default();
@@ -233,7 +232,7 @@ fn extended_connect_negotiation_and_tunnel_data() {
   ];
 
   // Before peer SETTINGS -> WouldBlock.
-  let mut c_early = HeapConnection::<Client>::new(Limits::for_client());
+  let mut c_early = Connection::<Client>::new(Limits::for_client());
   c_early.start().expect("start");
   assert_eq!(
     c_early.send_request(&ws_headers, false),
@@ -445,7 +444,7 @@ fn two_phase_graceful_goaway_and_post_goaway_hpack_sync() {
 #[test]
 fn priority_update_and_preface_and_settings_protocol_errors() {
   // 1. Server rejects corrupt client preface with PROTOCOL_ERROR.
-  let mut bad_srv = HeapConnection::<Server>::new(Limits::for_server());
+  let mut bad_srv = Connection::<Server>::new(Limits::for_server());
   bad_srv.start().expect("start");
   assert_eq!(
     bad_srv.handle_bytes(b"GET / HTTP/1.1\r\n\r\n", |_| {}),
@@ -661,7 +660,7 @@ fn stream_scoped_semantic_error_resets_stream_without_breaking_hpack_or_connecti
 
 #[test]
 fn handle_bytes_before_start_rejected_and_reset_preserves_headers_and_refunds_unsent_data() {
-  let mut unstarted = HeapConnection::<Server>::new(Limits::for_server());
+  let mut unstarted = Connection::<Server>::new(Limits::for_server());
   assert!(matches!(
     unstarted.handle_bytes(CLIENT_CONNECTION_PREFACE, |_| {}),
     Err(Error::InvalidState(_))
@@ -883,150 +882,6 @@ fn partial_ping_ack_drain_decrements_pending_and_update_settings_clears_limits()
   assert_eq!(s2.local_settings().max_concurrent_streams(), Some(u32::MAX));
   assert_eq!(c2.peer_settings().max_header_list_size(), Some(u32::MAX));
   assert_eq!(s2.local_settings().max_header_list_size(), Some(u32::MAX));
-}
-
-#[test]
-fn bare_backpressure_and_deferred_window_update_flush() {
-  let c_limits = Limits::for_client()
-    .with_header_table_size(0)
-    .with_max_concurrent_streams(2)
-    .with_max_header_list_size(256)
-    .with_auto_window_update_threshold(1);
-  let s_limits = Limits::for_server()
-    .with_header_table_size(0)
-    .with_max_concurrent_streams(2)
-    .with_max_header_list_size(256)
-    .with_auto_window_update_threshold(1);
-
-  let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut c_cont = [0u8; 256];
-  let mut c_hpack_rx = [0u8; 4096];
-  let mut c_tx = [0u8; 256];
-  let mut c_tx_hpack = [0u8; 256];
-  let mut c_dec_b = [0u8; 4096];
-  let mut c_dec_m = [EntryMeta::default(); 128];
-  let mut c_streams = [StreamSlot::EMPTY; 2];
-
-  let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_cont = [0u8; 256];
-  let mut s_hpack_rx = [0u8; 4096];
-  // Tight bare TX buffer (128 bytes minimum) to trigger backpressure cleanly.
-  let mut s_tx = [0u8; 128];
-  let mut s_tx_hpack = [0u8; 256];
-  let mut s_dec_b = [0u8; 4096];
-  let mut s_dec_m = [EntryMeta::default(); 128];
-  let mut s_streams = [StreamSlot::EMPTY; 2];
-
-  let mut client = BareConnection::<Client>::with_buffers(
-    c_limits,
-    BareBuffers::new(
-      BareRxBuffers::new(&mut c_rx, &mut c_cont, &mut c_hpack_rx),
-      BareTxBuffers::new(&mut c_tx, &mut c_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut c_dec_b, &mut c_dec_m),
-      &mut c_streams,
-    ),
-  )
-  .expect("bare client");
-  let mut server = BareConnection::<Server>::with_buffers(
-    s_limits,
-    BareBuffers::new(
-      BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
-      &mut s_streams,
-    ),
-  )
-  .expect("bare server");
-
-  client.start().expect("c start");
-  server.start().expect("s start");
-  let mut wire = [0u8; 256];
-  let pump_bare_once =
-    |src: &mut BareConnection<'_, Client>, dst: &mut BareConnection<'_, Server>, w: &mut [u8]| {
-      while let Some(tx) = src.poll_transmit() {
-        let mut n = 0usize;
-        for seg in tx.segments() {
-          w[n..n + seg.len()].copy_from_slice(seg);
-          n += seg.len();
-        }
-        src.consume_transmit(n).expect("c");
-        let mut fed = 0usize;
-        while fed < n {
-          let got = dst.handle_bytes(&w[fed..n], |_| {}).expect("h");
-          fed += got;
-        }
-      }
-    };
-  let pump_bare_srv =
-    |src: &mut BareConnection<'_, Server>, dst: &mut BareConnection<'_, Client>, w: &mut [u8]| {
-      while let Some(tx) = src.poll_transmit() {
-        let mut n = 0usize;
-        for seg in tx.segments() {
-          w[n..n + seg.len()].copy_from_slice(seg);
-          n += seg.len();
-        }
-        src.consume_transmit(n).expect("c");
-        let mut fed = 0usize;
-        while fed < n {
-          let got = dst.handle_bytes(&w[fed..n], |_| {}).expect("h");
-          fed += got;
-        }
-      }
-    };
-  pump_bare_once(&mut client, &mut server, &mut wire);
-  pump_bare_srv(&mut server, &mut client, &mut wire);
-  pump_bare_once(&mut client, &mut server, &mut wire);
-  pump_bare_srv(&mut server, &mut client, &mut wire);
-  while server.poll_event().is_some() {}
-
-  // Fill server's 128-byte bare TX buffer with 7 PINGs (7 * 17 = 119 bytes),
-  // leaving only 9 bytes (< MANDATORY_CTRL_RESERVE = 17).
-  for i in 0..7u8 {
-    server.send_ping([i; 8]).expect("fill ping");
-  }
-  // Feed a client PING into server: server MUST pause cleanly with WouldBlock
-  // rather than dropping the PING ACK or failing the connection!
-  let mut pbuf = [0u8; FRAME_HEADER_LEN + 8];
-  let pn = encode_ping(b"WAITBACK", false, &mut pbuf).expect("p");
-  assert_eq!(
-    server.handle_bytes(&pbuf[..pn], |_| {}),
-    Err(Error::WouldBlock)
-  );
-  assert!(!server.is_closed());
-
-  // Drain server TX, then retry: PING succeeds and queues PING ACK!
-  pump_bare_srv(&mut server, &mut client, &mut wire);
-  assert_eq!(server.handle_bytes(&pbuf[..pn], |_| {}), Ok(pn));
-  assert!(!server.is_closed());
-  assert!(server.poll_transmit().is_some());
-  pump_bare_srv(&mut server, &mut client, &mut wire);
-
-  // Verify deferred WINDOW_UPDATE retention when TX buffer is full during
-  // release_data, followed by automatic flush on consume_transmit!
-  let sid = client
-    .send_request(
-      &[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "bare-wu.example"),
-        (":path", "/"),
-      ],
-      false,
-    )
-    .expect("post");
-  assert_eq!(client.send_data(sid, b"12345678", false).expect("data"), 8);
-  pump_bare_once(&mut client, &mut server, &mut wire);
-  let avail_before = server.conn_recv_window_available();
-  // Fill server TX buffer so release_data cannot immediately enqueue WINDOW_UPDATE.
-  for i in 0..7u8 {
-    server.send_ping([i; 8]).expect("fill ping 2");
-  }
-  server.release_data(sid, 8).expect("release 8 deferred");
-  // Credit stays preserved in pending_update until space frees up.
-  assert_eq!(server.conn_recv_window_available(), avail_before);
-  // Draining server TX triggers try_flush_pending_window_updates automatically!
-  pump_bare_srv(&mut server, &mut client, &mut wire);
-  assert_eq!(server.conn_recv_window_available(), avail_before + 8);
 }
 
 #[test]
@@ -1352,159 +1207,11 @@ fn graceful_shutdown_ignores_earlier_matching_ping_ack_and_clamps_racing_push_pr
 }
 
 #[test]
-fn bare_validation_rx_frame_size_priority_cap_and_tx_clamping() {
-  // 1. with_buffers rejects rx_frame < 16_384.
-  let mut small_rx = [0u8; 8192];
-  let mut cont = [0u8; 256];
-  let mut hpack_rx = [0u8; 4096];
-  let mut tx = [0u8; 128];
-  let mut tx_hpack = [0u8; 256];
-  let mut dec_b = [0u8; 4096];
-  let mut dec_m = [EntryMeta::default(); 128];
-  let mut streams = [StreamSlot::EMPTY; 2];
-  assert!(matches!(
-    BareConnection::<Client>::with_buffers(
-      Limits::for_client()
-        .with_header_table_size(0)
-        .with_max_concurrent_streams(2)
-        .with_max_header_list_size(256),
-      BareBuffers::new(
-        BareRxBuffers::new(&mut small_rx, &mut cont, &mut hpack_rx),
-        BareTxBuffers::new(&mut tx, &mut tx_hpack),
-        BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-        &mut streams,
-      ),
-    ),
-    Err(Error::BufferTooSmall(_))
-  ));
-
-  // 2. Minimum 128-byte bare TX buffer succeeds on standard GET, clamps 200-byte
-  // DATA to 119 bytes (never WouldBlock forever), and returns BufferTooSmall for
-  // permanently oversized headers!
-  let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_cont = [0u8; 512];
-  let mut s_hpack_rx = [0u8; 4096];
-  let mut s_tx = [0u8; 256];
-  let mut s_tx_hpack = [0u8; 256];
-  let mut s_dec_b = [0u8; 4096];
-  let mut s_dec_m = [EntryMeta::default(); 128];
-  let mut s_streams = vec![StreamSlot::EMPTY; 128];
-
-  let mut client = BareConnection::<Client>::with_buffers(
-    Limits::for_client()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(2)
-      .with_max_header_list_size(256),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut c_rx, &mut cont, &mut hpack_rx),
-      BareTxBuffers::new(&mut tx, &mut tx_hpack),
-      BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-      &mut streams,
-    ),
-  )
-  .expect("128B bare client");
-  let mut server = BareConnection::<Server>::with_buffers(
-    Limits::for_server()
-      .with_header_table_size(0)
-      .with_max_header_list_size(512),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
-      &mut s_streams,
-    ),
-  )
-  .expect("default-128 bare server");
-
-  client.start().expect("c start");
-  server.start().expect("s start");
-  let mut w = [0u8; 256];
-  let drain_c =
-    |c: &mut BareConnection<'_, Client>, s: &mut BareConnection<'_, Server>, buf: &mut [u8]| {
-      while let Some(t) = c.poll_transmit() {
-        let len = t.bytes().len();
-        buf[..len].copy_from_slice(t.bytes());
-        c.consume_transmit(len).expect("c");
-        s.handle_bytes(&buf[..len], |_| {}).expect("s");
-      }
-    };
-  let drain_s =
-    |s: &mut BareConnection<'_, Server>, c: &mut BareConnection<'_, Client>, buf: &mut [u8]| {
-      while let Some(t) = s.poll_transmit() {
-        let len = t.bytes().len();
-        buf[..len].copy_from_slice(t.bytes());
-        s.consume_transmit(len).expect("s");
-        c.handle_bytes(&buf[..len], |_| {}).expect("c");
-      }
-    };
-  drain_c(&mut client, &mut server, &mut w);
-  drain_s(&mut server, &mut client, &mut w);
-  drain_c(&mut client, &mut server, &mut w);
-  drain_s(&mut server, &mut client, &mut w);
-
-  // Standard POST fits in 128-byte bare TX buffer!
-  let sid = client
-    .send_request(
-      &[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "example.org"),
-        (":path", "/"),
-      ],
-      false,
-    )
-    .expect("standard POST fits in 128B TX");
-  drain_c(&mut client, &mut server, &mut w);
-  // 200-byte DATA clamps cleanly to 128 - 34 (reply reserve) - 9 = 85 bytes!
-  let sent = client
-    .send_data(sid, &[b'x'; 200], false)
-    .expect("clamped DATA");
-  assert_eq!(sent, 85);
-  drain_c(&mut client, &mut server, &mut w);
-
-  // Permanently oversized header block returns BufferTooSmall (not WouldBlock).
-  let huge_bytes = [b'a'; 200];
-  let huge = core::str::from_utf8(&huge_bytes).expect("ascii");
-  assert!(matches!(
-    client.send_request(
-      &[
-        (":method", "GET"),
-        (":scheme", "https"),
-        (":authority", "example.org"),
-        (":path", "/"),
-        ("x-huge", huge),
-      ],
-      true,
-    ),
-    Err(Error::BufferTooSmall(_))
-  ));
-
-  // 3. Default bare server (max_concurrent_streams=128) accepts 127 distinct
-  // idle PRIORITY_UPDATE frames alongside 1 active stream (combined = 128)!
-  let mut pu = [0u8; FRAME_HEADER_LEN + 7];
-  for i in 1..128u32 {
-    while server.poll_event().is_some() {}
-    let id = StreamId::new(1 + i * 2).expect("odd");
-    let pn = encode_priority_update(id, b"u=1", &mut pu).expect("pu");
-    server.handle_bytes(&pu[..pn], |_| {}).expect("within 128");
-  }
-  // 128th idle (combined = 129 > 128) triggers PROTOCOL_ERROR.
-  while server.poll_event().is_some() {}
-  let pn = encode_priority_update(StreamId::new(257).expect("257"), b"u=1", &mut pu).expect("pu");
-  assert_eq!(
-    server.handle_bytes(&pu[..pn], |_| {}),
-    Err(Error::Protocol(H2Error::ProtocolError))
-  );
-}
-
-#[test]
 fn round3_regressions_pre_ack_priority_settings_wu_goaway_retire_and_trailers_budget() {
   // 1. Pre-ACK pipelined PRIORITY_UPDATEs (1 and 3) on server configured with
   // max_concurrent_streams = 1 succeed before peer ACKs server SETTINGS.
-  let mut c_pipe = HeapConnection::<Client>::new(Limits::for_client());
-  let mut s_pipe =
-    HeapConnection::<Server>::new(Limits::for_server().with_max_concurrent_streams(1));
+  let mut c_pipe = Connection::<Client>::new(Limits::for_client());
+  let mut s_pipe = Connection::<Server>::new(Limits::for_server().with_max_concurrent_streams(1));
   c_pipe.start().expect("c start");
   s_pipe.start().expect("s start");
   c_pipe
@@ -1694,152 +1401,6 @@ fn round3_regressions_pre_ack_priority_settings_wu_goaway_retire_and_trailers_bu
   );
 }
 
-#[test]
-fn bare_saturated_tx_still_processes_window_update_and_preserves_forced_flush() {
-  let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut c_cont = [0u8; 256];
-  let mut c_hpack_rx = [0u8; 4096];
-  let mut c_tx = [0u8; 128];
-  let mut c_tx_hpack = [0u8; 256];
-  let mut c_dec_b = [0u8; 4096];
-  let mut c_dec_m = [EntryMeta::default(); 128];
-  let mut c_streams = [StreamSlot::EMPTY; 2];
-
-  let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_cont = [0u8; 256];
-  let mut s_hpack_rx = [0u8; 4096];
-  let mut s_tx = [0u8; 128];
-  let mut s_tx_hpack = [0u8; 256];
-  let mut s_dec_b = [0u8; 4096];
-  let mut s_dec_m = [EntryMeta::default(); 128];
-  let mut s_streams = [StreamSlot::EMPTY; 2];
-
-  let mut client = BareConnection::<Client>::with_buffers(
-    Limits::for_client()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(2)
-      .with_max_header_list_size(256),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut c_rx, &mut c_cont, &mut c_hpack_rx),
-      BareTxBuffers::new(&mut c_tx, &mut c_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut c_dec_b, &mut c_dec_m),
-      &mut c_streams,
-    ),
-  )
-  .expect("client");
-  let mut server = BareConnection::<Server>::with_buffers(
-    Limits::for_server()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(2)
-      .with_max_header_list_size(256),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
-      &mut s_streams,
-    ),
-  )
-  .expect("server");
-
-  client.start().expect("c start");
-  server.start().expect("s start");
-  let mut w = [0u8; 256];
-  let pump_c =
-    |c: &mut BareConnection<'_, Client>, s: &mut BareConnection<'_, Server>, buf: &mut [u8]| {
-      while let Some(t) = c.poll_transmit() {
-        let n = t.bytes().len();
-        buf[..n].copy_from_slice(t.bytes());
-        c.consume_transmit(n).expect("c");
-        s.handle_bytes(&buf[..n], |_| {}).expect("s");
-      }
-    };
-  let pump_s =
-    |s: &mut BareConnection<'_, Server>, c: &mut BareConnection<'_, Client>, buf: &mut [u8]| {
-      while let Some(t) = s.poll_transmit() {
-        let n = t.bytes().len();
-        buf[..n].copy_from_slice(t.bytes());
-        s.consume_transmit(n).expect("s");
-        c.handle_bytes(&buf[..n], |_| {}).expect("c");
-      }
-    };
-  pump_c(&mut client, &mut server, &mut w);
-  pump_s(&mut server, &mut client, &mut w);
-  pump_c(&mut client, &mut server, &mut w);
-  pump_s(&mut server, &mut client, &mut w);
-
-  // Open stream 1, send 1 byte, then fill client's 128-byte TX with a 119-byte DATA!
-  let sid = client
-    .send_request(
-      &[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "deadlock.example"),
-        (":path", "/"),
-      ],
-      false,
-    )
-    .expect("post");
-  assert_eq!(client.send_data(sid, b"x", false).expect("1"), 1);
-  pump_c(&mut client, &mut server, &mut w);
-  while client.poll_event().is_some() {}
-  // Fill client's stream capacity (128 - 34 reserve - 9 hdr = 85B DATA), then
-  // consume the 34-byte reply reserve with 2 local PINGs (2 * 17 = 34B) to
-  // saturate 128/128 bytes completely.
-  assert_eq!(client.send_data(sid, &[b'd'; 119], false).expect("85"), 85);
-  client.send_ping(*b"FILLRES1").expect("ping 1");
-  client.send_ping(*b"FILLRES2").expect("ping 2");
-  // Inbound WINDOW_UPDATE MUST STILL succeed despite 100% full TX buffer!
-  let mut wu = [0u8; FRAME_HEADER_LEN + 4];
-  let wn = encode_window_update(StreamId::ZERO, 1024, &mut wu).expect("wu");
-  assert_eq!(client.handle_bytes(&wu[..wn], |_| {}), Ok(wn));
-
-  // Split inbound PING whose final byte arrives while TX is full MUST leave
-  // the final byte unconsumed (Err(WouldBlock)), never swallowing it!
-  let mut pbuf = [0u8; FRAME_HEADER_LEN + 8];
-  let pn = encode_ping(b"SPLITPNG", false, &mut pbuf).expect("ping");
-  assert_eq!(client.handle_bytes(&pbuf[..pn - 1], |_| {}), Ok(pn - 1));
-  assert_eq!(
-    client.handle_bytes(&pbuf[pn - 1..pn], |_| {}),
-    Err(Error::WouldBlock)
-  );
-  // Drain client TX -> retry final 1 byte -> PING dispatches cleanly!
-  pump_c(&mut client, &mut server, &mut w);
-  assert_eq!(client.handle_bytes(&pbuf[pn - 1..pn], |_| {}), Ok(1));
-  pump_s(&mut server, &mut client, &mut w);
-
-  // Forced flush_window_updates under bare TX saturation persists across
-  // consume_transmit and flushes sub-threshold 1-byte credit!
-  server.release_data(sid, 1).expect("release 1");
-  assert_eq!(
-    server.stream(sid).expect("s").recv_window_pending_update(),
-    1
-  );
-  for i in 0..7u8 {
-    server.send_ping([i; 8]).expect("fill srv tx");
-  }
-  server
-    .flush_window_updates()
-    .expect("forced flush deferred");
-  assert_eq!(
-    server.stream(sid).expect("s").recv_window_pending_update(),
-    1
-  );
-  // Drain server TX directly: consume_transmit must retain forced_wu_flush and
-  // enqueue both connection and stream 1-byte WINDOW_UPDATEs as space frees!
-  let mut drained_bytes = 0usize;
-  while let Some(t) = server.poll_transmit() {
-    let n = t.bytes().len();
-    drained_bytes += n;
-    server.consume_transmit(n).expect("consume");
-  }
-  assert!(drained_bytes >= 7 * 17 + 2 * 13);
-  assert_eq!(
-    server.stream(sid).expect("s").recv_window_pending_update(),
-    0
-  );
-  assert_eq!(server.conn_recv_window_pending_update(), 0);
-}
-
 const GET_REQ: [(&str, &str); 4] = [
   (":method", "GET"),
   (":scheme", "https"),
@@ -1863,8 +1424,8 @@ fn raw_get(sid: u32, end_stream: bool) -> Vec<u8> {
 }
 
 /// A server whose client has sent SETTINGS and will never acknowledge ours.
-fn server_without_ack(limits: Limits) -> HeapConnection<Server> {
-  let mut srv = HeapConnection::<Server>::new(limits);
+fn server_without_ack(limits: Limits) -> Connection<Server> {
+  let mut srv = Connection::<Server>::new(limits);
   srv.start().expect("start");
   srv
     .handle_bytes(CLIENT_CONNECTION_PREFACE, |_| {})
@@ -2376,102 +1937,6 @@ fn non_repeatable_headers_supplier_fails_before_queueing_anything() {
 }
 
 #[test]
-fn bare_with_buffers_and_update_settings_reject_undersized_buffers_and_slots() {
-  let mut rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut tx = [0u8; 256];
-  let mut tx_hpack = [0u8; 256];
-  let mut dec_b = [0u8; 4096];
-  let mut dec_m = [EntryMeta::default(); 128];
-
-  // 1. Undersized hpack_rx_scratch (< max_header_list_size - 32) rejected.
-  {
-    let mut cont = [0u8; 1024];
-    let mut hpack_rx = [0u8; 256];
-    let mut streams = [StreamSlot::EMPTY; 4];
-    let res = BareConnection::<Server>::with_buffers(
-      Limits::for_server()
-        .with_header_table_size(0)
-        .with_max_concurrent_streams(4)
-        .with_max_header_list_size(1024),
-      BareBuffers::new(
-        BareRxBuffers::new(&mut rx, &mut cont, &mut hpack_rx),
-        BareTxBuffers::new(&mut tx, &mut tx_hpack),
-        BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-        &mut streams,
-      ),
-    );
-    assert!(matches!(res, Err(Error::BufferTooSmall(_))));
-  }
-
-  // 2. Undersized continuation buffer (< max_header_block_bytes) rejected.
-  {
-    let mut cont = [0u8; 256];
-    let mut hpack_rx = [0u8; 4096];
-    let mut streams = [StreamSlot::EMPTY; 4];
-    let res = BareConnection::<Server>::with_buffers(
-      Limits::for_server()
-        .with_header_table_size(0)
-        .with_max_concurrent_streams(4)
-        .with_max_header_list_size(1024),
-      BareBuffers::new(
-        BareRxBuffers::new(&mut rx, &mut cont, &mut hpack_rx),
-        BareTxBuffers::new(&mut tx, &mut tx_hpack),
-        BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-        &mut streams,
-      ),
-    );
-    assert!(matches!(res, Err(Error::BufferTooSmall(_))));
-  }
-
-  // 3. Fewer stream slots than max_concurrent_streams rejected.
-  {
-    let mut cont = [0u8; 512];
-    let mut hpack_rx = [0u8; 4096];
-    let mut streams = [StreamSlot::EMPTY; 2];
-    let res = BareConnection::<Server>::with_buffers(
-      Limits::for_server()
-        .with_header_table_size(0)
-        .with_max_concurrent_streams(4)
-        .with_max_header_list_size(512),
-      BareBuffers::new(
-        BareRxBuffers::new(&mut rx, &mut cont, &mut hpack_rx),
-        BareTxBuffers::new(&mut tx, &mut tx_hpack),
-        BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-        &mut streams,
-      ),
-    );
-    assert!(matches!(res, Err(Error::BufferTooSmall(_))));
-  }
-
-  // 4. Matching buffers succeed, and update_settings refuses raising limits past buffers.
-  let mut cont = [0u8; 512];
-  let mut hpack_rx = [0u8; 4096];
-  let mut streams = [StreamSlot::EMPTY; 4];
-  let mut srv = BareConnection::<Server>::with_buffers(
-    Limits::for_server()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(4)
-      .with_max_header_list_size(512),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut rx, &mut cont, &mut hpack_rx),
-      BareTxBuffers::new(&mut tx, &mut tx_hpack),
-      BareHpackBuffers::decoder_only(&mut dec_b, &mut dec_m),
-      &mut streams,
-    ),
-  )
-  .expect("matching bare buffers");
-  srv.start().expect("start");
-  assert!(matches!(
-    srv.update_settings(SettingsUpdate::new().with_max_header_list_size(Some(1024))),
-    Err(Error::BufferTooSmall(_))
-  ));
-  assert!(matches!(
-    srv.update_settings(SettingsUpdate::new().with_max_concurrent_streams(Some(8))),
-    Err(Error::BufferTooSmall(_))
-  ));
-}
-
-#[test]
 fn limits_derives_block_and_continuation_caps_from_header_list_size() {
   // Raising max_header_list_size to 1 MiB automatically raises block and
   // continuation caps, and refuses smaller explicit overrides.
@@ -2620,437 +2085,6 @@ fn ping_ack_window_update_and_rst_stream_jump_ahead_of_queued_data() {
     s5_rst_pos < last_s1_data_pos,
     "RST_STREAM(s5) must overtake later DATA of other streams"
   );
-}
-
-#[test]
-fn bare_reply_reserve_free_clamping_would_block_owed_rst_and_terminal_event_slot() {
-  let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut c_cont = [0u8; 512];
-  let mut c_hpack_rx = [0u8; 4096];
-  let mut c_tx = [0u8; 256];
-  let mut c_tx_hpack = [0u8; 512];
-  let mut c_dec_b = [0u8; 4096];
-  let mut c_dec_m = [EntryMeta::default(); 128];
-  let mut c_streams = [StreamSlot::EMPTY; 4];
-
-  let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut s_cont = [0u8; 512];
-  let mut s_hpack_rx = [0u8; 4096];
-  let mut s_tx = [0u8; 256];
-  let mut s_tx_hpack = [0u8; 512];
-  let mut s_dec_b = [0u8; 4096];
-  let mut s_dec_m = [EntryMeta::default(); 128];
-  let mut s_streams = [StreamSlot::EMPTY; 4];
-
-  let mut client = BareConnection::<Client>::with_buffers(
-    Limits::for_client()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(4)
-      .with_max_header_list_size(512),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut c_rx, &mut c_cont, &mut c_hpack_rx),
-      BareTxBuffers::new(&mut c_tx, &mut c_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut c_dec_b, &mut c_dec_m),
-      &mut c_streams,
-    ),
-  )
-  .expect("client");
-  let mut server = BareConnection::<Server>::with_buffers(
-    Limits::for_server()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(4)
-      .with_max_header_list_size(512),
-    BareBuffers::new(
-      BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
-      BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
-      BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
-      &mut s_streams,
-    ),
-  )
-  .expect("server");
-
-  client.start().expect("c start");
-  server.start().expect("s start");
-  let mut w = [0u8; 512];
-  let drain =
-    |src: &mut BareConnection<'_, Client>, dst: &mut BareConnection<'_, Server>, buf: &mut [u8]| {
-      while let Some(t) = src.poll_transmit() {
-        let n = t.bytes().len();
-        buf[..n].copy_from_slice(t.bytes());
-        src.consume_transmit(n).expect("c");
-        dst.handle_bytes(&buf[..n], |_| {}).expect("s");
-      }
-    };
-  let drain_s =
-    |src: &mut BareConnection<'_, Server>, dst: &mut BareConnection<'_, Client>, buf: &mut [u8]| {
-      while let Some(t) = src.poll_transmit() {
-        let n = t.bytes().len();
-        buf[..n].copy_from_slice(t.bytes());
-        src.consume_transmit(n).expect("s");
-        dst.handle_bytes(&buf[..n], |_| {}).expect("c");
-      }
-    };
-  drain(&mut client, &mut server, &mut w);
-  drain_s(&mut server, &mut client, &mut w);
-  drain(&mut client, &mut server, &mut w);
-  drain_s(&mut server, &mut client, &mut w);
-  while client.poll_event().is_some() {}
-  while server.poll_event().is_some() {}
-
-  // With one 17-byte PING queued in a 256B bare TX buffer, send_data
-  // clamps to free space minus 34B reserve minus 9B header = 196 bytes!
-  let sid = client
-    .send_request(
-      &[
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":authority", "bare.example"),
-        (":path", "/cl"),
-        ("content-length", "1"),
-      ],
-      false,
-    )
-    .expect("post");
-  drain(&mut client, &mut server, &mut w);
-
-  let s3 = client.send_request(&POST_REQ, false).expect("s3");
-  drain(&mut client, &mut server, &mut w);
-  client.send_ping(*b"OCCUPY17").expect("17B ping");
-  let sent = client
-    .send_data(s3, &[b'z'; 500], false)
-    .expect("clamped to free stream bytes");
-  assert_eq!(sent, 256 - 34 - 17 - 9);
-  // TX stream capacity is now 100% full, yet incoming PING and HEADERS
-  // both return Ok using the reply reserve and owed-RST path!
-  let mut pbuf = [0u8; FRAME_HEADER_LEN + 8];
-  let pn = encode_ping(b"INBOUNDP", false, &mut pbuf).expect("ping");
-  assert_eq!(client.handle_bytes(&pbuf[..pn], |_| {}), Ok(pn));
-  // Receive a server response HEADERS on s3 while client TX stream space is full
-  // (begins with 0x20 size-update=0 to satisfy client's header_table_size=0).
-  let mut hbuf = [0u8; FRAME_HEADER_LEN + 2];
-  let hn = encode_headers(s3, &[0x20, 0x88], false, true, None, &mut hbuf).expect("200");
-  assert_eq!(client.handle_bytes(&hbuf[..hn], |_| {}), Ok(hn));
-  assert!(!client.is_closed());
-  // Fill the remaining 17 bytes with a local PING; next control frames
-  // return WouldBlock (NOT BufferTooSmall)!
-  client.send_ping(*b"LAST17BT").expect("fill last 17B");
-  assert_eq!(client.send_ping(*b"OVERFLOW"), Err(Error::WouldBlock));
-  assert_eq!(client.grant_connection_window(1024), Err(Error::WouldBlock));
-  assert_eq!(
-    client.send_priority_update(StreamId::new(5).expect("5"), Priority::default()),
-    Err(Error::WouldBlock)
-  );
-  drain(&mut client, &mut server, &mut w);
-  drain_s(&mut server, &mut client, &mut w);
-
-  // First, saturate server's 256B bare TX completely with 15 PINGs
-  // (15 * 17 = 255B -> 1B free), then feed DATA exceeding content-length=1 on
-  // stream `sid`. Server MUST stay open and emit RST_STREAM once drained!
-  while server.poll_event().is_some() {}
-  for i in 0..15u8 {
-    server.send_ping([i; 8]).expect("fill srv");
-  }
-  assert_eq!(server.send_ping(*b"FULLPING"), Err(Error::WouldBlock));
-  let mut dbuf = [0u8; FRAME_HEADER_LEN + 5];
-  let dn = encode_data(sid, b"12345", true, &mut dbuf).expect("over-cl data");
-  assert_eq!(server.handle_bytes(&dbuf[..dn], |_| {}), Ok(dn));
-  assert!(!server.is_closed());
-  let mut saw_rst = false;
-  while let Some(t) = server.poll_transmit() {
-    let n = t.bytes().len();
-    let (_, raw) = crate::frame::decode_frame(t.bytes(), DEFAULT_MAX_FRAME_SIZE).expect("frame");
-    if let RawFrame::RstStream(rf) = raw
-      && rf.stream_id() == sid
-      && rf.error_code() == H2Error::ProtocolError
-    {
-      saw_rst = true;
-    }
-    server.consume_transmit(n).expect("consume");
-  }
-  assert!(saw_rst, "owed RST_STREAM must be flushed as TX drains");
-  assert!(!server.is_closed());
-
-  // Second, fill all 64 bare event slots without calling poll_event(),
-  // then trigger a fatal frame-size error. All 64 earlier events plus the
-  // terminal Event::ConnError MUST be delivered!
-  while server.poll_event().is_some() {}
-  let mut wu = [0u8; FRAME_HEADER_LEN + 4];
-  let wn = encode_window_update(StreamId::ZERO, 1, &mut wu).expect("wu");
-  for _ in 0..BARE_EVENT_CAP {
-    assert_eq!(server.handle_bytes(&wu[..wn], |_| {}), Ok(wn));
-  }
-  // Frame with length 16_385 (> max_frame_size) triggers fatal FrameSizeError
-  // even while the 64-slot event ring is completely full!
-  let bad_hdr = [0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
-  assert_eq!(
-    server.handle_bytes(&bad_hdr, |_| {}),
-    Err(Error::Protocol(H2Error::FrameSizeError))
-  );
-  let mut count = 0usize;
-  let mut last_ev = None;
-  while let Some(ev) = server.poll_event() {
-    count += 1;
-    last_ev = Some(ev);
-  }
-  assert_eq!(count, BARE_EVENT_CAP + 1);
-  assert!(matches!(
-    last_ev,
-    Some(Event::ConnError(e)) if e.error_code() == H2Error::FrameSizeError
-  ));
-}
-
-#[test]
-fn bare_duplex_fill_last_256_no_deadlock() {
-  // A fixed schedule at the tightest setting: both endpoints bare, tx_buf = 256,
-  // pipe = 256, body <= 700, and each writer refills after flushing. Must make
-  // continuous progress without deadlocking.
-  use std::collections::VecDeque;
-
-  #[cfg(miri)]
-  const SEEDS: u64 = 2;
-  #[cfg(not(miri))]
-  const SEEDS: u64 = 12;
-  #[cfg(miri)]
-  const STEPS: usize = 80;
-  #[cfg(not(miri))]
-  const STEPS: usize = 500;
-
-  struct XorShift64(u64);
-  impl XorShift64 {
-    fn next_u64(&mut self) -> u64 {
-      let mut x = self.0;
-      x ^= x << 13;
-      x ^= x >> 7;
-      x ^= x << 17;
-      self.0 = x;
-      x
-    }
-    fn range(&mut self, lo: usize, hi: usize) -> usize {
-      let span = (hi - lo + 1) as u64;
-      lo + (self.next_u64() % span) as usize
-    }
-  }
-
-  const PIPE_CAP: usize = 256;
-  const MAX_CONC: usize = 8;
-
-  for seed in 1..=SEEDS {
-    let mut rng = XorShift64(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-
-    let mut c_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-    let mut c_cont = [0u8; 512];
-    let mut c_hpack_rx = [0u8; 4096];
-    let mut c_tx = [0u8; 256];
-    let mut c_tx_hpack = [0u8; 512];
-    let mut c_dec_b = [0u8; 4096];
-    let mut c_dec_m = [EntryMeta::default(); 128];
-    let mut c_streams = [StreamSlot::EMPTY; MAX_CONC];
-
-    let mut s_rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-    let mut s_cont = [0u8; 512];
-    let mut s_hpack_rx = [0u8; 4096];
-    let mut s_tx = [0u8; 256];
-    let mut s_tx_hpack = [0u8; 512];
-    let mut s_dec_b = [0u8; 4096];
-    let mut s_dec_m = [EntryMeta::default(); 128];
-    let mut s_streams = [StreamSlot::EMPTY; MAX_CONC];
-
-    let c_limits = Limits::for_client()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(MAX_CONC as u32)
-      .with_max_header_list_size(512)
-      .with_auto_window_update_threshold(1);
-    let s_limits = Limits::for_server()
-      .with_header_table_size(0)
-      .with_max_concurrent_streams(MAX_CONC as u32)
-      .with_max_header_list_size(512)
-      .with_auto_window_update_threshold(1);
-
-    let mut client = BareConnection::<Client>::with_buffers(
-      c_limits,
-      BareBuffers::new(
-        BareRxBuffers::new(&mut c_rx, &mut c_cont, &mut c_hpack_rx),
-        BareTxBuffers::new(&mut c_tx, &mut c_tx_hpack),
-        BareHpackBuffers::decoder_only(&mut c_dec_b, &mut c_dec_m),
-        &mut c_streams,
-      ),
-    )
-    .expect("client");
-    let mut server = BareConnection::<Server>::with_buffers(
-      s_limits,
-      BareBuffers::new(
-        BareRxBuffers::new(&mut s_rx, &mut s_cont, &mut s_hpack_rx),
-        BareTxBuffers::new(&mut s_tx, &mut s_tx_hpack),
-        BareHpackBuffers::decoder_only(&mut s_dec_b, &mut s_dec_m),
-        &mut s_streams,
-      ),
-    )
-    .expect("server");
-    client.start().expect("c start");
-    server.start().expect("s start");
-
-    let mut p_c2s: VecDeque<u8> = VecDeque::new();
-    let mut p_s2c: VecDeque<u8> = VecDeque::new();
-    let mut c_left: Vec<(StreamId, usize)> = Vec::new();
-    let mut s_await_resp: Vec<StreamId> = Vec::new();
-    let mut s_left: Vec<(StreamId, usize)> = Vec::new();
-    let mut completed = 0usize;
-    let payload_buf = [b'x'; 700];
-    let mut scratch_in = [0u8; PIPE_CAP];
-
-    let mut quiet = 0usize;
-    for _step in 0..STEPS {
-      let mut moved = false;
-
-      // Client turn: deliver -> drain/release -> flush -> refill.
-      if !p_s2c.is_empty() {
-        let avail = p_s2c.len();
-        for (i, slot) in scratch_in.iter_mut().take(avail).enumerate() {
-          *slot = p_s2c[i];
-        }
-        let mut to_release: Vec<(StreamId, u32)> = Vec::new();
-        match client.handle_bytes(&scratch_in[..avail], |item| {
-          if let InboundItem::Data(d) = item {
-            if !d.payload().is_empty() {
-              to_release.push((d.stream_id(), d.payload().len() as u32));
-            }
-            if d.end_stream() {
-              completed += 1;
-            }
-          }
-        }) {
-          Ok(n) if n > 0 => {
-            p_s2c.drain(..n);
-            moved = true;
-          }
-          Ok(_) | Err(Error::WouldBlock) => {}
-          Err(e) => panic!("client handle_bytes failed on seed {seed}: {e:?}"),
-        }
-        while client.poll_event().is_some() {
-          moved = true;
-        }
-        for (sid, n) in to_release {
-          let _ = client.release_data(sid, n);
-          moved = true;
-        }
-      }
-      while let Some(t) = client.poll_transmit() {
-        let free = PIPE_CAP.saturating_sub(p_c2s.len());
-        if free == 0 {
-          break;
-        }
-        let take = t.bytes().len().min(free);
-        p_c2s.extend(&t.bytes()[..take]);
-        client.consume_transmit(take).expect("c consume");
-        moved = true;
-      }
-      while (client.active_local_streams() as usize) < MAX_CONC {
-        match client.send_request(&POST_REQ, false) {
-          Ok(sid) => {
-            c_left.push((sid, rng.range(1, 700)));
-            moved = true;
-          }
-          Err(Error::WouldBlock | Error::MaxConcurrentStreams) => break,
-          Err(e) => panic!("client send_request error: {e:?}"),
-        }
-      }
-      c_left.retain_mut(|(sid, rem)| {
-        while *rem > 0 {
-          match client.send_data(*sid, &payload_buf[..*rem], true) {
-            Ok(n) if n > 0 => {
-              *rem -= n;
-              moved = true;
-            }
-            _ => break,
-          }
-        }
-        *rem > 0
-      });
-
-      // Server turn: deliver -> drain/release -> flush -> refill.
-      if !p_c2s.is_empty() {
-        let avail = p_c2s.len();
-        for (i, slot) in scratch_in.iter_mut().take(avail).enumerate() {
-          *slot = p_c2s[i];
-        }
-        let mut to_release: Vec<(StreamId, u32)> = Vec::new();
-        match server.handle_bytes(&scratch_in[..avail], |item| match item {
-          InboundItem::HeadersComplete(hc) if !hc.is_trailers() => {
-            s_await_resp.push(hc.stream_id());
-          }
-          InboundItem::Data(d) if !d.payload().is_empty() => {
-            to_release.push((d.stream_id(), d.payload().len() as u32));
-          }
-          _ => {}
-        }) {
-          Ok(n) if n > 0 => {
-            p_c2s.drain(..n);
-            moved = true;
-          }
-          Ok(_) | Err(Error::WouldBlock) => {}
-          Err(e) => panic!("server handle_bytes failed on seed {seed}: {e:?}"),
-        }
-        while server.poll_event().is_some() {
-          moved = true;
-        }
-        for (sid, n) in to_release {
-          let _ = server.release_data(sid, n);
-          moved = true;
-        }
-      }
-      while let Some(t) = server.poll_transmit() {
-        let free = PIPE_CAP.saturating_sub(p_s2c.len());
-        if free == 0 {
-          break;
-        }
-        let take = t.bytes().len().min(free);
-        p_s2c.extend(&t.bytes()[..take]);
-        server.consume_transmit(take).expect("s consume");
-        moved = true;
-      }
-      s_await_resp.retain(
-        |&sid| match server.send_response(sid, &[(":status", "200")], false) {
-          Ok(()) => {
-            s_left.push((sid, rng.range(1, 700)));
-            moved = true;
-            false
-          }
-          Err(Error::WouldBlock) => true,
-          Err(e) => panic!("server send_response error: {e:?}"),
-        },
-      );
-      s_left.retain_mut(|(sid, rem)| {
-        while *rem > 0 {
-          match server.send_data(*sid, &payload_buf[..*rem], true) {
-            Ok(n) if n > 0 => {
-              *rem -= n;
-              moved = true;
-            }
-            _ => break,
-          }
-        }
-        *rem > 0
-      });
-
-      if moved {
-        quiet = 0;
-      } else {
-        quiet += 1;
-        assert!(
-          quiet < 4 || (p_c2s.is_empty() && p_s2c.is_empty()),
-          "bare duplex fill-last deadlocked on seed {seed} with pipes ({}, {})",
-          p_c2s.len(),
-          p_s2c.len()
-        );
-      }
-    }
-    assert!(
-      completed > 0,
-      "bare duplex fill-last completed 0 responses on seed {seed}"
-    );
-    assert!(!client.is_closed());
-    assert!(!server.is_closed());
-  }
 }
 
 #[test]
@@ -3233,10 +2267,9 @@ fn goaway_emits_retryable_stream_goaway_event_for_each_excluded_stream() {
 }
 
 #[test]
-fn encoder_table_size_is_independent_and_bare_reports_true_buffer_counts() {
+fn encoder_table_size_is_independent_of_the_header_table_size() {
   // `header_table_size(0)` does not disable outbound encoder indexing when
-  // encoder_table_size is set independently, and bare with_buffers reports the
-  // true required/available encoder buffer sizes.
+  // encoder_table_size is set independently.
   let limits = Limits::for_client()
     .with_header_table_size(0)
     .with_encoder_table_size(512)
@@ -3261,33 +2294,6 @@ fn encoder_table_size_is_independent_and_bare_reports_true_buffer_counts() {
   let mut cap = Captured::default();
   pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
   assert!(!client.core.hpack_encoder.dynamic_table().is_empty());
-
-  // Bare with_buffers with undersized encoder table reports exact (needed, have).
-  let mut rx = vec![0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-  let mut cont = [0u8; 512];
-  let mut hpack_rx = [0u8; 4096];
-  let mut tx = [0u8; 512];
-  let mut tx_hpack = [0u8; 512];
-  let mut dec_b = [0u8; 4096];
-  let mut dec_m = [EntryMeta::default(); 128];
-  let mut tiny_enc_b = [0u8; 64];
-  let mut enc_m = [EntryMeta::default(); 16];
-  let mut streams = [StreamSlot::EMPTY; 2];
-
-  let err = BareConnection::<Client>::with_buffers(
-    limits,
-    BareBuffers::new(
-      BareRxBuffers::new(&mut rx, &mut cont, &mut hpack_rx),
-      BareTxBuffers::new(&mut tx, &mut tx_hpack),
-      BareHpackBuffers::new(&mut dec_b, &mut dec_m, &mut tiny_enc_b, &mut enc_m),
-      &mut streams,
-    ),
-  )
-  .unwrap_err();
-  assert_eq!(
-    err,
-    Error::BufferTooSmall(BufferTooSmallDetail::new(512, 64))
-  );
 }
 
 #[test]
@@ -3622,7 +2628,7 @@ fn handle_eof_is_shutdown_complete_and_closed_stream_returns_error_closed() {
 
   // Truncated preface, truncated frame header, and mid-CONTINUATION EOF fail
   // with PROTOCOL_ERROR.
-  let mut srv_pre = HeapConnection::<Server>::new(Limits::for_server());
+  let mut srv_pre = Connection::<Server>::new(Limits::for_server());
   srv_pre.start().expect("start");
   srv_pre
     .handle_bytes(b"PRI * HTTP", |_| {})
@@ -3752,14 +2758,14 @@ fn server_that_reads_before_writing_sends_settings_first() {
   // client's first flight already needs a PING ACK, a RST_STREAM, or a
   // WINDOW_UPDATE before the server writes anything.
   for case in 0..3 {
-    let mut client = HeapConnection::<Client>::new(Limits::for_client());
+    let mut client = Connection::<Client>::new(Limits::for_client());
     client.start().expect("client start");
     let server_limits = if case == 1 {
       Limits::for_server().with_max_concurrent_streams(0)
     } else {
       Limits::for_server()
     };
-    let mut server = HeapConnection::<Server>::new(server_limits);
+    let mut server = Connection::<Server>::new(server_limits);
     server.start().expect("server start");
     let mut body_stream = None;
     let reply = match case {
@@ -3802,7 +2808,7 @@ fn server_that_reads_before_writing_sends_settings_first() {
 
   // A client that grants connection window between start() and its first
   // write still opens with the preface and its SETTINGS.
-  let mut client = HeapConnection::<Client>::new(Limits::for_client());
+  let mut client = Connection::<Client>::new(Limits::for_client());
   client.start().expect("client start");
   client.grant_connection_window(100_000).expect("grant");
   let wire = drain_tx(&mut client, usize::MAX);
@@ -3962,7 +2968,7 @@ fn header_lists_over_the_advisory_limit_do_not_use_up_the_error_budget() {
 
 /// A server whose stream 1 has one octet of receive window left (65,534 unread
 /// octets) and whose stream 3 is open, with all its output taken.
-fn server_with_one_octet_left() -> (HeapConnection<Server>, StreamId, StreamId) {
+fn server_with_one_octet_left() -> (Connection<Server>, StreamId, StreamId) {
   let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 16_384);
   let s1 = client.send_request(&POST_REQ, false).expect("s1");
   let s3 = client.send_request(&POST_REQ, false).expect("s3");
@@ -3988,7 +2994,7 @@ fn padded_empty_data(sid: StreamId) -> [u8; 10] {
 }
 
 /// Feeds a PING and an empty SETTINGS and checks both are consumed whole.
-fn feed_ping_and_settings(server: &mut HeapConnection<Server>) {
+fn feed_ping_and_settings(server: &mut Connection<Server>) {
   let mut ping = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
   let pn = encode_ping(b"STILLHER", false, &mut ping).expect("ping");
   assert_eq!(server.handle_bytes(&ping[..pn], |_| {}), Ok(pn));
@@ -4145,4 +3151,216 @@ fn idle_stream_prioritized_again_is_checked_against_the_present_limit() {
     Err(Error::MaxConcurrentStreams)
   );
   assert!(client.stream(s1).is_some() && client.stream(s3).is_some());
+}
+
+#[test]
+fn credit_released_while_64_window_updates_wait_goes_out_as_the_transport_drains() {
+  // Credit that no WINDOW_UPDATE can carry yet stays pending, on the connection
+  // as on the stream, and goes out by itself once the transport takes our
+  // output: credit over the threshold, and after `flush_window_updates` any.
+  for (threshold, flush) in [(1u32, false), (32_768, true)] {
+    let (mut client, mut server) = handshake_pair(
+      Limits::for_client(),
+      Limits::for_server().with_auto_window_update_threshold(threshold),
+      1024,
+    );
+    let sid = client.send_request(&POST_REQ, false).expect("post");
+    assert_eq!(client.send_data(sid, b"12345678", false).expect("data"), 8);
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+
+    for _ in 0..64 {
+      server.grant_connection_window(1).expect("grant");
+    }
+    let available = server.conn_recv_window_available();
+    assert_eq!(server.grant_connection_window(1024), Err(Error::WouldBlock));
+    assert_eq!(server.conn_recv_window_available(), available);
+
+    server.release_data(sid, 8).expect("release");
+    if flush {
+      server.flush_window_updates().expect("flush");
+    }
+    assert_eq!(server.core.tx.queued_window_updates(), 64);
+    assert_eq!(server.conn_recv_window_pending_update(), 8);
+    assert_eq!(server.conn_recv_window_available(), available);
+    let stream = server.stream(sid).expect("stream");
+    assert_eq!(stream.recv_window_pending_update(), 8);
+
+    let frames = frame_headers(&drain_tx(&mut server, usize::MAX));
+    let updates = |id: StreamId| {
+      frames
+        .iter()
+        .filter(|h| h.frame_type() == FrameType::WindowUpdate && h.stream_id() == id)
+        .count()
+    };
+    assert_eq!(updates(StreamId::ZERO), 65);
+    assert_eq!(updates(sid), 1);
+    assert_eq!(server.conn_recv_window_pending_update(), 0);
+    assert_eq!(server.conn_recv_window_available(), available + 8);
+    let stream = server.stream(sid).expect("stream");
+    assert_eq!(stream.recv_window_pending_update(), 0);
+  }
+}
+
+#[test]
+fn a_full_send_queue_refuses_our_stream_frames_and_takes_the_peers() {
+  // With as many stream frames queued as `max_outbound_frames` allows, DATA and
+  // HEADERS of ours are refused and leave no trace, while every frame of the
+  // peer is taken and answered.
+  let (mut client, mut server) = handshake_pair(
+    Limits::for_client().with_max_outbound_frames(2),
+    Limits::for_server(),
+    1024,
+  );
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut s_cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut s_cap).expect("c->s");
+  for _ in 0..2 {
+    assert_eq!(client.send_data(sid, b"queued", false).expect("data"), 6);
+  }
+  let conn_window = client.conn_send_window();
+  let stream_window = client.stream(sid).expect("stream").send_window();
+  assert_eq!(
+    client.send_data(sid, b"refused", false),
+    Err(Error::WouldBlock)
+  );
+  assert_eq!(client.send_request(&GET_REQ, true), Err(Error::WouldBlock));
+  assert_eq!(client.conn_send_window(), conn_window);
+  assert_eq!(
+    client.stream(sid).expect("stream").send_window(),
+    stream_window
+  );
+  assert_eq!(client.active_local_streams(), 1);
+
+  let mut flight = Vec::new();
+  let mut buf = [0u8; 64];
+  let n = encode_window_update(StreamId::ZERO, 1024, &mut buf).expect("wu");
+  flight.extend_from_slice(&buf[..n]);
+  let n = encode_ping(b"INBOUNDP", false, &mut buf).expect("ping");
+  flight.extend_from_slice(&buf[..n]);
+  let n = encode_headers(sid, &[0x88], false, true, None, &mut buf).expect("200");
+  flight.extend_from_slice(&buf[..n]);
+  let mut c_cap = Captured::default();
+  assert_eq!(
+    client.handle_bytes(&flight, |item| c_cap.push_item(item)),
+    Ok(flight.len())
+  );
+  assert_eq!(client.conn_send_window(), conn_window + 1024);
+  assert_eq!(c_cap.headers.len(), 1);
+  assert_eq!(c_cap.headers[0].meta.status_code(), Some(200));
+
+  let frames = frame_headers(&drain_tx(&mut client, usize::MAX));
+  assert!(has_ack(&frames, FrameType::Ping));
+  assert_eq!(
+    frames
+      .iter()
+      .filter(|h| h.frame_type() == FrameType::Data)
+      .count(),
+    2
+  );
+  // The refused request took no stream identifier.
+  assert_eq!(
+    client.send_request(&GET_REQ, true),
+    Ok(StreamId::new(3).expect("3"))
+  );
+}
+
+#[test]
+fn idle_priorities_and_open_streams_share_the_acknowledged_limit() {
+  // RFC 9218 §7.1: under the default limit of 128 one open request leaves room
+  // for 127 prioritized idle streams, and the next one is a PROTOCOL_ERROR.
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  client.send_request(&POST_REQ, false).expect("open");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  let mut pu = [0u8; FRAME_HEADER_LEN + 7];
+  for i in 1..128u32 {
+    let id = StreamId::new(1 + i * 2).expect("odd");
+    let n = encode_priority_update(id, b"u=1", &mut pu).expect("pu");
+    server.handle_bytes(&pu[..n], |_| {}).expect("within 128");
+  }
+  let over = StreamId::new(257).expect("257");
+  let n = encode_priority_update(over, b"u=1", &mut pu).expect("pu");
+  assert_eq!(
+    server.handle_bytes(&pu[..n], |_| {}),
+    Err(Error::Protocol(H2Error::ProtocolError))
+  );
+}
+
+#[test]
+fn data_past_the_declared_length_resets_its_stream_alone() {
+  // RFC 9113 §8.1.1: the body is malformed, so the stream ends and the
+  // connection goes on. `Event::StreamError` alone reports it.
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  let sid = client
+    .send_request(
+      &[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "length.example"),
+        (":path", "/"),
+        ("content-length", "1"),
+      ],
+      false,
+    )
+    .expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 1024, 1024, &mut cap).expect("c->s");
+  while server.poll_event().is_some() {}
+
+  let mut frame = [0u8; FRAME_HEADER_LEN + 5];
+  let n = encode_data(sid, b"12345", true, &mut frame).expect("data");
+  assert_eq!(
+    server.handle_bytes(&frame[..n], |item| cap.push_item(item)),
+    Ok(n)
+  );
+  assert!(cap.data.is_empty());
+  assert!(cap.rejected.is_empty());
+  assert!(!server.is_closed());
+  assert!(matches!(
+    server.poll_event(),
+    Some(Event::StreamError(e)) if e.stream_id() == sid && e.error_code() == H2Error::ProtocolError
+  ));
+  let wire = drain_tx(&mut server, usize::MAX);
+  let (_, raw) = crate::frame::decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("frame");
+  assert!(matches!(
+    raw,
+    RawFrame::RstStream(r) if r.stream_id() == sid && r.error_code() == H2Error::ProtocolError
+  ));
+}
+
+#[test]
+fn a_connection_error_is_reported_after_every_event_before_it() {
+  let (_client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  while server.poll_event().is_some() {}
+  let mut wu = [0u8; FRAME_HEADER_LEN + 4];
+  let n = encode_window_update(StreamId::ZERO, 1, &mut wu).expect("wu");
+  for _ in 0..3 {
+    assert_eq!(server.handle_bytes(&wu[..n], |_| {}), Ok(n));
+  }
+  // The header of a DATA frame of 16,385 octets, one over our limit.
+  let too_long = [0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+  assert_eq!(
+    server.handle_bytes(&too_long, |_| {}),
+    Err(Error::Protocol(H2Error::FrameSizeError))
+  );
+  for _ in 0..3 {
+    assert!(matches!(server.poll_event(), Some(Event::WindowUpdate(_))));
+  }
+  assert!(matches!(
+    server.poll_event(),
+    Some(Event::ConnError(e)) if e.error_code() == H2Error::FrameSizeError
+  ));
+  assert!(server.poll_event().is_none());
+}
+
+#[test]
+fn no_request_opens_after_the_peers_goaway() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 1024);
+  server.go_away(H2Error::NoError, &[]).expect("goaway");
+  let mut cap = Captured::default();
+  pump(&mut server, &mut client, 1024, 1024, &mut cap).expect("s->c");
+  assert_eq!(client.send_request(&GET_REQ, true), Err(Error::GoingAway));
+  assert!(client.poll_transmit().is_none());
+  assert!(!client.is_closed());
 }

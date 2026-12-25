@@ -4,8 +4,10 @@
 
 use super::{
   Field, LineEnd, malformed,
-  scan::{BARE_CR_OR_LF, FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
-  stateless::{HeaderSlots, ParseOptions, parse_request_head_strict, parse_response_head_strict},
+  scan::{BARE_CR_OR_LF, FieldSpan, HeadLimits, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS},
+  stateless::{
+    HeaderSlots, HeaderSpan, ParseOptions, parse_request_head_strict, parse_response_head_strict,
+  },
   view::HeadView,
 };
 use crate::{
@@ -344,6 +346,34 @@ pub(super) fn assert_key_fields_eq(block: &[u8], got: &KeyFields, expected: &Key
   assert_eq!(got.expect.has_other(), expected.expect.has_other());
 }
 
+/// What a view answers by the places of its fields, if it has them, against a walk over
+/// the same head: every field, and all lines of its name.
+pub(super) fn assert_table_agrees(view: &HeadView<'_>) {
+  if view.places() == 0 {
+    return;
+  }
+  assert_eq!(view.places(), view.field_count());
+  let mut walked = *view;
+  walked.set_spans(&[]);
+  let place =
+    |(name, value): (&str, &[u8])| (name.as_ptr(), name.len(), value.as_ptr(), value.len());
+  assert!(view.headers().map(place).eq(walked.headers().map(place)));
+  for (name, _) in walked.headers() {
+    assert!(view.header_all(name).eq(walked.header_all(name)), "{name}");
+  }
+}
+
+/// Room for the places of all fields, with places in it that no field has.
+const NO_PLACES: [HeaderSpan; MAX_HEADERS] = [HeaderSpan::from_bounded(1, 0, 1, 0); MAX_HEADERS];
+
+/// The places that a scanner has written beside its view.
+fn assert_places_agree(view: &HeadView<'_>, spans: &[HeaderSpan]) {
+  let mut placed = *view;
+  placed.set_spans(spans.get(..view.field_count()).unwrap_or_default());
+  assert_eq!(placed.places(), view.field_count());
+  assert_table_agrees(&placed);
+}
+
 pub(super) fn assert_views_eq(block: &[u8], got: &HeadView<'_>, expected: &HeadView<'_>) {
   assert_eq!(got.start_line_bytes(), expected.start_line_bytes());
   assert_eq!(got.field_count(), expected.field_count());
@@ -371,10 +401,9 @@ const fn rebase_oracle_err(err: H1Error, skip: usize) -> H1Error {
   }
 }
 
-/// Compares the new head scanners (`find_head_end`, `scan_head`,
-/// `scan_head_from_buffer`, and the exact paths of `parse_request_head_into` and
-/// `parse_response_head_into`) against the frozen `ea08a85` scalar oracle for
-/// verdict, error kind, byte offset, fields, and head end.
+/// Compares `find_head_end`, the exact scanner `scan_head`, and the exact paths of
+/// `parse_request_head_into` and `parse_response_head_into` against the frozen
+/// `ea08a85` scalar oracle for verdict, error kind, byte offset, fields, and head end.
 pub(crate) fn assert_scanner_matches_oracle(
   input: &[u8],
   splits: &[usize],
@@ -382,19 +411,7 @@ pub(crate) fn assert_scanner_matches_oracle(
   max_headers: usize,
   leading_empty_lines: usize,
 ) {
-  // 1) Direct complete-block `scan_head` parity (including trailing-bytes,
-  // missing-empty-line, bare CR/LF, and cap errors).
-  let direct_oracle = scan_head(input);
-  let direct_new = super::scan::scan_head(input);
-  match (&direct_new, &direct_oracle) {
-    (Ok(got_view), Ok(exp_view)) => assert_views_eq(input, got_view, exp_view),
-    (Err(got_err), Err(exp_err)) => assert_eq!(got_err, exp_err),
-    _ => {
-      panic!("direct scan_head mismatch on {input:?}: new={direct_new:?}, oracle={direct_oracle:?}")
-    }
-  }
-
-  // 2) Two-step `find_head_end` + `scan_head` AND fused `scan_head_from_buffer`.
+  // 1) `find_head_end`, and `scan_head` over the whole input and over the measured head.
   let oracle_end = find_head_end(input, 0);
   let new_end = super::scan::find_head_end(input, 0);
   assert_eq!(
@@ -422,43 +439,47 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  let fused_new = super::scan::scan_head_from_buffer(input);
+  let (mut key, mut places) = (KeyFields::default(), NO_PLACES);
+  let scanned = super::scan::scan_head(input, HeadLimits::CONNECTION, &mut places, &mut key);
   match oracle_end {
     Ok(None) => {
       assert!(
-        matches!(fused_new, Ok(None)),
-        "expected fused Ok(None), got {fused_new:?}"
+        matches!(scanned, Ok(None)),
+        "expected Ok(None) on {input:?}, got {scanned:?}"
       );
     }
     Err(ref exp_err) => {
       assert_eq!(
-        fused_new.as_ref().err(),
+        scanned.as_ref().err(),
         Some(exp_err),
-        "fused error mismatch on {input:?}"
+        "error mismatch on {input:?}"
       );
     }
     Ok(Some(end)) => {
       let block = input.get(..end).unwrap_or_default();
       let o_scan = scan_head(block);
-      let n_scan = super::scan::scan_head(block);
-      match (&n_scan, &o_scan, &fused_new) {
-        (Ok(n_view), Ok(o_view), Ok(Some((f_end, f_view)))) => {
-          assert_eq!(*f_end, end);
+      let n_scan = super::scan::by_value::scan_head(block);
+      match (&n_scan, &o_scan, &scanned) {
+        (Ok(n_view), Ok(o_view), Ok(Some(head))) => {
+          assert_eq!(head.end(), end);
+          let start_line_end = head.start_line_end() as u32;
+          let view = HeadView::new(block, start_line_end, head.field_count(), key, None);
           assert_views_eq(block, n_view, o_view);
-          assert_views_eq(block, f_view, o_view);
+          assert_views_eq(block, &view, o_view);
+          assert_places_agree(&view, &places);
         }
         (Err(n_err), Err(o_err), Err(f_err)) => {
           assert_eq!(n_err, o_err);
           assert_eq!(f_err, o_err);
         }
         _ => panic!(
-          "two-step / fused scan mismatch at end={end}: two_step={n_scan:?}, fused={fused_new:?}, oracle={o_scan:?}"
+          "scan mismatch at end={end}: block={n_scan:?}, input={scanned:?}, oracle={o_scan:?}"
         ),
       }
     }
   }
 
-  // 3) Stateless strict request and response scanner parity under configured
+  // 2) Stateless strict request and response scanner parity under configured
   // caps (clamped to `u16::MAX` and `MAX_HEADERS` slot capacity, matching
   // `ParseOptions::with_max_head_bytes` and `HeaderSlots<MAX_HEADERS>`).
   let opts = ParseOptions::strict()
@@ -539,7 +560,7 @@ pub(crate) fn assert_scanner_matches_oracle(
     }
   }
 
-  // 4) The index-first reader against the exact paths and against this oracle, on
+  // 3) The index-first reader against the exact paths and against this oracle, on
   // every tier.
   #[cfg(feature = "memspan")]
   super::index_oracle::assert_index_agrees(input, opts);

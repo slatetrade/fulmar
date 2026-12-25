@@ -28,7 +28,7 @@
 //! resolved in the crate root's scope, and every target below is `pub(crate)`,
 //! which `rustdoc::private_intra_doc_links` refuses under `-D warnings`.
 
-use crate::{BodyFraming, Error, H1Error, HeadView, RequestLine, StatusLine, Target};
+use crate::{BodyFraming, Error, H1Error, HeadView, HeaderSlots, RequestLine, StatusLine, Target};
 
 /// Forwards to `crate::head::find_head_end` — the incremental head-terminator
 /// scan.
@@ -143,16 +143,21 @@ pub fn encode_status_head_slice(
 /// Smoke only, never link-checked: see the module doc.
 #[inline]
 pub fn scan_head(head: &[u8]) -> Result<HeadView<'_>, H1Error> {
-  crate::head::scan::scan_head(head)
+  crate::head::scan::by_value::scan_head(head)
 }
 
 /// Forwards to `head::received::Received` — a request head as a connection reads one
-/// that arrives whole, up to its framing. With `memspan` that is the index and, for
-/// what it leaves, the scanner.
+/// that arrives whole, up to its framing, with or without room for the places of its
+/// fields. With `memspan` that is the index and, for what it leaves, the scanner.
 #[inline]
-pub fn receive_request_head(input: &[u8]) -> Result<Option<(HeadView<'_>, BodyFraming)>, H1Error> {
+pub fn receive_request_head<'a>(
+  input: &'a [u8],
+  slots: Option<&'a mut HeaderSlots<8>>,
+) -> Result<Option<(HeadView<'a>, BodyFraming)>, H1Error> {
+  let none = crate::head::received::FieldTable::none();
+  let mut table = slots.map_or(none, HeaderSlots::lend);
   let mut head = crate::head::Received::<RequestLine<'_>>::empty();
-  if !head.read(input)? {
+  if !head.read(input, &mut table)? {
     return Ok(None);
   }
   let (framing, _) = head.validate()?;

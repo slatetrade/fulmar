@@ -1,5 +1,5 @@
 //! The lazy view of one scanned head: field access by re-walking the validated
-//! block, never by materializing a field table.
+//! block, or by the places of its fields if a driver has lent room for them.
 //!
 //! A head is read far more often than it is scanned, but almost none of it is
 //! read twice: a WebSocket handshake looks at a handful of fields and forwards
@@ -8,7 +8,9 @@
 //! finds a field by walking the block again. Walking costs a pass over at most
 //! `MAX_HEAD_BYTES` of borrowed memory; storing a table would cost every
 //! connection a fixed array of name/value slices whether or not it ever reads
-//! one, which is the 2 KB-per-connection shape this core exists to avoid.
+//! one, which is the 2 KB-per-connection shape this core exists to avoid. A driver
+//! that reads many fields has one small table for all its connections, and lends it to
+//! `Connection::handle_into`.
 //!
 //! A view a connection hands out as an exchange's head also carries the
 //! exchange that read it. No field question reads it: it is the half of a
@@ -21,9 +23,10 @@
 //! scanning the copy, so the wire is still read once.
 
 use super::{
-  name_text,
+  ascii_text,
   request_line::{RequestLine, parse_request_line_body},
   scan::{FieldSpan, KeyFields},
+  stateless::{HeaderSpan, MatchingSlotHeaders, matching_span_values},
   swar::{find_byte, trim_ows_fast},
 };
 use crate::event::ExchangeId;
@@ -39,6 +42,7 @@ const _: () = assert!(
   core::mem::size_of::<HeadView<'static>>()
     == core::mem::size_of::<Option<ExchangeId>>()
       + core::mem::size_of::<&[u8]>()
+      + core::mem::size_of::<&[HeaderSpan]>()
       + core::mem::size_of::<KeyFields>()
       + core::mem::size_of::<u32>()
       + core::mem::size_of::<usize>()
@@ -49,10 +53,11 @@ const _: () = assert!(
 ///
 /// Field access is lazy: [`headers`](Self::headers) and
 /// [`header`](Self::header) re-walk the block, which the scan already proved
-/// well-formed, so a field the caller never asks for costs nothing. Names
-/// surface as `&str` because a validated field name is a `token` (RFC 9110
-/// §5.6.2) and therefore ASCII; values stay `&[u8]`, because `obs-text` (§5.5)
-/// is legal field content and need not be UTF-8.
+/// well-formed, so a field the caller never asks for costs nothing. After
+/// [`Connection::handle_into`](crate::Connection::handle_into) they look into the
+/// driver's slots instead. Names surface as `&str` because a validated field name is a
+/// `token` (RFC 9110 §5.6.2) and therefore ASCII; values stay `&[u8]`, because
+/// `obs-text` (§5.5) is legal field content and need not be UTF-8.
 ///
 /// A view that a connection hands out as an exchange's head also records which
 /// exchange read it. There is no public accessor for that: it is what lets
@@ -89,6 +94,9 @@ pub struct HeadView<'a> {
   /// The complete head block: start line, field lines, and the empty line that
   /// ends them, both CRLFs of the terminator included.
   head: &'a [u8],
+  /// Where each field is, if the driver has lent room for that and it was enough.
+  /// Otherwise empty: then a walk over the fields goes over the head.
+  spans: &'a [HeaderSpan],
   /// What the scan recorded about the fields the core reads back.
   key: KeyFields,
   /// Offset just past the start line's CRLF — where the field lines begin.
@@ -114,11 +122,12 @@ impl<'a> HeadView<'a> {
     exchange: Option<ExchangeId>,
   ) -> Self {
     Self {
+      exchange,
       head,
+      spans: &[],
+      key,
       start_line_end,
       field_count,
-      key,
-      exchange,
     }
   }
 
@@ -128,13 +137,11 @@ impl<'a> HeadView<'a> {
   }
 
   /// The record, for the reader that fills it.
-  #[cfg(feature = "memspan")]
   pub(super) const fn key_fields_mut(&mut self) -> &mut KeyFields {
     &mut self.key
   }
 
   /// Makes this the view of `head`, whose key fields it has already.
-  #[cfg(feature = "memspan")]
   pub(super) const fn set_block(
     &mut self,
     head: &'a [u8],
@@ -146,6 +153,17 @@ impl<'a> HeadView<'a> {
     self.field_count = field_count;
   }
 
+  /// Gives this view the places of all its fields, or none.
+  pub(super) const fn set_spans(&mut self, spans: &'a [HeaderSpan]) {
+    self.spans = spans;
+  }
+
+  /// How many places it has.
+  #[cfg(any(test, fuzzing))]
+  pub(crate) const fn places(&self) -> usize {
+    self.spans.len()
+  }
+
   /// The field lines in arrival order, as `(name, value)` with the value's OWS
   /// trimmed off (RFC 9110 §5.5).
   ///
@@ -153,11 +171,20 @@ impl<'a> HeadView<'a> {
   /// 9110 §5.2 gives combining them a meaning only for list-typed fields, and
   /// that is the consumer's rule to apply, not the view's.
   pub fn headers(&self) -> FieldsIter<'a> {
-    FieldsIter::new(self.head, self.field_lines_at())
+    FieldsIter {
+      head: self.head,
+      spans: self.spans,
+      at: if self.spans.is_empty() {
+        self.field_lines_at()
+      } else {
+        0
+      },
+    }
   }
 
   /// The first value for `name`, compared ASCII case-insensitively (RFC 9110
-  /// §5.1). Walks the block, so it is O(head length) per lookup.
+  /// §5.1). Walks the block, so it is O(head length) per lookup, or O(number of
+  /// fields) after [`Connection::handle_into`](crate::Connection::handle_into).
   pub fn header(&self, name: &str) -> Option<&'a [u8]> {
     self.header_all(name).next()
   }
@@ -173,10 +200,14 @@ impl<'a> HeadView<'a> {
     &self,
     name: &'n str,
   ) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a, 'n> {
-    MatchingHeaders {
-      head: self.head,
-      at: self.field_lines_at(),
-      needle: name.as_bytes(),
+    if self.spans.is_empty() {
+      MatchingHeaders::Lines {
+        head: self.head,
+        at: self.field_lines_at(),
+        needle: name.as_bytes(),
+      }
+    } else {
+      MatchingHeaders::Places(matching_span_values(self.head, self.spans, name))
     }
   }
 
@@ -294,6 +325,7 @@ impl core::fmt::Debug for HeadView<'_> {
     // here until it is printed or this impl says why it is not.
     let Self {
       head,
+      spans: _,
       start_line_end: _,
       field_count,
       key: _,
@@ -310,23 +342,19 @@ impl core::fmt::Debug for HeadView<'_> {
 /// Iterator over a head's field lines, yielding `(name, value)` in arrival
 /// order.
 ///
-/// Produced by [`HeadView::headers`]. It re-walks the block instead of reading
-/// a table, and the block was validated by the scan, so a line it cannot split
-/// ends the iteration rather than being reported: there is no such line in a
-/// head the scanner accepted.
+/// Produced by [`HeadView::headers`]. It walks over the block, or over the places of
+/// its fields if the view has them. The block was validated by the scan, so a line it
+/// cannot split ends the iteration rather than being reported: there is no such line in
+/// a head the scanner accepted.
 #[derive(Clone)]
 pub struct FieldsIter<'a> {
   /// The head block being walked.
   head: &'a [u8],
-  /// Offset of the next field line within that block.
+  /// The places of its fields, if the view has them. They stay as they are, so that a
+  /// loop over the lines has no more to keep in registers than without them.
+  spans: &'a [HeaderSpan],
+  /// The next field: which of `spans` it is, or without them where its line begins.
   at: usize,
-}
-
-impl<'a> FieldsIter<'a> {
-  /// Starts a walk at the head's first field line.
-  fn new(head: &'a [u8], at: usize) -> Self {
-    Self { head, at }
-  }
 }
 
 impl core::fmt::Debug for FieldsIter<'_> {
@@ -356,20 +384,26 @@ fn split_validated_field_line(rest: &[u8]) -> Option<(&[u8], &[u8], usize)> {
   if !matches!(terminator, [b'\r', b'\n', ..]) {
     return None;
   }
-  let end = colon.saturating_add(1).saturating_add(cr).saturating_add(2);
+  // The colon and CRLF. All of it lies in `rest`.
+  let end = colon.wrapping_add(cr).wrapping_add(3);
   Some((name_bytes, raw_value, end))
 }
 
 /// Iterator over matching header values for [`HeadView::header_all`], skipping
 /// UTF-8 checks and OWS trimming on non-matching field lines.
 #[derive(Clone)]
-struct MatchingHeaders<'a, 'n> {
-  /// The validated head block being walked.
-  head: &'a [u8],
-  /// Offset of the next field line within `head`.
-  at: usize,
-  /// Target field name bytes compared ASCII case-insensitively.
-  needle: &'n [u8],
+enum MatchingHeaders<'a, 'n> {
+  /// By the places of the fields, for a view that has them.
+  Places(MatchingSlotHeaders<'a, 'a, 'n>),
+  /// By the lines.
+  Lines {
+    /// The validated head block being walked.
+    head: &'a [u8],
+    /// Offset of the next field line within `head`.
+    at: usize,
+    /// Target field name bytes compared ASCII case-insensitively.
+    needle: &'n [u8],
+  },
 }
 
 impl<'a> Iterator for MatchingHeaders<'a, '_> {
@@ -377,11 +411,15 @@ impl<'a> Iterator for MatchingHeaders<'a, '_> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
+    let (head, at, needle) = match self {
+      Self::Places(places) => return places.next(),
+      Self::Lines { head, at, needle } => (*head, at, *needle),
+    };
     loop {
-      let rest = self.head.get(self.at..)?;
+      let rest = head.get(*at..)?;
       let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-      self.at = self.at.saturating_add(end);
-      if name_bytes.len() == self.needle.len() && name_bytes.eq_ignore_ascii_case(self.needle) {
+      *at = at.wrapping_add(end);
+      if name_bytes.len() == needle.len() && name_bytes.eq_ignore_ascii_case(needle) {
         return Some(trim_ows_fast(raw_value));
       }
     }
@@ -393,10 +431,16 @@ impl<'a> Iterator for FieldsIter<'a> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
+    if !self.spans.is_empty() {
+      let span = self.spans.get(self.at)?;
+      self.at = self.at.wrapping_add(1);
+      let name = ascii_text(span.name_in(self.head)?)?;
+      return Some((name, span.value_in(self.head)?));
+    }
     let rest = self.head.get(self.at..)?;
     let (name_bytes, raw_value, end) = split_validated_field_line(rest)?;
-    let name = name_text(name_bytes)?;
-    self.at = self.at.saturating_add(end);
+    let name = ascii_text(name_bytes)?;
+    self.at = self.at.wrapping_add(end);
     Some((name, trim_ows_fast(raw_value)))
   }
 }
@@ -482,6 +526,8 @@ cfg_heap! {
       // here until the copy carries it or says why it need not.
       let HeadView {
         head,
+        // The table is the driver's. A walk over the copy goes over its block.
+        spans: _,
         start_line_end,
         field_count,
         key,
@@ -529,7 +575,7 @@ cfg_heap! {
 #[cfg(test)]
 mod tests {
   use crate::head::{
-    request_line::parse_request_line, scan::scan_head, status_line::parse_status_line,
+    request_line::parse_request_line, scan::by_value::scan_head, status_line::parse_status_line,
   };
 
   const HEAD: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Raw: caf\xC3\xA9\r\n\r\n";
@@ -662,14 +708,14 @@ mod heap_tests {
     grammar::Expectations,
     head::{
       request_line::RequestLine,
-      scan::{FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, scan_head},
+      scan::{FieldSpan, KeyFields, MAX_HEAD_BYTES, MAX_HEADERS, by_value::scan_head},
     },
   };
 
   const HEAD: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Raw: caf\xC3\xA9\r\n\r\n";
 
   // RFC 9112 §2.1 with §5: the field lines are read back in arrival order out
-  // of the block itself — the view stores no table to read them from.
+  // of the block itself — this view has no places to read them from.
   #[test]
   fn lazy_view_iterates_in_order_without_table() {
     let v = scan_head(HEAD).unwrap();

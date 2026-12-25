@@ -168,7 +168,7 @@ mod tests {
   use crate::{
     head::{
       request_line::{ACCEPTED_ABSOLUTE_URIS, parse_target},
-      scan::{find_head_end, scan_head},
+      scan::{by_value::scan_head, find_head_end},
     },
     validate::validate_request,
   };

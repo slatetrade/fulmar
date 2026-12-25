@@ -1,5 +1,5 @@
 //! Minimal cleartext HTTP/2 (h2c prior knowledge) server driving
-//! `h2_proto::HeapConnection<Server>` for live `summerwind/h2spec --strict`
+//! `h2_proto::Connection<Server>` for live `summerwind/h2spec --strict`
 //! RFC 7540 / RFC 9113 conformance verification.
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ use std::{
   time::Duration,
 };
 
-use h2_proto::{Error, Event, HeapConnection, InboundItem, Limits, Server, StreamId};
+use h2_proto::{Connection, Error, Event, InboundItem, Limits, Server, StreamId};
 
 const RESPONSE_BODY: &[u8] = b"hello\n";
 const GRACEFUL_DRAIN_CAP: usize = 64 * 1024;
@@ -24,7 +24,7 @@ struct PendingBody {
 /// Flushes all currently queued frames to `stream`. Returns `Some(true)` if at
 /// least one byte was written, `Some(false)` if nothing was queued, or `None`
 /// on socket write error.
-fn flush_tx(conn: &mut HeapConnection<Server>, stream: &mut TcpStream) -> Option<bool> {
+fn flush_tx(conn: &mut Connection<Server>, stream: &mut TcpStream) -> Option<bool> {
   let mut wrote_any = false;
   while let Some(tx) = conn.poll_transmit() {
     let mut written = 0usize;
@@ -68,7 +68,7 @@ fn graceful_close(stream: &mut TcpStream) {
 /// stream hit `Error::WouldBlock` (transmit queue full) and should be retried
 /// after `flush_tx` frees outbound queue slots.
 fn pump_pending_bodies(
-  conn: &mut HeapConnection<Server>,
+  conn: &mut Connection<Server>,
   pending: &mut HashMap<StreamId, PendingBody>,
 ) -> bool {
   let mut hit_would_block = false;
@@ -102,7 +102,7 @@ fn handle_client(mut stream: TcpStream) {
   let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
   let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-  let mut conn = HeapConnection::<Server>::new(Limits::for_server());
+  let mut conn = Connection::<Server>::new(Limits::for_server());
   if conn.start().is_err() || flush_tx(&mut conn, &mut stream).is_none() {
     return;
   }

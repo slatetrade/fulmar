@@ -16,6 +16,12 @@ const REQUEST: &[u8] = b"GET /v1/health HTTP/1.1\r\nHost: api.example.com\r\n\
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
   Content-Length: 2\r\nConnection: keep-alive\r\n\r\n";
 
+const WITH_BODY: &[u8] = b"POST /v1/items HTTP/1.1\r\nHost: api.example.com\r\n\
+  Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+
+/// Too short for the index, so that the exact path reads it.
+const SHORT: &[u8] = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n";
+
 type Slots = HeaderSlots<64>;
 
 #[inline(never)]
@@ -44,8 +50,8 @@ fn stateless_response(input: &[u8], slots: &mut Slots) -> usize {
 
 /// What a driver takes from the first item of a head.
 macro_rules! read_head {
-  ($connection:expr, $input:expr, $line:pat => $sum:expr) => {{
-    let mut items = $connection.handle($input);
+  ($items:expr, $line:pat => $sum:expr) => {{
+    let mut items = $items;
     match items.next() {
       Ok(Some(Item::Head {
         view, line: $line, ..
@@ -59,12 +65,36 @@ macro_rules! read_head {
 
 #[inline(never)]
 fn connection_request(input: &[u8], connection: &mut Connection<Server, General>) -> usize {
-  read_head!(connection, input, StartLine::Request(line) => line.method.len())
+  read_head!(connection.handle(input), StartLine::Request(line) => line.method.len())
+}
+
+#[inline(never)]
+fn connection_request_into(
+  input: &[u8],
+  slots: &mut Slots,
+  connection: &mut Connection<Server, General>,
+) -> usize {
+  let items = connection.handle_into(input, slots);
+  read_head!(items, StartLine::Request(line) => line.method.len())
 }
 
 #[inline(never)]
 fn connection_response(input: &[u8], connection: &mut Connection<Client, General>) -> usize {
-  read_head!(connection, input, StartLine::Status(line) => usize::from(line.code))
+  read_head!(connection.handle(input), StartLine::Status(line) => usize::from(line.code))
+}
+
+/// Every item of a request: its head, its body, and that it is complete.
+#[inline(never)]
+fn connection_items(input: &[u8], connection: &mut Connection<Server, General>) -> usize {
+  let mut items = connection.handle(input);
+  let mut read = 0;
+  while let Ok(Some(item)) = items.next() {
+    read += match item {
+      Item::BodyChunk { data, .. } => data.len(),
+      _ => 1,
+    };
+  }
+  read
 }
 
 /// Writes 16 bytes in two halves and copies them whole. The script has to find that.
@@ -90,16 +120,25 @@ fn waiting_client() -> Connection<Client, General> {
 }
 
 fn main() {
-  let case = std::env::args().nth(1).unwrap_or_default();
+  let mut arguments = std::env::args().skip(1);
+  let case = arguments.next().unwrap_or_default();
+  let request = match arguments.next().as_deref() {
+    Some("short") => SHORT,
+    _ => REQUEST,
+  };
   let mut slots = Box::new(Slots::new());
   for n in 0..8 {
-    let request = black_box(REQUEST);
+    let request = black_box(request);
     let response = black_box(RESPONSE);
     let read = match case.as_str() {
       "stateless_request" => stateless_request(request, &mut slots),
       "stateless_response" => stateless_response(response, &mut slots),
       "connection_request" => connection_request(request, &mut Connection::new()),
+      "connection_request_into" => {
+        connection_request_into(request, &mut slots, &mut Connection::new())
+      }
       "connection_response" => connection_response(response, &mut waiting_client()),
+      "connection_items" => connection_items(black_box(WITH_BODY), &mut Connection::new()),
       "canary" => canary(&mut [0; 2], black_box(&mut [0; 2]), n),
       _ => panic!("no such case: {case:?}"),
     };

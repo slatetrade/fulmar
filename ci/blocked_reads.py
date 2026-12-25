@@ -31,14 +31,22 @@ import re
 import subprocess
 import sys
 
-# The most that each case may have. Lower a limit when the count has come down.
+# The most that each case may have. Lower a limit when the count has come down. `short` is a
+# head below 64 bytes, which the exact path reads.
 LIMITS = {
     "stateless_request": 0,
+    # The request line, which its codec gives back through memory.
+    "stateless_request short": 3,
     "stateless_response": 0,
     # Four answers of the validation, each a byte, that are tested as one number. Only
     # branches depend on them.
     "connection_request": 1,
+    "connection_request short": 1,
+    "connection_request_into": 1,
+    "connection_request_into short": 1,
     "connection_response": 0,
+    # That one, and the state of the body's decoder, which the head's end has just written.
+    "connection_items": 4,
 }
 
 # A store further back than this many instructions is taken to be in the cache.
@@ -258,10 +266,11 @@ def one_call(program, case, files):
     program = os.path.realpath(program)
     if program not in files:
         files[program] = disassembly(program)
-    entry = files[program][1].get(f"blocked_reads::{case}")
+    function = f"blocked_reads::{case.split()[0]}"
+    entry = files[program][1].get(function)
     if entry is None:
-        sys.exit(f"blocked_reads: {program} has no function blocked_reads::{case}")
-    process = Process([program, case])
+        sys.exit(f"blocked_reads: {program} has no function {function}")
+    process = Process([program, *case.split()])
     entry += process.bases()[program]
     for _ in range(WARM_UP):
         process.run_to(entry)

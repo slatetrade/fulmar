@@ -35,7 +35,7 @@ use crate::{
   },
   error::{Error, H1Error, Refusal, SuggestedStatus},
   event::{Item, NO_BODY_BEING_RECEIVED, SWITCHED, StartLine},
-  head::{Target, scan::MAX_LEADING_EMPTY_LINES},
+  head::{HeaderSlots, Target, scan::MAX_LEADING_EMPTY_LINES},
 };
 
 /// A request with no framing fields at all: RFC 9112 §6.3 item 7 gives it no
@@ -2586,6 +2586,73 @@ fn head_scan_resumes_across_split_feeds() {
   let mut it2 = c.handle(b"GET /b HTTP");
   assert!(it2.next().unwrap().is_none());
   assert_eq!(it2.consumed(), 0);
+}
+
+// The heads of one offer share the slots that the driver lends. A head whose fields find
+// no room is walked over, and the room stays for the next one.
+#[test]
+fn the_heads_of_one_offer_share_its_slots() {
+  const OFFER: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\nLink: </b>\r\nX-Hint: 1\r\n\r\n\
+    HTTP/1.1 200 OK\r\nDate:  today \r\nContent-Length: 0\r\n\r\n";
+
+  /// How many places each head has got, and that its fields are right in any case.
+  fn places<const N: usize>() -> [usize; 2] {
+    let mut c = Connection::<Client, General>::new();
+    open_bodiless_request(&mut c, "GET");
+    // What an earlier head has left behind does not matter.
+    let mut slots = HeaderSlots::<N>::new();
+    let earlier = b"HTTP/1.1 200 OK\r\nA: 1\r\n\r\n";
+    let _ = crate::parse_response_head_into(earlier, &mut slots, crate::ParseOptions::strict());
+    let mut items = c.handle_into(OFFER, &mut slots);
+    let mut head = |fields: &[(&str, &[u8])]| {
+      let Ok(Some(Item::Head { view, .. })) = items.next() else {
+        panic!("a head is next");
+      };
+      assert!(view.headers().eq(fields.iter().copied()));
+      for &(name, _) in fields {
+        let lines = fields.iter().filter(|(other, _)| *other == name);
+        assert!(view.header_all(name).eq(lines.map(|&(_, value)| value)));
+        assert_eq!(view.header(name), view.header_all(name).next());
+      }
+      assert_eq!(view.header("absent"), None);
+      view.places()
+    };
+    let places = [
+      head(&[("Link", b"</a>"), ("Link", b"</b>"), ("X-Hint", b"1")]),
+      head(&[("Date", b"today"), ("Content-Length", b"0")]),
+    ];
+    assert!(slots.is_empty());
+    places
+  }
+
+  assert_eq!(places::<5>(), [3, 2]);
+  assert_eq!(places::<4>(), [3, 0]);
+  assert_eq!(places::<2>(), [0, 2]);
+  assert_eq!(places::<1>(), [0, 0]);
+  assert_eq!(places::<0>(), [0, 0]);
+}
+
+// A head that arrives in pieces is measured first and read once it is whole. Its places
+// are noted then, on the index's way and on the exact one, which reads the shorter head.
+#[test]
+fn a_head_in_pieces_has_its_places_too() {
+  const HEADS: [&[u8]; 2] = [
+    b"GET / HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n",
+    b"GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: text/html, text/plain;q=0.8\r\n\r\n",
+  ];
+  for head in HEADS {
+    for (cut, _) in head.iter().enumerate().skip(1) {
+      let mut c = Connection::<Server, General>::new();
+      let mut slots = HeaderSlots::<2>::new();
+      let first = c.handle_into(&head[..cut], &mut slots).next();
+      assert!(matches!(first, Ok(None)));
+      let Ok(Some(Item::Head { view, .. })) = c.handle_into(head, &mut slots).next() else {
+        panic!("the head is whole");
+      };
+      assert_eq!(view.places(), 2);
+      assert!(view.headers().map(|(name, _)| name).eq(["Host", "Accept"]));
+    }
+  }
 }
 
 // RFC 9112 §6.3 item 8: for a close-delimited response the EOF IS the
@@ -12002,7 +12069,7 @@ Connection: Upgrade\r\nExpect: 100-continue\r\n\r\n";
   /// `bytes` scanned on their own, read by no connection, so the view names no
   /// exchange.
   fn view(bytes: &[u8]) -> crate::head::HeadView<'_> {
-    crate::head::scan::scan_head(bytes).expect("the fixture is a well-formed head")
+    crate::head::scan::by_value::scan_head(bytes).expect("the fixture is a well-formed head")
   }
 
   /// Feeds `input` to `general` and pulls every item, as `drain` does, keeping

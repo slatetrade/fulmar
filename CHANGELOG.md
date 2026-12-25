@@ -1,5 +1,46 @@
 # UNRELEASED
 
+## `h2-proto` — one storage for a connection
+
+### Removed
+
+- **Breaking: a connection needs a heap,** so one of the features `std`, `alloc` and `no-atomic`. The storage
+  in buffers of the caller is gone: `Connection::with_buffers`, `BareConnection`, `BareBuffers`,
+  `BareRxBuffers`, `BareTxBuffers`, `BareHpackBuffers`, `StreamSlot` and `backend::DataBufMarker`. Without
+  an allocator the crate still has the frames, `priority`, and HPACK over slices with its table in memory of
+  the caller.
+
+### Changed
+
+- **Breaking: `Connection<'a, Ro>` is `Connection<Ro>`,** and `HeapConnection<Ro>`, the same type now, is gone.
+  A connection does and answers what a `HeapConnection` did, and its limits have the same defaults.
+
+## `h1-proto` — one exact scanner for all heads
+
+### Changed
+
+- **What the index leaves is read by one scanner,** in a connection as in the stateless parsers, instead of
+  by three. What they accept, what they refuse, and the kind and offset of each error are as before. With
+  `memspan` a head below 64 bytes takes up to 10 ns less.
+
+## `h1-proto` — a driver keeps where the fields of a head are
+
+### Added
+
+- **`Connection::handle_into`** takes a `HeaderSlots` beside the input, and notes there where each field
+  of a head is. `HeadView::headers`, `header` and `header_all` then look into these notes instead of
+  walking over the head, and answer the same. To read a request of 110 bytes and walk over its fields
+  takes 24 to 33% less time, and a browser's request with three lookups 55 to 64%.
+
+### Changed
+
+- **The exact path does not copy a head either.** It reads the heads below 64 bytes, which take up to 8 ns
+  less, and without the feature `memspan` all of them.
+- **An item goes straight to the driver.** Each was moved twice on its way, with room for a head whatever
+  it said. A request with 8 body chunks takes 25 to 35% less time.
+- A walk over the fields of a `HeadView` costs fewer instructions for each line.
+- `HeadView` and `FieldsIter` are two words larger.
+
 ## `h1-proto` — a connection indexes a head before it reads it
 
 ### Changed
