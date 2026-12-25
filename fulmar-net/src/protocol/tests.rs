@@ -94,9 +94,11 @@ impl Protocol for DemoProtocol {
   }
 }
 
+type ParkedSlot = Arc<Mutex<Option<(DemoExclusive, Option<Duration>)>>>;
+
 struct DemoHome {
   reused: bool,
-  parked: Arc<Mutex<Option<(DemoExclusive, Option<Duration>)>>>,
+  parked: ParkedSlot,
 }
 
 impl Parking<DemoExclusive> for DemoHome {

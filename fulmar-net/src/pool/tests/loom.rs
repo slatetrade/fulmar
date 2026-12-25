@@ -471,13 +471,14 @@ fn run_order_to_dial_against_a_drop(faults: Faults) {
     };
 
     w2_queued.wait();
-    let mut fut3 = pin!(pool.checkout(&target, Want::new()));
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(fut3.as_mut().poll(&mut cx).is_pending());
-    w3_queued_for_d1.notify();
-    w3_queued_for_w2.notify();
-
-    let lease3 = block_on(fut3).unwrap();
+    let lease3 = {
+      let mut fut3 = pin!(pool.checkout(&target, Want::new()));
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(fut3.as_mut().poll(&mut cx).is_pending());
+      w3_queued_for_d1.notify();
+      w3_queued_for_w2.notify();
+      block_on(fut3).unwrap()
+    };
     t1.join().unwrap();
     t2.join().unwrap();
     drop(lease3);

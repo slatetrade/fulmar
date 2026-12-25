@@ -240,7 +240,7 @@ pub struct Home<P: Protocol> {
 }
 
 impl<P: Protocol> Home<P> {
-  pub(super) fn new(
+  fn new(
     slot: Weak<dyn Any + Send + Sync>,
     permit: Permit,
     used: bool,
