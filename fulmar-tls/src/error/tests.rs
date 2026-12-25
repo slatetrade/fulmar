@@ -44,6 +44,11 @@ fn every_refusal_has_a_text() {
       "the server's configuration allows early data",
       "EarlyDataEnabled",
     ),
+    (
+      RecordIoError::NoRoots,
+      "there is no trust anchor that can be read",
+      "NoRoots",
+    ),
   ];
   for (error, display, debug) in cases {
     assert_eq!(format!("{error}"), display);
