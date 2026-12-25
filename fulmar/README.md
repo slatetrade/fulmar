@@ -38,6 +38,9 @@ fulmar = "0.1"
 # Reactor driver on smol with TLS and permessage-deflate
 fulmar = { version = "0.1", default-features = false, features = ["smol", "tls", "deflate"] }
 
+# Blocking HTTP/1.1 client with TLS (no async runtime)
+fulmar = { version = "0.1", default-features = false, features = ["http", "blocking", "tls"] }
+
 # Completion-I/O (compio) driver with TLS
 fulmar = { version = "0.1", default-features = false, features = ["compio", "tls"] }
 
@@ -131,6 +134,7 @@ let next_deadline = conn.poll_timeout();
 | `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver, implies `websocket`, `trace`, `std`) | std |
 | `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-http/tokio` when enabled) | std |
 | `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-http/smol` when enabled) | std |
+| `blocking` | blocking HTTP/1.1 client and dialer (`fulmar-net/blocking`, `fulmar-h1/blocking`, `fulmar-http/blocking`) with no async runtime | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver, implies `websocket`, `trace`, `std`) | std |
 | `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for `fulmar-net` and `fulmar-http`; an alias of `tls-aws-lc-rs` | std |
 | `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers, `fulmar-net`, and `fulmar-http` | std |

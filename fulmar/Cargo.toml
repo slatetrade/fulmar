@@ -98,6 +98,11 @@ smol = [
   "fulmar-http?/smol",
   "fulmar-h1?/smol",
 ]
+blocking = [
+  "fulmar-net?/blocking",
+  "fulmar-h1?/blocking",
+  "fulmar-http?/blocking",
+]
 compio = ["dep:fulmar-compio", "websocket", "trace", "std"]
 
 # Cross-cutting capabilities forwarded weakly to whichever cores and drivers
