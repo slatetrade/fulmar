@@ -5,12 +5,23 @@ name: Check
 # This one answers in a few minutes, for any branch, and is started by hand:
 #
 #     gh workflow run check.yml -f ref=<branch>
+#
+# With the name of a crate it runs the tests of that crate instead, all of them
+# although one is red, and its models under loom. So whoever writes a crate sees
+# what is red without a turn:
+#
+#     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
 on:
   workflow_dispatch:
     inputs:
       ref:
         description: The branch or the commit to compile
         required: true
+        type: string
+      test:
+        description: A crate whose tests run in place of the check
+        required: false
+        default: ''
         type: string
 
 # Read the repository and nothing else. No job here writes through the token.
@@ -22,14 +33,14 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: check ${{ inputs.ref }}
+    name: check ${{ inputs.ref }} ${{ inputs.test }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,21 +51,22 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check
+          shared-key: check${{ inputs.test && '-test' }}
       # The command of the job `clippy` in ci.yml. `--keep-going` shows the errors of
       # every crate, and not of the first alone.
       - name: The workspace with every feature
+        if: ${{ !inputs.test }}
         run: cargo clippy --workspace --all-features --tests --examples --keep-going -- -D warnings
       # The tests under loom stand behind a cfg of their own.
       - name: The tests under loom
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.test }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
         run: cargo check -p fulmar-proto -p fulmar-net --all-features --tests --release --keep-going
       # Each fuzz crate is a workspace of its own, which the first step does not see.
       # `cargo fuzz` sets this cfg, and some targets need what stands behind it.
       - name: The fuzz targets
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.test }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fuzzing
         run: |
@@ -65,3 +77,21 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+      # No `-Dwarnings` here: a warning must not hide a test.
+      - name: The tests of the crate
+        if: ${{ inputs.test }}
+        env:
+          CRATE: ${{ inputs.test }}
+          RUSTFLAGS: ''
+        run: cargo test -p "$CRATE" --all-features --no-fail-fast
+      - name: Its models under loom
+        if: ${{ !cancelled() && inputs.test }}
+        env:
+          CRATE: ${{ inputs.test }}
+          RUSTFLAGS: --cfg fulmar_loom
+        run: |
+          case "$CRATE" in
+            fulmar-proto) cargo test -p fulmar-proto --release --test loom_mux ;;
+            fulmar-net) cargo test -p fulmar-net --lib --release loom ;;
+            *) echo "$CRATE has no model" ;;
+          esac
