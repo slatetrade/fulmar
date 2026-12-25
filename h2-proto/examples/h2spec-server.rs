@@ -27,22 +27,11 @@ struct PendingBody {
 fn flush_tx(conn: &mut Connection<Server>, stream: &mut TcpStream) -> Option<bool> {
   let mut wrote_any = false;
   while let Some(tx) = conn.poll_transmit() {
-    let mut written = 0usize;
-    for seg in tx.segments() {
-      if seg.is_empty() {
-        continue;
-      }
-      if stream.write_all(seg).is_err() {
-        return None;
-      }
-      written += seg.len();
-    }
-    if conn.consume_transmit(written).is_err() {
+    let written = tx.len();
+    if stream.write_all(tx.bytes()).is_err() || conn.consume_transmit(written).is_err() {
       return None;
     }
-    if written > 0 {
-      wrote_any = true;
-    }
+    wrote_any = true;
   }
   Some(wrote_any)
 }
@@ -64,37 +53,39 @@ fn graceful_close(stream: &mut TcpStream) {
   }
 }
 
-/// Attempts to enqueue pending response bodies. Returns `true` if at least one
-/// stream hit `Error::WouldBlock` (transmit queue full) and should be retried
-/// after `flush_tx` frees outbound queue slots.
+/// Sends as much of the pending response bodies as the windows allow. Each
+/// `DATA` frame goes out as soon as it has begun, so it needs an empty queue.
+/// Returns `None` on socket write error.
 fn pump_pending_bodies(
   conn: &mut Connection<Server>,
+  stream: &mut TcpStream,
   pending: &mut HashMap<StreamId, PendingBody>,
-) -> bool {
-  let mut hit_would_block = false;
+) -> Option<()> {
   let ids: Vec<StreamId> = pending.keys().copied().collect();
   for id in ids {
     let Some(state) = pending.get_mut(&id) else {
       continue;
     };
-    let rem = &RESPONSE_BODY[state.offset..];
-    match conn.send_data(id, rem, true) {
-      Ok(n) => {
-        state.offset += n;
-        if state.offset >= RESPONSE_BODY.len() {
+    flush_tx(conn, stream)?;
+    let rest = &RESPONSE_BODY[state.offset..];
+    match conn.start_data(id, rest.len(), true) {
+      Ok(start) => {
+        let frame = [start.header(), &rest[..start.len()]].concat();
+        if stream.write_all(&frame).is_err() {
+          return None;
+        }
+        state.offset += start.len();
+        if start.end_stream() {
           pending.remove(&id);
         }
       }
       Err(Error::FlowControlBlocked) => {}
-      Err(Error::WouldBlock) => {
-        hit_would_block = true;
-      }
       Err(_) => {
         pending.remove(&id);
       }
     }
   }
-  hit_would_block
+  Some(())
 }
 
 fn handle_client(mut stream: TcpStream) {
@@ -227,13 +218,10 @@ fn handle_client(mut stream: TcpStream) {
       }
     }
 
-    loop {
-      let hit_would_block = pump_pending_bodies(&mut conn, &mut pending_bodies);
-      match flush_tx(&mut conn, &mut stream) {
-        Some(true) if hit_would_block => continue,
-        Some(_) => break,
-        None => return,
-      }
+    if pump_pending_bodies(&mut conn, &mut stream, &mut pending_bodies).is_none()
+      || flush_tx(&mut conn, &mut stream).is_none()
+    {
+      return;
     }
 
     if conn_failed || conn.is_closed() {

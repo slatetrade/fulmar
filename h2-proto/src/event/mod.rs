@@ -1,5 +1,5 @@
-//! Driver-facing HTTP/2 connection vocabulary: vectored [`Transmit`] slices,
-//! queued [`Event`] notices, and borrowed [`InboundItem`] callbacks.
+//! Driver-facing HTTP/2 connection vocabulary: [`Transmit`] slices, queued
+//! [`Event`] notices, and borrowed [`InboundItem`] callbacks.
 //!
 //! Every enum uses unit or newtype variants with named payload structs whose
 //! fields stay private behind accessors. Every `Debug` implementation prints
@@ -22,78 +22,44 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// Ordered vector of up to two borrowed wire slices ready for the transport
-/// driver to write (`writev` / sequential `write`).
-///
-/// Control frames and header blocks yield a single segment; `DATA` frames yield
-/// two segments `[9-octet frame header, body slice]` so body bytes are never
-/// copied just to concatenate onto their frame header.
+/// Octets that the transport takes next: a control frame, or a header block. A
+/// body is never among them, see `Connection::start_data`.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Transmit<'a> {
-  segments: [&'a [u8]; 2],
-  seg_count: usize,
+  bytes: &'a [u8],
 }
 
 impl fmt::Debug for Transmit<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Transmit")
       .field("len", &self.len())
-      .field("seg_count", &self.seg_count)
       .finish_non_exhaustive()
   }
 }
 
 impl<'a> Transmit<'a> {
-  /// Constructs a single-segment transmit.
+  /// Constructs a transmit of `bytes`.
   #[inline]
   pub const fn new(bytes: &'a [u8]) -> Self {
-    Self {
-      segments: [bytes, &[]],
-      seg_count: 1,
-    }
+    Self { bytes }
   }
 
-  /// Constructs a vectored transmit from `segments[..seg_count]` (`seg_count`
-  /// clamped to `2`).
+  /// Returns the octets to write, in order.
   #[inline]
-  pub const fn with_segments(segments: [&'a [u8]; 2], seg_count: usize) -> Self {
-    let seg_count = if seg_count > 2 { 2 } else { seg_count };
-    Self {
-      segments,
-      seg_count,
-    }
+  pub const fn bytes(&self) -> &'a [u8] {
+    self.bytes
   }
 
-  /// Returns the slice of wire segments to write in order.
+  /// Returns how many octets these are.
   #[inline]
-  pub fn segments(&self) -> &[&'a [u8]] {
-    self.segments.get(..self.seg_count).unwrap_or(&[])
+  pub const fn len(&self) -> usize {
+    self.bytes.len()
   }
 
-  /// Returns the first segment (the full payload for single-segment transmits,
-  /// or the 9-octet header for a two-segment `DATA` transmit).
+  /// Returns `true` when there are none.
   #[inline]
-  pub fn bytes(&self) -> &'a [u8] {
-    match self.segments.first() {
-      Some(seg) => seg,
-      None => &[],
-    }
-  }
-
-  /// Returns the total byte count across all segments.
-  #[inline]
-  pub fn len(&self) -> usize {
-    let mut total = 0usize;
-    for seg in self.segments() {
-      total = total.saturating_add(seg.len());
-    }
-    total
-  }
-
-  /// Returns `true` when the total byte count is `0`.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.len() == 0
+  pub const fn is_empty(&self) -> bool {
+    self.bytes.is_empty()
   }
 }
 

@@ -20,9 +20,7 @@ fn drain<Ro: Role>(conn: &mut Connection<Ro>) -> Vec<u8> {
   let mut out = Vec::new();
   while let Some(tx) = conn.poll_transmit() {
     let len = tx.len();
-    for segment in tx.segments() {
-      out.extend_from_slice(segment);
-    }
+    out.extend_from_slice(tx.bytes());
     conn.consume_transmit(len).expect("consume_transmit");
   }
   out

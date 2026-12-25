@@ -31,7 +31,7 @@ pub const DEFAULT_MAX_PENDING_CONTROL_FRAMES: u32 = 1_024;
 /// Default connection-lifetime cap on stream errors caused by bad peer frames (`1_024`).
 pub const DEFAULT_MAX_PEER_STREAM_ERRORS: u32 = 1_024;
 
-/// Default cap on queued outbound stream frames (`128`).
+/// Default cap on queued outbound header blocks (`128`).
 pub const DEFAULT_MAX_OUTBOUND_FRAMES: usize = 128;
 
 /// Default of both thresholds at which released octets become a `WINDOW_UPDATE`
@@ -308,7 +308,7 @@ impl Limits {
     self
   }
 
-  /// Sets the maximum queued outbound stream frames.
+  /// Sets the maximum queued outbound header blocks.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_frames(mut self, max: usize) -> Self {
@@ -481,7 +481,7 @@ impl Limits {
     self.max_peer_stream_errors
   }
 
-  /// Returns the outbound stream-frame queue cap.
+  /// Returns the outbound header-block queue cap.
   #[inline]
   pub const fn max_outbound_frames(&self) -> usize {
     self.max_outbound_frames

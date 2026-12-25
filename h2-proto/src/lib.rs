@@ -32,17 +32,9 @@ extern crate alloc as std;
 #[cfg(feature = "std")]
 extern crate std;
 
-// Must precede any module that uses `cfg_heap!` (e.g. `backend`).
+// Must precede any use of `cfg_heap!`.
 #[macro_use]
 mod macros;
-
-/// Storage-backend alias for outbound DATA payload bytes (tier-selected).
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-#[cfg_attr(
-  docsrs,
-  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
-)]
-pub mod backend;
 
 /// Cross-cutting error building blocks, RFC 9113 §7 error codes, and frame errors.
 pub mod error;

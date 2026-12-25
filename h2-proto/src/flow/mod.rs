@@ -168,19 +168,6 @@ impl SendWindow {
     Ok(())
   }
 
-  /// Restores send credit for an unsent queued `DATA` frame suppressed before
-  /// hitting the wire (for example, when `RST_STREAM` cancels queued `DATA`),
-  /// clamping at `2^31 - 1`.
-  #[inline]
-  pub(crate) const fn restore_unsent(&mut self, bytes: u32) {
-    let restored = self.size.saturating_add(bytes as i64);
-    self.size = if restored > MAX_WINDOW_SIZE_I64 {
-      MAX_WINDOW_SIZE_I64
-    } else {
-      restored
-    };
-  }
-
   /// Applies an inbound `WINDOW_UPDATE` increment (`1..=2^31 - 1`), rejecting
   /// `0` with [`FlowError::ZeroIncrement`] and sums above `2^31 - 1` with
   /// [`FlowError::Overflow`] without mutating the window.

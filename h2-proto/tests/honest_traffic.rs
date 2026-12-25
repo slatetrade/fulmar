@@ -3,9 +3,8 @@
 //! A seeded generator opens parallel calls, answers them, cancels some from
 //! either side, reads late, splits the bytes at random places in both
 //! directions, changes `SETTINGS`, raises single windows, and sends
-//! `PRIORITY_UPDATE` for idle streams. Every second run sends its bodies through
-//! `start_data`, and each has thresholds of its own for the credit that it gives
-//! back. Only the peer's concurrency limit holds the client back, and a
+//! `PRIORITY_UPDATE` for idle streams. Each run has thresholds of its own for the
+//! credit that it gives back. Only the peer's concurrency limit holds the client back, and a
 //! stream the server refuses is opened again, as an honest client does. At the
 //! end neither side has seen a `GOAWAY` or a connection error, every call
 //! nobody cancelled is complete on both sides, every concurrency place is free,
@@ -174,8 +173,6 @@ struct State {
   by_sid: BTreeMap<u32, usize>,
   client_unread: BTreeMap<u32, u32>,
   server_unread: BTreeMap<u32, u32>,
-  /// Bodies go out through `start_data`.
-  starts_data: bool,
   to_server: Vec<u8>,
   to_client: Vec<u8>,
 }
@@ -330,12 +327,8 @@ fn take_output<Ro: Role>(
     let Some(tx) = src.poll_transmit() else {
       break;
     };
-    let mut flat = Vec::with_capacity(tx.len());
-    for seg in tx.segments() {
-      flat.extend_from_slice(seg);
-    }
-    let take = (1 + rng.below(flat.len())).min(budget - moved);
-    inbox.extend_from_slice(&flat[..take]);
+    let take = (1 + rng.below(tx.len())).min(budget - moved);
+    inbox.extend_from_slice(&tx.bytes()[..take]);
     src.consume_transmit(take).expect("consume_transmit");
     moved += take;
   }
@@ -408,20 +401,16 @@ fn open_call(client: &mut Connection<Client>, st: &mut State, idx: usize) {
   }
 }
 
-/// Sends the first `len` octets of the payload, as far as the windows go. With
-/// `starts_data` the core gives the header of the frame, and the payload goes
-/// onto the wire from here.
+/// Sends the first `len` octets of the payload, as far as the windows go. The
+/// core gives the header of the frame, and the payload goes onto the wire from
+/// here.
 fn send_body<Ro: Role>(
   conn: &mut Connection<Ro>,
   wire: &mut Vec<u8>,
-  starts_data: bool,
   sid: StreamId,
   len: usize,
   end_stream: bool,
 ) -> Result<usize, Error> {
-  if !starts_data {
-    return conn.send_data(sid, &PAYLOAD[..len], end_stream);
-  }
   let start = conn.start_data(sid, len, end_stream)?;
   assert!(start.end_stream() == (end_stream && start.len() == len));
   wire.extend_from_slice(start.header());
@@ -440,14 +429,14 @@ fn upload(client: &mut Connection<Client>, st: &mut State, idx: usize, rng: &mut
   let left = call.req_body - call.req_sent;
   let chunk = (1 + rng.below(left)).min(PAYLOAD.len());
   let wire = &mut st.to_server;
-  match send_body(client, wire, st.starts_data, sid, chunk, chunk == left) {
+  match send_body(client, wire, sid, chunk, chunk == left) {
     Ok(n) => {
       call.req_sent += n;
       call.req_done = n == left;
     }
     Err(Error::FlowControlBlocked | Error::WouldBlock) => {}
     Err(Error::Closed) => assert!(call.cancelled, "upload on a closed stream"),
-    Err(e) => panic!("client send_data: {e:?}"),
+    Err(e) => panic!("client start_data: {e:?}"),
   }
 }
 
@@ -484,14 +473,14 @@ fn answer(server: &mut Connection<Server>, st: &mut State, idx: usize, rng: &mut
   let left = call.resp_body - call.srv_resp_sent;
   let chunk = (1 + rng.below(left)).min(PAYLOAD.len());
   let wire = &mut st.to_client;
-  match send_body(server, wire, st.starts_data, sid, chunk, chunk == left) {
+  match send_body(server, wire, sid, chunk, chunk == left) {
     Ok(n) => {
       call.srv_resp_sent += n;
       call.srv_resp_done = n == left;
     }
     Err(Error::FlowControlBlocked | Error::WouldBlock) => {}
     Err(Error::Closed) => assert!(call.cancelled, "server DATA on a closed stream"),
-    Err(e) => panic!("server send_data: {e:?}"),
+    Err(e) => panic!("server start_data: {e:?}"),
   }
 }
 
@@ -587,10 +576,7 @@ fn run(
   conn_window: u32,
 ) {
   let mut rng = Rng::new(seed);
-  let mut st = State {
-    starts_data: seed % 2 == 1,
-    ..State::default()
-  };
+  let mut st = State::default();
   for _ in 0..shape.calls {
     let req_body = rng.body(50, shape.max_body);
     let resp_body = rng.body(20, shape.max_body);
