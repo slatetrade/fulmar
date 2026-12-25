@@ -36,6 +36,8 @@ const AWAITING_CONTINUE: &str = "request body is waiting for 100 Continue";
 const BODY_CANCELLED: &str = "request body was stopped by peer";
 /// Refusal message when `frame_data` or `finish` is called with no request body in flight.
 const NO_REQUEST_BODY: &str = "no request body is in flight";
+/// Refusal message when `finish` is given trailers for a request without a body.
+const UNCHUNKED_TRAILERS: &str = "trailers require a chunked request body";
 
 /// Parameters describing one outbound HTTP/1.1 request head.
 ///
@@ -274,6 +276,13 @@ pub enum ClientEvent<'b> {
   /// The final response head (`200..=999`).
   Response(ResponseView<'b>),
   /// Decoded response body payload octets in arrival order.
+  ///
+  /// The slice always stands at the very end of the bytes consumed by this
+  /// step: `step.consumed() - data.len()` bytes of framing lie in front of it,
+  /// and no consumed bytes follow it (`data` is
+  /// `&input[step.consumed() - data.len()..step.consumed()]`). A caller that
+  /// hands out only a prefix of `data` can therefore leave the remainder in
+  /// its input window without losing framing alignment.
   Data(&'b [u8]),
   /// One trailer field line from a chunked response body (RFC 9112 §7.1.2).
   Trailer(TrailerLine<'b>),
@@ -357,7 +366,9 @@ enum State {
 /// State of the outbound request body for the current exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestBody {
-  /// Request has no body, or `finish` has committed the end of the body.
+  /// Request declared no body (`BodyPlan::None`); `finish` returns `Ok(0)`.
+  NoBody,
+  /// Request body has been finished (or no exchange is active).
   Done,
   /// Request body is held back waiting for `100 Continue` or `continue_wait`.
   AwaitingContinue,
@@ -528,7 +539,7 @@ impl ClientConnection {
 
     self.state = State::Sending;
     self.request_body = if !has_body {
-      RequestBody::Done
+      RequestBody::NoBody
     } else if expect_continue {
       RequestBody::AwaitingContinue
     } else {
@@ -588,14 +599,28 @@ impl ClientConnection {
   /// Terminates the outbound request body (including counted bodies) and writes
   /// any terminating chunk and trailers into `out`.
   ///
-  /// Trailers are accepted only for chunked bodies. On `Err`, nothing was
-  /// written and no state changed.
+  /// For a request without a body, returns `Ok(0)` without asking `h1-proto`
+  /// (provided `trailers` is empty). Trailers are accepted only for chunked
+  /// bodies. On `Err`, nothing was written and no state changed.
   pub fn finish(
     &mut self,
     now: Instant,
     trailers: FieldList<'_>,
     out: &mut [u8],
   ) -> Result<usize, OutError> {
+    if matches!(
+      self.state,
+      State::Sending | State::Waiting | State::Receiving
+    ) && matches!(self.request_body, RequestBody::NoBody)
+    {
+      if !trailers.is_empty() {
+        return Err(OutError::Refused(h1_proto::Error::InvalidState(
+          UNCHUNKED_TRAILERS,
+        )));
+      }
+      self.request_body = RequestBody::Done;
+      return Ok(0);
+    }
     if !self.may_send_body() {
       return Err(OutError::Refused(self.refused_body_send_error()));
     }
@@ -626,15 +651,28 @@ impl ClientConnection {
   /// further item is available. `Step::consumed` counts every byte consumed by
   /// the core, including when no event is returned.
   ///
+  /// After [`handle_eof`](Self::handle_eof), calling `handle` with everything
+  /// left (or an empty slice) produces an event, a [`Fault`], or consumes
+  /// framing bytes before producing an event or [`Fault`] on the next call; it
+  /// never returns zero consumed bytes with no event.
+  ///
   /// After a terminal fault, failure, or deadline, every later call returns a
-  /// [`Fault`] with the same [`ErrorKind`] and the current [`retry_class`](Self::retry_class).
+  /// [`Fault`] with the same [`ErrorKind`] and the current
+  /// [`retry_class`](Self::retry_class). Any non-empty `input` offered after a
+  /// failure is still recorded as received answer bytes so `IdleClosed` can
+  /// worsen to `Unknown`.
   pub fn handle<'b>(
     &mut self,
     now: Instant,
     input: &'b [u8],
   ) -> Result<Step<ClientEvent<'b>>, Fault> {
     match self.state {
-      State::Failed(kind) => return Err(Fault::new(kind, self.retry_class())),
+      State::Failed(kind) => {
+        if !input.is_empty() {
+          self.saw_response_byte = true;
+        }
+        return Err(Fault::new(kind, self.retry_class()));
+      }
       State::Spent | State::HandedOver => {
         return Err(Fault::new(ErrorKind::Closed, self.retry_class()));
       }
@@ -754,7 +792,20 @@ impl ClientConnection {
                 self.write_started = None;
               }
             }
-            RequestBody::Done | RequestBody::Cancelled => {}
+            RequestBody::NoBody | RequestBody::Done => {
+              // Even when the body is already finished, a peer that stated `close`
+              // may stop reading our trailing octets; stop the `write` clock so it
+              // cannot abort an answer that is still arriving cleanly.
+              if self.output_waiting && self.core.transport() != Transport::Live {
+                if matches!(self.request_body, RequestBody::Done) {
+                  self.request_body = RequestBody::Cancelled;
+                }
+                self.spent_after_end = true;
+                self.output_waiting = false;
+                self.write_started = None;
+              }
+            }
+            RequestBody::Cancelled => {}
           }
 
           self.state = State::Receiving;
@@ -803,12 +854,13 @@ impl ClientConnection {
           if step_consumed > 0 && total_consumed < input.len() {
             continue;
           }
-          if step_consumed == 0
-            && self.eof.is_some()
-            && !self.eof_forwarded
-            && self.core.wants_read()
-          {
-            return self.forward_eof(input, total_consumed);
+          if step_consumed == 0 && self.eof.is_some() {
+            if !self.eof_forwarded && self.core.wants_read() {
+              return self.forward_eof(input, total_consumed);
+            }
+            if total_consumed == 0 {
+              return Err(self.fail(ErrorKind::Closed, FailureCause::PeerClosedOrFailed));
+            }
           }
           if matches!(self.state, State::Receiving)
             && self.reader_waiting
@@ -851,20 +903,21 @@ impl ClientConnection {
     }
   }
 
-  /// Reports outbound transport progress: `sent` bytes were accepted and `left`
-  /// still wait to go out.
+  /// Reports outbound transport progress after each write attempt: `sent` bytes
+  /// were accepted (which may be `0`) and `left` still wait to go out.
   ///
   /// `exposed` is recorded in every state, including after a fault, failure, or
   /// timeout, so [`retry_class`](Self::retry_class) can worsen and never
-  /// improve. Advances or clears the `write` clock and starts `continue_wait`
-  /// or `response_head` once `left` reaches zero.
+  /// improve. The first call with `left > 0` starts the `write` clock, any call
+  /// with `sent > 0` and `left > 0` restarts it, and `left == 0` stops it and
+  /// starts `continue_wait` or `response_head`.
   pub fn handle_sent(&mut self, now: Instant, sent: usize, left: usize, exposed: bool) {
     self.exposed |= exposed;
 
     if !matches!(self.state, State::Sending | State::Receiving) {
       return;
     }
-    if matches!(self.request_body, RequestBody::Cancelled) {
+    if matches!(self.request_body, RequestBody::Cancelled) || self.spent_after_end {
       return;
     }
 
@@ -883,7 +936,7 @@ impl ClientConnection {
           RequestBody::AwaitingContinue => {
             self.phase_started.get_or_insert(now);
           }
-          RequestBody::Done => {
+          RequestBody::NoBody | RequestBody::Done => {
             self.state = State::Waiting;
             self.phase_started = Some(now);
           }
@@ -937,7 +990,9 @@ impl ClientConnection {
   ///
   /// Enables [`wants_read`](Self::wants_read) and
   /// [`readable_directly`](Self::readable_directly) while receiving a body and
-  /// starts the `body` clock if the core still needs input.
+  /// starts the `body` clock if the core still needs input. Calling this while
+  /// the reader is already waiting leaves the `body` clock's start unchanged;
+  /// only [`body_paused`](Self::body_paused) or arriving bytes move it.
   pub fn want_body(&mut self, now: Instant) {
     if matches!(self.state, State::Receiving) {
       self.reader_waiting = true;
@@ -1125,7 +1180,7 @@ impl ClientConnection {
       return Err(self.fail(ErrorKind::Closed, FailureCause::PeerClosedOrFailed));
     }
 
-    let mut reusable = matches!(self.request_body, RequestBody::Done)
+    let mut reusable = matches!(self.request_body, RequestBody::NoBody | RequestBody::Done)
       && !self.output_waiting
       && !self.spent_after_end
       && self.eof.is_none()
@@ -1166,6 +1221,9 @@ impl ClientConnection {
     if reusable {
       self.state = State::Ready;
       self.reused = true;
+      self.exposed = false;
+      self.saw_response_byte = false;
+      self.failure_cause = FailureCause::Other;
       self.request_body = RequestBody::Done;
       self.output_waiting = false;
       self.spent_after_end = false;
@@ -1272,7 +1330,9 @@ impl ClientConnection {
     match self.request_body {
       RequestBody::AwaitingContinue => h1_proto::Error::InvalidState(AWAITING_CONTINUE),
       RequestBody::Cancelled => h1_proto::Error::InvalidState(BODY_CANCELLED),
-      RequestBody::Done | RequestBody::Open => h1_proto::Error::InvalidState(NO_REQUEST_BODY),
+      RequestBody::NoBody | RequestBody::Done | RequestBody::Open => {
+        h1_proto::Error::InvalidState(NO_REQUEST_BODY)
+      }
     }
   }
 }

@@ -155,6 +155,12 @@ fn drive_answer(
       let event = step.into_event();
       let got_event = event.is_some();
       if let Some(ev) = event {
+        if let ClientEvent::Data(bytes) = ev {
+          assert!(consumed >= bytes.len());
+          let framing = consumed - bytes.len();
+          assert_eq!(bytes, &buf[framing..consumed]);
+          assert!(std::ptr::eq(bytes.as_ptr(), buf[framing..].as_ptr()));
+        }
         let is_resp = matches!(ev, ClientEvent::Response(_));
         push_event(&mut events, ev);
         if is_resp {
@@ -179,6 +185,12 @@ fn drive_answer(
       let event = step.into_event();
       let got_event = event.is_some();
       if let Some(ev) = event {
+        if let ClientEvent::Data(bytes) = ev {
+          assert!(consumed >= bytes.len());
+          let framing = consumed - bytes.len();
+          assert_eq!(bytes, &buf[framing..consumed]);
+          assert!(std::ptr::eq(bytes.as_ptr(), buf[framing..].as_ptr()));
+        }
         let is_resp = matches!(ev, ClientEvent::Response(_));
         push_event(&mut events, ev);
         if is_resp {
@@ -309,6 +321,31 @@ fn row_c2() {
     conn_eof.send_request(t0, origin_get("/"), &mut out),
     Err(OutError::Refused(_))
   ));
+
+  // C2d: failure in Ready after a completed exchange still says Unprocessed.
+  let mut conn_reused_eof = default_engine();
+  complete_one_exchange(&mut conn_reused_eof, t0);
+  conn_reused_eof.handle_eof(t0, InputEnd::Clean);
+  assert!(!conn_reused_eof.is_reusable());
+  assert_eq!(conn_reused_eof.retry_class(), RetryClass::Unprocessed);
+  let fault = conn_reused_eof
+    .handle(t0, b"")
+    .expect_err("EOF in Ready after reuse must fault Closed/Unprocessed");
+  assert_eq!(fault.kind(), ErrorKind::Closed);
+  assert_eq!(fault.retry_class(), RetryClass::Unprocessed);
+
+  let mut conn_reused_byte = default_engine();
+  complete_one_exchange(&mut conn_reused_byte, t0);
+  let fault = conn_reused_byte
+    .handle(t0, b"x")
+    .expect_err("unsolicited byte in Ready after reuse must fault Protocol/Unprocessed");
+  assert_eq!(fault.kind(), ErrorKind::Protocol);
+  assert_eq!(fault.retry_class(), RetryClass::Unprocessed);
+
+  let mut conn_reused_fail = default_engine();
+  complete_one_exchange(&mut conn_reused_fail, t0);
+  conn_reused_fail.handle_failed(t0, false);
+  assert_eq!(conn_reused_fail.retry_class(), RetryClass::Unprocessed);
 }
 
 #[test]
@@ -1077,6 +1114,29 @@ fn a_class_never_gets_better() {
   conn_reused.handle_sent(t0, 0, 0, false);
   conn_reused.handle_failed(t0, false);
   assert_eq!(conn_reused.retry_class(), RetryClass::IdleClosed);
+
+  // 5. After handle_failed on a reused exchange (IdleClosed), feeding even one
+  //    byte to handle records response bytes and worsens IdleClosed -> Unknown.
+  let mut conn_post_fail_byte = ClientConnection::new(&Limits::client(), &timeouts);
+  complete_one_exchange(&mut conn_post_fail_byte, t0);
+  let n = conn_post_fail_byte
+    .send_request(t0, origin_get("/post-fail-byte"), &mut out)
+    .expect("send");
+  conn_post_fail_byte.handle_sent(t0, n, 0, true);
+  conn_post_fail_byte.handle_failed(t0, false);
+  assert_eq!(conn_post_fail_byte.retry_class(), RetryClass::IdleClosed);
+  let fault = conn_post_fail_byte
+    .handle(t0, b"H")
+    .expect_err("handle after failure repeats Io with worsened class");
+  assert_eq!(fault.kind(), ErrorKind::Io);
+  assert_eq!(fault.retry_class(), RetryClass::Unknown);
+  assert_eq!(conn_post_fail_byte.retry_class(), RetryClass::Unknown);
+  // Subsequent empty handle stays Unknown and never goes back.
+  let again = conn_post_fail_byte
+    .handle(t0, b"")
+    .expect_err("repeats Io/Unknown");
+  assert_eq!(again.kind(), ErrorKind::Io);
+  assert_eq!(again.retry_class(), RetryClass::Unknown);
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,6 +1271,12 @@ fn every_split_gives_the_same_events() {
         let event = step.into_event();
         let got_event = event.is_some();
         if let Some(ev) = event {
+          if let ClientEvent::Data(bytes) = ev {
+            assert!(consumed >= bytes.len());
+            let framing = consumed - bytes.len();
+            assert_eq!(bytes, &buf[framing..consumed]);
+            assert!(std::ptr::eq(bytes.as_ptr(), buf[framing..].as_ptr()));
+          }
           let is_resp = matches!(ev, ClientEvent::Response(_));
           if !second_started {
             push_event(&mut ev1, ev);
@@ -1692,6 +1758,220 @@ fn an_early_answer_with_close_stops_the_body() {
     .expect("early 413 with client close");
   assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
   assert!(!conn2.may_send_body());
+
+  // Case C: finished body with octets still waiting in transport, peer sends
+  // 200 with Connection: close whose body takes longer than the write timeout:
+  // write clock is stopped so the whole answer arrives cleanly and ends with End.
+  let short_write = Timeouts::client()
+    .with_write(Some(Duration::from_secs(5)))
+    .with_body(Some(Duration::from_secs(10)));
+  let mut conn3 = ClientConnection::new(&Limits::client(), &short_write);
+  let start3 = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/slow-close-answer",
+    },
+  )
+  .with_host("example.com")
+  .with_body(BodyLength::Exact(16));
+  let n = conn3.send_request(t0, start3, &mut out).expect("send");
+  conn3.handle_sent(t0, n, 0, true);
+  let _ = conn3.frame_data(16, &mut out).expect("frame");
+  assert_eq!(
+    conn3
+      .finish(t0, FieldList::default(), &mut out)
+      .expect("finish"),
+    0
+  );
+  // Last 16 octets still wait; write clock is active at t0 + 5s.
+  conn3.handle_sent(t0, 0, 16, true);
+  assert_eq!(conn3.deadline(), Some(t0 + Duration::from_secs(5)));
+
+  let resp_head = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n";
+  let step = conn3.handle(t0, resp_head).expect("200 close head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  // Write clock stopped immediately; body clock starts only on want_body.
+  assert_eq!(conn3.deadline(), None);
+
+  // Driver keeps trying to write what waits while reading body over 8s (> 5s write timeout).
+  let t1 = t0 + Duration::from_secs(1);
+  conn3.want_body(t1);
+  conn3.handle_sent(t1, 0, 16, true);
+  assert_eq!(conn3.deadline(), Some(t1 + Duration::from_secs(10)));
+
+  let t2 = t0 + Duration::from_secs(4);
+  conn3.handle_sent(t2, 0, 16, true);
+  assert_eq!(conn3.handle_timeout(t2), None);
+  let step = conn3.handle(t2, b"abc").expect("first half");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"abc"))));
+
+  // Past write timeout (t0 + 8s > t0 + 5s): no write timeout fires; body arrives whole.
+  let t3 = t0 + Duration::from_secs(8);
+  conn3.want_body(t3);
+  conn3.handle_sent(t3, 0, 16, true);
+  assert_eq!(conn3.handle_timeout(t3), None);
+  let step = conn3.handle(t3, b"def").expect("second half");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"def"))));
+  let step = conn3.handle(t3, b"").expect("end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+  assert!(!conn3.is_reusable());
+}
+
+#[test]
+fn finish_without_body_is_ok_zero() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::client();
+  let mut out = [0u8; 256];
+
+  // GET in Sending (before handle_sent): finish returns Ok(0) and keeps write clock.
+  let mut conn = ClientConnection::new(&Limits::client(), &timeouts);
+  let n = conn
+    .send_request(t0, origin_get("/no-body-sending"), &mut out)
+    .expect("send");
+  assert!(!conn.may_send_body());
+  assert_eq!(
+    conn
+      .finish(t0, FieldList::default(), &mut out)
+      .expect("finish bodiless in Sending"),
+    0
+  );
+  // Second finish on the same exchange is refused.
+  assert!(matches!(
+    conn.finish(t0, FieldList::default(), &mut out),
+    Err(OutError::Refused(_))
+  ));
+  assert_eq!(conn.deadline(), Some(t0 + timeouts.write().unwrap()));
+  conn.handle_sent(t0, n, 0, true);
+  assert_eq!(
+    conn.deadline(),
+    Some(t0 + timeouts.response_head().unwrap())
+  );
+
+  // GET in Waiting (after handle_sent): finish returns Ok(0) and preserves response_head start.
+  let mut conn2 = ClientConnection::new(&Limits::client(), &timeouts);
+  let n = conn2
+    .send_request(t0, origin_get("/no-body-waiting"), &mut out)
+    .expect("send");
+  let t1 = t0 + Duration::from_secs(1);
+  conn2.handle_sent(t1, n, 0, true);
+  // Non-empty trailers are refused on a bodiless request without consuming the NoBody state.
+  let tr: &[(&str, &[u8])] = &[("X-Tr", b"1")];
+  assert!(matches!(
+    conn2.finish(t1, FieldList::from(tr), &mut out),
+    Err(OutError::Refused(_))
+  ));
+  assert_eq!(
+    conn2
+      .finish(t1 + Duration::from_secs(2), FieldList::default(), &mut out)
+      .expect("finish bodiless in Waiting"),
+    0
+  );
+  assert_eq!(
+    conn2.deadline(),
+    Some(t1 + timeouts.response_head().unwrap())
+  );
+
+  // Bodiless POST (Content-Length: 0) completes cleanly and remains reusable.
+  let mut conn3 = ClientConnection::new(&Limits::client(), &timeouts);
+  let post0 = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/post0",
+    },
+  )
+  .with_host("example.com");
+  let n = conn3.send_request(t0, post0, &mut out).expect("send");
+  assert_eq!(
+    conn3
+      .finish(t0, FieldList::default(), &mut out)
+      .expect("finish bodiless POST"),
+    0
+  );
+  conn3.handle_sent(t0, n, 0, true);
+  let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+  let step = conn3.handle(t0, resp).expect("head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  let step = conn3.handle(t0, b"").expect("end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+  assert!(conn3.is_reusable());
+
+  // After failure or in Ready, finish is refused.
+  assert!(matches!(
+    conn3.finish(t0, FieldList::default(), &mut out),
+    Err(OutError::Refused(_))
+  ));
+}
+
+#[test]
+fn handle_after_eof_never_stalls() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // Helper: after handle_eof, every handle call with the remaining slice must
+  // return an event, a fault, or consume > 0 bytes (never Ok(Step { 0, None })).
+  let drain_after_eof = |conn: &mut ClientConnection, mut buf: &[u8]| -> Result<bool, Fault> {
+    let mut saw_end = false;
+    loop {
+      let step = conn.handle(t0, buf)?;
+      let consumed = step.consumed();
+      let ev = step.into_event();
+      assert!(
+        ev.is_some() || consumed > 0,
+        "handle stalled after handle_eof with consumed=0 and event=None"
+      );
+      buf = &buf[consumed..];
+      if matches!(ev, Some(ClientEvent::Response(_))) {
+        conn.want_body(t0);
+      }
+      if matches!(ev, Some(ClientEvent::End)) {
+        saw_end = true;
+        break;
+      }
+    }
+    Ok(saw_end)
+  };
+
+  // 1. Waiting with empty buffer -> Fault(Closed).
+  let mut c1 = default_engine();
+  let n = c1.send_request(t0, origin_get("/e1"), &mut out).unwrap();
+  c1.handle_sent(t0, n, 0, true);
+  c1.handle_eof(t0, InputEnd::Clean);
+  assert_eq!(
+    drain_after_eof(&mut c1, b"").unwrap_err().kind(),
+    ErrorKind::Closed
+  );
+
+  // 2. Truncated chunked body with chunk size line left -> consumes 3 bytes then Fault(Closed).
+  let mut c2 = default_engine();
+  let n = c2.send_request(t0, origin_get("/e2"), &mut out).unwrap();
+  c2.handle_sent(t0, n, 0, true);
+  let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+  let _ = c2.handle(t0, head).unwrap();
+  c2.want_body(t0);
+  c2.handle_eof(t0, InputEnd::Clean);
+  assert_eq!(
+    drain_after_eof(&mut c2, b"5\r\n").unwrap_err().kind(),
+    ErrorKind::Closed
+  );
+
+  // 3. Close-delimited body with Clean EOF -> Data then End, never stalls.
+  let mut c3 = default_engine();
+  let n = c3.send_request(t0, origin_get("/e3"), &mut out).unwrap();
+  c3.handle_sent(t0, n, 0, true);
+  let _ = c3.handle(t0, b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+  c3.want_body(t0);
+  c3.handle_eof(t0, InputEnd::Clean);
+  assert!(drain_after_eof(&mut c3, b"tail").unwrap());
+
+  // 4. Bodiless response with EOF before End -> End immediately, never stalls.
+  let mut c4 = default_engine();
+  let n = c4.send_request(t0, origin_get("/e4"), &mut out).unwrap();
+  c4.handle_sent(t0, n, 0, true);
+  let _ = c4
+    .handle(t0, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    .unwrap();
+  c4.handle_eof(t0, InputEnd::Clean);
+  assert!(drain_after_eof(&mut c4, b"").unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -2302,15 +2582,25 @@ fn clocks_run_only_when_they_should() {
   // After Continue: body open, no clock running while caller prepares data.
   assert_eq!(conn.deadline(), None);
 
-  // Frame + finish + flush -> response_head starts at t4.
-  let t4 = t3 + Duration::from_secs(4);
+  // First handle_sent with sent == 0 and left > 0 starts write clock; a second
+  // sent == 0 keeps that start; sent > 0 restarts it; left == 0 stops it.
+  let tw0 = t3 + Duration::from_secs(3);
   let _ = conn.frame_data(10, &mut out).expect("frame");
+  assert_eq!(conn.deadline(), None);
+  conn.handle_sent(tw0, 0, 10, false);
+  assert_eq!(conn.deadline(), Some(tw0 + Duration::from_secs(7)));
+  conn.handle_sent(tw0 + Duration::from_secs(1), 0, 10, false);
+  assert_eq!(conn.deadline(), Some(tw0 + Duration::from_secs(7)));
+  let tw1 = tw0 + Duration::from_secs(2);
+  conn.handle_sent(tw1, 4, 6, true);
+  assert_eq!(conn.deadline(), Some(tw1 + Duration::from_secs(7)));
+  let t4 = tw1 + Duration::from_secs(1);
   let _ = conn
     .finish(t4, FieldList::default(), &mut out)
     .expect("finish");
-  assert_eq!(conn.deadline(), Some(t4 + Duration::from_secs(7)));
+  assert_eq!(conn.deadline(), Some(tw1 + Duration::from_secs(7)));
   let t5 = t4 + Duration::from_secs(1);
-  conn.handle_sent(t5, 10, 0, true);
+  conn.handle_sent(t5, 6, 0, true);
   assert_eq!(conn.deadline(), Some(t5 + Duration::from_secs(20)));
 
   // set_limit_for moves running response_head clock relative to t5.
@@ -2328,9 +2618,13 @@ fn clocks_run_only_when_they_should() {
   assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
   assert_eq!(conn.deadline(), None);
 
-  // want_body starts body clock at t7; Data stops it; empty handle restarts it at t9.
+  // want_body starts body clock at t7; repeated want_body while waiting keeps t7;
+  // Data stops it; empty handle restarts it at t9.
   let t7 = t6 + Duration::from_secs(1);
   conn.want_body(t7);
+  assert_eq!(conn.deadline(), Some(t7 + Duration::from_secs(30)));
+  // Repeated want_body polls while waiting do not move the start instant.
+  conn.want_body(t7 + Duration::from_secs(2));
   assert_eq!(conn.deadline(), Some(t7 + Duration::from_secs(30)));
   // Changing body limit while running moves deadline from t7.
   conn.set_limit_for(
@@ -2343,12 +2637,15 @@ fn clocks_run_only_when_they_should() {
   let t8 = t7 + Duration::from_secs(3);
   let step = conn.handle(t8, b"ab").expect("data 1");
   assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"ab"))));
-  // Data arrived -> body clock stopped until next empty read.
+  // Data arrived -> body clock stopped until next empty read or want_body.
   assert_eq!(conn.deadline(), None);
 
   let t9 = t8 + Duration::from_secs(1);
   let step = conn.handle(t9, b"").expect("need more");
   assert!(step.into_event().is_none());
+  assert_eq!(conn.deadline(), Some(t9 + Duration::from_secs(5)));
+  // Another want_body poll while waiting keeps t9.
+  conn.want_body(t9 + Duration::from_secs(2));
   assert_eq!(conn.deadline(), Some(t9 + Duration::from_secs(5)));
 
   // Finish exchange cleanly -> next exchange resets limits to Timeouts defaults.

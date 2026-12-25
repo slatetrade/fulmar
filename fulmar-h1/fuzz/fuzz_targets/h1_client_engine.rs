@@ -234,15 +234,24 @@ fuzz_target!(|data: &[u8]| {
         };
         match conn.handle(now, &rx_buf[..offer_len]) {
           Ok(step) => {
-            assert!(step.consumed() <= offer_len);
-            rx_buf.drain(..step.consumed());
-            match step.into_event() {
+            let consumed = step.consumed();
+            assert!(consumed <= offer_len);
+            let ev = step.into_event();
+            if eof_noted && offer_len == rx_buf.len() {
+              assert!(ev.is_some() || consumed > 0);
+            }
+            match ev {
               Some(ClientEvent::Response(_)) => {
                 in_receiving = true;
                 reader_waiting = false;
                 if !conn.may_send_body() && conn.deadline().is_none() {
                   output_waiting = false;
                 }
+              }
+              Some(ClientEvent::Data(bytes)) => {
+                assert!(consumed >= bytes.len());
+                let framing = consumed - bytes.len();
+                assert_eq!(bytes, &rx_buf[framing..consumed]);
               }
               Some(ClientEvent::End) => {
                 in_receiving = false;
@@ -261,6 +270,7 @@ fuzz_target!(|data: &[u8]| {
               }
               _ => {}
             }
+            rx_buf.drain(..consumed);
           }
           Err(fault) => {
             if let Some(prev) = failed_kind {
