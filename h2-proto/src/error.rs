@@ -5,6 +5,11 @@ use derive_more::{IsVariant, TryUnwrap};
 
 use crate::{stream_id::StreamId, validate::ValidationError};
 
+/// There is no memory: the allocator has refused, or a bound is reached.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[error("no memory")]
+pub struct NoMemory;
+
 /// Detail payload: an output buffer was too small for the bytes a call needed.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[error("output buffer too small: needed {needed} bytes, had {have}")]
@@ -274,9 +279,13 @@ pub enum Error {
   /// nothing.
   #[error("operation would block; drain transmits or feed inbound bytes and retry")]
   WouldBlock,
-  /// A caller-provided output buffer was too small.
+  /// A buffer of the caller is too small, or the send queue of a connection is,
+  /// even when nothing waits in it.
   #[error(transparent)]
   BufferTooSmall(#[from] BufferTooSmallDetail),
+  /// There is no memory for what the call needs. It has changed nothing.
+  #[error("no memory")]
+  NoMemory,
   /// The operation is invalid in the current connection or stream state.
   #[error("operation invalid in current state: {0}")]
   InvalidState(&'static str),
@@ -308,6 +317,13 @@ pub enum Error {
   /// A terminal connection-level HTTP/2 protocol violation.
   #[error(transparent)]
   Protocol(#[from] H2Error),
+}
+
+impl From<NoMemory> for Error {
+  #[inline]
+  fn from(_: NoMemory) -> Self {
+    Self::NoMemory
+  }
 }
 
 #[cfg(test)]

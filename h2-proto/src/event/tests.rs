@@ -1,21 +1,12 @@
 use super::*;
 
 #[test]
-fn transmit_single_and_vectored_segments_and_redacted_debug() {
+fn transmit_octets_and_redacted_debug() {
   let t1 = Transmit::new(b"secret-header-value");
-  assert_eq!(t1.segments(), &[&b"secret-header-value"[..]]);
   assert_eq!(t1.bytes(), b"secret-header-value");
   assert_eq!(t1.len(), 19);
   assert!(!t1.is_empty());
-
-  let t2 = Transmit::with_segments([b"HDR9BYTES", b"secret-body"], 2);
-  assert_eq!(t2.segments(), &[&b"HDR9BYTES"[..], &b"secret-body"[..]]);
-  assert_eq!(t2.bytes(), b"HDR9BYTES");
-  assert_eq!(t2.len(), 20);
-
-  // Over-large seg_count is clamped to 2.
-  let t3 = Transmit::with_segments([b"a", b"b"], 99);
-  assert_eq!(t3.segments().len(), 2);
+  assert!(Transmit::new(b"").is_empty());
 
   #[cfg(feature = "std")]
   {

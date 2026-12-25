@@ -4,15 +4,15 @@
 //! [`Connection`] owns no sockets, clocks, or async runtime. A transport driver:
 //! 1. Calls [`Connection::start`] to enqueue the 24-octet client connection
 //!    preface (client role) and initial `SETTINGS` frame (both roles).
-//! 2. Drains outbound wire slices via [`Connection::poll_transmit`] +
-//!    [`Connection::consume_transmit`] (supporting partial writes down to 1
-//!    octet and zero-copy vectored `DATA` transmits).
+//! 2. Sends what [`Connection::poll_transmit`] offers, which is all that waits in
+//!    one run of octets, and says with [`Connection::consume_transmit`] how much of
+//!    it is gone, down to 1 octet.
 //! 3. Feeds inbound transport bytes (arbitrary chunking, including 1-octet
 //!    reads) via [`Connection::handle_bytes`], receiving borrowed headers,
 //!    `DATA` chunks, and `GOAWAY` debug payloads through the callback and
 //!    draining lifecycle notices via [`Connection::poll_event`].
 //!
-//! Needs a heap: the module is there with `std`, `alloc` or `no-atomic`.
+//! Needs a heap: the module is there with `std` or `alloc`.
 //!
 //! # Driver Integration Notes
 //!
@@ -25,17 +25,19 @@
 //!   [`Event::WindowUpdate`] (for stream `0` or the blocked stream) **or**
 //!   [`Event::PeerSettings`] when the peer raises
 //!   `SETTINGS_INITIAL_WINDOW_SIZE`.
-//! - **Drain [`Connection::poll_event`] continuously:** the event queue grows
-//!   until drained. Taking [`Event::RstStream`] or [`Event::StreamError`] frees
-//!   that stream's concurrency slot and returns any unread bytes on it to the
-//!   connection receive window.
+//! - **Drain [`Connection::poll_event`] continuously:** the connection takes no
+//!   further frame while [`Limits::max_events`] of them wait. Taking
+//!   [`Event::RstStream`] or [`Event::StreamError`] frees that stream's
+//!   concurrency slot and returns any unread bytes on it to the connection
+//!   receive window.
 //! - **[`Connection::handle_bytes`] may take less than it was given:** take the
 //!   events, and call again with the rest. Never drop the rest.
 //! - **[`Error::WouldBlock`] from a call that sends** means that nothing was
 //!   queued and nothing has changed: send what [`Connection::poll_transmit`]
 //!   offers, and call again.
-//! - **A payload that is not copied:** [`Connection::start_data`] gives the header
-//!   of a `DATA` frame, and the caller sends header and payload together.
+//! - **Bodies go out through [`Connection::start_data`] alone:** it gives the
+//!   header of a `DATA` frame, and the caller sends header and payload together.
+//!   The connection never holds an octet of a payload.
 //! - **A body that nobody will read:** [`Connection::discard_data`] in place of
 //!   [`Connection::release_data`], so that the peer runs into the stream's window
 //!   and stops, and the other streams lose nothing.
@@ -68,20 +70,16 @@ mod tx;
 #[cfg(test)]
 mod tests;
 
-use core::{
-  fmt,
-  marker::PhantomData,
-  ops::{Bound, RangeBounds},
-};
+use core::{fmt, marker::PhantomData};
+use std::alloc::{Allocator, Global};
 
-use tx::{TxEngine, build_data_header, framed_header_block_len};
+use tx::{Kind, TxEngine, build_data_header};
 
 use crate::{
-  CLIENT_CONNECTION_PREFACE, DEFAULT_HEADER_TABLE_SIZE, DEFAULT_INITIAL_WINDOW_SIZE,
-  FRAME_HEADER_LEN,
-  backend::DataBuf,
+  CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
+  block::{Block, Reserved},
   continuation::{AssembledBlock, AssemblyOutput, ContinuationAssembler, HeadersKind},
-  error::{BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error},
+  error::{Error, ErrorScope, FrameError, H2Error, NoMemory},
   event::{
     ConnErrorEvent, DataItem, Event, GoAwayEvent, GoAwayItem, HeaderFieldItem, HeadersCompleteItem,
     HeadersTooLargeItem, InboundItem, PingEvent, PriorityUpdateEvent, RstStreamEvent,
@@ -99,24 +97,20 @@ use crate::{
   },
   headers::Headers,
   hpack::{
-    DecodeStatus, Decoder as HpackDecoder, ENTRY_OVERHEAD, Encoder as HpackEncoder, HeaderField,
-    HpackError, IndexingPolicy, int as hpack_int,
+    DecodeStatus, ENTRY_OVERHEAD, HeaderField, HpackError, IndexingPolicy, OwnedDecoder,
+    OwnedEncoder, decoder_memory, encoder_memory, int as hpack_int,
   },
   limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
+  ring::Ring,
   stream::{
     AbsentStreamState, ClosedReason, ConcurrencyTracker, RecvDisposition, ResponsePhase,
     StreamEntry, StreamError, StreamIdTracker, StreamState,
   },
   stream_id::{MAX_STREAM_ID, StreamId},
-  stream_store::SlabStore,
+  stream_store::{self, StreamStore},
   validate::{HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig},
 };
-
-#[cfg(feature = "std")]
-type IdleStreamSet = std::collections::HashSet<StreamId>;
-#[cfg(not(feature = "std"))]
-type IdleStreamSet = hashbrown::HashSet<StreamId>;
 
 /// Number of recent closed streams remembered inline for RFC 9113 §5.1 racing
 /// frame classification.
@@ -169,6 +163,7 @@ pub struct StreamView {
   recv_window_available: i64,
   recv_window_unconsumed: u64,
   recv_window_pending_update: u64,
+  attached: Option<u32>,
 }
 
 impl StreamView {
@@ -182,6 +177,7 @@ impl StreamView {
       recv_window_available: entry.recv_window().available(),
       recv_window_unconsumed: entry.recv_window().unconsumed(),
       recv_window_pending_update: entry.recv_window().pending_update(),
+      attached: entry.attached(),
     }
   }
 
@@ -228,6 +224,12 @@ impl StreamView {
   #[inline]
   pub const fn recv_window_pending_update(&self) -> u64 {
     self.recv_window_pending_update
+  }
+
+  /// Returns the number that [`Connection::attach`] has given to the stream.
+  #[inline]
+  pub const fn attached(&self) -> Option<u32> {
+    self.attached
   }
 }
 
@@ -294,58 +296,6 @@ pub enum InboundState {
   InFieldBlock(StreamId),
 }
 
-/// The payload of a frame that arrives in several reads.
-struct RxPayloadBuf(std::vec::Vec<u8>);
-
-impl RxPayloadBuf {
-  /// Copies `src` to `offset` of the payload of one frame of `total` octets.
-  /// The first chunk of a frame reserves room for all `total` octets, so a frame
-  /// that arrives in several reads costs at most one allocation.
-  fn write_slice(&mut self, offset: usize, src: &[u8], total: usize) -> Result<(), Error> {
-    let Self(vec) = self;
-    let end = offset
-      .checked_add(src.len())
-      .ok_or(Error::Protocol(H2Error::FrameSizeError))?;
-    if offset == 0 {
-      vec.clear();
-      let want = total.max(src.len());
-      if want > vec.capacity() {
-        let cap = vec.capacity();
-        vec
-          .try_reserve_exact(want)
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(want, cap)))?;
-      }
-    } else if vec.len() != offset {
-      vec.truncate(offset);
-    }
-    if !src.is_empty() {
-      let cap = vec.capacity();
-      if vec.try_reserve(src.len()).is_err() {
-        vec
-          .try_reserve_exact(src.len())
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(end, cap)))?;
-      }
-      vec.extend_from_slice(src);
-    }
-    Ok(())
-  }
-
-  fn prefix(&self, len: usize) -> &[u8] {
-    self.0.get(..len).unwrap_or(&[])
-  }
-
-  /// Empties the buffer after a split frame was dispatched, and shrinks it to the
-  /// idle size. A frame that is longer than that is a header block or a `GOAWAY`,
-  /// and seldom has another one behind it.
-  fn clear(&mut self) {
-    let Self(vec) = self;
-    vec.clear();
-    if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-      crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
-    }
-  }
-}
-
 /// A `DATA` frame whose header has been checked, and whose octets go out as they
 /// arrive.
 #[derive(Debug, Copy, Clone)]
@@ -396,33 +346,52 @@ struct QueuedEvent {
   reset_release: Option<PendingResetRelease>,
 }
 
-#[derive(Debug)]
-struct EventQueue {
-  queued: std::collections::VecDeque<QueuedEvent>,
+impl Default for QueuedEvent {
+  /// What stands in a place that nothing waits in.
+  #[inline]
+  fn default() -> Self {
+    Self {
+      event: Event::SettingsAck,
+      reset_release: None,
+    }
+  }
+}
+
+/// The events that wait for the driver. Every place is asked for before the frame
+/// is taken that may need it, so none is ever dropped.
+struct EventQueue<A: Allocator> {
+  queued: Ring<QueuedEvent, A>,
   terminal_error: Option<ConnErrorEvent>,
 }
 
-impl EventQueue {
+impl<A: Allocator> EventQueue<A> {
   #[inline]
-  const fn new() -> Self {
+  fn new_in(most: usize, alloc: A) -> Self {
     Self {
-      queued: std::collections::VecDeque::new(),
+      queued: Ring::new_in(most, alloc),
       terminal_error: None,
     }
   }
 
+  /// Makes sure that `places` more events can be pushed. This is asked for every
+  /// frame.
+  #[inline]
+  fn has_places(&mut self, places: usize) -> bool {
+    self.queued.has_places(places)
+  }
+
   fn push(&mut self, event: Event) {
-    let _ = self.push_queued(QueuedEvent {
+    let _ = self.queued.push_back(QueuedEvent {
       event,
       reset_release: None,
     });
   }
 
-  fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) -> bool {
-    self.push_queued(QueuedEvent {
+  fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) {
+    let _ = self.queued.push_back(QueuedEvent {
       event,
       reset_release: Some(release),
-    })
+    });
   }
 
   /// Records the terminal [`ConnErrorEvent`] in its own dedicated slot, so that
@@ -432,15 +401,6 @@ impl EventQueue {
     if self.terminal_error.is_none() {
       self.terminal_error = Some(err);
     }
-  }
-
-  /// Appends `ev`, returning `false` if the queue could not grow.
-  fn push_queued(&mut self, ev: QueuedEvent) -> bool {
-    if self.queued.try_reserve(1).is_ok() {
-      self.queued.push_back(ev);
-      return true;
-    }
-    false
   }
 
   fn pop_queued(&mut self) -> Option<QueuedEvent> {
@@ -459,8 +419,9 @@ impl EventQueue {
   /// pending reset release in the queue.
   fn release_pending_reset_bytes(&mut self, stream_id: StreamId, bytes: u32) -> Option<u64> {
     let want = u64::from(bytes);
-    for entry in self.queued.iter_mut() {
-      if let Some(ref mut rel) = entry.reset_release
+    for at in 0..self.queued.len() {
+      if let Some(queued) = self.queued.get_mut(at)
+        && let Some(rel) = &mut queued.reset_release
         && rel.stream_id == stream_id
       {
         let take = want.min(rel.unread_bytes);
@@ -481,36 +442,47 @@ enum PriorityTrackResult {
 }
 
 /// Tracks distinct prioritized idle request streams for RFC 9218 §7.1
-/// concurrency accounting (`active_streams + prioritized_idle <= max`).
-#[derive(Debug)]
-struct PrioritizedIdleSet(IdleStreamSet);
+/// concurrency accounting (`active_streams + prioritized_idle <= max`). The lowest
+/// identifier stands first.
+struct PrioritizedIdleSet<A: Allocator> {
+  ids: Block<u32, A>,
+  len: usize,
+}
 
-impl PrioritizedIdleSet {
+impl<A: Allocator> PrioritizedIdleSet<A> {
+  /// An empty set for at most `most` streams.
   #[inline]
-  fn new() -> Self {
-    Self(IdleStreamSet::default())
+  fn new_in(most: usize, alloc: A) -> Self {
+    Self {
+      ids: Block::new_in(most, alloc),
+      len: 0,
+    }
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u32] {
+    self.ids.as_slice().get(..self.len).unwrap_or(&[])
   }
 
   #[inline]
   fn len_u32(&self) -> u32 {
-    u32::try_from(self.0.len()).unwrap_or(u32::MAX)
+    u32::try_from(self.len).unwrap_or(u32::MAX)
+  }
+
+  /// How many of them are not above `id`.
+  #[inline]
+  fn count_up_to(&self, id: StreamId) -> usize {
+    self.as_slice().partition_point(|&idle| idle <= id.get())
   }
 
   fn contains(&self, id: StreamId) -> bool {
-    self.0.contains(&id)
+    self.as_slice().binary_search(&id.get()).is_ok()
   }
 
   /// Counts distinct prioritized idle streams strictly greater than `id`
   /// (i.e. those that would remain idle after opening `id`).
   fn count_above(&self, id: StreamId) -> u32 {
-    let cutoff = id.get();
-    let mut count = 0u32;
-    for &entry in &self.0 {
-      if entry.get() > cutoff {
-        count = count.saturating_add(1);
-      }
-    }
-    count
+    u32::try_from(self.len.saturating_sub(self.count_up_to(id))).unwrap_or(u32::MAX)
   }
 
   /// Finds the smallest tracked idle stream identifier `>= min_id` whose open
@@ -521,22 +493,18 @@ impl PrioritizedIdleSet {
     local_active: u32,
     max_conc: u32,
   ) -> Option<StreamId> {
-    let mut best: Option<StreamId> = None;
-    let mut consider = |cand: StreamId| {
-      if cand.get() < min_id.get() {
-        return;
-      }
-      if local_active.saturating_add(self.count_above(cand)) < max_conc {
-        best = Some(match best {
-          Some(prev) if prev.get() < cand.get() => prev,
-          _ => cand,
-        });
-      }
-    };
-    for &cand in &self.0 {
-      consider(cand);
-    }
-    best
+    self
+      .as_slice()
+      .iter()
+      .map(|&id| StreamId::from_wire(id))
+      .find(|&id| {
+        id.get() >= min_id.get() && local_active.saturating_add(self.count_above(id)) < max_conc
+      })
+  }
+
+  /// Makes sure that one more can be inserted.
+  fn has_place(&mut self) -> bool {
+    self.ids.ensure(self.len.saturating_add(1)).is_ok()
   }
 
   /// Performs a single membership lookup and, when `id` is new, inserts it if
@@ -554,47 +522,51 @@ impl PrioritizedIdleSet {
     configured_max: u32,
     acked_max: u32,
   ) -> PriorityTrackResult {
-    let Self(set) = self;
-    if set.contains(&id) {
+    if self.contains(id) {
       return PriorityTrackResult::AlreadyTracked;
     }
-    let idle = u32::try_from(set.len()).unwrap_or(u32::MAX);
+    let idle = self.len_u32();
     if acked_active.saturating_add(idle).saturating_add(1) > acked_max {
       return PriorityTrackResult::OverAckedLimit;
     }
-    if active.saturating_add(idle).saturating_add(1) > configured_max {
+    if active.saturating_add(idle).saturating_add(1) > configured_max || !self.has_place() {
       return PriorityTrackResult::OverConfiguredLimit;
     }
-    if set.try_reserve(1).is_err() {
-      return PriorityTrackResult::OverConfiguredLimit;
-    }
-    set.insert(id);
+    self.insert_new(id);
     PriorityTrackResult::Inserted
   }
 
-  /// Inserts an id already verified absent by the caller.
-  fn insert_new(&mut self, id: StreamId) -> bool {
-    let Self(set) = self;
-    if set.try_reserve(1).is_err() {
-      return false;
+  /// Inserts an id that is not there yet, and for which
+  /// [`has_place`](Self::has_place) has been asked.
+  fn insert_new(&mut self, id: StreamId) {
+    let at = self.count_up_to(id);
+    let len = self.len.saturating_add(1);
+    if let Some(tail) = self.ids.as_mut().get_mut(at..len) {
+      tail.rotate_right(1);
+      if let Some(first) = tail.first_mut() {
+        *first = id.get();
+        self.len = len;
+      }
     }
-    set.insert(id);
-    true
   }
 
   /// Retires `id` and every lower stream identifier implicitly closed by
   /// opening `id` (RFC 9113 §5.1.1 / RFC 9218 §7.1).
   fn retire_up_to(&mut self, max_id: StreamId) {
-    let limit = max_id.get();
-    self.0.retain(|id| id.get() > limit);
+    let gone = self.count_up_to(max_id);
+    if gone > 0
+      && let Some(ids) = self.ids.as_mut().get_mut(..self.len)
+    {
+      ids.rotate_left(gone);
+      self.len = self.len.saturating_sub(gone);
+    }
   }
 
   /// Retires every prioritized idle stream identifier strictly greater than
   /// `max_id` (used when entering phase-2 `GOAWAY` or receiving a peer
   /// `GOAWAY`, RFC 9113 §6.8).
   fn retire_above(&mut self, max_id: StreamId) {
-    let limit = max_id.get();
-    self.0.retain(|id| id.get() <= limit);
+    self.len = self.count_up_to(max_id);
   }
 }
 
@@ -611,6 +583,8 @@ impl PrioritizedIdleSet {
 struct ClosedHistory {
   entries: [Option<(StreamId, ClosedReason, u64)>; CLOSED_HISTORY_CAP],
   cursor: usize,
+  highest_client_id: StreamId,
+  highest_server_id: StreamId,
   evicted_client_reset_max_id: StreamId,
   evicted_server_reset_max_id: StreamId,
   evicted_client_any_close_max_id: StreamId,
@@ -623,6 +597,8 @@ impl ClosedHistory {
     Self {
       entries: [None; CLOSED_HISTORY_CAP],
       cursor: 0,
+      highest_client_id: StreamId::ZERO,
+      highest_server_id: StreamId::ZERO,
       evicted_client_reset_max_id: StreamId::ZERO,
       evicted_server_reset_max_id: StreamId::ZERO,
       evicted_client_any_close_max_id: StreamId::ZERO,
@@ -635,46 +611,42 @@ impl ClosedHistory {
   /// to be evicted to make room (`0` when none).
   #[must_use]
   fn record(&mut self, id: StreamId, reason: ClosedReason, unread: u64) -> u64 {
-    for entry in &mut self.entries {
-      if let Some((sid, existing_reason, existing_unread)) = entry
-        && *sid == id
-      {
-        *existing_reason = reason;
-        *existing_unread = unread;
-        return 0;
-      }
+    if let Some(at) = self.find(id)
+      && let Some(entry) = self.entries.get_mut(at)
+    {
+      *entry = Some((id, reason, unread));
+      return 0;
     }
-    // Prefer an empty slot, then a slot without protected racing/unread state,
-    // before evicting a ResetLocalWhileOpen / GoAwayExcluded / unread EndStream
-    // entry.
-    let mut target = self.cursor;
-    let mut found_preferred = false;
-    for offset in 0..CLOSED_HISTORY_CAP {
-      let sum = self.cursor.saturating_add(offset);
-      let idx = if sum >= CLOSED_HISTORY_CAP {
-        sum.saturating_sub(CLOSED_HISTORY_CAP)
-      } else {
-        sum
-      };
-      match self.entries.get(idx).copied().flatten() {
-        None => {
-          target = idx;
-          break;
-        }
-        Some((_, r, u))
-          if !matches!(
-            r,
-            ClosedReason::ResetLocalWhileOpen | ClosedReason::GoAwayExcluded
-          ) && !(matches!(r, ClosedReason::EndStream) && u > 0) =>
-        {
-          if !found_preferred {
-            target = idx;
-            found_preferred = true;
-          }
-        }
-        Some(_) => {}
-      }
+    let highest = if id.is_client_initiated() {
+      &mut self.highest_client_id
+    } else {
+      &mut self.highest_server_id
+    };
+    if id.get() > highest.get() {
+      *highest = id;
     }
+    // Until all are in use, the cursor stands at an empty slot. From then on take
+    // one without protected racing/unread state, before evicting a
+    // ResetLocalWhileOpen / GoAwayExcluded / unread EndStream entry.
+    let is_protected = |entry: &Option<(StreamId, ClosedReason, u64)>| {
+      matches!(
+        entry,
+        Some((
+          _,
+          ClosedReason::ResetLocalWhileOpen | ClosedReason::GoAwayExcluded,
+          _
+        )) | Some((_, ClosedReason::EndStream, 1..))
+      )
+    };
+    let target = (self.cursor..CLOSED_HISTORY_CAP)
+      .chain(0..self.cursor)
+      .find(|&at| {
+        self
+          .entries
+          .get(at)
+          .is_some_and(|entry| !is_protected(entry))
+      })
+      .unwrap_or(self.cursor);
     let mut evicted_unread = 0u64;
     if let Some(Some((evicted_id, evicted_reason, unread_of_evicted))) =
       self.entries.get(target).copied()
@@ -711,34 +683,48 @@ impl ClosedHistory {
     evicted_unread
   }
 
-  fn get(&self, id: StreamId) -> Option<ClosedReason> {
-    for entry in &self.entries {
-      if let Some((sid, reason, _)) = entry
-        && *sid == id
-      {
-        return Some(*reason);
-      }
+  /// Returns where `id` stands. Most questions are for a stream that has just
+  /// closed, or for one that is new, so the search begins at the newest entry, and
+  /// an identifier above all of them needs none.
+  #[inline]
+  fn find(&self, id: StreamId) -> Option<usize> {
+    let highest = if id.is_client_initiated() {
+      self.highest_client_id
+    } else {
+      self.highest_server_id
+    };
+    if id.get() > highest.get() {
+      return None;
     }
-    None
+    let is_it = |entry: &Option<(StreamId, ClosedReason, u64)>| {
+      entry.as_ref().is_some_and(|(sid, ..)| *sid == id)
+    };
+    let (newer, older) = self.entries.split_at_checked(self.cursor)?;
+    newer.iter().rposition(is_it).or_else(|| {
+      let at = older.iter().rposition(is_it)?;
+      Some(at.saturating_add(self.cursor))
+    })
+  }
+
+  #[inline]
+  fn get(&self, id: StreamId) -> Option<ClosedReason> {
+    let (_, reason, _) = (*self.entries.get(self.find(id)?)?)?;
+    Some(reason)
   }
 
   fn consume_end_stream_unread(&mut self, id: StreamId, bytes: u32) -> Option<Result<(), Error>> {
-    for entry in &mut self.entries {
-      if let Some((sid, reason, unread)) = entry
-        && *sid == id
-        && matches!(*reason, ClosedReason::EndStream)
-      {
-        let n = u64::from(bytes);
-        if n > *unread {
-          return Some(Err(Error::InvalidState(
-            "released byte count exceeds stream unconsumed data",
-          )));
-        }
-        *unread = unread.saturating_sub(n);
-        return Some(Ok(()));
-      }
+    let at = self.find(id)?;
+    let Some((_, ClosedReason::EndStream, unread)) = self.entries.get_mut(at)? else {
+      return None;
+    };
+    let n = u64::from(bytes);
+    if n > *unread {
+      return Some(Err(Error::InvalidState(
+        "released byte count exceeds stream unconsumed data",
+      )));
     }
-    None
+    *unread = unread.saturating_sub(n);
+    Some(Ok(()))
   }
 
   /// Returns `true` when `id` may correspond to an earlier locally reset
@@ -774,27 +760,45 @@ impl ClosedHistory {
 /// Tracks unacknowledged locally sent `PING` payloads exactly so
 /// `begin_graceful_shutdown` never confuses an earlier `send_ping` ACK with
 /// phase-1 completion and never suffers false overflow matches.
-#[derive(Debug)]
-struct PendingLocalPings(std::vec::Vec<[u8; PING_PAYLOAD_LEN]>);
+struct PendingLocalPings<A: Allocator> {
+  sent: Block<[u8; PING_PAYLOAD_LEN], A>,
+  /// How many of `sent` wait for their answer.
+  len: usize,
+}
 
-impl PendingLocalPings {
+impl<A: Allocator> PendingLocalPings<A> {
   #[inline]
-  const fn new() -> Self {
-    Self(std::vec::Vec::new())
+  fn new_in(most: usize, alloc: A) -> Self {
+    Self {
+      sent: Block::new_in(most, alloc),
+      len: 0,
+    }
   }
 
-  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
-    let Self(sent) = self;
-    if sent.try_reserve(1).is_err() {
+  #[inline]
+  fn as_slice(&self) -> &[[u8; PING_PAYLOAD_LEN]] {
+    self.sent.as_slice().get(..self.len).unwrap_or(&[])
+  }
+
+  /// Makes sure that one more can be recorded.
+  fn ask_place(&mut self) -> Result<(), Error> {
+    if self.len >= self.sent.most() {
       return Err(Error::WouldBlock);
     }
-    sent.push(opaque);
+    self.sent.ensure(self.len.saturating_add(1))?;
     Ok(())
+  }
+
+  fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
+    if let Some(place) = self.sent.as_mut().get_mut(self.len) {
+      *place = opaque;
+      self.len = self.len.saturating_add(1);
+    }
   }
 
   fn count_matching(&self, opaque: [u8; PING_PAYLOAD_LEN]) -> u32 {
     let mut count = 0u32;
-    for &item in &self.0 {
+    for &item in self.as_slice() {
       if item == opaque {
         count = count.saturating_add(1);
       }
@@ -803,9 +807,14 @@ impl PendingLocalPings {
   }
 
   fn acknowledge(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    let Self(sent) = self;
-    if let Some(pos) = sent.iter().position(|&item| item == opaque) {
-      let _ = sent.swap_remove(pos);
+    let sent = self.as_slice();
+    if let Some(at) = sent.iter().position(|&item| item == opaque)
+      && let Some(&last) = sent.last()
+      && let Some(place) = self.sent.as_mut().get_mut(at)
+    {
+      // Their order does not matter.
+      *place = last;
+      self.len = self.len.saturating_sub(1);
     }
   }
 }
@@ -827,8 +836,13 @@ impl PendingSettingsQueue {
     }
   }
 
+  #[inline]
+  const fn has_place(&self) -> bool {
+    self.len < PENDING_SETTINGS_CAP
+  }
+
   fn push(&mut self, settings: Settings) -> Result<(), Error> {
-    if self.len >= PENDING_SETTINGS_CAP {
+    if !self.has_place() {
       return Err(Error::WouldBlock);
     }
     let sum = self.head.saturating_add(self.len);
@@ -857,22 +871,6 @@ impl PendingSettingsQueue {
     };
     self.len = self.len.saturating_sub(1);
     Some(val)
-  }
-
-  fn pop_back(&mut self) {
-    if self.len == 0 {
-      return;
-    }
-    self.len = self.len.saturating_sub(1);
-    let sum = self.head.saturating_add(self.len);
-    let idx = if sum >= PENDING_SETTINGS_CAP {
-      sum.saturating_sub(PENDING_SETTINGS_CAP)
-    } else {
-      sum
-    };
-    if let Some(slot) = self.entries.get_mut(idx) {
-      *slot = None;
-    }
   }
 
   fn latest(&self, active: Settings) -> Settings {
@@ -920,20 +918,10 @@ enum ShutdownState {
   },
 }
 
-#[derive(Debug, Copy, Clone)]
-struct PreparedDataSend {
-  chunk_len: usize,
-  chunk_end_stream: bool,
-  before: StreamState,
-  after: StreamState,
-  initiated_by_peer: bool,
-  updated: StreamEntry,
-}
-
 /// Core protocol state separated from `rx_payload` and `continuation` so
 /// zero-copy frame payloads and reassembled `CONTINUATION` blocks borrow their
 /// storage disjointly from `&mut Core`.
-struct Core<Ro: Role> {
+struct Core<Ro: Role, A: Allocator> {
   _role: PhantomData<Ro>,
   limits: Limits,
   started: bool,
@@ -944,7 +932,7 @@ struct Core<Ro: Role> {
   shutdown: ShutdownState,
   local_goaway_last_id: Option<StreamId>,
   peer_goaway_last_id: Option<StreamId>,
-  pending_local_pings: PendingLocalPings,
+  pending_local_pings: PendingLocalPings<A>,
 
   active_local_settings: Settings,
   pending_local_settings: PendingSettingsQueue,
@@ -953,8 +941,8 @@ struct Core<Ro: Role> {
   id_tracker: StreamIdTracker,
   concurrency: ConcurrencyTracker,
   acked_peer_max_streams: u32,
-  prioritized_idle: PrioritizedIdleSet,
-  streams: SlabStore<StreamEntry>,
+  prioritized_idle: PrioritizedIdleSet<A>,
+  streams: StreamStore<StreamEntry, A>,
   closed_history: ClosedHistory,
 
   conn_send_window: SendWindow,
@@ -963,12 +951,11 @@ struct Core<Ro: Role> {
   deferred_stream_wu: bool,
   forced_wu_flush: bool,
 
-  hpack_decoder: HpackDecoder<'static>,
-  hpack_encoder: HpackEncoder<'static>,
-  hpack_tx_scratch: std::vec::Vec<u8>,
+  hpack_decoder: OwnedDecoder<A>,
+  hpack_encoder: OwnedEncoder<A>,
 
-  tx: TxEngine,
-  events: EventQueue,
+  tx: TxEngine<A>,
+  events: EventQueue<A>,
 
   // Lifetime count of stream errors caused by bad peer frames.
   peer_stream_errors: u32,
@@ -984,9 +971,10 @@ struct Core<Ro: Role> {
 }
 
 /// Top-level Sans-I/O HTTP/2 connection state machine parameterized by endpoint
-/// [`Role`] ([`Client`] or [`Server`]).
-pub struct Connection<Ro: Role> {
-  core: Core<Ro>,
+/// [`Role`] ([`Client`] or [`Server`]), and by the allocator that all its memory
+/// comes from.
+pub struct Connection<Ro: Role, A: Allocator = Global> {
+  core: Core<Ro, A>,
   rx_header: [u8; FRAME_HEADER_LEN],
   rx_header_pos: usize,
   /// The `DATA` frame that is arriving.
@@ -994,12 +982,12 @@ pub struct Connection<Ro: Role> {
   /// The header of any other frame that is arriving. Its payload is collected in
   /// `rx_payload`.
   rx_active_header: Option<FrameHeader>,
-  rx_payload: RxPayloadBuf,
+  rx_payload: Block<u8, A>,
   rx_payload_pos: usize,
-  continuation: ContinuationAssembler<'static>,
+  continuation: ContinuationAssembler<Block<u8, A>>,
 }
 
-impl<Ro: Role> fmt::Debug for Connection<Ro> {
+impl<Ro: Role, A: Allocator> fmt::Debug for Connection<Ro, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Connection")
       .field("is_client", &Ro::IS_CLIENT)
@@ -1031,14 +1019,31 @@ impl<Ro: Role> fmt::Debug for Connection<Ro> {
 }
 
 impl<Ro: Role> Connection<Ro> {
-  /// Constructs an HTTP/2 connection configured with `limits`.
+  /// Constructs an HTTP/2 connection configured with `limits`, whose memory comes
+  /// from the global heap. It takes none yet.
   pub fn new(limits: Limits) -> Self {
-    let decoder = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE)
-      .with_max_header_list_size(Some(limits.max_header_list_size() as usize));
-    let encoder = HpackEncoder::new(limits.encoder_table_size());
-    let (block_cap, cont_cap) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
-    let continuation = ContinuationAssembler::new()
-      .with_max_header_block_bytes(block_cap)
+    Self::new_in(limits, Global)
+  }
+}
+
+impl<Ro: Role, A: Allocator + Clone> Connection<Ro, A> {
+  /// Constructs an HTTP/2 connection configured with `limits`, whose memory comes
+  /// from `alloc`. It takes none yet: memory comes as it is needed, up to
+  /// [`Limits::max_memory`], and what is large goes back when it is idle.
+  ///
+  /// When `alloc` refuses, nothing panics:
+  /// - a call that sends is [`Error::NoMemory`], and has changed nothing;
+  /// - a request of the peer that finds no place is refused with `REFUSED_STREAM`;
+  /// - a header block that cannot be decoded ends the connection with
+  ///   `COMPRESSION_ERROR`, as RFC 9113 §4.3 demands;
+  /// - what else a frame of the peer needs ends it with `INTERNAL_ERROR`;
+  /// - credit for the peer waits until there is memory for its frame.
+  pub fn new_in(limits: Limits, alloc: A) -> Self {
+    let most = Most::new::<Ro>(&limits);
+    let (_, cont_cap) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
+    let block = Block::new_in(most.header_block, alloc.clone());
+    let continuation = ContinuationAssembler::new(block)
+      .with_max_header_block_bytes(most.header_block)
       .with_max_continuation_frames(cont_cap);
     Self {
       core: Core {
@@ -1056,7 +1061,7 @@ impl<Ro: Role> Connection<Ro> {
         shutdown: ShutdownState::Active,
         local_goaway_last_id: None,
         peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::new(),
+        pending_local_pings: PendingLocalPings::new_in(most.pings, alloc.clone()),
         active_local_settings: Settings::new(),
         pending_local_settings: PendingSettingsQueue::new(),
         peer_settings: Settings::new(),
@@ -1066,22 +1071,22 @@ impl<Ro: Role> Connection<Ro> {
         // PRIORITY_UPDATE PROTOCOL_ERROR checks.
         concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
         acked_peer_max_streams: u32::MAX,
-        prioritized_idle: PrioritizedIdleSet::new(),
-        streams: SlabStore::new(),
+        prioritized_idle: PrioritizedIdleSet::new_in(most.streams, alloc.clone()),
+        streams: StreamStore::new_in(most.streams, alloc.clone()),
         closed_history: ClosedHistory::new(),
         conn_send_window: SendWindow::default_initial(),
         conn_recv_window: RecvWindow::default_initial(),
         deferred_conn_wu: false,
         deferred_stream_wu: false,
         forced_wu_flush: false,
-        hpack_decoder: decoder,
-        hpack_encoder: encoder,
-        hpack_tx_scratch: std::vec::Vec::new(),
-        tx: TxEngine::new(
-          limits.max_outbound_frames(),
-          limits.max_pending_control_frames(),
+        hpack_decoder: OwnedDecoder::new_in(
+          limits.header_table_size(),
+          limits.max_header_list_size() as usize,
+          alloc.clone(),
         ),
-        events: EventQueue::new(),
+        hpack_encoder: OwnedEncoder::new_in(limits.encoder_table_size(), alloc.clone()),
+        tx: TxEngine::new_in(&limits, alloc.clone()),
+        events: EventQueue::new_in(most.events, alloc.clone()),
         peer_stream_errors: 0,
         peer_held_reset_slots: 0,
         evicted_unread: 0,
@@ -1092,12 +1097,88 @@ impl<Ro: Role> Connection<Ro> {
       rx_header_pos: 0,
       rx_data: None,
       rx_active_header: None,
-      rx_payload: RxPayloadBuf(std::vec::Vec::new()),
+      rx_payload: Block::new_in(most.payload, alloc),
       rx_payload_pos: 0,
       continuation,
     }
   }
 
+  /// As [`Connection::new_in`], with all the memory that the connection can need
+  /// under `limits`, which is [`Limits::max_memory`]. No call asks for more after
+  /// that, and none gives anything back before the connection is dropped.
+  ///
+  /// If `alloc` refuses, it has got back what it gave.
+  pub fn with_reserved(limits: Limits, alloc: A) -> Result<Self, NoMemory> {
+    let mut this = Self::new_in(limits, alloc);
+    let core = &mut this.core;
+    core.pending_local_pings.sent.take_all()?;
+    core.prioritized_idle.ids.take_all()?;
+    core.streams.take_all()?;
+    core.hpack_decoder.take_all()?;
+    core.hpack_encoder.take_all()?;
+    core.tx.take_all()?;
+    core.events.queued.take_all()?;
+    this.rx_payload.take_all()?;
+    this.continuation.take_all()?;
+    Ok(this)
+  }
+}
+
+/// How many items each part of a connection has at most, beyond those that say so
+/// themselves.
+struct Most {
+  pings: usize,
+  streams: usize,
+  events: usize,
+  payload: usize,
+  header_block: usize,
+}
+
+impl Most {
+  const fn new<Ro: Role>(limits: &Limits) -> Self {
+    let (header_block, _) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
+    // Only the client opens streams, since a push is refused.
+    let streams = if Ro::IS_CLIENT {
+      limits.max_local_streams()
+    } else {
+      limits.max_concurrent_streams()
+    };
+    Self {
+      pings: limits.max_pending_pings(),
+      streams: streams as usize,
+      events: limits.max_events(),
+      payload: limits.max_frame_size() as usize,
+      header_block,
+    }
+  }
+}
+
+impl Limits {
+  /// Returns how much memory a connection with this role can need under these
+  /// limits: what [`Connection::with_reserved`] takes.
+  ///
+  /// A connection that grows never holds more than this between two calls. While
+  /// a part of it grows, the old piece and its successor are there at once.
+  pub const fn max_memory<Ro: Role>(&self) -> Reserved {
+    let most = Most::new::<Ro>(self);
+    let reserved = Reserved::NOTHING
+      .and::<[u8; PING_PAYLOAD_LEN]>(most.pings)
+      .and::<u32>(most.streams)
+      .and::<QueuedEvent>(most.events)
+      .and::<u8>(most.payload)
+      .and::<u8>(most.header_block);
+    let reserved = stream_store::memory::<StreamEntry>(most.streams, reserved);
+    let reserved = decoder_memory(
+      self.header_table_size(),
+      self.max_header_list_size() as usize,
+      reserved,
+    );
+    let reserved = encoder_memory(self.encoder_table_size(), reserved);
+    tx::memory(self, reserved)
+  }
+}
+
+impl<Ro: Role, A: Allocator> Connection<Ro, A> {
   /// Starts the HTTP/2 connection handshake (RFC 9113 §3.4):
   /// - Client: queues the 24-octet `CLIENT_CONNECTION_PREFACE` followed by our
   ///   initial `SETTINGS` frame.
@@ -1185,17 +1266,17 @@ impl<Ro: Role> Connection<Ro> {
 
   #[cfg(test)]
   pub(crate) fn heap_rx_payload_capacity(&self) -> usize {
-    self.rx_payload.0.capacity()
+    self.rx_payload.len()
   }
 
   #[cfg(test)]
   pub(crate) fn heap_continuation_capacity(&self) -> usize {
-    self.continuation.buffer_capacity_for_test()
+    self.continuation.store_len()
   }
 
   #[cfg(test)]
-  pub(crate) fn heap_tx_scratch_capacity(&self) -> usize {
-    self.core.hpack_tx_scratch.capacity()
+  pub(crate) fn heap_tx_capacity(&self) -> usize {
+    self.core.tx.memory()
   }
 
   /// Returns the terminal connection error code, if closed by error.
@@ -1282,6 +1363,32 @@ impl<Ro: Role> Connection<Ro> {
     self.core.streams.get(id).map(StreamView::from_entry)
   }
 
+  /// Gives a stream a number of the caller's choice, such as the place where it
+  /// keeps its own state of the stream. Each [`InboundItem`] and [`Event`] of the
+  /// stream carries the number from then on, so nobody has to look the stream up
+  /// by its identifier.
+  ///
+  /// An [`Event`] that already waits when its stream ends still carries the number.
+  /// So take the events before a number goes to another stream, or compare the
+  /// event's `stream_id()` with the stream that has the number now.
+  ///
+  /// A stream that the peer opens has no number yet in the call that brings its
+  /// first header block. What the same call delivers for it further on has none
+  /// either: with `None`, look the stream up by its identifier.
+  pub fn attach(&mut self, stream_id: StreamId, number: u32) -> Result<(), Error> {
+    match self.core.streams.get_mut(stream_id) {
+      Some(entry) => {
+        entry.attach(number);
+        Ok(())
+      }
+      None => Err(
+        self
+          .core
+          .missing_stream_error(stream_id, "cannot attach a number to an idle stream"),
+      ),
+    }
+  }
+
   /// Returns the count of active locally initiated streams.
   #[inline]
   pub const fn active_local_streams(&self) -> u32 {
@@ -1306,16 +1413,21 @@ impl<Ro: Role> Connection<Ro> {
     self.core.id_tracker.last_local_id()
   }
 
-  /// Returns the next vectored wire [`Transmit`] to write onto the transport,
-  /// locking the offered head entry until [`Connection::consume_transmit`]
-  /// finishes advancing past it.
+  /// Returns all the octets that wait for the transport, in one run.
+  ///
+  /// Whatever is queued before the next [`Connection::consume_transmit`] goes behind
+  /// them, urgent or not.
   #[inline]
   pub fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
+    // While nothing waits, credit that is owed is credit that found no memory.
+    if self.core.tx.is_empty() && self.core.has_deferred_window_updates() {
+      self.core.try_flush_pending_window_updates(false);
+    }
     self.core.tx.poll_transmit()
   }
 
-  /// Advances the currently offered transmit by `written` bytes, flushing
-  /// deferred receive-window updates when transmit space frees up.
+  /// Says that the first `written` octets of the run are gone, and flushes
+  /// deferred receive-window updates when that has made room for them.
   #[inline]
   pub fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
     self.core.tx.consume_transmit(written)?;
@@ -1352,7 +1464,8 @@ impl<Ro: Role> Connection<Ro> {
   /// Queues a `PING` frame carrying 8 octets of `opaque_data` (RFC 9113 §6.7).
   ///
   /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
-  /// again.
+  /// again. It also says so while [`Limits::max_pending_pings`] of ours wait for
+  /// the peer's answer.
   pub fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.core.send_ping(opaque_data)
   }
@@ -1362,13 +1475,20 @@ impl<Ro: Role> Connection<Ro> {
   /// or active value) and activates the composed snapshot upon peer
   /// `SETTINGS ACK` (RFC 9113 §6.5.3).
   ///
-  /// It may refuse to raise a value above that of the connection's [`Limits`].
+  /// The size of the header table, the number of streams, the size of a frame and
+  /// that of a header list can go down and up again, but not above the value in the
+  /// connection's [`Limits`]: that is [`Error::InvalidState`]. On
+  /// [`Error::WouldBlock`] nothing was queued: send what waits, or let the peer
+  /// acknowledge what was sent, and call again.
   pub fn update_settings(&mut self, update: SettingsUpdate) -> Result<(), Error> {
     self.core.update_settings(update)
   }
 
   /// Begins RFC 9113 §6.8 two-phase graceful shutdown by sending
   /// `GOAWAY(MAX_STREAM_ID, NO_ERROR)` followed by `PING(ping_opaque)`.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again.
   pub fn begin_graceful_shutdown(
     &mut self,
     ping_opaque: [u8; PING_PAYLOAD_LEN],
@@ -1378,6 +1498,9 @@ impl<Ro: Role> Connection<Ro> {
 
   /// Completes RFC 9113 §6.8 phase 2 graceful shutdown immediately by sending
   /// `GOAWAY(last_peer_stream_id, NO_ERROR)`.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again.
   pub fn finish_graceful_shutdown(&mut self) -> Result<(), Error> {
     self.core.finish_graceful_shutdown()
   }
@@ -1440,10 +1563,9 @@ impl<Ro: Role> Connection<Ro> {
     self.core.take_back_data(stream_id, bytes, false)
   }
 
-  /// Resets an active stream with `RST_STREAM(stream_id, code)` (RFC 9113 §6.4),
-  /// suppressing any unsent queued `DATA` frames for `stream_id` and refunding
-  /// their unused connection send-window credit while keeping any unsent
-  /// opening `HEADERS` frame ahead of `RST_STREAM`.
+  /// Resets an active stream with `RST_STREAM(stream_id, code)` (RFC 9113 §6.4).
+  /// The frame goes out behind the stream's header blocks that still wait, and
+  /// ahead of those of other streams.
   ///
   /// On [`Error::WouldBlock`] the stream is as it was: send what waits, and call
   /// again.
@@ -1452,6 +1574,10 @@ impl<Ro: Role> Connection<Ro> {
   }
 
   /// Sends trailing `HEADERS` (`END_STREAM = true`) on an active stream.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again. [`Error::BufferTooSmall`] says that the block will never find room, see
+  /// [`Limits::with_max_outbound_octets`].
   pub fn send_trailers<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -1460,28 +1586,13 @@ impl<Ro: Role> Connection<Ro> {
     self.core.send_trailers(stream_id, trailers)
   }
 
-  /// Sends up to `data.len()` bytes of `DATA` on `stream_id`, clamping to
-  /// `min(peer_max_frame_size, conn_send_window, stream_send_window)` and
-  /// setting `END_STREAM` only if the entire slice was sent.
-  ///
-  /// Returns [`Error::FlowControlBlocked`] when no send window is available
-  /// (retry after [`Event::WindowUpdate`] or [`Event::PeerSettings`] increases
-  /// send credit) and [`Error::Closed`] if `stream_id` was closed or reset.
-  pub fn send_data(
-    &mut self,
-    stream_id: StreamId,
-    data: &[u8],
-    end_stream: bool,
-  ) -> Result<usize, Error> {
-    self.core.send_data(stream_id, data, end_stream)
-  }
-
   /// Begins a `DATA` frame whose payload the caller sends itself, and returns
   /// its header.
   ///
-  /// The frame takes as many of `len` octets as the peer's largest frame and both
-  /// send windows allow, and `END_STREAM` is set only if it takes all of them. The
-  /// credit is taken and the stream moves on, as [`Connection::send_data`] has it.
+  /// It is the only way out for a body: the connection never holds an octet of a
+  /// payload. The frame takes as many of `len` octets as the peer's largest frame
+  /// and both send windows allow, and `END_STREAM` is set only if it takes all of
+  /// them. When this returns, the windows have shrunk and the stream has moved on.
   ///
   /// **The caller owes the transport the header and [`DataStart::len`] octets of
   /// payload, and nothing may come between them.** [`Connection::poll_transmit`]
@@ -1495,8 +1606,11 @@ impl<Ro: Role> Connection<Ro> {
   ///
   /// Returns [`Error::WouldBlock`] while anything waits for transmission: send
   /// that, and call again. A `len` of `0` without `end_stream` is
-  /// [`Error::InvalidState`], because there is no such frame to begin. The other
-  /// errors are those of [`Connection::send_data`]. An error changes nothing.
+  /// [`Error::InvalidState`], because there is no such frame to begin; so is a
+  /// frame that breaks the message's `Content-Length`. While a send window is
+  /// empty it is [`Error::FlowControlBlocked`], until [`Event::WindowUpdate`] or
+  /// [`Event::PeerSettings`] tells of more, and for a stream that is closed or
+  /// reset [`Error::Closed`]. An error changes nothing.
   pub fn start_data(
     &mut self,
     stream_id: StreamId,
@@ -1506,28 +1620,14 @@ impl<Ro: Role> Connection<Ro> {
     self.core.start_data(stream_id, len, end_stream)
   }
 
-  /// Zero-copy vectored twin of [`Connection::send_data`], sending a slice
-  /// selected by `range` out of `buf` without copying payload bytes.
-  ///
-  /// Returns the number of payload bytes queued (`<= range` length, clamped to
-  /// `min(peer_max_frame_size, conn_send_window, stream_send_window)`) and sets
-  /// `END_STREAM` only if the entire selected range was sent.
-  pub fn send_data_buf<R: RangeBounds<usize>>(
-    &mut self,
-    stream_id: StreamId,
-    buf: DataBuf,
-    range: R,
-    end_stream: bool,
-  ) -> Result<usize, Error> {
-    self.core.send_data_buf(stream_id, buf, range, end_stream)
-  }
-
   /// Feeds inbound transport bytes into the HTTP/2 connection state machine and
   /// returns how many it took.
   ///
-  /// **It may take less than it was given, even nothing.** Then take the events
-  /// with [`Connection::poll_event`], and call again with the rest: what was not
-  /// taken has had no effect, and the connection does not keep it.
+  /// **It takes less than it was given, even nothing, when no place is left for
+  /// the events of the next frame** ([`Limits::with_max_events`]). Then take the
+  /// events with [`Connection::poll_event`], and call again with the rest: what was
+  /// not taken has had no effect, and the connection does not keep it. A short
+  /// return has no other cause.
   ///
   /// Bodies are not collected: each [`InboundItem::Data`] is a place in `input`.
   /// Between two pieces of a frame the driver can release, discard and send as
@@ -1590,8 +1690,10 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          if !self.take_frame(header)? {
+            return Ok(offset);
+          }
           offset = offset.saturating_add(FRAME_HEADER_LEN);
-          self.begin_frame(header)?;
         } else {
           let need = FRAME_HEADER_LEN.saturating_sub(self.rx_header_pos);
           let take = remaining.len().min(need);
@@ -1607,12 +1709,14 @@ impl<Ro: Role> Connection<Ro> {
             offset = offset.saturating_add(take);
             break;
           }
-          if let Some(dst) = self.rx_header.get_mut(self.rx_header_pos..FRAME_HEADER_LEN)
+          // A copy: the last octets of a header are taken together with the frame.
+          let mut whole = self.rx_header;
+          if let Some(dst) = whole.get_mut(self.rx_header_pos..)
             && let Some(src) = remaining.get(..need)
           {
             dst.copy_from_slice(src);
           }
-          let header = match decode_header(&self.rx_header) {
+          let header = match decode_header(&whole) {
             Ok(h) => h,
             Err(fe) => {
               return self
@@ -1620,9 +1724,11 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
+          if !self.take_frame(header)? {
+            return Ok(offset);
+          }
           self.rx_header_pos = 0;
           offset = offset.saturating_add(need);
-          self.begin_frame(header)?;
         }
       }
 
@@ -1664,15 +1770,25 @@ impl<Ro: Role> Connection<Ro> {
         let need = payload_len.saturating_sub(self.rx_payload_pos);
         let take = remaining.len().min(need);
         if take > 0 {
-          let chunk = remaining.get(..take).unwrap_or(&[]);
-          if self
-            .rx_payload
-            .write_slice(self.rx_payload_pos, chunk, payload_len)
-            .is_err()
-          {
-            return self.core.fail_connection(H2Error::InternalError);
+          let end = self.rx_payload_pos.saturating_add(take);
+          // The buffer grows with what has come: a header can claim a frame of
+          // which little ever arrives.
+          if self.rx_payload.ensure(end).is_err() {
+            // RFC 9113 §4.3: a header block is not decompressed then.
+            let code = match header.frame_type() {
+              FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
+                H2Error::CompressionError
+              }
+              _ => H2Error::InternalError,
+            };
+            return self.core.fail_connection(code);
           }
-          self.rx_payload_pos = self.rx_payload_pos.saturating_add(take);
+          if let Some(dst) = self.rx_payload.as_mut().get_mut(self.rx_payload_pos..end)
+            && let Some(src) = remaining.get(..take)
+          {
+            dst.copy_from_slice(src);
+          }
+          self.rx_payload_pos = end;
           offset = offset.saturating_add(take);
         }
         if self.rx_payload_pos < payload_len {
@@ -1684,10 +1800,10 @@ impl<Ro: Role> Connection<Ro> {
           &mut self.core,
           &mut self.continuation,
           header,
-          self.rx_payload.prefix(payload_len),
+          self.rx_payload.as_slice().get(..payload_len).unwrap_or(&[]),
           &mut on_item,
         );
-        self.rx_payload.clear();
+        self.rx_payload.idle();
         res?;
       }
     }
@@ -1695,16 +1811,22 @@ impl<Ro: Role> Connection<Ro> {
     Ok(offset)
   }
 
-  /// Checks the header of a frame, and turns to what follows it.
-  fn begin_frame(&mut self, header: FrameHeader) -> Result<(), Error> {
+  /// Checks the header of a frame, asks for the places of its events, and turns to
+  /// what follows it. `false` means that there are too few places, and that the
+  /// frame has to wait: nothing of it is taken.
+  fn take_frame(&mut self, header: FrameHeader) -> Result<bool, Error> {
     self.validate_incoming_header(header)?;
+    let places = self.core.places_for(header);
+    if !self.core.events.has_places(places) {
+      return self.core.wait_for_places();
+    }
     if header.frame_type().is_data() {
       self.rx_data = Some(self.core.begin_data(header)?);
     } else {
       self.rx_active_header = Some(header);
       self.rx_payload_pos = 0;
     }
-    Ok(())
+    Ok(true)
   }
 
   fn validate_incoming_header(&mut self, header: FrameHeader) -> Result<(), Error> {
@@ -1727,14 +1849,15 @@ impl<Ro: Role> Connection<Ro> {
   }
 }
 
-impl Connection<Client> {
+impl<A: Allocator> Connection<Client, A> {
   /// Opens a new odd client request stream and queues its validated `HEADERS`
   /// (plus any `CONTINUATION` splits) atomically.
   ///
-  /// Returns [`Error::MaxConcurrentStreams`] at the peer's limit, or at a limit of
-  /// our own, and [`Error::WouldBlock`] while the queue has no room for the head.
-  /// Neither changes anything: call again once a stream has ended, or once what
-  /// waits is sent.
+  /// Returns [`Error::MaxConcurrentStreams`] at the peer's limit, or at
+  /// [`Limits::max_local_streams`], and [`Error::WouldBlock`] while the queue has no
+  /// room for the head. Neither changes anything: call again once a stream has
+  /// ended, or once what waits is sent. [`Error::BufferTooSmall`] says that the head
+  /// will never find room, see [`Limits::with_max_outbound_octets`].
   pub fn send_request<H: Headers>(
     &mut self,
     headers: &H,
@@ -1759,9 +1882,13 @@ impl Connection<Client> {
   }
 }
 
-impl Connection<Server> {
+impl<A: Allocator> Connection<Server, A> {
   /// Sends an interim (`1xx`) or final (`2xx..=5xx`) response `HEADERS` block
   /// (plus any `CONTINUATION` splits) on an open client request stream.
+  ///
+  /// On [`Error::WouldBlock`] nothing was queued: send what waits, and call
+  /// again. [`Error::BufferTooSmall`] says that the head will never find room, see
+  /// [`Limits::with_max_outbound_octets`].
   pub fn send_response<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -1774,9 +1901,9 @@ impl Connection<Server> {
 
 /// Decodes and dispatches one complete frame payload with `core` and
 /// `continuation` borrowed disjointly from `payload`.
-fn dispatch_payload<Ro: Role, F>(
-  core: &mut Core<Ro>,
-  continuation: &mut ContinuationAssembler<'_>,
+fn dispatch_payload<Ro: Role, A: Allocator, F>(
+  core: &mut Core<Ro, A>,
+  continuation: &mut ContinuationAssembler<Block<u8, A>>,
   header: FrameHeader,
   payload: &[u8],
   on_item: &mut F,
@@ -1819,13 +1946,13 @@ where
         Ok(AssemblyOutput::InProgress | AssemblyOutput::NotHeaderFrame) => return Ok(()),
         Err(ce) => core.fail_connection(ce.to_h2()),
       };
-      continuation.shrink_idle_buffer();
+      continuation.idle();
       res
     }
   }
 }
 
-impl<Ro: Role> Core<Ro> {
+impl<Ro: Role, A: Allocator> Core<Ro, A> {
   fn start(&mut self) -> Result<(), Error> {
     if self.closed {
       return Err(Error::Closed);
@@ -1873,9 +2000,11 @@ impl<Ro: Role> Core<Ro> {
       let out = preface_and_settings
         .get(..total)
         .ok_or(Error::InvalidState("preface slice out of bounds"))?;
-      self.tx.queue_start(out, wu_slice)?;
+      self.tx.queue(Kind::Start, StreamId::ZERO, out, wu_slice)?;
     } else {
-      self.tx.queue_start(settings_slice, wu_slice)?;
+      self
+        .tx
+        .queue(Kind::Start, StreamId::ZERO, settings_slice, wu_slice)?;
     }
     self.conn_recv_window = conn_win_copy;
     self.pending_local_settings.push(initial)?;
@@ -1903,14 +2032,15 @@ impl<Ro: Role> Core<Ro> {
 
   fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.ensure_writable()?;
+    self.pending_local_pings.ask_place()?;
     let mut buf = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let n = encode_ping(&opaque_data, false, &mut buf)
       .map_err(|_| Error::InvalidState("PING encoding failed"))?;
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
-    let _ = self.pending_local_pings.record_sent(opaque_data);
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
+    self.pending_local_pings.record_sent(opaque_data);
     Ok(())
   }
 
@@ -1930,6 +2060,18 @@ impl<Ro: Role> Core<Ro> {
     if !Ro::IS_CLIENT && !prev.enable_push() && desired.enable_push() {
       return Err(Error::InvalidState(
         "server cannot advertise SETTINGS_ENABLE_PUSH=1",
+      ));
+    }
+
+    // What these four announce is what the connection keeps memory for.
+    let limits = &self.limits;
+    if desired.header_table_size() > limits.header_table_size()
+      || desired.max_concurrent_streams().unwrap_or(u32::MAX) > limits.max_concurrent_streams()
+      || desired.max_frame_size() > limits.max_frame_size()
+      || desired.max_header_list_size().unwrap_or(u32::MAX) > limits.max_header_list_size()
+    {
+      return Err(Error::InvalidState(
+        "a SETTINGS value is above that of the connection's Limits",
       ));
     }
 
@@ -1985,12 +2127,11 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("SETTINGS slice out of bounds"))?;
-    self.pending_local_settings.push(effective_next)?;
-    if let Err(err) = self.tx.queue_control_local(slice) {
-      self.pending_local_settings.pop_back();
-      return Err(err);
+    if !self.pending_local_settings.has_place() {
+      return Err(Error::WouldBlock);
     }
-    Ok(())
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
+    self.pending_local_settings.push(effective_next)
   }
 
   #[inline]
@@ -2024,7 +2165,9 @@ impl<Ro: Role> Core<Ro> {
       .get(..p_len)
       .ok_or(Error::InvalidState("PING slice out of bounds"))?;
     let prior_matching = self.pending_local_pings.count_matching(ping_opaque);
-    self.tx.queue_shutdown_phase1(g_src, p_src)?;
+    self
+      .tx
+      .queue(Kind::Shutdown, StreamId::ZERO, g_src, p_src)?;
     self.local_goaway_last_id = Some(phase1_last_id);
     self.shutdown = ShutdownState::DrainingPhase1 {
       ping_opaque,
@@ -2042,7 +2185,7 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("GOAWAY slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     self.local_goaway_last_id = Some(last_id);
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
@@ -2081,7 +2224,7 @@ impl<Ro: Role> Core<Ro> {
     }
     self
       .tx
-      .queue_control_local_pair(&header_and_fixed, debug_data)?;
+      .queue(Kind::Own, StreamId::ZERO, &header_and_fixed, debug_data)?;
     self.local_goaway_last_id = Some(last_id);
     self.shutdown = ShutdownState::DrainingPhase2 {
       last_peer_stream_id: last_id,
@@ -2278,7 +2421,7 @@ impl<Ro: Role> Core<Ro> {
           let mut buf = [0u8; FRAME_HEADER_LEN + 4];
           if let Ok(n) = encode_window_update(sid, inc, &mut buf)
             && let Some(slice) = buf.get(..n)
-            && tx.queue_window_update(sid, slice).is_ok()
+            && tx.queue(Kind::WindowUpdate, sid, slice, &[]).is_ok()
           {
             *entry.recv_window_mut() = win_copy;
             if entry.recv_window().pending_update() > 0 {
@@ -2357,13 +2500,6 @@ impl<Ro: Role> Core<Ro> {
     }
   }
 
-  fn suppress_stream_unsent_data(&mut self, stream_id: StreamId) {
-    let refunded = self.tx.suppress_unsent_data(stream_id);
-    if refunded > 0 {
-      self.conn_send_window.restore_unsent(refunded);
-    }
-  }
-
   #[inline]
   fn missing_stream_error(&self, stream_id: StreamId, invalid_msg: &'static str) -> Error {
     if self.closed
@@ -2388,13 +2524,6 @@ impl<Ro: Role> Core<Ro> {
     let after = copy
       .on_send_rst()
       .map_err(|_| Error::InvalidState("cannot send RST_STREAM in current stream state"))?;
-    // RFC 9113 §8.1: when our local half has already ended (complete response
-    // queued) and we send RST_STREAM(NO_ERROR) to stop the peer's upload, keep
-    // all queued DATA intact ahead of RST_STREAM. Otherwise suppress untouched
-    // queued DATA frames and refund their unused connection send-window credit.
-    if !(code == H2Error::NoError && matches!(before, StreamState::HalfClosedLocal)) {
-      self.suppress_stream_unsent_data(stream_id);
-    }
     self.queue_rst_stream_local(stream_id, code)?;
     if let Some(slot) = self.streams.get_mut(stream_id) {
       *slot = copy;
@@ -2448,27 +2577,6 @@ impl<Ro: Role> Core<Ro> {
     Ok(())
   }
 
-  fn send_data(
-    &mut self,
-    stream_id: StreamId,
-    data: &[u8],
-    end_stream: bool,
-  ) -> Result<usize, Error> {
-    self.ensure_writable()?;
-    let prep = self.prepare_send_data(stream_id, data.len(), end_stream)?;
-    if prep.chunk_len == 0 && !prep.chunk_end_stream {
-      return Ok(0);
-    }
-    let slice = data
-      .get(..prep.chunk_len)
-      .ok_or(Error::InvalidState("DATA chunk out of bounds"))?;
-    self
-      .tx
-      .queue_data_slice(stream_id, slice, prep.chunk_end_stream)?;
-    self.commit_send_data(stream_id, prep);
-    Ok(prep.chunk_len)
-  }
-
   fn start_data(
     &mut self,
     stream_id: StreamId,
@@ -2484,39 +2592,63 @@ impl<Ro: Role> Core<Ro> {
         "a DATA frame needs a payload or END_STREAM",
       ));
     }
-    let prep = self.prepare_send_data(stream_id, len, end_stream)?;
-    let header = build_data_header(stream_id, prep.chunk_len, prep.chunk_end_stream)?;
-    self.commit_send_data(stream_id, prep);
+    let Some(existing) = self.streams.get(stream_id).copied() else {
+      return Err(
+        self.missing_stream_error(stream_id, "cannot send DATA on unknown or idle stream"),
+      );
+    };
+    let before = existing.state();
+    if !before.can_send_data() {
+      return Err(Error::InvalidState(
+        "cannot send DATA in current stream state",
+      ));
+    }
+    let most = self
+      .peer_settings
+      .max_frame_size()
+      .min(self.conn_send_window.available())
+      .min(existing.send_window().available());
+    if len > 0 && most == 0 {
+      return Err(Error::FlowControlBlocked);
+    }
+    // A frame takes less than 2^24 octets, so nothing is cut off here.
+    let taken = u32::try_from(len).unwrap_or(u32::MAX).min(most);
+    let chunk_len = usize::try_from(taken).unwrap_or(usize::MAX);
+    let ends = end_stream && chunk_len == len;
+
+    let mut updated = existing;
+    let after = match updated.on_send_data(Ro::IS_CLIENT, taken, taken, ends) {
+      Ok(state) => state,
+      Err(StreamError::Flow(FlowError::InsufficientSendWindow)) => {
+        return Err(Error::FlowControlBlocked);
+      }
+      Err(_) => {
+        return Err(Error::InvalidState(
+          "outbound DATA violates message framing or Content-Length",
+        ));
+      }
+    };
+    let mut window = self.conn_send_window;
+    if window.consume_data(taken, ends).is_err() {
+      return Err(Error::FlowControlBlocked);
+    }
+    let header = build_data_header(stream_id, chunk_len, ends)?;
+
+    // Nothing fails from here on.
+    self.conn_send_window = window;
+    if let Some(slot) = self.streams.get_mut(stream_id) {
+      *slot = updated;
+    }
+    self
+      .concurrency
+      .record_transition(existing.initiated_by_peer(), before, after);
+    self.retire_if_closed(stream_id, after, updated.recv_window().unconsumed());
     Ok(DataStart {
       header,
       stream_id,
-      len: prep.chunk_len,
-      end_stream: prep.chunk_end_stream,
+      len: chunk_len,
+      end_stream: ends,
     })
-  }
-
-  fn send_data_buf<R: RangeBounds<usize>>(
-    &mut self,
-    stream_id: StreamId,
-    buf: DataBuf,
-    range: R,
-    end_stream: bool,
-  ) -> Result<usize, Error> {
-    self.ensure_writable()?;
-    let (offset, len) = resolve_buf_range(buf.as_ref().len(), range)?;
-    let prep = self.prepare_send_data(stream_id, len, end_stream)?;
-    if prep.chunk_len == 0 && !prep.chunk_end_stream {
-      return Ok(0);
-    }
-    self.tx.queue_data_buf(
-      stream_id,
-      buf,
-      offset,
-      prep.chunk_len,
-      prep.chunk_end_stream,
-    )?;
-    self.commit_send_data(stream_id, prep);
-    Ok(prep.chunk_len)
   }
 
   fn handle_frame_decode_error(
@@ -2550,9 +2682,9 @@ impl<Ro: Role> Core<Ro> {
     if frame.param_count() > (self.limits.max_settings_params_per_frame() as usize) {
       return self.fail_connection(H2Error::EnhanceYourCalm);
     }
-    // Check peer-response budget before mutating peer settings or HPACK.
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
+    // Asked before the peer's settings and HPACK change.
+    if let Err(err) = self.tx.ask_reply() {
+      return self.fail_reply(err);
     }
 
     let mut connect_enabled = self.peer_settings.enable_connect_protocol();
@@ -2648,11 +2780,7 @@ impl<Ro: Role> Core<Ro> {
     let is_initial = !self.peer_settings_received;
     let mut ack = [0u8; FRAME_HEADER_LEN];
     let _ = encode_settings_ack(&mut ack);
-    match self.tx.queue_control_peer_response(&ack) {
-      Ok(()) => {}
-      Err(Error::Protocol(code)) => return self.fail_connection(code),
-      Err(_) => return self.fail_connection(H2Error::InternalError),
-    }
+    self.queue_reply(Kind::Reply, StreamId::ZERO, &ack)?;
     self.peer_settings_received = true;
     self.events.push(Event::PeerSettings(SettingsEvent::new(
       self.peer_settings,
@@ -2723,9 +2851,8 @@ impl<Ro: Role> Core<Ro> {
         let slice = buf
           .get(..n)
           .ok_or(Error::Protocol(H2Error::InternalError))?;
-        if self.tx.queue_control_local(slice).is_err() {
-          return self.fail_connection(H2Error::InternalError);
-        }
+        // A reply like any other: the peer's PING ACK has called for it.
+        self.queue_reply(Kind::Reply, StreamId::ZERO, slice)?;
         self.local_goaway_last_id = Some(last_id);
         self.shutdown = ShutdownState::DrainingPhase2 {
           last_peer_stream_id: last_id,
@@ -2739,16 +2866,9 @@ impl<Ro: Role> Core<Ro> {
       self.events.push(Event::Ping(PingEvent::new(opaque, true)));
       return Ok(());
     }
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
     let mut ack = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let _ = encode_ping(&opaque, true, &mut ack);
-    match self.tx.queue_ping_ack_peer_response(&ack) {
-      Ok(()) => {}
-      Err(Error::Protocol(code)) => return self.fail_connection(code),
-      Err(_) => return self.fail_connection(H2Error::InternalError),
-    }
+    self.queue_reply(Kind::PingAck, StreamId::ZERO, &ack)?;
     self.events.push(Event::Ping(PingEvent::new(opaque, false)));
     Ok(())
   }
@@ -2782,7 +2902,10 @@ impl<Ro: Role> Core<Ro> {
       return Ok(());
     }
     // RFC 9218 §7.2: ignore PRIORITY_UPDATE for already-closed streams.
-    if self.streams.get(element_id).is_none()
+    let stream = self.streams.get(element_id);
+    let attached = stream.and_then(StreamEntry::attached);
+    let is_live = stream.is_some();
+    if !is_live
       && (self.closed_history.get(element_id).is_some()
         || self.id_tracker.classify_absent(element_id).is_closed())
     {
@@ -2791,7 +2914,7 @@ impl<Ro: Role> Core<Ro> {
     // RFC 9218 §7.1: cap distinct prioritized idle streams at our configured
     // limit from the start (dropping above cap before ACK, failing with
     // PROTOCOL_ERROR after ACK) using a single lookup per frame.
-    if self.streams.get(element_id).is_none() {
+    if !is_live {
       let active = self.concurrency.peer_active();
       match self.prioritized_idle.track_if_within(
         element_id,
@@ -2807,11 +2930,9 @@ impl<Ro: Role> Core<Ro> {
         }
       }
     }
-    self
-      .events
-      .push(Event::PriorityUpdate(PriorityUpdateEvent::new(
-        element_id, priority,
-      )));
+    self.events.push(Event::PriorityUpdate(
+      PriorityUpdateEvent::new(element_id, priority).with_attached(attached),
+    ));
     Ok(())
   }
 
@@ -2829,15 +2950,13 @@ impl<Ro: Role> Core<Ro> {
 
     // RFC 9113 §6.8: peer will never process locally initiated streams above
     // `last_id`; retire excluded active local streams in one pass, emit one
-    // `Event::StreamGoAway` per removed stream, return any unread bytes to the
-    // connection window, and refund suppressible untouched DATA while
-    // preserving committed HPACK blocks and locked transmits.
+    // `Event::StreamGoAway` per removed stream, and return any unread bytes to
+    // the connection window. Header blocks that are queued already still go out:
+    // the peer's HPACK table counts on them.
     let err_code = frame.error_code();
     let streams = &mut self.streams;
     let concurrency = &mut self.concurrency;
     let closed_history = &mut self.closed_history;
-    let tx = &mut self.tx;
-    let conn_send_window = &mut self.conn_send_window;
     let events = &mut self.events;
     let mut returned_unread: u64 = 0;
     let mut evicted_unread: u64 = 0;
@@ -2853,12 +2972,10 @@ impl<Ro: Role> Core<Ro> {
           ClosedReason::GoAwayExcluded,
           0,
         ));
-        let refunded = tx.suppress_unsent_data(sid);
-        if refunded > 0 {
-          conn_send_window.restore_unsent(refunded);
-        }
         returned_unread = returned_unread.saturating_add(unread);
-        events.push(Event::StreamGoAway(StreamGoAwayEvent::new(sid, err_code)));
+        events.push(Event::StreamGoAway(
+          StreamGoAwayEvent::new(sid, err_code).with_attached(entry.attached()),
+        ));
       },
     );
     self.evicted_unread = self.evicted_unread.saturating_add(evicted_unread);
@@ -2889,15 +3006,15 @@ impl<Ro: Role> Core<Ro> {
       let before = entry.state();
       let initiated_by_peer = entry.initiated_by_peer();
       let unread = entry.recv_window().unconsumed();
+      let attached = entry.attached();
       match entry.on_recv_rst() {
         Ok(RecvDisposition::Process) => {
           let _ = self.streams.remove(sid);
           self.record_closed(sid, ClosedReason::ResetRemote, 0);
-          self.suppress_stream_unsent_data(sid);
           // Keep concurrency slot and unread connection-window bytes held until
           // `poll_event` hands out `Event::RstStream` to the driver.
           self.push_reset_event(
-            Event::RstStream(RstStreamEvent::new(sid, frame.error_code())),
+            Event::RstStream(RstStreamEvent::new(sid, frame.error_code()).with_attached(attached)),
             PendingResetRelease {
               stream_id: sid,
               initiated_by_peer,
@@ -2907,25 +3024,18 @@ impl<Ro: Role> Core<Ro> {
           );
           return Ok(());
         }
-        Ok(RecvDisposition::Ignore) => {
-          self.suppress_stream_unsent_data(sid);
-          return Ok(());
-        }
+        Ok(RecvDisposition::Ignore) => return Ok(()),
         Err(se) => return self.handle_stream_error(sid, se),
       }
     }
     if self.closed_history.get(sid).is_some() || self.is_post_local_goaway_peer_stream(sid) {
-      self.suppress_stream_unsent_data(sid);
       return Ok(());
     }
     match self.id_tracker.classify_absent(sid) {
       AbsentStreamState::Connection
       | AbsentStreamState::PeerIdle
       | AbsentStreamState::LocalIdle => self.fail_connection(H2Error::ProtocolError),
-      AbsentStreamState::Closed => {
-        self.suppress_stream_unsent_data(sid);
-        Ok(())
-      }
+      AbsentStreamState::Closed => Ok(()),
     }
   }
 
@@ -2946,11 +3056,12 @@ impl<Ro: Role> Core<Ro> {
     }
 
     if let Some(entry) = self.streams.get_mut(sid) {
+      let attached = entry.attached();
       match entry.on_recv_window_update(increment) {
         Ok(RecvDisposition::Process) => {
-          self
-            .events
-            .push(Event::WindowUpdate(WindowUpdateEvent::new(sid, increment)));
+          self.events.push(Event::WindowUpdate(
+            WindowUpdateEvent::new(sid, increment).with_attached(attached),
+          ));
           return Ok(());
         }
         Ok(RecvDisposition::Ignore) => return Ok(()),
@@ -2969,6 +3080,40 @@ impl<Ro: Role> Core<Ro> {
       | AbsentStreamState::PeerIdle
       | AbsentStreamState::LocalIdle => self.fail_connection(H2Error::ProtocolError),
       AbsentStreamState::Closed => Ok(()),
+    }
+  }
+
+  /// The answer to a frame that finds too few places. If nothing waits in the
+  /// queue, taking events would not help: there is no memory for it.
+  #[cold]
+  fn wait_for_places(&mut self) -> Result<bool, Error> {
+    if self.events.queued.is_empty() {
+      return self.fail_connection(H2Error::InternalError);
+    }
+    Ok(false)
+  }
+
+  /// How many events the frame behind `header` can leave at most. Those of a
+  /// connection that fails are not among them.
+  #[inline]
+  fn places_for(&self, header: FrameHeader) -> usize {
+    match header.frame_type() {
+      // One for each stream of ours that it ends, and its own.
+      FrameType::GoAway => usize::try_from(self.concurrency.local_active())
+        .unwrap_or(usize::MAX)
+        .saturating_add(1),
+      // Only one of the wrong length ends its stream.
+      FrameType::Priority => usize::from(header.length() != 5),
+      FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
+        usize::from(header.flags().contains(Flags::END_HEADERS))
+      }
+      FrameType::Unknown(_) => 0,
+      FrameType::Data
+      | FrameType::Settings
+      | FrameType::Ping
+      | FrameType::RstStream
+      | FrameType::WindowUpdate
+      | FrameType::PriorityUpdate => 1,
     }
   }
 
@@ -3109,6 +3254,7 @@ impl<Ro: Role> Core<Ro> {
       return Ok(taken);
     };
 
+    let attached = entry.attached();
     entry.recv_window_mut().lend(len);
     self.conn_recv_window.lend(len);
     if has_ended {
@@ -3141,12 +3287,9 @@ impl<Ro: Role> Core<Ro> {
     }
     let end_stream = has_ended && data.end_stream;
     if len > 0 || end_stream {
-      on_item(InboundItem::Data(DataItem::new(
-        sid,
-        payload,
-        payload_offset,
-        end_stream,
-      )));
+      on_item(InboundItem::Data(
+        DataItem::new(sid, payload, payload_offset, end_stream).with_attached(attached),
+      ));
     }
     Ok(taken)
   }
@@ -3202,6 +3345,9 @@ impl<Ro: Role> Core<Ro> {
         if self.id_tracker.accept_peer_open(promised).is_err() {
           return self.fail_connection::<HeaderPlan>(H2Error::ProtocolError);
         }
+        // Refused, always. A connection that takes pushes has streams of both sides,
+        // and `StreamStore` needs a list for each: it counts on identifiers that
+        // only rise.
         Ok(HeaderPlan::RefusePush(promised))
       }
       HeadersKind::Headers => {
@@ -3215,6 +3361,7 @@ impl<Ro: Role> Core<Ro> {
               msg_kind: MessageKind::Trailers,
               is_trailers: true,
               response_to_connect: false,
+              attached: entry.attached(),
             }),
             (
               true,
@@ -3229,6 +3376,7 @@ impl<Ro: Role> Core<Ro> {
                 },
                 is_trailers: !awaiting,
                 response_to_connect: entry.req_any_connect(),
+                attached: entry.attached(),
               })
             }
             (_, StreamState::HalfClosedRemote) => Ok(HeaderPlan::DecodeThenResetStream {
@@ -3279,7 +3427,11 @@ impl<Ro: Role> Core<Ro> {
               .concurrency
               .peer_active()
               .saturating_add(self.prioritized_idle.len_u32());
-            if combined_active >= self.concurrency.peer_max_from_local() {
+            // The slot is taken before the block is decoded. Without one the block
+            // still goes through HPACK, and the stream is refused.
+            if combined_active >= self.concurrency.peer_max_from_local()
+              || !self.streams.has_place()
+            {
               return Ok(HeaderPlan::DecodeThenResetStream {
                 code: H2Error::RefusedStream,
                 already_in_store: false,
@@ -3367,7 +3519,7 @@ impl<Ro: Role> Core<Ro> {
             let mut entry = self.new_peer_entry()?;
             let before = entry.state();
             let opened = entry.on_recv_headers(false, ValidatedMeta::unread_request(), end_stream);
-            if opened.is_err() || self.streams.insert(sid, entry).is_err() {
+            if opened.is_err() || !self.streams.insert(sid, entry) {
               return self.reject_new_request(sid, end_stream, H2Error::RefusedStream, on_item);
             }
             self
@@ -3377,11 +3529,11 @@ impl<Ro: Role> Core<Ro> {
               sid, end_stream,
             )));
           }
-          HeaderPlan::Existing { .. } => {
+          HeaderPlan::Existing { attached, .. } => {
             self.reset_active_stream(sid, code)?;
-            on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-              sid, code,
-            )));
+            on_item(InboundItem::HeadersRejected(
+              StreamErrorEvent::new(sid, code).with_attached(attached),
+            ));
           }
           _ => {}
         }
@@ -3394,11 +3546,11 @@ impl<Ro: Role> Core<Ro> {
             self.record_peer_stream_error()?;
             self.reject_new_request(sid, end_stream, code, on_item)?;
           }
-          HeaderPlan::Existing { .. } => {
+          HeaderPlan::Existing { attached, .. } => {
             self.reset_active_stream_on_wire_error(sid, code)?;
-            on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-              sid, code,
-            )));
+            on_item(InboundItem::HeadersRejected(
+              StreamErrorEvent::new(sid, code).with_attached(attached),
+            ));
           }
           _ => {}
         }
@@ -3411,7 +3563,7 @@ impl<Ro: Role> Core<Ro> {
           match entry.on_recv_headers(false, meta, end_stream) {
             Ok(RecvDisposition::Process) => {
               let after = entry.state();
-              if self.streams.insert(sid, entry).is_err() {
+              if !self.streams.insert(sid, entry) {
                 return self.reject_new_request(sid, end_stream, H2Error::RefusedStream, on_item);
               }
               self.concurrency.record_transition(true, before, after);
@@ -3441,7 +3593,11 @@ impl<Ro: Role> Core<Ro> {
             }
           }
         }
-        HeaderPlan::Existing { is_trailers, .. } => {
+        HeaderPlan::Existing {
+          is_trailers,
+          attached,
+          ..
+        } => {
           let Some(entry) = self.streams.get_mut(sid) else {
             return Ok(());
           };
@@ -3455,12 +3611,10 @@ impl<Ro: Role> Core<Ro> {
                 .concurrency
                 .record_transition(initiated_by_peer, before, after);
               self.retire_if_closed(sid, after, unread);
-              on_item(InboundItem::HeadersComplete(HeadersCompleteItem::new(
-                sid,
-                meta,
-                end_stream,
-                is_trailers,
-              )));
+              on_item(InboundItem::HeadersComplete(
+                HeadersCompleteItem::new(sid, meta, end_stream, is_trailers)
+                  .with_attached(attached),
+              ));
               return Ok(());
             }
             Ok(RecvDisposition::Ignore) => return Ok(()),
@@ -3471,9 +3625,9 @@ impl<Ro: Role> Core<Ro> {
                 None => H2Error::ProtocolError,
               };
               self.reset_active_stream_on_wire_error(sid, code)?;
-              on_item(InboundItem::HeadersRejected(StreamErrorEvent::new(
-                sid, code,
-              )));
+              on_item(InboundItem::HeadersRejected(
+                StreamErrorEvent::new(sid, code).with_attached(attached),
+              ));
               return Ok(());
             }
           }
@@ -3519,90 +3673,6 @@ impl<Ro: Role> Core<Ro> {
     Ok(())
   }
 
-  fn prepare_send_data(
-    &self,
-    stream_id: StreamId,
-    data_len: usize,
-    end_stream: bool,
-  ) -> Result<PreparedDataSend, Error> {
-    let Some(existing) = self.streams.get(stream_id).copied() else {
-      return Err(
-        self.missing_stream_error(stream_id, "cannot send DATA on unknown or idle stream"),
-      );
-    };
-    let before = existing.state();
-    if !before.can_send_data() {
-      return Err(Error::InvalidState(
-        "cannot send DATA in current stream state",
-      ));
-    }
-    let initiated_by_peer = existing.initiated_by_peer();
-    let max_frame = self.peer_settings.max_frame_size();
-    let conn_avail = self.conn_send_window.available();
-    let stream_avail = existing.send_window().available();
-    let flow_max = max_frame.min(conn_avail).min(stream_avail) as usize;
-    if data_len > 0 && flow_max == 0 {
-      return Err(Error::FlowControlBlocked);
-    }
-
-    let (chunk_len, chunk_end_stream) = if data_len == 0 {
-      (0usize, end_stream)
-    } else {
-      let take = data_len.min(flow_max);
-      (take, end_stream && take == data_len)
-    };
-
-    let chunk_u32 =
-      u32::try_from(chunk_len).map_err(|_| Error::Protocol(H2Error::FrameSizeError))?;
-    let mut updated = existing;
-    let after = match updated.on_send_data(Ro::IS_CLIENT, chunk_u32, chunk_u32, chunk_end_stream) {
-      Ok(s) => s,
-      Err(StreamError::Flow(FlowError::InsufficientSendWindow)) => {
-        return Err(Error::FlowControlBlocked);
-      }
-      Err(_) => {
-        return Err(Error::InvalidState(
-          "outbound DATA violates message framing or Content-Length",
-        ));
-      }
-    };
-    let mut conn_win_copy = self.conn_send_window;
-    if conn_win_copy
-      .consume_data(chunk_u32, chunk_end_stream)
-      .is_err()
-    {
-      return Err(Error::FlowControlBlocked);
-    }
-
-    if (chunk_len > 0 || chunk_end_stream) && !self.tx.can_enqueue_stream() {
-      return Err(Error::WouldBlock);
-    }
-
-    Ok(PreparedDataSend {
-      chunk_len,
-      chunk_end_stream,
-      before,
-      after,
-      initiated_by_peer,
-      updated,
-    })
-  }
-
-  fn commit_send_data(&mut self, stream_id: StreamId, prep: PreparedDataSend) {
-    let chunk_u32 = u32::try_from(prep.chunk_len).unwrap_or(u32::MAX);
-    let _ = self
-      .conn_send_window
-      .consume_data(chunk_u32, prep.chunk_end_stream);
-    let unread = prep.updated.recv_window().unconsumed();
-    if let Some(slot) = self.streams.get_mut(stream_id) {
-      *slot = prep.updated;
-    }
-    self
-      .concurrency
-      .record_transition(prep.initiated_by_peer, prep.before, prep.after);
-    self.retire_if_closed(stream_id, prep.after, unread);
-  }
-
   fn check_peer_header_list_limit(&self, list_size: usize) -> Result<(), Error> {
     if let Some(max) = self.peer_settings.max_header_list_size()
       && list_size > (max as usize)
@@ -3623,20 +3693,10 @@ impl<Ro: Role> Core<Ro> {
   ) -> Result<(), Error> {
     let peer_max_frame = self.peer_settings.max_frame_size();
     let max_frag = usize::try_from(peer_max_frame).unwrap_or(16_384).max(1);
-    let max_tx_bytes = framed_header_block_len(encoded_upper, max_frag)?;
-    if !self.tx.can_enqueue_stream() {
-      return Err(Error::WouldBlock);
-    }
-
-    let vec = &mut self.hpack_tx_scratch;
-    // Pre-reserve BOTH the final framed transmit buffer and the scratch
-    // buffer BEFORE mutating `hpack_encoder` so framing cannot fail after
-    // dynamic table changes!
-    let mut prealloc_framed = std::vec::Vec::new();
-    prealloc_framed
-      .try_reserve_exact(max_tx_bytes)
-      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(max_tx_bytes, 0)))?;
-    vec.clear();
+    // All that the block needs is there BEFORE `hpack_encoder` changes, so nothing can
+    // fail for want of it after the dynamic table has moved.
+    let out = self.tx.begin_header_block(encoded_upper, max_frag)?;
+    let mut at = 0usize;
     let mut enc_err: Option<HpackError> = None;
     let mut seen_digest = FieldDigest::new();
     let mut count_exceeded = false;
@@ -3650,29 +3710,25 @@ impl<Ro: Role> Core<Ro> {
         return;
       }
       let policy = outbound_indexing_policy(field);
-      if let Err(e) = self
+      let rest = out.get_mut(at..).unwrap_or(&mut []);
+      match self
         .hpack_encoder
-        .encode_field_vec(field.name(), field.value(), policy, vec)
+        .encode_field(field.name(), field.value(), policy, rest)
       {
-        enc_err = Some(e);
+        Ok(written) => at = at.saturating_add(written),
+        Err(e) => enc_err = Some(e),
       }
     });
     if iter_res.is_err() || enc_err.is_some() {
-      let had_bytes = !vec.is_empty();
-      shrink_tx_scratch(vec);
-      if had_bytes || self.hpack_encoder.is_invalidated() {
+      if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
       iter_res?;
-      if let Some(e) = enc_err {
-        return Err(hpack_encode_err(e));
-      }
+      return enc_err.map_or(Ok(()), |e| Err(hpack_encode_err(e)));
     }
     if count_exceeded || seen_digest != expected_digest {
-      let had_bytes = !vec.is_empty();
-      shrink_tx_scratch(vec);
-      if had_bytes || self.hpack_encoder.is_invalidated() {
+      if at > 0 || self.hpack_encoder.is_invalidated() {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
@@ -3680,34 +3736,17 @@ impl<Ro: Role> Core<Ro> {
         "Headers::for_each yielded different fields between passes",
       ));
     }
-    if vec.is_empty() {
-      let mut upd_buf = [0u8; 16];
-      match self.hpack_encoder.flush_table_size_updates(&mut upd_buf) {
-        Ok(written) => {
-          if let Some(slice) = upd_buf.get(..written)
-            && !slice.is_empty()
-          {
-            vec.extend_from_slice(slice);
-          }
-        }
-        Err(e) => {
-          shrink_tx_scratch(vec);
-          return Err(hpack_encode_err(e));
-        }
-      }
+    if at == 0 {
+      at = self
+        .hpack_encoder
+        .flush_table_size_updates(out)
+        .map_err(hpack_encode_err)?;
     }
-    let had_bytes = !vec.is_empty();
-    let queue_res = self.tx.queue_header_block_preallocated(
-      stream_id,
-      vec.as_slice(),
-      opens_stream,
-      end_stream,
-      peer_max_frame,
-      prealloc_framed,
-    );
-    shrink_tx_scratch(vec);
-    if let Err(err) = queue_res {
-      if had_bytes {
+    let queued = self
+      .tx
+      .end_header_block(stream_id, at, max_frag, opens_stream, end_stream);
+    if let Err(err) = queued {
+      if at > 0 {
         self.hpack_encoder.invalidate();
         return self.fail_connection(H2Error::InternalError);
       }
@@ -3750,7 +3789,9 @@ impl<Ro: Role> Core<Ro> {
   /// event is taken.
   fn reset_active_stream(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
     let mut pending_release: Option<PendingResetRelease> = None;
+    let mut attached = None;
     if let Some(entry) = self.streams.get_mut(sid) {
+      attached = entry.attached();
       let before = entry.state();
       let initiated_by_peer = entry.initiated_by_peer();
       let unread = entry.recv_window().unconsumed();
@@ -3767,9 +3808,8 @@ impl<Ro: Role> Core<Ro> {
         unread_bytes: unread,
       });
     }
-    self.suppress_stream_unsent_data(sid);
     self.queue_rst_stream_peer_response(sid, code)?;
-    let ev = Event::StreamError(StreamErrorEvent::new(sid, code));
+    let ev = Event::StreamError(StreamErrorEvent::new(sid, code).with_attached(attached));
     if let Some(rel) = pending_release {
       self.push_reset_event(ev, rel);
     } else {
@@ -3790,7 +3830,8 @@ impl<Ro: Role> Core<Ro> {
   /// streams in `peer_held_reset_slots`.
   fn push_reset_event(&mut self, event: Event, release: PendingResetRelease) {
     let holds_peer_slot = release.holds_concurrency_slot && release.initiated_by_peer;
-    if self.events.push_with_reset_release(event, release) && holds_peer_slot {
+    self.events.push_with_reset_release(event, release);
+    if holds_peer_slot {
       self.peer_held_reset_slots = self.peer_held_reset_slots.saturating_add(1);
     }
   }
@@ -3831,7 +3872,7 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("WINDOW_UPDATE slice out of bounds"))?;
-    self.tx.queue_window_update(sid, slice)
+    self.tx.queue(Kind::WindowUpdate, sid, slice, &[])
   }
 
   fn queue_rst_stream_local(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
@@ -3841,23 +3882,35 @@ impl<Ro: Role> Core<Ro> {
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("RST_STREAM slice out of bounds"))?;
-    self.tx.queue_rst_stream_local(sid, slice)
+    self.tx.queue(Kind::Reset, sid, slice, &[])
   }
 
   fn queue_rst_stream_peer_response(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
-    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
     let mut buf = [0u8; FRAME_HEADER_LEN + 4];
     let n = encode_rst_stream(sid, code, &mut buf)
       .map_err(|_| Error::InvalidState("RST_STREAM encoding failed"))?;
     let slice = buf
       .get(..n)
       .ok_or(Error::InvalidState("RST_STREAM slice out of bounds"))?;
-    match self.tx.queue_rst_stream_peer_response(sid, slice) {
+    self.queue_reply(Kind::ResetReply, sid, slice)
+  }
+
+  /// Queues a frame that a frame of the peer has called for. If it finds no place,
+  /// the connection ends.
+  fn queue_reply(&mut self, kind: Kind, sid: StreamId, frame: &[u8]) -> Result<(), Error> {
+    match self.tx.queue(kind, sid, frame, &[]) {
       Ok(()) => Ok(()),
-      Err(Error::Protocol(c)) => self.fail_connection(c),
-      Err(_) => self.fail_connection(H2Error::InternalError),
+      Err(err) => self.fail_reply(err),
+    }
+  }
+
+  /// Ends the connection because of a reply that cannot be queued: the peer wants
+  /// more of them than it takes, or there is no memory.
+  #[cold]
+  fn fail_reply(&mut self, err: Error) -> Result<(), Error> {
+    match err {
+      Error::Protocol(code) => self.fail_connection(code),
+      _ => self.fail_connection(H2Error::InternalError),
     }
   }
 
@@ -3870,7 +3923,7 @@ impl<Ro: Role> Core<Ro> {
       if let Ok(n) = encode_goaway(last_id, code, &[], &mut buf)
         && let Some(slice) = buf.get(..n)
       {
-        let _ = self.tx.queue_control_local(slice);
+        let _ = self.tx.queue(Kind::LastGoAway, StreamId::ZERO, slice, &[]);
         self.local_goaway_last_id = Some(last_id);
       }
       self.events.push_terminal_error(ConnErrorEvent::new(code));
@@ -3879,7 +3932,7 @@ impl<Ro: Role> Core<Ro> {
   }
 }
 
-impl Core<Client> {
+impl<A: Allocator> Core<Client, A> {
   fn send_request<H: Headers>(&mut self, headers: &H, end_stream: bool) -> Result<StreamId, Error> {
     self.ensure_writable()?;
     if self.peer_goaway_last_id.is_some() || !matches!(self.shutdown, ShutdownState::Active) {
@@ -3888,10 +3941,12 @@ impl Core<Client> {
     let Some(next_id) = self.id_tracker.peek_next_local() else {
       return Err(Error::GoingAway);
     };
-    if self.concurrency.check_local_open().is_err() {
+    let local_active = self.concurrency.local_active();
+    if local_active >= self.limits.max_local_streams()
+      || self.concurrency.check_local_open().is_err()
+    {
       return Err(Error::MaxConcurrentStreams);
     }
-    let local_active = self.concurrency.local_active();
     let peer_max = self.concurrency.local_max_from_peer();
     let target_id =
       if local_active.saturating_add(self.prioritized_idle.count_above(next_id)) < peer_max {
@@ -3929,6 +3984,11 @@ impl Core<Client> {
       .on_send_headers(true, scan.meta, end_stream)
       .map_err(|_| Error::InvalidState("outbound request violates message framing"))?;
 
+    // The slot is taken before the head is encoded: the table of the encoder must
+    // not move for a stream that does not come to be.
+    if !self.streams.has_place() {
+      return Err(Error::NoMemory);
+    }
     self.encode_and_queue_header_block(
       target_id,
       headers,
@@ -3943,8 +4003,8 @@ impl Core<Client> {
       .commit_local_open(target_id)
       .map_err(|_| Error::GoingAway)?;
     self.prioritized_idle.retire_up_to(target_id);
-    if !after.is_closed() && self.streams.insert(target_id, entry).is_err() {
-      return Err(Error::MaxConcurrentStreams);
+    if !after.is_closed() {
+      let _ = self.streams.insert(target_id, entry);
     }
     self.concurrency.record_transition(false, before, after);
     self.retire_if_closed(target_id, after, 0);
@@ -3986,11 +4046,19 @@ impl Core<Client> {
         .len_u32()
         .saturating_sub(u32::from(already_tracked));
       let combined = self.concurrency.local_active().saturating_add(other_idle);
-      if combined >= self.concurrency.local_max_from_peer() {
+      if combined
+        >= self
+          .concurrency
+          .local_max_from_peer()
+          .min(self.limits.max_local_streams())
+      {
         return Err(Error::MaxConcurrentStreams);
       }
     }
     let track_idle = is_idle && !already_tracked;
+    if track_idle && !self.prioritized_idle.has_place() {
+      return Err(Error::NoMemory);
+    }
     let mut val_buf = [0u8; MAX_PRIORITY_LEN];
     let val_len = priority
       .format_into(&mut val_buf)
@@ -4004,15 +4072,15 @@ impl Core<Client> {
     let slice = frame_buf
       .get(..frame_len)
       .ok_or(Error::InvalidState("PRIORITY_UPDATE slice out of bounds"))?;
-    self.tx.queue_control_local(slice)?;
+    self.tx.queue(Kind::Own, StreamId::ZERO, slice, &[])?;
     if track_idle {
-      let _ = self.prioritized_idle.insert_new(stream_id);
+      self.prioritized_idle.insert_new(stream_id);
     }
     Ok(())
   }
 }
 
-impl Core<Server> {
+impl<A: Allocator> Core<Server, A> {
   fn send_response<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -4073,6 +4141,7 @@ enum HeaderPlan {
     msg_kind: MessageKind,
     is_trailers: bool,
     response_to_connect: bool,
+    attached: Option<u32>,
   },
 }
 
@@ -4085,8 +4154,8 @@ enum HeaderDecodeOutcome {
   Valid(ValidatedMeta),
 }
 
-fn decode_and_validate_block<F>(
-  decoder: &mut HpackDecoder<'_>,
+fn decode_and_validate_block<A: Allocator, F>(
+  decoder: &mut OwnedDecoder<A>,
   block: &[u8],
   sid: StreamId,
   plan: HeaderPlan,
@@ -4127,13 +4196,16 @@ where
     HeaderPlan::Existing {
       msg_kind,
       response_to_connect,
+      attached,
       ..
     } => {
       let cfg = ValidationConfig::inbound().with_response_to_connect(response_to_connect);
       let mut validator = HeaderValidator::new(msg_kind, cfg);
       let res = decoder.decode(block, |field| {
         validator.observe(field.name(), field.value());
-        on_item(InboundItem::HeaderField(HeaderFieldItem::new(sid, field)));
+        on_item(InboundItem::HeaderField(
+          HeaderFieldItem::new(sid, field).with_attached(attached),
+        ));
       });
       match res {
         Ok(DecodeStatus::Complete) => {}
@@ -4289,38 +4361,6 @@ fn outbound_indexing_policy(field: HeaderField<'_>) -> IndexingPolicy {
     IndexingPolicy::NeverIndex
   } else {
     IndexingPolicy::Index
-  }
-}
-
-fn resolve_buf_range<R: RangeBounds<usize>>(
-  buf_len: usize,
-  range: R,
-) -> Result<(usize, usize), Error> {
-  let start = match range.start_bound() {
-    Bound::Included(&s) => s,
-    Bound::Excluded(&s) => s
-      .checked_add(1)
-      .ok_or(Error::InvalidState("DATA buffer range start overflow"))?,
-    Bound::Unbounded => 0,
-  };
-  let end = match range.end_bound() {
-    Bound::Included(&e) => e
-      .checked_add(1)
-      .ok_or(Error::InvalidState("DATA buffer range end overflow"))?,
-    Bound::Excluded(&e) => e,
-    Bound::Unbounded => buf_len,
-  };
-  if start > end || end > buf_len {
-    return Err(Error::InvalidState("DATA buffer range out of bounds"));
-  }
-  Ok((start, end.saturating_sub(start)))
-}
-
-#[inline]
-fn shrink_tx_scratch(vec: &mut std::vec::Vec<u8>) {
-  vec.clear();
-  if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-    crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
   }
 }
 

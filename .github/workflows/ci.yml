@@ -177,7 +177,6 @@ jobs:
       - run: cargo clippy -p h1-proto --no-default-features --features no-atomic,memspan -- -D warnings
       - run: cargo clippy -p h2-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h2-proto --no-default-features --features alloc -- -D warnings
-      - run: cargo clippy -p h2-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
       # fulmar-tls: the core and `alloc` tiers, `alloc` with rustls, and `std`.
@@ -717,12 +716,12 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
       - run: cargo test -p h1-proto --no-default-features --features memspan
       # h2-proto: the frames and HPACK over slices without any allocator, and the
-      # whole crate with `alloc` and, for Cortex-M0+, `no-atomic`.
+      # whole crate with `alloc`, which needs no atomics, so also for Cortex-M0+.
       - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
-      - run: cargo check -p h2-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p h2-proto --no-default-features
       # h3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
       # the Connection state machine must compile without any allocator.

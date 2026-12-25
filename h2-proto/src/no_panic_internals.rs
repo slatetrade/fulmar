@@ -10,7 +10,7 @@ use crate::{
   priority::{MAX_ENCODED_LEN, MAX_OVERRIDE_ENCODED_LEN, Priority, PriorityOverride},
   stream::{ConcurrencyTracker, StreamEntry, StreamIdTracker},
   stream_id::StreamId,
-  stream_store::ArrayStore,
+  stream_store::{Cursor, Place, Places, Slot},
   validate::{
     HeaderValidator, MessageKind, ValidationConfig, ignores_content_length_for_status,
     status_is_2xx, status_is_interim,
@@ -317,7 +317,7 @@ pub fn flow_window_ops(initial: u32, consume: u32, update: u32, new_initial: u32
 }
 
 /// Forwards to `StreamIdTracker`, `ConcurrencyTracker`, `StreamEntry`,
-/// and bare `ArrayStore` state transitions.
+/// and the places of a stream store over two arrays.
 #[inline]
 pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
   let mut ids = StreamIdTracker::new(is_client);
@@ -330,11 +330,20 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
   let mut conc = ConcurrencyTracker::new(16, 16);
   let _ = conc.check_local_open();
 
-  let mut store: ArrayStore<'_, StreamEntry, 2> = ArrayStore::new();
+  let mut slots = [Slot::default(); 2];
+  let mut list = [Place::default(); 2];
+  let mut cursor = Cursor::new();
+  let mut places = Places {
+    slots: &mut slots,
+    list: &mut list,
+    cursor: &mut cursor,
+  };
   if let Ok(entry) = StreamEntry::new_idle(false, 65_535, 65_535) {
-    let _ = store.insert(local_id, entry);
+    let _ = places.insert(local_id, entry);
+    let _ = places.insert(peer_id, entry);
+    let _ = places.remove(peer_id);
   }
-  if let Some(entry) = store.get_mut(local_id) {
+  if let Some(entry) = places.into_mut(local_id) {
     let before = entry.state();
     let mut v = HeaderValidator::for_kind(MessageKind::Request);
     v.observe(b":method", b"POST");
@@ -351,7 +360,7 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
   local_id
     .get()
     .wrapping_add(conc.local_active())
-    .wrapping_add(u32::try_from(store.len()).unwrap_or(0))
+    .wrapping_add(u32::try_from(cursor.live()).unwrap_or(0))
 }
 
 /// Forwards to RFC 9218 [`Priority`] and [`PriorityOverride`] parsing and

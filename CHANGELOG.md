@@ -49,6 +49,127 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+## `h2-proto` — memory from the caller
+
+### Added
+
+- **`Connection<Ro, A>`** takes all its memory from an allocator of the caller. `Global` is the default, so nothing
+  changes for who names none.
+- **`Connection::new_in`** makes a connection over an allocator. It grows as it needs to.
+- **`Connection::with_reserved`** takes everything that the connection can need under its limits, or refuses with
+  `NoMemory`. After that no call allocates, and nothing goes back before the connection does.
+- **`Limits::max_memory`** says how much that is for a role: `Reserved::octets`, with each piece rounded up to 16, and
+  `Reserved::pieces`.
+
+### Changed
+
+- **What a connection answers without memory:** `Error::NoMemory` for a call that sends, `COMPRESSION_ERROR` for a
+  header block that is not decompressed for want of it (it was `INTERNAL_ERROR`), and `INTERNAL_ERROR` for what else
+  a frame of the peer needs. Credit for the peer waits until there is memory for its frame.
+- `HpackError::to_h2` says `COMPRESSION_ERROR` for a table or a scratch that is too small.
+- A stream that has just closed is found at once in the list of closed ones, and one that is new needs no search. Each
+  exchange went through all 64 of them several times.
+
+## `h2-proto` — queues with a bound
+
+### Removed
+
+- **Breaking: the feature `no-atomic`.** `alloc` needs no atomics, so it takes its place on a Cortex-M0+.
+
+### Changed
+
+- The events, the frames that wait and the `PING`s without an answer lie in memory that can be refused, up to bounds
+  that follow from `Limits`.
+- **At most 256 control frames of ours wait at once,** besides the header blocks. The next is `Error::WouldBlock`.
+  Many small ones would otherwise need more memory than `Limits::max_outbound_octets` says.
+
+## `h2-proto` — one run of octets
+
+### Changed
+
+- **`Connection::poll_transmit` offers all that waits in one run.** It was one frame at a time. Whatever is queued
+  before the next `consume_transmit` goes behind the run, urgent or not. After it only a frame that has gone in part
+  stays in front.
+- **A header block is encoded where it waits.** It went through a scratch and into a vector of its own. A small answer
+  no longer asks for memory once the queue has some.
+- A call that finds no memory for its frame answers `Error::NoMemory`. It was `Error::BufferTooSmall`.
+- **What goes in front has a budget.** A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` move what they go in front
+  of, at most `Limits::max_outbound_octets` more than the transport has taken in the meantime. Beyond that they wait
+  behind all of it, so a peer cannot make a connection move its queue over and over.
+
+## `h2-proto` — streams in slots
+
+### Added
+
+- **`Connection::attach`** gives a stream a number of the caller's choice, such as the place where it keeps its own
+  state of the stream. Each item and event of the stream carries it (`attached`), and so does `StreamView`. Nobody
+  has to look a stream up by its identifier.
+- **`Error::NoMemory`**: there is no memory for what a call needs, and it has changed nothing. So far
+  `send_request` and `send_priority_update` answer it.
+
+### Changed
+
+- **The place of a stream is taken before its header block is touched.** A request of ours without one is
+  `Error::NoMemory` before the table of the encoder has moved. A request of the peer without one is decoded and
+  refused with `REFUSED_STREAM`.
+- A stream lies in a slot, and a sorted list of identifiers says in which. `slab` and `hashbrown` are no
+  dependencies any more.
+- `send_priority_update` answers `Error::MaxConcurrentStreams` at `Limits::max_local_streams` too. It looked at the
+  limit of the peer alone.
+- After a `GOAWAY` of the peer, `Event::StreamGoAway` comes in the order of the identifiers.
+
+## `h2-proto` — memory that can be refused
+
+### Changed
+
+- **What a connection keeps for HPACK and for split frames lies in blocks that grow up to a bound,** and no longer in
+  vectors that grow as they like. The bounds follow from `Limits`.
+- **An encoder without memory for an entry sends the field without indexing.** It used to answer an error, after
+  several tries to make room. `Encoder::encode_field`, `encode_field_vec` and `encode_block` do so.
+- A dynamic table on the heap gives its memory back when it is empty after `set_max_size`. A table that still has
+  entries keeps the memory it has, where it moved them into a smaller one.
+- A large buffer that nobody uses any more is given back whole, where it shrank to 4 KiB.
+- **A frame that arrives in pieces takes memory as it arrives.** The first octet of its payload made room for all
+  that its header claims, up to `max_frame_size`.
+
+## `h2-proto` — a connection has bounds
+
+### Added
+
+- **`Limits::with_max_events`** (256): how many events may wait for `poll_event`. When the next frame may need more
+  places than are left, `handle_bytes` stops in front of it and returns what it took, even if that is nothing. The
+  queue used to grow without an end.
+- **`Limits::with_max_outbound_octets`** (64 KiB): how many octets of the caller's own frames may wait, and the
+  largest header block that can go out. `send_ping`, `reset_stream`, `send_priority_update`, `update_settings`,
+  `go_away` and both calls of a graceful shutdown answer `Error::WouldBlock` at it, as the calls for header blocks
+  do. A block that will never fit is `Error::BufferTooSmall`. Replies to the peer, `WINDOW_UPDATE` and the last
+  `GOAWAY` have room of their own, so every frame of the peer is still taken.
+- **`Limits::with_max_local_streams`** (256 for a client): how many streams of ours may be open, whatever more the
+  peer allows.
+- **`Limits::with_max_pending_pings`** (16): how many `PING` frames of ours may wait for their answer.
+
+### Changed
+
+- **Breaking: `Connection::update_settings` refuses a value above that in `Limits`** for the header table, the
+  streams, the size of a frame and the size of a header list. Those are what the connection keeps memory for.
+
+## `h2-proto` — a connection holds no payload
+
+### Removed
+
+- **Breaking: `Connection::send_data`, `Connection::send_data_buf`, and the module `backend` with `DataBuf`.** A
+  body goes out through `Connection::start_data` alone: the connection gives the header of the frame, and the
+  caller sends header and payload with one vectored call. `bytes`, `portable-atomic` and `portable-atomic-util`
+  are no dependencies any more.
+- **Breaking: `Transmit::segments` and `Transmit::with_segments`.** What the connection sends itself is one run of
+  octets, `Transmit::bytes`.
+
+### Changed
+
+- **What `reset_stream` and a reset of the peer do to `DATA`:** nothing. A frame that has begun goes out, and the
+  peer gives its credit back. The connection used to take unsent `DATA` out of its queue.
+- `Limits::with_max_outbound_frames` counts header blocks, since nothing else of a stream waits in the queue.
+
 ## `h2-proto` — what a driver asks of a connection
 
 ### Added
@@ -71,9 +192,6 @@ re-exports it as `fulmar::net` behind the new `net` feature.
 - **Breaking: two thresholds for `WINDOW_UPDATE` in place of one:** `Limits::with_stream_update_threshold` and
   `Limits::with_connection_update_threshold`. `with_auto_window_update_threshold`, its getter and
   `DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD` are gone. Both are 32 KiB, as the one was.
-- **The contract of a connection with bounds,** which it does not have yet: `handle_bytes` may take less than it
-  was given, and `send_ping`, `reset_stream`, `send_priority_update` and `go_away` may answer
-  `Error::WouldBlock`. A driver that follows the documentation needs no change when the bounds come.
 - HPACK fills a buffer that it grows with one write, where it pushed octet after octet.
 - **Breaking: a body is lent as it arrives.** `InboundItem::Data` was a whole `DATA` frame, and a frame that came
   in several reads was copied together. Now it is what one read holds of the frame, `DataItem::place` says where

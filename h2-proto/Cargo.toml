@@ -15,32 +15,10 @@ default = ["std"]
 std = [
   "thiserror/default",
   "http-semantics/std",
-  "dep:bytes",
-  "bytes?/std",
-  "dep:slab",
-  "slab?/std",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
 ]
-alloc = [
-  "http-semantics/alloc",
-  "dep:bytes",
-  "dep:slab",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
-]
-# `no-atomic`: the alloc tier for cores without native atomic CAS (Cortex-M0+ /
-# thumbv6m / RP2040). Uses `portable_atomic_util::Arc<[u8]>` for refcounted DATA
-# buffers instead of `bytes::Bytes`.
-no-atomic = [
-  "http-semantics/no-atomic",
-  "dep:portable-atomic",
-  "dep:portable-atomic-util",
-  "portable-atomic?/critical-section",
-  "dep:slab",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
-]
+# Takes nothing from a dependency, and needs no atomics: it builds for a Cortex-M0+
+# as it is.
+alloc = []
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
 # Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to
@@ -53,11 +31,6 @@ test-no-panic-lie = ["test-no-panic"]
 http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
-bytes = { workspace = true, optional = true }
-slab = { version = "0.4", default-features = false, optional = true }
-hashbrown = { version = "0.17", default-features = false, optional = true }
-portable-atomic = { workspace = true, optional = true }
-portable-atomic-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"
