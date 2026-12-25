@@ -56,9 +56,10 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 ///
 /// That default configuration is built by the first `wss://` connection that
 /// uses it and shared by every later one in the process, so TLS 1.3 sessions
-/// resume across reconnects. The cache belongs to this crate: a process that
-/// uses both `fulmar-reactor` and `fulmar-compio` holds two configs and two
-/// TLS session stores. It follows that a process default installed after
+/// resume across reconnects. The cache belongs to this crate: `fulmar-reactor`
+/// uses `fulmar-tls`'s cache through `fulmar-net`, so a process using both holds
+/// two configs and two TLS session stores. It follows that a process default
+/// installed after
 /// that first connection is not picked up, and that a caller wanting isolated
 /// sessions or another provider passes its own connector.
 ///
