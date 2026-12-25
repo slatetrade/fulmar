@@ -210,15 +210,15 @@ mod shared {
         while let Some(res) = ws.next().await {
           match res {
             Ok(Message::Text(text)) => {
-              let reply = format!("echo:{}", text.as_ref());
+              let reply = format!("echo:{}", text.as_str());
               if ws.send_text(&reply).await.is_err() {
                 break;
               }
             }
             Ok(Message::Binary(data)) => {
-              let mut reply = Vec::with_capacity(1 + data.as_ref().len());
+              let mut reply = Vec::with_capacity(1 + data.len());
               reply.push(0xEE);
-              reply.extend_from_slice(data.as_ref());
+              reply.extend_from_slice(&data);
               if ws.send_binary(&reply).await.is_err() {
                 break;
               }
@@ -287,13 +287,13 @@ mod shared {
 
     client_ws.send_text("hello-both").await.unwrap();
     match client_ws.next().await {
-      Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "echo:hello-both"),
+      Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "echo:hello-both"),
       other => panic!("unexpected text reply: {other:?}"),
     }
 
     client_ws.send_binary(&[1, 2, 3, 4]).await.unwrap();
     match client_ws.next().await {
-      Some(Ok(Message::Binary(data))) => assert_eq!(data.as_ref(), &[0xEE, 1, 2, 3, 4]),
+      Some(Ok(Message::Binary(data))) => assert_eq!(&data[..], &[0xEE, 1, 2, 3, 4]),
       other => panic!("unexpected binary reply: {other:?}"),
     }
 
@@ -382,14 +382,14 @@ mod shared {
           .expect("into_websocket");
 
         match ws.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "early-plain"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "early-plain"),
           other => panic!("expected early-plain once, got {other:?}"),
         }
         ws.send_text("ack-plain").await.unwrap();
 
         // Next message must be `second-plain`, proving `early-plain` was not duplicated.
         match ws.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "second-plain"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "second-plain"),
           other => panic!("expected second-plain, got {other:?}"),
         }
         assert!(ws.next().await.is_none());
@@ -413,7 +413,7 @@ mod shared {
         &ClientOptions::new(),
       );
       match client_ws.next().await {
-        Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "ack-plain"),
+        Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "ack-plain"),
         other => panic!("unexpected client reply: {other:?}"),
       }
       client_ws.send_text("second-plain").await.unwrap();
@@ -468,13 +468,13 @@ mod shared {
           );
 
           match ws.next().await {
-            Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "early-tls"),
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "early-tls"),
             other => panic!("expected early-tls once, got {other:?}"),
           }
           ws.send_text("ack-tls").await.unwrap();
 
           match ws.next().await {
-            Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "second-tls"),
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "second-tls"),
             other => panic!("expected second-tls, got {other:?}"),
           }
           assert!(ws.next().await.is_none());
@@ -490,7 +490,7 @@ mod shared {
           &ClientOptions::new(),
         );
         match client_ws.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "ack-tls"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "ack-tls"),
           other => panic!("unexpected TLS client reply: {other:?}"),
         }
         client_ws.send_text("second-tls").await.unwrap();
@@ -525,13 +525,13 @@ mod shared {
           assert!(ws.get_ref().info().tls().is_some());
 
           match ws.next().await {
-            Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "early-tls-http"),
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "early-tls-http"),
             other => panic!("expected early-tls-http once, got {other:?}"),
           }
           ws.send_text("ack-tls-http").await.unwrap();
 
           match ws.next().await {
-            Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "second-tls-http"),
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "second-tls-http"),
             other => panic!("expected second-tls-http, got {other:?}"),
           }
           assert!(ws.next().await.is_none());
@@ -561,7 +561,7 @@ mod shared {
           &ClientOptions::new(),
         );
         match client_ws.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "ack-tls-http"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "ack-tls-http"),
           other => panic!("unexpected client reply: {other:?}"),
         }
         client_ws.send_text("second-tls-http").await.unwrap();

@@ -342,11 +342,11 @@ fn both_paths_answer_the_same() {
         cli_b.flush().await.unwrap();
 
         match ws_a.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "hello-both-paths"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "hello-both-paths"),
           other => panic!("unexpected ws_a message: {other:?}"),
         }
         match ws_b.next().await {
-          Some(Ok(Message::Text(text))) => assert_eq!(text.as_ref(), "hello-both-paths"),
+          Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), "hello-both-paths"),
           other => panic!("unexpected ws_b message: {other:?}"),
         }
 
@@ -428,7 +428,7 @@ async fn the_answer_of_the_rfc() {
   let echo_task = tokio::spawn(async move {
     match server_ws.next().await {
       Some(Ok(Message::Text(t))) => {
-        assert_eq!(t.as_ref(), "rfc6455");
+        assert_eq!(t.as_str(), "rfc6455");
         server_ws.send_text("ok").await.unwrap();
       }
       other => panic!("unexpected server message: {other:?}"),
@@ -437,7 +437,7 @@ async fn the_answer_of_the_rfc() {
   });
   client_ws.send_text("rfc6455").await.unwrap();
   match client_ws.next().await {
-    Some(Ok(Message::Text(t))) => assert_eq!(t.as_ref(), "ok"),
+    Some(Ok(Message::Text(t))) => assert_eq!(t.as_str(), "ok"),
     other => panic!("unexpected client message: {other:?}"),
   }
   client_ws.close(CloseCode::Normal, "bye").await.unwrap();
@@ -865,7 +865,7 @@ async fn a_100_is_owed() {
   let srv_task = tokio::spawn(async move {
     match server_ws.next().await {
       Some(Ok(Message::Text(t))) => {
-        assert_eq!(t.as_ref(), "after-100");
+        assert_eq!(t.as_str(), "after-100");
         server_ws.send_text("ack").await.unwrap();
       }
       other => panic!("unexpected server message: {other:?}"),
@@ -874,7 +874,7 @@ async fn a_100_is_owed() {
   });
   client_ws.send_text("after-100").await.unwrap();
   match client_ws.next().await {
-    Some(Ok(Message::Text(t))) => assert_eq!(t.as_ref(), "ack"),
+    Some(Ok(Message::Text(t))) => assert_eq!(t.as_str(), "ack"),
     other => panic!("unexpected client message: {other:?}"),
   }
   client_ws.close(CloseCode::Normal, "done").await.unwrap();

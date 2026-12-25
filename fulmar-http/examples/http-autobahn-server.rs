@@ -56,8 +56,8 @@ async fn handle_exchange(exchange: Exchange) {
     };
     if use_deflate {
       let compressed = match &message {
-        Message::Text(text) => ws.send_text_compressed(text.as_ref()).await,
-        Message::Binary(data) => ws.send_binary_compressed(data.as_ref()).await,
+        Message::Text(text) => ws.send_text_compressed(text).await,
+        Message::Binary(data) => ws.send_binary_compressed(data).await,
       };
       match compressed {
         Ok(()) => continue,
