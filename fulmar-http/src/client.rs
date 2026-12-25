@@ -120,7 +120,7 @@ impl<P: Wire> Client<P> {
         }
         Err(send_err) => {
           // Consult the single retry decision function before repeating.
-          let (err, returned) = send_err.into_parts();
+          let (err, mut returned) = send_err.into_parts();
           let time_left = total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline);
           let options = returned.as_deref().map_or(&saved_options, Request::options);
           let next_want = retry::again(
@@ -132,7 +132,9 @@ impl<P: Wire> Client<P> {
             attempt,
             time_left,
           );
-          if let (Some(retry_want), Some(mut retry_req)) = (next_want, returned) {
+          if let Some(retry_want) = next_want
+            && let Some(mut retry_req) = returned.take()
+          {
             if retry::is_stream_refusal(&err) {
               retry_req.options_mut().set_after_refusal(true);
             }

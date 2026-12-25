@@ -170,10 +170,10 @@ async fn nginx_plain() {
 #[tokio::test]
 #[ignore]
 async fn nginx_tls_12() {
-  let roots = load_interop_roots();
   for provider in enabled_providers() {
+    let roots = load_interop_roots();
     let config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(SystemClock))
-      .with_root_certificates(roots.clone())
+      .with_root_certificates(roots)
       .with_no_client_auth()
       .unwrap();
     let tls = TlsClient::from_config(Arc::new(config));
@@ -190,10 +190,10 @@ async fn nginx_tls_12() {
 #[tokio::test]
 #[ignore]
 async fn nginx_tls_13() {
-  let roots = load_interop_roots();
   for provider in enabled_providers() {
+    let roots = load_interop_roots();
     let config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(SystemClock))
-      .with_root_certificates(roots.clone())
+      .with_root_certificates(roots)
       .with_no_client_auth()
       .unwrap();
     let tls = TlsClient::from_config(Arc::new(config));
