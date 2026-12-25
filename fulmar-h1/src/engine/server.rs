@@ -2049,10 +2049,6 @@ impl ServerConnection {
   pub(super) const fn is_handed_over_for_test(&self) -> bool {
     matches!(self.state, State::HandedOver)
   }
-
-  pub(super) const fn is_output_waiting_for_test(&self) -> bool {
-    self.output_waiting
-  }
 }
 
 impl fmt::Debug for ServerConnection {

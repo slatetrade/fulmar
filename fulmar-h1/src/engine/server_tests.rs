@@ -169,15 +169,11 @@ fn build_chunked_with_non_payload(target_non_payload: usize) -> Vec<u8> {
       chunk_overhead
     };
     let digits = chunk_overhead - 4;
-    for _ in 0..(digits - 1) {
-      body.push(b'0');
-    }
+    body.resize(body.len() + (digits - 1), b'0');
     body.extend_from_slice(b"1\r\na\r\n");
     rem -= chunk_overhead;
   }
-  for _ in 0..rem {
-    body.push(b'0');
-  }
+  body.resize(body.len() + rem, b'0');
   body.extend_from_slice(b"0\r\n\r\n");
   body
 }
@@ -3157,7 +3153,10 @@ fn head_204_and_304_take_no_body() {
   let mut out = [0u8; 256];
   let mut conn = default_server(t0);
 
-  let cases: [(&[u8], StatusCode, BodyLength, &[(&str, &[u8])]); 4] = [
+  type HeaderPair<'a> = (&'a str, &'a [u8]);
+  type BodilessCase<'a> = (&'a [u8], StatusCode, BodyLength, &'a [HeaderPair<'a>]);
+
+  let cases: [BodilessCase<'_>; 4] = [
     (
       b"HEAD /a HTTP/1.1\r\nhost: h\r\n\r\n",
       StatusCode::OK,
