@@ -137,7 +137,7 @@ impl<N: Net> ServerOptions<N> {
   ) -> Result<super::ServerConnection<N>, Error> {
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     let stream = if let Some((tls, limit)) = &self.tls_for_sim {
-      within_tls_timeout::<N::Runtime>(*limit, tls.accept(stream)).await?
+      within_tls_timeout::<N::Runtime, _>(*limit, tls.accept(stream)).await?
     } else {
       stream
     };

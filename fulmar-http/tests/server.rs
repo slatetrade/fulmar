@@ -465,18 +465,20 @@ mod shared {
       "serve took {drain_elapsed:?} to drain (must finish promptly, not at 30s drain)"
     );
 
-    let started = started_ids.lock().unwrap();
-    let answered = answered_ids.lock().unwrap();
-    assert!(
-      started.len() >= 32,
-      "expected at least 32 requests read before stop, got {}",
-      started.len()
-    );
-    for id in started.iter() {
+    {
+      let started = started_ids.lock().unwrap();
+      let answered = answered_ids.lock().unwrap();
       assert!(
-        answered.contains(id),
-        "request {id} had its head read by the server but did not receive its whole answer"
+        started.len() >= 32,
+        "expected at least 32 requests read before stop, got {}",
+        started.len()
       );
+      for id in started.iter() {
+        assert!(
+          answered.contains(id),
+          "request {id} had its head read by the server but did not receive its whole answer"
+        );
+      }
     }
 
     // Listener was dropped on `stop`: a later connection must be refused.
