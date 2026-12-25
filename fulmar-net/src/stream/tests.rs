@@ -772,6 +772,170 @@ async fn run_abort_vs_shutdown<N: agnostic_net::Net>() {
   ));
 }
 
+#[test]
+fn overcounted_io_is_internal_and_stays() {
+  let (waker, _) = counting_waker();
+  let mut cx = Context::from_waker(&waker);
+
+  // Fill the thread-local receive buffer with a known pattern and settle it so the next stream on
+  // this thread reuses the buffer.
+  let (prev_duplex, prev_state) = MockDuplex::new();
+  prev_state.lock().unwrap().incoming.extend([0xA5u8; 128]);
+  let mut prev: NetStream<MockTcp> = NetStream::boxed(prev_duplex, test_info());
+  assert!(matches!(prev.poll_fill(&mut cx, 128), Poll::Ready(Ok(128))));
+  assert_eq!(prev.filled(), &[0xA5u8; 128]);
+  prev.consume(128);
+  prev.settle();
+  drop(prev);
+
+  // `poll_fill`: a boxed stream reporting `limit + 1` yields `Internal`, commits nothing, and
+  // sticks on later calls without polling the stream again.
+  let (duplex, state) = MockDuplex::new();
+  {
+    let mut g = state.lock().unwrap();
+    g.incoming.extend([0x5Au8; 64]);
+    g.read_steps.push_back(ReadStep::Overcount(1));
+    g.read_steps.push_back(ReadStep::Data(64));
+  }
+  let mut stream: NetStream<MockTcp> = NetStream::boxed(duplex, test_info());
+  let err = match stream.poll_fill(&mut cx, 64) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted fill, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  assert!(stream.filled().is_empty());
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+
+  let second = match stream.poll_fill(&mut cx, 64) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second fill, got {other:?}"),
+  };
+  assert_eq!(second.kind(), ErrorKind::Internal);
+  assert!(stream.filled().is_empty());
+  let third = match stream.poll_read(&mut cx, &mut [0u8; 64]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on read, got {other:?}"),
+  };
+  assert_eq!(third.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+
+  // `poll_read`: a boxed stream reporting `into.len() + 1` yields `Internal` and sticks.
+  let (duplex, state) = MockDuplex::new();
+  {
+    let mut g = state.lock().unwrap();
+    g.incoming.extend([0x11u8; 32]);
+    g.read_steps.push_back(ReadStep::Overcount(1));
+    g.read_steps.push_back(ReadStep::Data(32));
+  }
+  let mut stream: NetStream<MockTcp> = NetStream::boxed(duplex, test_info());
+  let err = match stream.poll_read(&mut cx, &mut [0u8; 32]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted read, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+  let again = match stream.poll_read(&mut cx, &mut [0u8; 32]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second read, got {other:?}"),
+  };
+  assert_eq!(again.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+
+  // `poll_discard`: an overcounted read yields `Internal` and sticks.
+  let (duplex, state) = MockDuplex::new();
+  {
+    let mut g = state.lock().unwrap();
+    g.read_steps.push_back(ReadStep::Overcount(1));
+    g.read_steps.push_back(ReadStep::Eof);
+  }
+  let mut stream: NetStream<MockTcp> = NetStream::boxed(duplex, test_info());
+  let err = match stream.poll_discard(&mut cx) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted discard, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+  let again = match stream.poll_discard(&mut cx) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second discard, got {other:?}"),
+  };
+  assert_eq!(again.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().read_calls, 1);
+
+  // `poll_write` on a boxed stream: overcounting yields `Internal`, counts the offered bytes as
+  // taken/exposed (never wire), and ends the sending side.
+  let (duplex, state) = MockDuplex::new();
+  {
+    let mut g = state.lock().unwrap();
+    g.write_steps.push_back(WriteStep::Overcount(1));
+    g.write_steps.push_back(WriteStep::Take(10));
+  }
+  let mut stream: NetStream<MockTcp> = NetStream::boxed(duplex, test_info());
+  let err = match stream.poll_write(&mut cx, &[IoSlice::new(b"0123456789")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted boxed write, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  let p = stream.progress();
+  assert_eq!((p.taken(), p.exposed(), p.wire()), (10, 10, 0));
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+  let again = match stream.poll_write(&mut cx, &[IoSlice::new(b"x")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second boxed write, got {other:?}"),
+  };
+  assert_eq!(again.kind(), ErrorKind::Internal);
+  assert!(matches!(stream.poll_flush(&mut cx), Poll::Ready(Err(_))));
+  assert!(matches!(stream.poll_shutdown(&mut cx), Poll::Ready(Err(_))));
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+
+  // `poll_write` on a non-vectored TCP stream: overcounting yields `Internal` and ends writes.
+  let (tcp, state) = MockTcp::new(false);
+  {
+    let mut g = state.lock().unwrap();
+    g.write_steps.push_back(WriteStep::Overcount(1));
+    g.write_steps.push_back(WriteStep::Take(5));
+  }
+  let mut stream = NetStream::plain(tcp, test_info());
+  let err = match stream.poll_write(&mut cx, &[IoSlice::new(b"hello")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted tcp write, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  let p = stream.progress();
+  assert_eq!((p.taken(), p.exposed(), p.wire()), (0, 0, 0));
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+  let again = match stream.poll_write(&mut cx, &[IoSlice::new(b"x")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second tcp write, got {other:?}"),
+  };
+  assert_eq!(again.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+
+  // `poll_write` on a vectored TCP stream: overcounting across parts yields `Internal` and sticks.
+  let (tcp, state) = MockTcp::new(true);
+  {
+    let mut g = state.lock().unwrap();
+    g.write_steps.push_back(WriteStep::Overcount(1));
+    g.write_steps.push_back(WriteStep::Take(8));
+  }
+  let mut stream = NetStream::plain(tcp, test_info());
+  let err = match stream.poll_write(&mut cx, &[IoSlice::new(b"ab"), IoSlice::new(b"cdef")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected Internal on overcounted vectored write, got {other:?}"),
+  };
+  assert_eq!(err.kind(), ErrorKind::Internal);
+  let p = stream.progress();
+  assert_eq!((p.taken(), p.exposed(), p.wire()), (0, 0, 0));
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+  assert_eq!(state.lock().unwrap().vectored_calls, 1);
+  let again = match stream.poll_write(&mut cx, &[IoSlice::new(b"x")]) {
+    Poll::Ready(Err(err)) => err,
+    other => panic!("expected sticky Internal on second vectored write, got {other:?}"),
+  };
+  assert_eq!(again.kind(), ErrorKind::Internal);
+  assert_eq!(state.lock().unwrap().write_calls, 1);
+}
+
 #[cfg(feature = "tokio")]
 mod tokio {
   use super::run_abort_vs_shutdown;
