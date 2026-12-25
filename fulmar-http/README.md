@@ -9,16 +9,52 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**One HTTP client and one HTTP server over HTTP/1.1, HTTP/2 and HTTP/3.**
+**One HTTP client over pooled connections for HTTP/1.1, with TLS and bounded decompression.**
 
 </div>
 
 ---
 
-## Status
+## Overview
 
-**Empty.** This version only holds the name. The crate will have one client handle and one server
-connection over fulmar's drivers for the three versions.
+`fulmar-http` provides one cloneable [`ClientHandle`] backed by a shared connection pool. Every
+clone shares the same pool, and all idle connections close when the last clone is dropped.
+
+- **Exact wire preservation:** the request target and caller-supplied field lines go out in order,
+  byte for byte, adding only the framing lines, optional default fields, optional `User-Agent`, and
+  optional `Accept-Encoding`.
+- **Safe retries only:** at most one automatic retry for failures that cannot have been carried out
+  (or stale idle connections for requests marked idempotent), plus a single retry without
+  `Expect: 100-continue` after a `417` for known bodies. Callers that never want automatic retries
+  pass `Request::with_retry(false)`.
+- **Bounded decompression (`decompress` feature):** streams `gzip` and `deflate` responses directly
+  into caller buffers under `max_decoded_bytes` and `max_expansion` limits.
+- **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
+  `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
+
+## Example
+
+```rust,no_run
+#[cfg(feature = "tokio")]
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+  use fulmar_http::{ClientOptions, Request, tokio::ClientHandle};
+  use std::time::Duration;
+
+  let client = ClientHandle::new(
+    ClientOptions::new().with_total_timeout(Duration::from_secs(10)),
+  )?;
+  let request = Request::post("http://127.0.0.1:8080/items")?
+    .with_field("content-type", "application/json")?
+    .with_retry(false)
+    .with_body(r#"{"ok":true}"#);
+
+  let response = client.send_request(request).await?;
+  let status = response.status();
+  let body = response.into_body().collect(16 << 20).await?;
+  let _ = (status, body);
+  Ok(())
+}
+```
 
 ## License
 
