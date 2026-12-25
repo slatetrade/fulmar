@@ -177,7 +177,7 @@ fuzz_target!(|data: &[u8]| {
             0 => StatusCode::CONTINUE,
             1 => StatusCode::EARLY_HINTS,
             2 => StatusCode::SWITCHING_PROTOCOLS,
-            _ => StatusCode::PROCESSING,
+            _ => StatusCode::new(102).expect("102"),
           };
           let mut head = ResponseHead::new(status);
           if status == StatusCode::EARLY_HINTS {

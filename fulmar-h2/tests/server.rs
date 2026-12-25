@@ -1289,7 +1289,7 @@ fn no_body_where_none_belongs() {
 
     // `send` and `finish` before `respond` must return `NotNow`.
     assert_eq!(
-      engine.send(t0, key, Bytes::from_static(b"early")),
+      engine.send(t0, key, Bytes::from(b"early".to_vec())),
       Err(SendRefused::NotNow)
     );
     assert_eq!(engine.finish(t0, key, None), Err(SendRefused::NotNow));
@@ -1307,7 +1307,7 @@ fn no_body_where_none_belongs() {
 
     // Chunks and trailers given afterwards are accepted and discarded.
     assert_eq!(
-      engine.send(t0, key, Bytes::from_static(b"discarded")),
+      engine.send(t0, key, Bytes::from(b"discarded".to_vec())),
       Ok(true)
     );
     assert_eq!(engine.finish(t0, key, None), Ok(()));
@@ -1343,7 +1343,7 @@ fn no_body_where_none_belongs() {
     Ok(BodyRule::Send)
   );
   assert_eq!(
-    engine.send(t0, key_next, Bytes::from_static(b"ok")),
+    engine.send(t0, key_next, Bytes::from(b"ok".to_vec())),
     Ok(true)
   );
   assert_eq!(engine.finish(t0, key_next, None), Ok(()));
@@ -1914,7 +1914,7 @@ fn the_answer_is_whole_and_the_request_is_not() {
       )
       .expect("resp");
     let _ = engine
-      .send(t0, key, Bytes::from_static(b"done"))
+      .send(t0, key, Bytes::from(b"done".to_vec()))
       .expect("send");
     engine.finish(t0, key, None).expect("finish");
     flush_to_client(&mut engine, &mut client, t0, &mut exposed);
@@ -1973,7 +1973,7 @@ fn the_answer_is_whole_and_the_request_is_not() {
       )
       .expect("resp");
     let _ = engine
-      .send(t0, key, Bytes::from_static(b"whole"))
+      .send(t0, key, Bytes::from(b"whole".to_vec()))
       .expect("send");
     engine.finish(t0, key, None).expect("finish");
     engine.stop_reading(t0, key);

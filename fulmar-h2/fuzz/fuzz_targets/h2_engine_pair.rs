@@ -173,7 +173,7 @@ fuzz_target!(|data: &[u8]| {
         b.scheme(b"https");
         b.authority(b"pair.example");
         b.path(b"/p");
-        let _ = b.field(b"x-req-id", id_str.as_bytes());
+        let _ = b.field(b"x-req-id", id_str.as_bytes(), false);
         if let Ok(head) = b.take_request()
           && let Ok(k) = client.request(now, head, len, end, RequestSettings::default())
         {

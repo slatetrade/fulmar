@@ -1,9 +1,11 @@
 //! White-box unit, property, attack, flood, hook, OOM, and redaction tests for
 //! `fulmar_h2::engine::Engine<Server>`.
 
-#[path = "../../tests/peer/mod.rs"]
-mod peer;
-
+use super::tests::peer::{
+  ClientPeer, hpack_literal_new, minimal_get_block, minimal_post_block, raw_headers_frame,
+  raw_padded_data_frame, raw_ping, raw_rst_stream, raw_settings, raw_settings_empty,
+  raw_window_update_zero,
+};
 use crate::{
   Options, Reason,
   engine::{
@@ -19,11 +21,6 @@ use fulmar_proto::{
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, FRAME_HEADER_LEN, H2Error, Setting, StreamId,
   frame::{FrameHeader, FrameType, SETTING_INITIAL_WINDOW_SIZE, decode_header, encode_header},
-};
-use peer::{
-  ClientPeer, hpack_literal_new, minimal_get_block, minimal_post_block, raw_headers_frame,
-  raw_padded_data_frame, raw_ping, raw_rst_stream, raw_settings, raw_settings_empty,
-  raw_window_update_zero,
 };
 use proptest::prelude::*;
 use std::{
@@ -1263,7 +1260,7 @@ fn server_a_core_that_is_full() {
     Ok(BodyRule::Send)
   );
   let _ = engine
-    .send(t0, k1, Bytes::from_static(b"ok"))
+    .send(t0, k1, Bytes::from(b"ok".to_vec()))
     .expect("send");
   flush_to_client(&mut engine, &mut client, t0, &mut exposed);
 
@@ -1403,7 +1400,7 @@ fn server_without_memory() {
         )
         .is_ok()
       {
-        let _ = engine.send(t0, k, Bytes::from_static(b"hello"));
+        let _ = engine.send(t0, k, Bytes::from(b"hello".to_vec()));
         let _ = engine.finish(t0, k, None);
       }
       engine.fill(t0);

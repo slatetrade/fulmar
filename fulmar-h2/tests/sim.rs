@@ -1320,9 +1320,14 @@ fn run_pair_seed(seed: u64) -> u64 {
             };
             let mut head = ResponseHead::new(status);
             if rng.chance(15) {
-              let _ = head
-                .fields_mut()
-                .append("priority", if rng.chance(50) { b"u=1" } else { b"i" });
+              let _ = head.fields_mut().append(
+                "priority",
+                if rng.chance(50) {
+                  b"u=1".as_slice()
+                } else {
+                  b"i".as_slice()
+                },
+              );
             }
             let omit_expected = matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
             let want_end = omit_expected || (st.resp_body.is_empty() && !st.resp_trailers);
