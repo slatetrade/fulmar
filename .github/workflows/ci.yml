@@ -274,6 +274,9 @@ jobs:
       - run: cargo hack test -p fulmar-h1 --each-feature
       - run: cargo hack test -p fulmar-h2 --each-feature
       - run: cargo hack test -p fulmar-h3 --each-feature
+      - run: cargo hack test -p fulmar-proto --each-feature
+      - run: cargo hack test -p fulmar-net --each-feature
+      - run: cargo hack test -p fulmar-http --each-feature
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
       # at once) escape an each-feature pass. Two aliases are excluded, since a
@@ -322,6 +325,18 @@ jobs:
             | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
           [[ "$reactor" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
             || { echo "::error::fulmar-reactor resolves '$reactor'"; exit 1; }
+      # What every driver shares has to run under any of them: on a runtime, on
+      # io_uring, or behind an FFI. So no async crate is under fulmar-proto, not
+      # even an optional one, and no TLS library either.
+      - name: fulmar-proto stands on no async crate and on no TLS
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-proto -e normal --all-features --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx http-semantics <<<"$names" \
+            || { echo "::error::the tree of fulmar-proto was not read"; exit 1; }
+          found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-proto depends on" $found; exit 1; }
 
   test:
     strategy:
@@ -365,6 +380,9 @@ jobs:
       - run: cargo test -p fulmar-h1 --all-features
       - run: cargo test -p fulmar-h2 --all-features
       - run: cargo test -p fulmar-h3 --all-features
+      - run: cargo test -p fulmar-proto --all-features
+      - run: cargo test -p fulmar-net --all-features
+      - run: cargo test -p fulmar-http --all-features
       - run: cargo test -p fulmar-tls --all-features
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
@@ -618,7 +636,8 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
       - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
       - run: cargo test -p h1-proto --no-default-features --features memspan
-      # h2-proto bare tier: no std, no alloc, and no-atomic Cortex-M0+ support.
+      # h2-proto: the frames and HPACK over slices without any allocator, and the
+      # whole crate with `alloc` and, for Cortex-M0+, `no-atomic`.
       - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf

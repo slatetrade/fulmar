@@ -119,9 +119,8 @@ pub(crate) fn assert_withholds_all<T: Debug + ?Sized>(value: &T, input: &[u8], m
 mod tests {
   use super::*;
   use crate::{
-    BareBuffers, BareConnection, BareHpackBuffers, BareRxBuffers, BareTxBuffers, Client,
-    DEFAULT_MAX_FRAME_SIZE, DataItem, Event, Flags, GoAwayItem, H2Error, HeaderField,
-    HeaderFieldItem, InboundItem, Limits, PingEvent, RawFrame, StreamId, StreamSlot, Transmit,
+    DataItem, Event, Flags, GoAwayItem, H2Error, HeaderField, HeaderFieldItem, InboundItem,
+    PingEvent, RawFrame, StreamId, Transmit,
     frame::{
       ContinuationFrame, DataFrame, GoAwayFrame, HeadersFrame, PingFrame, PriorityUpdateFrame,
       PushPromiseFrame, SettingsFrame, UnknownFrame,
@@ -269,92 +268,34 @@ mod tests {
     assert_withholds_all(&tx, secret, &["PAYLOAD-SECRET-42"]);
   }
 
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[test]
-  fn debug_redaction_covers_bare_buffers_and_connection() {
-    let mut rx_frame = [0u8; DEFAULT_MAX_FRAME_SIZE as usize];
-    let mut cont = [0u8; 512];
-    let mut hpack_rx = [0u8; 4096];
-    let mut tx_buf = [0u8; 1024];
-    let mut tx_hpack = [0u8; 512];
-    let mut dec_bytes = [0u8; 4096];
-    let mut dec_meta = [EntryMeta::default(); 128];
-    let mut enc_bytes = [0u8; 512];
-    let mut enc_meta = [EntryMeta::default(); 16];
-    let mut streams = [StreamSlot::EMPTY; 2];
+  fn debug_redaction_covers_the_connection() {
+    use crate::{Client, Connection, Limits, Server};
 
-    let marker = b"CONN-SECRET-88";
-    rx_frame[..marker.len()].copy_from_slice(marker);
-    cont[..marker.len()].copy_from_slice(marker);
-    hpack_rx[..marker.len()].copy_from_slice(marker);
-    tx_buf[..marker.len()].copy_from_slice(marker);
-    tx_hpack[..marker.len()].copy_from_slice(marker);
-    dec_bytes[..marker.len()].copy_from_slice(marker);
-    enc_bytes[..marker.len()].copy_from_slice(marker);
-
-    let rx = BareRxBuffers::new(&mut rx_frame, &mut cont, &mut hpack_rx);
-    assert_withholds_all(&rx, marker, &["CONN-SECRET-88"]);
-    let tx = BareTxBuffers::new(&mut tx_buf, &mut tx_hpack);
-    assert_withholds_all(&tx, marker, &["CONN-SECRET-88"]);
-    let hpack = BareHpackBuffers::new(&mut dec_bytes, &mut dec_meta, &mut enc_bytes, &mut enc_meta);
-    assert_withholds_all(&hpack, marker, &["CONN-SECRET-88"]);
-    let bufs = BareBuffers::new(rx, tx, hpack, &mut streams);
-    assert_withholds_all(&bufs, marker, &["CONN-SECRET-88"]);
-
-    let limits = Limits::for_client()
-      .with_header_table_size(0)
-      .with_encoder_table_size(512)
-      .with_max_concurrent_streams(2)
-      .with_max_header_list_size(512);
-    let mut conn = BareConnection::<Client>::with_buffers(limits, bufs).expect("bare conn");
-    conn.start().expect("start");
-    conn
+    let mut srv = Connection::<Server>::new(Limits::for_server());
+    srv.start().expect("srv start");
+    let mut cli = Connection::<Client>::new(Limits::for_client());
+    cli.start().expect("cli start");
+    let sid = cli
       .send_request(
         &[
-          (":method", "GET"),
+          (":method", "POST"),
           (":scheme", "https"),
           (":authority", "secret-host.example"),
           (":path", "/private?token=SECRET-QUERY"),
           ("authorization", "Bearer CONN-SECRET-88"),
           ("cookie", "sid=COOKIE-MARKER-77"),
         ],
-        true,
+        false,
       )
-      .expect("send_request");
-
-    assert_withholds_all(&conn, b"CONN-SECRET-88", &["CONN-SECRET-88"]);
-    assert_withholds_all(&conn, b"SECRET-QUERY", &["SECRET-QUERY"]);
-    assert_withholds_all(&conn, b"COOKIE-MARKER-77", &["COOKIE-MARKER-77"]);
-    assert_withholds_all(&conn, b"secret-host.example", &["secret-host.example"]);
-
-    // Also verify a Server connection with a seeded StreamSlot does not leak.
-    let slot = StreamSlot::EMPTY;
-    let dbg_slot = Rendered::debug(&slot);
-    assert!(dbg_slot.as_str().contains("StreamSlot"));
-    assert!(dbg_slot.as_str().contains("occupied: false"));
-
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      let mut srv = crate::HeapConnection::<crate::Server>::new(Limits::for_server());
-      srv.start().expect("srv start");
-      let mut cli = crate::HeapConnection::<Client>::new(Limits::for_client());
-      cli.start().expect("cli start");
-      let sid = cli
-        .send_request(
-          &[
-            (":method", "POST"),
-            (":scheme", "https"),
-            (":authority", "secret-heap.example"),
-            (":path", "/secret-path"),
-            ("cookie", "HEAP-COOKIE-55"),
-          ],
-          false,
-        )
-        .expect("req");
-      let _ = cli.send_data(sid, b"HEAP-BODY-66", true).expect("data");
-      assert_withholds_all(&cli, b"HEAP-COOKIE-55", &["HEAP-COOKIE-55"]);
-      assert_withholds_all(&cli, b"HEAP-BODY-66", &["HEAP-BODY-66"]);
-      assert_withholds_all(&cli, b"secret-heap.example", &["secret-heap.example"]);
-      assert_withholds_all(&srv, b"HEAP-BODY-66", &["HEAP-BODY-66"]);
-    }
+      .expect("req");
+    let _ = cli.send_data(sid, b"BODY-MARKER-66", true).expect("data");
+    assert_withholds_all(&cli, b"CONN-SECRET-88", &["CONN-SECRET-88"]);
+    assert_withholds_all(&cli, b"SECRET-QUERY", &["SECRET-QUERY"]);
+    assert_withholds_all(&cli, b"COOKIE-MARKER-77", &["COOKIE-MARKER-77"]);
+    assert_withholds_all(&cli, b"secret-host.example", &["secret-host.example"]);
+    assert_withholds_all(&cli, b"BODY-MARKER-66", &["BODY-MARKER-66"]);
+    assert_withholds_all(&srv, b"BODY-MARKER-66", &["BODY-MARKER-66"]);
   }
 }
