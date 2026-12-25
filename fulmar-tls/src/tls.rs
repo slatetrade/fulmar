@@ -1,7 +1,7 @@
 //! A TLS connection: rustls, and where its bytes lie in the receive window.
 
 use crate::{
-  MAX_ALPN_BYTES, MAX_TLS_PENDING_CLIENT,
+  MAX_ALPN_BYTES, MAX_TLS_PENDING_CLIENT, MAX_TLS_PENDING_SERVER,
   cursor::{Cursor, Plan},
   error::{InvalidAlpn, RecordIoError, Refusal, TlsPendingTooLarge},
   input::Input,
@@ -11,7 +11,8 @@ use crate::{
 };
 use core::{fmt, mem};
 use rustls::{
-  ClientConfig, ClientSide, Connection, ConnectionOutputs, Error, SideData, Tcp,
+  ClientConfig, ClientSide, Connection, ConnectionOutputs, Error, ServerConfig, ServerSide,
+  SideData, Tcp,
   crypto::{
     CipherSuite,
     cipher::{OutboundPlain, Payload},
@@ -61,6 +62,7 @@ pub struct Tls {
 /// over its side, and a side only adds an arm here.
 enum Conn {
   Client(Connection<ClientSide, Tcp>),
+  Server(Connection<ServerSide, Tcp>),
 }
 
 /// What one run of rustls over the TLS region came to.
@@ -87,42 +89,49 @@ impl Conn {
   const fn pending_cap(&self) -> usize {
     match self {
       Self::Client(_) => MAX_TLS_PENDING_CLIENT,
+      Self::Server(_) => MAX_TLS_PENDING_SERVER,
     }
   }
 
   fn read(&mut self, input: &mut Input<'_>, out: &mut Vec<u8>) -> Step {
     match self {
       Self::Client(conn) => read(conn, input, out),
+      Self::Server(conn) => read(conn, input, out),
     }
   }
 
   fn write(&mut self, plaintext: &[&[u8]], out: &mut Vec<u8>) -> Result<(), Error> {
     match self {
       Self::Client(conn) => conn.write(OutboundPlain::new(plaintext), out),
+      Self::Server(conn) => conn.write(OutboundPlain::new(plaintext), out),
     }
   }
 
   fn send_close_notify(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
     match self {
       Self::Client(conn) => conn.send_close_notify(out),
+      Self::Server(conn) => conn.send_close_notify(out),
     }
   }
 
   fn refresh_keys(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
     match self {
       Self::Client(conn) => conn.refresh_traffic_keys(out),
+      Self::Server(conn) => conn.refresh_traffic_keys(out),
     }
   }
 
   fn is_handshaking(&self) -> bool {
     match self {
       Self::Client(conn) => conn.is_handshaking(),
+      Self::Server(conn) => conn.is_handshaking(),
     }
   }
 
   fn outputs(&self) -> &ConnectionOutputs {
     match self {
       Self::Client(conn) => conn,
+      Self::Server(conn) => conn,
     }
   }
 }
@@ -167,6 +176,23 @@ impl Tls {
     self.conn.outputs()
   }
 
+  /// The name that the client asked this server for (SNI).
+  ///
+  /// `None` as long as the handshake goes on, and when the client named none or
+  /// an address. On a client it is always `None`.
+  ///
+  /// rustls has checked the name's form and nothing else, and a configuration
+  /// with one certificate answers every name. So **a driver that routes by this
+  /// name compares it with the names that it serves.**
+  pub fn server_name(&self) -> Option<&str> {
+    match &self.conn {
+      Conn::Server(conn) if !conn.is_handshaking() => {
+        conn.side().server_name().map(|name| name.as_ref())
+      }
+      Conn::Client(_) | Conn::Server(_) => None,
+    }
+  }
+
   pub(crate) fn client(
     config: &Arc<ClientConfig>,
     name: ServerName<'static>,
@@ -193,6 +219,19 @@ impl Tls {
         cut(out, start);
         Err(RecordIoError::Tls(error))
       }
+    }
+  }
+
+  pub(crate) fn server(config: &Arc<ServerConfig>) -> Result<Self, RecordIoError> {
+    // `next_payload` drops early data without a word. A request that came in it
+    // would be gone, and both sides would wait.
+    if config.max_early_data_size != 0 {
+      return Err(RecordIoError::EarlyDataEnabled);
+    }
+    check_alpn(config.alpn_protocols.iter().map(|id| id.as_ref()))?;
+    match Connection::<ServerSide, Tcp>::new(Arc::clone(config)) {
+      Ok(conn) => Ok(Self::new(Conn::Server(conn), config.max_fragment_size)),
+      Err(error) => Err(RecordIoError::Tls(error)),
     }
   }
 
