@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `fulmar-net` — the pool of a client on a work-stealing runtime
+
+`fulmar-net` now provides the asynchronous client connection pool over `fulmar_proto::pool::Pool`
+for every HTTP version, with one background janitor task per client and zero-allocation warm
+checkouts.
+
+### Added
+
+- **`ClientPool`, `WeakClientPool`, `Lease`, and `Home`:** per-origin locked pool slots over
+  `fulmar_proto::pool::Pool` with global `max_connections` permits and `max_idle` eviction across
+  all origins, drop-safe checkout/wait/dial futures, detached background dials for lost exclusive
+  races, `offer` for out-of-band shared connections, and weak handles (`WeakClientPool` and `Home`)
+  so dropping the last client handle immediately closes idle connections and ends the janitor.
+- **Background janitor task:** started on first checkout and restarted automatically if a client
+  outlives its runtime, polling only marked idle or shared connections through their own `Mark`
+  waker and enforcing idle and peer-hint deadlines.
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
@@ -146,7 +163,11 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **`buf::Window`:** the memory that a connection receives into. It follows its content: an idle one has none, a
   busy one reads into a large buffer that its thread lends, and one that waits with a rest has a buffer of its own.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
+<<<<<<< HEAD
+  on one.
+=======
   on one, and an `InboundCell` for the bytes of one body on their way to its reader.
+>>>>>>> origin/main
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
 - **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
   allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature
