@@ -11,12 +11,15 @@ use agnostic_lite::{
 use futures_util::Stream;
 use std::{
   cell::RefCell,
+  collections::VecDeque,
   fmt,
   future::Future,
+  io::{self, IoSlice},
   marker::PhantomData,
+  net::{SocketAddr, UdpSocket},
   pin::Pin,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
@@ -533,5 +536,469 @@ impl RuntimeLite for CountingRuntime {
 
   fn timeout_at<F: Future + Send>(_: Self::Instant, _: F) -> Self::Timeout<F> {
     StubTimeout(PhantomData)
+  }
+}
+
+// --- Scripted mock TCP stream and Duplex for unit/property tests ---
+
+fn dummy_socket() -> &'static UdpSocket {
+  static SOCKET: OnceLock<UdpSocket> = OnceLock::new();
+  SOCKET.get_or_init(|| UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp"))
+}
+
+/// One scripted outcome of a `poll_read` call.
+pub(crate) enum ReadStep {
+  /// Deliver up to `max_bytes` from the incoming queue (clamped to caller buffer len).
+  Data(usize),
+  /// Return `Poll::Pending`.
+  Pending,
+  /// Return `Poll::Ready(Ok(0))` (EOF).
+  Eof,
+  /// Return `Poll::Ready(Err(kind))`.
+  Err(io::ErrorKind),
+}
+
+/// One scripted outcome of a `poll_write` / `poll_write_vectored` call.
+pub(crate) enum WriteStep {
+  /// Accept up to `max_bytes` from the offered slice(s).
+  Take(usize),
+  /// Return `Poll::Pending`.
+  Pending,
+  /// Return `Poll::Ready(Ok(0))`.
+  Zero,
+  /// Return `Poll::Ready(Err(kind))`.
+  Err(io::ErrorKind),
+}
+
+#[derive(Default)]
+pub(crate) struct MockState {
+  pub(crate) incoming: VecDeque<u8>,
+  pub(crate) read_steps: VecDeque<ReadStep>,
+  pub(crate) write_steps: VecDeque<WriteStep>,
+  pub(crate) flush_steps: VecDeque<Poll<io::Result<()>>>,
+  pub(crate) close_steps: VecDeque<Poll<io::Result<()>>>,
+  pub(crate) written: Vec<u8>,
+  pub(crate) read_calls: usize,
+  pub(crate) write_calls: usize,
+  pub(crate) vectored_calls: usize,
+  pub(crate) last_read_ptr: Option<usize>,
+  pub(crate) last_read_len: Option<usize>,
+  pub(crate) last_vectored_count: Option<usize>,
+  pub(crate) linger_calls: Vec<Option<Duration>>,
+}
+
+impl MockState {
+  fn poll_read_inner(&mut self, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    self.read_calls += 1;
+    self.last_read_ptr = Some(buf.as_mut_ptr() as usize);
+    self.last_read_len = Some(buf.len());
+    if let Some(step) = self.read_steps.pop_front() {
+      return match step {
+        ReadStep::Data(max) => {
+          let n = buf.len().min(max).min(self.incoming.len());
+          for slot in buf.iter_mut().take(n) {
+            *slot = self.incoming.pop_front().unwrap();
+          }
+          Poll::Ready(Ok(n))
+        }
+        ReadStep::Pending => Poll::Pending,
+        ReadStep::Eof => Poll::Ready(Ok(0)),
+        ReadStep::Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+      };
+    }
+    if self.incoming.is_empty() {
+      return Poll::Ready(Ok(0));
+    }
+    let n = buf.len().min(self.incoming.len());
+    for slot in buf.iter_mut().take(n) {
+      *slot = self.incoming.pop_front().unwrap();
+    }
+    Poll::Ready(Ok(n))
+  }
+
+  fn poll_write_inner(&mut self, data: &[u8]) -> Poll<io::Result<usize>> {
+    self.write_calls += 1;
+    if let Some(step) = self.write_steps.pop_front() {
+      return match step {
+        WriteStep::Take(max) => {
+          let n = data.len().min(max);
+          self.written.extend_from_slice(&data[..n]);
+          Poll::Ready(Ok(n))
+        }
+        WriteStep::Pending => Poll::Pending,
+        WriteStep::Zero => Poll::Ready(Ok(0)),
+        WriteStep::Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+      };
+    }
+    self.written.extend_from_slice(data);
+    Poll::Ready(Ok(data.len()))
+  }
+
+  fn poll_write_vectored_inner(&mut self, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    self.write_calls += 1;
+    self.vectored_calls += 1;
+    self.last_vectored_count = Some(bufs.len());
+    let limit = match self.write_steps.pop_front() {
+      Some(WriteStep::Take(max)) => max,
+      Some(WriteStep::Pending) => return Poll::Pending,
+      Some(WriteStep::Zero) => return Poll::Ready(Ok(0)),
+      Some(WriteStep::Err(kind)) => return Poll::Ready(Err(io::Error::from(kind))),
+      None => usize::MAX,
+    };
+    let mut left = limit;
+    let mut total = 0usize;
+    for slice in bufs {
+      if left == 0 {
+        break;
+      }
+      let take = slice.len().min(left);
+      self.written.extend_from_slice(&slice[..take]);
+      total += take;
+      left -= take;
+    }
+    Poll::Ready(Ok(total))
+  }
+
+  fn poll_flush_inner(&mut self) -> Poll<io::Result<()>> {
+    self.flush_steps.pop_front().unwrap_or(Poll::Ready(Ok(())))
+  }
+
+  fn poll_close_inner(&mut self) -> Poll<io::Result<()>> {
+    self.close_steps.pop_front().unwrap_or(Poll::Ready(Ok(())))
+  }
+}
+
+/// Scriptable mock implementing `agnostic_net::TcpStream` for unit tests.
+pub(crate) struct MockTcp {
+  state: Arc<Mutex<MockState>>,
+  vectored: bool,
+}
+
+impl MockTcp {
+  pub(crate) fn new(vectored: bool) -> (Self, Arc<Mutex<MockState>>) {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    (
+      Self {
+        state: Arc::clone(&state),
+        vectored,
+      },
+      state,
+    )
+  }
+}
+
+/// Scriptable mock implementing `crate::Duplex` for boxed-stream unit tests.
+pub(crate) struct MockDuplex {
+  state: Arc<Mutex<MockState>>,
+}
+
+impl MockDuplex {
+  pub(crate) fn new() -> (Self, Arc<Mutex<MockState>>) {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    (
+      Self {
+        state: Arc::clone(&state),
+      },
+      state,
+    )
+  }
+}
+
+impl futures_util::AsyncRead for MockDuplex {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_read_inner(buf)
+  }
+}
+
+impl futures_util::AsyncWrite for MockDuplex {
+  fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_write_inner(buf)
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_flush_inner()
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_close_inner()
+  }
+}
+
+impl TryFrom<std::net::TcpStream> for MockTcp {
+  type Error = io::Error;
+
+  fn try_from(_: std::net::TcpStream) -> Result<Self, Self::Error> {
+    Err(io::Error::other("MockTcp::try_from"))
+  }
+}
+
+#[cfg(unix)]
+impl agnostic_net::os::AsFd for MockTcp {
+  fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+    agnostic_net::os::AsFd::as_fd(dummy_socket())
+  }
+}
+
+#[cfg(unix)]
+impl agnostic_net::os::AsRawFd for MockTcp {
+  fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+    agnostic_net::os::AsRawFd::as_raw_fd(dummy_socket())
+  }
+}
+
+#[cfg(windows)]
+impl agnostic_net::os::AsSocket for MockTcp {
+  fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+    agnostic_net::os::AsSocket::as_socket(dummy_socket())
+  }
+}
+
+#[cfg(windows)]
+impl agnostic_net::os::AsRawSocket for MockTcp {
+  fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+    agnostic_net::os::AsRawSocket::as_raw_socket(dummy_socket())
+  }
+}
+
+impl futures_util::AsyncRead for MockTcp {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_read_inner(buf)
+  }
+}
+
+impl futures_util::AsyncWrite for MockTcp {
+  fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_write_inner(buf)
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_write_vectored_inner(bufs)
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_flush_inner()
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_close_inner()
+  }
+}
+
+impl tokio::io::AsyncRead for MockTcp {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> Poll<io::Result<()>> {
+    let dst = buf.initialize_unfilled();
+    match self.state.lock().unwrap().poll_read_inner(dst) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(n)) => {
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+    }
+  }
+}
+
+impl tokio::io::AsyncWrite for MockTcp {
+  fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_write_inner(buf)
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    self.state.lock().unwrap().poll_write_vectored_inner(bufs)
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self.vectored
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_flush_inner()
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.state.lock().unwrap().poll_close_inner()
+  }
+}
+
+pub(crate) struct MockOwnedReadHalf;
+
+impl futures_util::AsyncRead for MockOwnedReadHalf {
+  fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+    Poll::Ready(Ok(0))
+  }
+}
+
+impl tokio::io::AsyncRead for MockOwnedReadHalf {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _: &mut Context<'_>,
+    _: &mut tokio::io::ReadBuf<'_>,
+  ) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+impl agnostic_net::OwnedReadHalf for MockOwnedReadHalf {
+  type Runtime = CountingRuntime;
+
+  fn local_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+
+  fn peer_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+
+  fn peek(&mut self, _: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+    std::future::ready(Err(io::Error::other("mock")))
+  }
+}
+
+pub(crate) struct MockOwnedWriteHalf;
+
+impl futures_util::AsyncWrite for MockOwnedWriteHalf {
+  fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+    Poll::Ready(Ok(0))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+impl tokio::io::AsyncWrite for MockOwnedWriteHalf {
+  fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+    Poll::Ready(Ok(0))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+impl agnostic_net::OwnedWriteHalf for MockOwnedWriteHalf {
+  type Runtime = CountingRuntime;
+
+  fn forget(self) {}
+
+  fn local_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+
+  fn peer_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+}
+
+#[derive(Debug)]
+pub(crate) struct MockReuniteError;
+
+impl fmt::Display for MockReuniteError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("mock reunite error")
+  }
+}
+
+impl std::error::Error for MockReuniteError {}
+
+impl agnostic_net::ReuniteError<MockTcp> for MockReuniteError {
+  fn into_components(self) -> (MockOwnedReadHalf, MockOwnedWriteHalf) {
+    (MockOwnedReadHalf, MockOwnedWriteHalf)
+  }
+}
+
+impl agnostic_net::TcpStream for MockTcp {
+  type Runtime = CountingRuntime;
+  type OwnedReadHalf = MockOwnedReadHalf;
+  type OwnedWriteHalf = MockOwnedWriteHalf;
+  type ReuniteError = MockReuniteError;
+
+  fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(
+    _: A,
+  ) -> impl Future<Output = io::Result<Self>> + Send
+  where
+    Self: Sized,
+  {
+    std::future::ready(Err(io::Error::other("mock")))
+  }
+
+  fn connect_timeout(_: &SocketAddr, _: Duration) -> impl Future<Output = io::Result<Self>> + Send
+  where
+    Self: Sized,
+  {
+    std::future::ready(Err(io::Error::other("mock")))
+  }
+
+  fn peek(&self, _: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+    std::future::ready(Err(io::Error::other("mock")))
+  }
+
+  fn local_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+
+  fn peer_addr(&self) -> io::Result<SocketAddr> {
+    Err(io::Error::other("mock"))
+  }
+
+  fn set_ttl(&self, _: u32) -> io::Result<()> {
+    Ok(())
+  }
+
+  fn ttl(&self) -> io::Result<u32> {
+    Ok(64)
+  }
+
+  fn set_nodelay(&self, _: bool) -> io::Result<()> {
+    Ok(())
+  }
+
+  fn nodelay(&self) -> io::Result<bool> {
+    Ok(true)
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    self.vectored
+  }
+
+  fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
+    (MockOwnedReadHalf, MockOwnedWriteHalf)
+  }
+
+  fn set_linger(&self, duration: Option<Duration>) -> io::Result<()> {
+    self.state.lock().unwrap().linger_calls.push(duration);
+    Ok(())
+  }
+
+  fn reunite(_: Self::OwnedReadHalf, _: Self::OwnedWriteHalf) -> Result<Self, Self::ReuniteError> {
+    Err(MockReuniteError)
   }
 }

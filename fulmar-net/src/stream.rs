@@ -1,0 +1,692 @@
+//! Byte streams and output progress accounting.
+
+use fulmar_proto::{ConnectInfo, Error, ErrorKind, InputEnd, RetryClass, buf::Window};
+use futures_util::{AsyncRead, AsyncWrite};
+use std::{
+  fmt,
+  io::{self, IoSlice},
+  num::NonZeroUsize,
+  pin::Pin,
+  sync::Arc,
+  task::{Context, Poll},
+  time::Duration,
+};
+
+/// Maximum number of `IoSlice` parts inspected in one vectored write.
+const MAX_WRITE_PARTS: usize = 64;
+
+/// Any byte stream. Implemented for everything that fits, as `fulmar_reactor::Duplex` is today.
+pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
+
+/// How far the output of a [`NetStream`] has come.
+///
+/// The three counts only grow. **Always `exposed <= taken`, and they are equal whenever
+/// [`NetStream::waiting`] is 0.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+  taken: u64,
+  exposed: u64,
+  wire: u64,
+}
+
+impl Progress {
+  const fn zero() -> Self {
+    Self {
+      taken: 0,
+      exposed: 0,
+      wire: 0,
+    }
+  }
+
+  /// Plaintext bytes that [`NetStream::poll_write`] has taken.
+  pub const fn taken(&self) -> u64 {
+    self.taken
+  }
+
+  /// Plaintext bytes that the peer may have read, and cannot have read more than.
+  pub const fn exposed(&self) -> u64 {
+    self.exposed
+  }
+
+  /// Bytes that the underlying socket has taken, records and all: the `write` timeout watches it.
+  pub const fn wire(&self) -> u64 {
+    self.wire
+  }
+
+  fn record_sent(&mut self, bytes: usize) {
+    let n = u64::try_from(bytes).unwrap_or(u64::MAX);
+    self.taken = self.taken.saturating_add(n);
+    self.exposed = self.exposed.saturating_add(n);
+    self.wire = self.wire.saturating_add(n);
+  }
+
+  /// A boxed stream failed after being offered `offered` bytes: it may have sent some of them and
+  /// lost the count, so `taken` and `exposed` both rise by `offered` while `wire` does not.
+  fn record_failed_boxed(&mut self, offered: usize) {
+    let n = u64::try_from(offered).unwrap_or(u64::MAX);
+    self.taken = self.taken.saturating_add(n);
+    self.exposed = self.exposed.saturating_add(n);
+  }
+}
+
+/// Underlying transport held by a [`NetStream`].
+enum Transport<T> {
+  Tcp(T),
+  Boxed(Box<dyn Duplex>),
+}
+
+/// Progress of the outbound shutdown sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteEnd {
+  Open,
+  Flushing,
+  Closing,
+  Done,
+}
+
+/// A dialled or accepted stream, and what is known about it.
+///
+/// The HTTP drivers take this and nothing else, and never ask what lies below it. `T` is the
+/// runtime's TCP stream.
+pub struct NetStream<T> {
+  transport: Transport<T>,
+  info: Arc<ConnectInfo>,
+  window: Window,
+  input_end: Option<InputEnd>,
+  read_error: Option<Error>,
+  write_error: Option<Error>,
+  write_end: WriteEnd,
+  aborted: bool,
+  progress: Progress,
+}
+
+impl<T> fmt::Debug for NetStream<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("NetStream")
+      .field("is_boxed", &matches!(self.transport, Transport::Boxed(_)))
+      .field("filled_len", &self.window.len())
+      .field("window_capacity", &self.window.capacity())
+      .field("input_end", &self.input_end)
+      .field("has_read_error", &self.read_error.is_some())
+      .field("has_write_error", &self.write_error.is_some())
+      .field("shutdown", &(self.write_end == WriteEnd::Done))
+      .field("aborted", &self.aborted)
+      .field("progress", &self.progress)
+      .finish()
+  }
+}
+
+impl<T: agnostic_net::TcpStream> NetStream<T> {
+  /// Wraps a plain TCP stream with its connection facts.
+  pub fn plain(tcp: T, info: ConnectInfo) -> Self {
+    Self::with_transport(Transport::Tcp(tcp), info)
+  }
+
+  /// Wraps any [`Duplex`] stream (unix sockets, tests, tunnels) with its connection facts.
+  pub fn boxed(stream: impl Duplex, info: ConnectInfo) -> Self {
+    Self::with_transport(Transport::Boxed(Box::new(stream)), info)
+  }
+
+  fn with_transport(transport: Transport<T>, info: ConnectInfo) -> Self {
+    Self {
+      transport,
+      info: Arc::new(info),
+      window: Window::new(),
+      input_end: None,
+      read_error: None,
+      write_error: None,
+      write_end: WriteEnd::Open,
+      aborted: false,
+      progress: Progress::zero(),
+    }
+  }
+
+  /// What is known about this connection.
+  pub fn info(&self) -> &Arc<ConnectInfo> {
+    &self.info
+  }
+
+  /// Adds plaintext to [`filled`](Self::filled) and says how much.
+  ///
+  /// Returns `Ok(0)` at the end of the stream (see [`input_end`](Self::input_end)), and always
+  /// returns `Ok(0)` from then on without asking the underlying stream.
+  ///
+  /// Reads at most `room` bytes (with TLS, never less than the record at the front needs). A
+  /// `room` of `0`, or a window that is already full, is a fault of the driver
+  /// ([`ErrorKind::Internal`]) and never looks like the end.
+  ///
+  /// Performs at most one read that brought plaintext. With TLS, after 4 reads that brought no
+  /// plaintext it wakes the task and returns `Poll::Pending`.
+  pub fn poll_fill(&mut self, cx: &mut Context<'_>, room: usize) -> Poll<Result<usize, Error>> {
+    if self.aborted {
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.read_error {
+      return Poll::Ready(Err(err.clone()));
+    }
+    if room == 0 {
+      return Poll::Ready(Err(internal_error()));
+    }
+    if self.input_end.is_some() {
+      return Poll::Ready(Ok(0));
+    }
+
+    let spare = self.window.spare();
+    let limit = spare.len().min(room);
+    let Some(dst) = spare.get_mut(..limit) else {
+      return Poll::Ready(Err(internal_error()));
+    };
+    if dst.is_empty() {
+      return Poll::Ready(Err(internal_error()));
+    }
+
+    match poll_transport_read(&mut self.transport, cx, dst) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(0)) => {
+        self.input_end = Some(InputEnd::Clean);
+        Poll::Ready(Ok(0))
+      }
+      Poll::Ready(Ok(n)) => {
+        let read = n.min(limit);
+        self.window.commit(read);
+        Poll::Ready(Ok(read))
+      }
+      Poll::Ready(Err(err)) => {
+        let err = io_error(err);
+        self.read_error = Some(err.clone());
+        Poll::Ready(Err(err))
+      }
+    }
+  }
+
+  /// What is buffered in the receive window and not consumed yet.
+  ///
+  /// Mutable so callers such as WebSocket can unmask payload bytes in place.
+  pub fn filled(&mut self) -> &mut [u8] {
+    self.window.filled_mut()
+  }
+
+  /// Drops `bytes` from the front of [`filled`](Self::filled).
+  pub fn consume(&mut self, bytes: usize) {
+    self.window.consume(bytes);
+  }
+
+  /// Fills the caller's memory: out of the window if something waits there (or if the stream is
+  /// TLS), and otherwise straight from the underlying stream without touching the window.
+  ///
+  /// An empty `into` returns `Ok(0)` without asking the stream and does not mark the end.
+  pub fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut [u8]) -> Poll<Result<usize, Error>> {
+    if self.aborted {
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.read_error {
+      return Poll::Ready(Err(err.clone()));
+    }
+    if into.is_empty() {
+      return Poll::Ready(Ok(0));
+    }
+
+    if !self.window.is_empty() {
+      let available = self.window.filled();
+      let n = available.len().min(into.len());
+      if let (Some(src), Some(dst)) = (available.get(..n), into.get_mut(..n)) {
+        dst.copy_from_slice(src);
+        self.window.consume(n);
+        return Poll::Ready(Ok(n));
+      }
+      return Poll::Ready(Err(internal_error()));
+    }
+
+    if self.input_end.is_some() {
+      return Poll::Ready(Ok(0));
+    }
+
+    let limit = into.len();
+    match poll_transport_read(&mut self.transport, cx, into) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(0)) => {
+        self.input_end = Some(InputEnd::Clean);
+        Poll::Ready(Ok(0))
+      }
+      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n.min(limit))),
+      Poll::Ready(Err(err)) => {
+        let err = io_error(err);
+        self.read_error = Some(err.clone());
+        Poll::Ready(Err(err))
+      }
+    }
+  }
+
+  /// Returns `true` if the next [`poll_read`](Self::poll_read) reads directly into the caller's
+  /// buffer without copying through the receive window.
+  pub fn reads_directly(&self) -> bool {
+    self.window.is_empty()
+  }
+
+  /// How the peer's input side ended, once observed.
+  pub fn input_end(&self) -> Option<InputEnd> {
+    self.input_end
+  }
+
+  /// Gives the thread's receive buffer back.
+  ///
+  /// Call this before your poll returns. Forgetting it costs memory and nothing else.
+  pub fn settle(&mut self) {
+    self.window.settle();
+  }
+
+  /// Takes bytes from the front of `parts` and says how many.
+  ///
+  /// The caller need not keep the bytes once taken. Inspects at most the first 64 non-empty parts
+  /// when the stream supports vectored writes, and otherwise writes the first non-empty part.
+  /// Empty input returns `Ok(0)` without asking the stream. A stream that takes 0 bytes of
+  /// non-empty input fails with [`ErrorKind::Closed`].
+  pub fn poll_write(
+    &mut self,
+    cx: &mut Context<'_>,
+    parts: &[IoSlice<'_>],
+  ) -> Poll<Result<usize, Error>> {
+    if self.aborted {
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.write_error {
+      return Poll::Ready(Err(err.clone()));
+    }
+    if self.write_end != WriteEnd::Open {
+      return Poll::Ready(Err(closed_error()));
+    }
+
+    match &mut self.transport {
+      Transport::Tcp(tcp) if agnostic_net::TcpStream::is_write_vectored(tcp) => {
+        let mut bufs = [IoSlice::new(&[]); MAX_WRITE_PARTS];
+        let mut count = 0usize;
+        let mut total = 0usize;
+        for part in parts {
+          if part.is_empty() {
+            continue;
+          }
+          let Some(slot) = bufs.get_mut(count) else {
+            break;
+          };
+          *slot = *part;
+          count = count.saturating_add(1);
+          total = total.saturating_add(part.len());
+        }
+        if count == 0 {
+          return Poll::Ready(Ok(0));
+        }
+        let slice = bufs.get(..count).unwrap_or_default();
+        match AsyncWrite::poll_write_vectored(Pin::new(tcp), cx, slice) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            let err = closed_error();
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+          Poll::Ready(Ok(n)) => {
+            let written = n.min(total);
+            self.progress.record_sent(written);
+            Poll::Ready(Ok(written))
+          }
+          Poll::Ready(Err(err)) => {
+            let err = io_error(err);
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+        }
+      }
+      Transport::Tcp(tcp) => {
+        let Some(first) = parts.iter().find(|part| !part.is_empty()) else {
+          return Poll::Ready(Ok(0));
+        };
+        let offered = first.len();
+        match AsyncWrite::poll_write(Pin::new(tcp), cx, first) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            let err = closed_error();
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+          Poll::Ready(Ok(n)) => {
+            let written = n.min(offered);
+            self.progress.record_sent(written);
+            Poll::Ready(Ok(written))
+          }
+          Poll::Ready(Err(err)) => {
+            let err = io_error(err);
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+        }
+      }
+      Transport::Boxed(stream) => {
+        let Some(first) = parts.iter().find(|part| !part.is_empty()) else {
+          return Poll::Ready(Ok(0));
+        };
+        let offered = first.len();
+        match AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, first) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            let err = closed_error();
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+          Poll::Ready(Ok(n)) => {
+            let written = n.min(offered);
+            self.progress.record_sent(written);
+            Poll::Ready(Ok(written))
+          }
+          Poll::Ready(Err(err)) => {
+            self.progress.record_failed_boxed(offered);
+            let err = io_error(err);
+            self.write_error = Some(err.clone());
+            Poll::Ready(Err(err))
+          }
+        }
+      }
+    }
+  }
+
+  /// Flushes the stream. Ready means the socket has everything written so far.
+  pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    if self.aborted {
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.write_error {
+      return Poll::Ready(Err(err.clone()));
+    }
+    if self.write_end == WriteEnd::Done {
+      return Poll::Ready(Ok(()));
+    }
+
+    match poll_transport_flush(&mut self.transport, cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+      Poll::Ready(Err(err)) => {
+        let err = io_error(err);
+        self.write_error = Some(err.clone());
+        Poll::Ready(Err(err))
+      }
+    }
+  }
+
+  /// Returns `true` if one [`poll_write`](Self::poll_write) call passes multiple parts to the
+  /// underlying stream in one system call. Always `true` with TLS, `false` for a boxed stream.
+  pub fn is_write_vectored(&self) -> bool {
+    match &self.transport {
+      Transport::Tcp(tcp) => agnostic_net::TcpStream::is_write_vectored(tcp),
+      Transport::Boxed(_) => false,
+    }
+  }
+
+  /// How many plaintext bytes one full TLS record carries. `None` without TLS.
+  pub fn record_plaintext(&self) -> Option<NonZeroUsize> {
+    None
+  }
+
+  /// Sealed bytes waiting in the stream that the socket has not taken yet. `0` without TLS.
+  pub fn waiting(&self) -> usize {
+    0
+  }
+
+  /// How far outbound writing has progressed.
+  pub fn progress(&self) -> Progress {
+    self.progress
+  }
+
+  /// Flushes any waiting output and shuts down our write side (sending a FIN on TCP, and a
+  /// closure alert first with TLS).
+  ///
+  /// After this begins, [`poll_write`](Self::poll_write) returns [`ErrorKind::Closed`]. Once
+  /// this has returned `Ok(())`, later calls return `Ok(())` without asking the stream again.
+  pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    if self.aborted {
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.write_error {
+      return Poll::Ready(Err(err.clone()));
+    }
+
+    loop {
+      match self.write_end {
+        WriteEnd::Open | WriteEnd::Flushing => {
+          self.write_end = WriteEnd::Flushing;
+          match poll_transport_flush(&mut self.transport, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(())) => self.write_end = WriteEnd::Closing,
+            Poll::Ready(Err(err)) => {
+              let err = io_error(err);
+              self.write_error = Some(err.clone());
+              return Poll::Ready(Err(err));
+            }
+          }
+        }
+        WriteEnd::Closing => match poll_transport_close(&mut self.transport, cx) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Ok(())) => {
+            self.write_end = WriteEnd::Done;
+            return Poll::Ready(Ok(()));
+          }
+          Poll::Ready(Err(err)) => {
+            let err = io_error(err);
+            self.write_error = Some(err.clone());
+            return Poll::Ready(Err(err));
+          }
+        },
+        WriteEnd::Done => return Poll::Ready(Ok(())),
+      }
+    }
+  }
+
+  /// After [`poll_shutdown`](Self::poll_shutdown): reads and throws away incoming bytes without
+  /// opening TLS records.
+  ///
+  /// First discards any bytes still buffered in the window and reports how many were there, then
+  /// reads into spare memory without committing. Returns `Ok(0)` once the peer has closed, and
+  /// settles the receive window before returning.
+  pub fn poll_discard(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, Error>> {
+    if self.aborted {
+      self.window.settle();
+      return Poll::Ready(Err(closed_error()));
+    }
+    if let Some(err) = &self.read_error {
+      self.window.settle();
+      return Poll::Ready(Err(err.clone()));
+    }
+
+    let buffered = self.window.len();
+    if buffered > 0 {
+      self.window.consume(buffered);
+      self.window.settle();
+      return Poll::Ready(Ok(buffered));
+    }
+
+    if self.input_end.is_some() {
+      self.window.settle();
+      return Poll::Ready(Ok(0));
+    }
+
+    let spare = self.window.spare();
+    let result = poll_transport_read(&mut self.transport, cx, spare);
+    self.window.settle();
+    match result {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(0)) => {
+        self.input_end = Some(InputEnd::Clean);
+        Poll::Ready(Ok(0))
+      }
+      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+      Poll::Ready(Err(err)) => {
+        let err = io_error(err);
+        self.read_error = Some(err.clone());
+        Poll::Ready(Err(err))
+      }
+    }
+  }
+
+  /// Aborts the stream: nothing waiting is ever written, and the drop that follows resets the TCP
+  /// connection so the kernel discards unsent data.
+  ///
+  /// Sets `SO_LINGER` to zero on TCP streams (no closure alert, no FIN). A boxed stream is only
+  /// marked aborted and dropped normally. From then on every fallible call returns
+  /// [`ErrorKind::Closed`].
+  pub fn abort(&mut self) {
+    if self.aborted {
+      return;
+    }
+    self.aborted = true;
+    let buffered = self.window.len();
+    if buffered > 0 {
+      self.window.consume(buffered);
+    }
+    self.window.settle();
+    if let Transport::Tcp(tcp) = &self.transport
+      && let Err(err) = agnostic_net::TcpStream::set_linger(tcp, Some(Duration::ZERO))
+    {
+      fulmar_trace::warn!(error = %err, "could not set SO_LINGER(0) on abort");
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) const fn window_capacity(&self) -> usize {
+    self.window.capacity()
+  }
+}
+
+impl<T: agnostic_net::TcpStream> AsyncRead for NetStream<T> {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    match this.poll_read(cx, buf) {
+      Poll::Pending => {
+        this.settle();
+        Poll::Pending
+      }
+      Poll::Ready(Ok(0)) => {
+        if !buf.is_empty() {
+          this.settle();
+        }
+        Poll::Ready(Ok(0))
+      }
+      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+      Poll::Ready(Err(err)) => {
+        this.settle();
+        Poll::Ready(Err(error_to_io(err)))
+      }
+    }
+  }
+}
+
+impl<T: agnostic_net::TcpStream> AsyncWrite for NetStream<T> {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self
+      .get_mut()
+      .poll_write(cx, &[IoSlice::new(buf)])
+      .map(|res| res.map_err(error_to_io))
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    bufs: &[IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    self
+      .get_mut()
+      .poll_write(cx, bufs)
+      .map(|res| res.map_err(error_to_io))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let this = self.get_mut();
+    match this.poll_flush(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => {
+        this.settle();
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(err)) => Poll::Ready(Err(error_to_io(err))),
+    }
+  }
+
+  fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let this = self.get_mut();
+    match this.poll_shutdown(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(())) => {
+        this.settle();
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(err)) => Poll::Ready(Err(error_to_io(err))),
+    }
+  }
+}
+
+fn poll_transport_read<T: agnostic_net::TcpStream>(
+  transport: &mut Transport<T>,
+  cx: &mut Context<'_>,
+  dst: &mut [u8],
+) -> Poll<io::Result<usize>> {
+  match transport {
+    Transport::Tcp(tcp) => AsyncRead::poll_read(Pin::new(tcp), cx, dst),
+    Transport::Boxed(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, dst),
+  }
+}
+
+fn poll_transport_flush<T: agnostic_net::TcpStream>(
+  transport: &mut Transport<T>,
+  cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+  match transport {
+    Transport::Tcp(tcp) => AsyncWrite::poll_flush(Pin::new(tcp), cx),
+    Transport::Boxed(stream) => AsyncWrite::poll_flush(Pin::new(stream.as_mut()), cx),
+  }
+}
+
+fn poll_transport_close<T: agnostic_net::TcpStream>(
+  transport: &mut Transport<T>,
+  cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+  match transport {
+    Transport::Tcp(tcp) => AsyncWrite::poll_close(Pin::new(tcp), cx),
+    Transport::Boxed(stream) => AsyncWrite::poll_close(Pin::new(stream.as_mut()), cx),
+  }
+}
+
+fn closed_error() -> Error {
+  Error::new(ErrorKind::Closed, RetryClass::Unknown)
+}
+
+fn internal_error() -> Error {
+  Error::new(ErrorKind::Internal, RetryClass::Unknown)
+}
+
+/// Converts a transport `io::Error` into a [`Error`] with class [`RetryClass::Unknown`].
+fn io_error(err: io::Error) -> Error {
+  let kind = match err.kind() {
+    io::ErrorKind::ConnectionReset
+    | io::ErrorKind::ConnectionAborted
+    | io::ErrorKind::BrokenPipe
+    | io::ErrorKind::NotConnected
+    | io::ErrorKind::UnexpectedEof => ErrorKind::Closed,
+    _ => ErrorKind::Io,
+  };
+  Error::new(kind, RetryClass::Unknown).with_source(err)
+}
+
+/// Maps a [`Error`] back to an `io::Error` for `AsyncRead` and `AsyncWrite`.
+fn error_to_io(err: Error) -> io::Error {
+  if let Some(source) =
+    std::error::Error::source(&err).and_then(|src| src.downcast_ref::<io::Error>())
+  {
+    return io::Error::new(source.kind(), err);
+  }
+  io::Error::other(err)
+}
+
+#[cfg(test)]
+mod tests;

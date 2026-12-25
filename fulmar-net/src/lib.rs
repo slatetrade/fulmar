@@ -23,6 +23,7 @@
 )]
 
 mod protocol;
+mod stream;
 #[cfg(test)]
 mod testing;
 mod timer;
@@ -32,5 +33,6 @@ pub use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, InputEnd, OptionsError, Origin, Timeouts, Version,
 };
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
+pub use stream::{Duplex, NetStream, Progress};
 pub use timer::LazyTimer;
 pub use watch::Watch;
