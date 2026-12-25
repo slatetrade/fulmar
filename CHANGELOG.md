@@ -62,6 +62,26 @@ checkouts.
   outlives its runtime, polling only marked idle or shared connections through their own `Mark`
   waker and enforcing idle and peer-hint deadlines.
 
+## `fulmar-reactor` — dialing and TLS through `fulmar-net`
+
+`fulmar-reactor` now dials TCP and speaks TLS through `fulmar-net` and `fulmar-tls` (rustls 0.24), gaining Happy Eyeballs, per-step dialing limits, large TLS reads, and shared TLS session caching while dropping its direct dependency on `futures-rustls` and rustls 0.23. **Because `fulmar-reactor` now depends on `fulmar-net` (pre-release rustls 0.24), it is marked `publish = false` until rustls 0.24.0 is stable.**
+
+### Changed
+
+- **Breaking: `ClientOptions::with_tls_connector` is gone.** Pass a custom TLS configuration through `ClientOptions::with_dial(DialOptions::new().with_tls(net::TlsClient::from_config(..)))` using a rustls 0.24 `ClientConfig` (re-exported via `fulmar_reactor::net::rustls`).
+- **Breaking: `ClientOptions::with_nodelay` and `ClientOptions::nodelay` are gone.** Configure `TCP_NODELAY` and other socket options via `ClientOptions::with_dial(DialOptions::new().with_tcp(net::TcpOptions::new().with_nodelay(..)))`.
+- **Breaking (silent behavior change): a crypto provider installed as the rustls 0.23 process default (`CryptoProvider::install_default`) is no longer used.** Crate features select the provider (`tls-aws-lc-rs`, its alias `tls`, or `tls-ring`), and `aws-lc-rs` wins when both provider features are enabled. A FIPS or custom provider must be supplied explicitly in a `ClientConfig` passed through `with_dial`; nothing returns an error if a process default is installed and forgotten.
+- **Breaking: `MaybeTls` is gone; `connect` now returns `WebSocket<N::Runtime, ClientRole, NetStream<N::TcpStream>>`** (`tokio::ClientWebSocket` and `smol::ClientWebSocket` keep their names over `NetStream`). Inspect negotiated connection and TLS details via `socket.get_ref().info()`.
+- **Breaking: dial and TLS failures in `connect` now return `ConnectError::Dial(fulmar_proto::Error)`** (with `ConnectError::InvalidOptions` for contradictory dial options, and `ConnectError::InvalidServerName` removed). `DialOptions::new()` applies default per-step limits (5 s resolve, 10 s connect, 10 s TLS); the WebSocket opening handshake itself still has no timeout.
+- **Caller-provided TLS streams continue to work unchanged** with `client`, `accept`, and `accept_pending` over any `Duplex` transport, including streams built on rustls 0.23 or any other TLS library.
+
+### Added
+
+- `ClientOptions::with_dial`, `subprotocols`, `extra_headers`, and `deflate` (under `deflate`).
+- `AcceptOptions::answer_to`, `answer_to_connect`, and `extra_headers`.
+- `WebSocket::after_handshake` (for both client and server roles), `WebSocket::get_ref`, and `WebSocket::map_stream`.
+- Crate-root re-exports `net`, `DialOptions`, `Duplex` (now `fulmar_net::Duplex`), and `NetStream`, plus the `platform-roots` feature (also forwarded from the `fulmar` umbrella crate).
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
