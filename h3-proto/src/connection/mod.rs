@@ -8798,8 +8798,8 @@ where
     } else if ring_unstalled {
       Some(TxPick::Ring)
     } else {
-      let start = self.qpack_ref().map_or_else(
-        || match prev_tx {
+      let start = self.qpack_ref().map_or(
+        match prev_tx {
           LastTransmit::GoAway => 1u8,
           LastTransmit::CancelPush => 2u8,
           LastTransmit::QpackEnc => 3u8,
