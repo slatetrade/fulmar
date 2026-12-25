@@ -16,6 +16,13 @@ pub(super) use std::sync::{
   atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+/// How the pool's map of origins hashes. A `loom` model runs the same code again and again, and the
+/// order of the map must be the same each time.
+#[cfg(not(fulmar_loom))]
+pub(super) type MapState = std::collections::hash_map::RandomState;
+#[cfg(fulmar_loom)]
+pub(super) type MapState = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+
 /// An atomic slot for a single [`Waker`].
 pub(super) struct AtomicWaker {
   #[cfg(fulmar_loom)]
