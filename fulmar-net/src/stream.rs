@@ -189,9 +189,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
         Poll::Ready(Ok(0))
       }
       Poll::Ready(Ok(n)) => {
-        let read = n.min(limit);
-        self.window.commit(read);
-        Poll::Ready(Ok(read))
+        if n > limit {
+          let err = internal_error();
+          self.read_error = Some(err.clone());
+          return Poll::Ready(Err(err));
+        }
+        self.window.commit(n);
+        Poll::Ready(Ok(n))
       }
       Poll::Ready(Err(err)) => {
         let err = io_error(err);
@@ -250,7 +254,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
         self.input_end = Some(InputEnd::Clean);
         Poll::Ready(Ok(0))
       }
-      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n.min(limit))),
+      Poll::Ready(Ok(n)) => {
+        if n > limit {
+          let err = internal_error();
+          self.read_error = Some(err.clone());
+          return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(n))
+      }
       Poll::Ready(Err(err)) => {
         let err = io_error(err);
         self.read_error = Some(err.clone());
@@ -326,9 +337,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
             Poll::Ready(Err(err))
           }
           Poll::Ready(Ok(n)) => {
-            let written = n.min(total);
-            self.progress.record_sent(written);
-            Poll::Ready(Ok(written))
+            if n > total {
+              let err = internal_error();
+              self.write_error = Some(err.clone());
+              return Poll::Ready(Err(err));
+            }
+            self.progress.record_sent(n);
+            Poll::Ready(Ok(n))
           }
           Poll::Ready(Err(err)) => {
             let err = io_error(err);
@@ -350,9 +365,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
             Poll::Ready(Err(err))
           }
           Poll::Ready(Ok(n)) => {
-            let written = n.min(offered);
-            self.progress.record_sent(written);
-            Poll::Ready(Ok(written))
+            if n > offered {
+              let err = internal_error();
+              self.write_error = Some(err.clone());
+              return Poll::Ready(Err(err));
+            }
+            self.progress.record_sent(n);
+            Poll::Ready(Ok(n))
           }
           Poll::Ready(Err(err)) => {
             let err = io_error(err);
@@ -374,9 +393,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
             Poll::Ready(Err(err))
           }
           Poll::Ready(Ok(n)) => {
-            let written = n.min(offered);
-            self.progress.record_sent(written);
-            Poll::Ready(Ok(written))
+            if n > offered {
+              self.progress.record_failed_boxed(offered);
+              let err = internal_error();
+              self.write_error = Some(err.clone());
+              return Poll::Ready(Err(err));
+            }
+            self.progress.record_sent(n);
+            Poll::Ready(Ok(n))
           }
           Poll::Ready(Err(err)) => {
             self.progress.record_failed_boxed(offered);
@@ -509,6 +533,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
 
     let spare = self.window.spare();
+    let limit = spare.len();
     let result = poll_transport_read(&mut self.transport, cx, spare);
     self.window.settle();
     match result {
@@ -517,7 +542,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
         self.input_end = Some(InputEnd::Clean);
         Poll::Ready(Ok(0))
       }
-      Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+      Poll::Ready(Ok(n)) => {
+        if n > limit {
+          let err = internal_error();
+          self.read_error = Some(err.clone());
+          return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(n))
+      }
       Poll::Ready(Err(err)) => {
         let err = io_error(err);
         self.read_error = Some(err.clone());

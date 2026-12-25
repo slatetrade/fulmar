@@ -556,6 +556,8 @@ pub(crate) enum ReadStep {
   Eof,
   /// Return `Poll::Ready(Err(kind))`.
   Err(io::ErrorKind),
+  /// Return `Poll::Ready(Ok(buf.len() + extra))` without writing into `buf`.
+  Overcount(usize),
 }
 
 /// One scripted outcome of a `poll_write` / `poll_write_vectored` call.
@@ -568,6 +570,8 @@ pub(crate) enum WriteStep {
   Zero,
   /// Return `Poll::Ready(Err(kind))`.
   Err(io::ErrorKind),
+  /// Return `Poll::Ready(Ok(offered + extra))`.
+  Overcount(usize),
 }
 
 #[derive(Default)]
@@ -604,6 +608,7 @@ impl MockState {
         ReadStep::Pending => Poll::Pending,
         ReadStep::Eof => Poll::Ready(Ok(0)),
         ReadStep::Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+        ReadStep::Overcount(extra) => Poll::Ready(Ok(buf.len().saturating_add(extra))),
       };
     }
     if self.incoming.is_empty() {
@@ -628,6 +633,7 @@ impl MockState {
         WriteStep::Pending => Poll::Pending,
         WriteStep::Zero => Poll::Ready(Ok(0)),
         WriteStep::Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+        WriteStep::Overcount(extra) => Poll::Ready(Ok(data.len().saturating_add(extra))),
       };
     }
     self.written.extend_from_slice(data);
@@ -643,6 +649,12 @@ impl MockState {
       Some(WriteStep::Pending) => return Poll::Pending,
       Some(WriteStep::Zero) => return Poll::Ready(Ok(0)),
       Some(WriteStep::Err(kind)) => return Poll::Ready(Err(io::Error::from(kind))),
+      Some(WriteStep::Overcount(extra)) => {
+        let offered = bufs
+          .iter()
+          .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        return Poll::Ready(Ok(offered.saturating_add(extra)));
+      }
       None => usize::MAX,
     };
     let mut left = limit;
