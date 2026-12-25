@@ -27,6 +27,11 @@ clone shares the same pool, and all idle connections close when the last clone i
   (or stale idle connections for requests marked idempotent), plus a single retry without
   `Expect: 100-continue` after a `417` for known bodies. Callers that never want automatic retries
   pass `Request::with_retry(false)`.
+- **Opt-in redirects (default `0`):** automatic redirect following is disabled by default so a
+  server cannot redirect a signed or credentialed request to another origin. Call
+  `ClientOptions::with_redirects(most)` to follow `301`, `302`, `303`, `307`, and `308` responses
+  per RFC 9110 §15.4 without downgrading `https` to `http` or leaking sensitive fields across
+  origins, and read the final URI via `Response::redirected_to()`.
 - **Bounded decompression (`decompress` feature):** streams `gzip` and `deflate` responses directly
   into caller buffers under `max_decoded_bytes` and `max_expansion` limits.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /

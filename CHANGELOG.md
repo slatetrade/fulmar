@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `fulmar-http` — opt-in automatic redirects
+
+Both the async `ClientHandle` and the blocking `blocking::Client` can now follow HTTP `301`, `302`,
+`303`, `307`, and `308` redirects when explicitly enabled, keeping redirects off by default (`0`)
+so servers cannot redirect signed or credentialed requests to another origin without the caller's
+consent.
+
+### Added
+
+- **`ClientOptions::with_redirects` and `ClientOptions::redirects`:** opt-in redirect hop limit
+  (default `0`), adding zero allocations or request copies when left at `0`.
+- **Shared redirect loop in async and blocking clients:** resolves `Location` references against
+  the URI of the request just answered (stripping fragments), applies
+  `http_semantics::redirect::{method_after, keeps_field}`, drops every field marked sensitive
+  (including marked default fields) across origin changes without re-adding defaults, refuses
+  `https` to `http` downgrades, preserves repeatable `GET` semantics and drops `Expect:
+  100-continue` on method change, enforces one `total` deadline across the chain and one retry per
+  hop, drops followed `3xx` bodies before the next hop so drained connections return to the pool,
+  reports `ErrorKind::TooManyRedirects` (`RetryClass::Unknown`) with the `3xx` head in
+  `Error::head()`, and attaches the final URI via `Response::redirected_to()` (preserved across
+  decompression).
+
 ## `fulmar-net`, `fulmar-h1`, `fulmar-http`, `fulmar` — blocking HTTP/1.1 client (`blocking` feature)
 
 Programs without an async runtime can now use the same pooled HTTP/1.1 client, options, wire
