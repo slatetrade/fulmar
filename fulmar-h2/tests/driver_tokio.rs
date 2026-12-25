@@ -2461,7 +2461,8 @@ async fn run_read_case(case: ReadCase) {
   let (c_end, s_end) = link(seed, plan);
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(128 * 1024);
+    .with_stream_window(128 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
 
   let server_task = tokio::spawn(async move {
@@ -2706,7 +2707,8 @@ async fn both_ways_at_once() {
   let (c_end, s_end) = link(24, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(2 * 1024 * 1024)
-    .with_stream_window(512 * 1024);
+    .with_stream_window(512 * 1024)
+    .with_max_stream_window(1024 * 1024);
   let opts_srv = opts.clone();
   let srv_limits = CoreLimits::for_server()
     .with_max_concurrent_streams(64)
@@ -2905,6 +2907,7 @@ async fn slow_readers_hold_only_themselves() {
   let opts = Options::client()
     .with_stream_window(STREAM_WIN)
     .with_connection_window(CONN_WIN)
+    .with_max_stream_window(CONN_WIN / 2)
     .with_max_concurrent_streams(128)
     .with_timeouts(Timeouts::client().with_body(None));
   let opts_srv = opts.clone();
@@ -3020,7 +3023,8 @@ async fn windows_are_whole_at_the_end() {
   let (c_end, s_end) = link(26, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(128 * 1024);
+    .with_stream_window(128 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
 
   let server_task = tokio::spawn(async move {
@@ -3158,7 +3162,8 @@ async fn a_body_that_nobody_wants() {
   let (c_end, s_end) = link(27, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(64 * 1024);
+    .with_stream_window(64 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
 
   let server_task = tokio::spawn(async move {
@@ -3423,7 +3428,8 @@ async fn limits_are_exact() {
   let (c_end, s_end) = link(29, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(128 * 1024);
+    .with_stream_window(128 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
 
   let server_task = tokio::spawn(async move {
@@ -3535,7 +3541,8 @@ async fn a_channel_moves_by_itself() {
   let (c_end, s_end) = link(30, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(128 * 1024);
+    .with_stream_window(128 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
   let srv_limits = CoreLimits::for_server()
     .with_connection_window_size(2 * 1024 * 1024)
@@ -3659,7 +3666,8 @@ async fn a_source_moves_with_its_reader() {
   let (c_end, s_end) = link(31, Plan::new().with_buffer(256 * 1024));
   let opts = Options::client()
     .with_connection_window(512 * 1024)
-    .with_stream_window(128 * 1024);
+    .with_stream_window(128 * 1024)
+    .with_max_stream_window(256 * 1024);
   let opts_srv = opts.clone();
   let server_received = Arc::new(AtomicUsize::new(0));
   let server_received_srv = Arc::clone(&server_received);
@@ -4001,7 +4009,8 @@ async fn the_answer_comes_first() {
       let (c_end, s_end) = link(34, Plan::new().with_buffer(256 * 1024));
       let opts = Options::client()
         .with_connection_window(512 * 1024)
-        .with_stream_window(128 * 1024);
+        .with_stream_window(128 * 1024)
+        .with_max_stream_window(256 * 1024);
       let opts_srv = opts.clone();
 
       let server_task = tokio::spawn(async move {
@@ -4543,7 +4552,8 @@ async fn an_upload_through_small_windows() {
     let (c_end, s_end) = link(37 + idx as u64, Plan::new().with_buffer(128 * 1024));
     let opts = Options::client()
       .with_connection_window(512 * 1024)
-      .with_stream_window(128 * 1024);
+      .with_stream_window(128 * 1024)
+      .with_max_stream_window(256 * 1024);
     let opts_srv = opts.clone();
     // Peer opens BOTH windows one frame (16 KiB) at a time with threshold = 1.
     let srv_limits = CoreLimits::for_server()

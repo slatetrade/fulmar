@@ -876,6 +876,7 @@ where
     let mut out_bodies: BTreeMap<StreamId, StreamOut> = BTreeMap::new();
     let mut duplex_done = false;
     let mut sides_done = 0usize;
+    let mut sync_sid: Option<StreamId> = None;
     let mut read_buf = [0u8; 64 * 1024];
     let mut eof = false;
     let mut write_closed = false;
@@ -1011,6 +1012,8 @@ where
                         sides_done += 1;
                         start_resp.push((sid, 2000 + idx, SIDE_LEN));
                       }
+                    } else if path == "/sync" {
+                      sync_sid = Some(sid);
                     }
                   }
                 }
@@ -1095,6 +1098,21 @@ where
             eof = true;
           }
         }
+      }
+
+      if !write_closed
+        && duplex_done
+        && sides_done == SIDE_STREAMS
+        && let Some(sid) = sync_sid.take()
+      {
+        drain_tx(&mut conn, &mut tx_buf);
+        let hdrs = VecHeaders(vec![(b":status".to_vec(), b"200".to_vec())]);
+        if conn.send_response(sid, &hdrs, true) == Err(h2_proto::Error::WouldBlock) {
+          drain_tx(&mut conn, &mut tx_buf);
+          conn.send_response(sid, &hdrs, true).unwrap();
+        }
+        drain_tx(&mut conn, &mut tx_buf);
+        progressed = true;
       }
 
       if eof && (write_closed || (tx_buf.is_empty() && out_bodies.is_empty())) {
@@ -1184,6 +1202,15 @@ where
   };
 
   futures_util::future::join3(down_fut, up_fut, sides_fut).await;
+
+  // Confirm the server received the entire 50 MB upload + END_STREAM and all 20 side streams
+  // before closing the TCP socket (avoiding a loopback close/RST race with trailing WINDOW_UPDATEs).
+  let sync_resp = conn
+    .send_request(Request::get(&format!("{base}/sync")).unwrap())
+    .await
+    .expect("duplex sync response");
+  assert_eq!(sync_resp.status(), StatusCode::OK);
+  assert!(sync_resp.into_body().collect(64).await.unwrap().is_empty());
 
   conn.shutdown();
   drop(conn);
