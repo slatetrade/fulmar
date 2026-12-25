@@ -89,10 +89,7 @@ async fn wss_suite<N: Net>() {
       .await
       .unwrap();
     ws.send_text("over tls").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("over tls".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("over tls"));
     assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
   };
 

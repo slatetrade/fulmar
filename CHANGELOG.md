@@ -76,6 +76,31 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   answer to one: names and values as over HTTP/1.1, no field that the handshake writes itself, `host` among
   them, and none that has no place on HTTP/2 and HTTP/3. What passes it passes `validate_connect_request`.
 
+## `websocket-proto` — messages stored in `packvec` handles with caller-supplied allocators
+
+### Changed
+
+- **Breaking:** `TextBuf<A = Global>` is now `packvec::Utf8BytesN<0, A>` and `BinaryBuf<A = Global>` is
+  now `packvec::BytesN<0, A>` on every heap tier (`std`, `alloc`, and `no-atomic`), replacing
+  `smol_str::SmolStr`, `bytes::Bytes`, and `portable_atomic_util::Arc`. Both handles remain four words
+  with O(1) cloning, and text messages past 23 bytes are now frozen in place without a second payload copy.
+  - **Migrating from `SmolStr` and `bytes::Bytes`:** construct messages from `&str` or `&[u8]` with
+    `Message::text` and `Message::binary` (or `Message::try_text_in` / `Message::try_binary_in` for a
+    custom allocator) instead of `Message::Text(s.into())` on non-`String` slices; enable the opt-in
+    `bytes` feature (forwarding to `packvec/bytes`) to convert `TextBuf` or `BinaryBuf` into `bytes::Bytes`
+    without copying.
+- **Breaking:** `Message<A: Allocator = Global>` and `MessageAssembler<A: Allocator = Global>` are now
+  parameterized by an allocator (defaulting to `Global`), and `AssembleError` gains `OutOfMemory`,
+  returned with the assembler reset to idle whenever growth or freezing is refused. `fulmar-reactor` and
+  `fulmar-compio` keep `Message` over `Global`.
+
+### Added
+
+- `MessageAssembler::new_in(max_message_size, alloc)` for `A: Allocator + Clone` (each assembled message
+  clones its own allocator handle and frees back into it).
+- `Message::text`, `Message::binary`, `Message::try_text_in`, and `Message::try_binary_in`.
+- Opt-in `bytes` feature on `websocket-proto`, forwarding to `packvec/bytes`.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed

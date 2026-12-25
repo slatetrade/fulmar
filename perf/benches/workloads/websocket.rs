@@ -12,6 +12,8 @@
 //! - `ws_recv_text_*` carries ASCII text (the JSON corpus of W7, tiled), `ws_recv_utf8_*` text
 //!   in a dozen scripts and emoji (cut at a character boundary, so at most 3 bytes short of its
 //!   size), and `ws_recv_binary_*` the binary block, tiled.
+//! - `ws_assemble_*` runs the same server decode as `ws_recv_*` and folds every event through
+//!   `MessageAssembler` into owned `Message` values.
 //! - `ws_send_*` is a client writing frames: it copies each payload behind the header and masks
 //!   it with a fresh key.
 //! - `ws_send_in_place_binary_*` is a client framing binary payloads in place with leading
@@ -77,6 +79,18 @@ pub(super) fn recv_utf8<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
 
 pub(super) fn recv_binary<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
   recv(Payload::Binary, SIZE, n, region);
+}
+
+pub(super) fn assemble_text<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
+  assemble(Payload::Ascii, SIZE, n, region);
+}
+
+pub(super) fn assemble_utf8<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
+  assemble(Payload::Multibyte, SIZE, n, region);
+}
+
+pub(super) fn assemble_binary<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
+  assemble(Payload::Binary, SIZE, n, region);
 }
 
 pub(super) fn send_text<const SIZE: usize>(n: usize, region: &mut Region<'_>) {
@@ -151,6 +165,32 @@ fn recv(kind: Payload, size: usize, n: usize, region: &mut Region<'_>) {
   region(&mut || {
     input.copy_from_slice(&wire);
     let delivered = read_frames(&mut receiver, black_box(&mut input));
+    assert_eq!(delivered, expected);
+    black_box(delivered);
+  });
+}
+
+fn assemble(kind: Payload, size: usize, n: usize, region: &mut Region<'_>) {
+  let payload = payload(kind, size);
+  let message = Message::of(kind, &payload);
+  let mut sender = client(&Negotiated::none());
+  let mut out = vec![0u8; payload.len() + HEADER];
+  let mut wire = Vec::with_capacity(n * out.len());
+  for _ in 0..n {
+    let written = write_message(&mut sender, message, &mut out);
+    wire.extend_from_slice(&out[..written]);
+  }
+  let expected = n * payload.len();
+  let mut receiver = server(&Negotiated::none());
+  let mut assembler = websocket_proto::MessageAssembler::new(size.max(1024));
+  let mut input = wire.clone();
+  assert_eq!(
+    assemble_frames(&mut receiver, &mut assembler, &mut input),
+    expected
+  );
+  region(&mut || {
+    input.copy_from_slice(&wire);
+    let delivered = assemble_frames(&mut receiver, &mut assembler, black_box(&mut input));
     assert_eq!(delivered, expected);
     black_box(delivered);
   });
@@ -344,6 +384,28 @@ fn read_frames<Ro: Role>(conn: &mut Connection<Tick, Ro>, input: &mut [u8]) -> u
       Event::BinaryChunk(bytes) => delivered += bytes.len(),
       Event::Closed(closed) => panic!("the perf connection closed: {closed:?}"),
       _ => {}
+    }
+  }
+  delivered
+}
+
+/// The payload bytes assembled into owned `Message` values out of `input`.
+fn assemble_frames<Ro: Role>(
+  conn: &mut Connection<Tick, Ro>,
+  assembler: &mut websocket_proto::MessageAssembler,
+  input: &mut [u8],
+) -> usize {
+  let mut events = conn
+    .handle(NOW, input)
+    .expect("the perf connection is open");
+  let mut delivered = 0;
+  while let Some(event) = events.next() {
+    if let Event::Closed(closed) = event {
+      panic!("the perf connection closed: {closed:?}");
+    }
+    if let Some(message) = assembler.push(&event).expect("the perf message assembles") {
+      delivered += message.len();
+      black_box(message);
     }
   }
   delivered
