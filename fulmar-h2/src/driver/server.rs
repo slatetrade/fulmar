@@ -2514,15 +2514,16 @@ impl<S: Sharing> fmt::Debug for ServerResponder<S> {
 /// One task for each handler:
 ///
 /// ```rust,no_run
-/// # use fulmar_h2::{Exchange, ServerConnection};
+/// # #[cfg(feature = "tokio")]
+/// # async fn serve(
+/// #   mut connection: fulmar_h2::ServerConnection<agnostic_net::tokio::Net>,
+/// # ) -> Result<(), fulmar_proto::Error> {
+/// # use fulmar_h2::Exchange;
 /// # use fulmar_proto::{Response, StatusCode};
 /// # async fn handle(exchange: Exchange) {
 /// #   let (_req, responder) = exchange.into_parts();
 /// #   let _ = responder.respond(Response::new(StatusCode::OK)).await;
 /// # }
-/// # async fn serve(
-/// #   mut connection: ServerConnection<agnostic_net::tokio::Net>,
-/// # ) -> Result<(), fulmar_proto::Error> {
 /// while let Some(exchange) = connection.next_request().await? {
 ///   tokio::spawn(handle(exchange));
 /// }
@@ -2562,14 +2563,18 @@ impl<S: Sharing> fmt::Debug for ServerResponder<S> {
 ///     handlers.push(handle(exchange));
 ///     continue;
 ///   }
-///   let next = pin!(connection.next_request());
-///   let done = pin!(handlers.next());
-///   match select(next, done).await {
-///     Either::Left((res, _)) => match res? {
-///       Some(exchange) => handlers.push(handle(exchange)),
-///       None => break,
-///     },
-///     Either::Right((_, _)) => {}
+///   let ready = {
+///     let next = pin!(connection.next_request());
+///     let done = pin!(handlers.next());
+///     match select(next, done).await {
+///       Either::Left((res, _)) => Some(res?),
+///       Either::Right((_, _)) => None,
+///     }
+///   };
+///   match ready {
+///     Some(Some(exchange)) => handlers.push(handle(exchange)),
+///     Some(None) => break,
+///     None => {}
 ///   }
 /// }
 /// while handlers.next().await.is_some() {}

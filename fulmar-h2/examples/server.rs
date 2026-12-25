@@ -52,9 +52,6 @@ fn build_tls_server() -> fulmar_net::TlsServer {
 }
 
 async fn handle_exchange(mut exchange: Exchange) {
-  if exchange.error().is_some() {
-    return;
-  }
   let path = exchange.request().head().path().to_owned();
 
   if path == "/echo" {
