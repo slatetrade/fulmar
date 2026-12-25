@@ -179,6 +179,65 @@
   out of one that is sent on (RFC 9110 §7.6.1, RFC 9113 §8.2.2): the five names, `TE` unless a request says
   `trailers`, and what `Connection` lists.
 
+## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
+
+### Added
+
+- **`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`:** caller-driven
+  HTTP/1.1 client driver behind the `net` feature (with `tokio` and `smol` runtime features),
+  with no background connection task. One party drives the connection at a time: first the request
+  future, then the response `Body`, parking reusable connections back into their `Parking` home
+  and closing connections through `Drop`. Supports direct reads into caller memory, vectored and
+  coalesced outbound staging (`Output`), bounded `abandon` draining without touching the runtime
+  timer, `Exclusive::poll_spoiled`, and `101 Switching Protocols` upgrades preserving early bytes.
+- **`tests/http-sim`:** deterministic seeded in-memory network simulator (`link`, `End`, `Trace`,
+  `Plan`, `Side`) and standalone scripted HTTP/1.1 peer (`Script`) over `tokio`'s paused clock.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
+
+## `fulmar-net` — from an origin to a byte stream
+
+`fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
+same stream surface, without TLS, proxies, or the async pool yet. The `fulmar` umbrella crate
+re-exports it as `fulmar::net` behind the new `net` feature.
+
+### Added
+
+- **`Duplex`, `NetStream`, and `Progress`:** plain TCP and boxed byte streams over `fulmar-proto`'s
+  `buf::Window`, with `poll_fill`/`filled`/`consume`/`settle`, direct `poll_read` when the window
+  is empty, vectored writes (up to 64 parts) with monotonic `taken`/`exposed`/`wire` accounting,
+  `poll_shutdown`, `poll_discard`, `abort` (`SO_LINGER(0)` reset on drop), and `AsyncRead`/
+  `AsyncWrite` implementations that settle the receive window on `Pending`, EOF, error, or a ready
+  flush.
+- **`Resolve`, `ServiceHint`, `SystemResolver`, `Eyeballs`, and `Next`:** asynchronous DNS lookup
+  through `agnostic-net` and a pure-state RFC 8305 §4–§5 Happy Eyeballs attempt scheduler (at most
+  8 distinct addresses, alternating address families, 10 ms minimum spacing between starts).
+- **`Dialer`, `DialOptions`, `Family`, `TcpOptions`, `Keepalive`, `Acceptor`, and
+  `AcceptorOptions`:** IP-literal short-circuiting, family filtering, per-step `resolve` and
+  `connect` timeouts on the runtime's clock, option validation, and best-effort TCP socket options
+  (`TCP_NODELAY`, keepalive, and Linux/Android `TCP_USER_TIMEOUT` and `TCP_NOTSENT_LOWAT`). `https`
+  origins are refused with `ErrorKind::InvalidMessage` before name lookup until TLS is added.
+- **`Watch` and `LazyTimer`:** one stable per-connection waker over `AtomicWaker` (preventing
+  spurious reactor wakeups across ownership changes) and one lazily allocated runtime sleep that
+  avoids resetting the timer wheel when deadlines move later.
+- **Connection-pool traits:** `Protocol`, `Established`, `Exclusive`, `Parking`,
+  `SharedConnection`, and `Change`.
+- **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
+  `tokio`, `smol`, and `tracing` weakly.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 client engine (`ClientConnection`) over
+  `h1-proto` and `fulmar-proto`, with shared vocabulary (`Step`, `Fault`, `OutError`, `FieldList`,
+  `TrailerLine`), request head building (`RequestStart`), borrowed response views (`ResponseView`,
+  `ClientEvent`), monotonic wait clocks (`write`, `continue_wait`, `response_head`, `body`),
+  per-exchange body and non-payload framing limits, backpressure, deferred EOF handling, RFC 9112
+  §9.8 close-delimited truncation checks, trailing-byte reuse checks, and failure retry
+  classification (`Unprocessed`, `IdleClosed`, `Unknown`).
+- **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
+
 ## `h2-proto` — one storage for a connection
 
 ### Removed
