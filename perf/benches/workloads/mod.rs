@@ -21,7 +21,7 @@
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_stream_first_headers` | QPACK field sections and h3-proto stream reads |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
-//! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response` | h2-proto framing and HPACK decoding |
+//! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
 //! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
@@ -94,7 +94,7 @@ pub enum Family {
   Qpack,
   /// W9: uri-proto's endpoint parser and percent-encoder.
   Uri,
-  /// W10: h2-proto's framing and HPACK.
+  /// W10: h2-proto's framing, HPACK, and a whole connection.
   H2,
   /// W11: fulmar-proto's heads.
   Proto,
@@ -552,7 +552,7 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 32,
     run: uri::eq_normalized,
   },
-  // ── W10: h2-proto, n frames or header fields ──
+  // ── W10: h2-proto, n frames, header fields or exchanges ──
   Workload {
     name: "h2_frame_decode",
     family: Family::H2,
@@ -573,6 +573,34 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 6,
     hi: 12,
     run: h2::hpack_response,
+  },
+  Workload {
+    name: "h2_hpack_literals",
+    family: Family::H2,
+    lo: 8,
+    hi: 16,
+    run: h2::hpack_literals,
+  },
+  Workload {
+    name: "h2_exchange",
+    family: Family::H2,
+    lo: 8,
+    hi: 16,
+    run: h2::exchange,
+  },
+  Workload {
+    name: "h2_upload",
+    family: Family::H2,
+    lo: 32,
+    hi: 64,
+    run: h2::upload,
+  },
+  Workload {
+    name: "h2_download",
+    family: Family::H2,
+    lo: 32,
+    hi: 64,
+    run: h2::download,
   },
   // ── W11: fulmar-proto, n heads ──
   Workload {
