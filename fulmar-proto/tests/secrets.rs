@@ -100,7 +100,9 @@ fn nothing_secret_is_printed() {
     .with_field("set-cookie", "a=s3cret")
     .unwrap()
     .with_body(MARKER)
-    .with_info(Arc::new(info));
+    .with_info(Arc::new(info))
+    .with_redirected_to(uri.to_owned());
+  assert!(shows(response.redirected_to().unwrap()));
   debug_is_silent(&response);
   debug_is_silent(response.head());
   let head = response.head().clone();

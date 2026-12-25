@@ -276,3 +276,26 @@ fn a_message_comes_apart_and_together() {
   assert_eq!(response.body(), &BodyLength::Exact(5));
   assert_eq!(response.into_body(), BodyLength::Exact(5));
 }
+
+#[test]
+fn a_redirected_answer_says_where_it_came_from() {
+  let response = Response::new(StatusCode::OK).with_body("abcd");
+  assert_eq!(response.redirected_to(), None);
+  let printed = format!("{response:?}");
+  assert!(printed.contains("has_redirected_to: false"), "{printed}");
+
+  let uri = "https://h/elsewhere?key=value";
+  let response = response.with_redirected_to(String::from(uri));
+  assert_eq!(response.redirected_to(), Some(uri));
+  let printed = format!("{response:?}");
+  assert!(printed.contains("has_redirected_to: true"), "{printed}");
+  assert!(!printed.contains("elsewhere"), "{printed}");
+
+  let response = response.map_body(|body| body.length());
+  assert_eq!(response.redirected_to(), Some(uri));
+  assert_eq!(response.body(), &BodyLength::Exact(4));
+
+  let (head, body, info) = response.into_parts();
+  let response = Response::from_parts(head, body, info);
+  assert_eq!(response.redirected_to(), None);
+}
