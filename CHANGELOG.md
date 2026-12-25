@@ -80,6 +80,8 @@
 - A dynamic table on the heap gives its memory back when it is empty after `set_max_size`. A table that still has
   entries keeps the memory it has, where it moved them into a smaller one.
 - A large buffer that nobody uses any more is given back whole, where it shrank to 4 KiB.
+- **A frame that arrives in pieces takes memory as it arrives.** The first octet of its payload made room for all
+  that its header claims, up to `max_frame_size`.
 
 ## `h2-proto` — a connection has bounds
 

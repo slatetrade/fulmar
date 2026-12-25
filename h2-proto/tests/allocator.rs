@@ -886,6 +886,20 @@ fn a_frame_waits_for_the_places_that_are_there() {
 }
 
 #[test]
+fn a_frame_that_has_hardly_begun_takes_little_memory() {
+  let heaps = (Heap::default(), Heap::default());
+  let limits = Limits::for_server().with_max_frame_size(16_777_215);
+  let (_client, mut server) = pair(&heaps.0, &heaps.1, limits.expect("frame size"));
+  // The header of the largest frame there is, of a type that nobody knows, and one
+  // octet of its payload.
+  let begun = [0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 0, 0, 0x42];
+  let before = heaps.1.out().0;
+  assert_eq!(server.conn.handle_bytes(&begun, |_| {}), Ok(begun.len()));
+  // One piece for one octet, which the count rounds up to 16.
+  assert_eq!(heaps.1.out().0 - before, 16);
+}
+
+#[test]
 fn an_encoder_without_memory_sends_without_indexing() {
   let heaps = (Heap::default(), Heap::default());
   let (mut client, mut server) = pair(&heaps.0, &heaps.1, Limits::for_server());
