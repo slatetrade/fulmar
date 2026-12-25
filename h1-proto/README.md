@@ -830,7 +830,7 @@ implementing module and test, is the conformance appendix of the design spec.
 
 ## MSRV
 
-MSRV: **1.95**. The MSRV may be raised in a minor release.
+MSRV: **1.100**. The MSRV may be raised in a minor release.
 
 ## License
 
