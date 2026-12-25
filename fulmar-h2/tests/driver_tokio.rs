@@ -1281,20 +1281,18 @@ async fn run_413_case(
           }
           PeerEvent::Data {
             stream_id, total, ..
-          } => {
-            if !answered_413 && total >= 100_000 {
-              answered_413 = true;
-              // Put all 300 KB of other answers into tx_buf strictly IN FRONT of the 413 frame.
-              for (idx, fsid) in held_front.drain(..).enumerate() {
-                peer
-                  .send_response(fsid, 200, &[], common::pattern(idx + 1, 100 * 1024), None)
-                  .unwrap();
-              }
+          } if !answered_413 && total >= 100_000 => {
+            answered_413 = true;
+            // Put all 300 KB of other answers into tx_buf strictly IN FRONT of the 413 frame.
+            for (idx, fsid) in held_front.drain(..).enumerate() {
               peer
-                .send_response(stream_id, 413, &[], Vec::new(), None)
+                .send_response(fsid, 200, &[], common::pattern(idx + 1, 100 * 1024), None)
                 .unwrap();
-              return ScriptControl::FlushAndClose;
             }
+            peer
+              .send_response(stream_id, 413, &[], Vec::new(), None)
+              .unwrap();
+            return ScriptControl::FlushAndClose;
           }
           _ => {}
         }
