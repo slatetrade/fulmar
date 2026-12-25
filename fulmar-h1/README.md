@@ -9,9 +9,9 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**Async HTTP/1.1 driver crate for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
+**HTTP/1.1 connection engine and driver crate for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
 
-Built over the Sans-I/O [`h1-proto`] state machine.
+Built over the Sans-I/O [`h1-proto`] state machine and [`fulmar-proto`].
 
 </div>
 
@@ -19,24 +19,26 @@ Built over the Sans-I/O [`h1-proto`] state machine.
 
 ## Status
 
-**Early scaffold.** Re-exports [`h1-proto`] and wires the zero-cost [`fulmar-trace`] shim;
-async connection, pooling, and streaming client/server drivers are under development.
+Provides the Sans-I/O, zero-allocation HTTP/1.1 client connection engine in [`engine`],
+re-exports [`h1-proto`] as [`proto`], and wires the zero-cost [`fulmar-trace`] shim.
+The server engine and async connection drivers are under development.
 
 ## Features
 
-- `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`].
+- `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`] and [`fulmar-proto`].
 
 ## License
 
 Dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE).
 
 [`h1-proto`]: https://crates.io/crates/h1-proto
+[`fulmar-proto`]: https://crates.io/crates/fulmar-proto
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
 [github-badge]: https://img.shields.io/badge/github-slatetrade%2Ffulmar-1E3A5F?style=flat-square&logo=github&logoColor=38BDF8&labelColor=0E1520
-[crates-badge]: https://img.shields.io/crates/v/fulmar-h1?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
-[docs-badge]: https://img.shields.io/docsrs/fulmar-h1?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
-[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&label=ci&labelColor=0E1520
-[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&label=coverage&labelColor=0E1520
+[crates-badge]: https://img.shields.io/crates/v/fulmar-h1?style=flat-square&logo=rust&logoColor=38BDF8&labelColor=0E1520&color=0EA5E9
+[docs-badge]: https://img.shields.io/docsrs/fulmar-h1?style=flat-square&logo=docsdotrs&logoColor=38BDF8&labelColor=0E1520&color=0284C7
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/slatetrade/fulmar/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=38BDF8&labelColor=0E1520
+[codecov-badge]: https://img.shields.io/codecov/c/github/slatetrade/fulmar?style=flat-square&logo=codecov&logoColor=2DD4BF&labelColor=0E1520
 [license-badge]: https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2E425B?style=flat-square&labelColor=0E1520
 
 [github-url]: https://github.com/slatetrade/fulmar

@@ -6,6 +6,24 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice
+  )
+)]
+
+/// Sans-I/O HTTP/1.1 connection engines without sockets, clocks, locks, or allocation.
+pub mod engine;
 
 /// Sans-I/O HTTP/1.1 protocol state machine re-exported from [`h1_proto`].
 pub use h1_proto as proto;

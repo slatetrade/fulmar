@@ -1219,6 +1219,7 @@ jobs:
             jsonrpc-proto/fuzz
             fulmar-tls/fuzz
             fulmar-net/fuzz
+            fulmar-h1/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1272,6 +1273,12 @@ jobs:
       - name: Fuzz the target — fulmar-net (bounded smoke)
         working-directory: fulmar-net
         run: cargo fuzz run net_records --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+      - name: Fuzz all targets — fulmar-h1 (bounded smoke)
+        working-directory: fulmar-h1
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and
