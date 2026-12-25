@@ -371,7 +371,8 @@ impl Limits {
 
   /// Sets how many streams of our own may be open at once, whatever more the peer
   /// allows (default `256` for a client). One more is
-  /// [`Error::MaxConcurrentStreams`].
+  /// [`Error::MaxConcurrentStreams`]. A stream that has only a priority so far
+  /// (`Connection::send_priority_update`) counts too when the next one gets one.
   ///
   /// A server opens no streams, and has no use for it.
   #[must_use]

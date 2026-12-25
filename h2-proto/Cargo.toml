@@ -15,24 +15,12 @@ default = ["std"]
 std = [
   "thiserror/default",
   "http-semantics/std",
-  "dep:slab",
-  "slab?/std",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
 ]
-alloc = [
-  "http-semantics/alloc",
-  "dep:slab",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
-]
+alloc = ["http-semantics/alloc"]
 # `no-atomic`: the alloc tier for cores without native atomic CAS (Cortex-M0+ /
 # thumbv6m / RP2040). This crate itself needs no atomics on any tier.
 no-atomic = [
   "http-semantics/no-atomic",
-  "dep:slab",
-  "dep:hashbrown",
-  "hashbrown?/default-hasher",
 ]
 # Internal: exposes leaf hot paths for `tests/no_panic.rs`. Implies `std`.
 test-no-panic = ["std"]
@@ -46,8 +34,6 @@ test-no-panic-lie = ["test-no-panic"]
 http-semantics.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
-slab = { version = "0.4", default-features = false, optional = true }
-hashbrown = { version = "0.17", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = "1"

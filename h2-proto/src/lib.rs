@@ -84,7 +84,7 @@ pub use validate::{ValidatedMeta, ValidationError};
 pub(crate) mod flow;
 pub use flow::MAX_WINDOW_SIZE;
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic", test))]
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 pub(crate) mod stream_store;
 
 #[cfg_attr(

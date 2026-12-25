@@ -278,6 +278,9 @@ pub enum Error {
   /// even when nothing waits in it.
   #[error(transparent)]
   BufferTooSmall(#[from] BufferTooSmallDetail),
+  /// There is no memory for what the call needs. It has changed nothing.
+  #[error("no memory")]
+  NoMemory,
   /// The operation is invalid in the current connection or stream state.
   #[error("operation invalid in current state: {0}")]
   InvalidState(&'static str),

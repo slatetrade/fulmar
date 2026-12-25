@@ -191,7 +191,7 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over RFC 9113 §5.1 stream FSM, ID tracker, concurrency, and bare `ArrayStore`.
+  /// Shim over RFC 9113 §5.1 stream FSM, ID tracker, concurrency, and the places of a stream store.
   fn shim_stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: u32) -> u32 {
     stream_fsm_ops(is_client, peer_id_raw, data_len, wu_inc)
   }

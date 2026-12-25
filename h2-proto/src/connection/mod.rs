@@ -106,14 +106,9 @@ use crate::{
     StreamEntry, StreamError, StreamIdTracker, StreamState,
   },
   stream_id::{MAX_STREAM_ID, StreamId},
-  stream_store::SlabStore,
+  stream_store::StreamStore,
   validate::{HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig},
 };
-
-#[cfg(feature = "std")]
-type IdleStreamSet = std::collections::HashSet<StreamId>;
-#[cfg(not(feature = "std"))]
-type IdleStreamSet = hashbrown::HashSet<StreamId>;
 
 /// Number of recent closed streams remembered inline for RFC 9113 §5.1 racing
 /// frame classification.
@@ -442,36 +437,47 @@ enum PriorityTrackResult {
 }
 
 /// Tracks distinct prioritized idle request streams for RFC 9218 §7.1
-/// concurrency accounting (`active_streams + prioritized_idle <= max`).
-#[derive(Debug)]
-struct PrioritizedIdleSet(IdleStreamSet);
+/// concurrency accounting (`active_streams + prioritized_idle <= max`). The lowest
+/// identifier stands first.
+struct PrioritizedIdleSet {
+  ids: Block<u32>,
+  len: usize,
+}
 
 impl PrioritizedIdleSet {
+  /// An empty set for at most `most` streams.
   #[inline]
-  fn new() -> Self {
-    Self(IdleStreamSet::default())
+  const fn new(most: usize) -> Self {
+    Self {
+      ids: Block::new(most),
+      len: 0,
+    }
+  }
+
+  #[inline]
+  fn as_slice(&self) -> &[u32] {
+    self.ids.as_slice().get(..self.len).unwrap_or(&[])
   }
 
   #[inline]
   fn len_u32(&self) -> u32 {
-    u32::try_from(self.0.len()).unwrap_or(u32::MAX)
+    u32::try_from(self.len).unwrap_or(u32::MAX)
+  }
+
+  /// How many of them are not above `id`.
+  #[inline]
+  fn count_up_to(&self, id: StreamId) -> usize {
+    self.as_slice().partition_point(|&idle| idle <= id.get())
   }
 
   fn contains(&self, id: StreamId) -> bool {
-    self.0.contains(&id)
+    self.as_slice().binary_search(&id.get()).is_ok()
   }
 
   /// Counts distinct prioritized idle streams strictly greater than `id`
   /// (i.e. those that would remain idle after opening `id`).
   fn count_above(&self, id: StreamId) -> u32 {
-    let cutoff = id.get();
-    let mut count = 0u32;
-    for &entry in &self.0 {
-      if entry.get() > cutoff {
-        count = count.saturating_add(1);
-      }
-    }
-    count
+    u32::try_from(self.len.saturating_sub(self.count_up_to(id))).unwrap_or(u32::MAX)
   }
 
   /// Finds the smallest tracked idle stream identifier `>= min_id` whose open
@@ -482,22 +488,18 @@ impl PrioritizedIdleSet {
     local_active: u32,
     max_conc: u32,
   ) -> Option<StreamId> {
-    let mut best: Option<StreamId> = None;
-    let mut consider = |cand: StreamId| {
-      if cand.get() < min_id.get() {
-        return;
-      }
-      if local_active.saturating_add(self.count_above(cand)) < max_conc {
-        best = Some(match best {
-          Some(prev) if prev.get() < cand.get() => prev,
-          _ => cand,
-        });
-      }
-    };
-    for &cand in &self.0 {
-      consider(cand);
-    }
-    best
+    self
+      .as_slice()
+      .iter()
+      .map(|&id| StreamId::from_wire(id))
+      .find(|&id| {
+        id.get() >= min_id.get() && local_active.saturating_add(self.count_above(id)) < max_conc
+      })
+  }
+
+  /// Makes sure that one more can be inserted.
+  fn has_place(&mut self) -> bool {
+    self.ids.ensure(self.len.saturating_add(1)).is_ok()
   }
 
   /// Performs a single membership lookup and, when `id` is new, inserts it if
@@ -515,47 +517,51 @@ impl PrioritizedIdleSet {
     configured_max: u32,
     acked_max: u32,
   ) -> PriorityTrackResult {
-    let Self(set) = self;
-    if set.contains(&id) {
+    if self.contains(id) {
       return PriorityTrackResult::AlreadyTracked;
     }
-    let idle = u32::try_from(set.len()).unwrap_or(u32::MAX);
+    let idle = self.len_u32();
     if acked_active.saturating_add(idle).saturating_add(1) > acked_max {
       return PriorityTrackResult::OverAckedLimit;
     }
-    if active.saturating_add(idle).saturating_add(1) > configured_max {
+    if active.saturating_add(idle).saturating_add(1) > configured_max || !self.has_place() {
       return PriorityTrackResult::OverConfiguredLimit;
     }
-    if set.try_reserve(1).is_err() {
-      return PriorityTrackResult::OverConfiguredLimit;
-    }
-    set.insert(id);
+    self.insert_new(id);
     PriorityTrackResult::Inserted
   }
 
-  /// Inserts an id already verified absent by the caller.
-  fn insert_new(&mut self, id: StreamId) -> bool {
-    let Self(set) = self;
-    if set.try_reserve(1).is_err() {
-      return false;
+  /// Inserts an id that is not there yet, and for which
+  /// [`has_place`](Self::has_place) has been asked.
+  fn insert_new(&mut self, id: StreamId) {
+    let at = self.count_up_to(id);
+    let len = self.len.saturating_add(1);
+    if let Some(tail) = self.ids.as_mut().get_mut(at..len) {
+      tail.rotate_right(1);
+      if let Some(first) = tail.first_mut() {
+        *first = id.get();
+        self.len = len;
+      }
     }
-    set.insert(id);
-    true
   }
 
   /// Retires `id` and every lower stream identifier implicitly closed by
   /// opening `id` (RFC 9113 §5.1.1 / RFC 9218 §7.1).
   fn retire_up_to(&mut self, max_id: StreamId) {
-    let limit = max_id.get();
-    self.0.retain(|id| id.get() > limit);
+    let gone = self.count_up_to(max_id);
+    if gone > 0
+      && let Some(ids) = self.ids.as_mut().get_mut(..self.len)
+    {
+      ids.rotate_left(gone);
+      self.len = self.len.saturating_sub(gone);
+    }
   }
 
   /// Retires every prioritized idle stream identifier strictly greater than
   /// `max_id` (used when entering phase-2 `GOAWAY` or receiving a peer
   /// `GOAWAY`, RFC 9113 §6.8).
   fn retire_above(&mut self, max_id: StreamId) {
-    let limit = max_id.get();
-    self.0.retain(|id| id.get() <= limit);
+    self.len = self.count_up_to(max_id);
   }
 }
 
@@ -899,7 +905,7 @@ struct Core<Ro: Role> {
   concurrency: ConcurrencyTracker,
   acked_peer_max_streams: u32,
   prioritized_idle: PrioritizedIdleSet,
-  streams: SlabStore<StreamEntry>,
+  streams: StreamStore<StreamEntry>,
   closed_history: ClosedHistory,
 
   conn_send_window: SendWindow,
@@ -984,6 +990,13 @@ impl<Ro: Role> Connection<Ro> {
     );
     let encoder = OwnedEncoder::new(limits.encoder_table_size());
     let (block_cap, cont_cap) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
+    // Only the client opens streams, since a push is refused.
+    let most_streams = if Ro::IS_CLIENT {
+      limits.max_local_streams()
+    } else {
+      limits.max_concurrent_streams()
+    };
+    let most_streams = most_streams as usize;
     let continuation = ContinuationAssembler::new(Block::new(block_cap))
       .with_max_header_block_bytes(block_cap)
       .with_max_continuation_frames(cont_cap);
@@ -1013,8 +1026,8 @@ impl<Ro: Role> Connection<Ro> {
         // PRIORITY_UPDATE PROTOCOL_ERROR checks.
         concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
         acked_peer_max_streams: u32::MAX,
-        prioritized_idle: PrioritizedIdleSet::new(),
-        streams: SlabStore::new(),
+        prioritized_idle: PrioritizedIdleSet::new(most_streams),
+        streams: StreamStore::new(most_streams),
         closed_history: ClosedHistory::new(),
         conn_send_window: SendWindow::default_initial(),
         conn_recv_window: RecvWindow::default_initial(),
@@ -2752,7 +2765,7 @@ impl<Ro: Role> Core<Ro> {
     // RFC 9218 §7.1: cap distinct prioritized idle streams at our configured
     // limit from the start (dropping above cap before ACK, failing with
     // PROTOCOL_ERROR after ACK) using a single lookup per frame.
-    if self.streams.get(element_id).is_none() {
+    if !is_live {
       let active = self.concurrency.peer_active();
       match self.prioritized_idle.track_if_within(
         element_id,
@@ -3260,7 +3273,11 @@ impl<Ro: Role> Core<Ro> {
               .concurrency
               .peer_active()
               .saturating_add(self.prioritized_idle.len_u32());
-            if combined_active >= self.concurrency.peer_max_from_local() {
+            // The slot is taken before the block is decoded. Without one the block
+            // still goes through HPACK, and the stream is refused.
+            if combined_active >= self.concurrency.peer_max_from_local()
+              || !self.streams.has_place()
+            {
               return Ok(HeaderPlan::DecodeThenResetStream {
                 code: H2Error::RefusedStream,
                 already_in_store: false,
@@ -3348,7 +3365,7 @@ impl<Ro: Role> Core<Ro> {
             let mut entry = self.new_peer_entry()?;
             let before = entry.state();
             let opened = entry.on_recv_headers(false, ValidatedMeta::unread_request(), end_stream);
-            if opened.is_err() || self.streams.insert(sid, entry).is_err() {
+            if opened.is_err() || !self.streams.insert(sid, entry) {
               return self.reject_new_request(sid, end_stream, H2Error::RefusedStream, on_item);
             }
             self
@@ -3392,7 +3409,7 @@ impl<Ro: Role> Core<Ro> {
           match entry.on_recv_headers(false, meta, end_stream) {
             Ok(RecvDisposition::Process) => {
               let after = entry.state();
-              if self.streams.insert(sid, entry).is_err() {
+              if !self.streams.insert(sid, entry) {
                 return self.reject_new_request(sid, end_stream, H2Error::RefusedStream, on_item);
               }
               self.concurrency.record_transition(true, before, after);
@@ -3821,6 +3838,11 @@ impl Core<Client> {
       .on_send_headers(true, scan.meta, end_stream)
       .map_err(|_| Error::InvalidState("outbound request violates message framing"))?;
 
+    // The slot is taken before the head is encoded: the table of the encoder must
+    // not move for a stream that does not come to be.
+    if !self.streams.has_place() {
+      return Err(Error::NoMemory);
+    }
     self.encode_and_queue_header_block(
       target_id,
       headers,
@@ -3835,8 +3857,8 @@ impl Core<Client> {
       .commit_local_open(target_id)
       .map_err(|_| Error::GoingAway)?;
     self.prioritized_idle.retire_up_to(target_id);
-    if !after.is_closed() && self.streams.insert(target_id, entry).is_err() {
-      return Err(Error::MaxConcurrentStreams);
+    if !after.is_closed() {
+      let _ = self.streams.insert(target_id, entry);
     }
     self.concurrency.record_transition(false, before, after);
     self.retire_if_closed(target_id, after, 0);
@@ -3878,11 +3900,19 @@ impl Core<Client> {
         .len_u32()
         .saturating_sub(u32::from(already_tracked));
       let combined = self.concurrency.local_active().saturating_add(other_idle);
-      if combined >= self.concurrency.local_max_from_peer() {
+      if combined
+        >= self
+          .concurrency
+          .local_max_from_peer()
+          .min(self.limits.max_local_streams())
+      {
         return Err(Error::MaxConcurrentStreams);
       }
     }
     let track_idle = is_idle && !already_tracked;
+    if track_idle && !self.prioritized_idle.has_place() {
+      return Err(Error::NoMemory);
+    }
     let mut val_buf = [0u8; MAX_PRIORITY_LEN];
     let val_len = priority
       .format_into(&mut val_buf)
@@ -3898,7 +3928,7 @@ impl Core<Client> {
       .ok_or(Error::InvalidState("PRIORITY_UPDATE slice out of bounds"))?;
     self.tx.queue_control_local(slice)?;
     if track_idle {
-      let _ = self.prioritized_idle.insert_new(stream_id);
+      self.prioritized_idle.insert_new(stream_id);
     }
     Ok(())
   }
