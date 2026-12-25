@@ -31,6 +31,8 @@ loom = { version = "0.7", features = ["futures"] }
 
 [dev-dependencies]
 proptest = "1"
+# Without a version: only a test needs it, and cargo leaves such a line out when it publishes.
+fulmar-tls = { path = "../fulmar-tls", features = ["test-harness", "tls-ring"] }
 
 [package.metadata.docs.rs]
 all-features = true
