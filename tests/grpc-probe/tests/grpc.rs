@@ -183,7 +183,8 @@ fn spawn_pair(
 async fn a_reader_that_pauses_for_forty_seconds() {
   const MSG_SIZE: usize = 64 * 1024;
   const MSG_COUNT: usize = 320; // 20 MiB > every window
-  let chunk_frame = encode_message_bytes(&vec![0x42u8; MSG_SIZE]).expect("frame");
+  let chunk_payload = vec![0x42u8; MSG_SIZE];
+  let chunk_frame = encode_message_bytes(&chunk_payload).expect("frame");
 
   // Half 1: server sends 20 MiB, client reads 1 message, pauses 40 s, reads on.
   for write_limit_off in [true, false] {
@@ -245,21 +246,16 @@ async fn a_reader_that_pauses_for_forty_seconds() {
       let st = extract_status(head.fields(), trailers.as_ref()).expect("status");
       assert_eq!(st.code, OK);
     } else {
-      let mut saw_cancel = false;
-      loop {
+      let err = loop {
         match reader.next_message().await {
           Ok(Some(_)) => {}
           Ok(None) => panic!("expected CANCEL reset after 30 s with a shut window"),
-          Err(ReadError::Transport(err)) => {
-            assert_eq!(err.kind(), ErrorKind::Reset);
-            assert_eq!(err.code(), Some(u64::from(Reason::Cancel.code())));
-            saw_cancel = true;
-            break;
-          }
+          Err(ReadError::Transport(err)) => break err,
           Err(ReadError::Frame(msg)) => panic!("unexpected frame error: {msg}"),
         }
-      }
-      assert!(saw_cancel);
+      };
+      assert_eq!(err.kind(), ErrorKind::Reset);
+      assert_eq!(err.code(), Some(u64::from(Reason::Cancel.code())));
     }
 
     conn.shutdown();
@@ -576,54 +572,50 @@ async fn a_call_without_an_end() {
   let (conn, drv_task, mut srv) = spawn_pair(301, &client_opts, &server_opts);
   let server_unread_max = Arc::new(AtomicU64::new(0));
   let server_unread_max_bg = Arc::clone(&server_unread_max);
-  let frame = encode_message_bytes(&vec![0x5Au8; MSG_SIZE]).expect("16 KiB frame");
+  let frame_payload = vec![0x5Au8; MSG_SIZE];
+  let frame = encode_message_bytes(&frame_payload).expect("16 KiB frame");
   let frame_srv = frame.clone();
 
   let srv_task = tokio::spawn(async move {
     let mut handler_task = None;
-    loop {
-      let next = poll_fn(|cx| {
-        let poll = srv.poll_next_request(cx);
-        let unread = srv.stats().unread();
-        server_unread_max_bg.fetch_max(unread, Ordering::Relaxed);
-        poll
-      })
-      .await;
-      match next {
-        Ok(Some(mut ex)) => {
-          ex.set_max_body(None);
-          ex.set_limit_for(Wait::Body, None);
-          ex.set_limit_for(Wait::Write, None);
-          let f = frame_srv.clone();
-          let unread_ref = Arc::clone(&server_unread_max_bg);
-          handler_task = Some(tokio::spawn(async move {
-            let (req, responder) = ex.into_parts();
-            let mut writer = responder
-              .start(grpc_head(), BodyLength::Unknown)
-              .await
-              .expect("start");
-            let mut req_body = req.into_body();
-            let mut reader = MessageReader::new(&mut req_body);
-            let mut got_up = 0usize;
-            while let Some(msg) = reader.next_message().await.expect("server read") {
-              assert_eq!(msg.len(), MSG_SIZE);
-              let seen = unread_ref.load(Ordering::Relaxed);
-              assert!(
-                seen <= server_conn_win,
-                "server unread {seen} exceeded connection_window {server_conn_win}"
-              );
-              got_up += 1;
-            }
-            assert_eq!(got_up, MSG_COUNT);
-            for _ in 0..MSG_COUNT {
-              writer.send(f.clone()).await.expect("server send");
-            }
-            let trailers = status_trailers(&GrpcStatus::ok());
-            writer.finish(Some(&trailers)).await.expect("server finish");
-          }));
+    while let Ok(Some(mut ex)) = poll_fn(|cx| {
+      let poll = srv.poll_next_request(cx);
+      let unread = srv.stats().unread();
+      server_unread_max_bg.fetch_max(unread, Ordering::Relaxed);
+      poll
+    })
+    .await
+    {
+      ex.set_max_body(None);
+      ex.set_limit_for(Wait::Body, None);
+      ex.set_limit_for(Wait::Write, None);
+      let f = frame_srv.clone();
+      let unread_ref = Arc::clone(&server_unread_max_bg);
+      handler_task = Some(tokio::spawn(async move {
+        let (req, responder) = ex.into_parts();
+        let mut writer = responder
+          .start(grpc_head(), BodyLength::Unknown)
+          .await
+          .expect("start");
+        let mut req_body = req.into_body();
+        let mut reader = MessageReader::new(&mut req_body);
+        let mut got_up = 0usize;
+        while let Some(msg) = reader.next_message().await.expect("server read") {
+          assert_eq!(msg.len(), MSG_SIZE);
+          let seen = unread_ref.load(Ordering::Relaxed);
+          assert!(
+            seen <= server_conn_win,
+            "server unread {seen} exceeded connection_window {server_conn_win}"
+          );
+          got_up += 1;
         }
-        Ok(None) | Err(_) => break,
-      }
+        assert_eq!(got_up, MSG_COUNT);
+        for _ in 0..MSG_COUNT {
+          writer.send(f.clone()).await.expect("server send");
+        }
+        let trailers = status_trailers(&GrpcStatus::ok());
+        writer.finish(Some(&trailers)).await.expect("server finish");
+      }));
     }
     if let Some(h) = handler_task {
       h.await.expect("handler join");
@@ -698,14 +690,14 @@ async fn a_client_that_sends_and_never_reads() {
           .start(grpc_head(), BodyLength::Unknown)
           .await
           .expect("start");
-        let answer_msg = encode_message_bytes(&vec![0x77u8; 1024]).expect("answer");
+        let answer_msg = encode_message_bytes(&[0x77u8; 1024]).expect("answer");
         writer.send(answer_msg).await.expect("send unread answer");
 
         let mut req_body = req.into_body();
         let mut reader = MessageReader::new(&mut req_body);
         let mut expected = 0u32;
         while let Some(msg) = reader.next_message().await.expect("server read") {
-          assert_eq!(msg.as_slice(), &expected.to_be_bytes());
+          assert_eq!(msg, expected.to_be_bytes());
           expected += 1;
         }
         received_bg.store(expected as usize, Ordering::SeqCst);
@@ -820,7 +812,7 @@ async fn a_message_larger_than_every_window() {
     .expect("client read 32 MiB")
     .expect("some echoed 32 MiB");
   assert_eq!(echoed.len(), BIG);
-  assert_eq!(echoed.as_slice(), payload.as_slice());
+  assert_eq!(echoed, payload);
   assert!(reader.next_message().await.expect("eof").is_none());
   let trailers = body.trailers();
   let st = extract_status(head.fields(), trailers.as_ref()).expect("status");
@@ -965,7 +957,7 @@ async fn a_unary_answer_is_one_write() {
     .expect("one msg");
   decoder.finish().expect("no trailing bytes");
   let decoded = SimpleResponse::decode(&raw_msg).expect("proto");
-  assert_eq!(decoded.payload.expect("payload").body, vec![0xABu8; 128]);
+  assert_eq!(decoded.payload.expect("payload").body, [0xABu8; 128]);
   let st = extract_status(head.fields(), trailers.as_ref()).expect("status");
   assert_eq!(st.code, OK);
 
@@ -1107,13 +1099,12 @@ async fn cancellation_reaches_the_handler() {
           let mut req_body = req.into_body();
           // Start reading so `Begin` runs and the handler observes stream errors.
           let read_task = tokio::spawn(async move {
-            loop {
-              match req_body.data().await {
-                Some(Ok(_)) => {}
-                Some(Err(err)) => return Some(err),
-                None => return None,
+            while let Some(item) = req_body.data().await {
+              if let Err(err) = item {
+                return Some(err);
               }
             }
+            None
           });
           responder.peer_closed().await;
           saw_peer_closed_bg.store(true, Ordering::SeqCst);
@@ -1183,13 +1174,14 @@ async fn cancellation_reaches_the_handler() {
             .expect("send first");
 
           let mut req_body = req.into_body();
-          let err = loop {
-            match req_body.data().await {
-              Some(Ok(_)) => {}
-              Some(Err(err)) => break err,
-              None => panic!("expected request body error on cancel"),
+          let mut got_err = None;
+          while let Some(item) = req_body.data().await {
+            if let Err(err) = item {
+              got_err = Some(err);
+              break;
             }
-          };
+          }
+          let err = got_err.expect("expected request body error on cancel");
           *body_err_bg.lock().unwrap() = Some(err);
 
           dropped_bg.notified().await;
@@ -1428,7 +1420,7 @@ async fn a_deadline_for_each_call() {
       "call {i} must end with Timeout(Total)"
     );
     assert!(
-      elapsed >= deadline && elapsed <= deadline + Duration::from_millis(5),
+      (deadline..=deadline + Duration::from_millis(5)).contains(&elapsed),
       "call {i} ended at {elapsed:?}, expected ~{deadline:?}"
     );
   }
@@ -1474,7 +1466,7 @@ async fn metadata_is_kept() {
       tokio::spawn(async move {
         let (req, responder) = ex.into_parts();
         let got_text: Vec<&[u8]> = req.head().fields().get_all("x-repeat").collect();
-        assert_eq!(got_text, vec![b"first".as_slice(), b"second", b"third"]);
+        assert_eq!(got_text, [b"first".as_slice(), b"second", b"third"]);
         let got_bin: Vec<Vec<u8>> = req
           .head()
           .fields()
@@ -1483,7 +1475,7 @@ async fn metadata_is_kept() {
           .collect();
         assert_eq!(
           got_bin,
-          vec![
+          [
             vec![0x00, 0x01, 0x02],
             vec![0xAB, 0xAB, 0xAB],
             vec![0xDE, 0xAD, 0xBE, 0xEF],
@@ -1548,7 +1540,7 @@ async fn metadata_is_kept() {
   assert!(reader.next_message().await.expect("eof").is_none());
 
   let head_text: Vec<&[u8]> = head.fields().get_all("x-repeat").collect();
-  assert_eq!(head_text, vec![b"first".as_slice(), b"second", b"third"]);
+  assert_eq!(head_text, [b"first".as_slice(), b"second", b"third"]);
   let head_bin: Vec<Vec<u8>> = head
     .fields()
     .get_all("x-meta-bin")
@@ -1561,7 +1553,7 @@ async fn metadata_is_kept() {
 
   let trailers = body.trailers().expect("trailers");
   let tr_text: Vec<&[u8]> = trailers.get_all("x-trailer-repeat").collect();
-  assert_eq!(tr_text, vec![b"t-one".as_slice(), b"t-two", b"t-three"]);
+  assert_eq!(tr_text, [b"t-one".as_slice(), b"t-two", b"t-three"]);
   let tr_bin: Vec<Vec<u8>> = trailers
     .get_all("x-trailer-bin")
     .map(|v| base64::decode(v).expect("decode resp trailer -bin"))
@@ -1683,12 +1675,9 @@ async fn a_connection_grows_old() {
   let origin = Origin::parse("http://sim.test").expect("origin");
 
   // 1. Check out connection #1 and start an in-flight streaming call that spans `max_age`.
-  let Lease::Shared {
-    connection: conn1,
-    reused,
-  } = pool.checkout(&origin, Want::new()).await.expect("conn1")
-  else {
-    panic!("expected shared");
+  let (conn1, reused) = match pool.checkout(&origin, Want::new()).await.expect("conn1") {
+    Lease::Shared { connection, reused } => (connection, reused),
+    Lease::Exclusive { connection, .. } => match connection {},
   };
   assert!(!reused);
   assert_eq!(dials.load(Ordering::SeqCst), 1);
@@ -1736,12 +1725,9 @@ async fn a_connection_grows_old() {
   );
 
   // 3. New call through the pool dials a new connection (#2) and succeeds.
-  let Lease::Shared {
-    connection: conn2,
-    reused: reused2,
-  } = pool.checkout(&origin, Want::new()).await.expect("conn2")
-  else {
-    panic!("expected shared");
+  let (conn2, reused2) = match pool.checkout(&origin, Want::new()).await.expect("conn2") {
+    Lease::Shared { connection, reused } => (connection, reused),
+    Lease::Exclusive { connection, .. } => match connection {},
   };
   assert!(!reused2);
   assert_eq!(dials.load(Ordering::SeqCst), 2);
@@ -1815,12 +1801,9 @@ async fn a_connection_grows_old() {
   tokio::time::sleep(Duration::from_millis(50)).await;
   assert!(!conn2.is_open(), "conn2 must drain after server shutdown");
 
-  let Lease::Shared {
-    connection: conn3,
-    reused: reused3,
-  } = pool.checkout(&origin, Want::new()).await.expect("conn3")
-  else {
-    panic!("expected shared");
+  let (conn3, reused3) = match pool.checkout(&origin, Want::new()).await.expect("conn3") {
+    Lease::Shared { connection, reused } => (connection, reused),
+    Lease::Exclusive { connection, .. } => match connection {},
   };
   assert!(!reused3);
   assert_eq!(dials.load(Ordering::SeqCst), 3);
@@ -1922,7 +1905,7 @@ async fn a_thousand_calls_wait_their_turn() {
       let (head, mut body, _) = resp.into_parts();
       let mut reader = MessageReader::new(&mut body);
       let got = reader.next_message().await.expect("msg").expect("some");
-      assert_eq!(got.as_slice(), &payload);
+      assert_eq!(got, payload);
       assert!(reader.next_message().await.expect("eof").is_none());
       let trailers = body.trailers();
       let st = extract_status(head.fields(), trailers.as_ref()).expect("status");
