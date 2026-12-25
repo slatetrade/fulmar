@@ -1242,8 +1242,9 @@ fn the_old_ones_go() {
     // Wait until the client closes connection A during another origin's checkout.
     let mut tmp = [0u8; 16];
     let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = sock.read(&mut tmp);
-    a_closed_srv.store(true, Ordering::SeqCst);
+    if matches!(sock.read(&mut tmp), Ok(0)) {
+      a_closed_srv.store(true, Ordering::SeqCst);
+    }
   });
 
   let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();

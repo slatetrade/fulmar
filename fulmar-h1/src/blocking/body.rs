@@ -144,7 +144,7 @@ impl BodyReader {
     }
   }
 
-  /// Wraps a type-erased [`BodyStream`].
+  /// Wraps a type-erased `BodyStream`.
   #[doc(hidden)]
   pub fn __from_source(source: Box<dyn BodyStream>) -> Self {
     Self {
@@ -177,7 +177,7 @@ impl BodyReader {
     trailers.take().map(|boxed| *boxed)
   }
 
-  /// Reads the entire remaining body into one [`Vec<u8>`], failing with [`ErrorKind::Refused`]
+  /// Reads the entire remaining body into one [`Vec`], failing with [`ErrorKind::Refused`]
   /// and [`Limit::Collect`] if more than `limit` bytes arrive (or are declared in advance).
   /// Trailers are discarded.
   ///

@@ -874,7 +874,7 @@ fn tls_open(
   let mut reads = 0usize;
   loop {
     let next = layer.open(room);
-    if !layer.unsent().is_empty() || matches!(next, Ok(LayerNext::Read(_)) | Err(_)) {
+    if !layer.unsent().is_empty() {
       let _ = tls_flush(layer, tcp, write_timeout, until);
     }
     let len = match next? {
