@@ -264,17 +264,22 @@ impl TxEngine {
   /// Asks whether `octets` of ours find room now. [`Error::WouldBlock`] is a no
   /// that passes when the transport takes what waits, and
   /// [`Error::BufferTooSmall`] one that does not.
+  #[inline]
   pub(crate) fn ask_room(&self, octets: usize) -> Result<(), Error> {
+    if octets <= self.max_own_octets.saturating_sub(self.own_octets) {
+      Ok(())
+    } else {
+      Err(self.no_room(octets))
+    }
+  }
+
+  #[cold]
+  fn no_room(&self, octets: usize) -> Error {
     if octets > self.max_own_octets {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        octets,
-        self.max_own_octets,
-      )));
+      Error::BufferTooSmall(BufferTooSmallDetail::new(octets, self.max_own_octets))
+    } else {
+      Error::WouldBlock
     }
-    if octets > self.max_own_octets.saturating_sub(self.own_octets) {
-      return Err(Error::WouldBlock);
-    }
-    Ok(())
   }
 
   /// Returns the octets that wait in the queue, whoever has asked for them.
@@ -283,11 +288,14 @@ impl TxEngine {
     self.items.iter().map(|entry| entry.data.len()).sum()
   }
 
-  /// Returns `true` if a header block (`HEADERS` + `CONTINUATION*`) can be
-  /// enqueued now.
+  /// Asks whether a header block (`HEADERS` + `CONTINUATION*`) of at most `octets`
+  /// finds room now, as [`TxEngine::ask_room`] does.
   #[inline]
-  pub(crate) fn can_enqueue_header_block(&self) -> bool {
-    self.queued_header_blocks < self.max_header_blocks
+  pub(crate) fn ask_header_block_room(&self, octets: usize) -> Result<(), Error> {
+    if self.queued_header_blocks >= self.max_header_blocks {
+      return Err(Error::WouldBlock);
+    }
+    self.ask_room(octets)
   }
 
   /// Queues the handshake entry of `Connection::start` (`a` followed by `b`,
@@ -383,8 +391,9 @@ impl TxEngine {
 
   /// Enqueues an indivisible `HEADERS` + `CONTINUATION*` sequence using a
   /// caller-preallocated `Vec<u8>` (so enqueueing cannot fail allocation after
-  /// HPACK dynamic-table mutation). `opens_stream` marks the block of a request
-  /// of ours.
+  /// HPACK dynamic-table mutation). Its room was asked for before the block was
+  /// encoded, with [`TxEngine::ask_header_block_room`]. `opens_stream` marks the
+  /// block of a request of ours.
   pub(crate) fn queue_header_block_preallocated(
     &mut self,
     stream_id: StreamId,
@@ -398,10 +407,6 @@ impl TxEngine {
       .unwrap_or(16_384)
       .max(1);
     let total_len = framed_header_block_len(encoded_block.len(), max_frag)?;
-    if !self.can_enqueue_header_block() {
-      return Err(Error::WouldBlock);
-    }
-    self.ask_room(total_len)?;
     if prealloc.capacity() < total_len {
       let cap = prealloc.capacity();
       prealloc

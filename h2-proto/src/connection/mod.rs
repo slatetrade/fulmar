@@ -399,6 +399,8 @@ struct QueuedEvent {
 struct EventQueue {
   queued: std::collections::VecDeque<QueuedEvent>,
   most: usize,
+  /// How many of the `most` places have their memory already.
+  ready: usize,
   terminal_error: Option<ConnErrorEvent>,
 }
 
@@ -408,15 +410,27 @@ impl EventQueue {
     Self {
       queued: std::collections::VecDeque::new(),
       most,
+      ready: 0,
       terminal_error: None,
     }
   }
 
-  /// Makes sure that `places` more events can be pushed.
+  /// Makes sure that `places` more events can be pushed. This is asked for every
+  /// frame.
+  #[inline]
   fn has_places(&mut self, places: usize) -> bool {
-    places == 0
-      || (places <= self.most.saturating_sub(self.queued.len())
-        && self.queued.try_reserve(places).is_ok())
+    self.queued.len().saturating_add(places) <= self.ready || self.make_places(places)
+  }
+
+  #[cold]
+  fn make_places(&mut self, places: usize) -> bool {
+    if self.queued.len().saturating_add(places) > self.most
+      || self.queued.try_reserve(places).is_err()
+    {
+      return false;
+    }
+    self.ready = self.queued.capacity().min(self.most);
+    true
   }
 
   fn push(&mut self, event: Event) {
@@ -1562,11 +1576,10 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
-          if !self.admit_frame(header)? {
+          if !self.take_frame(header)? {
             return Ok(offset);
           }
           offset = offset.saturating_add(FRAME_HEADER_LEN);
-          self.begin_frame(header)?;
         } else {
           let need = FRAME_HEADER_LEN.saturating_sub(self.rx_header_pos);
           let take = remaining.len().min(need);
@@ -1597,12 +1610,11 @@ impl<Ro: Role> Connection<Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
-          if !self.admit_frame(header)? {
+          if !self.take_frame(header)? {
             return Ok(offset);
           }
           self.rx_header_pos = 0;
           offset = offset.saturating_add(need);
-          self.begin_frame(header)?;
         }
       }
 
@@ -1675,30 +1687,22 @@ impl<Ro: Role> Connection<Ro> {
     Ok(offset)
   }
 
-  /// Checks the header of a frame, and asks for the places of its events. `false`
-  /// means that there are too few, and that the frame has to wait.
-  fn admit_frame(&mut self, header: FrameHeader) -> Result<bool, Error> {
+  /// Checks the header of a frame, asks for the places of its events, and turns to
+  /// what follows it. `false` means that there are too few places, and that the
+  /// frame has to wait: nothing of it is taken.
+  fn take_frame(&mut self, header: FrameHeader) -> Result<bool, Error> {
     self.validate_incoming_header(header)?;
     let places = self.core.places_for(header);
-    if self.core.events.has_places(places) {
-      return Ok(true);
+    if !self.core.events.has_places(places) {
+      return self.core.wait_for_places();
     }
-    if self.core.events.queued.is_empty() {
-      // Taking events would not help: there is no memory for the queue.
-      return self.core.fail_connection(H2Error::InternalError);
-    }
-    Ok(false)
-  }
-
-  /// Turns to what follows the header of a frame that was admitted.
-  fn begin_frame(&mut self, header: FrameHeader) -> Result<(), Error> {
     if header.frame_type().is_data() {
       self.rx_data = Some(self.core.begin_data(header)?);
     } else {
       self.rx_active_header = Some(header);
       self.rx_payload_pos = 0;
     }
-    Ok(())
+    Ok(true)
   }
 
   fn validate_incoming_header(&mut self, header: FrameHeader) -> Result<(), Error> {
@@ -2963,8 +2967,19 @@ impl<Ro: Role> Core<Ro> {
     }
   }
 
+  /// The answer to a frame that finds too few places. If nothing waits in the
+  /// queue, taking events would not help: there is no memory for it.
+  #[cold]
+  fn wait_for_places(&mut self) -> Result<bool, Error> {
+    if self.events.queued.is_empty() {
+      return self.fail_connection(H2Error::InternalError);
+    }
+    Ok(false)
+  }
+
   /// How many events the frame behind `header` can leave at most. Those of a
   /// connection that fails are not among them.
+  #[inline]
   fn places_for(&self, header: FrameHeader) -> usize {
     match header.frame_type() {
       // One for each stream of ours that it ends, and its own.
@@ -3554,10 +3569,7 @@ impl<Ro: Role> Core<Ro> {
     let peer_max_frame = self.peer_settings.max_frame_size();
     let max_frag = usize::try_from(peer_max_frame).unwrap_or(16_384).max(1);
     let max_tx_bytes = framed_header_block_len(encoded_upper, max_frag)?;
-    if !self.tx.can_enqueue_header_block() {
-      return Err(Error::WouldBlock);
-    }
-    self.tx.ask_room(max_tx_bytes)?;
+    self.tx.ask_header_block_room(max_tx_bytes)?;
 
     let vec = &mut self.hpack_tx_scratch;
     // Pre-reserve BOTH the final framed transmit buffer and the scratch
