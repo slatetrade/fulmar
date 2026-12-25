@@ -1,5 +1,5 @@
 [workspace]
-members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
+members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-http", "fulmar-net", "fulmar-proto", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
 exclude = [
   "ecosystem-bench/bench-common",
   "ecosystem-bench/bench-h1",
@@ -58,6 +58,7 @@ portable-atomic = { version = "1", default-features = false, features = ["fallba
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 packvec = { version = "0.2.0", default-features = false }
 memspan = { version = "0.2.1", default-features = false }
+packvec = { version = "0.2", default-features = false }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"

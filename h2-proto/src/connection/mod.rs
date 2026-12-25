@@ -6,14 +6,13 @@
 //!    preface (client role) and initial `SETTINGS` frame (both roles).
 //! 2. Drains outbound wire slices via [`Connection::poll_transmit`] +
 //!    [`Connection::consume_transmit`] (supporting partial writes down to 1
-//!    octet and zero-copy vectored `DATA` transmits on heap tiers).
+//!    octet and zero-copy vectored `DATA` transmits).
 //! 3. Feeds inbound transport bytes (arbitrary chunking, including 1-octet
 //!    reads) via [`Connection::handle_bytes`], receiving borrowed headers,
 //!    `DATA` chunks, and `GOAWAY` debug payloads through the callback and
 //!    draining lifecycle notices via [`Connection::poll_event`].
 //!
-//! Works across all four capability tiers (`std`, `alloc`, `no-atomic`, and
-//! bare zero-alloc `no_std` via [`Connection::with_buffers`] + [`BareBuffers`]).
+//! Needs a heap: the module is there with `std`, `alloc` or `no-atomic`.
 //!
 //! # Driver Integration Notes
 //!
@@ -26,13 +25,10 @@
 //!   [`Event::WindowUpdate`] (for stream `0` or the blocked stream) **or**
 //!   [`Event::PeerSettings`] when the peer raises
 //!   `SETTINGS_INITIAL_WINDOW_SIZE`.
-//! - **Drain [`Connection::poll_event`] continuously:** on heap tiers the event
-//!   queue grows until drained; on bare `no_std`, [`Connection::handle_bytes`]
-//!   stops at a frame boundary returning `Ok(consumed)` (or
-//!   `Err(Error::WouldBlock)`) when the event ring is full. Taking
-//!   [`Event::RstStream`] or [`Event::StreamError`] frees that stream's
-//!   concurrency slot and returns any unread bytes on it to the connection
-//!   receive window.
+//! - **Drain [`Connection::poll_event`] continuously:** the event queue grows
+//!   until drained. Taking [`Event::RstStream`] or [`Event::StreamError`] frees
+//!   that stream's concurrency slot and returns any unread bytes on it to the
+//!   connection receive window.
 //! - **Callback vs. event queue ordering:** [`InboundItem`] callbacks invoked
 //!   during [`Connection::handle_bytes`] and [`Event`] values drained via
 //!   [`Connection::poll_event`] have no cross-channel total order. A rejected
@@ -57,16 +53,18 @@ mod tx;
 #[cfg(test)]
 mod tests;
 
-use core::{fmt, marker::PhantomData, ops::ControlFlow};
+use core::{
+  fmt,
+  marker::PhantomData,
+  ops::{Bound, RangeBounds},
+};
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-use core::ops::{Bound, RangeBounds};
-
-use tx::{MIN_BARE_TX_BUF_LEN, TxEngine, framed_header_block_len};
+use tx::{TxEngine, framed_header_block_len};
 
 use crate::{
   CLIENT_CONNECTION_PREFACE, DEFAULT_HEADER_TABLE_SIZE, DEFAULT_INITIAL_WINDOW_SIZE,
-  DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN,
+  FRAME_HEADER_LEN,
+  backend::DataBuf,
   continuation::{AssembledBlock, AssemblyOutput, ContinuationAssembler, HeadersKind},
   error::{BufferTooSmallDetail, Error, ErrorScope, FrameError, H2Error},
   event::{
@@ -86,26 +84,23 @@ use crate::{
   },
   headers::Headers,
   hpack::{
-    DecodeStatus, Decoder as HpackDecoder, ENTRY_OVERHEAD, Encoder as HpackEncoder, EntryMeta,
-    HeaderField, HpackError, IndexingPolicy, int as hpack_int, max_entries_for_size,
+    DecodeStatus, Decoder as HpackDecoder, ENTRY_OVERHEAD, Encoder as HpackEncoder, HeaderField,
+    HpackError, IndexingPolicy, int as hpack_int,
   },
-  limits::Limits,
+  limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
   stream::{
     AbsentStreamState, ClosedReason, ConcurrencyTracker, RecvDisposition, ResponsePhase,
     StreamEntry, StreamError, StreamIdTracker, StreamState,
   },
   stream_id::{MAX_STREAM_ID, StreamId},
-  stream_store::ArraySlot,
+  stream_store::SlabStore,
   validate::{HeaderValidator, MessageKind, ValidatedMeta, ValidationConfig},
 };
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-use crate::{backend::DataBuf, stream_store::SlabStore};
-
 #[cfg(feature = "std")]
 type IdleStreamSet = std::collections::HashSet<StreamId>;
-#[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
+#[cfg(not(feature = "std"))]
 type IdleStreamSet = hashbrown::HashSet<StreamId>;
 
 /// Number of recent closed streams remembered inline for RFC 9113 §5.1 racing
@@ -115,21 +110,6 @@ const CLOSED_HISTORY_CAP: usize = 64;
 /// Maximum in-flight unacknowledged local `SETTINGS` frames tracked per
 /// connection (RFC 9113 §6.5.3).
 const PENDING_SETTINGS_CAP: usize = 8;
-
-/// Inline event ring capacity for bare `no_std` connections.
-const BARE_EVENT_CAP: usize = 64;
-
-/// Maximum deferred peer-triggered `RST_STREAM` frames remembered inline on
-/// bare `no_std` when the transmit buffer is temporarily full.
-const BARE_OWED_RST_CAP: usize = 64;
-
-/// Maximum distinct prioritized-idle request streams tracked on bare `no_std`
-/// connections (matches `DEFAULT_MAX_CONCURRENT_STREAMS`).
-const BARE_PRIORITIZED_IDLE_CAP: usize = 128;
-
-/// Maximum in-flight local `PING` payloads tracked individually on bare `no_std`
-/// for graceful shutdown correlation.
-const PENDING_PINGS_CAP: usize = 16;
 
 mod sealed {
   pub trait Sealed {}
@@ -161,45 +141,6 @@ impl Role for Client {
 
 impl Role for Server {
   const IS_CLIENT: bool = false;
-}
-
-/// Convenience alias for a heap-backed HTTP/2 connection (`std`, `alloc`, and
-/// `no-atomic` tiers).
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-#[cfg_attr(
-  docsrs,
-  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
-)]
-pub type HeapConnection<Ro> = Connection<'static, Ro>;
-
-/// Convenience alias for a zero-allocation bare `no_std` HTTP/2 connection.
-pub type BareConnection<'a, Ro> = Connection<'a, Ro>;
-
-/// Opaque per-stream storage slot for caller-owned bare `no_std`
-/// [`BareBuffers`] slices.
-///
-/// Initialize a backing array with `[StreamSlot::EMPTY; N]`.
-#[derive(Copy, Clone)]
-pub struct StreamSlot(ArraySlot<StreamEntry>);
-
-impl StreamSlot {
-  /// An empty stream slot for initializing bare `no_std` backing slices.
-  pub const EMPTY: Self = Self(ArraySlot::EMPTY);
-}
-
-impl Default for StreamSlot {
-  #[inline]
-  fn default() -> Self {
-    Self::EMPTY
-  }
-}
-
-impl fmt::Debug for StreamSlot {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("StreamSlot")
-      .field("occupied", &self.0.is_occupied())
-      .finish_non_exhaustive()
-  }
 }
 
 /// Read-only snapshot of an active HTTP/2 stream's lifecycle state and
@@ -275,424 +216,55 @@ impl StreamView {
   }
 }
 
-/// Caller-owned inbound backing slices for a bare `no_std` [`Connection`].
-pub struct BareRxBuffers<'a> {
-  rx_frame: &'a mut [u8],
-  continuation: &'a mut [u8],
-  hpack_rx_scratch: &'a mut [u8],
-}
+/// The payload of a frame that arrives in several reads.
+struct RxPayloadBuf(std::vec::Vec<u8>);
 
-impl fmt::Debug for BareRxBuffers<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("BareRxBuffers")
-      .field("rx_frame_len", &self.rx_frame.len())
-      .field("continuation_len", &self.continuation.len())
-      .field("hpack_rx_scratch_len", &self.hpack_rx_scratch.len())
-      .finish_non_exhaustive()
-  }
-}
-
-impl<'a> BareRxBuffers<'a> {
-  /// Constructs inbound buffers for split frame assembly, `CONTINUATION`
-  /// reassembly, and HPACK string decoding scratch.
-  pub fn new(
-    rx_frame: &'a mut [u8],
-    continuation: &'a mut [u8],
-    hpack_rx_scratch: &'a mut [u8],
-  ) -> Self {
-    Self {
-      rx_frame,
-      continuation,
-      hpack_rx_scratch,
-    }
-  }
-}
-
-/// Caller-owned outbound backing slices for a bare `no_std` [`Connection`].
-pub struct BareTxBuffers<'a> {
-  tx_buf: &'a mut [u8],
-  tx_hpack_scratch: &'a mut [u8],
-}
-
-impl fmt::Debug for BareTxBuffers<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("BareTxBuffers")
-      .field("tx_buf_len", &self.tx_buf.len())
-      .field("tx_hpack_scratch_len", &self.tx_hpack_scratch.len())
-      .finish_non_exhaustive()
-  }
-}
-
-impl<'a> BareTxBuffers<'a> {
-  /// Constructs outbound buffers for unified ordered frame transmission
-  /// (`tx_buf.len() >= 128`) and temporary HPACK header-block encoding.
-  pub fn new(tx_buf: &'a mut [u8], tx_hpack_scratch: &'a mut [u8]) -> Self {
-    Self {
-      tx_buf,
-      tx_hpack_scratch,
-    }
-  }
-}
-
-/// Caller-owned HPACK dynamic table slices for a bare `no_std` [`Connection`].
-pub struct BareHpackBuffers<'a> {
-  dec_bytes: &'a mut [u8],
-  dec_meta: &'a mut [EntryMeta],
-  enc_bytes: &'a mut [u8],
-  enc_meta: &'a mut [EntryMeta],
-  encoder_disabled: bool,
-}
-
-impl fmt::Debug for BareHpackBuffers<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("BareHpackBuffers")
-      .field("dec_bytes_len", &self.dec_bytes.len())
-      .field("dec_meta_len", &self.dec_meta.len())
-      .field("enc_bytes_len", &self.enc_bytes.len())
-      .field("enc_meta_len", &self.enc_meta.len())
-      .field("encoder_disabled", &self.encoder_disabled)
-      .finish_non_exhaustive()
-  }
-}
-
-impl<'a> BareHpackBuffers<'a> {
-  /// Constructs bare HPACK dynamic-table backing storage for both decoder and
-  /// encoder.
-  ///
-  /// Per RFC 9113 §3.4 / §6.5.2, the decoder MUST provision at least
-  /// `max(4096, limits.header_table_size())` bytes and
-  /// `max_entries_for_size(max(4096, limits.header_table_size()))` metadata
-  /// slots to decode pipelined pre-ACK peer headers even if
-  /// `limits.header_table_size() == 0`. Encoder backing slices must cover
-  /// `limits.encoder_table_size()` bytes and its metadata slots.
-  pub fn new(
-    dec_bytes: &'a mut [u8],
-    dec_meta: &'a mut [EntryMeta],
-    enc_bytes: &'a mut [u8],
-    enc_meta: &'a mut [EntryMeta],
-  ) -> Self {
-    Self {
-      dec_bytes,
-      dec_meta,
-      enc_bytes,
-      enc_meta,
-      encoder_disabled: false,
-    }
-  }
-
-  /// Constructs bare HPACK storage with the mandatory pre-ACK decoder table
-  /// (`>= 4096` bytes / `128` entries) and a zero-memory disabled outbound
-  /// encoder (`0` encoder dynamic-table bytes; emits `0x20` on the first block).
-  pub fn decoder_only(dec_bytes: &'a mut [u8], dec_meta: &'a mut [EntryMeta]) -> Self {
-    Self {
-      dec_bytes,
-      dec_meta,
-      enc_bytes: &mut [],
-      enc_meta: &mut [],
-      encoder_disabled: true,
-    }
-  }
-}
-
-/// Complete caller-owned backing storage for a zero-allocation bare `no_std`
-/// [`Connection::with_buffers`].
-pub struct BareBuffers<'a> {
-  rx: BareRxBuffers<'a>,
-  tx: BareTxBuffers<'a>,
-  hpack: BareHpackBuffers<'a>,
-  streams: &'a mut [StreamSlot],
-}
-
-impl fmt::Debug for BareBuffers<'_> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("BareBuffers")
-      .field("rx", &self.rx)
-      .field("tx", &self.tx)
-      .field("hpack", &self.hpack)
-      .field("streams_len", &self.streams.len())
-      .finish_non_exhaustive()
-  }
-}
-
-impl<'a> BareBuffers<'a> {
-  /// Combines inbound, outbound, HPACK table, and stream-slot buffers.
-  pub fn new(
-    rx: BareRxBuffers<'a>,
-    tx: BareTxBuffers<'a>,
-    hpack: BareHpackBuffers<'a>,
-    streams: &'a mut [StreamSlot],
-  ) -> Self {
-    Self {
-      rx,
-      tx,
-      hpack,
-      streams,
-    }
-  }
-}
-
-enum ConnStreamStore<'a> {
-  Bare {
-    slots: &'a mut [StreamSlot],
-    len: usize,
-  },
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(SlabStore<StreamEntry>),
-}
-
-impl<'a> ConnStreamStore<'a> {
-  fn bare(slots: &'a mut [StreamSlot]) -> Self {
-    for slot in slots.iter_mut() {
-      slot.0.clear();
-    }
-    Self::Bare { slots, len: 0 }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  fn heap() -> Self {
-    Self::Heap(SlabStore::new())
-  }
-
-  fn get(&self, id: StreamId) -> Option<&StreamEntry> {
-    match self {
-      Self::Bare { slots, .. } => slots.iter().find_map(|s| match s.0.entry_ref() {
-        Some((sid, v)) if sid == id => Some(v),
-        _ => None,
-      }),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => store.get(id),
-    }
-  }
-
-  fn get_mut(&mut self, id: StreamId) -> Option<&mut StreamEntry> {
-    match self {
-      Self::Bare { slots, .. } => slots.iter_mut().find_map(|s| match s.0.entry_mut() {
-        Some((sid, v)) if sid == id => Some(v),
-        _ => None,
-      }),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => store.get_mut(id),
-    }
-  }
-
-  fn insert(&mut self, id: StreamId, entry: StreamEntry) -> Result<(), StreamEntry> {
-    match self {
-      Self::Bare { slots, len } => {
-        if let Some(slot) = slots
-          .iter_mut()
-          .find(|slot| matches!(slot.0.entry_ref(), Some((sid, _)) if sid == id))
-        {
-          slot.0.set(id, entry);
-          return Ok(());
-        }
-        match slots.iter_mut().find(|slot| !slot.0.is_occupied()) {
-          Some(slot) => {
-            slot.0.set(id, entry);
-            *len = len.saturating_add(1);
-            Ok(())
-          }
-          None => Err(entry),
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => store.insert(id, entry),
-    }
-  }
-
-  fn remove(&mut self, id: StreamId) -> Option<StreamEntry> {
-    match self {
-      Self::Bare { slots, len } => {
-        let slot = slots
-          .iter_mut()
-          .find(|slot| matches!(slot.0.entry_ref(), Some((sid, _)) if sid == id))?;
-        let (_, v) = slot.0.take()?;
-        *len = len.saturating_sub(1);
-        Some(v)
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => store.remove(id),
-    }
-  }
-
-  fn for_each_mut(&mut self, mut f: impl FnMut(StreamId, &mut StreamEntry) -> ControlFlow<()>) {
-    match self {
-      Self::Bare { slots, .. } => {
-        for slot in slots.iter_mut() {
-          if let Some((sid, entry)) = slot.0.entry_mut()
-            && f(sid, entry).is_break()
-          {
-            break;
-          }
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => {
-        for (sid, entry) in store.iter_mut() {
-          if f(sid, entry).is_break() {
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  fn drain_where<P, F>(&mut self, mut predicate: P, mut on_removed: F)
-  where
-    P: FnMut(StreamId, &StreamEntry) -> bool,
-    F: FnMut(StreamId, StreamEntry),
-  {
-    match self {
-      Self::Bare { slots, len } => {
-        for slot in slots.iter_mut() {
-          if let Some((sid, entry)) = slot.0.entry_ref()
-            && predicate(sid, entry)
-            && let Some((removed_id, removed_entry)) = slot.0.take()
-          {
-            *len = len.saturating_sub(1);
-            on_removed(removed_id, removed_entry);
-          }
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => {
-        store.drain_where(predicate, on_removed);
-      }
-    }
-  }
-
-  #[inline]
-  fn capacity(&self) -> Option<usize> {
-    match self {
-      Self::Bare { slots, .. } => Some(slots.len()),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(_) => None,
-    }
-  }
-
-  #[inline]
-  fn len(&self) -> usize {
-    match self {
-      Self::Bare { len, .. } => *len,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(store) => store.len(),
-    }
-  }
-}
-
-enum RxPayloadBuf<'a> {
-  Bare(&'a mut [u8]),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(std::vec::Vec<u8>),
-}
-
-impl RxPayloadBuf<'_> {
+impl RxPayloadBuf {
   /// Copies `src` to `offset` of the payload of one frame of `total` octets.
   /// The first chunk of a frame reserves room for all `total` octets, so a frame
   /// that arrives in several reads costs at most one allocation, and none once
   /// the buffer has grown to the frame size.
   fn write_slice(&mut self, offset: usize, src: &[u8], total: usize) -> Result<(), Error> {
+    let Self(vec) = self;
     let end = offset
       .checked_add(src.len())
       .ok_or(Error::Protocol(H2Error::FrameSizeError))?;
-    match self {
-      Self::Bare(buf) => {
-        let have = buf.len();
-        if total > have {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            total, have,
-          )));
-        }
-        let Some(rest) = buf.get_mut(offset..) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(end, have)));
-        };
-        let Some((dst, _)) = rest.split_at_mut_checked(src.len()) else {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(end, have)));
-        };
-        dst.copy_from_slice(src);
-        Ok(())
+    if offset == 0 {
+      vec.clear();
+      let want = total.max(src.len());
+      if want > vec.capacity() {
+        let cap = vec.capacity();
+        vec
+          .try_reserve_exact(want)
+          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(want, cap)))?;
       }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(vec) => {
-        if offset == 0 {
-          vec.clear();
-          let want = total.max(src.len());
-          if want > vec.capacity() {
-            let cap = vec.capacity();
-            vec
-              .try_reserve_exact(want)
-              .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(want, cap)))?;
-          }
-        } else if vec.len() != offset {
-          vec.truncate(offset);
-        }
-        if !src.is_empty() {
-          let cap = vec.capacity();
-          if vec.try_reserve(src.len()).is_err() {
-            vec
-              .try_reserve_exact(src.len())
-              .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(end, cap)))?;
-          }
-          vec.extend_from_slice(src);
-        }
-        Ok(())
-      }
+    } else if vec.len() != offset {
+      vec.truncate(offset);
     }
+    if !src.is_empty() {
+      let cap = vec.capacity();
+      if vec.try_reserve(src.len()).is_err() {
+        vec
+          .try_reserve_exact(src.len())
+          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(end, cap)))?;
+      }
+      vec.extend_from_slice(src);
+    }
+    Ok(())
   }
 
   fn prefix(&self, len: usize) -> &[u8] {
-    match self {
-      Self::Bare(buf) => buf.get(..len).unwrap_or(&[]),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(vec) => vec.get(..len).unwrap_or(&[]),
-    }
+    self.0.get(..len).unwrap_or(&[])
   }
 
-  /// Empties the buffer after a split frame was dispatched. On heap tiers the
-  /// capacity is kept while `keep_capacity` is set (some stream is open, so
-  /// more split frames are likely), and shrinks to the idle size otherwise.
+  /// Empties the buffer after a split frame was dispatched. The capacity is kept
+  /// while `keep_capacity` is set (some stream is open, so more split frames are
+  /// likely), and shrinks to the idle size otherwise.
   fn clear(&mut self, keep_capacity: bool) {
-    match self {
-      Self::Bare(_) => {
-        let _ = keep_capacity;
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(vec) => {
-        vec.clear();
-        if !keep_capacity && vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
-          crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
-        }
-      }
-    }
-  }
-}
-
-enum HpackRxScratch<'a> {
-  Bare(&'a mut [u8]),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap,
-}
-
-enum HpackTxScratch<'a> {
-  Bare(&'a mut [u8]),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(std::vec::Vec<u8>),
-}
-
-impl HpackTxScratch<'_> {
-  fn check_capacity(&self, needed: usize) -> Result<(), Error> {
-    match self {
-      Self::Bare(buf) => {
-        if buf.len() < needed {
-          Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            needed,
-            buf.len(),
-          )))
-        } else {
-          Ok(())
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(_) => Ok(()),
+    let Self(vec) = self;
+    vec.clear();
+    if !keep_capacity && vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
+      crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
     }
   }
 }
@@ -715,66 +287,17 @@ struct QueuedEvent {
 }
 
 #[derive(Debug)]
-struct BareEventRing {
-  slots: [Option<QueuedEvent>; BARE_EVENT_CAP],
-  head: usize,
-  len: usize,
-}
-
-#[derive(Debug)]
-enum EventQueueInner {
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Bare(std::boxed::Box<BareEventRing>),
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  Bare(BareEventRing),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(std::collections::VecDeque<QueuedEvent>),
-}
-
-#[derive(Debug)]
 struct EventQueue {
-  inner: EventQueueInner,
+  queued: std::collections::VecDeque<QueuedEvent>,
   terminal_error: Option<ConnErrorEvent>,
 }
 
 impl EventQueue {
   #[inline]
-  fn bare() -> Self {
-    let ring = BareEventRing {
-      slots: [None; BARE_EVENT_CAP],
-      head: 0,
-      len: 0,
-    };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let inner = EventQueueInner::Bare(std::boxed::Box::new(ring));
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    let inner = EventQueueInner::Bare(ring);
+  const fn new() -> Self {
     Self {
-      inner,
+      queued: std::collections::VecDeque::new(),
       terminal_error: None,
-    }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  const fn heap() -> Self {
-    Self {
-      inner: EventQueueInner::Heap(std::collections::VecDeque::new()),
-      terminal_error: None,
-    }
-  }
-
-  #[inline]
-  fn has_space(&self) -> bool {
-    self.free_slots() > 0
-  }
-
-  #[inline]
-  fn free_slots(&self) -> usize {
-    match &self.inner {
-      EventQueueInner::Bare(ring) => BARE_EVENT_CAP.saturating_sub(ring.len),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      EventQueueInner::Heap(_) => usize::MAX,
     }
   }
 
@@ -792,8 +315,8 @@ impl EventQueue {
     })
   }
 
-  /// Records the terminal [`ConnErrorEvent`] in its own dedicated slot so it
-  /// is never dropped even if the bare event ring is full.
+  /// Records the terminal [`ConnErrorEvent`] in its own dedicated slot, so that
+  /// it is never dropped and comes after every queued event.
   #[inline]
   fn push_terminal_error(&mut self, err: ConnErrorEvent) {
     if self.terminal_error.is_none() {
@@ -801,57 +324,17 @@ impl EventQueue {
     }
   }
 
-  /// Appends `ev`, returning `false` if it could not be stored (bare ring full
-  /// or heap allocation failure).
+  /// Appends `ev`, returning `false` if the queue could not grow.
   fn push_queued(&mut self, ev: QueuedEvent) -> bool {
-    match &mut self.inner {
-      EventQueueInner::Bare(ring) => {
-        let r: &mut BareEventRing = ring;
-        if r.len < BARE_EVENT_CAP {
-          let sum = r.head.saturating_add(r.len);
-          let idx = if sum >= BARE_EVENT_CAP {
-            sum.saturating_sub(BARE_EVENT_CAP)
-          } else {
-            sum
-          };
-          if let Some(slot) = r.slots.get_mut(idx) {
-            *slot = Some(ev);
-            r.len = r.len.saturating_add(1);
-            return true;
-          }
-        }
-        false
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      EventQueueInner::Heap(q) => {
-        if q.try_reserve(1).is_ok() {
-          q.push_back(ev);
-          return true;
-        }
-        false
-      }
+    if self.queued.try_reserve(1).is_ok() {
+      self.queued.push_back(ev);
+      return true;
     }
+    false
   }
 
   fn pop_queued(&mut self) -> Option<QueuedEvent> {
-    let popped = match &mut self.inner {
-      EventQueueInner::Bare(ring) => {
-        let r: &mut BareEventRing = ring;
-        if r.len == 0 {
-          None
-        } else {
-          let ev = r.slots.get_mut(r.head).and_then(Option::take);
-          if ev.is_some() {
-            let next = r.head.saturating_add(1);
-            r.head = if next >= BARE_EVENT_CAP { 0 } else { next };
-            r.len = r.len.saturating_sub(1);
-          }
-          ev
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      EventQueueInner::Heap(q) => q.pop_front(),
-    };
+    let popped = self.queued.pop_front();
     if popped.is_some() {
       return popped;
     }
@@ -866,171 +349,17 @@ impl EventQueue {
   /// pending reset release in the queue.
   fn release_pending_reset_bytes(&mut self, stream_id: StreamId, bytes: u32) -> Option<u64> {
     let want = u64::from(bytes);
-    match &mut self.inner {
-      EventQueueInner::Bare(ring) => {
-        let r: &mut BareEventRing = ring;
-        for offset in 0..r.len {
-          let sum = r.head.saturating_add(offset);
-          let idx = if sum >= BARE_EVENT_CAP {
-            sum.saturating_sub(BARE_EVENT_CAP)
-          } else {
-            sum
-          };
-          if let Some(Some(entry)) = r.slots.get_mut(idx)
-            && let Some(ref mut rel) = entry.reset_release
-            && rel.stream_id == stream_id
-          {
-            let take = want.min(rel.unread_bytes);
-            rel.unread_bytes = rel.unread_bytes.saturating_sub(take);
-            return Some(take);
-          }
-        }
-        None
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      EventQueueInner::Heap(q) => {
-        for entry in q.iter_mut() {
-          if let Some(ref mut rel) = entry.reset_release
-            && rel.stream_id == stream_id
-          {
-            let take = want.min(rel.unread_bytes);
-            rel.unread_bytes = rel.unread_bytes.saturating_sub(take);
-            return Some(take);
-          }
-        }
-        None
+    for entry in self.queued.iter_mut() {
+      if let Some(ref mut rel) = entry.reset_release
+        && rel.stream_id == stream_id
+      {
+        let take = want.min(rel.unread_bytes);
+        rel.unread_bytes = rel.unread_bytes.saturating_sub(take);
+        return Some(take);
       }
     }
+    None
   }
-}
-
-#[derive(Debug)]
-struct BareOwedRstRing {
-  slots: [(StreamId, H2Error); BARE_OWED_RST_CAP],
-  head: usize,
-  len: usize,
-}
-
-#[derive(Debug)]
-enum OwedRstQueue {
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Bare(std::boxed::Box<BareOwedRstRing>),
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  Bare(BareOwedRstRing),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(std::collections::VecDeque<(StreamId, H2Error)>),
-}
-
-impl OwedRstQueue {
-  #[inline]
-  fn bare() -> Self {
-    let ring = BareOwedRstRing {
-      slots: [(StreamId::ZERO, H2Error::NoError); BARE_OWED_RST_CAP],
-      head: 0,
-      len: 0,
-    };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      Self::Bare(std::boxed::Box::new(ring))
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      Self::Bare(ring)
-    }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  const fn heap() -> Self {
-    Self::Heap(std::collections::VecDeque::new())
-  }
-
-  #[inline]
-  fn len_u32(&self) -> u32 {
-    match self {
-      Self::Bare(r) => u32::try_from(r.len).unwrap_or(u32::MAX),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(q) => u32::try_from(q.len()).unwrap_or(u32::MAX),
-    }
-  }
-
-  #[inline]
-  fn is_empty(&self) -> bool {
-    match self {
-      Self::Bare(r) => r.len == 0,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(q) => q.is_empty(),
-    }
-  }
-
-  fn push(&mut self, sid: StreamId, code: H2Error) -> bool {
-    match self {
-      Self::Bare(r) => {
-        let ring: &mut BareOwedRstRing = r;
-        if ring.len >= BARE_OWED_RST_CAP {
-          return false;
-        }
-        let sum = ring.head.saturating_add(ring.len);
-        let idx = if sum >= BARE_OWED_RST_CAP {
-          sum.saturating_sub(BARE_OWED_RST_CAP)
-        } else {
-          sum
-        };
-        if let Some(slot) = ring.slots.get_mut(idx) {
-          *slot = (sid, code);
-          ring.len = ring.len.saturating_add(1);
-          return true;
-        }
-        false
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(q) => {
-        if q.try_reserve(1).is_err() {
-          return false;
-        }
-        q.push_back((sid, code));
-        true
-      }
-    }
-  }
-
-  fn peek(&self) -> Option<(StreamId, H2Error)> {
-    match self {
-      Self::Bare(r) => {
-        if r.len == 0 {
-          None
-        } else {
-          r.slots.get(r.head).copied()
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(q) => q.front().copied(),
-    }
-  }
-
-  fn pop(&mut self) -> Option<(StreamId, H2Error)> {
-    match self {
-      Self::Bare(r) => {
-        let ring: &mut BareOwedRstRing = r;
-        if ring.len == 0 {
-          return None;
-        }
-        let val = ring.slots.get(ring.head).copied();
-        let next = ring.head.saturating_add(1);
-        ring.head = if next >= BARE_OWED_RST_CAP { 0 } else { next };
-        ring.len = ring.len.saturating_sub(1);
-        val
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(q) => q.pop_front(),
-    }
-  }
-}
-
-#[derive(Debug)]
-struct BarePrioritizedIdle {
-  ids: [StreamId; BARE_PRIORITIZED_IDLE_CAP],
-  len: usize,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -1044,62 +373,21 @@ enum PriorityTrackResult {
 /// Tracks distinct prioritized idle request streams for RFC 9218 §7.1
 /// concurrency accounting (`active_streams + prioritized_idle <= max`).
 #[derive(Debug)]
-enum PrioritizedIdleSet {
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Bare(std::boxed::Box<BarePrioritizedIdle>),
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  Bare(BarePrioritizedIdle),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(IdleStreamSet),
-}
+struct PrioritizedIdleSet(IdleStreamSet);
 
 impl PrioritizedIdleSet {
   #[inline]
-  fn bare() -> Self {
-    let inner = BarePrioritizedIdle {
-      ids: [StreamId::ZERO; BARE_PRIORITIZED_IDLE_CAP],
-      len: 0,
-    };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      Self::Bare(std::boxed::Box::new(inner))
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      Self::Bare(inner)
-    }
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  fn heap() -> Self {
-    Self::Heap(IdleStreamSet::default())
+  fn new() -> Self {
+    Self(IdleStreamSet::default())
   }
 
   #[inline]
   fn len_u32(&self) -> u32 {
-    match self {
-      Self::Bare(b) => u32::try_from(b.len).unwrap_or(u32::MAX),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => u32::try_from(set.len()).unwrap_or(u32::MAX),
-    }
-  }
-
-  #[inline]
-  fn has_capacity(&self) -> bool {
-    match self {
-      Self::Bare(b) => b.len < BARE_PRIORITIZED_IDLE_CAP,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(_) => true,
-    }
+    u32::try_from(self.0.len()).unwrap_or(u32::MAX)
   }
 
   fn contains(&self, id: StreamId) -> bool {
-    match self {
-      Self::Bare(b) => b.ids.get(..b.len).unwrap_or(&[]).contains(&id),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => set.contains(&id),
-    }
+    self.0.contains(&id)
   }
 
   /// Counts distinct prioritized idle streams strictly greater than `id`
@@ -1107,21 +395,9 @@ impl PrioritizedIdleSet {
   fn count_above(&self, id: StreamId) -> u32 {
     let cutoff = id.get();
     let mut count = 0u32;
-    match self {
-      Self::Bare(b) => {
-        for &entry in b.ids.get(..b.len).unwrap_or(&[]) {
-          if entry.get() > cutoff {
-            count = count.saturating_add(1);
-          }
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        for &entry in set {
-          if entry.get() > cutoff {
-            count = count.saturating_add(1);
-          }
-        }
+    for &entry in &self.0 {
+      if entry.get() > cutoff {
+        count = count.saturating_add(1);
       }
     }
     count
@@ -1147,18 +423,8 @@ impl PrioritizedIdleSet {
         });
       }
     };
-    match self {
-      Self::Bare(b) => {
-        for &cand in b.ids.get(..b.len).unwrap_or(&[]) {
-          consider(cand);
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        for &cand in set {
-          consider(cand);
-        }
-      }
+    for &cand in &self.0 {
+      consider(cand);
     }
     best
   }
@@ -1178,94 +444,39 @@ impl PrioritizedIdleSet {
     configured_max: u32,
     acked_max: u32,
   ) -> PriorityTrackResult {
-    match self {
-      Self::Bare(b) => {
-        let s: &mut BarePrioritizedIdle = b;
-        if s.ids.get(..s.len).unwrap_or(&[]).contains(&id) {
-          return PriorityTrackResult::AlreadyTracked;
-        }
-        let idle = u32::try_from(s.len).unwrap_or(u32::MAX);
-        if acked_active.saturating_add(idle).saturating_add(1) > acked_max {
-          return PriorityTrackResult::OverAckedLimit;
-        }
-        if active.saturating_add(idle).saturating_add(1) > configured_max {
-          return PriorityTrackResult::OverConfiguredLimit;
-        }
-        let Some(slot) = s.ids.get_mut(s.len) else {
-          return PriorityTrackResult::OverConfiguredLimit;
-        };
-        *slot = id;
-        s.len = s.len.saturating_add(1);
-        PriorityTrackResult::Inserted
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        if set.contains(&id) {
-          return PriorityTrackResult::AlreadyTracked;
-        }
-        let idle = u32::try_from(set.len()).unwrap_or(u32::MAX);
-        if acked_active.saturating_add(idle).saturating_add(1) > acked_max {
-          return PriorityTrackResult::OverAckedLimit;
-        }
-        if active.saturating_add(idle).saturating_add(1) > configured_max {
-          return PriorityTrackResult::OverConfiguredLimit;
-        }
-        if set.try_reserve(1).is_err() {
-          return PriorityTrackResult::OverConfiguredLimit;
-        }
-        set.insert(id);
-        PriorityTrackResult::Inserted
-      }
+    let Self(set) = self;
+    if set.contains(&id) {
+      return PriorityTrackResult::AlreadyTracked;
     }
+    let idle = u32::try_from(set.len()).unwrap_or(u32::MAX);
+    if acked_active.saturating_add(idle).saturating_add(1) > acked_max {
+      return PriorityTrackResult::OverAckedLimit;
+    }
+    if active.saturating_add(idle).saturating_add(1) > configured_max {
+      return PriorityTrackResult::OverConfiguredLimit;
+    }
+    if set.try_reserve(1).is_err() {
+      return PriorityTrackResult::OverConfiguredLimit;
+    }
+    set.insert(id);
+    PriorityTrackResult::Inserted
   }
 
   /// Inserts an id already verified absent by the caller.
   fn insert_new(&mut self, id: StreamId) -> bool {
-    match self {
-      Self::Bare(b) => {
-        let s: &mut BarePrioritizedIdle = b;
-        let Some(slot) = s.ids.get_mut(s.len) else {
-          return false;
-        };
-        *slot = id;
-        s.len = s.len.saturating_add(1);
-        true
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        if set.try_reserve(1).is_err() {
-          return false;
-        }
-        set.insert(id);
-        true
-      }
+    let Self(set) = self;
+    if set.try_reserve(1).is_err() {
+      return false;
     }
+    set.insert(id);
+    true
   }
 
   /// Retires `id` and every lower stream identifier implicitly closed by
   /// opening `id` (RFC 9113 §5.1.1 / RFC 9218 §7.1).
   fn retire_up_to(&mut self, max_id: StreamId) {
     let limit = max_id.get();
-    match self {
-      Self::Bare(b) => {
-        let s: &mut BarePrioritizedIdle = b;
-        let mut write = 0usize;
-        for read in 0..s.len {
-          let cur = s.ids.get(read).copied().unwrap_or(StreamId::ZERO);
-          if cur.get() > limit {
-            if let Some(dst) = s.ids.get_mut(write) {
-              *dst = cur;
-            }
-            write = write.saturating_add(1);
-          }
-        }
-        s.len = write;
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        set.retain(|id| id.get() > limit);
-      }
-    }
+    self.0.retain(|id| id.get() > limit);
   }
 
   /// Retires every prioritized idle stream identifier strictly greater than
@@ -1273,26 +484,7 @@ impl PrioritizedIdleSet {
   /// `GOAWAY`, RFC 9113 §6.8).
   fn retire_above(&mut self, max_id: StreamId) {
     let limit = max_id.get();
-    match self {
-      Self::Bare(b) => {
-        let s: &mut BarePrioritizedIdle = b;
-        let mut write = 0usize;
-        for read in 0..s.len {
-          let cur = s.ids.get(read).copied().unwrap_or(StreamId::ZERO);
-          if cur.get() <= limit {
-            if let Some(dst) = s.ids.get_mut(write) {
-              *dst = cur;
-            }
-            write = write.saturating_add(1);
-          }
-        }
-        s.len = write;
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(set) => {
-        set.retain(|id| id.get() <= limit);
-      }
-    }
+    self.0.retain(|id| id.get() <= limit);
   }
 }
 
@@ -1473,92 +665,37 @@ impl ClosedHistory {
 /// `begin_graceful_shutdown` never confuses an earlier `send_ping` ACK with
 /// phase-1 completion and never suffers false overflow matches.
 #[derive(Debug)]
-enum PendingLocalPings {
-  Bare([Option<[u8; PING_PAYLOAD_LEN]>; PENDING_PINGS_CAP]),
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  Heap(std::vec::Vec<[u8; PING_PAYLOAD_LEN]>),
-}
+struct PendingLocalPings(std::vec::Vec<[u8; PING_PAYLOAD_LEN]>);
 
 impl PendingLocalPings {
   #[inline]
-  const fn bare() -> Self {
-    Self::Bare([None; PENDING_PINGS_CAP])
-  }
-
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[inline]
-  const fn heap() -> Self {
-    Self::Heap(std::vec::Vec::new())
-  }
-
-  fn has_capacity(&self) -> bool {
-    match self {
-      Self::Bare(slots) => slots.iter().any(Option::is_none),
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(_) => true,
-    }
+  const fn new() -> Self {
+    Self(std::vec::Vec::new())
   }
 
   fn record_sent(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
-    match self {
-      Self::Bare(slots) => {
-        for slot in slots {
-          if slot.is_none() {
-            *slot = Some(opaque);
-            return Ok(());
-          }
-        }
-        Err(Error::WouldBlock)
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(v) => {
-        if v.try_reserve(1).is_err() {
-          return Err(Error::WouldBlock);
-        }
-        v.push(opaque);
-        Ok(())
-      }
+    let Self(sent) = self;
+    if sent.try_reserve(1).is_err() {
+      return Err(Error::WouldBlock);
     }
+    sent.push(opaque);
+    Ok(())
   }
 
   fn count_matching(&self, opaque: [u8; PING_PAYLOAD_LEN]) -> u32 {
     let mut count = 0u32;
-    match self {
-      Self::Bare(slots) => {
-        for slot in slots {
-          if *slot == Some(opaque) {
-            count = count.saturating_add(1);
-          }
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(v) => {
-        for &item in v {
-          if item == opaque {
-            count = count.saturating_add(1);
-          }
-        }
+    for &item in &self.0 {
+      if item == opaque {
+        count = count.saturating_add(1);
       }
     }
     count
   }
 
   fn acknowledge(&mut self, opaque: [u8; PING_PAYLOAD_LEN]) {
-    match self {
-      Self::Bare(slots) => {
-        for slot in slots {
-          if *slot == Some(opaque) {
-            *slot = None;
-            return;
-          }
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      Self::Heap(v) => {
-        if let Some(pos) = v.iter().position(|&item| item == opaque) {
-          let _ = v.swap_remove(pos);
-        }
-      }
+    let Self(sent) = self;
+    if let Some(pos) = sent.iter().position(|&item| item == opaque) {
+      let _ = sent.swap_remove(pos);
     }
   }
 }
@@ -1686,7 +823,7 @@ struct PreparedDataSend {
 /// Core protocol state separated from `rx_payload` and `continuation` so
 /// zero-copy frame payloads and reassembled `CONTINUATION` blocks borrow their
 /// storage disjointly from `&mut Core`.
-struct Core<'a, Ro: Role> {
+struct Core<Ro: Role> {
   _role: PhantomData<Ro>,
   limits: Limits,
   started: bool,
@@ -1698,8 +835,6 @@ struct Core<'a, Ro: Role> {
   local_goaway_last_id: Option<StreamId>,
   peer_goaway_last_id: Option<StreamId>,
   pending_local_pings: PendingLocalPings,
-  bare_rx_frame_cap: Option<usize>,
-  bare_continuation_cap: Option<usize>,
 
   active_local_settings: Settings,
   pending_local_settings: PendingSettingsQueue,
@@ -1709,7 +844,7 @@ struct Core<'a, Ro: Role> {
   concurrency: ConcurrencyTracker,
   acked_peer_max_streams: u32,
   prioritized_idle: PrioritizedIdleSet,
-  streams: ConnStreamStore<'a>,
+  streams: SlabStore<StreamEntry>,
   closed_history: ClosedHistory,
 
   conn_send_window: SendWindow,
@@ -1718,13 +853,11 @@ struct Core<'a, Ro: Role> {
   deferred_stream_wu: bool,
   forced_wu_flush: bool,
 
-  hpack_decoder: HpackDecoder<'a>,
-  hpack_rx_scratch: HpackRxScratch<'a>,
-  hpack_encoder: HpackEncoder<'a>,
-  hpack_tx_scratch: HpackTxScratch<'a>,
+  hpack_decoder: HpackDecoder<'static>,
+  hpack_encoder: HpackEncoder<'static>,
+  hpack_tx_scratch: std::vec::Vec<u8>,
 
-  tx: TxEngine<'a>,
-  owed_rsts: OwedRstQueue,
+  tx: TxEngine,
   events: EventQueue,
 
   // Lifetime count of stream errors caused by bad peer frames.
@@ -1736,23 +869,23 @@ struct Core<'a, Ro: Role> {
   // back to the connection window when the driver releases them.
   evicted_unread: u64,
 
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(test)]
   settings_window_walks: u64,
 }
 
 /// Top-level Sans-I/O HTTP/2 connection state machine parameterized by endpoint
 /// [`Role`] ([`Client`] or [`Server`]).
-pub struct Connection<'a, Ro: Role> {
-  core: Core<'a, Ro>,
+pub struct Connection<Ro: Role> {
+  core: Core<Ro>,
   rx_header: [u8; FRAME_HEADER_LEN],
   rx_header_pos: usize,
   rx_active_header: Option<FrameHeader>,
-  rx_payload: RxPayloadBuf<'a>,
+  rx_payload: RxPayloadBuf,
   rx_payload_pos: usize,
-  continuation: ContinuationAssembler<'a>,
+  continuation: ContinuationAssembler<'static>,
 }
 
-impl<Ro: Role> fmt::Debug for Connection<'_, Ro> {
+impl<Ro: Role> fmt::Debug for Connection<Ro> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Connection")
       .field("is_client", &Ro::IS_CLIENT)
@@ -1783,19 +916,13 @@ impl<Ro: Role> fmt::Debug for Connection<'_, Ro> {
   }
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-impl<Ro: Role> Connection<'static, Ro> {
-  /// Constructs a heap-backed HTTP/2 connection configured with `limits`.
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
-  )]
+impl<Ro: Role> Connection<Ro> {
+  /// Constructs an HTTP/2 connection configured with `limits`.
   pub fn new(limits: Limits) -> Self {
     let decoder = HpackDecoder::new(DEFAULT_HEADER_TABLE_SIZE)
       .with_max_header_list_size(Some(limits.max_header_list_size() as usize));
     let encoder = HpackEncoder::new(limits.encoder_table_size());
-    let (block_cap, cont_cap) =
-      limits.continuation_caps_for(Some(limits.max_header_list_size()), None);
+    let (block_cap, cont_cap) = limits.continuation_caps_for(Some(limits.max_header_list_size()));
     let continuation = ContinuationAssembler::new()
       .with_max_header_block_bytes(block_cap)
       .with_max_continuation_frames(cont_cap);
@@ -1815,9 +942,7 @@ impl<Ro: Role> Connection<'static, Ro> {
         shutdown: ShutdownState::Active,
         local_goaway_last_id: None,
         peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::heap(),
-        bare_rx_frame_cap: None,
-        bare_continuation_cap: None,
+        pending_local_pings: PendingLocalPings::new(),
         active_local_settings: Settings::new(),
         pending_local_settings: PendingSettingsQueue::new(),
         peer_settings: Settings::new(),
@@ -1827,8 +952,8 @@ impl<Ro: Role> Connection<'static, Ro> {
         // PRIORITY_UPDATE PROTOCOL_ERROR checks.
         concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
         acked_peer_max_streams: u32::MAX,
-        prioritized_idle: PrioritizedIdleSet::heap(),
-        streams: ConnStreamStore::heap(),
+        prioritized_idle: PrioritizedIdleSet::new(),
+        streams: SlabStore::new(),
         closed_history: ClosedHistory::new(),
         conn_send_window: SendWindow::default_initial(),
         conn_recv_window: RecvWindow::default_initial(),
@@ -1836,222 +961,28 @@ impl<Ro: Role> Connection<'static, Ro> {
         deferred_stream_wu: false,
         forced_wu_flush: false,
         hpack_decoder: decoder,
-        hpack_rx_scratch: HpackRxScratch::Heap,
         hpack_encoder: encoder,
-        hpack_tx_scratch: HpackTxScratch::Heap(std::vec::Vec::new()),
-        tx: TxEngine::heap(
+        hpack_tx_scratch: std::vec::Vec::new(),
+        tx: TxEngine::new(
           limits.max_outbound_frames(),
           limits.max_pending_control_frames(),
         ),
-        owed_rsts: OwedRstQueue::heap(),
-        events: EventQueue::heap(),
+        events: EventQueue::new(),
         peer_stream_errors: 0,
         peer_held_reset_slots: 0,
         evicted_unread: 0,
-        #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+        #[cfg(test)]
         settings_window_walks: 0,
       },
       rx_header: [0; FRAME_HEADER_LEN],
       rx_header_pos: 0,
       rx_active_header: None,
-      rx_payload: RxPayloadBuf::Heap(std::vec::Vec::new()),
+      rx_payload: RxPayloadBuf(std::vec::Vec::new()),
       rx_payload_pos: 0,
       continuation,
     }
   }
-}
 
-impl<'a, Ro: Role> Connection<'a, Ro> {
-  /// Constructs a zero-allocation bare `no_std` HTTP/2 connection using
-  /// caller-supplied [`BareBuffers`].
-  ///
-  /// Requires:
-  /// - `tx_buf.len() >= 128`;
-  /// - `rx_frame.len() >= max(16_384, limits.max_frame_size())` (RFC 9113 §4.2);
-  /// - `hpack_rx_scratch.len() + 32 >= max(limits.max_header_list_size(),
-  ///   limits.header_table_size(), 4_096)`, so every header field accepted
-  ///   under `SETTINGS_MAX_HEADER_LIST_SIZE` decodes, and every field over that
-  ///   limit that still fits the dynamic table can be inserted;
-  /// - `continuation.len() >= limits.max_header_list_size()`, or the explicit
-  ///   [`Limits::with_max_header_block_bytes`] cap when one is set; the buffer
-  ///   length is the cap of a compressed header block;
-  /// - `streams.len() >= limits.max_concurrent_streams()`;
-  /// - decoder dynamic-table storage covering at least
-  ///   `max(4_096, limits.header_table_size())` bytes and its entry metadata
-  ///   slots so pipelined pre-ACK peer headers decode cleanly even when
-  ///   `limits.header_table_size() == 0`;
-  /// - encoder dynamic-table storage covering `limits.encoder_table_size()`
-  ///   bytes and its metadata slots unless [`BareHpackBuffers::decoder_only`]
-  ///   or `limits.encoder_table_size() == 0` is used;
-  /// - for [`Server`], `limits.max_concurrent_streams() <= 128` (matching bare
-  ///   RFC 9218 prioritized-idle tracking capacity).
-  pub fn with_buffers(limits: Limits, buffers: BareBuffers<'a>) -> Result<Self, Error> {
-    if buffers.tx.tx_buf.len() < MIN_BARE_TX_BUF_LEN {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        MIN_BARE_TX_BUF_LEN,
-        buffers.tx.tx_buf.len(),
-      )));
-    }
-    let min_rx_frame = usize::try_from(DEFAULT_MAX_FRAME_SIZE.max(limits.max_frame_size()))
-      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(usize::MAX, 0)))?;
-    if buffers.rx.rx_frame.len() < min_rx_frame {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        min_rx_frame,
-        buffers.rx.rx_frame.len(),
-      )));
-    }
-    let min_rx_scratch = bare_min_rx_scratch(
-      Some(limits.max_header_list_size()),
-      limits.header_table_size(),
-    );
-    if buffers.rx.hpack_rx_scratch.len() < min_rx_scratch {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        min_rx_scratch,
-        buffers.rx.hpack_rx_scratch.len(),
-      )));
-    }
-    let min_cont = limits.bare_min_header_block_bytes();
-    if buffers.rx.continuation.len() < min_cont {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        min_cont,
-        buffers.rx.continuation.len(),
-      )));
-    }
-    let max_conc = usize::try_from(limits.max_concurrent_streams()).unwrap_or(usize::MAX);
-    if buffers.streams.len() < max_conc {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        max_conc,
-        buffers.streams.len(),
-      )));
-    }
-    if !Ro::IS_CLIENT && max_conc > BARE_PRIORITIZED_IDLE_CAP {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        max_conc,
-        BARE_PRIORITIZED_IDLE_CAP,
-      )));
-    }
-    let rx_frame_cap = buffers.rx.rx_frame.len();
-    let continuation_cap = buffers.rx.continuation.len();
-    // Always provision the initial 4096-octet pre-ACK HPACK decoder table per
-    // RFC 9113 §3.4 / §6.5.2 (and enough backing storage for
-    // `limits.header_table_size()` once acknowledged). Active `protocol_max_size`
-    // starts at 4096 and updates upon peer `SETTINGS ACK`.
-    let dec_cap = DEFAULT_HEADER_TABLE_SIZE.max(limits.header_table_size());
-    let dec_cap_usize = usize::try_from(dec_cap)
-      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(usize::MAX, 0)))?;
-    if buffers.hpack.dec_bytes.len() < dec_cap_usize {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        dec_cap_usize,
-        buffers.hpack.dec_bytes.len(),
-      )));
-    }
-    let need_meta = max_entries_for_size(dec_cap_usize);
-    if buffers.hpack.dec_meta.len() < need_meta {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        need_meta,
-        buffers.hpack.dec_meta.len(),
-      )));
-    }
-    let decoder = HpackDecoder::from_buffers(
-      DEFAULT_HEADER_TABLE_SIZE,
-      buffers.hpack.dec_bytes,
-      buffers.hpack.dec_meta,
-    )
-    .map_err(hpack_init_err)?
-    .with_max_header_list_size(Some(limits.max_header_list_size() as usize));
-
-    let encoder = if buffers.hpack.encoder_disabled || limits.encoder_table_size() == 0 {
-      HpackEncoder::disabled()
-    } else {
-      let enc_cap = usize::try_from(limits.encoder_table_size())
-        .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(usize::MAX, 0)))?;
-      if buffers.hpack.enc_bytes.len() < enc_cap {
-        return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          enc_cap,
-          buffers.hpack.enc_bytes.len(),
-        )));
-      }
-      let need_enc_meta = max_entries_for_size(enc_cap);
-      if buffers.hpack.enc_meta.len() < need_enc_meta {
-        return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          need_enc_meta,
-          buffers.hpack.enc_meta.len(),
-        )));
-      }
-      HpackEncoder::from_buffers(
-        limits.encoder_table_size(),
-        buffers.hpack.enc_bytes,
-        buffers.hpack.enc_meta,
-      )
-      .map_err(hpack_init_err)?
-    };
-
-    let (block_cap, cont_cap) =
-      limits.continuation_caps_for(Some(limits.max_header_list_size()), Some(continuation_cap));
-    let continuation = ContinuationAssembler::from_buffer(buffers.rx.continuation)
-      .with_max_header_block_bytes(block_cap)
-      .with_max_continuation_frames(cont_cap);
-
-    Ok(Self {
-      core: Core {
-        _role: PhantomData,
-        limits,
-        started: false,
-        preface_pos: if Ro::IS_CLIENT {
-          CLIENT_CONNECTION_PREFACE.len()
-        } else {
-          0
-        },
-        peer_settings_received: false,
-        closed: false,
-        fatal_error: None,
-        shutdown: ShutdownState::Active,
-        local_goaway_last_id: None,
-        peer_goaway_last_id: None,
-        pending_local_pings: PendingLocalPings::bare(),
-        bare_rx_frame_cap: Some(rx_frame_cap),
-        bare_continuation_cap: Some(continuation_cap),
-        active_local_settings: Settings::new(),
-        pending_local_settings: PendingSettingsQueue::new(),
-        peer_settings: Settings::new(),
-        id_tracker: StreamIdTracker::new(Ro::IS_CLIENT),
-        // Enforce our configured stream limit from the first stream (with
-        // REFUSED_STREAM); keep the acknowledged limit separately for RFC 9218
-        // PRIORITY_UPDATE PROTOCOL_ERROR checks.
-        concurrency: ConcurrencyTracker::new(limits.max_concurrent_streams(), u32::MAX),
-        acked_peer_max_streams: u32::MAX,
-        prioritized_idle: PrioritizedIdleSet::bare(),
-        streams: ConnStreamStore::bare(buffers.streams),
-        closed_history: ClosedHistory::new(),
-        conn_send_window: SendWindow::default_initial(),
-        conn_recv_window: RecvWindow::default_initial(),
-        deferred_conn_wu: false,
-        deferred_stream_wu: false,
-        forced_wu_flush: false,
-        hpack_decoder: decoder,
-        hpack_rx_scratch: HpackRxScratch::Bare(buffers.rx.hpack_rx_scratch),
-        hpack_encoder: encoder,
-        hpack_tx_scratch: HpackTxScratch::Bare(buffers.tx.tx_hpack_scratch),
-        tx: TxEngine::bare(buffers.tx.tx_buf, limits.max_pending_control_frames()),
-        owed_rsts: OwedRstQueue::bare(),
-        events: EventQueue::bare(),
-        peer_stream_errors: 0,
-        peer_held_reset_slots: 0,
-        evicted_unread: 0,
-        #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-        settings_window_walks: 0,
-      },
-      rx_header: [0; FRAME_HEADER_LEN],
-      rx_header_pos: 0,
-      rx_active_header: None,
-      rx_payload: RxPayloadBuf::Bare(buffers.rx.rx_frame),
-      rx_payload_pos: 0,
-      continuation,
-    })
-  }
-}
-
-impl<Ro: Role> Connection<'_, Ro> {
   /// Starts the HTTP/2 connection handshake (RFC 9113 §3.4):
   /// - Client: queues the 24-octet `CLIENT_CONNECTION_PREFACE` followed by our
   ///   initial `SETTINGS` frame.
@@ -2083,8 +1014,8 @@ impl<Ro: Role> Connection<'_, Ro> {
   }
 
   /// Returns `true` once a fatal closure or graceful shutdown (local phase-2
-  /// `GOAWAY` or peer `GOAWAY`) has drained every active stream, queued
-  /// outbound frame, and deferred `RST_STREAM` reply.
+  /// `GOAWAY` or peer `GOAWAY`) has drained every active stream and queued
+  /// outbound frame.
   #[inline]
   pub fn is_shutdown_complete(&self) -> bool {
     if self.core.closed {
@@ -2092,10 +1023,7 @@ impl<Ro: Role> Connection<'_, Ro> {
     }
     let draining = matches!(self.core.shutdown, ShutdownState::DrainingPhase2 { .. })
       || self.core.peer_goaway_last_id.is_some();
-    draining
-      && self.core.streams.len() == 0
-      && self.core.tx.is_empty()
-      && self.core.owed_rsts.is_empty()
+    draining && self.core.streams.is_empty() && self.core.tx.is_empty()
   }
 
   /// Notifies the connection that the underlying transport reached EOF.
@@ -2122,25 +1050,19 @@ impl<Ro: Role> Connection<'_, Ro> {
     Ok(())
   }
 
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(test)]
   pub(crate) fn heap_rx_payload_capacity(&self) -> usize {
-    match &self.rx_payload {
-      RxPayloadBuf::Heap(v) => v.capacity(),
-      RxPayloadBuf::Bare(b) => b.len(),
-    }
+    self.rx_payload.0.capacity()
   }
 
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(test)]
   pub(crate) fn heap_continuation_capacity(&self) -> usize {
     self.continuation.buffer_capacity_for_test()
   }
 
-  #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  #[cfg(test)]
   pub(crate) fn heap_tx_scratch_capacity(&self) -> usize {
-    match &self.core.hpack_tx_scratch {
-      HpackTxScratch::Heap(v) => v.capacity(),
-      HpackTxScratch::Bare(b) => b.len(),
-    }
+    self.core.hpack_tx_scratch.capacity()
   }
 
   /// Returns the terminal connection error code, if closed by error.
@@ -2258,13 +1180,11 @@ impl<Ro: Role> Connection<'_, Ro> {
     self.core.tx.poll_transmit()
   }
 
-  /// Advances the currently offered transmit by `written` bytes, flushing any
-  /// owed `RST_STREAM` frames and deferred receive-window updates when transmit
-  /// space frees up.
+  /// Advances the currently offered transmit by `written` bytes, flushing
+  /// deferred receive-window updates when transmit space frees up.
   #[inline]
   pub fn consume_transmit(&mut self, written: usize) -> Result<(), Error> {
     self.core.tx.consume_transmit(written)?;
-    self.core.try_flush_owed_rsts();
     if self.core.has_deferred_window_updates() {
       self.core.try_flush_pending_window_updates(false);
     }
@@ -2285,8 +1205,8 @@ impl<Ro: Role> Connection<'_, Ro> {
   /// Flushes all pending connection and active-stream `WINDOW_UPDATE` credits
   /// (including sub-threshold released credit) into the transmit queue.
   ///
-  /// If transmit capacity is temporarily exhausted on bare `no_std`, remembers
-  /// the forced-flush intent and drains the remaining updates automatically as
+  /// While 64 of our `WINDOW_UPDATE` frames already wait, remembers the
+  /// forced-flush intent and drains the remaining updates automatically as
   /// [`Connection::consume_transmit`] frees space.
   pub fn flush_window_updates(&mut self) -> Result<(), Error> {
     self.core.ensure_writable()?;
@@ -2331,10 +1251,9 @@ impl<Ro: Role> Connection<'_, Ro> {
   /// Explicitly grants `increment` additional bytes to the connection-level
   /// receive window and queues a connection `WINDOW_UPDATE` atomically.
   ///
-  /// Returns [`Error::WouldBlock`] without changing the window while the
-  /// transmit queue cannot take another `WINDOW_UPDATE` (bare buffer full, or
-  /// 64 of our `WINDOW_UPDATE` frames already waiting on heap tiers); retry
-  /// after [`Connection::consume_transmit`].
+  /// Returns [`Error::WouldBlock`] without changing the window while 64 of our
+  /// `WINDOW_UPDATE` frames already wait; retry after
+  /// [`Connection::consume_transmit`].
   pub fn grant_connection_window(&mut self, increment: u32) -> Result<(), Error> {
     self.core.grant_connection_window(increment)
   }
@@ -2386,18 +1305,12 @@ impl<Ro: Role> Connection<'_, Ro> {
     self.core.send_data(stream_id, data, end_stream)
   }
 
-  /// Zero-copy vectored twin of [`Connection::send_data`] for heap tiers,
-  /// sending a slice selected by `range` out of `buf` without copying payload
-  /// bytes on `std`, `alloc`, or `no-atomic`.
+  /// Zero-copy vectored twin of [`Connection::send_data`], sending a slice
+  /// selected by `range` out of `buf` without copying payload bytes.
   ///
   /// Returns the number of payload bytes queued (`<= range` length, clamped to
   /// `min(peer_max_frame_size, conn_send_window, stream_send_window)`) and sets
   /// `END_STREAM` only if the entire selected range was sent.
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  #[cfg_attr(
-    docsrs,
-    doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
-  )]
   pub fn send_data_buf<R: RangeBounds<usize>>(
     &mut self,
     stream_id: StreamId,
@@ -2408,14 +1321,11 @@ impl<Ro: Role> Connection<'_, Ro> {
     self.core.send_data_buf(stream_id, buf, range, end_stream)
   }
 
-  /// Feeds inbound transport bytes into the HTTP/2 connection state machine.
+  /// Feeds inbound transport bytes into the HTTP/2 connection state machine and
+  /// returns how many it took.
   ///
   /// Requires [`Connection::start`] to have been called first so outbound
-  /// control responses can never precede the local connection preface. On bare
-  /// `no_std`, stops cleanly at a frame boundary returning `Ok(consumed)` (or
-  /// `Err(Error::WouldBlock)` when `consumed == 0`) if event or mandatory
-  /// control-response buffer capacity is temporarily full so no event or
-  /// mandatory reply is ever silently lost.
+  /// control responses can never precede the local connection preface.
   pub fn handle_bytes<F>(&mut self, input: &[u8], mut on_item: F) -> Result<usize, Error>
   where
     F: FnMut(InboundItem<'_>),
@@ -2451,10 +1361,7 @@ impl<Ro: Role> Connection<'_, Ro> {
       }
     }
 
-    // 2. Incrementally parse and dispatch frames, checking per-frame event and
-    // mandatory-reply capacity BEFORE consuming completing bytes so backpressure
-    // never blocks unrelated frames (e.g. WINDOW_UPDATE / RST_STREAM / DATA) on
-    // a saturated bare TX buffer and always leaves unconsumed input for retry.
+    // 2. Incrementally parse and dispatch frames.
     while offset < input.len() {
       if self.core.closed {
         return Err(Error::Closed);
@@ -2473,18 +1380,6 @@ impl<Ro: Role> Connection<'_, Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
-          let payload_len = match usize::try_from(header.length()) {
-            Ok(n) => n,
-            Err(_) => return self.core.fail_connection(H2Error::FrameSizeError),
-          };
-          let frame_total = FRAME_HEADER_LEN.saturating_add(payload_len);
-          if remaining.len() >= frame_total && !self.can_dispatch_frame(header) {
-            return if offset > 0 {
-              Ok(offset)
-            } else {
-              Err(Error::WouldBlock)
-            };
-          }
           offset = offset.saturating_add(FRAME_HEADER_LEN);
           self.validate_incoming_header(header)?;
           self.rx_active_header = Some(header);
@@ -2504,13 +1399,12 @@ impl<Ro: Role> Connection<'_, Ro> {
             offset = offset.saturating_add(take);
             break;
           }
-          let mut cand = self.rx_header;
-          if let Some(dst) = cand.get_mut(self.rx_header_pos..FRAME_HEADER_LEN)
+          if let Some(dst) = self.rx_header.get_mut(self.rx_header_pos..FRAME_HEADER_LEN)
             && let Some(src) = remaining.get(..need)
           {
             dst.copy_from_slice(src);
           }
-          let header = match decode_header(&cand) {
+          let header = match decode_header(&self.rx_header) {
             Ok(h) => h,
             Err(fe) => {
               return self
@@ -2518,14 +1412,6 @@ impl<Ro: Role> Connection<'_, Ro> {
                 .fail_connection(fe.to_h2().unwrap_or(H2Error::ProtocolError));
             }
           };
-          if header.length() == 0 && !self.can_dispatch_frame(header) {
-            return if offset > 0 {
-              Ok(offset)
-            } else {
-              Err(Error::WouldBlock)
-            };
-          }
-          self.rx_header = cand;
           self.rx_header_pos = 0;
           offset = offset.saturating_add(need);
           self.validate_incoming_header(header)?;
@@ -2545,13 +1431,6 @@ impl<Ro: Role> Connection<'_, Ro> {
       };
       let remaining = input.get(offset..).unwrap_or(&[]);
       if self.rx_payload_pos == 0 && remaining.len() >= payload_len {
-        if !self.can_dispatch_frame(header) {
-          return if offset > 0 {
-            Ok(offset)
-          } else {
-            Err(Error::WouldBlock)
-          };
-        }
         let payload = remaining.get(..payload_len).unwrap_or(&[]);
         offset = offset.saturating_add(payload_len);
         self.rx_active_header = None;
@@ -2564,13 +1443,6 @@ impl<Ro: Role> Connection<'_, Ro> {
         )?;
       } else {
         let need = payload_len.saturating_sub(self.rx_payload_pos);
-        if remaining.len() >= need && !self.can_dispatch_frame(header) {
-          return if offset > 0 {
-            Ok(offset)
-          } else {
-            Err(Error::WouldBlock)
-          };
-        }
         let take = remaining.len().min(need);
         if take > 0 {
           let chunk = remaining.get(..take).unwrap_or(&[]);
@@ -2596,80 +1468,12 @@ impl<Ro: Role> Connection<'_, Ro> {
           self.rx_payload.prefix(payload_len),
           &mut on_item,
         );
-        self.rx_payload.clear(self.core.streams.len() > 0);
+        self.rx_payload.clear(!self.core.streams.is_empty());
         res?;
       }
     }
 
     Ok(offset)
-  }
-
-  fn mandatory_tx_reserve(&self, header: FrameHeader) -> usize {
-    match header.frame_type() {
-      // HEADERS, PUSH_PROMISE, CONTINUATION, and DATA never wait on TX space:
-      // any owed peer-response RST_STREAM is queued in `owed_rsts` and flushed
-      // as soon as `consume_transmit` frees room.
-      FrameType::WindowUpdate
-      | FrameType::RstStream
-      | FrameType::GoAway
-      | FrameType::Priority
-      | FrameType::PriorityUpdate
-      | FrameType::Unknown(_)
-      | FrameType::Data
-      | FrameType::Headers
-      | FrameType::PushPromise
-      | FrameType::Continuation => 0,
-      FrameType::Settings => {
-        if header.flags().contains(Flags::ACK) {
-          0
-        } else {
-          FRAME_HEADER_LEN
-        }
-      }
-      FrameType::Ping => {
-        if header.flags().contains(Flags::ACK) {
-          if matches!(self.core.shutdown, ShutdownState::DrainingPhase1 { .. }) {
-            FRAME_HEADER_LEN + 8
-          } else {
-            0
-          }
-        } else {
-          FRAME_HEADER_LEN + PING_PAYLOAD_LEN
-        }
-      }
-    }
-  }
-
-  fn needs_event_slot(&self, header: FrameHeader) -> bool {
-    match header.frame_type() {
-      FrameType::Unknown(_) => false,
-      FrameType::Priority => header.length() != 5,
-      FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
-        header.flags().contains(Flags::END_HEADERS)
-      }
-      FrameType::Data
-      | FrameType::Settings
-      | FrameType::Ping
-      | FrameType::RstStream
-      | FrameType::WindowUpdate
-      | FrameType::GoAway
-      | FrameType::PriorityUpdate => true,
-    }
-  }
-
-  fn can_dispatch_frame(&self, header: FrameHeader) -> bool {
-    if header.frame_type().is_go_away() {
-      let needed = 1usize
-        .saturating_add(usize::try_from(self.core.concurrency.local_active()).unwrap_or(0))
-        .min(BARE_EVENT_CAP);
-      if self.core.events.free_slots() < needed {
-        return false;
-      }
-    } else if self.needs_event_slot(header) && !self.core.events.has_space() {
-      return false;
-    }
-    let reserve = self.mandatory_tx_reserve(header);
-    reserve == 0 || self.core.tx.can_enqueue_control(reserve)
   }
 
   fn validate_incoming_header(&mut self, header: FrameHeader) -> Result<(), Error> {
@@ -2692,7 +1496,7 @@ impl<Ro: Role> Connection<'_, Ro> {
   }
 }
 
-impl Connection<'_, Client> {
+impl Connection<Client> {
   /// Opens a new odd client request stream and queues its validated `HEADERS`
   /// (plus any `CONTINUATION` splits) atomically.
   pub fn send_request<H: Headers>(
@@ -2718,7 +1522,7 @@ impl Connection<'_, Client> {
   }
 }
 
-impl Connection<'_, Server> {
+impl Connection<Server> {
   /// Sends an interim (`1xx`) or final (`2xx..=5xx`) response `HEADERS` block
   /// (plus any `CONTINUATION` splits) on an open client request stream.
   pub fn send_response<H: Headers>(
@@ -2734,7 +1538,7 @@ impl Connection<'_, Server> {
 /// Decodes and dispatches one complete frame payload with `core` and
 /// `continuation` borrowed disjointly from `payload`.
 fn dispatch_payload<Ro: Role, F>(
-  core: &mut Core<'_, Ro>,
+  core: &mut Core<Ro>,
   continuation: &mut ContinuationAssembler<'_>,
   header: FrameHeader,
   payload: &[u8],
@@ -2752,10 +1556,9 @@ where
       let is_ack = sf.is_ack();
       core.handle_settings(sf)?;
       if is_ack {
-        let (max_block, max_cont) = core.limits.continuation_caps_for(
-          core.active_local_settings.max_header_list_size(),
-          core.bare_continuation_cap,
-        );
+        let (max_block, max_cont) = core
+          .limits
+          .continuation_caps_for(core.active_local_settings.max_header_list_size());
         continuation.set_max_header_block_bytes(max_block);
         continuation.set_max_continuation_frames(max_cont);
       }
@@ -2778,14 +1581,13 @@ where
         Ok(AssemblyOutput::InProgress | AssemblyOutput::NotHeaderFrame) => return Ok(()),
         Err(ce) => core.fail_connection(ce.to_h2()),
       };
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       continuation.shrink_idle_buffer();
       res
     }
   }
 }
 
-impl<Ro: Role> Core<'_, Ro> {
+impl<Ro: Role> Core<Ro> {
   fn start(&mut self) -> Result<(), Error> {
     if self.closed {
       return Err(Error::Closed);
@@ -2803,7 +1605,8 @@ impl<Ro: Role> Core<'_, Ro> {
 
     let target_conn_win = self
       .limits
-      .effective_connection_window_size(self.bare_rx_frame_cap.is_none());
+      .connection_window_size()
+      .unwrap_or(DEFAULT_CONNECTION_WINDOW_SIZE);
     let delta = target_conn_win.saturating_sub(DEFAULT_INITIAL_WINDOW_SIZE);
     let mut wu_buf = [0u8; FRAME_HEADER_LEN + 4];
     let mut wu_len = 0usize;
@@ -2862,9 +1665,6 @@ impl<Ro: Role> Core<'_, Ro> {
 
   fn send_ping(&mut self, opaque_data: [u8; PING_PAYLOAD_LEN]) -> Result<(), Error> {
     self.ensure_writable()?;
-    if !self.pending_local_pings.has_capacity() {
-      return Err(Error::WouldBlock);
-    }
     let mut buf = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
     let n = encode_ping(&opaque_data, false, &mut buf)
       .map_err(|_| Error::InvalidState("PING encoding failed"))?;
@@ -2893,70 +1693,6 @@ impl<Ro: Role> Core<'_, Ro> {
       return Err(Error::InvalidState(
         "server cannot advertise SETTINGS_ENABLE_PUSH=1",
       ));
-    }
-    if let Some(limit) = self.hpack_decoder.dynamic_table().max_capacity_limit()
-      && desired.header_table_size() > limit
-    {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        usize::try_from(desired.header_table_size()).unwrap_or(usize::MAX),
-        usize::try_from(limit).unwrap_or(usize::MAX),
-      )));
-    }
-    if let Some(rx_cap) = self.bare_rx_frame_cap {
-      let desired_max_frame = usize::try_from(desired.max_frame_size()).unwrap_or(usize::MAX);
-      if desired_max_frame > rx_cap {
-        return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          desired_max_frame,
-          rx_cap,
-        )));
-      }
-      if !Ro::IS_CLIENT {
-        let desired_conc = desired
-          .max_concurrent_streams()
-          .map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
-        if desired_conc > BARE_PRIORITIZED_IDLE_CAP {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            desired_conc,
-            BARE_PRIORITIZED_IDLE_CAP,
-          )));
-        }
-      }
-    }
-    if let Some(stream_cap) = self.streams.capacity() {
-      let desired_conc = desired
-        .max_concurrent_streams()
-        .map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
-      if desired_conc > stream_cap {
-        return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-          desired_conc,
-          stream_cap,
-        )));
-      }
-    }
-    let desired_list = desired
-      .max_header_list_size()
-      .map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    match &self.hpack_rx_scratch {
-      HpackRxScratch::Bare(buf) => {
-        let min_scratch =
-          bare_min_rx_scratch(desired.max_header_list_size(), desired.header_table_size());
-        if buf.len() < min_scratch {
-          return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-            min_scratch,
-            buf.len(),
-          )));
-        }
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      HpackRxScratch::Heap => {}
-    }
-    if let Some(cont_cap) = self.bare_continuation_cap
-      && desired_list > cont_cap
-    {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        desired_list,
-        cont_cap,
-      )));
     }
 
     // Emit explicit wire delta parameters against `prev` and derive the exact
@@ -3231,35 +1967,6 @@ impl<Ro: Role> Core<'_, Ro> {
     Ok(())
   }
 
-  fn try_flush_owed_rsts(&mut self) {
-    if self.closed || !self.started || self.owed_rsts.is_empty() {
-      return;
-    }
-    while let Some((sid, code)) = self.owed_rsts.peek() {
-      if !self.tx.can_enqueue_control(FRAME_HEADER_LEN + 4) {
-        break;
-      }
-      let mut buf = [0u8; FRAME_HEADER_LEN + 4];
-      let Ok(n) = encode_rst_stream(sid, code, &mut buf) else {
-        let _ = self.owed_rsts.pop();
-        continue;
-      };
-      let Some(slice) = buf.get(..n) else {
-        let _ = self.owed_rsts.pop();
-        continue;
-      };
-      match self.tx.queue_rst_stream_peer_response(sid, slice) {
-        Ok(()) => {
-          let _ = self.owed_rsts.pop();
-        }
-        Err(Error::WouldBlock) => break,
-        Err(_) => {
-          let _ = self.owed_rsts.pop();
-        }
-      }
-    }
-  }
-
   fn try_flush_pending_window_updates(&mut self, force_all: bool) {
     if self.closed || !self.started {
       return;
@@ -3272,18 +1979,18 @@ impl<Ro: Role> Core<'_, Ro> {
       let configured = self.limits.auto_window_update_threshold();
       let tx = &mut self.tx;
       let mut still_deferred = false;
-      self.streams.for_each_mut(|sid, entry| {
+      for (sid, entry) in self.streams.iter_mut() {
         if !entry.state().can_recv_data() {
-          return ControlFlow::Continue(());
+          continue;
         }
         let win = entry.recv_window();
         let threshold = effective_window_threshold(win, configured, force);
         if win.pending_update() < u64::from(threshold) {
-          return ControlFlow::Continue(());
+          continue;
         }
         if !tx.can_enqueue_window_update() {
           still_deferred = true;
-          return ControlFlow::Break(());
+          break;
         }
         let mut win_copy = *win;
         if let Some(inc) = win_copy.take_window_update(threshold) {
@@ -3298,11 +2005,10 @@ impl<Ro: Role> Core<'_, Ro> {
             }
           } else {
             still_deferred = true;
-            return ControlFlow::Break(());
+            break;
           }
         }
-        ControlFlow::Continue(())
-      });
+      }
       self.deferred_stream_wu = still_deferred;
     }
     if !self.deferred_conn_wu && !self.deferred_stream_wu {
@@ -3401,9 +2107,6 @@ impl<Ro: Role> Core<'_, Ro> {
     let after = copy
       .on_send_rst()
       .map_err(|_| Error::InvalidState("cannot send RST_STREAM in current stream state"))?;
-    if !self.tx.can_enqueue_control(FRAME_HEADER_LEN + 4) {
-      return Err(Error::WouldBlock);
-    }
     // RFC 9113 §8.1: when our local half has already ended (complete response
     // queued) and we send RST_STREAM(NO_ERROR) to stop the peer's upload, keep
     // all queued DATA intact ahead of RST_STREAM. Otherwise suppress untouched
@@ -3484,7 +2187,6 @@ impl<Ro: Role> Core<'_, Ro> {
     Ok(prep.chunk_len)
   }
 
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   fn send_data_buf<R: RangeBounds<usize>>(
     &mut self,
     stream_id: StreamId,
@@ -3541,18 +2243,8 @@ impl<Ro: Role> Core<'_, Ro> {
       return self.fail_connection(H2Error::EnhanceYourCalm);
     }
     // Check peer-response budget before mutating peer settings or HPACK.
-    if self
-      .tx
-      .peer_triggered_pending()
-      .saturating_add(self.owed_rsts.len_u32())
-      >= self.limits.max_pending_control_frames()
-    {
+    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
       return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
-    match self.tx.check_peer_response_capacity(FRAME_HEADER_LEN) {
-      Ok(true) => {}
-      Ok(false) => return self.fail_connection(H2Error::InternalError),
-      Err(code) => return self.fail_connection(code),
     }
 
     let mut connect_enabled = self.peer_settings.enable_connect_protocol();
@@ -3591,12 +2283,10 @@ impl<Ro: Role> Core<'_, Ro> {
     }
     if let (Some(max_init), Some(final_init)) = (max_initial, final_initial) {
       let mut overflow = false;
-      #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-      let mut walks = 0u64;
-      self.streams.for_each_mut(|_, entry| {
-        #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+      for (_, entry) in self.streams.iter_mut() {
+        #[cfg(test)]
         {
-          walks = walks.saturating_add(1);
+          self.settings_window_walks = self.settings_window_walks.saturating_add(1);
         }
         let mut peak_check = *entry;
         if peak_check
@@ -3604,20 +2294,15 @@ impl<Ro: Role> Core<'_, Ro> {
           .is_err()
         {
           overflow = true;
-          return ControlFlow::Break(());
+          break;
         }
         if entry
           .apply_peer_initial_window_delta(old_initial, final_init)
           .is_err()
         {
           overflow = true;
-          return ControlFlow::Break(());
+          break;
         }
-        ControlFlow::Continue(())
-      });
-      #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-      {
-        self.settings_window_walks = self.settings_window_walks.saturating_add(walks);
       }
       if overflow {
         return self.fail_connection(H2Error::FlowControlError);
@@ -3676,13 +2361,12 @@ impl<Ro: Role> Core<'_, Ro> {
     let new_initial = acked.initial_window_size();
     if old_initial != new_initial {
       let mut any_pending_after_delta = false;
-      self.streams.for_each_mut(|_, entry| {
+      for (_, entry) in self.streams.iter_mut() {
         let _ = entry.apply_local_initial_window_delta(old_initial, new_initial);
         if entry.state().can_recv_data() && entry.recv_window().pending_update() > 0 {
           any_pending_after_delta = true;
         }
-        ControlFlow::Continue(())
-      });
+      }
       if any_pending_after_delta {
         self.deferred_stream_wu = true;
         self.try_flush_pending_window_updates(false);
@@ -3747,12 +2431,7 @@ impl<Ro: Role> Core<'_, Ro> {
       self.events.push(Event::Ping(PingEvent::new(opaque, true)));
       return Ok(());
     }
-    if self
-      .tx
-      .peer_triggered_pending()
-      .saturating_add(self.owed_rsts.len_u32())
-      >= self.limits.max_pending_control_frames()
-    {
+    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
       return self.fail_connection(H2Error::EnhanceYourCalm);
     }
     let mut ack = [0u8; FRAME_HEADER_LEN + PING_PAYLOAD_LEN];
@@ -4106,14 +2785,8 @@ impl<Ro: Role> Core<'_, Ro> {
     let kind = block.kind();
     let end_stream = block.end_stream();
     let plan = self.plan_header_block(sid, kind, end_stream)?;
-    let outcome = decode_and_validate_block(
-      &mut self.hpack_decoder,
-      &mut self.hpack_rx_scratch,
-      block.block(),
-      sid,
-      plan,
-      on_item,
-    );
+    let outcome =
+      decode_and_validate_block(&mut self.hpack_decoder, block.block(), sid, plan, on_item);
     self.commit_header_block_outcome(sid, end_stream, plan, outcome, on_item)
   }
 
@@ -4228,11 +2901,7 @@ impl<Ro: Role> Core<'_, Ro> {
               .concurrency
               .peer_active()
               .saturating_add(self.prioritized_idle.len_u32());
-            let store_full = self
-              .streams
-              .capacity()
-              .is_some_and(|cap| self.streams.len() >= cap);
-            if combined_active >= self.concurrency.peer_max_from_local() || store_full {
+            if combined_active >= self.concurrency.peer_max_from_local() {
               return Ok(HeaderPlan::DecodeThenResetStream {
                 code: H2Error::RefusedStream,
                 already_in_store: false,
@@ -4457,7 +3126,7 @@ impl<Ro: Role> Core<'_, Ro> {
   }
 
   fn prepare_send_data(
-    &mut self,
+    &self,
     stream_id: StreamId,
     data_len: usize,
     end_stream: bool,
@@ -4481,23 +3150,11 @@ impl<Ro: Role> Core<'_, Ro> {
     if data_len > 0 && flow_max == 0 {
       return Err(Error::FlowControlBlocked);
     }
-    let mut max_sendable = flow_max;
-    if let Some(free_stream) = self.tx.bare_free_stream_bytes() {
-      if data_len == 0 {
-        if end_stream && free_stream < FRAME_HEADER_LEN {
-          return Err(Error::WouldBlock);
-        }
-      } else if free_stream <= FRAME_HEADER_LEN {
-        return Err(Error::WouldBlock);
-      } else {
-        max_sendable = max_sendable.min(free_stream.saturating_sub(FRAME_HEADER_LEN));
-      }
-    }
 
     let (chunk_len, chunk_end_stream) = if data_len == 0 {
       (0usize, end_stream)
     } else {
-      let take = data_len.min(max_sendable);
+      let take = data_len.min(flow_max);
       (take, end_stream && take == data_len)
     };
 
@@ -4523,11 +3180,8 @@ impl<Ro: Role> Core<'_, Ro> {
       return Err(Error::FlowControlBlocked);
     }
 
-    if chunk_len > 0 || chunk_end_stream {
-      let wire_len = FRAME_HEADER_LEN.saturating_add(chunk_len);
-      if !self.tx.can_enqueue_stream(wire_len) {
-        return Err(Error::WouldBlock);
-      }
+    if (chunk_len > 0 || chunk_end_stream) && !self.tx.can_enqueue_stream() {
+      return Err(Error::WouldBlock);
     }
 
     Ok(PreparedDataSend {
@@ -4575,180 +3229,95 @@ impl<Ro: Role> Core<'_, Ro> {
     let peer_max_frame = self.peer_settings.max_frame_size();
     let max_frag = usize::try_from(peer_max_frame).unwrap_or(16_384).max(1);
     let max_tx_bytes = framed_header_block_len(encoded_upper, max_frag)?;
-    if let Some(tx_cap) = self.tx.bare_max_stream_bytes()
-      && max_tx_bytes > tx_cap
-    {
-      return Err(Error::BufferTooSmall(BufferTooSmallDetail::new(
-        max_tx_bytes,
-        tx_cap,
-      )));
-    }
-    if !self.tx.can_enqueue_stream(max_tx_bytes) {
+    if !self.tx.can_enqueue_stream() {
       return Err(Error::WouldBlock);
     }
-    self.hpack_tx_scratch.check_capacity(encoded_upper)?;
 
-    match &mut self.hpack_tx_scratch {
-      HpackTxScratch::Bare(buf) => {
-        let mut at = 0usize;
-        let mut enc_err: Option<HpackError> = None;
-        let mut seen_digest = FieldDigest::new();
-        let mut count_exceeded = false;
-        let iter_res = headers.for_each(&mut |field| {
-          if enc_err.is_some() || count_exceeded {
-            return;
-          }
-          seen_digest.observe(field);
-          if seen_digest.count > expected_digest.count {
-            count_exceeded = true;
-            return;
-          }
-          let policy = outbound_indexing_policy(field);
-          let Some(dst) = buf.get_mut(at..) else {
-            enc_err = Some(HpackError::Buffer(BufferTooSmallDetail::new(
-              at.saturating_add(1),
-              buf.len(),
-            )));
-            return;
-          };
-          match self
-            .hpack_encoder
-            .encode_field(field.name(), field.value(), policy, dst)
-          {
-            Ok(written) => at = at.saturating_add(written),
-            Err(e) => enc_err = Some(e),
-          }
-        });
-        if iter_res.is_err() || enc_err.is_some() {
-          if at > 0 || self.hpack_encoder.is_invalidated() {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          iter_res?;
-          if let Some(e) = enc_err {
-            return Err(hpack_encode_err(e));
-          }
-        }
-        if count_exceeded || seen_digest != expected_digest {
-          if at > 0 || self.hpack_encoder.is_invalidated() {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          return Err(Error::InvalidState(
-            "Headers::for_each yielded different fields between passes",
-          ));
-        }
-        if at == 0 {
-          match self.hpack_encoder.flush_table_size_updates(buf) {
-            Ok(written) => at = written,
-            Err(e) => return Err(hpack_encode_err(e)),
-          }
-        }
-        let encoded = buf
-          .get(..at)
-          .ok_or(Error::InvalidState("HPACK scratch slice out of bounds"))?;
-        if let Err(err) =
-          self
-            .tx
-            .queue_header_block_bare(stream_id, encoded, end_stream, peer_max_frame)
-        {
-          if at > 0 {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          return Err(err);
-        }
-        Ok(())
+    let vec = &mut self.hpack_tx_scratch;
+    // Pre-reserve BOTH the final framed transmit buffer and the scratch
+    // buffer BEFORE mutating `hpack_encoder` so framing cannot fail after
+    // dynamic table changes!
+    let mut prealloc_framed = std::vec::Vec::new();
+    prealloc_framed
+      .try_reserve_exact(max_tx_bytes)
+      .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(max_tx_bytes, 0)))?;
+    vec.clear();
+    let mut enc_err: Option<HpackError> = None;
+    let mut seen_digest = FieldDigest::new();
+    let mut count_exceeded = false;
+    let iter_res = headers.for_each(&mut |field| {
+      if enc_err.is_some() || count_exceeded {
+        return;
       }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      HpackTxScratch::Heap(vec) => {
-        // Pre-reserve BOTH the final framed transmit buffer and the scratch
-        // buffer BEFORE mutating `hpack_encoder` so framing cannot fail after
-        // dynamic table changes!
-        let mut prealloc_framed = std::vec::Vec::new();
-        prealloc_framed
-          .try_reserve_exact(max_tx_bytes)
-          .map_err(|_| Error::BufferTooSmall(BufferTooSmallDetail::new(max_tx_bytes, 0)))?;
-        vec.clear();
-        let mut enc_err: Option<HpackError> = None;
-        let mut seen_digest = FieldDigest::new();
-        let mut count_exceeded = false;
-        let iter_res = headers.for_each(&mut |field| {
-          if enc_err.is_some() || count_exceeded {
-            return;
-          }
-          seen_digest.observe(field);
-          if seen_digest.count > expected_digest.count {
-            count_exceeded = true;
-            return;
-          }
-          let policy = outbound_indexing_policy(field);
-          if let Err(e) =
-            self
-              .hpack_encoder
-              .encode_field_vec(field.name(), field.value(), policy, vec)
-          {
-            enc_err = Some(e);
-          }
-        });
-        if iter_res.is_err() || enc_err.is_some() {
-          let had_bytes = !vec.is_empty();
-          shrink_tx_scratch(vec);
-          if had_bytes || self.hpack_encoder.is_invalidated() {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          iter_res?;
-          if let Some(e) = enc_err {
-            return Err(hpack_encode_err(e));
-          }
-        }
-        if count_exceeded || seen_digest != expected_digest {
-          let had_bytes = !vec.is_empty();
-          shrink_tx_scratch(vec);
-          if had_bytes || self.hpack_encoder.is_invalidated() {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          return Err(Error::InvalidState(
-            "Headers::for_each yielded different fields between passes",
-          ));
-        }
-        if vec.is_empty() {
-          let mut upd_buf = [0u8; 16];
-          match self.hpack_encoder.flush_table_size_updates(&mut upd_buf) {
-            Ok(written) => {
-              if let Some(slice) = upd_buf.get(..written)
-                && !slice.is_empty()
-              {
-                vec.extend_from_slice(slice);
-              }
-            }
-            Err(e) => {
-              shrink_tx_scratch(vec);
-              return Err(hpack_encode_err(e));
-            }
-          }
-        }
-        let had_bytes = !vec.is_empty();
-        let queue_res = self.tx.queue_header_block_preallocated(
-          stream_id,
-          vec.as_slice(),
-          end_stream,
-          peer_max_frame,
-          prealloc_framed,
-        );
-        shrink_tx_scratch(vec);
-        if let Err(err) = queue_res {
-          if had_bytes {
-            self.hpack_encoder.invalidate();
-            return self.fail_connection(H2Error::InternalError);
-          }
-          return Err(err);
-        }
-        Ok(())
+      seen_digest.observe(field);
+      if seen_digest.count > expected_digest.count {
+        count_exceeded = true;
+        return;
+      }
+      let policy = outbound_indexing_policy(field);
+      if let Err(e) = self
+        .hpack_encoder
+        .encode_field_vec(field.name(), field.value(), policy, vec)
+      {
+        enc_err = Some(e);
+      }
+    });
+    if iter_res.is_err() || enc_err.is_some() {
+      let had_bytes = !vec.is_empty();
+      shrink_tx_scratch(vec);
+      if had_bytes || self.hpack_encoder.is_invalidated() {
+        self.hpack_encoder.invalidate();
+        return self.fail_connection(H2Error::InternalError);
+      }
+      iter_res?;
+      if let Some(e) = enc_err {
+        return Err(hpack_encode_err(e));
       }
     }
+    if count_exceeded || seen_digest != expected_digest {
+      let had_bytes = !vec.is_empty();
+      shrink_tx_scratch(vec);
+      if had_bytes || self.hpack_encoder.is_invalidated() {
+        self.hpack_encoder.invalidate();
+        return self.fail_connection(H2Error::InternalError);
+      }
+      return Err(Error::InvalidState(
+        "Headers::for_each yielded different fields between passes",
+      ));
+    }
+    if vec.is_empty() {
+      let mut upd_buf = [0u8; 16];
+      match self.hpack_encoder.flush_table_size_updates(&mut upd_buf) {
+        Ok(written) => {
+          if let Some(slice) = upd_buf.get(..written)
+            && !slice.is_empty()
+          {
+            vec.extend_from_slice(slice);
+          }
+        }
+        Err(e) => {
+          shrink_tx_scratch(vec);
+          return Err(hpack_encode_err(e));
+        }
+      }
+    }
+    let had_bytes = !vec.is_empty();
+    let queue_res = self.tx.queue_header_block_preallocated(
+      stream_id,
+      vec.as_slice(),
+      end_stream,
+      peer_max_frame,
+      prealloc_framed,
+    );
+    shrink_tx_scratch(vec);
+    if let Err(err) = queue_res {
+      if had_bytes {
+        self.hpack_encoder.invalidate();
+        return self.fail_connection(H2Error::InternalError);
+      }
+      return Err(err);
+    }
+    Ok(())
   }
 
   fn handle_stream_error(&mut self, sid: StreamId, err: StreamError) -> Result<(), Error> {
@@ -4888,18 +3457,7 @@ impl<Ro: Role> Core<'_, Ro> {
   }
 
   fn queue_rst_stream_peer_response(&mut self, sid: StreamId, code: H2Error) -> Result<(), Error> {
-    self.try_flush_owed_rsts();
-    let total_pending = self
-      .tx
-      .peer_triggered_pending()
-      .saturating_add(self.owed_rsts.len_u32());
-    if total_pending >= self.limits.max_pending_control_frames() {
-      return self.fail_connection(H2Error::EnhanceYourCalm);
-    }
-    if !self.owed_rsts.is_empty() {
-      if self.owed_rsts.push(sid, code) {
-        return Ok(());
-      }
+    if self.tx.peer_triggered_pending() >= self.limits.max_pending_control_frames() {
       return self.fail_connection(H2Error::EnhanceYourCalm);
     }
     let mut buf = [0u8; FRAME_HEADER_LEN + 4];
@@ -4910,13 +3468,6 @@ impl<Ro: Role> Core<'_, Ro> {
       .ok_or(Error::InvalidState("RST_STREAM slice out of bounds"))?;
     match self.tx.queue_rst_stream_peer_response(sid, slice) {
       Ok(()) => Ok(()),
-      Err(Error::WouldBlock) => {
-        if self.owed_rsts.push(sid, code) {
-          Ok(())
-        } else {
-          self.fail_connection(H2Error::EnhanceYourCalm)
-        }
-      }
       Err(Error::Protocol(c)) => self.fail_connection(c),
       Err(_) => self.fail_connection(H2Error::InternalError),
     }
@@ -4940,7 +3491,7 @@ impl<Ro: Role> Core<'_, Ro> {
   }
 }
 
-impl Core<'_, Client> {
+impl Core<Client> {
   fn send_request<H: Headers>(&mut self, headers: &H, end_stream: bool) -> Result<StreamId, Error> {
     self.ensure_writable()?;
     if self.peer_goaway_last_id.is_some() || !matches!(self.shutdown, ShutdownState::Active) {
@@ -4950,13 +3501,6 @@ impl Core<'_, Client> {
       return Err(Error::GoingAway);
     };
     if self.concurrency.check_local_open().is_err() {
-      return Err(Error::MaxConcurrentStreams);
-    }
-    if self
-      .streams
-      .capacity()
-      .is_some_and(|cap| self.streams.len() >= cap)
-    {
       return Err(Error::MaxConcurrentStreams);
     }
     let local_active = self.concurrency.local_active();
@@ -5053,9 +3597,7 @@ impl Core<'_, Client> {
         .len_u32()
         .saturating_sub(u32::from(already_tracked));
       let combined = self.concurrency.local_active().saturating_add(other_idle);
-      if combined >= self.concurrency.local_max_from_peer()
-        || (!already_tracked && !self.prioritized_idle.has_capacity())
-      {
+      if combined >= self.concurrency.local_max_from_peer() {
         return Err(Error::MaxConcurrentStreams);
       }
     }
@@ -5081,7 +3623,7 @@ impl Core<'_, Client> {
   }
 }
 
-impl Core<'_, Server> {
+impl Core<Server> {
   fn send_response<H: Headers>(
     &mut self,
     stream_id: StreamId,
@@ -5155,7 +3697,6 @@ enum HeaderDecodeOutcome {
 
 fn decode_and_validate_block<F>(
   decoder: &mut HpackDecoder<'_>,
-  scratch: &mut HpackRxScratch<'_>,
   block: &[u8],
   sid: StreamId,
   plan: HeaderPlan,
@@ -5166,7 +3707,7 @@ where
 {
   match plan {
     HeaderPlan::Discard | HeaderPlan::RefusePush(_) | HeaderPlan::DecodeThenResetStream { .. } => {
-      let res = run_hpack_decode(decoder, scratch, block, |_| {});
+      let res = decoder.decode(block, |_| {});
       match res {
         Ok(DecodeStatus::Complete | DecodeStatus::HeaderListTooLarge(_)) => {
           HeaderDecodeOutcome::Discarded
@@ -5177,7 +3718,7 @@ where
     HeaderPlan::NewPeerRequest { enable_connect } => {
       let cfg = ValidationConfig::inbound().with_enable_connect_protocol(enable_connect);
       let mut validator = HeaderValidator::new(MessageKind::Request, cfg);
-      let res = run_hpack_decode(decoder, scratch, block, |field| {
+      let res = decoder.decode(block, |field| {
         validator.observe(field.name(), field.value());
         on_item(InboundItem::HeaderField(HeaderFieldItem::new(sid, field)));
       });
@@ -5200,7 +3741,7 @@ where
     } => {
       let cfg = ValidationConfig::inbound().with_response_to_connect(response_to_connect);
       let mut validator = HeaderValidator::new(msg_kind, cfg);
-      let res = run_hpack_decode(decoder, scratch, block, |field| {
+      let res = decoder.decode(block, |field| {
         validator.observe(field.name(), field.value());
         on_item(InboundItem::HeaderField(HeaderFieldItem::new(sid, field)));
       });
@@ -5217,36 +3758,6 @@ where
       }
     }
   }
-}
-
-fn run_hpack_decode<F>(
-  decoder: &mut HpackDecoder<'_>,
-  scratch: &mut HpackRxScratch<'_>,
-  block: &[u8],
-  on_field: F,
-) -> Result<DecodeStatus, HpackError>
-where
-  F: FnMut(HeaderField<'_>),
-{
-  match scratch {
-    HpackRxScratch::Bare(buf) => decoder.decode_into(block, buf, on_field),
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    HpackRxScratch::Heap => decoder.decode(block, on_field),
-  }
-}
-
-/// Returns the smallest bare HPACK decode scratch for a header list limit of
-/// `list_size` (`None` is unlimited) and a decoder table of `table_size`
-/// octets: `max(list_size, table_size, 4_096) - 32`.
-///
-/// A field within the list limit must decode, and a field over it that still
-/// fits the dynamic table must be inserted to keep the table in step with the
-/// peer; the decoder table is `4_096` octets until our first `SETTINGS` is
-/// acknowledged (RFC 9113 §6.5.2).
-fn bare_min_rx_scratch(list_size: Option<u32>, table_size: u32) -> usize {
-  let list = list_size.map_or(usize::MAX, |v| usize::try_from(v).unwrap_or(usize::MAX));
-  let table = usize::try_from(table_size.max(DEFAULT_HEADER_TABLE_SIZE)).unwrap_or(usize::MAX);
-  list.max(table).saturating_sub(ENTRY_OVERHEAD)
 }
 
 /// Computes the effective automatic `WINDOW_UPDATE` threshold for `win`,
@@ -5391,7 +3902,6 @@ fn outbound_indexing_policy(field: HeaderField<'_>) -> IndexingPolicy {
   }
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 fn resolve_buf_range<R: RangeBounds<usize>>(
   buf_len: usize,
   range: R,
@@ -5416,20 +3926,11 @@ fn resolve_buf_range<R: RangeBounds<usize>>(
   Ok((start, end.saturating_sub(start)))
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[inline]
 fn shrink_tx_scratch(vec: &mut std::vec::Vec<u8>) {
   vec.clear();
   if vec.capacity() > crate::hpack::IDLE_BUF_SHRINK_THRESHOLD {
     crate::hpack::try_shrink_exact(vec, crate::hpack::IDLE_BUF_SHRINK_THRESHOLD);
-  }
-}
-
-#[inline]
-fn hpack_init_err(err: HpackError) -> Error {
-  match err {
-    HpackError::Buffer(detail) => Error::BufferTooSmall(detail),
-    _ => Error::InvalidState("HPACK dynamic table initialization failed"),
   }
 }
 

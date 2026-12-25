@@ -58,12 +58,15 @@ development; the public API may still change before 1.0.
 | [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
 | [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response, request-target parts and the §3.3 target URI, and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
-| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, no-alloc capable, panic-free; *scaffold*) |
+| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, frames and HPACK also without `alloc`, panic-free; *scaffold*) |
 | [`h3-proto`](h3-proto) | Sans-I/O HTTP/3 Extended-CONNECT tunnel & request/response core — RFC 9114 / RFC 9204 / RFC 9220 (`no_std`, no-alloc capable, panic-free) |
 | [`websocket-proto`](websocket-proto) | Sans-I/O WebSocket protocol state machines — RFC 6455 client & server, RFC 7692 permessage-deflate, RFC 8441 / RFC 9220 negotiation (`no_std`, no-alloc capable, panic-free) |
 | [`fulmar-h1`](fulmar-h1) | async HTTP/1.1 driver over [`h1-proto`] (*scaffold*) |
 | [`fulmar-h2`](fulmar-h2) | async HTTP/2 & RFC 8441 Extended-CONNECT driver over [`h2-proto`] (*scaffold*) |
 | [`fulmar-h3`](fulmar-h3) | async HTTP/3 & RFC 9220 Extended-CONNECT driver over [`h3-proto`] (*scaffold*) |
+| [`fulmar-proto`](fulmar-proto) | what the HTTP drivers share: requests, responses, fields, bodies, errors that say whether a repeat is safe, limits and timeouts, the same for every version (no I/O, no runtime) |
+| [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, dialling, TLS, proxies and the connection pool (*empty*) |
+| [`fulmar-http`](fulmar-http) | one HTTP client and one HTTP server over the drivers of the three versions (*empty*) |
 | [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`agnostic`]) — split-transport full duplex, `tls` / `deflate` / `tracing` |
 | [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async h1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
 | [`fulmar-trace`](fulmar-trace) | zero-cost tracing shim (`no_std`) |
@@ -88,7 +91,8 @@ development; the public API may still change before 1.0.
 - **Panic-free by construction**: `forbid(unsafe_code)` paired with a crate-wide panic-freedom
   clippy lint wall (`deny(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing, ...)`) and
   release-mode `no-panic` link-time proofs over opaque `black_box` inputs.
-- **Four portability tiers**: bare `no_std` (no allocator, stack-only), `no_std + alloc`,
+- **Four portability tiers**: bare `no_std` (no allocator, stack-only; an HTTP/2 `Connection` needs
+  one of the other three), `no_std + alloc`,
   `no_std + no-atomic` (via `portable-atomic` for targets without native atomic CAS such as
   Cortex-M0+ / `thumbv6m`), and `std`.
 - **Pluggable async drivers**: [`fulmar-reactor`](fulmar-reactor) (caller-driven split full-duplex
@@ -205,6 +209,9 @@ Copyright (c) 2026 SlateTrade Authors.
 [`fulmar-h1`]: https://crates.io/crates/fulmar-h1
 [`fulmar-h2`]: https://crates.io/crates/fulmar-h2
 [`fulmar-h3`]: https://crates.io/crates/fulmar-h3
+[`fulmar-proto`]: https://crates.io/crates/fulmar-proto
+[`fulmar-net`]: https://crates.io/crates/fulmar-net
+[`fulmar-http`]: https://crates.io/crates/fulmar-http
 [`fulmar-reactor`]: https://crates.io/crates/fulmar-reactor
 [`fulmar-compio`]: https://crates.io/crates/fulmar-compio
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
