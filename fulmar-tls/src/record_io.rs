@@ -110,6 +110,70 @@ impl RecordIo {
     Ok(Self::Tls(Box::new(tls)))
   }
 
+  /// Starts a TLS server. It appends nothing, because the client speaks first.
+  ///
+  /// The certificate, the protocols, the verifier of client certificates and the
+  /// sessions are those of `config`. [`process`](Self::process) answers the
+  /// client's messages.
+  ///
+  /// - **At [`Established`](RxEvent::Established), send what `out` gained before
+  ///   you do anything else.** A client of TLS 1.2 waits for it.
+  /// - A client that nobody knows yet costs a key exchange, a signature, and a
+  ///   window of up to
+  ///   [`MAX_TLS_PENDING_SERVER`](crate::MAX_TLS_PENDING_SERVER) bytes and one
+  ///   record more. The driver limits how many handshakes run at a time, and how
+  ///   long each may take.
+  ///
+  /// # Who the client is
+  ///
+  /// `Established` means that the client is who a configuration demanded: this
+  /// one in a full handshake, and in a resumed one **the configuration that made
+  /// the session.** rustls takes up a session from every configuration that
+  /// shares `session_storage` or `ticketer` with this one, and checks only that
+  /// the session has an identity where one is demanded. So **configurations with
+  /// different verifiers, or with different certificates, never share a store or
+  /// a ticketer.**
+  ///
+  /// **The verifier does not run again when a session is resumed.** The identity
+  /// is that of the first handshake. A resumed handshake makes new sessions with
+  /// a new life, and they carry the same identity. So a certificate that was
+  /// revoked since the first handshake gets in for as long as its client comes
+  /// back before its newest session ends (24 hours in a store), until the
+  /// certificate itself expires. With a verifier that gives the identity no
+  /// `expiry`, it gets in without end. Only a session of TLS 1.2 in a store is
+  /// not made anew, and ends 24 hours after its first handshake.
+  ///
+  /// If you cannot accept that, do one of two things:
+  ///
+  /// - turn resumption off, with
+  ///   `session_storage = Arc::new(NoServerSessionStorage {})` and no `ticketer`;
+  /// - let your verifier give the identity a shorter `expiry`, which every later
+  ///   session keeps.
+  ///
+  /// # Which protocol
+  ///
+  /// Under `AlpnPolicy::Lax`, which is the default, a client that offers no
+  /// protocol is let in, and [`alpn`](Self::alpn) is then `None`. Do not take
+  /// that for one of your protocols. A listener that speaks one protocol alone
+  /// sets `AlpnPolicy::Strict`.
+  ///
+  /// # A crypto provider of your own
+  ///
+  /// What [`client`](Self::client) says under this heading holds here too.
+  ///
+  /// # Errors
+  ///
+  /// - [`EarlyDataEnabled`](RecordIoError::EarlyDataEnabled) when
+  ///   `max_early_data_size` is not 0.
+  /// - [`InvalidAlpn`](RecordIoError::InvalidAlpn) for a list of `config` that
+  ///   `client` would refuse as well.
+  /// - [`Tls`](RecordIoError::Tls) when rustls refuses the configuration.
+  #[cfg(feature = "rustls")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
+  pub fn server(config: &Arc<rustls::ServerConfig>) -> Result<Self, RecordIoError> {
+    Ok(Self::Tls(Box::new(Tls::server(config)?)))
+  }
+
   /// Opens what the window holds, up to the next record of application data.
   ///
   /// It may append to `out`: the next flight of a handshake, or an alert.

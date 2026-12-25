@@ -39,6 +39,11 @@ fn every_refusal_has_a_text() {
       "ALPN id 2 of 256 bytes cannot be offered",
       "InvalidAlpn { index: 2, len: 256 }",
     ),
+    (
+      RecordIoError::EarlyDataEnabled,
+      "the server's configuration allows early data",
+      "EarlyDataEnabled",
+    ),
   ];
   for (error, display, debug) in cases {
     assert_eq!(format!("{error}"), display);

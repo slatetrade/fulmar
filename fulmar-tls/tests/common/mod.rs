@@ -9,8 +9,10 @@ use fulmar_tls::{
   RecordIo, RecordIoError, RxBuf, RxEvent, Sealed, VecRx,
   harness::peer,
   rustls::{
-    ClientConfig, Connection, Error, ServerConfig, ServerSide, SupportedCipherSuite, Tcp,
+    ClientConfig, ClientSide, Connection, Error, ServerConfig, ServerSide, SideData,
+    SupportedCipherSuite, Tcp,
     crypto::{CryptoProvider, cipher::OutboundPlain},
+    pki_types::ServerName,
   },
 };
 use std::{mem, sync::Arc};
@@ -67,27 +69,69 @@ pub fn data(len: usize) -> Vec<u8> {
     .collect()
 }
 
-/// A server of plain rustls.
-pub struct Server {
-  pub conn: Connection<ServerSide, Tcp>,
+/// The records of `wire`, each payload byte in a record of its own.
+pub fn one_byte_records(mut wire: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  while let [kind, major, minor, high, low, rest @ ..] = wire {
+    let (payload, rest) = rest.split_at(usize::from(u16::from_be_bytes([*high, *low])));
+    for byte in payload {
+      out.extend_from_slice(&[*kind, *major, *minor, 0, 1, *byte]);
+    }
+    wire = rest;
+  }
+  out
+}
+
+/// The other side of a connection under test, in plain rustls.
+pub struct Peer<S: SideData> {
+  pub conn: Connection<S, Tcp>,
+  /// What it wrote before it was asked for anything: the hello of a client.
+  unsent: Vec<u8>,
   input: Vec<u8>,
   /// The application data that it received.
   pub plaintext: Vec<u8>,
 }
 
-impl Server {
+pub type Server = Peer<ServerSide>;
+
+impl Peer<ServerSide> {
   pub fn new(config: ServerConfig) -> Self {
+    let conn = Connection::<ServerSide, Tcp>::new(Arc::new(config)).unwrap();
+    Self::over(conn, Vec::new())
+  }
+}
+
+impl Peer<ClientSide> {
+  pub fn client(config: ClientConfig) -> Self {
+    Self::client_of(config, peer::server_name())
+  }
+
+  /// A client that asks for the server `name`.
+  pub fn client_of(config: ClientConfig, name: ServerName<'static>) -> Self {
+    let mut hello = Vec::new();
+    let conn = Arc::new(config).connect(name).build(&mut hello).unwrap();
+    Self::over(conn, hello)
+  }
+}
+
+impl<S: SideData> Peer<S> {
+  fn over(conn: Connection<S, Tcp>, unsent: Vec<u8>) -> Self {
     Self {
-      conn: Connection::<ServerSide, Tcp>::new(Arc::new(config)).unwrap(),
+      conn,
+      unsent,
       input: Vec::new(),
       plaintext: Vec::new(),
     }
   }
 
-  /// Receives `bytes`, and returns the answer.
+  /// Receives `bytes`, and returns all that it has to say. A client says its hello
+  /// when it is read for the first time.
   pub fn read(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
     self.input.extend_from_slice(bytes);
-    peer::pump(&mut self.conn, &mut self.input, &mut self.plaintext)
+    let answer = peer::pump(&mut self.conn, &mut self.input, &mut self.plaintext)?;
+    let mut out = mem::take(&mut self.unsent);
+    out.extend(answer);
+    Ok(out)
   }
 
   pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
@@ -112,8 +156,8 @@ impl Server {
   }
 }
 
-/// A client under test, with the window and the output that a driver has.
-pub struct Client {
+/// The side under test, with the window and the output that a driver has.
+pub struct Local {
   pub io: RecordIo,
   pub rx: VecRx,
   pub out: Vec<u8>,
@@ -121,14 +165,26 @@ pub struct Client {
   pub plaintext: Vec<u8>,
 }
 
-impl Client {
+/// The tests that know one side only call it so.
+pub type Client = Local;
+
+impl Local {
+  /// A client.
   pub fn new(config: ClientConfig) -> Self {
     Self::with_alpn(config, None)
+  }
+
+  pub fn server(config: ServerConfig) -> Self {
+    Self::over(RecordIo::server(&Arc::new(config)).unwrap(), Vec::new())
   }
 
   pub fn with_alpn(config: ClientConfig, alpn: Option<&[&[u8]]>) -> Self {
     let mut out = Vec::new();
     let io = RecordIo::client(&Arc::new(config), peer::server_name(), alpn, &mut out).unwrap();
+    Self::over(io, out)
+  }
+
+  fn over(io: RecordIo, out: Vec<u8>) -> Self {
     Self {
       io,
       rx: VecRx::new(),
@@ -183,30 +239,48 @@ impl Client {
   }
 }
 
-/// Completes the handshake, and returns the client's events.
-pub fn connect(client: &mut Client, server: &mut Server) -> Vec<RxEvent> {
+/// Completes the handshake, and returns the events of the side under test.
+pub fn connect<S: SideData>(local: &mut Local, peer: &mut Peer<S>) -> Vec<RxEvent> {
   let mut events = Vec::new();
-  for _ in 0..2 {
-    let answer = server.read(&client.send()).unwrap();
-    events.extend(client.read(&answer).unwrap());
+  // The third turn is there for a peer that is the client: it speaks first, and
+  // hears the last word of the server.
+  for _ in 0..3 {
+    let answer = peer.read(&local.send()).unwrap();
+    events.extend(local.read(&answer).unwrap());
   }
-  assert!(!client.io.is_handshaking());
-  assert!(!server.conn.is_handshaking());
+  assert!(!local.io.is_handshaking());
+  assert!(!peer.conn.is_handshaking());
   events
 }
 
-/// A client and a server that have completed a handshake.
-pub fn connected(client: ClientConfig, server: ServerConfig) -> (Client, Server) {
-  let mut client = Client::new(client);
-  let mut server = Server::new(server);
-  connect(&mut client, &mut server);
-  (client, server)
+/// A client under test and its server, which have completed a handshake.
+pub fn connected(client: ClientConfig, server: ServerConfig) -> (Local, Server) {
+  let mut local = Local::new(client);
+  let mut peer = Server::new(server);
+  connect(&mut local, &mut peer);
+  (local, peer)
 }
 
 /// The same, over `provider` alone.
-pub fn connected_over(provider: &CryptoProvider) -> (Client, Server) {
+pub fn connected_over(provider: &CryptoProvider) -> (Local, Server) {
   connected(
     peer::client_config(provider.clone()).unwrap(),
     peer::server_config(provider.clone(), &[64]).unwrap(),
+  )
+}
+
+/// A server under test and its client, which have completed a handshake.
+pub fn serving(server: ServerConfig, client: ClientConfig) -> (Local, Peer<ClientSide>) {
+  let mut local = Local::server(server);
+  let mut peer = Peer::client(client);
+  connect(&mut local, &mut peer);
+  (local, peer)
+}
+
+/// The same, over `provider` alone.
+pub fn serving_over(provider: &CryptoProvider) -> (Local, Peer<ClientSide>) {
+  serving(
+    peer::server_config(provider.clone(), &[64]).unwrap(),
+    peer::client_config(provider.clone()).unwrap(),
   )
 }

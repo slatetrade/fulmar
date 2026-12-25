@@ -1,4 +1,4 @@
-//! A client that verifies real certificates.
+//! A client and a server that verify real certificates.
 //!
 //! These tests need neither the harness nor `std`, so they run in every build
 //! that has a provider.
@@ -7,14 +7,20 @@
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
+#[path = "common/authority.rs"]
+mod authority;
+
+use authority::{Authority, Certified};
 use fulmar_tls::{
   RecordIo, RecordIoError, RxEvent, VecRx,
   rustls::{
-    ClientConfig, Connection, Error, RootCertStore, ServerConfig, ServerSide, SliceInput, Tcp,
-    crypto::{CryptoProvider, Identity},
+    ClientConfig, Connection, Error, RootCertStore, ServerConfig, ServerSide, SideData, SliceInput,
+    Tcp,
+    crypto::{Credentials, CryptoProvider, Identity, SingleCredential, VerifiedIdentity},
     enums::ProtocolVersion,
-    error::AlertDescription,
+    error::{AlertDescription, PeerMisbehaved},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    server::WebPkiClientVerifier,
     time_provider::TimeProvider,
   },
 };
@@ -96,15 +102,16 @@ fn server(
   Connection::<ServerSide, Tcp>::new(Arc::new(config)).unwrap()
 }
 
-/// Lets the server read `bytes`, and returns its answer and the plaintext.
-fn read(
-  server: &mut Connection<ServerSide, Tcp>,
+/// Lets a side of plain rustls read `bytes`, and returns its answer and the
+/// plaintext.
+fn read<S: SideData>(
+  peer: &mut Connection<S, Tcp>,
   bytes: &mut [u8],
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
   let mut answer = Vec::new();
   let mut plaintext = Vec::new();
   let mut input = SliceInput::new(bytes);
-  server
+  peer
     .read_tls(&mut input, &mut answer)
     .handle_all(&mut plaintext)?;
   Ok((answer, plaintext))
@@ -219,5 +226,120 @@ fn an_unknown_issuer_is_refused() {
       error,
       RecordIoError::Tls(Error::InvalidCertificate(_))
     ));
+  }
+}
+
+/// A server that demands a certificate from `clients`.
+fn demanding(
+  provider: &CryptoProvider,
+  (identity, key): Certified,
+  clients: &Authority,
+) -> Arc<ServerConfig> {
+  let roots = Arc::new(clients.roots());
+  let verifier = WebPkiClientVerifier::builder(roots, provider)
+    .build()
+    .unwrap();
+  let config = ServerConfig::builder_with_details(Arc::new(provider.clone()), Arc::new(Clock))
+    .with_client_cert_verifier(Arc::new(verifier))
+    .with_single_cert(identity, key)
+    .unwrap();
+  Arc::new(config)
+}
+
+/// A client that trusts `servers`, and shows `shown` when it is asked.
+fn visitor(
+  provider: &CryptoProvider,
+  servers: &Authority,
+  shown: Option<Certified>,
+) -> Arc<ClientConfig> {
+  let builder = ClientConfig::builder_with_details(Arc::new(provider.clone()), Arc::new(Clock))
+    .with_root_certificates(servers.roots());
+  let config = match shown {
+    None => builder.with_no_client_auth(),
+    Some((identity, key)) => {
+      // The usual way refuses a key that does not belong to the certificate.
+      let key = provider.key_provider.load_private_key(key).unwrap();
+      let credentials = SingleCredential::from(Credentials::new_unchecked(identity, key));
+      builder.with_client_credential_resolver(Arc::new(credentials))
+    }
+  };
+  Arc::new(config.unwrap())
+}
+
+/// Lets `client` come to `server`. Returns whom the server takes it for, or why it
+/// refuses, together with what the client hears of that.
+fn visit(
+  server: &Arc<ServerConfig>,
+  client: &Arc<ClientConfig>,
+) -> Result<VerifiedIdentity<'static>, Box<(RecordIoError, Error)>> {
+  let name = ServerName::try_from("fulmar.example").unwrap();
+  let mut said = Vec::new();
+  let mut client = client.connect(name).build(&mut said).unwrap();
+  let mut io = RecordIo::server(server).unwrap();
+  let mut rx = VecRx::new();
+  for _ in 0..2 {
+    rx.extend_from_slice(&said);
+    let mut out = Vec::new();
+    loop {
+      match io.process(&mut rx, &mut out) {
+        Ok(RxEvent::Established) => {}
+        Ok(RxEvent::NeedInput(_)) => break,
+        Ok(event) => panic!("{event:?}"),
+        Err(error) => {
+          assert!(io.is_handshaking());
+          assert!(io.as_tls().unwrap().outputs().peer_identity().is_none());
+          let heard = read(&mut client, &mut out).unwrap_err();
+          return Err(Box::new((error, heard)));
+        }
+      }
+    }
+    said = read(&mut client, &mut out).unwrap().0;
+  }
+  assert!(!io.is_handshaking());
+  let outputs = io.as_tls().unwrap().outputs();
+  Ok(outputs.peer_identity().unwrap().clone())
+}
+
+#[test]
+fn a_server_lets_in_the_clients_of_its_authority_alone() {
+  let ours = Authority::new("ours");
+  let others = Authority::new("somebody else");
+  for (_, provider) in providers() {
+    let server = demanding(&provider, ours.issue("fulmar.example"), &ours);
+    let come = |shown: Option<Certified>| visit(&server, &visitor(&provider, &ours, shown));
+    let refused = |shown: Option<Certified>| {
+      let (error, heard) = *come(shown).unwrap_err();
+      let RecordIoError::Tls(error) = error else {
+        panic!("{error}");
+      };
+      (error, heard)
+    };
+
+    // A good one, and the server knows whose it is.
+    let good = ours.issue("client.example");
+    let identity = good.0.clone();
+    assert_eq!(come(Some(good)).unwrap().identity, *identity);
+
+    // One that has ended, one from a wrong issuer, and one that is good and is
+    // shown by somebody who does not have its key.
+    let ended = ours.issue_until("client.example", 2_000);
+    let foreign = others.issue("client.example");
+    let stolen = (identity, ours.issue("thief.example").1);
+    for (shown, alert) in [
+      (ended, AlertDescription::CertificateExpired),
+      (foreign, AlertDescription::UnknownCa),
+      (stolen, AlertDescription::DecryptError),
+    ] {
+      let (error, heard) = refused(Some(shown));
+      assert!(matches!(error, Error::InvalidCertificate(_)), "{error:?}");
+      assert_eq!(heard, Error::AlertReceived(alert));
+    }
+
+    // None at all.
+    let (error, heard) = refused(None);
+    let missing = Error::PeerMisbehaved(PeerMisbehaved::NoCertificatesPresented);
+    assert_eq!(error, missing);
+    let alert = AlertDescription::CertificateRequired;
+    assert_eq!(heard, Error::AlertReceived(alert));
   }
 }

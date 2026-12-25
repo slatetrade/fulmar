@@ -10,11 +10,11 @@
 
 mod common;
 
-use common::{Client, Server, connected_over, data, is_tls13};
+use common::{Client, Local, Peer, Server, connect, connected_over, data, is_tls13};
 use fulmar_tls::{
   harness::peer::{chatty, client_config, server_config},
   rustls::{
-    CipherSuiteCommon, ConnectionTrafficSecrets, Error, Tls13CipherSuite,
+    CipherSuiteCommon, ConnectionTrafficSecrets, Error, SideData, Tls13CipherSuite,
     crypto::{
       CipherSuite, CryptoProvider,
       cipher::{
@@ -170,7 +170,7 @@ fn suites() -> Vec<(String, CryptoProvider)> {
 
 /// Seals a stream that has everything in it, and returns it with its plaintext:
 /// data, a key update in each direction, and a closure alert at its end.
-fn stream(client: &mut Client, server: &mut Server) -> (Vec<u8>, Vec<u8>) {
+fn stream<S: SideData>(client: &mut Local, server: &mut Peer<S>) -> (Vec<u8>, Vec<u8>) {
   let tls13 = is_tls13(
     client
       .io
@@ -209,42 +209,50 @@ fn stream(client: &mut Client, server: &mut Server) -> (Vec<u8>, Vec<u8>) {
 fn never_less_than_the_peer_could_open() {
   for (name, provider) in suites() {
     let known = client_limit(&provider).is_some();
+    let client = client_config(provider.clone()).unwrap();
+    let server = server_config(provider.clone(), &[64]).unwrap();
     for noisy in [false, true] {
-      // The noisy client puts empty records between the others, and pads.
+      // The noisy side puts empty records between the others, and pads.
       let ours = if noisy {
         chatty(&provider)
       } else {
         provider.clone()
       };
-      let mut client = Client::new(client_config(ours).unwrap());
-      let mut server = Server::new(server_config(provider.clone(), &[64]).unwrap());
-      common::connect(&mut client, &mut server);
-      let (sealed, plaintext) = stream(&mut client, &mut server);
-
-      let mut before = 0;
-      for taken in 1..=sealed.len() {
-        server.read(&sealed[taken - 1..taken]).unwrap();
-        let opened = server.plaintext.len();
-        let walked = client.io.plaintext_in(&sealed[..taken]);
-        assert!(
-          walked.plaintext() >= opened,
-          "{name}: the peer read {opened} bytes out of {taken}, and not {}",
-          walked.plaintext()
-        );
-        assert!(walked.plaintext() >= before);
-        assert!(walked.wire_len() <= taken);
-        before = walked.plaintext();
-      }
-      assert_eq!(server.plaintext, plaintext, "{name}");
-
-      // Without noise and under a suite that we know, only the key updates and
-      // the alert count for more than they carry.
-      if known && !noisy {
-        let tls13 = client.io.record_plaintext_limit() == Some(16_367);
-        let others = if tls13 { 5 + 5 + 2 } else { 2 };
-        assert_eq!(before, plaintext.len() + others, "{name}");
-      }
+      let exact = known && !noisy;
+      let local = Local::new(client_config(ours.clone()).unwrap());
+      opened(&name, exact, local, Server::new(server.clone()));
+      let local = Local::server(server_config(ours, &[64]).unwrap());
+      opened(&name, exact, local, Peer::client(client.clone()));
     }
+  }
+}
+
+fn opened<S: SideData>(name: &str, exact: bool, mut local: Local, mut peer: Peer<S>) {
+  connect(&mut local, &mut peer);
+  let (sealed, plaintext) = stream(&mut local, &mut peer);
+
+  let mut before = 0;
+  for taken in 1..=sealed.len() {
+    peer.read(&sealed[taken - 1..taken]).unwrap();
+    let opened = peer.plaintext.len();
+    let walked = local.io.plaintext_in(&sealed[..taken]);
+    assert!(
+      walked.plaintext() >= opened,
+      "{name}: the peer read {opened} bytes out of {taken}, and not {}",
+      walked.plaintext()
+    );
+    assert!(walked.plaintext() >= before);
+    assert!(walked.wire_len() <= taken);
+    before = walked.plaintext();
+  }
+  assert_eq!(peer.plaintext, plaintext, "{name}");
+
+  // Without noise and under a suite that we know, only the key updates and the
+  // alert count for more than they carry.
+  if exact {
+    let tls13 = local.io.record_plaintext_limit() == Some(16_367);
+    let others = if tls13 { 5 + 5 + 2 } else { 2 };
+    assert_eq!(before, plaintext.len() + others, "{name}");
   }
 }
 
