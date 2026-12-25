@@ -1288,7 +1288,7 @@ async fn the_janitor_closes_the_old_and_the_dead() {
     let o_shared = origin("mid-shared.example");
     let o_excl = origin("mid-excl.example");
 
-    let _ls = pool.checkout(&o_shared, Want::new()).await.unwrap();
+    let ls = pool.checkout(&o_shared, Want::new()).await.unwrap();
     let Lease::Exclusive {
       connection: conn_long,
       home: home_long,
@@ -1341,6 +1341,7 @@ async fn the_janitor_closes_the_old_and_the_dead() {
     );
     assert!(!c_long.is_closed());
 
+    drop(ls);
     drop(pool);
     flush_timers().await;
     assert_eq!(counts.opened(), counts.closed());

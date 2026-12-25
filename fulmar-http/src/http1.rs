@@ -96,14 +96,15 @@ impl<N: Net> Protocol for Http<N> {
 impl<N: Net> Wire for Http<N> {
   type Runtime = N::Runtime;
 
-  async fn exchange(
+  fn exchange(
     lease: Lease<Self>,
     request: Request,
     total: Option<Instant>,
-  ) -> Result<Response, SendError> {
-    match lease {
-      Lease::Exclusive { connection, home } => connection.send_request(home, request, total).await,
+  ) -> impl Future<Output = Result<Response, SendError>> + Send {
+    let (connection, home) = match lease {
+      Lease::Exclusive { connection, home } => (connection, home),
       Lease::Shared { connection, .. } => match connection {},
-    }
+    };
+    connection.send_request(home, request, total)
   }
 }

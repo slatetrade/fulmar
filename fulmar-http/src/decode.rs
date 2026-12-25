@@ -4,7 +4,7 @@
 //! client can drive it directly; [`DecodeSource`] is a thin async [`BodySource`] over it.
 
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits, Method,
+  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits,
   Response, RetryClass,
 };
 use http_semantics::coding::{
@@ -35,10 +35,11 @@ pub(crate) fn decompress_limits(limits: &Limits) -> DecompressLimits {
 /// [`ResponseAction::Decode`], stripping `content-encoding` and `content-length`.
 ///
 /// Any other action or planning error returns `response` untouched with its original fields.
-pub(crate) fn maybe_decode(response: Response, method: &Method, limits: &Limits) -> Response {
+#[inline(never)]
+pub(crate) fn maybe_decode(response: Response, method: &str, limits: &Limits) -> Response {
   let limits = decompress_limits(limits);
   let plan = ResponseCodingPlan::plan(
-    method.as_str(),
+    method,
     response.status().code(),
     response.fields().get_all("content-encoding"),
     PartialContentPolicy::PreserveEncoded,

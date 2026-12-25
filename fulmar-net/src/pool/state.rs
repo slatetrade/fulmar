@@ -5,7 +5,7 @@
 //! drops a connection, and never acquires a permit.
 
 use super::sync::{
-  self, AtomicBool, AtomicUsize, AtomicWaker, Mutex, MutexGuard, Ordering, RwLock,
+  self, AtomicBool, AtomicUsize, AtomicWaker, MapState, Mutex, MutexGuard, Ordering, RwLock,
 };
 use crate::Protocol;
 use fulmar_proto::{
@@ -397,7 +397,7 @@ pub(super) struct Inner<P: Protocol> {
   pub(super) pool_wait: Option<Duration>,
   pub(super) idle_time: Option<Duration>,
   pub(super) now: fn() -> Instant,
-  pub(super) origins: RwLock<HashMap<Origin, Arc<Slot<P>>>>,
+  pub(super) origins: RwLock<HashMap<Origin, Arc<Slot<P>>, MapState>>,
   pub(super) permits: Arc<Permits>,
   pub(super) idle: AtomicUsize,
   shared_epoch: AtomicUsize,
@@ -433,7 +433,7 @@ impl<P: Protocol> Inner<P> {
       pool_wait,
       idle_time,
       now,
-      origins: RwLock::new(HashMap::new()),
+      origins: RwLock::new(HashMap::default()),
       permits: Permits::new(limits.max_connections()),
       idle: AtomicUsize::new(0),
       shared_epoch: AtomicUsize::new(0),
