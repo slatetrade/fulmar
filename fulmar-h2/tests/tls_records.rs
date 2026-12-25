@@ -43,6 +43,10 @@ type TokioNet = agnostic_net::tokio::Net;
 type TokioRuntime = <TokioNet as agnostic_net::Net>::Runtime;
 type TokioTcp = agnostic_net::tokio::TcpStream;
 
+fn stream_id(n: u32) -> StreamId {
+  StreamId::new(n).expect("valid stream id")
+}
+
 // =========================================================================
 // TLS record framing inspector
 // =========================================================================
@@ -116,7 +120,6 @@ impl Headers for OwnedHeaders {
 #[derive(Default, Clone, Debug)]
 struct ServerStream {
   headers_complete: bool,
-  path: String,
   data: Vec<u8>,
   end_stream: bool,
 }
@@ -124,7 +127,6 @@ struct ServerStream {
 struct TlsH2Server {
   stream: NetStream<TokioTcp>,
   conn: CoreConn<CoreServer>,
-  in_headers: BTreeMap<StreamId, Vec<(Vec<u8>, Vec<u8>)>>,
   streams: BTreeMap<StreamId, ServerStream>,
   goaways: Vec<(StreamId, H2Error)>,
   tx_buf: VecDeque<u8>,
@@ -143,7 +145,6 @@ impl TlsH2Server {
     let mut server = Self {
       stream,
       conn,
-      in_headers: BTreeMap::new(),
       streams: BTreeMap::new(),
       goaways: Vec::new(),
       tx_buf: VecDeque::new(),
@@ -200,24 +201,11 @@ impl TlsH2Server {
     while pos < input.len() {
       let mut to_release = Vec::new();
       let res = self.conn.handle_bytes(&input[pos..], |item| match item {
-        InboundItem::HeaderField(hf) => {
-          self
-            .in_headers
-            .entry(hf.stream_id())
-            .or_default()
-            .push((hf.field().name().to_vec(), hf.field().value().to_vec()));
-        }
         InboundItem::HeadersComplete(hc) => {
           let sid = hc.stream_id();
-          let fields = self.in_headers.remove(&sid).unwrap_or_default();
           let st = self.streams.entry(sid).or_default();
           if !hc.is_trailers() {
             st.headers_complete = true;
-            for (k, v) in fields {
-              if k == b":path" {
-                st.path = String::from_utf8(v).unwrap_or_default();
-              }
-            }
           }
           if hc.end_stream() || hc.is_trailers() {
             st.end_stream = true;
@@ -505,9 +493,9 @@ async fn the_class_over_real_records() {
       }
       let _ = Pin::new(&mut driver).poll(&mut cx);
       server.step_noop();
-      if !answered1 && server.stream_ended(StreamId::new(1)) {
+      if !answered1 && server.stream_ended(stream_id(1)) {
         answered1 = true;
-        server.send_response(StreamId::new(1), 200, &[]);
+        server.send_response(stream_id(1), 200, &[]);
       }
     }
     assert_eq!(resp1.expect("req1 done").status(), StatusCode::OK);
@@ -534,9 +522,9 @@ async fn the_class_over_real_records() {
       }
       let _ = Pin::new(&mut driver).poll(&mut cx);
       server.step_noop();
-      if !answered2 && server.stream_ended(StreamId::new(3)) {
+      if !answered2 && server.stream_ended(stream_id(3)) {
         answered2 = true;
-        server.send_response(StreamId::new(3), 200, &[]);
+        server.send_response(stream_id(3), 200, &[]);
       }
     }
     assert_eq!(resp2.expect("req2 done").status(), StatusCode::OK);
@@ -625,7 +613,7 @@ async fn the_class_over_real_records() {
       let send_err = err1.expect("req1 must resolve with error");
       let class = send_err.error().retry_class();
       let (err_obj, returned) = send_err.into_parts();
-      let server_saw_headers = server.headers_complete(StreamId::new(1));
+      let server_saw_headers = server.headers_complete(stream_id(1));
 
       if server_saw_headers {
         assert_ne!(
@@ -686,9 +674,9 @@ async fn the_class_over_real_records() {
         }
         let _ = Pin::new(&mut driver).poll(&mut cx);
         server.step_noop();
-        if !answered1 && server.stream_ended(StreamId::new(1)) {
+        if !answered1 && server.stream_ended(stream_id(1)) {
           answered1 = true;
-          server.send_response(StreamId::new(1), 200, &[]);
+          server.send_response(stream_id(1), 200, &[]);
         }
       }
       assert_eq!(resp1.expect("req1 done").status(), StatusCode::OK);
@@ -720,7 +708,7 @@ async fn the_class_over_real_records() {
       let send_err = err2.expect("req2 must resolve with error");
       let class = send_err.error().retry_class();
       let (err_obj, returned) = send_err.into_parts();
-      let server_saw_headers = server.headers_complete(StreamId::new(3));
+      let server_saw_headers = server.headers_complete(stream_id(3));
 
       if server_saw_headers {
         assert_ne!(
@@ -779,11 +767,11 @@ async fn the_class_over_real_records() {
       for _ in 0..256 {
         let _ = Pin::new(&mut driver).poll(&mut cx);
         server.step_noop();
-        if server.stream_ended(StreamId::new(1)) {
+        if server.stream_ended(stream_id(1)) {
           break;
         }
       }
-      assert!(server.stream_ended(StreamId::new(1)));
+      assert!(server.stream_ended(stream_id(1)));
       assert_eq!(c_trace.sent().len(), after_req1);
 
       let mut fut2 = std::pin::pin!(
@@ -815,8 +803,8 @@ async fn the_class_over_real_records() {
       while server.step_noop() {}
 
       assert_eq!(c_trace.sent().len(), cut_at);
-      assert!(server.headers_complete(StreamId::new(1)));
-      assert_eq!(server.headers_complete(StreamId::new(3)), is_end);
+      assert!(server.headers_complete(stream_id(1)));
+      assert_eq!(server.headers_complete(stream_id(3)), is_end);
       assert_eq!(
         err1.expect("err1").error().retry_class(),
         RetryClass::Unknown
@@ -873,8 +861,8 @@ async fn the_class_over_real_records() {
     }
     while server.step_noop() {}
 
-    assert!(!server.headers_complete(StreamId::new(1)));
-    assert!(!server.headers_complete(StreamId::new(3)));
+    assert!(!server.headers_complete(stream_id(1)));
+    assert!(!server.headers_complete(stream_id(3)));
     assert_eq!(
       err_a.expect("err_a").error().retry_class(),
       RetryClass::Unknown,
@@ -922,10 +910,10 @@ async fn resend_on_fresh_connection(
     }
     let _ = Pin::new(&mut driver).poll(&mut cx);
     server.step_noop();
-    if !answered && server.stream_ended(StreamId::new(1)) {
+    if !answered && server.stream_ended(stream_id(1)) {
       answered = true;
       deliveries.fetch_add(1, Ordering::SeqCst);
-      server.send_response(StreamId::new(1), 200, b"ok");
+      server.send_response(stream_id(1), 200, b"ok");
     }
   }
   let resp = resp.expect("resent response");
@@ -997,7 +985,7 @@ async fn a_stalled_record_never_arrives() {
       half_cut,
       "stall={stall_dur:?}: not one octet more and no alert may leave after abort"
     );
-    assert!(!server.headers_complete(StreamId::new(1)));
+    assert!(!server.headers_complete(stream_id(1)));
     assert_ne!(
       server.input_end(),
       Some(InputEnd::Clean),
@@ -1062,7 +1050,7 @@ async fn a_stalled_record_never_arrives() {
       half_cut,
       "ka stall={stall_dur:?}: not one octet more and no alert may leave after keepalive abort"
     );
-    assert!(!server.headers_complete(StreamId::new(1)));
+    assert!(!server.headers_complete(stream_id(1)));
     assert_ne!(server.input_end(), Some(InputEnd::Clean));
 
     let Poll::Ready(Err(send_err)) = req_fut.as_mut().poll(&mut cx) else {
@@ -1103,7 +1091,7 @@ async fn a_stalled_record_never_arrives() {
     while server.step_noop() {}
 
     assert_eq!(c_trace.sent().len(), half_cut);
-    assert!(!server.headers_complete(StreamId::new(1)));
+    assert!(!server.headers_complete(stream_id(1)));
     assert_ne!(server.input_end(), Some(InputEnd::Clean));
 
     let Poll::Ready(Err(send_err)) = req_fut.as_mut().poll(&mut cx) else {
@@ -1170,13 +1158,13 @@ async fn sealed_octets_are_sent_when_there_is_room() {
 
   // Drain 10 KB at a time with 3 s pauses while sending NOTHING back from the peer.
   let t0 = TokioInstant::now();
-  while !server.stream_ended(StreamId::new(1)) {
+  while !server.stream_ended(stream_id(1)) {
     assert!(
       !server.eof,
       "unexpected EOF before 500 KB upload finished (received {} bytes)",
       server
         .streams
-        .get(&StreamId::new(1))
+        .get(&stream_id(1))
         .map_or(0, |s| s.data.len())
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1200,9 +1188,9 @@ async fn sealed_octets_are_sent_when_there_is_room() {
     elapsed > Duration::from_secs(60),
     "transfer lasted {elapsed:?}, exceeding default write/response_head clocks without timing out"
   );
-  assert_eq!(server.streams[&StreamId::new(1)].data, payload_expected);
+  assert_eq!(server.streams[&stream_id(1)].data, payload_expected);
 
-  server.send_response(StreamId::new(1), 200, b"done");
+  server.send_response(stream_id(1), 200, b"done");
   server.flush_all().await;
 
   let resp = req_task
@@ -1262,13 +1250,13 @@ async fn frames_end_where_records_end() {
     }
     let _ = Pin::new(&mut driver).poll(&mut cx);
     server.step_noop();
-    if !answered && server.stream_ended(StreamId::new(1)) {
+    if !answered && server.stream_ended(stream_id(1)) {
       answered = true;
-      server.send_response(StreamId::new(1), 200, &[]);
+      server.send_response(stream_id(1), 200, &[]);
     }
   }
   assert_eq!(resp.expect("response").status(), StatusCode::OK);
-  assert_eq!(server.streams[&StreamId::new(1)].data, payload);
+  assert_eq!(server.streams[&stream_id(1)].data, payload);
 
   let wire = c_trace.sent();
   let (records, parsed) = parse_tls_records(&wire[after_h2_hs..]);
@@ -1342,8 +1330,8 @@ async fn an_answer_behind_a_failed_write() {
     assert!(req_fut.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
     server.step_noop();
-    assert!(server.headers_complete(StreamId::new(1)));
-    server.send_response(StreamId::new(1), 413, b"payload too large");
+    assert!(server.headers_complete(stream_id(1)));
+    server.send_response(stream_id(1), 413, b"payload too large");
     server.step_noop();
     let _ = server.stream.poll_shutdown(&mut cx);
     s_trace.sent().len()
@@ -1379,8 +1367,8 @@ async fn an_answer_behind_a_failed_write() {
   // Server reads the headers + first DATA chunk, sends 413 + close_notify, and triggers
   // `with_close(Side::Right, s_after_413)` so the client's next write fails with BrokenPipe.
   server.step_noop();
-  assert!(server.headers_complete(StreamId::new(1)));
-  server.send_response(StreamId::new(1), 413, b"payload too large");
+  assert!(server.headers_complete(stream_id(1)));
+  server.send_response(stream_id(1), 413, b"payload too large");
   server.step_noop();
   let _ = server.stream.poll_shutdown(&mut cx);
 
@@ -1397,7 +1385,7 @@ async fn an_answer_behind_a_failed_write() {
   }
 
   let resp = got_resp.expect("413 response must arrive");
-  assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
   let body = resp.into_body().collect(1024).await.unwrap();
   assert_eq!(body, b"payload too large");
   assert!(
@@ -1447,9 +1435,9 @@ async fn an_alert_behind_the_last_octet() {
       }
       let _ = Pin::new(&mut driver).poll(&mut cx);
       server.step_noop();
-      if !answered && server.stream_ended(StreamId::new(1)) {
+      if !answered && server.stream_ended(stream_id(1)) {
         answered = true;
-        server.send_response(StreamId::new(1), 200, b"hi");
+        server.send_response(stream_id(1), 200, b"hi");
       }
     }
     assert_eq!(
@@ -1640,7 +1628,7 @@ async fn session_tickets_wake_nobody() {
           .await
       }
     });
-    while !server.stream_ended(StreamId::new(1)) {
+    while !server.stream_ended(stream_id(1)) {
       assert!(
         !server.eof,
         "unexpected EOF waiting for request after tickets"
@@ -1655,7 +1643,7 @@ async fn session_tickets_wake_nobody() {
       })
       .await;
     }
-    server.send_response(StreamId::new(1), 200, b"alive");
+    server.send_response(stream_id(1), 200, b"alive");
     server.flush_all().await;
 
     let resp = req_task.await.unwrap().expect("request after tickets");
@@ -1728,7 +1716,7 @@ async fn session_tickets_wake_nobody() {
         .send_request(Request::get("https://127.0.0.1/pooled-after-tickets").unwrap())
         .await
     });
-    while !server.stream_ended(StreamId::new(1)) {
+    while !server.stream_ended(stream_id(1)) {
       assert!(
         !server.eof,
         "unexpected EOF waiting for request after tickets"
@@ -1743,7 +1731,7 @@ async fn session_tickets_wake_nobody() {
       })
       .await;
     }
-    server.send_response(StreamId::new(1), 200, b"reused");
+    server.send_response(stream_id(1), 200, b"reused");
     server.flush_all().await;
 
     let resp = req_task
