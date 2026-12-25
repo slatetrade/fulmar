@@ -703,9 +703,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     {
       self.detach_unread_body(now);
     }
-    let response_done = self.writer_state == WriterState::Complete
-      || matches!(self.engine.closing(), Some(_))
-      || self.closed;
+    let response_done =
+      self.writer_state == WriterState::Complete || self.engine.closing().is_some() || self.closed;
     let body_done = self.body_state != BodyState::Comes;
     let output_done = self.output_empty() || early_turn;
     let writer_finished = self.writer_done || early_turn;
