@@ -21,6 +21,7 @@ tokio = [
   "agnostic-lite/tokio",
   "fulmar-net/tokio",
   "fulmar-h1/tokio",
+  "fulmar-h2?/tokio",
   "fulmar-reactor?/tokio",
 ]
 smol = [
@@ -28,23 +29,38 @@ smol = [
   "agnostic-lite/smol",
   "fulmar-net/smol",
   "fulmar-h1/smol",
+  "fulmar-h2?/smol",
   "fulmar-reactor?/smol",
 ]
 blocking = ["fulmar-h1/blocking", "fulmar-net/blocking"]
+h2 = ["dep:fulmar-h2"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
 # configurations choose aws-lc-rs.
 tls = ["tls-aws-lc-rs"]
-tls-aws-lc-rs = ["fulmar-net/tls-aws-lc-rs", "fulmar-reactor?/tls-aws-lc-rs"]
-tls-ring = ["fulmar-net/tls-ring", "fulmar-reactor?/tls-ring"]
-platform-roots = ["fulmar-net/platform-roots", "fulmar-reactor?/platform-roots"]
+tls-aws-lc-rs = [
+  "fulmar-net/tls-aws-lc-rs",
+  "fulmar-h2?/tls-aws-lc-rs",
+  "fulmar-reactor?/tls-aws-lc-rs",
+]
+tls-ring = [
+  "fulmar-net/tls-ring",
+  "fulmar-h2?/tls-ring",
+  "fulmar-reactor?/tls-ring",
+]
+platform-roots = [
+  "fulmar-net/platform-roots",
+  "fulmar-h2?/platform-roots",
+  "fulmar-reactor?/platform-roots",
+]
 decompress = ["http-semantics/decompress"]
-websocket = ["fulmar-h1/websocket", "dep:fulmar-reactor"]
+websocket = ["fulmar-h1/websocket", "fulmar-h2?/websocket", "dep:fulmar-reactor"]
 http = ["fulmar-proto/http"]
 tracing = [
   "fulmar-trace/tracing",
   "fulmar-proto/tracing",
   "fulmar-net/tracing",
   "fulmar-h1/tracing",
+  "fulmar-h2?/tracing",
   "fulmar-reactor?/tracing",
 ]
 
@@ -52,6 +68,7 @@ tracing = [
 fulmar-proto.workspace = true
 fulmar-net.workspace = true
 fulmar-h1 = { workspace = true, features = ["net"] }
+fulmar-h2 = { workspace = true, features = ["net"], optional = true }
 fulmar-reactor = { workspace = true, optional = true }
 fulmar-trace.workspace = true
 http-semantics = { workspace = true, features = ["std"] }
@@ -60,7 +77,7 @@ agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
 
 [dev-dependencies]
-http-sim = { path = "../tests/http-sim" }
+http-sim = { path = "../tests/http-sim", features = ["h2"] }
 fulmar-tls = { path = "../fulmar-tls" }
 fulmar-reactor = { workspace = true, features = ["deflate"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }

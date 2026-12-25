@@ -13,6 +13,7 @@ use fulmar_proto::{Error, ErrorKind, RequestOptions, RetryClass, Version, pool::
 pub(crate) fn again(
   error: &Error,
   version: Version,
+  versions: &[Version],
   reused: bool,
   options: &RequestOptions,
   came_back: bool,
@@ -46,7 +47,7 @@ pub(crate) fn again(
 
   // Peer requested a lower HTTP version.
   if kind == ErrorKind::OtherVersion {
-    let lower = lower_version(version)?;
+    let lower = lower_version(version, versions)?;
     if class == RetryClass::Unprocessed || options.is_idempotent() {
       return Some(base.with_at_most(lower));
     }
@@ -62,12 +63,7 @@ pub(crate) fn is_stream_refusal(error: &Error) -> bool {
     && error.code().is_some()
 }
 
-/// Next lower HTTP version spoken by this client, or `None` when none exists.
-const fn lower_version(version: Version) -> Option<Version> {
-  match version {
-    Version::H3 => Some(Version::H2),
-    Version::H2 => Some(Version::Http11),
-    Version::Http11 | Version::Http10 => None,
-    _ => None,
-  }
+/// Next lower HTTP version in the client's configured list, or `None` when none exists.
+fn lower_version(version: Version, versions: &[Version]) -> Option<Version> {
+  versions.iter().copied().filter(|&v| v < version).max()
 }

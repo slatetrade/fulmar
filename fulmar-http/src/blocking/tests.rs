@@ -241,15 +241,15 @@ fn each_limit_at_its_time() {
       }
     }
 
-    let (_, pool_limits, _, timeouts, config) = ClientOptions::new().validate_and_split().unwrap();
+    let split = ClientOptions::new().validate_and_split().unwrap();
     let dials = Arc::new(AtomicUsize::new(0));
     let proto = SilentDial {
       phase,
       step_limit: limit,
       dials: Arc::clone(&dials),
     };
-    let pool = BlockingPool::new(proto, pool_limits, &timeouts);
-    let core = BlockingClientCore::new(pool, config);
+    let pool = BlockingPool::new(proto, split.pool, &split.timeouts);
+    let core = BlockingClientCore::new(pool, split.config);
     let t0 = Instant::now();
     let err = core
       .send_request(Request::get("http://silent.example/").unwrap())
@@ -824,9 +824,9 @@ fn both_clients_do_the_same() {
     wire: ScriptBlockingWire,
     options: ClientOptions,
   ) -> BlockingClientCore<ScriptBlockingWire> {
-    let (_, pool_limits, _, timeouts, config) = options.validate_and_split().unwrap();
-    let pool = BlockingPool::new(wire, pool_limits, &timeouts);
-    BlockingClientCore::new(pool, config)
+    let split = options.validate_and_split().unwrap();
+    let pool = BlockingPool::new(wire, split.pool, &split.timeouts);
+    BlockingClientCore::new(pool, split.config)
   }
 
   fn join_all(handles: &ThreadList) {

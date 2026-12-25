@@ -253,9 +253,9 @@ mod sim_redirect {
   }
 
   pub(super) fn make_client(wire: OriginWire, options: ClientOptions) -> Client<OriginWire> {
-    let (_dial, pool_limits, _limits, timeouts, config) = options.validate_and_split().unwrap();
-    let pool = ClientPool::new(wire, pool_limits, &timeouts);
-    Client::new(pool, config)
+    let split = options.validate_and_split().unwrap();
+    let pool = ClientPool::new(wire, split.pool, &split.timeouts);
+    Client::new(pool, split.config)
   }
 
   pub(super) fn plain_options() -> ClientOptions {

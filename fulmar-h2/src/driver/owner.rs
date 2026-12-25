@@ -1016,9 +1016,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
   /// Runs the engine's deadline step when its next deadline has arrived.
   fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
-    if !Ro::IS_CLIENT
-      && self.engine.stage() == Stage::Closing
-      && self.engine.fatal_fault.is_some()
+    if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing && self.engine.fatal_fault.is_some()
     {
       if self.engine.conn_write.has_ended(now) {
         self.record_error(Error::new(

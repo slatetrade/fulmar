@@ -127,9 +127,9 @@ let next_deadline = conn.poll_timeout();
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
 | `net` | `net` (`fulmar-net` from a URI to a byte stream, implies `trace`, `std`) | std |
-| `http` | `http` (`fulmar-http` pooled HTTP client over `fulmar-net` and `fulmar-h1`, implies `trace`, `std`) | std |
+| `http` | `http` (`fulmar-http` pooled HTTP client and server over `fulmar-net`, `fulmar-h1`, and optionally `fulmar-h2`, implies `trace`, `std`) | std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
-| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`) | std |
+| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`, and enables `fulmar-http/h2` when `http` is enabled) | std |
 | `h3` | `h3` (`fulmar-h3` async HTTP/3 driver, implies `h3-proto`, `trace`, `std`) | std |
 | `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver; implies `websocket`, `trace`, `std`, and enables `websocket` on `fulmar-h1` and `fulmar-http` when enabled) | std |
 | `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-http/tokio` when enabled) | std |

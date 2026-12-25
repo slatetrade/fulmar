@@ -160,9 +160,9 @@ impl Wire for SimWire {
 
 fn make_sim_client(wire: SimWire, options: ClientOptions) -> (Client<SimWire>, Arc<AtomicUsize>) {
   let dials = Arc::clone(&wire.dials);
-  let (_dial, pool_limits, _limits, timeouts, config) = options.validate_and_split().unwrap();
-  let pool = ClientPool::new(wire, pool_limits, &timeouts);
-  (Client::new(pool, config), dials)
+  let split = options.validate_and_split().unwrap();
+  let pool = ClientPool::new(wire, split.pool, &split.timeouts);
+  (Client::new(pool, split.config), dials)
 }
 
 fn h1_opts(options: &ClientOptions) -> H1ClientOptions {

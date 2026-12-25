@@ -82,7 +82,7 @@ trace = ["dep:fulmar-trace"]
 net = ["dep:fulmar-net", "trace", "std"]
 http = ["dep:fulmar-http", "trace", "std"]
 h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
-h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
+h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std", "fulmar-http?/h2"]
 h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
 reactor = [
   "dep:fulmar-reactor",

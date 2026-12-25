@@ -104,9 +104,9 @@ impl Wire for DecodeWire {
 
 fn make_client(ends: impl IntoIterator<Item = End>, options: ClientOptions) -> Client<DecodeWire> {
   let wire = DecodeWire::new(ends, &options);
-  let (_dial, pool_limits, _limits, timeouts, config) = options.validate_and_split().unwrap();
-  let pool = ClientPool::new(wire, pool_limits, &timeouts);
-  Client::new(pool, config)
+  let split = options.validate_and_split().unwrap();
+  let pool = ClientPool::new(wire, split.pool, &split.timeouts);
+  Client::new(pool, split.config)
 }
 
 /// Standard IEEE CRC-32 for building RFC 1952 gzip test fixtures without external crates.

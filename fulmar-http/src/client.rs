@@ -160,9 +160,15 @@ impl<P: Wire> Client<P> {
           return Ok(response);
         }
       }
-      Err(send_err) => match decide_retry::<P>(send_err, version, reused, total) {
+      Err(send_err) => match decide_retry::<P>(
+        send_err,
+        version,
+        self.config.versions.as_slice(),
+        reused,
+        total,
+      ) {
         Ok(next) => next,
-        Err(send_err) => return Err(send_err),
+        Err(send_err) => return Err(clear_after_refusal(send_err)),
       },
     };
 
@@ -218,6 +224,7 @@ impl<P: Wire> Client<P> {
           let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
             Ok(lease) => lease,
             Err(err) => {
+              request.options_mut().set_after_refusal(false);
               let returned = (followed == 0).then(|| Box::new(request));
               return Err(SendError::new(err, returned));
             }
@@ -241,7 +248,13 @@ impl<P: Wire> Client<P> {
             }
             Err(send_err) => {
               let send_err = if attempt == 0 {
-                match decide_retry::<P>(send_err, version, reused, total) {
+                match decide_retry::<P>(
+                  send_err,
+                  version,
+                  self.config.versions.as_slice(),
+                  reused,
+                  total,
+                ) {
                   Ok((retry_req, retry_want)) => {
                     request = *retry_req;
                     want = retry_want;
@@ -253,7 +266,7 @@ impl<P: Wire> Client<P> {
               } else {
                 send_err
               };
-              let (err, returned) = send_err.into_parts();
+              let (err, returned) = clear_after_refusal(send_err).into_parts();
               let returned = if followed == 0 { returned } else { None };
               return Err(SendError::new(err, returned));
             }
@@ -299,14 +312,19 @@ impl<P: Wire> Client<P> {
     #[cfg(feature = "decompress")] method_kind: PlanMethod,
     total: Option<Instant>,
     want: Want,
-    request: Box<Request>,
+    mut request: Box<Request>,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
       let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
         Ok(lease) => lease,
-        Err(err) => return Err(SendError::new(err, Some(request))),
+        Err(err) => {
+          request.options_mut().set_after_refusal(false);
+          return Err(SendError::new(err, Some(request)));
+        }
       };
-      let response = P::exchange(lease, *request, total).await?;
+      let response = P::exchange(lease, *request, total)
+        .await
+        .map_err(clear_after_refusal)?;
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
@@ -337,10 +355,20 @@ fn maybe_retry_417<P: Wire>(
   }
 }
 
+/// Clears the internal `after_refusal` mark before a returned [`Request`] reaches the caller.
+fn clear_after_refusal(send_err: SendError) -> SendError {
+  let (err, mut returned) = send_err.into_parts();
+  if let Some(req) = returned.as_deref_mut() {
+    req.options_mut().set_after_refusal(false);
+  }
+  SendError::new(err, returned)
+}
+
 /// Consults the single retry decision function after the first attempt fails.
 fn decide_retry<P: Wire>(
   send_err: SendError,
   version: Version,
+  versions: &[Version],
   reused: bool,
   total: Option<Instant>,
 ) -> Result<(Box<Request>, Want), SendError> {
@@ -353,6 +381,7 @@ fn decide_retry<P: Wire>(
   let next_want = retry::again(
     &err,
     version,
+    versions,
     reused,
     options,
     returned.is_some(),

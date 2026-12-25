@@ -26,6 +26,12 @@
 #[cfg(feature = "blocking")]
 #[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
 pub mod blocking;
+/// HTTP/2-specific options, keepalive settings, scheduling, and TCP defaults.
+#[cfg(feature = "h2")]
+#[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
+pub mod h2 {
+  pub use fulmar_h2::{KeepAlive, Options, Scheduling, tcp_options};
+}
 mod client;
 #[cfg(feature = "decompress")]
 mod decode;
@@ -93,15 +99,34 @@ impl<N: Net> ClientHandle<N> {
   ///
   /// Returns [`OptionsError`] naming the invalid option if any timeout is zero,
   /// `max_connections_per_origin` or `max_connections` is 0, `urgent_reserve` leaves no place for
-  /// normal requests, `max_expansion` is 0, `default_fields` contains a reserved request field, or
-  /// the underlying dial options are invalid.
+  /// normal requests, `max_expansion` is 0, `default_fields` contains a reserved request field,
+  /// `versions` or `h2` options are invalid, or the underlying dial options are invalid.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
-    let (dial_options, pool_limits, limits, timeouts, config) = options.validate_and_split()?;
-    let dialer = Dialer::<N>::new(dial_options)?;
-    let protocol = Http::new(dialer, limits, timeouts);
-    let pool = ClientPool::new(protocol, pool_limits, &timeouts);
+    let split = options.validate_and_split()?;
+    #[cfg(feature = "h2")]
+    let dial = if split.config.versions.contains(Version::H2) && split.dial.tcp_override().is_none()
+    {
+      split.dial.with_tcp(fulmar_h2::tcp_options())
+    } else {
+      split.dial
+    };
+    #[cfg(not(feature = "h2"))]
+    let dial = split.dial;
+    let dialer = Dialer::<N>::new(dial)?;
+    #[cfg(feature = "h2")]
+    let protocol = Http::new(
+      dialer,
+      split.limits,
+      split.timeouts,
+      split.h2,
+      split.config.versions,
+      split.h2_prior_knowledge,
+    )?;
+    #[cfg(not(feature = "h2"))]
+    let protocol = Http::new(dialer, split.limits, split.timeouts);
+    let pool = ClientPool::new(protocol, split.pool, &split.timeouts);
     Ok(Self {
-      inner: Arc::new(Client::new(pool, config)),
+      inner: Arc::new(Client::new(pool, split.config)),
     })
   }
 
@@ -109,6 +134,11 @@ impl<N: Net> ClientHandle<N> {
   ///
   /// Nothing is sent before the first poll. Dropping the future gives up on the request: if a
   /// connection had not yet started the exchange it returns to the pool, otherwise it closes.
+  ///
+  /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
+  /// [`BodySource`] runs the application's code, so it moves only while the caller polls
+  /// `send_request` or the response's body; over HTTP/1.1 that is true for a channel too because
+  /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself.
   ///
   /// If a failure returns the request inside [`SendError`], any default fields, `User-Agent`, or
   /// `Accept-Encoding` added before the first attempt remain on it so a subsequent call does not
