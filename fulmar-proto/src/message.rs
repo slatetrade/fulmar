@@ -418,11 +418,13 @@ pub enum Wait {
 
 /// An answer: a head, a body, and the connection that it came over.
 ///
-/// `Debug` prints what the parts print of themselves: no value and no body.
+/// `Debug` prints what the parts print of themselves: no value and no body. Of
+/// [`redirected_to`](Self::redirected_to) it prints only whether there is one.
 pub struct Response<B = Body> {
   head: ResponseHead,
   body: B,
   info: Option<Arc<ConnectInfo>>,
+  redirected_to: Option<Box<str>>,
 }
 
 impl Response {
@@ -432,6 +434,7 @@ impl Response {
       head: ResponseHead::new(status),
       body: Body::empty(),
       info: None,
+      redirected_to: None,
     }
   }
 
@@ -504,23 +507,42 @@ impl<B> Response<B> {
     self
   }
 
+  /// The URI that has answered, if redirects were followed to it. `None` if the request's own has.
+  /// [`into_parts`](Self::into_parts) loses it.
+  pub fn redirected_to(&self) -> Option<&str> {
+    self.redirected_to.as_deref()
+  }
+
+  /// Sets [`redirected_to`](Self::redirected_to). For drivers.
+  #[must_use]
+  pub fn with_redirected_to(mut self, uri: String) -> Self {
+    self.redirected_to = Some(uri.into_boxed_str());
+    self
+  }
+
   /// The same answer with another body, made of this one.
   pub fn map_body<C>(self, f: impl FnOnce(B) -> C) -> Response<C> {
     Response {
       head: self.head,
       body: f(self.body),
       info: self.info,
+      redirected_to: self.redirected_to,
     }
   }
 
-  /// The three parts.
+  /// The three parts. [`redirected_to`](Self::redirected_to) is none of them.
   pub fn into_parts(self) -> (ResponseHead, B, Option<Arc<ConnectInfo>>) {
     (self.head, self.body, self.info)
   }
 
   /// An answer made of the three parts.
   pub const fn from_parts(head: ResponseHead, body: B, info: Option<Arc<ConnectInfo>>) -> Self {
-    Self { head, body, info }
+    Self {
+      head,
+      body,
+      info,
+      redirected_to: None,
+    }
   }
 }
 
@@ -529,6 +551,7 @@ impl<B> fmt::Debug for Response<B> {
     f.debug_struct("Response")
       .field("head", &self.head)
       .field("info", &self.info)
+      .field("has_redirected_to", &self.redirected_to.is_some())
       .finish_non_exhaustive()
   }
 }
