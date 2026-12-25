@@ -291,7 +291,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           done_owing = true;
         }
         if done_owing {
-          self.owing.drop_front(1);
+          if self.owing.items().first() == Some(&key) {
+            self.owing.drop_front(1);
+          }
           self.try_retire(key);
         }
         return OwingStep::Progress;
@@ -439,7 +441,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if let Some(slot) = self.streams.get_mut(key) {
       slot.set_flag(FLAG_IN_OWING, false);
     }
-    self.owing.drop_front(1);
+    if self.owing.items().first() == Some(&key) {
+      self.owing.drop_front(1);
+    }
     self.try_retire(key);
     OwingStep::Progress
   }
@@ -489,14 +493,18 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         if let Some(slot) = self.streams.get_mut(key) {
           slot.set_flag(FLAG_IN_ENDED, false);
         }
-        self.ended.drop_front(1);
+        if self.ended.items().first() == Some(&key) {
+          self.ended.drop_front(1);
+        }
         continue;
       }
       let Some(id) = self.streams.id(key) else {
         if let Some(slot) = self.streams.get_mut(key) {
           slot.set_flag(FLAG_IN_ENDED, false);
         }
-        self.ended.drop_front(1);
+        if self.ended.items().first() == Some(&key) {
+          self.ended.drop_front(1);
+        }
         continue;
       };
 
@@ -506,7 +514,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             if matches!(self.drain_core_tx(), DrainResult::NoMemory) {
               return;
             }
@@ -516,7 +526,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
           }
           TrailerOutcome::Fatal => return,
         }
@@ -536,7 +548,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
               let _ = self.out.frame(start.header(), &mut slot.queue, 0);
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             any_data_frame = true;
             self.on_send_half_ended(now, key);
           }
@@ -553,7 +567,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             self.fail_stream_deferred(
               key,
               ErrorKind::BodySource,
@@ -567,7 +583,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
           }
         }
       }

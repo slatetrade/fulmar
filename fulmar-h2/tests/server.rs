@@ -8,8 +8,8 @@ use fulmar_h2::{
   engine::{BodyRule, Engine, Inbound, SendRefused, Server, Stage, StreamKey},
 };
 use fulmar_proto::{
-  BodyLength, Bytes, ErrorKind, Limits as ProtoLimits, Method, Phase, ResponseHead, RetryClass,
-  Scheme, StatusCode, Timeouts, Wait,
+  BodyLength, Bytes, ErrorKind, Fields, Limits as ProtoLimits, Method, Phase, ResponseHead,
+  RetryClass, Scheme, StatusCode, Timeouts, Wait,
 };
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, FRAME_HEADER_LEN, H2Error, Limits as CoreLimits, Setting,
@@ -3402,4 +3402,75 @@ fn priority_floods() {
   for k in keys {
     engine.release(t0, k);
   }
+}
+
+#[test]
+fn released_trailer_stream_does_not_drop_next_ended_stream() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let s1 = client.send_get("/tr", &[]);
+  let s2 = client.send_get("/empty", &[]);
+  let w = client.take_tx();
+  let mut keys = Vec::new();
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        keys.push(r.key());
+      }
+    })
+    .expect("recv");
+  assert_eq!(keys.len(), 2);
+  let (k1, k2) = (keys[0], keys[1]);
+
+  // Answer both without END_STREAM so `finish` queues both into `ended`.
+  assert_eq!(
+    engine.respond(
+      t0,
+      k1,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Unknown,
+      false,
+    ),
+    Ok(BodyRule::Send)
+  );
+  assert_eq!(
+    engine.respond(
+      t0,
+      k2,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Unknown,
+      false,
+    ),
+    Ok(BodyRule::Send)
+  );
+
+  // Queue the trailer-ending stream ahead of the 0-byte ended stream, releasing both before `fill`.
+  let mut trailers = Fields::new();
+  trailers.append("x-end", b"1").expect("trailer");
+  engine.finish(t0, k1, Some(trailers)).expect("finish k1");
+  engine.release(t0, k1);
+  engine.finish(t0, k2, None).expect("finish k2");
+  engine.release(t0, k2);
+
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  let st1 = client.streams.get(&s1).expect("s1");
+  assert!(st1.headers_complete);
+  assert!(st1.trailers_complete);
+  assert!(st1.end_stream);
+  assert_eq!(st1.trailers.len(), 1);
+  assert_eq!(st1.trailers[0].name, b"x-end");
+  assert_eq!(st1.trailers[0].value, b"1");
+
+  let st2 = client.streams.get(&s2).expect("s2");
+  assert!(st2.headers_complete);
+  assert!(
+    st2.end_stream,
+    "second ended stream must receive END_STREAM"
+  );
+  assert_eq!(engine.stats().open(), 0, "both streams must retire");
 }
