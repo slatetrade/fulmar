@@ -4,22 +4,56 @@
 use crate::decode;
 use crate::{
   options::ClientConfig,
-  prepare,
+  prepare::{self, PreparedRequest},
   redirect::{self, RedirectDecision},
   retry,
   wire::Wire,
 };
 use fulmar_net::{ClientPool, LazyTimer, Lease, Parking};
+#[cfg(feature = "decompress")]
+use fulmar_proto::Method;
 use fulmar_proto::{
-  Error, ErrorKind, Origin, Phase, Request, Response, RetryClass, SendError, StatusCode, Version,
+  Error, ErrorKind, Origin, Phase, Request, RequestOptions, Response, RetryClass, SendError,
+  StatusCode, Version,
   pool::{PoolStats, Shared, Want},
 };
 use std::{
   future::{Future, poll_fn},
-  pin::pin,
+  pin::{Pin, pin},
   task::Poll,
   time::Instant,
 };
+
+/// Compact classification of a request method for `ResponseCodingPlan`, which only distinguishes
+/// `HEAD` and `CONNECT` from all other methods.
+#[cfg(feature = "decompress")]
+#[derive(Clone, Copy)]
+enum PlanMethod {
+  Head,
+  Connect,
+  Other,
+}
+
+#[cfg(feature = "decompress")]
+impl PlanMethod {
+  fn from_method(method: &Method) -> Self {
+    if *method == Method::HEAD {
+      Self::Head
+    } else if *method == Method::CONNECT {
+      Self::Connect
+    } else {
+      Self::Other
+    }
+  }
+
+  const fn as_str(self) -> &'static str {
+    match self {
+      Self::Head => "HEAD",
+      Self::Connect => "CONNECT",
+      Self::Other => "GET",
+    }
+  }
+}
 
 /// Pooled HTTP client state held behind `Arc` inside [`ClientHandle`](crate::ClientHandle).
 pub(crate) struct Client<P: Wire> {
@@ -57,11 +91,8 @@ impl<P: Wire> Client<P> {
   /// and optionally decodes the final response.
   pub(crate) async fn send_request(&self, mut request: Request) -> Result<Response, SendError> {
     // Validate the request and append missing default fields, User-Agent, and Accept-Encoding
-    // once before the first hop so dropped secrets are never re-added on later hops.
-    let prepare::PreparedRequest {
-      mut origin,
-      asked_decompress,
-    } = match prepare::prepare_request(
+    // once before the first attempt so dropped secrets are never re-added on later hops.
+    let prepared = match prepare::prepare_request(
       &mut request,
       self.config.https_only,
       &self.config.default_fields,
@@ -72,139 +103,271 @@ impl<P: Wire> Client<P> {
       Err(err) => return Err(SendError::new(err, Some(Box::new(request)))),
     };
 
-    // Start the `total` deadline across the entire chain: waiting, dialling, retrying, redirects,
-    // exchanges, and the final response body.
-    let total_limit = request
+    // Start the `total` deadline across waiting, dialling, retrying, redirects, exchange, and body.
+    let total = request
       .options()
       .total_timeout()
-      .or(self.config.total_timeout);
-    let total = total_limit.and_then(|limit| LazyTimer::<P::Runtime>::now().checked_add(limit));
+      .or(self.config.total_timeout)
+      .and_then(|limit| LazyTimer::<P::Runtime>::now().checked_add(limit));
 
-    let mut followed: u32 = 0;
-    let mut last_uri: Option<String> = None;
+    if self.config.redirects > 0 {
+      return self.send_with_redirects(prepared, total, request).await;
+    }
 
-    loop {
-      let hop_method = request.head().method().clone();
-      let lane = request.options().lane();
+    #[cfg(feature = "decompress")]
+    let method_kind = PlanMethod::from_method(request.head().method());
+    let lane = request.options().lane();
 
-      // Snapshot the hop before sending when redirects are enabled; `redirects == 0` copies
-      // nothing and allocates nothing.
-      let mut redirect_backup = if self.config.redirects > 0 {
-        Some(Box::new(redirect::snapshot_async(&request, &origin)))
-      } else {
-        None
-      };
+    // Keep a copy for a single 417 retry when the request expects 100-continue with a known body
+    // and automatic retries are enabled.
+    let expect_backup = if request.options().expects_continue() && request.options().retries() {
+      request.try_clone().map(Box::new)
+    } else {
+      None
+    };
 
-      // Keep a copy for a single 417 retry when the request expects 100-continue with a known body
-      // and automatic retries are enabled.
-      let mut expect_backup = if request.options().expects_continue() && request.options().retries()
-      {
-        request.try_clone().map(Box::new)
-      } else {
-        None
-      };
+    // Check out a connection bounded by `total`.
+    let lease = match checkout_with_total(
+      &self.pool,
+      &prepared.origin,
+      Want::new().with_lane(lane),
+      total,
+    )
+    .await
+    {
+      Ok(lease) => lease,
+      Err(err) => return Err(SendError::new(err, Some(Box::new(request)))),
+    };
 
-      let mut want = Want::new().with_lane(lane);
-      let mut attempt: u32 = 0;
+    // Record the lease's version and reuse flag before handing ownership to the exchange.
+    let (version, reused) = lease_meta(&lease);
+    let outcome = P::exchange(lease, request, total).await;
 
-      let response = loop {
-        // Check out a connection bounded by `total`.
-        let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
-          Ok(lease) => lease,
-          Err(err) => {
-            let returned = (followed == 0).then(|| Box::new(request));
-            return Err(SendError::new(err, returned));
+    let (retry_req, retry_want) = match outcome {
+      Ok(response) => {
+        if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
+          drop(response);
+          (retry_req, Want::new().with_lane(lane))
+        } else {
+          #[cfg(feature = "decompress")]
+          let response = if prepared.asked_decompress {
+            decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+          } else {
+            response
+          };
+          #[cfg(not(feature = "decompress"))]
+          let _ = prepared.asked_decompress;
+          return Ok(response);
+        }
+      }
+      Err(send_err) => match decide_retry::<P>(send_err, version, reused, total) {
+        Ok(next) => next,
+        Err(send_err) => return Err(send_err),
+      },
+    };
+
+    self
+      .send_retry(
+        prepared,
+        #[cfg(feature = "decompress")]
+        method_kind,
+        total,
+        retry_want,
+        retry_req,
+      )
+      .await
+  }
+
+  /// Executes a request with automatic redirect following in a boxed future so redirect loop state
+  /// never inflates the common-path `send_request` future when `redirects == 0`.
+  #[inline(never)]
+  fn send_with_redirects<'a>(
+    &'a self,
+    prepared: PreparedRequest,
+    total: Option<Instant>,
+    mut request: Request,
+  ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
+    Box::pin(async move {
+      let PreparedRequest {
+        mut origin,
+        asked_decompress,
+      } = prepared;
+      let mut followed: u32 = 0;
+      let mut last_uri: Option<String> = None;
+
+      loop {
+        #[cfg(feature = "decompress")]
+        let method_kind = PlanMethod::from_method(request.head().method());
+        let lane = request.options().lane();
+
+        let mut redirect_backup = Box::new(redirect::snapshot_async(&request, &origin));
+
+        // Keep a copy for a single 417 retry when the request expects 100-continue with a known
+        // body and automatic retries are enabled.
+        let mut expect_backup =
+          if request.options().expects_continue() && request.options().retries() {
+            request.try_clone().map(Box::new)
+          } else {
+            None
+          };
+
+        let mut want = Want::new().with_lane(lane);
+        let mut attempt: u32 = 0;
+
+        let response = loop {
+          let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
+            Ok(lease) => lease,
+            Err(err) => {
+              let returned = (followed == 0).then(|| Box::new(request));
+              return Err(SendError::new(err, returned));
+            }
+          };
+
+          let (version, reused) = lease_meta(&lease);
+          match P::exchange(lease, request, total).await {
+            Ok(response) => {
+              if attempt == 0
+                && let Some(retry_req) =
+                  maybe_retry_417::<P>(&response, total, expect_backup.take())
+              {
+                drop(response);
+                request = *retry_req;
+                redirect_backup.options = request.options().clone();
+                want = Want::new().with_lane(lane);
+                attempt = 1;
+                continue;
+              }
+              break response;
+            }
+            Err(send_err) => {
+              let send_err = if attempt == 0 {
+                match decide_retry::<P>(send_err, version, reused, total) {
+                  Ok((retry_req, retry_want)) => {
+                    request = *retry_req;
+                    want = retry_want;
+                    attempt = 1;
+                    continue;
+                  }
+                  Err(send_err) => send_err,
+                }
+              } else {
+                send_err
+              };
+              let (err, returned) = send_err.into_parts();
+              let returned = if followed == 0 { returned } else { None };
+              return Err(SendError::new(err, returned));
+            }
           }
         };
 
-        // Record the lease's version and reuse flag before handing ownership to the exchange.
-        let (version, reused) = lease_meta(&lease);
-        let saved_options = request.options().clone();
-        match P::exchange(lease, request, total).await {
-          Ok(response) => {
-            // A 417 to a request that expected 100-continue repeats once without the expectation if
-            // a copy exists, retries are enabled, nothing was repeated yet, and time remains.
-            if response.status() == StatusCode::EXPECTATION_FAILED
-              && saved_options.expects_continue()
-              && saved_options.retries()
-              && attempt == 0
-              && total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline)
-              && let Some(copy) = expect_backup.take()
-            {
-              drop(response);
-              request = (*copy).with_expect_continue(false);
-              if let Some(saved) = redirect_backup.as_deref_mut() {
-                saved.options = request.options().clone();
-              }
-              want = Want::new().with_lane(lane);
-              attempt = 1;
+        let response =
+          match redirect::decide(*redirect_backup, response, followed, self.config.redirects) {
+            RedirectDecision::Return(response) => response,
+            RedirectDecision::Follow(next) => {
+              request = next.request;
+              origin = next.origin;
+              last_uri = Some(next.uri);
+              followed = followed.saturating_add(1);
               continue;
             }
-            break response;
-          }
-          Err(send_err) => {
-            // Consult the single retry decision function before repeating.
-            let (err, mut returned) = send_err.into_parts();
-            let time_left = total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline);
-            let options = returned.as_deref().map_or(&saved_options, Request::options);
-            let next_want = retry::again(
-              &err,
-              version,
-              reused,
-              options,
-              returned.is_some(),
-              attempt,
-              time_left,
-            );
-            if let Some(retry_want) = next_want
-              && let Some(mut retry_req) = returned.take()
-            {
-              if retry::is_stream_refusal(&err) {
-                retry_req.options_mut().set_after_refusal(true);
-              }
-              request = *retry_req;
-              want = retry_want;
-              attempt = 1;
-              continue;
-            }
-            let returned = if followed == 0 { returned } else { None };
-            return Err(SendError::new(err, returned));
-          }
-        }
-      };
+            RedirectDecision::Fail(err) => return Err(SendError::new(err, None)),
+          };
 
-      let response = if let Some(saved) = redirect_backup {
-        match redirect::decide(*saved, response, followed, self.config.redirects) {
-          RedirectDecision::Return(response) => response,
-          RedirectDecision::Follow(next) => {
-            request = next.request;
-            origin = next.origin;
-            last_uri = Some(next.uri);
-            followed = followed.saturating_add(1);
-            continue;
-          }
-          RedirectDecision::Fail(err) => return Err(SendError::new(err, None)),
-        }
-      } else {
-        response
-      };
+        #[cfg(feature = "decompress")]
+        let response = if asked_decompress {
+          decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+        } else {
+          response
+        };
+        #[cfg(not(feature = "decompress"))]
+        let _ = asked_decompress;
 
-      // Decode the response body when the client itself requested content codings in the first hop.
+        return Ok(match last_uri {
+          Some(uri) => response.with_redirected_to(uri),
+          None => response,
+        });
+      }
+    })
+  }
+
+  /// Executes the single allowed retry attempt in a boxed future so retry state never inflates
+  /// the common-path `send_request` future.
+  #[inline(never)]
+  fn send_retry<'a>(
+    &'a self,
+    prepared: PreparedRequest,
+    #[cfg(feature = "decompress")] method_kind: PlanMethod,
+    total: Option<Instant>,
+    want: Want,
+    request: Box<Request>,
+  ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
+    Box::pin(async move {
+      let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
+        Ok(lease) => lease,
+        Err(err) => return Err(SendError::new(err, Some(request))),
+      };
+      let response = P::exchange(lease, *request, total).await?;
       #[cfg(feature = "decompress")]
-      let response = if asked_decompress {
-        decode::maybe_decode(response, &hop_method, &self.config.limits)
+      let response = if prepared.asked_decompress {
+        decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
       } else {
         response
       };
       #[cfg(not(feature = "decompress"))]
-      let _ = (&hop_method, asked_decompress);
-
-      return Ok(match last_uri {
-        Some(uri) => response.with_redirected_to(uri),
-        None => response,
-      });
-    }
+      let _ = prepared.asked_decompress;
+      Ok(response)
+    })
   }
+}
+
+/// Returns the stripped retry request for a first-attempt `417 Expectation Failed` when a copy was
+/// saved (meaning the request expected `100-continue` with retries enabled) and time remains.
+fn maybe_retry_417<P: Wire>(
+  response: &Response,
+  total: Option<Instant>,
+  expect_backup: Option<Box<Request>>,
+) -> Option<Box<Request>> {
+  if response.status() == StatusCode::EXPECTATION_FAILED
+    && total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline)
+    && let Some(copy) = expect_backup
+  {
+    Some(Box::new((*copy).with_expect_continue(false)))
+  } else {
+    None
+  }
+}
+
+/// Consults the single retry decision function after the first attempt fails.
+fn decide_retry<P: Wire>(
+  send_err: SendError,
+  version: Version,
+  reused: bool,
+  total: Option<Instant>,
+) -> Result<(Box<Request>, Want), SendError> {
+  let (err, mut returned) = send_err.into_parts();
+  let time_left = total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline);
+  let default_options = RequestOptions::default();
+  let options = returned
+    .as_deref()
+    .map_or(&default_options, Request::options);
+  let next_want = retry::again(
+    &err,
+    version,
+    reused,
+    options,
+    returned.is_some(),
+    0,
+    time_left,
+  );
+  if let Some(retry_want) = next_want
+    && let Some(mut retry_req) = returned.take()
+  {
+    if retry::is_stream_refusal(&err) {
+      retry_req.options_mut().set_after_refusal(true);
+    }
+    return Ok((retry_req, retry_want));
+  }
+  Err(SendError::new(err, returned))
 }
 
 /// Extracts `(version, reused)` from `lease` before moving it into [`Wire::exchange`].
@@ -225,28 +388,29 @@ async fn checkout_with_total<P: Wire>(
   want: Want,
   total: Option<Instant>,
 ) -> Result<Lease<P>, Error> {
-  let Some(deadline) = total else {
-    return pool.checkout(origin, want).await;
-  };
   let mut checkout = pin!(pool.checkout(origin, want));
   let mut timer = LazyTimer::<P::Runtime>::new();
   poll_fn(|cx| {
-    let now = LazyTimer::<P::Runtime>::now();
-    if now >= deadline {
-      return Poll::Ready(Err(Error::new(
-        ErrorKind::Timeout(Phase::Total),
-        RetryClass::Unprocessed,
-      )));
+    if let Some(deadline) = total {
+      let now = LazyTimer::<P::Runtime>::now();
+      if now >= deadline {
+        return Poll::Ready(Err(Error::new(
+          ErrorKind::Timeout(Phase::Total),
+          RetryClass::Unprocessed,
+        )));
+      }
     }
     if let Poll::Ready(res) = checkout.as_mut().poll(cx) {
       return Poll::Ready(res);
     }
-    let now = LazyTimer::<P::Runtime>::now();
-    if timer.poll(cx, now, Some(deadline)).is_ready() {
-      return Poll::Ready(Err(Error::new(
-        ErrorKind::Timeout(Phase::Total),
-        RetryClass::Unprocessed,
-      )));
+    if let Some(deadline) = total {
+      let now = LazyTimer::<P::Runtime>::now();
+      if timer.poll(cx, now, Some(deadline)).is_ready() {
+        return Poll::Ready(Err(Error::new(
+          ErrorKind::Timeout(Phase::Total),
+          RetryClass::Unprocessed,
+        )));
+      }
     }
     Poll::Pending
   })

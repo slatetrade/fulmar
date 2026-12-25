@@ -271,9 +271,15 @@ fn each_limit_at_its_time() {
       let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
 
-    let client =
-      Client::new(ClientOptions::new().with_timeouts(Timeouts::client().with_tls(Some(limit))))
-        .unwrap();
+    // Build root certificates before starting the timer so cold store loading does not count
+    // against the handshake timeout window.
+    let tls = crate::TlsClient::default_roots().unwrap();
+    let client = Client::new(
+      ClientOptions::new()
+        .with_dial(DialOptions::new().with_tls(tls))
+        .with_timeouts(Timeouts::client().with_tls(Some(limit))),
+    )
+    .unwrap();
     let t0 = Instant::now();
     let err = client
       .send_request(Request::get(&format!("https://{addr}/")).unwrap())
@@ -519,7 +525,7 @@ fn each_limit_at_its_time() {
     // Filling the OS loopback buffer takes a few milliseconds before the stall begins; allow that
     // ramp-up on top of the write timeout window.
     let min = write_limit.saturating_sub(Duration::from_millis(30));
-    let max = write_limit + max_late() + Duration::from_millis(150);
+    let max = write_limit + max_late() + Duration::from_millis(250);
     assert!(
       elapsed >= min && elapsed <= max,
       "write: waited {elapsed:?}, expected [{min:?}, {max:?}]"

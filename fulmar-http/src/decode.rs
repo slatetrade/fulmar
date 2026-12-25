@@ -4,7 +4,7 @@
 //! client can drive it directly; [`DecodeSource`] is a thin async [`BodySource`] over it.
 
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits, Method,
+  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits,
   Response, ResponseHead, RetryClass,
 };
 use http_semantics::coding::{
@@ -34,12 +34,12 @@ pub(crate) fn decompress_limits(limits: &Limits) -> DecompressLimits {
 /// Plans response decompression and strips `content-encoding` and `content-length` when decoding.
 fn plan_decode(
   head: &mut ResponseHead,
-  method: &Method,
+  method: &str,
   limits: &Limits,
 ) -> Option<(Coding, DecompressLimits)> {
   let limits = decompress_limits(limits);
   let plan = ResponseCodingPlan::plan(
-    method.as_str(),
+    method,
     head.status().code(),
     head.fields().get_all("content-encoding"),
     PartialContentPolicy::PreserveEncoded,
@@ -63,7 +63,8 @@ fn plan_decode(
 /// [`ResponseAction::Decode`], stripping `content-encoding` and `content-length`.
 ///
 /// Any other action or planning error returns `response` untouched with its original fields.
-pub(crate) fn maybe_decode(mut response: Response, method: &Method, limits: &Limits) -> Response {
+#[inline(never)]
+pub(crate) fn maybe_decode(mut response: Response, method: &str, limits: &Limits) -> Response {
   let Some((coding, limits)) = plan_decode(response.head_mut(), method, limits) else {
     return response;
   };
@@ -75,7 +76,7 @@ pub(crate) fn maybe_decode(mut response: Response, method: &Method, limits: &Lim
 #[cfg(feature = "blocking")]
 pub(crate) fn maybe_decode_blocking(
   mut response: Response<fulmar_h1::blocking::BodyReader>,
-  method: &Method,
+  method: &str,
   limits: &Limits,
 ) -> Response<fulmar_h1::blocking::BodyReader> {
   let Some((coding, limits)) = plan_decode(response.head_mut(), method, limits) else {

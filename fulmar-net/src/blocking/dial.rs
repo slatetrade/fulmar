@@ -291,12 +291,25 @@ impl Dialer {
 
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     if let Some(handshake) = handshake {
+      let now = Instant::now();
+      if until.is_some_and(|total| now >= total) {
+        return Err(Error::new(
+          ErrorKind::Timeout(Phase::Total),
+          RetryClass::Unprocessed,
+        ));
+      }
+      // Start the TLS step clock before `handshake.start()` so client keygen and ClientHello
+      // construction count toward `tls_timeout`, matching the async dialer.
+      let step_deadline = self
+        .inner
+        .tls_timeout
+        .and_then(|limit| now.checked_add(limit));
       let (io, hello) = handshake.start()?;
       return stream.secure(
         io,
         hello,
         self.inner.peer_certificates,
-        self.inner.tls_timeout,
+        step_deadline,
         until,
       );
     }

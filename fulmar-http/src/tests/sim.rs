@@ -198,6 +198,66 @@ enum FaultKind {
   Stall,
 }
 
+/// Fault armed on an `End` after a warm-up exchange completes, used for `k == 0` on reused
+/// connections so the fault never fires before the warm-up exchange finishes.
+const ARM_PASS: u8 = 0;
+const ARM_WRITE_CLOSE: u8 = 1;
+const ARM_WRITE_RESET: u8 = 2;
+const ARM_WRITE_STALL: u8 = 3;
+const ARM_READ_RESET: u8 = 4;
+
+struct ArmedEnd {
+  inner: End,
+  mode: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl futures_util::AsyncRead for ArmedEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.mode.load(Ordering::SeqCst) {
+      ARM_WRITE_RESET | ARM_READ_RESET => Poll::Ready(Err(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+      ))),
+      _ => Pin::new(&mut self.inner).poll_read(cx, buf),
+    }
+  }
+}
+
+impl futures_util::AsyncWrite for ArmedEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.mode.load(Ordering::SeqCst) {
+      ARM_WRITE_CLOSE => Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))),
+      ARM_WRITE_RESET => Poll::Ready(Err(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+      ))),
+      ARM_WRITE_STALL => Poll::Pending,
+      _ => Pin::new(&mut self.inner).poll_write(cx, buf),
+    }
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    match self.mode.load(Ordering::SeqCst) {
+      ARM_WRITE_CLOSE => Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))),
+      ARM_WRITE_RESET => Poll::Ready(Err(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+      ))),
+      ARM_WRITE_STALL => Poll::Pending,
+      _ => Pin::new(&mut self.inner).poll_flush(cx),
+    }
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_order_goes_out_once() {
   let opts = plain_options().with_timeouts(
@@ -227,11 +287,18 @@ async fn an_order_goes_out_once() {
 
       for fault in [FaultKind::Close, FaultKind::Reset, FaultKind::Stall] {
         for k in 0..=max_k {
-          let at = (prefix_len + k) as u64;
-          let plan = match fault {
-            FaultKind::Close => Plan::new().with_close(side, at),
-            FaultKind::Reset => Plan::new().with_reset(side, at),
-            FaultKind::Stall => Plan::new().with_stall(side, at, Duration::from_secs(60)),
+          // On a reused connection, `k == 0` must fire right AFTER the warm-up exchange
+          // completes rather than cutting off the warm-up exchange itself.
+          let arm_after_warmup = reused && k == 0;
+          let plan = if arm_after_warmup {
+            Plan::new()
+          } else {
+            let at = (prefix_len + k) as u64;
+            match fault {
+              FaultKind::Close => Plan::new().with_close(side, at),
+              FaultKind::Reset => Plan::new().with_reset(side, at),
+              FaultKind::Stall => Plan::new().with_stall(side, at, Duration::from_secs(60)),
+            }
           };
 
           let (c1, s1) = http_sim::link(1, plan);
@@ -240,7 +307,15 @@ async fn an_order_goes_out_once() {
           if reused {
             script1 = script1.answer(warmup_ans.clone());
           }
-          script1 = script1.answer(order_ans.clone());
+          if arm_after_warmup && side == Side::Right {
+            match fault {
+              FaultKind::Close => script1 = script1.then_close(),
+              FaultKind::Stall => {}
+              FaultKind::Reset => script1 = script1.answer(order_ans.clone()),
+            }
+          } else {
+            script1 = script1.answer(order_ans.clone());
+          }
           let srv1 = tokio::spawn(script1.run());
 
           // Second connection in case the client attempts a retry.
@@ -249,7 +324,26 @@ async fn an_order_goes_out_once() {
           let srv2 = tokio::spawn(Script::new(s2).answer(order_ans.clone()).run());
 
           let wire = SimWire::new(true);
-          wire.push_h1(c1, h1_opts(&opts));
+          let arm_mode = Arc::new(std::sync::atomic::AtomicU8::new(ARM_PASS));
+          if arm_after_warmup {
+            let mode_cl = Arc::clone(&arm_mode);
+            let h1 = h1_opts(&opts);
+            let mut slot = Some(c1);
+            wire.push(Box::new(move |_origin, _at_most| {
+              let end = slot.take().expect("factory used once");
+              let armed = ArmedEnd {
+                inner: end,
+                mode: Arc::clone(&mode_cl),
+              };
+              let opts = h1.clone();
+              Box::pin(async move {
+                let stream = NetStream::<TokioTcp>::boxed(armed, ConnectInfo::new(None));
+                Ok(Established::Exclusive(H1Connection::new(stream, &opts)))
+              })
+            }));
+          } else {
+            wire.push_h1(c1, h1_opts(&opts));
+          }
           wire.push_h1(c2, h1_opts(&opts));
           let (client, _dials) = make_sim_client(wire, opts.clone());
 
@@ -259,6 +353,16 @@ async fn an_order_goes_out_once() {
               .await
               .unwrap();
             assert_eq!(warm.into_body().collect(64).await.unwrap(), b"w");
+            if arm_after_warmup {
+              let next_mode = match (side, fault) {
+                (Side::Left, FaultKind::Close) => ARM_WRITE_CLOSE,
+                (Side::Left, FaultKind::Reset) => ARM_WRITE_RESET,
+                (Side::Left, FaultKind::Stall) => ARM_WRITE_STALL,
+                (Side::Right, FaultKind::Reset) => ARM_READ_RESET,
+                (Side::Right, FaultKind::Close | FaultKind::Stall) => ARM_PASS,
+              };
+              arm_mode.store(next_mode, Ordering::SeqCst);
+            }
           }
 
           let post = Request::post("http://h/o").unwrap().with_body("order=1");
@@ -604,8 +708,41 @@ async fn a_stale_connection_costs_nothing() {
   let opts = plain_options();
   let warm_req = b"GET /warm HTTP/1.1\r\nhost: h\r\n\r\n";
 
-  for close_offset in [0usize, 1, 5, warm_req.len()] {
-    // Connection 1 answers the warm-up GET, then closes right as request 2 is being written.
+  // Cases 1 & 2: server closes right behind the warm-up answer (immediately, and with a 5 ms
+  // delay so the FIN arrives while the client is already writing request 2).
+  for delayed in [false, true] {
+    let plan = if delayed {
+      Plan::new().with_delays(Duration::from_millis(5)..Duration::from_millis(6))
+    } else {
+      Plan::new()
+    };
+    let (c1, s1) = http_sim::link(19, plan);
+    let _srv1 = tokio::spawn(Script::new(s1).answer(ok_response("1")).then_close().run());
+
+    let (c2, s2) = http_sim::link(21, Plan::new());
+    let _srv2 = tokio::spawn(Script::new(s2).answer(ok_response("2")).run());
+
+    let wire = SimWire::new(true);
+    wire.push_h1(c1, h1_opts(&opts));
+    wire.push_h1(c2, h1_opts(&opts));
+    let (client, dials) = make_sim_client(wire, opts.clone());
+
+    let r1 = client
+      .send_request(Request::get("http://h/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r1.into_body().collect(64).await.unwrap(), b"1");
+
+    let r2 = client
+      .send_request(Request::get("http://h/second").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r2.into_body().collect(64).await.unwrap(), b"2");
+    assert_eq!(dials.load(Ordering::SeqCst), 2);
+  }
+
+  // Cases 3–5: server closes after the client has written 1, 5, or all bytes of request 2.
+  for close_offset in [1usize, 5, warm_req.len()] {
     let close_at = (warm_req.len() + close_offset) as u64;
     let (c1, s1) = http_sim::link(20, Plan::new().with_close(Side::Left, close_at));
     let _srv1 = tokio::spawn(Script::new(s1).answer(ok_response("1")).run());

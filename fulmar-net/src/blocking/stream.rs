@@ -526,14 +526,14 @@ impl NetStream {
     }
   }
 
-  /// Runs a TLS handshake over this stream bounded by `step_timeout` and `until`.
+  /// Runs a TLS handshake over this stream bounded by `step_deadline` and `until`.
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   pub(crate) fn secure(
     mut self,
     io: RecordIo,
     flight: Vec<u8>,
     keeps_certificates: bool,
-    step_timeout: Option<Duration>,
+    step_deadline: Option<Instant>,
     until: Option<Instant>,
   ) -> Result<Self, Error> {
     let refused = |kind| Err(Error::new(kind, RetryClass::Unprocessed));
@@ -552,15 +552,10 @@ impl NetStream {
       return refused(ErrorKind::Internal);
     }
 
-    let now = Instant::now();
-    if until.is_some_and(|total| now >= total) {
-      return Err(Error::new(
-        ErrorKind::Timeout(Phase::Total),
-        RetryClass::Unprocessed,
-      ));
-    }
-    let step_deadline = step_timeout.and_then(|limit| now.checked_add(limit));
     let deadline = earlier_deadline(step_deadline, until);
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+      return Err(timeout_error(Phase::Tls, step_deadline, until));
+    }
 
     self.window.settle();
     let mut layer = Box::new(Layer::new(io, flight, self.progress, false));
@@ -874,7 +869,7 @@ fn tls_open(
   let mut reads = 0usize;
   loop {
     let next = layer.open(room);
-    if !layer.unsent().is_empty() || matches!(next, Ok(LayerNext::Read(_)) | Err(_)) {
+    if !layer.unsent().is_empty() {
       let _ = tls_flush(layer, tcp, write_timeout, until);
     }
     let len = match next? {

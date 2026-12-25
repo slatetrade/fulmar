@@ -42,6 +42,8 @@ fn three_allocations() {
       sock.write_all(&response_bytes).unwrap();
       sock.flush().unwrap();
     }
+    // Keep the connection open until the client drops it after measurement.
+    while matches!(sock.read(&mut tmp), Ok(n) if n > 0) {}
   });
 
   #[cfg(feature = "decompress")]
