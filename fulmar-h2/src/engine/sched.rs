@@ -141,7 +141,8 @@ impl<A: Allocator> Scheduler<A> {
       let new_open = self.open_count.checked_add(1).ok_or(NoMemory)?;
       self.sequence.reserve(new_open)?;
       if need_len > self.nodes.len() {
-        memory::reserve(&mut self.nodes, need_len.saturating_sub(self.nodes.len()))?;
+        let more = need_len.saturating_sub(self.nodes.len());
+        memory::reserve(&mut self.nodes, more)?;
         self.nodes.resize(need_len, EMPTY_NODE);
       }
     }

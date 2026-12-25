@@ -55,11 +55,17 @@ proptest! {
       let true_min = list.iter().filter_map(Clock::end).min();
       if let Some(earliest) = true_min {
         let got = tracker.deadline();
-        prop_assert!(got.is_some(), "running clock with end {earliest:?} had no deadline");
+        prop_assert!(
+          got.is_some(),
+          "running clock with end {:?} had no deadline",
+          earliest
+        );
         let got = got.unwrap();
         prop_assert!(
           got <= earliest,
-          "deadline {got:?} was later than earliest running clock {earliest:?}"
+          "deadline {:?} was later than earliest running clock {:?}",
+          got,
+          earliest
         );
         prop_assert!(tracker.is_due(earliest));
       }

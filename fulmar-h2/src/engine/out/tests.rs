@@ -24,11 +24,12 @@ fn read_all_slices<B: AsRef<[u8]>>(out: &Outbound<B>) -> (Vec<usize>, Vec<u8>) {
   (lengths, bytes)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct DropLog {
   drops: Vec<usize>,
 }
 
+#[derive(Debug)]
 struct TrackedChunk {
   id: usize,
   bytes: Vec<u8>,
@@ -71,6 +72,7 @@ impl Drop for TrackedChunk {
 }
 
 /// Chunk whose `as_ref()` shrinks after `push`, to prove nothing panics on a buggy `B`.
+#[derive(Debug)]
 struct ShrinkingChunk {
   bytes: Vec<u8>,
   calls: Cell<usize>,
@@ -404,7 +406,7 @@ proptest! {
         let _ = s.len();
       }
       for &count in &log.borrow().drops {
-        prop_assert!(count <= 1, "chunk dropped more than once: {count}");
+        prop_assert!(count <= 1, "chunk dropped more than once: {}", count);
       }
     }
 
@@ -413,7 +415,7 @@ proptest! {
     }
     out.drop_batch();
     for (id, &count) in log.borrow().drops.iter().enumerate() {
-      prop_assert_eq!(count, 1, "chunk {id} drop count was {count}");
+      prop_assert_eq!(count, 1, "chunk {} drop count was {}", id, count);
     }
 
     // A misbehaving `AsRef` whose length shrinks after `push` must never panic.
@@ -460,7 +462,8 @@ fn chunks_need_not_be_clone() {
         _not_send: PhantomData,
       },
     )
-    .unwrap();
+    .ok()
+    .expect("push succeeds");
   out.make_room(9, &q, 2_500).unwrap();
   out.frame(&[0x01; 9], &mut q, 2_500).unwrap();
 

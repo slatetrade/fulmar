@@ -326,7 +326,7 @@ impl RefScheduler {
   }
 
   fn classes(&self) -> Vec<usize> {
-    (0..16)
+    (0usize..16)
       .filter(|&c| {
         if c.is_multiple_of(2) {
           !self.first[c / 2].is_empty()
@@ -590,7 +590,8 @@ proptest! {
                 *wait += u64::from(octets);
                 prop_assert!(
                   *wait < 4_400_000,
-                  "class {c} starved after waiting {} octets",
+                  "class {} starved after waiting {} octets",
+                  c,
                   *wait
                 );
               }
@@ -694,7 +695,8 @@ fn check_chain(
     prop_assert_eq!(node.prev, prev);
     prop_assert!(
       seen.insert(cur),
-      "stream {cur} appeared in more than one list"
+      "stream {} appeared in more than one list",
+      cur
     );
     prev = cur;
     cur = node.next;
@@ -742,7 +744,8 @@ fn verify_scheduler_invariants(
     prop_assert_eq!(node.next, NONE);
     prop_assert!(
       seen.insert(at),
-      "stream {at} appeared in more than one list"
+      "stream {} appeared in more than one list",
+      at
     );
     walked_seq_counts[usize::from(u)] += 1;
     expected_mask |= 1u16 << (usize::from(u) * 2 + 1);
