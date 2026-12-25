@@ -2088,7 +2088,7 @@ async fn what_goes_out_is_what_was_given() {
 #[tokio::test(start_paused = true)]
 async fn what_came_in_is_what_is_seen() {
   // Rows 1 through 6: valid requests without TLS.
-  let rows: [(&str, &str, Option<&str>, &str, &str, Version); 6] = [
+  let rows = [
     (
       "origin form",
       "GET /a%2Fb//c?x=1&x=2 HTTP/1.1",
