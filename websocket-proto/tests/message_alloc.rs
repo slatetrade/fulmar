@@ -549,17 +549,18 @@ fn exercise_oom_sweep(wire_template: &[u8], expected: &Message, min_failures: us
           }
         }
       }
+      let got = got.expect("next message after OutOfMemory must assemble whole");
       assert_eq!(
-        got.as_ref(),
-        Some(&Message::text("recovered-whole-message-after-oom")),
-        "next message after OutOfMemory must assemble whole (n={n})"
+        got,
+        Message::text("recovered-whole-message-after-oom"),
+        "next message after OutOfMemory must match expected (n={n})"
       );
       drop(got);
       assert_eq!(alloc.live_blocks(), 0);
     } else {
+      let assembled = assembled.expect("assembly must deliver message once past fault count");
       assert_eq!(
-        assembled.as_ref(),
-        Some(expected),
+        assembled, *expected,
         "once n={n} exceeds call count, assembly must yield expected message"
       );
       drop(assembled);
