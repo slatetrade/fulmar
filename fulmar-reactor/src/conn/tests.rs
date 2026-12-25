@@ -1324,7 +1324,7 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
     let (client, _server) = futures_util::join!(crate::connect::<SpyNet>(&url, options), server);
     let (_client, _response) = client.unwrap();
     let observed = OBSERVED_NODELAY.lock().unwrap().clone();
-    assert_eq!(observed, vec![expected], "TCP_NODELAY on the dialed socket");
+    assert_eq!(observed, [expected], "TCP_NODELAY on the dialed socket");
   }
 }
 

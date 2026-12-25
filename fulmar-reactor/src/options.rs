@@ -268,13 +268,16 @@ impl AcceptOptions {
       #[cfg(feature = "deflate")]
       request.extensions(),
     );
-    #[allow(unused_mut)]
-    let mut accept = h1::Accept::new().with_subprotocol(decided.subprotocol);
     #[cfg(feature = "deflate")]
     {
-      accept = accept.with_deflate(decided.deflate);
+      h1::Accept::new()
+        .with_subprotocol(decided.subprotocol)
+        .with_deflate(decided.deflate)
     }
-    accept
+    #[cfg(not(feature = "deflate"))]
+    {
+      h1::Accept::new().with_subprotocol(decided.subprotocol)
+    }
   }
 
   /// What this server answers to an extended-CONNECT offer: the subprotocol,
@@ -285,13 +288,16 @@ impl AcceptOptions {
       #[cfg(feature = "deflate")]
       request.extensions().map(str::as_bytes),
     );
-    #[allow(unused_mut)]
-    let mut accept = ConnectAccept::new().with_subprotocol(decided.subprotocol);
     #[cfg(feature = "deflate")]
     {
-      accept = accept.with_deflate(decided.deflate);
+      ConnectAccept::new()
+        .with_subprotocol(decided.subprotocol)
+        .with_deflate(decided.deflate)
     }
-    accept
+    #[cfg(not(feature = "deflate"))]
+    {
+      ConnectAccept::new().with_subprotocol(decided.subprotocol)
+    }
   }
 
   /// Extra response headers appended to the upgrade answer, in order.

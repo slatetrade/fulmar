@@ -475,5 +475,5 @@ async fn the_host_goes_out_as_given() {
   .await
   .expect("host-case check timed out");
 
-  assert_eq!(*seen.lock().unwrap(), vec![("localhost".to_owned(), port)]);
+  assert_eq!(*seen.lock().unwrap(), [("localhost".to_owned(), port)]);
 }

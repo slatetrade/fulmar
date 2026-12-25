@@ -166,12 +166,9 @@ fn the_getters() {
     .with_extra_header("X-Two", "2")
     .with_extra_header("X-One", "3");
   let subs: Vec<&str> = client.subprotocols().collect();
-  assert_eq!(subs, vec!["first", "second", "third"]);
+  assert_eq!(subs, ["first", "second", "third"]);
   let headers: Vec<(&str, &str)> = client.extra_headers().collect();
-  assert_eq!(
-    headers,
-    vec![("X-One", "1"), ("X-Two", "2"), ("X-One", "3")]
-  );
+  assert_eq!(headers, [("X-One", "1"), ("X-Two", "2"), ("X-One", "3")]);
 
   #[cfg(feature = "deflate")]
   {
@@ -192,7 +189,7 @@ fn the_getters() {
   let accept_headers: Vec<(&str, &str)> = accept.extra_headers().collect();
   assert_eq!(
     accept_headers,
-    vec![
+    [
       ("X-Server", "fulmar"),
       ("Set-Cookie", "a=1"),
       ("Set-Cookie", "b=2"),

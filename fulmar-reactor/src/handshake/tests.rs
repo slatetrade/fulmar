@@ -1008,7 +1008,8 @@ fn answers_are_the_same() {
   runner
     .run(&strategy, |(client_subs, server_subs, deflate_cfg)| {
       #[allow(unused_mut)]
-      let mut accept_opts = AcceptOptions::new().with_supported_subprotocols(server_subs.clone());
+      let mut accept_opts =
+        AcceptOptions::new().with_supported_subprotocols(server_subs.iter().copied());
       #[allow(unused_mut)]
       let mut h1_client_opts =
         ProtoClientOptions::new("example.com", "/ws").with_subprotocols(&client_subs);
@@ -1051,7 +1052,7 @@ fn answers_are_the_same() {
         }
       };
       #[cfg(not(feature = "deflate"))]
-      let () = deflate_cfg;
+      let _ = deflate_cfg;
 
       // Reference rule: first client offer that the server supports.
       let expected_sub = client_subs
@@ -1090,7 +1091,7 @@ fn answers_are_the_same() {
         let (mut c_pipe, s_pipe) = duplex();
         c_pipe.write_all(&req_buf[..req_len]).await.unwrap();
         c_pipe.flush().await.unwrap();
-        let (ws, _summary) = crate::accept::<TokioRuntime, _>(s_pipe, accept_opts.clone())
+        let (ws, _summary) = crate::accept::<TokioRuntime, _>(s_pipe, accept_opts)
           .await
           .unwrap();
         drop(ws);

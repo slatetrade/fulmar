@@ -442,6 +442,9 @@ async fn sessions_are_shared() {
       .with_tls(TlsClient::from_config(Arc::new(client_config))),
   );
 
+  let first_opts = opts.clone();
+  let second_opts = opts;
+
   let server = async {
     for _ in 0..2 {
       let (tcp, _) = listener.accept().await.unwrap();
@@ -456,7 +459,7 @@ async fn sessions_are_shared() {
 
   let client = async {
     // First connection establishes a full TLS session and receives session tickets.
-    let (mut ws1, _) = connect::<N>(&url, opts.clone()).await.unwrap();
+    let (mut ws1, _) = connect::<N>(&url, first_opts).await.unwrap();
     let tls1 = ws1.get_ref().info().tls().expect("first connection is TLS");
     assert!(
       !tls1.is_resumed(),
@@ -469,8 +472,8 @@ async fn sessions_are_shared() {
     );
     assert!(ws1.close(CloseCode::Normal, "1").await.unwrap().clean());
 
-    // Second connection clones the same `ClientOptions` and resumes the session.
-    let (mut ws2, _) = connect::<N>(&url, opts.clone()).await.unwrap();
+    // Second connection uses another clone of the same `ClientOptions` and resumes.
+    let (mut ws2, _) = connect::<N>(&url, second_opts).await.unwrap();
     let tls2 = ws2
       .get_ref()
       .info()
