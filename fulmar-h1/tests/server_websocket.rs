@@ -16,7 +16,10 @@ use std::{
   future::{Future, poll_fn},
   io::{self, IoSlice},
   pin::{Pin, pin},
-  sync::{Arc, Mutex},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
   task::{Context, Poll},
 };
 use websocket_proto::{
@@ -231,11 +234,10 @@ fn both_paths_answer_the_same() {
     ..proptest::test_runner::Config::default()
   });
 
-  let mut case_seed = 40_000u64;
+  let case_seed = AtomicU64::new(40_000);
   runner
     .run(&arb_offer_case(), |case| {
-      case_seed += 3;
-      let seed = case_seed;
+      let seed = case_seed.fetch_add(3, Ordering::Relaxed) + 3;
       rt.block_on(async move {
         let mut client_opts = ClientOptions::new().with_subprotocols(case.client_subs.clone());
         if let Some(offer) = case.client_deflate {
