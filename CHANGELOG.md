@@ -35,6 +35,13 @@
 
 - A request whose `Transfer-Encoding` names no `chunked` at all, such as `gzip` or `gzip, deflate`, suggested a 501. RFC 9112 §6.3 item 4 requires a 400 and a closed connection, so it is now `H1Error::Framing`. `gzip, chunked` is still `H1Error::UnsupportedCoding` (501), and a response is framed as before.
 
+## Rust 1.100 for every crate
+
+### Changed
+
+- **The crates need Rust 1.100,** and no longer 1.95. From that version on the allocators of the standard
+  library are stable, so a crate that keeps something can take the memory for it from its caller.
+
 ## `fulmar-tls` — the TLS record layer on rustls 0.24, client side
 
 A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/O, no `unsafe` and no panic path of its own.
