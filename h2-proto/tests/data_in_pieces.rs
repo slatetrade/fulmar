@@ -1,6 +1,6 @@
 //! `DATA` is lent as it arrives: no octet of a body is copied, wherever the
 //! reads of the transport cut its frames.
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#![cfg(any(feature = "alloc", feature = "std"))]
 
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, Client, Connection, Event, InboundItem, Limits, Role, Server,
@@ -20,9 +20,7 @@ fn drain<Ro: Role>(conn: &mut Connection<Ro>) -> Vec<u8> {
   let mut out = Vec::new();
   while let Some(tx) = conn.poll_transmit() {
     let len = tx.len();
-    for segment in tx.segments() {
-      out.extend_from_slice(segment);
-    }
+    out.extend_from_slice(tx.bytes());
     conn.consume_transmit(len).expect("consume_transmit");
   }
   out

@@ -20,7 +20,8 @@
 //!   each piece, and the sender gets the credit back.
 //!
 //! In the last three both ends are in the region, and what the connections hand
-//! over is what they made. The one exception is the body of a transfer, so that
+//! over is what they made. Bodies go out through `start_data`: the sender's
+//! connection makes the header of each frame and never sees the payload. The one exception is the body of a transfer, so that
 //! the row does not count a copy of its own: the sender's octets are looked at
 //! and dropped, and the receiver reads the same octets from a buffer that was
 //! filled outside the region. The run outside the region compares the two.
@@ -30,7 +31,6 @@ use std::hint::black_box;
 use h2_proto::{
   Client, Connection, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN, InboundItem, Limits, Role, Server,
   StreamId,
-  backend::{DataBuf, copy_from_slice},
   frame::{
     self, encode_data, encode_headers, encode_ping, encode_priority_update, encode_settings,
     encode_window_update,
@@ -260,11 +260,8 @@ fn carry<A: Role, B: Role>(
 ) -> usize {
   let mut read = 0usize;
   while let Some(tx) = from.poll_transmit() {
-    let mut len = 0usize;
-    for segment in tx.segments() {
-      wire[len..len + segment.len()].copy_from_slice(segment);
-      len += segment.len();
-    }
+    let len = tx.len();
+    wire[..len].copy_from_slice(tx.bytes());
     from.consume_transmit(len).expect("consume_transmit");
     read += feed(to, &wire[..len]);
   }
@@ -291,14 +288,14 @@ fn feed<Ro: Role>(to: &mut Connection<Ro>, mut input: &[u8]) -> usize {
 
 pub(super) fn exchange(n: usize, region: &mut Region<'_>) {
   let mut pair = Pair::new();
-  let body = copy_from_slice(&[b'b'; SMALL_BODY]);
+  let body = [b'b'; SMALL_BODY];
   assert_eq!(exchanges(&mut pair, &body, n), n * SMALL_BODY);
   region(&mut || {
     black_box(exchanges(&mut pair, &body, black_box(n)));
   });
 }
 
-fn exchanges(pair: &mut Pair, body: &DataBuf, n: usize) -> usize {
+fn exchanges(pair: &mut Pair, body: &[u8; SMALL_BODY], n: usize) -> usize {
   let mut read = 0usize;
   for _ in 0..n {
     let sid = pair.client.send_request(&GET, true).expect("request");
@@ -308,12 +305,13 @@ fn exchanges(pair: &mut Pair, body: &DataBuf, n: usize) -> usize {
       .server
       .send_response(sid, &head, false)
       .expect("response");
-    let sent = pair
-      .server
-      .send_data_buf(sid, body.clone(), .., true)
-      .expect("DATA");
-    assert_eq!(sent, SMALL_BODY);
-    let got = pair.feed_client();
+    pair.feed_client();
+    let start = pair.server.start_data(sid, SMALL_BODY, true).expect("DATA");
+    assert_eq!(start.len(), SMALL_BODY);
+    let frame = &mut pair.wire[..FRAME_HEADER_LEN + SMALL_BODY];
+    frame[..FRAME_HEADER_LEN].copy_from_slice(start.header());
+    frame[FRAME_HEADER_LEN..].copy_from_slice(body);
+    let got = feed(&mut pair.client, frame);
     pair
       .client
       .release_data(sid, got as u32)
@@ -327,7 +325,7 @@ fn exchanges(pair: &mut Pair, body: &DataBuf, n: usize) -> usize {
 /// One body, as its sender holds it and as its frames look on the wire.
 struct Body {
   frames: usize,
-  data: DataBuf,
+  data: Vec<u8>,
   wire: Vec<u8>,
 }
 
@@ -341,7 +339,7 @@ impl Body {
     }
     Self {
       frames,
-      data: copy_from_slice(&data.repeat(frames)),
+      data: data.repeat(frames),
       wire,
     }
   }
@@ -371,17 +369,12 @@ fn transfer<A: Role, B: Role>(
   for (i, piece) in body.wire.chunks(FRAME).enumerate() {
     if i < body.frames {
       let at = i * FRAME;
-      let sent = from
-        .send_data_buf(sid, body.data.clone(), at..at + FRAME, i + 1 == body.frames)
+      let start = from
+        .start_data(sid, FRAME, i + 1 == body.frames)
         .expect("DATA");
-      assert_eq!(sent, FRAME);
-      while let Some(tx) = from.poll_transmit() {
-        let len = tx.len();
-        for segment in tx.segments() {
-          on_sent(segment);
-        }
-        from.consume_transmit(len).expect("consume_transmit");
-      }
+      assert_eq!(start.len(), FRAME);
+      on_sent(start.header());
+      on_sent(&body.data[at..at + FRAME]);
     }
     let got = feed(to, piece);
     to.release_data(sid, got as u32).expect("release_data");

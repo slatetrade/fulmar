@@ -268,16 +268,14 @@ mod tests {
     assert_withholds_all(&tx, secret, &["PAYLOAD-SECRET-42"]);
   }
 
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[test]
   fn debug_redaction_covers_the_connection() {
-    use crate::{Client, Connection, Limits, Server};
+    use crate::{Client, Connection, Limits};
 
-    let mut srv = Connection::<Server>::new(Limits::for_server());
-    srv.start().expect("srv start");
     let mut cli = Connection::<Client>::new(Limits::for_client());
     cli.start().expect("cli start");
-    let sid = cli
+    cli
       .send_request(
         &[
           (":method", "POST"),
@@ -290,12 +288,9 @@ mod tests {
         false,
       )
       .expect("req");
-    let _ = cli.send_data(sid, b"BODY-MARKER-66", true).expect("data");
     assert_withholds_all(&cli, b"CONN-SECRET-88", &["CONN-SECRET-88"]);
     assert_withholds_all(&cli, b"SECRET-QUERY", &["SECRET-QUERY"]);
     assert_withholds_all(&cli, b"COOKIE-MARKER-77", &["COOKIE-MARKER-77"]);
     assert_withholds_all(&cli, b"secret-host.example", &["secret-host.example"]);
-    assert_withholds_all(&cli, b"BODY-MARKER-66", &["BODY-MARKER-66"]);
-    assert_withholds_all(&srv, b"BODY-MARKER-66", &["BODY-MARKER-66"]);
   }
 }

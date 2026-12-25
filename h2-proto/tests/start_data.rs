@@ -1,10 +1,10 @@
 //! `Connection::start_data`: a `DATA` frame whose payload the caller sends itself.
-#![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#![cfg(any(feature = "alloc", feature = "std"))]
 
 use h2_proto::{
   CLIENT_CONNECTION_PREFACE, Client, Connection, Error, Limits, Role, Server, StreamId,
   frame::{
-    SETTING_INITIAL_WINDOW_SIZE, Setting, encode_headers, encode_settings_ack,
+    SETTING_INITIAL_WINDOW_SIZE, Setting, encode_data, encode_headers, encode_settings_ack,
     encode_settings_params, encode_window_update,
   },
 };
@@ -36,9 +36,7 @@ fn peer_settings(stream_window: u32) -> Vec<u8> {
 fn drain<Ro: Role>(conn: &mut Connection<Ro>, into: &mut Vec<u8>) {
   while let Some(tx) = conn.poll_transmit() {
     let len = tx.len();
-    for segment in tx.segments() {
-      into.extend_from_slice(segment);
-    }
+    into.extend_from_slice(tx.bytes());
     conn.consume_transmit(len).expect("consume_transmit");
   }
 }
@@ -132,13 +130,11 @@ fn started_frames_have_these_octets() {
   assert_eq!((start.len(), start.end_stream()), (100, true));
 }
 
-// `send_data` finds nothing to do here, and says so. `start_data` was asked for
-// a frame, and there is none to begin.
+// Without octets and without END_STREAM there is no frame to begin.
 #[test]
 fn an_empty_frame_has_to_end_the_stream() {
   let mut conn = client(0, None);
   let stream = conn.stream(sid(1));
-  assert_eq!(conn.send_data(sid(1), b"", false), Ok(0));
   assert!(matches!(
     conn.start_data(sid(1), 0, false),
     Err(Error::InvalidState(_))
@@ -193,8 +189,7 @@ impl Length {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-  // A length of 0 without END_STREAM is the one case in which the two calls
-  // differ. It has a test of its own.
+  // A length of 0 without END_STREAM is no frame. It has a test of its own.
   let send = prop_oneof![
     (1..=200usize, prop::bool::weighted(0.2)),
     (1..=LONGEST, prop::bool::weighted(0.2)),
@@ -209,46 +204,101 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
   prop::collection::vec(step, 1..=12)
 }
 
-/// Runs `steps` over two connections in the same state. One is given the
-/// payload, and the other gives its headers away.
+/// What RFC 9113 lets a sender do on one stream, in plain numbers.
+#[derive(Debug, Clone, PartialEq)]
+struct Model {
+  connection: usize,
+  stream: usize,
+  /// `content-length`, and the octets that are out.
+  declared: Option<usize>,
+  sent: usize,
+  ended: bool,
+}
+
+impl Model {
+  /// How many of `len` octets go into the next frame, and whether it ends the
+  /// stream. `None` for the errors that depend on the state of the stream.
+  fn send(&mut self, len: usize, end: bool) -> Result<(usize, bool), Option<Error>> {
+    if self.ended {
+      return Err(None);
+    }
+    let most = self.connection.min(self.stream).min(16_384);
+    if len > 0 && most == 0 {
+      return Err(Some(Error::FlowControlBlocked));
+    }
+    let taken = len.min(most);
+    let ends = end && taken == len;
+    let sent = self.sent + taken;
+    if let Some(declared) = self.declared
+      && (sent > declared || (ends && sent != declared))
+    {
+      return Err(None);
+    }
+    self.connection -= taken;
+    self.stream -= taken;
+    self.sent = sent;
+    self.ended = ends;
+    Ok((taken, ends))
+  }
+}
+
+/// Runs `steps` on stream 1 of `conn`, beside the model.
 fn agree<Ro: Role>(
-  mut copies: Connection<Ro>,
-  mut lends: Connection<Ro>,
+  mut conn: Connection<Ro>,
+  stream_window: u32,
+  declared: Option<usize>,
   steps: &[Step],
 ) -> Result<(), TestCaseError> {
+  let mut model = Model {
+    connection: 65_535,
+    stream: stream_window as usize,
+    declared,
+    sent: 0,
+    ended: false,
+  };
   let payload = payload();
-  let mut copied = Vec::new();
-  let mut lent = Vec::new();
+  let mut frame = vec![0u8; 9 + 16_384];
   for step in steps {
-    let credit = match *step {
+    let (id, octets) = match *step {
       Step::Send(len, end) => {
-        let a = copies.send_data(sid(1), &payload[..len], end);
-        drain(&mut copies, &mut copied);
-        let b = lends.start_data(sid(1), len, end).map(|start| {
-          lent.extend_from_slice(start.header());
-          lent.extend_from_slice(&payload[..start.len()]);
-          start.len()
-        });
-        prop_assert_eq!(a, b);
-        prop_assert!(lends.poll_transmit().is_none());
-        None
+        match (conn.start_data(sid(1), len, end), model.send(len, end)) {
+          (Ok(start), Ok((taken, ends))) => {
+            prop_assert_eq!((start.len(), start.end_stream()), (taken, ends));
+            // The header is the one that the codec writes.
+            encode_data(sid(1), &payload[..taken], ends, &mut frame).expect("DATA");
+            prop_assert_eq!(start.header(), &frame[..9]);
+          }
+          (Err(error), Err(Some(expected))) => prop_assert_eq!(error, expected),
+          (Err(error), Err(None)) => {
+            prop_assert!(matches!(error, Error::InvalidState(_) | Error::Closed));
+          }
+          (got, expected) => {
+            let difference = format!("{got:?}, and not {expected:?}");
+            return Err(TestCaseError::fail(difference));
+          }
+        }
+        prop_assert!(conn.poll_transmit().is_none());
+        prop_assert_eq!(conn.conn_send_window(), model.connection as i64);
+        if !model.ended {
+          let window = conn.stream(sid(1)).map(|stream| stream.send_window());
+          prop_assert_eq!(window, Some(model.stream as i64));
+        }
+        continue;
       }
-      Step::ConnectionCredit(octets) => Some((StreamId::ZERO, octets)),
-      Step::StreamCredit(octets) => Some((sid(1), octets)),
+      Step::ConnectionCredit(octets) => {
+        model.connection += octets as usize;
+        (StreamId::ZERO, octets)
+      }
+      Step::StreamCredit(octets) => {
+        model.stream += octets as usize;
+        (sid(1), octets)
+      }
     };
-    if let Some((id, octets)) = credit {
-      let mut frame = [0u8; 13];
-      let n = encode_window_update(id, octets, &mut frame).expect("WINDOW_UPDATE");
-      prop_assert_eq!(copies.handle_bytes(&frame[..n], |_| {}), Ok(n));
-      prop_assert_eq!(lends.handle_bytes(&frame[..n], |_| {}), Ok(n));
-    }
-    prop_assert_eq!(copies.conn_send_window(), lends.conn_send_window());
-    prop_assert_eq!(copies.stream(sid(1)), lends.stream(sid(1)));
-    prop_assert_eq!(copies.active_local_streams(), lends.active_local_streams());
-    prop_assert_eq!(copies.active_peer_streams(), lends.active_peer_streams());
-    prop_assert_eq!(copies.fatal_error(), lends.fatal_error());
+    let mut update = [0u8; 13];
+    let n = encode_window_update(id, octets, &mut update).expect("WINDOW_UPDATE");
+    prop_assert_eq!(conn.handle_bytes(&update[..n], |_| {}), Ok(n));
   }
-  prop_assert!(copied == lent, "the octets on the wire differ");
+  prop_assert_eq!(conn.fatal_error(), None);
   Ok(())
 }
 
@@ -259,10 +309,10 @@ proptest! {
     ..ProptestConfig::default()
   })]
 
-  // The same calls with the payload and without it: the same frames, windows,
-  // states and errors.
+  // Every frame is as long as the windows and the peer's largest frame allow,
+  // no longer than the message declares, and an error changes nothing.
   #[test]
-  fn start_data_and_send_data_agree(
+  fn start_data_does_what_the_windows_allow(
     is_client in any::<bool>(),
     stream_window in prop_oneof![0..=300u32, 0..=100_000u32],
     length in prop_oneof![
@@ -274,9 +324,9 @@ proptest! {
   ) {
     let length = length.value(&steps);
     if is_client {
-      agree(client(stream_window, length), client(stream_window, length), &steps)?;
+      agree(client(stream_window, length), stream_window, length, &steps)?;
     } else {
-      agree(server(stream_window, length), server(stream_window, length), &steps)?;
+      agree(server(stream_window, length), stream_window, length, &steps)?;
     }
   }
 }
