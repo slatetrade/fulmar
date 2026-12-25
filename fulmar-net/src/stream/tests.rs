@@ -120,8 +120,9 @@ proptest! {
         state.read_steps.push_back(ReadStep::Data(step));
         remaining -= step;
       }
+      // The end is no step of its own. One read spends a step, also when it has room for only a part
+      // of it. Behind the last step the mock gives what is left, and only then the end.
       state.read_steps.push_back(ReadStep::Pending);
-      state.read_steps.push_back(ReadStep::Eof);
     };
 
     // Plain TCP stream.
@@ -667,6 +668,9 @@ fn discard_begins_with_the_window() {
   assert_eq!(stream.filled().len(), 40);
   let calls_before = state.lock().unwrap().read_calls;
 
+  // It comes after our own end.
+  assert!(matches!(stream.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+
   // First discard counts and drops the 40 bytes in the window without reading the socket.
   assert!(matches!(stream.poll_discard(&mut cx), Poll::Ready(Ok(40))));
   assert!(stream.filled().is_empty());
@@ -849,6 +853,7 @@ fn overcounted_io_is_internal_and_stays() {
     g.read_steps.push_back(ReadStep::Eof);
   }
   let mut stream: NetStream<MockTcp> = NetStream::boxed(duplex, test_info());
+  assert!(matches!(stream.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
   let err = match stream.poll_discard(&mut cx) {
     Poll::Ready(Err(err)) => err,
     other => panic!("expected Internal on overcounted discard, got {other:?}"),

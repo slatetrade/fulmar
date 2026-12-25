@@ -1,0 +1,31 @@
+[package]
+name = "fulmar-net-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# The target takes in `src/tls/testing.rs`, which asks for these two.
+default = ["tls-ring"]
+tls-ring = []
+tls-aws-lc-rs = []
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+agnostic-net = { version = "0.4.3", default-features = false, features = ["std", "tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+fulmar-net = { path = "..", features = ["tls-ring"] }
+fulmar-tls = { path = "../../fulmar-tls", features = ["test-harness", "tls-ring"] }
+
+[[bin]]
+name = "net_records"
+path = "fuzz_targets/net_records.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]

@@ -171,12 +171,18 @@ fn a_hello_in_tiny_records_meets_the_cap() {
   }
 }
 
+/// What a client offers, what the server speaks, and what they agree on.
+type Agreement = (
+  &'static [&'static [u8]],
+  &'static [&'static [u8]],
+  Option<&'static [u8]>,
+);
+
 #[test]
 fn names_and_protocols_are_silent_until_the_handshake_is_complete() {
   const H2: &[u8] = b"h2";
   const HTTP11: &[u8] = b"http/1.1";
-  // What the client offers, what the server speaks, and what they agree on.
-  let protocols: [(&[&[u8]], &[&[u8]], _); 4] = [
+  let protocols: [Agreement; 4] = [
     (&[H2, HTTP11], &[HTTP11], Some(HTTP11)),
     (&[H2, HTTP11], &[H2, HTTP11], Some(H2)),
     (&[], &[H2], None),
