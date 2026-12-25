@@ -15,4 +15,6 @@ pub use server::{Close, InputFor, RequestView, ResponseStart, ServerConnection, 
 pub use shared::{Fault, FieldList, OutError, Step, TrailerLine};
 
 #[cfg(test)]
+mod server_tests;
+#[cfg(test)]
 mod tests;
