@@ -413,12 +413,47 @@ async fn bombs() {
       let err = res.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::Refused(Limit::Decoded));
       assert!(std::error::Error::source(&err).is_some());
-      assert_eq!(
-        client.stats().idle(),
-        0,
-        "inner body dropped on decode bomb"
-      );
+      assert_eq!(client.stats().busy(), 0);
     }
+  }
+
+  // 1b. A bomb whose unread wire body exceeds `max_drain_bytes` closes the connection immediately
+  // upon hitting the limit, even before the caller drops the failed `Body`.
+  {
+    let mut big_payload = gz_n.clone();
+    big_payload.resize(200_000, 0);
+    let wire_big = coded_response("gzip", &big_payload);
+    let opts = ClientOptions::new().with_decompress(true).with_limits(
+      Limits::client()
+        .with_max_decoded_bytes(Some(n - 1))
+        .with_max_expansion(None),
+    );
+    let (c, s) = http_sim::link(205, Plan::new());
+    let _srv = tokio::spawn(Script::new(s).answer(wire_big).run());
+    let client = make_client([c], opts);
+
+    let resp = client
+      .send_request(Request::get("http://h/big-bomb").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let mut scratch = [0u8; 4096];
+    let err = loop {
+      match body.read(&mut scratch).await {
+        Ok(0) => panic!("expected Refused(Decoded) error"),
+        Ok(_) => {}
+        Err(err) => break err,
+      }
+    };
+    assert_eq!(err.kind(), ErrorKind::Refused(Limit::Decoded));
+    assert!(std::error::Error::source(&err).is_some());
+    assert_eq!(client.stats().busy(), 0);
+    assert_eq!(
+      client.stats().idle(),
+      0,
+      "connection must close when decode bomb abandons unread wire bytes"
+    );
+    drop(body);
   }
 
   // 2. `max_expansion`: just met succeeds, just passed fails with `Refused(Decoded)`.
@@ -447,7 +482,7 @@ async fn bombs() {
       let err = res.unwrap_err();
       assert_eq!(err.kind(), ErrorKind::Refused(Limit::Decoded));
       assert!(std::error::Error::source(&err).is_some());
-      assert_eq!(client.stats().idle(), 0);
+      assert_eq!(client.stats().busy(), 0);
     }
   }
 
@@ -550,11 +585,7 @@ async fn what_is_not_decoded() {
   // 2. 204 No Content and 304 Not Modified.
   for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
     let (c, s) = http_sim::link(211, Plan::new());
-    let ans = format!(
-      "HTTP/1.1 {}\r\ncontent-encoding: gzip\r\n\r\n",
-      status.code()
-    )
-    .into_bytes();
+    let ans = format!("HTTP/1.1 {status}\r\ncontent-encoding: gzip\r\n\r\n").into_bytes();
     let _srv = tokio::spawn(Script::new(s).answer(ans).run());
     let client = make_client([c], opts.clone());
     let resp = client
@@ -674,7 +705,34 @@ async fn broken_bodies() {
     assert_eq!(err.kind(), ErrorKind::Decode);
     assert_eq!(err.retry_class(), RetryClass::Unknown);
     assert!(std::error::Error::source(&err).is_some());
-    assert_eq!(client.stats().idle(), 0);
+    assert_eq!(client.stats().busy(), 0);
+
+    // When unread wire bytes exceed `max_drain_bytes`, dropping the inner body on decode error
+    // closes the connection immediately even while the caller still holds the failed `Body`.
+    let mut big_bad = gz;
+    big_bad.resize(200_000, 0);
+    let big_ans = coded_response("gzip", &big_bad);
+    let (c2, s2) = http_sim::link(225, Plan::new());
+    let _srv2 = tokio::spawn(Script::new(s2).answer(big_ans).run());
+    let client2 = make_client([c2], opts.clone());
+    let resp2 = client2
+      .send_request(Request::get("http://h/bad-big").unwrap())
+      .await
+      .unwrap();
+    let mut body2 = resp2.into_body();
+    let mut scratch = [0u8; 4096];
+    let err2 = loop {
+      match body2.read(&mut scratch).await {
+        Ok(0) => panic!("expected Decode error"),
+        Ok(_) => {}
+        Err(err) => break err,
+      }
+    };
+    assert_eq!(err2.kind(), ErrorKind::Decode);
+    assert!(std::error::Error::source(&err2).is_some());
+    assert_eq!(client2.stats().busy(), 0);
+    assert_eq!(client2.stats().idle(), 0);
+    drop(body2);
   }
 
   // 2. Wrong zlib Adler-32 checksum -> `Decode`.

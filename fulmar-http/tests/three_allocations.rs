@@ -67,6 +67,9 @@ fn three_allocations() {
     assert_eq!(body.len(), 400);
   }
 
+  // Let any pool janitor wakeup from the final warm-up park settle before measuring.
+  rt.block_on(tokio::task::yield_now());
+
   let tenth = Request::get(&url).unwrap();
   let (blocks, body) = common::allocations(|| {
     rt.block_on(async {
