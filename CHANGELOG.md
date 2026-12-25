@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `h2-proto` — a connection holds no payload
+
+### Removed
+
+- **Breaking: `Connection::send_data`, `Connection::send_data_buf`, and the module `backend` with `DataBuf`.** A
+  body goes out through `Connection::start_data` alone: the connection gives the header of the frame, and the
+  caller sends header and payload with one vectored call. `bytes`, `portable-atomic` and `portable-atomic-util`
+  are no dependencies any more.
+- **Breaking: `Transmit::segments` and `Transmit::with_segments`.** What the connection sends itself is one run of
+  octets, `Transmit::bytes`.
+
+### Changed
+
+- **What `reset_stream` and a reset of the peer do to `DATA`:** nothing. A frame that has begun goes out, and the
+  peer gives its credit back. The connection used to take unsent `DATA` out of its queue.
+- `Limits::with_max_outbound_frames` counts header blocks, since nothing else of a stream waits in the queue.
+
 ## `h2-proto` — what a driver asks of a connection
 
 ### Added

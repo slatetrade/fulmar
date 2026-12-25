@@ -23,7 +23,7 @@
 - **`hpack`**: Complete RFC 7541 HPACK codec with 1-indexed 61-entry static table, 4-bit nibble DFA Huffman decoder and canonical MSB-first encoder, FIFO dynamic table supporting bare fixed buffers and heap storage, stream-scoped `max_header_list_size` enforcement that keeps the dynamic table synchronized, latched error invalidation, and RFC 7541 §4.2/§6.3 dynamic table size update verification.
 - **`headers` & internal validation**: Repeatable [`Headers`] supplier preserving per-field `never_index` flags, strict RFC 9113 §6.10 `CONTINUATION` frame-contiguity reassembly, and RFC 9113 §8 / RFC 8441 inbound & outbound header semantic validation backed by [`http-semantics`] and `uri-proto`.
 - **`priority` & `limits`**: RFC 9218 Extensible Priority parser/formatter and explicit resource budgets (`Limits::for_client` / `Limits::for_server`: concurrent streams held until reset events are drained, `CONTINUATION` caps derived from `max_header_list_size`, `max_pending_control_frames`, `max_peer_stream_errors`, independent `encoder_table_size`, and a 1 MiB default connection receive window).
-- **`connection` & `event`**: Compile-time typed `Connection<Ro>` (`Client` / `Server`), which needs a heap, with read-only `StreamView` snapshots, 24-octet client preface & prior-knowledge `h2c`, prioritized `PING ACK` / `WINDOW_UPDATE` / `RST_STREAM` scheduling with zero-copy ranged vectored `DATA` TX and partial-write `consume_transmit`, `start_data` for a payload that the caller sends itself, arbitrary split-read `handle_bytes` that lends bodies as they arrive, `inbound_state`, `handle_eof`, `is_shutdown_complete`, and two-phase graceful `GOAWAY` shutdown.
+- **`connection` & `event`**: Compile-time typed `Connection<Ro>` (`Client` / `Server`), which needs a heap, with read-only `StreamView` snapshots, 24-octet client preface & prior-knowledge `h2c`, prioritized `PING ACK` / `WINDOW_UPDATE` / `RST_STREAM` scheduling with partial-write `consume_transmit`, `start_data` for a body, whose payload the caller sends itself, arbitrary split-read `handle_bytes` that lends bodies as they arrive, `inbound_state`, `handle_eof`, `is_shutdown_complete`, and two-phase graceful `GOAWAY` shutdown.
 
 ## Driver Integration Notes
 
@@ -31,7 +31,7 @@
 - **Drain `poll_event` continuously:** the event queue grows until drained. Taking `Event::RstStream` or `Event::StreamError` frees the reset stream's concurrency slot and returns its unread bytes to the connection receive window (`release_data` on that stream is a no-op afterwards).
 - **`handle_bytes` may take less than it was given:** take the events, and call again with the rest. Never drop the rest.
 - **`Error::WouldBlock` from a call that sends** means that nothing was queued and nothing has changed: send what `poll_transmit` offers, and call again.
-- **A payload that is not copied:** `start_data` gives the header of a `DATA` frame, and the caller sends header and payload together. It is refused while anything else waits to be sent.
+- **Bodies go out through `start_data` alone:** it gives the header of a `DATA` frame, and the caller sends header and payload together, wherever the payload lies. The connection never holds an octet of it. It is refused while anything else waits to be sent.
 - **Bodies arrive in pieces:** an `InboundItem::Data` is what one input holds of a `DATA` frame, and `place()` says where it lies there. The connection keeps none of it. `end_stream` comes with the last octet of the frame, if need be on an empty piece.
 - **A body that nobody will read:** `discard_data` in place of `release_data`. The connection window comes back and the stream's does not, so the peer stops by itself.
 - **A request head over the limit** arrives as `InboundItem::HeadersTooLarge`, and its stream waits for a 431 with `END_STREAM` and no body. If the request has not ended, reset the stream with `NO_ERROR` behind the answer.
@@ -42,9 +42,9 @@
 
 ## Features
 
-- `std` *(default)*: enables `std` support on `http-semantics` and `thiserror`, `bytes::Bytes` zero-copy `DATA` buffers, and heap stream storage.
-- `alloc`: `no_std` + `alloc` heap tier (`bytes::Bytes` + heap stream storage).
-- `no-atomic`: `no_std` heap tier for cores without native atomic CAS (`portable_atomic_util::Arc<[u8]>` + heap stream storage).
+- `std` *(default)*: enables `std` support on `http-semantics` and `thiserror`, and `Connection`.
+- `alloc`: `no_std` + `alloc`, with `Connection`.
+- `no-atomic`: the same as `alloc` for cores without native atomic CAS.
 - None of them (`--no-default-features`): `no_std` without an allocator. The frame codecs, HPACK over slices and tables of the caller (`Encoder::from_buffers`, `Decoder::from_buffers`) and `priority` are there; `Connection` is not.
 
 ## License
