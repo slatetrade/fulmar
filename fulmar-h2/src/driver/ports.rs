@@ -966,6 +966,10 @@ impl<S: Sharing> Ports<S> {
             return;
           }
           let outgoing = self.take_port_outgoing(key);
+          let can_retry_channel = matches!(
+            failure.fault().retry_class(),
+            RetryClass::Unprocessed | RetryClass::IdleClosed
+          );
           let returned = failure.take_head().and_then(|head| {
             let body = match outgoing {
               Outgoing::Known { data, trailers } => known_body(data, trailers),
@@ -973,12 +977,10 @@ impl<S: Sharing> Ports<S> {
                 receiver,
                 chunk_taken: false,
                 ..
-              } => Body::from_source(BodyParts::Channel(receiver).into_source()),
-              Outgoing::Channel {
-                chunk_taken: true, ..
+              } if can_retry_channel => {
+                Body::from_source(BodyParts::Channel(receiver).into_source())
               }
-              | Outgoing::Pumped { .. }
-              | Outgoing::None => return None,
+              Outgoing::Channel { .. } | Outgoing::Pumped { .. } | Outgoing::None => return None,
             };
             let options = Self::slot_mut(&mut self.slots, key)
               .map(|p| mem::take(&mut p.options))

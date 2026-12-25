@@ -785,20 +785,8 @@ mod tokio_unit {
       Box::pin(resp_col_act.into_body().collect(64 * 1024));
     assert!(collect_active_fut.as_mut().poll(cx).is_pending());
 
-    // Channel whose sender blocks on `send` because the engine holds > 32 KiB behind the
-    // un-released 65,535-byte peer stream window and the channel buffer (`most = 1`) is full.
-    let (mut tx_send, body_send) = Body::channel(1);
-    {
-      let mut fill1 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'x'; 128 * 1024])));
-      assert!(matches!(fill1.as_mut().poll(cx), Poll::Ready(Ok(()))));
-    }
-    let mut ch_send_req_fut = make_req(
-      Request::post("http://sim.test/sl/ch-send")
-        .unwrap()
-        .with_body(body_send),
-    );
-    assert!(ch_send_req_fut.as_mut().poll(cx).is_pending());
-
+    // Open the quiet channel and pending-source requests first and flush their HEADERS onto the
+    // link before `sl/ch-send` fills the peer stream window and link buffer.
     let (mut tx_closed, body_closed) = Body::channel(1024);
     let mut ch_closed_req_fut = make_req(
       Request::post("http://sim.test/sl/ch-closed")
@@ -812,6 +800,25 @@ mod tokio_unit {
       Body::from_source(Box::new(PendingSource(Arc::clone(&src_abandoned)))),
     ));
     assert!(src_req_fut.as_mut().poll(cx).is_pending());
+
+    for _ in 0..2 {
+      poll_drv(cx);
+      step_heads(server, cx);
+    }
+
+    // Channel whose sender blocks on `send` because the engine holds > 32 KiB behind the
+    // un-released 65,535-byte peer stream window and the channel buffer (`most = 1`) is full.
+    let (mut tx_send, body_send) = Body::channel(1);
+    {
+      let mut fill1 = std::pin::pin!(tx_send.send(Bytes::from(vec![b'x'; 128 * 1024])));
+      assert!(matches!(fill1.as_mut().poll(cx), Poll::Ready(Ok(()))));
+    }
+    let mut ch_send_req_fut = make_req(
+      Request::post("http://sim.test/sl/ch-send")
+        .unwrap()
+        .with_body(body_send),
+    );
+    assert!(ch_send_req_fut.as_mut().poll(cx).is_pending());
 
     for _ in 0..4 {
       poll_drv(cx);
@@ -851,12 +858,14 @@ mod tokio_unit {
 
   #[tokio::test(start_paused = true)]
   async fn everybody_is_answered() {
-    let opts_big_queue = || {
+    fn opts_big_queue() -> Options {
       Options::client()
         .with_max_concurrent_streams(106)
         .with_max_queued(400)
-    };
-    let srv_limits = || CoreLimits::for_server().with_max_concurrent_streams(106);
+    }
+    fn srv_limits() -> CoreLimits {
+      CoreLimits::for_server().with_max_concurrent_streams(106)
+    }
 
     // Row 1: drop before its first poll — 100 in inbox + channel + pending source.
     {
@@ -985,7 +994,7 @@ mod tokio_unit {
     }
 
     // Row 2c: drop after its runtime has gone (plain-thread check within 10 s real time).
-    {
+    std::thread::spawn(|| {
       let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1072,7 +1081,9 @@ mod tokio_unit {
         |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
         |e, _| assert_eq!(e.kind(), ErrorKind::Closed),
       );
-    }
+    })
+    .join()
+    .unwrap();
 
     // Row 3: peer close, peer reset, and GOAWAY followed by peer close.
     for mode in ["close", "reset", "goaway_close"] {
