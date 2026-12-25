@@ -1,0 +1,19 @@
+[package]
+name = "fulmar-net"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "From a URI to a byte stream for fulmar's HTTP drivers: name lookup, dialling, TLS, proxies and the connection pool."
+repository.workspace = true
+documentation = "https://docs.rs/fulmar-net"
+readme = "README.md"
+keywords = ["http", "async", "tls", "proxy", "pool"]
+categories = ["network-programming", "asynchronous", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
