@@ -22,9 +22,14 @@
   )
 )]
 
+#[cfg(feature = "net")]
+mod driver;
 pub mod engine;
 mod options;
 
+#[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use driver::{ClientConnection, ClientDriver};
 /// Sans-I/O HTTP/2 protocol core re-exported from [`h2_proto`].
 pub use h2_proto as proto;
 /// An HTTP/2 error code (RFC 9113 §7).
