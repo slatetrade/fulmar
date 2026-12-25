@@ -116,16 +116,17 @@ No `Debug` and no `Display` of these prints a value of a field, a path or a body
 - **The crates need Rust 1.100,** and no longer 1.95. From that version on the allocators of the standard
   library are stable, so a crate that keeps something can take the memory for it from its caller.
 
-## `fulmar-tls` — the TLS record layer on rustls 0.24, client side
+## `fulmar-tls` — the TLS record layer on rustls 0.24
 
 A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/O, no `unsafe` and no panic path of its own.
 
 ### Added
 
-- **`RecordIo`:** the record layer of one connection, for TLS (`RecordIo::client`) and for plaintext (`RecordIo::passthrough`).
+- **`RecordIo`:** the record layer of one connection, for TLS (`RecordIo::client`, `RecordIo::server`) and for plaintext (`RecordIo::passthrough`).
   - `process` opens records inside the caller's receive window (`RxBuf`), and keeps the plaintext as one contiguous prefix of it. A record that is consumed whole never moves.
   - `seal` gathers plaintext slices into records at the end of the caller's `Vec`, without an allocation when that has `sealed_capacity` bytes to spare. When a record cannot be sealed, what it left there is removed and wiped.
   - `plaintext_in` says how much of a sealed stream the peer can have read.
+  - A server holds at most `MAX_TLS_PENDING_SERVER` bytes of an unfinished handshake message, and refuses a configuration that allows early data (`RecordIoError::EarlyDataEnabled`). `Tls::server_name` has the name that the client asked for, once the handshake is complete.
 - **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
