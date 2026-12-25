@@ -21,3 +21,16 @@
     clippy::string_slice
   )
 )]
+
+mod protocol;
+#[cfg(test)]
+mod testing;
+mod timer;
+mod watch;
+
+pub use fulmar_proto::{
+  ConnectInfo, Error, ErrorKind, InputEnd, OptionsError, Origin, Timeouts, Version,
+};
+pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
+pub use timer::LazyTimer;
+pub use watch::Watch;
