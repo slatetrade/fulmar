@@ -164,9 +164,8 @@ impl<S: Sharing> ServerOutgoing<S> {
   }
 
   fn set_wants(&mut self, value: bool) {
-    match self {
-      Self::Channel { wants, .. } | Self::Tunnel { wants, .. } => *wants = value,
-      Self::None => {}
+    if let Self::Channel { wants, .. } | Self::Tunnel { wants, .. } = self {
+      *wants = value;
     }
   }
 }

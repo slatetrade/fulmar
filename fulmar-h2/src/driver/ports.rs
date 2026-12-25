@@ -145,11 +145,10 @@ impl<S: Sharing> Outgoing<S> {
   }
 
   fn set_wants(&mut self, value: bool) {
-    match self {
-      Self::Channel { wants, .. } | Self::Pumped { wants, .. } | Self::Tunnel { wants, .. } => {
-        *wants = value;
-      }
-      Self::None | Self::Known { .. } => {}
+    if let Self::Channel { wants, .. } | Self::Pumped { wants, .. } | Self::Tunnel { wants, .. } =
+      self
+    {
+      *wants = value;
     }
   }
 }

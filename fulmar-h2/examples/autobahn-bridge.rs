@@ -66,9 +66,11 @@ fn websocket_accept_key(key: &str) -> String {
   ];
   let mut w = [0u32; 80];
 
-  for chunk in msg.chunks_exact(64) {
-    for (i, word) in chunk.chunks_exact(4).enumerate() {
-      w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+  let (chunks, _) = msg.as_chunks::<64>();
+  for chunk in chunks {
+    let (words, _) = chunk.as_chunks::<4>();
+    for (i, word) in words.iter().enumerate() {
+      w[i] = u32::from_be_bytes(*word);
     }
     for i in 16..80 {
       w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -269,15 +271,10 @@ async fn relay_tcp_and_tunnel(mut tcp: TokioTcp, mut tunnel: Tunnel) {
             }
             Poll::Pending => {}
           }
-        } else if tcp_eof {
-          match AsyncWrite::poll_close(Pin::new(&mut tunnel), cx) {
-            Poll::Ready(_) => {
-              tun_closed = true;
-              tun_dirty = false;
-              progressed = true;
-            }
-            Poll::Pending => {}
-          }
+        } else if tcp_eof && AsyncWrite::poll_close(Pin::new(&mut tunnel), cx).is_ready() {
+          tun_closed = true;
+          tun_dirty = false;
+          progressed = true;
         }
       }
 
@@ -316,14 +313,9 @@ async fn relay_tcp_and_tunnel(mut tcp: TokioTcp, mut tunnel: Tunnel) {
             }
             Poll::Pending => {}
           }
-        } else if tun_eof {
-          match TokioAsyncWrite::poll_shutdown(Pin::new(&mut tcp), cx) {
-            Poll::Ready(_) => {
-              tcp_closed = true;
-              progressed = true;
-            }
-            Poll::Pending => {}
-          }
+        } else if tun_eof && TokioAsyncWrite::poll_shutdown(Pin::new(&mut tcp), cx).is_ready() {
+          tcp_closed = true;
+          progressed = true;
         }
       }
 

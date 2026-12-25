@@ -1124,16 +1124,14 @@ async fn everybody_is_answered() {
       }
     }
 
-    let r_err = read_task
-      .await
-      .unwrap()
-      .expect_err(&format!("{mode:?}: reader must fail"));
+    let Err(r_err) = read_task.await.unwrap() else {
+      panic!("{mode:?}: reader must fail");
+    };
     assert_eq!(r_err.kind(), io::ErrorKind::ConnectionReset);
 
-    let w_err = write_task
-      .await
-      .unwrap()
-      .expect_err(&format!("{mode:?}: blocked writer must fail"));
+    let Err(w_err) = write_task.await.unwrap() else {
+      panic!("{mode:?}: blocked writer must fail");
+    };
     assert_eq!(w_err.kind(), io::ErrorKind::ConnectionReset);
 
     assert!(
