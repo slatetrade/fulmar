@@ -38,6 +38,9 @@ http-body-util = "0.1"
 http-body = "1"
 bytes = { workspace = true, features = ["std"] }
 
+[target.'cfg(fulmar_loom)'.dev-dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
