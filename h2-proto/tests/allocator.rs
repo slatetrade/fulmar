@@ -3,7 +3,7 @@
 #![cfg(any(feature = "alloc", feature = "std"))]
 
 use std::{
-  alloc::{AllocError, Allocator, Global, Layout},
+  alloc::{AllocError, Allocator, GlobalAlloc, Layout, System},
   cell::Cell,
   collections::BTreeMap,
   ptr::NonNull,
@@ -16,8 +16,61 @@ use h2_proto::{
 };
 use proptest::prelude::*;
 
-/// The global heap with a count of what is out. It refuses the calls whose numbers
-/// it is told.
+thread_local! {
+  /// Whether this thread is in a call into a connection.
+  static INSIDE: Cell<bool> = const { Cell::new(false) };
+  /// How often it has asked the global heap for memory there.
+  static ASKED_INSIDE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The global allocator of this test binary: the system's, which counts what a
+/// thread asks of it inside a connection. A connection has an allocator of its own,
+/// so that there is nothing to count.
+struct Watched;
+
+// SAFETY: every call goes to `System` as it came.
+unsafe impl GlobalAlloc for Watched {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    if INSIDE.get() {
+      ASKED_INSIDE.set(ASKED_INSIDE.get() + 1);
+    }
+    // SAFETY: the caller keeps what `alloc` asks for.
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+    // SAFETY: the block is one of `System`, with the layout that it was asked
+    // for with.
+    unsafe { System.dealloc(block, layout) }
+  }
+}
+
+#[global_allocator]
+static WATCHED: Watched = Watched;
+
+/// Says whether this thread is in a connection, until it is dropped.
+struct Inside(bool);
+
+impl Inside {
+  fn set(inside: bool) -> Self {
+    Self(INSIDE.replace(inside))
+  }
+}
+
+impl Drop for Inside {
+  fn drop(&mut self) {
+    INSIDE.set(self.0);
+  }
+}
+
+/// Makes a call into a connection.
+fn inside<T>(call: impl FnOnce() -> T) -> T {
+  let _inside = Inside::set(true);
+  call()
+}
+
+/// The system's heap with a count of what is out. It refuses the calls whose
+/// numbers it is told.
 #[derive(Default)]
 struct Heap {
   calls: Cell<usize>,
@@ -63,7 +116,7 @@ fn change(cell: &Cell<usize>, to: impl FnOnce(usize) -> usize) {
   cell.set(to(cell.get()));
 }
 
-// SAFETY: every block comes from `Global` and goes back to it, with the layout that
+// SAFETY: every block comes from `System` and goes back to it, with the layout that
 // it was asked for with. What this keeps beside that is numbers.
 unsafe impl Allocator for Heap {
   fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -74,7 +127,7 @@ unsafe impl Allocator for Heap {
       change(&self.refusals, |n| n + 1);
       return Err(AllocError);
     }
-    let block = Global.allocate(layout)?;
+    let block = System.allocate(layout)?;
     change(&self.octets, |n| n + layout.size().next_multiple_of(16));
     change(&self.pieces, |n| n + 1);
     Ok(block)
@@ -85,8 +138,8 @@ unsafe impl Allocator for Heap {
     change(&self.pieces, |n| n - 1);
     change(&self.given_back, |n| n + 1);
     // SAFETY: the caller promises that the block is one of ours, and ours are of
-    // `Global`.
-    unsafe { Global.deallocate(ptr, layout) }
+    // `System`.
+    unsafe { System.deallocate(ptr, layout) }
   }
 }
 
@@ -132,7 +185,7 @@ struct End<'h, Ro: Role> {
 
 impl<'h, Ro: Role> End<'h, Ro> {
   fn new(limits: Limits, heap: &'h Heap) -> Self {
-    Self::around(Connection::new_in(limits, heap), heap)
+    Self::around(inside(|| Connection::new_in(limits, heap)), heap)
   }
 
   fn around(conn: Conn<'h, Ro>, heap: &'h Heap) -> Self {
@@ -148,16 +201,21 @@ impl<'h, Ro: Role> End<'h, Ro> {
 
   /// Puts what the connection has queued behind what goes out already.
   fn drain(&mut self) {
-    while let Some(run) = self.conn.poll_transmit() {
+    loop {
+      let run = {
+        let _inside = Inside::set(true);
+        self.conn.poll_transmit()
+      };
+      let Some(run) = run else { return };
       let len = run.len();
       self.out.extend_from_slice(run.bytes());
-      self.conn.consume_transmit(len).expect("consume_transmit");
+      inside(|| self.conn.consume_transmit(len)).expect("consume_transmit");
     }
   }
 
   fn take_events(&mut self) -> usize {
     let before = self.events.len();
-    while let Some(event) = self.conn.poll_event() {
+    while let Some(event) = inside(|| self.conn.poll_event()) {
       self.events.push(event);
     }
     self.events.len() - before
@@ -169,22 +227,29 @@ impl<'h, Ro: Role> End<'h, Ro> {
     while at < input.len() {
       let (heads, body) = (&mut self.heads, &mut self.body);
       let mut fields = Fields::new();
-      let taken = self.conn.handle_bytes(&input[at..], |item| match item {
-        InboundItem::HeaderField(item) => {
-          let field = item.field();
-          fields.push((field.name().to_vec(), field.value().to_vec()));
-        }
-        InboundItem::HeadersComplete(item) => {
-          heads.push((item.stream_id(), core::mem::take(&mut fields)));
-        }
-        InboundItem::Data(item) => {
-          *body.entry(item.stream_id()).or_default() += item.payload().len();
-        }
-        InboundItem::HeadersRejected(_) | InboundItem::HeadersTooLarge(_) => {
-          panic!("nothing is wrong with these heads")
-        }
-        _ => {}
-      })?;
+      let taken = {
+        let _inside = Inside::set(true);
+        self.conn.handle_bytes(&input[at..], |item| {
+          // What the driver does with an item is not the connection's.
+          let _outside = Inside::set(false);
+          match item {
+            InboundItem::HeaderField(item) => {
+              let field = item.field();
+              fields.push((field.name().to_vec(), field.value().to_vec()));
+            }
+            InboundItem::HeadersComplete(item) => {
+              heads.push((item.stream_id(), core::mem::take(&mut fields)));
+            }
+            InboundItem::Data(item) => {
+              *body.entry(item.stream_id()).or_default() += item.payload().len();
+            }
+            InboundItem::HeadersRejected(_) | InboundItem::HeadersTooLarge(_) => {
+              panic!("nothing is wrong with these heads")
+            }
+            _ => {}
+          }
+        })
+      }?;
       at += taken;
       let events = self.take_events();
       assert!(at == input.len() || events > 0, "it stops for events alone");
@@ -211,7 +276,7 @@ impl<'h, Ro: Role> End<'h, Ro> {
   fn send<T>(&mut self, mut call: impl FnMut(&mut Conn<'h, Ro>) -> Result<T, Error>) -> Option<T> {
     for _ in 0..2 {
       let before = self.look();
-      match call(&mut self.conn) {
+      match inside(|| call(&mut self.conn)) {
         Ok(value) => return Some(value),
         Err(Error::NoMemory) => {
           assert!(self.heap.refusals.get() > 0);
@@ -310,7 +375,7 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
     let stream = client.send(|conn| conn.send_request(&head.as_slice(), false));
     if let Some(stream) = stream {
       asked.insert(stream, owned(&head.as_slice()));
-      let _ = client.conn.attach(stream, i as u32);
+      let _ = inside(|| client.conn.attach(stream, i as u32));
       client.send_body(stream, 100, false);
       if i == 3 {
         client.send(|conn| conn.reset_stream(stream, H2Error::Cancel));
@@ -328,7 +393,7 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
     if let Some(stream) = stream
       && server.conn.stream(stream).is_some()
     {
-      let _ = server.conn.release_data(stream, 200);
+      let _ = inside(|| server.conn.release_data(stream, 200));
       let head = [
         (":status", "200"),
         ("x-number", number.as_str()),
@@ -346,7 +411,7 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
     }
     carry(server, client, read);
     if let Some(stream) = stream {
-      let _ = client.conn.release_data(stream, 300);
+      let _ = inside(|| client.conn.release_data(stream, 300));
     }
   }
 
@@ -380,6 +445,7 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
 /// Runs the exchange with one end that is refused, and says whether it lives on.
 fn refused_exchange(client: &Heap, server: &Heap, read: usize) -> (Option<H2Error>, usize) {
   let is_client = client.refused_to.get() > 0;
+  let asked = ASKED_INSIDE.get();
   let result = {
     let mut client = End::new(Limits::for_client(), client);
     let mut server = End::new(Limits::for_server(), server);
@@ -419,6 +485,7 @@ fn refused_exchange(client: &Heap, server: &Heap, read: usize) -> (Option<H2Erro
   for heap in [client, server] {
     assert_eq!(heap.out(), (0, 0), "something was not given back");
   }
+  assert_eq!(ASKED_INSIDE.get(), asked, "memory from the global heap");
   result
 }
 
@@ -470,7 +537,7 @@ fn transfer<Ro: Role, Peer: Role>(
   while left > 0 {
     from.drain();
     let frame = left.min(16_384);
-    match from.conn.start_data(stream, frame, frame == left) {
+    match inside(|| from.conn.start_data(stream, frame, frame == left)) {
       Ok(start) => {
         from.out.extend_from_slice(start.header());
         from.out.resize(from.out.len() + start.len(), b'~');
@@ -482,7 +549,7 @@ fn transfer<Ro: Role, Peer: Role>(
     carry(from, to, 10_000);
     let arrived = to.body.remove(&stream).unwrap_or(0);
     if arrived > 0 {
-      let released = to.conn.release_data(stream, arrived as u32);
+      let released = inside(|| to.conn.release_data(stream, arrived as u32));
       released.expect("release");
     }
     carry(to, from, usize::MAX);
@@ -493,10 +560,15 @@ fn transfer<Ro: Role, Peer: Role>(
 fn a_connection_that_has_reserved_asks_for_nothing_more() {
   let len = if cfg!(miri) { 40_000 } else { 1 << 20 };
   let heaps = (Heap::default(), Heap::default());
+  // The count of the global heap sees what a call asks for, or it says nothing.
+  let before = ASKED_INSIDE.get();
+  inside(|| drop(std::hint::black_box(vec![0u8; 1])));
+  let asked = ASKED_INSIDE.get();
+  assert_eq!(asked, before + 1);
   {
     let limits = (Limits::for_client(), Limits::for_server());
-    let client = Conn::<Client>::with_reserved(limits.0, &heaps.0).expect("memory");
-    let server = Conn::<Server>::with_reserved(limits.1, &heaps.1).expect("memory");
+    let client = inside(|| Conn::<Client>::with_reserved(limits.0, &heaps.0)).expect("memory");
+    let server = inside(|| Conn::<Server>::with_reserved(limits.1, &heaps.1)).expect("memory");
     let most = limits.0.max_memory::<Client>();
     assert_eq!(heaps.0.out(), (most.octets(), most.pieces()));
     let most = limits.1.max_memory::<Server>();
@@ -509,12 +581,14 @@ fn a_connection_that_has_reserved_asks_for_nothing_more() {
     let mut server = End::around(server, &heaps.1);
     handshake(&mut client, &mut server, usize::MAX);
     let head = request("POST", &[]);
-    let stream = client.conn.send_request(&head.as_slice(), false);
+    let stream = inside(|| client.conn.send_request(&head.as_slice(), false));
     let stream = stream.expect("request");
     transfer(&mut client, &mut server, stream, len);
-    let answer = server
-      .conn
-      .send_response(stream, &[(":status", "200")], false);
+    let answer = inside(|| {
+      server
+        .conn
+        .send_response(stream, &[(":status", "200")], false)
+    });
     answer.expect("answer");
     transfer(&mut server, &mut client, stream, len);
     assert!(client.conn.stream(stream).is_none());
@@ -524,8 +598,8 @@ fn a_connection_that_has_reserved_asks_for_nothing_more() {
     assert_eq!((heaps.0.out(), heaps.1.out()), ((0, 0), (0, 0)));
     heaps.0.allow();
     heaps.1.allow();
-    let client = Conn::<Client>::with_reserved(limits.0, &heaps.0).expect("memory");
-    let server = Conn::<Server>::with_reserved(limits.1, &heaps.1).expect("memory");
+    let client = inside(|| Conn::<Client>::with_reserved(limits.0, &heaps.0)).expect("memory");
+    let server = inside(|| Conn::<Server>::with_reserved(limits.1, &heaps.1)).expect("memory");
     let after = (heaps.0.traffic(), heaps.1.traffic());
     assert_eq!(after.0.0, 2 * before.0.0, "calls of the client");
     assert_eq!(after.1.0, 2 * before.1.0, "calls of the server");
@@ -540,6 +614,7 @@ fn a_connection_that_has_reserved_asks_for_nothing_more() {
   }
   assert_eq!((heaps.0.refusals.get(), heaps.1.refusals.get()), (0, 0));
   assert_eq!((heaps.0.out(), heaps.1.out()), ((0, 0), (0, 0)));
+  assert_eq!(ASKED_INSIDE.get(), asked, "memory from the global heap");
 }
 
 /// Small limits, or the tests would take megabytes.
