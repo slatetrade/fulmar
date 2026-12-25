@@ -1,5 +1,32 @@
 # UNRELEASED
 
+## `fulmar-h2` — tunnels and WebSocket over HTTP/2
+
+### Added
+
+- **Bidirectional HTTP/2 tunnels (`Tunnel`, `Switch`, `UpgradeError`):** `Tunnel` implements
+  `futures_io::AsyncRead`, `futures_io::AsyncWrite`, `reset(reason)`, and `fulmar_net::Duplex`
+  (`Unpin + Send + 'static`), backed by `InboundCell` and a 64 KiB `OutboundCell` that batches
+  small writes until `poll_flush` or 16 KiB.
+- **Client and server tunnel entry points:** `ClientConnection::open_tunnel` (RFC 8441 Extended
+  `CONNECT` with `Switch::Switched` / `Switch::Refused`), `ClientConnection::connect_to` (plain
+  RFC 9113 §8.5 `CONNECT` with `ErrorKind::ProxyRefused`), and `Responder::upgrade` (returning
+  `UpgradeError` with the responder still usable when refused; `respond` and `start` reject `2xx`
+  answers to `CONNECT` with `ErrorKind::InvalidMessage` and send `500`).
+- **Tunnel lifecycle and scheduling:** accepted `CONNECT` streams enable incremental sharing in
+  the scheduler, disable `total`, `max_body`, and stream wait timeouts while open, reset with
+  `Reason::Cancel` when dropped before `poll_close`, and drain remaining octets and `END_STREAM`
+  (bounded by the connection `write` timeout, then a 5 s grace period for the peer's `END_STREAM`)
+  when dropped after `poll_close`.
+- **WebSocket over HTTP/2 (`websocket` and `deflate` features):** `ClientConnection::connect_websocket`,
+  `Responder::into_websocket`, and `UpgradeError::suggested_response` wired to `fulmar-reactor`'s
+  `WebSocket::after_handshake` and `websocket-proto`'s `handshake::connect`, with umbrella
+  forwarding from `fulmar`'s `reactor` and `deflate` features.
+- **Autobahn bridge and tests:** `fulmar-h2/examples/autobahn-bridge.rs` and `fulmar-h2` server
+  and client agents in `.github/workflows/autobahn.yml`, plus `loom` (`a_writer_never_sleeps_on_room`),
+  property (`an_echo`, `two_doors_answer_the_same`), `hyper` tunnel interop, and `tokio`/`smol`
+  integration suites.
+
 ## `fulmar-h2` — pulled HTTP/2 server connection and driver
 
 ### Added

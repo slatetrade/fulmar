@@ -66,6 +66,10 @@ bytes = { workspace = true, features = ["std"] }
 name = "server"
 required-features = ["tokio"]
 
+[[example]]
+name = "autobahn-bridge"
+required-features = ["tokio", "websocket", "deflate"]
+
 [target.'cfg(fulmar_loom)'.dev-dependencies]
 loom = { version = "0.7", features = ["futures"] }
 
