@@ -1442,6 +1442,9 @@ impl<Ro: Role> Connection<Ro> {
   /// the frame back: the caller still sends all of it. Neither does
   /// [`Connection::is_shutdown_complete`] know of octets that are still owed.
   ///
+  /// Have the octets in hand before the call. If they cannot be sent after it,
+  /// close the transport: nothing else brings the two ends back in step.
+  ///
   /// Returns [`Error::WouldBlock`] while anything waits for transmission: send
   /// that, and call again. A `len` of `0` without `end_stream` is
   /// [`Error::InvalidState`], because there is no such frame to begin. The other
