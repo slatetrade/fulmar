@@ -1,5 +1,21 @@
 # UNRELEASED
 
+## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
+
+### Added
+
+- **`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`:** caller-driven
+  HTTP/1.1 client driver behind the `net` feature (with `tokio` and `smol` runtime features),
+  with no background connection task. One party drives the connection at a time: first the request
+  future, then the response `Body`, parking reusable connections back into their `Parking` home
+  and closing connections through `Drop`. Supports direct reads into caller memory, vectored and
+  coalesced outbound staging (`Output`), bounded `abandon` draining without touching the runtime
+  timer, `Exclusive::poll_spoiled`, and `101 Switching Protocols` upgrades preserving early bytes.
+- **`tests/http-sim`:** deterministic seeded in-memory network simulator (`link`, `End`, `Trace`,
+  `Plan`, `Side`) and standalone scripted HTTP/1.1 peer (`Script`) over `tokio`'s paused clock.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
+
 ## `fulmar-net` — the pool of a client on a work-stealing runtime
 
 `fulmar-net` now provides the asynchronous client connection pool over `fulmar_proto::pool::Pool`
@@ -66,6 +82,19 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 client engine (`ClientConnection`) over
+  `h1-proto` and `fulmar-proto`, with shared vocabulary (`Step`, `Fault`, `OutError`, `FieldList`,
+  `TrailerLine`), request head building (`RequestStart`), borrowed response views (`ResponseView`,
+  `ClientEvent`), monotonic wait clocks (`write`, `continue_wait`, `response_head`, `body`),
+  per-exchange body and non-payload framing limits, backpressure, deferred EOF handling, RFC 9112
+  §9.8 close-delimited truncation checks, trailing-byte reuse checks, and failure retry
+  classification (`Unprocessed`, `IdleClosed`, `Unknown`).
+- **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
 
 ## `h2-proto` — one storage for a connection
 
