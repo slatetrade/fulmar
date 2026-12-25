@@ -166,6 +166,14 @@ enum FieldListInner<'a> {
 impl Default for FieldList<'_> {
   #[inline]
   fn default() -> Self {
+    Self::empty()
+  }
+}
+
+impl FieldList<'_> {
+  /// Creates an empty field list in `const` contexts.
+  #[inline]
+  pub(crate) const fn empty() -> Self {
     Self {
       inner: FieldListInner::Pairs(&[]),
     }
