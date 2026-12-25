@@ -164,6 +164,53 @@ fn request_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
     },
   ));
 
+  let mut slots = HeaderSlots::<SLOTS>::new();
+  out.push(varied::case(
+    shape,
+    fulmar(
+      "h1-proto Connection::handle_into + walk (memspan)",
+      "memspan_conn_walk_into",
+      notes::FULMAR_CONNECTION_REQUEST,
+    ),
+    |head| {
+      let mut slots = HeaderSlots::<SLOTS>::new();
+      let mut connection = Connection::<Server, General>::new();
+      let mut items = connection.handle_into(head, &mut slots);
+      match items.next() {
+        Ok(Some(Item::Head {
+          view,
+          line: StartLine::Request(line),
+          ..
+        })) => verify_request(
+          head,
+          items.consumed(),
+          line.method.as_bytes(),
+          target_bytes(line.target),
+          view.headers().map(|(k, v)| (k.as_bytes(), v)),
+        ),
+        other => Err(format!("unexpected item: {other:?}")),
+      }
+    },
+    move |head| {
+      let mut connection = Connection::<Server, General>::new();
+      let mut items = connection.handle_into(head, &mut slots);
+      match items.next() {
+        Ok(Some(Item::Head {
+          view,
+          line: StartLine::Request(line),
+          ..
+        })) => {
+          let mut acc = line.method.len() as u64 + target_bytes(line.target).len() as u64;
+          for (k, v) in view.headers() {
+            acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
+          }
+          acc
+        }
+        other => panic!("conn walk failed: {other:?}"),
+      }
+    },
+  ));
+
   // The same for a caller that takes the method and the target as bytes.
   let mut slots = HeaderSlots::<SLOTS>::new();
   out.push(varied::case(
@@ -436,6 +483,57 @@ fn response_cases(shape: &Shape, out: &mut Vec<BenchCase>) {
       let mut connection = Connection::<Client, General>::new();
       write_minimal_client_req(&mut connection, &mut scratch);
       let mut items = connection.handle(head);
+      match items.next() {
+        Ok(Some(Item::Head {
+          view,
+          line: StartLine::Status(line),
+          ..
+        })) => {
+          let mut acc = u64::from(line.code) + line.reason.len() as u64;
+          for (k, v) in view.headers() {
+            acc = acc.wrapping_add(k.len() as u64 + v.len() as u64);
+          }
+          acc
+        }
+        other => panic!("conn resp walk failed: {other:?}"),
+      }
+    },
+  ));
+
+  let mut slots = HeaderSlots::<SLOTS>::new();
+  let mut scratch = [0u8; 256];
+  out.push(varied::case(
+    shape,
+    fulmar(
+      "h1-proto Connection::handle_into + walk (memspan)",
+      "memspan_conn_walk_into",
+      notes::FULMAR_CONNECTION_RESPONSE,
+    ),
+    |head| {
+      let mut slots = HeaderSlots::<SLOTS>::new();
+      let mut connection = Connection::<Client, General>::new();
+      let mut scratch = [0u8; 256];
+      write_minimal_client_req(&mut connection, &mut scratch);
+      let mut items = connection.handle_into(head, &mut slots);
+      match items.next() {
+        Ok(Some(Item::Head {
+          view,
+          line: StartLine::Status(line),
+          ..
+        })) => verify_response(
+          head,
+          items.consumed(),
+          line.code,
+          line.reason,
+          view.headers().map(|(k, v)| (k.as_bytes(), v)),
+        ),
+        other => Err(format!("unexpected item: {other:?}")),
+      }
+    },
+    move |head| {
+      let mut connection = Connection::<Client, General>::new();
+      write_minimal_client_req(&mut connection, &mut scratch);
+      let mut items = connection.handle_into(head, &mut slots);
       match items.next() {
         Ok(Some(Item::Head {
           view,

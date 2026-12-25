@@ -6,14 +6,14 @@ use memspan::{Tier, TierKind};
 use super::{
   LineEnd,
   fields::{
-    FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, has_index, read_head,
+    FirstPass, MIN_LENGTH, PlainLine, PlainRequestLine, first_pass, has_index, read_head_if_room,
     read_head_without_spans,
   },
   index::Positions,
   oracle,
-  received::{FirstLine, Received},
+  received::{FieldTable, FirstLine, Received},
   request_line::{RequestLine, Target, parse_request_line_body},
-  scan::{KeyFields, MAX_HEADERS, scan_head_from_buffer},
+  scan::{KeyFields, MAX_HEADERS, by_value::scan_head_from_buffer},
   stateless::{
     HeaderSlots, ParseOptions, ParsedHeaders, parse_request_head_indexed,
     parse_request_head_strict, parse_response_head_indexed, parse_response_head_strict,
@@ -94,7 +94,7 @@ pub(super) fn assert_request_agrees(tier: Tier, input: &[u8], options: ParseOpti
 
   let skip = skip_leading_empty_lines_capped(input, options.leading_empty_lines());
   let region = input.get(skip.unwrap_or(input.len())..).unwrap_or_default();
-  assert_connection_agrees::<RequestLine<'_>>(tier, region, is_valid);
+  assert_connection_agrees::<RequestLine<'_>>(tier, region, is_valid, &mut Lent::new());
   assert_scan_agrees::<PlainRequestLine>(tier, region, options, is_valid, |line, body| {
     let want = parse_request_line_body(body).ok().filter(|line| {
       let has_plain_target = match line.target {
@@ -132,7 +132,7 @@ pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOpt
   };
   assert!(is_valid || got_slots.is_empty(), "{tier:?} on {input:?}");
 
-  assert_connection_agrees::<StatusLine<'_>>(tier, input, is_valid);
+  assert_connection_agrees::<StatusLine<'_>>(tier, input, is_valid, &mut Lent::new());
   assert_scan_agrees::<StatusLine<'_>>(tier, input, options, is_valid, |line, body| {
     let want = parse_status_line_body(body)
       .ok()
@@ -144,11 +144,47 @@ pub(super) fn assert_response_agrees(tier: Tier, input: &[u8], options: ParseOpt
   });
 }
 
-/// What the index reads for a connection at this tier. `is_valid` says that the exact
-/// path of the stateless parsers accepts the head.
-fn assert_connection_agrees<'a, L: FirstLine<'a>>(tier: Tier, region: &'a [u8], is_valid: bool) {
+/// What a driver lends: room for the places of all fields, and too little for most heads.
+struct Lent {
+  all: HeaderSlots<MAX_HEADERS>,
+  two: HeaderSlots<2>,
+}
+
+impl Lent {
+  /// With scratch space that holds no position of any head.
+  fn new() -> Self {
+    let (mut all, two) = (HeaderSlots::new(), HeaderSlots::new());
+    *all.positions_mut() = Positions::poisoned();
+    Self { all, two }
+  }
+}
+
+/// What the index reads for a connection at this tier, with room for the places of the
+/// fields and without. `is_valid` says that the exact path of the stateless parsers
+/// accepts the head.
+fn assert_connection_agrees<'a, L: FirstLine<'a>>(
+  tier: Tier,
+  region: &'a [u8],
+  is_valid: bool,
+  lent: &'a mut Lent,
+) {
   let mut head = Received::<L>::empty();
-  if head.read_at(tier, region) {
+  let is_read = head.read_at(tier, region, &mut FieldTable::none());
+
+  for (mut table, room) in [(lent.all.lend(), MAX_HEADERS), (lent.two.lend(), 2)] {
+    let mut placed = Received::<L>::empty();
+    assert_eq!(placed.read_at(tier, region, &mut table), is_read);
+    if is_read {
+      let count = placed.view().field_count();
+      assert_eq!(
+        placed.view().places(),
+        if count <= room { count } else { 0 }
+      );
+      assert_received_agrees(&placed, region);
+    }
+  }
+
+  if is_read {
     return assert_received_agrees(&head, region);
   }
   let can_index = region.len() >= MIN_LENGTH && has_index(tier.kind());
@@ -247,7 +283,9 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
 
   let first = first_pass::<L>(tier, bounded, &mut positions, spans);
   let mut key = KeyFields::default();
-  let head = read_head::<L>(tier, bounded, &mut positions, spans, &mut key);
+  let read = read_head_if_room::<L>(tier, bounded, &mut positions, spans, &mut key);
+  let has_room = read.is_ok();
+  let head = read.ok().flatten();
   if is_valid && bounded.len() >= MIN_LENGTH && has_index(tier.kind()) {
     let end = head.as_ref().map(|head| head.end);
     let Some(block) = end.and_then(|end| bounded.get(..end)) else {
@@ -261,11 +299,12 @@ fn assert_scan_agrees<'a, L: PlainLine<'a>>(
   }
   let mut other_key = KeyFields::default();
   let mut other_positions = Positions::poisoned();
-  let other = read_head_without_spans::<L>(tier, bounded, &mut other_positions, &mut other_key);
+  let other =
+    read_head_without_spans::<L, false>(tier, bounded, &mut other_positions, &mut other_key);
   let Some(head) = head else {
     assert_ne!(first, FirstPass::Head);
     // Without spans the options do not say how many fields are too many.
-    assert!(other.is_none_or(|other| other.field_count > most_fields));
+    assert!(other.is_none_or(|other| !has_room && other.field_count > most_fields));
     return;
   };
   let Some(other) = other else {
@@ -341,6 +380,18 @@ fn is_plain(block: &[u8]) -> bool {
     rest = rest.get(end..).unwrap_or_default();
   }
   true
+}
+
+#[cfg(all(test, feature = "std", not(miri)))]
+std::thread_local! {
+  /// How many passes the index has made on this thread.
+  static PASSES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Each pass over a head says so here, for the test of what a head costs.
+#[cfg(all(test, feature = "std", not(miri)))]
+pub(super) fn count_pass() {
+  PASSES.set(PASSES.get() + 1);
 }
 
 // No tier that Miri offers has an index, so there these would test nothing.

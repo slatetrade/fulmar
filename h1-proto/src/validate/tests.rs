@@ -12,7 +12,7 @@ use crate::{
   error::SuggestedStatus,
   head::{
     request_line::parse_request_line,
-    scan::{find_head_end, scan_head},
+    scan::{by_value::scan_head, find_head_end},
     status_line::parse_status_line,
   },
 };

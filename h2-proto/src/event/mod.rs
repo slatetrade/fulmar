@@ -25,9 +25,9 @@ mod tests;
 /// Ordered vector of up to two borrowed wire slices ready for the transport
 /// driver to write (`writev` / sequential `write`).
 ///
-/// Control frames and bare-tier stream frames yield a single segment; heap-tier
-/// `DATA` frames yield two segments `[9-octet frame header, body slice]` so
-/// body bytes are never copied just to concatenate onto their frame header.
+/// Control frames and header blocks yield a single segment; `DATA` frames yield
+/// two segments `[9-octet frame header, body slice]` so body bytes are never
+/// copied just to concatenate onto their frame header.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct Transmit<'a> {
   segments: [&'a [u8]; 2],

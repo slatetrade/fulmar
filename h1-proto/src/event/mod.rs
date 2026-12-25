@@ -31,7 +31,7 @@ use crate::{
     Borrows, Exchange, Lifecycle, RecvState, SendState, inbound, tunnel::TunnelPhase, writable,
   },
   error::Error,
-  head::{HeadView, RequestLine, StatusLine},
+  head::{HeadView, RequestLine, StatusLine, received::FieldTable},
 };
 
 /// No message body is being received, so there is no ceiling to narrow.
@@ -348,8 +348,8 @@ impl core::fmt::Debug for Item<'_> {
   }
 }
 
-/// The borrowed iterator a connection returns from `handle`. Drive it with
-/// [`next`](Self::next) until it yields `Ok(None)`.
+/// The borrowed iterator a connection returns from `handle` and `handle_into`. Drive it
+/// with [`next`](Self::next) until it yields `Ok(None)`.
 ///
 /// # Lifetime and borrow architecture
 ///
@@ -380,6 +380,8 @@ impl core::fmt::Debug for Item<'_> {
 /// driver's accumulation buffer and outlives the iterator; the connection borrow
 /// lasts exactly as long as the iterator does. Collapsing them would tie every
 /// item's bytes to the connection's borrow and make the whole design pointless.
+/// The slots of `handle_into` are borrowed at `'a` too. Each head takes its part of them
+/// for good (`FieldTable`), so its view may look there as long as into the input.
 ///
 /// **The connection is DESTRUCTURED, never borrowed whole.** This type does not
 /// hold `&'c mut Connection`. It holds a separate `&'c mut` borrow of each
@@ -448,6 +450,8 @@ pub struct Items<'a, 'c> {
   /// The driver's input slice. Every item's payload is re-sliced out of this,
   /// and it is `Copy`, so handing a piece of it out never borrows the iterator.
   pub(crate) input: &'a [u8],
+  /// The room that the driver has lent for the places of the heads' fields.
+  pub(crate) table: FieldTable<'a>,
   /// Whether the connection is a client, off the type-state: the pump is one
   /// non-generic function, so the role reaches it as a value.
   pub(crate) is_client: bool,
@@ -525,7 +529,7 @@ impl<'a, 'c> Items<'a, 'c> {
   /// the state it borrows, which is what keeps the borrows disjoint by
   /// construction.
   #[inline]
-  pub(crate) fn new(input: &'a [u8], borrows: Borrows<'c>) -> Self {
+  pub(crate) fn new(input: &'a [u8], table: FieldTable<'a>, borrows: Borrows<'c>) -> Self {
     let Borrows {
       is_client,
       max_body,
@@ -547,6 +551,7 @@ impl<'a, 'c> Items<'a, 'c> {
     } = borrows;
     Self {
       input,
+      table,
       is_client,
       max_body,
       max_chunk_framing,

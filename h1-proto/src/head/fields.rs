@@ -17,7 +17,7 @@ use memspan::{Class, ClassSpec, Scanner, Tier, TierKind, WithTier};
 use super::{
   index::{FieldContent, Index, Positions, Printable, class, index, may_end},
   request_line::{RequestLine, Target},
-  scan::{FieldSpan, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
+  scan::{FieldSpan, HeadExtent, INBOUND_KEY_FIELDS, KeyFields, MAX_HEADERS, record_key_field},
   stateless::HeaderSpan,
   status_line::StatusLine,
   swar::{is_origin_fast_byte, is_reg_name_fast_byte},
@@ -124,6 +124,13 @@ pub(crate) struct IndexedHead<L> {
   pub(crate) host_is_plain: bool,
 }
 
+/// A head has more fields than there are places for their spans. The pass that has counted
+/// them, the second one if `is_wide`, may still read it without spans.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct NoRoom {
+  pub(crate) is_wide: bool,
+}
+
 /// Reads the head at the start of `input`, which is all that the exact path may
 /// look at too. `None` means that the exact path has to be asked: also when the
 /// input is shorter than [`MIN_LENGTH`], when the tier [has no index](has_index), and
@@ -138,21 +145,47 @@ pub(crate) fn read_head<'a, L: PlainLine<'a>>(
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
 ) -> Option<IndexedHead<L>> {
-  read::<L, true>(tier, input, positions, spans, key)
+  read::<L, true>(tier, input, positions, spans, key).into_head(input)
 }
 
-/// As [`read_head`], for a caller that keeps no spans.
+/// As [`read_head`], for a caller that can also do without spans. `Err` says that there
+/// are too few places for them.
 #[inline(always)]
-pub(crate) fn read_head_without_spans<'a, L: PlainLine<'a>>(
+pub(crate) fn read_head_if_room<'a, L: PlainLine<'a>>(
+  tier: Tier,
+  input: &'a [u8],
+  positions: &mut Positions,
+  spans: &mut [HeaderSpan],
+  key: &mut KeyFields,
+) -> Result<Option<IndexedHead<L>>, NoRoom> {
+  let answer = read::<L, true>(tier, input, positions, spans, key);
+  match answer.into_head(input) {
+    None if answer.has_no_room() => Err(NoRoom {
+      is_wide: answer.is_wider(),
+    }),
+    head => Ok(head),
+  }
+}
+
+/// As [`read_head`], for a caller that keeps no spans. With `WIDE` it begins with the
+/// second pass, because the first one is known not to read this head.
+#[inline(always)]
+pub(crate) fn read_head_without_spans<'a, L: PlainLine<'a>, const WIDE: bool>(
   tier: Tier,
   input: &'a [u8],
   positions: &mut Positions,
   key: &mut KeyFields,
 ) -> Option<IndexedHead<L>> {
-  read::<L, false>(tier, input, positions, &mut [], key)
+  let answer = if WIDE {
+    read_wide_head::<L, false>(tier, input, positions, &mut [], key)
+  } else {
+    read::<L, false>(tier, input, positions, &mut [], key)
+  };
+  answer.into_head(input)
 }
 
-/// Both of the above. `SPANS` says whether there are places for them.
+/// What the last pass answers, for all of the above. `SPANS` says whether there are places
+/// for spans.
 #[inline(always)]
 fn read<'a, L: PlainLine<'a>, const SPANS: bool>(
   tier: Tier,
@@ -160,9 +193,9 @@ fn read<'a, L: PlainLine<'a>, const SPANS: bool>(
   positions: &mut Positions,
   spans: &mut [HeaderSpan],
   key: &mut KeyFields,
-) -> Option<IndexedHead<L>> {
+) -> Answer {
   if input.len() < MIN_LENGTH {
-    return None;
+    return Answer::EXACT;
   }
   let task = ReadHead::<L, false, SPANS> {
     input,
@@ -175,7 +208,7 @@ fn read<'a, L: PlainLine<'a>, const SPANS: bool>(
   if answer.is_wider() {
     answer = read_wide_head::<L, SPANS>(tier, input, positions, spans, key);
   }
-  answer.into_head(input)
+  answer
 }
 
 /// The second pass over a head that the first one could not read, for the values
@@ -253,8 +286,7 @@ struct ReadHead<'a, 'o, L, const WIDE: bool, const SPANS: bool> {
 /// `ci/blocked_reads.py` finds such loads.
 #[derive(Copy, Clone)]
 struct Answer {
-  /// In 16 bits each, from the lowest on, where the head ends, where its start line
-  /// ends, and how many fields it has. Above them stand the flags.
+  /// The [`HeadExtent`], and above it the flags.
   head: u64,
   /// What [`PlainLine::read`] has given, with the flag [`HAS_LINE`](Self::HAS_LINE).
   line: u64,
@@ -265,6 +297,7 @@ impl Answer {
   const IS_WIDER: u64 = 1 << 49;
   const HAS_LINE: u64 = 1 << 50;
   const HOST_IS_PLAIN: u64 = 1 << 51;
+  const HAS_NO_ROOM: u64 = 1 << 52;
 
   /// The exact path has to be asked.
   const EXACT: Self = Self { head: 0, line: 0 };
@@ -275,13 +308,34 @@ impl Answer {
     line: 0,
   };
 
+  /// For a head with more lines than there are places. With `is_wide` the second pass has
+  /// counted them.
+  ///
+  /// A pass ends a line at every byte that it does not know. So the first one can count
+  /// too many in a head whose values hold HTAB or `obs-text`, and the second has to say
+  /// whether there is room. None of those ends is a CRLF.
+  #[cold]
+  #[inline(never)]
+  fn without_room(input: &[u8], positions: &[[u16; 2]], is_wide: bool) -> Self {
+    let ends_line = |&[_, end]: &[u16; 2]| {
+      let behind = input.get(usize::from(end)..).unwrap_or_default();
+      behind.starts_with(b"\r\n")
+    };
+    if !positions.iter().all(ends_line) {
+      return Self::WIDER;
+    }
+    let is_wide = if is_wide { Self::IS_WIDER } else { 0 };
+    Self {
+      head: Self::HAS_NO_ROOM | is_wide,
+      line: 0,
+    }
+  }
+
   /// A head that ends at `end`, which the positions of 16 bits bound.
   #[inline(always)]
   fn of_head(end: usize, lines: &Lines, line: Option<u64>, host_is_plain: bool) -> Self {
-    let mut head = Self::IS_HEAD
-      | end as u64
-      | (lines.start_line_end as u64).wrapping_shl(16)
-      | (lines.field_count as u64).wrapping_shl(32);
+    let extent = HeadExtent::new(end, lines.start_line_end, lines.field_count);
+    let mut head = Self::IS_HEAD | extent.0;
     if line.is_some() {
       head |= Self::HAS_LINE;
     }
@@ -299,20 +353,25 @@ impl Answer {
     self.head & Self::IS_WIDER != 0
   }
 
+  #[inline(always)]
+  const fn has_no_room(self) -> bool {
+    self.head & Self::HAS_NO_ROOM != 0
+  }
+
   /// The head at the start of `input`, if this is one.
   #[inline(always)]
   fn into_head<'a, L: PlainLine<'a>>(self, input: &'a [u8]) -> Option<IndexedHead<L>> {
     if self.head & Self::IS_HEAD == 0 {
       return None;
     }
-    let part = |shift: u32| usize::from(self.head.wrapping_shr(shift) as u16);
-    let start_line_end = part(16);
+    let extent = HeadExtent(self.head);
+    let start_line_end = extent.start_line_end();
     let has_line = self.head & Self::HAS_LINE != 0;
     Some(IndexedHead {
       line: has_line.then(|| L::of_bits(self.line, input, start_line_end)),
       start_line_end,
-      end: part(0),
-      field_count: part(32),
+      end: extent.end(),
+      field_count: extent.field_count(),
       host_is_plain: self.head & Self::HOST_IS_PLAIN != 0,
     })
   }
@@ -329,6 +388,8 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
     if !has_index(scan.kind()) {
       return Answer::EXACT;
     }
+    #[cfg(all(test, feature = "std", not(miri)))]
+    super::index_oracle::count_pass();
     let input = self.input;
     let found = if WIDE {
       index::<S, FieldContent>(scan, input, self.positions)
@@ -346,8 +407,9 @@ impl<'a, L: PlainLine<'a>, const WIDE: bool, const SPANS: bool> WithTier
       return Answer::EXACT;
     };
     let (positions, _) = positions.as_chunks();
-    let Some(lines) = read_lines::<WIDE, SPANS>(input, positions, self.spans) else {
-      return Answer::WIDER;
+    let lines = match read_lines::<WIDE, SPANS>(input, positions, self.spans) {
+      Ok(lines) => lines,
+      Err(answer) => return answer,
     };
 
     if SPANS {
@@ -380,15 +442,19 @@ struct Lines {
 /// Each check goes into one flag, which is tested once behind the loop. After a
 /// check that failed, a delimiter can stand in front of its line's start, so the
 /// lengths wrap. Nothing is read through them.
+///
+/// `Err` is what the pass answers for a head that it does not read.
 #[inline(always)]
 fn read_lines<const WIDE: bool, const SPANS: bool>(
   input: &[u8],
   positions: &[[u16; 2]],
   spans: &mut [HeaderSpan],
-) -> Option<Lines> {
-  let (&[delimiter, end], lines) = positions.split_first()?;
+) -> Result<Lines, Answer> {
+  let (&[delimiter, end], lines) = positions.split_first().ok_or(Answer::WIDER)?;
   let start_line_end = usize::from(end).wrapping_add(2);
-  let &[cr, lf] = input.get(usize::from(end)..start_line_end)?.first_chunk()?;
+  let line_end = input.get(usize::from(end)..start_line_end);
+  let line_end = line_end.and_then(|bytes| bytes.first_chunk());
+  let &[cr, lf] = line_end.ok_or(Answer::WIDER)?;
   let mut wrong = u32::from(u16::from_le_bytes([cr, lf]) ^ CRLF);
   let mut candidates = 0u64;
   let mut start = start_line_end;
@@ -431,17 +497,22 @@ fn read_lines<const WIDE: bool, const SPANS: bool>(
     Some(())
   };
   if SPANS {
-    let spans = spans.get_mut(..lines.len())?;
+    let Some(spans) = spans.get_mut(..lines.len()) else {
+      return Err(Answer::without_room(input, positions, WIDE));
+    };
     for (i, (line, span)) in lines.iter().zip(spans).enumerate() {
-      field(i, line, Some(span))?;
+      field(i, line, Some(span)).ok_or(Answer::WIDER)?;
     }
   } else {
     for (i, line) in lines.iter().enumerate() {
-      field(i, line, None)?;
+      field(i, line, None).ok_or(Answer::WIDER)?;
     }
   }
 
-  (wrong == 0).then_some(Lines {
+  if wrong != 0 {
+    return Err(Answer::WIDER);
+  }
+  Ok(Lines {
     delimiter: usize::from(delimiter),
     start_line_end,
     field_count: lines.len(),

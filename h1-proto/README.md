@@ -302,6 +302,32 @@ fn main() -> Result<(), h1_proto::Error> {
 }
 ```
 
+### Several fields of one head
+
+`HeadView::headers`, `header` and `header_all` walk over the head, each time from its
+first line. A driver that needs more than one field lends the connection a
+`HeaderSlots`: `handle_into` notes there where each field is, which the connection finds
+out in any case while it reads the head. The view then looks into these notes, and
+answers the same.
+
+```rust
+use h1_proto::{Connection, General, HeaderSlots, Item, Server};
+
+// One for each worker is enough, whatever it holds from an earlier call. `N` says how
+// many fields find room. A head with more of them is walked over as after `handle`.
+let mut slots = HeaderSlots::<64>::new();
+let mut conn = Connection::<Server, General>::new();
+let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n";
+
+let mut items = conn.handle_into(request, &mut slots);
+let Some(Item::Head { view, .. }) = items.next()? else {
+  unreachable!("the whole head is there")
+};
+assert_eq!(view.header("host"), Some(b"example.com".as_slice()));
+assert_eq!(view.header("accept"), Some(b"*/*".as_slice()));
+# Ok::<(), h1_proto::Error>(())
+```
+
 ### Step 7: the error path
 
 A protocol violation is terminal, and a server owes exactly **one** answer for

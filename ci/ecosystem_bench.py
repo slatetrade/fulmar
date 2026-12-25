@@ -428,6 +428,7 @@ def short_fulmar_tag(row: dict[str, Any]) -> str:
         "swar_keepalive": "SWAR",
         "swar_fresh": "SWAR",
         "memspan_conn_walk": "memspan",
+        "memspan_conn_walk_into": "memspan-slots",
         "swar_conn_walk": "SWAR",
     }.get(str(row.get("fulmar_variant", "")), "fulmar")
 
@@ -713,24 +714,26 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 CONNECTION_ENTRY = "Connection::handle"
+SLOTS_ENTRY = "Connection::handle_into"
 BYTES_ENTRY = "Strict, bytes"
 
 
 def fulmar_entry(row: dict[str, Any]) -> str:
-    """The `fulmar` call a row times: `Connection::handle`, or else the stateless readers.
+    """The `fulmar` call a row times: one of the two of a `Connection`, or else the stateless readers.
 
     The time of a caller that takes the request line as bytes must not stand for one that takes it as `&str`, which
     most competitors give. So it has a name of its own.
     """
-    entries = (CONNECTION_ENTRY, BYTES_ENTRY)
+    # The longer name first, because it begins with the other.
+    entries = (SLOTS_ENTRY, CONNECTION_ENTRY, BYTES_ENTRY)
     return next((e for e in entries if e in row["implementation"]), "")
 
 
 def headline_lines(rows: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
     """One headline line for each `fulmar` call in `rows`, each against the same competitors.
 
-    A driver of ours pays for `Connection::handle`, so it stands beside the stateless readers
-    rather than behind the faster of the two.
+    A driver of ours pays for a `Connection`, so its calls stand beside the stateless readers
+    rather than behind the faster of them.
     """
     entries = sorted({fulmar_entry(r) for r in rows if r["is_fulmar"] and not r["is_reference_floor"]})
     return [(e, [r for r in rows if not r["is_fulmar"] or fulmar_entry(r) == e]) for e in entries]
@@ -795,7 +798,8 @@ def render_markdown(merged: dict[str, Any]) -> str:
         "## 2. Cross-Architecture / Cross-CPU Headline Matrix",
         "",
         "Each row compares only equivalent operations within the same `operation_group` and ranks distinct contenders once (`< 1.00x` means `fulmar` is faster). "
-        "Where `fulmar` has them, `Connection::handle` and a caller that takes the request line as bytes have rows of their own beside the stateless readers.",
+        "Where `fulmar` has them, `Connection::handle`, `Connection::handle_into`, which keeps where the fields are, and a caller that takes the request line as bytes "
+        "have rows of their own beside the stateless readers.",
         "",
         "| Workload (Operation Group) | " + " | ".join(g["label"] for g in groups) + " |",
         "|---|" + "|".join("---" for _ in groups) + "|",
@@ -1055,8 +1059,10 @@ def _selftest() -> int:
         assert evaluate_group([dict(r, median_ns=50.0) for r in rows])["fulmar_tied_first"] is True
         assert evaluate_group([dict(rows[0], target_met=False), rows[1]])["ranking_complete"] is False
 
-        both = [rows[0], dict(rows[0], implementation="h1-proto Connection::handle + walk"), rows[1]]
-        assert [(entry, len(line)) for entry, line in headline_lines(both)] == [("", 2), (CONNECTION_ENTRY, 2)]
+        calls = ("Connection::handle + walk", "Connection::handle_into + walk")
+        each = [rows[0], *(dict(rows[0], implementation=f"h1-proto {call}") for call in calls), rows[1]]
+        lines = [(entry, len(line)) for entry, line in headline_lines(each)]
+        assert lines == [("", 2), (CONNECTION_ENTRY, 2), (SLOTS_ENTRY, 2)]
         names = ("h1-proto HeaderSlots Strict (memspan)", "h1-proto HeaderSlots Strict, bytes (memspan)")
         assert [fulmar_entry({"implementation": n}) for n in names] == ["", BYTES_ENTRY]
 

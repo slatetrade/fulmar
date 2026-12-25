@@ -17,8 +17,9 @@
 //!   returning [`H2Error::EnhanceYourCalm`] on overflow to guard against
 //!   unbounded continuation streams).
 //!
-//! Supports both bare `no_std` (`ContinuationAssembler::from_buffer`) and heap
-//! tiers (`ContinuationAssembler::new`).
+//! A connection reassembles on the heap (`ContinuationAssembler::new`). The
+//! link-time proof that no input makes the assembler panic runs over a borrowed
+//! slice (`ContinuationAssembler::from_buffer`).
 
 use core::fmt;
 
@@ -157,8 +158,7 @@ pub enum ContinuationError {
   /// Accumulated compressed field-block bytes exceeded `max_header_block_bytes`.
   #[error("compressed header block exceeds limit ({0} octets)")]
   HeaderBlockTooLarge(usize),
-  /// Caller-provided fixed backing storage (or heap reservation) could not hold
-  /// the accumulated field block.
+  /// The backing storage could not hold the accumulated field block.
   #[error(transparent)]
   Buffer(#[from] BufferTooSmallDetail),
 }
@@ -188,6 +188,8 @@ struct ActiveBlock {
 }
 
 enum Storage<'a> {
+  // Made by the link-time proof and by tests alone.
+  #[allow(dead_code)]
   Borrowed(&'a mut [u8]),
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   Owned(std::vec::Vec<u8>),
@@ -264,8 +266,8 @@ impl Storage<'_> {
 
 /// Stateful RFC 9113 §6.10 `CONTINUATION` reassembler.
 ///
-/// Works identically across bare `no_std` (using [`ContinuationAssembler::from_buffer`])
-/// and heap tiers (using `ContinuationAssembler::new`).
+/// Works identically over a borrowed slice ([`ContinuationAssembler::from_buffer`])
+/// and on the heap (`ContinuationAssembler::new`).
 pub struct ContinuationAssembler<'a> {
   storage: Storage<'a>,
   active: Option<ActiveBlock>,
@@ -348,6 +350,7 @@ impl<'a> ContinuationAssembler<'a> {
   /// Creates a zero-allocation `CONTINUATION` assembler backed by caller-owned
   /// `buf` with default limits ([`DEFAULT_MAX_HEADER_BLOCK_BYTES`] and
   /// [`DEFAULT_MAX_CONTINUATION_FRAMES`]).
+  #[allow(dead_code)]
   #[inline]
   pub fn from_buffer(buf: &'a mut [u8]) -> Self {
     Self {

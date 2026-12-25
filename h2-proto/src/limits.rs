@@ -31,19 +31,17 @@ pub const DEFAULT_MAX_PENDING_CONTROL_FRAMES: u32 = 1_024;
 /// Default connection-lifetime cap on stream errors caused by bad peer frames (`1_024`).
 pub const DEFAULT_MAX_PEER_STREAM_ERRORS: u32 = 1_024;
 
-/// Default cap on queued outbound stream frames on heap tiers (`128`).
+/// Default cap on queued outbound stream frames (`128`).
 pub const DEFAULT_MAX_OUTBOUND_FRAMES: usize = 128;
 
 /// Default threshold in octets at which `release_data` automatically queues a
 /// `WINDOW_UPDATE` frame (`32 KiB`).
 pub const DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
 
-/// Default connection-level receive window size on heap tiers (`1 MiB`).
+/// Default connection-level receive window size (`1 MiB`).
 ///
 /// Larger than the RFC 9113 §6.9.2 baseline (`65_535`) so a single unread
-/// stream cannot stall all other streams on the same connection. Bare `no_std`
-/// connections keep `65_535` unless configured explicitly via
-/// [`Limits::with_connection_window_size`].
+/// stream cannot stall all other streams on the same connection.
 pub const DEFAULT_CONNECTION_WINDOW_SIZE: u32 = 1_048_576;
 
 /// Connection-level HTTP/2 settings and resource-protection budgets.
@@ -71,9 +69,8 @@ pub struct Limits {
 impl Limits {
   /// Recommended client defaults: `ENABLE_PUSH = 0`, `ENABLE_CONNECT_PROTOCOL`
   /// off, `NO_RFC7540_PRIORITIES = 1`, 128 concurrent streams, 64 KiB header
-  /// list cap, 4 KiB encoder/decoder dynamic tables, 1 MiB heap connection
-  /// receive window (65,535 on bare `no_std`), and full resource-protection
-  /// budgets.
+  /// list cap, 4 KiB encoder/decoder dynamic tables, 1 MiB connection receive
+  /// window, and full resource-protection budgets.
   #[inline]
   pub const fn for_client() -> Self {
     Self {
@@ -102,8 +99,7 @@ impl Limits {
   /// [`Limits::with_enable_connect_protocol`] to advertise it), omits
   /// `SETTINGS_ENABLE_PUSH` on the wire (RFC 9113 §6.5.2), 128 concurrent
   /// streams, 64 KiB header list cap, 4 KiB encoder/decoder dynamic tables,
-  /// 1 MiB heap connection receive window (65,535 on bare `no_std`), and
-  /// resource-protection bounds.
+  /// 1 MiB connection receive window, and resource-protection bounds.
   #[inline]
   pub const fn for_server() -> Self {
     Self {
@@ -204,9 +200,8 @@ impl Limits {
   ///
   /// When above `65_535`, `Connection::start` queues an initial connection
   /// `WINDOW_UPDATE` immediately after `SETTINGS` so a single unread stream
-  /// cannot stall all other streams on the connection. When left unset, heap
-  /// tiers default to [`DEFAULT_CONNECTION_WINDOW_SIZE`] (`1 MiB`) and bare
-  /// `no_std` connections default to `65_535`.
+  /// cannot stall all other streams on the connection. Defaults to
+  /// [`DEFAULT_CONNECTION_WINDOW_SIZE`] (`1 MiB`).
   #[inline]
   pub const fn with_connection_window_size(mut self, size: u32) -> Result<Self, FrameError> {
     if size < DEFAULT_INITIAL_WINDOW_SIZE || size > MAX_WINDOW_SIZE {
@@ -252,8 +247,7 @@ impl Limits {
 
   /// Sets the maximum compressed field-block bytes accumulated across
   /// `CONTINUATION` frames, overriding the derived cap (four times
-  /// `max_header_list_size` on heap tiers, the continuation buffer on bare
-  /// `no_std`). A block over the cap ends the connection with
+  /// `max_header_list_size`). A block over the cap ends the connection with
   /// `ENHANCE_YOUR_CALM`.
   ///
   /// Refuses values smaller than the advertised `max_header_list_size` so the
@@ -311,7 +305,7 @@ impl Limits {
     self
   }
 
-  /// Sets the maximum queued outbound stream frames on heap tiers.
+  /// Sets the maximum queued outbound stream frames.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_frames(mut self, max: usize) -> Self {
@@ -359,22 +353,10 @@ impl Limits {
   }
 
   /// Returns the explicitly configured initial connection receive window size,
-  /// or `None` to use the tier default (`1 MiB` on heap tiers, `65_535` on
-  /// bare `no_std`).
+  /// or `None` to use [`DEFAULT_CONNECTION_WINDOW_SIZE`].
   #[inline]
   pub const fn connection_window_size(&self) -> Option<u32> {
     self.connection_window_size
-  }
-
-  /// Returns the effective initial connection receive window size for heap
-  /// (`is_heap == true`) or bare `no_std` (`is_heap == false`) connections.
-  #[inline]
-  pub(crate) const fn effective_connection_window_size(&self, is_heap: bool) -> u32 {
-    match self.connection_window_size {
-      Some(size) => size,
-      None if is_heap => DEFAULT_CONNECTION_WINDOW_SIZE,
-      None => DEFAULT_INITIAL_WINDOW_SIZE,
-    }
   }
 
   /// Returns `SETTINGS_MAX_FRAME_SIZE`.
@@ -415,57 +397,38 @@ impl Limits {
     continuation_frames_for(min_header_block_bytes_for(self.max_header_list_size))
   }
 
-  /// Returns the smallest continuation buffer a bare `no_std` connection
-  /// accepts: the explicit [`Limits::with_max_header_block_bytes`] cap, or
+  /// Returns the compressed header-block byte cap: the explicit
+  /// [`Limits::with_max_header_block_bytes`] cap, or four times
   /// `max_header_list_size`.
   #[inline]
-  pub(crate) const fn bare_min_header_block_bytes(&self) -> usize {
-    let min = self.min_header_block_bytes();
-    match self.max_header_block_bytes {
-      Some(v) if v > min => v,
-      _ => min,
-    }
-  }
-
-  /// Returns the compressed header-block byte cap of heap tiers: the explicit
-  /// [`Limits::with_max_header_block_bytes`] cap, or four times
-  /// `max_header_list_size`. On bare `no_std` the continuation buffer sets the
-  /// cap unless an explicit one is given.
-  #[inline]
   pub const fn max_header_block_bytes(&self) -> usize {
-    block_cap_for(self.max_header_block_bytes, self.max_header_list_size, None)
+    block_cap_for(self.max_header_block_bytes, self.max_header_list_size)
   }
 
-  /// Returns the per-block `CONTINUATION` frame cap of heap tiers: the explicit
+  /// Returns the per-block `CONTINUATION` frame cap: the explicit
   /// [`Limits::with_max_continuation_frames`] cap, or the frames of `16_384`
   /// octets that [`Limits::max_header_block_bytes`] needs (at least `32`).
   #[inline]
   pub const fn max_continuation_frames(&self) -> u32 {
     self
-      .continuation_caps_for(Some(self.max_header_list_size), None)
+      .continuation_caps_for(Some(self.max_header_list_size))
       .1
   }
 
   /// Computes the continuation assembler caps (block bytes, `CONTINUATION`
   /// frames) for an acknowledged `max_header_list_size` (`None` falls back to
-  /// the configured one) on a heap tier (`bare_buffer == None`) or a bare tier
-  /// with a continuation buffer of `bare_buffer` octets.
+  /// the configured one).
   ///
   /// Explicit caller caps win. Otherwise the block cap is four times the list
-  /// size on heap tiers and the buffer on bare `no_std`, and the frame cap is
-  /// derived from the block cap with frames of `16_384` octets, whatever our
-  /// `SETTINGS_MAX_FRAME_SIZE` is.
+  /// size, and the frame cap is derived from the block cap with frames of
+  /// `16_384` octets, whatever our `SETTINGS_MAX_FRAME_SIZE` is.
   #[inline]
-  pub(crate) const fn continuation_caps_for(
-    &self,
-    list_size: Option<u32>,
-    bare_buffer: Option<usize>,
-  ) -> (usize, u32) {
+  pub(crate) const fn continuation_caps_for(&self, list_size: Option<u32>) -> (usize, u32) {
     let ls = match list_size {
       Some(v) => v,
       None => self.max_header_list_size,
     };
-    let block_bytes = block_cap_for(self.max_header_block_bytes, ls, bare_buffer);
+    let block_bytes = block_cap_for(self.max_header_block_bytes, ls);
     let cont_frames = match self.max_continuation_frames {
       Some(v) => {
         let min_cont = continuation_frames_for(min_header_block_bytes_for(ls));
@@ -502,7 +465,7 @@ impl Limits {
     self.max_peer_stream_errors
   }
 
-  /// Returns the heap outbound stream-frame queue cap.
+  /// Returns the outbound stream-frame queue cap.
   #[inline]
   pub const fn max_outbound_frames(&self) -> usize {
     self.max_outbound_frames
@@ -521,24 +484,19 @@ const fn min_header_block_bytes_for(list_size: u32) -> usize {
 }
 
 /// The compressed header-block cap: an explicit cap (never below the list
-/// size), else the bare continuation buffer, else four times the list size.
+/// size), else four times the list size.
 #[inline]
-const fn block_cap_for(
-  explicit: Option<usize>,
-  list_size: u32,
-  bare_buffer: Option<usize>,
-) -> usize {
+const fn block_cap_for(explicit: Option<usize>, list_size: u32) -> usize {
   let min = min_header_block_bytes_for(list_size);
-  match (explicit, bare_buffer) {
-    (Some(v), _) => {
+  match explicit {
+    Some(v) => {
       if v > min {
         v
       } else {
         min
       }
     }
-    (None, Some(buffer)) => buffer,
-    (None, None) => min.saturating_mul(HEADER_LIST_OVERRUN_FACTOR),
+    None => min.saturating_mul(HEADER_LIST_OVERRUN_FACTOR),
   }
 }
 

@@ -77,14 +77,14 @@ cfg_heap! {
 pub(crate) use received::Received;
 pub(crate) use scan::{find_head_end, skip_leading_empty_lines};
 
-/// The text of a field name that a scan has accepted: a token, which is ASCII. So
-/// there always is one.
+/// The text of bytes that have been found to be ASCII: a field name, a method, a target
+/// in its usual form. So there always is one.
 #[inline(always)]
-fn name_text(name: &[u8]) -> Option<&str> {
+fn ascii_text(bytes: &[u8]) -> Option<&str> {
   #[cfg(feature = "memspan")]
-  let text = memspan::ascii_str(name);
+  let text = memspan::ascii_str(bytes);
   #[cfg(not(feature = "memspan"))]
-  let text = core::str::from_utf8(name).ok();
+  let text = core::str::from_utf8(bytes).ok();
   text
 }
 
