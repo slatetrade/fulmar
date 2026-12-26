@@ -1687,6 +1687,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     };
     if can_remove {
       if let Some(mut slot) = self.streams.remove(key) {
+        if slot.flag(FLAG_COUNTS_WAITING) {
+          slot.set_flag(FLAG_COUNTS_WAITING, false);
+          self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+          if self.streams_with_octets == 0 {
+            self.conn_window_clock.stop();
+          }
+        }
         if !Ro::IS_CLIENT && slot.flag(FLAG_COUNTED_CONCURRENCY) {
           self.counted_streams = self.counted_streams.saturating_sub(1);
         }

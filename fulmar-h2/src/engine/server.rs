@@ -381,6 +381,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         self.push_owing(stream);
         self.settle(Some(now));
         self.update_conn_write_clock(now);
+        self.update_idle_clock(now);
+        self.update_request_head_clock(now);
         Ok(rule)
       }
       Err(h2_proto::Error::NoMemory) => {

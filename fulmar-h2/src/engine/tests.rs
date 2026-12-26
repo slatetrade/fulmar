@@ -2223,8 +2223,11 @@ fn final_head_while_held_for_continue_emits_stopped() {
 #[test]
 fn client_stop_reading_before_final_head_delivers_head_and_discards_body() {
   let t0 = Instant::now();
-  let opts =
-    Options::client().with_timeouts(Timeouts::client().with_body(Some(Duration::from_secs(1))));
+  let opts = Options::client()
+    .with_connection_window(128 * 1024)
+    .with_stream_window(64 * 1024)
+    .with_max_stream_window(64 * 1024)
+    .with_timeouts(Timeouts::client().with_body(Some(Duration::from_secs(1))));
   let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
   let mut peer = Peer::new();
   let mut exposed = 0u64;
@@ -2785,7 +2788,11 @@ fn send_enqueue_failure_stops_conn_window_clock_for_next_sender() {
       .with_idle(None),
   );
   let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
-  let mut peer = Peer::new();
+  let mut peer = Peer::with_limits(
+    h2_proto::Limits::for_server()
+      .with_connection_window_size(65_535)
+      .expect("conn win"),
+  );
   peer.auto_release = false;
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
@@ -2854,13 +2861,37 @@ fn send_enqueue_failure_stops_conn_window_clock_for_next_sender() {
   assert_eq!(engine.streams_with_octets, 1);
   assert!(engine.conn_window_clock.runs());
 
+  let mut b_failed_early = false;
   engine
-    .handle_deadline(t0 + Duration::from_secs(11), |_| {})
-    .expect("B must not inherit A's t0+10s connection-window deadline");
-  let err = engine
-    .handle_deadline(t1 + Duration::from_secs(10), |_| {})
-    .expect_err("B's fresh 10s connection-window deadline must fire at t1+10s");
-  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    .handle_deadline(t0 + Duration::from_secs(11), |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_b
+      {
+        b_failed_early = true;
+      }
+    })
+    .expect("handle_deadline at t0+11s");
+  assert!(
+    !b_failed_early,
+    "B must not inherit A's t0+10s connection-window deadline"
+  );
+  assert!(engine.conn_window_clock.runs());
+
+  let mut b_failed_kind = None;
+  engine
+    .handle_deadline(t1 + Duration::from_secs(10), |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_b
+      {
+        b_failed_kind = Some(f.fault().kind());
+      }
+    })
+    .expect("handle_deadline at t1+10s");
+  assert_eq!(
+    b_failed_kind,
+    Some(ErrorKind::Timeout(Phase::Write)),
+    "B's fresh 10s connection-window deadline must fire at t1+10s"
+  );
 
   engine.release(t1 + Duration::from_secs(10), k_a);
   engine.release(t1 + Duration::from_secs(10), k_b);
@@ -2878,7 +2909,11 @@ fn recv_failure_stops_conn_window_clock_before_same_round_continue_sender() {
       .with_idle(None),
   );
   let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
-  let mut peer = Peer::new();
+  let mut peer = Peer::with_limits(
+    h2_proto::Limits::for_server()
+      .with_connection_window_size(65_535)
+      .expect("conn win"),
+  );
   peer.auto_release = false;
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
@@ -2941,14 +2976,184 @@ fn recv_failure_stops_conn_window_clock_before_same_round_continue_sender() {
   assert!(engine.conn_window_clock.runs());
 
   // B must receive a fresh 10s deadline from `t1`, not A's expired `t0 + 10s` deadline.
+  let mut b_failed_early = false;
   engine
-    .handle_deadline(t0 + Duration::from_secs(11), |_| {})
-    .expect("B must not inherit A's t0+10s deadline across a single receive round");
-  let err = engine
-    .handle_deadline(t1 + Duration::from_secs(10), |_| {})
-    .expect_err("B's fresh 10s connection-window deadline must fire at t1+10s");
-  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    .handle_deadline(t0 + Duration::from_secs(11), |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_b
+      {
+        b_failed_early = true;
+      }
+    })
+    .expect("handle_deadline at t0+11s");
+  assert!(
+    !b_failed_early,
+    "B must not inherit A's t0+10s deadline across a single receive round"
+  );
+  assert!(engine.conn_window_clock.runs());
+
+  let mut b_failed_kind = None;
+  engine
+    .handle_deadline(t1 + Duration::from_secs(10), |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_b
+      {
+        b_failed_kind = Some(f.fault().kind());
+      }
+    })
+    .expect("handle_deadline at t1+10s");
+  assert_eq!(
+    b_failed_kind,
+    Some(ErrorKind::Timeout(Phase::Write)),
+    "B's fresh 10s connection-window deadline must fire at t1+10s"
+  );
 
   engine.release(t1 + Duration::from_secs(10), k_a);
   engine.release(t1 + Duration::from_secs(10), k_b);
+}
+
+#[test]
+fn released_server_stream_batched_end_stream_and_reset_updates_clocks_and_counts() {
+  use crate::engine::Server;
+  use fulmar_proto::{ResponseHead, StatusCode};
+  use peer::ClientPeer;
+
+  let t0 = Instant::now();
+  let opts = Options::server().with_keep_alive(None).with_timeouts(
+    Timeouts::server()
+      .with_write(Some(Duration::from_secs(10)))
+      .with_body(None)
+      .with_idle(None)
+      .with_request_head(None),
+  );
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("server engine");
+  let mut client = ClientPeer::with_limits(
+    h2_proto::Limits::for_client()
+      .with_connection_window_size(65_535)
+      .expect("client conn win"),
+  );
+  client.auto_release = false;
+  let mut exposed = 0u64;
+
+  // Handshake.
+  let cli_preface = client.take_tx();
+  engine
+    .receive(t0, &cli_preface, |_| {})
+    .expect("srv hs recv");
+  loop {
+    engine.fill(t0);
+    let mut slices = [IoSlice::new(&[]); 64];
+    let n = engine.outbound().slices(&mut slices);
+    let mut buf = Vec::new();
+    for s in &slices[..n] {
+      buf.extend_from_slice(s);
+    }
+    if buf.is_empty() {
+      break;
+    }
+    engine.taken(buf.len()).expect("taken");
+    exposed += buf.len() as u64;
+    engine.written(t0, exposed, exposed);
+    client.feed(&buf).expect("cli feed");
+  }
+  let cli_ack = client.take_tx();
+  if !cli_ack.is_empty() {
+    engine.receive(t0, &cli_ack, |_| {}).expect("srv hs ack");
+  }
+
+  // Client opens a streaming POST (not ended yet).
+  let sid = client
+    .send_request_head(
+      &[
+        (b":method".to_vec(), b"POST".to_vec()),
+        (b":scheme".to_vec(), b"https".to_vec()),
+        (b":authority".to_vec(), b"a.example".to_vec()),
+        (b":path".to_vec(), b"/upload".to_vec()),
+      ],
+      false,
+    )
+    .expect("send req");
+  let req_wire = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &req_wire, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("srv recv req");
+  let key = key.expect("server stream key");
+
+  // Server sends a streaming response exceeding the 65,535-octet connection window, finishes the
+  // body, and releases the slot while outbound DATA stays queued waiting on the window.
+  let _ = engine
+    .respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Unknown,
+      false,
+    )
+    .expect("respond");
+  let _ = engine
+    .send(t0, key, Bytes::from(vec![b'r'; 65_535 + 4_096]))
+    .expect("send");
+  engine.finish(t0, key, None).expect("finish");
+  loop {
+    engine.fill(t0);
+    let mut slices = [IoSlice::new(&[]); 64];
+    let n = engine.outbound().slices(&mut slices);
+    let mut buf = Vec::new();
+    for s in &slices[..n] {
+      buf.extend_from_slice(s);
+    }
+    if buf.is_empty() {
+      break;
+    }
+    engine.taken(buf.len()).expect("taken");
+    exposed += buf.len() as u64;
+    engine.written(t0, exposed, exposed);
+    client.feed(&buf).expect("cli feed");
+  }
+  engine.release(t0, key);
+  assert_eq!(engine.core.conn_send_window_available(), 0);
+  assert_eq!(engine.streams_with_octets, 1);
+  assert!(engine.conn_window_clock.runs());
+  assert_eq!(engine.counted_streams, 1);
+
+  // Client sends `DATA(END_STREAM)` followed immediately by `RST_STREAM(CANCEL)` in ONE wire
+  // buffer so `on_recv_half_ended` queues `round_looks` and `handle_rst_stream` closes `core` in
+  // the same `handle_bytes` call.
+  let _ = client
+    .send_data_chunk(sid, b"tail", true)
+    .expect("data end");
+  client.reset(sid, H2Error::Cancel);
+  let batch = client.take_tx();
+
+  let t1 = t0 + Duration::from_secs(2);
+  engine
+    .receive(t1, &batch, |_| {})
+    .expect("srv recv batched end_stream + reset");
+
+  assert_eq!(
+    engine.streams_with_octets, 0,
+    "batched END_STREAM + RST_STREAM must not leak streams_with_octets"
+  );
+  assert!(
+    !engine.conn_window_clock.runs(),
+    "conn_window_clock must stop once the sole released sender is reset"
+  );
+  assert_eq!(
+    engine.counted_streams, 0,
+    "server concurrency count must drop to 0 when the released slot retires"
+  );
+  assert_eq!(
+    engine.stats().failed(),
+    1,
+    "batched reset must be accounted before the released slot retires"
+  );
+  assert!(
+    engine.streams.is_empty(),
+    "released slot must retire cleanly"
+  );
 }

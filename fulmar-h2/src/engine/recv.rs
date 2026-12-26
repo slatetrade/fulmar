@@ -210,6 +210,25 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       if self.streams_with_octets == 0 {
         self.conn_window_clock.stop();
       }
+
+      // Step 3: drain all events queued by the core before `round_looks` can retire released
+      // slots that still have a batched `RstStream` or `StreamError` event queued in `core`.
+      let mut events_taken: usize = 0;
+      while let Some(event) = self.core.poll_event() {
+        events_taken = events_taken.saturating_add(1);
+        self.frame_or_block_completed = true;
+        self.handle_event(
+          now,
+          event,
+          &mut peer_settings_changed,
+          &mut last_peer_init_win,
+          &mut on,
+        );
+      }
+
+      if self.streams_with_octets == 0 {
+        self.conn_window_clock.stop();
+      }
       while let Some(key) = self.round_looks.items().first().copied() {
         self.round_looks.drop_front(1);
         #[cfg(test)]
@@ -251,20 +270,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           }
           self.try_retire(key);
         }
-      }
-
-      // Step 3: drain all events queued by the core.
-      let mut events_taken: usize = 0;
-      while let Some(event) = self.core.poll_event() {
-        events_taken = events_taken.saturating_add(1);
-        self.frame_or_block_completed = true;
-        self.handle_event(
-          now,
-          event,
-          &mut peer_settings_changed,
-          &mut last_peer_init_win,
-          &mut on,
-        );
       }
 
       // Step 4: check progress and handle core errors.

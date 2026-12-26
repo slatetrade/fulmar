@@ -5674,15 +5674,15 @@ async fn door_collect_resolves_immediately_before_linger() {
   let _ = Pin::new(&mut driver).poll(&mut cx);
 
   let payload = vec![b'd'; 20 * 1024];
-  let payload_srv = payload.clone();
+  let first_half = payload[..10 * 1024].to_vec();
+  let second_half = payload[10 * 1024..].to_vec();
   let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/collect").unwrap()));
   let _ = req.as_mut().poll(&mut cx);
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |peer, ev| {
     if let PeerEvent::StreamEnded(sid) = ev {
-      peer
-        .send_response(sid, 200, &[], payload_srv.clone(), None)
-        .unwrap();
+      peer.send_response_head(sid, 200, &[], false).unwrap();
+      peer.push_data(sid, first_half.clone(), false);
     }
     ScriptControl::Continue
   });
@@ -5691,13 +5691,16 @@ async fn door_collect_resolves_immediately_before_linger() {
   let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
     panic!("response head must arrive");
   };
-  // Push `collect()` AND `shutdown()` together so the connection hits orderly close (`linger = 10s`)
-  // in the same turn while the peer socket stays open.
+  // Poll `collect()` while the body is still open so it enqueues `Command::Collect`, then deliver
+  // the rest of the body and `shutdown()` together so the connection hits orderly close
+  // (`linger = 10s`) in the same turn while the peer socket stays open.
   let mut col = std::pin::pin!(resp.into_body().collect(64 * 1024));
   assert!(
     col.as_mut().poll(&mut cx).is_pending(),
-    "streamed 20 KiB response body must enqueue Command::Collect"
+    "unfinished streamed response body must enqueue Command::Collect"
   );
+  server.push_data(StreamId::new(1).unwrap(), second_half, true);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
   conn.shutdown();
 
   let started = TokioInstant::now();
@@ -6390,10 +6393,10 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
 
   for cancel_active_first in [true, false] {
     let (c_end, s_end) = link(if cancel_active_first { 266 } else { 267 }, Plan::new());
-    let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+    let opts = Options::client().with_max_concurrent_streams(2);
     let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
-    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
-    let mut server = H2Server::with_limits(s_end, limits);
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
     let mut cx = Context::from_waker(Waker::noop());
 
     let _ = Pin::new(&mut driver).poll(&mut cx);
@@ -6405,7 +6408,7 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
 
     // Active streams A and long-lived E fill concurrency limit 2.
     let mut r_a = Box::pin(conn.send_request(Request::get("http://sim.test/a").unwrap()));
-    let mut r_e = Box::pin(conn.send_request(Request::get("http://sim.test/e").unwrap()));
+    let mut r_e = std::pin::pin!(conn.send_request(Request::get("http://sim.test/e").unwrap()));
     assert!(r_a.as_mut().poll(&mut cx).is_pending());
     assert!(r_e.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
@@ -6421,7 +6424,7 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
 
     let mut req_c = Request::get("http://sim.test/c").unwrap();
     req_c.options_mut().set_after_refusal(true);
-    let mut r_c = Box::pin(conn.send_request(req_c));
+    let mut r_c = std::pin::pin!(conn.send_request(req_c));
     assert!(r_c.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
     assert_eq!(conn.stats().queued(), 2);
@@ -6444,8 +6447,6 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
       "cancelling A and queued refusal B in one batch must open C while E stays active (cancel_active_first={cancel_active_first})"
     );
     assert_eq!(conn.stats().queued(), 0);
-    drop(r_e);
-    drop(r_c);
     drop(server);
   }
 }
@@ -6468,10 +6469,10 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
   }
 
   let (c_end, s_end) = link(268, Plan::new());
-  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let opts = Options::client().with_max_concurrent_streams(1);
   let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
-  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
-  let mut server = H2Server::with_limits(s_end, limits);
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = H2Server::new(s_end);
   let mut cx = Context::from_waker(Waker::noop());
 
   let _ = Pin::new(&mut driver).poll(&mut cx);
@@ -6492,7 +6493,7 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
     .unwrap()
     .with_total_timeout(Duration::from_millis(200));
   req_b.options_mut().set_after_refusal(true);
-  let mut r_b = Box::pin(conn.send_request(req_b));
+  let mut r_b = std::pin::pin!(conn.send_request(req_b));
   assert!(r_b.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
 
@@ -6500,7 +6501,7 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
     .unwrap()
     .with_total_timeout(Duration::from_secs(10));
   req_c.options_mut().set_after_refusal(true);
-  let mut r_c = Box::pin(conn.send_request(req_c));
+  let mut r_c = std::pin::pin!(conn.send_request(req_c));
   assert!(r_c.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   assert_eq!(conn.stats().queued(), 2);
@@ -6508,7 +6509,7 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
   // Advance to B's deadline, then cancel A and submit ordinary D before one driver poll.
   tokio::time::advance(Duration::from_millis(250)).await;
   drop(r_a);
-  let mut r_d = Box::pin(conn.send_request(Request::get("http://sim.test/d").unwrap()));
+  let mut r_d = std::pin::pin!(conn.send_request(Request::get("http://sim.test/d").unwrap()));
   assert!(r_d.as_mut().poll(&mut cx).is_pending());
 
   let _ = Pin::new(&mut driver).poll(&mut cx);
@@ -6524,7 +6525,144 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
   };
   assert_eq!(se.error().kind(), ErrorKind::Timeout(Phase::Total));
   assert!(r_d.as_mut().poll(&mut cx).is_pending());
-  drop(r_c);
-  drop(r_d);
   drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_flush_failure_on_final_stream_bytes_fails_client_driver() {
+  /// Boxed stream that buffers writes and either fails `poll_flush` immediately or parks
+  /// `poll_flush` until released to fail.
+  struct BufferedFlushFailEnd {
+    inner: End,
+    pending_out: VecDeque<u8>,
+    hold_flush: Arc<AtomicBool>,
+    fail_flush: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for BufferedFlushFailEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for BufferedFlushFailEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.pending_out.extend(buf.iter().copied());
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.hold_flush.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      if self.fail_flush.load(Ordering::SeqCst) {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      while !self.pending_out.is_empty() {
+        let (front, _) = self.pending_out.as_slices();
+        let copy = front.to_vec();
+        match Pin::new(&mut self.inner).poll_write(cx, &copy) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+          }
+          Poll::Ready(Ok(n)) => {
+            self.pending_out.drain(..n);
+          }
+          Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        }
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  for defer_flush in [false, true] {
+    let (c_end, s_end) = link(if defer_flush { 270 } else { 269 }, Plan::new());
+    let hold_flush = Arc::new(AtomicBool::new(false));
+    let fail_flush = Arc::new(AtomicBool::new(false));
+    let end = BufferedFlushFailEnd {
+      inner: c_end,
+      pending_out: VecDeque::new(),
+      hold_flush: Arc::clone(&hold_flush),
+      fail_flush: Arc::clone(&fail_flush),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let mut req_fut = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/flush-fail")
+          .unwrap()
+          .with_body(body)
+      )
+    );
+    assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Bytes::from(b"head-part".to_vec())).await.unwrap();
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+      {
+        peer
+          .send_response(stream_id, 200, &[], Vec::new(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let Poll::Ready(Ok(resp)) = req_fut.as_mut().poll(&mut cx) else {
+      panic!("early 200 response must arrive");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Send final upload bytes + shutdown together so `poll_write` takes them and advances
+    // `Closing -> Closed`, then fail `poll_flush` (immediately or after parking in `Flush`).
+    tx.send(Bytes::from(b"final-tail".to_vec())).await.unwrap();
+    tx.finish(None);
+    conn.shutdown();
+    if defer_flush {
+      hold_flush.store(true, Ordering::SeqCst);
+      assert!(
+        Pin::new(&mut driver).poll(&mut cx).is_pending(),
+        "driver must wait for pending final flush before closing"
+      );
+      fail_flush.store(true, Ordering::SeqCst);
+      hold_flush.store(false, Ordering::SeqCst);
+    } else {
+      fail_flush.store(true, Ordering::SeqCst);
+    }
+
+    let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+      .await
+      .expect_err("losing unflushed final stream bytes during shutdown must fail ClientDriver");
+    assert_eq!(err.kind(), ErrorKind::Io);
+    drop(server);
+  }
 }

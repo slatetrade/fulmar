@@ -456,10 +456,15 @@ impl<H> Conn<H> {
                       }
                     }
                   }
-                } else if !*head_sent || instant_write || (*write_stalled && !output.is_empty()) {
-                  // Send the request head before pulling the first piece from a slow reader, and
-                  // while a write is stalled with buffered bytes do not block on the reader before
-                  // probing the socket and letting buffered response bytes reach the caller.
+                } else if !*head_sent
+                  || instant_write
+                  || !output.is_empty()
+                  || io.waiting() > 0
+                  || *unflushed
+                {
+                  // Finish writing and flushing the request head and any previously pulled chunk
+                  // (plaintext, sealed TLS bytes, or an outstanding flush) before calling a
+                  // potentially blocking reader again.
                 } else if engine.may_send_body() && output.len() < *send_high_water {
                   // Pull one piece per round so slow readers stream steadily instead of stalling
                   // until the staging queue reaches `send_high_water`.
@@ -1836,6 +1841,310 @@ mod tests {
 
     let _ = gate_tx.send(());
     let _ = done_tx.send(());
+    drop(conn);
+    srv.join().unwrap();
+  }
+
+  /// When a stalled write leaves `output` empty while `*unflushed` is still set, the pump must
+  /// not block on a slow reader before retrying the pending flush and delivering buffered input.
+  #[test]
+  fn stalled_unflushed_empty_output_delivers_buffered_response_before_blocking_reader() {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (resp_sent_tx, resp_sent_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut head = Vec::new();
+      let mut byte = [0u8; 1];
+      while !head.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).unwrap();
+        assert!(n > 0);
+        head.push(byte[0]);
+      }
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        .unwrap();
+      sock.flush().unwrap();
+      let _ = resp_sent_tx.send(());
+      let _ = done_rx.recv();
+    });
+
+    struct GatedReader {
+      resp_sent: Option<std::sync::mpsc::Receiver<()>>,
+      gate_armed: Arc<AtomicBool>,
+      gate: std::sync::mpsc::Receiver<()>,
+      pulls_after_arm: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl io::Read for GatedReader {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.gate_armed.load(Ordering::SeqCst) {
+          if let Some(rx) = self.resp_sent.take() {
+            let _ = rx.recv();
+          } else {
+            thread::sleep(Duration::from_millis(1));
+          }
+          let take = buf.len().min(64);
+          buf[..take].fill(b'a');
+          return Ok(take);
+        }
+        self.pulls_after_arm.fetch_add(1, Ordering::SeqCst);
+        self
+          .gate
+          .recv_timeout(Duration::from_secs(2))
+          .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "blocked waiting on reader"))?;
+        Ok(0)
+      }
+    }
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate_armed = Arc::new(AtomicBool::new(false));
+    let pulls_after_arm = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = GatedReader {
+      resp_sent: Some(resp_sent_rx),
+      gate_armed: Arc::clone(&gate_armed),
+      gate: gate_rx,
+      pulls_after_arm: Arc::clone(&pulls_after_arm),
+    };
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+    let req = Request::post(&format!("http://{addr}/unflushed-empty"))
+      .unwrap()
+      .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Unknown));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("request must stage");
+    };
+
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected 200 response head");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+
+    // Clear `output` and simulate a stalled flush (`output.is_empty() && unflushed && write_stalled`).
+    conn.output.clear();
+    assert!(conn.output.is_empty());
+    conn.head_sent = true;
+    conn.unflushed = true;
+    conn.write_stalled = true;
+    gate_armed.store(true, Ordering::SeqCst);
+
+    let mut out = [0u8; 5];
+    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut out)) else {
+      panic!("expected buffered response bytes without blocking on upload reader");
+    };
+    assert_eq!(&out[..n], b"hello");
+    assert_eq!(
+      pulls_after_arm.load(Ordering::SeqCst),
+      0,
+      "pending flush with empty output must not pull the blocking reader"
+    );
+
+    let _ = gate_tx.send(());
+    let _ = done_tx.send(());
+    drop(conn);
+    srv.join().unwrap();
+  }
+
+  /// Under TLS backpressure, `tls_write` can seal an entire chunk into `io.waiting()` while
+  /// leaving `output` empty. Subsequent pump iterations must keep retrying `io.flush` instead of
+  /// blocking on a producer waiting for the peer to receive the previous chunk.
+  #[cfg(feature = "tokio")]
+  #[test]
+  fn stalled_tls_upload_retries_sealed_bytes_before_blocking_reader() {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{
+      Acceptor, AcceptorOptions, DialOptions, TlsClient, TlsServer, blocking::Dialer,
+    };
+    use fulmar_proto::{Origin, Scheme, Version};
+    use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
+    use std::{future::poll_fn, io::IoSlice};
+
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (head_seen_tx, head_seen_rx) = std::sync::mpsc::channel::<()>();
+    let (start_drain_tx, start_drain_rx) = std::sync::mpsc::channel::<usize>();
+    let (sealed_delivered_tx, sealed_delivered_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+      rt.block_on(async move {
+        let listener =
+          <agnostic_net::tokio::Net as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        addr_tx.send(addr).unwrap();
+
+        let srv_cfg = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+        let tls_server = TlsServer::from_config(srv_cfg, &[Version::Http11]).unwrap();
+        let acceptor =
+          Acceptor::<agnostic_net::tokio::Net>::new(AcceptorOptions::new().with_tls(tls_server))
+            .unwrap();
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = acceptor.accept(tcp).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 8192];
+        let head_end = loop {
+          let n = poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap();
+          assert!(n > 0);
+          received.extend_from_slice(&buf[..n]);
+          if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+          }
+        };
+        let _ = head_seen_tx.send(());
+
+        // Hold back reading until the client fills the TLS socket buffer, then pause briefly so
+        // the client's first zero-wait probe stalls and enters the second pump iteration.
+        let target_body_bytes = start_drain_rx.recv().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        while received.len().saturating_sub(head_end) < target_body_bytes {
+          let n = poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap();
+          assert!(n > 0);
+          received.extend_from_slice(&buf[..n]);
+        }
+        // Release the producer only AFTER every sealed TLS byte has been delivered to the server.
+        let _ = sealed_delivered_tx.send(());
+
+        while !received[head_end..].ends_with(b"0\r\n\r\n") {
+          let n = poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap();
+          assert!(n > 0);
+          received.extend_from_slice(&buf[..n]);
+        }
+
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let mut written = 0usize;
+        while written < resp.len() {
+          let slices = [IoSlice::new(&resp[written..])];
+          let n = poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
+          assert!(n > 0);
+          written += n;
+        }
+        poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
+      });
+    });
+
+    struct WaitForPeerReader {
+      delivered: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl io::Read for WaitForPeerReader {
+      fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        self
+          .delivered
+          .recv_timeout(Duration::from_secs(3))
+          .map_err(|_| {
+            io::Error::new(
+              io::ErrorKind::TimedOut,
+              "deadlocked: reader pulled before sealed TLS bytes were flushed",
+            )
+          })?;
+        Ok(0)
+      }
+    }
+
+    let addr = addr_rx.recv().unwrap();
+    let cli_cfg = peer::client_config(DEFAULT_PROVIDER).unwrap();
+    let tls_client = TlsClient::from_config(Arc::new(cli_cfg));
+    let dialer = Dialer::new(DialOptions::new().with_tls(tls_client)).unwrap();
+    let origin = Origin::new(Scheme::Https, "127.0.0.1", addr.port()).unwrap();
+    let stream = dialer.dial(&origin, &[Version::Http11], None).unwrap();
+
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+    let reader = WaitForPeerReader {
+      delivered: sealed_delivered_rx,
+    };
+    let req = Request::post(&format!("https://127.0.0.1:{}/tls-stall", addr.port()))
+      .unwrap()
+      .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Unknown));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("request must stage");
+    };
+
+    // Flush the request head so the server pauses before reading body bytes.
+    {
+      let Conn { io, output, .. } = &mut *conn;
+      let io = io.as_mut().unwrap();
+      while !output.is_empty() {
+        output.write_blocking(io, None).unwrap();
+      }
+      io.flush(None).unwrap();
+    }
+    head_seen_rx.recv().unwrap();
+    conn.head_sent = true;
+
+    // Seal 4 KiB chunks into TLS until socket backpressure leaves `output` empty and
+    // `io.waiting() > 0` with a stalled flush.
+    let mut staged_body_wire = 0usize;
+    let payload = Bytes::from(vec![b't'; 4096]);
+    let mut stalled_tls = false;
+    for _ in 0..4096 {
+      let before = conn.output.len();
+      conn
+        .output
+        .frame_and_push(payload.clone(), false, |buf| {
+          conn.engine.frame_data(4096, buf)
+        })
+        .unwrap();
+      staged_body_wire += conn.output.len() - before;
+
+      let now = Instant::now();
+      let Conn { io, output, .. } = &mut *conn;
+      let io = io.as_mut().unwrap();
+      let _ = output.write_blocking(io, Some(now)).unwrap();
+      if output.is_empty() && io.waiting() > 0 {
+        let flushed = io.flush(Some(now)).unwrap();
+        if flushed.is_none() && io.waiting() > 0 {
+          stalled_tls = true;
+          break;
+        }
+      }
+    }
+    assert!(
+      stalled_tls,
+      "expected TLS backpressure to leave output empty with io.waiting() > 0"
+    );
+    assert!(conn.output.is_empty());
+    assert!(conn.io.as_ref().unwrap().waiting() > 0);
+    conn.unflushed = true;
+    conn.write_stalled = true;
+
+    start_drain_tx.send(staged_body_wire).unwrap();
+
+    // Pump MUST flush all sealed TLS bytes before pulling `WaitForPeerReader` (which blocks until
+    // the server confirms receipt of every sealed byte).
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected 200 OK after flushing sealed TLS bytes");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8];
+    while body.len() < 2 {
+      match conn.pump(Goal::Direct(&mut chunk)) {
+        PumpExit::Direct(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
+        PumpExit::Err(err) => panic!("expected 2-byte response body, got error: {err}"),
+        _ => panic!("expected 2-byte response body"),
+      }
+    }
+    assert_eq!(body, b"ok");
     drop(conn);
     srv.join().unwrap();
   }
