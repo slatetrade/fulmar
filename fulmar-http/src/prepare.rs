@@ -90,7 +90,7 @@ pub(crate) fn prepare_request<B>(
     });
   }
 
-  let apply = || -> Result<bool, Error> {
+  let mut apply = || -> Result<bool, Error> {
     let mut staged_defaults = 0usize;
     for line in default_fields.iter() {
       let name = line.name();
