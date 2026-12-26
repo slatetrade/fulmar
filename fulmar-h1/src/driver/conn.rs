@@ -61,9 +61,13 @@ impl<N: Net, H: Parking<Self>> H1Connection<N, H> {
   /// The response's [`Body`] takes ownership of the connection and parks it in
   /// `home` when the response completes cleanly. `total` bounds the whole
   /// exchange, including reading the response body. Dropping this future before
-  /// the final head arrives closes the connection. A final response carrying
-  /// `Connection: close` before the request is completely sent discards the
-  /// remaining request body.
+  /// the final head arrives closes the connection.
+  ///
+  /// A final response can come before the request is completely sent. With
+  /// `Connection: close` it discards the remaining request body at once.
+  /// Otherwise the upload goes on while the response body is read, and what is
+  /// left at its end is discarded. Neither is an error, and the server may have
+  /// only a part of the request body.
   pub async fn send_request(
     self,
     home: H,
@@ -370,7 +374,9 @@ impl<N: Net, H> Conn<N, H> {
     }
 
     let mut result = None;
-    let mut skip_outbound_for_input = *lent > 0 || !io.filled().is_empty();
+    // A read of the body asks the engine first: it knows the end of a whole
+    // answer without another byte, and a request body that fails must not hide it.
+    let mut skip_outbound_for_input = is_body_goal || !io.filled().is_empty();
 
     for _ in 0..MAX_ROUNDS {
       let levels_before = (
@@ -753,6 +759,15 @@ impl<N: Net, H> Conn<N, H> {
               engine.retry_class(),
             )));
             break;
+          }
+
+          // The window may hold no more than a chunk's line end, and the next
+          // chunk may be here already. The upload has its turn before that.
+          if defer_outbound
+            && is_body_goal
+            && (sending.is_some() || !output.is_empty() || *unflushed)
+          {
+            continue;
           }
 
           if engine.wants_read() {

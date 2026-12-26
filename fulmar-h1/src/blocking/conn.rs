@@ -63,9 +63,12 @@ impl<H: Parking<Self>> H1Connection<H> {
   /// [`BodyReader`] owning the connection.
   ///
   /// Gives the request back with the error if the body was known or nothing of a reader was used.
-  /// `total` bounds the whole exchange, including reading the response body. A final response
-  /// carrying `Connection: close` before the request is completely sent discards the remaining
-  /// request body.
+  /// `total` bounds the whole exchange, including reading the response body.
+  ///
+  /// A final response can come before the request is completely sent. With `Connection: close` it
+  /// discards the remaining request body at once. Otherwise the upload goes on while the response
+  /// body is read, and what is left at its end is discarded. Neither is an error, and the server may
+  /// have only a part of the request body.
   pub fn send_request(
     self,
     home: H,
@@ -304,14 +307,14 @@ impl<H> Conn<H> {
   ///
   /// One thread serves both directions, and three rules keep them out of each other's way:
   ///
-  /// 1. **The answer goes first.** What the receive window holds is handed out before anything is
-  ///    done for the upload, and the first write of a read call takes only what fits into the
-  ///    socket at once.
+  /// 1. **The answer goes first.** What is here of it, its end included, is handed out before
+  ///    anything is done for the upload. If a read call finds nothing to hand out, the upload has
+  ///    its turn, but the first write takes only what fits into the socket at once.
   /// 2. **The upload's reader is asked for more only when all before it is out,** the request's head
   ///    included: it may block for as long as it likes, and this thread with it.
   /// 3. **The final head decides whether the upload goes on.** If the engine has cancelled it, what
   ///    waits here is thrown away and nothing more is written. Only records that TLS has sealed
-  ///    already may still leave with a read.
+  ///    already may still leave with a read. An upload that goes on ends with the answer.
   fn pump(&mut self, mut goal: Goal<'_>) -> PumpExit {
     let Self {
       engine,
@@ -358,7 +361,7 @@ impl<H> Conn<H> {
     }
 
     let mut is_first_write = is_body_goal;
-    let mut just_read = *lent > 0 || !io.filled().is_empty();
+    let mut just_read = is_body_goal;
 
     let exit = loop {
       let now = Instant::now();
@@ -586,6 +589,13 @@ impl<H> Conn<H> {
               || io.waiting() > 0
               || *unflushed
               || (sending.is_some() && engine.may_send_body()));
+          // The window may hold no more than a chunk's line end, and the next chunk may be here
+          // already. And if the caller has paused, the `write` clock may be over only because
+          // nobody has tried to write.
+          if only_reads && wants_write && is_first_write {
+            continue;
+          }
+
           if engine.wants_read() {
             let deadline = earlier_instant(engine.deadline(), *total);
             let read_until = if wants_write || (!*final_head && failed.is_some()) {
@@ -705,11 +715,6 @@ impl<H> Conn<H> {
             break PumpExit::Err(
               Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
             );
-          }
-
-          // The `write` clock may be over only because nobody has tried to write for so long.
-          if only_reads && wants_write {
-            continue;
           }
         }
       }
@@ -1293,6 +1298,8 @@ mod tests {
     Read(usize),
     /// Read all of the body that is here.
     ReadAll,
+    /// Send this.
+    Send(&'static [u8]),
     /// Send this in a tenth of a second.
     SendSoon(&'static [u8]),
   }
@@ -1326,6 +1333,7 @@ mod tests {
               sock.set_read_timeout(quiet).unwrap();
               while matches!(sock.read(&mut [0u8; 16 * 1024]), Ok(n) if n > 0) {}
             }
+            Order::Send(bytes) => sock.write_all(bytes).unwrap(),
             Order::SendSoon(_) => {}
           }
           is_done.send(()).unwrap();
@@ -1430,14 +1438,14 @@ mod tests {
     assert!(matches!(exit, PumpExit::Direct(n) if n > 0));
   }
 
-  /// How long 12 reads of the answer take that find nothing in the receive window, with
+  /// How long 24 reads of the answer take that find nothing in the receive window, with
   /// `before_each` left out.
   fn time_of_reads(conn: &mut Conn<RecordingHome>, before_each: impl Fn()) -> Duration {
     while conn.lent > 0 || !conn.io.as_mut().unwrap().filled().is_empty() {
       read_answer(conn);
     }
     let mut time = Duration::ZERO;
-    for _ in 0..12 {
+    for _ in 0..24 {
       before_each();
       let start = Instant::now();
       read_answer(conn);
@@ -1548,8 +1556,8 @@ mod tests {
 
     let time = time_of_reads(&mut conn, || {});
     assert!(
-      time < Duration::from_millis(200),
-      "12 reads beside a stuck upload took {time:?}"
+      time < Duration::from_millis(500),
+      "24 reads beside a stuck upload took {time:?}"
     );
     assert!(!conn.output.is_empty(), "the upload must be stuck");
     peer.finish(conn);
@@ -1563,7 +1571,7 @@ mod tests {
     let mut conn = upload_to(peer.addr, io::repeat(b'u'));
     fill_socket(&mut conn);
     // More than the peer is going to take.
-    for _ in 0..128 {
+    for _ in 0..256 {
       stage_piece(&mut conn);
     }
     read_answer_head(&mut conn);
@@ -1571,8 +1579,8 @@ mod tests {
     let wire = conn.io.as_ref().unwrap().progress().wire();
     let time = time_of_reads(&mut conn, || peer.give(Order::Read(64 * 1024)));
     assert!(
-      time < Duration::from_millis(200),
-      "12 reads beside a slow upload took {time:?}"
+      time < Duration::from_millis(500),
+      "24 reads beside a slow upload took {time:?}"
     );
     assert!(!conn.output.is_empty());
     assert!(conn.io.as_ref().unwrap().progress().wire() > wire);
@@ -1588,7 +1596,7 @@ mod tests {
     let mut conn = upload_to(peer.addr, io::repeat(b'u'));
     fill_socket(&mut conn);
     let left = conn.output.len();
-    let limit = Some(Duration::from_millis(300));
+    let limit = Some(Duration::from_secs(1));
     conn.engine.handle_sent(Instant::now(), 1, left, true);
     conn
       .engine
@@ -1596,7 +1604,7 @@ mod tests {
     read_answer_head(&mut conn);
     assert_eq!(conn.io.as_mut().unwrap().filled(), b"5");
 
-    thread::sleep(Duration::from_millis(400));
+    thread::sleep(Duration::from_millis(1100));
     peer.give(Order::ReadAll);
     peer.give(Order::SendSoon(b"\r\nhello\r\n0\r\n\r\n"));
     let mut chunk = [0u8; 8];
@@ -1604,6 +1612,67 @@ mod tests {
       panic!("the peer has taken the upload, so no clock is over");
     };
     assert_eq!(&chunk[..n], b"hello");
+    peer.finish(conn);
+  }
+
+  /// Each chunk of the answer is here before it is read, and its line end stays in the receive
+  /// window. The upload has its turn in every read all the same.
+  #[test]
+  fn an_upload_has_its_turn_beside_a_chunked_answer() {
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let peer = Peer::answering(head.to_vec());
+    let mut conn = upload_to(peer.addr, io::repeat(b'u'));
+    read_answer_head(&mut conn);
+    // So that there is room for the pieces that follow.
+    peer.give(Order::ReadAll);
+
+    for _ in 0..4 {
+      peer.give(Order::Send(b"5\r\nhello\r\n"));
+      let wire = conn.io.as_ref().unwrap().progress().wire();
+      let mut chunk = [0u8; 8];
+      let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut chunk)) else {
+        panic!("expected a chunk of the answer");
+      };
+      assert_eq!(&chunk[..n], b"hello");
+      assert!(conn.io.as_ref().unwrap().progress().wire() > wire);
+    }
+    peer.finish(conn);
+  }
+
+  /// The answer is whole, and the reader of the upload fails as soon as it is asked for more. The
+  /// caller gets the answer and its end.
+  #[test]
+  fn a_reader_that_fails_does_not_touch_a_whole_answer() {
+    struct Upload {
+      fails: Arc<AtomicBool>,
+    }
+
+    impl io::Read for Upload {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.fails.load(Ordering::SeqCst) {
+          return Err(io::Error::other("the upload has failed"));
+        }
+        buf[..64].fill(b'u');
+        Ok(64)
+      }
+    }
+
+    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    let peer = Peer::answering(answer.to_vec());
+    let fails = Arc::new(AtomicBool::new(false));
+    let upload = Upload {
+      fails: Arc::clone(&fails),
+    };
+    let mut conn = upload_to(peer.addr, upload);
+    read_answer_head(&mut conn);
+
+    fails.store(true, Ordering::SeqCst);
+    let mut body = [0u8; 8];
+    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut body)) else {
+      panic!("expected the body of the answer");
+    };
+    assert_eq!(&body[..n], b"hello");
+    assert!(matches!(conn.pump(Goal::Direct(&mut body)), PumpExit::End));
     peer.finish(conn);
   }
 
@@ -1746,8 +1815,8 @@ mod tests {
   }
 
   /// The head of the answer has been read, its body lies in the receive window, and the reader of the
-  /// upload would block until the caller has it. Whatever `stage` leaves of the upload, the next read
-  /// hands out the body and does not ask the reader.
+  /// upload would block until the caller has it. Whatever `stage` leaves of the upload, the next reads
+  /// hand out the body and its end, and do not ask the reader.
   fn buffered_response_goes_before_blocking_reader(stage: impl FnOnce(&mut Conn<RecordingHome>)) {
     use std::io::Write as _;
 
@@ -1844,6 +1913,7 @@ mod tests {
       panic!("expected buffered response bytes without blocking on upload reader");
     };
     assert_eq!(&out[..n], b"hello");
+    assert!(matches!(conn.pump(Goal::Direct(&mut out)), PumpExit::End));
     assert_eq!(
       pulls_after_arm.load(Ordering::SeqCst),
       0,

@@ -4521,3 +4521,72 @@ async fn a_cut_tls_upload_ends_with_the_closure_alert() {
   assert_eq!(resp.into_body().collect(64).await.unwrap(), b"too big");
   assert_eq!(server.await.unwrap(), Some(InputEnd::Clean));
 }
+
+/// Each chunk of the answer is here before it is read, and its line end stays in the receive
+/// window. The upload has its turn in every read all the same.
+#[tokio::test(start_paused = true)]
+async fn an_upload_has_its_turn_beside_a_chunked_answer() {
+  let (client, mut server) = link(157, Plan::new());
+  let trace = client.trace();
+  let mut conn = boxed_client(client, &ClientOptions::new());
+  let (mut sender, body) = Body::channel(4096);
+  let request = Request::post("http://example.com/duplex")
+    .unwrap()
+    .with_body(body);
+  let (resp, ()) = tokio::join!(conn.send_request(request), async {
+    assert!(server.read(&mut [0u8; 1024]).await.unwrap() > 0);
+    let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    server.write_all(head).await.unwrap();
+  });
+
+  let mut answer = resp.unwrap().into_body();
+  for _ in 0..4 {
+    let piece = Bytes::copy_from_slice(b"piece");
+    sender.send(piece).await.unwrap();
+    server.write_all(b"5\r\nhello\r\n").await.unwrap();
+    let sent = trace.sent().len();
+    let chunk = answer.data().await.unwrap().unwrap();
+    assert_eq!(&chunk[..], b"hello");
+    assert!(trace.sent().len() > sent);
+  }
+}
+
+/// The answer is whole, and the source of the upload fails as soon as it is asked for more. The
+/// caller gets the answer and its end.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_fails_does_not_touch_a_whole_answer() {
+  struct Upload {
+    fails: Arc<AtomicBool>,
+  }
+
+  impl BodySource for Upload {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      if self.fails.load(Ordering::SeqCst) {
+        let error = Error::new(ErrorKind::BodySource, RetryClass::Unknown);
+        return Poll::Ready(Some(Err(error)));
+      }
+      Poll::Pending
+    }
+  }
+
+  let (client, mut server) = link(158, Plan::new());
+  let mut conn = boxed_client(client, &ClientOptions::new());
+  let fails = Arc::new(AtomicBool::new(false));
+  let upload = Upload {
+    fails: Arc::clone(&fails),
+  };
+  let request = Request::post("http://example.com/upload")
+    .unwrap()
+    .with_body(Body::from_source(Box::new(upload)));
+  let (resp, ()) = tokio::join!(conn.send_request(request), async {
+    assert!(server.read(&mut [0u8; 1024]).await.unwrap() > 0);
+    let answer = response_counted(200, "", b"hello");
+    server.write_all(&answer).await.unwrap();
+  });
+
+  let mut answer = resp.unwrap().into_body();
+  fails.store(true, Ordering::SeqCst);
+  let chunk = answer.data().await.unwrap().unwrap();
+  assert_eq!(&chunk[..], b"hello");
+  assert!(answer.data().await.is_none());
+}

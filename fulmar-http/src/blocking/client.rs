@@ -326,8 +326,10 @@ impl Client {
 
   /// Sends `request` synchronously and returns the response head together with a [`BodyReader`].
   ///
-  /// A final response carrying `Connection: close` before the request is completely sent discards
-  /// the remaining request body.
+  /// A final response can come before the request is completely sent. With `Connection: close` it
+  /// discards the remaining request body at once. Otherwise the upload goes on while the response
+  /// body is read, and what is left at its end is discarded. Neither is an error, and the server may
+  /// have only a part of the request body.
   ///
   /// Accepts the async client's requests directly (`Request<Body>`) as well as `Request<SendBody>`:
   ///

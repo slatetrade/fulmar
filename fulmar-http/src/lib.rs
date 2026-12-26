@@ -138,9 +138,12 @@ impl<N: Net> ClientHandle<N> {
   /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
   /// [`BodySource`] runs the application's code, so it moves only while the caller polls
   /// `send_request` or the response's body; over HTTP/1.1 that is true for a channel too because
-  /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself. Over
-  /// HTTP/1.1, a final response carrying `Connection: close` before the request is completely sent
-  /// discards the remaining request body.
+  /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself.
+  ///
+  /// Over HTTP/1.1 a final response can come before the request is completely sent. With
+  /// `Connection: close` it discards the remaining request body at once. Otherwise the upload goes
+  /// on while the response's body is read, and what is left at its end is discarded. Neither is an
+  /// error, and the server may have only a part of the request body.
   ///
   /// If a failure returns the request inside [`SendError`], any default fields or `User-Agent`
   /// added before the first attempt remain on it so a subsequent call does not duplicate them,
