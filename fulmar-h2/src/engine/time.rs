@@ -68,6 +68,24 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_clock(now);
   }
 
+  /// Begins graceful shutdown with the drain timer anchored at `requested_at.min(now)`.
+  #[cfg(feature = "net")]
+  pub(crate) fn shutdown_at(&mut self, now: Instant, requested_at: Instant) {
+    self.last_now = now;
+    if matches!(self.stage, Stage::Closing | Stage::Closed) {
+      return;
+    }
+    let drain_start = requested_at.min(now);
+    let was_local = self.local_shutdown;
+    self.begin_shutdown(now, ErrorKind::ShutDown);
+    if !was_local || self.drain.since().is_some_and(|cur| drain_start < cur) {
+      self.drain.start(drain_start);
+      self.clocks.note(self.drain.end());
+    }
+    self.settle(Some(now));
+    self.update_conn_write_clock(now);
+  }
+
   /// Transitions to `Draining`, queues `GOAWAY(NO_ERROR)`, starts `drain`, and fails queued
   /// requests (deferred) with `reason_kind`.
   pub(crate) fn begin_shutdown(&mut self, now: Instant, reason_kind: ErrorKind) {

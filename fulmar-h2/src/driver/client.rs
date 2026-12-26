@@ -54,7 +54,7 @@ impl<S: Sharing> Open<S> {
 pub(crate) enum Command<S: Sharing> {
   Open(Box<Open<S>>),
   Cancel(S::Ref<Reply<Answer, S>>),
-  Shutdown,
+  Shutdown(Instant),
   HandlesGone,
 }
 
@@ -184,9 +184,9 @@ impl<S: Sharing> DriverRole<S> for Client {
         }
         true
       }
-      Command::Shutdown => {
+      Command::Shutdown(requested_at) => {
         fulmar_trace::debug!("client requested graceful http2 shutdown");
-        engine.shutdown(now);
+        engine.shutdown_at(now, requested_at);
         true
       }
       Command::HandlesGone => {
@@ -266,7 +266,16 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
-  fn fail_queued_commands(commands: &mut VecDeque<Self::Command>, wake: &mut Vec<Waker>) {
+  fn fail_queued_commands(
+    commands: &mut VecDeque<Self::Command>,
+    shutdown_requested: bool,
+    wake: &mut Vec<Waker>,
+  ) {
+    let kind = if shutdown_requested {
+      ErrorKind::ShutDown
+    } else {
+      ErrorKind::Closed
+    };
     while let Some(cmd) = commands.pop_front() {
       if let Command::Open(open) = cmd {
         let Open {
@@ -278,7 +287,7 @@ impl<S: Sharing> DriverRole<S> for Client {
           ..
         } = *open;
         let req = Request::from_parts(head, known_body(body, trailers), options);
-        let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+        let err = Error::new(kind, RetryClass::Unprocessed);
         if let Some(waker) = reply.put(Err(SendError::new(err, Some(Box::new(req))))) {
           wake.push(waker);
         }
@@ -290,10 +299,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
     panicking: bool,
+    shutdown_requested: bool,
     wake: &mut Vec<Waker>,
   ) {
     ports.finish_all(panicking, wake);
-    Self::fail_queued_commands(commands, wake);
+    Self::fail_queued_commands(commands, shutdown_requested, wake);
   }
 }
 
@@ -379,12 +389,17 @@ impl<S: Sharing> Handle<S> {
   }
 
   pub(crate) fn shutdown(&self) {
+    let requested_at = (self.guard.hub.clock)();
     self
       .guard
       .hub
       .shutdown_requested
       .store(true, Ordering::Release);
-    let _ = self.guard.hub.inbox.push(Command::Shutdown, None);
+    let _ = self
+      .guard
+      .hub
+      .inbox
+      .push(Command::Shutdown(requested_at), None);
   }
 
   pub(crate) fn stats(&self) -> Stats {

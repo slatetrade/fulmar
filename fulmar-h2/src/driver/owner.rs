@@ -251,14 +251,19 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
-  /// Answers all queued commands that never reached the engine with `Closed` / `Unprocessed`.
-  fn fail_queued_commands(commands: &mut VecDeque<Self::Command>, wake: &mut Vec<Waker>);
+  /// Answers all queued commands that never reached the engine as `Unprocessed`.
+  fn fail_queued_commands(
+    commands: &mut VecDeque<Self::Command>,
+    shutdown_requested: bool,
+    wake: &mut Vec<Waker>,
+  );
 
   /// Answers all remaining ports and queued commands during [`Owner::finish`].
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
     panicking: bool,
+    shutdown_requested: bool,
     wake: &mut Vec<Waker>,
   );
 }
@@ -848,7 +853,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
     Ro::apply_notes(&mut self.ports, now, &mut self.engine);
     Ro::hand_over(&mut self.ports, now, &mut self.engine, &mut self.wake);
-    Ro::fail_queued_commands(&mut self.commands, &mut self.wake);
+    let shutdown_requested =
+      self.hub.shutdown_requested.load(Ordering::Acquire) && !self.engine.local_shutdown;
+    Ro::fail_queued_commands(&mut self.commands, shutdown_requested, &mut self.wake);
     for waker in self.wake.drain(..) {
       waker.wake();
     }
@@ -1044,10 +1051,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
 
     // 5. Answer every remaining port and every remaining command.
+    let shutdown_requested = !panicking
+      && self.hub.shutdown_requested.load(Ordering::Acquire)
+      && !self.engine.local_shutdown;
     Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
       panicking,
+      shutdown_requested,
       &mut self.wake,
     );
 
