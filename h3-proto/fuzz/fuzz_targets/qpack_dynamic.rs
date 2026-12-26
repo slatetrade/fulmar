@@ -221,9 +221,11 @@ impl FuzzLoop {
     }
   }
 
-  fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> bool {
+  /// Gives the server octets of a request, and returns how many it took: none of a stream
+  /// that waits, and none behind a section that has to wait.
+  fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> usize {
     let sid = StreamId::new(sid_u64);
-    let consumed = match self.server.handle_stream(sid, chunk, &mut self.sc) {
+    let taken = match self.server.handle_stream(sid, chunk, &mut self.sc) {
       Ok(mut frames) => {
         while let Some(frame) = frames.next().expect("server request frame must decode") {
           match frame {
@@ -245,16 +247,16 @@ impl FuzzLoop {
             _ => panic!("unexpected frame variant on server request stream"),
           }
         }
-        true
+        frames.taken()
       }
       Err(Error::Blocked) => {
         self.server_blocked.insert(sid_u64);
-        false
+        0
       }
       Err(e) => panic!("unexpected server handle_stream error on stream {sid_u64}: {e:?}"),
     };
     self.drain_server_events();
-    consumed
+    taken
   }
 
   fn poll_client(&mut self, partial: Option<u8>) -> bool {
@@ -443,10 +445,9 @@ impl FuzzLoop {
               .take(k)
               .copied()
               .collect();
-            if self.feed_server_request(sid_u64, &bytes)
-              && let Some(q) = self.net_c_req.get_mut(&sid_u64)
-            {
-              q.drain(..k);
+            let taken = self.feed_server_request(sid_u64, &bytes);
+            if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
+              q.drain(..taken);
             }
           }
         }
@@ -538,12 +539,11 @@ impl FuzzLoop {
         if bytes.is_empty() {
           continue;
         }
-        if self.feed_server_request(sid_u64, &bytes) {
-          if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
-            q.clear();
-          }
-          progress = true;
+        let taken = self.feed_server_request(sid_u64, &bytes);
+        if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
+          q.drain(..taken);
         }
+        progress |= taken > 0;
       }
       let fins: Vec<u64> = self.net_c_fin.iter().copied().collect();
       for sid_u64 in fins {
