@@ -264,6 +264,72 @@ fn run(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
   }
 }
 
+#[inline(always)]
+fn run_four(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
+  let end = (input.len() as u64).wrapping_mul(8);
+  // The first bit that is not decoded yet.
+  let mut at = 0u64;
+  loop {
+    // As long as there are eight octets from there on. A load has 57 bits at least that
+    // count. Three entries take up to 36 of them, and the fourth needs 12. It is the
+    // first one of the next round, and looked up before that has its load: the two run
+    // side by side.
+    while let Some(octets) = rest_at(input, at).first_chunk::<8>() {
+      let bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
+      let a = look_up(bits);
+      let bits = bits.wrapping_shl(a);
+      let b = look_up(bits);
+      let bits = bits.wrapping_shl(b);
+      let c = look_up(bits);
+      let bits = bits.wrapping_shl(c);
+      let d = look_up(bits);
+      let abc = a.wrapping_add(b).wrapping_add(c);
+      let (taken, len) = totals(abc.wrapping_add(d));
+      let word = join(a, b, c) | u64::from(d.wrapping_shr(16)).wrapping_shl(abc.wrapping_shr(8));
+      if !sink.put(word, len) {
+        return Err(NO_ROOM);
+      }
+      at = at.wrapping_add(taken);
+      if d == 0 {
+        at = long_codes(input, at, end, sink)?;
+      }
+    }
+    // The rest is all in one load.
+    let mut bits = window(input, at);
+    loop {
+      let a = look_up(bits);
+      bits = bits.wrapping_shl(a);
+      let b = look_up(bits);
+      bits = bits.wrapping_shl(b);
+      let c = look_up(bits);
+      bits = bits.wrapping_shl(c);
+      let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
+      if !sink.put(join(a, b, c), len) {
+        return Err(NO_ROOM);
+      }
+      at = at.wrapping_add(taken);
+      if c == 0 {
+        break;
+      }
+    }
+    match end.checked_sub(at) {
+      // The table has stopped at nine ones or more, those behind the end among them.
+      // So what is left are ones.
+      Some(0..=7) => return Ok(()),
+      Some(_) => at = long_codes(input, at, end, sink)?,
+      // A code has begun with the last bits of the input, and ended behind them.
+      None => return Err(HuffmanError::Padding),
+    }
+  }
+}
+
+/// As [`decode`], with four look-ups for each load.
+pub fn decode_four(input: &[u8], out: &mut [u8]) -> Result<usize, HuffmanError> {
+  let mut sink = Slice { out, written: 0 };
+  run_four(input, &mut sink)?;
+  Ok(sink.written)
+}
+
 /// Decodes the codes of more than 12 bits that follow one another at `at`, and returns
 /// where they end. More than seven bits are left there.
 #[cold]

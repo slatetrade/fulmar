@@ -2511,6 +2511,43 @@ fn huffman_cases() -> Vec<BenchCase> {
     });
   }
 
+  // 1. h2-proto::hpack::huffman::decode
+  {
+    let enc_chk = encoded.clone();
+    let enc_run = encoded.clone();
+    let mut dst = vec![0u8; plain.len() + 16];
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite6",
+        workload_id: dec_wid,
+        workload_label: dec_label,
+        operation_group: "huffman_decode",
+        contender_id: "fulmar-four",
+        input_bytes: dec_in_bytes,
+        implementation: "h2-proto::hpack::huffman::decode (four)",
+        is_fulmar: false,
+        fulmar_variant: "",
+        is_reference_floor: false,
+        scope_note: "4-bit nibble DFA into caller `&mut [u8]`; checks EOS and RFC 7541 padding",
+      },
+      check: Box::new(move || {
+        let mut buf = vec![0u8; plain.len() + 16];
+        let n = h2_proto::semantics::huffman::decode_four(&enc_chk, &mut buf)
+          .map_err(|e| format!("h2-proto huffman decode: {e:?}"))?;
+        if n != plain.len() || fnv1a_slice(&buf[..n]) != plain_hash {
+          return Err(String::from("h2-proto huffman decode mismatch"));
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let n = h2_proto::semantics::huffman::decode_four(black_box(&enc_run), &mut dst)
+          .expect("fulmar huff dec");
+        black_box(&dst[..n]);
+        n as u64
+      }),
+    });
+  }
+
   // 2. verilith-hpack::huffman::decode
   {
     let enc_chk = encoded.clone();
