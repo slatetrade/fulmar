@@ -2,12 +2,16 @@
 
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 use crate::tls::{TlsClient, TlsServer};
-use crate::{eyeballs::MIN_ATTEMPT_DELAY, resolve::Resolve};
+use crate::{eyeballs::MIN_ATTEMPT_DELAY, proxy::ProxyOptions, resolve::Resolve};
 use fulmar_proto::{OptionsError, Timeouts};
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 /// Default Happy Eyeballs attempt delay (RFC 8305 §5).
 const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Default TCP socket options returned by [`DialOptions::tcp`] and [`AcceptorOptions::tcp`] when
+/// the caller has not installed an override.
+const DEFAULT_TCP: TcpOptions = TcpOptions::new();
 
 /// Which IP address families a [`Dialer`](crate::Dialer) considers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -175,50 +179,71 @@ impl TcpOptions {
     }
 
     #[cfg(any(unix, windows))]
-    {
-      let sock = socket2::SockRef::from(tcp);
-
-      if let Some(keepalive) = self.keepalive {
-        let params = build_keepalive(keepalive);
-        if let Err(err) = sock.set_tcp_keepalive(&params) {
-          fulmar_trace::warn!(
-            option = "tcp_keepalive",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-      }
-
-      #[cfg(any(target_os = "linux", target_os = "android"))]
-      {
-        if let Some(limit) = self.user_timeout
-          && let Err(err) = sock.set_tcp_user_timeout(Some(limit))
-        {
-          fulmar_trace::warn!(
-            option = "tcp_user_timeout",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-        if let Some(bytes) = self.notsent_lowat
-          && let Err(err) = sock.set_tcp_notsent_lowat(bytes)
-        {
-          fulmar_trace::warn!(
-            option = "tcp_notsent_lowat",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-      }
-      #[cfg(not(any(target_os = "linux", target_os = "android")))]
-      {
-        let _ = (self.user_timeout, self.notsent_lowat);
-      }
-    }
+    self.apply_socket_options(socket2::SockRef::from(tcp));
 
     #[cfg(not(any(unix, windows)))]
     {
       let _ = (self.keepalive, self.user_timeout, self.notsent_lowat);
+    }
+  }
+
+  /// Applies the configured options to a blocking TCP stream, logging a warning on any refusal.
+  #[cfg(feature = "blocking")]
+  pub(crate) fn apply_std(&self, tcp: &std::net::TcpStream) {
+    if let Err(err) = tcp.set_nodelay(self.nodelay) {
+      fulmar_trace::warn!(
+        option = "tcp_nodelay",
+        error = %err,
+        "could not set TCP option"
+      );
+    }
+
+    #[cfg(any(unix, windows))]
+    self.apply_socket_options(socket2::SockRef::from(tcp));
+
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (self.keepalive, self.user_timeout, self.notsent_lowat);
+    }
+  }
+
+  #[cfg(any(unix, windows))]
+  fn apply_socket_options(&self, sock: socket2::SockRef<'_>) {
+    if let Some(keepalive) = self.keepalive {
+      let params = build_keepalive(keepalive);
+      if let Err(err) = sock.set_tcp_keepalive(&params) {
+        fulmar_trace::warn!(
+          option = "tcp_keepalive",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+      if let Some(limit) = self.user_timeout
+        && let Err(err) = sock.set_tcp_user_timeout(Some(limit))
+      {
+        fulmar_trace::warn!(
+          option = "tcp_user_timeout",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+      if let Some(bytes) = self.notsent_lowat
+        && let Err(err) = sock.set_tcp_notsent_lowat(bytes)
+      {
+        fulmar_trace::warn!(
+          option = "tcp_notsent_lowat",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+      let _ = (self.user_timeout, self.notsent_lowat);
     }
   }
 }
@@ -278,8 +303,9 @@ impl Default for TcpOptions {
 /// resolver's contents.
 #[derive(Clone)]
 pub struct DialOptions {
-  tcp: TcpOptions,
+  tcp: Option<TcpOptions>,
   resolver: Option<Arc<dyn Resolve>>,
+  proxy: Option<ProxyOptions>,
   family: Family,
   attempt_delay: Duration,
   timeouts: Timeouts,
@@ -294,8 +320,9 @@ impl DialOptions {
   /// attempt delay, and [`Timeouts::client`].
   pub fn new() -> Self {
     Self {
-      tcp: TcpOptions::new(),
+      tcp: None,
       resolver: None,
+      proxy: None,
       family: Family::Any,
       attempt_delay: DEFAULT_ATTEMPT_DELAY,
       timeouts: Timeouts::client(),
@@ -306,14 +333,28 @@ impl DialOptions {
     }
   }
 
-  /// Configured TCP socket options.
+  /// Effective TCP socket options (the caller's override or [`TcpOptions::new`]).
   pub const fn tcp(&self) -> &TcpOptions {
-    &self.tcp
+    match &self.tcp {
+      Some(tcp) => tcp,
+      None => &DEFAULT_TCP,
+    }
+  }
+
+  /// TCP socket options explicitly set through [`with_tcp`](Self::with_tcp), or `None` when none
+  /// were set.
+  pub const fn tcp_override(&self) -> Option<&TcpOptions> {
+    self.tcp.as_ref()
   }
 
   /// Configured custom resolver, or `None` when [`SystemResolver`](crate::SystemResolver) is used.
   pub fn resolver(&self) -> Option<&Arc<dyn Resolve>> {
     self.resolver.as_ref()
+  }
+
+  /// Configured HTTP proxy options, if any.
+  pub const fn proxy(&self) -> Option<&ProxyOptions> {
+    self.proxy.as_ref()
   }
 
   /// Configured IP address family filter.
@@ -334,7 +375,7 @@ impl DialOptions {
   /// Sets [`tcp`](Self::tcp).
   #[must_use]
   pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
-    self.tcp = tcp;
+    self.tcp = Some(tcp);
     self
   }
 
@@ -342,6 +383,13 @@ impl DialOptions {
   #[must_use]
   pub fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
     self.resolver = Some(resolver);
+    self
+  }
+
+  /// Sets [`proxy`](Self::proxy) options for routing origins through an HTTP proxy.
+  #[must_use]
+  pub fn with_proxy(mut self, proxy: ProxyOptions) -> Self {
+    self.proxy = Some(proxy);
     self
   }
 
@@ -411,31 +459,38 @@ impl DialOptions {
     if self.timeouts.connect().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("connect"));
     }
+    if self.timeouts.proxy().is_some_and(|limit| limit.is_zero()) {
+      return Err(OptionsError::new("proxy"));
+    }
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     if self.timeouts.tls().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("tls"));
     }
-    self.tcp.validate()?;
+    if let Some(tcp) = &self.tcp {
+      tcp.validate()?;
+    }
     Ok(())
   }
 
-  pub(crate) fn into_parts(
-    self,
-  ) -> (
-    TcpOptions,
-    Option<Arc<dyn Resolve>>,
-    Family,
-    Duration,
-    Timeouts,
-  ) {
-    (
-      self.tcp,
-      self.resolver,
-      self.family,
-      self.attempt_delay,
-      self.timeouts,
-    )
+  pub(crate) fn into_parts(self) -> DialParts {
+    DialParts {
+      tcp: self.tcp.unwrap_or(DEFAULT_TCP),
+      resolver: self.resolver,
+      proxy: self.proxy,
+      family: self.family,
+      attempt_delay: self.attempt_delay,
+      timeouts: self.timeouts,
+    }
   }
+}
+
+pub(crate) struct DialParts {
+  pub(crate) tcp: TcpOptions,
+  pub(crate) resolver: Option<Arc<dyn Resolve>>,
+  pub(crate) proxy: Option<ProxyOptions>,
+  pub(crate) family: Family,
+  pub(crate) attempt_delay: Duration,
+  pub(crate) timeouts: Timeouts,
 }
 
 impl Default for DialOptions {
@@ -450,8 +505,9 @@ impl fmt::Debug for DialOptions {
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     f.field("has_tls", &self.tls.is_some())
       .field("peer_certificates", &self.peer_certificates);
-    f.field("tcp", &self.tcp)
+    f.field("tcp", self.tcp())
       .field("has_custom_resolver", &self.resolver.is_some())
+      .field("proxy", &self.proxy)
       .field("family", &self.family)
       .field("attempt_delay", &self.attempt_delay)
       .field("timeouts", &self.timeouts)
@@ -460,9 +516,9 @@ impl fmt::Debug for DialOptions {
 }
 
 /// Configuration for [`Acceptor`](crate::Acceptor).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcceptorOptions {
-  tcp: TcpOptions,
+  tcp: Option<TcpOptions>,
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   tls: Option<TlsServer>,
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -473,7 +529,7 @@ impl AcceptorOptions {
   /// Default acceptor options with default [`TcpOptions`], and without TLS.
   pub fn new() -> Self {
     Self {
-      tcp: TcpOptions::new(),
+      tcp: None,
       #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
       tls: None,
       #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -481,15 +537,24 @@ impl AcceptorOptions {
     }
   }
 
-  /// Configured TCP socket options.
+  /// Effective TCP socket options (the caller's override or [`TcpOptions::new`]).
   pub const fn tcp(&self) -> &TcpOptions {
-    &self.tcp
+    match &self.tcp {
+      Some(tcp) => tcp,
+      None => &DEFAULT_TCP,
+    }
+  }
+
+  /// TCP socket options explicitly set through [`with_tcp`](Self::with_tcp), or `None` when none
+  /// were set.
+  pub const fn tcp_override(&self) -> Option<&TcpOptions> {
+    self.tcp.as_ref()
   }
 
   /// Sets [`tcp`](Self::tcp).
   #[must_use]
   pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
-    self.tcp = tcp;
+    self.tcp = Some(tcp);
     self
   }
 
@@ -529,6 +594,17 @@ impl AcceptorOptions {
 impl Default for AcceptorOptions {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl fmt::Debug for AcceptorOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut f = f.debug_struct("AcceptorOptions");
+    f.field("tcp", self.tcp());
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    f.field("tls", &self.tls)
+      .field("tls_timeout", &self.tls_timeout);
+    f.finish()
   }
 }
 

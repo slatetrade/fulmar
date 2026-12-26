@@ -18,11 +18,19 @@ libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 agnostic-net = { version = "0.4.3", default-features = false, features = ["std", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 fulmar-net = { path = "..", features = ["tls-ring"] }
+fulmar-proto = { path = "../../fulmar-proto" }
 fulmar-tls = { path = "../../fulmar-tls", features = ["test-harness", "tls-ring"] }
 
 [[bin]]
 name = "net_records"
 path = "fuzz_targets/net_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connect_reply"
+path = "fuzz_targets/connect_reply.rs"
 test = false
 doc = false
 bench = false

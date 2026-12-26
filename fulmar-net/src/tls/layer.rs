@@ -38,7 +38,10 @@
 use super::buffers::{self, BATCH};
 use crate::stream::Progress;
 use fulmar_proto::{Error, ErrorKind, InputEnd, RetryClass, buf::Window};
-use fulmar_tls::{AdvanceRefused, Eof, RECORD_PLAINTEXT_TLS13, RecordIo, RxBuf, RxEvent, Sealed};
+use fulmar_tls::{
+  AdvanceRefused, Eof, RECORD_PLAINTEXT_TLS13, RecordIo, RecordIoError, RxBuf, RxEvent, Sealed,
+  rustls::{self, error::AlertDescription},
+};
 use std::{
   fmt,
   io::{self, IoSlice},
@@ -277,7 +280,14 @@ impl Layer {
       }
       Ok(_) => Err(self.fail_read(ErrorKind::Internal)),
       Err(error) => {
-        let error = self.error(ErrorKind::Tls).with_source(error);
+        let kind = match &error {
+          RecordIoError::Tls(
+            rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol)
+            | rustls::Error::NoApplicationProtocol,
+          ) if !self.is_open => ErrorKind::OtherVersion,
+          _ => ErrorKind::Tls,
+        };
+        let error = self.error(kind).with_source(error);
         Err(self.read_error.insert(error).clone())
       }
     }

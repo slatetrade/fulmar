@@ -449,6 +449,16 @@ impl From<Bytes> for Body {
   }
 }
 
+impl From<BodyParts> for Body {
+  fn from(parts: BodyParts) -> Self {
+    match parts {
+      BodyParts::Known { data, trailers } => Self::known(data, trailers.map(Box::new)),
+      BodyParts::Channel(receiver) => Self::with_rest(Rest::Channel(receiver)),
+      BodyParts::Source(source) => Self::from_source(source),
+    }
+  }
+}
+
 impl From<Vec<u8>> for Body {
   fn from(data: Vec<u8>) -> Self {
     Self::full(data)
