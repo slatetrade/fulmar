@@ -2883,11 +2883,12 @@ async fn shutdown_goaway_write_error_reported_after_early_response() {
       if self.hold_read.load(Ordering::SeqCst) {
         return Poll::Pending;
       }
-      if self.read_seen && self.error_after_read {
+      if self.failed && self.read_seen && self.error_after_read {
         return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
       }
       let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-      if let Poll::Ready(Ok(n)) = poll
+      if self.failed
+        && let Poll::Ready(Ok(n)) = poll
         && n > 0
       {
         self.read_seen = true;
