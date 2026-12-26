@@ -357,7 +357,15 @@ impl<S: Sharing> Port<S> {
 }
 
 /// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
-const RETAIN_PORTS: usize = 8;
+pub(crate) const RETAIN_PORTS: usize = 8;
+
+/// Empties one list of a port table, and gives its memory back beyond [`RETAIN_PORTS`].
+pub(crate) fn empty<T>(list: &mut Vec<T>) {
+  list.clear();
+  if list.capacity() > RETAIN_PORTS {
+    list.shrink_to_fit();
+  }
+}
 
 /// Slot-indexed collection of live client ports beside the engine.
 pub(crate) struct Ports<S: Sharing> {
@@ -427,15 +435,6 @@ impl<S: Sharing> Ports<S> {
       .flatten()
       .filter_map(Port::collecting_capacity)
       .collect()
-  }
-
-  /// Returns `true` if any live port still has an unfinished request upload or response body.
-  pub(crate) fn has_unfinished(&self) -> bool {
-    self
-      .slots
-      .iter()
-      .flatten()
-      .any(|port| !port.recv_ended || port.writes)
   }
 
   /// Inserts `port` at `key.index()`.
@@ -2028,7 +2027,7 @@ impl<S: Sharing> Ports<S> {
 
     self.live = 0;
     self.open_receivers = 0;
-    self.shrink();
+    self.maybe_shrink();
   }
 
   fn slot_mut(slots: &mut [Option<Port<S>>], key: StreamKey) -> Option<&mut Port<S>> {
@@ -2041,44 +2040,11 @@ impl<S: Sharing> Ports<S> {
   }
 
   fn maybe_shrink(&mut self) {
-    self.slots.clear();
-    if self.slots.capacity() > RETAIN_PORTS {
-      self.slots.shrink_to_fit();
-    }
-    self.news_keys.clear();
-    if self.news_keys.capacity() > RETAIN_PORTS {
-      self.news_keys.shrink_to_fit();
-    }
-    self.consumed_keys.clear();
-    if self.consumed_keys.capacity() > RETAIN_PORTS {
-      self.consumed_keys.shrink_to_fit();
-    }
-    self.late_keys.clear();
-    if self.late_keys.capacity() > RETAIN_PORTS {
-      self.late_keys.shrink_to_fit();
-    }
-    self.reset_keys.clear();
-    if self.reset_keys.capacity() > RETAIN_PORTS {
-      self.reset_keys.shrink_to_fit();
-    }
-    self.flushing_retires.clear();
-    if self.flushing_retires.capacity() > RETAIN_PORTS {
-      self.flushing_retires.shrink_to_fit();
-    }
-  }
-
-  fn shrink(&mut self) {
-    self.slots.clear();
-    self.slots.shrink_to_fit();
-    self.news_keys.clear();
-    self.news_keys.shrink_to_fit();
-    self.consumed_keys.clear();
-    self.consumed_keys.shrink_to_fit();
-    self.late_keys.clear();
-    self.late_keys.shrink_to_fit();
-    self.reset_keys.clear();
-    self.reset_keys.shrink_to_fit();
-    self.flushing_retires.clear();
-    self.flushing_retires.shrink_to_fit();
+    empty(&mut self.slots);
+    empty(&mut self.news_keys);
+    empty(&mut self.consumed_keys);
+    empty(&mut self.late_keys);
+    empty(&mut self.reset_keys);
+    empty(&mut self.flushing_retires);
   }
 }

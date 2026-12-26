@@ -10,10 +10,10 @@ use crate::{
     },
     credit::{self, EngineCredit},
     owner::{DriverRole, Hub, Owner, OwnerParts, Published},
-    ports::{known_body, parse_content_length},
+    ports::{RETAIN_PORTS, empty, known_body, parse_content_length},
     tunnel::{OutboundCell, Tunnel, TunnelInner},
   },
-  engine::{BodyRule, Engine, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
+  engine::{BodyRule, Engine, Fault, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
 };
 use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
@@ -342,9 +342,6 @@ struct OmitSink {
 }
 
 /// Slot-indexed collection of live server ports beside the engine.
-/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
-const RETAIN_PORTS: usize = 8;
-
 pub(crate) struct ServerPorts<S: Sharing> {
   slots: Vec<Option<ServerPort<S>>>,
   live: usize,
@@ -418,15 +415,6 @@ impl<S: Sharing> ServerPorts<S> {
   #[inline]
   pub(crate) fn has_open_receivers(&self) -> bool {
     self.open_receivers > 0 || !self.omit_sinks.is_empty()
-  }
-
-  /// Returns `true` if any live port has an active exchange whose wire traffic is not yet complete.
-  pub(crate) fn has_unfinished(&self) -> bool {
-    self
-      .slots
-      .iter()
-      .flatten()
-      .any(|port| !port.peer_failed && (!port.send_ended || !port.recv_ended))
   }
 
   fn insert(&mut self, key: StreamKey, port: ServerPort<S>) {
@@ -2078,7 +2066,7 @@ impl<S: Sharing> ServerPorts<S> {
 
     self.live = 0;
     self.open_receivers = 0;
-    self.shrink();
+    self.maybe_shrink();
   }
 
   fn slot_mut(slots: &mut [Option<ServerPort<S>>], key: StreamKey) -> Option<&mut ServerPort<S>> {
@@ -2087,42 +2075,14 @@ impl<S: Sharing> ServerPorts<S> {
   }
 
   fn maybe_shrink(&mut self) {
-    self.slots.clear();
-    if self.slots.capacity() > RETAIN_PORTS {
-      self.slots.shrink_to_fit();
-    }
-    self.news_keys.clear();
-    if self.news_keys.capacity() > RETAIN_PORTS {
-      self.news_keys.shrink_to_fit();
-    }
-    self.consumed_keys.clear();
-    if self.consumed_keys.capacity() > RETAIN_PORTS {
-      self.consumed_keys.shrink_to_fit();
-    }
-    self.late_keys.clear();
-    if self.late_keys.capacity() > RETAIN_PORTS {
-      self.late_keys.shrink_to_fit();
-    }
-    self.stop_reading_keys.clear();
-    if self.stop_reading_keys.capacity() > RETAIN_PORTS {
-      self.stop_reading_keys.shrink_to_fit();
-    }
+    empty(&mut self.slots);
+    empty(&mut self.news_keys);
+    empty(&mut self.consumed_keys);
+    empty(&mut self.late_keys);
+    empty(&mut self.stop_reading_keys);
     if self.ready.is_empty() && self.ready.capacity() > RETAIN_PORTS {
       self.ready.shrink_to_fit();
     }
-  }
-
-  fn shrink(&mut self) {
-    self.slots.clear();
-    self.slots.shrink_to_fit();
-    self.news_keys.clear();
-    self.news_keys.shrink_to_fit();
-    self.consumed_keys.clear();
-    self.consumed_keys.shrink_to_fit();
-    self.late_keys.clear();
-    self.late_keys.shrink_to_fit();
-    self.stop_reading_keys.clear();
-    self.stop_reading_keys.shrink_to_fit();
   }
 }
 

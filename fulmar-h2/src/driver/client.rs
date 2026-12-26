@@ -8,7 +8,7 @@ use crate::{
     ports::{Answer, OpenMode, Outgoing, Port, Ports, ResponseAnswer, known_body},
     tunnel::{Switch, Tunnel, TunnelInner},
   },
-  engine::{Client, Engine, Inbound, RequestSettings, Stage, Stats, StreamKey},
+  engine::{Client, Engine, Fault, Inbound, RequestSettings, Stage, Stats, StreamKey},
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, SharedConnection};
