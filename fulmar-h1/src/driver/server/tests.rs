@@ -81,4 +81,75 @@ mod idle {
       );
     }
   }
+
+  /// Verifies that `output_empty()` treats `io_failed == true` as having no
+  /// remaining writable output, even when `output` is empty and `io` would
+  /// otherwise still report pending sealed bytes, and that `BodyState::None`
+  /// with a matching exchange number fails immediately instead of hanging.
+  #[tokio::test(start_paused = true)]
+  async fn failed_write_and_none_body_state_do_not_hang() {
+    use super::super::core::BodyState;
+    use fulmar_proto::{Error, ErrorKind, RetryClass};
+
+    // 1. `output_empty()` returns true once `io_failed` is set, and `Core::settle_turn`
+    //    / `Close::Now` can finish closing instead of waiting forever.
+    {
+      let (client, server) = link(2, Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(server, ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      caller
+        .send(b"GET /fail HTTP/1.1\r\nHost: h\r\n\r\n")
+        .await
+        .unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      {
+        let mut core = sync::lock(&conn.inner.link.core);
+        core.unflushed = true;
+        assert!(!core.output_empty());
+        core.io_failed = true;
+        assert!(core.output_empty());
+        core.unflushed = false;
+        let now = core.now_monotonic();
+        core.engine.handle_failed(now);
+        core.record_conn_error(Error::new(ErrorKind::Io, RetryClass::Unknown));
+        core.write_error = Some(Error::new(ErrorKind::Io, RetryClass::Unknown));
+      }
+      let werr = resp
+        .respond(Response::new(StatusCode::OK).with_body("x"))
+        .await
+        .unwrap_err();
+      assert_eq!(werr.kind(), ErrorKind::Io);
+      let lerr = conn.next_request().await.unwrap_err();
+      assert_eq!(lerr.kind(), ErrorKind::Io);
+      assert!(conn.next_request().await.unwrap().is_none());
+    }
+
+    // 2. Late first read of an unread body after `body_state` became `None`
+    //    (e.g. refused next request head) returns `Err(Closed)` immediately.
+    {
+      let (client, server) = link(3, Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(server, ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      caller
+        .send(b"POST /unread HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n")
+        .await
+        .unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (req, resp) = ex.into_parts();
+      {
+        let mut core = sync::lock(&conn.inner.link.core);
+        core.body_state = BodyState::None;
+      }
+      let err = req.into_body().collect(64).await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Closed);
+      drop(resp);
+    }
+  }
 }

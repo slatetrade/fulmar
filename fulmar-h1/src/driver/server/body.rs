@@ -61,18 +61,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     let check = {
       let mut core = sync::lock(&self.link.core);
       if core.exchange_no != self.exchange_no
-        || core.body_state == BodyState::Detached
+        || matches!(core.body_state, BodyState::Detached | BodyState::None)
         || core.turn == Turn::Gone
       {
         Err(Error::new(ErrorKind::Closed, RetryClass::Unknown))
-      } else if core.body_state == BodyState::Failed && core.lent == 0 {
+      } else if core.body_state == BodyState::Failed && (core.lent == 0 || core.io.is_none()) {
         Err(
           core
             .body_error
             .clone()
             .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown)),
         )
-      } else if core.closed && core.lent == 0 {
+      } else if core.closed && (core.lent == 0 || core.io.is_none()) {
         Err(
           core
             .body_error
@@ -94,21 +94,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
         self.failed = Some(err.clone());
         Err(err)
       }
-    }
-  }
-
-  /// Moves any decoded request trailers out of `Core` when the body ends.
-  fn take_trailers_from_core(&mut self) {
-    let trailers = {
-      let mut core = sync::lock(&self.link.core);
-      if core.exchange_no == self.exchange_no {
-        core.body_trailers.take().map(|boxed| *boxed)
-      } else {
-        None
-      }
-    };
-    if trailers.is_some() {
-      self.trailers = trailers;
     }
   }
 }
@@ -143,21 +128,31 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
       );
       let ready = match out {
         PumpOutcome::Pending => None,
-        other => Some(other),
+        PumpOutcome::BodyEnd => {
+          let trailers = if core.exchange_no == exchange_no {
+            core.body_trailers.take().map(|boxed| *boxed)
+          } else {
+            None
+          };
+          Some((PumpOutcome::BodyEnd, trailers))
+        }
+        other => Some((other, None)),
       };
       (ready, drop_io, wake_self)
     });
 
     match outcome {
       Poll::Pending => Poll::Pending,
-      Poll::Ready(PumpOutcome::BodyBytes(bytes)) => Poll::Ready(Some(Ok(bytes))),
-      Poll::Ready(PumpOutcome::BodyEnd) => {
+      Poll::Ready((PumpOutcome::BodyBytes(bytes), _)) => Poll::Ready(Some(Ok(bytes))),
+      Poll::Ready((PumpOutcome::BodyEnd, trailers)) => {
         self.finished = true;
         self.to_come = BodyLength::Exact(0);
-        self.take_trailers_from_core();
+        if trailers.is_some() {
+          self.trailers = trailers;
+        }
         Poll::Ready(None)
       }
-      Poll::Ready(PumpOutcome::BodyErr(err)) => {
+      Poll::Ready((PumpOutcome::BodyErr(err), _)) => {
         self.failed = Some(err.clone());
         Poll::Ready(Some(Err(err)))
       }
@@ -193,7 +188,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
     self.link.drop_party(Party::Reader, |core| {
       // Only touch `Core` and `fan.reader` if our exchange is still active.
       // A body that was already detached must not clear the next exchange's slot.
-      if core.exchange_no != exchange_no || core.body_state == BodyState::Detached {
+      if core.exchange_no != exchange_no
+        || matches!(core.body_state, BodyState::Detached | BodyState::None)
+      {
         return (false, false, None);
       }
       // Consume any lent bytes first so the receive window stays aligned with
@@ -267,21 +264,31 @@ impl<T: agnostic_net::TcpStream, C: Clock> DirectRead for ServerBodySource<T, C>
       );
       let ready = match out {
         PumpOutcome::Pending => None,
-        other => Some(other),
+        PumpOutcome::BodyEnd => {
+          let trailers = if core.exchange_no == exchange_no {
+            core.body_trailers.take().map(|boxed| *boxed)
+          } else {
+            None
+          };
+          Some((PumpOutcome::BodyEnd, trailers))
+        }
+        other => Some((other, None)),
       };
       (ready, drop_io, wake_self)
     });
 
     match outcome {
       Poll::Pending => Poll::Pending,
-      Poll::Ready(PumpOutcome::BodyDirect(n)) => Poll::Ready(Ok(n)),
-      Poll::Ready(PumpOutcome::BodyEnd) => {
+      Poll::Ready((PumpOutcome::BodyDirect(n), _)) => Poll::Ready(Ok(n)),
+      Poll::Ready((PumpOutcome::BodyEnd, trailers)) => {
         self.finished = true;
         self.to_come = BodyLength::Exact(0);
-        self.take_trailers_from_core();
+        if trailers.is_some() {
+          self.trailers = trailers;
+        }
         Poll::Ready(Ok(0))
       }
-      Poll::Ready(PumpOutcome::BodyErr(err)) => {
+      Poll::Ready((PumpOutcome::BodyErr(err), _)) => {
         self.failed = Some(err.clone());
         Poll::Ready(Err(err))
       }

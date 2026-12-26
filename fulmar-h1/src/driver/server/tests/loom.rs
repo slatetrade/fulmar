@@ -8,7 +8,9 @@ use crate::driver::server::{
   futures::{ResponderInner, ServerConnInner},
 };
 use fulmar_net::NetStream;
-use fulmar_proto::{ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts};
+use fulmar_proto::{
+  BodyLength, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
+};
 use futures_util::{AsyncRead, AsyncWrite};
 use loom::{future::block_on, sync::Mutex as LoomMutex, thread};
 use std::{
@@ -986,6 +988,51 @@ fn run_late_reader(faults: FaultSwitches) {
 #[test]
 fn late_reader() {
   run_late_reader(FaultSwitches::default());
+}
+
+/// World where nobody polls the connection loop while the handler reads and
+/// writes by turns on one thread: `w.send` leaves bytes waiting when the
+/// socket buffer fills, then `body.data()` parks waiting for the next piece,
+/// and the peer only sends piece 2 after reading piece 1 of the echo.
+#[test]
+fn in_place_echo() {
+  run_model(|| {
+    // Wire length of chunked 200 head:
+    // `HTTP/1.1 200 OK\r\ndate: <29>\r\ntransfer-encoding: chunked\r\n\r\n` = 84 bytes.
+    // Give exact room for the head so `resp1.start(...)` completes, leaving 0 room
+    // when `w.send(b"ab")` queues `2\r\nab\r\n` (7 bytes) and returns ready; the
+    // handler then parks in `body.data()` with nobody polling `conn.next_request()`.
+    const HEAD_LEN: usize = 84;
+    let (mut conn, peer) = make_server(REQ1_POST4, HEAD_LEN, 128, 256, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let peer_t = peer.clone();
+
+    let t_peer = thread::spawn(move || {
+      peer_t.push(b"ab");
+      block_on(peer_t.wait_out(HEAD_LEN));
+      peer_t.grant_room(256);
+      block_on(peer_t.wait_out(HEAD_LEN + 7));
+      peer_t.push(b"cd");
+      peer_t.send_eof();
+    });
+
+    // Nobody polls `conn.next_request()` while the handler runs in place.
+    let mut w = block_on(resp1.start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Unknown,
+    ))
+    .unwrap();
+    while let Some(piece) = block_on(body1.data()) {
+      let piece = piece.unwrap();
+      block_on(w.send(piece)).unwrap();
+    }
+    block_on(w.finish(None)).unwrap();
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_peer.join().unwrap();
+  });
 }
 
 /// Minimal world where Reader writes the exact last byte of Writer's queued
