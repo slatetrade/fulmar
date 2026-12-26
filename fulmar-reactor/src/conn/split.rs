@@ -21,7 +21,7 @@ use websocket_proto::{
 };
 
 use super::{Inner, Liveness};
-use crate::{error::Error, runtime::Duplex};
+use crate::{Duplex, error::Error};
 
 /// The read half: receives decoded messages and keeps the protocol moving
 /// (pong echoes, the close handshake) while it is polled.
