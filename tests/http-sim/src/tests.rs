@@ -55,12 +55,14 @@ async fn with_cuts_splits_and_yields_pending_with_wake() {
   assert_eq!(trace_left.sent(), payload);
 
   let mut got = Vec::new();
-  let mut buf = [0u8; 4096];
+  let mut buf = [0u8; 64];
   let mut pending_reads = 0usize;
   while got.len() < payload.len() {
+    let before = wakes.load(Ordering::SeqCst);
     match Pin::new(&mut right).poll_read(&mut cx, &mut buf) {
       Poll::Pending => {
         pending_reads += 1;
+        assert!(wakes.load(Ordering::SeqCst) > before);
       }
       Poll::Ready(Ok(n)) => {
         assert!(n >= 1);
@@ -301,12 +303,10 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
   // Exchange 1: chunked request with trailer.
   let req1 = b"POST /1 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n";
   client.write_all(req1).await.unwrap();
-  let mut resp1 = vec![0u8; 25 + 38];
+  let expected1 = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+  let mut resp1 = vec![0u8; expected1.len()];
   client.read_exact(&mut resp1).await.unwrap();
-  assert_eq!(
-    resp1,
-    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-  );
+  assert_eq!(resp1.as_slice(), expected1);
 
   // Exchange 2: early 413 answer after 32 bytes, followed by server close.
   let req2 = b"POST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 200\r\n\r\n";
