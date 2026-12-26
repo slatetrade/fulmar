@@ -3760,7 +3760,7 @@ async fn expired_total_writes_nothing_and_returns_request() {
 
   let rec = HomeRecord::new();
   let conn = boxed_h1::<CountingHome>(c, &ClientOptions::new());
-  let past = fulmar_net::LazyTimer::<agnostic_net::tokio::Runtime>::now()
+  let past = fulmar_net::LazyTimer::<<TokioNet as fulmar_h1::Net>::Runtime>::now()
     .checked_sub(Duration::from_millis(1))
     .expect("past instant");
   let req = Request::post("http://example.com/already-expired")
@@ -3780,10 +3780,7 @@ async fn expired_total_writes_nothing_and_returns_request() {
   );
   assert_eq!(rec.parked(), 1, "untouched connection must be parked");
   let returned = *returned.expect("untouched request must come back");
-  assert_eq!(
-    returned.uri().as_str(),
-    "http://example.com/already-expired"
-  );
+  assert_eq!(returned.head().path_and_query(), "/already-expired");
   assert_eq!(returned.into_body().collect(64).await.unwrap(), b"payload");
   drop(rec.take());
   server.abort();
