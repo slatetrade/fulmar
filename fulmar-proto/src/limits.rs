@@ -48,9 +48,11 @@ impl Limits {
 
   settings! {
     /// The bytes of a head. By default 64 KiB on a client and 16 KiB on a server.
+    /// Over HTTP/1.1, heads are never larger than 16 KiB, and a client goes by that limit alone.
     max_head_bytes, with_max_head_bytes: usize;
 
     /// The lines of a head. By default 256 on a client and 100 on a server.
+    /// Over HTTP/1.1, heads are never larger than 64 lines, and a client goes by that limit alone.
     max_fields, with_max_fields: usize;
 
     /// The bytes of a body, as they are received. `None`: no limit. That is the default of a

@@ -571,12 +571,22 @@ fn known_bodies_know_their_end() {
   drop(body);
   assert_eq!(calls.ends(), (0, 1));
 
-  // A channel knows it when its sender has finished.
+  // A channel knows it when its sender has finished without trailers.
   let (mut sender, body) = Body::channel(1);
   run(sender.send(fixed(b"abc"))).unwrap();
   assert_eq!(body.length(), BodyLength::Unknown);
   sender.finish(None);
   assert_eq!(body.length(), BodyLength::Exact(3));
+
+  // A finished channel with trailers stays unknown so drivers frame it for trailers,
+  // and keeps its channel representation across `into_parts()` -> `Body::from`.
+  let (mut sender, body) = Body::channel(1);
+  run(sender.send(fixed(b"abc"))).unwrap();
+  sender.finish(Some(trailers()));
+  assert_eq!(body.length(), BodyLength::Unknown);
+  let rebuilt = Body::from(body.into_parts());
+  assert_eq!(rebuilt.length(), BodyLength::Unknown);
+  assert!(matches!(rebuilt.into_parts(), BodyParts::Channel(_)));
 
   let (_, body) = Body::channel(1);
   assert_eq!((body.length(), body.is_end()), (BodyLength::Unknown, false));
@@ -702,6 +712,66 @@ fn a_half_that_is_gone_leaves_no_waker() {
   sender.finish(None);
   assert_eq!(Arc::strong_count(&bell), own);
   drop(body);
+
+  // `poll_failed` parks a waker and releases it on clean end and receiver drop.
+  let (sender, body) = Body::channel(1);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("channel");
+  };
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  assert!(Arc::strong_count(&bell) > own);
+  drop(rx);
+  assert_eq!(Arc::strong_count(&bell), own);
+  drop(sender);
+}
+
+#[test]
+fn poll_failed_wakes_only_on_sender_failure() {
+  let (bell, waker) = task();
+  let mut cx = Context::from_waker(&waker);
+
+  // Chunks and `finish()` must NOT wake `poll_failed`.
+  let (mut sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("channel");
+  };
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  run(sender.send(fixed(b"hello"))).unwrap();
+  assert!(!bell.has_rung(), "chunk push must not wake poll_failed");
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  sender.finish(None);
+  assert!(!bell.has_rung(), "finish() must not wake poll_failed");
+  assert!(rx.poll_failed(&mut cx).is_pending());
+
+  // Dropping `BodySender` without `finish()` wakes `poll_failed` with `BodySource`.
+  let (mut sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("channel");
+  };
+  run(sender.send(fixed(b"queued"))).unwrap();
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  drop(sender);
+  assert!(bell.has_rung(), "dropped sender must wake poll_failed");
+  let Poll::Ready(err) = rx.poll_failed(&mut cx) else {
+    panic!("poll_failed must be ready after drop");
+  };
+  assert_eq!(err.kind(), ErrorKind::BodySource);
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+
+  // Explicit `fail(err)` wakes `poll_failed` with that error.
+  let (mut sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("channel");
+  };
+  run(sender.send(fixed(b"queued"))).unwrap();
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  sender.fail(failure());
+  assert!(bell.has_rung(), "fail() must wake poll_failed");
+  let Poll::Ready(err) = rx.poll_failed(&mut cx) else {
+    panic!("poll_failed must be ready after fail()");
+  };
+  assert_eq!(err.kind(), ErrorKind::Reset);
+  assert_eq!(err.code(), Some(8));
 }
 
 #[test]
