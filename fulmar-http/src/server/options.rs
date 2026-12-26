@@ -226,10 +226,11 @@ impl<N: Net> ServeOptions<N> {
   /// Sets the maximum number of concurrent connections held open at once (default: 10,000).
   ///
   /// When the limit is reached, [`serve`](crate::serve) stops calling `accept` until an open
-  /// connection finishes closing (including any lingering phase).
+  /// connection finishes closing (including any lingering phase). A value of `0` is clamped to `1`
+  /// so [`serve`](crate::serve) can always accept connections.
   #[must_use]
   pub fn with_max_connections(mut self, max: usize) -> Self {
-    self.max_connections = max;
+    self.max_connections = max.max(1);
     self
   }
 
@@ -239,14 +240,14 @@ impl<N: Net> ServeOptions<N> {
   /// An IPv4 address counts by itself (including IPv4-mapped IPv6 addresses normalized with
   /// [`IpAddr::to_canonical`](std::net::IpAddr::to_canonical)), and an IPv6 address counts by its
   /// first 64 bits (`/64` prefix). Connections above the limit are closed immediately without an
-  /// HTTP response.
+  /// HTTP response. A value of `0` is clamped to `1`.
   ///
   /// Keep two caveats in mind: behind a reverse proxy all connections share one peer address; and
   /// without this limit on an internet-facing listener, one client can hold every connection place
   /// with silent connections for `request_head` at a time.
   #[must_use]
   pub fn with_max_per_address(mut self, max: usize) -> Self {
-    self.max_per_address = Some(max);
+    self.max_per_address = Some(max.max(1));
     self
   }
 

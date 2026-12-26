@@ -2,18 +2,22 @@
 
 use super::{
   Exchange, ServeOptions, ServerConnection, ServerOptions,
-  signal::{Phase, ServeDropGuard, ServeState},
+  signal::{ConnectionGuard, Phase, ServeDropGuard, ServeState, WaitSignal},
 };
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 #[cfg(all(test, feature = "tokio"))]
 use fulmar_net::NetStream;
-use futures_util::{
-  FutureExt as _,
-  future::{Either, select},
-};
+use futures_util::future::{Either, select};
 use std::{
-  future::Future, io, net::SocketAddr, panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration,
+  future::{Future, poll_fn},
+  io,
+  net::SocketAddr,
+  panic::{AssertUnwindSafe, catch_unwind},
+  pin::{Pin, pin},
+  sync::Arc,
+  task::{Context, Poll},
+  time::Duration,
 };
 
 /// Backoff after a non-transient `accept` error (such as running out of file descriptors).
@@ -44,8 +48,9 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 /// Accepts connections on `listener` until `stop` resolves, then lets every active connection
 /// finish within `options.server().timeouts().drain()`.
 ///
-/// Returns how many connections were still open when `drain` expired: `0` means every in-flight
-/// request received its answer cleanly.
+/// Returns how many connections were still open when `drain` expired: `0` means no connections
+/// remained open when `drain` ended (every non-panicking in-flight connection finished cleanly
+/// before the deadline).
 ///
 /// **Dropped before its end:** the listener closes immediately, and every active connection and
 /// handler is cut and dropped as at the end of `drain`.
@@ -146,25 +151,18 @@ where
           continue;
         };
 
+        let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
+          fulmar_trace::warn!("server handler clone panicked; dropping connection");
+          drop(incoming);
+          drop(guard);
+          continue;
+        };
         let server_options = server_options.clone();
-        let handler = handler.clone();
         let task_state = Arc::clone(&state);
-        N::Runtime::spawn_detach(async move {
-          // `_guard` is declared first so it drops last — only after the handler and connection
-          // (and its socket) have been dropped, even if the handler panics.
-          let _guard = guard;
-          let res = AssertUnwindSafe(run_connection::<N, H, F>(
-            incoming,
-            server_options,
-            handler,
-            task_state,
-          ))
-          .catch_unwind()
-          .await;
-          if res.is_err() {
-            fulmar_trace::warn!("server connection task panicked");
-          }
-        });
+        N::Runtime::spawn_detach(ConnectionTask::new(
+          run_connection::<N, H, F>(incoming, server_options, handler, task_state),
+          guard,
+        ));
       }
       Err(err) => {
         if is_transient_accept_error(&err) {
@@ -222,6 +220,58 @@ where
   }
 }
 
+/// Wrapper future for each spawned connection task.
+///
+/// Field declaration order is significant: `fut` (holding the incoming stream, `ServerConnection`,
+/// and any in-flight handler) is declared before `_guard`, so Rust drops `fut` before `_guard`
+/// even if the executor drops the task before its first poll.
+pub(crate) struct ConnectionTask<F> {
+  fut: Pin<Box<F>>,
+  _guard: ConnectionGuard,
+}
+
+impl<F: Future<Output = ()>> ConnectionTask<F> {
+  pub(crate) fn new(fut: F, guard: ConnectionGuard) -> Self {
+    Self {
+      fut: Box::pin(fut),
+      _guard: guard,
+    }
+  }
+}
+
+impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    match catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll(cx))) {
+      Ok(poll) => poll,
+      Err(_) => {
+        fulmar_trace::warn!("server connection task panicked");
+        Poll::Ready(())
+      }
+    }
+  }
+}
+
+/// Polls `wait_sig` FIRST so that once the target phase (`Phase::Stopping` or `Phase::Over`) is
+/// reached, `fut` is never polled again on that wakeup.
+async fn race_signal<F: Future>(
+  fut: Pin<&mut F>,
+  mut wait_sig: Pin<&mut WaitSignal<'_>>,
+) -> Either<F::Output, Phase> {
+  let mut fut = fut;
+  poll_fn(|cx| {
+    if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+      return Poll::Ready(Either::Right(phase));
+    }
+    if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+      return Poll::Ready(Either::Left(out));
+    }
+    Poll::Pending
+  })
+  .await
+}
+
 async fn run_connection<N, H, F>(
   incoming: Incoming<N>,
   server_options: ServerOptions<N>,
@@ -232,25 +282,72 @@ async fn run_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F,
   F: Future<Output = ()>,
 {
-  if state.phase() >= Phase::Stopping {
+  if state.phase() == Phase::Over {
     return;
   }
 
   let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
+  let mut shut_down = false;
 
+  // Accept the incoming stream (applying TCP options and any TLS handshake). Even if `stop` fired
+  // between `serve` admitting this socket and the task's first poll, finish accepting (bounded by
+  // `Phase::Over` / `drain`) so a request already buffered on a newly accepted connection is
+  // served cleanly rather than silently dropped; an idle connection with no buffered bytes closes
+  // immediately once `shutdown()` runs.
   let mut connection = {
     let accept_fut = pin!(accept_incoming::<N>(incoming, &server_options));
-    match select(accept_fut, wait_sig.as_mut()).await {
-      Either::Left((Ok(conn), _)) => conn,
-      Either::Left((Err(err), _)) => {
+    if state.phase() >= Phase::Stopping {
+      wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+    }
+    match race_signal(accept_fut, wait_sig.as_mut()).await {
+      Either::Left(Ok(conn)) => conn,
+      Either::Left(Err(err)) => {
         fulmar_trace::debug!(error = %err, "server connection accept failed");
         return;
       }
-      Either::Right((_, _)) => return,
+      Either::Right(_) => return,
     }
   };
 
-  let mut shut_down = false;
+  // If `stop` was already active when this newly accepted connection became ready, poll
+  // `next_request()` once without blocking before calling `shutdown()`: if a request (or partial
+  // request head) is already buffered on the socket, `next_request()` consumes it (moving the
+  // engine out of `Idle` into `Open` or `Head`) so `shutdown()` lets that first request complete
+  // with `Connection: close`, whereas a silent newly accepted socket stays `Idle` and closes
+  // immediately upon `shutdown()`.
+  let mut initial_exchange = None;
+  if state.phase() == Phase::Stopping {
+    let outcome = {
+      let mut req_fut = pin!(connection.next_request());
+      poll_fn(|cx| {
+        if state.phase() == Phase::Over {
+          return Poll::Ready(None);
+        }
+        match req_fut.as_mut().poll(cx) {
+          Poll::Ready(res) => Poll::Ready(Some(res)),
+          Poll::Pending => Poll::Ready(None),
+        }
+      })
+      .await
+    };
+    match outcome {
+      Some(Ok(Some(exchange))) => {
+        initial_exchange = Some(exchange);
+      }
+      Some(Ok(None)) => return,
+      Some(Err(err)) => {
+        fulmar_trace::debug!(error = %err, "server connection ended");
+        return;
+      }
+      None => {}
+    }
+    if state.phase() == Phase::Over {
+      return;
+    }
+    connection.shutdown();
+    shut_down = true;
+    wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+  }
 
   loop {
     let phase = state.phase();
@@ -263,42 +360,46 @@ async fn run_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
-    let next = if !shut_down {
-      let outcome = {
-        let req_fut = pin!(connection.next_request());
-        match select(req_fut, wait_sig.as_mut()).await {
-          Either::Left((res, _)) => Some(res),
-          Either::Right((sig, _)) => {
-            if sig == Phase::Over {
-              return;
+    let exchange = if let Some(exchange) = initial_exchange.take() {
+      exchange
+    } else {
+      let next = if !shut_down {
+        let outcome = {
+          let req_fut = pin!(connection.next_request());
+          match race_signal(req_fut, wait_sig.as_mut()).await {
+            Either::Left(res) => Some(res),
+            Either::Right(sig) => {
+              if sig == Phase::Over {
+                return;
+              }
+              None
             }
-            None
+          }
+        };
+        match outcome {
+          Some(res) => res,
+          None => {
+            connection.shutdown();
+            shut_down = true;
+            wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+            continue;
           }
         }
-      };
-      match outcome {
-        Some(res) => res,
-        None => {
-          connection.shutdown();
-          shut_down = true;
-          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
-          continue;
+      } else {
+        let req_fut = pin!(connection.next_request());
+        match race_signal(req_fut, wait_sig.as_mut()).await {
+          Either::Left(res) => res,
+          Either::Right(_) => return,
         }
-      }
-    } else {
-      let req_fut = pin!(connection.next_request());
-      match select(req_fut, wait_sig.as_mut()).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => return,
-      }
-    };
+      };
 
-    let exchange = match next {
-      Ok(Some(exchange)) => exchange,
-      Ok(None) => break,
-      Err(err) => {
-        fulmar_trace::debug!(error = %err, "server connection ended");
-        break;
+      match next {
+        Ok(Some(exchange)) => exchange,
+        Ok(None) => break,
+        Err(err) => {
+          fulmar_trace::debug!(error = %err, "server connection ended");
+          break;
+        }
       }
     };
 
@@ -309,9 +410,9 @@ async fn run_connection<N, H, F>(
     if !shut_down {
       let interrupted = {
         let drive_fut = pin!(connection.drive_with(work.as_mut()));
-        match select(drive_fut, wait_sig.as_mut()).await {
-          Either::Left(((), _)) => None,
-          Either::Right((sig, _)) => Some(sig),
+        match race_signal(drive_fut, wait_sig.as_mut()).await {
+          Either::Left(()) => None,
+          Either::Right(sig) => Some(sig),
         }
       };
       if let Some(sig) = interrupted {
@@ -322,13 +423,19 @@ async fn run_connection<N, H, F>(
         shut_down = true;
         wait_sig.as_mut().get_mut().advance_to(Phase::Over);
         let drive_fut = pin!(connection.drive_with(work));
-        if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
+        if matches!(
+          race_signal(drive_fut, wait_sig.as_mut()).await,
+          Either::Right(_)
+        ) {
           return;
         }
       }
     } else {
       let drive_fut = pin!(connection.drive_with(work));
-      if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
+      if matches!(
+        race_signal(drive_fut, wait_sig.as_mut()).await,
+        Either::Right(_)
+      ) {
         return;
       }
     }
