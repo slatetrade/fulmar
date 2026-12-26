@@ -51,17 +51,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
     self.update_request_head_clock(now);
-
-    if self.stage == Stage::Closing
-      && self.out.is_empty()
-      && self.exposed >= self.out.taken()
-      && self.owes_goaway.is_none()
-      && self.owing.is_empty()
-      && self.core.poll_transmit().is_none()
-    {
-      self.stage = Stage::Closed;
-      self.stop_all_connection_clocks();
-    }
+    self.maybe_transition_closing_to_closed();
   }
 
   pub(crate) fn shutdown_impl(&mut self, now: Instant) {
@@ -278,7 +268,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.max_age.stop();
       self.request_head.stop();
       self.request_head_stream = None;
-      self.field_block_completed = false;
+      self.frame_or_block_completed = false;
       self.ka_state = KeepAliveState::Off;
       self.owes_ping = None;
       self.stage = Stage::Closing;
@@ -583,7 +573,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   }
 
   pub(crate) fn update_request_head_clock(&mut self, now: Instant) {
-    let completed = std::mem::replace(&mut self.field_block_completed, false);
+    let completed = std::mem::replace(&mut self.frame_or_block_completed, false);
     if Ro::IS_CLIENT {
       return;
     }
@@ -632,7 +622,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.drain.stop();
     self.request_head.stop();
     self.request_head_stream = None;
-    self.field_block_completed = false;
+    self.frame_or_block_completed = false;
     self.max_age.stop();
     self.ka_state = KeepAliveState::Off;
   }

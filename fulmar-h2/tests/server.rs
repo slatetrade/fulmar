@@ -4463,15 +4463,20 @@ fn deferred_100_continue_preserves_supplied_fields() {
 
 #[test]
 fn engine_constructors_infer_role_without_ambiguity() {
-  use fulmar_h2::engine::{Client, Role};
+  use fulmar_h2::engine::{Client, EngineRole, Role};
   use std::alloc::System;
 
   type ClientEngine = Engine<Client>;
   type ServerEngine = Engine<Server>;
 
-  fn build_generic<Ro: Role>(opts: &Options, now: Instant) -> Engine<Ro> {
+  fn build_generic<Ro: EngineRole>(opts: &Options, now: Instant) -> Engine<Ro> {
     Engine::new(opts, now).expect("generic Engine::new")
   }
+
+  let client_is_client: bool = <Client as Role>::IS_CLIENT;
+  let server_is_client: bool = <Server as Role>::IS_CLIENT;
+  assert!(client_is_client);
+  assert!(!server_is_client);
 
   let t0 = Instant::now();
   let c: Engine<Client> = Engine::new(&Options::client(), t0).expect("client Engine::new");
@@ -4497,4 +4502,220 @@ fn engine_constructors_infer_role_without_ambiguity() {
   assert_eq!(s_tf.stage(), Stage::Handshake);
   assert_eq!(c_gen.stage(), Stage::Handshake);
   assert_eq!(s_gen.stage(), Stage::Handshake);
+}
+
+#[test]
+fn completed_ping_before_partial_headers_restarts_request_head() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_idle(None)
+        .with_body(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  let ping = raw_ping([1, 2, 3, 4, 5, 6, 7, 8], false);
+  let s1 = StreamId::new(1).expect("s1");
+  let hdr1 = raw_headers_frame(s1, &minimal_get_block(), true, true);
+
+  // At t=0: first byte of PING starts `request_head` (`InFrame`, deadline t=5).
+  engine.receive(t0, &ping[..1], |_| {}).expect("ping byte 0");
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(5)));
+
+  // At t=4: one `receive` finishes the PING and delivers byte 0 of a new HEADERS frame.
+  let t4 = t0 + Duration::from_secs(4);
+  let mut combined = ping[1..].to_vec();
+  combined.push(hdr1[0]);
+  engine.receive(t4, &combined, |_| {}).expect("combined");
+  let _ = take_and_write(&mut engine, t4, &mut exposed);
+
+  // At t=5: must NOT time out; partial HEADERS behind the completed PING restarted at t=4 (t=9).
+  let t5 = t0 + Duration::from_secs(5);
+  engine
+    .handle_deadline(t5, |_| {})
+    .expect("partial HEADERS behind completed PING must not inherit old request_head");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(9)));
+
+  // At t=9: partial HEADERS times out with RequestHead.
+  let t9 = t0 + Duration::from_secs(9);
+  let err = engine
+    .handle_deadline(t9, |_| {})
+    .expect_err("request_head must expire at t=9");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+}
+
+#[test]
+fn graceful_shutdown_closes_immediately_on_final_empty_data_read() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  // Open a POST request whose body remains open while the server sends a complete 200 OK.
+  let post_hdrs = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/graceful-end".to_vec()),
+  ];
+  let sid = client.send_request_head(&post_hdrs, false).expect("post");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let key = key.expect("key");
+
+  assert_eq!(
+    engine.respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    ),
+    Ok(BodyRule::Send)
+  );
+  engine.shutdown(t0);
+
+  // Flush 200 OK + phase-1 GOAWAY + PING to client, feed client's PING ACK back, and expose
+  // phase-2 final GOAWAY while stream 1's inbound half is still open.
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  let ack = client.take_tx();
+  assert!(!ack.is_empty(), "client must emit PING ACK");
+  engine.receive(t0, &ack, |_| {}).expect("recv ping ack");
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  assert_eq!(engine.stage(), Stage::Draining);
+  assert!(engine.outbound().is_empty());
+  assert_eq!(engine.stats().open(), 1);
+
+  // Peer sends empty DATA(END_STREAM) producing no new outbound bytes -> stage advances directly
+  // to Closed without stalling in Closing.
+  let t1 = t0 + Duration::from_secs(1);
+  client
+    .send_data_chunk(sid, b"", true)
+    .expect("empty data end");
+  let end_wire = client.take_tx();
+  engine.receive(t1, &end_wire, |_| {}).expect("recv end");
+
+  assert!(engine.outbound().is_empty());
+  assert_eq!(
+    engine.stage(),
+    Stage::Closed,
+    "shutdown must reach Closed immediately when all output is already exposed"
+  );
+  assert_eq!(engine.deadline(), None);
+  engine.release(t1, key);
+}
+
+#[test]
+fn second_100_while_pending_returns_not_now_without_overwriting() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+  let opts = Options::server()
+    .with_write_burst(burst)
+    .with_max_concurrent_streams(256);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+  // Fill `core.tx` with 128 queued response heads so `inform` hits `WouldBlock`.
+  for i in 0..128 {
+    let _ = client.send_get(&format!("/dup100/{i}"), &[]);
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          k = Some(r.key());
+        }
+      })
+      .expect("recv");
+    let k = k.expect("k");
+    let _ = engine
+      .respond(
+        t0,
+        k,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("resp");
+    engine.release(t0, k);
+  }
+
+  let post_expect = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/dup-100".to_vec()),
+    (b"expect".to_vec(), b"100-continue".to_vec()),
+  ];
+  let sid = client.send_request_head(&post_expect, false).expect("sid");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv wait");
+  let key = key.expect("key");
+
+  // First 100 with fields queues under WouldBlock.
+  let mut h100 = ResponseHead::new(StatusCode::CONTINUE);
+  h100.fields_mut().append("x-a", b"1").expect("x-a");
+  assert_eq!(engine.inform(key, &h100), Ok(()));
+
+  // Second 100 while first is still pending must return NotNow without overwriting or consuming
+  // interim quota.
+  assert_eq!(
+    engine.inform(key, &ResponseHead::new(StatusCode::CONTINUE)),
+    Err(SendRefused::NotNow)
+  );
+
+  // Drain: original 100 with `x-a: 1` must arrive intact.
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  let st = client.streams.get(&sid).expect("client stream");
+  assert_eq!(st.interims.len(), 1);
+  assert_eq!(st.interims[0][0].value, b"100");
+  assert!(
+    st.interims[0]
+      .iter()
+      .any(|f| f.name == b"x-a" && f.value == b"1"),
+    "original deferred 100 fields must survive rejected duplicate inform: {:?}",
+    st.interims[0]
+  );
+
+  // Default max_interim is 8: 7 more 103s must succeed and the 8th must be Invalid, proving
+  // the rejected duplicate 100 incremented interim_count only once.
+  for i in 0..7 {
+    assert_eq!(
+      engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
+      Ok(()),
+      "remaining interim #{i} should succeed"
+    );
+  }
+  assert_eq!(
+    engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
+    Err(SendRefused::Invalid),
+    "9th total interim must be refused"
+  );
+  engine.release(t0, key);
 }

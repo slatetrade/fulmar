@@ -1509,7 +1509,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
   }
 
-  /// Moves `Draining` to `Closing` once no stream remains and the core's shutdown is complete.
+  /// Moves `Draining` to `Closing` once no stream remains and the core's shutdown is complete,
+  /// and directly to `Closed` if every outbound octet has already been exposed.
   pub(crate) fn maybe_transition_draining_to_closing(&mut self) {
     if self.stage == Stage::Draining
       && self.core.active_local_streams() == 0
@@ -1530,7 +1531,23 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.max_age.stop();
       self.request_head.stop();
       self.request_head_stream = None;
-      self.field_block_completed = false;
+      self.frame_or_block_completed = false;
+    }
+    self.maybe_transition_closing_to_closed();
+  }
+
+  /// Moves `Closing` to `Closed` once every outbound octet has been exposed and no control frame
+  /// remains queued.
+  pub(crate) fn maybe_transition_closing_to_closed(&mut self) {
+    if self.stage == Stage::Closing
+      && self.out.is_empty()
+      && self.exposed >= self.out.taken()
+      && self.owes_goaway.is_none()
+      && self.owing.is_empty()
+      && self.core.poll_transmit().is_none()
+    {
+      self.stage = Stage::Closed;
+      self.stop_all_connection_clocks();
     }
   }
 
@@ -1663,7 +1680,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.max_age.stop();
     self.request_head.stop();
     self.request_head_stream = None;
-    self.field_block_completed = false;
+    self.frame_or_block_completed = false;
     self.conn_window_clock.stop();
 
     self.fail_all_live_deferred(kind, End::Other);

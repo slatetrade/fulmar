@@ -118,7 +118,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(options.timeouts().request_head()),
       request_head_stream: None,
-      field_block_completed: false,
+      frame_or_block_completed: false,
       pending_write_clock: false,
       max_age,
       ka_state,
@@ -347,7 +347,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
   /// If the core cannot take it immediately (`WouldBlock`), non-`100` heads are dropped (counted
   /// in [`Stats::interim_dropped`]) and the call succeeds, while `100 Continue` (including any
   /// retained header fields) is remembered and sent as soon as room opens unless a final response
-  /// supersedes it.
+  /// supersedes it. While a deferred `100 Continue` is waiting for core room, further `inform`
+  /// calls return [`SendRefused::NotNow`] without consuming `max_interim`.
   pub fn inform(&mut self, stream: StreamKey, head: &ResponseHead<A>) -> Result<(), SendRefused> {
     let id = self.streams.id(stream);
     let max_interim = self.options.limits().max_interim();
@@ -365,6 +366,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           || slot.interim_count >= max_interim
         {
           return Err(SendRefused::Invalid);
+        }
+        if slot.flag(FLAG_PENDING_100) {
+          return Err(SendRefused::NotNow);
         }
       }
       None => return Err(SendRefused::Gone),
