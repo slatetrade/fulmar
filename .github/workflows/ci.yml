@@ -292,6 +292,8 @@ jobs:
       - run: cargo hack test -p fulmar-h1 --each-feature
       - run: cargo hack test -p fulmar-h2 --each-feature
       - run: cargo hack test -p fulmar-h3 --each-feature
+      # `tls` only turns on `tls-aws-lc-rs`, and so does `default`.
+      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
       # `tls` only turns on `tls-aws-lc-rs`, and `default` only `tokio`.
@@ -374,6 +376,28 @@ jobs:
             || { echo "::error::the tree of fulmar-h2 was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::the engine of fulmar-h2 depends on" $found; exit 1; }
+      # Without `--target all`: for WebAssembly js-sys brings futures-util and tokio.
+      - name: fulmar-h3 holds one TLS library, one QUIC stack and no async crate
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tls-ring,tls-aws-lc-rs \
+            --prefix none --format '{p}' | awk '{print $1, $2}' | sort -u)"
+          for one in quinn-proto rustls ring aws-lc-rs; do
+            n="$(grep -c "^$one v" <<<"$tree" || true)"
+            [ "$n" = 1 ] || { echo "::error::fulmar-h3 resolves $one $n times"; exit 1; }
+          done
+          found="$(grep -E '^(quinn|tokio|smol|async|futures|agnostic)(-| )' <<<"$tree" | grep -v '^quinn-proto ' || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-h3 depends on" $found; exit 1; }
+      # At its level TRACE rustls prints whole session tickets. `-e features` names only
+      # what a manifest asks for by itself, so this reads the features of the package.
+      - name: the feature tracing of fulmar-h3 does not turn on the trace of rustls
+        run: |
+          set -euo pipefail
+          features="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tracing \
+            --prefix none --format '{p} {f}' | awk '$1 == "rustls" {print $3}' | sort -u)"
+          [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
+          ! grep -qwE 'tracing|log|logging' <<<"$features" \
+            || { echo "::error::fulmar-h3/tracing turns on rustls with $features"; exit 1; }
 
   test:
     strategy:
@@ -1228,6 +1252,7 @@ jobs:
             fulmar-tls/fuzz
             fulmar-net/fuzz
             fulmar-h1/fuzz
+            fulmar-h3/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1287,6 +1312,10 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
+      # The TLS sessions of a QUIC connection. No `unsafe` here either.
+      - name: Fuzz the target — fulmar-h3 (bounded smoke)
+        working-directory: fulmar-h3
+        run: cargo fuzz run quic_tls_session --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and
@@ -1658,6 +1687,21 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+
+  # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
+  # The crate is a workspace of its own, since it holds the rustls of both.
+  h3-tls-diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tests/h3-tls-diff
+      - run: cargo test --release
+        working-directory: tests/h3-tls-diff
 
   uri-corpus:
     runs-on: ubuntu-latest
