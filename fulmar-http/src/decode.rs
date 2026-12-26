@@ -3,6 +3,8 @@
 //! [`Decoder`] holds the pure Sans-I/O decompression state without any async I/O so a blocking
 //! client can drive it directly; [`DecodeSource`] is a thin async [`BodySource`] over it.
 
+#[cfg(feature = "blocking")]
+use fulmar_proto::Phase;
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits,
   Response, ResponseHead, RetryClass,
@@ -11,6 +13,8 @@ use http_semantics::coding::{
   Coding, DecompressError, DecompressLimits, Decompressor, PartialContentPolicy, ResponseAction,
   ResponseCodingPlan, StepStatus, WINDOW_SIZE,
 };
+#[cfg(feature = "blocking")]
+use std::time::Instant;
 use std::{
   num::NonZeroU32,
   task::{Context, Poll, ready},
@@ -74,19 +78,20 @@ pub(crate) fn maybe_decode(response: Response, method: &str, limits: &Limits) ->
 }
 
 /// Blocking counterpart of [`maybe_decode`], driving the same [`Decoder`] over a
-/// [`fulmar_h1::blocking::BodyReader`].
+/// [`fulmar_h1::blocking::BodyReader`] bounded by `total`.
 #[cfg(feature = "blocking")]
 pub(crate) fn maybe_decode_blocking(
   response: Response<fulmar_h1::blocking::BodyReader>,
   method: &str,
   limits: &Limits,
+  total: Option<Instant>,
 ) -> Response<fulmar_h1::blocking::BodyReader> {
   let (mut head, body, info) = response.into_parts();
   let Some((coding, limits)) = plan_decode(&mut head, method, limits) else {
     return Response::from_parts(head, body, info);
   };
   let decoded = fulmar_h1::blocking::BodyReader::__from_source(Box::new(DecodeBodyStream::new(
-    body, coding, limits,
+    body, coding, limits, total,
   )));
   Response::from_parts(head, decoded, info)
 }
@@ -157,6 +162,16 @@ impl Decoder {
   /// Records that the underlying transport reported clean EOF.
   pub(crate) const fn mark_eof(&mut self) {
     self.input_eof = true;
+  }
+
+  /// Drops any buffered compressed input and marks the decoder finished so no further bytes are
+  /// emitted after a deadline or error.
+  #[cfg(feature = "blocking")]
+  pub(crate) fn abort(&mut self) {
+    self.leftover = Bytes::new();
+    self.pending_output = false;
+    self.input_eof = true;
+    self.finished = true;
   }
 
   /// Decodes into `output` (which must be non-empty).
@@ -387,16 +402,37 @@ struct DecodeBodyStream {
   inner: Option<fulmar_h1::blocking::BodyReader>,
   trailers: Option<Fields>,
   decoder: Decoder,
+  total: Option<Instant>,
 }
 
 #[cfg(feature = "blocking")]
 impl DecodeBodyStream {
-  fn new(inner: fulmar_h1::blocking::BodyReader, coding: Coding, limits: DecompressLimits) -> Self {
+  fn new(
+    inner: fulmar_h1::blocking::BodyReader,
+    coding: Coding,
+    limits: DecompressLimits,
+    total: Option<Instant>,
+  ) -> Self {
     Self {
       inner: Some(inner),
       trailers: None,
       decoder: Decoder::new(coding, limits),
+      total,
     }
+  }
+
+  fn check_total(&mut self) -> Result<(), Error> {
+    if let Some(deadline) = self.total
+      && Instant::now() >= deadline
+    {
+      self.decoder.abort();
+      self.inner = None;
+      return Err(Error::new(
+        ErrorKind::Timeout(Phase::Total),
+        RetryClass::Unknown,
+      ));
+    }
+    Ok(())
   }
 
   fn pull_inner(&mut self) -> Result<(), Error> {
@@ -436,6 +472,7 @@ impl fulmar_h1::blocking::__private::BodyStream for DecodeBodyStream {
     if into.is_empty() {
       return Ok(0);
     }
+    self.check_total()?;
     loop {
       if self.decoder.is_finished() {
         return Ok(0);
@@ -448,6 +485,7 @@ impl fulmar_h1::blocking::__private::BodyStream for DecodeBodyStream {
         Ok(DecodeStep::NeedInput) => {}
         Ok(DecodeStep::Done) => return Ok(0),
         Err(err) => {
+          self.decoder.abort();
           self.inner = None;
           return Err(err);
         }

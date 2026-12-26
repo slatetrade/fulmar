@@ -191,7 +191,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
-            decode::maybe_decode_blocking(response, method.as_str(), &self.config.limits)
+            decode::maybe_decode_blocking(response, method.as_str(), &self.config.limits, total)
           } else {
             response
           };
