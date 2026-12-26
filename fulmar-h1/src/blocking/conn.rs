@@ -1278,12 +1278,12 @@ mod tests {
     thread,
   };
 
-  struct RecordingHome<T> {
-    parked: Arc<Mutex<Option<T>>>,
+  struct RecordingHome {
+    parked: Arc<Mutex<Option<H1Connection<Self>>>>,
   }
 
-  impl<T> Parking<T> for RecordingHome<T> {
-    fn park(self, connection: T, _hint: Option<Duration>) {
+  impl Parking<H1Connection<Self>> for RecordingHome {
+    fn park(self, connection: H1Connection<Self>, _hint: Option<Duration>) {
       *self.parked.lock().unwrap() = Some(connection);
     }
 
