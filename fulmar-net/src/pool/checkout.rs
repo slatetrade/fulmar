@@ -4,7 +4,7 @@ use super::{
   Home, Lease, Tasks,
   state::{
     AfterLock, Entry, Inner, Kept, Mark, Permit, Pooled, Slot, State, finish_cs, park_waker,
-    tell_waiter,
+    tell_waiter, tell_waiter_fresh,
   },
   sync::Ordering,
 };
@@ -329,7 +329,10 @@ impl<T: Tasks, P: Protocol> CheckoutFuture<'_, T, P> {
           None
         } else {
           let idle_before = state.pool.idle();
-          let answer = state.pool.checkout(now, self.want);
+          let mut answer = state.pool.checkout(now, self.want);
+          if let Checkout::Go(Go::Take(pooled)) = &mut answer {
+            pooled.used = true;
+          }
           let action =
             handle_checkout_in_lock(state, None, self.want, answer, None, waker, &mut after);
           finish_cs(state, self.inner, now, idle_before, &mut after);
@@ -479,11 +482,14 @@ impl<T: Tasks, P: Protocol> CheckoutFuture<'_, T, P> {
       let mut guard = slot.lock_state();
       let state = &mut *guard;
       let idle_before = state.pool.idle();
-      let answer = {
+      let mut answer = {
         let mut tell =
           |key, go| tell_waiter(&mut state.entries, key, go, None, &mut after, self.inner);
         state.pool.again(now, self.want, &mut tell)
       };
+      if let Checkout::Go(Go::Take(pooled)) = &mut answer {
+        pooled.used = true;
+      }
       let action =
         handle_checkout_in_lock(state, None, self.want, answer, None, cx.waker(), &mut after);
       finish_cs(state, self.inner, now, idle_before, &mut after);
@@ -1058,17 +1064,31 @@ fn settle_dial_owner<T: Tasks, P: Protocol>(
       Some((k, go, err))
     });
 
+    let was_exclusive = matches!(prepared.outcome, Dialed::Exclusive(_));
     let action = if let Some((k, go, err)) = given_meanwhile {
+      let mut fresh_exclusive = was_exclusive;
       let mut settled = {
         let mut tell = |waiter, order| {
-          tell_waiter(
-            &mut state.entries,
-            waiter,
-            order,
-            prepared.error.as_ref(),
-            &mut after,
-            inner,
-          );
+          if fresh_exclusive && matches!(order, Go::Take(_)) {
+            fresh_exclusive = false;
+            tell_waiter_fresh(
+              &mut state.entries,
+              waiter,
+              order,
+              prepared.error.as_ref(),
+              &mut after,
+              inner,
+            );
+          } else {
+            tell_waiter(
+              &mut state.entries,
+              waiter,
+              order,
+              prepared.error.as_ref(),
+              &mut after,
+              inner,
+            );
+          }
         };
         state
           .pool
@@ -1120,7 +1140,10 @@ fn settle_dial_owner<T: Tasks, P: Protocol>(
         k3 = Some((mark, None));
       }
       match settled.next() {
-        Some(next) => {
+        Some(mut next) => {
+          if !was_exclusive && let Checkout::Go(Go::Take(pooled)) = &mut next {
+            pooled.used = true;
+          }
           handle_checkout_in_lock(state, key, want, next, prepared.error, waker, &mut after)
         }
         None => {
@@ -1186,16 +1209,29 @@ fn settle_dial_detached<P: Protocol>(guard: DialGuard<P>, result: Result<Establi
     let state = &mut *state_guard;
     let idle_before = state.pool.idle();
 
+    let mut fresh_exclusive = matches!(prepared.outcome, Dialed::Exclusive(_));
     let mut settled = {
       let mut tell = |waiter, order| {
-        tell_waiter(
-          &mut state.entries,
-          waiter,
-          order,
-          prepared.error.as_ref(),
-          &mut after,
-          &inner,
-        );
+        if fresh_exclusive && matches!(order, Go::Take(_)) {
+          fresh_exclusive = false;
+          tell_waiter_fresh(
+            &mut state.entries,
+            waiter,
+            order,
+            prepared.error.as_ref(),
+            &mut after,
+            &inner,
+          );
+        } else {
+          tell_waiter(
+            &mut state.entries,
+            waiter,
+            order,
+            prepared.error.as_ref(),
+            &mut after,
+            &inner,
+          );
+        }
       };
       state
         .pool
@@ -1287,9 +1323,10 @@ fn cleanup_entry_in_lock<P: Protocol>(
   }
 
   match given {
-    Go::Take(pooled) => {
+    Go::Take(mut pooled) => {
       // No `poll_spoiled` re-registration is needed: nobody has polled this connection since it
-      // was parked or dialled.
+      // was parked or dialled. Once re-parked, treat it as reused for the next checkout.
+      pooled.used = true;
       let mark = Arc::clone(&pooled.mark);
       let hint = pooled.hint;
       let idle_before_park = state.pool.idle();

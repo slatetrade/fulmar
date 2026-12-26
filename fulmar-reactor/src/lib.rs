@@ -46,7 +46,10 @@ pub use websocket_proto::{
 /// Happy Eyeballs, `TCP_NODELAY` on by default, and per-step timeouts (5 s to
 /// resolve, 10 s to connect, 10 s for TLS). The WebSocket opening handshake
 /// itself still has no timeout: wrap `connect` in your runtime's `timeout` to
-/// bound it.
+/// bound it. Under Tokio, `connect` requires the runtime's time driver
+/// (`enable_time` / `enable_all`) for `DialOptions` step deadlines and Happy
+/// Eyeballs spacing; callers on an I/O-only runtime can open a transport
+/// directly and pass it to [`client`].
 ///
 /// `wss://` needs a TLS feature, and the feature names rustls's crypto
 /// provider: `tls-aws-lc-rs`, `tls` (an alias of `tls-aws-lc-rs`), or
@@ -128,13 +131,21 @@ pub async fn connect<N: Net>(
     .await
     .map_err(ConnectError::Dial)?;
   let target = request_target.to_cow();
-  client::<N::Runtime, _>(
+  let (ws, resp) = client::<N::Runtime, _>(
     stream,
     endpoint.host_header(uri_proto::DefaultPort::Keep),
     &target,
     options,
   )
-  .await
+  .await?;
+  // `drive_client` returns after a ready read without polling `NetStream` to
+  // `Pending`, so settle the stream to release an empty 68 KiB thread-lent TLS
+  // receive window (and compact any unread bytes without losing them).
+  let ws = ws.map_stream(|mut stream| {
+    stream.settle();
+    stream
+  });
+  Ok((ws, resp))
 }
 
 /// Completes the client handshake over a caller-provided stream (custom

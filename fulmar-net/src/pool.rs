@@ -192,8 +192,8 @@ impl<R: RuntimeLite, P: Protocol> fmt::Debug for WeakClientPool<R, P> {
 /// A connection checked out from a [`ClientPool`].
 ///
 /// For [`Exclusive`](Self::Exclusive), [`Parking::is_reused`] reports whether the connection has
-/// carried an exchange before. For [`Shared`](Self::Shared), `reused` reports whether the
-/// connection was already in the pool before this checkout began.
+/// carried an exchange or waited idle in the pool before. For [`Shared`](Self::Shared), `reused`
+/// reports whether the connection was already in the pool before this checkout began.
 pub enum Lease<P: Protocol> {
   /// An exclusive connection (one request at a time) together with its pool [`Home`].
   Exclusive {

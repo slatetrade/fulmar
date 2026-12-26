@@ -58,6 +58,24 @@ impl Error {
     self.with_shared_source(Arc::new(source))
   }
 
+  /// Makes [`retry_class`](Self::retry_class) at least as cautious as `class`, never better:
+  /// `Unprocessed` < `IdleClosed` < `Unknown`.
+  ///
+  /// For drivers combining failures across retries or redirects, so a later failure that never
+  /// reached a server cannot hide an earlier attempt the server may have acted on.
+  #[must_use]
+  pub fn with_worse_class(mut self, class: RetryClass) -> Self {
+    let rank = |c: RetryClass| match c {
+      RetryClass::Unprocessed => 0u8,
+      RetryClass::IdleClosed => 1u8,
+      RetryClass::Unknown => 2u8,
+    };
+    if rank(class) > rank(self.0.class) {
+      self.0.class = class;
+    }
+    self
+  }
+
   pub(crate) fn with_shared_source(mut self, source: Arc<dyn StdError + Send + Sync>) -> Self {
     self.0.source = Some(source);
     self

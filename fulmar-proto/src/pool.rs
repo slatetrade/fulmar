@@ -292,9 +292,11 @@ impl PoolLimits {
     /// [`ErrorKind::PoolFull`](crate::ErrorKind::PoolFull).
     max_waiters_per_origin, with_max_waiters_per_origin: usize;
 
-    /// The connections to all origins together, with those that are being made: 1,024. The one
-    /// that has been idle for longest makes room, and
-    /// [`ErrorKind::PoolFull`](crate::ErrorKind::PoolFull) follows if none is idle.
+    /// The connections to all origins together, with those that are being made: 1,024. The
+    /// exclusive connection that has been idle for longest makes room; idle shared connections
+    /// (such as HTTP/2) do not currently evict under this limit, and
+    /// [`ErrorKind::PoolFull`](crate::ErrorKind::PoolFull) follows if no exclusive connection is
+    /// idle.
     max_connections, with_max_connections: usize;
 
     /// The idle connections to all origins together: 256. One more closes the one that has been

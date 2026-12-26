@@ -570,10 +570,12 @@ impl<P: Protocol> Inner<P> {
     best.map(|(_, slot)| slot)
   }
 
-  /// Acquires a permit for a new dial, evicting the longest-idle connection across all origins if
-  /// `max_connections` is reached and an idle connection exists.
+  /// Acquires a permit for a new dial, evicting the longest-idle exclusive connection across all
+  /// origins if `max_connections` is reached and an idle exclusive connection exists.
   ///
-  /// Under overload (`idle == 0`), returns `None` immediately without locking any other slot.
+  /// Idle shared connections (such as HTTP/2) do not currently evict to make room under
+  /// `max_connections`; when no idle exclusive connection exists (`idle == 0`), returns `None`
+  /// immediately without locking any other slot.
   pub(super) fn acquire_permit(&self, now: Instant) -> Option<Permit> {
     loop {
       if let Some(permit) = self.permits.try_acquire() {
@@ -757,8 +759,24 @@ pub(super) fn park_waker(place: &mut Option<Waker>, waker: &Waker, dropped: &mut
 }
 
 /// Records `go` into waiter `key`'s entry under the slot lock and queues its waker to run after
-/// unlocking.
+/// unlocking, marking any [`Go::Take`] exclusive connection as reused.
 pub(super) fn tell_waiter<P: Protocol>(
+  entries: &mut Slab<Entry<P>>,
+  key: usize,
+  mut go: PoolGo<P>,
+  dial_error: Option<&Error>,
+  after: &mut AfterLock<P>,
+  inner: &Inner<P>,
+) {
+  if let Go::Take(pooled) = &mut go {
+    pooled.used = true;
+  }
+  tell_waiter_fresh(entries, key, go, dial_error, after, inner);
+}
+
+/// Records `go` into waiter `key`'s entry under the slot lock and queues its waker to run after
+/// unlocking, preserving `used` on a freshly dialled exclusive handoff.
+pub(super) fn tell_waiter_fresh<P: Protocol>(
   entries: &mut Slab<Entry<P>>,
   key: usize,
   go: PoolGo<P>,
