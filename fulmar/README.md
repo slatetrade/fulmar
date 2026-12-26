@@ -128,14 +128,14 @@ let next_deadline = conn.poll_timeout();
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
 | `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`) | std |
 | `h3` | `h3` (`fulmar-h3` async HTTP/3 driver, implies `h3-proto`, `trace`, `std`) | std |
-| `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver, implies `websocket`, `trace`, `std`) | std |
+| `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver; implies `websocket`, `trace`, `std`, and enables `websocket` on `fulmar-h1` and `fulmar-http` when enabled) | std |
 | `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-http/tokio` when enabled) | std |
 | `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-http/smol` when enabled) | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver, implies `websocket`, `trace`, `std`) | std |
 | `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for `fulmar-net` and `fulmar-http`; an alias of `tls-aws-lc-rs` | std |
 | `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers, `fulmar-net`, and `fulmar-http` | std |
 | `tls-ring` | rustls with the ring crypto provider, on enabled drivers, `fulmar-net`, and `fulmar-http`; with both on, aws-lc-rs is chosen | std |
-| `platform-roots` | the system's trust anchors for the clients of `fulmar-net` and `fulmar-http` | std |
+| `platform-roots` | the system's trust anchors for the clients of `fulmar-net`, `fulmar-http`, and `fulmar-reactor` | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
 | `decompress` | bounded streaming `gzip`/`deflate` response decompression in `http-semantics` and `fulmar-http` | no_std (core) / std (`fulmar-http`) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |

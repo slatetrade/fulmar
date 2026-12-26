@@ -358,6 +358,34 @@ impl<N: Net> Responder<N> {
         .map_err(UpgradeError::from_h1),
     }
   }
+
+  /// Answers 101 and gives the WebSocket. An offer that RFC 6455 does not allow gives the
+  /// responder back.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`UpgradeError`], which hands the [`Responder`] back via
+  /// [`UpgradeError::into_responder`] whenever the exchange can still be answered normally, and
+  /// suggests an RFC 6455 refusal response via [`UpgradeError::suggested_response`].
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub async fn into_websocket(
+    self,
+    options: fulmar_reactor::AcceptOptions,
+  ) -> Result<
+    fulmar_reactor::WebSocket<N::Runtime, fulmar_reactor::ServerRole, Upgraded<N>>,
+    UpgradeError<N>,
+  > {
+    match self.inner {
+      ResponderInner::Http11(responder) => {
+        let ws = responder
+          .into_websocket(options)
+          .await
+          .map_err(UpgradeError::from_h1)?;
+        Ok(ws.map_stream(Upgraded::from_h1_stream))
+      }
+    }
+  }
 }
 
 impl<N: Net> fmt::Debug for Responder<N> {
@@ -428,7 +456,7 @@ enum UpgradeErrorInner<N: Net> {
   Http11(fulmar_h1::UpgradeError<N>),
 }
 
-/// Failure returned by [`Responder::upgrade`].
+/// Failure returned by [`Responder::upgrade`] or `Responder::into_websocket`.
 ///
 /// [`error`](Self::error) explains why the switch failed.
 /// [`into_responder`](Self::into_responder) returns the [`Responder`] when the exchange can still
@@ -466,6 +494,16 @@ impl<N: Net> UpgradeError<N> {
       UpgradeErrorInner::Http11(err) => err.into_error(),
     }
   }
+
+  /// What RFC 6455 asks for: 426 with `sec-websocket-version: 13` for another version, and 400 for
+  /// anything else that the client did wrong. 500 if this server's own options could not be sent.
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub fn suggested_response(&self) -> Response {
+    match &self.inner {
+      UpgradeErrorInner::Http11(err) => err.suggested_response(),
+    }
+  }
 }
 
 impl<N: Net> fmt::Debug for UpgradeError<N> {
@@ -490,6 +528,8 @@ impl<N: Net> StdError for UpgradeError<N> {
 
 enum UpgradedInner<N: Net> {
   Http11(fulmar_h1::Upgraded<N>),
+  #[cfg(feature = "websocket")]
+  Stream(NetStream<N::TcpStream>),
 }
 
 /// The byte stream behind a protocol upgrade, in every HTTP version.
@@ -507,10 +547,19 @@ impl<N: Net> Upgraded<N> {
     }
   }
 
+  #[cfg(feature = "websocket")]
+  fn from_h1_stream(stream: NetStream<N::TcpStream>) -> Self {
+    Self {
+      inner: UpgradedInner::Stream(stream),
+    }
+  }
+
   /// Connection metadata for the underlying stream.
   pub fn info(&self) -> &Arc<ConnectInfo> {
     match &self.inner {
       UpgradedInner::Http11(upgraded) => upgraded.info(),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => stream.info(),
     }
   }
 }
@@ -523,6 +572,8 @@ impl<N: Net> AsyncRead for Upgraded<N> {
   ) -> Poll<io::Result<usize>> {
     match &mut self.get_mut().inner {
       UpgradedInner::Http11(upgraded) => Pin::new(upgraded).poll_read(cx, buf),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => Pin::new(stream).poll_read(cx, buf),
     }
   }
 }
@@ -531,6 +582,8 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     match &mut self.get_mut().inner {
       UpgradedInner::Http11(upgraded) => Pin::new(upgraded).poll_write(cx, buf),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => Pin::new(stream).poll_write(cx, buf),
     }
   }
 
@@ -541,18 +594,24 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
   ) -> Poll<io::Result<usize>> {
     match &mut self.get_mut().inner {
       UpgradedInner::Http11(upgraded) => Pin::new(upgraded).poll_write_vectored(cx, bufs),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
     }
   }
 
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match &mut self.get_mut().inner {
       UpgradedInner::Http11(upgraded) => Pin::new(upgraded).poll_flush(cx),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => Pin::new(stream).poll_flush(cx),
     }
   }
 
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match &mut self.get_mut().inner {
       UpgradedInner::Http11(upgraded) => Pin::new(upgraded).poll_close(cx),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => Pin::new(stream).poll_close(cx),
     }
   }
 }
@@ -561,6 +620,8 @@ impl<N: Net> fmt::Debug for Upgraded<N> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match &self.inner {
       UpgradedInner::Http11(upgraded) => f.debug_tuple("Upgraded").field(upgraded).finish(),
+      #[cfg(feature = "websocket")]
+      UpgradedInner::Stream(stream) => f.debug_tuple("Upgraded").field(stream).finish(),
     }
   }
 }

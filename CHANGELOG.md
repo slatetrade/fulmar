@@ -1,5 +1,29 @@
 # UNRELEASED
 
+## `fulmar-h1`, `fulmar-http` — WebSocket upgrade from an HTTP exchange
+
+An HTTP server can inspect an incoming request and either upgrade it in place to a WebSocket or
+answer it as an ordinary HTTP exchange on the same port and connection.
+
+### Added
+
+- **`Responder::into_websocket` and `UpgradeError::suggested_response`** behind the opt-in
+  `websocket` feature in `fulmar-h1` (returning `WebSocket<N::Runtime, ServerRole, NetStream<N::TcpStream>>`)
+  and `fulmar-http` (returning `WebSocket<N::Runtime, ServerRole, Upgraded<N>>`, re-exporting
+  `WebSocket`, `AcceptOptions`, and `ServerRole`). Validates offers with
+  `websocket_proto::handshake::h1::UpgradeOffer::from_head`, runs `ServerHandshake::adopt` /
+  `classify` / `validate_accept` / `encode_response` atomically inside the server engine's upgrade
+  critical section (emitting an owed `100 Continue` ahead of `101 Switching Protocols` in one
+  write), preserves early frames (including unopened TLS records) in the stream's receive window,
+  and hands back the responder on refusal with `426`/`400`/`500` suggestions without leaking
+  partial bytes or allocating on non-upgrade requests.
+- **Umbrella `reactor` forwarding:** `fulmar`'s `reactor` feature now forwards weakly to
+  `fulmar-h1?/websocket` and `fulmar-http?/websocket`, while `fulmar-http` with `tokio` alone
+  stays free of `fulmar-reactor`.
+- **`fulmar-http/examples/http-autobahn-server.rs`:** Autobahn echo server over `serve` and
+  `into_websocket` on `127.0.0.1:9003`, wired as the `fulmar-http` server agent in
+  `.github/workflows/autobahn.yml`.
+
 ## `fulmar-http` — unified HTTP server connection and `serve`
 
 `fulmar-http` now provides version-agnostic server types (`ServerConnection`, `Exchange`,
@@ -105,6 +129,26 @@ checkouts.
 - **Background janitor task:** started on first checkout and restarted automatically if a client
   outlives its runtime, polling only marked idle or shared connections through their own `Mark`
   waker and enforcing idle and peer-hint deadlines.
+
+## `fulmar-reactor` — dialing and TLS through `fulmar-net`
+
+`fulmar-reactor` now dials TCP and speaks TLS through `fulmar-net` and `fulmar-tls` (rustls 0.24), gaining Happy Eyeballs, per-step dialing limits, large TLS reads, and shared TLS session caching while dropping its direct dependency on `futures-rustls` and rustls 0.23. **Because `fulmar-reactor` now depends on `fulmar-net` (pre-release rustls 0.24), it is marked `publish = false` until rustls 0.24.0 is stable.**
+
+### Changed
+
+- **Breaking: `ClientOptions::with_tls_connector` is gone.** Pass a custom TLS configuration through `ClientOptions::with_dial(DialOptions::new().with_tls(net::TlsClient::from_config(..)))` using a rustls 0.24 `ClientConfig` (re-exported via `fulmar_reactor::net::rustls`).
+- **Breaking: `ClientOptions::with_nodelay` and `ClientOptions::nodelay` are gone.** Configure `TCP_NODELAY` and other socket options via `ClientOptions::with_dial(DialOptions::new().with_tcp(net::TcpOptions::new().with_nodelay(..)))`.
+- **Breaking (silent behavior change): a crypto provider installed as the rustls 0.23 process default (`CryptoProvider::install_default`) is no longer used.** Crate features select the provider (`tls-aws-lc-rs`, its alias `tls`, or `tls-ring`), and `aws-lc-rs` wins when both provider features are enabled. A FIPS or custom provider must be supplied explicitly in a `ClientConfig` passed through `with_dial`; nothing returns an error if a process default is installed and forgotten.
+- **Breaking: `MaybeTls` is gone; `connect` now returns `WebSocket<N::Runtime, ClientRole, NetStream<N::TcpStream>>`** (`tokio::ClientWebSocket` and `smol::ClientWebSocket` keep their names over `NetStream`). Inspect negotiated connection and TLS details via `socket.get_ref().info()`.
+- **Breaking: dial and TLS failures in `connect` now return `ConnectError::Dial(fulmar_proto::Error)`** (with `ConnectError::InvalidOptions` for contradictory dial options, and `ConnectError::InvalidServerName` removed). `DialOptions::new()` applies default per-step limits (5 s resolve, 10 s connect, 10 s TLS); the WebSocket opening handshake itself still has no timeout.
+- **Caller-provided TLS streams continue to work unchanged** with `client`, `accept`, and `accept_pending` over any `Duplex` transport, including streams built on rustls 0.23 or any other TLS library.
+
+### Added
+
+- `ClientOptions::with_dial`, `subprotocols`, `extra_headers`, and `deflate` (under `deflate`).
+- `AcceptOptions::answer_to`, `answer_to_connect`, and `extra_headers`.
+- `WebSocket::after_handshake` (for both client and server roles), `WebSocket::get_ref`, and `WebSocket::map_stream`.
+- Crate-root re-exports `net`, `DialOptions`, `Duplex` (now `fulmar_net::Duplex`), and `NetStream`, plus the `platform-roots` feature (also forwarded from the `fulmar` umbrella crate).
 
 ## `fulmar-net` — TLS in the stream
 

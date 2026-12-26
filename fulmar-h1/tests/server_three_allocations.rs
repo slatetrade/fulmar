@@ -79,8 +79,7 @@ fn poll_sync<F: Future>(future: F) -> F::Output {
   }
 }
 
-#[test]
-fn three_allocations() {
+fn run_three_allocations() {
   let wire_requests = concat!(
     "GET /one HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench/1\r\n\r\n",
     "GET /two HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench/1\r\n\r\n",
@@ -121,4 +120,15 @@ fn three_allocations() {
     blocks, 3,
     "expected 3 allocations (fields text, fields index, target buffer), got {blocks}"
   );
+}
+
+#[test]
+fn three_allocations() {
+  run_three_allocations();
+}
+
+#[cfg(feature = "websocket")]
+#[test]
+fn a_request_that_names_nothing_costs_nothing() {
+  run_three_allocations();
 }

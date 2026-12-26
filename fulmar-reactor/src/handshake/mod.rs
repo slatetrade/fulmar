@@ -9,17 +9,17 @@ use websocket_proto::{
   handshake::{
     ExtraHeaders,
     h1::{
-      Accept, ClientHandshake, ClientHandshakeError, ClientOptions as ProtoClientOptions,
-      ClientProgress, Rejection, ServerHandshake, ServerHandshakeError, ServerProgress,
+      ClientHandshake, ClientHandshakeError, ClientOptions as ProtoClientOptions, ClientProgress,
+      Rejection, ServerHandshake, ServerHandshakeError, ServerProgress,
     },
   },
-  negotiation::{Negotiated, select_subprotocol},
+  negotiation::Negotiated,
 };
 
 use crate::{
+  Duplex,
   error::{AcceptError, ConnectError},
   options::{AcceptOptions, ClientOptions},
-  runtime::Duplex,
 };
 
 /// What the client handshake leaves behind.
@@ -296,20 +296,7 @@ pub(crate) async fn drive_server_request<S: Duplex>(
 
         // The selection is an entry of `supported`; the offers it was chosen
         // from die with `view`, and the 101 still has to name it.
-        let supported: Vec<&str> = options
-          .supported_subprotocols
-          .iter()
-          .map(SmolStr::as_str)
-          .collect();
-        #[allow(unused_mut)]
-        let mut accept =
-          Accept::new().with_subprotocol(select_subprotocol(view.subprotocols(), &supported));
-        #[cfg(feature = "deflate")]
-        if let Some(config) = &options.deflate {
-          let granted =
-            websocket_proto::negotiation::accept_deflate_offer(view.extensions(), config);
-          accept = accept.with_deflate(granted.map(|(_, response)| response));
-        }
+        let accept = options.answer_to(&view);
 
         // RFC 6455 §4.2.2's request-bound checks, made while the offers can
         // still be read. The pending upgrade holds the handshake they settle

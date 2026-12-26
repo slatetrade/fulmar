@@ -36,6 +36,10 @@ const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
 /// Empty header slice for automatic `100 Continue` during a tunnel upgrade.
 const NO_HEADERS: &[(&str, &[u8])] = &[];
 
+/// Initial scratch buffer size for encoding a WebSocket upgrade response (and owed `100 Continue`).
+#[cfg(feature = "websocket")]
+const WS_INITIAL_ROOM: usize = 16 * 1024;
+
 /// Stack buffer size for prepending `/` to short absolute-target `?query` paths without allocating.
 const QUERY_PREFIX_STACK: usize = 256;
 
@@ -624,6 +628,8 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) body_error: Option<Error>,
   pub(super) write_error: Option<Error>,
   pub(super) body_trailers: Option<Box<Fields>>,
+  #[cfg(feature = "websocket")]
+  pub(super) offer: Option<Box<h1_proto::OwnedHead>>,
   pub(super) is_tls: bool,
   pub(super) unflushed: bool,
   pub(super) body_begun: bool,
@@ -669,6 +675,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       body_error: None,
       write_error: None,
       body_trailers: None,
+      #[cfg(feature = "websocket")]
+      offer: None,
       is_tls,
       unflushed: false,
       body_begun: false,
@@ -830,6 +838,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     if response_done && output_done && writer_finished && body_done {
       self.turn = Turn::Connection;
       self.head_bytes_seen = false;
+      #[cfg(feature = "websocket")]
+      {
+        self.offer = None;
+      }
     }
   }
 
@@ -849,6 +861,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.output.clear();
     self.unflushed = false;
     self.io_failed = true;
+    #[cfg(feature = "websocket")]
+    {
+      self.offer = None;
+    }
     self.rare = self.rare.wrapping_add(1);
     if self.write_error.is_none() {
       self.write_error = Some(err.clone());
@@ -866,6 +882,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.unflushed = false;
     self.lent = 0;
     self.closed = true;
+    #[cfg(feature = "websocket")]
+    {
+      self.offer = None;
+    }
     self.rare = self.rare.wrapping_add(1);
     self.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     let mut io = self.io.take();
@@ -1226,6 +1246,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
               body_len: BodyLength,
               req_is_head: bool,
               head: Result<RequestHead, HeadBuildError>,
+              #[cfg(feature = "websocket")]
+              offer: Option<Box<h1_proto::OwnedHead>>,
             },
             Data {
               prefix: usize,
@@ -1251,12 +1273,24 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
               Ok(step) => {
                 let consumed = step.consumed();
                 match step.into_event() {
-                  Some(ServerEvent::Request(view)) => HandleStep::Request {
-                    consumed,
-                    body_len: view.length(),
-                    req_is_head: view.method() == "HEAD",
-                    head: build_request_head(&view, self.is_tls),
-                  },
+                  Some(ServerEvent::Request(view)) => {
+                    let head = build_request_head(&view, self.is_tls);
+                    #[cfg(feature = "websocket")]
+                    let offer = match &head {
+                      Ok(req_head) if req_head.protocol().is_some() => {
+                        Some(Box::new(h1_proto::OwnedHead::from(view.head())))
+                      }
+                      _ => None,
+                    };
+                    HandleStep::Request {
+                      consumed,
+                      body_len: view.length(),
+                      req_is_head: view.method() == "HEAD",
+                      head,
+                      #[cfg(feature = "websocket")]
+                      offer,
+                    }
+                  }
                   Some(ServerEvent::Data(data)) => {
                     let data_len = data.len();
                     HandleStep::Data {
@@ -1290,6 +1324,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
               body_len,
               req_is_head,
               head,
+              #[cfg(feature = "websocket")]
+              offer,
             } => {
               #[cfg(fulmar_loom)]
               {
@@ -1313,6 +1349,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                   self.body_begun = false;
                   self.body_error = None;
                   self.body_trailers = None;
+                  #[cfg(feature = "websocket")]
+                  {
+                    self.offer = offer;
+                  }
                   self.continue_writing = false;
                   wakers.fan.set_reader_waits_write(false);
                   let has_body = self.engine.input_for() == InputFor::Body;
@@ -1788,6 +1828,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.writer_done = true;
     self.body_state = BodyState::None;
     self.head_bytes_seen = false;
+    #[cfg(feature = "websocket")]
+    {
+      self.offer = None;
+    }
     self.rare = self.rare.wrapping_add(1);
 
     let close_field: &[(&str, &[u8])] = &[("connection", b"close")];
@@ -1856,12 +1900,113 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
     match res {
       Ok(()) => {
+        #[cfg(feature = "websocket")]
+        {
+          self.offer = None;
+        }
         self.writer_state = WriterState::Complete;
         self.rare = self.rare.wrapping_add(1);
         Ok(())
       }
       Err(StageError::NoMemory) => Err(UpgradeStageError::NoMemory),
       Err(StageError::Refused(_)) => Err(stage_err.unwrap_or(UpgradeStageError::NoMemory)),
+    }
+  }
+
+  /// Validates the stored WebSocket offer and atomically switches `engine` into
+  /// a tunnel, staging the `100` (if owed) and `101` response in `output`.
+  ///
+  /// On any error before the switch commits, `engine` and `output` remain
+  /// untouched so the exchange can still be answered normally.
+  #[cfg(feature = "websocket")]
+  pub(super) fn stage_websocket(
+    &mut self,
+    options: &fulmar_reactor::AcceptOptions,
+  ) -> Result<websocket_proto::Negotiated, WsStageError> {
+    use websocket_proto::handshake::{
+      ExtraHeaders,
+      h1::{ServerHandshake, ServerHandshakeError, ServerProgress, UpgradeOffer},
+    };
+
+    let Some(owned) = self.offer.as_ref() else {
+      return Err(WsStageError::NoOffer);
+    };
+    let head = owned.view();
+    let offer = UpgradeOffer::from_head(&head).map_err(WsStageError::Offer)?;
+    let accept = options.answer_to(&offer.request());
+    let extras_pairs: Vec<(&str, &str)> = options.extra_headers().collect();
+    let extras = ExtraHeaders::from(extras_pairs.as_slice());
+
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(WS_INITIAL_ROOM).is_err() {
+      return Err(WsStageError::Internal);
+    }
+    buf.resize(WS_INITIAL_ROOM, 0);
+
+    let engine = &mut self.engine;
+    let mut attempt = |out: &mut [u8]| {
+      engine.upgrade(|tunnel| {
+        let mut handshake = ServerHandshake::adopt(tunnel);
+        if let ServerProgress::Upgrade(mut pending) = handshake.classify(&head, &[])? {
+          pending.validate_accept(&accept)?;
+        }
+        handshake.encode_response(&extras, out)
+      })
+    };
+
+    let (written, negotiated) = match attempt(&mut buf) {
+      Ok(done) => done,
+      Err(TunnelWithRefused::Step(ServerHandshakeError::BufferTooSmall(detail))) => {
+        let need = detail.needed();
+        if need <= buf.len() {
+          return Err(WsStageError::Internal);
+        }
+        let extra = need.saturating_sub(buf.len());
+        if buf.try_reserve_exact(extra).is_err() {
+          return Err(WsStageError::Internal);
+        }
+        buf.resize(need, 0);
+        match attempt(&mut buf) {
+          Ok(done) => done,
+          Err(TunnelWithRefused::Step(ServerHandshakeError::BufferTooSmall(_))) => {
+            return Err(WsStageError::Internal);
+          }
+          Err(err) => return Err(map_ws_upgrade_err(err)),
+        }
+      }
+      Err(err) => return Err(map_ws_upgrade_err(err)),
+    };
+
+    // The engine has switched to `HandedOver`; clear the stored offer and commit
+    // the already-encoded bytes into the outbound queue.
+    self.offer = None;
+    let Some(slice) = buf.get(..written) else {
+      return Err(WsStageError::Fatal(Error::new(
+        ErrorKind::Internal,
+        RetryClass::Unknown,
+      )));
+    };
+    let staged = self.output.write_with(|dst| {
+      if dst.len() < slice.len() {
+        return Err(OutError::Full(slice.len()));
+      }
+      if let Some(target) = dst.get_mut(..slice.len()) {
+        target.copy_from_slice(slice);
+        Ok(slice.len())
+      } else {
+        Err(OutError::Full(slice.len()))
+      }
+    });
+    match staged {
+      Ok(()) => {
+        self.writer_state = WriterState::Complete;
+        self.rare = self.rare.wrapping_add(1);
+        Ok(negotiated)
+      }
+      Err(_) => Err(WsStageError::Fatal(Error::new(
+        ErrorKind::Internal,
+        RetryClass::Unknown,
+      ))),
     }
   }
 }
@@ -1918,6 +2063,33 @@ pub(super) enum UpgradeStageError {
   NoMemory,
   Invalid(h1_proto::Error),
   Transition,
+}
+
+/// Why [`Core::stage_websocket`] refused a WebSocket upgrade.
+#[cfg(feature = "websocket")]
+pub(super) enum WsStageError {
+  /// The request carried no upgrade protocol offer at all.
+  NoOffer,
+  /// `UpgradeOffer::from_head` rejected the client's offer (RFC 6455 §4.2.1).
+  Offer(websocket_proto::handshake::h1::ServerHandshakeError),
+  /// `h1-proto` refused the General-to-Tunnel mode transition without writing anything.
+  Transition(h1_proto::TransitionRefused),
+  /// The server's own handshake options failed during the tunnel step.
+  Step(websocket_proto::handshake::h1::ServerHandshakeError),
+  /// Allocation failed or a third `BufferTooSmall` occurred before committing.
+  Internal,
+  /// Staging failed after the engine had already switched to `HandedOver`.
+  Fatal(Error),
+}
+
+#[cfg(feature = "websocket")]
+fn map_ws_upgrade_err(
+  err: TunnelWithRefused<websocket_proto::handshake::h1::ServerHandshakeError>,
+) -> WsStageError {
+  match err {
+    TunnelWithRefused::Transition(refused) => WsStageError::Transition(refused),
+    TunnelWithRefused::Step(hs_err) => WsStageError::Step(hs_err),
+  }
 }
 
 /// Zero-allocation header supplier for `101 Switching Protocols` responses.

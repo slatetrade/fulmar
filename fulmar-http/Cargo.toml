@@ -16,27 +16,42 @@ publish = false
 
 [features]
 default = ["tokio"]
-tokio = ["agnostic-net/tokio", "agnostic-lite/tokio", "fulmar-net/tokio", "fulmar-h1/tokio"]
-smol = ["agnostic-net/smol", "agnostic-lite/smol", "fulmar-net/smol", "fulmar-h1/smol"]
+tokio = [
+  "agnostic-net/tokio",
+  "agnostic-lite/tokio",
+  "fulmar-net/tokio",
+  "fulmar-h1/tokio",
+  "fulmar-reactor?/tokio",
+]
+smol = [
+  "agnostic-net/smol",
+  "agnostic-lite/smol",
+  "fulmar-net/smol",
+  "fulmar-h1/smol",
+  "fulmar-reactor?/smol",
+]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
 # configurations choose aws-lc-rs.
 tls = ["tls-aws-lc-rs"]
-tls-aws-lc-rs = ["fulmar-net/tls-aws-lc-rs"]
-tls-ring = ["fulmar-net/tls-ring"]
-platform-roots = ["fulmar-net/platform-roots"]
+tls-aws-lc-rs = ["fulmar-net/tls-aws-lc-rs", "fulmar-reactor?/tls-aws-lc-rs"]
+tls-ring = ["fulmar-net/tls-ring", "fulmar-reactor?/tls-ring"]
+platform-roots = ["fulmar-net/platform-roots", "fulmar-reactor?/platform-roots"]
 decompress = ["http-semantics/decompress"]
+websocket = ["fulmar-h1/websocket", "dep:fulmar-reactor"]
 http = ["fulmar-proto/http"]
 tracing = [
   "fulmar-trace/tracing",
   "fulmar-proto/tracing",
   "fulmar-net/tracing",
   "fulmar-h1/tracing",
+  "fulmar-reactor?/tracing",
 ]
 
 [dependencies]
 fulmar-proto.workspace = true
 fulmar-net.workspace = true
 fulmar-h1 = { workspace = true, features = ["net"] }
+fulmar-reactor = { workspace = true, optional = true }
 fulmar-trace.workspace = true
 http-semantics = { workspace = true, features = ["std"] }
 agnostic-net = { workspace = true, features = ["std"] }
@@ -46,6 +61,8 @@ futures-util = { workspace = true, features = ["std", "io"] }
 [dev-dependencies]
 http-sim = { path = "../tests/http-sim" }
 fulmar-tls = { path = "../fulmar-tls" }
+fulmar-reactor = { workspace = true, features = ["deflate"] }
+websocket-proto = { workspace = true, features = ["std", "deflate"] }
 miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
@@ -61,6 +78,10 @@ required-features = ["tokio"]
 [[example]]
 name = "http-serve"
 required-features = ["tokio"]
+
+[[example]]
+name = "http-autobahn-server"
+required-features = ["tokio", "websocket"]
 
 [package.metadata.docs.rs]
 all-features = true

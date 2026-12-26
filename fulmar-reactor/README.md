@@ -46,7 +46,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Server side: `accept` answers 101 unconditionally; use `accept_pending` to
 inspect the request — Origin, path, Host — and `reject` before establishing
-anything.
+anything. For TLS on the server side, wrap accepted sockets with
+`fulmar_net::Acceptor` (re-exported as `fulmar_reactor::net::Acceptor`) to
+obtain a `NetStream`, and pass that `NetStream` straight to `accept` or
+`accept_pending`.
 
 ```rust,no_run
 use agnostic_net::{Net, TcpListener as _};
@@ -90,9 +93,10 @@ delivered, await it (or flush) before closing.
 |---------|-------------|
 | `tokio` (default) | tokio runtime via [`agnostic-net`]. |
 | `smol` | smol runtime via [`agnostic-net`]. |
-| `tls` | `wss://` via [futures-rustls], an alias of `tls-aws-lc-rs`; webpki roots by default, overridable with a full `TlsConnector`. |
-| `tls-aws-lc-rs` | `wss://` over rustls with the aws-lc-rs crypto provider. |
-| `tls-ring` | `wss://` over rustls with the ring crypto provider. With both features on, aws-lc-rs is chosen; a process default installed with `CryptoProvider::install_default` wins over either. |
+| `tls` | `wss://` via [`fulmar-net`] and rustls 0.24, an alias of `tls-aws-lc-rs`; webpki roots by default, overridable via `ClientOptions::with_dial` (`net::TlsClient::from_config`). |
+| `tls-aws-lc-rs` | `wss://` over rustls 0.24 with the aws-lc-rs crypto provider. |
+| `tls-ring` | `wss://` over rustls 0.24 with the ring crypto provider. With both features on, aws-lc-rs is chosen; rustls 0.24 has no process default provider. |
+| `platform-roots` | OS trust anchors (`net::TlsClient::platform_roots`), where a TLS feature is enabled. |
 | `deflate` | permessage-deflate: transparent inflate on receive, `send_*_compressed` on send. |
 | `tracing` | structured diagnostics via [`fulmar-trace`]. |
 
@@ -107,10 +111,10 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
+[`fulmar-net`]: https://crates.io/crates/fulmar-net
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
 [`agnostic-net`]: https://crates.io/crates/agnostic-net
 [`agnostic-lite`]: https://crates.io/crates/agnostic-lite
-[futures-rustls]: https://crates.io/crates/futures-rustls
 [github-badge]: https://img.shields.io/badge/github-slatetrade%2Ffulmar-1E3A5F?style=flat-square&logo=github&logoColor=38BDF8&labelColor=0E1520
 [crates-badge]: https://img.shields.io/crates/v/fulmar-reactor?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9
 [docs-badge]: https://img.shields.io/docsrs/fulmar-reactor?style=flat-square&logo=docsdotrs&logoColor=38BDF8&label=docs.rs&labelColor=0E1520&color=0284C7
