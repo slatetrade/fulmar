@@ -238,6 +238,9 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Builds a body-release command for `key`.
   fn released_cmd(key: StreamKey, kind: ReleaseKind) -> Self::Command;
 
+  /// Returns `true` if `cmd` is a client cancellation of a pending request.
+  fn is_cancel_cmd(cmd: &Self::Command) -> bool;
+
   /// Returns `true` if `cmd` is a client graceful `Shutdown` command.
   fn is_shutdown_cmd(cmd: &Self::Command) -> bool;
 
@@ -608,6 +611,41 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
+      // On a client batch with multiple commands including cancellations, apply all
+      // cancellations first while deferring stream promotion so capacity freed by one
+      // cancellation (or a body release) cannot promote another already-cancelled queued
+      // request before its own cancellation runs.
+      let mut pending_cancels = 0usize;
+      if Ro::IS_CLIENT && self.commands.len() > 1 {
+        let mut saw_non_cancel = false;
+        let mut needs_reorder = false;
+        for cmd in &self.commands {
+          if Ro::is_cancel_cmd(cmd) {
+            pending_cancels = pending_cancels.saturating_add(1);
+            if saw_non_cancel {
+              needs_reorder = true;
+            }
+          } else {
+            saw_non_cancel = true;
+          }
+        }
+        if needs_reorder {
+          let len = self.commands.len();
+          for _ in 0..len {
+            if let Some(cmd) = self.commands.pop_front() {
+              if Ro::is_cancel_cmd(&cmd) {
+                self.commands.push_back(cmd);
+              } else {
+                self.taken.push(cmd);
+              }
+            }
+          }
+          self.commands.extend(self.taken.drain(..));
+        }
+        if pending_cancels > 0 {
+          self.engine.defer_open = true;
+        }
+      }
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -615,11 +653,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         if let Some(limit) = self.panic_after
           && carried_out >= limit
         {
+          self.engine.defer_open = false;
           panic!("test panic_after hook triggered");
         }
         let Some(cmd) = self.commands.pop_front() else {
           break;
         };
+        let was_cancel = pending_cancels > 0 && Ro::is_cancel_cmd(&cmd);
         #[cfg(test)]
         {
           carried_out = carried_out.saturating_add(1);
@@ -635,6 +675,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         ) {
           did_work = true;
         }
+        if was_cancel {
+          pending_cancels = pending_cancels.saturating_sub(1);
+          if pending_cancels == 0 && !self.commands.front().is_some_and(Ro::is_shutdown_cmd) {
+            self.engine.resume_open(now);
+          }
+        } else if self.engine.defer_open {
+          self.engine.resume_open(now);
+        }
+        if self.engine.stage() == Stage::Closed {
+          self.engine.defer_open = false;
+          return self.on_stage_closed(cx, now);
+        }
+      }
+      if self.engine.defer_open {
+        self.engine.resume_open(now);
         if self.engine.stage() == Stage::Closed {
           return self.on_stage_closed(cx, now);
         }
@@ -1122,14 +1177,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
-  /// Returns `true` when any stream is still open or has outbound payload octets queued in the
-  /// engine or write batch.
+  /// Returns `true` when any stream is still open or has outbound payload or stream-ending
+  /// header octets queued in the engine, protocol core, or write batch.
   #[inline]
   fn has_open_or_queued_stream(&self) -> bool {
     Ro::has_unfinished(&self.ports, &self.engine)
       || self.engine.stats().open() > 0
       || self.engine.streams_with_octets > 0
       || self.engine.data_end > self.engine.exposed
+      || self.engine.pending_end_headers > 0
+      || self.engine.end_headers_end > self.engine.exposed
   }
 
   /// Returns `true` when closing may enter the staged orderly shutdown (`poll_shutdown` +

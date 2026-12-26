@@ -2157,6 +2157,10 @@ impl<S: Sharing> DriverRole<S> for Server {
     ServerCommand::Released(key, kind)
   }
 
+  fn is_cancel_cmd(_cmd: &Self::Command) -> bool {
+    false
+  }
+
   fn is_shutdown_cmd(_cmd: &Self::Command) -> bool {
     false
   }

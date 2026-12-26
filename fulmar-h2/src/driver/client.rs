@@ -248,6 +248,10 @@ impl<S: Sharing> DriverRole<S> for Client {
     Command::Released(key, kind)
   }
 
+  fn is_cancel_cmd(cmd: &Self::Command) -> bool {
+    matches!(cmd, Command::Cancel(_))
+  }
+
   fn is_shutdown_cmd(cmd: &Self::Command) -> bool {
     matches!(cmd, Command::Shutdown)
   }

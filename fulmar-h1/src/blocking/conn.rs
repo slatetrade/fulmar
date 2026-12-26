@@ -1801,10 +1801,12 @@ mod tests {
     let mut short_chunk = [0u8; 64];
     short_chunk.fill(b'a');
     let chunk_bytes = Bytes::copy_from_slice(&short_chunk);
-    conn
-      .output
-      .frame_and_push(chunk_bytes, false, |buf| conn.engine.frame_data(64, buf))
-      .unwrap();
+    assert!(
+      conn
+        .output
+        .frame_and_push(chunk_bytes, false, |buf| conn.engine.frame_data(64, buf))
+        .is_ok()
+    );
     pulls.store(1, Ordering::SeqCst);
     conn.head_sent = true;
     conn.write_stalled = true;

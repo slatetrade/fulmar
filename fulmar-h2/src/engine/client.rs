@@ -140,6 +140,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
+      end_headers_end: 0,
+      pending_end_headers: 0,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
@@ -153,6 +155,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       carried: false,
       is_quiet: false,
       prio_signaled: false,
+      defer_open: false,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
@@ -460,7 +463,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// Attempts to open the next eligible queued request and returns `true` when progress was made
   /// (either a stream opened or a queued request failed and left the queue).
   fn open_next(&mut self, now: Instant) -> bool {
-    if !matches!(self.stage, Stage::Handshake | Stage::Open) {
+    if self.defer_open || !matches!(self.stage, Stage::Handshake | Stage::Open) {
       return false;
     }
     if (self.core.active_local_streams() as usize) >= self.max_open_streams() {
@@ -520,6 +523,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     match res {
       Ok(id) => {
+        if end {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
+        }
         let _ = self.queue_remove_at(pos);
         if was_idle && self.carried {
           self.is_quiet = true;

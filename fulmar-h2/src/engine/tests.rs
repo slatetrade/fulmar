@@ -297,13 +297,14 @@ proptest! {
   ) {
     let mut wire = Vec::new();
     wire.extend_from_slice(CLIENT_CONNECTION_PREFACE);
-    let mut expected: Vec<(StreamId, u64)> = Vec::new();
+    let mut expected: Vec<(StreamId, u64, bool)> = Vec::new();
 
     for f in &frames {
       let sid = StreamId::new(f.stream_id).expect("odd sid");
       match f.kind {
         // Header block in 1..=4 frames (HEADERS + 0..=3 CONTINUATIONs).
         0..=3 => {
+          let ends_stream = f.kind & 1 == 1;
           let total_parts = 1 + f.cont_lens.len();
           for part_idx in 0..total_parts {
             let is_first = part_idx == 0;
@@ -318,18 +319,21 @@ proptest! {
             } else {
               FrameType::Continuation
             };
-            let flags = if is_last {
-              Flags::from_bits(Flags::END_HEADERS)
-            } else {
-              Flags::EMPTY
-            };
+            let mut bits = 0u8;
+            if is_first && ends_stream {
+              bits |= Flags::END_STREAM;
+            }
+            if is_last {
+              bits |= Flags::END_HEADERS;
+            }
+            let flags = Flags::from_bits(bits);
             let hdr = FrameHeader::new(len as u32, ftype, flags, sid).expect("hdr");
             let mut hbuf = [0u8; FRAME_HEADER_LEN];
             encode_header(hdr, &mut hbuf).expect("encode");
             wire.extend_from_slice(&hbuf);
             wire.resize(wire.len() + len, 0xAB);
             if is_last {
-              expected.push((sid, base_at + wire.len() as u64));
+              expected.push((sid, base_at + wire.len() as u64, ends_stream));
             }
           }
         }
@@ -354,15 +358,15 @@ proptest! {
     // 1. Whole stream in one piece (explicitly tests head_end != end of piece when frames follow).
     let mut whole_found = Vec::new();
     let mut w1 = Walk::new(true);
-    w1.go(base_at, &wire, |id, pos| whole_found.push((id, pos)));
+    w1.go(base_at, &wire, |id, pos, es| whole_found.push((id, pos, es)));
     prop_assert_eq!(&whole_found, &expected);
 
     // 2. Octet by octet.
     let mut byte_found = Vec::new();
     let mut w2 = Walk::new(true);
     for (i, b) in wire.iter().enumerate() {
-      w2.go(base_at + i as u64, std::slice::from_ref(b), |id, pos| {
-        byte_found.push((id, pos));
+      w2.go(base_at + i as u64, std::slice::from_ref(b), |id, pos, es| {
+        byte_found.push((id, pos, es));
       });
     }
     prop_assert_eq!(&byte_found, &expected);
@@ -376,8 +380,8 @@ proptest! {
       let step = cuts[ci % cuts.len()];
       ci += 1;
       let end = (pos + step).min(wire.len());
-      w3.go(base_at + pos as u64, &wire[pos..end], |id, end_pos| {
-        cut_found.push((id, end_pos));
+      w3.go(base_at + pos as u64, &wire[pos..end], |id, end_pos, es| {
+        cut_found.push((id, end_pos, es));
       });
       pos = end;
     }

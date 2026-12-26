@@ -100,7 +100,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         } else {
           if Ro::IS_CLIENT {
             let streams = &mut self.streams;
-            self.walk.go(at, piece, |id, end_pos| {
+            let end_headers_end = &mut self.end_headers_end;
+            let pending_end_headers = &mut self.pending_end_headers;
+            self.walk.go(at, piece, |id, end_pos, ends_stream| {
+              if ends_stream {
+                *pending_end_headers = pending_end_headers.saturating_sub(1);
+                *end_headers_end = (*end_headers_end).max(end_pos);
+              }
               if let Some(key) = streams.find(id)
                 && let Some(slot) = streams.get_mut(key)
                 && slot.head_end.is_none()
@@ -813,6 +819,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let res = self.ask(|core| core.send_trailers(id, &adapter));
     match res {
       Ok(()) => {
+        if Ro::IS_CLIENT {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
+        }
         self.on_send_half_ended(now, key);
         TrailerOutcome::Sent
       }
@@ -1896,6 +1905,24 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.head_over_limit = false;
     self.head_saw_authority = false;
     self.head_saw_scheme = false;
+    self.pending_end_headers = 0;
+  }
+
+  /// Clears [`defer_open`](Self::defer_open) and settles queued requests and clocks.
+  #[cfg(feature = "net")]
+  pub(crate) fn resume_open(&mut self, now: Instant) {
+    if !self.defer_open {
+      return;
+    }
+    self.defer_open = false;
+    if self.stage == Stage::Closed {
+      return;
+    }
+    self.settle(Some(now));
+    self.update_conn_write_clock(now);
+    self.update_conn_window_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 }
 

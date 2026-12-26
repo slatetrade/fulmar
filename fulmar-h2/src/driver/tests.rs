@@ -3408,11 +3408,13 @@ async fn server_unlimited_linger_resolves_watch_and_late_collect() {
 
   // Late `peer_closed()`, `collect()`, and `respond()` submitted while lingering MUST all
   // resolve immediately once the server inbox is closed.
-  let mut watch_after = std::pin::pin!(responder2.peer_closed());
-  assert!(
-    watch_after.as_mut().poll(&mut cx).is_ready(),
-    "late peer_closed() during unlimited linger must resolve immediately once inbox is closed"
-  );
+  {
+    let mut watch_after = std::pin::pin!(responder2.peer_closed());
+    assert!(
+      watch_after.as_mut().poll(&mut cx).is_ready(),
+      "late peer_closed() during unlimited linger must resolve immediately once inbox is closed"
+    );
+  }
   let mut late_collect = std::pin::pin!(req2.into_body().collect(64 * 1024));
   assert!(
     late_collect.as_mut().poll(&mut cx).is_ready(),

@@ -5916,19 +5916,79 @@ async fn driver_drop_after_shutdown_preserves_shutdown_for_queue_and_inbox() {
   drop(server);
 }
 
+/// Boxed stream wrapper that returns `ConnectionReset` from `poll_read` once armed,
+/// or stalls/fails `poll_write` once armed (optionally after `allow_writes` writes).
+struct FaultGateEnd {
+  inner: End,
+  arm_read_err: Arc<AtomicBool>,
+  arm_write_pending: Arc<AtomicBool>,
+  arm_write_err: Arc<AtomicBool>,
+  allow_writes_after_arm: Arc<AtomicUsize>,
+}
+
+impl FaultGateEnd {
+  fn new(inner: End) -> Self {
+    Self {
+      inner,
+      arm_read_err: Arc::new(AtomicBool::new(false)),
+      arm_write_pending: Arc::new(AtomicBool::new(false)),
+      arm_write_err: Arc::new(AtomicBool::new(false)),
+      allow_writes_after_arm: Arc::new(AtomicUsize::new(0)),
+    }
+  }
+}
+
+impl AsyncRead for FaultGateEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    if self.arm_read_err.load(Ordering::SeqCst) {
+      return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+    }
+    Pin::new(&mut self.inner).poll_read(cx, buf)
+  }
+}
+
+impl AsyncWrite for FaultGateEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    if self.arm_write_pending.load(Ordering::SeqCst) {
+      return Poll::Pending;
+    }
+    if self.arm_write_err.load(Ordering::SeqCst) {
+      let rem = self.allow_writes_after_arm.load(Ordering::SeqCst);
+      if rem == 0 {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      self.allow_writes_after_arm.store(rem - 1, Ordering::SeqCst);
+    }
+    Pin::new(&mut self.inner).poll_write(cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
 #[tokio::test(start_paused = true)]
 async fn zero_window_upload_after_early_response_fails_driver_on_eof_or_read_err() {
   for inject_read_err in [false, true] {
-    let plan = if inject_read_err {
-      Plan::new().with_read_error(Side::Left, 40, io::ErrorKind::ConnectionReset)
-    } else {
-      Plan::new()
-    };
-    let (c_end, s_end) = link(if inject_read_err { 259 } else { 258 }, plan);
+    let (c_end, s_end) = link(if inject_read_err { 259 } else { 258 }, Plan::new());
+    let fault_end = FaultGateEnd::new(c_end);
+    let arm_read_err = Arc::clone(&fault_end.arm_read_err);
     let limits = CoreLimits::for_server()
       .with_initial_window_size(0)
       .unwrap();
-    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let stream = NetStream::<TokioTcp>::boxed(fault_end, ConnectInfo::new(None));
     let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
     let mut server = H2Server::with_limits(s_end, limits);
     let mut cx = Context::from_waker(Waker::noop());
@@ -5950,7 +6010,12 @@ async fn zero_window_upload_after_early_response_fails_driver_on_eof_or_read_err
     // Server answers with final 200 + END_STREAM (leaving port recv_ended=true, writes=false),
     // without opening the stream window or resetting the stream.
     step_h2_server(&mut server, |peer, ev| {
-      if let PeerEvent::RequestHead { stream_id, .. } = ev {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+      {
         peer
           .send_response(stream_id, 200, &[], Vec::new(), None)
           .unwrap();
@@ -5964,8 +6029,12 @@ async fn zero_window_upload_after_early_response_fails_driver_on_eof_or_read_err
     };
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Drop peer (EOF) or trigger read error while upload DATA is still queued in the engine.
-    drop(server);
+    // Trigger read error or peer EOF while upload DATA is still queued in the engine.
+    if inject_read_err {
+      arm_read_err.store(true, Ordering::SeqCst);
+    } else {
+      drop(server);
+    }
     let drv_err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
       .await
       .expect_err("discarding queued upload octets on EOF/read error must fail ClientDriver");
@@ -6066,7 +6135,7 @@ async fn shutdown_beats_queued_channel_source_error_in_same_round() {
 
   // Push BOTH `shutdown()` and a channel failure before the next driver poll.
   conn.shutdown();
-  tx.fail(io::Error::other("late source error"));
+  tx.fail(Error::new(ErrorKind::BodySource, RetryClass::Unknown));
   let _ = Pin::new(&mut driver).poll(&mut cx);
 
   let Poll::Ready(Err(se)) = r2.as_mut().poll(&mut cx) else {
@@ -6081,6 +6150,227 @@ async fn shutdown_beats_queued_channel_source_error_in_same_round() {
       .head()
       .path(),
     "/ch-race"
+  );
+  drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trailer_write_failure_during_shutdown_fails_client_driver() {
+  // Test both single-frame trailers and multi-frame CONTINUATION trailers spanning write_burst.
+  for multi_burst in [false, true] {
+    let (c_end, s_end) = link(if multi_burst { 263 } else { 262 }, Plan::new());
+    let fault_end = FaultGateEnd::new(c_end);
+    let arm_write_err = Arc::clone(&fault_end.arm_write_err);
+    let allow_writes = Arc::clone(&fault_end.allow_writes_after_arm);
+    let opts = Options::client().with_write_burst(16 * 1024);
+    let limits = CoreLimits::for_server().with_max_header_list_size(128 * 1024);
+    let stream = NetStream::<TokioTcp>::boxed(fault_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (tx, body) = Body::channel(64 * 1024);
+    let mut req_fut = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/trailer-fail")
+          .unwrap()
+          .with_body(body)
+      )
+    );
+    assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Bytes::from_static(b"ok")).await.unwrap();
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Server answers with early complete 200 OK while upload remains open.
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+      {
+        peer
+          .send_response(stream_id, 200, &[], Vec::new(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let Poll::Ready(Ok(resp)) = req_fut.as_mut().poll(&mut cx) else {
+      panic!("early 200 response must arrive");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Build trailers: either a single small HEADERS frame, or >32 KiB of trailers that split into
+    // HEADERS + CONTINUATION frames exceeding the 16 KiB write_burst.
+    let mut trailers = Fields::new();
+    if multi_burst {
+      for i in 0..48usize {
+        let mut val = Vec::with_capacity(900);
+        for j in 0..900usize {
+          val.push(b'a' + ((i.wrapping_mul(31).wrapping_add(j)) % 26) as u8);
+        }
+        trailers
+          .append(&format!("x-tr-{i:02}"), val.as_slice())
+          .unwrap();
+      }
+      // Allow the first 16 KiB write burst through so the failure hits the trailing CONTINUATION.
+      allow_writes.store(1, Ordering::SeqCst);
+    } else {
+      trailers.append("x-tr", b"final").unwrap();
+    }
+    tx.finish(Some(trailers));
+    conn.shutdown();
+    arm_write_err.store(true, Ordering::SeqCst);
+
+    let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+      .await
+      .expect_err("losing unexposed trailing HEADERS/CONTINUATION during shutdown must fail");
+    assert_eq!(err.kind(), ErrorKind::Io);
+    drop(server);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_trailer_write_followed_by_peer_eof_fails_client_driver() {
+  let (c_end, s_end) = link(264, Plan::new());
+  let fault_end = FaultGateEnd::new(c_end);
+  let arm_write_pending = Arc::clone(&fault_end.arm_write_pending);
+  let stream = NetStream::<TokioTcp>::boxed(fault_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let (tx, body) = Body::channel(64 * 1024);
+  let mut req_fut = std::pin::pin!(
+    conn.send_request(
+      Request::post("http://sim.test/trailer-eof")
+        .unwrap()
+        .with_body(body)
+    )
+  );
+  assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+  tx.send(Bytes::from_static(b"ok")).await.unwrap();
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::Headers {
+      stream_id,
+      is_trailers: false,
+      ..
+    } = ev
+    {
+      peer
+        .send_response(stream_id, 200, &[], Vec::new(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  let Poll::Ready(Ok(resp)) = req_fut.as_mut().poll(&mut cx) else {
+    panic!("early 200 response must arrive");
+  };
+  assert_eq!(resp.status(), StatusCode::OK);
+  drop(resp);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // Stall writes so trailing HEADERS enter `out` and retire the port without being exposed,
+  // then close the peer before the trailers ever reach the wire.
+  let mut trailers = Fields::new();
+  trailers.append("x-tr", b"unexposed").unwrap();
+  tx.finish(Some(trailers));
+  arm_write_pending.store(true, Ordering::SeqCst);
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+  drop(server);
+  let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+    .await
+    .expect_err("peer EOF while trailing HEADERS remain unexposed must fail ClientDriver");
+  assert_eq!(err.kind(), ErrorKind::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceling_active_and_queued_in_one_batch_emits_no_headers_for_queued() {
+  let (c_end, s_end) = link(265, Plan::new());
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let mut seen_paths: Vec<String> = Vec::new();
+  {
+    // Active stream A fills the concurrency limit of 1.
+    let mut r_a =
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/active").unwrap()));
+    assert!(r_a.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+        && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
+      {
+        seen_paths.push(path.to_owned());
+      }
+      ScriptControl::Continue
+    });
+    assert_eq!(seen_paths, vec!["/active".to_owned()]);
+
+    // Queued bodyless POST B waits in the engine queue behind A.
+    let mut r_b =
+      std::pin::pin!(conn.send_request(Request::post("http://sim.test/queued-post").unwrap()));
+    assert!(r_b.as_mut().poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert_eq!(conn.stats().queued(), 1);
+
+    // Drop A first, then B, BEFORE the next driver poll: both Cancel(A) and Cancel(B) are in the
+    // inbox together, and Cancel(A) must not promote B before Cancel(B) runs.
+    drop(r_a);
+    drop(r_b);
+  }
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  conn.shutdown();
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::Headers {
+      stream_id,
+      is_trailers: false,
+      ..
+    } = ev
+      && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
+    {
+      seen_paths.push(path.to_owned());
+    }
+    ScriptControl::Continue
+  });
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  assert_eq!(
+    seen_paths,
+    vec!["/active".to_owned()],
+    "already-cancelled queued POST B must never emit HEADERS onto the wire"
   );
   drop(server);
 }
