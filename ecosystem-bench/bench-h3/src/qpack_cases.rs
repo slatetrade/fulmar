@@ -421,7 +421,7 @@ fn build_7b_for(
           .map(|(k, v)| (k.as_str(), v.as_str()))
           .collect();
         let (n, _) =
-          h3_proto::qpack::encode_field_section_from(refs.as_slice(), Some(65_536), &mut tmp)
+          h3_proto::qpack::encode_field_section_from(refs.as_slice(), &mut tmp, Some(65_536))
             .map_err(|e| format!("h3-proto encode_field_section_from failed: {e:?}"))?;
         decode_h3_proto_verify(&tmp[..n], &orc_chk)
       }),
@@ -440,7 +440,7 @@ fn build_7b_for(
           }
         }
         let supplier = SliceHeaders(black_box(&pairs_run));
-        let (n, _) = h3_proto::qpack::encode_field_section_from(&supplier, Some(65_536), &mut buf)
+        let (n, _) = h3_proto::qpack::encode_field_section_from(&supplier, &mut buf, Some(65_536))
           .expect("h3-proto encode_field_section_from");
         black_box(&buf[..n]);
         n as u64

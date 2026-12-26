@@ -333,6 +333,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
     let expected_hash = corpus.header_hash;
     let expected_count = corpus.frame_count;
     let mut rm = fluke_buffet::RollMut::alloc().expect("fluke_buffet RollMut::alloc");
+    while rm.cap() < corpus.wire.len() {
+      rm.grow();
+    }
     rm.put(&corpus.wire).expect("fluke_buffet put");
     let roll_run = rm.take_all();
     out.push(BenchCase {
@@ -351,6 +354,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
       },
       check: Box::new(move || {
         let mut rm = fluke_buffet::RollMut::alloc().map_err(|e| format!("alloc: {e:?}"))?;
+        while rm.cap() < wire_check.len() {
+          rm.grow();
+        }
         rm.put(&wire_check).map_err(|e| format!("put: {e:?}"))?;
         let mut cur = rm.take_all();
         let mut count = 0usize;
@@ -394,6 +400,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
     let expected_hash = corpus.header_hash;
     let expected_count = corpus.frame_count;
     let mut rm = buffet::RollMut::alloc().expect("buffet RollMut::alloc");
+    while rm.cap() < corpus.wire.len() {
+      rm.grow();
+    }
     rm.put(&corpus.wire).expect("buffet put");
     let roll_run = rm.take_all();
     out.push(BenchCase {
@@ -412,6 +421,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
       },
       check: Box::new(move || {
         let mut rm = buffet::RollMut::alloc().map_err(|e| format!("alloc: {e:?}"))?;
+        while rm.cap() < wire_check.len() {
+          rm.grow();
+        }
         rm.put(&wire_check).map_err(|e| format!("put: {e:?}"))?;
         let mut cur = rm.take_all();
         let mut count = 0usize;
