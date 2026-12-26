@@ -1,5 +1,50 @@
 # UNRELEASED
 
+## `fulmar-http` — pooled HTTP/1.1 client with TLS and response decompression
+
+`fulmar-http` now provides `ClientHandle` and `ClientOptions` over `fulmar-net`'s connection pool
+and `fulmar-h1`'s caller-driven HTTP/1.1 driver, with bounded `gzip`/`deflate` response decoding,
+explicit single-retry safety rules, and `fulmar::http` re-export in the umbrella crate. **Because
+its TLS layer stands on `fulmar-net` and a pre-release of rustls 0.24, `fulmar-http` carries
+`publish = false` until rustls 0.24.0 is stable.**
+
+### Added
+
+- **`ClientHandle<N>` and `ClientOptions`:** cloneable pooled HTTP client (`tokio` and `smol`
+  type aliases, `stats()`, redacted `Debug`, strict `OptionsError` validation, `https_only`,
+  `default_fields` preserving sensitive marks, `user_agent`, and total per-exchange deadlines
+  covering pool waits, resolution, dialling, TLS handshakes, exchanges, bodies, and decoding).
+- **Single-retry policy and `417 Expectation Failed` fallback:** retries at most once, only for
+  explicitly safe failure classes (unprocessed reused-connection failures, idle-closed reused
+  connections for idempotent requests, peer stream refusals/GOAWAYs with `after_refusal`,
+  lower-version fallbacks, and a single `417` retry without `expect: 100-continue` for known
+  bodies), while never repeating unknown-outcome or dial/timeout failures.
+- **Bounded streaming decompression (`decompress` feature):** transparent `gzip` and `deflate`
+  decoding over `http-semantics` with `BodySource` and `DirectRead`, `max_decoded_bytes` (`None`
+  mapped to `u64::MAX`) and `max_expansion` enforcement, out-of-line boxed decompressor state so
+  `send_request` futures stay below 2 KiB, and clean connection reuse only after draining the inner
+  body.
+- **Umbrella `http` feature and interoperability workflow:** `fulmar` re-exports `fulmar_http as
+  http` behind `http` (forwarding `tokio`, `smol`, TLS features, `platform-roots`, `decompress`,
+  and `tracing`), plus `.github/workflows/http-interop.yml` and `ci/h1_server.mjs` testing against
+  nginx (plain, TLS 1.2, TLS 1.3, gzip) and Node.js.
+
+## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
+
+### Added
+
+- **`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`:** caller-driven
+  HTTP/1.1 client driver behind the `net` feature (with `tokio` and `smol` runtime features),
+  with no background connection task. One party drives the connection at a time: first the request
+  future, then the response `Body`, parking reusable connections back into their `Parking` home
+  and closing connections through `Drop`. Supports direct reads into caller memory, vectored and
+  coalesced outbound staging (`Output`), bounded `abandon` draining without touching the runtime
+  timer, `Exclusive::poll_spoiled`, and `101 Switching Protocols` upgrades preserving early bytes.
+- **`tests/http-sim`:** deterministic seeded in-memory network simulator (`link`, `End`, `Trace`,
+  `Plan`, `Side`) and standalone scripted HTTP/1.1 peer (`Script`) over `tokio`'s paused clock.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
+
 ## `fulmar-net` — the pool of a client on a work-stealing runtime
 
 `fulmar-net` now provides the asynchronous client connection pool over `fulmar_proto::pool::Pool`
@@ -66,6 +111,19 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 client engine (`ClientConnection`) over
+  `h1-proto` and `fulmar-proto`, with shared vocabulary (`Step`, `Fault`, `OutError`, `FieldList`,
+  `TrailerLine`), request head building (`RequestStart`), borrowed response views (`ResponseView`,
+  `ClientEvent`), monotonic wait clocks (`write`, `continue_wait`, `response_head`, `body`),
+  per-exchange body and non-payload framing limits, backpressure, deferred EOF handling, RFC 9112
+  §9.8 close-delimited truncation checks, trailing-byte reuse checks, and failure retry
+  classification (`Unprocessed`, `IdleClosed`, `Unknown`).
+- **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
 
 ## `h2-proto` — one storage for a connection
 
@@ -163,11 +221,7 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 - **`buf::Window`:** the memory that a connection receives into. It follows its content: an idle one has none, a
   busy one reads into a large buffer that its thread lends, and one that waits with a rest has a buffer of its own.
 - **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
-<<<<<<< HEAD
-  on one.
-=======
   on one, and an `InboundCell` for the bytes of one body on their way to its reader.
->>>>>>> origin/main
 - **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
 - **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
   allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature

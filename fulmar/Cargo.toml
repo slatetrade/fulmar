@@ -21,6 +21,7 @@ uri-proto = { workspace = true, optional = true }
 websocket-proto = { workspace = true, optional = true }
 fulmar-trace = { workspace = true, optional = true }
 fulmar-net = { workspace = true, optional = true }
+fulmar-http = { workspace = true, optional = true }
 fulmar-h1 = { workspace = true, optional = true }
 fulmar-h2 = { workspace = true, optional = true }
 fulmar-h3 = { workspace = true, optional = true }
@@ -78,36 +79,56 @@ trace = ["dep:fulmar-trace"]
 
 # Async HTTP and WebSocket drivers (require `std`).
 net = ["dep:fulmar-net", "trace", "std"]
+http = ["dep:fulmar-http", "trace", "std"]
 h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
 h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
 h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
 reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
-tokio = ["reactor", "fulmar-reactor/tokio", "fulmar-net?/tokio"]
-smol = ["reactor", "fulmar-reactor/smol", "fulmar-net?/smol"]
+tokio = [
+  "reactor",
+  "fulmar-reactor/tokio",
+  "fulmar-net?/tokio",
+  "fulmar-http?/tokio",
+  "fulmar-h1?/tokio",
+]
+smol = [
+  "reactor",
+  "fulmar-reactor/smol",
+  "fulmar-net?/smol",
+  "fulmar-http?/smol",
+  "fulmar-h1?/smol",
+]
 compio = ["dep:fulmar-compio", "websocket", "trace", "std"]
 
 # Cross-cutting capabilities forwarded weakly to whichever cores and drivers
 # are enabled. The TLS features name the drivers' rustls crypto provider:
 # `tls` is the aws-lc-rs alias, and with both providers on and no process
 # default installed, the drivers' default connector uses aws-lc-rs.
-tls = ["fulmar-net?/tls", "fulmar-reactor?/tls", "fulmar-compio?/tls"]
-tls-ring = ["fulmar-net?/tls-ring", "fulmar-reactor?/tls-ring", "fulmar-compio?/tls-ring"]
+tls = ["fulmar-net?/tls", "fulmar-http?/tls", "fulmar-reactor?/tls", "fulmar-compio?/tls"]
+tls-ring = [
+  "fulmar-net?/tls-ring",
+  "fulmar-http?/tls-ring",
+  "fulmar-reactor?/tls-ring",
+  "fulmar-compio?/tls-ring",
+]
 tls-aws-lc-rs = [
   "fulmar-net?/tls-aws-lc-rs",
+  "fulmar-http?/tls-aws-lc-rs",
   "fulmar-reactor?/tls-aws-lc-rs",
   "fulmar-compio?/tls-aws-lc-rs",
 ]
-# The system's trust anchors, for the clients of `fulmar-net`.
-platform-roots = ["fulmar-net?/platform-roots"]
+# The system's trust anchors, for the clients of `fulmar-net` and `fulmar-http`.
+platform-roots = ["fulmar-net?/platform-roots", "fulmar-http?/platform-roots"]
 deflate = [
   "websocket-proto?/deflate",
   "fulmar-reactor?/deflate",
   "fulmar-compio?/deflate",
 ]
-decompress = ["http-semantics?/decompress"]
+decompress = ["http-semantics?/decompress", "fulmar-http?/decompress"]
 tracing = [
   "fulmar-trace?/tracing",
   "fulmar-net?/tracing",
+  "fulmar-http?/tracing",
   "fulmar-h1?/tracing",
   "fulmar-h2?/tracing",
   "fulmar-h3?/tracing",

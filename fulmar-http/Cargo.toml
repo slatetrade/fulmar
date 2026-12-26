@@ -10,6 +10,53 @@ documentation = "https://docs.rs/fulmar-http"
 readme = "README.md"
 keywords = ["http", "async", "client", "server", "http2"]
 categories = ["network-programming", "asynchronous", "web-programming"]
+# Its TLS stands on fulmar-net -> fulmar-tls, and so on a pre-release of rustls 0.24:
+# this crate is released only after rustls 0.24.0 is stable.
+publish = false
+
+[features]
+default = ["tokio"]
+tokio = ["agnostic-net/tokio", "agnostic-lite/tokio", "fulmar-net/tokio", "fulmar-h1/tokio"]
+smol = ["agnostic-net/smol", "agnostic-lite/smol", "fulmar-net/smol", "fulmar-h1/smol"]
+# TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
+# configurations choose aws-lc-rs.
+tls = ["tls-aws-lc-rs"]
+tls-aws-lc-rs = ["fulmar-net/tls-aws-lc-rs"]
+tls-ring = ["fulmar-net/tls-ring"]
+platform-roots = ["fulmar-net/platform-roots"]
+decompress = ["http-semantics/decompress"]
+http = ["fulmar-proto/http"]
+tracing = [
+  "fulmar-trace/tracing",
+  "fulmar-proto/tracing",
+  "fulmar-net/tracing",
+  "fulmar-h1/tracing",
+]
+
+[dependencies]
+fulmar-proto.workspace = true
+fulmar-net.workspace = true
+fulmar-h1 = { workspace = true, features = ["net"] }
+fulmar-trace.workspace = true
+http-semantics = { workspace = true, features = ["std"] }
+agnostic-net = { workspace = true, features = ["std"] }
+agnostic-lite = { workspace = true, features = ["std", "time"] }
+
+[dev-dependencies]
+http-sim = { path = "../tests/http-sim" }
+fulmar-tls = { path = "../fulmar-tls" }
+futures-util = { workspace = true, features = ["std", "io"] }
+miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
+proptest = "1"
+rcgen.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util"] }
+smol = "2"
+hyper = { version = "1", features = ["http1", "server"] }
+http-body-util = "0.1"
+
+[[example]]
+name = "signed_api"
+required-features = ["tokio"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -95,6 +95,11 @@ pub use fulmar_trace as trace;
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
 pub use fulmar_net as net;
 
+/// Pooled async HTTP client built over `fulmar-net` and `fulmar-h1`.
+#[cfg(feature = "http")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+pub use fulmar_http as http;
+
 /// Async HTTP/1.1 driver built over [`h1_proto`].
 #[cfg(feature = "h1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "h1")))]
@@ -222,6 +227,12 @@ mod tests {
   fn reexports_net() {
     let _opts = crate::net::DialOptions::new();
     let _watch = crate::net::Watch::new();
+  }
+
+  #[cfg(feature = "http")]
+  #[test]
+  fn reexports_http() {
+    let _opts = crate::http::ClientOptions::new();
   }
 
   #[cfg(feature = "h1")]
