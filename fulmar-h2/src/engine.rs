@@ -299,7 +299,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   /// grows whenever the socket accepts octets. Without TLS both equal the number of octets taken.
   /// Always call this behind [`taken`](Self::taken), also after `taken(0)`, and after every write
   /// and flush **including after one that failed**: failure retry classification and settling
-  /// queued frames rest on it.
+  /// queued frames rest on it. A transport that keeps octets until a flush needs
+  /// [`set_unflushed`](Self::set_unflushed) in front of it.
   pub fn written(&mut self, now: Instant, exposed: u64, wire: u64) {
     self.written_impl(now, exposed, wire);
   }
@@ -308,8 +309,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   ///
   /// Such octets count like those that wait in [`outbound`](Self::outbound): the connection's
   /// `write` clock runs for them, and [`Stage::Closing`] does not become [`Stage::Closed`] before
-  /// they are flushed. Say it in front of [`written`](Self::written). A transport that passes on
-  /// at once what it takes needs no such call.
+  /// they are flushed. [`written`](Self::written) looks at it. A transport that passes on at once
+  /// what it takes needs no such call.
   #[inline]
   pub fn set_unflushed(&mut self, yes: bool) {
     self.unflushed = yes;

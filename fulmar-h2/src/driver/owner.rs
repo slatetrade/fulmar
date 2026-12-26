@@ -371,7 +371,6 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   io: Option<NetStream<N::TcpStream>>,
   base: Progress,
   told: u64,
-  unflushed: bool,
   write_failed: bool,
   write_error: Option<Error>,
   driver_error: Option<Error>,
@@ -403,7 +402,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> fmt::Debug for Owner<Ro, N, S> {
       .field("ports", &Ro::ports_len(&self.ports))
       .field("commands", &self.commands.len())
       .field("has_stream", &self.io.is_some())
-      .field("unflushed", &self.unflushed)
+      .field("unflushed", &self.engine.unflushed)
       .field("write_failed", &self.write_failed)
       .field("orderly_end", &self.orderly_end)
       .field("finished", &self.finished)
@@ -442,7 +441,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       io: Some(io),
       base,
       told: 0,
-      unflushed: false,
       write_failed: false,
       write_error: None,
       driver_error: None,
@@ -782,10 +780,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         let Some(io) = self.io.as_mut() else {
           break;
         };
-        if self.unflushed || io.waiting() > 0 {
+        if self.engine.unflushed || io.waiting() > 0 {
           let poll = io.poll_flush(cx);
           if matches!(poll, Poll::Ready(Ok(()))) {
-            self.unflushed = false;
+            self.engine.set_unflushed(false);
           }
           if self.account(now).is_none() {
             return Poll::Ready(self.abrupt_end());
@@ -1035,14 +1033,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Ro::publish_hub(&self.engine, &self.hub, &mut self.published, &mut self.wake);
     self.close_hub();
 
-    let info = &self.hub.info;
-    let ports = &mut self.ports;
-    if let Err(fault) = self
-      .engine
-      .handle_deadline(now, |item| Ro::on_item(ports, item, info))
-    {
-      self.record_error(Error::from(fault));
-    }
+    // The engine may still hold failures that no call has given out.
+    self.step_deadline(now);
     Ro::apply_notes(&mut self.ports, now, &mut self.engine);
     let _ = Ro::hand_over(
       &mut self.ports,
@@ -1184,9 +1176,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.record_error(Error::new(ErrorKind::Internal, RetryClass::Unknown));
     } else if new > 0 {
       self.told = taken;
-      self.unflushed = true;
+      self.engine.set_unflushed(true);
     }
-    self.engine.set_unflushed(self.unflushed);
     self.engine.written(now, exposed, wire);
     (!overrun).then_some(new)
   }
