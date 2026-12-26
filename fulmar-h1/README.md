@@ -21,15 +21,14 @@ Built over the Sans-I/O [`h1-proto`] state machine, [`fulmar-proto`], and [`fulm
 
 Provides:
 
-- the Sans-I/O, zero-allocation HTTP/1.1 client connection engine in [`engine`] (compiled with no async runtime or TLS dependency when default features are used);
+- the Sans-I/O, zero-allocation HTTP/1.1 client and server connection engines in [`engine`] (compiled with no async runtime or TLS dependency when default features are used);
 - the caller-driven HTTP/1.1 client driver behind the `net` feature (`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`) with no background connection task;
+- the caller-driven HTTP/1.1 server driver behind the `net` feature (`ServerConnection`, `ServerOptions`, `Exchange`, `Responder`, `BodyWriter`, and `UpgradeError`) with no background connection task;
 - re-export of [`h1-proto`] as [`proto`] and structured tracing through [`fulmar-trace`].
-
-The server engine and server driver are under development.
 
 ## Features
 
-- `net`: enables the async client driver over `fulmar-net` and `futures-util`.
+- `net`: enables the async client and server drivers over `fulmar-net` and `futures-util`.
 - `tokio`: enables `net` with the `tokio` runtime backend.
 - `smol`: enables `net` with the `smol` runtime backend.
 - `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`], [`fulmar-proto`], and `fulmar-net`.

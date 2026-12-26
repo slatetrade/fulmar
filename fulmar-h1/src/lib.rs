@@ -32,7 +32,10 @@ pub mod engine;
 pub use agnostic_net::Net;
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
-pub use driver::{ClientConnection, ClientOptions, H1Connection, Switch, Upgraded};
+pub use driver::{
+  BodyWriter, ClientConnection, ClientOptions, Exchange, H1Connection, Responder, ServerConnection,
+  ServerOptions, Switch, UpgradeError, Upgraded,
+};
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
 pub use fulmar_net::{Duplex, Exclusive, NetStream, Parking};

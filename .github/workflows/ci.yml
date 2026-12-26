@@ -1653,6 +1653,21 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
+  # The three parties of one server connection, in every order in which their threads can run.
+  loom-h1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-h1 --features tokio --lib --release loom
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+
   uri-corpus:
     runs-on: ubuntu-latest
     timeout-minutes: 20

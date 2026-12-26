@@ -25,12 +25,15 @@ fulmar-net = { workspace = true, optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
 futures-util = { workspace = true, features = ["std", "io"], optional = true }
 
+[target.'cfg(fulmar_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [dev-dependencies]
 proptest = "1"
 http-sim = { path = "../tests/http-sim" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }
 smol = "2"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 http-body = "1"
@@ -39,6 +42,10 @@ bytes = { workspace = true, features = ["std"] }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "h1-driver-server"
+required-features = ["tokio"]
 
 [lints]
 workspace = true
