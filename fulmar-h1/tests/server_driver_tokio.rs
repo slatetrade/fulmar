@@ -2625,7 +2625,10 @@ async fn nobody_is_polled_in_vain() {
     // socket) while the reader reads 10 separate body pieces.
     let writer_polls = Arc::new(AtomicUsize::new(0));
     let wp = Arc::clone(&writer_polls);
-    let (gate_tx, gate_rx) = futures_util::channel::oneshot::channel::<()>();
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_waker = Arc::new(std::sync::Mutex::new(None::<Waker>));
+    let gate_open_w = Arc::clone(&gate_open);
+    let gate_waker_w = Arc::clone(&gate_waker);
     let writer_task = tokio::spawn(async move {
       let mut w = resp
         .start(
@@ -2635,9 +2638,18 @@ async fn nobody_is_polled_in_vain() {
         .await
         .unwrap();
       {
-        let app_wait = pin!(async move {
-          let _ = gate_rx.await;
-        });
+        let app_wait = pin!(poll_fn(|cx| {
+          if gate_open_w.load(Ordering::SeqCst) {
+            Poll::Ready(())
+          } else {
+            *gate_waker_w.lock().unwrap() = Some(cx.waker().clone());
+            if gate_open_w.load(Ordering::SeqCst) {
+              Poll::Ready(())
+            } else {
+              Poll::Pending
+            }
+          }
+        }));
         PollCounter {
           inner: app_wait,
           polls: wp,
@@ -2676,7 +2688,10 @@ async fn nobody_is_polled_in_vain() {
     );
 
     // Release the writer and verify response completes cleanly.
-    let _ = gate_tx.send(());
+    gate_open.store(true, Ordering::SeqCst);
+    if let Some(w) = gate_waker.lock().unwrap().take() {
+      w.wake();
+    }
     let ans = caller.answer(false).await.unwrap();
     assert_eq!(ans.status(), 200);
     assert_eq!(ans.body(), b"tail");
