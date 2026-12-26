@@ -366,7 +366,8 @@ fn an_error_leaves_the_buffer_alone() {
     let mut c = Connection::<Client, General>::new(limits);
     request(&mut c, REQUEST, &GET_REQUEST, Error::Closed);
     let _ = start_and_open_setup(&mut c, 2);
-    request(&mut c, REQUEST, &GET_REQUEST, Error::WouldBlock);
+    // Only the peer's SETTINGS can allow this one.
+    request(&mut c, REQUEST, &CONNECT_REQUEST, Error::WouldBlock);
     let mut c = started::<Client>(limits, &settings);
     request(&mut c, StreamId::new(1), &GET_REQUEST, NOT_THIS_ID);
     request(&mut c, REQUEST, &[(":method", "GET")], MALFORMED);

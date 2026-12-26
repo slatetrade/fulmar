@@ -196,13 +196,9 @@ The server is symmetric: `start()` to send setup, then `accept_with(response)`
 **only after the peer's `Frame::Request` has been yielded by `handle_stream`**.
 Registering the request stream id (`provide_stream`) is not enough — that happens
 when the QUIC stream opens, before any HEADERS — so `accept_with` returns
-`Error::WouldBlock` until the CONNECT request has actually been decoded. QUIC
-streams are also unordered, so the request can arrive before the client's
-control-stream SETTINGS; until those SETTINGS are decoded `accept_with` likewise
-returns `Error::WouldBlock` (the peer's `MAX_FIELD_SECTION_SIZE` is not yet known),
-so the driver pumps more inbound bytes and retries — the same peer-SETTINGS gate
-the client's `open_with` applies. The response is sent exactly once: a repeat
-`accept_with` after a successful one is a no-op `Ok(())`.
+`Error::WouldBlock` until the CONNECT request has actually been decoded. The
+response is sent exactly once: a repeat `accept_with` after a successful one is a
+no-op `Ok(())`.
 
 Both send paths are terminal once the connection is closing: after `close()` or a
 peer reset (`handle_stream_reset`), `open_with` / `accept_with` return
@@ -213,6 +209,24 @@ closing.
 On an open `CONNECT` tunnel (classic or Extended CONNECT), HTTP/3 trailers are
 forbidden (RFC 9114 §4.4): inbound `HEADERS` on an established tunnel fails
 with `H3_FRAME_UNEXPECTED` and `send_trailers` is refused.
+
+### Before the peer's SETTINGS
+
+QUIC streams are unordered, and the packet that brings the peer's SETTINGS can be
+late or lost. A head does not wait for them: until they are here every setting has
+the value that it begins with (RFC 9114 §7.2.4.2), so there is no limit for a field
+section, the QPACK encoder does not use its dynamic table, and no extension is on.
+A limit that comes later holds for the next head, and changes nothing for one that
+has gone.
+
+Three things wait, because the peer has to allow them, and are `Error::WouldBlock`
+until then: a request with `:protocol` (Extended CONNECT; also `open_with`), a
+`PUSH_PROMISE`, and HTTP Datagrams. `peer_settings()` is `None` as long as the
+SETTINGS are not here.
+
+A server's own SETTINGS offer Extended CONNECT. `set_extended_connect(false)` before
+`start()` takes the offer back, and then a request with `:protocol` is malformed
+(`H3_MESSAGE_ERROR`).
 
 ### Two ways out
 
@@ -277,7 +291,7 @@ phases `Created → Handshaking → Open`, plus the terminal `Closing` (graceful
 phase, so the driver-visible contract reduces to:
 
 - **Created**: only configuration calls (`enable_h3_datagram`,
-  `set_ignore_origin`) and `start()` are meaningful; the
+  `set_extended_connect`, `set_ignore_origin`) and `start()` are meaningful; the
   send paths return `Error::Closed` (setup must precede any request / response
   / DATA).
 - **Handshaking**: the SETTINGS exchange and the CONNECT request/response run here.

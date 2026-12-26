@@ -1025,6 +1025,8 @@ struct RequestFrames<'a, Ro: Role> {
   replay_prefix: Option<qpack::DynamicPrefix>,
   /// The largest field section that is taken.
   limits: SectionLimits,
+  /// Whether our SETTINGS offer Extended CONNECT, so that a request may have a `:protocol`.
+  extended_connect: bool,
   /// Disjoint borrow of the stream's `unseen` flag.
   unseen: &'a mut bool,
   /// Nothing more comes out of this call: a field section waits, or the head was too
@@ -1863,6 +1865,12 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
       // A request: validate under `Request` (pseudo-header presence/ordering, CONNECT
       // / Extended-CONNECT shape, field rules).
       let summary = self.validate_section(MessageKind::Request, src)?;
+      // A `:protocol` that we have not offered is an undefined pseudo-header, which makes the
+      // request malformed (RFC 8441 §3, RFC 9114 §4.3).
+      if summary.is_extended_connect && !self.extended_connect {
+        self.fail_or_reset(H3Error::MessageError);
+        return Err(H3Error::MessageError);
+      }
       if summary.is_connect {
         *self.is_connect = true;
       }
@@ -3588,7 +3596,7 @@ enum LastTransmit {
 /// |---|---|---|---|---|
 /// | [`start`](Self::start) | enqueue setup → `Handshaking` (ring full → `WouldBlock`) | no-op `Ok` | no-op `Ok` | `Err(Closed)` |
 /// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | `request_sent` ⇒ no-op `Ok`; a GOAWAY received or sent → `GoingAway`; no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
-/// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` / no peer SETTINGS → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
+/// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
 /// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
@@ -3997,7 +4005,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// The client polls this after [`handle_stream`](Self::handle_stream) to learn
   /// the peer's SETTINGS have arrived (there is no separate event): once it is
   /// `Some`, call [`open_with`](Connection::open_with) to send the CONNECT
-  /// request.
+  /// request. Only what the peer has to allow waits for them, Extended CONNECT, a promise and
+  /// datagrams; every other head goes out before, without a limit for its field section
+  /// (RFC 9114 §7.2.4.2).
   ///
   /// # Field-section size
   ///
@@ -4012,6 +4022,17 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// What we take ourselves is [`Limits::with_max_field_section`].
   pub const fn peer_settings(&self) -> Option<Settings> {
     self.settings_peer
+  }
+
+  /// What bounds a head that goes to the peer: its SETTINGS, and until they are here the
+  /// values with which every setting begins, no limit for a field section and no extension
+  /// (RFC 9114 §7.2.4.2). The packet that brings the SETTINGS can be late or lost, so a head
+  /// does not wait for them. What they say later does not concern a head that has gone.
+  const fn settings_for_sending(&self) -> Settings {
+    match self.settings_peer {
+      Some(settings) => settings,
+      None => Settings::wire_defaults(),
+    }
   }
 
   /// The identifier the peer's GOAWAY carried (RFC 9114 §5.2), or `None` before the
@@ -4264,6 +4285,27 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     self.settings_local = self
       .settings_local
       .with_h3_datagram(self.local_max_datagram_size > 0);
+    Ok(())
+  }
+
+  /// Whether the SETTINGS of this server offer Extended CONNECT (RFC 9220), which a client
+  /// needs before it sends a request with `:protocol`. They do unless told otherwise.
+  ///
+  /// To a server that does not offer it such a request is malformed: its stream is reset
+  /// with [`H3Error::MessageError`], and a [`Tunnel`] connection fails with it.
+  ///
+  /// Must be called before [`start`](Self::start), which sends the SETTINGS. After it, and
+  /// on a client, which has nothing to offer, this is
+  /// [`Error::Protocol`]`(`[`H3Error::SettingsError`]`)`; on a connection that is closing or
+  /// has failed it is [`Error::Closed`].
+  pub fn set_extended_connect(&mut self, offer: bool) -> Result<(), Error> {
+    if self.is_terminal() {
+      return Err(Error::Closed);
+    }
+    if Ro::IS_CLIENT || !self.phase.is_created() {
+      return Err(Error::Protocol(H3Error::SettingsError));
+    }
+    self.settings_local = self.settings_local.with_enable_connect_protocol(offer);
     Ok(())
   }
 
@@ -5933,6 +5975,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       replay_prefix,
     } = flags;
     let limits = self.section_limits;
+    let extended_connect = self.settings_local.enable_connect_protocol();
     // Destructure `self` into disjoint field borrows: the per-stream FSM + markers come
     // from the looked-up entry in `streams` (one field), the rest are distinct
     // connection-shared fields, so all the carrier's borrows are disjoint.
@@ -6007,6 +6050,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       qpack_decoded,
       replay_prefix,
       limits,
+      extended_connect,
       unseen,
       over: false,
       first_headers_seen,
@@ -6734,9 +6778,8 @@ impl<Ro: Role> Connection<Ro, General> {
   /// [`open_request_into`](Connection::open_request_into) for a dynamic table.
   ///
   /// Returns the errors of [`send_trailers`](Self::send_trailers). Here
-  /// [`Error::WouldBlock`] says that the peer's SETTINGS have not come, or that something of
-  /// this stream still waits for [`poll_transmit`](Self::poll_transmit). An error leaves
-  /// `out` as it was.
+  /// [`Error::WouldBlock`] says that something of this stream still waits for
+  /// [`poll_transmit`](Self::poll_transmit). An error leaves `out` as it was.
   pub fn send_trailers_into<H: Headers + ?Sized>(
     &mut self,
     id: StreamId,
@@ -6760,13 +6803,7 @@ impl<Ro: Role> Connection<Ro, General> {
       .send_body
       .check_trailers()
       .map_err(Error::Protocol)?;
-    // The peer's SETTINGS bound the trailers' field-section size, as for any HEADERS
-    // frame. When they have not arrived the size is unbounded locally; matching the
-    // request/response paths, block until they do.
-    let limit = self
-      .settings_peer
-      .ok_or(Error::WouldBlock)?
-      .max_field_section_size();
+    let limit = self.settings_for_sending().max_field_section_size();
     let trailers = OutboundValidator::new(headers);
     self.write_head(id, &trailers, limit, to, |trailers| {
       trailers.validate(MessageKind::Trailers)
@@ -8849,8 +8886,8 @@ impl Connection<Client, Tunnel> {
       // Definitive, so it is checked before the retriable SETTINGS gate below.
       Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       Phase::Handshaking | Phase::Open => {
-        // The peer's SETTINGS gate the request: the RFC 8441 opt-in and the peer's
-        // MAX_FIELD_SECTION_SIZE are both checked synchronously here at send time.
+        // Only the peer's SETTINGS can allow Extended CONNECT (RFC 8441 §3), so this
+        // request waits for them.
         let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
         if !settings.enable_connect_protocol() {
           return Err(Error::ExtendedConnectUnsupported);
@@ -8868,7 +8905,7 @@ impl Connection<Client, General> {
   /// [`poll_transmit`](Connection::poll_transmit).
   ///
   /// This is the GENERAL request entry point (any HTTP request), distinct from the
-  /// CONNECT-tunnel [`open_with`](Connection::open_with) in two ways:
+  /// CONNECT-tunnel [`open_with`](Connection::open_with) in three ways:
   ///
   /// - **Id-explicit, no round-trip.** It mirrors
   ///   [`provide_stream`](Connection::provide_stream) ("ids are the driver's"): the
@@ -8881,8 +8918,10 @@ impl Connection<Client, General> {
   ///   (`CONNECT` carrying `:protocol`) requires the peer to have advertised
   ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled and returns
   ///   [`Error::ExtendedConnectUnsupported`] pre-commit otherwise (RFC 8441 §3 /
-  ///   RFC 9220 §3). Both require a non-terminal post-setup phase and the peer's
-  ///   SETTINGS for the `MAX_FIELD_SECTION_SIZE` size check.
+  ///   RFC 9220 §3). Both require a non-terminal post-setup phase.
+  /// - **Only Extended CONNECT waits for the peer's SETTINGS,** which alone can allow it.
+  ///   Any other request goes out before them (see
+  ///   [`peer_settings`](Connection::peer_settings)).
   ///
   /// Transactional: it registers the stream entry AND enqueues its leading HEADERS
   /// together, or registers nothing. The transmit slot is preflighted before the entry
@@ -8904,15 +8943,13 @@ impl Connection<Client, General> {
   ///    shutdown with [`goaway`](Connection::goaway). Nothing is registered or
   ///    enqueued; open the request on a new connection. Requests opened before the
   ///    GOAWAY are in transit and continue.
-  /// 3. [`Error::WouldBlock`] — the peer's SETTINGS have not arrived yet: pump more
-  ///    inbound bytes and retry.
-  /// 4. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` is not a
+  /// 3. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` is not a
   ///    client-initiated bidirectional stream ID, the only kind that carries a request
   ///    (RFC 9114 §6.1), refused before the call changes any state. No open on such an
   ///    id can succeed, so this permanent refusal comes before the transient full-ring
   ///    [`Error::WouldBlock`] below, and the caller does not retry an id that will
   ///    always fail.
-  /// 5. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
+  /// 4. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
   ///    again, refused BEFORE any transmit (no HEADERS, no entry, no rollback):
   ///    - its abort is still pending: it was RESET and that abort has not been polled
   ///      yet. The request must be retried on a NEW id; OR
@@ -8920,10 +8957,10 @@ impl Connection<Client, General> {
   ///      leading HEADERS are already enqueued and its send half-FSM is past `Idle`, so
   ///      opening it again would write a SECOND leading field section onto the same
   ///      QUIC stream (an invalid `HEADERS HEADERS DATA` sequence, RFC 9114 §4.1).
-  /// 6. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
+  /// 5. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
   ///    [`poll_transmit`](Connection::poll_transmit) and retry. Nothing is registered,
   ///    so the retry is a clean re-open.
-  /// 7. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
+  /// 6. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
   ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), or the
   ///    encoded section does not fit a transmit slot, which applies even when the peer
   ///    advertised no limit. At the same point a malformed request section is refused
@@ -8931,6 +8968,9 @@ impl Connection<Client, General> {
   ///    `headers` supplier itself is returned unchanged. The HEADERS are encoded and
   ///    validated BEFORE the stream is registered, so any of these failures leaves no
   ///    entry.
+  /// 7. For an Extended CONNECT request, [`Error::WouldBlock`] until the peer's SETTINGS
+  ///    are here (pump more inbound bytes and retry), and
+  ///    [`Error::ExtendedConnectUnsupported`] if they do not allow it.
   ///
   /// The driver opens each request stream ONCE per QUIC stream (RFC 9114 §4.1: "A
   /// client MUST send only a single request on a given stream."). A retry after
@@ -8978,11 +9018,7 @@ impl Connection<Client, General> {
     to: HeadTo<'_>,
   ) -> Result<(), Error> {
     self.reconcile_qpack_decoder_error();
-    // Same phase + peer-SETTINGS preconditions as `open_with`, resolving both
-    // `MAX_FIELD_SECTION_SIZE` and peer `ENABLE_CONNECT_PROTOCOL` before any
-    // state is mutated. Extended CONNECT (`:protocol`) requests enforce peer
-    // `ENABLE_CONNECT_PROTOCOL` inside the transactional encode closure below.
-    let (limit, peer_enable_connect) = self.guard_open_request()?;
+    self.guard_open_request()?;
     // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
     // and every id in `streams` has that type. Refused before any state is touched, so
     // ahead of the reconciliation the checks below need. The refusal is permanent, so
@@ -9019,12 +9055,20 @@ impl Connection<Client, General> {
     // to send (the HEADERS never reached the wire), and no entry lingers without its
     // leading HEADERS. The single encode pass mirrors `open_with`.
     let request = OutboundValidator::new(headers);
+    let limit = self.settings_for_sending().max_field_section_size();
+    let offered = self
+      .settings_peer
+      .as_ref()
+      .map(Settings::enable_connect_protocol);
     self.write_head(id, &request, limit, to, |request| {
       request.validate(MessageKind::Request)?;
-      if request.is_extended_connect() && !peer_enable_connect {
-        return Err(Error::ExtendedConnectUnsupported);
+      match offered {
+        _ if !request.is_extended_connect() => Ok(()),
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::ExtendedConnectUnsupported),
+        // Only the peer's SETTINGS can allow it (RFC 8441 §3).
+        None => Err(Error::WouldBlock),
       }
-      Ok(())
     })?;
     let is_connect = request.is_connect();
     let is_head = request.is_head();
@@ -9047,27 +9091,16 @@ impl Connection<Client, General> {
     Ok(())
   }
 
-  /// The preconditions for [`open_request`](Self::open_request): resolves the
-  /// peer's `MAX_FIELD_SECTION_SIZE` and `ENABLE_CONNECT_PROTOCOL` flag once
-  /// peer `SETTINGS` arrive (Extended CONNECT opt-in is checked inside
-  /// `open_request` only when the request carries `:protocol`).
-  fn guard_open_request(&self) -> Result<(Option<u64>, bool), Error> {
+  /// Whether [`open_request`](Self::open_request) may open a stream now.
+  fn guard_open_request(&self) -> Result<(), Error> {
     match self.phase {
       // Terminal, or setup not yet run: the request must not be sent (mirrors
       // `guard_open`'s `Closing`/`Failed`/`Created` arms).
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
       // No new request after the peer's GOAWAY, at any id (RFC 9114 §5.2; see
-      // `guard_open`). Definitive, so ahead of the retriable SETTINGS gate.
+      // `guard_open`).
       Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
-      // The peer's SETTINGS gate the request for `MAX_FIELD_SECTION_SIZE` and
-      // (for Extended CONNECT requests) `ENABLE_CONNECT_PROTOCOL`.
-      Phase::Handshaking | Phase::Open => {
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok((
-          settings.max_field_section_size(),
-          settings.enable_connect_protocol(),
-        ))
-      }
+      Phase::Handshaking | Phase::Open => Ok(()),
     }
   }
 
@@ -9156,31 +9189,24 @@ impl Connection<Server, Tunnel> {
   /// field is rejected with the same `MessageError`, pre-commit, so a malformed acceptance
   /// neither reaches the wire nor establishes the tunnel.
   ///
-  /// The preconditions mirror the client's [`open_with`](Connection::open_with)
-  /// (QUIC streams are unordered, so the request stream — and this call — can
-  /// arrive before the peer's control-stream SETTINGS):
+  /// It does not wait for the peer's SETTINGS (QUIC streams are unordered, so the request
+  /// can arrive before them): see [`peer_settings`](Connection::peer_settings).
   ///
-  /// - [`Error::WouldBlock`] — the server is not ready to respond yet, for either
-  ///   of two reasons (pump more inbound bytes through
-  ///   [`handle_stream`](Connection::handle_stream) and retry):
-  ///   - the peer's CONNECT request HEADERS have not been decoded yet. The request
-  ///     stream id is registered (via [`provide_stream`](Connection::provide_stream))
-  ///     when the QUIC stream opens, *before* any HEADERS arrive, so registration
-  ///     alone is not enough: the server must first see the request as a
-  ///     [`Frame::Request`] from `handle_stream`.
-  ///   - the peer's SETTINGS have not arrived yet, so the peer's
-  ///     `MAX_FIELD_SECTION_SIZE` is not yet known and the response must not be
-  ///     sent. This matches `open_with`'s peer-SETTINGS gate; the server has no
-  ///     `enable_connect_protocol` opt-in to check (that is client-only).
+  /// - [`Error::WouldBlock`] — the peer's CONNECT request HEADERS have not been decoded
+  ///   yet (pump more inbound bytes through
+  ///   [`handle_stream`](Connection::handle_stream) and retry). The request
+  ///   stream id is registered (via [`provide_stream`](Connection::provide_stream))
+  ///   when the QUIC stream opens, *before* any HEADERS arrive, so registration
+  ///   alone is not enough: the server must first see the request as a
+  ///   [`Frame::Request`] from `handle_stream`. Or the transmit ring is momentarily full:
+  ///   drain it with [`poll_transmit`](Connection::poll_transmit).
   /// - [`Error::Closed`] after the tunnel has begun closing (a prior
   ///   [`close`](Connection::close) or a peer reset via
   ///   [`handle_stream_reset`](Connection::handle_stream_reset)).
   /// - [`Error::FieldSectionTooLarge`] if the response's decoded field-section
   ///   size exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114
   ///   §4.2.2 / §7.2.4.1), enforced in the single encode+measure pass exactly as
-  ///   `open_with` enforces it for the request. Our own client advertises no
-  ///   limit, so this never fires against our peers, but it is enforced against
-  ///   real ones.
+  ///   `open_with` enforces it for the request.
   /// - [`Error::Protocol`]`(`[`H3Error::MessageError`]`)` if the committed `:status`
   ///   is not a valid `2xx` (missing / malformed / interim / non-`2xx` final — see
   ///   above): a CONNECT acceptance must be a `2xx`. Nothing is committed.
@@ -9315,12 +9341,8 @@ impl Connection<Server, Tunnel> {
         if entry.send != SendState::Idle {
           return Err(Error::Protocol(H3Error::FrameUnexpected));
         }
-        // The peer's SETTINGS gate the response, exactly as in `open_with`: its
-        // MAX_FIELD_SECTION_SIZE is checked synchronously at send time. Until it
-        // arrives, an unlimited limit could send an over-limit response and commit
-        // the tunnel — so block and retry instead.
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok(SendGuard::Proceed((id, settings.max_field_section_size())))
+        let limit = self.settings_for_sending().max_field_section_size();
+        Ok(SendGuard::Proceed((id, limit)))
       }
     }
   }
@@ -9371,9 +9393,9 @@ impl Connection<Server, General> {
   ///
   /// Returns:
   /// - [`Error::WouldBlock`] — the request registered on `id` has not been observed yet,
-  ///   the peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown),
   ///   or the transmit ring is momentarily full (drain it with
-  ///   [`poll_transmit`](Connection::poll_transmit) and retry).
+  ///   [`poll_transmit`](Connection::poll_transmit) and retry). It does not wait for the
+  ///   peer's SETTINGS (see [`peer_settings`](Connection::peer_settings)).
   /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run; or
   ///   `id` can never take a response, because the peer reset the stream or `id` is
   ///   spent (reset, retired, rejected or never provided).
@@ -9506,7 +9528,7 @@ impl Connection<Server, General> {
   /// The preconditions for [`send_response`](Self::send_response). Returns the
   /// resolved `MAX_FIELD_SECTION_SIZE` limit, or the appropriate `Err`. Like
   /// [`guard_accept`](Self::guard_accept) it gates on a non-terminal post-setup
-  /// phase, the request being OBSERVED on `id`, and the peer's SETTINGS — but it is
+  /// phase and the request being OBSERVED on `id` — but it is
   /// per-`id` (not the single tunnel slot) and has no exactly-once short-circuit
   /// (interim 1xx then final responses are several `send_response` calls).
   ///
@@ -9562,9 +9584,7 @@ impl Connection<Server, General> {
         if entry.send != SendState::Idle {
           return Err(Error::Protocol(H3Error::FrameUnexpected));
         }
-        // The peer's SETTINGS gate the response for its `MAX_FIELD_SECTION_SIZE`.
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok(settings.max_field_section_size())
+        Ok(self.settings_for_sending().max_field_section_size())
       }
     }
   }
@@ -9611,6 +9631,7 @@ impl Connection<Server, General> {
     if !entry.observed {
       return Err(Error::WouldBlock);
     }
+    // A promise needs the peer's `MAX_PUSH_ID`, which comes behind its SETTINGS.
     let limit = self
       .settings_peer
       .ok_or(Error::WouldBlock)?

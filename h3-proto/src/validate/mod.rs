@@ -155,6 +155,9 @@ pub(crate) struct ValidatedSection {
   /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
   /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
   pub(crate) is_datagram_protocol: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended CONNECT,
+  /// RFC 8441 / RFC 9220).
+  pub(crate) is_extended_connect: bool,
   /// Whether `:method` was `CONNECT` and `:protocol` was an extension token
   /// unknown to the core (neither `"connect-udp"`, `"connect-ip"`, nor
   /// `"websocket"`).
@@ -339,6 +342,7 @@ fn validate_with(
   Ok(ValidatedSection {
     is_connect,
     is_head: scan.method == Some(MethodKind::Head),
+    is_extended_connect: is_connect && scan.protocol.is_some(),
     is_datagram_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Datagram)),
     is_unknown_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Unknown)),
     is_2xx: matches!(scan.status, Some(StatusClass::Final2xx(_))),

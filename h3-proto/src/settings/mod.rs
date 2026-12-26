@@ -37,7 +37,7 @@ impl Settings {
   /// All-zero RFC 9114 §7.2.4.1 wire defaults (used as the baseline when
   /// decoding a peer's `SETTINGS` frame where an omitted
   /// `SETTINGS_MAX_FIELD_SECTION_SIZE` means unlimited).
-  const fn wire_defaults() -> Self {
+  pub(crate) const fn wire_defaults() -> Self {
     Self {
       qpack_max_table_capacity: 0,
       qpack_blocked_streams: 0,
@@ -134,6 +134,14 @@ impl Settings {
       size
     };
     self.max_field_section_size = core::num::NonZeroU64::new(size.wrapping_add(1));
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) set to `enabled`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_enable_connect_protocol(mut self, enabled: bool) -> Self {
+    self.enable_connect_protocol = enabled;
     self
   }
 

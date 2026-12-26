@@ -6,6 +6,7 @@ use std::{
 use super::*;
 use crate::event::{StreamKind, StreamRole};
 
+mod before_settings;
 mod halves;
 mod heads;
 mod ways_out;
@@ -633,9 +634,7 @@ impl Harness<Tunnel> {
         self.client_opened = true;
       }
       // When the server has seen the request but not yet accepted, accept it.
-      // QUIC streams are unordered, so the request can arrive before the client's
-      // control-stream SETTINGS; `accept_with` then returns WouldBlock until those
-      // SETTINGS are decoded. Treat WouldBlock as "retry on the next pump"; any
+      // WouldBlock (a full ring) means "retry on the next pump"; any
       // other error fails the test.
       if self.server_saw_request && !self.server_established {
         match self.server.accept_with(&RESPONSE[..]) {
@@ -4121,41 +4120,32 @@ fn deliver_connect_request(s: &mut Connection<Server>, req_id: StreamId) {
 }
 
 #[test]
-fn accept_with_before_peer_settings_is_would_block() {
-  // Server parity with `open_with`: QUIC streams are unordered, so the request
-  // stream (and this call) can arrive before the client's control-stream SETTINGS.
-  // Until those SETTINGS are decoded the peer's MAX_FIELD_SECTION_SIZE is unknown,
-  // so `accept_with` must return WouldBlock — enqueuing NO response and NOT
-  // establishing — rather than send a possibly over-limit response and commit.
+fn accept_with_does_not_wait_for_the_peers_settings() {
+  // QUIC streams are unordered, so the request stream (and this call) can arrive before the
+  // client's control-stream SETTINGS. Until they are here there is no limit for a field
+  // section (RFC 9114 §7.2.4.2), so the tunnel is accepted.
   let mut s = server_request_registered_no_peer_settings();
-  assert!(
-    s.peer_settings().is_none(),
-    "the client's SETTINGS have not arrived yet"
-  );
-  assert_eq!(
-    s.accept_with(&RESPONSE[..]),
-    Err(Error::WouldBlock),
-    "accept_with before the peer's SETTINGS must be WouldBlock"
-  );
-  assert!(
-    s.poll_transmit().is_none(),
-    "no response transmit before the peer's SETTINGS are known"
-  );
-  assert!(!s.is_established(), "the tunnel must not be established");
-  // WouldBlock is retriable, not a teardown.
-  assert!(!s.is_terminal());
-  assert_eq!(s.poll_event(), None);
+  assert_eq!(s.accept_with(&RESPONSE[..]), Err(Error::WouldBlock));
+  deliver_connect_request(&mut s, StreamId::new(0));
+  assert_eq!(s.accept_with(&RESPONSE[..]), Ok(()));
+  assert!(s.peer_settings().is_none(), "and nobody is told otherwise");
+  assert!(s.is_established());
+  assert_eq!(s.poll_event(), Some(Event::Established));
+  let early = s.poll_transmit().expect("the response").bytes().to_vec();
+  // The same octets go out after the SETTINGS.
+  let mut s = server_ready_to_accept();
+  assert_eq!(s.accept_with(&RESPONSE[..]), Ok(()));
+  assert_eq!(s.poll_transmit().expect("the response").bytes(), early);
 }
 
 #[test]
 fn accept_with_after_peer_settings_succeeds() {
-  // Once the client's control-stream SETTINGS are decoded, the same `accept_with`
-  // that previously returned WouldBlock now succeeds: the response HEADERS are
-  // enqueued, the tunnel is established, and Event::Established is pushed.
+  // Once the client's request is decoded, the same `accept_with` that previously returned
+  // WouldBlock now succeeds: the response HEADERS are enqueued, the tunnel is established,
+  // and Event::Established is pushed.
   let mut s = server_request_registered_no_peer_settings();
   assert_eq!(s.accept_with(&RESPONSE[..]), Err(Error::WouldBlock));
-  // Deliver the client's control-stream SETTINGS (opt-in is client-irrelevant to
-  // the server, but a plain SETTINGS frame still satisfies the peer-SETTINGS gate).
+  // Deliver the client's control-stream SETTINGS.
   let mut sc = [0u8; 128];
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {

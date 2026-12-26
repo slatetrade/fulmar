@@ -1,5 +1,20 @@
 # UNRELEASED
 
+## `h3-proto` — a head before the peer's SETTINGS
+
+### Added
+
+- **`Connection::set_extended_connect`:** a server can take the offer of Extended CONNECT out of its SETTINGS. A request
+  with `:protocol` is malformed to it then.
+- **`Settings::with_enable_connect_protocol`.**
+
+### Changed
+
+- **A head does not wait for the peer's SETTINGS.** `open_request`, `send_response`, `send_trailers`, their `_into` calls
+  and `accept_with` go with the values that every setting begins with (RFC 9114 §7.2.4.2). They were `WouldBlock`, so a
+  server could not answer a client whose SETTINGS were lost, and a client could send nothing in 0-RTT. Extended CONNECT,
+  promises and datagrams still wait, for the peer has to allow them.
+
 ## `h3-proto` — heads of any size, and the octets with the driver
 
 ### Added

@@ -168,8 +168,8 @@ fuzz_target!(|data: &[u8]| {
   let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = server.start();
   let _ = client.start();
-  let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
-  let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
+  // The peer's SETTINGS come before this step, or never.
+  let settings_at = data.get(1).map_or(0, |octet| usize::from(octet & 0x7f));
   let head = client.open_request(StreamId::new(0), req_headers).is_ok();
   let mut request = Vec::new();
   while let Some(t) = client.poll_transmit() {
@@ -177,7 +177,11 @@ fuzz_target!(|data: &[u8]| {
       request.extend_from_slice(t.bytes());
     }
   }
-  for &step in data.iter().take(64) {
+  for (at, &step) in data.iter().take(64).enumerate() {
+    if at == settings_at {
+      let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
+      let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
+    }
     let id = StreamId::new(u64::from(step & 0x03) * 4);
     let code = 0x0100 + u64::from(step >> 4);
     halves(&mut server, step, id, code, &request, &mut scratch);
@@ -212,14 +216,12 @@ fuzz_target!(|data: &[u8]| {
 
   // ── 8) The way out that leaves the octets to the driver. ──────────────────────────
   // Whatever a server is allowed to send, one step for each octet, is a good message for
-  // its client.
+  // its client. The SETTINGS of both come at any step, or never.
   let id = StreamId::new(0);
   let mut client = Connection::<Client, General>::new(Limits::new());
   let mut server = Connection::<Server, General>::new(Limits::new());
   let _ = server.start();
   let _ = client.start();
-  let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
-  let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
   let method = if data.first().is_some_and(|octet| octet & 1 == 1) {
     "HEAD"
   } else {
@@ -246,7 +248,11 @@ fuzz_target!(|data: &[u8]| {
   let resp_headers = [(":status", "200"), ("x-fuzz", value.as_str())];
   let mut answer = Vec::new();
   let mut ended = false;
-  for &step in data.iter().take(64) {
+  for (at, &step) in data.iter().take(64).enumerate() {
+    if at == settings_at {
+      let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
+      let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
+    }
     let len = usize::from(step >> 3);
     let before = answer.len();
     let done = match step & 0x07 {
