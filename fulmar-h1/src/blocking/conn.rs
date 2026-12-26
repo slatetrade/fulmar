@@ -590,8 +590,7 @@ impl<H> Conn<H> {
               || *unflushed
               || (sending.is_some() && engine.may_send_body()));
           // The window may hold no more than a chunk's line end, and the next chunk may be here
-          // already. And if the caller has paused, the `write` clock may be over only because
-          // nobody has tried to write.
+          // already. The upload has its turn before that.
           if only_reads && wants_write && is_first_write {
             continue;
           }
@@ -715,6 +714,11 @@ impl<H> Conn<H> {
             break PumpExit::Err(
               Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
             );
+          }
+
+          // The `write` clock may be over only because nobody has tried to write for so long.
+          if only_reads && wants_write {
+            continue;
           }
         }
       }
