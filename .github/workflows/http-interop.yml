@@ -79,11 +79,11 @@ jobs:
           printf 'user root; pid /tmp/nginx.pid; events {} http { access_log %s/origin.log; root %s/www; ssl_certificate %s/cert.pem; ssl_certificate_key %s/key.pem; server { listen 8080; } server { listen 8443 ssl; } }' "$PWD" "$PWD" "$PWD" "$PWD" > nginx.conf
           sudo nginx -c "$PWD/nginx.conf"
           printf 'Port 8888\nListen 127.0.0.1\nAllow 127.0.0.1\nConnectPort 8443\nLogFile "/tmp/tinyproxy.log"\n' > tinyproxy.conf
-          tinyproxy -d -c tinyproxy.conf &
+          tinyproxy -d -c "$PWD/tinyproxy.conf" &
           tinyproxy_pid=$!
           printf 'user:%s\n' "$(openssl passwd -apr1 secret)" > passwords
           printf 'http_port 127.0.0.1:3129\nauth_param basic program /usr/lib/squid/basic_ncsa_auth %s/passwords\nacl known proxy_auth REQUIRED\nacl tls port 8443\nacl CONNECT method CONNECT\nhttp_access deny CONNECT !tls\nhttp_access allow known\nhttp_access deny all\ncache deny all\naccess_log none\ncache_log /dev/stdout\npid_filename none\ncoredump_dir /tmp\n' "$PWD" > squid.conf
-          squid -N -f squid.conf &
+          squid -N -f "$PWD/squid.conf" &
           squid_pid=$!
           trap 'kill "$tinyproxy_pid" "$squid_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
           cd ..
