@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// The name in the server's certificate.
 pub const NAME: &str = "localhost";
 
+pub type MakeClient = Box<dyn Fn() -> Arc<dyn crypto::ClientConfig>>;
+
 pub struct Setup {
   pub provider: Provider,
   /// The name that the client asks for.
@@ -123,8 +125,8 @@ impl Setup {
     self.client = Some(issue(&authority("unknown"), "client.example", 4_000));
   }
 
-  /// For any number of connects. They share their tickets.
-  pub fn client_config(&self, tls: Tls) -> Arc<dyn crypto::ClientConfig> {
+  /// Makes the configuration for each connect. They share their tickets.
+  pub fn client_config(&self, tls: Tls) -> MakeClient {
     match tls {
       Tls::Quinn => quinn::client(self),
       Tls::Fulmar => fulmar::client(self),
@@ -167,7 +169,7 @@ mod quinn {
     roots
   }
 
-  pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
+  pub(super) fn client(setup: &Setup) -> MakeClient {
     let provider = provider(setup.provider, CLIENT_GROUPS);
     let builder = ClientConfig::builder_with_provider(provider)
       .with_protocol_versions(&[&TLS13])
@@ -181,7 +183,8 @@ mod quinn {
     };
     config.alpn_protocols = vec![setup.protocols[0].to_vec()];
     config.enable_early_data = setup.early_data;
-    Arc::new(QuicClientConfig::try_from(config).unwrap())
+    let config = Arc::new(QuicClientConfig::try_from(config).unwrap());
+    Box::new(move || config.clone())
   }
 
   pub(super) fn server(setup: &Setup) -> [Arc<dyn crypto::ServerConfig>; 2] {
@@ -242,7 +245,7 @@ mod fulmar {
     Arc::new(Identity::from_cert_chain(vec![own.certificate.clone()]).unwrap())
   }
 
-  pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
+  pub(super) fn client(setup: &Setup) -> MakeClient {
     let builder = ClientConfig::builder(provider(setup.provider, CLIENT_GROUPS))
       .with_root_certificates(roots(&setup.trusted));
     let mut config = match &setup.client {
@@ -252,7 +255,8 @@ mod fulmar {
     .unwrap();
     config.alpn_protocols = vec![setup.protocols[0].into()];
     config.enable_early_data = setup.early_data;
-    harness::client(Arc::new(config)).unwrap()
+    let config = Arc::new(config);
+    Box::new(move || harness::client(config.clone()).unwrap())
   }
 
   pub(super) fn server(setup: &Setup) -> [Arc<dyn crypto::ServerConfig>; 2] {

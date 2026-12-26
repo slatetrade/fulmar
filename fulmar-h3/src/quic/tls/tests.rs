@@ -19,7 +19,7 @@ use proptest::{
   test_runner::{Config, TestRunner},
 };
 use quinn_proto::{
-  ConnectionError, Event,
+  ConnectionError, Event, TransportConfig,
   crypto::{ClientConfig as _, HeaderKey as _, PacketKey as _, ServerConfig as _},
 };
 
@@ -42,6 +42,7 @@ for_each_provider! {
   a_message_of_64_kib_and_one_byte
   contract_s1
   the_error_of_tls_is_kept
+  an_attempt_is_for_one_session
   a_client_that_is_refused
   contract_s2
   contract_s3
@@ -58,6 +59,7 @@ for_each_provider! {
   a_connection_survives_failed_seals
   short_packets_do_not_panic
   may_migrate_is_read
+  idle_timeout_is_read
   what_only_a_server_may_send
   limits_are_passed_through
   the_reset_key_of_an_endpoint
@@ -836,6 +838,27 @@ fn the_error_of_tls_is_kept(provider: &CryptoProvider) {
   assert_eq!(attempt.take_failure(), None);
 }
 
+/// The error of one connection must not be read as that of another.
+fn an_attempt_is_for_one_session(provider: &CryptoProvider) {
+  let configs = Configs::new(provider);
+  let (client, server) = tls(&configs);
+  let params = parameters(PARAMETERS);
+  let (one, two) = (client.attempt(), server.attempt());
+  // There is no session for such a name.
+  assert!(one.session(1, "no name", &params).is_err());
+  let mut client = Driver::new(one.session(1, NAME, &params).unwrap());
+  let mut server = Driver::new(two.session(1, &params));
+
+  let second = one.session(1, NAME, &params).err();
+  assert_eq!(second, Some(ConnectError::EndpointStopping));
+  let mut second = two.session(1, &params);
+  assert_ended(&mut second, TransportErrorCode::INTERNAL_ERROR);
+  // The first ones go on, and nothing was left in their name.
+  shake(&mut client, &mut server).unwrap();
+  assert_same_keys(&mut client, &mut server);
+  assert_eq!([one.take_failure(), two.take_failure()], [None, None]);
+}
+
 /// In TLS 1.3 a client is done before the server has looked at its certificate.
 fn a_client_that_is_refused(provider: &CryptoProvider) {
   let (mut client, mut server) = pair(&Configs::with_unknown_client(provider));
@@ -1586,6 +1609,57 @@ fn may_migrate_is_read(provider: &CryptoProvider) {
         "{octets:x?}"
       );
     }
+  }
+}
+
+fn idle_timeout_is_read(provider: &CryptoProvider) {
+  let configs = Configs::new(provider);
+  let limit = Duration::from_secs(10);
+  for expected in [Some(limit), None] {
+    let mut endpoints = Endpoints::connected(&configs, |config| {
+      let mut transport = TransportConfig::default();
+      transport.max_idle_timeout(expected.map(|limit| limit.try_into().unwrap()));
+      config.transport_config(Arc::new(transport));
+    });
+    let idle_timeout = |party: &mut endpoints::Party| {
+      let data = party.conn().crypto_session().handshake_data().unwrap();
+      data.downcast::<HandshakeData>().unwrap().idle_timeout()
+    };
+    assert_eq!(idle_timeout(&mut endpoints.client), expected);
+    // It is the peer's number: here that of a client of quinn-proto, by default.
+    let default = Some(Duration::from_secs(30));
+    assert_eq!(idle_timeout(&mut endpoints.server), default);
+  }
+
+  // 10,000 as RFC 9000 section 16 writes it. The others are one without a value, and one
+  // that nobody knows and whose value begins like it.
+  const LIMIT: &[u8] = &[0x01, 0x02, 0x67, 0x10];
+  const OTHERS: &[u8] = &[0x0c, 0x00, 0x40, 0xb6, 0x03, 0x01, 0x02, 0x03];
+  const NONE: &[u8] = &[];
+  for (front, behind) in [(NONE, NONE), (OTHERS, NONE), (NONE, OTHERS)] {
+    let octets = [front, LIMIT, behind].concat();
+    assert_eq!(idle_timeout(&octets), Some(limit), "{octets:x?}");
+    // quinn-proto reads it as well, or these octets mean nothing.
+    parameters(&octets);
+    // Cut at every place. What stands behind it does not matter.
+    for cut in 0..octets.len() {
+      let is_there = cut >= front.len() + LIMIT.len();
+      let expected = is_there.then_some(limit);
+      assert_eq!(idle_timeout(&octets[..cut]), expected, "{octets:x?} {cut}");
+    }
+  }
+
+  // A value of 0 is no limit (RFC 9000 section 18.2). Then a value without octets, and
+  // lengths beyond the end.
+  for octets in [
+    &[0x01, 0x01, 0x00][..],
+    &[0x01, 0x00],
+    &[0x01, 0x03, 0x67, 0x10],
+    &[
+      0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x67, 0x10,
+    ],
+  ] {
+    assert_eq!(idle_timeout(octets), None, "{octets:x?}");
   }
 }
 

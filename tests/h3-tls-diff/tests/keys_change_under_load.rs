@@ -139,7 +139,7 @@ fn keys_change_under_load(provider: Provider) {
 fn transfer(setup: &Setup, tls: [Tls; 2], changes: [bool; 2], seed: u64, pattern: &Pattern) {
   let seen = [Shared::default(), Shared::default()];
   let client = quinn_proto::ClientConfig::new(Arc::new(WatchedClient {
-    config: setup.client_config(tls[0]),
+    config: setup.client_config(tls[0])(),
     seen: seen[0].clone(),
   }));
   let [config, _] = setup.server_configs(tls[1]);

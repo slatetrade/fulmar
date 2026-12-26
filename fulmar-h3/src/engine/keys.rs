@@ -3,8 +3,8 @@
 //! resets.
 //!
 //! **Whoever knows the token of a connection ID can end its connection** (RFC 9000
-//! section 10.3). So neither key gives the other one away, nor the secret, and no ID is
-//! made a second time with the same secret (section 10.3.2).
+//! section 10.3). So neither key gives the other one away, nor the secret, and an ID comes
+//! again under the same secret by chance alone (section 10.3.2).
 //!
 //! The labels and the layout of an ID are a format. While one version of a program
 //! takes the place of another, both run with the same secret, and each has to read
@@ -61,9 +61,10 @@ impl fmt::Debug for Secret {
 /// With a random nonce for each ID nobody without the key can tell which IDs belong
 /// together (RFC 9000 section 5.1), nor on which shard a connection is.
 ///
-/// **The nonce has 8 octets so that no ID comes again,** because its reset token would
-/// come with it. Of a nonce of 4 a peer that asks for new IDs again and again could
-/// collect a good part, and end the connections of others.
+/// **The nonce has 8 octets so that an ID hardly ever comes again,** because its reset
+/// token would come with it. It is a matter of chance: one in about six billion IDs of a
+/// shard does. Of a nonce of 4 a peer that asks for new IDs again and again could collect
+/// a good part, and end the connections of others.
 pub(crate) struct CidKey(Zeroizing<[u8; 16]>);
 
 impl CidKey {
