@@ -290,13 +290,25 @@ jobs:
       - run: cargo hack test -p h3-proto --each-feature
       - run: cargo hack test -p fulmar-trace --each-feature
       - run: cargo hack test -p fulmar-h1 --each-feature
+      - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack build -p fulmar-h2 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
       # `tls` only turns on `tls-aws-lc-rs`, and `default` only `tokio`.
       - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps --exclude-features tls,default
       - run: cargo hack test -p fulmar-http --each-feature
+      - run: cargo hack build -p fulmar-http --each-feature --no-dev-deps
+      - run: cargo hack build -p fulmar-http --no-default-features --features blocking,tls-ring --no-dev-deps
+      - name: the blocking client brings no runtime
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features blocking,tls --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-net <<<"$names" || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          found="$(grep -Ex 'tokio|mio|smol|async-io|async-net|polling|compio' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the blocking client brings" $found; exit 1; }
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
       # at once) escape an each-feature pass. Two aliases are excluded, since a
@@ -328,8 +340,8 @@ jobs:
       # has both programs.
       - run: cargo test -p fulmar-tls --features tls-ring --test foreign_clients -- --ignored
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
-      # and its two providers through that crate alone, and the drivers stay on
-      # 0.23. A move of the pins moves the versions written here.
+      # and its two providers through that crate alone, and fulmar-compio alone
+      # stays on 0.23. A move of the pins moves the versions written here.
       - name: rustls 0.24 is reached through fulmar-tls alone
         run: |
           set -euo pipefail
@@ -343,15 +355,20 @@ jobs:
           check rustls@0.24.0-dev.4 'fulmar-tls rustls-aws-lc-rs rustls-ring'
           check rustls-ring@0.24.0-dev.3 'fulmar-tls'
           check rustls-aws-lc-rs@0.24.0-dev.4 'fulmar-tls'
-          # rustls is in the workspace in two versions: the drivers' and this.
+          # rustls is in the workspace in two versions: fulmar-compio's and this.
           versions="$(tree --workspace --prefix none --format '{p}' \
             | awk '$1 == "rustls" {print $2}' | sort -u | paste -sd' ' -)"
           [[ "$versions" =~ ^v0\.23\.[0-9]+\ v0\.24\.0-dev\.4$ ]] \
             || { echo "::error::the workspace holds rustls '$versions'"; exit 1; }
-          # fulmar-reactor resolves rustls 0.23, and nothing of the 0.24 line.
-          reactor="$(tree -p fulmar-reactor --prefix none --format '{p}' \
+          # fulmar-compio stays on rustls 0.23, and nothing of the 0.24 line is under it.
+          compio="$(tree -p fulmar-compio --prefix none --format '{p}' \
             | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
-          [[ "$reactor" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
+          [[ "$compio" =~ ^rustls\ v0\.23\.[0-9]+$ ]] \
+            || { echo "::error::fulmar-compio resolves '$compio'"; exit 1; }
+          # fulmar-reactor has left it. Its tests still bring a TLS stream of 0.23, so they are not looked at.
+          reactor="$(tree -p fulmar-reactor -e normal --prefix none --format '{p}' \
+            | awk '$1 ~ /^rustls(-ring|-aws-lc-rs)?$/ {print $1, $2}' | sort -u | paste -sd' ' -)"
+          [ "$reactor" = "rustls v0.24.0-dev.4 rustls-aws-lc-rs v0.24.0-dev.4 rustls-ring v0.24.0-dev.3" ] \
             || { echo "::error::fulmar-reactor resolves '$reactor'"; exit 1; }
       # What every driver shares has to run under any of them: on a runtime, on
       # io_uring, or behind an FFI. So no async crate is under fulmar-proto, not
@@ -365,6 +382,35 @@ jobs:
             || { echo "::error::the tree of fulmar-proto was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::fulmar-proto depends on" $found; exit 1; }
+      - name: the engine of fulmar-h1 stands on no async crate and on no TLS
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h1 -e normal --no-default-features --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx h1-proto <<<"$names" \
+            || { echo "::error::the tree of fulmar-h1 was not read"; exit 1; }
+          found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the engine of fulmar-h1 depends on" $found; exit 1; }
+      - name: fulmar-http with tokio alone does not depend on fulmar-reactor
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h1 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          if grep -qx fulmar-reactor <<<"$names"; then
+            echo "::error::fulmar-http with tokio alone depends on fulmar-reactor"
+            exit 1
+          fi
+      - name: fulmar-http without h2 brings neither fulmar-h2 nor h2-proto
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio,tls --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h1 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          found="$(grep -Ex 'fulmar-h2|h2-proto' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-http without h2 depends on" $found; exit 1; }
       - name: the engine of fulmar-h2 stands on no async crate and on no TLS
         run: |
           set -euo pipefail
@@ -428,8 +474,17 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h1 --all-features
         if: ${{ !cancelled() }}
+      - run: cargo test -p http-sim --all-features
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h2 --all-features
         if: ${{ !cancelled() }}
+      - run: cargo test -p grpc-probe
+        if: ${{ !cancelled() }}
+      - name: The simulated HTTP/2 network
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          H2_SIM_SEEDS: ${{ github.event_name == 'schedule' && '100000' || '5000' }}
+        run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
@@ -1228,6 +1283,7 @@ jobs:
             fulmar-tls/fuzz
             fulmar-net/fuzz
             fulmar-h1/fuzz
+            fulmar-h2/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1276,13 +1332,22 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
-      # A stream with TLS, from its transport to whoever has it. This crate has no
-      # `unsafe` either.
-      - name: Fuzz the target — fulmar-net (bounded smoke)
+      # A stream with TLS and the CONNECT proxy parser. This crate has no `unsafe`
+      # either.
+      - name: Fuzz all targets — fulmar-net (bounded smoke)
         working-directory: fulmar-net
-        run: cargo fuzz run net_records --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
       - name: Fuzz all targets — fulmar-h1 (bounded smoke)
         working-directory: fulmar-h1
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      - name: Fuzz all targets — fulmar-h2 (bounded smoke)
+        working-directory: fulmar-h2
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
@@ -1658,6 +1723,28 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+      - run: cargo test -p fulmar-net --lib --release loom
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+
+  # The three parties of one server connection, in every order in which their threads can run.
+  loom-h1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-h1 --features tokio --lib --release loom
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
 
   uri-corpus:
     runs-on: ubuntu-latest
