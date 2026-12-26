@@ -487,6 +487,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
             self.out.clear(&mut slot.queue);
             slot.trailers = None;
             slot.pending_priority = None;
+            slot.pending_reset = None;
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
             slot.send_state = SendState::Ended;
             slot.stop_clocks();
             if slot.flag(FLAG_COUNTS_WAITING) {
@@ -539,6 +541,10 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           H2Error::Http11Required => (ErrorKind::OtherVersion, End::Other),
           _ => (ErrorKind::Reset, End::Other),
         };
+        if let Some(slot) = self.streams.get_mut(key) {
+          slot.pending_reset = None;
+          slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+        }
         let mut count_end = false;
         if Ro::IS_CLIENT
           && !is_refused
@@ -576,6 +582,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         };
         if let Some(slot) = self.streams.get_mut(key) {
           slot.pending_reset = None;
+          slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
         }
         self.fail_stream_with_on(
           key,
@@ -641,6 +648,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         };
         if let Some(slot) = self.streams.get_mut(key) {
           slot.pending_reset = None;
+          slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
         }
         let mut count_end = false;
         if Ro::IS_CLIENT

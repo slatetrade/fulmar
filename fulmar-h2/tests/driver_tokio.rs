@@ -6779,7 +6779,6 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
       "expected 2s write timeout, elapsed = {elapsed:?}"
     );
     drop(tx);
-    drop(conn);
     drop(server);
   }
 
@@ -6861,7 +6860,80 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
       elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2_500),
       "expected preserved 2s write deadline across ServerEnd::Flush, elapsed = {elapsed:?}"
     );
-    drop(conn);
+    drop(server);
+  }
+
+  // Part C: delayed wakeup after `ServerEnd::Flush` deadline expiry must still fail with
+  // `Timeout(Phase::Write)` even if `poll_flush` would now succeed or make >= 1024 B progress.
+  for late_success in [true, false] {
+    let (c_end, s_end) = link(if late_success { 273 } else { 274 }, Plan::new());
+    let hold_flush = Arc::new(AtomicBool::new(false));
+    let end = BufferedHoldEnd {
+      inner: c_end,
+      pending_out: VecDeque::new(),
+      hold_flush: Arc::clone(&hold_flush),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut driver = std::pin::pin!(driver);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let mut req_fut = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/stall-late-wake")
+          .unwrap()
+          .with_body(body)
+      )
+    );
+    assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Bytes::from(b"head-part".to_vec())).await.unwrap();
+    let _ = driver.as_mut().poll(&mut cx);
+
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+      {
+        peer
+          .send_response(stream_id, 200, &[], Vec::new(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = driver.as_mut().poll(&mut cx);
+
+    let Poll::Ready(Ok(resp)) = req_fut.as_mut().poll(&mut cx) else {
+      panic!("early 200 response must arrive");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let _ = driver.as_mut().poll(&mut cx);
+
+    hold_flush.store(true, Ordering::SeqCst);
+    tx.send(Bytes::from(vec![b'w'; 2048])).await.unwrap();
+    tx.finish(None);
+    conn.shutdown();
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+    // Advance past the 2s write deadline before polling again; even if the transport unblocks on
+    // this late poll, `ServerEnd::Flush` must report `Timeout(Phase::Write)` before polling flush.
+    tokio::time::advance(Duration::from_millis(2_500)).await;
+    if late_success {
+      hold_flush.store(false, Ordering::SeqCst);
+    }
+    let Poll::Ready(Err(err)) = driver.as_mut().poll(&mut cx) else {
+      panic!("delayed ServerEnd::Flush wakeup past deadline must fail with Timeout(Write)");
+    };
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
     drop(server);
   }
 }

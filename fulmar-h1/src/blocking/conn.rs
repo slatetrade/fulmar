@@ -374,6 +374,7 @@ impl<H> Conn<H> {
           output.clear();
           *unflushed = false;
           *abandoned_send = true;
+          io.stop_writing();
         } else if sending.is_some() && failed.is_none() {
           if *final_head && !engine.may_send_body() {
             let expected_zero = matches!(
@@ -388,6 +389,7 @@ impl<H> Conn<H> {
               output.clear();
               *unflushed = false;
               *abandoned_send = true;
+              io.stop_writing();
             }
           } else {
             let coalesce = !cfg!(unix) && io.record_plaintext().is_none();
@@ -618,6 +620,7 @@ impl<H> Conn<H> {
             output.clear();
             *unflushed = false;
             *abandoned_send = true;
+            io.stop_writing();
           } else if !engine.may_send_body() && sending.is_some() {
             let expected_zero = matches!(
               sending,
@@ -631,6 +634,7 @@ impl<H> Conn<H> {
               output.clear();
               *unflushed = false;
               *abandoned_send = true;
+              io.stop_writing();
             }
           }
           break match head {
@@ -2148,6 +2152,201 @@ mod tests {
     }
     assert_eq!(body, b"ok");
     drop(conn);
+    srv.join().unwrap();
+  }
+
+  #[cfg(all(
+    feature = "tokio",
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+  ))]
+  #[test]
+  fn cancelled_tls_upload_does_not_flush_sealed_bytes_during_response_body_read() {
+    use fulmar_net::{
+      Acceptor, AcceptorOptions, TlsClient, TlsServer,
+      blocking::{DialOptions, Dialer},
+    };
+    use fulmar_proto::{Origin, Scheme, Version};
+    use fulmar_tls::testing::{DEFAULT_PROVIDER, peer};
+    use std::{future::poll_fn, io::IoSlice, sync::mpsc};
+
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let (head_seen_tx, head_seen_rx) = mpsc::channel();
+    let (send_413_head_tx, send_413_head_rx) = mpsc::channel();
+    let (head_413_seen_tx, head_413_seen_rx) = mpsc::channel();
+
+    let srv = std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+      rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addr_tx.send(listener.local_addr().unwrap()).unwrap();
+
+        let srv_cfg = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+        let tls_server = TlsServer::from_config(srv_cfg, &[Version::Http11]).unwrap();
+        let acceptor =
+          Acceptor::<agnostic_net::tokio::Net>::new(AcceptorOptions::new().with_tls(tls_server))
+            .unwrap();
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = acceptor.accept(tcp).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+          let n = poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap();
+          assert!(n > 0);
+          received.extend_from_slice(&buf[..n]);
+          if received.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+          }
+        }
+        let _ = head_seen_tx.send(());
+
+        // Wait until the client stalls with sealed TLS bytes pending in `io.waiting()`, then send
+        // ONLY the 413 response headers first.
+        send_413_head_rx.recv().unwrap();
+        let resp_head =
+          b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 16\r\n\r\n";
+        let mut written = 0usize;
+        while written < resp_head.len() {
+          let slices = [IoSlice::new(&resp_head[written..])];
+          let n = poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
+          assert!(n > 0);
+          written += n;
+        }
+        poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
+
+        // Wait until the client has processed the 413 head, then drain kernel buffers so socket
+        // write capacity returns BEFORE sending the 16-byte response body separately.
+        head_413_seen_rx.recv().unwrap();
+        while let Ok(Ok(n)) = tokio::time::timeout(
+          Duration::from_millis(50),
+          poll_fn(|cx| server.poll_read(cx, &mut buf)),
+        )
+        .await
+        {
+          if n == 0 {
+            break;
+          }
+        }
+
+        let resp_body = b"payload too big!";
+        let mut written = 0usize;
+        while written < resp_body.len() {
+          let slices = [IoSlice::new(&resp_body[written..])];
+          let n = poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
+          assert!(n > 0);
+          written += n;
+        }
+        poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
+      });
+    });
+
+    let addr = addr_rx.recv().unwrap();
+    let cli_cfg = peer::client_config(DEFAULT_PROVIDER).unwrap();
+    let tls_client = TlsClient::from_config(Arc::new(cli_cfg));
+    let dialer = Dialer::new(DialOptions::new().with_tls(tls_client)).unwrap();
+    let origin = Origin::new(Scheme::Https, "127.0.0.1", addr.port()).unwrap();
+    let stream = dialer.dial(&origin, &[Version::Http11], None).unwrap();
+
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::post(&format!("https://127.0.0.1:{}/tls-413", addr.port()))
+      .unwrap()
+      .map_body(|_| {
+        SendBody::Reader(
+          Box::new(io::repeat(b'z')),
+          BodyLength::Exact(16 * 1024 * 1024),
+        )
+      });
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("request must stage");
+    };
+
+    // Flush the request head so the server pauses before reading request body bytes.
+    {
+      let Conn { io, output, .. } = &mut *conn;
+      let io = io.as_mut().unwrap();
+      while !output.is_empty() {
+        output.write_blocking(io, None).unwrap();
+      }
+      io.flush(None).unwrap();
+    }
+    head_seen_rx.recv().unwrap();
+    conn.head_sent = true;
+
+    // Fill TLS backpressure so `io.waiting() > 0` with sealed upload records.
+    let payload = Bytes::from(vec![b't'; 4096]);
+    let mut stalled_tls = false;
+    for _ in 0..4096 {
+      assert!(
+        conn
+          .output
+          .frame_and_push(payload.clone(), false, |buf| {
+            conn.engine.frame_data(4096, buf)
+          })
+          .is_ok()
+      );
+      let now = Instant::now();
+      let Conn { io, output, .. } = &mut *conn;
+      let io = io.as_mut().unwrap();
+      let _ = output.write_blocking(io, Some(now)).unwrap();
+      if output.is_empty() && io.waiting() > 0 {
+        let flushed = io.flush(Some(now)).unwrap();
+        if flushed.is_none() && io.waiting() > 0 {
+          stalled_tls = true;
+          break;
+        }
+      }
+    }
+    assert!(stalled_tls, "expected stalled TLS upload with waiting > 0");
+    conn.unflushed = true;
+    conn.write_stalled = true;
+
+    send_413_head_tx.send(()).unwrap();
+
+    // Receive the 413 head; this cancels the upload and suppresses further TLS writes.
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected early 413 response head");
+    };
+    assert_eq!(head.status().as_u16(), 413);
+    let wire_at_413 = conn.io.as_ref().unwrap().progress().wire();
+    let waiting_at_413 = conn.io.as_ref().unwrap().waiting();
+    assert!(waiting_at_413 > 0, "sealed TLS bytes must still wait");
+
+    // Let the server drain its socket buffer and then send the 16-byte response body separately.
+    head_413_seen_tx.send(()).unwrap();
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 32];
+    while body.len() < 16 {
+      match conn.pump(Goal::Direct(&mut chunk)) {
+        PumpExit::Direct(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
+        PumpExit::Err(err) => panic!("expected 413 response body, got error: {err}"),
+        _ => panic!("expected 413 response body"),
+      }
+    }
+    assert_eq!(body, b"payload too big!");
+    assert_eq!(
+      conn.io.as_ref().unwrap().progress().wire(),
+      wire_at_413,
+      "response body reads after cancelled upload must not transmit pending TLS records"
+    );
+    assert_eq!(
+      conn.io.as_ref().unwrap().waiting(),
+      waiting_at_413,
+      "sealed upload records must remain unsent until abort on drop"
+    );
+
+    conn.complete_exchange();
+    assert!(
+      parked.lock().unwrap().is_none(),
+      "connection with cancelled TLS upload must not be reused"
+    );
     srv.join().unwrap();
   }
 }

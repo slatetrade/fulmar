@@ -1222,6 +1222,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.flush_deadline = None;
       return;
     };
+    if self.flush_deadline.is_some_and(|d| d <= now) {
+      return;
+    }
     let wire = self.engine.wire;
     if self.flush_deadline.is_none()
       || wire.saturating_sub(self.flush_wire_base) >= WIRE_PROGRESS_THRESHOLD
@@ -1423,6 +1426,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           deadline,
           linger_deadline,
         } => {
+          let has_stream = self.has_open_or_queued_stream() || self.write_lost_stream;
+          if deadline.is_some_and(|d| d <= now) {
+            self.flush_deadline = None;
+            if has_stream {
+              self.record_error(Error::new(
+                ErrorKind::Timeout(Phase::Write),
+                RetryClass::Unknown,
+              ));
+            }
+            return Poll::Ready(self.abort_stream_and_finish());
+          }
           let poll = match self.io.as_mut() {
             Some(io) => io.poll_flush(cx),
             None => return Poll::Ready(self.finish()),

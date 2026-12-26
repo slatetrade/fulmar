@@ -3305,3 +3305,66 @@ fn released_tunnel_batched_end_stream_and_reset_or_stream_error_retry_turns() {
     engine.release(t1, k_r2);
   }
 }
+
+#[test]
+fn expect_continue_final_response_with_batched_refused_stream_grants_zero_retries() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(2);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(2));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k_a = engine
+    .request(
+      t0,
+      post_head("https://a.example/expect"),
+      BodyLength::Exact(16),
+      false,
+      RequestSettings::default().with_expects_continue(true),
+    )
+    .expect("k_a");
+  let k_b = engine
+    .request(
+      t0,
+      get_head("https://a.example/b"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k_b");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let sid_a = engine.streams.id(k_a).expect("sid_a");
+
+  let k_retry = engine
+    .request(
+      t0,
+      get_head("https://a.example/retry"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .expect("k_retry");
+  assert_eq!(engine.waiting_refusals, 1);
+  assert!(engine.streams.id(k_retry).is_none());
+
+  // Peer sends a final END_STREAM response followed by RST_STREAM(REFUSED_STREAM) in the same
+  // batch while stream B stays open.
+  peer.send_response(sid_a, "413", &[], b"", None);
+  peer.reset(sid_a, H2Error::RefusedStream);
+  let wire = peer.take_tx();
+
+  let t1 = t0 + Duration::from_secs(1);
+  engine.receive(t1, &wire, |_| {}).expect("recv batch");
+  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+
+  assert!(
+    engine.streams.id(k_retry).is_none(),
+    "batched final response + REFUSED_STREAM must not grant a retry turn via superseded CANCEL"
+  );
+  assert_eq!(engine.waiting_refusals, 1);
+
+  engine.release(t1, k_a);
+  engine.release(t1, k_b);
+  engine.release(t1, k_retry);
+}
