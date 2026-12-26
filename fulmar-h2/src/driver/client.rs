@@ -445,6 +445,8 @@ impl<S: Sharing> DriverRole<S> for Client {
       Command::Shutdown => {
         fulmar_trace::debug!("client requested graceful http2 shutdown");
         engine.shutdown(now);
+        let info = &hub.info;
+        engine.flush_pending_failures(|item| ports.on_item(item, info));
         true
       }
       Command::HandlesGone => {
@@ -452,6 +454,8 @@ impl<S: Sharing> DriverRole<S> for Client {
         if ports.is_empty() && matches!(engine.stage(), Stage::Handshake | Stage::Open) {
           fulmar_trace::debug!("all client handles dropped while idle; shutting down");
           engine.shutdown(now);
+          let info = &hub.info;
+          engine.flush_pending_failures(|item| ports.on_item(item, info));
         }
         true
       }
@@ -598,22 +602,6 @@ impl<S: Sharing> DriverRole<S> for Client {
         | Command::Released(_, _)
         | Command::Shutdown
         | Command::HandlesGone => {}
-      }
-    }
-    *commands = kept;
-  }
-
-  fn finish_door_collects(
-    ports: &mut Self::Ports,
-    commands: &mut VecDeque<Self::Command>,
-    conn_error: Option<&Error>,
-    wake: &mut Vec<Waker>,
-  ) {
-    let mut kept = VecDeque::new();
-    while let Some(cmd) = commands.pop_front() {
-      match cmd {
-        Command::Collect(collect) => ports.finish_collect(*collect, conn_error, false, wake),
-        other => kept.push_back(other),
       }
     }
     *commands = kept;

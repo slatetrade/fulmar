@@ -1106,9 +1106,11 @@ fn verify_server_allocations(t0: Instant) {
   drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
 
   // Measure Case A: 100 sequential GETs with lent `head()` -> 0 global blocks each.
+  let mut srv_wire = Vec::with_capacity(256);
   for i in 0..100u32 {
     let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
     let lent_w = g_cli.take_tx();
+    srv_wire.clear();
     let (allocs_lent, ()) = common::allocations(|| {
       let mut k = None;
       g_srv
@@ -1130,8 +1132,25 @@ fn verify_server_allocations(t0: Instant) {
         )
         .expect("lent resp");
       g_srv.release(t0, k);
-      drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+      loop {
+        g_srv.fill(t0);
+        if g_srv.outbound().is_empty() {
+          break;
+        }
+        let mut slices = [IoSlice::new(&[]); 64];
+        let n = g_srv.outbound().slices(&mut slices);
+        let mut chunk_len = 0usize;
+        for s in &slices[..n] {
+          srv_wire.extend_from_slice(s);
+          chunk_len += s.len();
+        }
+        g_srv.taken(chunk_len).expect("taken");
+        g_exp += chunk_len as u64;
+        g_srv.written(t0, g_exp, g_exp);
+      }
     });
+    g_cli.feed(&srv_wire).expect("cli feed");
+    let _ = g_cli.take_tx();
     assert_eq!(
       allocs_lent, 0,
       "Engine<Server>::new sequential GET #{i} with lent head() must allocate 0 global blocks"
@@ -1161,12 +1180,13 @@ fn verify_server_allocations(t0: Instant) {
     )
     .expect("empty resp");
   g_srv.release(t0, ek);
-  drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+  drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
 
   // Measure Case B: 100 sequential GETs with owned `take_head()` -> 3 global blocks each.
   for i in 0..100u32 {
     let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
     let take_w = g_cli.take_tx();
+    srv_wire.clear();
     let (allocs_taken, taken_req) = common::allocations(|| {
       let mut k = None;
       let mut head = None;
@@ -1189,9 +1209,26 @@ fn verify_server_allocations(t0: Instant) {
         )
         .expect("take resp");
       g_srv.release(t0, k);
-      drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+      loop {
+        g_srv.fill(t0);
+        if g_srv.outbound().is_empty() {
+          break;
+        }
+        let mut slices = [IoSlice::new(&[]); 64];
+        let n = g_srv.outbound().slices(&mut slices);
+        let mut chunk_len = 0usize;
+        for s in &slices[..n] {
+          srv_wire.extend_from_slice(s);
+          chunk_len += s.len();
+        }
+        g_srv.taken(chunk_len).expect("taken");
+        g_exp += chunk_len as u64;
+        g_srv.written(t0, g_exp, g_exp);
+      }
       head
     });
+    g_cli.feed(&srv_wire).expect("cli feed");
+    let _ = g_cli.take_tx();
     assert!(taken_req.is_some());
     assert_eq!(
       allocs_taken, 3,

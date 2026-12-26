@@ -2393,22 +2393,6 @@ impl<S: Sharing> DriverRole<S> for Server {
   ) {
   }
 
-  fn finish_door_collects(
-    ports: &mut Self::Ports,
-    commands: &mut VecDeque<Self::Command>,
-    conn_error: Option<&Error>,
-    wake: &mut Vec<Waker>,
-  ) {
-    let mut kept = VecDeque::new();
-    while let Some(cmd) = commands.pop_front() {
-      match cmd {
-        ServerCommand::Collect(collect) => ports.finish_collect(*collect, conn_error, false, wake),
-        other => kept.push_back(other),
-      }
-    }
-    *commands = kept;
-  }
-
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
@@ -2615,7 +2599,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
     if !std::ptr::eq(&*responder.hub, &**self.owner.hub()) {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
-    if self.ended || self.owner.is_finished() {
+    if self.ended || self.owner.is_finished() || self.owner.in_orderly_end() {
       responder.answered = true;
       if let Some(reply) = responder.watch.take() {
         let _ = reply.give_up();

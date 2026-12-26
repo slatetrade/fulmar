@@ -2377,8 +2377,19 @@ fn refusal_gate_lifts_at_zero_open_streams_even_with_ordinary_queued() {
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
 
-  // Block opening while queueing both an ordinary request and a refusal retry at 0 open streams.
-  engine.busy = Some((2, h2_proto::Error::WouldBlock));
+  // Open one active stream so both an ordinary request and a refusal retry wait in the queue.
+  let k_open = engine
+    .request(
+      t0,
+      get_head("https://a.example/open"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k_open");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let open_sid = engine.streams.id(k_open).expect("open sid");
+
   let k_norm = engine
     .request(
       t0,
@@ -2397,13 +2408,15 @@ fn refusal_gate_lifts_at_zero_open_streams_even_with_ordinary_queued() {
       RequestSettings::default().with_after_refusal(true),
     )
     .expect("k_ref");
-  engine.busy = None;
   assert_eq!(engine.queued(), 2);
   assert_eq!(engine.waiting_refusals, 1);
 
-  // Next settle sees 0 open streams and must lift the refusal gate immediately, opening k_ref
-  // ahead of k_norm rather than opening k_norm and keeping k_ref gated.
-  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  // Peer refuses the only open stream (not a non-refused completion, so active streams hit 0 with
+  // 0 already-released refusals). `settle` inside `receive` must lift the refusal gate at 0 open
+  // streams and open `k_ref` ahead of `k_norm`.
+  peer.reset(open_sid, H2Error::RefusedStream);
+  let wire = peer.take_tx();
+  engine.receive(t0, &wire, |_| {}).expect("recv reset");
   assert_eq!(engine.waiting_refusals, 0);
   assert!(
     engine.streams.id(k_ref).is_some(),
@@ -2411,6 +2424,7 @@ fn refusal_gate_lifts_at_zero_open_streams_even_with_ordinary_queued() {
   );
   assert!(engine.streams.id(k_norm).is_none());
 
+  engine.release(t0, k_open);
   engine.release(t0, k_ref);
   engine.release(t0, k_norm);
 }
@@ -2539,7 +2553,7 @@ fn send_enqueue_failure_defers_failed_with_class_and_request() {
     .expect("deadline k1");
   assert_eq!(
     got_k1,
-    Some((ErrorKind::Internal, RetryClass::Unknown, false))
+    Some((ErrorKind::Internal, RetryClass::Unknown, true))
   );
 
   engine.release(t0, k1);

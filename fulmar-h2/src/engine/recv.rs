@@ -839,6 +839,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
   }
 
+  /// Delivers any already-queued deferred failures (for example from `shutdown()` or `send()`)
+  /// without evaluating timeout clocks.
+  #[cfg(feature = "net")]
+  pub(crate) fn flush_pending_failures<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) {
+    self.drain_pending_failures(&mut on);
+  }
+
   /// Fails every currently queued request immediately via `on` (all are `Unprocessed`).
   pub(crate) fn fail_queued_with_on<F: FnMut(Inbound<'_, A>)>(
     &mut self,

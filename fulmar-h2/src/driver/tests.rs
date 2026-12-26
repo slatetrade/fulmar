@@ -3260,7 +3260,7 @@ async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
   use std::{
     io,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
   };
 
@@ -3330,4 +3330,98 @@ async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
     .await
     .expect_err("bad preface must yield Protocol fault once write clock expires");
   assert_eq!(err.kind(), ErrorKind::Protocol);
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn server_unlimited_linger_resolves_watch_and_late_collect() {
+  use crate::{Options, ServerConnection};
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, Response, StatusCode, Timeouts};
+  use h2_proto::H2Error;
+  use http_sim::{
+    Plan,
+    h2::{H2Client, ScriptControl},
+    link,
+  };
+  use std::{
+    future::Future as _,
+    task::{Context, Poll, Waker},
+  };
+
+  let (c_end, s_end) = link(257, Plan::new());
+  let mut client = H2Client::new(c_end);
+  let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+  // Unlimited linger (`None`) while peer keeps its sending half open after server enters
+  // `ServerEnd::Discard`.
+  let opts = Options::server().with_timeouts(Timeouts::server().with_linger(None));
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let step_client = |client: &mut H2Client, cx: &mut Context<'_>| {
+    let mut f = std::pin::pin!(client.run_script(|_, _| ScriptControl::Continue));
+    let _ = f.as_mut().poll(cx);
+  };
+
+  // Handshake and open two streaming POSTs (`end_stream = false`) so `Received` stays a cell.
+  let sid1 = client
+    .send_request_head("POST", "http", "sim.test", "/linger-watch-1", &[], false)
+    .unwrap();
+  let sid2 = client
+    .send_request_head("POST", "http", "sim.test", "/linger-watch-2", &[], false)
+    .unwrap();
+  step_client(&mut client, &mut cx);
+  let Poll::Ready(Ok(Some(exchange1))) = server.poll_next_request(&mut cx) else {
+    panic!("server must yield first POST exchange");
+  };
+  let Poll::Ready(Ok(Some(exchange2))) = server.poll_next_request(&mut cx) else {
+    panic!("server must yield second POST exchange");
+  };
+  let (_req1, mut responder1) = exchange1.into_parts();
+  let (req2, mut responder2) = exchange2.into_parts();
+
+  // Initiate server graceful shutdown and reset both streams from the client while keeping the
+  // client transport open without sending FIN.
+  server.shutdown();
+  let _ = client.reset_stream(sid1, H2Error::Cancel);
+  let _ = client.reset_stream(sid2, H2Error::Cancel);
+  step_client(&mut client, &mut cx);
+
+  // Enqueue `peer_closed()` on responder 1 BEFORE the server enters `ServerEnd::Shutdown`, then
+  // advance graceful shutdown (GOAWAY + PING / PING ACK) into unlimited `linger`.
+  let mut watch_before = std::pin::pin!(responder1.peer_closed());
+  assert!(watch_before.as_mut().poll(&mut cx).is_pending());
+
+  let _ = server.poll_next_request(&mut cx);
+  step_client(&mut client, &mut cx);
+  assert!(
+    server.poll_next_request(&mut cx).is_pending(),
+    "server with linger=None must remain pending while peer keeps socket open"
+  );
+
+  // Pre-shutdown `peer_closed()` MUST already be resolved instead of hanging on linger=None.
+  assert!(
+    watch_before.as_mut().poll(&mut cx).is_ready(),
+    "queued Watch command must resolve at the door before unlimited linger"
+  );
+
+  // Late `peer_closed()`, `collect()`, and `respond()` submitted while lingering MUST all
+  // resolve immediately once the server inbox is closed.
+  let mut watch_after = std::pin::pin!(responder2.peer_closed());
+  assert!(
+    watch_after.as_mut().poll(&mut cx).is_ready(),
+    "late peer_closed() during unlimited linger must resolve immediately once inbox is closed"
+  );
+  let mut late_collect = std::pin::pin!(req2.into_body().collect(64 * 1024));
+  assert!(
+    late_collect.as_mut().poll(&mut cx).is_ready(),
+    "late collect() during unlimited linger must resolve immediately once inbox is closed"
+  );
+  let mut late_resp = std::pin::pin!(responder2.respond(Response::new(StatusCode::OK)));
+  assert!(
+    matches!(late_resp.as_mut().poll(&mut cx), Poll::Ready(Err(_))),
+    "late respond() during unlimited linger must return Err immediately"
+  );
+  drop(client);
 }

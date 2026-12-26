@@ -456,8 +456,10 @@ impl<H> Conn<H> {
                       }
                     }
                   }
-                } else if !*head_sent {
-                  // Send the request head before pulling the first piece from a slow reader.
+                } else if !*head_sent || instant_write || (*write_stalled && !output.is_empty()) {
+                  // Send the request head before pulling the first piece from a slow reader, and
+                  // while a write is stalled with buffered bytes do not block on the reader before
+                  // probing the socket and letting buffered response bytes reach the caller.
                 } else if engine.may_send_body() && output.len() < *send_high_water {
                   // Pull one piece per round so slow readers stream steadily instead of stalling
                   // until the staging queue reaches `send_high_water`.
@@ -1455,7 +1457,7 @@ mod tests {
   fn stalled_duplex_reads_do_not_wait_every_second_call() {
     use std::io::Write as _;
 
-    const BODY_LEN: usize = 16 * 1024;
+    const BODY_LEN: usize = 64 * 1024;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -1479,17 +1481,18 @@ mod tests {
 
     let tcp = TcpStream::connect(addr).unwrap();
     let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let limits = fulmar_proto::Limits::client().with_send_high_water(16 * 1024 * 1024);
+    let options = ClientOptions::new().with_limits(limits);
     let home = RecordingHome {
       parked: Arc::new(Mutex::new(None)),
     };
 
-    // Large upload body so the client fills the loopback send buffer and stalls.
-    let upload = vec![b'u'; 8 * 1024 * 1024];
+    // Large upload body with high water above loopback buffer so the first pump stalls writes.
+    let upload = vec![b'u'; 12 * 1024 * 1024];
     let req = Request::post(&format!("http://{addr}/duplex"))
       .unwrap()
       .map_body(|_| SendBody::Known(Body::from(upload)));
-    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
-    else {
+    let Ok(mut conn) = Box::new(Conn::new(stream, &options)).begin(home, req, None) else {
       panic!("request must stage");
     };
 
@@ -1502,7 +1505,7 @@ mod tests {
     // 1 KiB chunks. Without instant write probes, every second read would stall for 50 ms (>= 300 ms).
     let mut chunk = [0u8; 1024];
     let mut total_read = 0usize;
-    while !conn.write_stalled && total_read < 4096 {
+    while !conn.write_stalled && total_read < BODY_LEN - 12 * 1024 {
       match conn.pump(Goal::Direct(&mut chunk)) {
         PumpExit::Direct(n) if n > 0 => total_read += n,
         other => panic!(
@@ -1706,6 +1709,120 @@ mod tests {
     assert_eq!(&body[..n], b"done");
     assert!(matches!(conn.pump(Goal::Direct(&mut body)), PumpExit::End));
 
+    let _ = done_tx.send(());
+    drop(conn);
+    srv.join().unwrap();
+  }
+
+  /// During a stalled duplex write with a `SendBody::Reader` whose staged output is still below
+  /// `send_high_water`, the zero-wait write probe must not block in `read_reader_chunk` before
+  /// delivering buffered response bytes to the caller.
+  #[test]
+  fn stalled_duplex_probe_delivers_buffered_response_before_blocking_reader() {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (resp_sent_tx, resp_sent_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut head = Vec::new();
+      let mut byte = [0u8; 1];
+      while !head.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).unwrap();
+        assert!(n > 0);
+        head.push(byte[0]);
+      }
+      // Send a keep-alive response head + body immediately without draining the upload.
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        .unwrap();
+      sock.flush().unwrap();
+      let _ = resp_sent_tx.send(());
+      let _ = done_rx.recv();
+    });
+
+    struct GatedReader {
+      gate: std::sync::mpsc::Receiver<()>,
+      pulls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl io::Read for GatedReader {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.pulls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+          let take = buf.len().min(64);
+          buf[..take].fill(b'a');
+          return Ok(take);
+        }
+        // Second pull blocks until the caller has received the buffered response byte!
+        self
+          .gate
+          .recv_timeout(Duration::from_secs(2))
+          .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "deadlocked waiting for response")
+          })?;
+        Ok(0)
+      }
+    }
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = GatedReader {
+      gate: gate_rx,
+      pulls: Arc::clone(&pulls),
+    };
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+    let req = Request::post(&format!("http://{addr}/gated-duplex"))
+      .unwrap()
+      .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Unknown));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("request must stage");
+    };
+
+    // Flush the head so the server replies `200 OK` + `hello`, then receive the head and stage a
+    // short 64-byte chunk (`output.len() < send_high_water`) with `write_stalled = true`.
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected 200 response head");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+    let _ = resp_sent_rx.recv();
+
+    // Pull the first 64-byte chunk into `output` without writing it, and mark `write_stalled` to
+    // reproduce a stalled socket with `output.len() < send_high_water` and buffered response bytes.
+    let mut short_chunk = [0u8; 64];
+    short_chunk.fill(b'a');
+    let chunk_bytes = Bytes::copy_from_slice(&short_chunk);
+    conn
+      .output
+      .frame_and_push(chunk_bytes, false, |buf| conn.engine.frame_data(64, buf))
+      .unwrap();
+    pulls.store(1, Ordering::SeqCst);
+    conn.head_sent = true;
+    conn.write_stalled = true;
+
+    // Next pump MUST deliver the buffered response bytes without calling `GatedReader::read` (which
+    // would block for 2 s waiting on `gate_tx`).
+    let mut out = [0u8; 5];
+    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut out)) else {
+      panic!("expected buffered response bytes without blocking on upload reader");
+    };
+    assert_eq!(&out[..n], b"hello");
+    assert_eq!(
+      pulls.load(Ordering::SeqCst),
+      1,
+      "stalled-write probe must not pull the blocking upload reader before delivering buffered input"
+    );
+
+    let _ = gate_tx.send(());
     let _ = done_tx.send(());
     drop(conn);
     srv.join().unwrap();

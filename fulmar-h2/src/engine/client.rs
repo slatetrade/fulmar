@@ -467,8 +467,18 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       return false;
     }
 
-    // When no stream is open, every request waiting behind a refusal may open immediately.
-    if self.core.active_local_streams() == 0 && self.waiting_refusals > 0 {
+    // When no stream is open and no refusal retry is already released, lift the gate on waiting
+    // refusals so they open ahead of ordinary queued requests instead of waiting behind them.
+    // Leaving the gate in place while already-released retries exist keeps a batch of clean
+    // completions from releasing more retries than ended.
+    if self.core.active_local_streams() == 0
+      && self.waiting_refusals > 0
+      && !self
+        .queue
+        .items()
+        .iter()
+        .any(|entry| entry.refusal == RefusalState::ReleasedRefusal)
+    {
       for entry in self.queue.items_mut() {
         if entry.refusal == RefusalState::WaitingRefusal {
           entry.refusal = RefusalState::ReleasedRefusal;

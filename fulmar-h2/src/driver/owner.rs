@@ -330,16 +330,8 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     wake: &mut Vec<Waker>,
   );
 
-  /// Completes any queued `Collect` commands at the door of orderly close so callers do not wait
-  /// through `linger`.
-  fn finish_door_collects(
-    ports: &mut Self::Ports,
-    commands: &mut VecDeque<Self::Command>,
-    conn_error: Option<&Error>,
-    wake: &mut Vec<Waker>,
-  );
-
-  /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`].
+  /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`]
+  /// or at the door of orderly close before `linger`.
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
@@ -379,6 +371,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   write_error: Option<Error>,
   driver_error: Option<Error>,
   handles_gone: bool,
+  pending_shutdown: bool,
   finished: bool,
   was_low: bool,
   last_now: Instant,
@@ -451,6 +444,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       write_error: None,
       driver_error: None,
       handles_gone: false,
+      pending_shutdown: false,
       finished: false,
       was_low: false,
       last_now: now,
@@ -508,6 +502,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   #[inline]
   pub(crate) const fn is_finished(&self) -> bool {
     self.finished
+  }
+
+  /// Whether orderly transport close (`poll_shutdown` / `poll_discard`) has begun.
+  #[inline]
+  pub(crate) fn in_orderly_end(&self) -> bool {
+    self.server_end != ServerEnd::Active
   }
 
   /// Returns live engine statistics while active, or the final snapshot once finished.
@@ -640,6 +640,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
       }
       if Ro::has_open_receivers(&self.ports) {
+        let info = &self.hub.info;
+        let ports = &mut self.ports;
+        self
+          .engine
+          .flush_pending_failures(|item| Ro::on_item(ports, item, info));
         self.hub.pulls.take(&mut self.pulled);
         let mut finish_now = false;
         for key in self.pulled.drain(..) {
@@ -709,20 +714,19 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Ok(0)) => {
               self.fail_queued_if_client_shutdown();
-              let has_unfinished = Ro::has_unfinished(&self.ports, &self.engine);
-              if has_unfinished {
+              let has_active = if Ro::IS_CLIENT {
+                self.has_open_or_queued_stream() || self.write_lost_stream
+              } else {
+                Ro::has_unfinished(&self.ports, &self.engine)
+              };
+              if has_active {
                 let err = self
                   .write_error
                   .clone()
                   .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
                 self.record_error(err);
-              } else if Ro::IS_CLIENT
-                && (self.has_open_or_queued_stream() || self.write_lost_stream)
-                && let Some(err) = self.write_error.clone()
-              {
-                self.record_error(err);
               }
-              let plain_drop = !has_unfinished
+              let plain_drop = !has_active
                 && Ro::is_ports_empty(&self.ports)
                 && (!Ro::IS_CLIENT || (!self.write_failed && self.driver_error.is_none()));
               let info = &self.hub.info;
@@ -737,14 +741,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Err(err)) => {
               self.fail_queued_if_client_shutdown();
-              if Ro::IS_CLIENT
-                && (self.has_open_or_queued_stream() || self.write_lost_stream)
-                && let Some(write_err) = self.write_error.clone()
-              {
-                self.record_error(write_err);
-              }
-              if Ro::has_unfinished(&self.ports, &self.engine) {
-                self.record_error(err);
+              let has_active = if Ro::IS_CLIENT {
+                self.has_open_or_queued_stream() || self.write_lost_stream
+              } else {
+                Ro::has_unfinished(&self.ports, &self.engine)
+              };
+              if has_active {
+                let recorded = self.write_error.clone().unwrap_or(err);
+                self.record_error(recorded);
               }
               let info = &self.hub.info;
               let ports = &mut self.ports;
@@ -1217,14 +1221,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       if let Some(waker) = janitor {
         self.wake.push(waker);
       }
-      let rest = self.hub.inbox.close();
-      self.commands.extend(rest);
-    } else {
-      self.hub.inbox.take(&mut self.taken);
-      for cmd in self.taken.drain(..) {
-        Ro::enqueue_command(&mut self.commands, cmd);
-      }
     }
+    let rest = self.hub.inbox.close();
+    for cmd in rest {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    let _ = self.hub.pulls.close();
 
     let info = &self.hub.info;
     let ports = &mut self.ports;
@@ -1249,19 +1251,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
       std::thread::yield_now();
     }
+    if Ro::IS_CLIENT && !self.can_enter_orderly_end() {
+      return Poll::Ready(self.finish_faulted());
+    }
     let shutdown = self.is_client_explicit_shutdown();
-    Ro::fail_queued_commands(&mut self.commands, &self.hub, shutdown, &mut self.wake);
-    Ro::finish_door_collects(
+    Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
+      &self.hub,
       self.driver_error.as_ref(),
+      shutdown,
+      false,
       &mut self.wake,
     );
     for waker in self.wake.drain(..) {
       waker.wake();
-    }
-    if Ro::IS_CLIENT && !self.can_enter_orderly_end() {
-      return Poll::Ready(self.finish_faulted());
     }
     let deadline = self.linger.and_then(|limit| now.checked_add(limit));
     self.server_end = ServerEnd::Shutdown { deadline };
@@ -1408,21 +1412,20 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.driver_error.get_or_insert(err);
   }
 
-  /// Returns `true` when this client connection is ending under a local `shutdown()` (already
-  /// recorded by the engine or still waiting in `self.commands`), without an earlier refusal
-  /// reason such as a peer `GOAWAY` or idle close.
+  /// Returns `true` when this client connection is ending under an unprocessed local `shutdown()`
+  /// command (racing EOF, error, or driver drop before the engine handled `Command::Shutdown`),
+  /// without an earlier refusal reason such as a peer `GOAWAY` or idle close.
   fn is_client_explicit_shutdown(&self) -> bool {
     Ro::IS_CLIENT
-      && (self
-        .engine
-        .refuse_reason
-        .is_some_and(|r| r.kind() == ErrorKind::ShutDown)
-        || (self.engine.refuse_reason.is_none() && self.commands.iter().any(Ro::is_shutdown_cmd)))
+      && (self.pending_shutdown
+        || (!self.engine.local_shutdown
+          && self.engine.refuse_reason.is_none()
+          && self.commands.iter().any(Ro::is_shutdown_cmd)))
   }
 
-  /// Drains any commands pushed into the client inbox since Step 1 and, if a local `shutdown()`
-  /// is active or waiting, fails queued engine requests with `ShutDown` / `Unprocessed` before an
-  /// abrupt `receive_end` turns them into `Closed` or `Io`.
+  /// Drains any commands pushed into the client inbox since Step 1 and, if an unprocessed local
+  /// `shutdown()` is waiting, latches `pending_shutdown` and fails queued engine requests with
+  /// `ShutDown` / `Unprocessed` before an abrupt `receive_end` turns them into `Closed` or `Io`.
   fn fail_queued_if_client_shutdown(&mut self) {
     if !Ro::IS_CLIENT {
       return;
@@ -1432,6 +1435,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       Ro::enqueue_command(&mut self.commands, cmd);
     }
     if self.is_client_explicit_shutdown() {
+      self.pending_shutdown = true;
       let info = &self.hub.info;
       let ports = &mut self.ports;
       self

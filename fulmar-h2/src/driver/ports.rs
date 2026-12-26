@@ -551,9 +551,26 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  fn take_outgoing_trailers_and_drop(&mut self, key: StreamKey) -> Option<Fields> {
+  /// Extracts trailers when an outbound channel ends; if no data chunk was ever taken from a
+  /// [`Body::channel`](fulmar_proto::Body::channel), retains the recoverable empty body and
+  /// trailers as [`Outgoing::Known`] so a later `Unprocessed` failure still returns the request.
+  fn finish_outgoing_on_eof(&mut self, key: StreamKey) -> Option<Fields> {
     let mut outgoing = self.take_port_outgoing(key);
     match &mut outgoing {
+      Outgoing::Channel {
+        receiver,
+        chunk_taken: false,
+        ..
+      } => {
+        let trailers = receiver.trailers();
+        if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+          port.outgoing = Outgoing::Known {
+            data: Bytes::new(),
+            trailers: trailers.clone(),
+          };
+        }
+        trailers
+      }
       Outgoing::Channel { receiver, .. } | Outgoing::Pumped { receiver, .. } => receiver.trailers(),
       Outgoing::None | Outgoing::Known { .. } | Outgoing::Tunnel { .. } => None,
     }
@@ -681,7 +698,7 @@ impl<S: Sharing> Ports<S> {
         }
         Poll::Ready(None) => {
           did_work = true;
-          let trailers = self.take_outgoing_trailers_and_drop(key);
+          let trailers = self.finish_outgoing_on_eof(key);
           let _ = engine.finish(now, key, trailers);
           self.mark_news(key);
           break;
