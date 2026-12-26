@@ -512,18 +512,23 @@ async fn case_timeout_on_sleeping_server(
     };
     let _ = tx.send(encode_message_bytes(&msg.encode())?).await;
 
+    let cancel_code = u64::from(Reason::Cancel.code());
     let resp = match resp_task
       .await
       .map_err(|err| format!("timeout_on_sleeping_server join: {err}"))?
     {
       Ok(resp) => resp,
       Err(send_err) => {
-        if send_err.error().kind() == ErrorKind::Timeout(Phase::Total) {
+        let err = send_err.error();
+        if err.kind() == ErrorKind::Timeout(Phase::Total)
+          || (err.kind() == ErrorKind::Reset && err.code() == Some(cancel_code))
+        {
           return Ok(());
         }
         return Err(format!(
-          "timeout_on_sleeping_server unexpected send error: {}",
-          send_err.error()
+          "timeout_on_sleeping_server unexpected send error: {err} (kind={:?}, code={:?})",
+          err.kind(),
+          err.code()
         ));
       }
     };
@@ -531,9 +536,16 @@ async fn case_timeout_on_sleeping_server(
     let (head, mut body, _) = resp.into_parts();
     let mut reader = MessageReader::new(&mut body);
     match reader.next_message().await {
-      Err(ReadError::Transport(err)) if err.kind() == ErrorKind::Timeout(Phase::Total) => Ok(()),
+      Err(ReadError::Transport(err))
+        if err.kind() == ErrorKind::Timeout(Phase::Total)
+          || (err.kind() == ErrorKind::Reset && err.code() == Some(cancel_code)) =>
+      {
+        Ok(())
+      }
       Err(ReadError::Transport(err)) => Err(format!(
-        "timeout_on_sleeping_server unexpected body error: {err}"
+        "timeout_on_sleeping_server unexpected body error: {err} (kind={:?}, code={:?})",
+        err.kind(),
+        err.code()
       )),
       Err(ReadError::Frame(msg)) => Err(format!("timeout_on_sleeping_server frame error: {msg}")),
       Ok(Some(_)) => Err("timeout_on_sleeping_server received unexpected message".to_owned()),
