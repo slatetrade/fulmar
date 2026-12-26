@@ -807,8 +807,12 @@ fn verify_http_resp_headers(
 struct H2AsyncPair {
   rt: tokio::runtime::Runtime,
   client: h2::client::SendRequest<Bytes>,
-  server: h2::server::Connection<tokio::io::DuplexStream, Bytes>,
-  _client_driver: tokio::task::JoinHandle<()>,
+  server_rx: tokio::sync::mpsc::UnboundedReceiver<(
+    http::Request<h2::RecvStream>,
+    h2::server::SendResponse<Bytes>,
+  )>,
+  client_driver: tokio::task::JoinHandle<()>,
+  server_driver: tokio::task::JoinHandle<()>,
 }
 
 impl H2AsyncPair {
@@ -816,7 +820,7 @@ impl H2AsyncPair {
     let rt = tokio::runtime::Builder::new_current_thread()
       .build()
       .expect("tokio current_thread runtime");
-    let (client, server, client_driver) = rt.block_on(async {
+    let (client, server_rx, client_driver, server_driver) = rt.block_on(async {
       let (c_io, s_io) = tokio::io::duplex(262_144);
       let mut c_builder = h2::client::Builder::new();
       c_builder
@@ -831,18 +835,41 @@ impl H2AsyncPair {
 
       let (c_res, s_res) = tokio::join!(c_builder.handshake(c_io), s_builder.handshake(s_io));
       let (send_req, c_conn) = c_res.expect("h2 client handshake");
-      let s_conn = s_res.expect("h2 server handshake");
-      let driver = tokio::spawn(async move {
+      let mut s_conn = s_res.expect("h2 server handshake");
+      let (tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+      let client_driver = tokio::spawn(async move {
         let _ = c_conn.await;
       });
-      (send_req, s_conn, driver)
+      // Keep polling `s_conn.accept()` in a background task so the `h2` server
+      // connection flushes response HEADERS, DATA, and WINDOW_UPDATE frames.
+      let server_driver = tokio::spawn(async move {
+        while let Some(res) = s_conn.accept().await {
+          match res {
+            Ok(pair) => {
+              if tx.send(pair).is_err() {
+                break;
+              }
+            }
+            Err(_) => break,
+          }
+        }
+      });
+      (send_req, server_rx, client_driver, server_driver)
     });
     Self {
       rt,
       client,
-      server,
-      _client_driver: client_driver,
+      server_rx,
+      client_driver,
+      server_driver,
     }
+  }
+}
+
+impl Drop for H2AsyncPair {
+  fn drop(&mut self) {
+    self.client_driver.abort();
+    self.server_driver.abort();
   }
 }
 
@@ -1193,12 +1220,7 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         let (resp_fut, _send) = ready_c
           .send_request(req_template.clone(), true)
           .expect("h2 warm req");
-        let (s_req, mut respond) = pair
-          .server
-          .accept()
-          .await
-          .expect("h2 accept")
-          .expect("h2 accept ok");
+        let (s_req, mut respond) = pair.server_rx.recv().await.expect("h2 accept");
         drop(s_req);
         let mut send_b = respond
           .send_response(resp_template.clone(), false)
@@ -1242,12 +1264,7 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
           let (resp_fut, _) = ready_c
             .send_request(req_t, true)
             .map_err(|e| format!("h2 send_request: {e}"))?;
-          let (s_req, mut respond) = p
-            .server
-            .accept()
-            .await
-            .ok_or("h2 accept none")?
-            .map_err(|e| format!("h2 accept: {e}"))?;
+          let (s_req, mut respond) = p.server_rx.recv().await.ok_or("h2 accept none")?;
           verify_http_req_headers(&s_req, &req_c)?;
           let mut send_b = respond
             .send_response(resp_t, false)
@@ -1278,12 +1295,7 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         pair.rt.block_on(async {
           let mut ready_c = pair.client.clone().ready().await.expect("ready");
           let (resp_fut, _) = ready_c.send_request(req_t, true).expect("send_request");
-          let (s_req, mut respond) = pair
-            .server
-            .accept()
-            .await
-            .expect("accept")
-            .expect("accept ok");
+          let (s_req, mut respond) = pair.server_rx.recv().await.expect("accept");
           let mut acc = s_req.headers().len() as u64;
           let mut send_b = respond.send_response(resp_t, false).expect("send_response");
           send_b.send_data(b, true).expect("send_data");
@@ -1804,12 +1816,7 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
           }
           let mut responds = Vec::with_capacity(CONCURRENT_STREAMS);
           for _ in 0..CONCURRENT_STREAMS {
-            let (s_req, respond) = p
-              .server
-              .accept()
-              .await
-              .ok_or("accept none")?
-              .map_err(|e| format!("{e}"))?;
+            let (s_req, respond) = p.server_rx.recv().await.ok_or("accept none")?;
             verify_http_req_headers(&s_req, &req_c)?;
             responds.push(respond);
           }
@@ -1849,12 +1856,7 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
           let mut responds = Vec::with_capacity(CONCURRENT_STREAMS);
           let mut acc = 0u64;
           for _ in 0..CONCURRENT_STREAMS {
-            let (s_req, respond) = pair
-              .server
-              .accept()
-              .await
-              .expect("accept")
-              .expect("accept ok");
+            let (s_req, respond) = pair.server_rx.recv().await.expect("accept");
             acc += s_req.headers().len() as u64;
             responds.push(respond);
           }
@@ -2303,12 +2305,7 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
           match dir {
             BulkDir::Down => {
               let (resp_fut, _) = ready_c.send_request(rqt, true).map_err(|e| format!("{e}"))?;
-              let (_s_req, mut respond) = p
-                .server
-                .accept()
-                .await
-                .ok_or("accept none")?
-                .map_err(|e| format!("{e}"))?;
+              let (_s_req, mut respond) = p.server_rx.recv().await.ok_or("accept none")?;
               let mut send_b = respond
                 .send_response(rst, false)
                 .map_err(|e| format!("{e}"))?;
@@ -2344,12 +2341,7 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
             BulkDir::Up => {
               let (resp_fut, mut send_b) =
                 ready_c.send_request(rqt, false).map_err(|e| format!("{e}"))?;
-              let (mut s_req, mut respond) = p
-                .server
-                .accept()
-                .await
-                .ok_or("accept none")?
-                .map_err(|e| format!("{e}"))?;
+              let (mut s_req, mut respond) = p.server_rx.recv().await.ok_or("accept none")?;
               let send_task = tokio::spawn(async move {
                 let mut off = 0;
                 while off < b.len() {
@@ -2393,12 +2385,7 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
           match dir {
             BulkDir::Down => {
               let (resp_fut, _) = ready_c.send_request(rqt, true).expect("req");
-              let (_s_req, mut respond) = pair
-                .server
-                .accept()
-                .await
-                .expect("accept")
-                .expect("accept ok");
+              let (_s_req, mut respond) = pair.server_rx.recv().await.expect("accept");
               let mut send_b = respond.send_response(rst, false).expect("resp");
               let send_task = tokio::spawn(async move {
                 let mut off = 0;
@@ -2427,12 +2414,7 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
             }
             BulkDir::Up => {
               let (resp_fut, mut send_b) = ready_c.send_request(rqt, false).expect("req");
-              let (mut s_req, mut respond) = pair
-                .server
-                .accept()
-                .await
-                .expect("accept")
-                .expect("accept ok");
+              let (mut s_req, mut respond) = pair.server_rx.recv().await.expect("accept");
               let send_task = tokio::spawn(async move {
                 let mut off = 0;
                 while off < b.len() {
