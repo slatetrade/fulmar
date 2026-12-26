@@ -4333,15 +4333,36 @@ async fn buffered_103_then_413_beats_dropped_channel_upload() {
   assert!(resp.into_body().collect(64).await.unwrap().is_empty());
 }
 
+/// The two sides of a TLS connection over two streams that are joined already.
+async fn tls_over(
+  client: impl Duplex,
+  server: impl Duplex,
+) -> (
+  NetStream<agnostic_net::tokio::TcpStream>,
+  NetStream<agnostic_net::tokio::TcpStream>,
+) {
+  use fulmar_net::{TlsClient, TlsServer};
+  use fulmar_proto::Version;
+  use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
+
+  let config = peer::client_config(DEFAULT_PROVIDER).unwrap();
+  let tls_client = TlsClient::from_config(Arc::new(config));
+  let config = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+  let tls_server = TlsServer::from_config(config, &[Version::Http11]).unwrap();
+  let client = NetStream::boxed(client, ConnectInfo::new(None));
+  let server = NetStream::boxed(server, ConnectInfo::new(None));
+  let (client, server) = tokio::join!(
+    tls_client.connect(client, "127.0.0.1", &[Version::Http11]),
+    tls_server.accept(server),
+  );
+  (client.unwrap(), server.unwrap())
+}
+
 /// A read over TLS sends what is sealed before it reads, so a request can go out in a step that no
 /// write reports. Whatever ends the exchange then, its error is `Unprocessed` if and only if the
 /// wire has taken nothing.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
-  use fulmar_net::{TlsClient, TlsServer};
-  use fulmar_proto::Version;
-  use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
-
   /// What ends the exchange.
   #[derive(Debug, Clone, Copy, PartialEq)]
   enum By {
@@ -4417,15 +4438,6 @@ async fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
     }
   }
 
-  fn boxed(stream: impl Duplex) -> NetStream<agnostic_net::tokio::TcpStream> {
-    NetStream::boxed(stream, ConnectInfo::new(None))
-  }
-
-  let config = peer::client_config(DEFAULT_PROVIDER).unwrap();
-  let tls_client = TlsClient::from_config(Arc::new(config));
-  let config = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
-  let tls_server = TlsServer::from_config(config, &[Version::Http11]).unwrap();
-
   let mut wrong = Vec::new();
   for by in [By::Peer, By::Clock, By::Source] {
     // The first poll tries to write five times, and the one at the clock twice. The third, the
@@ -4442,11 +4454,8 @@ async fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
         handshake,
         late: Arc::clone(&late),
       };
-      let (stream, _peer) = tokio::join!(
-        tls_client.connect(boxed(wire), "127.0.0.1", &[Version::Http11]),
-        tls_server.accept(boxed(server_end)),
-      );
-      let mut conn = ClientConnection::<TokioNet>::new(stream.unwrap(), &ClientOptions::new());
+      let (stream, _peer) = tls_over(wire, server_end).await;
+      let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
       late.lock().unwrap().is_on = true;
 
       let body = if by == By::Source {
@@ -4473,4 +4482,42 @@ async fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
     }
   }
   assert!(wrong.is_empty(), "the class is not the truth: {wrong:?}");
+}
+
+/// An answer with `close` cuts the upload in the middle, while nothing waits to go out. The
+/// connection still ends with the closure alert.
+#[tokio::test(start_paused = true)]
+async fn a_cut_tls_upload_ends_with_the_closure_alert() {
+  use fulmar_proto::InputEnd;
+
+  let (client_end, server_end) = link(156, Plan::new());
+  let (client, mut server) = tls_over(client_end, server_end).await;
+  let server = tokio::spawn(async move {
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !received.windows(5).any(|w| w == b"piece") {
+      let n = server.read(&mut buf).await.unwrap();
+      assert!(n > 0);
+      received.extend_from_slice(&buf[..n]);
+    }
+    let answer = response_counted(413, "connection: close\r\n", b"too big");
+    server.write_all(&answer).await.unwrap();
+    server.flush().await.unwrap();
+    while server.read(&mut buf).await.unwrap() > 0 {}
+    server.input_end()
+  });
+
+  // The sender stays, so the upload has no end of its own.
+  let (mut sender, body) = Body::channel(4096);
+  let piece = || Bytes::copy_from_slice(b"piece");
+  sender.send(piece()).await.unwrap();
+  let mut conn = ClientConnection::<TokioNet>::new(client, &ClientOptions::new());
+  let request = Request::post("https://127.0.0.1/upload")
+    .unwrap()
+    .with_body(body);
+  let resp = conn.send_request(request).await.unwrap();
+  assert_eq!(resp.status().code(), 413);
+  assert!(sender.send(piece()).await.is_err());
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"too big");
+  assert_eq!(server.await.unwrap(), Some(InputEnd::Clean));
 }

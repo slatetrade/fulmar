@@ -19,7 +19,7 @@ use fulmar_proto::{
   Request, RequestHead, RequestOptions, Response, ResponseHead, RetryClass,
 };
 use std::{
-  fmt, io,
+  fmt, io, mem,
   sync::Arc,
   time::{Duration, Instant},
 };
@@ -155,9 +155,6 @@ struct Conn<H> {
   unflushed: bool,
   final_head: bool,
   has_request_body: bool,
-  head_sent: bool,
-  abandoned_send: bool,
-  write_stalled: bool,
   lent: usize,
   to_come: BodyLength,
   trailers: Option<Fields>,
@@ -186,9 +183,6 @@ impl<H> Conn<H> {
       unflushed: false,
       final_head: false,
       has_request_body: false,
-      head_sent: false,
-      abandoned_send: false,
-      write_stalled: false,
       lent: 0,
       to_come: BodyLength::Exact(0),
       trailers: None,
@@ -205,9 +199,6 @@ impl<H> Conn<H> {
     self.unflushed = false;
     self.final_head = false;
     self.has_request_body = false;
-    self.head_sent = false;
-    self.abandoned_send = false;
-    self.write_stalled = false;
     self.lent = 0;
     self.to_come = BodyLength::Exact(0);
     self.trailers = None;
@@ -310,6 +301,17 @@ impl<H> Conn<H> {
   }
 
   /// Drives outbound sending, inbound parsing, and timeouts synchronously until `goal` finishes.
+  ///
+  /// One thread serves both directions, and three rules keep them out of each other's way:
+  ///
+  /// 1. **The answer goes first.** What the receive window holds is handed out before anything is
+  ///    done for the upload, and the first write of a read call takes only what fits into the
+  ///    socket at once.
+  /// 2. **The upload's reader is asked for more only when all before it is out,** the request's head
+  ///    included: it may block for as long as it likes, and this thread with it.
+  /// 3. **The final head decides whether the upload goes on.** If the engine has cancelled it, what
+  ///    waits here is thrown away and nothing more is written. Only records that TLS has sealed
+  ///    already may still leave with a read.
   fn pump(&mut self, mut goal: Goal<'_>) -> PumpExit {
     let Self {
       engine,
@@ -322,9 +324,6 @@ impl<H> Conn<H> {
       unflushed,
       final_head,
       has_request_body,
-      head_sent,
-      abandoned_send,
-      write_stalled,
       lent,
       to_come,
       trailers,
@@ -358,154 +357,91 @@ impl<H> Conn<H> {
       engine.want_body(now);
     }
 
-    // When the previous write took nothing during a duplex transfer, probe the first write round
-    // with `now` (no wait) instead of 50 ms so buffered response reads drain without pausing while
-    // still advancing the upload as soon as socket room appears.
-    let mut instant_write = *write_stalled;
-    let mut just_read = false;
+    let mut is_first_write = is_body_goal;
+    let mut just_read = *lent > 0 || !io.filled().is_empty();
 
     let exit = loop {
       let now = Instant::now();
+      let only_reads = mem::take(&mut just_read);
 
-      if !just_read {
+      if !only_reads {
         // 0. Request body.
-        if engine.upload_cancelled() {
-          *sending = None;
-          output.clear();
-          *unflushed = false;
-          *abandoned_send = true;
-          io.stop_writing();
-        } else if sending.is_some() && failed.is_none() {
-          if *final_head && !engine.may_send_body() {
-            let expected_zero = matches!(
-              sending,
-              Some(Sending::Reader {
-                length: BodyLength::Exact(0),
-                ..
-              })
-            );
-            *sending = None;
-            if !expected_zero {
-              output.clear();
-              *unflushed = false;
-              *abandoned_send = true;
-              io.stop_writing();
+        if sending.is_some() && failed.is_none() {
+          let coalesce = !cfg!(unix) && io.record_plaintext().is_none();
+          match sending.as_mut() {
+            Some(Sending::Known {
+              data,
+              trailers: req_trailers,
+            }) => {
+              let mut stage_err = None;
+              while engine.may_send_body() && output.len() < *send_high_water {
+                if !data.is_empty() {
+                  let take = data.len().min((*send_high_water).max(1));
+                  let piece = data.split_to(take);
+                  let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
+                  if let Err(err) =
+                    output.frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
+                  {
+                    stage_err = Some(stage_body_error(err, engine.retry_class()));
+                    break;
+                  }
+                } else {
+                  let list = req_trailers
+                    .as_ref()
+                    .map_or(FieldList::default(), FieldList::from);
+                  if let Err(err) = output.write_with(|buf| engine.finish(now, list, buf)) {
+                    stage_err = Some(stage_body_error(err, engine.retry_class()));
+                    break;
+                  }
+                  *sending = None;
+                  break;
+                }
+              }
+              if let Some(err) = stage_err {
+                break PumpExit::Err(err);
+              }
             }
-          } else {
-            let coalesce = !cfg!(unix) && io.record_plaintext().is_none();
-            match sending.as_mut() {
-              Some(Sending::Known {
-                data,
-                trailers: req_trailers,
-              }) => {
-                let mut stage_err = None;
-                while engine.may_send_body() && output.len() < *send_high_water {
-                  if !data.is_empty() {
-                    let take = data.len().min((*send_high_water).max(1));
-                    let piece = data.split_to(take);
+            Some(Sending::Reader {
+              reader,
+              length,
+              used,
+            }) => {
+              // A reader without bytes is asked once, at the very beginning, to show that it has
+              // none. The others are asked for one piece in a round.
+              let is_all_out = output.is_empty() && io.waiting() == 0 && !*unflushed;
+              if matches!(length, BodyLength::Exact(0)) || (is_all_out && engine.may_send_body()) {
+                *used = true;
+                match read_reader_chunk(reader.as_mut()) {
+                  Err(err) => {
+                    break PumpExit::Err(
+                      Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
+                    );
+                  }
+                  Ok(Some(piece)) => {
                     let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
                     if let Err(err) = output
                       .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
                     {
-                      stage_err = Some(stage_body_error(err, engine.retry_class()));
-                      break;
+                      break PumpExit::Err(stage_body_error(err, engine.retry_class()));
                     }
-                  } else {
-                    let list = req_trailers
-                      .as_ref()
-                      .map_or(FieldList::default(), FieldList::from);
-                    if let Err(err) = output.write_with(|buf| engine.finish(now, list, buf)) {
-                      stage_err = Some(stage_body_error(err, engine.retry_class()));
-                      break;
+                  }
+                  Ok(None) => {
+                    if let Err(err) =
+                      output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                    {
+                      break PumpExit::Err(stage_body_error(err, engine.retry_class()));
                     }
                     *sending = None;
-                    break;
-                  }
-                }
-                if let Some(err) = stage_err {
-                  break PumpExit::Err(err);
-                }
-              }
-              Some(Sending::Reader {
-                reader,
-                length,
-                used,
-              }) => {
-                if matches!(length, BodyLength::Exact(0)) {
-                  match read_reader_chunk(reader.as_mut()) {
-                    Err(err) => {
-                      *used = true;
-                      break PumpExit::Err(
-                        Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
-                      );
-                    }
-                    Ok(None) => {
-                      *used = true;
-                      if let Err(err) =
-                        output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
-                      {
-                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
-                      }
-                      *sending = None;
-                    }
-                    Ok(Some(piece)) => {
-                      *used = true;
-                      let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                      if let Err(err) = output
-                        .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
-                      {
-                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
-                      }
-                    }
-                  }
-                } else if !*head_sent
-                  || instant_write
-                  || !output.is_empty()
-                  || io.waiting() > 0
-                  || *unflushed
-                {
-                  // Finish writing and flushing the request head and any previously pulled chunk
-                  // (plaintext, sealed TLS bytes, or an outstanding flush) before calling a
-                  // potentially blocking reader again.
-                } else if engine.may_send_body() && output.len() < *send_high_water {
-                  // Pull one piece per round so slow readers stream steadily instead of stalling
-                  // until the staging queue reaches `send_high_water`.
-                  match read_reader_chunk(reader.as_mut()) {
-                    Err(err) => {
-                      *used = true;
-                      break PumpExit::Err(
-                        Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
-                      );
-                    }
-                    Ok(Some(piece)) => {
-                      *used = true;
-                      let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                      if let Err(err) = output
-                        .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
-                      {
-                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
-                      }
-                    }
-                    Ok(None) => {
-                      *used = true;
-                      if let Err(err) =
-                        output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
-                      {
-                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
-                      }
-                      *sending = None;
-                    }
                   }
                 }
               }
-              None => {}
             }
+            None => {}
           }
         }
 
         // 1. Output.
         if failed.is_none()
-          && !*abandoned_send
           && !engine.upload_cancelled()
           && (!output.is_empty() || io.waiting() > 0 || *unflushed)
         {
@@ -514,22 +450,17 @@ impl<H> Conn<H> {
           let deadline = earlier_instant(engine.deadline(), *total);
           // While a request body is on its way, cap each write wait to 50 ms so an early answer or
           // duplex response is heard promptly instead of blocking for the whole write timeout.
-          // After a stalled write, give the first round of the next pump call no wait time.
-          let write_until = if instant_write {
-            earlier_instant(Some(now), deadline)
+          let write_until = if mem::take(&mut is_first_write) {
+            Some(now)
           } else if *has_request_body {
             earlier_instant(Instant::now().checked_add(BODY_WRITE_SLICE), deadline)
           } else {
             deadline
           };
-          instant_write = false;
 
-          let mut took_nothing = false;
           if !output.is_empty() {
             match output.write_blocking(io, write_until) {
-              Ok(None) => {
-                took_nothing = true;
-              }
+              Ok(None) => {}
               Ok(Some(n)) => {
                 if n > 0 {
                   *unflushed = true;
@@ -543,9 +474,7 @@ impl<H> Conn<H> {
 
           if write_err.is_none() && (*unflushed || io.waiting() > 0) {
             match io.flush(write_until) {
-              Ok(None) => {
-                took_nothing = true;
-              }
+              Ok(None) => {}
               Ok(Some(())) => {
                 *unflushed = false;
               }
@@ -558,10 +487,6 @@ impl<H> Conn<H> {
           let progress = io.progress();
           let sent =
             usize::try_from(progress.wire().saturating_sub(wire_before)).unwrap_or(usize::MAX);
-          *write_stalled = write_err.is_none() && took_nothing && sent == 0;
-          if write_err.is_none() && output.is_empty() && io.waiting() == 0 && !*unflushed {
-            *head_sent = true;
-          }
           // When a write fails behind the final head, nothing more will be sent: tell the engine
           // `left = 0` so the `write` clock stops and does not kill an ongoing response body read.
           let left = if write_err.is_some() && *final_head {
@@ -581,12 +506,8 @@ impl<H> Conn<H> {
               *sending = None;
             }
           }
-        } else {
-          *write_stalled = false;
-          instant_write = false;
         }
       }
-      just_read = false;
 
       // 2. Input.
       if *lent > 0
@@ -619,23 +540,6 @@ impl<H> Conn<H> {
             *sending = None;
             output.clear();
             *unflushed = false;
-            *abandoned_send = true;
-            io.stop_writing();
-          } else if !engine.may_send_body() && sending.is_some() {
-            let expected_zero = matches!(
-              sending,
-              Some(Sending::Reader {
-                length: BodyLength::Exact(0),
-                ..
-              })
-            );
-            *sending = None;
-            if !expected_zero {
-              output.clear();
-              *unflushed = false;
-              *abandoned_send = true;
-              io.stop_writing();
-            }
           }
           break match head {
             Ok(head) => PumpExit::Response(head),
@@ -676,14 +580,13 @@ impl<H> Conn<H> {
             break PumpExit::Err(Error::new(ErrorKind::Internal, engine.retry_class()));
           }
 
+          let wants_write = failed.is_none()
+            && !engine.upload_cancelled()
+            && (!output.is_empty()
+              || io.waiting() > 0
+              || *unflushed
+              || (sending.is_some() && engine.may_send_body()));
           if engine.wants_read() {
-            let wants_write = failed.is_none()
-              && !*abandoned_send
-              && !engine.upload_cancelled()
-              && (!output.is_empty()
-                || io.waiting() > 0
-                || *unflushed
-                || (sending.is_some() && engine.may_send_body()));
             let deadline = earlier_instant(engine.deadline(), *total);
             let read_until = if wants_write || (!*final_head && failed.is_some()) {
               Some(Instant::now())
@@ -802,6 +705,11 @@ impl<H> Conn<H> {
             break PumpExit::Err(
               Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
             );
+          }
+
+          // The `write` clock may be over only because nobody has tried to write for so long.
+          if only_reads && wants_write {
+            continue;
           }
         }
       }
@@ -1348,10 +1256,11 @@ mod tests {
   use super::*;
   use std::{
     io::Read as _,
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::{
       Mutex,
       atomic::{AtomicBool, Ordering},
+      mpsc,
     },
     thread,
   };
@@ -1368,6 +1277,180 @@ mod tests {
     fn is_reused(&self) -> bool {
       false
     }
+  }
+
+  /// The other end of one connection, on a thread of its own. It reads the head of a request and
+  /// sends `answer`. After that it does only what the test asks for.
+  struct Peer {
+    addr: SocketAddr,
+    orders: mpsc::Sender<Order>,
+    done: mpsc::Receiver<()>,
+    thread: thread::JoinHandle<()>,
+  }
+
+  enum Order {
+    /// Read so much of the body.
+    Read(usize),
+    /// Read all of the body that is here.
+    ReadAll,
+    /// Send this in a tenth of a second.
+    SendSoon(&'static [u8]),
+  }
+
+  impl Peer {
+    fn answering(answer: Vec<u8>) -> Self {
+      use std::io::Write as _;
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let addr = listener.local_addr().unwrap();
+      let (orders, given) = mpsc::channel();
+      let (is_done, done) = mpsc::channel();
+      let thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+          assert!(sock.read(&mut byte).unwrap() > 0);
+          head.push(byte[0]);
+        }
+        // The answer may be larger than what the two sockets hold.
+        let mut writer = sock.try_clone().unwrap();
+        let answering = thread::spawn(move || {
+          let _ = writer.write_all(&answer);
+        });
+        while let Ok(order) = given.recv() {
+          match order {
+            Order::Read(len) => sock.read_exact(&mut vec![0u8; len]).unwrap(),
+            Order::ReadAll => {
+              let quiet = Some(Duration::from_millis(50));
+              sock.set_read_timeout(quiet).unwrap();
+              while matches!(sock.read(&mut [0u8; 16 * 1024]), Ok(n) if n > 0) {}
+            }
+            Order::SendSoon(_) => {}
+          }
+          is_done.send(()).unwrap();
+          if let Order::SendSoon(bytes) = order {
+            thread::sleep(Duration::from_millis(100));
+            sock.write_all(bytes).unwrap();
+          }
+        }
+        answering.join().unwrap();
+      });
+      Self {
+        addr,
+        orders,
+        done,
+        thread,
+      }
+    }
+
+    fn give(&self, order: Order) {
+      self.orders.send(order).unwrap();
+      self.done.recv().unwrap();
+    }
+
+    /// Closes `conn` first, which ends an answer that nobody reads any more.
+    fn finish(self, conn: Box<Conn<RecordingHome>>) {
+      drop(conn);
+      drop(self.orders);
+      self.thread.join().unwrap();
+    }
+  }
+
+  /// A connection to `addr` whose request head is out, and nothing of `reader` was asked for.
+  fn upload_to(
+    addr: SocketAddr,
+    reader: impl io::Read + Send + 'static,
+  ) -> Box<Conn<RecordingHome>> {
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+    let req = Request::post(&format!("http://{addr}/upload"))
+      .unwrap()
+      .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Unknown));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("the request must be staged");
+    };
+    write_out(&mut conn);
+    conn
+  }
+
+  /// Writes all that is staged, beside the pump.
+  fn write_out(conn: &mut Conn<RecordingHome>) {
+    let Conn { io, output, .. } = conn;
+    let io = io.as_mut().unwrap();
+    while !output.is_empty() {
+      output.write_blocking(io, None).unwrap();
+    }
+    io.flush(None).unwrap();
+  }
+
+  /// Stages one more piece of the upload.
+  fn stage_piece(conn: &mut Conn<RecordingHome>) {
+    let Conn { engine, output, .. } = conn;
+    let piece = Bytes::from(vec![b'u'; READER_CHUNK]);
+    let len = u64::try_from(piece.len()).unwrap();
+    let staged = output.frame_and_push(piece, false, |buf| engine.frame_data(len, buf));
+    assert!(staged.is_ok());
+  }
+
+  /// Writes piece after piece of the upload until the socket has taken nothing for a while. What is
+  /// left of the last one waits in `output`.
+  ///
+  /// How much fits is the system's affair, and no single write shows it: Windows takes one of any
+  /// size as long as there is some room.
+  fn fill_socket(conn: &mut Conn<RecordingHome>) {
+    loop {
+      stage_piece(conn);
+      let Conn { io, output, .. } = &mut *conn;
+      let io = io.as_mut().unwrap();
+      while !output.is_empty() {
+        let until = Some(Instant::now() + Duration::from_millis(100));
+        if output.write_blocking(io, until).unwrap().is_none() {
+          return;
+        }
+      }
+    }
+  }
+
+  fn read_answer_head(conn: &mut Conn<RecordingHome>) {
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected the head of the answer");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+  }
+
+  /// Reads 1 KiB of the answer.
+  fn read_answer(conn: &mut Conn<RecordingHome>) {
+    let mut chunk = [0u8; 1024];
+    let exit = conn.pump(Goal::Direct(&mut chunk));
+    assert!(matches!(exit, PumpExit::Direct(n) if n > 0));
+  }
+
+  /// How long 12 reads of the answer take that find nothing in the receive window, with
+  /// `before_each` left out.
+  fn time_of_reads(conn: &mut Conn<RecordingHome>, before_each: impl Fn()) -> Duration {
+    while conn.lent > 0 || !conn.io.as_mut().unwrap().filled().is_empty() {
+      read_answer(conn);
+    }
+    let mut time = Duration::ZERO;
+    for _ in 0..12 {
+      before_each();
+      let start = Instant::now();
+      read_answer(conn);
+      time += start.elapsed();
+    }
+    time
+  }
+
+  /// An answer that is long enough for `time_of_reads`.
+  fn long_answer() -> Vec<u8> {
+    let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n".to_vec();
+    answer.extend(std::iter::repeat_n(b'r', 262_144));
+    answer
   }
 
   #[test]
@@ -1421,7 +1504,7 @@ mod tests {
   }
 
   /// A read over TLS sends what is sealed before it reads, and no write step reports that. Here the
-  /// request goes out beside the pump, whose first round then only reads.
+  /// request goes out beside the pump, which then has nothing to write.
   #[test]
   fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1445,12 +1528,7 @@ mod tests {
       panic!("the request must be staged");
     };
 
-    let Conn { io, output, .. } = &mut *conn;
-    let io = io.as_mut().unwrap();
-    while !output.is_empty() {
-      output.write_blocking(io, None).unwrap();
-    }
-    conn.write_stalled = true;
+    write_out(&mut conn);
 
     let PumpExit::Err(err) = conn.pump(Goal::Head) else {
       panic!("nobody answers");
@@ -1460,97 +1538,73 @@ mod tests {
     srv.join().unwrap();
   }
 
-  /// After a stalled write during a duplex exchange, every following read probes the socket write
-  /// without waiting 50 ms until a write actually makes progress.
+  /// While the peer takes nothing of the upload, no read of the answer waits for it.
   #[test]
   fn stalled_duplex_reads_do_not_wait_every_second_call() {
-    use std::io::Write as _;
+    let peer = Peer::answering(long_answer());
+    let mut conn = upload_to(peer.addr, io::repeat(b'u'));
+    fill_socket(&mut conn);
+    read_answer_head(&mut conn);
 
-    const BODY_LEN: usize = 64 * 1024;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let srv = thread::spawn(move || {
-      let (mut sock, _) = listener.accept().unwrap();
-      let mut head = Vec::new();
-      let mut byte = [0u8; 1];
-      while !head.ends_with(b"\r\n\r\n") {
-        let n = sock.read(&mut byte).unwrap();
-        assert!(n > 0);
-        head.push(byte[0]);
-      }
-      // Stop reading the request body so the client's send buffer fills up, and send the response.
-      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\n\r\n");
-      sock.write_all(resp.as_bytes()).unwrap();
-      sock.write_all(&vec![b'r'; BODY_LEN]).unwrap();
-      sock.flush().unwrap();
-      let _ = done_rx.recv();
-    });
-
-    let tcp = TcpStream::connect(addr).unwrap();
-    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
-    let limits = fulmar_proto::Limits::client().with_send_high_water(16 * 1024 * 1024);
-    let options = ClientOptions::new().with_limits(limits);
-    let home = RecordingHome {
-      parked: Arc::new(Mutex::new(None)),
-    };
-
-    // Large upload body with high water above loopback buffer so the first pump stalls writes.
-    let upload = vec![b'u'; 12 * 1024 * 1024];
-    let req = Request::post(&format!("http://{addr}/duplex"))
-      .unwrap()
-      .map_body(|_| SendBody::Known(Body::from(upload)));
-    let Ok(mut conn) = Box::new(Conn::new(stream, &options)).begin(home, req, None) else {
-      panic!("request must stage");
-    };
-
-    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
-      panic!("expected 200 response head");
-    };
-    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
-
-    // Ensure the first write stall has occurred (at most one 50 ms slice), then read 12 consecutive
-    // 1 KiB chunks. Without instant write probes, every second read would stall for 50 ms (>= 300 ms).
-    let mut chunk = [0u8; 1024];
-    let mut total_read = 0usize;
-    while !conn.write_stalled && total_read < BODY_LEN - 12 * 1024 {
-      match conn.pump(Goal::Direct(&mut chunk)) {
-        PumpExit::Direct(n) if n > 0 => total_read += n,
-        other => panic!(
-          "unexpected pump exit before stall: {}",
-          matches!(other, PumpExit::Err(_))
-        ),
-      }
-    }
+    let time = time_of_reads(&mut conn, || {});
     assert!(
-      conn.write_stalled,
-      "send buffer should stall while server stops reading the upload"
+      time < Duration::from_millis(200),
+      "12 reads beside a stuck upload took {time:?}"
     );
+    assert!(!conn.output.is_empty(), "the upload must be stuck");
+    peer.finish(conn);
+  }
 
-    let start = Instant::now();
-    for _ in 0..12 {
-      match conn.pump(Goal::Direct(&mut chunk)) {
-        PumpExit::Direct(n) if n > 0 => {
-          total_read += n;
-          assert!(
-            conn.write_stalled,
-            "write_stalled must remain set while socket accepts 0 bytes"
-          );
-        }
-        _ => panic!("expected response chunk during stalled duplex read"),
-      }
+  /// A peer that takes the upload slowly makes room for a part of what waits. No read of the answer
+  /// waits for the rest, and the upload goes on beside the reads.
+  #[test]
+  fn duplex_reads_do_not_wait_while_the_upload_trickles() {
+    let peer = Peer::answering(long_answer());
+    let mut conn = upload_to(peer.addr, io::repeat(b'u'));
+    fill_socket(&mut conn);
+    // More than the peer is going to take.
+    for _ in 0..128 {
+      stage_piece(&mut conn);
     }
-    let elapsed = start.elapsed();
-    assert!(
-      elapsed < Duration::from_millis(200),
-      "12 reads after a stalled write took {elapsed:?}; every second read must not wait 50 ms"
-    );
-    assert!(total_read >= 12 * 1024);
+    read_answer_head(&mut conn);
 
-    let _ = done_tx.send(());
-    drop(conn);
-    srv.join().unwrap();
+    let wire = conn.io.as_ref().unwrap().progress().wire();
+    let time = time_of_reads(&mut conn, || peer.give(Order::Read(64 * 1024)));
+    assert!(
+      time < Duration::from_millis(200),
+      "12 reads beside a slow upload took {time:?}"
+    );
+    assert!(!conn.output.is_empty());
+    assert!(conn.io.as_ref().unwrap().progress().wire() > wire);
+    peer.finish(conn);
+  }
+
+  /// The caller pauses for longer than the `write` limit, and the peer makes room meanwhile. The next
+  /// read finds a piece of the answer that is not whole, and nothing behind it. It has to write
+  /// before it asks the clock.
+  #[test]
+  fn a_pause_of_the_caller_is_no_stall_of_the_peer() {
+    let peer = Peer::answering(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5".to_vec());
+    let mut conn = upload_to(peer.addr, io::repeat(b'u'));
+    fill_socket(&mut conn);
+    let left = conn.output.len();
+    let limit = Some(Duration::from_millis(300));
+    conn.engine.handle_sent(Instant::now(), 1, left, true);
+    conn
+      .engine
+      .set_limit_for(Instant::now(), fulmar_proto::Wait::Write, limit);
+    read_answer_head(&mut conn);
+    assert_eq!(conn.io.as_mut().unwrap().filled(), b"5");
+
+    thread::sleep(Duration::from_millis(400));
+    peer.give(Order::ReadAll);
+    peer.give(Order::SendSoon(b"\r\nhello\r\n0\r\n\r\n"));
+    let mut chunk = [0u8; 8];
+    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut chunk)) else {
+      panic!("the peer has taken the upload, so no clock is over");
+    };
+    assert_eq!(&chunk[..n], b"hello");
+    peer.finish(conn);
   }
 
   #[test]
@@ -1654,80 +1708,47 @@ mod tests {
   /// discard the remaining `output` instead of continuing to write it.
   #[test]
   fn early_close_response_discards_buffered_finished_upload_tail() {
-    use std::io::Write as _;
+    let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone";
+    let peer = Peer::answering(answer.to_vec());
+    let mut conn = upload_to(peer.addr, io::empty());
+    fill_socket(&mut conn);
+    {
+      let Conn {
+        engine,
+        output,
+        sending,
+        ..
+      } = &mut *conn;
+      let end = output.write_with(|buf| engine.finish(Instant::now(), FieldList::default(), buf));
+      assert!(end.is_ok());
+      *sending = None;
+    }
 
-    const UPLOAD_LEN: usize = 12 * 1024 * 1024;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let srv = thread::spawn(move || {
-      let (mut sock, _) = listener.accept().unwrap();
-      let mut head = Vec::new();
-      let mut byte = [0u8; 1];
-      while !head.ends_with(b"\r\n\r\n") {
-        let n = sock.read(&mut byte).unwrap();
-        assert!(n > 0);
-        head.push(byte[0]);
-      }
-      // Stop reading the request body so the client's loopback send buffer fills and leaves tail
-      // bytes in `output`, then reply with `200 OK` and `Connection: close`.
-      sock
-        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone")
-        .unwrap();
-      sock.flush().unwrap();
-      let _ = done_rx.recv();
-    });
-
-    let tcp = TcpStream::connect(addr).unwrap();
-    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
-    let limits = fulmar_proto::Limits::client().with_send_high_water(16 * 1024 * 1024);
-    let options = ClientOptions::new().with_limits(limits);
-    let home = RecordingHome {
-      parked: Arc::new(Mutex::new(None)),
-    };
-
-    let req = Request::post(&format!("http://{addr}/early-close"))
-      .unwrap()
-      .map_body(|_| SendBody::Known(Body::from(vec![b'u'; UPLOAD_LEN])));
-    let Ok(mut conn) = Box::new(Conn::new(stream, &options)).begin(home, req, None) else {
-      panic!("request must stage");
-    };
-
-    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
-      panic!("expected early 200 response head");
-    };
-    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
-    assert!(
-      conn.sending.is_none(),
-      "whole body must have been framed into output before the response arrived"
-    );
+    read_answer_head(&mut conn);
     assert!(
       conn.engine.upload_cancelled(),
       "engine must cancel the upload on an early Connection: close response"
     );
     assert!(
-      conn.output.is_empty() && conn.abandoned_send,
+      conn.output.is_empty(),
       "blocking client must discard remaining buffered upload tail on early Connection: close"
     );
 
+    let wire = conn.io.as_ref().unwrap().progress().wire();
     let mut body = [0u8; 8];
     let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut body)) else {
       panic!("expected response body bytes");
     };
     assert_eq!(&body[..n], b"done");
     assert!(matches!(conn.pump(Goal::Direct(&mut body)), PumpExit::End));
-
-    let _ = done_tx.send(());
-    drop(conn);
-    srv.join().unwrap();
+    assert_eq!(conn.io.as_ref().unwrap().progress().wire(), wire);
+    peer.finish(conn);
   }
 
-  /// During a stalled duplex write with a `SendBody::Reader` whose staged output is still below
-  /// `send_high_water`, the zero-wait write probe must not block in `read_reader_chunk` before
-  /// delivering buffered response bytes to the caller.
-  #[test]
-  fn stalled_duplex_probe_delivers_buffered_response_before_blocking_reader() {
+  /// The head of the answer has been read, its body lies in the receive window, and the reader of the
+  /// upload would block until the caller has it. Whatever `stage` leaves of the upload, the next read
+  /// hands out the body and does not ask the reader.
+  fn buffered_response_goes_before_blocking_reader(stage: impl FnOnce(&mut Conn<RecordingHome>)) {
     use std::io::Write as _;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1807,27 +1828,13 @@ mod tests {
       panic!("request must stage");
     };
 
-    // Flush the head so the server replies `200 OK` + `hello`, then receive the head and stage a
-    // short 64-byte chunk (`output.len() < send_high_water`) with `write_stalled = true`.
+    // Flush the head so the server replies `200 OK` + `hello`, then receive the head.
     let PumpExit::Response(head) = conn.pump(Goal::Head) else {
       panic!("expected 200 response head");
     };
     assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
 
-    // Stage a 64-byte chunk into `output` without writing it, mark `write_stalled`, and arm the
-    // blocking upload gate to reproduce a stalled socket with `output.len() < send_high_water`
-    // and buffered response bytes.
-    let mut short_chunk = [0u8; 64];
-    short_chunk.fill(b'a');
-    let chunk_bytes = Bytes::copy_from_slice(&short_chunk);
-    assert!(
-      conn
-        .output
-        .frame_and_push(chunk_bytes, false, |buf| conn.engine.frame_data(64, buf))
-        .is_ok()
-    );
-    conn.head_sent = true;
-    conn.write_stalled = true;
+    stage(&mut conn);
     gate_armed.store(true, Ordering::SeqCst);
 
     // Next pump MUST deliver the buffered response bytes without calling `GatedReader::read` (which
@@ -1840,7 +1847,7 @@ mod tests {
     assert_eq!(
       pulls_after_arm.load(Ordering::SeqCst),
       0,
-      "stalled-write probe must not pull the blocking upload reader before delivering buffered input"
+      "the pump must not pull the blocking upload reader before delivering buffered input"
     );
 
     let _ = gate_tx.send(());
@@ -1849,113 +1856,34 @@ mod tests {
     srv.join().unwrap();
   }
 
-  /// When a stalled write leaves `output` empty while `*unflushed` is still set, the pump must
-  /// not block on a slow reader before retrying the pending flush and delivering buffered input.
+  /// A short chunk is staged, and the socket has not taken it.
+  #[test]
+  fn stalled_duplex_probe_delivers_buffered_response_before_blocking_reader() {
+    buffered_response_goes_before_blocking_reader(|conn| {
+      let chunk = Bytes::from(vec![b'a'; 64]);
+      let staged = conn
+        .output
+        .frame_and_push(chunk, false, |buf| conn.engine.frame_data(64, buf));
+      assert!(staged.is_ok());
+    });
+  }
+
+  /// `output` is empty, and the flush behind it has not come to its end.
   #[test]
   fn stalled_unflushed_empty_output_delivers_buffered_response_before_blocking_reader() {
-    use std::io::Write as _;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (resp_sent_tx, resp_sent_rx) = std::sync::mpsc::channel::<()>();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let srv = thread::spawn(move || {
-      let (mut sock, _) = listener.accept().unwrap();
-      let mut head = Vec::new();
-      let mut byte = [0u8; 1];
-      while !head.ends_with(b"\r\n\r\n") {
-        let n = sock.read(&mut byte).unwrap();
-        assert!(n > 0);
-        head.push(byte[0]);
-      }
-      sock
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-        .unwrap();
-      sock.flush().unwrap();
-      let _ = resp_sent_tx.send(());
-      let _ = done_rx.recv();
+    buffered_response_goes_before_blocking_reader(|conn| {
+      conn.output.clear();
+      conn.unflushed = true;
     });
+  }
 
-    struct GatedReader {
-      resp_sent: Option<std::sync::mpsc::Receiver<()>>,
-      gate_armed: Arc<AtomicBool>,
-      gate: std::sync::mpsc::Receiver<()>,
-      pulls_after_arm: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl io::Read for GatedReader {
-      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.gate_armed.load(Ordering::SeqCst) {
-          if let Some(rx) = self.resp_sent.take() {
-            let _ = rx.recv();
-          } else {
-            thread::sleep(Duration::from_millis(1));
-          }
-          let take = buf.len().min(64);
-          buf[..take].fill(b'a');
-          return Ok(take);
-        }
-        self.pulls_after_arm.fetch_add(1, Ordering::SeqCst);
-        self
-          .gate
-          .recv_timeout(Duration::from_secs(2))
-          .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "blocked waiting on reader"))?;
-        Ok(0)
-      }
-    }
-
-    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-    let gate_armed = Arc::new(AtomicBool::new(false));
-    let pulls_after_arm = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reader = GatedReader {
-      resp_sent: Some(resp_sent_rx),
-      gate_armed: Arc::clone(&gate_armed),
-      gate: gate_rx,
-      pulls_after_arm: Arc::clone(&pulls_after_arm),
-    };
-
-    let tcp = TcpStream::connect(addr).unwrap();
-    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
-    let home = RecordingHome {
-      parked: Arc::new(Mutex::new(None)),
-    };
-    let req = Request::post(&format!("http://{addr}/unflushed-empty"))
-      .unwrap()
-      .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Unknown));
-    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
-    else {
-      panic!("request must stage");
-    };
-
-    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
-      panic!("expected 200 response head");
-    };
-    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
-
-    // Clear `output` and simulate a stalled flush (`output.is_empty() && unflushed && write_stalled`).
-    conn.output.clear();
-    assert!(conn.output.is_empty());
-    conn.head_sent = true;
-    conn.unflushed = true;
-    conn.write_stalled = true;
-    gate_armed.store(true, Ordering::SeqCst);
-
-    let mut out = [0u8; 5];
-    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut out)) else {
-      panic!("expected buffered response bytes without blocking on upload reader");
-    };
-    assert_eq!(&out[..n], b"hello");
-    assert_eq!(
-      pulls_after_arm.load(Ordering::SeqCst),
-      0,
-      "pending flush with empty output must not pull the blocking reader"
-    );
-
-    let _ = gate_tx.send(());
-    let _ = done_tx.send(());
-    drop(conn);
-    srv.join().unwrap();
+  /// All that was staged is out, so that the reader's turn has come.
+  #[test]
+  fn idle_output_delivers_buffered_response_before_blocking_reader() {
+    buffered_response_goes_before_blocking_reader(|conn| {
+      conn.output.clear();
+      conn.unflushed = false;
+    });
   }
 
   /// Under TLS backpressure, `tls_write` can seal an entire chunk into `io.waiting()` while
@@ -2093,7 +2021,6 @@ mod tests {
       io.flush(None).unwrap();
     }
     head_seen_rx.recv().unwrap();
-    conn.head_sent = true;
 
     // Seal 4 KiB chunks into TLS until socket backpressure leaves `output` empty and
     // `io.waiting() > 0` with a stalled flush.
@@ -2131,7 +2058,6 @@ mod tests {
     assert!(conn.output.is_empty());
     assert!(conn.io.as_ref().unwrap().waiting() > 0);
     conn.unflushed = true;
-    conn.write_stalled = true;
 
     start_drain_tx.send(staged_body_wire).unwrap();
 
@@ -2155,23 +2081,22 @@ mod tests {
     srv.join().unwrap();
   }
 
+  /// An answer with `close` cuts the upload in the middle, while nothing waits to go out. The
+  /// connection still ends with the closure alert, and nobody uses it again.
   #[cfg(feature = "tokio")]
   #[test]
-  fn cancelled_tls_upload_does_not_flush_sealed_bytes_during_response_body_read() {
+  fn a_cut_tls_upload_ends_with_the_closure_alert() {
     use agnostic_net::TcpListener as _;
     use fulmar_net::{
       Acceptor, AcceptorOptions, DialOptions, TlsClient, TlsServer, blocking::Dialer,
     };
     use fulmar_proto::{Origin, Scheme, Version};
     use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
-    use std::{future::poll_fn, io::IoSlice, sync::mpsc};
+    use std::{future::poll_fn, io::IoSlice};
 
     let (addr_tx, addr_rx) = mpsc::channel();
-    let (head_seen_tx, head_seen_rx) = mpsc::channel();
-    let (sent_413_head_tx, sent_413_head_rx) = mpsc::channel();
-    let (head_413_seen_tx, head_413_seen_rx) = mpsc::channel();
-
-    let srv = std::thread::spawn(move || {
+    let (answered, has_answered) = mpsc::channel::<()>();
+    let srv = thread::spawn(move || {
       let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -2183,171 +2108,79 @@ mod tests {
             .await
             .unwrap();
         addr_tx.send(listener.local_addr().unwrap()).unwrap();
-
-        let srv_cfg = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
-        let tls_server = TlsServer::from_config(srv_cfg, &[Version::Http11]).unwrap();
+        let config = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+        let tls_server = TlsServer::from_config(config, &[Version::Http11]).unwrap();
         let acceptor =
           Acceptor::<agnostic_net::tokio::Net>::new(AcceptorOptions::new().with_tls(tls_server))
             .unwrap();
-
         let (tcp, _) = listener.accept().await.unwrap();
         let mut server = acceptor.accept(tcp).await.unwrap();
 
         let mut received = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
+        let mut buf = [0u8; 4096];
+        while !received.windows(4).any(|w| w == b"\r\n\r\n") {
           let n = poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap();
           assert!(n > 0);
           received.extend_from_slice(&buf[..n]);
-          if received.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-          }
         }
-        let _ = head_seen_tx.send(());
-
-        // Send ONLY the 413 response headers first without reading any request body bytes so the
-        // client can fill the socket buffer and immediately read 413 while `io.waiting() > 0`.
-        let resp_head =
-          b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 16\r\n\r\n";
+        let answer =
+          b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 7\r\n\r\ntoo big";
         let mut written = 0usize;
-        while written < resp_head.len() {
-          let slices = [IoSlice::new(&resp_head[written..])];
-          let n = poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
-          assert!(n > 0);
-          written += n;
+        while written < answer.len() {
+          let slices = [IoSlice::new(&answer[written..])];
+          written += poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
         }
         poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
-        let _ = sent_413_head_tx.send(());
+        drop(answered);
 
-        // Wait until the client has processed the 413 head, then drain kernel buffers so socket
-        // write capacity returns BEFORE sending the 16-byte response body separately.
-        head_413_seen_rx.recv().unwrap();
-        while let Ok(Ok(n)) = tokio::time::timeout(
-          Duration::from_millis(50),
-          poll_fn(|cx| server.poll_read(cx, &mut buf)),
-        )
-        .await
-        {
-          if n == 0 {
-            break;
-          }
-        }
-
-        let resp_body = b"payload too big!";
-        let mut written = 0usize;
-        while written < resp_body.len() {
-          let slices = [IoSlice::new(&resp_body[written..])];
-          let n = poll_fn(|cx| server.poll_write(cx, &slices)).await.unwrap();
-          assert!(n > 0);
-          written += n;
-        }
-        poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
-      });
+        while poll_fn(|cx| server.poll_read(cx, &mut buf)).await.unwrap() > 0 {}
+        server.input_end()
+      })
     });
 
+    /// Gives one piece at once, and the others when the answer is out. It never ends.
+    struct Upload {
+      is_first: bool,
+      has_answered: mpsc::Receiver<()>,
+    }
+
+    impl io::Read for Upload {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !mem::take(&mut self.is_first) {
+          // It says that the other end is gone, and that is the sign.
+          let _ = self.has_answered.recv();
+        }
+        buf[..64].fill(b'u');
+        Ok(64)
+      }
+    }
+
     let addr = addr_rx.recv().unwrap();
-    let cli_cfg = peer::client_config(DEFAULT_PROVIDER).unwrap();
-    let tls_client = TlsClient::from_config(Arc::new(cli_cfg));
+    let config = peer::client_config(DEFAULT_PROVIDER).unwrap();
+    let tls_client = TlsClient::from_config(Arc::new(config));
     let dialer = Dialer::new(DialOptions::new().with_tls(tls_client)).unwrap();
     let origin = Origin::new(Scheme::Https, "127.0.0.1", addr.port()).unwrap();
     let stream = dialer.dial(&origin, &[Version::Http11], None).unwrap();
-
+    let conn = H1Connection::new(stream, &ClientOptions::new());
     let parked = Arc::new(Mutex::new(None));
     let home = RecordingHome {
       parked: Arc::clone(&parked),
     };
-    let req = Request::post(&format!("https://127.0.0.1:{}/tls-413", addr.port()))
+    let upload = Upload {
+      is_first: true,
+      has_answered,
+    };
+    let req = Request::post(&format!("https://127.0.0.1:{}/upload", addr.port()))
       .unwrap()
-      .map_body(|_| {
-        SendBody::Reader(
-          Box::new(io::repeat(b'z')),
-          BodyLength::Exact(16 * 1024 * 1024),
-        )
-      });
-    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
-    else {
-      panic!("request must stage");
-    };
+      .map_body(|_| SendBody::Reader(Box::new(upload), BodyLength::Unknown));
 
-    // Flush the request head so the server pauses before reading request body bytes.
-    {
-      let Conn { io, output, .. } = &mut *conn;
-      let io = io.as_mut().unwrap();
-      while !output.is_empty() {
-        output.write_blocking(io, None).unwrap();
-      }
-      io.flush(None).unwrap();
-    }
-    head_seen_rx.recv().unwrap();
-    sent_413_head_rx.recv().unwrap();
-    conn.head_sent = true;
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.status(), fulmar_proto::StatusCode::CONTENT_TOO_LARGE);
+    let mut body = String::new();
+    resp.into_body().read_to_string(&mut body).unwrap();
+    assert_eq!(body, "too big");
 
-    // Fill TLS backpressure AFTER the 413 head is already waiting on the socket so `io.waiting()`
-    // is non-empty when `pump(Goal::Head)` receives 413 on its very first round.
-    let payload = Bytes::from(vec![b't'; 16_384]);
-    let mut stalled_tls = false;
-    for _ in 0..4096 {
-      assert!(
-        conn
-          .output
-          .frame_and_push(payload.clone(), false, |buf| {
-            conn.engine.frame_data(16_384, buf)
-          })
-          .is_ok()
-      );
-      let now = Instant::now();
-      let Conn { io, output, .. } = &mut *conn;
-      let io = io.as_mut().unwrap();
-      let _ = output.write_blocking(io, Some(now)).unwrap();
-      if output.is_empty() && io.waiting() > 0 {
-        let flushed = io.flush(Some(now)).unwrap();
-        if flushed.is_none() && io.waiting() > 0 {
-          stalled_tls = true;
-          break;
-        }
-      }
-    }
-    assert!(stalled_tls, "expected stalled TLS upload with waiting > 0");
-    conn.unflushed = true;
-    conn.write_stalled = true;
-
-    // Receive the 413 head; this cancels the upload and suppresses further TLS writes.
-    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
-      panic!("expected early 413 response head");
-    };
-    assert_eq!(head.status(), fulmar_proto::StatusCode::CONTENT_TOO_LARGE);
-    let wire_at_413 = conn.io.as_ref().unwrap().progress().wire();
-    let waiting_at_413 = conn.io.as_ref().unwrap().waiting();
-    assert!(waiting_at_413 > 0, "sealed TLS bytes must still wait");
-
-    // Let the server drain its socket buffer and then send the 16-byte response body separately.
-    head_413_seen_tx.send(()).unwrap();
-    let mut body = Vec::new();
-    let mut chunk = [0u8; 32];
-    while body.len() < 16 {
-      match conn.pump(Goal::Direct(&mut chunk)) {
-        PumpExit::Direct(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
-        PumpExit::Err(err) => panic!("expected 413 response body, got error: {err}"),
-        _ => panic!("expected 413 response body"),
-      }
-    }
-    assert_eq!(body, b"payload too big!");
-    assert_eq!(
-      conn.io.as_ref().unwrap().progress().wire(),
-      wire_at_413,
-      "response body reads after cancelled upload must not transmit pending TLS records"
-    );
-    assert_eq!(
-      conn.io.as_ref().unwrap().waiting(),
-      waiting_at_413,
-      "sealed upload records must remain unsent until abort on drop"
-    );
-
-    conn.complete_exchange();
-    assert!(
-      parked.lock().unwrap().is_none(),
-      "connection with cancelled TLS upload must not be reused"
-    );
-    srv.join().unwrap();
+    assert_eq!(srv.join().unwrap(), Some(InputEnd::Clean));
+    assert!(parked.lock().unwrap().is_none());
   }
 }
