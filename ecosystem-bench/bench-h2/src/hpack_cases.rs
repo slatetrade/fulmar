@@ -1408,7 +1408,7 @@ fn hpack_encode_single_cases(
   // 2. nghttp2 (C)
   {
     let o_chk = oracle.clone();
-    let nvs_run = Ng2Headers::from_oracle(oracle);
+    let nvs_run = Ng2Headers::from_oracle(&oracle);
     let mut def = NgDeflater::new(TABLE_SIZE as usize, track_c_allocs);
     let mut dst = vec![0u8; 4_096];
     if mode == EncodeMode::RepeatWarm {

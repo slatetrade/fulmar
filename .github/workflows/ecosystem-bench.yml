@@ -134,10 +134,12 @@ jobs:
           failed=0
           for pkg in "${pkgs[@]}"; do
             bin="${pkg//-/_}_time"
+            alloc_bin="${pkg//-/_}_alloc"
             echo "::group::check ${pkg}"
             if ! (
               cargo build --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bins \
               && cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --check \
+              && cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${alloc_bin}" -- --check \
               && cargo run --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${bin}" -- --list
             ); then
               failed=1
