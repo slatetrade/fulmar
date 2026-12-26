@@ -347,6 +347,7 @@ pub(crate) fn park_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wake
 enum DeadlineStep {
   Idle,
   Continued,
+  Closed,
   Finished(Result<(), Error>),
 }
 
@@ -540,7 +541,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         &mut self.wake,
       );
       if self.engine.stage() == Stage::Closed {
-        return self.abrupt_end();
+        if self.write_failed || self.driver_error.is_some() || self.engine.fatal_fault.is_some() {
+          if let Some(err) = self.write_error.clone() {
+            self.record_error(err);
+          }
+          return self.abrupt_end();
+        }
+        break;
       }
     }
     for waker in self.wake.drain(..) {
@@ -611,7 +618,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           did_work = true;
         }
         if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.abrupt_end());
+          return self.on_stage_closed(cx, now);
         }
       }
       if Ro::has_open_receivers(&self.ports) {
@@ -627,7 +634,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           }
         }
         if finish_now {
-          return Poll::Ready(self.abrupt_end());
+          return self.on_stage_closed(cx, now);
         }
       }
 
@@ -638,6 +645,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         match self.step_deadline(now) {
           DeadlineStep::Idle => {}
           DeadlineStep::Continued => did_work = true,
+          DeadlineStep::Closed => return self.on_stage_closed(cx, now),
           DeadlineStep::Finished(res) => return Poll::Ready(res),
         }
       }
@@ -737,11 +745,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           self.record_error(Error::from(fault));
         }
         if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.abrupt_end());
+          return self.on_stage_closed(cx, now);
         }
         Ro::apply_notes(&mut self.ports, now, &mut self.engine);
         if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.abrupt_end());
+          return self.on_stage_closed(cx, now);
         }
       }
 
@@ -749,12 +757,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       match self.step_deadline(now) {
         DeadlineStep::Idle => {}
         DeadlineStep::Continued => did_work = true,
+        DeadlineStep::Closed => return self.on_stage_closed(cx, now),
         DeadlineStep::Finished(res) => return Poll::Ready(res),
       }
 
       // 4. the end?
       if self.engine.stage() == Stage::Closed {
-        return Poll::Ready(self.abrupt_end());
+        return self.on_stage_closed(cx, now);
       }
 
       // 5. hand over
@@ -769,7 +778,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         did_work = true;
       }
       if self.engine.stage() == Stage::Closed {
-        return Poll::Ready(self.abrupt_end());
+        return self.on_stage_closed(cx, now);
       }
       if self.handles_gone
         && Ro::is_ports_empty(&self.ports)
@@ -782,7 +791,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         self.engine.shutdown(now);
         did_work = true;
         if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.abrupt_end());
+          return self.on_stage_closed(cx, now);
         }
       }
       Ro::publish_hub(&self.engine, &self.hub, &mut self.published, &mut self.wake);
@@ -846,12 +855,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 did_work = true;
               }
               if self.engine.stage() == Stage::Closed {
-                return Poll::Ready(self.abrupt_end());
+                return self.on_stage_closed(cx, now);
               }
             }
             self.engine.fill(now);
             if self.engine.stage() == Stage::Closed {
-              return Poll::Ready(self.abrupt_end());
+              return self.on_stage_closed(cx, now);
             }
             if Ro::retire_flushed(&mut self.ports, now, &mut self.engine) {
               did_work = true;
@@ -862,7 +871,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 self.engine.shutdown(now);
               }
               if self.engine.stage() == Stage::Closed {
-                return Poll::Ready(self.abrupt_end());
+                return self.on_stage_closed(cx, now);
               }
             }
             if self.engine.outbound().is_empty() {
@@ -1006,7 +1015,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           return Poll::Ready(self.finish_faulted());
         }
       } else if self.engine.stage() == Stage::Closed {
-        return Poll::Ready(self.abrupt_end());
+        return self.on_stage_closed(cx, now);
       }
 
       if self.engine.stage() != stage_before {
@@ -1079,6 +1088,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       && (!Ro::IS_CLIENT || (self.driver_error.is_none() && self.engine.fatal_fault.is_none()))
   }
 
+  /// Completes a connection that reached `Stage::Closed` outside the write flush loop:
+  /// orderly closes (no write failure, driver error, or fatal fault) enter `poll_shutdown` +
+  /// `poll_discard` so unread peer frames do not trigger a TCP RST; faulted closes abort
+  /// immediately while preserving any saved write error.
+  fn on_stage_closed(&mut self, cx: &mut Context<'_>, now: Instant) -> Poll<Result<(), Error>> {
+    if !self.write_failed && self.driver_error.is_none() && self.engine.fatal_fault.is_none() {
+      self.enter_server_shutdown(cx, now)
+    } else {
+      if let Some(err) = self.write_error.clone() {
+        self.record_error(err);
+      }
+      Poll::Ready(self.abrupt_end())
+    }
+  }
+
   /// Runs the engine's deadline step when its next deadline has arrived.
   fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
     if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing && self.engine.fatal_fault.is_some()
@@ -1108,11 +1132,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.record_error(Error::from(fault));
     }
     if self.engine.stage() == Stage::Closed {
-      return DeadlineStep::Finished(self.abrupt_end());
+      return DeadlineStep::Closed;
     }
     Ro::apply_notes(&mut self.ports, now, &mut self.engine);
     if self.engine.stage() == Stage::Closed {
-      return DeadlineStep::Finished(self.abrupt_end());
+      return DeadlineStep::Closed;
     }
     DeadlineStep::Continued
   }

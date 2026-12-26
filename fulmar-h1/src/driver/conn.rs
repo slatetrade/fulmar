@@ -18,7 +18,7 @@ use agnostic_net::Net;
 use fulmar_net::{Exclusive, LazyTimer, NetStream, Parking, Watch};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySource, Bytes, ConnectInfo, DirectRead, Error, ErrorKind,
-  Fields, InputEnd, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
+  Fields, InputEnd, Limit, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
   RetryClass, SendError,
 };
 use std::{

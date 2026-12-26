@@ -4139,3 +4139,91 @@ async fn dropped_unread_completed_bodies_return_connection_window_credit() {
   assert_eq!(server.stats().open(), 0);
   assert_eq!(server.stats().unread(), 0);
 }
+
+/// Receiving a peer `GOAWAY` with an unknown error code on an idle server connection followed by a
+/// trailing `PING` frame must close cleanly with TCP FIN (EOF) rather than TCP RST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_goaway_unknown_code_then_ping_closes_cleanly_without_rst() {
+  use agnostic_net::{TcpListener as _, TcpStream as _};
+  use fulmar_net::{Acceptor, AcceptorOptions};
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+
+  let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind");
+  let addr = listener.local_addr().unwrap();
+  let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+  let srv_task = tokio::spawn(async move {
+    let (tcp, _) = listener.accept().await.expect("accept");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let mut server = ServerConnection::<TokioNet>::new(stream, &Options::server()).unwrap();
+    let next = server.next_request().await;
+    assert!(
+      matches!(next, Ok(None)),
+      "server must end cleanly after peer GOAWAY, got {next:?}"
+    );
+  });
+
+  let mut cli = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+    .await
+    .expect("connect");
+  cli.set_nodelay(true).unwrap();
+
+  // Client preface + empty SETTINGS frame.
+  cli
+    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+    .await
+    .expect("write preface");
+
+  // Read server SETTINGS and SETTINGS ACK (order independent), answering SETTINGS with ACK.
+  let mut got_settings = false;
+  let mut got_ack = false;
+  while !(got_settings && got_ack) {
+    let mut hdr = [0u8; 9];
+    cli.read_exact(&mut hdr).await.expect("read frame header");
+    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+      cli
+        .read_exact(&mut payload)
+        .await
+        .expect("read frame payload");
+    }
+    if hdr[3] == 0x04 {
+      if (hdr[4] & 0x01) != 0 {
+        got_ack = true;
+      } else {
+        got_settings = true;
+        // SETTINGS ACK.
+        cli
+          .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+          .await
+          .expect("write settings ack");
+      }
+    }
+  }
+
+  // Send GOAWAY with an unknown error code (0xffff_ffff) followed by a PING frame.
+  let goaway: [u8; 17] = [
+    0, 0, 8, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+  ];
+  let ping: [u8; 17] = [
+    0, 0, 8, 0x06, 0, 0, 0, 0, 0, b'h', b'2', b's', b'p', b'e', b'c', 0, 0,
+  ];
+  cli.write_all(&goaway).await.expect("write goaway");
+  cli.write_all(&ping).await.expect("write ping");
+  cli.flush().await.expect("flush");
+
+  // Drain until EOF; a server `io.abort()` would surface as `ConnectionReset`.
+  let mut buf = [0u8; 64];
+  loop {
+    match cli.read(&mut buf).await {
+      Ok(0) => break,
+      Ok(_) => {}
+      Err(err) => panic!("expected clean EOF after peer GOAWAY + PING, got {err:?}"),
+    }
+  }
+  drop(cli);
+  srv_task.await.expect("server task");
+}
