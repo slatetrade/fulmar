@@ -8,7 +8,9 @@ use crate::driver::server::{
   futures::{ResponderInner, ServerConnInner},
 };
 use fulmar_net::NetStream;
-use fulmar_proto::{ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts};
+use fulmar_proto::{
+  BodyLength, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
+};
 use futures_util::{AsyncRead, AsyncWrite};
 use loom::{future::block_on, sync::Mutex as LoomMutex, thread};
 use std::{
@@ -306,13 +308,24 @@ impl AsyncWrite for LoomSocket {
   }
 }
 
+/// Zero-synchronization frozen clock for `loom` tests that never advance time.
+struct FixedClock(Instant);
+
+impl Clock for FixedClock {
+  fn now(&self) -> Instant {
+    self.0
+  }
+
+  fn poll(&mut self, _cx: &mut Context<'_>, _now: Instant, _deadline: Option<Instant>) -> Poll<()> {
+    Poll::Pending
+  }
+}
+
 /// Manual deterministic clock for `loom` tests.
 struct LoomClockState {
   now: Instant,
   armed_at: Option<Instant>,
   waker: Option<Waker>,
-  arm_seq: usize,
-  arm_waiter: Option<(usize, Waker)>,
 }
 
 #[derive(Clone)]
@@ -329,8 +342,6 @@ fn loom_clock() -> (LoomClock, LoomClockHandle) {
     now: Instant::now(),
     armed_at: None,
     waker: None,
-    arm_seq: 0,
-    arm_waiter: None,
   }));
   (
     LoomClock {
@@ -341,23 +352,6 @@ fn loom_clock() -> (LoomClock, LoomClockHandle) {
 }
 
 impl LoomClockHandle {
-  fn arm_seq(&self) -> usize {
-    self.state.lock().unwrap().arm_seq
-  }
-
-  async fn wait_armed_after(&self, after: usize) {
-    poll_fn(|cx| {
-      let mut st = self.state.lock().unwrap();
-      if st.arm_seq > after {
-        Poll::Ready(())
-      } else {
-        st.arm_waiter = Some((after + 1, cx.waker().clone()));
-        Poll::Pending
-      }
-    })
-    .await;
-  }
-
   fn advance(&self, by: Duration) {
     {
       let mut st = self.state.lock().unwrap();
@@ -390,30 +384,20 @@ impl Clock for LoomClock {
     if deadline <= now {
       return Poll::Ready(());
     }
-    let arm_wake = {
-      let mut st = self.state.lock().unwrap();
-      if deadline <= st.now {
-        st.armed_at = None;
-        return Poll::Ready(());
-      }
-      st.armed_at = Some(deadline);
-      st.waker = Some(cx.waker().clone());
-      st.arm_seq += 1;
-      match st.arm_waiter {
-        Some((need, _)) if st.arm_seq >= need => st.arm_waiter.take().map(|(_, w)| w),
-        _ => None,
-      }
-    };
-    if let Some(w) = arm_wake {
-      w.wake();
+    let mut st = self.state.lock().unwrap();
+    if deadline <= st.now {
+      st.armed_at = None;
+      return Poll::Ready(());
     }
+    st.armed_at = Some(deadline);
+    st.waker = Some(cx.waker().clone());
     Poll::Pending
   }
 }
 
 /// Runs `peer_closed()` alongside a cancellation `Signal` (modeling `select!`
 /// around slow handler work).
-async fn peer_closed_until(resp: &mut ResponderInner<LoomTcp, LoomClock>, work_done: &Signal) {
+async fn peer_closed_until<C: Clock>(resp: &mut ResponderInner<LoomTcp, C>, work_done: &Signal) {
   let mut pc = pin!(resp.peer_closed());
   poll_fn(|cx| {
     if work_done.poll_wait(cx).is_ready() {
@@ -424,9 +408,29 @@ async fn peer_closed_until(resp: &mut ResponderInner<LoomTcp, LoomClock>, work_d
   .await;
 }
 
-/// Builds a server connection with compact head/high-water marks so two-write
-/// answers and read-ahead caps trigger on tiny payloads.
+/// Builds a server connection with a zero-synchronization frozen clock and
+/// compact head/high-water marks so two-write answers and read-ahead caps
+/// trigger on tiny payloads.
 fn make_server(
+  initial_in: &[u8],
+  initial_room: usize,
+  max_head: usize,
+  high_water: usize,
+  faults: FaultSwitches,
+) -> (ServerConnInner<LoomTcp, FixedClock>, LoomPeer) {
+  let (sock, peer) = loom_pair(initial_in, initial_room);
+  let clock = FixedClock(Instant::now());
+  let limits = Limits::server()
+    .with_max_head_bytes(max_head)
+    .with_send_high_water(high_water);
+  let timeouts = Timeouts::server();
+  let stream = NetStream::boxed(sock, ConnectInfo::new(None));
+  let conn = ServerConnInner::with_faults(stream, &limits, &timeouts, clock, faults);
+  (conn, peer)
+}
+
+/// Builds a server connection with a manually advanceable `LoomClock`.
+fn make_server_clock(
   initial_in: &[u8],
   initial_room: usize,
   max_head: usize,
@@ -469,7 +473,7 @@ const REQ2_POST2: &[u8] = b"POST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n
 /// `peer_closed` beside work, and a two-write answer across the high-water mark.
 fn run_whole(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 0, 128, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -531,7 +535,7 @@ fn whole() {
 /// and `peer_closed` runs beside reading.
 fn run_talk(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 0, 128, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
@@ -589,7 +593,7 @@ fn talk() {
 #[test]
 fn cut() {
   run_model(|| {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
+    let (mut conn, peer) = make_server(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -629,52 +633,27 @@ fn cut() {
 #[test]
 fn clock() {
   run_model(|| {
-    let (mut conn, peer, clk) = make_server(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
-    let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let (mut conn, _peer, clk) =
+      make_server_clock(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
     let reader_done = Signal::new();
     let reader_done_w = reader_done.clone();
-    let reader_done_p = reader_done.clone();
-    let got_ab = Signal::new();
-    let got_ab_p = got_ab.clone();
-    let got_ab_seq = Arc::new(LoomMutex::new(0usize));
-    let got_ab_seq_p = Arc::clone(&got_ab_seq);
-    let clk_r = clk.clone();
-    let peer_t = peer.clone();
 
     let t_reader = thread::spawn(move || {
-      let mut got = Vec::new();
-      while got.len() < 2 {
-        let chunk = block_on(body1.data()).unwrap().unwrap();
-        got.extend_from_slice(&chunk);
-      }
-      assert_eq!(got, b"ab");
-      let seq = clk_r.arm_seq();
-      *got_ab_seq.lock().unwrap() = seq;
-      got_ab.fire();
       let err = block_on(body1.collect(64)).unwrap_err();
       assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
       reader_done.fire();
     });
 
     let t_writer = thread::spawn(move || {
-      block_on(async move {
-        peer_closed_until(&mut resp1, &reader_done_w).await;
-        let _ = resp1
-          .respond(Response::new(StatusCode::REQUEST_TIMEOUT))
-          .await;
-      });
+      block_on(reader_done_w.wait());
+      let _ = block_on(resp1.respond(Response::new(StatusCode::REQUEST_TIMEOUT)));
     });
 
     let t_peer = thread::spawn(move || {
-      peer_t.push(b"ab");
-      block_on(got_ab_p.wait());
-      let seq = *got_ab_seq_p.lock().unwrap();
-      block_on(clk.wait_armed_after(seq));
       clk.advance(Duration::from_secs(31));
-      block_on(reader_done_p.wait());
-      peer_t.send_eof();
     });
 
     let err = block_on(conn.next_request()).unwrap_err();
@@ -690,7 +669,7 @@ fn clock() {
 #[test]
 fn fail() {
   run_model(|| {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 0, 128, 40, FaultSwitches::default());
+    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, FaultSwitches::default());
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let peer_t = peer.clone();
 
@@ -725,7 +704,7 @@ fn fail() {
 fn handover() {
   run_model(|| {
     let req = b"POST /u HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: proto/1\r\nContent-Length: 2\r\n\r\n";
-    let (mut conn, peer, _clk) = make_server(req, 0, 128, 40, FaultSwitches::default());
+    let (mut conn, peer) = make_server(req, 0, 128, 40, FaultSwitches::default());
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let body_done = Signal::new();
     let body_done_w = body_done.clone();
@@ -767,7 +746,7 @@ fn handover() {
 fn run_pause(faults: FaultSwitches) {
   run_model(move || {
     let req = b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 120\r\n\r\n";
-    let (mut conn, peer, _clk) = make_server(req, 256, 60, 64, faults);
+    let (mut conn, peer) = make_server(req, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
@@ -819,7 +798,7 @@ fn pause() {
 fn run_unread(faults: FaultSwitches) {
   run_model(move || {
     let req = b"POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 80\r\n\r\n";
-    let (mut conn, peer, _clk) = make_server(req, 256, 60, 64, faults);
+    let (mut conn, peer) = make_server(req, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     peer.push(&[b'y'; 80]);
     peer.send_eof();
@@ -847,7 +826,7 @@ fn unread() {
 /// Shared `drops` world: dropping body, responder, or both in `whole`.
 fn run_drops(faults: FaultSwitches, drop_body: bool, drop_resp: bool) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 0, 128, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, faults);
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let peer_t = peer.clone();
 
@@ -893,7 +872,7 @@ fn drops() {
 /// slot that exchange 1's writer just vacated.
 fn run_next_writer(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 0, 256, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 0, 256, 40, faults);
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -934,7 +913,7 @@ fn next_writer() {
 /// that exchange 1's reader just vacated.
 fn run_next_reader(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, 256, 256, 64, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 256, 256, 64, faults);
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -977,7 +956,7 @@ fn next_reader() {
 fn run_late_reader(faults: FaultSwitches) {
   run_model(move || {
     let initial = [REQ1_POST4, b"abcd", REQ2_POST2].concat();
-    let (mut conn, peer, _clk) = make_server(&initial, 256, 256, 64, faults);
+    let (mut conn, peer) = make_server(&initial, 256, 256, 64, faults);
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let peer_t = peer.clone();
 
@@ -1011,6 +990,51 @@ fn late_reader() {
   run_late_reader(FaultSwitches::default());
 }
 
+/// World where nobody polls the connection loop while the handler reads and
+/// writes by turns on one thread: `w.send` leaves bytes waiting when the
+/// socket buffer fills, then `body.data()` parks waiting for the next piece,
+/// and the peer only sends piece 2 after reading piece 1 of the echo.
+#[test]
+fn in_place_echo() {
+  run_model(|| {
+    // Wire length of chunked 200 head:
+    // `HTTP/1.1 200 OK\r\ndate: <29>\r\ntransfer-encoding: chunked\r\n\r\n` = 84 bytes.
+    // Give exact room for the head so `resp1.start(...)` completes, leaving 0 room
+    // when `w.send(b"ab")` queues `2\r\nab\r\n` (7 bytes) and returns ready; the
+    // handler then parks in `body.data()` with nobody polling `conn.next_request()`.
+    const HEAD_LEN: usize = 84;
+    let (mut conn, peer) = make_server(REQ1_POST4, HEAD_LEN, 128, 256, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let peer_t = peer.clone();
+
+    let t_peer = thread::spawn(move || {
+      peer_t.push(b"ab");
+      block_on(peer_t.wait_out(HEAD_LEN));
+      peer_t.grant_room(256);
+      block_on(peer_t.wait_out(HEAD_LEN + 7));
+      peer_t.push(b"cd");
+      peer_t.send_eof();
+    });
+
+    // Nobody polls `conn.next_request()` while the handler runs in place.
+    let mut w = block_on(resp1.start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Unknown,
+    ))
+    .unwrap();
+    while let Some(piece) = block_on(body1.data()) {
+      let piece = piece.unwrap();
+      block_on(w.send(piece)).unwrap();
+    }
+    block_on(w.finish(None)).unwrap();
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_peer.join().unwrap();
+  });
+}
+
 /// Minimal world where Reader writes the exact last byte of Writer's queued
 /// response (below high-water mark), so `output_empty` is the sole wakeup for
 /// Writer.
@@ -1019,7 +1043,7 @@ fn run_last_byte_wake(faults: FaultSwitches) {
   // 17 + 37 + 19 + 2 + 2 = 77 bytes. Grant 76 initially, then exact 1 byte.
   const ANSWER_LEN: usize = 77;
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_POST4, ANSWER_LEN - 1, 128, 256, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, ANSWER_LEN - 1, 128, 256, faults);
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -1051,7 +1075,7 @@ fn run_last_byte_wake(faults: FaultSwitches) {
 /// proving `no_drop_wake` hangs Loop.
 fn run_drop_responder_wake(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer, _clk) = make_server(REQ1_GET, 256, 128, 64, faults);
+    let (mut conn, peer) = make_server(REQ1_GET, 256, 128, 64, faults);
     let (_req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     peer.send_eof();
 

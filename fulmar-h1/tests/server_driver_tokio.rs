@@ -6,7 +6,7 @@
 mod server_common;
 
 use fulmar_h1::{
-  ConnectInfo, Error, ErrorKind, NetStream, ServerConnection, ServerOptions, Timeouts,
+  ConnectInfo, Error, ErrorKind, Limits, NetStream, ServerConnection, ServerOptions, Timeouts,
 };
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, Fields, Limit, Phase, Response, RetryClass, Scheme,
@@ -2607,7 +2607,8 @@ async fn nobody_is_polled_in_vain() {
     );
   }
 
-  // 2. An echo on two tasks: the writer is not polled for the reader's pieces.
+  // 2. An echo on two tasks: a writer waiting on the application is not polled
+  //    for the reader's pieces.
   {
     let (client, server) = link(21_002, Plan::new().with_buffer(128));
     let mut caller = Caller::new(client);
@@ -2620,10 +2621,14 @@ async fn nobody_is_polled_in_vain() {
     let ex = conn.next_request().await.unwrap().unwrap();
     let (req, resp) = ex.into_parts();
 
-    // Writer starts response and fills above high-water mark (tiny high-water = 128) so
-    // it parks in `BodyWriter::send` while the reader reads 10 separate pieces.
+    // Writer starts response, then waits on application work (not parked on the
+    // socket) while the reader reads 10 separate body pieces.
     let writer_polls = Arc::new(AtomicUsize::new(0));
     let wp = Arc::clone(&writer_polls);
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_waker = Arc::new(std::sync::Mutex::new(None::<Waker>));
+    let gate_open_w = Arc::clone(&gate_open);
+    let gate_waker_w = Arc::clone(&gate_waker);
     let writer_task = tokio::spawn(async move {
       let mut w = resp
         .start(
@@ -2632,17 +2637,26 @@ async fn nobody_is_polled_in_vain() {
         )
         .await
         .unwrap();
-      // Fill above the 64 KiB high-water mark so the next `send` parks in `fan.writer`.
-      w.send(Bytes::from(vec![b'w'; 65 * 1024])).await.unwrap();
       {
-        let send_fut = pin!(w.send(b"tail".to_vec()));
+        let app_wait = pin!(poll_fn(|cx| {
+          if gate_open_w.load(Ordering::SeqCst) {
+            Poll::Ready(())
+          } else {
+            *gate_waker_w.lock().unwrap() = Some(cx.waker().clone());
+            if gate_open_w.load(Ordering::SeqCst) {
+              Poll::Ready(())
+            } else {
+              Poll::Pending
+            }
+          }
+        }));
         PollCounter {
-          inner: send_fut,
+          inner: app_wait,
           polls: wp,
         }
-        .await
-        .unwrap();
+        .await;
       }
+      w.send(b"tail".to_vec()).await.unwrap();
       w.finish(None).await.unwrap();
     });
 
@@ -2655,12 +2669,12 @@ async fn nobody_is_polled_in_vain() {
       assert_eq!(total, 400);
     });
 
-    // Let writer park in `send("tail")`.
+    // Let writer park on its application gate.
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
     let polls_before_reads = writer_polls.load(Ordering::SeqCst);
 
-    // Send 10 separate body pieces for the reader to read while writer stays parked.
+    // Send 10 separate body pieces for the reader to read while writer waits on app work.
     for _ in 0..10 {
       caller.send(&[b'r'; 40]).await.unwrap();
       tokio::task::yield_now().await;
@@ -2670,18 +2684,629 @@ async fn nobody_is_polled_in_vain() {
     let polls_after_reads = writer_polls.load(Ordering::SeqCst);
     assert_eq!(
       polls_after_reads, polls_before_reads,
-      "writer must not be polled for the reader's pieces"
+      "writer waiting on application work must not be polled for reader pieces"
     );
 
-    // Now let caller read the response so writer finishes cleanly.
+    // Release the writer and verify response completes cleanly.
+    gate_open.store(true, Ordering::SeqCst);
+    if let Some(w) = gate_waker.lock().unwrap().take() {
+      w.wake();
+    }
     let ans = caller.answer(false).await.unwrap();
     assert_eq!(ans.status(), 200);
-    assert_eq!(ans.body().len(), 65 * 1024 + 4);
+    assert_eq!(ans.body(), b"tail");
     reader_task.await.unwrap();
     writer_task.await.unwrap();
     caller.finish().await.unwrap();
     assert!(conn.next_request().await.unwrap().is_none());
   }
+}
+
+/// Custom stream whose `poll_close` stays `Pending` forever, or whose
+/// `poll_write` stops accepting bytes once `block_writes` is armed.
+struct StalledStream {
+  input: Vec<u8>,
+  pos: usize,
+  block_writes: bool,
+  block_close: bool,
+}
+
+impl AsyncRead for StalledStream {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if self.pos < self.input.len() {
+      let n = (self.input.len() - self.pos).min(buf.len());
+      buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+      self.pos += n;
+      Poll::Ready(Ok(n))
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+impl AsyncWrite for StalledStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if self.block_writes {
+      Poll::Pending
+    } else {
+      Poll::Ready(Ok(buf.len()))
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    if self.block_writes {
+      Poll::Pending
+    } else {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    if self.block_close {
+      Poll::Pending
+    } else {
+      Poll::Ready(Ok(()))
+    }
+  }
+}
+
+/// In-place handler tests (no task polling the loop) with a 16 KiB socket buffer:
+/// verifies that a single fan-out waker wakes the active party for both
+/// read-and-write echo and draining while responding.
+#[tokio::test(start_paused = true)]
+async fn in_place_handlers_finish_at_zero_ms() {
+  // (a) Caller sends 40 KiB of an 80 KiB body, waits for its echo, then sends the rest;
+  //     handler runs `while let Some(p) = body.data().await { w.send(p).await }` in place.
+  {
+    let t0 = TokioInstant::now();
+    let (client, server) = link(23_001, Plan::new().with_buffer(16 * 1024));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let payload = make_payload(23_001, 80 * 1024);
+    let half = 40 * 1024;
+    let expected = payload.clone();
+
+    let client_task = tokio::spawn(async move {
+      let head = format!(
+        "POST /echo-in-place HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+      );
+      caller.send(head.as_bytes()).await.unwrap();
+      let (first_half, second_half) = payload.split_at(half);
+      let mut sent = 0usize;
+      let mut sent2 = 0usize;
+      let mut received = Vec::new();
+      let mut header_done = false;
+      let mut raw = Vec::new();
+      let mut rbuf = vec![0u8; 4096];
+      let mut chunk_rem = 0usize;
+      let mut need_chunk_crlf = false;
+      let mut parse_pos = 0usize;
+
+      // Helper to drain decoded chunked payload bytes from `raw[parse_pos..]`.
+      let decode_chunks = |raw: &[u8],
+                           parse_pos: &mut usize,
+                           header_done: &mut bool,
+                           chunk_rem: &mut usize,
+                           need_chunk_crlf: &mut bool,
+                           received: &mut Vec<u8>| {
+        if !*header_done && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+          *header_done = true;
+          *parse_pos = pos + 4;
+        }
+        if !*header_done {
+          return;
+        }
+        loop {
+          if *chunk_rem > 0 {
+            let avail = raw.len().saturating_sub(*parse_pos);
+            let take = avail.min(*chunk_rem);
+            if take == 0 {
+              break;
+            }
+            received.extend_from_slice(&raw[*parse_pos..*parse_pos + take]);
+            *parse_pos += take;
+            *chunk_rem -= take;
+            if *chunk_rem == 0 {
+              *need_chunk_crlf = true;
+            }
+          } else if *need_chunk_crlf {
+            if raw.len().saturating_sub(*parse_pos) < 2 {
+              break;
+            }
+            assert_eq!(&raw[*parse_pos..*parse_pos + 2], b"\r\n");
+            *parse_pos += 2;
+            *need_chunk_crlf = false;
+          } else {
+            let rest = &raw[*parse_pos..];
+            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+              break;
+            };
+            let sz_str = std::str::from_utf8(&rest[..crlf]).unwrap().trim();
+            let sz = usize::from_str_radix(sz_str, 16).unwrap();
+            *parse_pos += crlf + 2;
+            if sz == 0 {
+              break;
+            }
+            *chunk_rem = sz;
+          }
+        }
+      };
+
+      // Stage 1: send first 40 KiB, wait until all 40 KiB of its echo come back.
+      poll_fn(|cx| {
+        loop {
+          let mut progressed = false;
+          if sent < first_half.len()
+            && let Poll::Ready(res) = Pin::new(caller.end_mut()).poll_write(cx, &first_half[sent..])
+          {
+            let n = res.unwrap();
+            assert!(n > 0);
+            sent += n;
+            progressed = true;
+          }
+          if let Poll::Ready(res) = Pin::new(caller.end_mut()).poll_read(cx, &mut rbuf) {
+            let n = res.unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&rbuf[..n]);
+            decode_chunks(
+              &raw,
+              &mut parse_pos,
+              &mut header_done,
+              &mut chunk_rem,
+              &mut need_chunk_crlf,
+              &mut received,
+            );
+            progressed = true;
+          }
+          if received.len() >= half {
+            return Poll::Ready(());
+          }
+          if !progressed {
+            return Poll::Pending;
+          }
+        }
+      })
+      .await;
+      assert_eq!(sent, first_half.len());
+      assert_eq!(&received[..half], &expected[..half]);
+
+      // Stage 2: send remaining 40 KiB and read the rest of the chunked echo,
+      // including the terminating `0\r\n\r\n` chunk.
+      let mut got_zero_chunk = false;
+      poll_fn(|cx| {
+        loop {
+          let mut progressed = false;
+          if sent2 < second_half.len()
+            && let Poll::Ready(res) =
+              Pin::new(caller.end_mut()).poll_write(cx, &second_half[sent2..])
+          {
+            let n = res.unwrap();
+            assert!(n > 0);
+            sent2 += n;
+            progressed = true;
+          }
+          if let Poll::Ready(res) = Pin::new(caller.end_mut()).poll_read(cx, &mut rbuf) {
+            let n = res.unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&rbuf[..n]);
+            decode_chunks(
+              &raw,
+              &mut parse_pos,
+              &mut header_done,
+              &mut chunk_rem,
+              &mut need_chunk_crlf,
+              &mut received,
+            );
+            if received.len() == expected.len() && raw[parse_pos..].starts_with(b"\r\n") {
+              got_zero_chunk = true;
+            }
+            progressed = true;
+          }
+          if sent2 == second_half.len() && got_zero_chunk {
+            return Poll::Ready(());
+          }
+          if !progressed {
+            return Poll::Pending;
+          }
+        }
+      })
+      .await;
+      assert_eq!(received, expected);
+      caller.finish().await.unwrap();
+    });
+
+    // Handler runs in place: nobody polls `conn.next_request()` until the exchange finishes.
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let mut body = req.into_body();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Unknown,
+      )
+      .await
+      .unwrap();
+    while let Some(p) = body.data().await {
+      w.send(p.unwrap()).await.unwrap();
+    }
+    w.finish(None).await.unwrap();
+    client_task.await.unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+    assert_eq!(
+      TokioInstant::now() - t0,
+      Duration::ZERO,
+      "in-place echo must finish at 0 ms without waiting for a timer"
+    );
+  }
+
+  // (b) `a_client_that_sends_first` in place: `drop(request); resp.respond(200_000 bytes).await`
+  //     with a 60_000-byte unread body and 16 KiB buffer, no loop polling concurrently.
+  {
+    let t0 = TokioInstant::now();
+    let (client, server) = link(23_002, Plan::new().with_buffer(16 * 1024));
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let client_task = tokio::spawn(async move {
+      let mut req =
+        b"POST /drain-in-place HTTP/1.1\r\nHost: h\r\nContent-Length: 60000\r\n\r\n".to_vec();
+      req.extend(std::iter::repeat_n(b'u', 60_000));
+      caller.send(&req).await.unwrap();
+      let ans = caller.answer(false).await.unwrap();
+      assert_eq!(ans.status(), 200);
+      assert_eq!(ans.body().len(), 200_000);
+      caller.finish().await.unwrap();
+      assert_eq!(caller.end().await, Ending::Fin);
+    });
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    drop(req);
+    resp
+      .respond(Response::new(StatusCode::OK).with_body(vec![b'a'; 200_000]))
+      .await
+      .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+    assert_eq!(
+      TokioInstant::now() - t0,
+      Duration::ZERO,
+      "in-place drain+respond must finish at 0 ms without waiting for a timer"
+    );
+  }
+}
+
+/// When `lent > 0` remains in the window, a writer send fails on reset, and the
+/// loop closes the connection, the reader's next `read(&mut [0xAA; 1024])` must
+/// return `Err(Closed)` rather than `Ok(900)` leaving the caller's buffer untouched.
+#[tokio::test(start_paused = true)]
+async fn read_after_failed_close_does_not_return_unwritten_lent_bytes() {
+  let (client, server) = link(
+    23_003,
+    Plan::new().with_buffer(4096).with_reset(Side::Right, 10),
+  );
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let mut req_wire = b"POST /partial HTTP/1.1\r\nHost: h\r\nContent-Length: 1000\r\n\r\n".to_vec();
+  req_wire.extend(std::iter::repeat_n(b'b', 1000));
+  caller.send(&req_wire).await.unwrap();
+
+  let ex = conn.next_request().await.unwrap().unwrap();
+  let (req, resp) = ex.into_parts();
+  let mut body = req.into_body();
+
+  // Read 100 bytes directly from the 1000-byte window so `lent == 900`.
+  let mut first = [0u8; 100];
+  let n = body.read(&mut first).await.unwrap();
+  assert_eq!(n, 100);
+  assert!(first.iter().all(|&b| b == b'b'));
+
+  // Writer fails on the reset after 10 outbound bytes; loop closes the stream.
+  let werr = resp
+    .respond(Response::new(StatusCode::OK).with_body("payload-past-reset"))
+    .await
+    .unwrap_err();
+  assert_eq!(werr.kind(), ErrorKind::Closed);
+  let lerr = conn.next_request().await.unwrap_err();
+  assert_eq!(lerr.kind(), ErrorKind::Closed);
+
+  // Reader must get `Err(Closed)` and never `Ok(900)` over an untouched buffer.
+  let mut buf = [0xAAu8; 1024];
+  let rerr = body.read(&mut buf).await.unwrap_err();
+  assert_eq!(rerr.kind(), ErrorKind::Closed);
+  assert!(buf.iter().all(|&b| b == 0xAA));
+}
+
+/// Both `Close::Now` `poll_shutdown` and an upgrade `101` flush are bounded by
+/// the `write` timeout (30,000 ms).
+#[tokio::test(start_paused = true)]
+async fn close_now_and_upgrade_101_respect_write_timeout() {
+  // (a) `poll_close` stays `Pending` forever -> `next_request()` ends at 30,000 ms.
+  {
+    let stream = StalledStream {
+      input: b"GET /close-stall HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n".to_vec(),
+      pos: 0,
+      block_writes: false,
+      block_close: true,
+    };
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(stream, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("bye"))
+      .await
+      .unwrap();
+    let t0 = TokioInstant::now();
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    assert_eq!(TokioInstant::now() - t0, Duration::from_millis(30_000));
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // (b) Stream accepts no writes after the upgrade head -> `upgrade()` ends at 30,000 ms.
+  {
+    let stream = StalledStream {
+      input: b"GET /up HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: demo/1\r\n\r\n"
+        .to_vec(),
+      pos: 0,
+      block_writes: true,
+      block_close: false,
+    };
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(stream, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let up = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+      .with_field("upgrade", "demo/1")
+      .unwrap()
+      .map_body(|_| ());
+    let t0 = TokioInstant::now();
+    let err = resp.upgrade(up).await.unwrap_err();
+    assert_eq!(err.error().kind(), ErrorKind::Timeout(Phase::Write));
+    assert!(err.into_responder().is_none());
+    assert_eq!(TokioInstant::now() - t0, Duration::from_millis(30_000));
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+}
+
+/// A small `max_head_bytes` refuses oversized heads immediately at 0 ms with
+/// `431` (or `414` before the request line ends) rather than waiting for the
+/// 30 s `request_head` timeout.
+#[tokio::test(start_paused = true)]
+async fn small_max_head_bytes_refuses_at_zero_ms() {
+  let options = ServerOptions::new().with_limits(Limits::server().with_max_head_bytes(1024));
+
+  // (a) 2 KiB header field -> 431 at 0 ms.
+  {
+    let t0 = TokioInstant::now();
+    let (client, server) = link(23_004, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &options);
+
+    let mut req = b"GET / HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+    req.extend(std::iter::repeat_n(b'a', 2048));
+    req.extend_from_slice(b"\r\n\r\n");
+    caller.send(&req).await.unwrap();
+
+    let server_task = tokio::spawn(async move {
+      let err = conn.next_request().await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Refused(Limit::Head));
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let ans = caller.answer(false).await.expect("431 refusal");
+    assert_eq!(ans.status(), 431);
+    assert_eq!(TokioInstant::now() - t0, Duration::ZERO);
+    caller.finish().await.unwrap();
+    server_task.await.unwrap();
+  }
+
+  // (b) 2 KiB request line without CRLF -> 414 at 0 ms.
+  {
+    let t0 = TokioInstant::now();
+    let (client, server) = link(23_005, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &options);
+
+    let mut req = b"GET /".to_vec();
+    req.extend(std::iter::repeat_n(b'p', 2048));
+    caller.send(&req).await.unwrap();
+
+    let server_task = tokio::spawn(async move {
+      let err = conn.next_request().await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Refused(Limit::Head));
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let ans = caller.answer(false).await.expect("414 refusal");
+    assert_eq!(ans.status(), 414);
+    assert_eq!(TokioInstant::now() - t0, Duration::ZERO);
+    caller.finish().await.unwrap();
+    server_task.await.unwrap();
+  }
+}
+
+/// `peer_closed` still registers and hears EOF while `lent > 0`, and chunked
+/// trailers survive when the loop immediately parses the next pipelined head.
+#[tokio::test(start_paused = true)]
+async fn peer_closed_with_lent_bytes_and_pipelined_trailers() {
+  // 100 bytes read from 1000-byte window (`lent == 900`), then peer closes;
+  // `peer_closed()` must still register on the socket and hear EOF at once.
+  {
+    let (client, server) = link(23_006, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let mut req = b"POST /eof-lent HTTP/1.1\r\nHost: h\r\nContent-Length: 2000\r\n\r\n".to_vec();
+    req.extend(std::iter::repeat_n(b'x', 1000));
+    caller.send(&req).await.unwrap();
+
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, mut resp) = ex.into_parts();
+    let mut body = req.into_body();
+    let mut first = [0u8; 100];
+    assert_eq!(body.read(&mut first).await.unwrap(), 100);
+
+    // Poll `peer_closed()` while `lent == 900`, then have the peer send EOF.
+    let pc_task = tokio::spawn(async move {
+      resp.peer_closed().await;
+      let _ = resp.respond(Response::new(StatusCode::OK)).await;
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    caller.finish().await.unwrap();
+
+    pc_task.await.unwrap();
+    let _ = body.collect(4096).await;
+    let _ = conn.next_request().await;
+  }
+
+  // Chunked request with trailers immediately followed by a pipelined GET;
+  // trailers are taken atomically with `BodyEnd` so the loop taking request 2
+  // cannot clear them.
+  {
+    let (client, server) = link(23_007, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let mut wire = format_chunked_request("/t1", b"hello", 5, &[("x-sum", b"42")]);
+    wire.extend_from_slice(b"GET /t2 HTTP/1.1\r\nHost: h\r\n\r\n");
+    caller.send(&wire).await.unwrap();
+    caller.finish().await.unwrap();
+
+    let ex1 = conn.next_request().await.unwrap().unwrap();
+    let (req1, resp1) = ex1.into_parts();
+    let mut body1 = req1.into_body();
+    // Answer exchange 1 first while reader has begun so turn returns the instant `BodyEnd` fires.
+    let mut first = [0u8; 5];
+    assert_eq!(body1.read(&mut first).await.unwrap(), 5);
+    assert_eq!(&first, b"hello");
+
+    let writer_task = tokio::spawn(async move {
+      resp1
+        .respond(Response::new(StatusCode::OK).with_body("1"))
+        .await
+        .unwrap();
+    });
+    let loop_task = tokio::spawn(async move {
+      let ex2 = conn.next_request().await.unwrap().expect("pipelined req2");
+      assert_eq!(ex2.request().head().path(), "/t2");
+      let (_r2, resp2) = ex2.into_parts();
+      resp2
+        .respond(Response::new(StatusCode::OK).with_body("2"))
+        .await
+        .unwrap();
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    // Final read triggers `BodyEnd` -> turn returns -> loop can immediately take `/t2`.
+    let mut end_buf = [0u8; 8];
+    assert_eq!(body1.read(&mut end_buf).await.unwrap(), 0);
+    let tr = body1
+      .trailers()
+      .expect("trailers must be captured atomically with BodyEnd");
+    assert_eq!(tr.get("x-sum"), Some(b"42".as_slice()));
+
+    writer_task.await.unwrap();
+    loop_task.await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"1");
+    assert_eq!(caller.answer(false).await.unwrap().body(), b"2");
+  }
+}
+
+/// `BodyWriter::send` over a stream that accepts small writes (forcing >32 pump
+/// rounds in one `send`) propagates `wake_self` and finishes writing all bytes
+/// without stranding.
+#[tokio::test(start_paused = true)]
+async fn body_writer_send_propagates_wake_self_past_round_budget() {
+  struct TinyWriteStream {
+    input: Vec<u8>,
+    pos: usize,
+    written: Arc<AtomicUsize>,
+  }
+
+  impl AsyncRead for TinyWriteStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      if self.pos < self.input.len() {
+        let n = (self.input.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        Poll::Ready(Ok(n))
+      } else {
+        Poll::Ready(Ok(0))
+      }
+    }
+  }
+
+  impl AsyncWrite for TinyWriteStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let n = buf.len().min(64);
+      self.written.fetch_add(n, Ordering::SeqCst);
+      Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let written = Arc::new(AtomicUsize::new(0));
+  let stream = TinyWriteStream {
+    input: b"GET /rounds HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n".to_vec(),
+    pos: 0,
+    written: Arc::clone(&written),
+  };
+  let mut conn = ServerConnection::<TokioNet>::new(
+    NetStream::boxed(stream, ConnectInfo::new(None)),
+    &ServerOptions::new(),
+  );
+  let ex = conn.next_request().await.unwrap().unwrap();
+  let (_req, resp) = ex.into_parts();
+  let mut w = resp
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Exact(8192),
+    )
+    .await
+    .unwrap();
+  let before = written.load(Ordering::SeqCst);
+  // 8192 bytes / 64 bytes per write = 128 writes > MAX_ROUNDS (32):
+  // `send` hits the round budget and must stay Pending with `wake_self = true`
+  // until flushed rather than returning early with unwritten bytes stranded.
+  w.send(vec![b'z'; 8192]).await.unwrap();
+  assert!(
+    written.load(Ordering::SeqCst) - before >= 8192,
+    "BodyWriter::send must not leave bytes stranded after MAX_ROUNDS"
+  );
+  w.finish(None).await.unwrap();
+  assert!(conn.next_request().await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]

@@ -27,7 +27,12 @@ use fulmar_proto::{
 };
 #[cfg(feature = "websocket")]
 use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
-use std::{error::Error as StdError, fmt, future::Future, time::Duration};
+use std::{
+  error::Error as StdError,
+  fmt,
+  future::Future,
+  time::{Duration, Instant},
+};
 
 /// Limits and timeouts for an HTTP/1.1 server connection.
 ///
@@ -96,6 +101,28 @@ impl<N: Net> ServerConnection<N> {
         options.limits(),
         options.timeouts(),
         NetClock::<N>::new(),
+      ),
+    }
+  }
+
+  /// Wraps an accepted [`NetStream`] using `options`, starting the first
+  /// request's head timeout from `accepted_at` instead of now.
+  ///
+  /// Use this when bytes were already inspected on the stream (for example,
+  /// protocol detection) after acceptance so the head timeout stays bounded
+  /// from accept time.
+  pub fn new_at(
+    stream: NetStream<N::TcpStream>,
+    options: &ServerOptions,
+    accepted_at: Instant,
+  ) -> Self {
+    Self {
+      inner: ServerConnInner::new_at(
+        stream,
+        options.limits(),
+        options.timeouts(),
+        NetClock::<N>::new(),
+        accepted_at,
       ),
     }
   }

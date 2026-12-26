@@ -153,7 +153,9 @@ struct Conn<H> {
   unflushed: bool,
   final_head: bool,
   has_request_body: bool,
+  head_sent: bool,
   abandoned_send: bool,
+  write_stalled: bool,
   lent: usize,
   to_come: BodyLength,
   trailers: Option<Fields>,
@@ -171,7 +173,7 @@ impl<H> Conn<H> {
       io: Some(stream),
       output: Output::new(),
       info,
-      send_high_water: limits.send_high_water(),
+      send_high_water: limits.send_high_water().max(1),
       max_drain: limits.max_drain_bytes(),
       forward_proxy: options.is_forward_proxy(),
       proxy_authorization: options.proxy_authorization(),
@@ -182,7 +184,9 @@ impl<H> Conn<H> {
       unflushed: false,
       final_head: false,
       has_request_body: false,
+      head_sent: false,
       abandoned_send: false,
+      write_stalled: false,
       lent: 0,
       to_come: BodyLength::Exact(0),
       trailers: None,
@@ -199,7 +203,9 @@ impl<H> Conn<H> {
     self.unflushed = false;
     self.final_head = false;
     self.has_request_body = false;
+    self.head_sent = false;
     self.abandoned_send = false;
+    self.write_stalled = false;
     self.lent = 0;
     self.to_come = BodyLength::Exact(0);
     self.trailers = None;
@@ -314,7 +320,9 @@ impl<H> Conn<H> {
       unflushed,
       final_head,
       has_request_body,
+      head_sent,
       abandoned_send,
+      write_stalled,
       lent,
       to_come,
       trailers,
@@ -328,10 +336,30 @@ impl<H> Conn<H> {
 
     let is_body_goal = matches!(goal, Goal::Direct(_));
     if is_body_goal {
-      engine.want_body(Instant::now());
+      let now = Instant::now();
+      if let Some(total_at) = *total
+        && total_at <= now
+      {
+        let class = if io.progress().exposed() > *mark {
+          RetryClass::Unknown
+        } else {
+          RetryClass::Unprocessed
+        };
+        let err = Error::new(ErrorKind::Timeout(Phase::Total), class);
+        if failed.is_none() {
+          *failed = Some(err.clone());
+        }
+        output.settle();
+        io.settle();
+        return PumpExit::Err(err);
+      }
+      engine.want_body(now);
     }
 
-    let mut just_read = false;
+    // When the previous write took nothing during a duplex transfer, inspect inbound data first
+    // before waiting another write slice so buffered responses drain at full speed.
+    let mut just_read = *write_stalled;
+    *write_stalled = false;
 
     let exit = loop {
       let now = Instant::now();
@@ -420,42 +448,36 @@ impl<H> Conn<H> {
                       }
                     }
                   }
-                } else {
-                  let mut reader_err = None;
-                  while engine.may_send_body() && output.len() < *send_high_water {
-                    match read_reader_chunk(reader.as_mut()) {
-                      Err(err) => {
-                        *used = true;
-                        reader_err = Some(
-                          Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
-                        );
-                        break;
-                      }
-                      Ok(Some(piece)) => {
-                        *used = true;
-                        let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                        if let Err(err) = output
-                          .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
-                        {
-                          reader_err = Some(stage_body_error(err, engine.retry_class()));
-                          break;
-                        }
-                      }
-                      Ok(None) => {
-                        *used = true;
-                        if let Err(err) =
-                          output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
-                        {
-                          reader_err = Some(stage_body_error(err, engine.retry_class()));
-                          break;
-                        }
-                        *sending = None;
-                        break;
+                } else if !*head_sent {
+                  // Send the request head before pulling the first piece from a slow reader.
+                } else if engine.may_send_body() && output.len() < *send_high_water {
+                  // Pull one piece per round so slow readers stream steadily instead of stalling
+                  // until the staging queue reaches `send_high_water`.
+                  match read_reader_chunk(reader.as_mut()) {
+                    Err(err) => {
+                      *used = true;
+                      break PumpExit::Err(
+                        Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
+                      );
+                    }
+                    Ok(Some(piece)) => {
+                      *used = true;
+                      let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
+                      if let Err(err) = output
+                        .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
+                      {
+                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
                       }
                     }
-                  }
-                  if let Some(err) = reader_err {
-                    break PumpExit::Err(err);
+                    Ok(None) => {
+                      *used = true;
+                      if let Err(err) =
+                        output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                      {
+                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                      }
+                      *sending = None;
+                    }
                   }
                 }
               }
@@ -480,9 +502,12 @@ impl<H> Conn<H> {
             deadline
           };
 
+          let mut took_nothing = false;
           if !output.is_empty() {
             match output.write_blocking(io, write_until) {
-              Ok(None) => {}
+              Ok(None) => {
+                took_nothing = true;
+              }
               Ok(Some(n)) => {
                 if n > 0 {
                   *unflushed = true;
@@ -496,7 +521,9 @@ impl<H> Conn<H> {
 
           if write_err.is_none() && (*unflushed || io.waiting() > 0) {
             match io.flush(write_until) {
-              Ok(None) => {}
+              Ok(None) => {
+                took_nothing = true;
+              }
               Ok(Some(())) => {
                 *unflushed = false;
               }
@@ -509,7 +536,17 @@ impl<H> Conn<H> {
           let progress = io.progress();
           let sent =
             usize::try_from(progress.wire().saturating_sub(wire_before)).unwrap_or(usize::MAX);
-          let left = output.len().saturating_add(io.waiting());
+          *write_stalled = write_err.is_none() && took_nothing && sent == 0;
+          if write_err.is_none() && output.is_empty() && io.waiting() == 0 && !*unflushed {
+            *head_sent = true;
+          }
+          // When a write fails behind the final head, nothing more will be sent: tell the engine
+          // `left = 0` so the `write` clock stops and does not kill an ongoing response body read.
+          let left = if write_err.is_some() && *final_head {
+            0
+          } else {
+            output.len().saturating_add(io.waiting())
+          };
           let exposed = progress.exposed() > *mark;
           engine.handle_sent(Instant::now(), sent, left, exposed);
 
@@ -811,7 +848,7 @@ impl<H: Parking<H1Connection<H>>> Conn<H> {
       SendBody::Known(body) => match body.into_parts() {
         BodyParts::Known { data, trailers } => ParsedBody::Known { data, trailers },
         other => {
-          let rebuilt = Body::from_source(other.into_source());
+          let rebuilt = Body::from(other);
           let req = Request::from_parts(head, SendBody::Known(rebuilt), options);
           self.park();
           return Err((

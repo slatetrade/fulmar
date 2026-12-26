@@ -29,7 +29,7 @@ use std::{
   pin::pin,
   sync::Arc,
   task::{Context, Poll, Waker},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// Maximum streaming source-poll rounds in one `respond` poll before yielding.
@@ -116,7 +116,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for PeerClosedGuard<'_, T, C> {
     if !self.active {
       return;
     }
-    self.link.fan().set_peer_closed_waiting(false);
     let taken = {
       let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
@@ -195,7 +194,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for ConsumingWriterGuard<T, C> {
           core.writer_done = true;
           core.closed = true;
           core.rare = core.rare.wrapping_add(1);
-          let drop_io = if !core.output_empty() {
+          let drop_io = if core.io_failed || !core.output_empty() {
             core.take_and_abort()
           } else {
             let mut io = core.io.take();
@@ -222,6 +221,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
   pub(super) fn new(stream: NetStream<T>, limits: &Limits, timeouts: &Timeouts, clock: C) -> Self {
     Self {
       link: Link::new(stream, limits, timeouts, clock),
+    }
+  }
+
+  pub(super) fn new_at(
+    stream: NetStream<T>,
+    limits: &Limits,
+    timeouts: &Timeouts,
+    clock: C,
+    accepted_at: Instant,
+  ) -> Self {
+    Self {
+      link: Link::new_at(stream, limits, timeouts, clock, accepted_at),
     }
   }
 
@@ -372,6 +383,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     if core.exchange_no == self.exchange_no {
       let now = core.now_monotonic();
       core.engine.set_limit_for(now, wait, limit);
+      if wait == Wait::Write {
+        core.write_timeout = limit;
+      }
     }
   }
 
@@ -462,13 +476,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     let faults = self.link.faults;
 
     poll_fn(|cx| {
-      if !guard.active {
-        self.link.fan().set_peer_closed_waiting(true);
-        guard.active = true;
-      }
+      guard.active = true;
       self.link.poll_party(Party::Writer, cx, |core, waker| {
         if core.exchange_no != self.exchange_no {
-          self.link.fan().set_peer_closed_waiting(false);
           guard.active = false;
           return (Some(()), None, false);
         }
@@ -484,7 +494,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
           PumpOutcome::Pending => None,
           _ => {
             core.peer_closed_waiter = false;
-            self.link.fan().set_peer_closed_waiting(false);
             guard.active = false;
             Some(())
           }
@@ -635,15 +644,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     head: fulmar_proto::ResponseHead,
     parts: BodyParts,
   ) -> Result<(), Error> {
-    // Channels can carry trailers even when already finished; frame them as chunked so HTTP/1.1
-    // preserves trailers instead of selecting a counted body from `Body::length`.
-    let is_channel = matches!(parts, BodyParts::Channel(_));
-    let mut body = Some(Body::from_source(parts.into_source()));
-    let expected = if is_channel {
-      BodyLength::Unknown
-    } else {
-      body.as_ref().map_or(BodyLength::Exact(0), Body::length)
-    };
+    let body = Body::from(parts);
+    let expected = body.length();
+    let mut body = Some(body);
     let has_trailers = matches!(expected, BodyLength::Unknown);
     let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
 
@@ -1644,7 +1647,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
           return (Some(Err(core.write_error_or_closed())), None, false);
         }
 
-        if core.output_waiting_bytes() >= core.send_high_water {
+        if piece.is_some() && core.output_waiting_bytes() >= core.send_high_water {
           let (out, drop_io, wake_self) = core.pump(
             Party::Writer,
             waker,
@@ -1677,18 +1680,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
           self.sent = self.sent.saturating_add(chunk_len);
         }
 
-        let (out, drop_io, _wake_self) = core.pump(
+        let (out, drop_io, wake_self) = core.pump(
           Party::Writer,
           waker,
           PumpGoal::WriteOnce,
           #[cfg(fulmar_loom)]
           faults,
         );
-        let ready = match out {
-          PumpOutcome::WriteErr(err) => Some(Err(err)),
-          _ => Some(Ok(())),
-        };
-        (ready, drop_io, false)
+        match out {
+          PumpOutcome::WriteErr(err) => (Some(Err(err)), drop_io, wake_self),
+          _ if wake_self => (None, drop_io, true),
+          _ => (Some(Ok(())), drop_io, false),
+        }
       })
     })
     .await
