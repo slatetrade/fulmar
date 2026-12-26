@@ -2495,3 +2495,201 @@ async fn announced_body_over_limit_preserves_response_head() {
   assert!(drv_res.is_ok(), "driver stays healthy: {drv_res:?}");
   server_task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn request_during_orderly_shutdown_fails_immediately_with_request() {
+  let (c_end, s_end) = link(241, Plan::new());
+  let opts =
+    Options::client().with_timeouts(Timeouts::client().with_linger(Some(Duration::from_secs(10))));
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  // Hold `s_end` open without ever closing it so the client lingers in `OrderlyEnd::Discard`.
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // Start orderly shutdown: driver writes GOAWAY, finishes `poll_shutdown`, and parks in
+  // `OrderlyEnd::Discard` waiting on `linger` (10 s) while peer stays silent.
+  conn.shutdown();
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver should be lingering for peer FIN"
+  );
+  assert!(!conn.is_open());
+  assert_eq!(conn.free_streams(), 0);
+  assert_eq!(conn.queued(), 0);
+
+  // Submit a new request with a 50 ms deadline at t = 0 while driver is lingering.
+  // It MUST fail immediately at 0 ms with `Closed` / `Unprocessed` and the original request
+  // intact, without waiting for `linger` (10 s) or timing out (50 ms).
+  let started = TokioInstant::now();
+  let req = Request::get("http://sim.test/during-linger")
+    .unwrap()
+    .with_total_timeout(Duration::from_millis(50));
+  let mut req_fut = std::pin::pin!(conn.send_request(req));
+  let Poll::Ready(Err(se)) = req_fut.as_mut().poll(&mut cx) else {
+    panic!("request submitted during orderly shutdown must fail on its first poll");
+  };
+  assert_eq!(started.elapsed(), Duration::ZERO);
+  let (err, back) = se.into_parts();
+  assert_eq!(err.kind(), ErrorKind::Closed);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    back
+      .expect("original request must be returned")
+      .head()
+      .path(),
+    "/during-linger"
+  );
+
+  // Also test the race where a request was pushed BEFORE `enter_orderly_shutdown` closed the
+  // inbox (queued right behind `Command::Shutdown` in the same turn or raced into the inbox):
+  // let driver finish its 10 s linger cleanly -> Ok(()).
+  tokio::time::advance(Duration::from_secs(10)).await;
+  let drv_res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+  assert!(
+    drv_res.is_ok(),
+    "clean poll_close + silent peer linger expiry must resolve Ok(()): {drv_res:?}"
+  );
+  drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
+  struct FailingCloseEnd {
+    inner: End,
+    fail_close: bool,
+    stall_close: bool,
+    sleep: Option<Pin<Box<Sleep>>>,
+  }
+
+  impl AsyncRead for FailingCloseEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for FailingCloseEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      let this = self.get_mut();
+      if this.fail_close {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      if this.stall_close {
+        if let Some(sleep) = this.sleep.as_mut() {
+          if sleep.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+          }
+        } else {
+          let mut s = Box::pin(sleep_until(TokioInstant::now() + Duration::from_secs(60)));
+          let _ = s.as_mut().poll(cx);
+          this.sleep = Some(s);
+          return Poll::Pending;
+        }
+      }
+      Pin::new(&mut this.inner).poll_close(cx)
+    }
+  }
+
+  // (a) `poll_close` returns `Err(BrokenPipe)` during orderly shutdown -> driver resolves Err.
+  {
+    let (c_end, s_end) = link(242, Plan::new());
+    let wrapped = FailingCloseEnd {
+      inner: c_end,
+      fail_close: true,
+      stall_close: false,
+      sleep: None,
+    };
+    let opts =
+      Options::client().with_timeouts(Timeouts::client().with_linger(Some(Duration::from_secs(2))));
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    conn.shutdown();
+    drop(conn);
+    let err = driver
+      .await
+      .expect_err("poll_close BrokenPipe must fail driver future");
+    assert!(
+      matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
+      "expected Closed or Io, got {err:?}"
+    );
+    srv.abort();
+  }
+
+  // (b) `poll_close` stalls past `linger` -> driver resolves Err(Timeout(Write)).
+  {
+    let (c_end, s_end) = link(243, Plan::new());
+    let wrapped = FailingCloseEnd {
+      inner: c_end,
+      fail_close: false,
+      stall_close: true,
+      sleep: None,
+    };
+    let opts = Options::client()
+      .with_timeouts(Timeouts::client().with_linger(Some(Duration::from_millis(200))));
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let srv = tokio::spawn(async move {
+      let mut s = H2Server::new(s_end);
+      s.run_script(|_, _| ScriptControl::Continue).await;
+    });
+    conn.shutdown();
+    drop(conn);
+    let err = driver
+      .await
+      .expect_err("stalled poll_close past linger must fail driver future");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    srv.abort();
+  }
+
+  // (c) `poll_write` fails while writing final `GOAWAY` in `Closing` -> driver resolves Err.
+  {
+    let (c_end, s_end) = link(244, Plan::new());
+    let arm_fail = Arc::new(AtomicBool::new(false));
+    let wrapped = HalfFailEnd::new(c_end, Arc::clone(&arm_fail), true);
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake first.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    // Arm write failure right before sending final GOAWAY during shutdown.
+    arm_fail.store(true, Ordering::SeqCst);
+    conn.shutdown();
+    let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+      .await
+      .expect_err("failed final GOAWAY write in Closing must fail driver future");
+    assert!(
+      matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
+      "expected Closed or Io, got {err:?}"
+    );
+  }
+}

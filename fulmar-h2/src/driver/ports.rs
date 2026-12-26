@@ -90,6 +90,14 @@ impl<S: Sharing> Port<S> {
     self.key
   }
 
+  /// Resolves this port's reply immediately with `err` (consuming the port) and pushes any waker.
+  pub(crate) fn fail_immediately(self, err: Error, wake: &mut Vec<Waker>) {
+    let answer = self.ready.unwrap_or_else(|| Err(SendError::new(err, None)));
+    if let Some(waker) = self.reply.put(answer) {
+      wake.push(waker);
+    }
+  }
+
   /// Stores the final answer for this port and marks its key for hand-over.
   fn set_ready(&mut self, answer: Answer, ready_keys: &mut Vec<StreamKey>) {
     self.ready = Some(answer);

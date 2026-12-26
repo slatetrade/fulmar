@@ -9,7 +9,7 @@ use crate::engine::{Engine, Inbound, Role, Stage, Stats};
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, Progress};
 use fulmar_proto::{
-  Bytes, ConnectInfo, Error, ErrorKind, RetryClass,
+  Bytes, ConnectInfo, Error, ErrorKind, Phase, RetryClass,
   mux::{Inbox, Lock, Sharing},
 };
 use std::{
@@ -249,6 +249,9 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
+  /// Answers all queued commands that never reached the engine with `Closed` / `Unprocessed`.
+  fn fail_queued_commands(commands: &mut VecDeque<Self::Command>, wake: &mut Vec<Waker>);
+
   /// Answers all remaining ports and queued commands during [`Owner::finish`].
   fn finish_remaining(
     ports: &mut Self::Ports,
@@ -269,7 +272,7 @@ pub(crate) fn park_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wake
 
 /// Single-task owner driving one HTTP/2 [`Engine`], [`NetStream`], [`LazyTimer`], and [`Hub`].
 pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
-  engine: Engine<Ro, Bytes>,
+  pub(crate) engine: Engine<Ro, Bytes>,
   io: Option<NetStream<N::TcpStream>>,
   base: Progress,
   told: u64,
@@ -702,7 +705,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             return self.enter_orderly_shutdown(cx, now);
           }
         } else {
-          return Poll::Ready(self.finish());
+          if let Some(err) = self.write_error.clone() {
+            self.record_error(err);
+          }
+          return Poll::Ready(self.abrupt_end());
         }
       }
 
@@ -752,16 +758,43 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     if self.is_orderly_closing() {
       self.enter_orderly_shutdown(cx, now)
     } else {
+      if let Some(err) = self.write_error.clone() {
+        self.record_error(err);
+      }
       Poll::Ready(self.abrupt_end())
     }
   }
 
   /// Begins orderly close stage 1 (`poll_shutdown`) under `linger`.
+  ///
+  /// Closes the inbox and publishes closed admission counters up front so any request racing
+  /// into the connection during shutdown fails immediately as `Closed` / `Unprocessed` instead
+  /// of waiting through `linger`.
   fn enter_orderly_shutdown(
     &mut self,
     cx: &mut Context<'_>,
     now: Instant,
   ) -> Poll<Result<(), Error>> {
+    self.published.open = false;
+    self.published.free = 0;
+    self.published.queued = 0;
+    self.hub.open.store(false, Ordering::Release);
+    self.hub.free.store(0, Ordering::Release);
+    self.hub.queued.store(0, Ordering::Release);
+    let janitor = self.hub.change.with(|told| {
+      if told.state == Change::Open {
+        told.state = Change::NotOpen;
+        told.waker.take()
+      } else {
+        None
+      }
+    });
+    if let Some(waker) = janitor {
+      self.wake.push(waker);
+    }
+    let rest = self.hub.inbox.close();
+    self.commands.extend(rest);
+    Ro::fail_queued_commands(&mut self.commands, &mut self.wake);
     for waker in self.wake.drain(..) {
       waker.wake();
     }
@@ -793,11 +826,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 discarded: 0,
               };
             }
-            Poll::Ready(Err(_)) => {
+            Poll::Ready(Err(err)) => {
+              self.record_error(err);
               return Poll::Ready(self.abrupt_end());
             }
             Poll::Pending => {
               if self.timer.poll(cx, now, deadline).is_ready() {
+                self.record_error(Error::new(
+                  ErrorKind::Timeout(Phase::Write),
+                  RetryClass::Unknown,
+                ));
                 return Poll::Ready(self.abrupt_end());
               }
               if let Some(io) = self.io.as_mut() {

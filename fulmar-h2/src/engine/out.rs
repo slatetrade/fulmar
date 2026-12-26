@@ -99,6 +99,8 @@ pub struct Outbound<B, A: Allocator = Global> {
   batch_len: usize,
   taken: u64,
   vectored: bool,
+  #[cfg(test)]
+  pub(crate) fail_next_push: bool,
 }
 
 impl<B: AsRef<[u8]>> Outbound<B> {
@@ -121,6 +123,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Outbound<B, A> {
       batch_len: 0,
       taken: 0,
       vectored: true,
+      #[cfg(test)]
+      fail_next_push: false,
     }
   }
 }
@@ -211,6 +215,11 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   /// An empty chunk is dropped immediately and changes nothing. Returns `Err(chunk)` unchanged on
   /// [`NoMemory`].
   pub(crate) fn push(&mut self, queue: &mut Queue, chunk: B) -> Result<(), B> {
+    #[cfg(test)]
+    if self.fail_next_push {
+      self.fail_next_push = false;
+      return Err(chunk);
+    }
     let len = chunk.as_ref().len();
     if len == 0 {
       drop(chunk);

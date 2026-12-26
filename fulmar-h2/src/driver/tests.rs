@@ -1206,6 +1206,72 @@ mod tokio_unit {
     assert_eq!(se.error().kind(), ErrorKind::Closed);
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn failed_body_enqueue_resolves_request_instead_of_stranding() {
+    let (c_end, s_end) = link(240, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<fulmar_proto::mux::Threads>::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+
+    // Keep an anchor stream open so the connection stays alive.
+    let mut anchor = handle.send_request(Request::get("http://sim.test/anchor").unwrap());
+    assert!(Pin::new(&mut anchor).poll(&mut cx).is_pending());
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+
+    // Force `engine.send` to fail with `SendRefused::Gone` on the next POST body push.
+    owner.engine.out.fail_next_push = true;
+    let mut failing = handle.send_request(
+      Request::post("http://sim.test/fail-body")
+        .unwrap()
+        .with_body("payload-that-fails-enqueue"),
+    );
+    assert!(Pin::new(&mut failing).poll(&mut cx).is_pending());
+    assert!(owner.poll(&mut cx).is_pending());
+
+    // The request future MUST resolve promptly with Err rather than stranding while the
+    // anchor stream keeps the connection alive.
+    let Poll::Ready(Err(se)) = Pin::new(&mut failing).poll(&mut cx) else {
+      panic!("failed body enqueue must resolve the request future immediately");
+    };
+    assert_eq!(se.error().kind(), ErrorKind::Internal);
+    assert_eq!(se.error().retry_class(), RetryClass::Unknown);
+
+    // Complete the anchor stream to prove the connection and its remaining streams stay healthy.
+    server
+      .send_response(
+        h2_proto::StreamId::new(1).unwrap(),
+        200,
+        &[],
+        b"anchor-ok".to_vec(),
+        None,
+      )
+      .unwrap();
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    assert!(owner.poll(&mut cx).is_pending());
+    let Poll::Ready(Ok(resp)) = Pin::new(&mut anchor).poll(&mut cx) else {
+      panic!("anchor stream must still complete");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"anchor-ok");
+  }
+
   async fn send_owned(
     conn: ClientConnection,
     req: Request,

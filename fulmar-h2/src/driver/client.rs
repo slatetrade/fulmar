@@ -104,10 +104,25 @@ impl<S: Sharing> DriverRole<S> for Client {
             let trailers_for_engine = trailers.clone();
             ports.insert(key, Port::new(key, reply, body, trailers, options, is_head));
             if !end {
-              if !body_for_engine.is_empty() {
-                let _ = engine.send(now, key, body_for_engine);
+              let mut send_err = None;
+              if !body_for_engine.is_empty()
+                && let Err(err) = engine.send(now, key, body_for_engine)
+              {
+                send_err = Some(err);
               }
-              let _ = engine.finish(now, key, trailers_for_engine);
+              if send_err.is_none()
+                && let Err(err) = engine.finish(now, key, trailers_for_engine)
+              {
+                send_err = Some(err);
+              }
+              if send_err.is_some()
+                && let Some(port) = ports.remove(key)
+              {
+                // A failed send/finish on a newly opened stream resets the stream locally
+                // without queuing `Inbound::Failed`, so complete the reply and release here.
+                engine.release(now, key);
+                port.fail_immediately(Error::new(ErrorKind::Internal, RetryClass::Unknown), wake);
+              }
             }
           }
           Err(refused) => {
@@ -214,13 +229,7 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
-  fn finish_remaining(
-    ports: &mut Self::Ports,
-    commands: &mut VecDeque<Self::Command>,
-    panicking: bool,
-    wake: &mut Vec<Waker>,
-  ) {
-    ports.finish_all(panicking, wake);
+  fn fail_queued_commands(commands: &mut VecDeque<Self::Command>, wake: &mut Vec<Waker>) {
     while let Some(cmd) = commands.pop_front() {
       if let Command::Open(open) = cmd {
         let Open {
@@ -238,6 +247,16 @@ impl<S: Sharing> DriverRole<S> for Client {
         }
       }
     }
+  }
+
+  fn finish_remaining(
+    ports: &mut Self::Ports,
+    commands: &mut VecDeque<Self::Command>,
+    panicking: bool,
+    wake: &mut Vec<Waker>,
+  ) {
+    ports.finish_all(panicking, wake);
+    Self::fail_queued_commands(commands, wake);
   }
 }
 
