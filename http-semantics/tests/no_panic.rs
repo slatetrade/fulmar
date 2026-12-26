@@ -23,6 +23,7 @@
 //! `negotiation::vary`, `negotiation::encoding_acceptability`,
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
+//! `redirect::method_after`, `redirect::keeps_field`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
 //! `forwarding::via`, `te::SenderTe`, `grammar::validate_field_value`,
@@ -60,7 +61,9 @@
 //! other reader of a MIME body part share, over the line-break refusal in front
 //! of its walk and the RFC 822 lexis behind it. And RFC 9110 §9.2's two method
 //! tables, each a comparison of the method token against the methods RFC 9110
-//! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
+//! defines. And §15.4's two redirect rules, a match on the status and
+//! comparisons of the method token or of a field name against fixed lists. And
+//! §5.6.5's comment walk, whose nesting is a bounded counter
 //! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
 //! second walk of the field's lines that hands its units back. And §7.6.2's
 //! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
@@ -262,6 +265,7 @@ use http_semantics::{
   },
   priority::{MAX_ENCODED_LEN, MAX_OVERRIDE_ENCODED_LEN, Priority, PriorityOverride},
   range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
+  redirect::{NextMethod, keeps_field, method_after},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
   te::{SenderTe, TeError},
   validator::{EntityTag, TagList},
@@ -2911,6 +2915,59 @@ fn method_properties_are_panic_free() {
       shim_is_idempotent(black_box(method)),
       idempotent,
       "{method:?}"
+    );
+  }
+}
+
+// ── RFC 9110 §15.4's redirect rules ───────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `redirect::method_after` — the status picks the row, and the
+  /// method token is compared with `GET`, `HEAD` and `POST`.
+  fn shim_method_after(status: u16, method: &str) -> Option<NextMethod> {
+    method_after(status, method)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `redirect::keeps_field` — the name against both lists, and its
+  /// first bytes against `content-`.
+  fn shim_keeps_field(name: &str, same_origin: bool, next: NextMethod) -> bool {
+    keeps_field(name, same_origin, next)
+  }
+}
+
+#[test]
+fn redirect_rules_are_panic_free() {
+  for (status, method, next) in [
+    (301, "POST", Some(NextMethod::Get)),
+    (302, "PUT", Some(NextMethod::Same)),
+    (303, "PUT", Some(NextMethod::Get)),
+    (303, "HEAD", Some(NextMethod::Same)),
+    (307, "POST", Some(NextMethod::Same)),
+    (200, "GET", None),
+    (u16::MAX, "", None),
+  ] {
+    assert_eq!(
+      shim_method_after(black_box(status), black_box(method)),
+      next,
+      "{status} {method:?}"
+    );
+  }
+
+  // Names in both lists, at the prefix, one byte short of it, and none at all.
+  for (name, same_origin, next, kept) in [
+    ("Cookie", false, NextMethod::Same, false),
+    ("Cookie", true, NextMethod::Get, true),
+    ("Trailer", true, NextMethod::Get, false),
+    ("Content-", true, NextMethod::Get, false),
+    ("content", false, NextMethod::Get, true),
+    ("", false, NextMethod::Get, true),
+  ] {
+    assert_eq!(
+      shim_keeps_field(black_box(name), black_box(same_origin), black_box(next)),
+      kept,
+      "{name:?}"
     );
   }
 }

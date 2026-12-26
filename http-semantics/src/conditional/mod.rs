@@ -299,11 +299,22 @@ impl core::fmt::Debug for IfRangeSlot<'_> {
 // tier, which is the tier that has the least room for this. On `thumbv6m-none-eabi` a
 // caller holds this on a stack measured in kilobytes, so a slot count raised
 // without thinking should red the build rather than the device.
+//
+// The 32-bit figure is that of a target that aligns a `u64` to 8, as ARM and
+// wasm32 do. 32-bit x86, but for Windows, aligns it to 4: the value is smaller
+// there, and the figure is an upper bound.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Preconditions<'_>>() == 1152);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Preconditions<'_>>() == 728);
+const _: () = {
+  let size = core::mem::size_of::<Preconditions<'_>>();
+  assert!(if core::mem::align_of::<u64>() == 8 {
+    size == 728
+  } else {
+    size <= 728
+  });
+};
 
 /// The five RFC 9110 §13.1 conditional fields and §14.2's `Range`, accumulated
 /// before any verdict is asked for.

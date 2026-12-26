@@ -5,6 +5,7 @@ use crate::decode;
 use crate::{
   options::ClientConfig,
   prepare::{self, PreparedRequest},
+  redirect::{self, RedirectDecision},
   retry,
   wire::Wire,
 };
@@ -81,10 +82,16 @@ impl<P: Wire> Client<P> {
     self.config.decompress
   }
 
-  /// Validates, prepares, executes, retries once when safe, and optionally decodes one request.
+  /// Maximum number of redirects followed automatically (for redacted `Debug`).
+  pub(crate) const fn redirects(&self) -> u32 {
+    self.config.redirects
+  }
+
+  /// Validates, prepares, executes, retries once per hop when safe, follows configured redirects,
+  /// and optionally decodes the final response.
   pub(crate) async fn send_request(&self, mut request: Request) -> Result<Response, SendError> {
     // Validate the request and append missing default fields, User-Agent, and Accept-Encoding
-    // once before the first attempt.
+    // once before the first attempt so dropped secrets are never re-added on later hops.
     let prepared = match prepare::prepare_request(
       &mut request,
       self.config.https_only,
@@ -96,12 +103,16 @@ impl<P: Wire> Client<P> {
       Err(err) => return Err(SendError::new(err, Some(Box::new(request)))),
     };
 
-    // Start the `total` deadline across waiting, dialling, retrying, exchange, and body.
+    // Start the `total` deadline across waiting, dialling, retrying, redirects, exchange, and body.
     let total = request
       .options()
       .total_timeout()
       .or(self.config.total_timeout)
       .and_then(|limit| LazyTimer::<P::Runtime>::now().checked_add(limit));
+
+    if self.config.redirects > 0 {
+      return self.send_with_redirects(prepared, total, request).await;
+    }
 
     #[cfg(feature = "decompress")]
     let method_kind = PlanMethod::from_method(request.head().method());
@@ -132,11 +143,15 @@ impl<P: Wire> Client<P> {
     let (version, reused) = lease_meta(&lease);
     let outcome = P::exchange(lease, request, total).await;
 
-    let (retry_req, retry_want) = match outcome {
+    let (retry_req, retry_want, first_class) = match outcome {
       Ok(response) => {
         if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
           drop(response);
-          (retry_req, Want::new().with_lane(lane))
+          (
+            retry_req,
+            Want::new().with_lane(lane),
+            RetryClass::Unprocessed,
+          )
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
@@ -149,10 +164,13 @@ impl<P: Wire> Client<P> {
           return Ok(response);
         }
       }
-      Err(send_err) => match decide_retry::<P>(send_err, version, reused, total) {
-        Ok(next) => next,
-        Err(send_err) => return Err(send_err),
-      },
+      Err(send_err) => {
+        let first_class = send_err.error().retry_class();
+        match decide_retry::<P>(send_err, version, reused, total) {
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Err(send_err) => return Err(send_err),
+        }
+      }
     };
 
     self
@@ -163,8 +181,141 @@ impl<P: Wire> Client<P> {
         total,
         retry_want,
         retry_req,
+        first_class,
       )
       .await
+  }
+
+  /// Executes a request with automatic redirect following in a boxed future so redirect loop state
+  /// never inflates the common-path `send_request` future when `redirects == 0`.
+  #[inline(never)]
+  fn send_with_redirects<'a>(
+    &'a self,
+    prepared: PreparedRequest,
+    total: Option<Instant>,
+    mut request: Request,
+  ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
+    Box::pin(async move {
+      let PreparedRequest {
+        mut origin,
+        asked_decompress,
+      } = prepared;
+      let mut followed: u32 = 0;
+      let mut last_uri: Option<String> = None;
+      let mut rewrote_to_get = false;
+
+      loop {
+        #[cfg(feature = "decompress")]
+        let method_kind = PlanMethod::from_method(request.head().method());
+        let lane = request.options().lane();
+
+        let mut redirect_backup = Box::new(redirect::snapshot_async(&request, &origin));
+
+        // Keep a copy for a single 417 retry when the request expects 100-continue with a known
+        // body and automatic retries are enabled.
+        let mut expect_backup =
+          if request.options().expects_continue() && request.options().retries() {
+            request.try_clone().map(Box::new)
+          } else {
+            None
+          };
+
+        let mut want = Want::new().with_lane(lane);
+        let mut attempt: u32 = 0;
+        let mut first_class = RetryClass::Unprocessed;
+
+        let response = loop {
+          let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
+            Ok(lease) => lease,
+            Err(err) => {
+              let mut err = err.with_worse_class(first_class);
+              if rewrote_to_get {
+                err = err.with_worse_class(RetryClass::Unknown);
+              }
+              let returned = (followed == 0).then(|| Box::new(request));
+              return Err(SendError::new(err, returned));
+            }
+          };
+
+          let (version, reused) = lease_meta(&lease);
+          match P::exchange(lease, request, total).await {
+            Ok(response) => {
+              if attempt == 0
+                && let Some(retry_req) =
+                  maybe_retry_417::<P>(&response, total, expect_backup.take())
+              {
+                drop(response);
+                request = *retry_req;
+                redirect_backup.options = request.options().clone();
+                want = Want::new().with_lane(lane);
+                attempt = 1;
+                continue;
+              }
+              break response;
+            }
+            Err(send_err) => {
+              let send_err = if attempt == 0 {
+                let err_class = send_err.error().retry_class();
+                match decide_retry::<P>(send_err, version, reused, total) {
+                  Ok((retry_req, retry_want)) => {
+                    first_class = err_class;
+                    request = *retry_req;
+                    want = retry_want;
+                    attempt = 1;
+                    continue;
+                  }
+                  Err(send_err) => send_err,
+                }
+              } else {
+                send_err
+              };
+              let (err, returned) = send_err.into_parts();
+              let mut err = err.with_worse_class(first_class);
+              if rewrote_to_get {
+                err = err.with_worse_class(RetryClass::Unknown);
+              }
+              let returned = if followed == 0 { returned } else { None };
+              return Err(SendError::new(err, returned));
+            }
+          }
+        };
+
+        let response =
+          match redirect::decide(*redirect_backup, response, followed, self.config.redirects) {
+            RedirectDecision::Return(response) => response,
+            RedirectDecision::Follow(next) => {
+              request = next.request;
+              origin = next.origin;
+              last_uri = Some(next.uri);
+              rewrote_to_get |= next.rewrote_to_get;
+              followed = followed.saturating_add(1);
+              continue;
+            }
+            RedirectDecision::Fail(err) => {
+              let err = if rewrote_to_get {
+                err.with_worse_class(RetryClass::Unknown)
+              } else {
+                err
+              };
+              return Err(SendError::new(err, None));
+            }
+          };
+
+        #[cfg(feature = "decompress")]
+        let response = if asked_decompress {
+          decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+        } else {
+          response
+        };
+        #[cfg(not(feature = "decompress"))]
+        let _ = asked_decompress;
+
+        return Ok(match last_uri {
+          Some(uri) => response.with_redirected_to(uri),
+          None => response,
+        });
+      }
+    })
   }
 
   /// Executes the single allowed retry attempt in a boxed future so retry state never inflates
@@ -177,13 +328,25 @@ impl<P: Wire> Client<P> {
     total: Option<Instant>,
     want: Want,
     request: Box<Request>,
+    first_class: RetryClass,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
       let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
         Ok(lease) => lease,
-        Err(err) => return Err(SendError::new(err, Some(request))),
+        Err(err) => {
+          return Err(SendError::new(
+            err.with_worse_class(first_class),
+            Some(request),
+          ));
+        }
       };
-      let response = P::exchange(lease, *request, total).await?;
+      let response = match P::exchange(lease, *request, total).await {
+        Ok(response) => response,
+        Err(send_err) => {
+          let (err, returned) = send_err.into_parts();
+          return Err(SendError::new(err.with_worse_class(first_class), returned));
+        }
+      };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)

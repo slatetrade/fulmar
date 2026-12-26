@@ -6,7 +6,9 @@ use super::pool::{BlockingExclusive, BlockingHome, BlockingLease, BlockingPool, 
 use crate::decode;
 use crate::{
   options::{ClientConfig, ClientOptions},
-  prepare, retry,
+  prepare,
+  redirect::{self, RedirectDecision},
+  retry,
 };
 use fulmar_h1::{
   ClientOptions as H1ClientOptions,
@@ -101,8 +103,11 @@ impl<P: BlockingWire> BlockingClientCore<P> {
     let mut request = request.map_body(Into::into);
 
     // Validate the request and append missing default fields, User-Agent, and Accept-Encoding
-    // once before the first attempt.
-    let prepared = prepare::prepare_request(
+    // once before the first hop so dropped secrets are never re-added on later hops.
+    let prepare::PreparedRequest {
+      mut origin,
+      asked_decompress,
+    } = prepare::prepare_request(
       &mut request,
       self.config.https_only,
       &self.config.default_fields,
@@ -110,22 +115,16 @@ impl<P: BlockingWire> BlockingClientCore<P> {
       self.config.decompress,
     )?;
 
-    // Reject async channels or stream sources before touching the pool or resolving anything, and
-    // snapshot known bodies for a single 417 retry when Expect: 100-continue is requested.
+    // Reject async channels or stream sources before touching the pool or resolving anything.
     let (head, body, options) = request.into_parts();
-    let (body, expect_backup_body) = match body {
+    let body = match body {
       SendBody::Known(known) => match known.into_parts() {
         BodyParts::Known { data, trailers } => {
-          let backup = if options.expects_continue() && options.retries() {
-            Some((data.clone(), trailers.clone()))
-          } else {
-            None
-          };
           let rebuilt = match trailers {
             Some(trailers) => Body::full_with_trailers(data, trailers),
             None => Body::full(data),
           };
-          (SendBody::Known(rebuilt), backup)
+          SendBody::Known(rebuilt)
         }
         _ => {
           return Err(Error::new(
@@ -134,94 +133,160 @@ impl<P: BlockingWire> BlockingClientCore<P> {
           ));
         }
       },
-      reader @ SendBody::Reader(_, _) => (reader, None),
+      reader @ SendBody::Reader(_, _) => reader,
     };
-
-    let mut expect_backup = expect_backup_body.map(|(data, trailers)| {
-      let body = match trailers {
-        Some(trailers) => Body::full_with_trailers(data, trailers),
-        None => Body::full(data),
-      };
-      Box::new(
-        Request::from_parts(head.clone(), body, options.clone())
-          .with_expect_continue(false)
-          .map_body(SendBody::Known),
-      )
-    });
-
     let mut request = Request::from_parts(head, body, options);
 
-    // Start the `total` deadline across waiting, dialling, retrying, exchange, and body.
+    // Start the `total` deadline across the entire chain: waiting, dialling, retrying, redirects,
+    // exchanges, and the final response body.
     let total_limit = request
       .options()
       .total_timeout()
       .or(self.config.total_timeout);
     let total = total_limit.and_then(|limit| Instant::now().checked_add(limit));
 
-    let method = request.head().method().clone();
-    let lane = request.options().lane();
-
-    let mut want = Want::new().with_lane(lane);
-    let mut attempt: u32 = 0;
+    let mut followed: u32 = 0;
+    let mut last_uri: Option<String> = None;
+    let mut rewrote_to_get = false;
 
     loop {
-      let lease = self.pool.checkout(&prepared.origin, want, total)?;
-      let reused = lease.home.is_reused();
-      let saved_options = request.options().clone();
+      let hop_method = request.head().method().clone();
+      let lane = request.options().lane();
 
-      match P::exchange(lease, request, total) {
-        Ok(response) => {
-          if response.status() == StatusCode::EXPECTATION_FAILED
-            && saved_options.expects_continue()
-            && saved_options.retries()
-            && attempt == 0
-            && total.is_none_or(|deadline| Instant::now() < deadline)
-            && let Some(copy) = expect_backup.take()
-          {
-            drop(response);
-            request = *copy;
-            want = Want::new().with_lane(lane);
-            attempt = 1;
-            continue;
-          }
+      // Snapshot the hop before sending when redirects are enabled; `redirects == 0` copies
+      // nothing and allocates nothing.
+      let mut redirect_backup = if self.config.redirects > 0 {
+        Some(redirect::snapshot_blocking(&mut request, &origin))
+      } else {
+        None
+      };
 
-          #[cfg(feature = "decompress")]
-          let response = if prepared.asked_decompress {
-            decode::maybe_decode_blocking(response, method.as_str(), &self.config.limits)
-          } else {
-            response
-          };
-          #[cfg(not(feature = "decompress"))]
-          let _ = (&method, prepared.asked_decompress);
+      // Snapshot known bodies for a single 417 retry when Expect: 100-continue is requested.
+      let mut expect_backup = if request.options().expects_continue() && request.options().retries()
+      {
+        redirect::clone_send_body(request.body_mut()).map(|cloned_body| {
+          Box::new(
+            Request::from_parts(
+              request.head().clone(),
+              Body::empty(),
+              request.options().clone(),
+            )
+            .with_expect_continue(false)
+            .map_body(|_| cloned_body),
+          )
+        })
+      } else {
+        None
+      };
 
-          return Ok(response);
-        }
-        Err((err, mut returned)) => {
-          let time_left = total.is_none_or(|deadline| Instant::now() < deadline);
-          let options = returned.as_deref().map_or(&saved_options, Request::options);
-          let next_want = retry::again(
-            &err,
-            Version::Http11,
-            reused,
-            options,
-            returned.is_some(),
-            attempt,
-            time_left,
-          );
-          if let Some(retry_want) = next_want
-            && let Some(mut retry_req) = returned.take()
-          {
-            if retry::is_stream_refusal(&err) {
-              retry_req.options_mut().set_after_refusal(true);
+      let mut want = Want::new().with_lane(lane);
+      let mut attempt: u32 = 0;
+      let mut first_class = RetryClass::Unprocessed;
+
+      let response = loop {
+        let lease = match self.pool.checkout(&origin, want, total) {
+          Ok(lease) => lease,
+          Err(err) => {
+            let mut err = err.with_worse_class(first_class);
+            if rewrote_to_get {
+              err = err.with_worse_class(RetryClass::Unknown);
             }
-            request = *retry_req;
-            want = retry_want;
-            attempt = 1;
+            return Err(err);
+          }
+        };
+        let reused = lease.home.is_reused();
+        let saved_options = request.options().clone();
+
+        match P::exchange(lease, request, total) {
+          Ok(response) => {
+            if response.status() == StatusCode::EXPECTATION_FAILED
+              && saved_options.expects_continue()
+              && saved_options.retries()
+              && attempt == 0
+              && total.is_none_or(|deadline| Instant::now() < deadline)
+              && let Some(copy) = expect_backup.take()
+            {
+              drop(response);
+              request = *copy;
+              if let Some(saved) = redirect_backup.as_mut() {
+                saved.options = request.options().clone();
+              }
+              want = Want::new().with_lane(lane);
+              attempt = 1;
+              continue;
+            }
+            break response;
+          }
+          Err((err, mut returned)) => {
+            let time_left = total.is_none_or(|deadline| Instant::now() < deadline);
+            let options = returned.as_deref().map_or(&saved_options, Request::options);
+            let next_want = retry::again(
+              &err,
+              Version::Http11,
+              reused,
+              options,
+              returned.is_some(),
+              attempt,
+              time_left,
+            );
+            if let Some(retry_want) = next_want
+              && let Some(mut retry_req) = returned.take()
+            {
+              first_class = err.retry_class();
+              if retry::is_stream_refusal(&err) {
+                retry_req.options_mut().set_after_refusal(true);
+              }
+              request = *retry_req;
+              want = retry_want;
+              attempt = 1;
+              continue;
+            }
+            let mut err = err.with_worse_class(first_class);
+            if rewrote_to_get {
+              err = err.with_worse_class(RetryClass::Unknown);
+            }
+            return Err(err);
+          }
+        }
+      };
+
+      let response = if let Some(saved) = redirect_backup {
+        match redirect::decide(saved, response, followed, self.config.redirects) {
+          RedirectDecision::Return(response) => response,
+          RedirectDecision::Follow(next) => {
+            request = next.request;
+            origin = next.origin;
+            last_uri = Some(next.uri);
+            rewrote_to_get |= next.rewrote_to_get;
+            followed = followed.saturating_add(1);
             continue;
           }
-          return Err(err);
+          RedirectDecision::Fail(err) => {
+            let err = if rewrote_to_get {
+              err.with_worse_class(RetryClass::Unknown)
+            } else {
+              err
+            };
+            return Err(err);
+          }
         }
-      }
+      } else {
+        response
+      };
+
+      #[cfg(feature = "decompress")]
+      let response = if asked_decompress {
+        decode::maybe_decode_blocking(response, hop_method.as_str(), &self.config.limits)
+      } else {
+        response
+      };
+      #[cfg(not(feature = "decompress"))]
+      let _ = (&hop_method, asked_decompress);
+
+      return Ok(match last_uri {
+        Some(uri) => response.with_redirected_to(uri),
+        None => response,
+      });
     }
   }
 }
@@ -304,6 +369,7 @@ impl fmt::Debug for Client {
       .field("stats", &self.stats())
       .field("https_only", &self.inner.config.https_only)
       .field("decompress", &self.inner.config.decompress)
+      .field("redirects", &self.inner.config.redirects)
       .finish()
   }
 }

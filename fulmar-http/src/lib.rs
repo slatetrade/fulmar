@@ -32,6 +32,7 @@ mod decode;
 mod http1;
 mod options;
 mod prepare;
+mod redirect;
 mod retry;
 mod wire;
 
@@ -127,6 +128,7 @@ impl<N: Net> fmt::Debug for ClientHandle<N> {
       .field("stats", &self.stats())
       .field("https_only", &self.inner.https_only())
       .field("decompress", &self.inner.decompress())
+      .field("redirects", &self.inner.redirects())
       .finish()
   }
 }
