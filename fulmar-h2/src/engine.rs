@@ -41,6 +41,8 @@ use crate::{
 use fulmar_proto::{Bytes, Fields, HeadBuilder, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
+#[cfg(feature = "net")]
+use std::sync::{Arc, atomic::AtomicBool};
 use std::{
   alloc::{Allocator, Global},
   fmt,
@@ -114,6 +116,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) stats: Stats,
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
   pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
+  #[cfg(feature = "net")]
+  pub(crate) shutdown_flag: Option<Arc<AtomicBool>>,
   #[cfg(test)]
   pub(crate) bite: Option<usize>,
   #[cfg(test)]
@@ -201,6 +205,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   #[inline]
   pub fn set_vectored(&mut self, yes: bool) {
     self.out.set_vectored(yes);
+  }
+
+  /// Attaches a shared shutdown flag checked before opening queued requests.
+  #[cfg(feature = "net")]
+  #[inline]
+  pub(crate) fn set_shutdown_flag(&mut self, flag: Arc<AtomicBool>) {
+    self.shutdown_flag = Some(flag);
   }
 
   /// Next instant at which [`handle_deadline`](Self::handle_deadline) should be called, if any.

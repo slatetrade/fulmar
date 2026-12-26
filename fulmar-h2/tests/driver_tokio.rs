@@ -3707,3 +3707,220 @@ async fn deferred_open_failure_with_empty_body_and_trailers_returns_request() {
   );
   assert_eq!(server.streams().len(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_from_waker_never_sends_queued_request_behind_full_batch() {
+  use std::task::Wake;
+
+  struct GateWritesEnd {
+    inner: End,
+    allow_write: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for GateWritesEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for GateWritesEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if !self.allow_write.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  struct ShutdownOnWake {
+    conn: ClientConnection,
+    allow_write: Arc<AtomicBool>,
+    fired: Arc<AtomicBool>,
+  }
+
+  impl Wake for ShutdownOnWake {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      if !self.fired.swap(true, Ordering::SeqCst) {
+        self.conn.shutdown();
+        self.allow_write.store(true, Ordering::SeqCst);
+      }
+    }
+  }
+
+  let (c_end, s_end) = link(257, Plan::new());
+  let allow_write = Arc::new(AtomicBool::new(true));
+  let wrapped = GateWritesEnd {
+    inner: c_end,
+    allow_write: Arc::clone(&allow_write),
+  };
+  let opts = Options::client().with_write_burst(16 * 1024);
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(10);
+  let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake with spare stream concurrency (10) and writes allowed.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Open request A (stream 1) with a waker that synchronously calls `conn.shutdown()` and
+  // unblocks writes when A's answer is handed over.
+  let fired = Arc::new(AtomicBool::new(false));
+  let a_waker = Waker::from(Arc::new(ShutdownOnWake {
+    conn: conn.clone(),
+    allow_write: Arc::clone(&allow_write),
+    fired: Arc::clone(&fired),
+  }));
+  let mut a_cx = Context::from_waker(&a_waker);
+  let mut req_a = std::pin::pin!(conn.send_request(Request::get("http://sim.test/a").unwrap()));
+  assert!(req_a.as_mut().poll(&mut a_cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+
+  // Block transport writes so filler request F fills the 16 KiB outbound batch, forcing
+  // request B to stay queued despite spare stream concurrency.
+  allow_write.store(false, Ordering::SeqCst);
+  let mut req_f = std::pin::pin!(
+    conn.send_request(
+      Request::post("http://sim.test/fill")
+        .unwrap()
+        .with_body(vec![b'f'; 32 * 1024]),
+    )
+  );
+  assert!(req_f.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+  let mut trailers = Fields::new();
+  trailers.append("x-tr", b"kept").unwrap();
+  let req_b_val = Request::post("http://sim.test/must-not-send")
+    .unwrap()
+    .with_field("x-keep", "yes")
+    .unwrap()
+    .with_body(Body::full_with_trailers(
+      Bytes::from(b"never-wire".to_vec()),
+      trailers,
+    ));
+  let mut req_b = std::pin::pin!(conn.send_request(req_b_val));
+  assert!(req_b.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  assert_eq!(
+    conn.queued(),
+    1,
+    "request B must be queued behind the full outbound batch"
+  );
+
+  // Answer request A: waking A's reply calls `conn.shutdown()` and unblocks writes before the
+  // write phase drains F's batch in the same round. Request B must NOT be promoted and sent.
+  server
+    .send_response(
+      StreamId::new(1).unwrap(),
+      200,
+      &[],
+      b"answer-a".to_vec(),
+      None,
+    )
+    .unwrap();
+  server.flush().await.unwrap();
+
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  assert!(
+    fired.load(Ordering::SeqCst),
+    "A's reply waker must have fired and called shutdown()"
+  );
+
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Request A succeeded cleanly.
+  let Poll::Ready(Ok(resp_a)) = req_a.as_mut().poll(&mut cx) else {
+    panic!("request A must resolve Ok");
+  };
+  assert_eq!(resp_a.status(), StatusCode::OK);
+  assert_eq!(resp_a.into_body().collect(64).await.unwrap(), b"answer-a");
+
+  // Request B must never reach the peer and must resolve ShutDown + Unprocessed with Request intact.
+  let Poll::Ready(Err(se_b)) = req_b.as_mut().poll(&mut cx) else {
+    panic!("queued request B must fail with ShutDown without being transmitted");
+  };
+  let (err_b, returned_b) = se_b.into_parts();
+  assert_eq!(err_b.kind(), ErrorKind::ShutDown);
+  assert_eq!(err_b.retry_class(), RetryClass::Unprocessed);
+  let back_b = returned_b.expect("queued request B must return its original Request intact");
+  assert_eq!(back_b.head().path(), "/must-not-send");
+  assert_eq!(
+    back_b.head().fields().get("x-keep"),
+    Some(b"yes".as_slice())
+  );
+  let mut body_b = back_b.into_body();
+  let mut payload_b = Vec::new();
+  while let Some(chunk) = body_b.data().await {
+    payload_b.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(payload_b, b"never-wire");
+  assert_eq!(
+    body_b.trailers().expect("trailers preserved").get("x-tr"),
+    Some(b"kept".as_slice())
+  );
+
+  assert_eq!(
+    server.streams().len(),
+    2,
+    "server must only see stream A and stream F, never queued stream B"
+  );
+  for st in server.streams().values() {
+    assert_ne!(
+      st.path(),
+      Some("/must-not-send"),
+      "queued request B HEADERS must never reach the peer after shutdown()"
+    );
+  }
+
+  // Finish the already-open stream F and verify graceful shutdown completes cleanly.
+  server
+    .send_response(
+      StreamId::new(3).unwrap(),
+      200,
+      &[],
+      b"fill-ok".to_vec(),
+      None,
+    )
+    .unwrap();
+  server.flush().await.unwrap();
+  let _ = server.close().await;
+
+  let drv_res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+  assert!(
+    drv_res.is_ok(),
+    "graceful shutdown must finish Ok: {drv_res:?}"
+  );
+
+  let Poll::Ready(Ok(resp_f)) = req_f.as_mut().poll(&mut cx) else {
+    panic!("already-open stream F must still complete Ok during graceful shutdown");
+  };
+  assert_eq!(resp_f.status(), StatusCode::OK);
+  assert_eq!(resp_f.into_body().collect(64).await.unwrap(), b"fill-ok");
+  drop(server);
+}

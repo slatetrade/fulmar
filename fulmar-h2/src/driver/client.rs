@@ -379,6 +379,11 @@ impl<S: Sharing> Handle<S> {
   }
 
   pub(crate) fn shutdown(&self) {
+    self
+      .guard
+      .hub
+      .shutdown_requested
+      .store(true, Ordering::Release);
     let _ = self.guard.hub.inbox.push(Command::Shutdown, None);
   }
 

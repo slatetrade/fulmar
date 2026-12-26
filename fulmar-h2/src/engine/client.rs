@@ -143,6 +143,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       stats: Stats::default(),
       open: Self::open_next,
       send_priority: Self::send_priority_client,
+      #[cfg(feature = "net")]
+      shutdown_flag: None,
       #[cfg(test)]
       bite: None,
       #[cfg(test)]
@@ -457,12 +459,25 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     self.ask(|core| core.send_priority_update(id, priority))
   }
 
+  #[cfg(feature = "net")]
+  #[inline]
+  fn is_shutdown_requested(&self) -> bool {
+    self
+      .shutdown_flag
+      .as_ref()
+      .is_some_and(|flag| flag.load(Ordering::Acquire))
+  }
+
   /// Function-pointer target for opening queued client requests inside `settle`.
   ///
   /// Attempts to open the next eligible queued request and returns `true` when progress was made
   /// (either a stream opened or a queued request failed and left the queue).
   fn open_next(&mut self, now: Instant) -> bool {
     if !matches!(self.stage, Stage::Handshake | Stage::Open) {
+      return false;
+    }
+    #[cfg(feature = "net")]
+    if self.is_shutdown_requested() {
       return false;
     }
     if (self.core.active_local_streams() as usize) >= self.max_open_streams() {
@@ -508,6 +523,24 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       let _ = self.queue.remove(pos);
       self.cancel_queued_slot(key);
       return true;
+    }
+    #[cfg(feature = "net")]
+    if self.is_shutdown_requested() {
+      if let Some(gate) = &gate
+        && gate
+          .compare_exchange(
+            GATE_CLAIMING,
+            GATE_QUEUED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+          )
+          .is_err()
+      {
+        let _ = self.queue.remove(pos);
+        self.cancel_queued_slot(key);
+        return true;
+      }
+      return false;
     }
 
     let Some(slot) = self.streams.get_mut(key) else {

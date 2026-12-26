@@ -160,6 +160,7 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) open: AtomicBool,
   pub(crate) free: AtomicUsize,
   pub(crate) queued: AtomicUsize,
+  pub(crate) shutdown_requested: Arc<AtomicBool>,
   pub(crate) max_queued: usize,
   pub(crate) stats: HubStats,
   pub(crate) change: S::Lock<Told>,
@@ -182,6 +183,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       open: AtomicBool::new(open),
       free: AtomicUsize::new(free),
       queued: AtomicUsize::new(queued),
+      shutdown_requested: Arc::new(AtomicBool::new(false)),
       max_queued,
       stats: HubStats::new(stats),
       change: Lock::new(Told::new()),
@@ -326,6 +328,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   ) -> Self {
     engine.set_vectored(io.is_write_vectored());
     engine.set_record_size(io.record_plaintext());
+    engine.set_shutdown_flag(Arc::clone(&hub.shutdown_requested));
     let base = io.progress();
     fulmar_trace::debug!(
       is_client = Ro::IS_CLIENT,
@@ -781,6 +784,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
   fn is_shutting_down(&self) -> bool {
     self.engine.local_shutdown
+      || self.hub.shutdown_requested.load(Ordering::Acquire)
       || matches!(
         self.engine.stage(),
         Stage::Draining | Stage::Closing | Stage::Closed
