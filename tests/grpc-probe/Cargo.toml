@@ -1,0 +1,25 @@
+[package]
+name = "grpc-probe"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+agnostic-net = { workspace = true, features = ["std", "tokio"] }
+fulmar-h2 = { path = "../../fulmar-h2", features = ["tokio", "tls-ring"] }
+fulmar-net = { path = "../../fulmar-net", features = ["tokio", "tls-ring"] }
+fulmar-proto = { path = "../../fulmar-proto" }
+fulmar-tls = { path = "../../fulmar-tls", features = ["tls-ring"] }
+rcgen.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+
+[dev-dependencies]
+futures-util = { workspace = true, features = ["std", "io"] }
+http-sim = { path = "../http-sim", features = ["h2"] }
+proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net", "sync"] }
+
+[lints]
+workspace = true
