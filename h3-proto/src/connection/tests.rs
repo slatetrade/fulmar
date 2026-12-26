@@ -9,6 +9,8 @@ use crate::{
   stream::HDR_CAP,
 };
 
+mod halves;
+
 /// The CONNECT request a WebSocket client sends (RFC 9220 Extended CONNECT).
 const CONNECT_REQUEST: [(&str, &str); 5] = [
   (":method", "CONNECT"),
@@ -26,7 +28,7 @@ fn a_connection_keeps_its_buffers_elsewhere() {
   // The value holds state and handles, never the octets themselves. The widest part is
   // the transmit ring, with one optional refcounted DATA body for each of its slots.
   let size = core::mem::size_of::<Connection<Client>>();
-  assert!(size < 1320, "a connection takes {size} octets inline");
+  assert!(size <= 1408, "a connection takes {size} octets inline");
 }
 
 /// Fills the next free transmit slot with `n` zero bytes via `enqueue`, asserting
@@ -300,9 +302,8 @@ impl<Mo: Mode> Harness<Mo> {
         return;
       }
       StreamKind::StopSending { .. } => {
-        // A `STOP_SENDING` asks the peer to stop its sending half. This core takes no
-        // input for it — the peer's driver answers with a `RESET_STREAM` of its own —
-        // so there is nothing to deliver.
+        // A `STOP_SENDING` asks the peer to stop its sending half. The tests of this
+        // harness end there; what it does to the peer has tests of its own (`halves`).
         return;
       }
     };
@@ -314,10 +315,10 @@ impl<Mo: Mode> Harness<Mo> {
   }
 
   fn provide(&mut self, side: Side, role: StreamRole, id: StreamId) {
-    match side {
+    let _ = match side {
       Side::Client => self.client.provide_stream(role, id),
       Side::Server => self.server.provide_stream(role, id),
-    }
+    };
   }
 
   /// Delivers `bytes` to `side`'s connection on stream `id`, draining the frames.

@@ -54,8 +54,8 @@ fuzz_target!(|data: &[u8]| {
   ];
   let id = StreamId::new(4);
   let _ = client.open_request(id, req_headers);
-  // The heap-tier `send_data_on` takes `Into<DataBuf>` (a refcounted owned buffer),
-  // so hand it an owned copy of the fuzz data rather than the borrowed slice.
+  // `send_data_on` takes `Into<DataBuf>` (a refcounted owned buffer), so hand it an
+  // owned copy of the fuzz data rather than the borrowed slice.
   let _ = client.send_data_on(id, data.to_vec());
   while client.poll_transmit().is_some() {}
   while client.poll_event().is_some() {}
@@ -159,4 +159,78 @@ fuzz_target!(|data: &[u8]| {
     client.poll_transmit().is_none(),
     "client: bytes on an unopened request id queued a transmit"
   );
+
+  // ── 6) The halves of a few streams end in an arbitrary order. ─────────────────────
+  // Each octet is one step on one of four streams of a server or of a client, among
+  // them the two calls that end one half. What is_stream_blocked says is what
+  // handle_stream answers.
+  let mut server = Connection::<Server, General>::new();
+  let mut client = Connection::<Client, General>::new();
+  let _ = server.start();
+  let _ = client.start();
+  let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
+  let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
+  let head = client.open_request(StreamId::new(0), req_headers).is_ok();
+  let mut request = Vec::new();
+  while let Some(t) = client.poll_transmit() {
+    if head && t.kind() == h3_proto::StreamKind::Existing(StreamId::new(0)) {
+      request.extend_from_slice(t.bytes());
+    }
+  }
+  for &step in data.iter().take(64) {
+    let id = StreamId::new(u64::from(step & 0x03) * 4);
+    let code = 0x0100 + u64::from(step >> 4);
+    halves(&mut server, step, id, code, &request, &mut scratch);
+    if step & 0x40 == 0 {
+      let _ = client.open_request(id, req_headers);
+    }
+    halves(
+      &mut client,
+      step,
+      id,
+      code,
+      &[0x00, 0x01, b'x'],
+      &mut scratch,
+    );
+  }
 });
+
+/// One step of part 6 on stream `id` of either side.
+fn halves<Ro: h3_proto::Role>(
+  conn: &mut Connection<Ro, General>,
+  step: u8,
+  id: StreamId,
+  code: u64,
+  bytes: &[u8],
+  scratch: &mut [u8],
+) {
+  match (step >> 2) & 0x07 {
+    0 => {
+      conn.provide_stream(StreamRole::Request, id);
+    }
+    1 => {
+      let blocked = conn.is_stream_blocked(id);
+      match conn.handle_stream(id, bytes, scratch) {
+        Ok(mut frames) => {
+          assert!(!blocked, "a blocked stream took octets");
+          while let Ok(Some(_)) = frames.next() {}
+        }
+        Err(e) => assert_eq!(blocked, e == h3_proto::Error::Blocked),
+      }
+    }
+    2 => conn.handle_stop_sending(id),
+    3 => conn.stop_receiving(id, code),
+    4 => {
+      let _ = conn.send_data_on(id, bytes.to_vec());
+      let _ = conn.finish(id);
+    }
+    5 => {
+      let _ = conn.handle_stream_fin(id);
+    }
+    6 => conn.handle_stream_reset(id, code),
+    _ => {
+      while conn.poll_transmit().is_some() {}
+      while conn.poll_event().is_some() {}
+    }
+  }
+}
