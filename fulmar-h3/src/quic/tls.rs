@@ -552,7 +552,7 @@ impl Session {
   }
 
   /// Gives rustls `piece`, in which no message begins but at its start.
-  fn read_piece(&mut self, piece: &[u8]) -> Result<bool, TransportError> {
+  fn read_piece(&mut self, piece: &[u8]) -> Result<(), TransportError> {
     // quinn-proto calls `write_handshake` when it has gone through all frames of a
     // packet. So a packet can hold a message of the next level behind the last one of
     // its own, for example EncryptedExtensions in an Initial packet, which nothing
@@ -583,10 +583,7 @@ impl Session {
     if self.exporter.is_none() && !conn.state().is_handshaking() {
       self.exporter = conn.take_exporter();
     }
-    // Once and no more: each time quinn-proto makes an event of it.
-    let first = !self.told && conn.is_settled();
-    self.told |= first;
-    Ok(first)
+    Ok(())
   }
 }
 
@@ -673,14 +670,17 @@ impl crypto::Session for Session {
     if let Some(code) = self.failed {
       return Err(code.into());
     }
-    let mut is_ready = false;
     let mut rest = buf;
     while !rest.is_empty() {
       let (piece, behind) = self.framing.split(rest);
-      is_ready |= self.read_piece(piece)?;
+      self.read_piece(piece)?;
       rest = behind;
     }
-    Ok(is_ready)
+    // Once and no more: each time quinn-proto makes an event of it. And not when an error
+    // takes its place, because `handshake_data` has nothing before this is said.
+    let first = !self.told && self.conn.as_ref().is_some_and(Conn::is_settled);
+    self.told |= first;
+    Ok(first)
   }
 
   fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {

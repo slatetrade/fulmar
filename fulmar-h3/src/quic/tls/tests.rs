@@ -348,6 +348,9 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
       assert_eq!(result, Err(violation.into()), "{context}");
       // It is this module that refuses. rustls does it too, and has not been asked.
       assert_eq!(side.session.failure.take(), None, "{context}");
+      // The handshake data is there if that was said, and not if the error came instead.
+      let is_there = side.session.handshake_data().is_some();
+      assert_eq!(is_there, side.ready == 1, "{context}");
       assert_ended(&mut side.session, violation);
     }
   }
