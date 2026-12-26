@@ -1,11 +1,13 @@
 //! What a connection holds until its driver has taken it: events, the aborts of streams,
-//! and transmits. Each has a bound, and takes memory only for what waits.
+//! and transmits; and the priorities of requests that are not here yet. Each has a bound,
+//! and takes memory only for what waits.
 
 use core::ops::Range;
 use std::{collections::VecDeque, vec::Vec};
 
 use crate::backend::DataBuf;
 use crate::event::{Event, StreamId, StreamKind, StreamRole, Transmit};
+use http_semantics::priority::Priority;
 
 /// Adds `a + b` and reduces it modulo `cap` without using `%` (which would trip
 /// the `arithmetic_side_effects` deny on a possible `% 0`). Callers guarantee
@@ -369,7 +371,8 @@ enum GoAwayTxState {
   Stalled,
 }
 
-/// Dedicated single-slot transmit buffer for this endpoint's own GOAWAY frame.
+/// Dedicated single-slot transmit buffer for this endpoint's own GOAWAY frames, of which
+/// there are two at most: the announcement, and the one with the real identifier.
 ///
 /// Kept outside the byte [`TxRing`] so a flow-controlled request/response stream at
 /// the head of the ring cannot delay GOAWAY indefinitely, and so a full ring cannot
@@ -382,6 +385,10 @@ pub(crate) struct GoAwayTx {
   /// Bytes acknowledged by [`consume`](Self::consume) so far.
   consumed: u8,
   state: GoAwayTxState,
+  /// A frame with the connection's latest identifier has to go out. It is written when it is
+  /// lent: once the frame in the slot is done, or in place of it if none of its octets is
+  /// out, since the later identifier says all that the earlier one did.
+  due: bool,
 }
 
 impl GoAwayTx {
@@ -392,22 +399,18 @@ impl GoAwayTx {
       len: 0,
       consumed: 0,
       state: GoAwayTxState::Ready,
+      due: false,
     }
   }
 
-  /// Encodes a GOAWAY frame carrying `id` and arms the slot for transmission.
-  /// Every valid QUIC varint identifier fits in [`GOAWAY_FRAME_CAP`] bytes.
-  pub(crate) fn arm(&mut self, id: u64) {
-    if let Ok(written) = crate::frame::encode_goaway(id, &mut self.buf) {
-      self.len = u8::try_from(written.min(GOAWAY_FRAME_CAP)).unwrap_or(0);
-      self.consumed = 0;
-      self.state = GoAwayTxState::Ready;
-    }
+  /// Arms the slot for a GOAWAY frame with the connection's latest identifier.
+  pub(crate) fn arm(&mut self) {
+    self.due = true;
   }
 
-  /// Whether an encoded GOAWAY frame is still awaiting completion.
+  /// Whether a GOAWAY frame is still awaiting completion.
   pub(crate) const fn is_pending(&self) -> bool {
-    self.len > 0
+    self.len > 0 || self.due
   }
 
   /// Whether at least one byte of the pending GOAWAY frame has already been
@@ -469,8 +472,15 @@ impl GoAwayTx {
   }
 
   /// Lends the remaining GOAWAY bytes targeting `control`, marking the slot
-  /// in-flight until the next [`reclaim`](Self::reclaim).
-  pub(crate) fn poll(&mut self, control: StreamId) -> Option<Transmit<'_>> {
+  /// in-flight until the next [`reclaim`](Self::reclaim). `id` is the connection's latest
+  /// identifier; every one that QUIC can encode fits in [`GOAWAY_FRAME_CAP`] bytes.
+  pub(crate) fn poll(&mut self, control: StreamId, id: u64) -> Option<Transmit<'_>> {
+    if self.due && self.consumed == 0 {
+      self.due = false;
+      if let Ok(written) = crate::frame::encode_goaway(id, &mut self.buf) {
+        self.len = u8::try_from(written.min(GOAWAY_FRAME_CAP)).unwrap_or(0);
+      }
+    }
     if self.len == 0 {
       return None;
     }
@@ -485,6 +495,49 @@ impl GoAwayTx {
     self.len = 0;
     self.consumed = 0;
     self.state = GoAwayTxState::Ready;
+  }
+}
+
+/// How many requests can have a priority before they are here.
+const MAX_EARLY_PRIORITIES: usize = 32;
+
+/// The priorities that a client gave to requests that are not here yet (RFC 9218 §7): the
+/// last one for each stream, the oldest first.
+///
+/// A connection keeps no record of spent IDs, so an update that crossed the end of its
+/// answer looks like one that is early, and is kept like it. That is why the oldest gives
+/// up its place, and not the one with the highest ID: such updates are common, and would
+/// otherwise hold the places for good.
+pub(crate) struct EarlyPriorities(VecDeque<(StreamId, Priority)>);
+
+impl EarlyPriorities {
+  /// None. It takes no memory yet.
+  pub(crate) const fn new() -> Self {
+    Self(VecDeque::new())
+  }
+
+  /// Keeps `priority` for stream `id`, in place of an earlier one, and of the oldest if
+  /// every place is taken.
+  pub(crate) fn keep(&mut self, id: StreamId, priority: Priority) {
+    self.0.retain(|(held, _)| *held != id);
+    while self.0.len() >= MAX_EARLY_PRIORITIES {
+      self.0.pop_front();
+    }
+    self.0.push_back((id, priority));
+  }
+
+  /// The priority kept for stream `id`.
+  pub(crate) fn get(&self, id: StreamId) -> Option<Priority> {
+    self
+      .0
+      .iter()
+      .find_map(|(held, priority)| (*held == id).then_some(*priority))
+  }
+
+  /// Takes the priority kept for stream `id`, and frees its place.
+  pub(crate) fn take(&mut self, id: StreamId) -> Option<Priority> {
+    let at = self.0.iter().position(|(held, _)| *held == id)?;
+    self.0.remove(at).map(|(_, priority)| priority)
   }
 }
 

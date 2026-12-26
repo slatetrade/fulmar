@@ -383,10 +383,13 @@ Server Push is opt-in and available on `General` connections:
   (Misdirected Request). Servers call `send_origin(...)` to advertise origins.
 - **`PRIORITY_UPDATE` (RFC 9218)**: clients call
   `send_priority_update(target, priority)`. Servers receive
-  `Event::PriorityUpdate(PriorityUpdate)` and can query the latest priority for
-  any tracked stream via `stream_priority(stream_id)`. Per RFC 9218 §7.2,
-  updates may name closed, never-opened, or far-future request stream IDs; the
-  driver MUST bound any state it keeps for unknown stream IDs. No update is lost:
+  `Event::PriorityUpdate(PriorityUpdate)` and can query the latest priority of a
+  request via `stream_priority(stream_id)`. An update can overtake its request, so a
+  `General` server keeps the last priority for each of 32 requests that are not here
+  yet, and the oldest gives up its place (RFC 9218 §7). A driver that asks when a
+  request arrives need not keep any. Per RFC 9218 §7.2, updates may name closed,
+  never-opened, or far-future request stream IDs; the driver MUST bound any state
+  that it does keep for them. No event is lost:
   when `Limits::with_max_events` places are taken, the connection stops in front of
   the next one, and `Frames::taken()` is less than what was given. Poll the events,
   and give the rest again.
@@ -395,8 +398,10 @@ Server Push is opt-in and available on `General` connections:
 
 - Call `enable_h3_datagram(local_max_datagram_size)` before `start()` and report
   the peer's QUIC transport parameter via `set_peer_max_datagram_size(...)`.
-  Route inbound QUIC datagrams through `handle_datagram(...)` and send/drain
-  outbound datagrams via `send_datagram(...)` / `poll_datagram()`.
+  Route inbound QUIC datagrams through `handle_datagram(...)`. For an outbound one
+  `start_datagram(stream_id, len)` checks that it may go, and gives the 1 to 8 octets
+  that the driver sends in front of the payload, in one QUIC datagram. The payload
+  never comes to the connection, and nothing is queued.
 - `CapsuleDecoder` parses RFC 9297 capsule streams incrementally from HTTP/3
   `DATA` chunks and yields `CapsuleItem::Capsule` or
   `CapsuleItem::OversizedDatagram(len)` (oversized DATAGRAM capsules are skipped
@@ -462,8 +467,12 @@ role-aware policy (RFC 9114 §7.2):
   are best effort (RFC 9114 §5.2 asks for them with a SHOULD): one that finds every
   place for aborts taken (`Limits::with_max_aborts`, 4 by default) is dropped rather
   than fail the shutdown, and a queued one gives up its place to a required abort. A
-  client's carries the next
-  unused push ID (`0` when push is disabled).
+  client's carries the next unused push ID (`0` when push is disabled).
+
+  That frame alone turns down the requests that were on their way when it left. A server
+  that wants to lose none calls `announce_goaway()` first: this GOAWAY carries the largest
+  identifier there is, so the client opens nothing new, and what still arrives is
+  accepted. `goaway()` then draws the line, a round trip later at least.
 - GREASE / unknown extension frames → skipped (RFC 9114 §9).
 
 The peer's SETTINGS payload is buffered before it is decoded, up to 1,024 bytes.

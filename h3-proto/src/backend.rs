@@ -41,15 +41,3 @@ pub fn copy_from_slice(src: &[u8]) -> DataBuf {
 pub fn copy_from_slice(src: &[u8]) -> DataBuf {
   portable_atomic_util::Arc::<[u8]>::from(src)
 }
-
-/// Wraps an owned `Vec<u8>` into a refcounted [`DataBuf`] without an extra copy.
-#[cfg(any(feature = "alloc", feature = "std"))]
-pub(crate) fn from_vec(buf: std::vec::Vec<u8>) -> DataBuf {
-  bytes::Bytes::from(buf)
-}
-
-/// Wraps an owned `Vec<u8>` into a refcounted [`DataBuf`] (portable-atomic tier).
-#[cfg(all(feature = "no-atomic", not(any(feature = "alloc", feature = "std"))))]
-pub(crate) fn from_vec(buf: std::vec::Vec<u8>) -> DataBuf {
-  portable_atomic_util::Arc::<[u8]>::from(buf)
-}

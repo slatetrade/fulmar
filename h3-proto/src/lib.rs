@@ -160,7 +160,8 @@ pub(crate) mod limits;
 pub mod connection;
 cfg_heap! {
   pub use connection::{
-    Client, Connection, DataStart, Frame, Frames, General, Mode, PushPromise, Role, Server, Tunnel,
+    Client, Connection, DataStart, DatagramStart, Frame, Frames, General, Mode, PushPromise, Role,
+    Server, Tunnel,
   };
   pub use limits::Limits;
 }

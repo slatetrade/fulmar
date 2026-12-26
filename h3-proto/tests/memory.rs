@@ -8,7 +8,8 @@ use std::{
 };
 
 use h3_proto::{
-  Client, Connection, Frame, General, Limits, Role, Server, StreamId, StreamKind, StreamRole,
+  Client, Connection, Frame, General, Limits, Priority, PriorityTarget, Role, Server, StreamId,
+  StreamKind, StreamRole, frame::encode_priority_update,
 };
 
 /// What this thread has asked of the heap.
@@ -160,6 +161,32 @@ fn a_connection_is_small() {
     );
   });
   assert!(held.held <= 16, "one octet has come: {held:?}");
+}
+
+/// The client gives request `n` a priority, and the driver takes the event.
+fn update(s: &mut Connection<Server, General>, n: u64) {
+  let target = PriorityTarget::Request(StreamId::new(4 * n));
+  let mut frame = [0u8; 32];
+  let len = encode_priority_update(target, Priority::DEFAULT, &mut frame).expect("a small frame");
+  let mut scratch = [0u8; 64];
+  assert_eq!(
+    read(s, StreamId::new(2), &frame[..len], &mut scratch),
+    (0, 0)
+  );
+  assert!(s.poll_event().is_some());
+}
+
+#[test]
+fn early_priorities_hold_little() {
+  let mut s = started::<Server>(Limits::new());
+  let _ = s.provide_stream(StreamRole::Request, StreamId::new(0));
+  // This one finds its request, and gives the events their memory.
+  update(&mut s, 0);
+  assert_eq!(heap_of(|| update(&mut s, 0)).0, NOTHING);
+  let (first, ()) = heap_of(|| update(&mut s, 1));
+  assert!(first.held <= 128, "the first early priority: {first:?}");
+  let (all, ()) = heap_of(|| (2..1000).for_each(|n| update(&mut s, n)));
+  assert!(all.held <= 512, "and all that come after it: {all:?}");
 }
 
 /// Reads all that `bytes` have for the request stream, and counts what it was.

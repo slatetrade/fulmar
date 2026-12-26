@@ -492,11 +492,10 @@ pub enum Event {
   /// The client sent an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` or
   /// `0xf0701`) on its control stream. Scheduling policy remains with the driver.
   ///
-  /// For tracked request streams, the latest priority is also recorded on the
-  /// stream and readable via `Connection::stream_priority`. Updates may arrive for
+  /// `Connection::stream_priority` gives the latest one of a request stream, also of one
+  /// that is not here yet, so a driver need not keep it. Updates may arrive for
   /// closed, never-opened, or far-future client-initiated bidirectional stream IDs
-  /// (RFC 9218 §7.2); the driver must bound any storage it retains for streams
-  /// that do not yet exist.
+  /// (RFC 9218 §7.2).
   ///
   /// None is dropped. A later update takes the place of an earlier one for the same
   /// stream that still waits; and when every place of `Limits::with_max_events` is

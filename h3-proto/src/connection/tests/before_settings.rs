@@ -296,7 +296,6 @@ fn no_call_waits_in_silence() {
   c.enable_h3_datagram(1200).expect("before start");
   let _ = start_and_open_setup(&mut c, 2);
   c.set_peer_max_datagram_size(Some(1200));
-  let mut datagram = [0u8; 64];
   let answers = [
     ("open_request", c.open_request(at(0), get)),
     (
@@ -313,13 +312,9 @@ fn no_call_waits_in_silence() {
     ("finish", c.finish(at(0))),
     ("start_data", c.start_data(at(1), 1, false).map(|_| ())),
     (
-      "send_datagram",
+      "start_datagram",
       c.enable_stream_datagrams(at(1))
-        .and_then(|()| c.send_datagram(at(1), b"x")),
-    ),
-    (
-      "encode_datagram",
-      c.encode_datagram(at(1), b"x", &mut datagram).map(|_| ()),
+        .and_then(|()| c.start_datagram(at(1), 1).map(|_| ())),
     ),
     (
       "send_trailers_into",
@@ -341,8 +336,7 @@ fn no_call_waits_in_silence() {
     [
       "open_request, extended",
       "open_request_into, extended",
-      "send_datagram",
-      "encode_datagram",
+      "start_datagram",
     ]
   );
 
