@@ -1347,3 +1347,282 @@ async fn ready_accept_rejections_yield_to_admitted_connection() {
   let _ = stop_tx.send(());
   assert_eq!(srv.await.unwrap(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn buffered_plaintext_request_served_when_stopping_wins_accept() {
+  use super::serve::run_connection;
+  use super::signal::{Phase, ServeState};
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41013);
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+  // 1. `Phase::Stopping` already active before `accept_incoming` is polled.
+  {
+    let state = ServeState::new(4, None);
+    state.set_phase(Phase::Stopping);
+    let (mut client, server_end) = link(701, Plan::new());
+    write_all_and_flush(
+      &mut client,
+      b"GET /before-accept HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+
+    let stream = NetStream::<TokioTcp>::boxed(server_end, ConnectInfo::new(Some(addr)));
+    let conn_task = tokio::spawn(run_connection(
+      Incoming::Boxed(stream),
+      options.clone(),
+      ok_handler,
+      state,
+    ));
+
+    let resp = read_to_eof_str(&mut client).await;
+    conn_task.await.unwrap();
+    assert!(
+      resp.starts_with("HTTP/1.1 200 OK\r\n"),
+      "buffered request must be answered when Stopping precedes accept: {resp:?}"
+    );
+    assert!(
+      resp.to_ascii_lowercase().contains("connection: close"),
+      "{resp:?}"
+    );
+    assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+  }
+
+  // 2. `Phase::Running` at entry, then `Phase::Stopping` wins the race during `accept_incoming`
+  //    before the plaintext stream resolves; `probe_stopping` finishes accept on the same pinned
+  //    future (including a synchronous self-wake) and serves the buffered request.
+  {
+    let state = ServeState::new(4, None);
+    let (mut client, server_end) = link(702, Plan::new());
+    write_all_and_flush(
+      &mut client,
+      b"GET /during-accept HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+
+    let mut stream_opt = Some(NetStream::<TokioTcp>::boxed(
+      server_end,
+      ConnectInfo::new(Some(addr)),
+    ));
+    let state_for_prep = Arc::clone(&state);
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stage_for_prep = Arc::clone(&stage);
+    let prep = poll_fn(
+      move |cx| match stage_for_prep.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+          state_for_prep.set_phase(Phase::Stopping);
+          Poll::Pending
+        }
+        1 => {
+          cx.waker().wake_by_ref();
+          Poll::Pending
+        }
+        _ => Poll::Ready(stream_opt.take().expect("stream already delivered")),
+      },
+    );
+
+    let conn_task = tokio::spawn(run_connection(
+      Incoming::PendingBoxed(Box::pin(prep)),
+      options,
+      ok_handler,
+      state,
+    ));
+
+    let resp = read_to_eof_str(&mut client).await;
+    conn_task.await.unwrap();
+    assert_eq!(
+      stage.load(Ordering::SeqCst),
+      3,
+      "probe_stopping must resume the same pinned accept future through its self-wake"
+    );
+    assert!(
+      resp.starts_with("HTTP/1.1 200 OK\r\n"),
+      "buffered request must be answered when Stopping interrupts accept: {resp:?}"
+    );
+    assert!(
+      resp.to_ascii_lowercase().contains("connection: close"),
+      "{resp:?}"
+    );
+    assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_pending_accept_closes_immediately_on_stop() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41014);
+
+  // 1. Simulated pending accept (runs with or without TLS features): `stop` fires before the
+  //    connection task gets its first poll; external `Pending` during `probe_stopping` closes the
+  //    connection at 0 ms without waiting for `drain`.
+  {
+    let mock = MockAccept::new();
+    let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+    mock.push(Ok((Incoming::PendingBoxed(Box::pin(pending())), addr)));
+
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls_f = Arc::clone(&stop_calls);
+    let stop_after_first_accept = poll_fn(move |cx| {
+      let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
+      if n >= 2 {
+        Poll::Ready(())
+      } else {
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    });
+
+    let t0 = tokio::time::Instant::now();
+    let srv = tokio::spawn(serve_with(
+      mock.clone(),
+      options,
+      ok_handler,
+      stop_after_first_accept,
+    ));
+    assert_eq!(srv.await.unwrap(), 0);
+    assert_eq!(
+      tokio::time::Instant::now().duration_since(t0),
+      Duration::ZERO,
+      "pending accept must close at 0 ms on stop without waiting for drain"
+    );
+  }
+
+  // 2. Real TLS server with a silent peer: `stop` fires before the connection task gets its first
+  //    poll; the silent TLS peer must close at 0 ms without waiting for the 10 s TLS handshake
+  //    timeout or the 30 s drain deadline.
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  {
+    let (_tls_client, tls_server) = build_tls_pair();
+    let mock = MockAccept::new();
+    let accept = AcceptorOptions::new().with_tls(tls_server);
+    let options = ServeOptions::new(ServerOptions::new(accept).unwrap());
+
+    let mut silent = mock.push_sim(addr, 703);
+
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls_f = Arc::clone(&stop_calls);
+    let stop_after_first_accept = poll_fn(move |cx| {
+      let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
+      if n >= 2 {
+        Poll::Ready(())
+      } else {
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    });
+
+    let t0 = tokio::time::Instant::now();
+    let srv = tokio::spawn(serve_with(
+      mock.clone(),
+      options,
+      ok_handler,
+      stop_after_first_accept,
+    ));
+
+    assert_eq!(read_to_eof_str(&mut silent).await, "");
+    assert_eq!(srv.await.unwrap(), 0);
+    assert_eq!(
+      tokio::time::Instant::now().duration_since(t0),
+      Duration::ZERO,
+      "silent TLS peer must close at 0 ms on stop without waiting for handshake or drain timeout"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_request_interrupted_by_stopping_completes_via_probe() {
+  use super::serve::run_connection;
+  use super::signal::{Phase, ServeState};
+
+  /// Transport whose first `poll_read` (during `Phase::Running`) publishes `Phase::Stopping` and
+  /// returns `Poll::Pending`, whose second `poll_read` (inside `probe_stopping`) synchronously
+  /// wakes itself once and returns `Poll::Pending`, and whose third `poll_read` delegates to the
+  /// underlying `http_sim::End` holding the buffered HTTP/1.1 request.
+  struct InterruptAndSelfWakeRead {
+    stage: Arc<AtomicUsize>,
+    state: Arc<ServeState>,
+    inner: End,
+  }
+
+  impl AsyncRead for InterruptAndSelfWakeRead {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      match self.stage.load(Ordering::SeqCst) {
+        0 => {
+          self.stage.store(1, Ordering::SeqCst);
+          self.state.set_phase(Phase::Stopping);
+          Poll::Pending
+        }
+        1 => {
+          self.stage.store(2, Ordering::SeqCst);
+          cx.waker().wake_by_ref();
+          Poll::Pending
+        }
+        _ => Pin::new(&mut self.inner).poll_read(cx, buf),
+      }
+    }
+  }
+
+  impl AsyncWrite for InterruptAndSelfWakeRead {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41015);
+  let state = ServeState::new(4, None);
+  let stage = Arc::new(AtomicUsize::new(0));
+  let (mut client, server_end) = link(704, Plan::new());
+  write_all_and_flush(
+    &mut client,
+    b"GET /first-interrupted HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+
+  let stream = NetStream::<TokioTcp>::boxed(
+    InterruptAndSelfWakeRead {
+      stage: Arc::clone(&stage),
+      state: Arc::clone(&state),
+      inner: server_end,
+    },
+    ConnectInfo::new(Some(addr)),
+  );
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  let conn_task = tokio::spawn(run_connection(
+    Incoming::Boxed(stream),
+    options,
+    ok_handler,
+    state,
+  ));
+
+  let resp = read_to_eof_str(&mut client).await;
+  conn_task.await.unwrap();
+  assert_eq!(
+    stage.load(Ordering::SeqCst),
+    2,
+    "probe_stopping must advance the same pinned next_request future through its self-wake"
+  );
+  assert!(
+    resp.starts_with("HTTP/1.1 200 OK\r\n"),
+    "interrupted first request must be served via probe_stopping: {resp:?}"
+  );
+  assert!(
+    resp.to_ascii_lowercase().contains("connection: close"),
+    "answer during shutdown must carry connection: close: {resp:?}"
+  );
+  assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+}
