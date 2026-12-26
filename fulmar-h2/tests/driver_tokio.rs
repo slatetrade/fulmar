@@ -6174,7 +6174,7 @@ async fn trailer_write_failure_during_shutdown_fails_client_driver() {
     let _ = Pin::new(&mut driver).poll(&mut cx);
     step_h2_server(&mut server, |_, _| ScriptControl::Continue);
 
-    let (tx, body) = Body::channel(64 * 1024);
+    let (mut tx, body) = Body::channel(64 * 1024);
     let mut req_fut = std::pin::pin!(
       conn.send_request(
         Request::post("http://sim.test/trailer-fail")
@@ -6254,7 +6254,7 @@ async fn pending_trailer_write_followed_by_peer_eof_fails_client_driver() {
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
 
-  let (tx, body) = Body::channel(64 * 1024);
+  let (mut tx, body) = Body::channel(64 * 1024);
   let mut req_fut = std::pin::pin!(
     conn.send_request(
       Request::post("http://sim.test/trailer-eof")
@@ -6319,8 +6319,8 @@ async fn canceling_active_and_queued_in_one_batch_emits_no_headers_for_queued() 
 
   let mut seen_paths: Vec<String> = Vec::new();
   // Active stream A fills the concurrency limit of 1.
-  let mut r_a = conn.send_request(Request::get("http://sim.test/active").unwrap());
-  assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
+  let mut r_a = Box::pin(conn.send_request(Request::get("http://sim.test/active").unwrap()));
+  assert!(r_a.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   step_h2_server(&mut server, |peer, ev| {
     if let PeerEvent::Headers {
@@ -6337,8 +6337,8 @@ async fn canceling_active_and_queued_in_one_batch_emits_no_headers_for_queued() 
   assert_eq!(seen_paths, vec!["/active".to_owned()]);
 
   // Queued bodyless POST B waits in the engine queue behind A.
-  let mut r_b = conn.send_request(Request::post("http://sim.test/queued-post").unwrap());
-  assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+  let mut r_b = Box::pin(conn.send_request(Request::post("http://sim.test/queued-post").unwrap()));
+  assert!(r_b.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   assert_eq!(conn.stats().queued(), 1);
 
@@ -6404,10 +6404,10 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
     let mut seen_paths: Vec<String> = Vec::new();
 
     // Active streams A and long-lived E fill concurrency limit 2.
-    let mut r_a = conn.send_request(Request::get("http://sim.test/a").unwrap());
-    let mut r_e = conn.send_request(Request::get("http://sim.test/e").unwrap());
-    assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
-    assert!(Pin::new(&mut r_e).poll(&mut cx).is_pending());
+    let mut r_a = Box::pin(conn.send_request(Request::get("http://sim.test/a").unwrap()));
+    let mut r_e = Box::pin(conn.send_request(Request::get("http://sim.test/e").unwrap()));
+    assert!(r_a.as_mut().poll(&mut cx).is_pending());
+    assert!(r_e.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
     collect_headers(&mut server, &mut seen_paths);
     assert_eq!(seen_paths, vec!["/a".to_owned(), "/e".to_owned()]);
@@ -6415,14 +6415,14 @@ async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
     // Queue refusal retries B then C behind active A and E.
     let mut req_b = Request::get("http://sim.test/b").unwrap();
     req_b.options_mut().set_after_refusal(true);
-    let mut r_b = conn.send_request(req_b);
-    assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+    let mut r_b = Box::pin(conn.send_request(req_b));
+    assert!(r_b.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
 
     let mut req_c = Request::get("http://sim.test/c").unwrap();
     req_c.options_mut().set_after_refusal(true);
-    let mut r_c = conn.send_request(req_c);
-    assert!(Pin::new(&mut r_c).poll(&mut cx).is_pending());
+    let mut r_c = Box::pin(conn.send_request(req_c));
+    assert!(r_c.as_mut().poll(&mut cx).is_pending());
     let _ = Pin::new(&mut driver).poll(&mut cx);
     assert_eq!(conn.stats().queued(), 2);
 
@@ -6481,8 +6481,8 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
 
   let mut seen_paths: Vec<String> = Vec::new();
 
-  let mut r_a = conn.send_request(Request::get("http://sim.test/a").unwrap());
-  assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
+  let mut r_a = Box::pin(conn.send_request(Request::get("http://sim.test/a").unwrap()));
+  assert!(r_a.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   collect_headers(&mut server, &mut seen_paths);
   assert_eq!(seen_paths, vec!["/a".to_owned()]);
@@ -6492,24 +6492,24 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
     .unwrap()
     .with_total_timeout(Duration::from_millis(200));
   req_b.options_mut().set_after_refusal(true);
-  let mut r_b = conn.send_request(req_b);
-  assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+  let mut r_b = Box::pin(conn.send_request(req_b));
+  assert!(r_b.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
 
   let mut req_c = Request::get("http://sim.test/c")
     .unwrap()
     .with_total_timeout(Duration::from_secs(10));
   req_c.options_mut().set_after_refusal(true);
-  let mut r_c = conn.send_request(req_c);
-  assert!(Pin::new(&mut r_c).poll(&mut cx).is_pending());
+  let mut r_c = Box::pin(conn.send_request(req_c));
+  assert!(r_c.as_mut().poll(&mut cx).is_pending());
   let _ = Pin::new(&mut driver).poll(&mut cx);
   assert_eq!(conn.stats().queued(), 2);
 
   // Advance to B's deadline, then cancel A and submit ordinary D before one driver poll.
   tokio::time::advance(Duration::from_millis(250)).await;
   drop(r_a);
-  let mut r_d = conn.send_request(Request::get("http://sim.test/d").unwrap());
-  assert!(Pin::new(&mut r_d).poll(&mut cx).is_pending());
+  let mut r_d = Box::pin(conn.send_request(Request::get("http://sim.test/d").unwrap()));
+  assert!(r_d.as_mut().poll(&mut cx).is_pending());
 
   let _ = Pin::new(&mut driver).poll(&mut cx);
   collect_headers(&mut server, &mut seen_paths);
@@ -6519,11 +6519,11 @@ async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open(
     vec!["/a".to_owned(), "/c".to_owned()],
     "expired refusal retry B must not prevent waiting refusal C from opening ahead of ordinary D"
   );
-  let Poll::Ready(Err(se)) = Pin::new(&mut r_b).poll(&mut cx) else {
+  let Poll::Ready(Err(se)) = r_b.as_mut().poll(&mut cx) else {
     panic!("expired refusal retry B must fail with Total timeout");
   };
   assert_eq!(se.error().kind(), ErrorKind::Timeout(Phase::Total));
-  assert!(Pin::new(&mut r_d).poll(&mut cx).is_pending());
+  assert!(r_d.as_mut().poll(&mut cx).is_pending());
   drop(r_c);
   drop(r_d);
   drop(server);

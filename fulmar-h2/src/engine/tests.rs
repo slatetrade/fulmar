@@ -2773,3 +2773,95 @@ fn expired_released_retry_does_not_block_waiting_refusal_ahead_of_new_open() {
   engine2.release(t1, kc);
   engine2.release(t1, kd);
 }
+
+#[test]
+fn send_enqueue_failure_stops_conn_window_clock_for_next_sender() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_timeouts(
+    Timeouts::client()
+      .with_write(Some(Duration::from_secs(10)))
+      .with_response_head(None)
+      .with_body(None)
+      .with_idle(None),
+  );
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::new();
+  peer.auto_release = false;
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k_a = engine
+    .request(
+      t0,
+      post_head("https://a.example/a"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("k_a");
+  let k_b = engine
+    .request(
+      t0,
+      post_head("https://a.example/b"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("k_b");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Deplete the 65,535-octet connection send window using stream A alone so A is the sole waiter
+  // and starts `conn_window_clock` at `t0` (deadline `t0 + 10s`).
+  let _ = engine
+    .send(t0, k_a, Bytes::from(vec![b'a'; 65_535 + 4_096]))
+    .expect("send a");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert_eq!(engine.core.conn_send_window_available(), 0);
+  assert_eq!(engine.streams_with_octets, 1);
+  assert!(engine.conn_window_clock.runs());
+
+  // After 9s, trigger a recoverable outbound enqueue failure on A, clearing A's queued octets.
+  let t1 = t0 + Duration::from_secs(9);
+  engine.out.fail_next_push = true;
+  assert_eq!(
+    engine.send(t1, k_a, Bytes::from(vec![b'x'; 64])),
+    Err(SendRefused::Gone)
+  );
+  assert_eq!(engine.streams_with_octets, 0);
+  assert!(
+    !engine.conn_window_clock.runs(),
+    "removing the sole connection-window waiter on enqueue failure must stop conn_window_clock"
+  );
+
+  let mut saw_a_failed = false;
+  engine
+    .handle_deadline(t1, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_a
+      {
+        saw_a_failed = true;
+      }
+    })
+    .expect("handle_deadline at t1");
+  assert!(saw_a_failed);
+  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+
+  // Immediately queue data on stream B at `t1`: B must receive a fresh 10s write deadline
+  // (`t1 + 10s`), not A's expired `t0 + 10s` deadline.
+  let _ = engine
+    .send(t1, k_b, Bytes::from(vec![b'b'; 4_096]))
+    .expect("send b");
+  assert_eq!(engine.streams_with_octets, 1);
+  assert!(engine.conn_window_clock.runs());
+
+  engine
+    .handle_deadline(t0 + Duration::from_secs(11), |_| {})
+    .expect("B must not inherit A's t0+10s connection-window deadline");
+  let err = engine
+    .handle_deadline(t1 + Duration::from_secs(10), |_| {})
+    .expect_err("B's fresh 10s connection-window deadline must fire at t1+10s");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+
+  engine.release(t1 + Duration::from_secs(10), k_a);
+  engine.release(t1 + Duration::from_secs(10), k_b);
+}

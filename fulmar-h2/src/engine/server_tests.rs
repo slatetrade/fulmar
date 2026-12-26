@@ -1590,3 +1590,88 @@ fn server_nothing_secret_is_printed() {
 
   engine.release(t0, key);
 }
+
+#[test]
+fn server_send_enqueue_failure_arms_request_head_clock_on_partial_frame() {
+  let t0 = Instant::now();
+  let opts = Options::server().with_timeouts(
+    Timeouts::server()
+      .with_request_head(Some(Duration::from_secs(5)))
+      .with_write(Some(Duration::from_secs(30)))
+      .with_idle(None),
+  );
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let hdrs = [
+    (b":method".to_vec(), b"GET".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"example.com".to_vec()),
+    (b":path".to_vec(), b"/".to_vec()),
+  ];
+  let _ = client.send_request(&hdrs, b"", None).expect("req");
+  let wire = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &wire, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv req");
+  let key = key.expect("key");
+
+  let _ = engine
+    .respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Unknown,
+      false,
+    )
+    .expect("respond");
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  // Feed a partial next frame header while stream 1 is still active: `inbound_state` is
+  // `InFrame`, but `request_head` does not run while an open stream exists.
+  let partial_ping = raw_ping([1, 2, 3, 4, 5, 6, 7, 8], false);
+  engine
+    .receive(t0, &partial_ping[..4], |_| {})
+    .expect("recv partial frame");
+  assert!(
+    !engine.request_head.runs(),
+    "request_head must stay stopped while stream 1 is active"
+  );
+
+  // Enqueue failure resets the last active server stream; post-settlement clock refresh must
+  // immediately arm `request_head` for the partial frame.
+  engine.out.fail_next_push = true;
+  assert_eq!(
+    engine.send(t0, key, Bytes::from(vec![b'x'; 16])),
+    Err(SendRefused::Gone)
+  );
+  assert!(
+    engine.request_head.runs(),
+    "resetting the last active server stream on send enqueue failure must arm request_head"
+  );
+
+  let mut saw_failed = false;
+  engine
+    .handle_deadline(t0, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == key
+      {
+        saw_failed = true;
+      }
+    })
+    .expect("drain stream failure at t0");
+  assert!(saw_failed);
+
+  let err = engine
+    .handle_deadline(t0 + Duration::from_secs(5), |_| {})
+    .expect_err("armed request_head deadline must fire at t0+5s");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  engine.release(t0 + Duration::from_secs(5), key);
+}

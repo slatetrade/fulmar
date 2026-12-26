@@ -332,6 +332,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
     }
 
+    if self.streams_with_octets == 0 {
+      self.conn_window_clock.stop();
+    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -934,6 +937,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       if slot.flag(FLAG_COUNTS_WAITING) {
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+      }
+      if self.streams_with_octets == 0 {
+        self.conn_window_clock.stop();
       }
 
       let unread = slot.unread;

@@ -887,6 +887,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
       }
+      if self.streams_with_octets == 0 {
+        self.conn_window_clock.stop();
+      }
       match slot.recv_state {
         RecvState::Head | RecvState::HeadDiscard => {
           if Ro::IS_CLIENT {
@@ -977,9 +980,12 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         None,
         Some(Self::own_fault_reset()),
       );
+      self.update_conn_window_clock(now);
       self.settle(Some(now));
       self.update_conn_write_clock(now);
+      self.update_conn_window_clock(now);
       self.update_idle_clock(now);
+      self.update_request_head_clock(now);
       return Err(SendRefused::Gone);
     }
     let hungry = slot.queue.octets() < HUNGRY_LIMIT;
@@ -1098,6 +1104,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.scheduler.close(stream.index());
+    if self.streams_with_octets == 0 {
+      self.conn_window_clock.stop();
+    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -1443,6 +1452,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.look_at_stream(now, stream);
     }
     self.try_retire(stream);
+    if self.streams_with_octets == 0 {
+      self.conn_window_clock.stop();
+    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -1806,6 +1818,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       if slot.flag(FLAG_COUNTS_WAITING) {
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+      }
+      if self.streams_with_octets == 0 {
+        self.conn_window_clock.stop();
       }
 
       let unread = slot.unread;
