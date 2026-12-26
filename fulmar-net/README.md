@@ -15,10 +15,24 @@
 
 ---
 
-## Status
+## Overview
 
-**Empty.** This version only holds the name. The crate will have name lookup, dialling, TLS, proxies
-and the connection pool.
+`fulmar-net` turns an `Origin` into a configured byte stream (`NetStream`), and wraps an accepted
+TCP socket into the same surface. It provides:
+
+- **Name lookup (`Resolve`, `SystemResolver`, `ServiceHint`)** and **Happy Eyeballs (`Eyeballs`,
+  `Next`)** implementing RFC 8305 §4–§5 address interleaving and attempt spacing without I/O.
+- **Client dialling (`Dialer`, `DialOptions`)** and **server acceptance (`Acceptor`,
+  `AcceptorOptions`)** with `TcpOptions`, `Keepalive`, per-step timeouts, and `Family` filtering.
+- **`NetStream` and `Duplex`**: windowed reads (`poll_fill`, `filled`, `consume`, `settle`),
+  direct reads (`poll_read`), vectored writes with monotonic `Progress` accounting, graceful
+  shutdown and discard, and reset-on-drop `abort`.
+- **Driver utilities**: `Watch` (one stable waker per connection) and `LazyTimer` (one lazy sleep
+  that avoids resetting the timer wheel when deadlines move later).
+- **Connection-pool traits**: `Protocol`, `Established`, `Exclusive`, `Parking`,
+  `SharedConnection`, and `Change`.
+
+TLS, CONNECT proxies, and the async connection pool layer on top of these types.
 
 ## License
 

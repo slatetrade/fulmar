@@ -53,7 +53,7 @@ development; the public API may still change before 1.0.
 
 | Crate | Role |
 |-------|------|
-| [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
+| [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), network layer (`net`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
 | [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, safe & idempotent methods, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
 | [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
@@ -65,7 +65,7 @@ development; the public API may still change before 1.0.
 | [`fulmar-h2`](fulmar-h2) | async HTTP/2 & RFC 8441 Extended-CONNECT driver over [`h2-proto`] (*scaffold*) |
 | [`fulmar-h3`](fulmar-h3) | async HTTP/3 & RFC 9220 Extended-CONNECT driver over [`h3-proto`] (*scaffold*) |
 | [`fulmar-proto`](fulmar-proto) | what the HTTP drivers share: requests, responses, fields, bodies, errors that say whether a repeat is safe, limits and timeouts, the same for every version (no I/O, no runtime) |
-| [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, dialling, TLS, proxies and the connection pool (*empty*) |
+| [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, Happy Eyeballs, TCP options, `NetStream`, `Watch`, `LazyTimer`, and the connection-pool traits (TLS, proxies, and the async pool come next) |
 | [`fulmar-http`](fulmar-http) | one HTTP client and one HTTP server over the drivers of the three versions (*empty*) |
 | [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`agnostic`]) — split-transport full duplex, `tls` / `deflate` / `tracing` |
 | [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async h1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
@@ -173,12 +173,13 @@ let next_deadline = conn.poll_timeout();
 | `uri` | `proto::uri` (`uri-proto`: RFC 3986 URIs, HTTP(S)/WS(S) endpoints, strict percent-encoding) | no_std |
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
+| `net` | `net` (`fulmar-net` from a URI to a byte stream; implies `trace`, `std`) | std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver; implies `h1-proto`, `trace`, `std`) | std |
 | `h2` | `h2` (`fulmar-h2` async HTTP/2 driver; implies `h2-proto`, `trace`, `std`) | std |
 | `h3` | `h3` (`fulmar-h3` async HTTP/3 driver; implies `h3-proto`, `trace`, `std`) | std |
 | `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver; implies `websocket`, `trace`, `std`) | std |
-| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` | std |
-| `smol` | `reactor` + `fulmar-reactor/smol` | std |
+| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio` when `net` is enabled) | std |
+| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol` when `net` is enabled) | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver; implies `websocket`, `trace`, `std`) | std |
 | `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`) | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |

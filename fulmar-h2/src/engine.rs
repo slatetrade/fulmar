@@ -11,7 +11,7 @@ mod client;
 mod flow;
 mod head;
 mod recv;
-mod slot;
+pub(crate) mod slot;
 mod time;
 mod types;
 mod walk;
@@ -41,6 +41,8 @@ use crate::{
 use fulmar_proto::{Bytes, Fields, HeadBuilder, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
+#[cfg(feature = "net")]
+use std::sync::{Arc, atomic::AtomicBool};
 use std::{
   alloc::{Allocator, Global},
   fmt,
@@ -114,6 +116,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) stats: Stats,
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
   pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
+  #[cfg(feature = "net")]
+  pub(crate) shutdown_flag: Option<Arc<AtomicBool>>,
   #[cfg(test)]
   pub(crate) bite: Option<usize>,
   #[cfg(test)]
@@ -170,7 +174,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// Reports that the transport took `octets` from the front of [`outbound`](Self::outbound).
   ///
-  /// Those octets are forgotten from the batch. Always call [`written`](Self::written) behind it.
+  /// Those octets are forgotten from the batch without running `settle`. Always call
+  /// [`written`](Self::written) right behind it, also after `taken(0)`, so exposure is updated
+  /// before any queued work settles.
   pub fn taken(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.taken_impl(octets)
   }
@@ -179,8 +185,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   ///
   /// `exposed`: the peer may have read at most this many octets. `wire`: any monotonic count that
   /// grows whenever the socket accepts octets. Without TLS both equal the number of octets taken.
-  /// Call this after every write and flush, **including after one that failed**: failure retry
-  /// classification rests on it.
+  /// Always call this right behind [`taken`](Self::taken) (also after `taken(0)` and after any
+  /// failed write or flush): exposure is raised before settling so failure retry classification
+  /// sees the new count.
   pub fn written(&mut self, now: Instant, exposed: u64, wire: u64) {
     self.written_impl(now, exposed, wire);
   }
@@ -198,6 +205,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   #[inline]
   pub fn set_vectored(&mut self, yes: bool) {
     self.out.set_vectored(yes);
+  }
+
+  /// Attaches a shared shutdown flag checked before opening queued requests.
+  #[cfg(feature = "net")]
+  #[inline]
+  pub(crate) fn set_shutdown_flag(&mut self, flag: Arc<AtomicBool>) {
+    self.shutdown_flag = Some(flag);
   }
 
   /// Next instant at which [`handle_deadline`](Self::handle_deadline) should be called, if any.

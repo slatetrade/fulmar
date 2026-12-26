@@ -271,10 +271,13 @@ jobs:
       - run: cargo hack test -p h3-proto --each-feature
       - run: cargo hack test -p fulmar-trace --each-feature
       - run: cargo hack test -p fulmar-h1 --each-feature
+      - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack build -p fulmar-h2 --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo hack test -p fulmar-proto --each-feature
       - run: cargo hack test -p fulmar-net --each-feature
+      - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps
       - run: cargo hack test -p fulmar-http --each-feature
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
@@ -336,6 +339,15 @@ jobs:
             || { echo "::error::the tree of fulmar-proto was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::fulmar-proto depends on" $found; exit 1; }
+      - name: the engine of fulmar-h1 stands on no async crate and on no TLS
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h1 -e normal --no-default-features --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx h1-proto <<<"$names" \
+            || { echo "::error::the tree of fulmar-h1 was not read"; exit 1; }
+          found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the engine of fulmar-h1 depends on" $found; exit 1; }
       - name: the engine of fulmar-h2 stands on no async crate and on no TLS
         run: |
           set -euo pipefail
@@ -386,6 +398,7 @@ jobs:
       - run: cargo test -p h3-proto --all-features
       - run: cargo test -p fulmar-trace --all-features
       - run: cargo test -p fulmar-h1 --all-features
+      - run: cargo test -p http-sim --all-features
       - run: cargo test -p fulmar-h2 --all-features
       - name: The simulated HTTP/2 network
         if: matrix.os == 'ubuntu-latest'
@@ -394,6 +407,13 @@ jobs:
         run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
       - run: cargo test -p fulmar-proto --all-features
+      # The rules of the pool in a small world, at random: 20,000 runs, and a
+      # million once a month. In a debug build, as above, it is 500. The unit
+      # tests come along for those that only an optimised build has.
+      - name: The pool of fulmar-proto in its model
+        env:
+          POOL_RUNS: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
+        run: cargo test -p fulmar-proto --release --lib --test pool_model
       - run: cargo test -p fulmar-net --all-features
       - run: cargo test -p fulmar-http --all-features
       - run: cargo test -p fulmar-tls --all-features
@@ -1035,6 +1055,7 @@ jobs:
             h3-proto/fuzz
             jsonrpc-proto/fuzz
             fulmar-tls/fuzz
+            fulmar-h1/fuzz
             fulmar-h2/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
@@ -1080,6 +1101,12 @@ jobs:
       # and in rustls, whose debug assertions cargo-fuzz leaves on.
       - name: Fuzz both targets — fulmar-tls (bounded smoke)
         working-directory: fulmar-tls
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      - name: Fuzz all targets — fulmar-h1 (bounded smoke)
+        working-directory: fulmar-h1
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
@@ -1446,6 +1473,21 @@ jobs:
             echo "::error::the index has not run at simd128"
             exit 1
           }
+
+  # What handles and the owner of a connection share, in every order in which their
+  # threads can run. `loom` takes the place of the types of `std::sync` under this cfg.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p fulmar-proto --release --test loom_mux
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
   uri-corpus:
     runs-on: ubuntu-latest

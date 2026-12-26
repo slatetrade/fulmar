@@ -41,6 +41,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     // `settle` queues fresh bytes.
     self.update_conn_write_on_written(now);
     self.settle(Some(now));
+    if self.streams.is_empty() && self.out.is_empty() {
+      self.out.shrink();
+    }
     self.update_conn_write_clock(now);
 
     if self.stage == Stage::Closing
@@ -61,6 +64,24 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       return;
     }
     self.begin_shutdown(now, ErrorKind::ShutDown);
+    self.settle(Some(now));
+    self.update_conn_write_clock(now);
+  }
+
+  /// Begins graceful shutdown with the drain timer anchored at `requested_at.min(now)`.
+  #[cfg(feature = "net")]
+  pub(crate) fn shutdown_at(&mut self, now: Instant, requested_at: Instant) {
+    self.last_now = now;
+    if matches!(self.stage, Stage::Closing | Stage::Closed) {
+      return;
+    }
+    let drain_start = requested_at.min(now);
+    let was_local = self.local_shutdown;
+    self.begin_shutdown(now, ErrorKind::ShutDown);
+    if !was_local || self.drain.since().is_some_and(|cur| drain_start < cur) {
+      self.drain.start(drain_start);
+      self.clocks.note(self.drain.end());
+    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
   }
