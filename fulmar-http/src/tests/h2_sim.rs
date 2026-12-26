@@ -253,7 +253,7 @@ async fn one_dial_for_an_origin_that_nobody_knows() {
       Box::pin(async move {
         tokio::time::sleep(dial_delay).await;
         let (c, srv) = link(s, Plan::new());
-        let _ = spawn_h2_echo_server(srv, 128);
+        drop(spawn_h2_echo_server(srv, 128));
         Ok(boxed_with_version(c, Some(Version::H2)))
       })
     });
@@ -294,7 +294,7 @@ async fn one_dial_for_an_origin_that_nobody_knows() {
           s,
           Plan::new().with_delays(Duration::from_millis(50)..Duration::from_millis(51)),
         );
-        let _ = spawn_h1_echo_server(srv, 4, false, None);
+        drop(spawn_h1_echo_server(srv, 4, false, None));
         Ok(boxed_with_version(c, Some(Version::Http11)))
       })
     });
@@ -731,22 +731,23 @@ async fn a_version_that_changes() {
       }
     }
 
-    let seen = seen_counts.lock().unwrap();
-    for p in &post_paths {
-      let count = seen.get(p).copied().unwrap_or(0);
-      assert!(
-        count <= 1,
-        "unmarked POST `{p}` was served {count} times during version flips"
-      );
+    {
+      let seen = seen_counts.lock().unwrap();
+      for p in &post_paths {
+        let count = seen.get(p).copied().unwrap_or(0);
+        assert!(
+          count <= 1,
+          "unmarked POST `{p}` was served {count} times during version flips"
+        );
+      }
+      for p in &unprocessed_paths {
+        let count = seen.get(p).copied().unwrap_or(0);
+        assert_eq!(
+          count, 0,
+          "request `{p}` reported Unprocessed was seen {count} times by server"
+        );
+      }
     }
-    for p in &unprocessed_paths {
-      let count = seen.get(p).copied().unwrap_or(0);
-      assert_eq!(
-        count, 0,
-        "request `{p}` reported Unprocessed was seen {count} times by server"
-      );
-    }
-    drop(seen);
 
     tokio::time::advance(Duration::from_secs(120)).await;
     settle().await;
@@ -987,7 +988,7 @@ async fn http_1_1_required() {
           });
           Ok(boxed_with_version(c, Some(Version::H2)))
         } else {
-          let _ = spawn_h1_echo_server(srv, 10, false, None);
+          drop(spawn_h1_echo_server(srv, 10, false, None));
           Ok(boxed_with_version(c, Some(Version::Http11)))
         }
       })
@@ -1075,7 +1076,7 @@ async fn http_1_1_required() {
           });
           Ok(boxed_with_version(c, Some(Version::H2)))
         } else {
-          let _ = spawn_h1_echo_server(srv, 10, false, None);
+          drop(spawn_h1_echo_server(srv, 10, false, None));
           Ok(boxed_with_version(c, Some(Version::Http11)))
         }
       })
@@ -1205,7 +1206,7 @@ async fn a_repeat_teaches_nothing() {
         Ok(boxed_with_version(c, Some(Version::H2)))
       } else {
         h1_d.fetch_add(1, Ordering::SeqCst);
-        let _ = spawn_h1_echo_server(srv, 50, false, None);
+        drop(spawn_h1_echo_server(srv, 50, false, None));
         Ok(boxed_with_version(c, Some(Version::Http11)))
       }
     })
@@ -1311,7 +1312,7 @@ async fn a_burst_on_a_dead_connection() {
         } else {
           tokio::time::sleep(Duration::from_millis(5)).await;
           let (c, srv) = link(8000 + idx as u64, Plan::new());
-          let _ = spawn_h2_echo_server(srv, 64);
+          drop(spawn_h2_echo_server(srv, 64));
           Ok(boxed_with_version(c, Some(Version::H2)))
         }
       })

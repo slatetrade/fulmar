@@ -1623,9 +1623,7 @@ mod shared {
               .unwrap();
             while let Some(Ok(msg)) = ws.next().await {
               if let Message::Text(text) = msg {
-                ws.send_text(&format!("ws:{}", text.as_ref()))
-                  .await
-                  .unwrap();
+                ws.send_text(&format!("ws:{text}")).await.unwrap();
               }
             }
             let _ = ws.close(CloseCode::Normal, "bye").await;
@@ -1731,7 +1729,7 @@ mod shared {
           .unwrap();
       ws.send_text("h1").await.unwrap();
       match ws.next().await {
-        Some(Ok(Message::Text(t))) => assert_eq!(t.as_ref(), "ws:h1"),
+        Some(Ok(Message::Text(t))) => assert_eq!(AsRef::<str>::as_ref(&t), "ws:h1"),
         other => panic!("unexpected H1 ws reply: {other:?}"),
       }
       ws.close(CloseCode::Normal, "done").await.unwrap();
@@ -1752,7 +1750,7 @@ mod shared {
         .unwrap();
       ws.send_text("h2").await.unwrap();
       match ws.next().await {
-        Some(Ok(Message::Text(t))) => assert_eq!(t.as_ref(), "ws:h2"),
+        Some(Ok(Message::Text(t))) => assert_eq!(AsRef::<str>::as_ref(&t), "ws:h2"),
         other => panic!("unexpected H2 ws reply: {other:?}"),
       }
       ws.close(CloseCode::Normal, "done").await.unwrap();
