@@ -187,7 +187,7 @@ impl<S: Sharing> Open<S> {
   pub(crate) fn into_request(self) -> Option<Request> {
     let body = match self.body {
       OpenBody::Known { data, trailers } => known_body(data, trailers),
-      OpenBody::Channel(receiver) => Body::from_source(BodyParts::Channel(receiver).into_source()),
+      OpenBody::Channel(receiver) => Body::from(BodyParts::Channel(receiver)),
       OpenBody::Pumped(_) => return None,
       OpenBody::Tunnel => {
         return match self.mode {
@@ -218,21 +218,6 @@ pub(crate) enum Command<S: Sharing> {
 
 #[cfg(not(fulmar_loom))]
 const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
-
-/// Returns `true` when `cmd` cancels a request still queued in the engine (not yet encoded).
-fn is_queued_cancel<S: Sharing>(
-  cmd: &Command<S>,
-  engine: &Engine<Client, Bytes>,
-  ports: &Ports<S>,
-) -> bool {
-  let Command::Cancel(reply) = cmd else {
-    return false;
-  };
-  ports
-    .key_by_reply(reply)
-    .and_then(|key| engine.streams.get(key))
-    .is_some_and(|slot| !slot.is_encoded)
-}
 
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
@@ -277,33 +262,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     } else {
       commands.push_back(cmd);
     }
-  }
-
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  ) {
-    // Run queued-stream cancels before active-stream cancels so releasing an active stream
-    // cannot promote and transmit an already-canceled queued request in the same batch.
-    if commands.len() <= 1
-      || !commands
-        .iter()
-        .any(|cmd| is_queued_cancel(cmd, engine, ports))
-    {
-      return;
-    }
-    let mut queued_cancels = Vec::new();
-    let mut rest = Vec::with_capacity(commands.len());
-    while let Some(cmd) = commands.pop_front() {
-      if is_queued_cancel(&cmd, engine, ports) {
-        queued_cancels.push(cmd);
-      } else {
-        rest.push(cmd);
-      }
-    }
-    commands.extend(queued_cancels);
-    commands.extend(rest);
   }
 
   fn handle_command(
@@ -416,7 +374,7 @@ impl<S: Sharing> DriverRole<S> for Client {
               ))),
               OpenBody::Channel(receiver) => Some(Box::new(Request::from_parts(
                 head,
-                Body::from_source(BodyParts::Channel(receiver).into_source()),
+                Body::from(BodyParts::Channel(receiver)),
                 options,
               ))),
               OpenBody::Pumped(_) => None,
@@ -600,6 +558,10 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
+  fn has_pending_news(ports: &Self::Ports) -> bool {
+    ports.has_pending_news()
+  }
+
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
@@ -624,6 +586,22 @@ impl<S: Sharing> DriverRole<S> for Client {
         | Command::Released(_, _)
         | Command::Shutdown
         | Command::HandlesGone => {}
+      }
+    }
+    *commands = kept;
+  }
+
+  fn finish_door_collects(
+    ports: &mut Self::Ports,
+    commands: &mut VecDeque<Self::Command>,
+    conn_error: Option<&Error>,
+    wake: &mut Vec<Waker>,
+  ) {
+    let mut kept = VecDeque::new();
+    while let Some(cmd) = commands.pop_front() {
+      match cmd {
+        Command::Collect(collect) => ports.finish_collect(*collect, conn_error, false, wake),
+        other => kept.push_back(other),
       }
     }
     *commands = kept;

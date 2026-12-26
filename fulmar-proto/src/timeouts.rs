@@ -100,8 +100,9 @@ impl Timeouts {
     /// closes then, and that is no error.
     idle, with_idle: Option<Duration>;
 
-    /// While a server that has closed its side waits for the peer to do the same: 5 s. The
-    /// connection closes then, and that is no error.
+    /// While a server or client that has closed its side waits for the peer to do the same: 5 s.
+    /// The connection closes then, and that is no error. Setting this to `None` waits without a
+    /// time limit by the caller's own choice.
     linger, with_linger: Option<Duration>;
 
     /// From the beginning of a shutdown to the end of the last exchange: 30 s. What is left is cut

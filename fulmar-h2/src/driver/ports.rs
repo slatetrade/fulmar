@@ -480,21 +480,10 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  /// Returns the stream key of the live port whose pending head reply matches `reply` by pointer
-  /// identity.
-  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<StreamKey> {
-    let target: *const Reply<Answer<S>, S> = &**reply;
-    self
-      .slots
-      .iter()
-      .flatten()
-      .find(|port| {
-        port
-          .reply
-          .as_ref()
-          .is_some_and(|r| std::ptr::eq(&**r, target))
-      })
-      .map(Port::key)
+  /// Returns `true` when at least one port still awaits a retried hand-over pass.
+  #[inline]
+  pub(crate) fn has_pending_news(&self) -> bool {
+    !self.news_keys.is_empty()
   }
 
   /// Removes and returns the port whose pending head reply matches `reply` by pointer identity.

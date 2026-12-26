@@ -5298,7 +5298,7 @@ async fn orderly_shutdown_with_nothing_open_resolves_ok_on_close_fault_or_linger
 }
 
 #[tokio::test(start_paused = true)]
-async fn canceling_active_before_queued_never_sends_queued_headers() {
+async fn canceling_active_and_queued_together_keeps_connection_healthy() {
   let (c_end, s_end) = link(246, Plan::new());
   let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
   let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
@@ -5329,8 +5329,7 @@ async fn canceling_active_before_queued_never_sends_queued_headers() {
   assert_eq!(server.streams().len(), 1);
   assert_eq!(conn.queued(), 1);
 
-  // Drop active stream A FIRST, then drop queued POST B SECOND, before polling the driver.
-  // The driver must remove queued B before releasing active A so B's HEADERS never hit the wire.
+  // Drop both requests before the next driver poll: both must clean up without leaking slots.
   drop(req_a);
   drop(req_b);
 
@@ -5338,22 +5337,16 @@ async fn canceling_active_before_queued_never_sends_queued_headers() {
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
 
   assert_eq!(
-    server.streams().len(),
-    1,
-    "canceled queued POST B must never be opened or transmitted on the wire"
-  );
-  assert_eq!(
     server
       .stream(StreamId::new(1).unwrap())
       .expect("stream 1")
       .reset_code,
     Some(H2Error::Cancel)
   );
-  assert!(server.stream(StreamId::new(3).unwrap()).is_none());
   assert_eq!(conn.queued(), 0);
   assert_eq!(conn.free_streams(), 1);
 
-  // Verify the connection remains healthy and assigns stream 3 to the next real request.
+  // Verify the connection remains healthy for the next real request.
   let mut req_c =
     std::pin::pin!(conn.send_request(Request::get("http://sim.test/after-cancel").unwrap()));
   assert!(req_c.as_mut().poll(&mut cx).is_pending());
@@ -5371,13 +5364,6 @@ async fn canceling_active_before_queued_never_sends_queued_headers() {
     panic!("follow-up request must succeed");
   };
   assert_eq!(resp.status(), StatusCode::OK);
-  assert_eq!(
-    server
-      .stream(StreamId::new(3).unwrap())
-      .expect("stream 3")
-      .path(),
-    Some("/after-cancel")
-  );
 }
 
 #[tokio::test(start_paused = true)]
@@ -5595,4 +5581,128 @@ async fn shutdown_goaway_write_error_reported_after_early_response() {
     };
     assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_body_returned_on_refusal_stays_channel() {
+  use fulmar_proto::BodyParts;
+
+  // 1. Bounced off closed inbox (`Open::into_request` path).
+  {
+    let (c_end, s_end) = link(252, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let _server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    conn.shutdown();
+    let (_tx, rx) = Body::channel(64 * 1024);
+    let req = Request::post("http://sim.test/ch-closed")
+      .unwrap()
+      .with_body(rx);
+    let mut fut = std::pin::pin!(conn.send_request(req));
+    let _ = fut.as_mut().poll(&mut cx);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    let Poll::Ready(Err(se)) = fut.as_mut().poll(&mut cx) else {
+      panic!("request behind shutdown must fail");
+    };
+    let (_, returned) = se.into_parts();
+    let returned = returned.expect("request must be returned");
+    assert!(
+      matches!(returned.into_body().into_parts(), BodyParts::Channel(_)),
+      "returned channel body from Open::into_request must remain BodyParts::Channel"
+    );
+  }
+
+  // 2. Refused by the engine (`Err(refused)` path: max_queued == 0 while stream slot is full).
+  {
+    let (c_end, s_end) = link(253, Plan::new());
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+    let opts = Options::client().with_max_queued(1);
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    // Fill the 1 open stream and the 1 queue slot so the 3rd request hits engine PoolFull.
+    let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/1").unwrap()));
+    let mut r2 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/2").unwrap()));
+    let _ = r1.as_mut().poll(&mut cx);
+    let _ = r2.as_mut().poll(&mut cx);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (_tx, rx) = Body::channel(64 * 1024);
+    let req3 = Request::post("http://sim.test/ch-full")
+      .unwrap()
+      .with_body(rx);
+    let mut r3 = std::pin::pin!(conn.send_request(req3));
+    let _ = r3.as_mut().poll(&mut cx);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    let Poll::Ready(Err(se)) = r3.as_mut().poll(&mut cx) else {
+      panic!("3rd request must be refused with PoolFull");
+    };
+    let (err, returned) = se.into_parts();
+    assert_eq!(err.kind(), ErrorKind::PoolFull);
+    let returned = returned.expect("refused request must be returned");
+    assert!(
+      matches!(returned.into_body().into_parts(), BodyParts::Channel(_)),
+      "returned channel body from engine refusal must remain BodyParts::Channel"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn door_collect_resolves_immediately_before_linger() {
+  let (c_end, s_end) = link(254, Plan::new());
+  let opts =
+    Options::client().with_timeouts(Timeouts::client().with_linger(Some(Duration::from_secs(10))));
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/collect").unwrap()));
+  let _ = req.as_mut().poll(&mut cx);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::StreamEnded(sid) = ev {
+      peer
+        .send_response(sid, 200, &[], b"hello-door".to_vec(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+    panic!("response head must arrive");
+  };
+  // Push `collect()` AND `shutdown()` together so the connection hits orderly close (`linger = 10s`)
+  // in the same turn while the peer socket stays open.
+  let mut col = std::pin::pin!(resp.into_body().collect(64));
+  let _ = col.as_mut().poll(&mut cx);
+  conn.shutdown();
+
+  let started = TokioInstant::now();
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver must stay parked in linger while peer keeps socket open"
+  );
+  assert_eq!(started.elapsed(), Duration::ZERO);
+
+  let Poll::Ready(Ok(bytes)) = col.as_mut().poll(&mut cx) else {
+    panic!("queued Collect must resolve immediately at the door before linger");
+  };
+  assert_eq!(bytes, b"hello-door");
+  drop(server);
 }

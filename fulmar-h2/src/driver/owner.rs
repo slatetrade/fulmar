@@ -241,13 +241,6 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
 
-  /// Reorders drained commands before execution when role invariants require it.
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  );
-
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
     cmd: Self::Command,
@@ -323,10 +316,22 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
+  /// Returns `true` when at least one port still awaits a retried hand-over pass.
+  fn has_pending_news(ports: &Self::Ports) -> bool;
+
   /// Answers queued admission commands that never reached the engine when entering orderly close.
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    wake: &mut Vec<Waker>,
+  );
+
+  /// Completes any queued `Collect` commands at the door of orderly close so callers do not wait
+  /// through `linger`.
+  fn finish_door_collects(
+    ports: &mut Self::Ports,
+    commands: &mut VecDeque<Self::Command>,
+    conn_error: Option<&Error>,
     wake: &mut Vec<Waker>,
   );
 
@@ -598,7 +603,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
-      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -1206,16 +1210,23 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
       let rest = self.hub.inbox.close();
       self.commands.extend(rest);
-
-      let info = &self.hub.info;
-      let ports = &mut self.ports;
-      if let Err(fault) = self
-        .engine
-        .handle_deadline(now, |item| Ro::on_item(ports, item, info))
-      {
-        self.record_error(Error::from(fault));
+    } else {
+      self.hub.inbox.take(&mut self.taken);
+      for cmd in self.taken.drain(..) {
+        Ro::enqueue_command(&mut self.commands, cmd);
       }
-      Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    }
+
+    let info = &self.hub.info;
+    let ports = &mut self.ports;
+    if let Err(fault) = self
+      .engine
+      .handle_deadline(now, |item| Ro::on_item(ports, item, info))
+    {
+      self.record_error(Error::from(fault));
+    }
+    Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    loop {
       let _ = Ro::hand_over(
         &mut self.ports,
         now,
@@ -1224,8 +1235,18 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         &mut self.was_low,
         &mut self.wake,
       );
-      Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
+      if !Ro::has_pending_news(&self.ports) {
+        break;
+      }
+      std::thread::yield_now();
     }
+    Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
+    Ro::finish_door_collects(
+      &mut self.ports,
+      &mut self.commands,
+      self.driver_error.as_ref(),
+      &mut self.wake,
+    );
     for waker in self.wake.drain(..) {
       waker.wake();
     }

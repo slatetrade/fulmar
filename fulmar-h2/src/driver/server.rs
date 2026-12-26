@@ -411,6 +411,11 @@ impl<S: Sharing> ServerPorts<S> {
   }
 
   #[inline]
+  pub(crate) fn has_pending_news(&self) -> bool {
+    !self.news_keys.is_empty()
+  }
+
+  #[inline]
   pub(crate) fn has_open_receivers(&self) -> bool {
     self.open_receivers > 0 || !self.omit_sinks.is_empty()
   }
@@ -1686,10 +1691,6 @@ impl<S: Sharing> ServerPorts<S> {
     let mut retry_keys = Vec::new();
 
     for key in keys.drain(..) {
-      if engine.stage() == Stage::Closed {
-        break;
-      }
-
       enum StepAction {
         None,
         Retry,
@@ -2160,13 +2161,6 @@ impl<S: Sharing> DriverRole<S> for Server {
     commands.push_back(cmd);
   }
 
-  fn prioritize_commands(
-    _commands: &mut VecDeque<Self::Command>,
-    _engine: &Engine<Self, Bytes>,
-    _ports: &Self::Ports,
-  ) {
-  }
-
   fn handle_command(
     cmd: Self::Command,
     now: Instant,
@@ -2383,11 +2377,31 @@ impl<S: Sharing> DriverRole<S> for Server {
     ports.len()
   }
 
+  fn has_pending_news(ports: &Self::Ports) -> bool {
+    ports.has_pending_news()
+  }
+
   fn fail_queued_commands(
     _commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
     _wake: &mut Vec<Waker>,
   ) {
+  }
+
+  fn finish_door_collects(
+    ports: &mut Self::Ports,
+    commands: &mut VecDeque<Self::Command>,
+    conn_error: Option<&Error>,
+    wake: &mut Vec<Waker>,
+  ) {
+    let mut kept = VecDeque::new();
+    while let Some(cmd) = commands.pop_front() {
+      match cmd {
+        ServerCommand::Collect(collect) => ports.finish_collect(*collect, conn_error, false, wake),
+        other => kept.push_back(other),
+      }
+    }
+    *commands = kept;
   }
 
   fn finish_remaining(
