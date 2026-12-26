@@ -3207,3 +3207,105 @@ fn the_types() {
   let _ = check_client_futures as fn(_, _, _, _);
   let _ = check_h1_future as fn(_, _, _);
 }
+
+/// `Limits::client().with_send_high_water(0)` clamps to 1 byte so sending a
+/// request with a known or streamed body completes cleanly instead of hanging.
+#[tokio::test(start_paused = true)]
+async fn zero_send_high_water_sends_body() {
+  let opts = ClientOptions::new().with_limits(Limits::client().with_send_high_water(0));
+
+  // Known body.
+  {
+    let payload = make_payload(150, 4096);
+    let (c, s) = link(150, Plan::new());
+    let server = tokio::spawn(
+      Script::new(s)
+        .answer(response_counted(200, "", b"known-ok"))
+        .run(),
+    );
+    let mut conn = boxed_client(c, &opts);
+    let req = Request::post("http://example.com/zero-hw-known")
+      .unwrap()
+      .with_body(Body::from(payload.clone()));
+    let resp = tokio::time::timeout(Duration::from_secs(5), conn.send_request(req))
+      .await
+      .expect("send_request with send_high_water(0) must not hang")
+      .expect("known body exchange");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect(64).await.unwrap();
+    assert_eq!(body, b"known-ok");
+    drop(conn);
+    let seen = server.await.unwrap();
+    assert!(seen[0].ends_with(&payload));
+  }
+
+  // Streamed body.
+  {
+    let payload = make_payload(151, 1024);
+    let (c, s) = link(151, Plan::new());
+    let server = tokio::spawn(
+      Script::new(s)
+        .answer(response_counted(200, "", b"streamed-ok"))
+        .run(),
+    );
+    let mut conn = boxed_client(c, &opts);
+    let (src, stats) = TrackedSource::new(
+      BodyLength::Exact(payload.len() as u64),
+      vec![SourceStep::Chunk(Bytes::copy_from_slice(&payload))],
+      None,
+    );
+    let req = Request::post("http://example.com/zero-hw-streamed")
+      .unwrap()
+      .with_body(Body::from_source(Box::new(src)));
+    let resp = tokio::time::timeout(Duration::from_secs(5), conn.send_request(req))
+      .await
+      .expect("streamed send_request with send_high_water(0) must not hang")
+      .expect("streamed body exchange");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect(64).await.unwrap();
+    assert_eq!(body, b"streamed-ok");
+    assert_eq!(stats.completes.load(Ordering::SeqCst), 1);
+    drop(conn);
+    let seen = server.await.unwrap();
+    assert!(seen[0].ends_with(&payload));
+  }
+}
+
+/// A fresh `H1Connection` whose `Parking::is_reused()` is `true` (for example a
+/// dialled connection that sat idle in a pool before its first exchange) reports
+/// `RetryClass::IdleClosed` when the peer closes after receiving the request
+/// without sending any response byte.
+#[tokio::test(start_paused = true)]
+async fn idle_reused_home_marks_peer_close_idle_closed() {
+  struct IdleReusedHome;
+
+  impl Parking<H1Connection<TokioNet, Self>> for IdleReusedHome {
+    fn park(self, _connection: H1Connection<TokioNet, Self>, _hint: Option<Duration>) {}
+
+    fn is_reused(&self) -> bool {
+      true
+    }
+  }
+
+  let (c, mut s) = link(152, Plan::new());
+  let trace = c.trace();
+  let peer = tokio::spawn(async move {
+    let mut buf = [0u8; 512];
+    let n = s.read(&mut buf).await.unwrap();
+    assert!(n > 0, "request bytes must reach the peer");
+    s.close().await.unwrap();
+  });
+
+  let conn = boxed_h1::<IdleReusedHome>(c, &ClientOptions::new());
+  let req = Request::get("http://example.com/idle-reused").unwrap();
+  let err = conn
+    .send_request(IdleReusedHome, req, None)
+    .await
+    .expect_err("peer closed without sending a response");
+  let (error, returned) = err.into_parts();
+  assert_eq!(error.kind(), ErrorKind::Closed);
+  assert_eq!(error.retry_class(), RetryClass::IdleClosed);
+  assert!(returned.is_some());
+  assert!(!trace.sent().is_empty());
+  peer.await.unwrap();
+}

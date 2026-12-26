@@ -1112,6 +1112,16 @@ impl ClientConnection {
     RetryClass::Unknown
   }
 
+  /// Marks the connection as reused even before it has completed an exchange.
+  ///
+  /// Used by a connection pool when a connection waited idle in the pool before
+  /// carrying its first request, so a peer close before any response byte is
+  /// classified as [`RetryClass::IdleClosed`].
+  #[inline]
+  pub fn mark_reused(&mut self) {
+    self.reused = true;
+  }
+
   /// Whether the connection is ready to carry a (next) request.
   ///
   /// After [`ClientEvent::End`], this is `true` only if the request was sent

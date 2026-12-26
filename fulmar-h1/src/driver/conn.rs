@@ -198,7 +198,7 @@ impl<N: Net, H> Conn<N, H> {
       timer: LazyTimer::new(),
       watch: Watch::new(),
       info,
-      send_high_water: limits.send_high_water(),
+      send_high_water: limits.send_high_water().max(1),
       max_drain: limits.max_drain_bytes(),
       sending: None,
       saved: None,
@@ -387,7 +387,7 @@ impl<N: Net, H> Conn<N, H> {
             }) => {
               while engine.may_send_body() && output.len() < *send_high_water {
                 if !data.is_empty() {
-                  let take = data.len().min((*send_high_water).max(1));
+                  let take = data.len().min(*send_high_water);
                   let piece = data.split_to(take);
                   let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
                   if let Err(err) =
@@ -986,6 +986,9 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     self.home = home;
     self.clear_exchange();
     self.total = total;
+    if self.home.as_ref().is_some_and(Parking::is_reused) {
+      self.engine.mark_reused();
+    }
 
     // Validate reserved header lines, protocol offer, and body presence for upgrades.
     let has_reserved = RESERVED_FIELDS
