@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-tls` — `tracing` leaves the trace of rustls off
+
+### Security
+
+- The feature `tracing` of `fulmar-tls`, and with it that of `fulmar-net`, `fulmar-h2` and
+  `fulmar-http`, no longer turns on `rustls/tracing`. At its level `TRACE` rustls prints whole
+  session tickets. Who wants that turns the feature on by themselves.
+
 ## `fulmar-http`, `fulmar-h2`, `fulmar-net`, `fulmar` — HTTP/2 beside HTTP/1.1 (client and server)
 
 `fulmar-http` now speaks HTTP/2 beside HTTP/1.1 behind the opt-in `h2` feature, keeping the same

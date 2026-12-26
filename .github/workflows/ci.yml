@@ -339,6 +339,19 @@ jobs:
       # OpenSSL's `s_client` and curl against a server on `RecordIo`. This runner
       # has both programs.
       - run: cargo test -p fulmar-tls --features tls-ring --test foreign_clients -- --ignored
+      # At its level TRACE rustls prints whole session tickets. `-e features` names only
+      # what a manifest asks for by itself, so this reads the features of the package.
+      - name: the feature tracing does not turn on the trace of rustls
+        run: |
+          set -euo pipefail
+          for crate in fulmar-tls fulmar-net fulmar-http; do
+            with="tls-ring,tracing"; [ "$crate" = fulmar-tls ] || with="tokio,$with"
+            features="$(cargo tree -p "$crate" -e normal --no-default-features --features "$with" \
+              --prefix none --format '{p} {f}' | awk '$1 == "rustls" {print $3}' | sort -u)"
+            [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
+            ! grep -qwE 'tracing|log|logging' <<<"$features" \
+              || { echo "::error::$crate/tracing turns on rustls with $features"; exit 1; }
+          done
       # fulmar-tls is the one entrance to rustls 0.24: the workspace reaches it
       # and its two providers through that crate alone, and fulmar-compio alone
       # stays on 0.23. A move of the pins moves the versions written here.
