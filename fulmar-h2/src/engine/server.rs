@@ -357,7 +357,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         if slot.is_dead() {
           return Err(SendRefused::Gone);
         }
-        if slot.flag(FLAG_RESPONDED) || slot.send_state == SendState::Ended {
+        if slot.flag(FLAG_RESPONDED)
+          || slot.send_state == SendState::Ended
+          || slot.flag(FLAG_PENDING_100)
+        {
           return Err(SendRefused::NotNow);
         }
         let status = head.status();
@@ -366,9 +369,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           || slot.interim_count >= max_interim
         {
           return Err(SendRefused::Invalid);
-        }
-        if slot.flag(FLAG_PENDING_100) {
-          return Err(SendRefused::NotNow);
         }
       }
       None => return Err(SendRefused::Gone),

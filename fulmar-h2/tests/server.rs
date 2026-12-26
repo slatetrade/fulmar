@@ -4624,98 +4624,103 @@ fn graceful_shutdown_closes_immediately_on_final_empty_data_read() {
 fn second_100_while_pending_returns_not_now_without_overwriting() {
   let t0 = Instant::now();
   let burst = 16_384;
-  let opts = Options::server()
-    .with_write_burst(burst)
-    .with_max_concurrent_streams(256);
-  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
-  let mut client = ClientPeer::new();
-  let mut exposed = 0u64;
-  handshake(&mut engine, &mut client, t0, &mut exposed);
 
-  let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+  for max_interim in [8u32, 1u32] {
+    let opts = Options::server()
+      .with_write_burst(burst)
+      .with_max_concurrent_streams(256)
+      .with_limits(ProtoLimits::server().with_max_interim(max_interim));
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
 
-  // Fill `core.tx` with 128 queued response heads so `inform` hits `WouldBlock`.
-  for i in 0..128 {
-    let _ = client.send_get(&format!("/dup100/{i}"), &[]);
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+    // Fill `core.tx` with 128 queued response heads so `inform` hits `WouldBlock`.
+    for i in 0..128 {
+      let _ = client.send_get(&format!("/dup100/{max_interim}/{i}"), &[]);
+      let w = client.take_tx();
+      let mut k = None;
+      engine
+        .receive(t0, &w, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("recv");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp");
+      engine.release(t0, k);
+    }
+
+    let post_expect = [
+      (b":method".to_vec(), b"POST".to_vec()),
+      (b":scheme".to_vec(), b"https".to_vec()),
+      (b":authority".to_vec(), b"a.example".to_vec()),
+      (b":path".to_vec(), b"/dup-100".to_vec()),
+      (b"expect".to_vec(), b"100-continue".to_vec()),
+    ];
+    let sid = client.send_request_head(&post_expect, false).expect("sid");
     let w = client.take_tx();
-    let mut k = None;
+    let mut key = None;
     engine
       .receive(t0, &w, |item| {
         if let Inbound::Request(r) = item {
-          k = Some(r.key());
+          key = Some(r.key());
         }
       })
-      .expect("recv");
-    let k = k.expect("k");
-    let _ = engine
-      .respond(
-        t0,
-        k,
-        ResponseHead::new(StatusCode::OK),
-        BodyLength::Exact(0),
-        true,
-      )
-      .expect("resp");
-    engine.release(t0, k);
-  }
+      .expect("recv wait");
+    let key = key.expect("key");
 
-  let post_expect = [
-    (b":method".to_vec(), b"POST".to_vec()),
-    (b":scheme".to_vec(), b"https".to_vec()),
-    (b":authority".to_vec(), b"a.example".to_vec()),
-    (b":path".to_vec(), b"/dup-100".to_vec()),
-    (b"expect".to_vec(), b"100-continue".to_vec()),
-  ];
-  let sid = client.send_request_head(&post_expect, false).expect("sid");
-  let w = client.take_tx();
-  let mut key = None;
-  engine
-    .receive(t0, &w, |item| {
-      if let Inbound::Request(r) = item {
-        key = Some(r.key());
-      }
-    })
-    .expect("recv wait");
-  let key = key.expect("key");
+    // First 100 with fields queues under WouldBlock.
+    let mut h100 = ResponseHead::new(StatusCode::CONTINUE);
+    h100.fields_mut().append("x-a", b"1").expect("x-a");
+    assert_eq!(engine.inform(key, &h100), Ok(()));
 
-  // First 100 with fields queues under WouldBlock.
-  let mut h100 = ResponseHead::new(StatusCode::CONTINUE);
-  h100.fields_mut().append("x-a", b"1").expect("x-a");
-  assert_eq!(engine.inform(key, &h100), Ok(()));
+    // Second 100 while first is still pending must return NotNow (even when `max_interim == 1`)
+    // without overwriting or consuming interim quota.
+    assert_eq!(
+      engine.inform(key, &ResponseHead::new(StatusCode::CONTINUE)),
+      Err(SendRefused::NotNow),
+      "max_interim={max_interim}: pending 100 must return NotNow"
+    );
 
-  // Second 100 while first is still pending must return NotNow without overwriting or consuming
-  // interim quota.
-  assert_eq!(
-    engine.inform(key, &ResponseHead::new(StatusCode::CONTINUE)),
-    Err(SendRefused::NotNow)
-  );
+    // Drain: original 100 with `x-a: 1` must arrive intact.
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+    let st = client.streams.get(&sid).expect("client stream");
+    assert_eq!(st.interims.len(), 1);
+    assert_eq!(st.interims[0][0].value, b"100");
+    assert!(
+      st.interims[0]
+        .iter()
+        .any(|f| f.name == b"x-a" && f.value == b"1"),
+      "original deferred 100 fields must survive rejected duplicate inform: {:?}",
+      st.interims[0]
+    );
 
-  // Drain: original 100 with `x-a: 1` must arrive intact.
-  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
-  let st = client.streams.get(&sid).expect("client stream");
-  assert_eq!(st.interims.len(), 1);
-  assert_eq!(st.interims[0][0].value, b"100");
-  assert!(
-    st.interims[0]
-      .iter()
-      .any(|f| f.name == b"x-a" && f.value == b"1"),
-    "original deferred 100 fields must survive rejected duplicate inform: {:?}",
-    st.interims[0]
-  );
-
-  // Default max_interim is 8: 7 more 103s must succeed and the 8th must be Invalid, proving
-  // the rejected duplicate 100 incremented interim_count only once.
-  for i in 0..7 {
+    // Remaining `max_interim - 1` interims must succeed and the next must be Invalid, proving the
+    // rejected duplicate 100 incremented `interim_count` only once.
+    for i in 0..max_interim.saturating_sub(1) {
+      assert_eq!(
+        engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
+        Ok(()),
+        "max_interim={max_interim}: remaining interim #{i} should succeed"
+      );
+    }
     assert_eq!(
       engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
-      Ok(()),
-      "remaining interim #{i} should succeed"
+      Err(SendRefused::Invalid),
+      "max_interim={max_interim}: interim beyond limit must be refused"
     );
+    engine.release(t0, key);
   }
-  assert_eq!(
-    engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
-    Err(SendRefused::Invalid),
-    "9th total interim must be refused"
-  );
-  engine.release(t0, key);
 }
