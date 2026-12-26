@@ -3369,7 +3369,7 @@ async fn arrived_bytes_beat_expired_clock() {
       .unwrap();
     let mut body = resp.into_body();
     {
-      let mut data_fut = Box::pin(body.data());
+      let mut data_fut = std::pin::pin!(body.data());
       let waker = Waker::noop();
       let mut cx = Context::from_waker(waker);
       assert!(data_fut.as_mut().poll(&mut cx).is_pending());

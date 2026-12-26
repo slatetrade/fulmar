@@ -277,7 +277,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_PENDING_100, false);
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
-          if is_tunnel {
+          if is_connect_success {
             slot.set_flag(FLAG_IS_TUNNEL, true);
             slot.total_deadline = None;
             slot.max_body = None;
@@ -309,7 +309,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_PENDING_100, false);
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
-          if is_tunnel {
+          if is_connect_success {
             slot.set_flag(FLAG_IS_TUNNEL, true);
             slot.total_deadline = None;
             slot.max_body = None;
