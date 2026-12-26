@@ -9,7 +9,7 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**One HTTP client and one HTTP server over HTTP/1.1, with TLS, graceful drain, and bounded decompression.**
+**One HTTP client and one HTTP server over HTTP/1.1 and HTTP/2, with TLS, graceful drain, and bounded decompression.**
 
 </div>
 
@@ -40,6 +40,16 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
   [`ServerConnection::drive_with`], switch protocols to [`Upgraded`] (or upgrade directly to a
   `WebSocket` via `Responder::into_websocket` behind the `websocket` feature), or delegate
   accepting, per-address/total limits, and graceful drain to [`serve`].
+- **HTTP/2 beside HTTP/1.1 (`h2` feature, opt-in):** adds HTTP/2 support without changing any
+  client or server type signature. On `https` origins the client offers `[Version::H2,
+  Version::Http11]` by ALPN (configurable with `ClientOptions::with_versions`); on plain `http`
+  origins `ClientOptions::with_h2_prior_knowledge(true)` speaks HTTP/2 with prior knowledge
+  (RFC 9113 §3.3). On the server, `TlsServer::from_config(config, &[Version::H2, Version::Http11])`
+  selects the version by ALPN, and plain connections inspect the first bytes for the HTTP/2
+  connection preface when `ServerOptions::h2_prior_knowledge()` is enabled (default `true`).
+  HTTP/2-only tuning lives under the `h2` module (`Options`, `KeepAlive`, `Scheduling`,
+  `tcp_options`). Without the `h2` feature, neither `fulmar-h2` nor `h2-proto` enters the
+  dependency graph.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
 - **Blocking client (`blocking` feature):** one thread-safe `blocking::Client` backed by a shared
@@ -208,6 +218,20 @@ fulmar_http::serve::<agnostic_net::tokio::Net, _, _, _>(
 #   let _ = run_one_port;
 # }
 ```
+
+## What Stays Different Between HTTP/1.1 and HTTP/2
+
+One client and one server API cover both versions. A small set of protocol differences remains
+visible to applications:
+
+| | HTTP/1.1 | HTTP/2 |
+|---|---|---|
+| Target host / authority | In `authority()`, and as a `host` line among the fields | In `authority()` alone — ask `authority()` |
+| `content-length`, `transfer-encoding`, `connection` in incoming fields | As they came | Only `content-length` if it was sent; the others do not exist |
+| Several `cookie` lines | As they came | One line, joined with `; ` (RFC 9113 §8.2.3) |
+| An incoming request that nobody answers | `500`, and the connection closes | `500`, and the connection goes on |
+| A second request while the first is under way | Another connection | The same connection |
+| A request's `Body::channel`, while nobody reads the answer | Stands still | Moves by itself |
 
 ## License
 

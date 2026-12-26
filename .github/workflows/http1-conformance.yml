@@ -12,9 +12,11 @@ on:
       - main
     paths:
       - 'h1-proto/**'
+      - 'h2-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
       - 'fulmar-h1/**'
+      - 'fulmar-h2/**'
       - 'fulmar-http/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
@@ -26,9 +28,11 @@ on:
   pull_request:
     paths:
       - 'h1-proto/**'
+      - 'h2-proto/**'
       - 'http-semantics/**'
       - 'uri-proto/**'
       - 'fulmar-h1/**'
+      - 'fulmar-h2/**'
       - 'fulmar-http/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
@@ -61,7 +65,7 @@ jobs:
         include:
           - { server: h1-conformance-server, package: h1-proto, features: "std,memspan" }
           - { server: h1-driver-server, package: fulmar-h1, features: "tokio" }
-          - { server: http-serve, package: fulmar-http, features: "tokio,tls-ring" }
+          - { server: http-serve, package: fulmar-http, features: "tokio,tls-ring,h2" }
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -162,6 +166,15 @@ jobs:
             printf '99 hello 0 200\n1 hello 1 200\n' | cmp - curl.log
           done
           kill -INT "$pid"; wait "$pid"; grep -qx 0 serve.log
+
+      - name: Run HTTP/2 prior-knowledge curl and h2load against http-serve
+        if: matrix.server == 'http-serve'
+        run: |
+          set -euo pipefail
+          curl -sS --fail --http2-prior-knowledge -d hello -w ' %{http_version} %{http_code}\n' "http://127.0.0.1:8080/[1-100]" | sort | uniq -c | awk '{$1=$1; print}' > curl.log
+          printf '100 hello 2 200\n' | cmp - curl.log
+          h2load -n 10000 -c 4 -m 32 http://127.0.0.1:8080/ | tee h2load.log
+          grep -q '10000 succeeded, 0 failed, 0 errored, 0 timeout' h2load.log
 
       - name: Stop ${{ matrix.server }}
         if: always()

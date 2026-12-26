@@ -5,9 +5,11 @@ on:
     paths:
       - 'fulmar-http/**'
       - 'fulmar-h1/**'
+      - 'fulmar-h2/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
       - 'h1-proto/**'
+      - 'h2-proto/**'
       - '.github/workflows/http-interop.yml'
       - 'ci/h1_server.mjs'
   workflow_dispatch:
@@ -46,13 +48,13 @@ jobs:
           printf hello > www/small && head -c 1048576 /dev/urandom > www/large
           python3 -c 'import json; print(json.dumps([{"i": i, "name": f"row {i}"} for i in range(20000)]))' > www/rows.json
           site="root $PWD/www; ssl_certificate $PWD/cert.pem; ssl_certificate_key $PWD/key.pem; gzip on; gzip_types application/json;"
-          printf 'user root; pid /tmp/nginx.pid; events {} http { access_log off; types { application/json json; } %s server { listen 8080; } server { listen 8442 ssl; ssl_protocols TLSv1.2; } server { listen 8443 ssl; ssl_protocols TLSv1.3; } }' "$site" > nginx.conf
+          printf 'user root; pid /tmp/nginx.pid; events {} http { access_log off; types { application/json json; } %s server { listen 8080; } server { listen 8081 http2; } server { listen 8442 ssl; ssl_protocols TLSv1.2; } server { listen 8443 ssl; ssl_protocols TLSv1.3; } server { listen 8444 ssl http2; } }' "$site" > nginx.conf
           sudo nginx -c "$PWD/nginx.conf" && cd ..
           node ci/h1_server.mjs 8090 &
           node_pid=$!
           trap 'kill "$node_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
-          for port in 8080 8442 8443 8090; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
-          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress,blocking --test interop -- --ignored --nocapture --test-threads=1
+          for port in 8080 8081 8442 8443 8444 8090; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
+          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress,blocking,h2 --test interop -- --ignored --nocapture --test-threads=1
 
   h1-proxy:
     runs-on: ubuntu-latest

@@ -1,5 +1,46 @@
 # UNRELEASED
 
+## `fulmar-http`, `fulmar-h2`, `fulmar-net`, `fulmar` — HTTP/2 beside HTTP/1.1 (client and server)
+
+`fulmar-http` now speaks HTTP/2 beside HTTP/1.1 behind the opt-in `h2` feature, keeping the same
+client and server API and excluding `fulmar-h2` and `h2-proto` from the dependency graph whenever
+`h2` is off.
+
+### Added
+
+- **HTTP/2 client support (`h2` feature in `fulmar-http` and umbrella `fulmar`):**
+  - `ClientOptions::with_versions` (default `[Version::H2, Version::Http11]`),
+    `ClientOptions::with_h2_prior_knowledge` (default `false`), `ClientOptions::with_h2`, their
+    getters, and the re-exported `fulmar_http::h2::{KeepAlive, Options, Scheduling, tcp_options}`
+    module.
+  - Shared/exclusive pool dispatch in `Protocol::connect` across ALPN negotiation, single-version
+    lists, `OtherVersion` step-down constrained to the client's configured versions, prior-knowledge
+    HTTP/2 over `http://` (using `CONNECT` tunnels when proxied), `after_refusal` clearing on
+    returned `SendError` requests, and default `fulmar_h2::tcp_options()` when the caller did not
+    set TCP options explicitly (backed by `DialOptions::tcp_override` and
+    `AcceptorOptions::tcp_override` in `fulmar-net`).
+  - `ClientConnection::send_request_until` in `fulmar-h2` so pooled HTTP/2 exchanges inherit the
+    caller's single `total` deadline without restarting per-request timeouts.
+  - Blocking `blocking::Client` stays on HTTP/1.1 alone and rejects version lists that omit
+    `Version::Http11`.
+- **HTTP/2 server front door, `serve`, and upgrades (`h2` feature in `fulmar-http`):**
+  - `ServerOptions::with_h2`, `ServerOptions::with_h2_prior_knowledge` (default `true`), their
+    getters, and automatic `fulmar_h2::tcp_options()` when no explicit TCP options were set.
+  - `ServerConnection::accept` selects HTTP/2 from ALPN over TLS without inspecting payload bytes
+    and checks the first 24 octets on plain TCP against the HTTP/2 connection preface (RFC 9113
+    §3.3) without consuming a byte, closing silent clients after `request_head`.
+  - `serve` spawns each HTTP/2 exchange handler on its own task (isolating panics to `500` on that
+    stream alone), tracks active handlers until both socket closure and handler termination, and
+    drops in-flight handler futures when `drain` expires.
+  - `Responder::upgrade` answers `101 Switching Protocols` over HTTP/1.1 and `200 OK` over HTTP/2
+    (RFC 8441), returning `Upgraded<N>` whose `ConnectInfo::version()` names the HTTP version;
+    `Responder::into_websocket` supports RFC 8441 WebSockets over HTTP/2 behind `websocket`.
+- **Interoperability, conformance, and feature-isolation CI gates:** `ci.yml` guards that
+  `fulmar-http` without `h2` brings neither `fulmar-h2` nor `h2-proto`, `http-interop.yml` adds
+  nginx ALPN HTTP/2 and prior-knowledge HTTP/2 tests (`tests/interop.rs`), and
+  `http1-conformance.yml` builds `http-serve` with `h2` and validates `curl --http2-prior-knowledge`
+  and `h2load` beside `h1spec` and the wire probe.
+
 ## `fulmar-http` — opt-in automatic redirects
 
 Both the async `ClientHandle` and the blocking `blocking::Client` can now follow HTTP `301`, `302`,

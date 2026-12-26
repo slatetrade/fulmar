@@ -402,6 +402,15 @@ jobs:
             echo "::error::fulmar-http with tokio alone depends on fulmar-reactor"
             exit 1
           fi
+      - name: fulmar-http without h2 brings neither fulmar-h2 nor h2-proto
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio,tls --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h1 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          found="$(grep -Ex 'fulmar-h2|h2-proto' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-http without h2 depends on" $found; exit 1; }
       - name: the engine of fulmar-h2 stands on no async crate and on no TLS
         run: |
           set -euo pipefail
