@@ -115,6 +115,21 @@ impl<S: Sharing> DriverRole<S> for Client {
     commands.extend(rest);
   }
 
+  fn pop_queued_cancel(
+    commands: &mut VecDeque<Self::Command>,
+    engine: &Engine<Self, Bytes>,
+    ports: &Self::Ports,
+  ) -> Option<Self::Command> {
+    if commands
+      .front()
+      .is_some_and(|cmd| is_queued_cancel(cmd, engine, ports))
+    {
+      commands.pop_front()
+    } else {
+      None
+    }
+  }
+
   fn handle_command(
     cmd: Self::Command,
     now: Instant,

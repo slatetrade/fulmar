@@ -2993,3 +2993,317 @@ async fn shutdown_goaway_write_error_reported_after_early_response() {
     assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_cancel_between_reads_never_sends_queued_headers() {
+  type BoxedReqFut =
+    Pin<Box<dyn Future<Output = Result<fulmar_proto::Response, fulmar_proto::SendError>> + Send>>;
+
+  async fn send_owned(
+    conn: ClientConnection,
+    req: Request,
+  ) -> Result<fulmar_proto::Response, fulmar_proto::SendError> {
+    conn.send_request(req).await
+  }
+
+  struct DropOnSecondReadEnd {
+    inner: End,
+    arm: Arc<AtomicBool>,
+    first_chunk_cap: Option<usize>,
+    drop_slot: Arc<std::sync::Mutex<Option<BoxedReqFut>>>,
+    reads_after_arm: usize,
+  }
+
+  impl AsyncRead for DropOnSecondReadEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.arm.load(Ordering::SeqCst) {
+        if self.reads_after_arm == 0 {
+          let cap = self.first_chunk_cap.unwrap_or(buf.len()).min(buf.len());
+          let poll = Pin::new(&mut self.inner).poll_read(cx, &mut buf[..cap]);
+          if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+          {
+            self.reads_after_arm = 1;
+          }
+          return poll;
+        }
+        if self.reads_after_arm == 1 {
+          self.reads_after_arm = 2;
+          let target = self.drop_slot.lock().unwrap().take();
+          drop(target);
+        }
+      }
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for DropOnSecondReadEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  // Subcase A: B is dropped between read 1 (partial response) and read 2 (A's END_STREAM),
+  // before `engine.receive` settles and promotes queued streams.
+  {
+    let (c_end, s_end) = link(249, Plan::new());
+    let arm = Arc::new(AtomicBool::new(false));
+    let drop_slot: Arc<std::sync::Mutex<Option<BoxedReqFut>>> =
+      Arc::new(std::sync::Mutex::new(None));
+    let wrapped = DropOnSecondReadEnd {
+      inner: c_end,
+      arm: Arc::clone(&arm),
+      first_chunk_cap: Some(9),
+      drop_slot: Arc::clone(&drop_slot),
+      reads_after_arm: 0,
+    };
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so client learns MAX_CONCURRENT_STREAMS = 1.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    // Open active stream A (stream 1) and queue bodiless POST B.
+    let mut req_a = Box::pin(conn.send_request(Request::get("http://sim.test/active-a").unwrap()));
+    assert!(req_a.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let mut req_b: BoxedReqFut = Box::pin(send_owned(
+      conn.clone(),
+      Request::post("http://sim.test/queued-b").unwrap(),
+    ));
+    assert!(req_b.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(server.streams().len(), 1);
+    assert_eq!(conn.queued(), 1);
+
+    // Queue A's response (`HEADERS` + `DATA(END_STREAM)`), then arm the hook so `req_b` is
+    // dropped after read 1 delivers the first 9 bytes and right before read 2 delivers END_STREAM.
+    server
+      .send_response(
+        StreamId::new(1).unwrap(),
+        200,
+        &[],
+        b"hello-a".to_vec(),
+        None,
+      )
+      .unwrap();
+    server.flush().await.unwrap();
+    *drop_slot.lock().unwrap() = Some(req_b);
+    arm.store(true, Ordering::SeqCst);
+
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let Poll::Ready(Ok(resp_a)) = req_a.as_mut().poll(&mut cx) else {
+      panic!("stream A response must arrive");
+    };
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    assert_eq!(resp_a.into_body().collect(64).await.unwrap(), b"hello-a");
+    assert_eq!(
+      server.streams().len(),
+      1,
+      "queued POST B dropped between reads must never appear on the wire"
+    );
+    assert!(server.stream(StreamId::new(3).unwrap()).is_none());
+    assert_eq!(conn.queued(), 0);
+    assert_eq!(conn.free_streams(), 1);
+  }
+
+  // Subcase B: A is a flow-control-blocked POST that gets an early 413 response; B is dropped
+  // right before read 2 returns Pending, so `hand_over` -> `engine.release` must NOT promote B.
+  {
+    let (c_end, s_end) = link(250, Plan::new());
+    let arm = Arc::new(AtomicBool::new(false));
+    let drop_slot: Arc<std::sync::Mutex<Option<BoxedReqFut>>> =
+      Arc::new(std::sync::Mutex::new(None));
+    let wrapped = DropOnSecondReadEnd {
+      inner: c_end,
+      arm: Arc::clone(&arm),
+      first_chunk_cap: None,
+      drop_slot: Arc::clone(&drop_slot),
+      reads_after_arm: 0,
+    };
+    let limits = CoreLimits::for_server()
+      .with_max_concurrent_streams(1)
+      .with_initial_window_size(16)
+      .unwrap();
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    server.set_auto_release(false);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Handshake.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    // Active POST A (blocked upload) + queued bodiless POST B.
+    let mut req_a = Box::pin(
+      conn.send_request(
+        Request::post("http://sim.test/upload-a")
+          .unwrap()
+          .with_body(vec![b'a'; 64]),
+      ),
+    );
+    assert!(req_a.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let mut req_b: BoxedReqFut = Box::pin(send_owned(
+      conn.clone(),
+      Request::post("http://sim.test/queued-b-handover").unwrap(),
+    ));
+    assert!(req_b.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(server.streams().len(), 1);
+    assert_eq!(conn.queued(), 1);
+
+    // Server sends early complete 413 response; read 1 delivers 413 (stream 1 still open in core
+    // because upload half is open), read 2 drops `req_b` and returns Pending, then `hand_over`
+    // releases stream 1. B must already be canceled before `hand_over` releases stream 1.
+    server
+      .send_response(StreamId::new(1).unwrap(), 413, &[], Vec::new(), None)
+      .unwrap();
+    server.flush().await.unwrap();
+    *drop_slot.lock().unwrap() = Some(req_b);
+    arm.store(true, Ordering::SeqCst);
+
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let Poll::Ready(Ok(resp_a)) = req_a.as_mut().poll(&mut cx) else {
+      panic!("early 413 response must arrive");
+    };
+    assert_eq!(resp_a.status(), StatusCode::CONTENT_TOO_LARGE);
+    assert_eq!(
+      server.streams().len(),
+      1,
+      "queued POST B dropped before hand_over release must never appear on the wire"
+    );
+    assert!(server.stream(StreamId::new(3).unwrap()).is_none());
+    assert_eq!(conn.queued(), 0);
+    assert_eq!(conn.free_streams(), 1);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_goaway_write_error_not_masked_by_later_read_error() {
+  struct WriteThenReadFailEnd {
+    inner: End,
+    arm_fail: Arc<AtomicBool>,
+    write_failed: bool,
+  }
+
+  impl AsyncRead for WriteThenReadFailEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.write_failed {
+        return Poll::Ready(Err(io::Error::other("later-read-failed")));
+      }
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for WriteThenReadFailEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.arm_fail.load(Ordering::SeqCst) {
+        self.write_failed = true;
+        return Poll::Ready(Err(io::Error::new(
+          io::ErrorKind::BrokenPipe,
+          "goaway-write-failed",
+        )));
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(251, Plan::new());
+  let arm_fail = Arc::new(AtomicBool::new(false));
+  let wrapped = WriteThenReadFailEnd {
+    inner: c_end,
+    arm_fail: Arc::clone(&arm_fail),
+    write_failed: false,
+  };
+  let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Open an in-flight request whose response remains unfinished (`has_unfinished == true`).
+  let mut req = Box::pin(conn.send_request(Request::get("http://sim.test/in-flight").unwrap()));
+  assert!(req.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+
+  // Fail the shutdown GOAWAY write with `BrokenPipe` (`ErrorKind::Closed`), then return a
+  // distinct read error (`io::ErrorKind::Other` -> `ErrorKind::Io`) on the next read poll.
+  arm_fail.store(true, Ordering::SeqCst);
+  conn.shutdown();
+
+  let drv_err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+    .await
+    .expect_err("failed GOAWAY write must fail the driver future");
+  assert_eq!(
+    drv_err.kind(),
+    ErrorKind::Closed,
+    "saved shutdown GOAWAY write error must not be masked by later read error: {drv_err:?}"
+  );
+  let io_source = std::error::Error::source(&drv_err)
+    .and_then(|src| src.downcast_ref::<io::Error>())
+    .expect("driver error must carry io::Error source");
+  assert_eq!(io_source.kind(), io::ErrorKind::BrokenPipe);
+
+  let Poll::Ready(Err(_)) = req.as_mut().poll(&mut cx) else {
+    panic!("unfinished request must resolve Err");
+  };
+}
