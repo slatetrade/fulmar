@@ -20,5 +20,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "h2_engine_server"
+path = "fuzz_targets/h2_engine_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_engine_pair"
+path = "fuzz_targets/h2_engine_pair.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the fulmar workspace.
 [workspace]

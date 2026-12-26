@@ -443,6 +443,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h2 --all-features
         if: ${{ !cancelled() }}
+      - run: cargo test -p grpc-probe
+        if: ${{ !cancelled() }}
       - name: The simulated HTTP/2 network
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         env:

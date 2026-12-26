@@ -266,7 +266,6 @@ impl<A: Allocator> Scheduler<A> {
 
   /// Notes that the client has sent its first priority signal, enabling RFC 9218 `sequence`
   /// placement the next time non-sharing streams are placed.
-  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn signal(&mut self) {
     self.rfc9218 = true;
   }
