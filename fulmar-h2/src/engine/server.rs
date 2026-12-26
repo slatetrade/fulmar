@@ -151,6 +151,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       is_quiet: false,
       prio_signaled: false,
       defer_open: false,
+      #[cfg(feature = "net")]
+      deferred_refusal_releases: 0,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,

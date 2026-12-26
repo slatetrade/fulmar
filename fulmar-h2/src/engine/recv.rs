@@ -1340,7 +1340,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
               {
                 true
               } else {
-                if self.is_client && slot.recv_state == RecvState::Head {
+                if self.is_client
+                  && matches!(slot.recv_state, RecvState::Head | RecvState::HeadDiscard)
+                {
                   slot.is_answered = true;
                 }
                 false
@@ -1676,6 +1678,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         let mut start_body_end = None;
         let mut released_hold_for_final = false;
         let mut slot_released = false;
+        let mut discard_body = false;
         let mut tunnel_urgency = None;
         let is_success = hc
           .meta()
@@ -1684,6 +1687,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
         if let Some(slot) = self.streams.get_mut(key) {
           slot_released = slot.flag(FLAG_RELEASED);
+          discard_body = slot.recv_state == RecvState::HeadDiscard;
           slot.response_head.stop();
           slot.head.clear();
           req_head_method = slot.flag(FLAG_REQ_METHOD_HEAD);
@@ -1714,6 +1718,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
           if hc.end_stream() {
             slot.recv_state = RecvState::Ended;
+          } else if discard_body {
+            slot.recv_state = RecvState::Discard;
           } else {
             slot.recv_state = RecvState::Body;
             slot.body.start(self.now);
@@ -1736,7 +1742,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         )));
         self.reset_head_state();
 
-        if let Some(limit) = max_body
+        if !discard_body
+          && let Some(limit) = max_body
           && let Some(cl) = hc.meta().content_length()
           && !hc
             .meta()

@@ -156,6 +156,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       is_quiet: false,
       prio_signaled: false,
       defer_open: false,
+      #[cfg(feature = "net")]
+      deferred_refusal_releases: 0,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
@@ -470,17 +472,15 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       return false;
     }
 
-    // When no stream is open and no refusal retry is already released, lift the gate on waiting
-    // refusals so they open ahead of ordinary queued requests instead of waiting behind them.
-    // Leaving the gate in place while already-released retries exist keeps a batch of clean
-    // completions from releasing more retries than ended.
+    // When no stream is open and no eligible refusal retry is already released, lift the gate on
+    // waiting refusals so they open ahead of ordinary queued requests instead of waiting behind
+    // them. Leaving the gate in place while an eligible released retry exists keeps a batch of
+    // clean completions from releasing more retries than ended.
     if self.core.active_local_streams() == 0
       && self.waiting_refusals > 0
-      && !self
-        .queue
-        .items()
-        .iter()
-        .any(|entry| entry.refusal == RefusalState::ReleasedRefusal)
+      && !self.queue.items().iter().any(|entry| {
+        entry.refusal == RefusalState::ReleasedRefusal && self.is_queue_entry_eligible(entry, now)
+      })
     {
       for entry in self.queue.items_mut() {
         if entry.refusal == RefusalState::WaitingRefusal {
@@ -612,31 +612,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// ordinary requests (oldest first); expired requests and extended CONNECT before peer
   /// `SETTINGS` are passed over without holding up requests behind them.
   pub(crate) fn pick_openable_queue_index(&self, now: Instant) -> Option<usize> {
-    let peer_settings_here = self.core.peer_settings_received();
-    let pool_wait_limit = self.options.timeouts().pool_wait();
-
-    let is_eligible = |entry: &QueueEntry| -> bool {
-      let Some(slot) = self.streams.get(entry.key) else {
-        return false;
-      };
-      if slot.is_dead() {
-        return false;
-      }
-      if slot.total_deadline.is_some_and(|d| now >= d) {
-        return false;
-      }
-      if let (Some(start), Some(limit)) = (slot.wait_start, pool_wait_limit)
-        && start.checked_add(limit).is_some_and(|end| now >= end)
-      {
-        return false;
-      }
-      !(slot.flag(FLAG_IS_EXTENDED_CONNECT) && !peer_settings_here)
-    };
-
-    // First look for the oldest ReleasedRefusal entry.
+    // First look for the oldest eligible ReleasedRefusal entry.
     let mut best_refusal: Option<(usize, u64)> = None;
     for (idx, entry) in self.queue.items().iter().enumerate() {
-      if entry.refusal == RefusalState::ReleasedRefusal && is_eligible(entry) {
+      if entry.refusal == RefusalState::ReleasedRefusal && self.is_queue_entry_eligible(entry, now)
+      {
         match best_refusal {
           None => best_refusal = Some((idx, entry.seq)),
           Some((_, best_seq)) if entry.seq < best_seq => best_refusal = Some((idx, entry.seq)),
@@ -649,10 +629,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     }
 
     // Otherwise pick the first eligible Normal entry (queue is sorted by lane, urgency, age).
-    self
-      .queue
-      .items()
-      .iter()
-      .position(|entry| entry.refusal == RefusalState::Normal && is_eligible(entry))
+    self.queue.items().iter().position(|entry| {
+      entry.refusal == RefusalState::Normal && self.is_queue_entry_eligible(entry, now)
+    })
   }
 }

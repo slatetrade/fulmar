@@ -199,6 +199,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) is_quiet: bool,
   pub(crate) prio_signaled: bool,
   pub(crate) defer_open: bool,
+  #[cfg(feature = "net")]
+  pub(crate) deferred_refusal_releases: usize,
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
   pub(crate) fatal_fault_due: bool,

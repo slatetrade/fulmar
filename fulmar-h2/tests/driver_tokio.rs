@@ -6183,7 +6183,7 @@ async fn trailer_write_failure_during_shutdown_fails_client_driver() {
       )
     );
     assert!(req_fut.as_mut().poll(&mut cx).is_pending());
-    tx.send(Bytes::from_static(b"ok")).await.unwrap();
+    tx.send(Bytes::from(b"ok".to_vec())).await.unwrap();
     let _ = Pin::new(&mut driver).poll(&mut cx);
 
     // Server answers with early complete 200 OK while upload remains open.
@@ -6263,7 +6263,7 @@ async fn pending_trailer_write_followed_by_peer_eof_fails_client_driver() {
     )
   );
   assert!(req_fut.as_mut().poll(&mut cx).is_pending());
-  tx.send(Bytes::from_static(b"ok")).await.unwrap();
+  tx.send(Bytes::from(b"ok".to_vec())).await.unwrap();
   let _ = Pin::new(&mut driver).poll(&mut cx);
 
   step_h2_server(&mut server, |peer, ev| {
@@ -6318,38 +6318,34 @@ async fn canceling_active_and_queued_in_one_batch_emits_no_headers_for_queued() 
   step_h2_server(&mut server, |_, _| ScriptControl::Continue);
 
   let mut seen_paths: Vec<String> = Vec::new();
-  {
-    // Active stream A fills the concurrency limit of 1.
-    let mut r_a =
-      std::pin::pin!(conn.send_request(Request::get("http://sim.test/active").unwrap()));
-    assert!(r_a.as_mut().poll(&mut cx).is_pending());
-    let _ = Pin::new(&mut driver).poll(&mut cx);
-    step_h2_server(&mut server, |peer, ev| {
-      if let PeerEvent::Headers {
-        stream_id,
-        is_trailers: false,
-        ..
-      } = ev
-        && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
-      {
-        seen_paths.push(path.to_owned());
-      }
-      ScriptControl::Continue
-    });
-    assert_eq!(seen_paths, vec!["/active".to_owned()]);
+  // Active stream A fills the concurrency limit of 1.
+  let mut r_a = conn.send_request(Request::get("http://sim.test/active").unwrap());
+  assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::Headers {
+      stream_id,
+      is_trailers: false,
+      ..
+    } = ev
+      && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
+    {
+      seen_paths.push(path.to_owned());
+    }
+    ScriptControl::Continue
+  });
+  assert_eq!(seen_paths, vec!["/active".to_owned()]);
 
-    // Queued bodyless POST B waits in the engine queue behind A.
-    let mut r_b =
-      std::pin::pin!(conn.send_request(Request::post("http://sim.test/queued-post").unwrap()));
-    assert!(r_b.as_mut().poll(&mut cx).is_pending());
-    let _ = Pin::new(&mut driver).poll(&mut cx);
-    assert_eq!(conn.stats().queued(), 1);
+  // Queued bodyless POST B waits in the engine queue behind A.
+  let mut r_b = conn.send_request(Request::post("http://sim.test/queued-post").unwrap());
+  assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  assert_eq!(conn.stats().queued(), 1);
 
-    // Drop A first, then B, BEFORE the next driver poll: both Cancel(A) and Cancel(B) are in the
-    // inbox together, and Cancel(A) must not promote B before Cancel(B) runs.
-    drop(r_a);
-    drop(r_b);
-  }
+  // Drop A first, then B, BEFORE the next driver poll: both Cancel(A) and Cancel(B) are in the
+  // inbox together, and Cancel(A) must not promote B before Cancel(B) runs.
+  drop(r_a);
+  drop(r_b);
 
   let _ = Pin::new(&mut driver).poll(&mut cx);
   conn.shutdown();
@@ -6372,5 +6368,163 @@ async fn canceling_active_and_queued_in_one_batch_emits_no_headers_for_queued() 
     vec!["/active".to_owned()],
     "already-cancelled queued POST B must never emit HEADERS onto the wire"
   );
+  drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn batched_cancels_do_not_strand_waiting_refusal_retry() {
+  fn collect_headers(srv: &mut H2Server, seen_paths: &mut Vec<String>) {
+    step_h2_server(srv, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+        && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
+      {
+        seen_paths.push(path.to_owned());
+      }
+      ScriptControl::Continue
+    });
+  }
+
+  for cancel_active_first in [true, false] {
+    let (c_end, s_end) = link(if cancel_active_first { 266 } else { 267 }, Plan::new());
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let mut seen_paths: Vec<String> = Vec::new();
+
+    // Active streams A and long-lived E fill concurrency limit 2.
+    let mut r_a = conn.send_request(Request::get("http://sim.test/a").unwrap());
+    let mut r_e = conn.send_request(Request::get("http://sim.test/e").unwrap());
+    assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut r_e).poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    collect_headers(&mut server, &mut seen_paths);
+    assert_eq!(seen_paths, vec!["/a".to_owned(), "/e".to_owned()]);
+
+    // Queue refusal retries B then C behind active A and E.
+    let mut req_b = Request::get("http://sim.test/b").unwrap();
+    req_b.options_mut().set_after_refusal(true);
+    let mut r_b = conn.send_request(req_b);
+    assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+
+    let mut req_c = Request::get("http://sim.test/c").unwrap();
+    req_c.options_mut().set_after_refusal(true);
+    let mut r_c = conn.send_request(req_c);
+    assert!(Pin::new(&mut r_c).poll(&mut cx).is_pending());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    assert_eq!(conn.stats().queued(), 2);
+
+    // Drop A and B in either order before a single driver poll while E remains active.
+    if cancel_active_first {
+      drop(r_a);
+      drop(r_b);
+    } else {
+      drop(r_b);
+      drop(r_a);
+    }
+
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    collect_headers(&mut server, &mut seen_paths);
+
+    assert_eq!(
+      seen_paths,
+      vec!["/a".to_owned(), "/e".to_owned(), "/c".to_owned()],
+      "cancelling A and queued refusal B in one batch must open C while E stays active (cancel_active_first={cancel_active_first})"
+    );
+    assert_eq!(conn.stats().queued(), 0);
+    drop(r_e);
+    drop(r_c);
+    drop(server);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_refusal_retry_does_not_block_next_retry_ahead_of_ordinary_open() {
+  fn collect_headers(srv: &mut H2Server, seen_paths: &mut Vec<String>) {
+    step_h2_server(srv, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+        && let Some(path) = peer.stream(stream_id).and_then(|s| s.path())
+      {
+        seen_paths.push(path.to_owned());
+      }
+      ScriptControl::Continue
+    });
+  }
+
+  let (c_end, s_end) = link(268, Plan::new());
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let mut seen_paths: Vec<String> = Vec::new();
+
+  let mut r_a = conn.send_request(Request::get("http://sim.test/a").unwrap());
+  assert!(Pin::new(&mut r_a).poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  collect_headers(&mut server, &mut seen_paths);
+  assert_eq!(seen_paths, vec!["/a".to_owned()]);
+
+  // Queue refusal retry B (short total timeout) then refusal retry C (long total timeout).
+  let mut req_b = Request::get("http://sim.test/b")
+    .unwrap()
+    .with_total_timeout(Duration::from_millis(200));
+  req_b.options_mut().set_after_refusal(true);
+  let mut r_b = conn.send_request(req_b);
+  assert!(Pin::new(&mut r_b).poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  let mut req_c = Request::get("http://sim.test/c")
+    .unwrap()
+    .with_total_timeout(Duration::from_secs(10));
+  req_c.options_mut().set_after_refusal(true);
+  let mut r_c = conn.send_request(req_c);
+  assert!(Pin::new(&mut r_c).poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  assert_eq!(conn.stats().queued(), 2);
+
+  // Advance to B's deadline, then cancel A and submit ordinary D before one driver poll.
+  tokio::time::advance(Duration::from_millis(250)).await;
+  drop(r_a);
+  let mut r_d = conn.send_request(Request::get("http://sim.test/d").unwrap());
+  assert!(Pin::new(&mut r_d).poll(&mut cx).is_pending());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  collect_headers(&mut server, &mut seen_paths);
+
+  assert_eq!(
+    seen_paths,
+    vec!["/a".to_owned(), "/c".to_owned()],
+    "expired refusal retry B must not prevent waiting refusal C from opening ahead of ordinary D"
+  );
+  let Poll::Ready(Err(se)) = Pin::new(&mut r_b).poll(&mut cx) else {
+    panic!("expired refusal retry B must fail with Total timeout");
+  };
+  assert_eq!(se.error().kind(), ErrorKind::Timeout(Phase::Total));
+  assert!(Pin::new(&mut r_d).poll(&mut cx).is_pending());
+  drop(r_c);
+  drop(r_d);
   drop(server);
 }

@@ -2221,9 +2221,11 @@ fn final_head_while_held_for_continue_emits_stopped() {
 }
 
 #[test]
-fn client_stop_reading_before_final_head_is_noop() {
+fn client_stop_reading_before_final_head_delivers_head_and_discards_body() {
   let t0 = Instant::now();
-  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let opts =
+    Options::client().with_timeouts(Timeouts::client().with_body(Some(Duration::from_secs(1))));
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
   let mut peer = Peer::new();
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
@@ -2239,24 +2241,75 @@ fn client_stop_reading_before_final_head_is_noop() {
     .expect("req");
   flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
 
-  // Calling stop_reading before the final head arrives must do nothing on a client.
+  // Calling stop_reading before the final head must keep interim and final response heads intact
+  // while discarding coalesced and future DATA back to the connection window without starting the
+  // body clock.
   engine.stop_reading(t0, k);
 
-  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"hi", None);
+  let sid = StreamId::new(1).expect("s1");
+  peer.send_interim(sid, "103", &[("link", "</a.css>; rel=preload")]);
+  peer.send_response_head(sid, "200", &[]);
+  let payload = vec![b'd'; 40 * 1024];
+  let mut sent = 0usize;
+  while sent < payload.len() {
+    let n = peer
+      .send_data_chunk(sid, &payload[sent..], false)
+      .expect("send_data_chunk");
+    assert!(n > 0);
+    sent += n;
+  }
+  let peer_win_before = peer.conn.conn_send_window_available();
   let wire = peer.take_tx();
+
+  let mut got_interim = false;
   let mut got_response = false;
+  let mut got_data = false;
   engine
-    .receive(t0, &wire, |item| {
-      if let Inbound::Response(r) = item
-        && r.key() == k
-      {
-        got_response = true;
-      }
+    .receive(t0, &wire, |item| match item {
+      Inbound::Interim(r) if r.key() == k => got_interim = true,
+      Inbound::Response(r) if r.key() == k => got_response = true,
+      Inbound::Data(d) if d.key() == k => got_data = true,
+      _ => {}
     })
     .expect("recv");
   assert!(
+    got_interim,
+    "client stop_reading in Head state must not swallow interim headers"
+  );
+  assert!(
     got_response,
     "client stop_reading in Head state must not swallow the response head"
+  );
+  assert!(
+    !got_data,
+    "coalesced DATA behind a pre-head stop_reading must be discarded"
+  );
+  assert_eq!(
+    engine.stats().unread(),
+    0,
+    "discarded coalesced DATA must not accumulate unread bytes"
+  );
+
+  // Flushing back to the peer must restore connection flow-control credit via WINDOW_UPDATE.
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert!(
+    peer.conn.conn_send_window_available() > peer_win_before,
+    "discarding coalesced DATA must restore connection receive credit"
+  );
+
+  // Advancing past the body timeout must not fire BodyLate or Failed because Discard never starts
+  // the body clock.
+  let mut body_timeout_event = false;
+  engine
+    .handle_deadline(t0 + Duration::from_secs(5), |item| match item {
+      Inbound::BodyLate(key) if key == k => body_timeout_event = true,
+      Inbound::Failed(f) if f.key() == k => body_timeout_event = true,
+      _ => {}
+    })
+    .expect("handle_deadline");
+  assert!(
+    !body_timeout_event,
+    "body clock must not run after pre-head stop_reading enters Discard"
   );
   engine.release(t0, k);
 }
@@ -2562,4 +2615,161 @@ fn send_enqueue_failure_defers_failed_with_class_and_request() {
 
   engine.release(t0, k1);
   engine.release(t0, k2);
+}
+
+#[test]
+fn expired_released_retry_does_not_block_waiting_refusal_ahead_of_new_open() {
+  // Part A: concurrency limit 1 with an already-ReleasedRefusal B expired at `t1` while A ends
+  // with REFUSED_STREAM (so `active_local_streams` hits 0 without calling
+  // `on_non_refused_stream_ended`): the idle fallback must ignore ineligible B, lift C, and open
+  // C ahead of ordinary D.
+  let t0 = Instant::now();
+  let t1 = t0 + Duration::from_secs(1);
+  let opts = Options::client().with_max_concurrent_streams(1);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(1));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k_a = engine
+    .request(
+      t0,
+      get_head("https://a.example/a"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k_a");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let sid_a = engine.streams.id(k_a).expect("sid_a");
+
+  let k_b = engine
+    .request(
+      t0,
+      get_head("https://a.example/b"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default()
+        .with_after_refusal(true)
+        .with_deadline(t1),
+    )
+    .expect("k_b");
+  let k_c = engine
+    .request(
+      t0,
+      get_head("https://a.example/c"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default()
+        .with_after_refusal(true)
+        .with_deadline(t0 + Duration::from_secs(10)),
+    )
+    .expect("k_c");
+  // Mark B as already ReleasedRefusal (as if an earlier end released it before `t1`).
+  for entry in engine.queue.items_mut() {
+    if entry.key == k_b {
+      entry.refusal = crate::engine::slot::RefusalState::ReleasedRefusal;
+      engine.waiting_refusals = engine.waiting_refusals.saturating_sub(1);
+    }
+  }
+
+  peer.reset(sid_a, H2Error::RefusedStream);
+  let wire = peer.take_tx();
+  engine.receive(t1, &wire, |_| {}).expect("recv reset");
+  let k_d = engine
+    .request(
+      t1,
+      get_head("https://a.example/d"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k_d");
+
+  assert!(
+    engine.streams.id(k_c).is_some(),
+    "waiting refusal C must open when the only ReleasedRefusal B has expired"
+  );
+  assert!(engine.streams.id(k_b).is_none());
+  assert!(
+    engine.streams.id(k_d).is_none(),
+    "ordinary request D must not jump ahead of eligible refusal retry C"
+  );
+  engine.release(t1, k_a);
+  engine.release(t1, k_b);
+  engine.release(t1, k_c);
+  engine.release(t1, k_d);
+
+  // Part B: concurrency limit 2 with active A and long-lived E; at B's deadline `t1`, releasing A
+  // before `handle_deadline` must skip expired WaitingRefusal B and release/open C ahead of D.
+  let opts2 = Options::client().with_max_concurrent_streams(2);
+  let mut engine2 = Engine::<Client, Bytes>::new(&opts2, t0).expect("engine2");
+  let mut peer2 = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(2));
+  let mut exposed2 = 0u64;
+  handshake(&mut engine2, &mut peer2, t0, &mut exposed2);
+
+  let ka = engine2
+    .request(
+      t0,
+      get_head("https://a.example/a"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("ka");
+  let ke = engine2
+    .request(
+      t0,
+      get_head("https://a.example/e"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("ke");
+  flush_to_peer(&mut engine2, &mut peer2, t0, &mut exposed2);
+
+  let kb = engine2
+    .request(
+      t0,
+      get_head("https://a.example/b"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default()
+        .with_after_refusal(true)
+        .with_deadline(t1),
+    )
+    .expect("kb");
+  let kc = engine2
+    .request(
+      t0,
+      get_head("https://a.example/c"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default()
+        .with_after_refusal(true)
+        .with_deadline(t0 + Duration::from_secs(10)),
+    )
+    .expect("kc");
+
+  engine2.release(t1, ka);
+  let kd = engine2
+    .request(
+      t1,
+      get_head("https://a.example/d"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("kd");
+
+  assert!(
+    engine2.streams.id(kc).is_some(),
+    "ending A with long-lived E active must skip expired WaitingRefusal B and open C"
+  );
+  assert!(engine2.streams.id(kb).is_none());
+  assert!(engine2.streams.id(kd).is_none());
+  engine2.release(t1, ke);
+  engine2.release(t1, kb);
+  engine2.release(t1, kc);
+  engine2.release(t1, kd);
 }

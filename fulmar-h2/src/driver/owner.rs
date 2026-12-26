@@ -612,10 +612,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
       // On a client batch with multiple commands including cancellations, apply all
-      // cancellations first while deferring stream promotion so capacity freed by one
-      // cancellation (or a body release) cannot promote another already-cancelled queued
-      // request before its own cancellation runs.
+      // cancellations first while deferring stream promotion and refusal-retry turns so capacity
+      // freed by one cancellation cannot promote or spend a retry turn on another already-cancelled
+      // queued request before its own cancellation runs.
       let mut pending_cancels = 0usize;
+      let mut batch_has_shutdown = false;
       if Ro::IS_CLIENT && self.commands.len() > 1 {
         let mut saw_non_cancel = false;
         let mut needs_reorder = false;
@@ -627,6 +628,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
           } else {
             saw_non_cancel = true;
+            if Ro::is_shutdown_cmd(cmd) {
+              batch_has_shutdown = true;
+            }
           }
         }
         if needs_reorder {
@@ -653,13 +657,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         if let Some(limit) = self.panic_after
           && carried_out >= limit
         {
-          self.engine.defer_open = false;
+          self.engine.clear_defer_open();
           panic!("test panic_after hook triggered");
         }
         let Some(cmd) = self.commands.pop_front() else {
           break;
         };
         let was_cancel = pending_cancels > 0 && Ro::is_cancel_cmd(&cmd);
+        let was_shutdown = Ro::is_shutdown_cmd(&cmd);
         #[cfg(test)]
         {
           carried_out = carried_out.saturating_add(1);
@@ -677,14 +682,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
         if was_cancel {
           pending_cancels = pending_cancels.saturating_sub(1);
-          if pending_cancels == 0 && !self.commands.front().is_some_and(Ro::is_shutdown_cmd) {
+          if pending_cancels == 0 && !batch_has_shutdown {
             self.engine.resume_open(now);
           }
-        } else if self.engine.defer_open {
+        } else if was_shutdown && self.engine.defer_open {
           self.engine.resume_open(now);
         }
         if self.engine.stage() == Stage::Closed {
-          self.engine.defer_open = false;
+          self.engine.clear_defer_open();
           return self.on_stage_closed(cx, now);
         }
       }

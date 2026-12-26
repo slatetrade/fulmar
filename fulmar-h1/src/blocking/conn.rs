@@ -1745,19 +1745,26 @@ mod tests {
     });
 
     struct GatedReader {
+      resp_sent: Option<std::sync::mpsc::Receiver<()>>,
+      gate_armed: Arc<std::sync::atomic::AtomicBool>,
       gate: std::sync::mpsc::Receiver<()>,
-      pulls: Arc<std::sync::atomic::AtomicUsize>,
+      pulls_after_arm: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl io::Read for GatedReader {
       fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.pulls.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
+        if !self.gate_armed.load(Ordering::SeqCst) {
+          if let Some(rx) = self.resp_sent.take() {
+            let _ = rx.recv();
+          } else {
+            thread::sleep(Duration::from_millis(1));
+          }
           let take = buf.len().min(64);
           buf[..take].fill(b'a');
           return Ok(take);
         }
-        // Second pull blocks until the caller has received the buffered response byte!
+        self.pulls_after_arm.fetch_add(1, Ordering::SeqCst);
+        // Pulling after the stall gate is armed blocks until the caller receives response bytes.
         self
           .gate
           .recv_timeout(Duration::from_secs(2))
@@ -1769,10 +1776,13 @@ mod tests {
     }
 
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pulls_after_arm = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reader = GatedReader {
+      resp_sent: Some(resp_sent_rx),
+      gate_armed: Arc::clone(&gate_armed),
       gate: gate_rx,
-      pulls: Arc::clone(&pulls),
+      pulls_after_arm: Arc::clone(&pulls_after_arm),
     };
 
     let tcp = TcpStream::connect(addr).unwrap();
@@ -1794,10 +1804,10 @@ mod tests {
       panic!("expected 200 response head");
     };
     assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
-    let _ = resp_sent_rx.recv();
 
-    // Pull the first 64-byte chunk into `output` without writing it, and mark `write_stalled` to
-    // reproduce a stalled socket with `output.len() < send_high_water` and buffered response bytes.
+    // Stage a 64-byte chunk into `output` without writing it, mark `write_stalled`, and arm the
+    // blocking upload gate to reproduce a stalled socket with `output.len() < send_high_water`
+    // and buffered response bytes.
     let mut short_chunk = [0u8; 64];
     short_chunk.fill(b'a');
     let chunk_bytes = Bytes::copy_from_slice(&short_chunk);
@@ -1807,9 +1817,9 @@ mod tests {
         .frame_and_push(chunk_bytes, false, |buf| conn.engine.frame_data(64, buf))
         .is_ok()
     );
-    pulls.store(1, Ordering::SeqCst);
     conn.head_sent = true;
     conn.write_stalled = true;
+    gate_armed.store(true, Ordering::SeqCst);
 
     // Next pump MUST deliver the buffered response bytes without calling `GatedReader::read` (which
     // would block for 2 s waiting on `gate_tx`).
@@ -1819,8 +1829,8 @@ mod tests {
     };
     assert_eq!(&out[..n], b"hello");
     assert_eq!(
-      pulls.load(Ordering::SeqCst),
-      1,
+      pulls_after_arm.load(Ordering::SeqCst),
+      0,
       "stalled-write probe must not pull the blocking upload reader before delivering buffered input"
     );
 

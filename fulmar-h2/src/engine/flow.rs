@@ -12,9 +12,10 @@ use crate::{
       End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING,
       FLAG_END_ANNOUNCED, FLAG_END_WITH_NO_ERROR, FLAG_FAILED, FLAG_HELD_FOR_CONTINUE,
       FLAG_IN_ENDED, FLAG_IN_HUNGRY, FLAG_IN_OWING, FLAG_IN_PENDING_FAILURES, FLAG_INTERNAL_SLOT,
-      FLAG_IS_TUNNEL, FLAG_OMIT_BODY, FLAG_OMIT_FINISHED, FLAG_PENDING_100,
-      FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED, FLAG_SHARES, FLAG_TUNNEL_CLOSING, FLAG_USER_RESET,
-      FLAG_WAS_FULL, PendingFailure, RecvState, RefusalState, SendState,
+      FLAG_IS_EXTENDED_CONNECT, FLAG_IS_TUNNEL, FLAG_OMIT_BODY, FLAG_OMIT_FINISHED,
+      FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED, FLAG_SHARES,
+      FLAG_TUNNEL_CLOSING, FLAG_USER_RESET, FLAG_WAS_FULL, PendingFailure, QueueEntry, RecvState,
+      RefusalState, SendState,
     },
     types::{Fault, InvalidHead, SendRefused, Stage},
   },
@@ -887,7 +888,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
       }
       match slot.recv_state {
-        RecvState::Head => {
+        RecvState::Head | RecvState::HeadDiscard => {
           if Ro::IS_CLIENT {
             slot.response_head.start(now);
             start_resp_head = slot.response_head.end();
@@ -1208,10 +1209,11 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let Some(slot) = self.streams.get_mut(stream) else {
         return;
       };
-      if slot.is_dead() || slot.recv_state == RecvState::Discard {
+      if slot.is_dead() || matches!(slot.recv_state, RecvState::Discard | RecvState::HeadDiscard) {
         return;
       }
       if Ro::IS_CLIENT && slot.recv_state == RecvState::Head {
+        slot.recv_state = RecvState::HeadDiscard;
         return;
       }
       let already_ended = slot.recv_state == RecvState::Ended;
@@ -1542,18 +1544,49 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.update_conn_window_clock(now);
   }
 
-  /// Releases the oldest `WaitingRefusal` request (if any) when a non-refused stream ends.
+  /// Returns `true` when queued request `entry` is still live, within its deadlines, and allowed
+  /// to open at `now`.
+  pub(crate) fn is_queue_entry_eligible(&self, entry: &QueueEntry, now: Instant) -> bool {
+    let Some(slot) = self.streams.get(entry.key) else {
+      return false;
+    };
+    if slot.is_dead() {
+      return false;
+    }
+    if slot.total_deadline.is_some_and(|d| now >= d) {
+      return false;
+    }
+    if let (Some(start), Some(limit)) = (slot.wait_start, self.options.timeouts().pool_wait())
+      && start.checked_add(limit).is_some_and(|end| now >= end)
+    {
+      return false;
+    }
+    !(slot.flag(FLAG_IS_EXTENDED_CONNECT) && !self.core.peer_settings_received())
+  }
+
+  /// Releases the oldest eligible `WaitingRefusal` request (if any) when a non-refused stream
+  /// ends, or defers the turn while [`defer_open`](Self::defer_open) holds back batched opens.
   pub(crate) fn on_non_refused_stream_ended(&mut self) {
-    if self.waiting_refusals == 0 {
+    #[cfg(feature = "net")]
+    if self.defer_open {
+      self.deferred_refusal_releases = self.deferred_refusal_releases.saturating_add(1);
       return;
+    }
+    let _ = self.on_non_refused_stream_ended_now();
+  }
+
+  fn on_non_refused_stream_ended_now(&mut self) -> bool {
+    if self.waiting_refusals == 0 {
+      return false;
     }
     #[cfg(test)]
     {
       self.refusal_queue_scans = self.refusal_queue_scans.saturating_add(1);
     }
+    let now = self.last_now;
     let mut oldest: Option<(usize, u64)> = None;
     for (idx, entry) in self.queue.items().iter().enumerate() {
-      if entry.refusal == RefusalState::WaitingRefusal {
+      if entry.refusal == RefusalState::WaitingRefusal && self.is_queue_entry_eligible(entry, now) {
         match oldest {
           None => oldest = Some((idx, entry.seq)),
           Some((_, best_seq)) if entry.seq < best_seq => oldest = Some((idx, entry.seq)),
@@ -1566,7 +1599,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     {
       entry.refusal = RefusalState::ReleasedRefusal;
       self.waiting_refusals = self.waiting_refusals.saturating_sub(1);
+      return true;
     }
+    false
   }
 
   pub(crate) fn queue_remove_at(&mut self, pos: usize) -> Option<crate::engine::slot::QueueEntry> {
@@ -1906,17 +1941,38 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.head_saw_authority = false;
     self.head_saw_scheme = false;
     self.pending_end_headers = 0;
+    self.defer_open = false;
+    #[cfg(feature = "net")]
+    {
+      self.deferred_refusal_releases = 0;
+    }
   }
 
-  /// Clears [`defer_open`](Self::defer_open) and settles queued requests and clocks.
+  /// Clears [`defer_open`](Self::defer_open) and any deferred refusal-retry releases without
+  /// settling queued requests.
+  #[cfg(feature = "net")]
+  pub(crate) fn clear_defer_open(&mut self) {
+    self.defer_open = false;
+    self.deferred_refusal_releases = 0;
+  }
+
+  /// Clears [`defer_open`](Self::defer_open), applies deferred refusal-retry turns, and settles
+  /// queued requests and clocks.
   #[cfg(feature = "net")]
   pub(crate) fn resume_open(&mut self, now: Instant) {
     if !self.defer_open {
       return;
     }
     self.defer_open = false;
+    let releases = std::mem::take(&mut self.deferred_refusal_releases);
     if self.stage == Stage::Closed {
       return;
+    }
+    self.last_now = now;
+    for _ in 0..releases {
+      if !self.on_non_refused_stream_ended_now() {
+        break;
+      }
     }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
