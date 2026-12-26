@@ -118,7 +118,7 @@ impl<N: Net> ServerOptions<N> {
     self.h1 = self.h1.with_limits(limits);
     #[cfg(feature = "h2")]
     {
-      self.h2 = self.h2.with_limits(limits);
+      self.h2 = self.h2.with_limits(clamp_h2_limits(limits));
     }
     self
   }
@@ -168,7 +168,7 @@ impl<N: Net> ServerOptions<N> {
   #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
   pub fn with_h2(mut self, options: fulmar_h2::Options) -> Result<Self, OptionsError> {
     let options = options
-      .with_limits(*self.h1.limits())
+      .with_limits(clamp_h2_limits(*self.h1.limits()))
       .with_timeouts(*self.h1.timeouts());
     options.check()?;
     self.h2 = options;
@@ -363,4 +363,27 @@ impl<N: Net> fmt::Debug for ServeOptions<N> {
       .field("max_per_address", &self.max_per_address)
       .finish()
   }
+}
+
+/// Clamps `max_head_bytes` and `max_fields` on `limits` so `max_head_bytes + 32 * max_fields`
+/// fits in `u32` as required by HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC 9113 §6.5.2).
+#[cfg(feature = "h2")]
+fn clamp_h2_limits(limits: Limits) -> Limits {
+  const HEADER_FIELD_OVERHEAD: usize = 32;
+  const MAX_HEADER_LIST_SIZE: usize = u32::MAX as usize;
+  const HALF_MAX_FIELDS: usize = (MAX_HEADER_LIST_SIZE / 2) / HEADER_FIELD_OVERHEAD;
+
+  let fits = limits
+    .max_fields()
+    .checked_mul(HEADER_FIELD_OVERHEAD)
+    .and_then(|overhead| limits.max_head_bytes().checked_add(overhead))
+    .is_some_and(|total| u32::try_from(total).is_ok());
+  if fits {
+    return limits;
+  }
+
+  let fields = limits.max_fields().min(HALF_MAX_FIELDS);
+  let head_cap = MAX_HEADER_LIST_SIZE.saturating_sub(fields.saturating_mul(HEADER_FIELD_OVERHEAD));
+  let head = limits.max_head_bytes().min(head_cap);
+  limits.with_max_head_bytes(head).with_max_fields(fields)
 }

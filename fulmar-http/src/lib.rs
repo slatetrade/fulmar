@@ -140,9 +140,10 @@ impl<N: Net> ClientHandle<N> {
   /// `send_request` or the response's body; over HTTP/1.1 that is true for a channel too because
   /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself.
   ///
-  /// If a failure returns the request inside [`SendError`], any default fields, `User-Agent`, or
-  /// `Accept-Encoding` added before the first attempt remain on it so a subsequent call does not
-  /// duplicate them.
+  /// If a failure returns the request inside [`SendError`], any default fields or `User-Agent`
+  /// added before the first attempt remain on it so a subsequent call does not duplicate them,
+  /// while an auto-inserted `Accept-Encoding` header is stripped so automatic decompression still
+  /// runs if the caller resubmits the request.
   ///
   /// # Errors
   ///

@@ -100,7 +100,7 @@ impl<P: Wire> Client<P> {
       self.config.decompress,
     ) {
       Ok(prepared) => prepared,
-      Err(err) => return Err(SendError::new(err, Some(Box::new(request)))),
+      Err(err) => return Err(finish_send_err(err, Some(Box::new(request)), false)),
     };
 
     // Start the `total` deadline across waiting, dialling, retrying, redirects, exchange, and body.
@@ -136,22 +136,38 @@ impl<P: Wire> Client<P> {
     .await
     {
       Ok(lease) => lease,
-      Err(err) => return Err(SendError::new(err, Some(Box::new(request)))),
+      Err(err) => {
+        return Err(finish_send_err(
+          err,
+          Some(Box::new(request)),
+          prepared.asked_decompress,
+        ));
+      }
     };
 
     // Record the lease's version and reuse flag before handing ownership to the exchange.
     let (version, reused) = lease_meta(&lease);
     let outcome = P::exchange(lease, request, total).await;
 
-    let (retry_req, retry_want) = match outcome {
+    let (retry_req, retry_want, first_class) = match outcome {
       Ok(response) => {
         if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
           drop(response);
-          (retry_req, Want::new().with_lane(lane))
+          (
+            retry_req,
+            Want::new().with_lane(lane),
+            RetryClass::Unprocessed,
+          )
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
-            decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+            decode::maybe_decode(
+              response,
+              method_kind.as_str(),
+              &self.config.limits,
+              total,
+              LazyTimer::<P::Runtime>::now,
+            )
           } else {
             response
           };
@@ -160,16 +176,22 @@ impl<P: Wire> Client<P> {
           return Ok(response);
         }
       }
-      Err(send_err) => match decide_retry::<P>(
-        send_err,
-        version,
-        self.config.versions.as_slice(),
-        reused,
-        total,
-      ) {
-        Ok(next) => next,
-        Err(send_err) => return Err(clear_after_refusal(send_err)),
-      },
+      Err(send_err) => {
+        let first_class = send_err.error().retry_class();
+        match decide_retry::<P>(
+          send_err,
+          version,
+          self.config.versions.as_slice(),
+          reused,
+          total,
+        ) {
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Err(send_err) => {
+            let (err, returned) = send_err.into_parts();
+            return Err(finish_send_err(err, returned, prepared.asked_decompress));
+          }
+        }
+      }
     };
 
     self
@@ -180,6 +202,7 @@ impl<P: Wire> Client<P> {
         total,
         retry_want,
         retry_req,
+        first_class,
       )
       .await
   }
@@ -200,6 +223,7 @@ impl<P: Wire> Client<P> {
       } = prepared;
       let mut followed: u32 = 0;
       let mut last_uri: Option<String> = None;
+      let mut worst_class = RetryClass::Unprocessed;
 
       loop {
         #[cfg(feature = "decompress")]
@@ -224,9 +248,9 @@ impl<P: Wire> Client<P> {
           let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
             Ok(lease) => lease,
             Err(err) => {
-              request.options_mut().set_after_refusal(false);
+              let err = err.with_worse_class(worst_class);
               let returned = (followed == 0).then(|| Box::new(request));
-              return Err(SendError::new(err, returned));
+              return Err(finish_send_err(err, returned, asked_decompress));
             }
           };
 
@@ -248,6 +272,7 @@ impl<P: Wire> Client<P> {
             }
             Err(send_err) => {
               let send_err = if attempt == 0 {
+                let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(
                   send_err,
                   version,
@@ -256,6 +281,7 @@ impl<P: Wire> Client<P> {
                   total,
                 ) {
                   Ok((retry_req, retry_want)) => {
+                    worst_class = worse_class(worst_class, err_class);
                     request = *retry_req;
                     want = retry_want;
                     attempt = 1;
@@ -266,9 +292,10 @@ impl<P: Wire> Client<P> {
               } else {
                 send_err
               };
-              let (err, returned) = clear_after_refusal(send_err).into_parts();
+              let (err, returned) = send_err.into_parts();
+              let err = err.with_worse_class(worst_class);
               let returned = if followed == 0 { returned } else { None };
-              return Err(SendError::new(err, returned));
+              return Err(finish_send_err(err, returned, asked_decompress));
             }
           }
         };
@@ -280,15 +307,26 @@ impl<P: Wire> Client<P> {
               request = next.request;
               origin = next.origin;
               last_uri = Some(next.uri);
+              if next.rewrote_to_get {
+                worst_class = RetryClass::Unknown;
+              }
               followed = followed.saturating_add(1);
               continue;
             }
-            RedirectDecision::Fail(err) => return Err(SendError::new(err, None)),
+            RedirectDecision::Fail(err) => {
+              return Err(SendError::new(err.with_worse_class(worst_class), None));
+            }
           };
 
         #[cfg(feature = "decompress")]
         let response = if asked_decompress {
-          decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+          decode::maybe_decode(
+            response,
+            method_kind.as_str(),
+            &self.config.limits,
+            total,
+            LazyTimer::<P::Runtime>::now,
+          )
         } else {
           response
         };
@@ -312,22 +350,40 @@ impl<P: Wire> Client<P> {
     #[cfg(feature = "decompress")] method_kind: PlanMethod,
     total: Option<Instant>,
     want: Want,
-    mut request: Box<Request>,
+    request: Box<Request>,
+    first_class: RetryClass,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
       let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
         Ok(lease) => lease,
         Err(err) => {
-          request.options_mut().set_after_refusal(false);
-          return Err(SendError::new(err, Some(request)));
+          return Err(finish_send_err(
+            err.with_worse_class(first_class),
+            Some(request),
+            prepared.asked_decompress,
+          ));
         }
       };
-      let response = P::exchange(lease, *request, total)
-        .await
-        .map_err(clear_after_refusal)?;
+      let response = match P::exchange(lease, *request, total).await {
+        Ok(response) => response,
+        Err(send_err) => {
+          let (err, returned) = send_err.into_parts();
+          return Err(finish_send_err(
+            err.with_worse_class(first_class),
+            returned,
+            prepared.asked_decompress,
+          ));
+        }
+      };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
-        decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)
+        decode::maybe_decode(
+          response,
+          method_kind.as_str(),
+          &self.config.limits,
+          total,
+          LazyTimer::<P::Runtime>::now,
+        )
       } else {
         response
       };
@@ -336,6 +392,23 @@ impl<P: Wire> Client<P> {
       Ok(response)
     })
   }
+}
+
+/// Cleans internal client state off a returned request before surfacing [`SendError`] to the
+/// caller: clears `after_refusal` and strips an auto-inserted `accept-encoding` header so
+/// resubmitting the returned request still performs automatic decompression.
+fn finish_send_err(
+  err: Error,
+  mut returned: Option<Box<Request>>,
+  strip_accept_encoding: bool,
+) -> SendError {
+  if let Some(req) = returned.as_deref_mut() {
+    req.options_mut().set_after_refusal(false);
+    if strip_accept_encoding {
+      let _ = req.head_mut().fields_mut().remove("accept-encoding");
+    }
+  }
+  SendError::new(err, returned)
 }
 
 /// Returns the stripped retry request for a first-attempt `417 Expectation Failed` when a copy was
@@ -355,13 +428,13 @@ fn maybe_retry_417<P: Wire>(
   }
 }
 
-/// Clears the internal `after_refusal` mark before a returned [`Request`] reaches the caller.
-fn clear_after_refusal(send_err: SendError) -> SendError {
-  let (err, mut returned) = send_err.into_parts();
-  if let Some(req) = returned.as_deref_mut() {
-    req.options_mut().set_after_refusal(false);
+/// Returns the more cautious of two [`RetryClass`] values (`Unprocessed < IdleClosed < Unknown`).
+pub(crate) const fn worse_class(a: RetryClass, b: RetryClass) -> RetryClass {
+  match (a, b) {
+    (RetryClass::Unknown, _) | (_, RetryClass::Unknown) => RetryClass::Unknown,
+    (RetryClass::IdleClosed, _) | (_, RetryClass::IdleClosed) => RetryClass::IdleClosed,
+    (RetryClass::Unprocessed, RetryClass::Unprocessed) => RetryClass::Unprocessed,
   }
-  SendError::new(err, returned)
 }
 
 /// Consults the single retry decision function after the first attempt fails.

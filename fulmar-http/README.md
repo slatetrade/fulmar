@@ -232,6 +232,7 @@ visible to applications:
 | An incoming request that nobody answers | `500`, and the connection closes | `500`, and the connection goes on |
 | A second request while the first is under way | Another connection | The same connection |
 | A request's `Body::channel`, while nobody reads the answer | Stands still | Moves by itself |
+| A response whose `content-length` exceeds `max_body_bytes` | `send_request` returns `Ok(Response)` and reading the body fails | `send_request` returns `Err` carrying `Error::head()` |
 
 ## License
 

@@ -5,6 +5,7 @@ use super::pool::{BlockingExclusive, BlockingHome, BlockingLease, BlockingPool, 
 #[cfg(feature = "decompress")]
 use crate::decode;
 use crate::{
+  client::worse_class,
   options::{ClientConfig, ClientOptions},
   prepare,
   redirect::{self, RedirectDecision},
@@ -147,6 +148,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
     let mut followed: u32 = 0;
     let mut last_uri: Option<String> = None;
+    let mut worst_class = RetryClass::Unprocessed;
 
     loop {
       let hop_method = request.head().method().clone();
@@ -182,7 +184,10 @@ impl<P: BlockingWire> BlockingClientCore<P> {
       let mut attempt: u32 = 0;
 
       let response = loop {
-        let lease = self.pool.checkout(&origin, want, total)?;
+        let lease = match self.pool.checkout(&origin, want, total) {
+          Ok(lease) => lease,
+          Err(err) => return Err(err.with_worse_class(worst_class)),
+        };
         let reused = lease.home.is_reused();
         let saved_options = request.options().clone();
 
@@ -222,6 +227,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
             if let Some(retry_want) = next_want
               && let Some(mut retry_req) = returned.take()
             {
+              worst_class = worse_class(worst_class, err.retry_class());
               if retry::is_stream_refusal(&err) {
                 retry_req.options_mut().set_after_refusal(true);
               }
@@ -230,7 +236,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
               attempt = 1;
               continue;
             }
-            return Err(err);
+            return Err(err.with_worse_class(worst_class));
           }
         }
       };
@@ -242,10 +248,13 @@ impl<P: BlockingWire> BlockingClientCore<P> {
             request = next.request;
             origin = next.origin;
             last_uri = Some(next.uri);
+            if next.rewrote_to_get {
+              worst_class = RetryClass::Unknown;
+            }
             followed = followed.saturating_add(1);
             continue;
           }
-          RedirectDecision::Fail(err) => return Err(err),
+          RedirectDecision::Fail(err) => return Err(err.with_worse_class(worst_class)),
         }
       } else {
         response
@@ -253,7 +262,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
       #[cfg(feature = "decompress")]
       let response = if asked_decompress {
-        decode::maybe_decode_blocking(response, hop_method.as_str(), &self.config.limits)
+        decode::maybe_decode_blocking(response, hop_method.as_str(), &self.config.limits, total)
       } else {
         response
       };

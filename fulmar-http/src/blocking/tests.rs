@@ -126,9 +126,15 @@ fn a_gift_at_the_last_moment() {
     let holder = pool.checkout(&origin, Want::new(), None).unwrap();
     req_tx.send(()).unwrap();
 
-    // Wait until the worker has entered the waiter queue.
+    // Wait until the worker has entered the waiter queue, or has already entered and timed out
+    // while this thread was preempted.
     let wait_enter = Instant::now();
+    let mut already_done = None;
     while pool.stats().waiting() == 0 {
+      if let Ok(got) = res_rx.try_recv() {
+        already_done = Some(got);
+        break;
+      }
       assert!(
         wait_enter.elapsed() < Duration::from_secs(2),
         "iter {i}: waiter did not enter queue"
@@ -136,14 +142,18 @@ fn a_gift_at_the_last_moment() {
       thread::yield_now();
     }
 
-    // Sweep right across the timeout moment.
-    let spin_until = Instant::now() + Duration::from_micros(delay_us);
-    while Instant::now() < spin_until {
-      thread::yield_now();
-    }
-    holder.home.park(holder.connection, None);
-
-    let worker_got_conn = res_rx.recv().unwrap();
+    let worker_got_conn = if let Some(got) = already_done {
+      holder.home.park(holder.connection, None);
+      got
+    } else {
+      // Sweep right across the timeout moment.
+      let spin_until = Instant::now() + Duration::from_micros(delay_us);
+      while Instant::now() < spin_until {
+        thread::yield_now();
+      }
+      holder.home.park(holder.connection, None);
+      res_rx.recv().unwrap()
+    };
     if worker_got_conn {
       got_gift += 1;
       if timed_out == 0 {
@@ -1518,4 +1528,311 @@ fn both_clients_do_the_same() {
     drop(core);
     join_all(&handles);
   }
+
+  // 11. Failure after a GET-rewriting redirect reports RetryClass::Unknown, while 307 keeps
+  //     RetryClass::Unprocessed, and a failed retry preserves a worse attempt-0 class.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(303, b"http://b/done", b""))],
+    );
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    drop(core);
+    join_all(&handles);
+  }
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(307, b"http://b/order", b""))],
+    );
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    drop(core);
+    join_all(&handles);
+  }
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(ok_reply("w")), Step::DropOnRead]);
+    let core = make_core(wire, opts);
+    let wb = core
+      .send_request(Request::get("http://a/warm").unwrap())
+      .unwrap();
+    assert_eq!(wb.into_body().collect(64).unwrap(), b"w");
+
+    let err = core
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 12. Hop 0 retries after IdleClosed and receives 307 to unreachable origin B: final Connect
+  //     error preserves RetryClass::IdleClosed across the method-preserving redirect.
+  {
+    let opts = plain_options().with_redirects(2);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(ok_reply("w")), Step::DropOnRead]);
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(307, b"http://b/next", b""))],
+    );
+    let core = make_core(wire, opts);
+    let wb = core
+      .send_request(Request::get("http://a/warm").unwrap())
+      .unwrap();
+    assert_eq!(wb.into_body().collect(64).unwrap(), b"w");
+
+    let err = core
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 13. Cross-origin 307 strips sensitive trailers while preserving non-sensitive trailers, and
+  //     drops trailers to `None` when all trailers were stripped.
+  {
+    use crate::{Body, Bytes};
+
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a:8080",
+      vec![
+        ans(redir_reply(307, b"http://b:8080/hop2", b"")),
+        ans(ok_reply("done")),
+      ],
+    );
+    wire.add_conn(
+      "http://b:8080",
+      vec![ans(redir_reply(307, b"http://a:8080/hop3", b""))],
+    );
+
+    let mut trailers = Fields::new();
+    trailers
+      .append("authorization", "Bearer tr-auth-111")
+      .unwrap();
+    trailers.append("cookie", "sid=tr-cookie-222").unwrap();
+    trailers.append("x-sig", "tr-sig-444").unwrap();
+    trailers.mark_sensitive("x-sig").unwrap();
+    trailers.append("x-pub", "tr-pub-555").unwrap();
+
+    let body = Body::full_with_trailers(Bytes::from(b"payload".to_vec()), trailers);
+    let req = Request::post("http://a:8080/hop1").unwrap().with_body(body);
+
+    let core = make_core(wire, opts);
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://a:8080/hop3"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"done");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    let a1 = String::from_utf8_lossy(&recs[0].1).to_ascii_lowercase();
+    assert!(a1.contains("authorization: bearer tr-auth-111\r\n"));
+    assert!(a1.contains("cookie: sid=tr-cookie-222\r\n"));
+    assert!(a1.contains("x-sig: tr-sig-444\r\n"));
+    assert!(a1.contains("x-pub: tr-pub-555\r\n"));
+
+    for (label, idx) in [("B", 1usize), ("A#2", 2usize)] {
+      let text = String::from_utf8_lossy(&recs[idx].1).to_ascii_lowercase();
+      for forbidden in [
+        "authorization",
+        "cookie",
+        "x-sig",
+        "tr-auth-111",
+        "tr-cookie-222",
+        "tr-sig-444",
+      ] {
+        assert!(
+          !text.contains(forbidden),
+          "blocking {label} leaked {forbidden}"
+        );
+      }
+      assert!(text.contains("x-pub: tr-pub-555\r\n"));
+    }
+  }
+  {
+    use crate::{Body, Bytes};
+
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a:8080",
+      vec![ans(redir_reply(307, b"http://b:8080/clean", b""))],
+    );
+    wire.add_conn("http://b:8080", vec![ans(ok_reply("ok"))]);
+
+    let mut trailers = Fields::new();
+    trailers.append("x-only-secret", "secret-only-999").unwrap();
+    trailers.mark_sensitive("x-only-secret").unwrap();
+    let body = Body::full_with_trailers(Bytes::from(b"data".to_vec()), trailers);
+    let req = Request::post("http://a:8080/start")
+      .unwrap()
+      .with_body(body);
+
+    let core = make_core(wire, opts);
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"ok");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(
+      String::from_utf8(recs[1].1.clone()).unwrap(),
+      "POST /clean HTTP/1.1\r\nhost: b:8080\r\ncontent-length: 4\r\n\r\ndata"
+    );
+  }
+}
+
+#[test]
+fn retry_keeps_worse_class_from_first_attempt() {
+  use fulmar_h1::{
+    ClientOptions as H1ClientOptions,
+    blocking::{H1Connection, SendBody},
+  };
+  use fulmar_net::blocking::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use std::net::{Shutdown, SocketAddr, TcpStream};
+
+  struct OneConnThenRefuse {
+    addr: SocketAddr,
+    dials: AtomicUsize,
+    h1_opts: H1ClientOptions,
+  }
+
+  impl BlockingProtocol for OneConnThenRefuse {
+    type Exclusive = H1Connection<super::pool::BlockingHome<Self>>;
+
+    fn connect(&self, _to: &Origin, _until: Option<Instant>) -> Result<Self::Exclusive, Error> {
+      if self.dials.fetch_add(1, Ordering::SeqCst) > 0 {
+        return Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      }
+      let tcp = TcpStream::connect(self.addr)
+        .map_err(|err| Error::new(ErrorKind::Connect, RetryClass::Unprocessed).with_source(err))?;
+      let info = ConnectInfo::new(Some(self.addr)).with_local(tcp.local_addr().ok());
+      Ok(H1Connection::new(
+        NetStream::plain(tcp, info),
+        &self.h1_opts,
+      ))
+    }
+  }
+
+  impl BlockingWire for OneConnThenRefuse {
+    fn exchange(
+      lease: BlockingLease<Self>,
+      request: Request<SendBody>,
+      total: Option<Instant>,
+    ) -> SendOutcome {
+      lease.connection.send_request(lease.home, request, total)
+    }
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+
+    // Serve warm-up GET so the connection becomes reused in the pool.
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    buf.drain(..head_end);
+    sock
+      .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      .unwrap();
+    sock.flush().unwrap();
+
+    // Read the idempotent POST whole (head + 7-byte body) and close without answering so the
+    // first attempt ends with `Closed`/`IdleClosed`.
+    let post_head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    while buf.len() < post_head_end + 7 {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[post_head_end..post_head_end + 7], b"order=1");
+    let _ = sock.shutdown(Shutdown::Both);
+  });
+
+  let split = ClientOptions::new().validate_and_split().unwrap();
+  let proto = OneConnThenRefuse {
+    addr,
+    dials: AtomicUsize::new(0),
+    h1_opts: H1ClientOptions::new()
+      .with_limits(split.limits)
+      .with_timeouts(split.timeouts),
+  };
+  let pool = BlockingPool::new(proto, split.pool, &split.timeouts);
+  let core = BlockingClientCore::new(pool, split.config);
+
+  let warm = core
+    .send_request(Request::get(&format!("http://{addr}/warm")).unwrap())
+    .unwrap();
+  assert_eq!(warm.into_body().collect(64).unwrap(), b"ok");
+
+  let post = Request::post(&format!("http://{addr}/order"))
+    .unwrap()
+    .with_idempotent(true)
+    .with_body("order=1");
+  let err = core.send_request(post).unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::Connect);
+  assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+
+  srv.join().unwrap();
 }

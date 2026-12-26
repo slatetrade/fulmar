@@ -15,8 +15,6 @@ use fulmar_proto::{
   StatusCode, Version, Wait,
 };
 use futures_util::{AsyncRead, AsyncWrite};
-#[cfg(feature = "h2")]
-use std::future::poll_fn;
 use std::{
   error::Error as StdError,
   fmt,
@@ -28,6 +26,8 @@ use std::{
   task::{Context, Poll},
   time::Duration,
 };
+#[cfg(feature = "h2")]
+use std::{future::poll_fn, time::Instant};
 
 /// Source error attached to [`ErrorKind::Protocol`] when ALPN negotiates a version this build does
 /// not implement.
@@ -62,10 +62,11 @@ impl StdError for UnsupportedAlpn {}
 #[cfg(feature = "h2")]
 async fn sniff_preface<N: Net>(
   stream: &mut NetStream<N::TcpStream>,
+  accepted_at: Instant,
   limit: Option<Duration>,
 ) -> Result<Version, Error> {
   const PREFACE: &[u8] = fulmar_h2::proto::CLIENT_CONNECTION_PREFACE;
-  let deadline = limit.and_then(|d| LazyTimer::<N::Runtime>::now().checked_add(d));
+  let deadline = limit.and_then(|d| accepted_at.checked_add(d));
   let mut timer = LazyTimer::<N::Runtime>::new();
 
   poll_fn(|cx| {
@@ -191,10 +192,12 @@ impl<N: Net> ServerConnection<N> {
     }
 
     #[cfg(feature = "h2")]
-    let stream = {
+    let (stream, accepted_at) = {
       let mut stream = stream;
+      let accepted_at = LazyTimer::<N::Runtime>::now();
       if options.h2_prior_knowledge()
-        && sniff_preface::<N>(&mut stream, options.timeouts().request_head()).await? == Version::H2
+        && sniff_preface::<N>(&mut stream, accepted_at, options.timeouts().request_head()).await?
+          == Version::H2
       {
         let conn = fulmar_h2::ServerConnection::new(stream, options.h2()).map_err(|err| {
           Error::new(ErrorKind::Internal, RetryClass::Unprocessed).with_source(err)
@@ -205,11 +208,16 @@ impl<N: Net> ServerConnection<N> {
           info,
         });
       }
-      stream
+      (stream, accepted_at)
     };
 
+    #[cfg(feature = "h2")]
+    let h1 = fulmar_h1::ServerConnection::new_at(stream, options.h1(), accepted_at);
+    #[cfg(not(feature = "h2"))]
+    let h1 = fulmar_h1::ServerConnection::new(stream, options.h1());
+
     Ok(Self {
-      inner: ServerConnInner::Http11(fulmar_h1::ServerConnection::new(stream, options.h1())),
+      inner: ServerConnInner::Http11(h1),
       info,
     })
   }

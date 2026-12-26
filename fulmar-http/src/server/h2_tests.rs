@@ -744,3 +744,105 @@ async fn a_panic_ends_one_stream() {
   let _ = stop_tx.send(());
   assert_eq!(srv.await.unwrap(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn plain_h1_after_preface_sniff_keeps_accept_request_head_deadline() {
+  use fulmar_proto::{ErrorKind, Phase, Timeouts};
+
+  let (mut client_end, server_end) = link(1251, Plan::new());
+  let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_timeouts(Timeouts::server().with_request_head(Some(Duration::from_secs(30))));
+
+  let t0 = tokio::time::Instant::now();
+  let srv = tokio::spawn(async move {
+    let mut conn = opts
+      .accept_boxed(NetStream::<TokioTcp>::boxed(
+        server_end,
+        ConnectInfo::new(None),
+      ))
+      .await
+      .expect("accept falls back to HTTP/1.1");
+    assert_eq!(conn.version(), Version::Http11);
+    conn.next_request().await
+  });
+
+  tokio::task::yield_now().await;
+  tokio::time::advance(Duration::from_secs(29)).await;
+  client_end.write_all(b"G").await.unwrap();
+  client_end.flush().await.unwrap();
+
+  let err = srv
+    .await
+    .unwrap()
+    .expect_err("incomplete HTTP/1.1 head must time out at accept + request_head");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  assert_eq!(t0.elapsed(), Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_limits_clamps_extreme_head_and_field_limits_for_h2() {
+  use fulmar_proto::Limits;
+
+  let cases = [
+    Limits::server().with_max_fields(usize::MAX),
+    Limits::server().with_max_head_bytes(usize::MAX),
+    Limits::server()
+      .with_max_head_bytes(usize::MAX)
+      .with_max_fields(usize::MAX),
+  ];
+  for limits in cases {
+    let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_limits(limits);
+    assert!(
+      opts.h2().check().is_ok(),
+      "ServerOptions::with_limits must keep h2 options valid for {limits:?}"
+    );
+    let opts = opts.with_h2(fulmar_h2::Options::server()).unwrap();
+    assert!(opts.h2().check().is_ok());
+  }
+
+  let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_limits(Limits::server().with_max_fields(usize::MAX));
+  let (client_end, server_end) = link(1252, Plan::new());
+  let srv = tokio::spawn(async move {
+    let mut conn = opts
+      .accept_boxed(NetStream::<TokioTcp>::boxed(
+        server_end,
+        ConnectInfo::new(None),
+      ))
+      .await
+      .expect("accept HTTP/2 with clamped limits");
+    assert_eq!(conn.version(), Version::H2);
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    conn
+      .drive_with(resp.respond(Response::new(StatusCode::OK).with_body("ok")))
+      .await
+      .unwrap();
+    conn.shutdown();
+    while conn.next_request().await.unwrap().is_some() {}
+  });
+
+  let mut h2 = H2Client::new(client_end);
+  let sid = h2
+    .send_request("GET", "http", "localhost", "/ok", &[], Vec::new(), None)
+    .unwrap();
+  h2.flush().await.unwrap();
+  loop {
+    let events = h2.next_events().await;
+    assert!(!events.is_empty(), "unexpected EOF waiting for /ok");
+    if events
+      .into_iter()
+      .any(|ev| matches!(ev, PeerEvent::StreamEnded(id) if id == sid))
+    {
+      break;
+    }
+  }
+  assert_eq!(h2.stream(sid).unwrap().status(), Some("200"));
+  assert_eq!(h2.stream(sid).unwrap().data, b"ok");
+  drop(h2);
+  srv.await.unwrap();
+}

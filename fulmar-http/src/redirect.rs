@@ -2,11 +2,9 @@
 
 #[cfg(feature = "blocking")]
 use fulmar_h1::blocking::SendBody;
-#[cfg(feature = "blocking")]
-use fulmar_proto::BodyParts;
 use fulmar_proto::{
-  Body, Error, ErrorKind, Method, Origin, Request, RequestHead, RequestOptions, Response,
-  RetryClass,
+  Body, BodyParts, Error, ErrorKind, Fields, Method, Origin, Request, RequestHead, RequestOptions,
+  Response, RetryClass,
 };
 use http_semantics::{
   redirect::{NextMethod, keeps_field, method_after},
@@ -31,6 +29,7 @@ pub(crate) struct FollowRequest<B> {
   pub(crate) request: Request<B>,
   pub(crate) origin: Origin,
   pub(crate) uri: String,
+  pub(crate) rewrote_to_get: bool,
 }
 
 /// Outcome of inspecting a response against the redirect rules.
@@ -41,6 +40,87 @@ pub(crate) enum RedirectDecision<B, RB> {
   Follow(Box<FollowRequest<B>>),
   /// Abort the chain (for example, [`ErrorKind::TooManyRedirects`] with the 3xx head).
   Fail(Error),
+}
+
+/// Trait implemented by replayable request bodies so [`decide`] can filter sensitive or
+/// disallowed trailer fields using the exact same rules as request headers.
+pub(crate) trait RedirectBody: Default {
+  fn filter_trailers(self, same_origin: bool, next_kind: NextMethod) -> Result<Self, Error>;
+}
+
+impl RedirectBody for Body {
+  fn filter_trailers(self, same_origin: bool, next_kind: NextMethod) -> Result<Self, Error> {
+    if same_origin && next_kind == NextMethod::Same {
+      return Ok(self);
+    }
+    match self.into_parts() {
+      BodyParts::Known { data, trailers } => match trailers {
+        Some(trailers) => {
+          let filtered = filter_fields(&trailers, same_origin, next_kind)?;
+          if filtered.is_empty() {
+            Ok(Body::full(data))
+          } else {
+            Ok(Body::full_with_trailers(data, filtered))
+          }
+        }
+        None => Ok(Body::full(data)),
+      },
+      other => Ok(Body::from_source(other.into_source())),
+    }
+  }
+}
+
+#[cfg(feature = "blocking")]
+impl RedirectBody for SendBody {
+  fn filter_trailers(self, same_origin: bool, next_kind: NextMethod) -> Result<Self, Error> {
+    if same_origin && next_kind == NextMethod::Same {
+      return Ok(self);
+    }
+    match self {
+      SendBody::Known(body) => body
+        .filter_trailers(same_origin, next_kind)
+        .map(SendBody::Known),
+      reader @ SendBody::Reader(_, _) => Ok(reader),
+    }
+  }
+}
+
+/// Copies `source` into `dest`, preserving order and sensitive marks, dropping what
+/// [`keeps_field`] rejects and every sensitive line on an origin change.
+fn copy_filtered_fields(
+  source: &Fields,
+  dest: &mut Fields,
+  same_origin: bool,
+  next_kind: NextMethod,
+) -> Result<(), Error> {
+  for field in source.iter() {
+    if !keeps_field(field.name(), same_origin, next_kind) {
+      continue;
+    }
+    if !same_origin && field.is_sensitive() {
+      continue;
+    }
+    dest
+      .append(field.name(), field.value())
+      .map_err(|err| Error::new(ErrorKind::Internal, RetryClass::Unknown).with_source(err))?;
+    if field.is_sensitive() {
+      dest
+        .mark_sensitive(field.name())
+        .map_err(|err| Error::new(ErrorKind::Internal, RetryClass::Unknown).with_source(err))?;
+    }
+  }
+  Ok(())
+}
+
+/// Builds a filtered copy of `source` applying the redirect field policy.
+fn filter_fields(
+  source: &Fields,
+  same_origin: bool,
+  next_kind: NextMethod,
+) -> Result<Fields, Error> {
+  let mut out = Fields::new();
+  copy_filtered_fields(source, &mut out, same_origin, next_kind)?;
+  Ok(out)
 }
 
 /// Snapshots an async [`Request`] before sending a hop when redirects are enabled.
@@ -139,7 +219,7 @@ pub(crate) fn request_uri(head: &RequestHead) -> String {
 /// Shared by both the async and blocking client loops. Drops the 3xx response (and its body)
 /// before returning [`RedirectDecision::Follow`] or [`RedirectDecision::Fail`] so a drained
 /// connection returns to the pool before the next hop checks one out.
-pub(crate) fn decide<B: Default, RB>(
+pub(crate) fn decide<B: RedirectBody, RB>(
   saved: SavedRequest<B>,
   response: Response<RB>,
   followed: u32,
@@ -214,30 +294,22 @@ pub(crate) fn decide<B: Default, RB>(
   // Drop the 3xx response now so its body drains and parks the connection before the next hop.
   drop(response);
 
-  // 8. Carry forward fields from the request just answered, preserving order and sensitive marks,
-  //    dropping what `keeps_field` rejects and every sensitive line on an origin change.
+  // 8. Carry forward fields (and any replayable body trailers) from the request just answered,
+  //    preserving order and sensitive marks, dropping what `keeps_field` rejects and every
+  //    sensitive line on an origin change.
   let same_origin = saved.origin == next_origin;
-  let next_fields = next_req.head_mut().fields_mut();
-  for field in saved.head.fields().iter() {
-    if !keeps_field(field.name(), same_origin, next_kind) {
-      continue;
-    }
-    if !same_origin && field.is_sensitive() {
-      continue;
-    }
-    if let Err(err) = next_fields.append(field.name(), field.value()) {
-      return RedirectDecision::Fail(
-        Error::new(ErrorKind::Internal, RetryClass::Unknown).with_source(err),
-      );
-    }
-    if field.is_sensitive()
-      && let Err(err) = next_fields.mark_sensitive(field.name())
-    {
-      return RedirectDecision::Fail(
-        Error::new(ErrorKind::Internal, RetryClass::Unknown).with_source(err),
-      );
-    }
+  if let Err(err) = copy_filtered_fields(
+    saved.head.fields(),
+    next_req.head_mut().fields_mut(),
+    same_origin,
+    next_kind,
+  ) {
+    return RedirectDecision::Fail(err);
   }
+  let next_body = match next_body.filter_trailers(same_origin, next_kind) {
+    Ok(body) => body,
+    Err(err) => return RedirectDecision::Fail(err),
+  };
 
   // 9. Carry over request options; a redirected GET is repeatable and expects no 100-continue.
   let uri = request_uri(next_req.head());
@@ -254,5 +326,6 @@ pub(crate) fn decide<B: Default, RB>(
     request,
     origin: next_origin,
     uri,
+    rewrote_to_get: next_kind == NextMethod::Get,
   }))
 }

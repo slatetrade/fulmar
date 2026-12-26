@@ -803,3 +803,77 @@ async fn drain_ends() {
     "streamed answer must be cut without a final 0-length chunk: {streamed_str}"
   );
 }
+
+#[cfg(feature = "websocket")]
+#[tokio::test(start_paused = true)]
+async fn into_websocket_write_timeout_ends_promptly() {
+  use crate::AcceptOptions;
+  use fulmar_proto::{ErrorKind, Phase, Timeouts};
+
+  struct StalledWriteStream {
+    incoming: VecDeque<u8>,
+  }
+
+  impl AsyncRead for StalledWriteStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.incoming.is_empty() {
+        return Poll::Pending;
+      }
+      let n = buf.len().min(self.incoming.len());
+      for slot in buf.iter_mut().take(n) {
+        *slot = self.incoming.pop_front().unwrap();
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for StalledWriteStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Pending
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Pending
+    }
+  }
+
+  let req_bytes = b"GET /ws HTTP/1.1\r\n\
+    Host: localhost\r\n\
+    Upgrade: websocket\r\n\
+    Connection: Upgrade\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+    Sec-WebSocket-Version: 13\r\n\r\n";
+  let stream = NetStream::<TokioTcp>::boxed(
+    StalledWriteStream {
+      incoming: VecDeque::from(req_bytes.to_vec()),
+    },
+    ConnectInfo::new(None),
+  );
+  let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_timeouts(Timeouts::server().with_write(Some(Duration::from_secs(5))));
+  let mut conn = opts.accept_boxed(stream).await.unwrap();
+  let ex = conn.next_request().await.unwrap().unwrap();
+  let (_req, resp) = ex.into_parts();
+
+  let t0 = tokio::time::Instant::now();
+  let err = resp
+    .into_websocket(AcceptOptions::new())
+    .await
+    .expect_err("stalled 101 Switching Protocols write must time out");
+  assert_eq!(err.error().kind(), ErrorKind::Timeout(Phase::Write));
+  assert!(err.into_responder().is_none());
+  assert_eq!(t0.elapsed(), Duration::from_secs(5));
+}

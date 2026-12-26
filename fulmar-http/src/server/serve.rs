@@ -2,7 +2,7 @@
 
 use super::{
   Exchange, ServeOptions, ServerConnection, ServerOptions,
-  signal::{Phase, ServeDropGuard, ServeState},
+  signal::{Phase, ServeDropGuard, ServeState, WaitSignal},
 };
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
@@ -15,7 +15,13 @@ use futures_util::{
   future::{Either, select},
 };
 use std::{
-  future::Future, io, net::SocketAddr, panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration,
+  future::Future,
+  io,
+  net::SocketAddr,
+  panic::AssertUnwindSafe,
+  pin::{Pin, pin},
+  sync::Arc,
+  time::Duration,
 };
 #[cfg(feature = "h2")]
 use std::{
@@ -57,6 +63,10 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 ///
 /// **Dropped before its end:** the listener closes immediately, and every active connection and
 /// handler is cut and dropped as at the end of `drain`.
+///
+/// **Upgraded connections:** if a handler hands an [`Upgraded`](crate::Upgraded) stream or
+/// `WebSocket` to a task of its own and returns, this connection's slot is freed and
+/// `max_connections`, `drain`, and dropping `serve` no longer govern that socket.
 ///
 /// ```rust,no_run
 /// # #[cfg(feature = "tokio")]
@@ -240,10 +250,11 @@ async fn run_connection<N, H, F>(
     return;
   }
 
+  let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
+
   let connection = {
     let accept_fut = pin!(accept_incoming::<N>(incoming, &server_options));
-    let stop_fut = pin!(state.wait_for(Phase::Stopping));
-    match select(accept_fut, stop_fut).await {
+    match select(accept_fut, wait_sig.as_mut()).await {
       Either::Left((Ok(conn), _)) => conn,
       Either::Left((Err(err), _)) => {
         fulmar_trace::debug!(error = %err, "server connection accept failed");
@@ -255,17 +266,18 @@ async fn run_connection<N, H, F>(
 
   #[cfg(feature = "h2")]
   if connection.version() == Version::H2 {
-    run_h2_connection(connection, handler, state).await;
+    run_h2_connection(connection, handler, &state, wait_sig).await;
     return;
   }
 
-  run_h1_connection(connection, handler, state).await;
+  run_h1_connection(connection, handler, &state, wait_sig).await;
 }
 
 async fn run_h1_connection<N, H, F>(
   mut connection: ServerConnection<N>,
   handler: H,
-  state: Arc<ServeState>,
+  state: &ServeState,
+  mut wait_sig: Pin<&mut WaitSignal<'_>>,
 ) where
   N: Net,
   H: Fn(Exchange<N>) -> F,
@@ -281,13 +293,13 @@ async fn run_h1_connection<N, H, F>(
     if phase == Phase::Stopping && !shut_down {
       connection.shutdown();
       shut_down = true;
+      wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
     let next = if !shut_down {
       let outcome = {
         let req_fut = pin!(connection.next_request());
-        let stop_fut = pin!(state.wait_for(Phase::Stopping));
-        match select(req_fut, stop_fut).await {
+        match select(req_fut, wait_sig.as_mut()).await {
           Either::Left((res, _)) => Some(res),
           Either::Right((sig, _)) => {
             if sig == Phase::Over {
@@ -302,13 +314,13 @@ async fn run_h1_connection<N, H, F>(
         None => {
           connection.shutdown();
           shut_down = true;
+          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
           continue;
         }
       }
     } else {
       let req_fut = pin!(connection.next_request());
-      let over_fut = pin!(state.wait_for(Phase::Over));
-      match select(req_fut, over_fut).await {
+      match select(req_fut, wait_sig.as_mut()).await {
         Either::Left((res, _)) => res,
         Either::Right((_, _)) => return,
       }
@@ -330,8 +342,7 @@ async fn run_h1_connection<N, H, F>(
     if !shut_down {
       let interrupted = {
         let drive_fut = pin!(connection.drive_with(work.as_mut()));
-        let stop_fut = pin!(state.wait_for(Phase::Stopping));
-        match select(drive_fut, stop_fut).await {
+        match select(drive_fut, wait_sig.as_mut()).await {
           Either::Left(((), _)) => None,
           Either::Right((sig, _)) => Some(sig),
         }
@@ -342,16 +353,15 @@ async fn run_h1_connection<N, H, F>(
         }
         connection.shutdown();
         shut_down = true;
+        wait_sig.as_mut().get_mut().advance_to(Phase::Over);
         let drive_fut = pin!(connection.drive_with(work));
-        let over_fut = pin!(state.wait_for(Phase::Over));
-        if matches!(select(drive_fut, over_fut).await, Either::Right(_)) {
+        if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
           return;
         }
       }
     } else {
       let drive_fut = pin!(connection.drive_with(work));
-      let over_fut = pin!(state.wait_for(Phase::Over));
-      if matches!(select(drive_fut, over_fut).await, Either::Right(_)) {
+      if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
         return;
       }
     }
@@ -431,7 +441,8 @@ impl Drop for HandlerGuard {
 async fn run_h2_connection<N, H, F>(
   mut connection: ServerConnection<N>,
   handler: H,
-  state: Arc<ServeState>,
+  state: &Arc<ServeState>,
+  mut wait_sig: Pin<&mut WaitSignal<'_>>,
 ) where
   N: Net,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
@@ -448,13 +459,13 @@ async fn run_h2_connection<N, H, F>(
     if phase == Phase::Stopping && !shut_down {
       connection.shutdown();
       shut_down = true;
+      wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
     let next = if !shut_down {
       let outcome = {
         let req_fut = pin!(connection.next_request());
-        let stop_fut = pin!(state.wait_for(Phase::Stopping));
-        match select(req_fut, stop_fut).await {
+        match select(req_fut, wait_sig.as_mut()).await {
           Either::Left((res, _)) => Some(res),
           Either::Right((sig, _)) => {
             if sig == Phase::Over {
@@ -469,13 +480,13 @@ async fn run_h2_connection<N, H, F>(
         None => {
           connection.shutdown();
           shut_down = true;
+          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
           continue;
         }
       }
     } else {
       let req_fut = pin!(connection.next_request());
-      let over_fut = pin!(state.wait_for(Phase::Over));
-      match select(req_fut, over_fut).await {
+      match select(req_fut, wait_sig.as_mut()).await {
         Either::Left((res, _)) => res,
         Either::Right((_, _)) => break,
       }
@@ -493,7 +504,7 @@ async fn run_h2_connection<N, H, F>(
     // Acquire before spawning so `wait_zero` accounts for every handler even if the connection ends
     // before the spawned task gets its first poll.
     let handler_guard = handlers.acquire();
-    let task_state = Arc::clone(&state);
+    let task_state = Arc::clone(state);
     let handler = handler.clone();
     N::Runtime::spawn_detach(async move {
       // `_handler_guard` is declared first so it drops last — only after the handler future and

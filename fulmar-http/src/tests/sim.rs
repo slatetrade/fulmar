@@ -1911,3 +1911,98 @@ async fn what_goes_out_is_what_was_given() {
     assert_eq!(String::from_utf8(trace2.sent()).unwrap(), req_wire);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_retry_keeps_worse_retry_class() {
+  let opts = plain_options();
+  let (c1, s1) = http_sim::link(130, Plan::new());
+  let srv1 = tokio::spawn(
+    Script::new(s1)
+      .answer(ok_response("w"))
+      .answer(Vec::new())
+      .then_close()
+      .run(),
+  );
+
+  // Only one server connection is queued; the retry dial fails with Connect / Unprocessed.
+  let wire = SimWire::new(true);
+  wire.push_h1(c1, h1_opts(&opts));
+  let (client, dials) = make_sim_client(wire, opts);
+
+  let r1 = client
+    .send_request(Request::get("http://h/w").unwrap())
+    .await
+    .unwrap();
+  assert_eq!(r1.into_body().collect(64).await.unwrap(), b"w");
+  assert_eq!(client.stats().idle(), 1);
+
+  let req = Request::post("http://h/order")
+    .unwrap()
+    .with_body("payload")
+    .with_idempotent(true);
+  let send_err = client.send_request(req).await.unwrap_err();
+  assert_eq!(dials.load(Ordering::SeqCst), 2);
+  assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+  assert_eq!(
+    send_err.error().retry_class(),
+    RetryClass::IdleClosed,
+    "failed retry must keep the worse retry class from the first attempt"
+  );
+  assert!(send_err.into_parts().1.is_some());
+
+  let received = srv1.await.unwrap();
+  assert_eq!(received.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_requests_clear_after_refusal() {
+  let opts = plain_options();
+
+  // 1. After a stream-refusal retry sets `after_refusal = true` and attempt 1 also fails, the
+  // request returned to the caller must have `after_refusal() == false`.
+  {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cl = Arc::clone(&seen);
+    let shared = SimShared {
+      version: Version::H2,
+      open: Arc::new(AtomicBool::new(true)),
+      exchange: Arc::new(move |req, _total| {
+        let mut guard = seen_cl.lock().unwrap();
+        guard.push(req.options().after_refusal());
+        drop(guard);
+        Box::pin(async move {
+          Err(SendError::new(
+            Error::new(ErrorKind::Reset, RetryClass::Unprocessed).with_code(7),
+            Some(Box::new(req)),
+          ))
+        })
+      }),
+    };
+    let wire = SimWire::new(false);
+    wire.push(Box::new(move |_origin, _at_most| {
+      let sh = shared.clone();
+      Box::pin(async move { Ok(Established::Shared(sh)) })
+    }));
+    let (client, _dials) = make_sim_client(wire, opts.clone());
+    let send_err = client
+      .send_request(Request::post("https://h/").unwrap().with_body("x"))
+      .await
+      .unwrap_err();
+    assert_eq!(seen.lock().unwrap().as_slice(), &[false, true]);
+    let returned = send_err.into_parts().1.expect("request returned");
+    assert!(!returned.options().after_refusal());
+  }
+
+  // 2. A request that fails during initial checkout also has `after_refusal() == false`.
+  {
+    let wire = SimWire::new(true);
+    wire.push_error(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+    let (client, _dials) = make_sim_client(wire, opts);
+    let mut req = Request::get("http://h/").unwrap();
+    req.options_mut().set_after_refusal(true);
+    let send_err = client.send_request(req).await.unwrap_err();
+    assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+    let returned = send_err.into_parts().1.expect("request returned");
+    assert!(!returned.options().after_refusal());
+  }
+}

@@ -2132,12 +2132,10 @@ async fn the_same_limits_over_both() {
     )
     .with_timeouts(Timeouts::server().with_body(Some(Duration::from_secs(3600))));
 
-  // `h1-proto` enforces a fixed 16 KiB head cap, so use 16 KiB for both HTTP/1.1 and HTTP/2
-  // (still far below the 1 MiB cap on `huge_h2_*`) and send a 17 KiB field that stays below
-  // HTTP/2's advertised `SETTINGS_MAX_HEADER_LIST_SIZE` (`16 KiB + 32 * max_fields`).
+  // Server enforces `max_head_bytes` down to 1 KiB identically on HTTP/1.1 and HTTP/2.
   let server_limits = Limits::server()
     .with_max_body_bytes(Some(64))
-    .with_max_head_bytes(16 * 1024);
+    .with_max_head_bytes(1024);
   let server_timeouts = Timeouts::server().with_body(Some(Duration::from_secs(2)));
 
   for version in [Version::Http11, Version::H2] {
@@ -2251,10 +2249,11 @@ async fn the_same_limits_over_both() {
       .unwrap();
     assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE, "{version:?}");
 
-    // 2. Server max_head_bytes -> 431.
+    // 2. Server max_head_bytes (1 KiB) -> 431 at 0 ms.
+    let t_head = tokio::time::Instant::now();
     let req_big_head = Request::get("http://h/head")
       .unwrap()
-      .with_field("x-big", "h".repeat(17 * 1024))
+      .with_field("x-big", "h".repeat(2 * 1024))
       .unwrap();
     let resp = client.send_request(req_big_head).await.unwrap();
     assert_eq!(
@@ -2262,6 +2261,7 @@ async fn the_same_limits_over_both() {
       StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
       "{version:?}"
     );
+    assert_eq!(t_head.elapsed(), Duration::ZERO, "{version:?}");
 
     // 3. Server body timeout -> 408.
     let (mut tx, body) = Body::channel(1024);

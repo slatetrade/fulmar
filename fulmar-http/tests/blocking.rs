@@ -856,7 +856,7 @@ fn both_ways_at_once() {
   const TOTAL: usize = 8 * 1024 * 1024;
 
   fn byte_at(idx: usize) -> u8 {
-    ((idx.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8
+    (idx % 251) as u8
   }
 
   struct PatternReader {
@@ -1583,6 +1583,56 @@ fn readers() {
 }
 
 #[test]
+fn send_high_water_zero_still_sends_bodies() {
+  use fulmar_http::Limits;
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    for _ in 0..2 {
+      let (_raw, _head, body) = read_one_request(&mut sock, &mut buf).unwrap();
+      let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+      sock.write_all(reply.as_bytes()).unwrap();
+      sock.write_all(&body).unwrap();
+      sock.flush().unwrap();
+    }
+  });
+
+  let client = Client::new(
+    plain_options()
+      .with_limits(Limits::client().with_send_high_water(0))
+      .with_timeouts(Timeouts::client().with_total(Some(Duration::from_secs(5)))),
+  )
+  .unwrap();
+  let url = format!("http://{addr}/echo");
+
+  let known = b"known body with zero high water".to_vec();
+  let resp = client
+    .send_request(Request::post(&url).unwrap().with_body(known.clone()))
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(1024).unwrap(), known);
+
+  let streamed = b"streamed reader body with zero high water".to_vec();
+  let req = Request::post(&url).unwrap().map_body(|_| {
+    SendBody::Reader(
+      Box::new(Cursor::new(streamed.clone())),
+      BodyLength::Exact(streamed.len() as u64),
+    )
+  });
+  let resp = client.send_request(req).unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(1024).unwrap(), streamed);
+
+  drop(client);
+  srv.join().unwrap();
+}
+
+#[test]
 fn reads_and_decodes() {
   let payload: Vec<u8> = (0..80_000usize)
     .map(|i| ((i.wrapping_mul(17).wrapping_add(i >> 4)) & 0xff) as u8)
@@ -2051,6 +2101,277 @@ fn https() {
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
   }
+}
+
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[test]
+fn early_413_over_tls_does_not_wait_for_write_timeout() {
+  use fulmar_tls::{RecordIo, RxEvent, VecRx};
+
+  const UPLOAD_LEN: usize = 8 * 1024 * 1024;
+  const READ_BEFORE_REJECT: usize = 1024 * 1024;
+  const REJECT_BODY_LEN: usize = 64 * 1024;
+
+  struct LargeReader {
+    rem: usize,
+  }
+  impl io::Read for LargeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      let n = buf.len().min(self.rem);
+      buf[..n].fill(b'U');
+      self.rem -= n;
+      Ok(n)
+    }
+  }
+
+  let provider = tls_helpers::enabled_providers().into_iter().next().unwrap();
+  let (tls_client, server_cfg) = tls_helpers::build_tls_pair(provider);
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let (done_tx, done_rx) = mpsc::channel::<()>();
+
+  let srv = thread::spawn(move || {
+    let (mut socket, _) = listener.accept().unwrap();
+    let _ = socket.set_nodelay(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut io = RecordIo::server(&server_cfg).unwrap();
+    let mut rx = VecRx::new();
+    let mut out = Vec::new();
+    let mut plain = Vec::new();
+    let mut head_end: Option<usize> = None;
+
+    loop {
+      let event = io.process(&mut rx, &mut out).unwrap();
+      if !out.is_empty() {
+        socket.write_all(&out).unwrap();
+        socket.flush().unwrap();
+        out.clear();
+      }
+      if let RxEvent::Plaintext = event {
+        let data = io.plaintext_mut(&mut rx);
+        plain.extend_from_slice(data);
+        let len = data.len();
+        io.consume(&mut rx, len).unwrap();
+        if head_end.is_none() {
+          head_end = plain
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4);
+        }
+        if let Some(he) = head_end
+          && plain.len() >= he + READ_BEFORE_REJECT
+        {
+          break;
+        }
+      }
+      if let RxEvent::NeedInput(_) = event {
+        let n = rx.fill_from(&mut socket).unwrap();
+        assert!(n > 0);
+      }
+    }
+
+    // Stop reading the remaining 7 MiB and answer 413 with head and body in separate TLS records,
+    // then hold the socket open without closing.
+    let head = format!(
+      "HTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: {REJECT_BODY_LEN}\r\n\r\n"
+    );
+    let _ = io.seal(&[head.as_bytes()], &mut out).unwrap();
+    socket.write_all(&out).unwrap();
+    socket.flush().unwrap();
+    out.clear();
+
+    let reject_body = vec![b'E'; REJECT_BODY_LEN];
+    for chunk in reject_body.chunks(16 * 1024) {
+      let _ = io.seal(&[chunk], &mut out).unwrap();
+    }
+    socket.write_all(&out).unwrap();
+    socket.flush().unwrap();
+    out.clear();
+
+    let _ = done_rx.recv_timeout(Duration::from_secs(10));
+  });
+
+  let client = Client::new(
+    plain_options()
+      .with_dial(DialOptions::new().with_tls(tls_client))
+      .with_timeouts(
+        Timeouts::client()
+          .with_body(Some(Duration::from_secs(10)))
+          .with_write(Some(Duration::from_secs(10)))
+          .with_total(Some(Duration::from_secs(15))),
+      ),
+  )
+  .unwrap();
+
+  let req = Request::post(&format!("https://127.0.0.1:{}/upload", addr.port()))
+    .unwrap()
+    .map_body(|_| {
+      SendBody::Reader(
+        Box::new(LargeReader { rem: UPLOAD_LEN }),
+        BodyLength::Exact(UPLOAD_LEN as u64),
+      )
+    });
+
+  let t0 = Instant::now();
+  let resp = client.send_request(req).unwrap();
+  assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  let body = resp.into_body().collect(REJECT_BODY_LEN + 1024).unwrap();
+  let elapsed = t0.elapsed();
+
+  assert_eq!(body.len(), REJECT_BODY_LEN);
+  assert!(body.iter().all(|&b| b == b'E'));
+  assert!(
+    elapsed < Duration::from_secs(2),
+    "early 413 over TLS waited too long: {elapsed:?}"
+  );
+
+  let _ = done_tx.send(());
+  srv.join().unwrap();
+}
+
+#[test]
+fn slow_reader_sends_head_first_and_streams_per_piece() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let (head_seen_tx, head_seen_rx) = mpsc::channel::<()>();
+  let (first_piece_seen_tx, first_piece_seen_rx) = mpsc::channel::<()>();
+
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    // The request head must arrive before the reader yields its first piece.
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    head_seen_tx.send(()).unwrap();
+
+    // The first piece must arrive before the reader yields its second piece.
+    while buf.len() < head_end + 5 {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[head_end..head_end + 5], b"first");
+    first_piece_seen_tx.send(()).unwrap();
+
+    while buf.len() < head_end + 11 {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[head_end..head_end + 11], b"firstsecond");
+
+    sock
+      .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      .unwrap();
+    sock.flush().unwrap();
+  });
+
+  struct GatedReader {
+    step: usize,
+    head_seen: mpsc::Receiver<()>,
+    first_piece_seen: mpsc::Receiver<()>,
+  }
+
+  impl io::Read for GatedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      let step = self.step;
+      self.step += 1;
+      match step {
+        0 => {
+          self
+            .head_seen
+            .recv_timeout(Duration::from_secs(2))
+            .expect("request head must be flushed before first Reader::read");
+          buf[..5].copy_from_slice(b"first");
+          Ok(5)
+        }
+        1 => {
+          self
+            .first_piece_seen
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first Reader piece must be flushed before second Reader::read");
+          buf[..6].copy_from_slice(b"second");
+          Ok(6)
+        }
+        _ => Ok(0),
+      }
+    }
+  }
+
+  let client = Client::new(
+    plain_options().with_timeouts(Timeouts::client().with_total(Some(Duration::from_secs(5)))),
+  )
+  .unwrap();
+
+  let reader = GatedReader {
+    step: 0,
+    head_seen: head_seen_rx,
+    first_piece_seen: first_piece_seen_rx,
+  };
+  let req = Request::post(&format!("http://{addr}/stream"))
+    .unwrap()
+    .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Exact(11)));
+  let resp = client.send_request(req).unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).unwrap(), b"ok");
+
+  drop(client);
+  srv.join().unwrap();
+}
+
+#[test]
+fn buffered_body_stops_at_total_deadline() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let _ = read_one_request(&mut sock, &mut buf).unwrap();
+    let mut reply = b"HTTP/1.1 200 OK\r\ncontent-length: 4096\r\n\r\n".to_vec();
+    reply.resize(reply.len() + 4096, b'B');
+    sock.write_all(&reply).unwrap();
+    sock.flush().unwrap();
+  });
+
+  let client = Client::new(
+    plain_options().with_timeouts(Timeouts::client().with_total(Some(Duration::from_millis(120)))),
+  )
+  .unwrap();
+
+  let mut resp = client
+    .send_request(Request::get(&format!("http://{addr}/buffered")).unwrap())
+    .unwrap();
+  let mut first = [0u8; 16];
+  assert_eq!(resp.body_mut().read(&mut first).unwrap(), 16);
+
+  // Sleep past `total` while the remaining bytes are already buffered in the receive window.
+  thread::sleep(Duration::from_millis(180));
+  let mut next = [0u8; 16];
+  let io_err = resp.body_mut().read(&mut next).unwrap_err();
+  let inner = io_err
+    .get_ref()
+    .and_then(|e| e.downcast_ref::<Error>())
+    .expect("BodyReader io::Error wraps fulmar Error");
+  assert_eq!(inner.kind(), ErrorKind::Timeout(fulmar_http::Phase::Total));
+
+  drop(resp);
+  drop(client);
+  srv.join().unwrap();
 }
 
 #[test]

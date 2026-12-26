@@ -1557,3 +1557,277 @@ async fn redirected_to_says_where() {
     );
   }
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn failure_after_redirect_worsens_class_when_rewritten_to_get() {
+  use http_sim::Plan;
+  use sim_redirect::*;
+
+  // POST -> 303 (NextMethod::Get) -> unreachable target must report RetryClass::Unknown, never
+  // Unprocessed, because the first server may already have acted on the POST.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a",
+      1301,
+      Plan::new(),
+      vec![redirect_response(303, b"http://b/done", b"")],
+    );
+    let client = make_client(wire, opts);
+
+    let send_err = client
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    assert!(returned.is_none());
+    drop(client);
+    assert_eq!(srv_a.await.unwrap().len(), 1);
+  }
+
+  // POST -> 307 (NextMethod::Same) -> unreachable target keeps RetryClass::Unprocessed because
+  // the server declared it did not act on the request.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a",
+      1302,
+      Plan::new(),
+      vec![redirect_response(307, b"http://b/order", b"")],
+    );
+    let client = make_client(wire, opts);
+
+    let send_err = client
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert!(returned.is_none());
+    drop(client);
+    assert_eq!(srv_a.await.unwrap().len(), 1);
+  }
+
+  // Inside `send_with_redirects`, an IdleClosed failure on attempt 0 followed by a Connect
+  // (Unprocessed) failure on attempt 1 must preserve RetryClass::IdleClosed.
+  {
+    use http_sim::Side;
+
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let warm = b"GET /warm HTTP/1.1\r\nhost: a\r\n\r\n";
+    let post = b"POST /item HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nbuy";
+    let _stale = wire.add_script(
+      "http://a",
+      1303,
+      Plan::new().with_close(Side::Left, (warm.len() + post.len()) as u64),
+      vec![ok_response("w")],
+    );
+    let client = make_client(wire, opts);
+
+    let r1 = client
+      .send_request(Request::get("http://a/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r1.into_body().collect(64).await.unwrap(), b"w");
+
+    let send_err = client
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    assert!(returned.is_some());
+  }
+
+  // Hop 0 retries after IdleClosed and receives a 307 to an unreachable origin B: the final
+  // Connect error must preserve RetryClass::IdleClosed from hop 0's retried attempt.
+  {
+    use http_sim::Side;
+
+    let opts = plain_options().with_redirects(2);
+    let wire = OriginWire::new(&opts);
+    let warm = b"GET /warm HTTP/1.1\r\nhost: a\r\n\r\n";
+    let post = b"POST /item HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nbuy";
+    let _stale = wire.add_script(
+      "http://a",
+      1304,
+      Plan::new().with_close(Side::Left, (warm.len() + post.len()) as u64),
+      vec![ok_response("w")],
+    );
+    let srv_a2 = wire.add_script(
+      "http://a",
+      1305,
+      Plan::new(),
+      vec![redirect_response(307, b"http://b/next", b"")],
+    );
+    let client = make_client(wire, opts);
+
+    let r1 = client
+      .send_request(Request::get("http://a/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r1.into_body().collect(64).await.unwrap(), b"w");
+
+    let send_err = client
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    assert!(returned.is_none());
+    drop(client);
+    assert_eq!(srv_a2.await.unwrap().len(), 1);
+  }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn cross_origin_redirect_strips_sensitive_trailers() {
+  use crate::{Body, Bytes, Fields};
+  use http_sim::Plan;
+  use sim_redirect::*;
+
+  // 1. 307 cross-origin POST carrying sensitive trailers (`authorization`, `cookie`,
+  //    `proxy-authorization`, and a marked `x-sig`) alongside a non-sensitive trailer (`x-pub`),
+  //    followed by a return to origin A: A#1 keeps all trailers, B and A#2 keep only `x-pub`.
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a:8080",
+      1310,
+      Plan::new(),
+      vec![
+        redirect_response(307, b"http://b:8080/hop2", b""),
+        ok_response("back-a"),
+      ],
+    );
+    let srv_b = wire.add_script(
+      "http://b:8080",
+      1311,
+      Plan::new(),
+      vec![redirect_response(307, b"http://a:8080/hop3", b"")],
+    );
+
+    let mut trailers = Fields::new();
+    trailers
+      .append("authorization", "Bearer tr-auth-111")
+      .unwrap();
+    trailers.append("cookie", "sid=tr-cookie-222").unwrap();
+    trailers
+      .append("proxy-authorization", "Basic dHItcHJveHktMzMz")
+      .unwrap();
+    trailers.append("x-sig", "tr-sig-444").unwrap();
+    trailers.mark_sensitive("x-sig").unwrap();
+    trailers.append("x-pub", "tr-pub-555").unwrap();
+
+    let body = Body::full_with_trailers(Bytes::from(b"payload".to_vec()), trailers);
+    let req = Request::post("http://a:8080/hop1").unwrap().with_body(body);
+
+    let client = make_client(wire, opts);
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://a:8080/hop3"));
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"back-a");
+    drop(client);
+
+    let reqs_a = srv_a.await.unwrap();
+    let reqs_b = srv_b.await.unwrap();
+    assert_eq!(reqs_a.len(), 2);
+    assert_eq!(reqs_b.len(), 1);
+
+    let a1 = String::from_utf8_lossy(&reqs_a[0]).to_ascii_lowercase();
+    for present in [
+      "authorization: bearer tr-auth-111\r\n",
+      "cookie: sid=tr-cookie-222\r\n",
+      "proxy-authorization: basic dhitchjvehktmzmz\r\n",
+      "x-sig: tr-sig-444\r\n",
+      "x-pub: tr-pub-555\r\n",
+    ] {
+      assert!(
+        a1.contains(present),
+        "A#1 missing trailer `{present}`:\n{a1}"
+      );
+    }
+
+    for (label, raw) in [("B", &reqs_b[0]), ("A#2", &reqs_a[1])] {
+      let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+      for forbidden in [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-sig",
+        "tr-auth-111",
+        "tr-cookie-222",
+        "tr-sig-444",
+      ] {
+        assert!(
+          !text.contains(forbidden),
+          "{label} leaked sensitive trailer `{forbidden}`:\n{text}"
+        );
+      }
+      assert!(
+        text.contains("x-pub: tr-pub-555\r\n"),
+        "{label} dropped non-sensitive trailer:\n{text}"
+      );
+      assert!(text.contains("payload"), "{label} lost body payload");
+    }
+  }
+
+  // 2. When every trailer is sensitive and stripped on cross-origin 307, the next request carries
+  //    no trailers (uses Content-Length instead of chunked with empty trailers).
+  {
+    let opts = plain_options().with_redirects(5);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a:8080",
+      1312,
+      Plan::new(),
+      vec![redirect_response(307, b"http://b:8080/clean", b"")],
+    );
+    let srv_b = wire.add_script("http://b:8080", 1313, Plan::new(), vec![ok_response("ok")]);
+
+    let mut trailers = Fields::new();
+    trailers.append("x-only-secret", "secret-only-999").unwrap();
+    trailers.mark_sensitive("x-only-secret").unwrap();
+
+    let body = Body::full_with_trailers(Bytes::from(b"data".to_vec()), trailers);
+    let req = Request::post("http://a:8080/start")
+      .unwrap()
+      .with_body(body);
+
+    let client = make_client(wire, opts);
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+    drop(client);
+
+    assert_eq!(srv_a.await.unwrap().len(), 1);
+    let reqs_b = srv_b.await.unwrap();
+    assert_eq!(reqs_b.len(), 1);
+    let b_wire = String::from_utf8(reqs_b[0].clone()).unwrap();
+    assert_eq!(
+      b_wire,
+      "POST /clean HTTP/1.1\r\nhost: b:8080\r\ncontent-length: 4\r\n\r\ndata"
+    );
+  }
+}

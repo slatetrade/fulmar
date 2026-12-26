@@ -1309,4 +1309,64 @@ mod tls_tests {
 
     srv.await.unwrap();
   }
+
+  #[tokio::test]
+  async fn tls_reset_mid_response_ends_next_request_promptly() {
+    let (tls_client, tls_server) = shared::build_tls_pair(default_test_provider());
+    let options = ServerOptions::new(AcceptorOptions::new().with_tls(tls_server)).unwrap();
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let exchange = conn.next_request().await.unwrap().unwrap();
+      let (_req, responder) = exchange.into_parts();
+      let res = responder
+        .respond(Response::new(StatusCode::OK).with_body(vec![b'x'; 8 * 1024 * 1024]))
+        .await;
+      assert!(
+        res.is_err(),
+        "8 MB response over reset TLS socket must fail"
+      );
+      let next = tokio::time::timeout(Duration::from_secs(1), conn.next_request())
+        .await
+        .expect("next_request must not hang after TLS write failure");
+      assert!(next.is_err(), "next_request must report the write failure");
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+      .await
+      .unwrap();
+    let mut tls = tls_client
+      .connect(
+        NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
+        "localhost",
+        &[Version::Http11],
+      )
+      .await
+      .unwrap();
+    tls
+      .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      .await
+      .unwrap();
+    tls.flush().await.unwrap();
+
+    let mut head_buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+      let n = tls.read(&mut chunk).await.unwrap();
+      assert!(n > 0, "expected response head before EOF");
+      head_buf.extend_from_slice(&chunk[..n]);
+    }
+    assert!(String::from_utf8_lossy(&head_buf).starts_with("HTTP/1.1 200 OK\r\n"));
+    tls.abort();
+    drop(tls);
+
+    srv.await.unwrap();
+  }
 }
