@@ -25,8 +25,6 @@ mod tests;
 pub use h2_proto::{Client, Role, Server};
 pub use key::StreamKey;
 pub use out::{Outbound, WriteOverrun};
-#[cfg(feature = "net")]
-pub(crate) use time::WIRE_PROGRESS_THRESHOLD;
 pub use types::{
   BodyRule, Fault, Inbound, InboundData, InboundRequest, InboundResponse, InboundTrailers,
   InvalidHead, OpenRefused, RequestSettings, SendRefused, Stage, Stats, StreamFailure,
@@ -182,6 +180,9 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) next_ping_seq: u64,
   pub(crate) next_queue_seq: u64,
   pub(crate) exposed: u64,
+  /// So many octets were taken and are flushed.
+  pub(crate) flushed: u64,
+  pub(crate) unflushed: bool,
   pub(crate) wire: u64,
   pub(crate) conn_write_wire_base: u64,
   pub(crate) data_end: u64,
@@ -193,6 +194,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) date: Option<[u8; 29]>,
   pub(crate) server_scheme: Scheme,
   pub(crate) stage: Stage,
+  /// Whether [`Stage::Closed`] came at once, and what was still to go out was dropped.
+  pub(crate) is_silent: bool,
   pub(crate) settings_acked: bool,
   pub(crate) local_shutdown: bool,
   pub(crate) carried: bool,
@@ -222,6 +225,7 @@ impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
     f.debug_struct("Engine")
       .field("is_client", &Ro::IS_CLIENT)
       .field("stage", &self.stage)
+      .field("is_silent", &self.is_silent)
       .field("streams", &self.streams.len())
       .field("queued", &self.queue.len())
       .field("outbound", &self.out)
@@ -300,6 +304,17 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.written_impl(now, exposed, wire);
   }
 
+  /// Says whether the transport still holds octets that it took, because no flush is done yet.
+  ///
+  /// Such octets count like those that wait in [`outbound`](Self::outbound): the connection's
+  /// `write` clock runs for them, and [`Stage::Closing`] does not become [`Stage::Closed`] before
+  /// they are flushed. Say it in front of [`written`](Self::written). A transport that passes on
+  /// at once what it takes needs no such call.
+  #[inline]
+  pub fn set_unflushed(&mut self, yes: bool) {
+    self.unflushed = yes;
+  }
+
   /// Configures the plaintext size carried by one TLS record so `DATA` frames align with record
   /// boundaries.
   #[inline]
@@ -375,6 +390,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// Discards any unread and future inbound body octets for `stream` back to the connection window
   /// without replenishing the stream window.
+  ///
+  /// On a client it does nothing before the final response head: call it behind
+  /// [`Inbound::Response`].
   pub fn stop_reading(&mut self, now: Instant, stream: StreamKey) {
     self.stop_reading_impl(now, stream);
   }

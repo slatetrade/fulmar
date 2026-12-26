@@ -5115,7 +5115,7 @@ async fn request_during_orderly_shutdown_fails_immediately_with_request() {
     Options::client().with_timeouts(Timeouts::client().with_linger(Some(Duration::from_secs(10))));
   let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
   let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
-  // Hold `s_end` open without ever closing it so the client lingers in `ServerEnd::Discard`.
+  // Hold `s_end` open without ever closing it so the client lingers behind its own end.
   let mut server = H2Server::new(s_end);
   let mut cx = Context::from_waker(Waker::noop());
 
@@ -5555,7 +5555,7 @@ async fn shutdown_goaway_write_error_reported_after_early_response() {
 
     // Queue the early complete 413 response from the server before failing the client's
     // GOAWAY write; `hold_read` ensures the GOAWAY write fails first in round 0, and then
-    // round 1 reads the 413 (`has_unfinished` becomes `false`) before hitting Pending/EOF/Err.
+    // round 1 reads the 413 before hitting Pending/EOF/Err.
     server
       .send_response(StreamId::new(1).unwrap(), 413, &[], Vec::new(), None)
       .unwrap();
@@ -5919,14 +5919,13 @@ async fn driver_drop_after_shutdown_preserves_shutdown_for_queue_and_inbox() {
   drop(server);
 }
 
-/// Boxed stream wrapper that returns `ConnectionReset` from `poll_read` once armed,
-/// or stalls/fails `poll_write` once armed (optionally after `allow_writes` writes).
+/// Boxed stream wrapper that returns `ConnectionReset` from `poll_read` or `BrokenPipe` from
+/// `poll_write` once armed. `hold_read` holds back what the peer has sent until a write has failed.
 struct FaultGateEnd {
   inner: End,
   arm_read_err: Arc<AtomicBool>,
-  arm_write_pending: Arc<AtomicBool>,
   arm_write_err: Arc<AtomicBool>,
-  allow_writes_after_arm: Arc<AtomicUsize>,
+  hold_read: Arc<AtomicBool>,
 }
 
 impl FaultGateEnd {
@@ -5934,9 +5933,8 @@ impl FaultGateEnd {
     Self {
       inner,
       arm_read_err: Arc::new(AtomicBool::new(false)),
-      arm_write_pending: Arc::new(AtomicBool::new(false)),
       arm_write_err: Arc::new(AtomicBool::new(false)),
-      allow_writes_after_arm: Arc::new(AtomicUsize::new(0)),
+      hold_read: Arc::new(AtomicBool::new(false)),
     }
   }
 }
@@ -5950,6 +5948,9 @@ impl AsyncRead for FaultGateEnd {
     if self.arm_read_err.load(Ordering::SeqCst) {
       return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
     }
+    if self.hold_read.load(Ordering::SeqCst) {
+      return Poll::Pending;
+    }
     Pin::new(&mut self.inner).poll_read(cx, buf)
   }
 }
@@ -5960,15 +5961,9 @@ impl AsyncWrite for FaultGateEnd {
     cx: &mut Context<'_>,
     buf: &[u8],
   ) -> Poll<io::Result<usize>> {
-    if self.arm_write_pending.load(Ordering::SeqCst) {
-      return Poll::Pending;
-    }
     if self.arm_write_err.load(Ordering::SeqCst) {
-      let rem = self.allow_writes_after_arm.load(Ordering::SeqCst);
-      if rem == 0 {
-        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-      }
-      self.allow_writes_after_arm.store(rem - 1, Ordering::SeqCst);
+      self.hold_read.store(false, Ordering::SeqCst);
+      return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
     }
     Pin::new(&mut self.inner).poll_write(cx, buf)
   }
@@ -5980,6 +5975,53 @@ impl AsyncWrite for FaultGateEnd {
   fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     Pin::new(&mut self.inner).poll_close(cx)
   }
+}
+
+/// A write that fails says nothing about an answer that lies in the socket already.
+#[tokio::test(start_paused = true)]
+async fn answer_read_whole_behind_a_failed_write_leaves_client_driver_ok() {
+  let (c_end, s_end) = link(262, Plan::new());
+  let fault_end = FaultGateEnd::new(c_end);
+  let arm_write_err = Arc::clone(&fault_end.arm_write_err);
+  let hold_read = Arc::clone(&fault_end.hold_read);
+  let stream = NetStream::<TokioTcp>::boxed(fault_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let mut req = std::pin::pin!(conn.send_request(Request::get("http://sim.test/whole").unwrap()));
+  assert!(req.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // The stream is still open for the client when the write of its `GOAWAY` fails.
+  hold_read.store(true, Ordering::SeqCst);
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::StreamEnded(sid) = ev {
+      peer
+        .send_response(sid, 200, &[], b"whole".to_vec(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  arm_write_err.store(true, Ordering::SeqCst);
+  conn.shutdown();
+
+  let res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+  assert!(
+    res.is_ok(),
+    "a connection that has lost nothing must end Ok: {res:?}"
+  );
+  let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+    panic!("the answer must arrive");
+  };
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"whole");
+  drop(server);
 }
 
 #[tokio::test(start_paused = true)]
@@ -6349,7 +6391,7 @@ async fn buffered_flush_failure_on_final_stream_bytes_fails_client_driver() {
     let _ = Pin::new(&mut driver).poll(&mut cx);
 
     // Send final upload bytes + shutdown together so `poll_write` takes them and advances
-    // `Closing -> Closed`, then fail `poll_flush` (immediately or after parking in `Flush`).
+    // to `Closing`, then fail `poll_flush` (immediately or after parking).
     tx.send(Bytes::from(b"final-tail".to_vec())).await.unwrap();
     tx.finish(None);
     conn.shutdown();
@@ -6488,7 +6530,7 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
     drop(server);
   }
 
-  // Part B: remaining write-timeout budget is preserved when entering `ServerEnd::Flush`.
+  // Part B: the write timeout goes on from where it was when the connection begins to close.
   {
     let (c_end, s_end) = link(272, Plan::new());
     let hold_flush = Arc::new(AtomicBool::new(false));
@@ -6549,9 +6591,8 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
     tx.finish(None);
     assert!(driver.as_mut().poll(&mut cx).is_pending());
 
-    // After 1.2s, peer sends GOAWAY(NO_ERROR) so the engine transitions to `Closed` and enters
-    // `ServerEnd::Flush` with 800ms remaining on the 2s write deadline (not a fresh 2s or 10s
-    // linger).
+    // After 1.2s, peer sends GOAWAY(NO_ERROR) so the engine transitions to `Closing` with 800ms
+    // remaining on the 2s write deadline (not a fresh 2s or 10s linger).
     tokio::time::advance(Duration::from_millis(1_200)).await;
     server.send_goaway(H2Error::NoError, &[]).unwrap();
     step_h2_server(&mut server, |_, _| ScriptControl::Continue);
@@ -6559,17 +6600,17 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
 
     let err = driver
       .await
-      .expect_err("ServerEnd::Flush must expire on preserved write-timeout budget");
+      .expect_err("the last flush must expire on preserved write-timeout budget");
     assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
     let elapsed = tokio::time::Instant::now().duration_since(t0);
     assert!(
       elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2_500),
-      "expected preserved 2s write deadline across ServerEnd::Flush, elapsed = {elapsed:?}"
+      "expected preserved 2s write deadline across the last flush, elapsed = {elapsed:?}"
     );
     drop(server);
   }
 
-  // Part C: delayed wakeup after `ServerEnd::Flush` deadline expiry must still fail with
+  // Part C: delayed wakeup after the last flush's deadline expiry must still fail with
   // `Timeout(Phase::Write)` even if `poll_flush` would now succeed or make >= 1024 B progress.
   for late_success in [true, false] {
     let (c_end, s_end) = link(if late_success { 273 } else { 274 }, Plan::new());
@@ -6631,13 +6672,13 @@ async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
     assert!(driver.as_mut().poll(&mut cx).is_pending());
 
     // Advance past the 2s write deadline before polling again; even if the transport unblocks on
-    // this late poll, `ServerEnd::Flush` must report `Timeout(Phase::Write)` before polling flush.
+    // this late poll, the driver must report `Timeout(Phase::Write)` before polling flush.
     tokio::time::advance(Duration::from_millis(2_500)).await;
     if late_success {
       hold_flush.store(false, Ordering::SeqCst);
     }
     let Poll::Ready(Err(err)) = driver.as_mut().poll(&mut cx) else {
-      panic!("delayed ServerEnd::Flush wakeup past deadline must fail with Timeout(Write)");
+      panic!("delayed wakeup past the last flush's deadline must fail with Timeout(Write)");
     };
     assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
     drop(server);

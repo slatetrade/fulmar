@@ -43,6 +43,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   /// decided, in the same call.
   pub(crate) fn silence(&mut self) {
     self.stage = Stage::Closed;
+    self.is_silent = true;
     self.out.drop_batch();
   }
 
@@ -877,16 +878,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         on,
       );
     }
-  }
-
-  /// Fails every currently queued request with `ShutDown` / `Unprocessed` via `on`, recording
-  /// `ShutDown` as `refuse_reason` if no earlier refusal reason is already set.
-  #[cfg(feature = "net")]
-  pub(crate) fn fail_queued_shutdown<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) {
-    self
-      .refuse_reason
-      .get_or_insert_with(|| Fault::new(ErrorKind::ShutDown, RetryClass::Unprocessed, None));
-    self.fail_queued_with_on(ErrorKind::ShutDown, None, &mut on);
   }
 
   /// Fails one stream immediately and delivers `Inbound::Failed` to `on` if not released.

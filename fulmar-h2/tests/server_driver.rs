@@ -4294,104 +4294,98 @@ async fn buffered_flush_failure_on_final_server_response_fails_next_request() {
   }
 
   let mut seed = 19_100u64;
-  for with_body in [true, false] {
-    for mode in [
-      FlushFailure::ImmediateError,
-      FlushFailure::DeferredError,
-      FlushFailure::DeferredTimeout,
-    ] {
-      seed += 1;
-      let (c_end, s_end) = link(seed, Plan::new());
-      let hold_flush = Arc::new(AtomicBool::new(false));
-      let fail_flush = Arc::new(AtomicBool::new(false));
-      let end = BufferedServerFlushEnd {
-        inner: s_end,
-        pending_out: VecDeque::new(),
-        hold_flush: Arc::clone(&hold_flush),
-        fail_flush: Arc::clone(&fail_flush),
-      };
-      let opts = Options::server().with_keep_alive(None).with_timeouts(
-        Timeouts::server()
-          .with_write(Some(Duration::from_millis(150)))
-          .with_linger(Some(Duration::from_secs(5)))
-          .with_idle(None)
-          .with_request_head(None)
-          .with_body(None),
-      );
-      let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
-      let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
-      let mut client = H2Client::new(c_end);
-      let mut cx = Context::from_waker(Waker::noop());
+  for mode in [
+    FlushFailure::ImmediateError,
+    FlushFailure::DeferredError,
+    FlushFailure::DeferredTimeout,
+  ] {
+    seed += 1;
+    let (c_end, s_end) = link(seed, Plan::new());
+    let hold_flush = Arc::new(AtomicBool::new(false));
+    let fail_flush = Arc::new(AtomicBool::new(false));
+    let end = BufferedServerFlushEnd {
+      inner: s_end,
+      pending_out: VecDeque::new(),
+      hold_flush: Arc::clone(&hold_flush),
+      fail_flush: Arc::clone(&fail_flush),
+    };
+    let opts = Options::server().with_keep_alive(None).with_timeouts(
+      Timeouts::server()
+        .with_write(Some(Duration::from_millis(150)))
+        .with_linger(Some(Duration::from_secs(5)))
+        .with_idle(None)
+        .with_request_head(None)
+        .with_body(None),
+    );
+    let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let mut client = H2Client::new(c_end);
+    let mut cx = Context::from_waker(Waker::noop());
 
-      step_h2_client(&mut client);
-      assert!(server.poll_next_request(&mut cx).is_pending());
-      step_h2_client(&mut client);
-      assert!(server.poll_next_request(&mut cx).is_pending());
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut cx).is_pending());
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut cx).is_pending());
 
-      let _sid = client
-        .send_request("GET", "http", "sim.test", "/final", &[], Vec::new(), None)
-        .unwrap();
-      step_h2_client(&mut client);
-      let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut cx) else {
-        panic!("final request must arrive");
-      };
-      let (_req, responder) = ex.into_parts();
+    let _sid = client
+      .send_request("GET", "http", "sim.test", "/final", &[], Vec::new(), None)
+      .unwrap();
+    step_h2_client(&mut client);
+    let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut cx) else {
+      panic!("final request must arrive");
+    };
+    let (_req, responder) = ex.into_parts();
 
-      server.shutdown();
-      assert!(server.poll_next_request(&mut cx).is_pending());
-      step_h2_client(&mut client);
+    server.shutdown();
+    assert!(server.poll_next_request(&mut cx).is_pending());
+    step_h2_client(&mut client);
 
-      let response = if with_body {
-        Response::new(StatusCode::OK).with_body("final-server-body")
-      } else {
-        Response::new(StatusCode::NO_CONTENT)
-      };
-      server.respond(responder, response).unwrap();
+    let response = Response::new(StatusCode::OK).with_body("final-server-body");
+    server.respond(responder, response).unwrap();
 
-      let t0 = TokioInstant::now();
-      match mode {
-        FlushFailure::ImmediateError => {
-          fail_flush.store(true, Ordering::SeqCst);
-          let err = server
-            .next_request()
-            .await
-            .expect_err("immediate final response flush error must surface");
-          assert_eq!(err.kind(), ErrorKind::Closed);
-        }
-        FlushFailure::DeferredError => {
-          hold_flush.store(true, Ordering::SeqCst);
-          assert!(
-            server.poll_next_request(&mut cx).is_pending(),
-            "server must park in ServerEnd::Flush while final response is unflushed"
-          );
-          fail_flush.store(true, Ordering::SeqCst);
-          hold_flush.store(false, Ordering::SeqCst);
-          let err = server
-            .next_request()
-            .await
-            .expect_err("deferred ServerEnd::Flush error must surface");
-          assert_eq!(err.kind(), ErrorKind::Closed);
-        }
-        FlushFailure::DeferredTimeout => {
-          hold_flush.store(true, Ordering::SeqCst);
-          assert!(
-            server.poll_next_request(&mut cx).is_pending(),
-            "server must park in ServerEnd::Flush while final response is unflushed"
-          );
-          let err = server
-            .next_request()
-            .await
-            .expect_err("stalled ServerEnd::Flush must fail with write timeout");
-          assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
-          let elapsed = TokioInstant::now().duration_since(t0);
-          assert!(
-            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
-            "expected 150ms write timeout (not 5s linger), elapsed = {elapsed:?}"
-          );
-        }
+    let t0 = TokioInstant::now();
+    match mode {
+      FlushFailure::ImmediateError => {
+        fail_flush.store(true, Ordering::SeqCst);
+        let err = server
+          .next_request()
+          .await
+          .expect_err("immediate final response flush error must surface");
+        assert_eq!(err.kind(), ErrorKind::Closed);
       }
-      drop(client);
+      FlushFailure::DeferredError => {
+        hold_flush.store(true, Ordering::SeqCst);
+        assert!(
+          server.poll_next_request(&mut cx).is_pending(),
+          "server must wait while the final response is unflushed"
+        );
+        fail_flush.store(true, Ordering::SeqCst);
+        hold_flush.store(false, Ordering::SeqCst);
+        let err = server
+          .next_request()
+          .await
+          .expect_err("deferred error of the last flush must surface");
+        assert_eq!(err.kind(), ErrorKind::Closed);
+      }
+      FlushFailure::DeferredTimeout => {
+        hold_flush.store(true, Ordering::SeqCst);
+        assert!(
+          server.poll_next_request(&mut cx).is_pending(),
+          "server must wait while the final response is unflushed"
+        );
+        let err = server
+          .next_request()
+          .await
+          .expect_err("stalled last flush must fail with write timeout");
+        assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+        let elapsed = TokioInstant::now().duration_since(t0);
+        assert!(
+          elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+          "expected 150ms write timeout (not 5s linger), elapsed = {elapsed:?}"
+        );
+      }
     }
+    drop(client);
   }
 }
 

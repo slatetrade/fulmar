@@ -3354,7 +3354,7 @@ async fn server_unlimited_linger_resolves_watch_and_late_collect() {
   let mut client = H2Client::new(c_end);
   let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
   // Unlimited linger (`None`) while peer keeps its sending half open after server enters
-  // `ServerEnd::Discard`.
+  // its orderly end.
   let opts = Options::server().with_timeouts(Timeouts::server().with_linger(None));
   let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
   let mut cx = Context::from_waker(Waker::noop());
@@ -3388,7 +3388,7 @@ async fn server_unlimited_linger_resolves_watch_and_late_collect() {
   let _ = client.reset_stream(sid2, H2Error::Cancel);
   step_client(&mut client, &mut cx);
 
-  // Enqueue `peer_closed()` on responder 1 BEFORE the server enters `ServerEnd::Shutdown`, then
+  // Enqueue `peer_closed()` on responder 1 BEFORE the server's orderly end begins, then
   // advance graceful shutdown (GOAWAY + PING / PING ACK) into unlimited `linger`.
   let mut watch_before = std::pin::pin!(responder1.peer_closed());
   assert!(watch_before.as_mut().poll(&mut cx).is_pending());

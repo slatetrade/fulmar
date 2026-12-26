@@ -18,8 +18,7 @@ use std::{
 };
 
 /// Minimum growth in `wire` before the connection's `write` clock restarts.
-/// Minimum wire byte advance before `conn_write` or a pending transport flush resets its deadline.
-pub(crate) const WIRE_PROGRESS_THRESHOLD: u64 = 1_024;
+const WIRE_PROGRESS_THRESHOLD: u64 = 1_024;
 
 impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   pub(crate) fn deadline_impl(&self) -> Option<Instant> {
@@ -40,6 +39,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     // Monotonic; never clamped to `out.taken()`.
     self.exposed = self.exposed.max(exposed);
     self.wire = self.wire.max(wire);
+    if !self.unflushed {
+      self.flushed = self.exposed.min(self.out.taken());
+    }
 
     // Check connection write progress BEFORE `settle` so an empty batch resets the clock before
     // `settle` queues fresh bytes.
@@ -440,13 +442,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     Ok(())
   }
 
-  /// Fails the connection with a silent `Timeout(Phase::Write)` fault (used when a pending
-  /// transport flush exceeds `timeouts().write()` after the engine's outbound batch emptied).
-  #[cfg(feature = "net")]
-  pub(crate) fn fail_write_timeout<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) -> Fault {
-    self.fail_silent_clock(Phase::Write, &mut on)
-  }
-
   fn fail_silent_clock<F: FnMut(Inbound<'_, A>)>(&mut self, phase: Phase, on: &mut F) -> Fault {
     self.silence();
     self
@@ -481,6 +476,11 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     conn_fault
   }
 
+  /// Whether octets wait here, or were taken by the transport and are not flushed.
+  pub(crate) fn has_output(&self) -> bool {
+    !self.out.is_empty() || self.flushed < self.out.taken()
+  }
+
   /// Records that a call without a `now` argument queued outbound bytes while `conn_write` is not
   /// yet running, so the next timestamped entry point arms `conn_write` from fresh `now`.
   pub(crate) fn note_pending_write_clock(&mut self) {
@@ -489,8 +489,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.conn_write.stop();
       return;
     }
-    let needs_write = !self.out.is_empty() || self.exposed < self.out.taken();
-    if needs_write {
+    if self.has_output() {
       if !self.conn_write.runs() {
         self.pending_write_clock = true;
       }
@@ -515,8 +514,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.conn_write.stop();
       return;
     }
-    let needs_write = !self.out.is_empty() || self.exposed < self.out.taken();
-    if !needs_write {
+    if !self.has_output() {
       self.conn_write.stop();
       return;
     }
@@ -536,8 +534,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.conn_write.stop();
       return;
     }
-    let needs_write = !self.out.is_empty() || self.exposed < self.out.taken();
-    if needs_write {
+    if self.has_output() {
       if !self.conn_write.runs() {
         self.conn_write.start(now);
         self.conn_write_wire_base = self.wire;

@@ -4429,3 +4429,39 @@ fn peer_rst_before_handle_deadline_preserves_deferred_client_request_head() {
   );
   eng.release(t0, k_target);
 }
+
+/// Octets that the transport took and has not flushed hold back the end, and the connection's
+/// `write` clock runs for them.
+#[test]
+fn unflushed_octets_hold_closing_under_the_write_clock() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_timeouts(
+    Timeouts::client()
+      .with_write(Some(Duration::from_secs(30)))
+      .with_idle(None),
+  );
+  for is_flushed in [true, false] {
+    let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
+    let mut peer = Peer::new();
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    eng.shutdown(t0);
+    eng.fill(t0);
+    eng.set_unflushed(true);
+    assert!(!take_all(&mut eng, t0, &mut exp).is_empty());
+    assert!(eng.outbound().is_empty());
+    assert_eq!(eng.stage(), Stage::Closing);
+
+    eng.set_unflushed(!is_flushed);
+    eng.written(t0 + Duration::from_secs(29), exp, exp);
+    let res = eng.handle_deadline(t0 + Duration::from_secs(30), |_| {});
+    assert_eq!(eng.stage(), Stage::Closed);
+    if is_flushed {
+      res.expect("nothing waits any more");
+    } else {
+      let err = res.expect_err("the write clock must end it");
+      assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    }
+  }
+}

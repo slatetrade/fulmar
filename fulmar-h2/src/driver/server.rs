@@ -2157,10 +2157,6 @@ impl<S: Sharing> DriverRole<S> for Server {
     ServerCommand::Released(key, kind)
   }
 
-  fn is_cancel_cmd(_cmd: &Self::Command) -> bool {
-    false
-  }
-
   fn is_shutdown_cmd(_cmd: &Self::Command) -> bool {
     false
   }
@@ -2373,10 +2369,6 @@ impl<S: Sharing> DriverRole<S> for Server {
     ports.has_ready()
   }
 
-  fn has_unfinished(ports: &Self::Ports, engine: &Engine<Self, Bytes>) -> bool {
-    ports.has_unfinished() || engine.stats().open() > 0
-  }
-
   fn is_ports_empty(ports: &Self::Ports) -> bool {
     ports.is_empty()
   }
@@ -2389,20 +2381,12 @@ impl<S: Sharing> DriverRole<S> for Server {
     ports.has_pending_news()
   }
 
-  fn fail_queued_commands(
-    _commands: &mut VecDeque<Self::Command>,
-    _hub: &S::Ref<Hub<Self, S>>,
-    _shutdown: bool,
-    _wake: &mut Vec<Waker>,
-  ) {
-  }
-
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
-    _shutdown: bool,
+    _refused: Option<Fault>,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {

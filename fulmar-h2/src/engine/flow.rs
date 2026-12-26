@@ -1703,7 +1703,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
   }
 
   /// Moves `Draining` to `Closing` once no stream remains and the core's shutdown is complete,
-  /// and directly to `Closed` if every outbound octet has already been exposed.
+  /// and directly to `Closed` if nothing is left to go out.
   pub(crate) fn maybe_transition_draining_to_closing(&mut self) {
     if self.stage == Stage::Draining
       && self.core.active_local_streams() == 0
@@ -1729,12 +1729,11 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.maybe_transition_closing_to_closed();
   }
 
-  /// Moves `Closing` to `Closed` once every outbound octet has been exposed and no control frame
-  /// remains queued.
+  /// Moves `Closing` to `Closed` once every outbound octet has been taken and flushed and no control
+  /// frame remains queued.
   pub(crate) fn maybe_transition_closing_to_closed(&mut self) {
     if self.stage == Stage::Closing
-      && self.out.is_empty()
-      && self.exposed >= self.out.taken()
+      && !self.has_output()
       && self.owes_goaway.is_none()
       && self.owing.is_empty()
       && self.core.poll_transmit().is_none()

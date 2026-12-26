@@ -248,10 +248,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     Command::Released(key, kind)
   }
 
-  fn is_cancel_cmd(cmd: &Self::Command) -> bool {
-    matches!(cmd, Command::Cancel(_))
-  }
-
   fn is_shutdown_cmd(cmd: &Self::Command) -> bool {
     matches!(cmd, Command::Shutdown)
   }
@@ -449,8 +445,6 @@ impl<S: Sharing> DriverRole<S> for Client {
       Command::Shutdown => {
         fulmar_trace::debug!("client requested graceful http2 shutdown");
         engine.shutdown(now);
-        let info = &hub.info;
-        engine.flush_pending_failures(|item| ports.on_item(item, info));
         true
       }
       Command::HandlesGone => {
@@ -458,8 +452,6 @@ impl<S: Sharing> DriverRole<S> for Client {
         if ports.is_empty() && matches!(engine.stage(), Stage::Handshake | Stage::Open) {
           fulmar_trace::debug!("all client handles dropped while idle; shutting down");
           engine.shutdown(now);
-          let info = &hub.info;
-          engine.flush_pending_failures(|item| ports.on_item(item, info));
         }
         true
       }
@@ -558,10 +550,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     false
   }
 
-  fn has_unfinished(ports: &Self::Ports, _engine: &Engine<Self, Bytes>) -> bool {
-    ports.has_unfinished()
-  }
-
   fn is_ports_empty(ports: &Self::Ports) -> bool {
     ports.is_empty()
   }
@@ -574,31 +562,26 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.has_pending_news()
   }
 
-  fn fail_queued_commands(
+  fn finish_remaining(
+    ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
-    shutdown: bool,
+    conn_error: Option<&Error>,
+    refused: Option<Fault>,
+    panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
-    let mut kept = VecDeque::new();
-    while let Some(cmd) = commands.pop_front() {
+    let refused = refused.map_or_else(|| closed_error(hub), Error::from);
+    for cmd in commands.drain(..) {
       match cmd {
         Command::Open(open) => {
           let reply = open.reply.clone();
           let returned = open.into_request().map(Box::new);
-          let err = if shutdown {
-            match hub.change.with(|told| told.refuse) {
-              Some(fault) => Error::from(fault),
-              None => Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed),
-            }
-          } else {
-            closed_error(hub)
-          };
-          if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
+          if let Some(waker) = reply.put(Err(SendError::new(refused.clone(), returned))) {
             wake.push(waker);
           }
         }
-        Command::Collect(collect) => kept.push_back(Command::Collect(collect)),
+        Command::Collect(collect) => ports.finish_collect(*collect, conn_error, panicking, wake),
         Command::Cancel(_)
         | Command::Credit(_)
         | Command::Wrote(_)
@@ -606,24 +589,6 @@ impl<S: Sharing> DriverRole<S> for Client {
         | Command::Released(_, _)
         | Command::Shutdown
         | Command::HandlesGone => {}
-      }
-    }
-    *commands = kept;
-  }
-
-  fn finish_remaining(
-    ports: &mut Self::Ports,
-    commands: &mut VecDeque<Self::Command>,
-    hub: &S::Ref<Hub<Self, S>>,
-    conn_error: Option<&Error>,
-    shutdown: bool,
-    panicking: bool,
-    wake: &mut Vec<Waker>,
-  ) {
-    Self::fail_queued_commands(commands, hub, shutdown, wake);
-    while let Some(cmd) = commands.pop_front() {
-      if let Command::Collect(collect) = cmd {
-        ports.finish_collect(*collect, conn_error, panicking, wake);
       }
     }
     ports.finish_all(hub, conn_error, panicking, wake);
