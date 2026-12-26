@@ -152,7 +152,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           round_ended_count: &mut round_ended_count,
           round_needs_look: &mut round_needs_look,
           round_oom: &mut round_oom,
-          field_block_completed: &mut self.field_block_completed,
+          frame_or_block_completed: &mut self.frame_or_block_completed,
         };
         self
           .core
@@ -252,6 +252,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       let mut events_taken: usize = 0;
       while let Some(event) = self.core.poll_event() {
         events_taken = events_taken.saturating_add(1);
+        self.frame_or_block_completed = true;
         self.handle_event(
           now,
           event,
@@ -687,7 +688,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.max_age.stop();
     self.request_head.stop();
     self.request_head_stream = None;
+    self.frame_or_block_completed = false;
     self.conn_window_clock.stop();
+    self.ka_state = KeepAliveState::Off;
     self.owes_ping = None;
     self.owes_goaway = queue_goaway.then_some(OwedGoAway::Immediate(code));
     self.head_builder.clear();
@@ -1000,7 +1003,7 @@ struct RecvCtx<'e, B, A: Allocator> {
   round_ended_count: &'e mut usize,
   round_needs_look: &'e mut bool,
   round_oom: &'e mut bool,
-  field_block_completed: &'e mut bool,
+  frame_or_block_completed: &'e mut bool,
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
@@ -1346,7 +1349,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         );
       }
       InboundItem::HeadersTooLarge(htl) => {
-        *self.field_block_completed = true;
+        *self.frame_or_block_completed = true;
         self.reset_head_state();
         if self.is_client {
           return;
@@ -1364,7 +1367,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         }
       }
       InboundItem::HeadersComplete(hc) => {
-        *self.field_block_completed = true;
+        *self.frame_or_block_completed = true;
         let over_limit = *self.head_over_limit;
         if !self.is_client && !hc.is_trailers() {
           let sid = hc.stream_id();
@@ -1720,7 +1723,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         }
       }
       InboundItem::HeadersRejected(ev) => {
-        *self.field_block_completed = true;
+        *self.frame_or_block_completed = true;
         self.reset_head_state();
         if let Some(key) = resolve_stream(self.streams, ev.stream_id(), ev.attached())
           && let Some(slot) = self.streams.get_mut(key)
@@ -1729,6 +1732,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         }
       }
       InboundItem::Data(data) => {
+        if data.end_stream() {
+          *self.frame_or_block_completed = true;
+        }
         let payload = data.payload();
         let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         let Some(key) = resolve_stream(self.streams, data.stream_id(), data.attached()) else {
@@ -1847,7 +1853,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           self.on_recv_half_ended(key);
         }
       }
-      // `InboundItem::GoAway` and any future variants need no callback action here.
+      InboundItem::GoAway(_) => {
+        *self.frame_or_block_completed = true;
+      }
+      // Future variants need no callback action here.
       _ => {}
     }
   }

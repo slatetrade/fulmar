@@ -6,9 +6,10 @@ use crate::{
   engine::{
     Engine, HeadStep, KeepAliveState, Server,
     clocks::{Clock, Clocks},
+    flow::GoAwayStep,
     head::{AutoResponseHeaders, Continue100Headers, InterimHeaders, ResponseHeaders},
     key::StreamKey,
-    memory::Belt,
+    memory::{Belt, NoMemory},
     out::Outbound,
     sched::Scheduler,
     slot::{
@@ -25,11 +26,11 @@ use fulmar_proto::{
   BodyLength, ErrorKind, HeadBuilder, OptionsError, ResponseHead, Scheme, StatusCode, Version,
 };
 use h2_proto::{Connection, Limits as CoreLimits, StreamId};
-use http_semantics::priority::{Priority, PriorityOverride};
-use std::{
-  alloc::{Allocator, Global},
-  time::Instant,
+use http_semantics::{
+  forwarding::{MessageSide, is_connection_specific},
+  priority::{Priority, PriorityOverride},
 };
+use std::{alloc::Allocator, time::Instant};
 
 /// Per-field HPACK overhead added into `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC 9113 §6.5.2).
 const HEADER_FIELD_OVERHEAD: usize = 32;
@@ -41,18 +42,14 @@ pub(super) const fn slots_at_most(options: &Options) -> usize {
   (options.max_concurrent_streams() as usize).saturating_mul(2)
 }
 
-impl<B: AsRef<[u8]>> Engine<Server, B> {
-  /// Constructs a server HTTP/2 engine on the global allocator, queueing initial `SETTINGS` into
-  /// [`outbound`](Self::outbound).
-  pub fn new(options: &Options, now: Instant) -> Result<Self, OptionsError> {
-    Self::new_in(options, now, Global)
-  }
-}
-
 impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
   /// Constructs a server HTTP/2 engine backed by `alloc`, queueing initial `SETTINGS` into
   /// [`outbound`](Self::outbound).
-  pub fn new_in(options: &Options, now: Instant, alloc: A) -> Result<Self, OptionsError> {
+  pub(super) fn new_server_in(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Self, OptionsError> {
     options.check()?;
 
     let head_list = options
@@ -122,7 +119,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(options.timeouts().request_head()),
       request_head_stream: None,
-      field_block_completed: false,
+      frame_or_block_completed: false,
       pending_write_clock: false,
       max_age,
       ka_state,
@@ -265,8 +262,14 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     let new_urgency = prio.urgency();
     let new_shares = prio.incremental() || always_shares;
 
-    let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
-    let res = self.ask(|core| core.send_response(id, &adapter, wire_end));
+    let res = if matches!(self.flush_owed_goaway(Some(now)), GoAwayStep::Fatal) {
+      return Err(SendRefused::Gone);
+    } else if self.owes_goaway.is_some() {
+      Err(h2_proto::Error::WouldBlock)
+    } else {
+      let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
+      self.ask(|core| core.send_response(id, &adapter, wire_end))
+    };
 
     match res {
       Ok(()) => {
@@ -342,6 +345,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         );
         self.settle(Some(now));
         self.update_conn_write_clock(now);
+        self.update_idle_clock(now);
+        self.update_request_head_clock(now);
         Err(SendRefused::Gone)
       }
       Err(h2_proto::Error::Closed) => Err(SendRefused::Gone),
@@ -357,8 +362,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
   /// stream.
   ///
   /// If the core cannot take it immediately (`WouldBlock`), non-`100` heads are dropped (counted
-  /// in [`Stats::interim_dropped`]) and the call succeeds, while `100 Continue` is remembered and
-  /// sent as soon as room opens unless a final response supersedes it.
+  /// in [`Stats::interim_dropped`]) and the call succeeds, while `100 Continue` (including any
+  /// retained header fields) is remembered and sent as soon as room opens unless a final response
+  /// supersedes it. While a deferred `100 Continue` is waiting for core room, further `inform`
+  /// calls return [`SendRefused::NotNow`] without consuming `max_interim`.
   pub fn inform(&mut self, stream: StreamKey, head: &ResponseHead<A>) -> Result<(), SendRefused> {
     let id = self.streams.id(stream);
     let max_interim = self.options.limits().max_interim();
@@ -367,7 +374,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         if slot.is_dead() {
           return Err(SendRefused::Gone);
         }
-        if slot.flag(FLAG_RESPONDED) || slot.send_state == SendState::Ended {
+        if slot.flag(FLAG_RESPONDED)
+          || slot.send_state == SendState::Ended
+          || slot.flag(FLAG_PENDING_100)
+        {
           return Err(SendRefused::NotNow);
         }
         let status = head.status();
@@ -386,13 +396,23 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     };
 
     let status = head.status();
-    let adapter = InterimHeaders::new(head);
-    match self.ask(|core| core.send_response(id, &adapter, false)) {
+    let goaway_step = self.flush_owed_goaway(None);
+    let res = if matches!(goaway_step, GoAwayStep::Fatal) {
+      self.note_pending_write_clock();
+      return Err(SendRefused::Gone);
+    } else if self.owes_goaway.is_some() {
+      Err(h2_proto::Error::WouldBlock)
+    } else {
+      let adapter = InterimHeaders::new(head);
+      self.ask(|core| core.send_response(id, &adapter, false))
+    };
+    match res {
       Ok(()) => {
         if let Some(slot) = self.streams.get_mut(stream) {
           slot.interim_count = slot.interim_count.saturating_add(1);
           if status == StatusCode::CONTINUE {
             slot.set_flag(FLAG_PENDING_100, false);
+            let _ = slot.head.take_interim_100();
           }
         }
         self.settle(None);
@@ -401,9 +421,30 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       }
       Err(h2_proto::Error::WouldBlock) => {
         if status == StatusCode::CONTINUE {
+          let alloc = self.owing.allocator().clone();
+          let saved = match copy_interim_100(head, alloc) {
+            Ok(saved) => saved,
+            Err(_) => {
+              self.fail_stream_deferred(
+                stream,
+                ErrorKind::Internal,
+                End::Other,
+                None,
+                None,
+                Some(Reason::InternalError),
+              );
+              self.settle(None);
+              self.note_pending_write_clock();
+              return Err(SendRefused::Gone);
+            }
+          };
           if let Some(slot) = self.streams.get_mut(stream) {
             slot.interim_count = slot.interim_count.saturating_add(1);
             slot.set_flag(FLAG_PENDING_100, true);
+            slot.head = match saved {
+              Some(head) => SlotHead::Interim100(head),
+              None => SlotHead::None,
+            };
           }
           self.push_owing(stream);
         } else {
@@ -411,6 +452,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
             slot.interim_count = slot.interim_count.saturating_add(1);
           }
           self.stats.interim_dropped = self.stats.interim_dropped.saturating_add(1);
+        }
+        if matches!(goaway_step, GoAwayStep::Done) {
+          self.settle(None);
+          self.note_pending_write_clock();
         }
         Ok(())
       }
@@ -494,16 +539,35 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       if responded {
         if let Some(slot) = self.streams.get_mut(key) {
           slot.set_flag(FLAG_PENDING_100, false);
+          let _ = slot.head.take_interim_100();
         }
       } else {
-        match self.ask(|core| core.send_response(id, &Continue100Headers, false)) {
+        let interim = self
+          .streams
+          .get_mut(key)
+          .and_then(|slot| slot.head.take_interim_100());
+        let res = match &interim {
+          Some(head) => {
+            let adapter = InterimHeaders::new(head);
+            self.ask(|core| core.send_response(id, &adapter, false))
+          }
+          None => self.ask(|core| core.send_response(id, &Continue100Headers, false)),
+        };
+        match res {
           Ok(()) => {
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_PENDING_100, false);
             }
             return HeadStep::Progress;
           }
-          Err(h2_proto::Error::WouldBlock) => return HeadStep::Blocked,
+          Err(h2_proto::Error::WouldBlock) => {
+            if let Some(head) = interim
+              && let Some(slot) = self.streams.get_mut(key)
+            {
+              slot.head = SlotHead::Interim100(head);
+            }
+            return HeadStep::Blocked;
+          }
           Err(h2_proto::Error::NoMemory) => {
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_PENDING_100, false);
@@ -522,10 +586,24 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
             self.fail_protocol_no_on(now, code);
             return HeadStep::Fatal;
           }
-          Err(_) => {
+          Err(h2_proto::Error::Closed) => {
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_PENDING_100, false);
             }
+            return HeadStep::Progress;
+          }
+          Err(other) => {
+            if let Some(slot) = self.streams.get_mut(key) {
+              slot.set_flag(FLAG_PENDING_100, false);
+            }
+            self.fail_stream_deferred(
+              key,
+              ErrorKind::InvalidMessage,
+              End::Other,
+              None,
+              Some(InvalidHead::Core(other)),
+              Some(Reason::InternalError),
+            );
             return HeadStep::Progress;
           }
         }
@@ -727,4 +805,44 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       .reserve(self.options.max_concurrent_streams() as usize)?;
     Ok(())
   }
+}
+
+/// Fallibly copies fields of a `100 Continue` head that survive interim filtering into a fresh
+/// [`ResponseHead`] backed by `alloc`, returning `Ok(None)` without allocating when none remain.
+fn copy_interim_100<A: Allocator + Clone>(
+  head: &ResponseHead<A>,
+  alloc: A,
+) -> Result<Option<ResponseHead<A>>, NoMemory> {
+  let fields = head.fields();
+  if fields.is_empty() {
+    return Ok(None);
+  }
+  let mut saved = ResponseHead::new_in(StatusCode::CONTINUE, alloc);
+  let mut any = false;
+  for field in fields.iter() {
+    let name = field.name();
+    if name.eq_ignore_ascii_case("content-length") {
+      continue;
+    }
+    if is_connection_specific(
+      MessageSide::Response,
+      name,
+      field.value(),
+      fields.get_all("connection"),
+    ) {
+      continue;
+    }
+    any = true;
+    saved
+      .fields_mut()
+      .append(name, field.value())
+      .map_err(|_| NoMemory)?;
+    if field.is_sensitive() {
+      saved
+        .fields_mut()
+        .mark_sensitive(name)
+        .map_err(|_| NoMemory)?;
+    }
+  }
+  Ok(any.then_some(saved))
 }

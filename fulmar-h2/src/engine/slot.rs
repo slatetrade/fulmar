@@ -48,13 +48,16 @@ pub(crate) enum SendState {
 /// Stored message head inside one [`Slot`].
 ///
 /// Client slots retain their [`RequestHead`] until a final response head arrives so failures can
-/// return it for retries. Server slots store a waiting final [`ResponseHead`] or engine-generated
-/// status (`431`, `501`, `400`) when the protocol core cannot accept the head immediately.
+/// return it for retries. Server slots store a waiting `100 Continue` head (when carrying fields),
+/// a waiting final [`ResponseHead`], or an engine-generated status (`431`, `501`, `400`) when the
+/// protocol core cannot accept the head immediately.
 pub(crate) enum SlotHead<A: Allocator> {
   /// No head stored.
   None,
   /// Client request head kept until the final response head arrives.
   Request(RequestHead<A>),
+  /// Server deferred `100 Continue` head carrying caller-supplied fields.
+  Interim100(ResponseHead<A>),
   /// Server final response head waiting for `core.send_response`.
   Response(ResponseHead<A>),
   /// Server engine-generated response status (`431`, `501`, or `400`) waiting for `core.send_response`.
@@ -67,6 +70,18 @@ impl<A: Allocator> SlotHead<A> {
   pub(crate) fn take_request(&mut self) -> Option<RequestHead<A>> {
     match std::mem::replace(self, Self::None) {
       Self::Request(head) => Some(head),
+      other => {
+        *self = other;
+        None
+      }
+    }
+  }
+
+  /// Moves a waiting server `100 Continue` [`ResponseHead`] out, leaving [`SlotHead::None`].
+  #[inline]
+  pub(crate) fn take_interim_100(&mut self) -> Option<ResponseHead<A>> {
+    match std::mem::replace(self, Self::None) {
+      Self::Interim100(head) => Some(head),
       other => {
         *self = other;
         None

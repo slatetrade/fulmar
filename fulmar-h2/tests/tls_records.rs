@@ -1463,15 +1463,26 @@ async fn an_alert_behind_the_last_octet() {
       {
         drv_done = Some(res);
       }
-      if !server.step_noop() && drv_done.is_some() && server.eof {
+      if !server.step_noop() && server.eof {
         break;
+      }
+    }
+    assert!(server.eof, "server must observe FIN");
+    if drv_done.is_none() {
+      // `TlsH2Server` never closes its own write half; advance past client `linger` (5 s) so
+      // orderly shutdown's `poll_discard` finishes cleanly.
+      tokio::time::advance(Duration::from_secs(6)).await;
+      for _ in 0..16 {
+        if let Poll::Ready(res) = Pin::new(&mut driver).poll(&mut cx) {
+          drv_done = Some(res);
+          break;
+        }
       }
     }
     assert!(
       matches!(drv_done, Some(Ok(()))),
       "idle driver must end cleanly: {drv_done:?}"
     );
-    assert!(server.eof, "server must observe FIN");
     assert_eq!(
       server.input_end(),
       Some(InputEnd::Clean),

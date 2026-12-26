@@ -2346,6 +2346,13 @@ impl<S: Sharing> DriverRole<S> for Server {
     ports.len()
   }
 
+  fn fail_queued_commands(
+    _commands: &mut VecDeque<Self::Command>,
+    _hub: &S::Ref<Hub<Self, S>>,
+    _wake: &mut Vec<Waker>,
+  ) {
+  }
+
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,

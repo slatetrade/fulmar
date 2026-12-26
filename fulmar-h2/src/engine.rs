@@ -30,6 +30,46 @@ pub use types::{
   InvalidHead, OpenRefused, RequestSettings, SendRefused, Stage, Stats, StreamFailure,
 };
 
+mod sealed {
+  use crate::{Options, engine::Engine};
+  use fulmar_proto::OptionsError;
+  use std::{alloc::Allocator, time::Instant};
+
+  pub trait Sealed: h2_proto::Role + Sized {
+    fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+      options: &Options,
+      now: Instant,
+      alloc: A,
+    ) -> Result<Engine<Self, B, A>, OptionsError>;
+  }
+}
+
+/// Sealed constructor dispatch for HTTP/2 engine [`Role`] markers ([`Client`] and [`Server`]).
+pub trait EngineRole: Role + sealed::Sealed {}
+
+impl sealed::Sealed for Client {
+  fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Engine<Self, B, A>, OptionsError> {
+    Engine::<Client, B, A>::new_client_in(options, now, alloc)
+  }
+}
+
+impl sealed::Sealed for Server {
+  fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Engine<Self, B, A>, OptionsError> {
+    Engine::<Server, B, A>::new_server_in(options, now, alloc)
+  }
+}
+
+impl EngineRole for Client {}
+impl EngineRole for Server {}
+
 use crate::{
   Options, Reason,
   engine::{
@@ -44,7 +84,7 @@ use crate::{
     walk::Walk,
   },
 };
-use fulmar_proto::{Bytes, Fields, HeadBuilder, Scheme, Wait};
+use fulmar_proto::{Bytes, Fields, HeadBuilder, OptionsError, Scheme, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
 use std::{
@@ -127,7 +167,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) drain: Clock,
   pub(crate) request_head: Clock,
   pub(crate) request_head_stream: Option<StreamId>,
-  pub(crate) field_block_completed: bool,
+  pub(crate) frame_or_block_completed: bool,
   pub(crate) pending_write_clock: bool,
   pub(crate) max_age: Clock,
   pub(crate) ka_state: KeepAliveState,
@@ -181,6 +221,22 @@ impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
       .field("wire", &self.wire)
       .field("fatal_fault", &self.fatal_fault)
       .finish()
+  }
+}
+
+impl<Ro: EngineRole, B: AsRef<[u8]>> Engine<Ro, B> {
+  /// Constructs an HTTP/2 engine on the global allocator, queueing initial `SETTINGS` (and the
+  /// client preface for [`Client`]) into [`outbound`](Self::outbound).
+  pub fn new(options: &Options, now: Instant) -> Result<Self, OptionsError> {
+    Self::new_in(options, now, Global)
+  }
+}
+
+impl<Ro: EngineRole, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
+  /// Constructs an HTTP/2 engine backed by `alloc`, queueing initial `SETTINGS` (and the client
+  /// preface for [`Client`]) into [`outbound`](Self::outbound).
+  pub fn new_in(options: &Options, now: Instant, alloc: A) -> Result<Self, OptionsError> {
+    Ro::new_engine(options, now, alloc)
   }
 }
 

@@ -25,10 +25,7 @@ use fulmar_proto::{
   Version, Wait, pool::Lane,
 };
 use h2_proto::{Connection, Limits as CoreLimits, MAX_STREAM_ID, StreamId};
-use std::{
-  alloc::{Allocator, Global},
-  time::Instant,
-};
+use std::{alloc::Allocator, time::Instant};
 
 /// Client connections retire once fewer than this many odd stream IDs remain.
 const MIN_REMAINING_STREAM_IDS: u32 = 65_536;
@@ -39,25 +36,22 @@ const PRE_SETTINGS_MAX_STREAMS: usize = 100;
 /// Per-field HPACK overhead added into `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC 9113 §6.5.2).
 const HEADER_FIELD_OVERHEAD: usize = 32;
 
+#[cfg(feature = "net")]
 impl<B: AsRef<[u8]>> Engine<Client, B> {
-  /// Constructs a client HTTP/2 engine on the global allocator, queueing the client preface and
-  /// initial `SETTINGS` into [`outbound`](Self::outbound).
-  pub fn new(options: &Options, now: Instant) -> Result<Self, OptionsError> {
-    Self::new_in(options, now, Global)
-  }
-
   /// Constructs a client HTTP/2 engine on the global allocator from options that have already
   /// passed [`Options::check`].
-  #[cfg(feature = "net")]
   pub(crate) fn new_checked(options: &Options, now: Instant) -> Self {
-    Self::new_checked_in(options, now, Global)
+    Self::new_checked_in(options, now, std::alloc::Global)
   }
 }
-
 impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// Constructs a client HTTP/2 engine backed by `alloc`, queueing the client preface and initial
   /// `SETTINGS` into [`outbound`](Self::outbound).
-  pub fn new_in(options: &Options, now: Instant, alloc: A) -> Result<Self, OptionsError> {
+  pub(super) fn new_client_in(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Self, OptionsError> {
     options.check()?;
     Ok(Self::new_checked_in(options, now, alloc))
   }
@@ -130,7 +124,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(None),
       request_head_stream: None,
-      field_block_completed: false,
+      frame_or_block_completed: false,
       pending_write_clock: false,
       max_age: Clock::new(None),
       ka_state,

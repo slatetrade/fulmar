@@ -4059,3 +4059,767 @@ fn closing_after_request_head_timeout_closes_on_write_timeout() {
   assert!(engine.outbound().is_empty());
   assert_eq!(engine.deadline(), None);
 }
+
+#[test]
+fn closing_disarms_keepalive_while_write_progress_extends_conn_write() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_keep_alive(Some(
+      KeepAlive::new(Duration::from_secs(5))
+        .with_timeout(Duration::from_secs(3))
+        .with_while_idle(true),
+    ))
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(6)))
+        .with_write(Some(Duration::from_secs(4)))
+        .with_idle(None)
+        .with_body(None),
+    );
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  // At t=0: complete GET on stream 1 + partial HEADERS on stream 3 (no END_HEADERS).
+  // `request_head` starts at t=0 (deadline t=6) and `last_recv = t0`.
+  let s1 = StreamId::new(1).expect("s1");
+  let s3 = StreamId::new(3).expect("s3");
+  let get_block = minimal_get_block();
+  let mut input = raw_headers_frame(s1, &get_block, true, true);
+  input.extend_from_slice(&raw_headers_frame(s3, &get_block[..4], true, false));
+  let mut k1 = None;
+  engine
+    .receive(t0, &input, |item| {
+      if let Inbound::Request(r) = item {
+        k1 = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let k1 = k1.expect("k1");
+
+  // At t=3: queue a 4 KiB response so `conn_write` starts at t=3 (deadline t=7).
+  let t3 = t0 + Duration::from_secs(3);
+  assert_eq!(
+    engine.respond(
+      t3,
+      k1,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(4_096),
+      false,
+    ),
+    Ok(BodyRule::Send)
+  );
+  let _ = engine
+    .send(t3, k1, Bytes::from(vec![b'K'; 4_096]))
+    .expect("send");
+  engine.finish(t3, k1, None).expect("finish");
+  engine.fill(t3);
+  assert!(engine.outbound().len() > 4_096);
+
+  // At t=5: keepalive interval (5s) expires -> `Waiting { started: t5 }` (old deadline t=8).
+  let t5 = t0 + Duration::from_secs(5);
+  engine.handle_deadline(t5, |_| {}).expect("ka waiting");
+  assert_eq!(engine.stage(), Stage::Open);
+
+  // At t=6: `request_head` expires -> enters `Closing`, queues GOAWAY behind unsent output.
+  let t6 = t0 + Duration::from_secs(6);
+  let err = engine
+    .handle_deadline(t6, |_| {})
+    .expect_err("request_head timeout");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  assert_eq!(engine.stage(), Stage::Closing);
+  assert!(engine.outbound().len() > 4_096);
+
+  // At t=6.5: partial write of 1,024 B extends `conn_write` to t=10.5 (past keepalive t=8).
+  let t6_5 = t0 + Duration::from_millis(6_500);
+  let mut wire = read_out(&engine)[..1_024].to_vec();
+  engine.taken(1_024).expect("taken 1024");
+  exposed += 1_024;
+  engine.written(t6_5, exposed, exposed);
+  assert_eq!(engine.stage(), Stage::Closing);
+  assert!(!engine.outbound().is_empty());
+
+  // At t=8: old keepalive deadline must NOT discard unsent output or return a second fault.
+  let t8 = t0 + Duration::from_secs(8);
+  engine
+    .handle_deadline(t8, |_| {})
+    .expect("stale keepalive must not fire during Closing");
+  assert_eq!(engine.stage(), Stage::Closing);
+  assert!(
+    !engine.outbound().is_empty(),
+    "unsent output must remain intact during Closing"
+  );
+  assert_eq!(engine.deadline(), Some(t6_5 + Duration::from_secs(4)));
+
+  // Draining remaining bytes finishes cleanly and carries GOAWAY(ENHANCE_YOUR_CALM).
+  wire.extend_from_slice(&take_and_write(&mut engine, t8, &mut exposed));
+  assert_eq!(engine.stage(), Stage::Closed);
+  let frames = decode_wire_frames(&wire);
+  assert!(
+    frames
+      .iter()
+      .any(|(h, _)| h.frame_type() == FrameType::GoAway),
+    "GOAWAY must still be emitted after surviving stale keepalive deadline"
+  );
+  engine.release(t8, k1);
+}
+
+#[test]
+fn partial_frame_after_completed_and_reset_request_restarts_request_head() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_idle(None)
+        .with_body(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  let s1 = StreamId::new(1).expect("s1");
+  let s3 = StreamId::new(3).expect("s3");
+  let get_block = minimal_get_block();
+  let hdr1 = raw_headers_frame(s1, &get_block, true, true);
+  let rst1 = raw_rst_stream(s1, H2Error::Cancel);
+  let hdr3 = raw_headers_frame(s3, &get_block, true, true);
+
+  // At t=0: first byte of request 1 starts `request_head` (InFrame, deadline t=5).
+  engine.receive(t0, &hdr1[..1], |_| {}).expect("byte 0");
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(5)));
+
+  // At t=4: one `receive` finishes request 1, resets it (0 open streams), and starts request 3
+  // with 1 partial byte (`InFrame`).
+  let t4 = t0 + Duration::from_secs(4);
+  let mut combined = hdr1[1..].to_vec();
+  combined.extend_from_slice(&rst1);
+  combined.push(hdr3[0]);
+  let mut k1 = None;
+  engine
+    .receive(t4, &combined, |item| {
+      if let Inbound::Request(r) = item {
+        k1 = Some(r.key());
+      }
+    })
+    .expect("combined recv");
+  let k1 = k1.expect("k1");
+  assert_eq!(engine.stats().open(), 0);
+
+  // At t=5: must NOT time out; request 3's partial frame restarted `request_head` at t=4 (t=9).
+  let t5 = t0 + Duration::from_secs(5);
+  engine
+    .handle_deadline(t5, |_| {})
+    .expect("new partial frame must not inherit prior request_head deadline");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(9)));
+
+  // At t=9: request 3's partial frame times out with RequestHead.
+  let t9 = t0 + Duration::from_secs(9);
+  let err = engine
+    .handle_deadline(t9, |_| {})
+    .expect_err("request_head must expire at t=9");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  engine.release(t9, k1);
+}
+
+#[test]
+fn written_settling_last_reset_arms_idle_and_request_head_clocks() {
+  let t0 = Instant::now();
+  let burst = 16_384usize;
+  let opts = Options::server()
+    .with_write_burst(burst)
+    .with_timeouts(
+      Timeouts::server()
+        .with_idle(Some(Duration::from_secs(10)))
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_write(Some(Duration::from_secs(30)))
+        .with_body(None),
+    )
+    .with_keep_alive(None);
+
+  for with_partial_frame in [false, true] {
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut exposed = 0u64;
+    raw_handshake(&mut engine, t0, &mut exposed);
+
+    // Open a POST stream whose request body stays open (`end_stream = false`).
+    let s1 = StreamId::new(1).expect("s1");
+    let post = raw_headers_frame(s1, &minimal_post_block(), false, true);
+    let mut key = None;
+    engine
+      .receive(t0, &post, |item| {
+        if let Inbound::Request(r) = item {
+          key = Some(r.key());
+        }
+      })
+      .expect("recv post");
+    let key = key.expect("key");
+
+    // Advance past initial idle lower-bound while stream 1 is open so `deadline()` clears to None.
+    let t10 = t0 + Duration::from_secs(10);
+    engine.handle_deadline(t10, |_| {}).expect("open stream");
+    assert_eq!(engine.deadline(), None);
+
+    // At t=11: fill write burst exactly with final response DATA (`END_STREAM`).
+    let t11 = t0 + Duration::from_secs(11);
+    assert_eq!(
+      engine.respond(
+        t11,
+        key,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Unknown,
+        false,
+      ),
+      Ok(BodyRule::Send)
+    );
+    let head_len = engine.outbound().len();
+    let payload_len = burst - head_len - FRAME_HEADER_LEN;
+    let _ = engine
+      .send(t11, key, Bytes::from(vec![b'D'; payload_len]))
+      .expect("send");
+    engine.finish(t11, key, None).expect("finish");
+    engine.fill(t11);
+    assert_eq!(engine.outbound().len(), burst);
+
+    if with_partial_frame {
+      let s3 = StreamId::new(3).expect("s3");
+      let hdr3 = raw_headers_frame(s3, &minimal_get_block(), true, true);
+      engine
+        .receive(t11, &hdr3[..1], |_| {})
+        .expect("partial frame");
+    }
+
+    // Releasing queues `RST_STREAM(NO_ERROR)`, blocked behind full write burst.
+    engine.release(t11, key);
+    assert_eq!(
+      engine.stats().open(),
+      1,
+      "reset must wait until burst opens"
+    );
+
+    // At t=12: take 13 bytes -> `written` settles `RST_STREAM(NO_ERROR)`, closing the last stream
+    // and refilling `outbound` back to `burst`.
+    let t12 = t0 + Duration::from_secs(12);
+    engine.taken(13).expect("taken 13");
+    exposed += 13;
+    engine.written(t12, exposed, exposed);
+    assert_eq!(
+      engine.stats().open(),
+      0,
+      "last stream must close during written settlement"
+    );
+    assert_eq!(engine.outbound().len(), burst);
+
+    // `fill` returns early at full burst; draining the remaining bytes must leave the clocks armed.
+    engine.fill(t12);
+    let rem = engine.outbound().len();
+    engine.taken(rem).expect("taken rem");
+    exposed += rem as u64;
+    engine.written(t12, exposed, exposed);
+    assert!(engine.outbound().is_empty());
+
+    if with_partial_frame {
+      let t17 = t12 + Duration::from_secs(5);
+      assert_eq!(
+        engine.deadline(),
+        Some(t17),
+        "request_head must be armed after last reset settles in written"
+      );
+      let err = engine
+        .handle_deadline(t17, |_| {})
+        .expect_err("request_head must fire at t17");
+      assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+    } else {
+      let t22 = t12 + Duration::from_secs(10);
+      assert_eq!(
+        engine.deadline(),
+        Some(t22),
+        "idle must be armed after last reset settles in written"
+      );
+      engine.handle_deadline(t22, |_| {}).expect("idle fires");
+      assert_eq!(engine.stage(), Stage::Draining);
+    }
+  }
+}
+
+#[test]
+fn deferred_100_continue_preserves_supplied_fields() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+  let opts = Options::server()
+    .with_write_burst(burst)
+    .with_max_concurrent_streams(256);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+  // Fill `core.tx` with 128 queued response heads so `inform` hits `WouldBlock`.
+  for i in 0..128 {
+    let _ = client.send_get(&format!("/def100/{i}"), &[]);
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          k = Some(r.key());
+        }
+      })
+      .expect("recv");
+    let k = k.expect("k");
+    let _ = engine
+      .respond(
+        t0,
+        k,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("resp");
+    engine.release(t0, k);
+  }
+
+  let post_expect = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/expect-fields".to_vec()),
+    (b"expect".to_vec(), b"100-continue".to_vec()),
+  ];
+  let sid = client.send_request_head(&post_expect, false).expect("sid");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv wait");
+  let key = key.expect("key");
+
+  let mut h100 = ResponseHead::new(StatusCode::CONTINUE);
+  h100
+    .fields_mut()
+    .append("x-request-id", b"req-42")
+    .expect("x-request-id");
+  h100
+    .fields_mut()
+    .append("x-secret-trace", b"top-secret")
+    .expect("x-secret-trace");
+  h100
+    .fields_mut()
+    .mark_sensitive("x-secret-trace")
+    .expect("mark sensitive");
+  h100
+    .fields_mut()
+    .append("connection", b"keep-alive")
+    .expect("connection");
+  assert_eq!(engine.inform(key, &h100), Ok(()));
+
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  let st = client.streams.get(&sid).expect("client stream");
+  assert_eq!(st.interims.len(), 1);
+  let interim = &st.interims[0];
+  assert_eq!(interim[0].name, b":status");
+  assert_eq!(interim[0].value, b"100");
+  assert!(
+    interim
+      .iter()
+      .any(|f| f.name == b"x-request-id" && f.value == b"req-42" && !f.never_index),
+    "deferred 100 Continue must preserve x-request-id: {interim:?}"
+  );
+  assert!(
+    interim
+      .iter()
+      .any(|f| f.name == b"x-secret-trace" && f.value == b"top-secret" && f.never_index),
+    "deferred 100 Continue must preserve sensitive fields with never_index: {interim:?}"
+  );
+  assert!(
+    !interim.iter().any(|f| f.name == b"connection"),
+    "connection-specific fields must remain stripped on deferred 100 Continue: {interim:?}"
+  );
+
+  // Follow up with a normal final response to verify slot head state is clean.
+  assert_eq!(
+    engine.respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    ),
+    Ok(BodyRule::Send)
+  );
+  engine.release(t0, key);
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  assert!(client.streams.get(&sid).expect("st").headers_complete);
+}
+
+#[test]
+fn engine_constructors_infer_role_without_ambiguity() {
+  use fulmar_h2::engine::{Client, EngineRole, Role};
+  use std::alloc::System;
+
+  type ClientEngine = Engine<Client>;
+  type ServerEngine = Engine<Server>;
+
+  fn build_generic<Ro: EngineRole>(opts: &Options, now: Instant) -> Engine<Ro> {
+    Engine::new(opts, now).expect("generic Engine::new")
+  }
+
+  let client_is_client: bool = <Client as Role>::IS_CLIENT;
+  let server_is_client: bool = <Server as Role>::IS_CLIENT;
+  assert!(client_is_client);
+  assert!(!server_is_client);
+
+  let t0 = Instant::now();
+  let c: Engine<Client> = Engine::new(&Options::client(), t0).expect("client Engine::new");
+  let s: Engine<Server> = Engine::new(&Options::server(), t0).expect("server Engine::new");
+  let c_in: Engine<Client, Bytes, System> =
+    Engine::new_in(&Options::client(), t0, System).expect("client Engine::new_in");
+  let s_in: Engine<Server, Bytes, System> =
+    Engine::new_in(&Options::server(), t0, System).expect("server Engine::new_in");
+  let c_alias = ClientEngine::new(&Options::client(), t0).expect("ClientEngine::new");
+  let s_alias = ServerEngine::new(&Options::server(), t0).expect("ServerEngine::new");
+  let c_tf = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("client turbofish");
+  let s_tf = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("server turbofish");
+  let c_gen: Engine<Client> = build_generic(&Options::client(), t0);
+  let s_gen: Engine<Server> = build_generic(&Options::server(), t0);
+
+  assert_eq!(c.stage(), Stage::Handshake);
+  assert_eq!(s.stage(), Stage::Handshake);
+  assert_eq!(c_in.stage(), Stage::Handshake);
+  assert_eq!(s_in.stage(), Stage::Handshake);
+  assert_eq!(c_alias.stage(), Stage::Handshake);
+  assert_eq!(s_alias.stage(), Stage::Handshake);
+  assert_eq!(c_tf.stage(), Stage::Handshake);
+  assert_eq!(s_tf.stage(), Stage::Handshake);
+  assert_eq!(c_gen.stage(), Stage::Handshake);
+  assert_eq!(s_gen.stage(), Stage::Handshake);
+}
+
+#[test]
+fn completed_ping_before_partial_headers_restarts_request_head() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_idle(None)
+        .with_body(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  let ping = raw_ping([1, 2, 3, 4, 5, 6, 7, 8], false);
+  let s1 = StreamId::new(1).expect("s1");
+  let hdr1 = raw_headers_frame(s1, &minimal_get_block(), true, true);
+
+  // At t=0: first byte of PING starts `request_head` (`InFrame`, deadline t=5).
+  engine.receive(t0, &ping[..1], |_| {}).expect("ping byte 0");
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(5)));
+
+  // At t=4: one `receive` finishes the PING and delivers byte 0 of a new HEADERS frame.
+  let t4 = t0 + Duration::from_secs(4);
+  let mut combined = ping[1..].to_vec();
+  combined.push(hdr1[0]);
+  engine.receive(t4, &combined, |_| {}).expect("combined");
+  let _ = take_and_write(&mut engine, t4, &mut exposed);
+
+  // At t=5: must NOT time out; partial HEADERS behind the completed PING restarted at t=4 (t=9).
+  let t5 = t0 + Duration::from_secs(5);
+  engine
+    .handle_deadline(t5, |_| {})
+    .expect("partial HEADERS behind completed PING must not inherit old request_head");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(9)));
+
+  // At t=9: partial HEADERS times out with RequestHead.
+  let t9 = t0 + Duration::from_secs(9);
+  let err = engine
+    .handle_deadline(t9, |_| {})
+    .expect_err("request_head must expire at t=9");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+}
+
+#[test]
+fn graceful_shutdown_closes_immediately_on_final_empty_data_read() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  // Open a POST request whose body remains open while the server sends a complete 200 OK.
+  let post_hdrs = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/graceful-end".to_vec()),
+  ];
+  let sid = client.send_request_head(&post_hdrs, false).expect("post");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let key = key.expect("key");
+
+  assert_eq!(
+    engine.respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    ),
+    Ok(BodyRule::Send)
+  );
+  engine.shutdown(t0);
+
+  // Flush 200 OK + phase-1 GOAWAY + PING to client, feed client's PING ACK back, and expose
+  // phase-2 final GOAWAY while stream 1's inbound half is still open.
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  let ack = client.take_tx();
+  assert!(!ack.is_empty(), "client must emit PING ACK");
+  engine.receive(t0, &ack, |_| {}).expect("recv ping ack");
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  assert_eq!(engine.stage(), Stage::Draining);
+  assert!(engine.outbound().is_empty());
+  assert_eq!(engine.stats().open(), 1);
+
+  // Peer sends empty DATA(END_STREAM) producing no new outbound bytes -> stage advances directly
+  // to Closed without stalling in Closing.
+  let t1 = t0 + Duration::from_secs(1);
+  client
+    .send_data_chunk(sid, b"", true)
+    .expect("empty data end");
+  let end_wire = client.take_tx();
+  engine.receive(t1, &end_wire, |_| {}).expect("recv end");
+
+  assert!(engine.outbound().is_empty());
+  assert_eq!(
+    engine.stage(),
+    Stage::Closed,
+    "shutdown must reach Closed immediately when all output is already exposed"
+  );
+  assert_eq!(engine.deadline(), None);
+  engine.release(t1, key);
+}
+
+#[test]
+fn second_100_while_pending_returns_not_now_without_overwriting() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+
+  for max_interim in [8u32, 1u32] {
+    let opts = Options::server()
+      .with_write_burst(burst)
+      .with_max_concurrent_streams(256)
+      .with_limits(ProtoLimits::server().with_max_interim(max_interim));
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+    // Fill `core.tx` with 128 queued response heads so `inform` hits `WouldBlock`.
+    for i in 0..128 {
+      let _ = client.send_get(&format!("/dup100/{max_interim}/{i}"), &[]);
+      let w = client.take_tx();
+      let mut k = None;
+      engine
+        .receive(t0, &w, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("recv");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp");
+      engine.release(t0, k);
+    }
+
+    let post_expect = [
+      (b":method".to_vec(), b"POST".to_vec()),
+      (b":scheme".to_vec(), b"https".to_vec()),
+      (b":authority".to_vec(), b"a.example".to_vec()),
+      (b":path".to_vec(), b"/dup-100".to_vec()),
+      (b"expect".to_vec(), b"100-continue".to_vec()),
+    ];
+    let sid = client.send_request_head(&post_expect, false).expect("sid");
+    let w = client.take_tx();
+    let mut key = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          key = Some(r.key());
+        }
+      })
+      .expect("recv wait");
+    let key = key.expect("key");
+
+    // First 100 with fields queues under WouldBlock.
+    let mut h100 = ResponseHead::new(StatusCode::CONTINUE);
+    h100.fields_mut().append("x-a", b"1").expect("x-a");
+    assert_eq!(engine.inform(key, &h100), Ok(()));
+
+    // Second 100 while first is still pending must return NotNow (even when `max_interim == 1`)
+    // without overwriting or consuming interim quota.
+    assert_eq!(
+      engine.inform(key, &ResponseHead::new(StatusCode::CONTINUE)),
+      Err(SendRefused::NotNow),
+      "max_interim={max_interim}: pending 100 must return NotNow"
+    );
+
+    // Drain: original 100 with `x-a: 1` must arrive intact.
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+    let st = client.streams.get(&sid).expect("client stream");
+    assert_eq!(st.interims.len(), 1);
+    assert_eq!(st.interims[0][0].value, b"100");
+    assert!(
+      st.interims[0]
+        .iter()
+        .any(|f| f.name == b"x-a" && f.value == b"1"),
+      "original deferred 100 fields must survive rejected duplicate inform: {:?}",
+      st.interims[0]
+    );
+
+    // Remaining `max_interim - 1` interims must succeed and the next must be Invalid, proving the
+    // rejected duplicate 100 incremented `interim_count` only once.
+    for i in 0..max_interim.saturating_sub(1) {
+      assert_eq!(
+        engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
+        Ok(()),
+        "max_interim={max_interim}: remaining interim #{i} should succeed"
+      );
+    }
+    assert_eq!(
+      engine.inform(key, &ResponseHead::new(StatusCode::EARLY_HINTS)),
+      Err(SendRefused::Invalid),
+      "max_interim={max_interim}: interim beyond limit must be refused"
+    );
+    engine.release(t0, key);
+  }
+}
+
+#[test]
+fn shutdown_goaway_is_not_starved_by_full_batch_and_header_only_responses() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+
+  // Test both: (a) batch full with a few frames queued in core, and (b) batch full AND core.tx
+  // full with 128 queued heads so `begin_graceful_shutdown` initially hits `WouldBlock`.
+  for prefill_heads in [4usize, 128usize] {
+    let opts = Options::server()
+      .with_write_burst(burst)
+      .with_max_concurrent_streams(256)
+      .with_timeouts(Timeouts::server().with_drain(None))
+      .with_keep_alive(None);
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+    for i in 0..prefill_heads {
+      let _ = client.send_get(&format!("/pre/{prefill_heads}/{i}"), &[]);
+      let w = client.take_tx();
+      let mut k = None;
+      engine
+        .receive(t0, &w, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("recv pre");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp pre");
+      engine.release(t0, k);
+    }
+
+    // Begin graceful shutdown while `outbound` is at `burst` (and in case b, `core.tx` is full).
+    engine.shutdown(t0);
+    assert_eq!(engine.stage(), Stage::Draining);
+
+    // Repeatedly take small partial writes while opening and answering fresh header-only GETs;
+    // the initial graceful GOAWAY must enter core ahead of the new responses and reach the peer
+    // once the pre-shutdown bytes finish draining.
+    let mut sent_before_goaway = 0usize;
+    let mut step = 0usize;
+    while client.goaways_received.is_empty() && step < 4_000 {
+      step += 1;
+      let out = read_out(&engine);
+      let take = out.len().min(16);
+      assert!(
+        take > 0,
+        "prefill={prefill_heads}: outbound unexpectedly empty before GOAWAY"
+      );
+      engine.taken(take).expect("taken");
+      exposed += take as u64;
+      engine.written(t0, exposed, exposed);
+      client.feed(&out[..take]).expect("client feed");
+      sent_before_goaway += take;
+
+      if client.goaways_received.is_empty() && client.conn.active_local_streams() < 200 {
+        let _ = client.send_get(&format!("/starve/{prefill_heads}/{step}"), &[]);
+        let w = client.take_tx();
+        let mut k = None;
+        engine
+          .receive(t0, &w, |item| {
+            if let Inbound::Request(r) = item {
+              k = Some(r.key());
+            }
+          })
+          .expect("recv starve");
+        if let Some(k) = k {
+          let mut resp = ResponseHead::new(StatusCode::OK);
+          resp
+            .fields_mut()
+            .append("x-pad", b"0123456789abcdef01234567")
+            .expect("x-pad");
+          let _ = engine
+            .respond(t0, k, resp, BodyLength::Exact(0), true)
+            .expect("resp starve");
+          engine.release(t0, k);
+        }
+      }
+    }
+
+    assert!(
+      !client.goaways_received.is_empty(),
+      "prefill={prefill_heads}: graceful GOAWAY was starved after {sent_before_goaway} bytes / {step} steps"
+    );
+  }
+}

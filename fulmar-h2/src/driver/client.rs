@@ -315,10 +315,26 @@ impl<S: Sharing> DriverRole<S> for Client {
                 );
                 ports.insert(key, port);
                 if !end {
-                  if !data_for_engine.is_empty() {
-                    let _ = engine.send(now, key, data_for_engine);
+                  let mut send_err = None;
+                  if !data_for_engine.is_empty()
+                    && let Err(err) = engine.send(now, key, data_for_engine)
+                  {
+                    send_err = Some(err);
                   }
-                  let _ = engine.finish(now, key, trailers_for_engine);
+                  if send_err.is_none()
+                    && let Err(err) = engine.finish(now, key, trailers_for_engine)
+                  {
+                    send_err = Some(err);
+                  }
+                  if send_err.is_some()
+                    && let Some(port) = ports.remove(key)
+                  {
+                    // A failed send/finish on a newly opened stream resets the stream locally
+                    // without queuing `Inbound::Failed`, so complete the reply and release here.
+                    engine.release(now, key);
+                    port
+                      .fail_immediately(Error::new(ErrorKind::Internal, RetryClass::Unknown), wake);
+                  }
                 }
               }
               OpenBody::Channel(receiver) => {
@@ -557,14 +573,12 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
-  fn finish_remaining(
-    ports: &mut Self::Ports,
+  fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
-    conn_error: Option<&Error>,
-    panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
+    let mut kept = VecDeque::new();
     while let Some(cmd) = commands.pop_front() {
       match cmd {
         Command::Open(open) => {
@@ -575,9 +589,7 @@ impl<S: Sharing> DriverRole<S> for Client {
             wake.push(waker);
           }
         }
-        Command::Collect(collect) => {
-          ports.finish_collect(*collect, conn_error, panicking, wake);
-        }
+        Command::Collect(collect) => kept.push_back(Command::Collect(collect)),
         Command::Cancel(_)
         | Command::Credit(_)
         | Command::Wrote(_)
@@ -585,6 +597,23 @@ impl<S: Sharing> DriverRole<S> for Client {
         | Command::Released(_, _)
         | Command::Shutdown
         | Command::HandlesGone => {}
+      }
+    }
+    *commands = kept;
+  }
+
+  fn finish_remaining(
+    ports: &mut Self::Ports,
+    commands: &mut VecDeque<Self::Command>,
+    hub: &S::Ref<Hub<Self, S>>,
+    conn_error: Option<&Error>,
+    panicking: bool,
+    wake: &mut Vec<Waker>,
+  ) {
+    Self::fail_queued_commands(commands, hub, wake);
+    while let Some(cmd) = commands.pop_front() {
+      if let Command::Collect(collect) = cmd {
+        ports.finish_collect(*collect, conn_error, panicking, wake);
       }
     }
     ports.finish_all(hub, conn_error, panicking, wake);
