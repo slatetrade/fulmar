@@ -5,6 +5,7 @@ use super::pool::{BlockingExclusive, BlockingHome, BlockingLease, BlockingPool, 
 #[cfg(feature = "decompress")]
 use crate::decode;
 use crate::{
+  client::worse_class,
   options::{ClientConfig, ClientOptions},
   prepare,
   redirect::{self, RedirectDecision},
@@ -147,7 +148,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
     let mut followed: u32 = 0;
     let mut last_uri: Option<String> = None;
-    let mut rewrote_to_get = false;
+    let mut worst_class = RetryClass::Unprocessed;
 
     loop {
       let hop_method = request.head().method().clone();
@@ -181,18 +182,11 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
       let mut want = Want::new().with_lane(lane);
       let mut attempt: u32 = 0;
-      let mut first_class = RetryClass::Unprocessed;
 
       let response = loop {
         let lease = match self.pool.checkout(&origin, want, total) {
           Ok(lease) => lease,
-          Err(err) => {
-            let mut err = err.with_worse_class(first_class);
-            if rewrote_to_get {
-              err = err.with_worse_class(RetryClass::Unknown);
-            }
-            return Err(err);
-          }
+          Err(err) => return Err(err.with_worse_class(worst_class)),
         };
         let reused = lease.home.is_reused();
         let saved_options = request.options().clone();
@@ -232,7 +226,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
             if let Some(retry_want) = next_want
               && let Some(mut retry_req) = returned.take()
             {
-              first_class = err.retry_class();
+              worst_class = worse_class(worst_class, err.retry_class());
               if retry::is_stream_refusal(&err) {
                 retry_req.options_mut().set_after_refusal(true);
               }
@@ -241,11 +235,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
               attempt = 1;
               continue;
             }
-            let mut err = err.with_worse_class(first_class);
-            if rewrote_to_get {
-              err = err.with_worse_class(RetryClass::Unknown);
-            }
-            return Err(err);
+            return Err(err.with_worse_class(worst_class));
           }
         }
       };
@@ -257,18 +247,13 @@ impl<P: BlockingWire> BlockingClientCore<P> {
             request = next.request;
             origin = next.origin;
             last_uri = Some(next.uri);
-            rewrote_to_get |= next.rewrote_to_get;
+            if next.rewrote_to_get {
+              worst_class = RetryClass::Unknown;
+            }
             followed = followed.saturating_add(1);
             continue;
           }
-          RedirectDecision::Fail(err) => {
-            let err = if rewrote_to_get {
-              err.with_worse_class(RetryClass::Unknown)
-            } else {
-              err
-            };
-            return Err(err);
-          }
+          RedirectDecision::Fail(err) => return Err(err.with_worse_class(worst_class)),
         }
       } else {
         response

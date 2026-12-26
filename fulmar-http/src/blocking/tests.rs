@@ -1579,4 +1579,138 @@ fn both_clients_do_the_same() {
     drop(core);
     join_all(&handles);
   }
+
+  // 12. Hop 0 retries after IdleClosed and receives 307 to unreachable origin B: final Connect
+  //     error preserves RetryClass::IdleClosed across the method-preserving redirect.
+  {
+    let opts = plain_options().with_redirects(2);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(ok_reply("w")), Step::DropOnRead]);
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(307, b"http://b/next", b""))],
+    );
+    let core = make_core(wire, opts);
+    let wb = core
+      .send_request(Request::get("http://a/warm").unwrap())
+      .unwrap();
+    assert_eq!(wb.into_body().collect(64).unwrap(), b"w");
+
+    let err = core
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    drop(core);
+    join_all(&handles);
+  }
+
+  // 13. Cross-origin 307 strips sensitive trailers while preserving non-sensitive trailers, and
+  //     drops trailers to `None` when all trailers were stripped.
+  {
+    use crate::{Body, Bytes};
+
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a:8080",
+      vec![
+        ans(redir_reply(307, b"http://b:8080/hop2", b"")),
+        ans(ok_reply("done")),
+      ],
+    );
+    wire.add_conn(
+      "http://b:8080",
+      vec![ans(redir_reply(307, b"http://a:8080/hop3", b""))],
+    );
+
+    let mut trailers = Fields::new();
+    trailers
+      .append("authorization", "Bearer tr-auth-111")
+      .unwrap();
+    trailers.append("cookie", "sid=tr-cookie-222").unwrap();
+    trailers.append("x-sig", "tr-sig-444").unwrap();
+    trailers.mark_sensitive("x-sig").unwrap();
+    trailers.append("x-pub", "tr-pub-555").unwrap();
+
+    let body = Body::full_with_trailers(Bytes::from(b"payload".to_vec()), trailers);
+    let req = Request::post("http://a:8080/hop1").unwrap().with_body(body);
+
+    let core = make_core(wire, opts);
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.redirected_to(), Some("http://a:8080/hop3"));
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"done");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    let a1 = String::from_utf8_lossy(&recs[0].1).to_ascii_lowercase();
+    assert!(a1.contains("authorization: bearer tr-auth-111\r\n"));
+    assert!(a1.contains("cookie: sid=tr-cookie-222\r\n"));
+    assert!(a1.contains("x-sig: tr-sig-444\r\n"));
+    assert!(a1.contains("x-pub: tr-pub-555\r\n"));
+
+    for (label, idx) in [("B", 1usize), ("A#2", 2usize)] {
+      let text = String::from_utf8_lossy(&recs[idx].1).to_ascii_lowercase();
+      for forbidden in [
+        "authorization",
+        "cookie",
+        "x-sig",
+        "tr-auth-111",
+        "tr-cookie-222",
+        "tr-sig-444",
+      ] {
+        assert!(
+          !text.contains(forbidden),
+          "blocking {label} leaked {forbidden}"
+        );
+      }
+      assert!(text.contains("x-pub: tr-pub-555\r\n"));
+    }
+  }
+  {
+    use crate::{Body, Bytes};
+
+    let opts = plain_options().with_redirects(5);
+    let wire = ScriptBlockingWire::new(&opts);
+    let recorded = wire.recorded();
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a:8080",
+      vec![ans(redir_reply(307, b"http://b:8080/clean", b""))],
+    );
+    wire.add_conn("http://b:8080", vec![ans(ok_reply("ok"))]);
+
+    let mut trailers = Fields::new();
+    trailers.append("x-only-secret", "secret-only-999").unwrap();
+    trailers.mark_sensitive("x-only-secret").unwrap();
+    let body = Body::full_with_trailers(Bytes::from(b"data".to_vec()), trailers);
+    let req = Request::post("http://a:8080/start")
+      .unwrap()
+      .with_body(body);
+
+    let core = make_core(wire, opts);
+    let resp = core.send_request(req).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"ok");
+    drop(core);
+    join_all(&handles);
+
+    let recs = recorded.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(
+      String::from_utf8(recs[1].1.clone()).unwrap(),
+      "POST /clean HTTP/1.1\r\nhost: b:8080\r\ncontent-length: 4\r\n\r\ndata"
+    );
+  }
 }

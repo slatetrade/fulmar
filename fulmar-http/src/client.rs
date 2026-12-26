@@ -202,7 +202,7 @@ impl<P: Wire> Client<P> {
       } = prepared;
       let mut followed: u32 = 0;
       let mut last_uri: Option<String> = None;
-      let mut rewrote_to_get = false;
+      let mut worst_class = RetryClass::Unprocessed;
 
       loop {
         #[cfg(feature = "decompress")]
@@ -222,16 +222,12 @@ impl<P: Wire> Client<P> {
 
         let mut want = Want::new().with_lane(lane);
         let mut attempt: u32 = 0;
-        let mut first_class = RetryClass::Unprocessed;
 
         let response = loop {
           let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
             Ok(lease) => lease,
             Err(err) => {
-              let mut err = err.with_worse_class(first_class);
-              if rewrote_to_get {
-                err = err.with_worse_class(RetryClass::Unknown);
-              }
+              let err = err.with_worse_class(worst_class);
               let returned = (followed == 0).then(|| Box::new(request));
               return Err(SendError::new(err, returned));
             }
@@ -258,7 +254,7 @@ impl<P: Wire> Client<P> {
                 let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(send_err, version, reused, total) {
                   Ok((retry_req, retry_want)) => {
-                    first_class = err_class;
+                    worst_class = worse_class(worst_class, err_class);
                     request = *retry_req;
                     want = retry_want;
                     attempt = 1;
@@ -270,10 +266,7 @@ impl<P: Wire> Client<P> {
                 send_err
               };
               let (err, returned) = send_err.into_parts();
-              let mut err = err.with_worse_class(first_class);
-              if rewrote_to_get {
-                err = err.with_worse_class(RetryClass::Unknown);
-              }
+              let err = err.with_worse_class(worst_class);
               let returned = if followed == 0 { returned } else { None };
               return Err(SendError::new(err, returned));
             }
@@ -287,17 +280,14 @@ impl<P: Wire> Client<P> {
               request = next.request;
               origin = next.origin;
               last_uri = Some(next.uri);
-              rewrote_to_get |= next.rewrote_to_get;
+              if next.rewrote_to_get {
+                worst_class = RetryClass::Unknown;
+              }
               followed = followed.saturating_add(1);
               continue;
             }
             RedirectDecision::Fail(err) => {
-              let err = if rewrote_to_get {
-                err.with_worse_class(RetryClass::Unknown)
-              } else {
-                err
-              };
-              return Err(SendError::new(err, None));
+              return Err(SendError::new(err.with_worse_class(worst_class), None));
             }
           };
 
@@ -408,6 +398,15 @@ fn decide_retry<P: Wire>(
     return Ok((retry_req, retry_want));
   }
   Err(SendError::new(err, returned))
+}
+
+/// Returns the more cautious of two [`RetryClass`] values (`Unprocessed < IdleClosed < Unknown`).
+pub(crate) const fn worse_class(a: RetryClass, b: RetryClass) -> RetryClass {
+  match (a, b) {
+    (RetryClass::Unknown, _) | (_, RetryClass::Unknown) => RetryClass::Unknown,
+    (RetryClass::IdleClosed, _) | (_, RetryClass::IdleClosed) => RetryClass::IdleClosed,
+    (RetryClass::Unprocessed, RetryClass::Unprocessed) => RetryClass::Unprocessed,
+  }
 }
 
 /// Extracts `(version, reused)` from `lease` before moving it into [`Wire::exchange`].
