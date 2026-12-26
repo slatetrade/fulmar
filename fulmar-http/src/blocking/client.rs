@@ -326,6 +326,9 @@ impl Client {
 
   /// Sends `request` synchronously and returns the response head together with a [`BodyReader`].
   ///
+  /// A final response carrying `Connection: close` before the request is completely sent discards
+  /// the remaining request body.
+  ///
   /// Accepts the async client's requests directly (`Request<Body>`) as well as `Request<SendBody>`:
   ///
   /// ```no_run

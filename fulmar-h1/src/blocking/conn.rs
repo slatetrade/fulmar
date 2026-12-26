@@ -63,7 +63,9 @@ impl<H: Parking<Self>> H1Connection<H> {
   /// [`BodyReader`] owning the connection.
   ///
   /// Gives the request back with the error if the body was known or nothing of a reader was used.
-  /// `total` bounds the whole exchange, including reading the response body.
+  /// `total` bounds the whole exchange, including reading the response body. A final response
+  /// carrying `Connection: close` before the request is completely sent discards the remaining
+  /// request body.
   pub fn send_request(
     self,
     home: H,
@@ -367,7 +369,12 @@ impl<H> Conn<H> {
 
       if !just_read {
         // 0. Request body.
-        if sending.is_some() && failed.is_none() {
+        if engine.upload_cancelled() {
+          *sending = None;
+          output.clear();
+          *unflushed = false;
+          *abandoned_send = true;
+        } else if sending.is_some() && failed.is_none() {
           if *final_head && !engine.may_send_body() {
             let expected_zero = matches!(
               sending,
@@ -490,6 +497,7 @@ impl<H> Conn<H> {
         // 1. Output.
         if failed.is_none()
           && !*abandoned_send
+          && !engine.upload_cancelled()
           && (!output.is_empty() || io.waiting() > 0 || *unflushed)
         {
           let wire_before = io.progress().wire();
@@ -598,6 +606,26 @@ impl<H> Conn<H> {
           io.consume(consumed);
           *final_head = true;
           *to_come = length;
+          if engine.upload_cancelled() {
+            *sending = None;
+            output.clear();
+            *unflushed = false;
+            *abandoned_send = true;
+          } else if !engine.may_send_body() && sending.is_some() {
+            let expected_zero = matches!(
+              sending,
+              Some(Sending::Reader {
+                length: BodyLength::Exact(0),
+                ..
+              })
+            );
+            *sending = None;
+            if !expected_zero {
+              output.clear();
+              *unflushed = false;
+              *abandoned_send = true;
+            }
+          }
           break match head {
             Ok(head) => PumpExit::Response(head),
             Err(kind) => PumpExit::Err(Error::new(kind, engine.retry_class())),
@@ -640,6 +668,7 @@ impl<H> Conn<H> {
           if engine.wants_read() {
             let wants_write = failed.is_none()
               && !*abandoned_send
+              && !engine.upload_cancelled()
               && (!output.is_empty()
                 || io.waiting() > 0
                 || *unflushed
@@ -1605,6 +1634,80 @@ mod tests {
     drop(reader);
     assert!(parked.lock().unwrap().is_some());
     *parked.lock().unwrap() = None;
+    srv.join().unwrap();
+  }
+
+  /// When the engine has already finished framing a request body (`sending.is_none()`) while tail
+  /// bytes remain buffered in `output`, an early final answer carrying `Connection: close` must
+  /// discard the remaining `output` instead of continuing to write it.
+  #[test]
+  fn early_close_response_discards_buffered_finished_upload_tail() {
+    use std::io::Write as _;
+
+    const UPLOAD_LEN: usize = 12 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut head = Vec::new();
+      let mut byte = [0u8; 1];
+      while !head.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).unwrap();
+        assert!(n > 0);
+        head.push(byte[0]);
+      }
+      // Stop reading the request body so the client's loopback send buffer fills and leaves tail
+      // bytes in `output`, then reply with `200 OK` and `Connection: close`.
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone")
+        .unwrap();
+      sock.flush().unwrap();
+      let _ = done_rx.recv();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let limits = fulmar_proto::Limits::client().with_send_high_water(16 * 1024 * 1024);
+    let options = ClientOptions::new().with_limits(limits);
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+
+    let req = Request::post(&format!("http://{addr}/early-close"))
+      .unwrap()
+      .map_body(|_| SendBody::Known(Body::from(vec![b'u'; UPLOAD_LEN])));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &options)).begin(home, req, None) else {
+      panic!("request must stage");
+    };
+
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected early 200 response head");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+    assert!(
+      conn.sending.is_none(),
+      "whole body must have been framed into output before the response arrived"
+    );
+    assert!(
+      conn.engine.upload_cancelled(),
+      "engine must cancel the upload on an early Connection: close response"
+    );
+    assert!(
+      conn.output.is_empty() && conn.abandoned_send,
+      "blocking client must discard remaining buffered upload tail on early Connection: close"
+    );
+
+    let mut body = [0u8; 8];
+    let PumpExit::Direct(n) = conn.pump(Goal::Direct(&mut body)) else {
+      panic!("expected response body bytes");
+    };
+    assert_eq!(&body[..n], b"done");
+    assert!(matches!(conn.pump(Goal::Direct(&mut body)), PumpExit::End));
+
+    let _ = done_tx.send(());
+    drop(conn);
     srv.join().unwrap();
   }
 }

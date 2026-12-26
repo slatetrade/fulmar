@@ -61,7 +61,9 @@ impl<N: Net, H: Parking<Self>> H1Connection<N, H> {
   /// The response's [`Body`] takes ownership of the connection and parks it in
   /// `home` when the response completes cleanly. `total` bounds the whole
   /// exchange, including reading the response body. Dropping this future before
-  /// the final head arrives closes the connection.
+  /// the final head arrives closes the connection. A final response carrying
+  /// `Connection: close` before the request is completely sent discards the
+  /// remaining request body.
   pub async fn send_request(
     self,
     home: H,
