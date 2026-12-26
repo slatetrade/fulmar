@@ -22,13 +22,53 @@ mod server_tests;
 #[cfg(test)]
 mod tests;
 
-pub use h2_proto::{Client, Role, Server};
+pub use h2_proto::{Client, Server};
 pub use key::StreamKey;
 pub use out::{Outbound, WriteOverrun};
 pub use types::{
   BodyRule, Fault, Inbound, InboundData, InboundRequest, InboundResponse, InboundTrailers,
   InvalidHead, OpenRefused, RequestSettings, SendRefused, Stage, Stats, StreamFailure,
 };
+
+mod sealed {
+  use crate::{Options, engine::Engine};
+  use fulmar_proto::OptionsError;
+  use std::{alloc::Allocator, time::Instant};
+
+  pub trait Sealed: h2_proto::Role + Sized {
+    fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+      options: &Options,
+      now: Instant,
+      alloc: A,
+    ) -> Result<Engine<Self, B, A>, OptionsError>;
+  }
+}
+
+/// Compile-time HTTP/2 endpoint role marker. Sealed: only [`Client`] and [`Server`] implement it.
+pub trait Role: h2_proto::Role + sealed::Sealed {}
+
+impl sealed::Sealed for Client {
+  fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Engine<Self, B, A>, OptionsError> {
+    Engine::<Client, B, A>::new_client_in(options, now, alloc)
+  }
+}
+
+impl sealed::Sealed for Server {
+  fn new_engine<B: AsRef<[u8]>, A: Allocator + Clone>(
+    options: &Options,
+    now: Instant,
+    alloc: A,
+  ) -> Result<Engine<Self, B, A>, OptionsError> {
+    Engine::<Server, B, A>::new_server_in(options, now, alloc)
+  }
+}
+
+impl Role for Client {}
+impl Role for Server {}
 
 use crate::{
   Options, Reason,
@@ -44,7 +84,7 @@ use crate::{
     walk::Walk,
   },
 };
-use fulmar_proto::{Bytes, Fields, HeadBuilder, Scheme, Wait};
+use fulmar_proto::{Bytes, Fields, HeadBuilder, OptionsError, Scheme, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
 use std::{
@@ -97,7 +137,7 @@ pub(crate) type SendHeadFn<Ro, B, A> =
 ///
 /// `B`: a chunk of an outbound body. It need not be `Clone`. `A`: where the engine's own memory
 /// comes from, and that of the heads it gives out.
-pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
+pub struct Engine<Ro: h2_proto::Role, B = Bytes, A: Allocator = Global> {
   pub(crate) options: Options,
   pub(crate) core: Connection<Ro, A>,
   pub(crate) streams: Streams<Slot<A>, A>,
@@ -169,7 +209,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) settings_walks: usize,
 }
 
-impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
+impl<Ro: h2_proto::Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Engine")
       .field("is_client", &Ro::IS_CLIENT)
@@ -184,7 +224,23 @@ impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
   }
 }
 
+impl<Ro: Role, B: AsRef<[u8]>> Engine<Ro, B> {
+  /// Constructs an HTTP/2 engine on the global allocator, queueing initial `SETTINGS` (and the
+  /// client preface for [`Client`]) into [`outbound`](Self::outbound).
+  pub fn new(options: &Options, now: Instant) -> Result<Self, OptionsError> {
+    Self::new_in(options, now, Global)
+  }
+}
+
 impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
+  /// Constructs an HTTP/2 engine backed by `alloc`, queueing initial `SETTINGS` (and the client
+  /// preface for [`Client`]) into [`outbound`](Self::outbound).
+  pub fn new_in(options: &Options, now: Instant, alloc: A) -> Result<Self, OptionsError> {
+    Ro::new_engine(options, now, alloc)
+  }
+}
+
+impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   /// Feeds inbound octets cut anywhere. All of `input` is consumed unless the connection fails.
   pub fn receive<F: FnMut(Inbound<'_, A>)>(
     &mut self,

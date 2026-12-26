@@ -48,6 +48,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.out.shrink();
     }
     self.update_conn_write_clock(now);
+    self.update_conn_window_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
 
     if self.stage == Stage::Closing
       && self.out.is_empty()
@@ -69,6 +72,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.begin_shutdown(now, ErrorKind::ShutDown);
     self.settle(Some(now));
     self.update_conn_write_clock(now);
+    self.update_request_head_clock(now);
   }
 
   /// Transitions to `Draining`, queues `GOAWAY(NO_ERROR)` (client) or two-step graceful shutdown
@@ -178,7 +182,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
     self.clocks.begin_walk();
 
-    // 1. Fatal silent connection clocks: connection `write` and keepalive timeout.
+    // 1. Fatal silent connection clocks: connection `write`, then `Closing` guard, then keepalive.
     if self.conn_write.has_ended(now) {
       let already_fatal = self.fatal_fault.is_some();
       let fault = self.fail_silent_clock(Phase::Write, &mut on);
@@ -187,6 +191,14 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
       return Err(fault);
     }
+
+    if self.stage == Stage::Closing {
+      // Only connection write timeout may fire while draining final GOAWAY frames; re-note it
+      // and return without firing keepalive/handshake/idle/max_age/drain/stream clocks again.
+      self.clocks.note(self.conn_write.end());
+      return Ok(());
+    }
+
     if let KeepAliveState::Waiting { started } = self.ka_state
       && let Some(ka) = self.options.keep_alive()
       && started
@@ -195,13 +207,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     {
       let fault = self.fail_silent_clock(Phase::KeepAlive, &mut on);
       return Err(fault);
-    }
-
-    if self.stage == Stage::Closing {
-      // Only connection write timeout may fire while draining final GOAWAY frames; re-note it
-      // and return without firing handshake/idle/max_age/drain/stream clocks again.
-      self.clocks.note(self.conn_write.end());
-      return Ok(());
     }
 
     // 2. Handshake clock: GOAWAY(SETTINGS_TIMEOUT), `Closing`, `End::Other`.
@@ -268,9 +273,14 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     if drain_expired {
       self.drain.stop();
       self.handshake.stop();
+      self.idle.stop();
+      self.conn_window_clock.stop();
       self.max_age.stop();
       self.request_head.stop();
       self.request_head_stream = None;
+      self.field_block_completed = false;
+      self.ka_state = KeepAliveState::Off;
+      self.owes_ping = None;
       self.stage = Stage::Closing;
       if !Ro::IS_CLIENT {
         self.owes_goaway = Some(OwedGoAway::FinishGraceful);
@@ -595,7 +605,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
       InboundState::InFrame => {
         if !self.has_open_stream() {
-          if !self.request_head.runs() || self.request_head_stream.is_some() {
+          if completed || !self.request_head.runs() || self.request_head_stream.is_some() {
             self.request_head.start(now);
             self.request_head_stream = None;
             self.clocks.note(self.request_head.end());
@@ -622,6 +632,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.drain.stop();
     self.request_head.stop();
     self.request_head_stream = None;
+    self.field_block_completed = false;
     self.max_age.stop();
     self.ka_state = KeepAliveState::Off;
   }

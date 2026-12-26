@@ -456,6 +456,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
     self.flush_pending_write_clock(now);
     self.settle(Some(now));
+    self.update_conn_write_clock(now);
+    self.update_conn_window_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
     if matches!(self.stage, Stage::Closed | Stage::Closing) {
       return;
     }
@@ -1118,6 +1122,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.update_conn_write_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   pub(crate) fn stop_reading_impl(&mut self, now: Instant, stream: StreamKey) {
@@ -1515,11 +1521,16 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       && self.core.is_shutdown_complete()
     {
       self.stage = Stage::Closing;
+      self.ka_state = KeepAliveState::Off;
       self.owes_ping = None;
+      self.handshake.stop();
+      self.idle.stop();
+      self.conn_window_clock.stop();
       self.drain.stop();
       self.max_age.stop();
       self.request_head.stop();
       self.request_head_stream = None;
+      self.field_block_completed = false;
     }
   }
 
@@ -1645,12 +1656,14 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
     self.owes_goaway = None;
     self.owes_ping = None;
+    self.ka_state = KeepAliveState::Off;
     self.handshake.stop();
     self.idle.stop();
     self.drain.stop();
     self.max_age.stop();
     self.request_head.stop();
     self.request_head_stream = None;
+    self.field_block_completed = false;
     self.conn_window_clock.stop();
 
     self.fail_all_live_deferred(kind, End::Other);

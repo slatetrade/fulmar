@@ -686,7 +686,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.max_age.stop();
     self.request_head.stop();
     self.request_head_stream = None;
+    self.field_block_completed = false;
     self.conn_window_clock.stop();
+    self.ka_state = KeepAliveState::Off;
     self.owes_ping = None;
     self.owes_goaway = queue_goaway.then_some(OwedGoAway::Immediate(code));
     self.head_builder.clear();
