@@ -396,6 +396,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
 
   // 5. loona-h2::Frame::parse
   {
+    if !buffet::bufpool::is_allocator_initialized() {
+      buffet::bufpool::initialize_allocator_with_num_bufs(64).expect("buffet pool init");
+    }
     let wire_check = corpus.wire.clone();
     let expected_hash = corpus.header_hash;
     let expected_count = corpus.frame_count;
