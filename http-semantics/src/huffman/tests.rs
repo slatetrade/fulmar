@@ -69,9 +69,10 @@ fn the_end_is_checked_whatever_the_room() {
     }
     assert_eq!(decoded_len(&ones[..len]), Err(wrong));
   }
-  // `0` is five zeros, and three more are no padding. Nor is one octet of it.
+  // `0` is five zeros, and three more are no padding.
+  assert_eq!(decode(&[0], &mut [0; 9]), Err(HuffmanError::Padding));
+  // Ones behind the padding make it longer.
   for (tail, wrong) in [
-    (&[0x00][..], HuffmanError::Padding),
     (&[0xff][..], HuffmanError::Padding),
     (&[0xff, 0xff, 0xff, 0xfc][..], HuffmanError::Eos),
   ] {
