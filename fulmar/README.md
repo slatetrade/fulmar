@@ -38,6 +38,9 @@ fulmar = "0.1"
 # Reactor driver on smol with TLS and permessage-deflate
 fulmar = { version = "0.1", default-features = false, features = ["smol", "tls", "deflate"] }
 
+# Blocking HTTP/1.1 client with TLS (no async runtime)
+fulmar = { version = "0.1", default-features = false, features = ["http", "blocking", "tls"] }
+
 # Completion-I/O (compio) driver with TLS
 fulmar = { version = "0.1", default-features = false, features = ["compio", "tls"] }
 
@@ -100,6 +103,7 @@ let next_deadline = conn.poll_timeout();
 | `proto::websocket` | [`websocket-proto`] | `websocket` *(default)* | yes |
 | `trace` | [`fulmar-trace`] | `trace` *(default)* | yes |
 | `net` | [`fulmar-net`] | `net` | std |
+| `http` | [`fulmar-http`] | `http` | std |
 | `h1` | [`fulmar-h1`] | `h1` | std |
 | `h2` | [`fulmar-h2`] | `h2` | std |
 | `h3` | [`fulmar-h3`] | `h3` | std |
@@ -123,18 +127,21 @@ let next_deadline = conn.poll_timeout();
 | `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
 | `net` | `net` (`fulmar-net` from a URI to a byte stream, implies `trace`, `std`) | std |
+| `http` | `http` (`fulmar-http` pooled HTTP client and server over `fulmar-net`, `fulmar-h1`, and optionally `fulmar-h2`, implies `trace`, `std`) | std |
 | `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
-| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`) | std |
+| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`, and enables `fulmar-http/h2` when `http` is enabled) | std |
 | `h3` | `h3` (`fulmar-h3` async HTTP/3 driver, implies `h3-proto`, `trace`, `std`) | std |
-| `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver, implies `websocket`, `trace`, `std`) | std |
-| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio` when `net` is enabled) | std |
-| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol` when `net` is enabled) | std |
+| `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver; implies `websocket`, `trace`, `std`, and enables `websocket` on `fulmar-h1` and `fulmar-http` when enabled) | std |
+| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-http/tokio` when enabled) | std |
+| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-http/smol` when enabled) | std |
+| `blocking` | blocking HTTP/1.1 client and dialer (`fulmar-net/blocking`, `fulmar-h1/blocking`, `fulmar-http/blocking`) with no async runtime | std |
 | `compio` | `compio` (`fulmar-compio` thread-per-core driver, implies `websocket`, `trace`, `std`) | std |
-| `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for the streams of `fulmar-net`; an alias of `tls-aws-lc-rs` | std |
-| `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers and `fulmar-net` | std |
-| `tls-ring` | rustls with the ring crypto provider, on enabled drivers and `fulmar-net`; with both on, aws-lc-rs is chosen | std |
-| `platform-roots` | the system's trust anchors for the clients of `fulmar-net` | std |
+| `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for `fulmar-net` and `fulmar-http`; an alias of `tls-aws-lc-rs` | std |
+| `tls-aws-lc-rs` | rustls with the aws-lc-rs crypto provider, on enabled drivers, `fulmar-net`, and `fulmar-http` | std |
+| `tls-ring` | rustls with the ring crypto provider, on enabled drivers, `fulmar-net`, and `fulmar-http`; with both on, aws-lc-rs is chosen | std |
+| `platform-roots` | the system's trust anchors for the clients of `fulmar-net`, `fulmar-http`, and `fulmar-reactor` | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
+| `decompress` | bounded streaming `gzip`/`deflate` response decompression in `http-semantics` and `fulmar-http` | no_std (core) / std (`fulmar-http`) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
 | `assert-contracts` | opt-in panic on caller-contract violations in `websocket-proto` | no_std |
 
@@ -159,6 +166,7 @@ Copyright (c) 2026 SlateTrade Authors.
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
 [`fulmar-net`]: https://crates.io/crates/fulmar-net
+[`fulmar-http`]: https://crates.io/crates/fulmar-http
 [`fulmar-h1`]: https://crates.io/crates/fulmar-h1
 [`fulmar-h2`]: https://crates.io/crates/fulmar-h2
 [`fulmar-h3`]: https://crates.io/crates/fulmar-h3
