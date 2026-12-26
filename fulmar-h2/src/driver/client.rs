@@ -177,7 +177,7 @@ impl<S: Sharing> DriverRole<S> for Client {
 
     if published.open != is_open {
       published.open = is_open;
-      hub.open.store(is_open, Ordering::Relaxed);
+      hub.open.store(is_open, Ordering::Release);
       if !is_open {
         let janitor = hub.change.with(|told| {
           if told.state == Change::Open {
@@ -194,11 +194,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
     if published.free != free {
       published.free = free;
-      hub.free.store(free, Ordering::Relaxed);
+      hub.free.store(free, Ordering::Release);
     }
     if published.queued != queued {
       published.queued = queued;
-      hub.queued.store(queued, Ordering::Relaxed);
+      hub.queued.store(queued, Ordering::Release);
     }
   }
 
@@ -330,17 +330,17 @@ impl<S: Sharing> Handle<S> {
 
   #[inline]
   pub(crate) fn is_open(&self) -> bool {
-    self.guard.hub.open.load(Ordering::Relaxed)
+    self.guard.hub.open.load(Ordering::Acquire)
   }
 
   #[inline]
   pub(crate) fn free_streams(&self) -> usize {
-    self.guard.hub.free.load(Ordering::Relaxed)
+    self.guard.hub.free.load(Ordering::Acquire)
   }
 
   #[inline]
   pub(crate) fn queued(&self) -> usize {
-    self.guard.hub.queued.load(Ordering::Relaxed)
+    self.guard.hub.queued.load(Ordering::Acquire)
   }
 
   pub(crate) fn poll_change(&self, cx: &mut Context<'_>) -> Poll<Change> {

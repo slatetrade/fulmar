@@ -1952,6 +1952,11 @@ async fn too_large_until_bodies_stream() {
     };
     assert_eq!(err.error().kind(), ErrorKind::Refused(Limit::Body));
     assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+    let head = err
+      .error()
+      .head()
+      .unwrap_or_else(|| panic!("{label} error must carry response head"));
+    assert_eq!(head.status(), StatusCode::OK);
   }
 
   for res in [r_n1, r_n2] {
@@ -2174,4 +2179,54 @@ async fn against_hyper() {
     async move { task.await.expect("driver task") }
   })
   .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn announced_body_over_limit_preserves_response_head() {
+  let (c_end, s_end) = link(230, Plan::new());
+  let opts =
+    Options::client().with_limits(fulmar_proto::Limits::client().with_max_body_bytes(Some(100)));
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          peer
+            .send_response_head(
+              sid,
+              201,
+              &[("content-length", "500"), ("x-marker", "kept")],
+              false,
+            )
+            .unwrap();
+          peer.push_data(sid, vec![b'x'; 500], true);
+        }
+        ScriptControl::Continue
+      })
+      .await;
+  });
+
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let err = conn
+    .send_request(Request::get("http://sim.test/over-limit").unwrap())
+    .await
+    .expect_err("response over max_body_bytes must fail with Refused(Body)");
+  assert_eq!(err.error().kind(), ErrorKind::Refused(Limit::Body));
+  assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+  let head = err
+    .error()
+    .head()
+    .expect("error must preserve the response head");
+  assert_eq!(head.status(), StatusCode::CREATED);
+  assert_eq!(head.fields().get("x-marker"), Some(b"kept".as_slice()));
+
+  conn.shutdown();
+  drop(conn);
+  let drv_res = driver_task.await.unwrap();
+  assert!(drv_res.is_ok(), "driver stays healthy: {drv_res:?}");
+  server_task.await.unwrap();
 }

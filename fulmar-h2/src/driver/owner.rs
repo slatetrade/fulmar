@@ -752,7 +752,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
-    // 4. Answer every remaining port and every remaining command.
+    // 4. Publish closed counters BEFORE answering replies so a woken caller retrying
+    //    immediately cannot observe a stale `open == true` or non-zero stream budget.
+    self.published.open = false;
+    self.published.free = 0;
+    self.published.queued = 0;
+    self.hub.open.store(false, Ordering::Release);
+    self.hub.free.store(0, Ordering::Release);
+    self.hub.queued.store(0, Ordering::Release);
+
+    // 5. Answer every remaining port and every remaining command.
     Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
@@ -760,13 +769,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       &mut self.wake,
     );
 
-    // 5. Publish `Ended` and closed counters, then wake all collected wakers outside any lock.
-    self.published.open = false;
-    self.published.free = 0;
-    self.published.queued = 0;
-    self.hub.open.store(false, Ordering::Relaxed);
-    self.hub.free.store(0, Ordering::Relaxed);
-    self.hub.queued.store(0, Ordering::Relaxed);
+    // 6. Publish final stats and `Ended`, then wake all collected wakers outside any lock.
     if !panicking {
       self.hub.stats.store(self.engine.stats());
     }

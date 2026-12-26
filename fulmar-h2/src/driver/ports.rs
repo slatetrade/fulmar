@@ -231,7 +231,8 @@ impl<S: Sharing> Ports<S> {
         let announced_len = parse_content_length(head.fields().get("content-length"));
         if !port.is_head && announced_len.is_some_and(|len| len > MAX_GATHERED_BODY as u64) {
           port.needs_reset = true;
-          let err = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+          let err =
+            Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown).with_head(head);
           port.set_ready(Err(SendError::new(err, None)), &mut self.ready_keys);
           self.reset_keys.push(key);
           return;
@@ -262,10 +263,13 @@ impl<S: Sharing> Ports<S> {
         if new_len > MAX_GATHERED_BODY {
           port.gathered.clear();
           port.gathered.shrink_to_fit();
-          port.head = None;
+          let head = port.head.take();
           port.received_in_call = 0;
           port.needs_reset = true;
-          let err = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+          let mut err = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+          if let Some(head) = head {
+            err = err.with_head(head);
+          }
           port.set_ready(Err(SendError::new(err, None)), &mut self.ready_keys);
           self.reset_keys.push(key);
           return;
@@ -328,10 +332,13 @@ impl<S: Sharing> Ports<S> {
         }
         port.gathered.clear();
         port.gathered.shrink_to_fit();
-        port.head = None;
+        let head = port.head.take();
         port.received_in_call = 0;
         port.needs_reset = true;
-        let err = Error::new(ErrorKind::Timeout(Phase::Body), RetryClass::Unknown);
+        let mut err = Error::new(ErrorKind::Timeout(Phase::Body), RetryClass::Unknown);
+        if let Some(head) = head {
+          err = err.with_head(head);
+        }
         port.set_ready(Err(SendError::new(err, None)), &mut self.ready_keys);
         self.reset_keys.push(key);
       }
@@ -355,10 +362,12 @@ impl<S: Sharing> Ports<S> {
           let options = mem::take(&mut port.options);
           Box::new(Request::from_parts(head, body, options))
         });
-        let error = Error::from(failure);
+        let mut error = Error::from(failure);
+        if let Some(head) = port.head.take() {
+          error = error.with_head(head);
+        }
         port.gathered.clear();
         port.gathered.shrink_to_fit();
-        port.head = None;
         port.received_in_call = 0;
         port.needs_reset = false;
         port.set_ready(Err(SendError::new(error, returned)), &mut self.ready_keys);

@@ -1101,6 +1101,111 @@ mod tokio_unit {
     }
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn finish_publishes_closed_counters_before_answering_replies() {
+    // Observes `Handle` counters on every lock acquisition inside `Owner::finish` after
+    // `hub.inbox.close()` (call #1). The second lock acquisition is `Reply::put` inside
+    // `finish_remaining`, at which point `is_open()` must already be `false` and both
+    // `free_streams()` and `queued()` must already be `0`.
+    thread_local! {
+      static CHECK_IN_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+      static FINISH_LOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+      static SAW_STALE_ON_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+      static OBSERVED_HANDLE: std::cell::RefCell<Option<Handle<FinishOrderSharing>>> =
+        const { std::cell::RefCell::new(None) };
+    }
+
+    struct FinishOrderLock<T>(Mutex<T>);
+
+    impl<T> Lock<T> for FinishOrderLock<T> {
+      fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+      }
+
+      fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if CHECK_IN_FINISH.with(std::cell::Cell::get) {
+          let call = FINISH_LOCK_CALLS.with(|c| {
+            let n = c.get() + 1;
+            c.set(n);
+            n
+          });
+          // Call #1 is `hub.inbox.close()`. Call #2+ are `Reply::put` and `hub.change.with`.
+          if call >= 2 {
+            OBSERVED_HANDLE.with(|cell| {
+              if let Some(h) = cell.borrow().as_ref()
+                && (h.is_open() || h.free_streams() != 0 || h.queued() != 0)
+              {
+                SAW_STALE_ON_REPLY.with(|s| s.set(true));
+              }
+            });
+          }
+        }
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+      }
+
+      fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        match self.0.try_lock() {
+          Ok(mut guard) => Some(f(&mut guard)),
+          Err(TryLockError::Poisoned(err)) => Some(f(&mut err.into_inner())),
+          Err(TryLockError::WouldBlock) => None,
+        }
+      }
+    }
+
+    enum FinishOrderSharing {}
+
+    impl Sharing for FinishOrderSharing {
+      type Ref<T: 'static> = Arc<T>;
+      type Lock<T: 'static> = FinishOrderLock<T>;
+      type Flag = AtomicBool;
+    }
+
+    let (c_end, s_end) = link(209, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<FinishOrderSharing>::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so `is_open() == true` and `free_streams() > 0`.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+    assert!(handle.is_open());
+    assert!(handle.free_streams() > 0);
+
+    // Queue a request in the inbox so `Owner::finish` answers its reply via `Reply::put`.
+    let mut fut = handle.send_request(Request::get("http://sim.test/closed-first").unwrap());
+    assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+
+    OBSERVED_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle.clone()));
+    FINISH_LOCK_CALLS.with(|c| c.set(0));
+    SAW_STALE_ON_REPLY.with(|s| s.set(false));
+    CHECK_IN_FINISH.with(|c| c.set(true));
+
+    drop(owner);
+
+    CHECK_IN_FINISH.with(|c| c.set(false));
+    OBSERVED_HANDLE.with(|cell| *cell.borrow_mut() = None);
+
+    assert!(
+      FINISH_LOCK_CALLS.with(std::cell::Cell::get) >= 2,
+      "expected finish() to close inbox and answer reply"
+    );
+    assert!(
+      !SAW_STALE_ON_REPLY.with(std::cell::Cell::get),
+      "Reply::put ran before closed hub counters were published"
+    );
+
+    let Poll::Ready(Err(se)) = Pin::new(&mut fut).poll(&mut cx) else {
+      panic!("request must fail with Closed");
+    };
+    assert_eq!(se.error().kind(), ErrorKind::Closed);
+  }
+
   async fn send_owned(
     conn: ClientConnection,
     req: Request,
