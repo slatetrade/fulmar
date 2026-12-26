@@ -284,7 +284,7 @@ impl<S: Sharing> Port<S> {
   }
 
   /// Active collector capacity, for internal reservation tests.
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn collecting_capacity(&self) -> Option<usize> {
     self.collecting.as_ref().map(|c| c.buf.capacity())
   }
@@ -416,7 +416,7 @@ impl<S: Sharing> Ports<S> {
   }
 
   /// Returns active collector capacities across all live ports (for reservation tests).
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn collecting_capacities(&self) -> Vec<usize> {
     self
       .slots

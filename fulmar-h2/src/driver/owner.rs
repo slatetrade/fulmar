@@ -447,7 +447,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   }
 
   /// Borrows the port table for internal unit tests.
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn ports(&self) -> &Ro::Ports {
     &self.ports
   }
