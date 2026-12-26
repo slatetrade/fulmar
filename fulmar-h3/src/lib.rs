@@ -46,7 +46,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[doc(hidden)]
 pub mod harness {
   use crate::quic::tls::{self, ClientTls, ServerTls};
-  use fulmar_tls::rustls;
+  use core::any::Any;
+  use fulmar_tls::rustls::{self, pki_types::CertificateDer};
   use quinn_proto::crypto;
   use std::sync::Arc;
 
@@ -70,6 +71,19 @@ pub mod harness {
     config: Arc<rustls::ServerConfig>,
   ) -> Result<Arc<dyn crypto::ServerConfig>, rustls::Error> {
     Ok(ServerTls::new(config)?)
+  }
+
+  /// The protocol and the server name in what `Session::handshake_data` gave.
+  pub fn handshake_data(data: Box<dyn Any>) -> Option<(Option<Vec<u8>>, Option<String>)> {
+    let data = data.downcast::<tls::HandshakeData>().ok()?;
+    let protocol = data.alpn().map(<[u8]>::to_vec);
+    Some((protocol, data.server_name().map(str::to_owned)))
+  }
+
+  /// The certificates in what `Session::peer_identity` gave.
+  pub fn certificates(identity: Box<dyn Any>) -> Option<Vec<CertificateDer<'static>>> {
+    let identity = identity.downcast::<tls::PeerCertificates>().ok()?;
+    Some(identity.0)
   }
 
   /// How many packets this process has sent as zeros because their encryption failed.

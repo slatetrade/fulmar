@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-h3` — TLS for QUIC
+
+What HTTP/3 needs of cryptography: the `crypto` traits of quinn-proto over rustls 0.24, and the keys that sign connection IDs and make stateless reset tokens. No client and no server use it yet, and there is no new public API. It stands on `fulmar-tls` and rustls 0.24. **So `fulmar-h3` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
+
+### Added
+
+- **The features `tls-aws-lc-rs` (alias `tls`, and the default) and `tls-ring`** choose who does the cryptography. With both, aws-lc-rs does. Without either, the crate is `proto` and `VERSION`, as before.
+- The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs` and `tls-ring` on to `fulmar-h3`.
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**

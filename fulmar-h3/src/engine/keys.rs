@@ -49,9 +49,9 @@ impl fmt::Debug for Secret {
 /// octets.
 ///
 /// ```text
-/// nonce: 4 octets | s: 1 octet | tag: 3 octets
-/// s   = shard XOR the first octet of H(0, nonce)
-/// tag = the first 3 octets of H(1, nonce, s)
+/// nonce (4 octets) | s (1 octet) | tag (3 octets)
+/// s:   shard XOR the first octet of H(0, nonce)
+/// tag: the first 3 octets of H(1, nonce, s)
 /// ```
 ///
 /// The octets of a hash are in the little-endian order in which SipHash gives them.
