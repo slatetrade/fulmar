@@ -357,29 +357,29 @@ impl<N: Net, H> Conn<N, H> {
     let mut wcx = Context::from_waker(watch.waker());
     let now = LazyTimer::<N::Runtime>::now();
     let is_body_goal = matches!(goal, Goal::Bytes | Goal::Direct(_));
-    if is_body_goal {
-      if let Some(total_at) = *total
-        && total_at <= now
-      {
-        let class = if io.progress().exposed() > *mark {
-          RetryClass::Unknown
-        } else {
-          RetryClass::Unprocessed
-        };
-        let err = Error::new(ErrorKind::Timeout(Phase::Total), class);
-        if failed.is_none() {
-          *failed = Some(err.clone());
-        }
-        output.settle();
-        io.settle();
-        return PumpExit::Err(err);
+    if let Some(total_at) = *total
+      && total_at <= now
+    {
+      let class = if io.progress().exposed() > *mark {
+        RetryClass::Unknown
+      } else {
+        RetryClass::Unprocessed
+      };
+      let err = Error::new(ErrorKind::Timeout(Phase::Total), class);
+      if is_body_goal && failed.is_none() {
+        *failed = Some(err.clone());
       }
+      output.settle();
+      io.settle();
+      return PumpExit::Err(err);
+    }
+    if is_body_goal {
       engine.want_body(now);
     }
 
     let mut result = None;
 
-    for round in 0..MAX_ROUNDS {
+    for _ in 0..MAX_ROUNDS {
       let levels_before = (
         engine.may_send_body(),
         engine.wants_read(),
@@ -388,7 +388,16 @@ impl<N: Net, H> Conn<N, H> {
       let mut moved = false;
 
       // 0. Request body.
-      if sending.is_some() && failed.is_none() {
+      if engine.upload_cancelled() {
+        if sending.take().is_some() {
+          moved = true;
+        }
+        if !output.is_empty() {
+          output.clear();
+          moved = true;
+        }
+        *unflushed = false;
+      } else if sending.is_some() && failed.is_none() {
         if *final_head && !engine.may_send_body() {
           let expected_zero = matches!(
             sending,
@@ -400,6 +409,7 @@ impl<N: Net, H> Conn<N, H> {
           *sending = None;
           if !expected_zero {
             output.clear();
+            *unflushed = false;
           }
           moved = true;
         } else {
@@ -541,7 +551,10 @@ impl<N: Net, H> Conn<N, H> {
       }
 
       // 1. Output.
-      if failed.is_none() && (!output.is_empty() || io.waiting() > 0 || *unflushed) {
+      if failed.is_none()
+        && !engine.upload_cancelled()
+        && (!output.is_empty() || io.waiting() > 0 || *unflushed)
+      {
         let wire_before = io.progress().wire();
         let mut write_err: Option<Error> = None;
 
@@ -744,6 +757,24 @@ impl<N: Net, H> Conn<N, H> {
           *final_head = true;
           *failed_read_until = None;
           *to_come = length;
+          if engine.upload_cancelled() {
+            *sending = None;
+            output.clear();
+            *unflushed = false;
+          } else if !engine.may_send_body() {
+            let expected_zero = matches!(
+              sending,
+              Some(Sending::Streamed {
+                expected_zero: true,
+                ..
+              })
+            );
+            *sending = None;
+            if !expected_zero {
+              output.clear();
+              *unflushed = false;
+            }
+          }
           if failed.is_some() {
             engine.handle_sent(now, 0, 0, io.progress().exposed() > *mark);
           }
@@ -872,10 +903,7 @@ impl<N: Net, H> Conn<N, H> {
                   continue;
                 }
                 Poll::Ready(Ok(_)) => {
-                  moved = true;
-                  if round.saturating_add(1) < MAX_ROUNDS {
-                    continue;
-                  }
+                  continue;
                 }
                 Poll::Ready(Err(err)) => {
                   engine.handle_failed(now, io.progress().exposed() > *mark);
@@ -1113,9 +1141,20 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       ));
     }
 
-    // Note progress mark, encode the request head, and apply per-exchange options.
+    // Note progress mark, check `total` before staging, encode the request head,
+    // and apply per-exchange options.
     self.mark = taken;
     let now = LazyTimer::<N::Runtime>::now();
+    if let Some(total_at) = total
+      && total_at <= now
+    {
+      let req = reconstruct_request_from_parts(head, parts, options);
+      self.park();
+      return Err(SendError::new(
+        Error::new(ErrorKind::Timeout(Phase::Total), RetryClass::Unprocessed),
+        Some(Box::new(req)),
+      ));
+    }
 
     let (body_len, has_trailers, sending, saved) = match parts {
       BodyParts::Known { data, trailers } => {

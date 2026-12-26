@@ -3743,3 +3743,284 @@ async fn retried_finished_channel_keeps_trailers() {
     "retried channel must preserve trailers: {wire}"
   );
 }
+
+/// Calling `send_request` with an already-expired `total` deadline must write
+/// zero bytes to the transport, park the clean connection, and return the
+/// untouched request with `Timeout(Total)` + `Unprocessed` even if a peer would
+/// answer immediately.
+#[tokio::test(start_paused = true)]
+async fn expired_total_writes_nothing_and_returns_request() {
+  let (c, s) = link(158, Plan::new());
+  let trace = c.trace();
+  let server = tokio::spawn(
+    Script::new(s)
+      .answer(response_counted(200, "", b"should-not-run"))
+      .run(),
+  );
+
+  let rec = HomeRecord::new();
+  let conn = boxed_h1::<CountingHome>(c, &ClientOptions::new());
+  let past = fulmar_net::LazyTimer::<agnostic_net::tokio::Runtime>::now()
+    .checked_sub(Duration::from_millis(1))
+    .expect("past instant");
+  let req = Request::post("http://example.com/already-expired")
+    .unwrap()
+    .with_body("payload");
+
+  let err = conn
+    .send_request(rec.home(), req, Some(past))
+    .await
+    .expect_err("already-expired total must fail immediately");
+  let (error, returned) = err.into_parts();
+  assert_eq!(error.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+  assert!(
+    trace.sent().is_empty(),
+    "zero bytes may leave when total is already expired"
+  );
+  assert_eq!(rec.parked(), 1, "untouched connection must be parked");
+  let returned = *returned.expect("untouched request must come back");
+  assert_eq!(
+    returned.uri().as_str(),
+    "http://example.com/already-expired"
+  );
+  assert_eq!(returned.into_body().collect(64).await.unwrap(), b"payload");
+  drop(rec.take());
+  server.abort();
+}
+
+/// An early final rejection (`417` instead of `100 Continue`) with a nonempty
+/// response body drops the upload `BodyReceiver` immediately before returning
+/// the response head, waking a producer blocked in `BodySender::send` so
+/// `tokio::join!(send_request, producer)` completes without deadlocking.
+#[tokio::test(start_paused = true)]
+async fn early_rejection_wakes_channel_producer_before_body_read() {
+  let (c, s) = link(159, Plan::new());
+  let resp_417 = response_counted(417, "connection: close\r\n", b"expectation failed");
+  let server = tokio::spawn(Script::new(s).answer(resp_417).run());
+
+  let (mut tx, body) = Body::channel(8);
+  let mut conn = boxed_client(c, &ClientOptions::new());
+  let req = Request::post("http://example.com/expect-417")
+    .unwrap()
+    .with_expect_continue(true)
+    .with_body(body);
+
+  let producer = async move {
+    // First send fills the 8-byte channel buffer; second blocks until receiver drops.
+    tx.send(Bytes::copy_from_slice(b"12345678")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"blocked")).await
+  };
+
+  let (send_res, prod_res) = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::join!(conn.send_request(req), producer)
+  })
+  .await
+  .expect("join!(send_request, producer) must not deadlock on early 417");
+
+  assert!(
+    prod_res.is_err(),
+    "blocked channel producer must wake with Closed once 417 cancels upload"
+  );
+  let resp = send_res.expect("early 417 response");
+  assert_eq!(resp.status().code(), 417);
+  assert_eq!(
+    resp.into_body().collect(64).await.unwrap(),
+    b"expectation failed"
+  );
+  drop(conn);
+  let _ = server.await;
+}
+
+/// When a small POST body finished staging (`sending == None`) and only part of
+/// it has been written to the socket, an early `413` with `Connection: close`
+/// and a nonempty response body must discard all remaining staged request bytes
+/// so polling the response body writes nothing more to the transport.
+#[tokio::test(start_paused = true)]
+async fn no_staged_request_bytes_written_after_upload_cancelled() {
+  struct Early413PartialWriteStream {
+    sent_before_413: usize,
+    sent_after_413: Arc<AtomicUsize>,
+    delivered_head: bool,
+    delivered_body: bool,
+    head: Vec<u8>,
+    body: Vec<u8>,
+  }
+
+  impl AsyncRead for Early413PartialWriteStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if this.sent_before_413 == 0 {
+        return Poll::Pending;
+      }
+      if !this.delivered_head {
+        this.delivered_head = true;
+        let n = this.head.len().min(buf.len());
+        buf[..n].copy_from_slice(&this.head[..n]);
+        return Poll::Ready(Ok(n));
+      }
+      if !this.delivered_body {
+        this.delivered_body = true;
+        let n = this.body.len().min(buf.len());
+        buf[..n].copy_from_slice(&this.body[..n]);
+        return Poll::Ready(Ok(n));
+      }
+      Poll::Ready(Ok(0))
+    }
+  }
+
+  impl AsyncWrite for Early413PartialWriteStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.delivered_head {
+        if this.sent_before_413 == 0 {
+          // Accept only a prefix of the staged head + body, leaving the rest in `output`.
+          let take = buf.len().min(32);
+          this.sent_before_413 += take;
+          return Poll::Ready(Ok(take));
+        }
+        return Poll::Pending;
+      }
+      // After the 413 head has been delivered, no further request bytes may be written.
+      this.sent_after_413.fetch_add(buf.len(), Ordering::SeqCst);
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let sent_after_413 = Arc::new(AtomicUsize::new(0));
+  let stream = NetStream::boxed(
+    Early413PartialWriteStream {
+      sent_before_413: 0,
+      sent_after_413: Arc::clone(&sent_after_413),
+      delivered_head: false,
+      delivered_body: false,
+      head: b"HTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: 8\r\n\r\n"
+        .to_vec(),
+      body: b"rejected".to_vec(),
+    },
+    ConnectInfo::new(None),
+  );
+  let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
+  let req = Request::post("http://example.com/staged-cancel")
+    .unwrap()
+    .with_body(Body::from(vec![b'z'; 1024]));
+  let resp = conn
+    .send_request(req)
+    .await
+    .expect("early 413 head arrives while staged body still waits in output");
+  assert_eq!(resp.status().code(), 413);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"rejected");
+  assert_eq!(
+    sent_after_413.load(Ordering::SeqCst),
+    0,
+    "no staged request bytes may be written after 413 cancels upload"
+  );
+}
+
+/// If the final byte of a response head arrives on the 32nd `poll_fill` round
+/// right as `response_head` expires, the engine still sees the buffered head
+/// and returns `200` rather than timing out.
+#[tokio::test(start_paused = true)]
+async fn response_completing_on_round_32_beats_expired_clock() {
+  struct Exact32FillStream {
+    wrote_req: bool,
+    ready: Arc<AtomicBool>,
+    response: Vec<u8>,
+    pos: usize,
+    fills: usize,
+  }
+
+  impl AsyncRead for Exact32FillStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.ready.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      if this.pos >= this.response.len() {
+        return Poll::Ready(Ok(0));
+      }
+      // Deliver 1 byte on each of the first 31 fills, then the remainder on fill 32.
+      this.fills += 1;
+      let want = if this.fills < 32 {
+        1
+      } else {
+        this.response.len() - this.pos
+      };
+      let n = want.min(buf.len());
+      buf[..n].copy_from_slice(&this.response[this.pos..this.pos + n]);
+      this.pos += n;
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for Exact32FillStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.get_mut().wrote_req = true;
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let ready = Arc::new(AtomicBool::new(false));
+  let response = response_counted(200, "", b"ok32");
+  assert!(response.len() > 32);
+  let stream = NetStream::boxed(
+    Exact32FillStream {
+      wrote_req: false,
+      ready: Arc::clone(&ready),
+      response,
+      pos: 0,
+      fills: 0,
+    },
+    ConnectInfo::new(None),
+  );
+  let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
+  let req = Request::get("http://example.com/round32").unwrap();
+  let mut fut = Box::pin(conn.send_request(req));
+  {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+  }
+
+  // Advance past the 60 s `response_head` deadline, then make all 32 fills ready.
+  tokio::time::sleep(Duration::from_secs(61)).await;
+  ready.store(true, Ordering::SeqCst);
+
+  let resp = fut
+    .await
+    .expect("complete head buffered on round 32 must return 200, not Timeout");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(16).await.unwrap(), b"ok32");
+}

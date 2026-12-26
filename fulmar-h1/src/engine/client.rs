@@ -578,6 +578,14 @@ impl ClientConnection {
       && matches!(self.request_body, RequestBody::Open)
   }
 
+  /// Whether the engine cancelled the outbound request upload (for example
+  /// after an early final response with `Connection: close` or in place of
+  /// `100 Continue`).
+  #[inline]
+  pub const fn upload_cancelled(&self) -> bool {
+    matches!(self.request_body, RequestBody::Cancelled) || self.spent_after_end
+  }
+
   /// Writes framing prefix bytes for `len` payload octets into `out` and
   /// returns the [`PayloadFraming`] describing the prefix length and suffix.
   ///
