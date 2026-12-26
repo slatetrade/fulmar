@@ -6,12 +6,77 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+  )
+)]
 
 /// Sans-I/O HTTP/3 protocol core re-exported from [`h3_proto`].
 pub use h3_proto as proto;
 
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[allow(dead_code)] // the engine uses it
+mod engine;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[allow(dead_code)] // the engine uses it
+mod quic;
+
+#[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+mod testing;
+
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The TLS of this crate for bare quinn-proto endpoints. **For tests only:** it is
+/// no part of what the API promises, and changes without notice.
+#[cfg(all(
+  feature = "test-harness",
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+#[doc(hidden)]
+pub mod harness {
+  use crate::quic::tls::{self, ClientTls, ServerTls};
+  use fulmar_tls::rustls;
+  use quinn_proto::crypto;
+  use std::sync::Arc;
+
+  /// For one connect.
+  ///
+  /// # Errors
+  ///
+  /// rustls's, when `config` cannot be used for QUIC.
+  pub fn client(
+    config: Arc<rustls::ClientConfig>,
+  ) -> Result<Arc<dyn crypto::ClientConfig>, rustls::Error> {
+    Ok(ClientTls::new(config)?.attempt())
+  }
+
+  /// For a server.
+  ///
+  /// # Errors
+  ///
+  /// rustls's, when `config` cannot be used for QUIC.
+  pub fn server(
+    config: Arc<rustls::ServerConfig>,
+  ) -> Result<Arc<dyn crypto::ServerConfig>, rustls::Error> {
+    Ok(ServerTls::new(config)?)
+  }
+
+  /// How many packets this process has sent as zeros because their encryption failed.
+  pub fn failed_seals() -> u64 {
+    tls::failed_seals()
+  }
+}
 
 #[cfg(test)]
 mod tests {

@@ -9,14 +9,33 @@ repository.workspace = true
 documentation = "https://docs.rs/fulmar-h3"
 keywords = ["http", "http3", "h3", "quic", "websocket"]
 categories = ["network-programming", "asynchronous", "web-programming"]
+# rustls 0.24 is a pre-release: this crate is released only after rustls 0.24.0
+# is stable.
+publish = false
 
 [features]
-default = []
-tracing = ["fulmar-trace/tracing"]
+default = ["tls-aws-lc-rs"]
+# A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins.
+tls-ring = ["fulmar-tls/tls-ring", "quinn-proto/ring"]
+tls-aws-lc-rs = ["fulmar-tls/tls-aws-lc-rs", "quinn-proto/aws-lc-rs"]
+tls = ["tls-aws-lc-rs"]
+tracing = ["fulmar-trace/tracing", "fulmar-tls/tracing"]
+# For `tests/h3-tls-diff` alone.
+test-harness = []
 
 [dependencies]
 h3-proto = { workspace = true, features = ["std"] }
 fulmar-trace.workspace = true
+fulmar-tls = { workspace = true, features = ["std", "rustls"] }
+quinn-proto.workspace = true
+bytes.workspace = true
+zeroize = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+rcgen.workspace = true
+# Listens to the trace, for the test that it holds no secret.
+tracing = { workspace = true, features = ["std"] }
 
 [package.metadata.docs.rs]
 all-features = true
