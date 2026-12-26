@@ -2522,17 +2522,20 @@ fn two_doors_answer_the_same() {
             if let Some(ex) = server.next_request().await.unwrap() {
               let (_req, responder) = ex.into_parts();
               let h = tokio::spawn(async move {
-                let _ws = responder
+                let mut ws = responder
                   .into_websocket::<TokioRt>(s_opts_2)
                   .await
                   .expect("h2 into_websocket");
+                // Hold the server WebSocket open until the client finishes inspecting the
+                // handshake response and closes cleanly.
+                let _ = ws.next().await;
               });
               while server.next_request().await.unwrap().is_some() {}
               h.await.unwrap();
             }
           });
 
-          let (h2_ws, h2_head) = conn
+          let (mut h2_ws, h2_head) = conn
             .connect_websocket::<TokioRt>("ws://doors.example/ws", c_opts_2.clone())
             .await
             .expect("h2 connect_websocket");
@@ -2565,6 +2568,7 @@ fn two_doors_answer_the_same() {
             "deflate mismatch between H1 and H2 doors"
           );
 
+          let _ = h2_ws.close(fulmar_reactor::CloseCode::Normal, "").await;
           drop(h2_ws);
           conn.shutdown();
           drop(conn);
@@ -2663,14 +2667,10 @@ async fn a_thousand_tunnels() {
     .await
     .unwrap();
   assert_eq!(dl_resp.head().status(), StatusCode::OK);
-  let cli_stop = Arc::clone(&stop_download);
   let dl_task = tokio::spawn(async move {
     let mut got = 0usize;
-    while !cli_stop.load(Ordering::Relaxed) {
-      match dl_resp.body_mut().data().await {
-        Some(Ok(chunk)) => got += chunk.len(),
-        _ => break,
-      }
+    while let Some(Ok(chunk)) = dl_resp.body_mut().data().await {
+      got += chunk.len();
     }
     got
   });
