@@ -12,8 +12,8 @@ name: Check
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
 #
-# And with a crate as `tiers` it builds the library of that crate as `--all-features`
-# never does: without a feature, with `alloc` alone and with `no-atomic` alone.
+# And with a crate as `tiers` it builds that crate as `--all-features` never does,
+# and runs its tests: without a feature, with `alloc` alone and with `no-atomic` alone.
 #
 #     gh workflow run check.yml -f ref=<branch> -f tiers=h3-proto
 on:
@@ -29,7 +29,7 @@ on:
         default: ''
         type: string
       tiers:
-        description: A crate that is built without features, with `alloc` and with `no-atomic`, in place of the check
+        description: A crate that is built and tested without features, with `alloc` and with `no-atomic`, in place of the check
         required: false
         default: ''
         type: string
@@ -90,8 +90,9 @@ jobs:
           exit "$failed"
       # The bare and the `no-atomic` build are for cores without an atomic
       # compare-and-swap too, so both are also built for one, the Cortex-M0+. A crate
-      # that does not have one of the two features is not built with it.
-      - name: The library on each tier
+      # that does not have one of the two features is not built with it. A warning fails
+      # the build of the library, but must not hide a test.
+      - name: The crate on each tier
         if: ${{ !cancelled() && inputs.tiers }}
         env:
           CRATE: ${{ inputs.tiers }}
@@ -102,6 +103,11 @@ jobs:
             cargo check -p "$CRATE" --lib --no-default-features "$@" || failed=1
             echo "::endgroup::"
           }
+          tests() {
+            echo "::group::cargo test --no-default-features $*"
+            RUSTFLAGS='' cargo test -p "$CRATE" --no-default-features "$@" || failed=1
+            echo "::endgroup::"
+          }
           has() {
             cargo metadata --no-deps --format-version 1 |
               jq -e --arg crate "$CRATE" --arg feature "$1" \
@@ -109,10 +115,15 @@ jobs:
           }
           build
           build --target thumbv6m-none-eabi
-          if has alloc; then build --features alloc; fi
+          tests
+          if has alloc; then
+            build --features alloc
+            tests --features alloc
+          fi
           if has no-atomic; then
             build --features no-atomic
             build --features no-atomic --target thumbv6m-none-eabi
+            tests --features no-atomic
           fi
           exit "$failed"
       # No `-Dwarnings` here: a warning must not hide a test.
