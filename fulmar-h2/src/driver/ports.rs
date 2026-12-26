@@ -283,21 +283,6 @@ impl<S: Sharing> Port<S> {
     self.key
   }
 
-  /// Resolves this port's reply immediately with `err` (consuming the port) and pushes any waker.
-  pub(crate) fn fail_immediately(mut self, err: Error, wake: &mut Vec<Waker>) {
-    if let Some(reply) = self.reply.take() {
-      let answer = Err(
-        self
-          .ready_err
-          .take()
-          .unwrap_or_else(|| SendError::new(err, None)),
-      );
-      if let Some(waker) = reply.put(answer) {
-        wake.push(waker);
-      }
-    }
-  }
-
   /// Active collector capacity, for internal reservation tests.
   #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn collecting_capacity(&self) -> Option<usize> {

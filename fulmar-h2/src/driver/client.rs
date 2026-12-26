@@ -357,25 +357,10 @@ impl<S: Sharing> DriverRole<S> for Client {
                 );
                 ports.insert(key, port);
                 if !end {
-                  let mut send_err = None;
-                  if !data_for_engine.is_empty()
-                    && let Err(err) = engine.send(now, key, data_for_engine)
-                  {
-                    send_err = Some(err);
-                  }
-                  if send_err.is_none()
-                    && let Err(err) = engine.finish(now, key, trailers_for_engine)
-                  {
-                    send_err = Some(err);
-                  }
-                  if send_err.is_some()
-                    && let Some(port) = ports.remove(key)
-                  {
-                    // A failed send/finish on a newly opened stream resets the stream locally
-                    // without queuing `Inbound::Failed`, so complete the reply and release here.
-                    engine.release(now, key);
-                    port
-                      .fail_immediately(Error::new(ErrorKind::Internal, RetryClass::Unknown), wake);
+                  let ok =
+                    data_for_engine.is_empty() || engine.send(now, key, data_for_engine).is_ok();
+                  if ok {
+                    let _ = engine.finish(now, key, trailers_for_engine);
                   }
                 }
               }

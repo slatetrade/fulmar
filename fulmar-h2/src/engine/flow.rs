@@ -954,8 +954,22 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if slot.send_state != SendState::Body {
       return Err(SendRefused::Gone);
     }
+    let was_encoded = slot.is_encoded;
     if self.out.push(&mut slot.queue, chunk).is_err() {
-      self.reset_impl(now, stream, Self::own_fault_reset());
+      if !was_encoded {
+        self.remove_from_queue(stream);
+      }
+      self.fail_stream_deferred(
+        stream,
+        ErrorKind::Internal,
+        End::Other,
+        None,
+        None,
+        Some(Self::own_fault_reset()),
+      );
+      self.settle(Some(now));
+      self.update_conn_write_clock(now);
+      self.update_idle_clock(now);
       return Err(SendRefused::Gone);
     }
     let hungry = slot.queue.octets() < HUNGRY_LIMIT;
@@ -1849,6 +1863,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let _ = self.drain_core_tx();
       if let Some(now) = now {
         self.update_conn_write_clock(now);
+        self.clocks.note(self.conn_write.end());
       }
     }
   }

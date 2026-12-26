@@ -320,6 +320,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// Drives expired clocks and delivers any failures recorded during calls without a callback.
   ///
+  /// A fatal connection fault is returned at most once; subsequent calls while [`Stage::Closing`]
+  /// continue to drive the connection write clock and return `Ok(())` even when that clock moves
+  /// the engine to [`Stage::Closed`]. Always inspect [`stage`](Self::stage) after every call.
   /// Harmless when called before [`deadline`](Self::deadline).
   pub fn handle_deadline<F: FnMut(Inbound<'_, A>)>(
     &mut self,

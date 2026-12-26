@@ -2414,3 +2414,134 @@ fn refusal_gate_lifts_at_zero_open_streams_even_with_ordinary_queued() {
   engine.release(t0, k_ref);
   engine.release(t0, k_norm);
 }
+
+#[test]
+fn protocol_error_inside_handle_deadline_keeps_conn_write_clock() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_timeouts(
+    Timeouts::client()
+      .with_write(Some(Duration::from_secs(30)))
+      .with_response_head(Some(Duration::from_secs(5))),
+  );
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Leave outbound bytes unconsumed so `conn_write` is already running before `handle_deadline`.
+  let k = engine
+    .request(
+      t0,
+      get_head("https://a.example/m1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k");
+  assert!(!engine.outbound().is_empty());
+  let write_end = t0 + Duration::from_secs(30);
+
+  // At t0 + 5s, response_head expires and its reset triggers `settle` inside `handle_deadline`.
+  // Inject a core Protocol error so `fail_protocol_no_on` runs while `conn_write` is already on.
+  engine.busy = Some((1, h2_proto::Error::Protocol(H2Error::ProtocolError)));
+  let res = engine.handle_deadline(t0 + Duration::from_secs(5), |_| {});
+  assert!(res.is_err(), "fatal protocol fault must be returned once");
+  assert_eq!(engine.stage(), Stage::Closing);
+  assert_eq!(
+    engine.deadline(),
+    Some(write_end),
+    "conn_write deadline must stay noted after fail_protocol_no_on inside handle_deadline"
+  );
+
+  // Past `write_end`, handle_deadline drives conn_write to Closed and returns Ok(()).
+  assert!(engine.handle_deadline(write_end, |_| {}).is_ok());
+  assert_eq!(engine.stage(), Stage::Closed);
+  engine.release(write_end, k);
+}
+
+#[test]
+fn send_enqueue_failure_defers_failed_with_class_and_request() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(1);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(1));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Occupy the single stream slot so k2 remains queued (unencoded).
+  let k1 = engine
+    .request(
+      t0,
+      post_head("https://a.example/s1"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("k1");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k2 = engine
+    .request(
+      t0,
+      post_head("https://a.example/s2"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("k2");
+  assert_eq!(engine.queued(), 1);
+
+  // Enqueue failure on queued k2 must defer `Inbound::Failed` with Unprocessed + intact head.
+  engine.out.fail_next_push = true;
+  assert_eq!(
+    engine.send(t0, k2, Bytes::from(vec![b'x'; 4096])),
+    Err(SendRefused::Gone)
+  );
+  assert_eq!(engine.queued(), 0);
+  let mut got_k2 = None;
+  engine
+    .handle_deadline(t0, |item| {
+      if let Inbound::Failed(mut f) = item
+        && f.key() == k2
+      {
+        got_k2 = Some((
+          f.fault().kind(),
+          f.fault().retry_class(),
+          f.take_head().is_some(),
+        ));
+      }
+    })
+    .expect("deadline k2");
+  assert_eq!(
+    got_k2,
+    Some((ErrorKind::Internal, RetryClass::Unprocessed, true))
+  );
+
+  // Enqueue failure on already-exposed k1 must defer `Inbound::Failed` with Unknown.
+  engine.out.fail_next_push = true;
+  assert_eq!(
+    engine.send(t0, k1, Bytes::from(vec![b'y'; 4096])),
+    Err(SendRefused::Gone)
+  );
+  let mut got_k1 = None;
+  engine
+    .handle_deadline(t0, |item| {
+      if let Inbound::Failed(mut f) = item
+        && f.key() == k1
+      {
+        got_k1 = Some((
+          f.fault().kind(),
+          f.fault().retry_class(),
+          f.take_head().is_some(),
+        ));
+      }
+    })
+    .expect("deadline k1");
+  assert_eq!(
+    got_k1,
+    Some((ErrorKind::Internal, RetryClass::Unknown, false))
+  );
+
+  engine.release(t0, k1);
+  engine.release(t0, k2);
+}
