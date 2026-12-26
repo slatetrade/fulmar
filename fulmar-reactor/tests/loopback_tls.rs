@@ -344,10 +344,7 @@ async fn a_configuration_of_your_own_is_used() {
     );
     let (mut ws, _) = connect::<N>(&url, opts).await.unwrap();
     ws.send_text("p384").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("p384".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("p384"));
     assert!(ws.close(CloseCode::Normal, "").await.unwrap().clean());
   };
 
@@ -397,10 +394,7 @@ async fn no_alpn_goes_out() {
     let (mut ws, _) = connect::<N>(&url, opts).await.unwrap();
     assert_eq!(ws.get_ref().info().version(), None);
     ws.send_text("no alpn").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("no alpn".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("no alpn"));
     assert!(ws.close(CloseCode::Normal, "").await.unwrap().clean());
   };
 
@@ -461,10 +455,7 @@ async fn sessions_are_shared() {
       "first connection must be a full handshake"
     );
     ws1.send_text("first").await.unwrap();
-    assert_eq!(
-      ws1.next().await.unwrap().unwrap(),
-      Message::Text("first".into())
-    );
+    assert_eq!(ws1.next().await.unwrap().unwrap(), Message::text("first"));
     assert!(ws1.close(CloseCode::Normal, "1").await.unwrap().clean());
 
     // Second connection uses another clone of the same `ClientOptions` and resumes.
@@ -479,10 +470,7 @@ async fn sessions_are_shared() {
       "second connection with cloned ClientOptions must resume the TLS session"
     );
     ws2.send_text("second").await.unwrap();
-    assert_eq!(
-      ws2.next().await.unwrap().unwrap(),
-      Message::Text("second".into())
-    );
+    assert_eq!(ws2.next().await.unwrap().unwrap(), Message::text("second"));
     assert!(ws2.close(CloseCode::Normal, "2").await.unwrap().clean());
   };
 

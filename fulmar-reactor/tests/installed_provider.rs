@@ -180,7 +180,7 @@ async fn an_installed_provider_is_not_used() {
       ws.send_text("x25519 ok").await.unwrap();
       assert_eq!(
         ws.next().await.unwrap().unwrap(),
-        Message::Text("x25519 ok".into())
+        Message::text("x25519 ok")
       );
       assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
     };

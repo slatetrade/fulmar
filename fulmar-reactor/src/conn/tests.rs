@@ -2130,7 +2130,7 @@ async fn after_handshake() {
     client.send_text("direct").await.unwrap();
     assert_eq!(
       client.next().await.unwrap().unwrap(),
-      Message::Text("direct".into())
+      Message::text("direct")
     );
     client.send_binary(&[9, 8, 7]).await.unwrap();
     assert_eq!(
@@ -2184,7 +2184,7 @@ async fn after_handshake() {
     );
     assert_eq!(
       server.next().await.unwrap().unwrap(),
-      Message::Text("early".into())
+      Message::text("early")
     );
 
     // Unmasked server text frame carrying "hello" buffered in client's stream.
@@ -2209,7 +2209,7 @@ async fn after_handshake() {
     );
     assert_eq!(
       client.next().await.unwrap().unwrap(),
-      Message::Text("hello".into())
+      Message::text("hello")
     );
   }
 
@@ -2231,7 +2231,7 @@ async fn after_handshake() {
     );
     let server_task = tokio::spawn(async move {
       let msg = server.next().await.unwrap().unwrap();
-      assert_eq!(msg, Message::Text("compressed client".into()));
+      assert_eq!(msg, Message::text("compressed client"));
       server
         .send_binary_compressed(b"compressed server")
         .await
@@ -2266,7 +2266,7 @@ async fn after_handshake() {
     client.send_text("12345678").await.unwrap();
     assert_eq!(
       server.next().await.unwrap().unwrap(),
-      Message::Text("12345678".into())
+      Message::text("12345678")
     );
     client.send_text("123456789").await.unwrap();
     let err = server.next().await.unwrap().unwrap_err();
@@ -2363,7 +2363,7 @@ async fn the_wrapping_changes_nothing() {
 
     // Stage an outbound message without flushing it to the transport.
     Pin::new(&mut ws)
-      .start_send(Message::Text("staged-before-wrap".into()))
+      .start_send(Message::text("staged-before-wrap"))
       .unwrap();
     assert!(!ws.inner.write_buf.is_empty());
 
@@ -2383,7 +2383,7 @@ async fn the_wrapping_changes_nothing() {
     // staged outbound message.
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
-      Message::Text("hello world".into())
+      Message::text("hello world")
     );
 
     let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
@@ -2393,7 +2393,7 @@ async fn the_wrapping_changes_nothing() {
     );
     assert_eq!(
       server.next().await.unwrap().unwrap(),
-      Message::Text("staged-before-wrap".into())
+      Message::text("staged-before-wrap")
     );
   }
 

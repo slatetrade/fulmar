@@ -409,7 +409,7 @@ async fn a_tls_stream_of_your_own() {
     ws.send_text("rustls 0.23 stream").await.unwrap();
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
-      Message::Text("rustls 0.23 stream".into())
+      Message::text("rustls 0.23 stream")
     );
     assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
   };
