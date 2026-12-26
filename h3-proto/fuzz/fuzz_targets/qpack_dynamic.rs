@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use h3_proto::{
-  Client, Connection, Error, Event, Frame, General, H3Error, HeaderField, Server, StreamId,
+  Client, Connection, Error, Event, Frame, General, H3Error, HeaderField, Limits, Server, StreamId,
   StreamKind, StreamRole,
 };
 use libfuzzer_sys::fuzz_target;
@@ -129,14 +129,10 @@ struct FuzzLoop {
 impl FuzzLoop {
   fn new(table_cap: usize, max_blocked: u64, enc_cap: usize) -> Self {
     let mut sc = [0u8; 4096];
-    let mut client = Connection::<Client, General>::new();
-    let mut server = Connection::<Server, General>::new();
-    client
-      .configure_qpack(table_cap, max_blocked, enc_cap)
-      .expect("client configure_qpack");
-    server
-      .configure_qpack(table_cap, max_blocked, enc_cap)
-      .expect("server configure_qpack");
+    let mut client =
+      Connection::<Client, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
+    let mut server =
+      Connection::<Server, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
     client.start().expect("client start");
     server.start().expect("server start");
 
@@ -648,13 +644,8 @@ fn fuzz_raw_wire(data: &[u8]) {
   let split = tail.len() / 2;
   let (req_bytes, dec_bytes) = tail.split_at(split);
 
-  let mut server = Connection::<Server, General>::new();
-  if server
-    .configure_qpack(max_cap, max_blocked, max_cap)
-    .is_err()
-  {
-    return;
-  }
+  let limits = Limits::new().with_qpack(max_cap, max_blocked, max_cap);
+  let mut server = Connection::<Server, General>::new(limits);
   let _ = server.start();
   server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
   server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));

@@ -34,10 +34,9 @@ const TABLE: [u8; 5] = [0x01, 0x50, 0x00, 0x07, 0x04];
 /// A started connection that has sent its setup and has the peer's SETTINGS. With
 /// `dynamic` both sides have a dynamic table, and the peer's encoder stream is open.
 fn started<Ro: Role>(dynamic: bool) -> Connection<Ro, General> {
-  let mut c = Connection::<Ro, General>::new();
-  if dynamic {
-    c.configure_qpack(4096, 4, 4096).expect("before start");
-  }
+  let (table, blocked) = if dynamic { (4096, 4) } else { (0, 0) };
+  let limits = Limits::new().with_qpack(table, blocked, table);
+  let mut c = Connection::<Ro, General>::new(limits);
   let _ = start_and_open_setup(&mut c, if Ro::IS_CLIENT { 2 } else { 3 });
   let settings: &[u8] = if dynamic { &TABLE } else { &[] };
   assert_eq!(
@@ -81,8 +80,9 @@ fn feed<Ro: Role, Mo: Mode>(
     got.push(match frame {
       Frame::Request(_) | Frame::Response { .. } => Got::Head,
       Frame::Trailers(_) => Got::Trailers,
-      Frame::Data(octets) => data(octets),
+      Frame::Data(octets) => data(octets.payload()),
       Frame::PushPromise(_) => panic!("nobody promises anything here"),
+      Frame::HeadersTooLarge => panic!("no head is too large here"),
     });
   }
   Ok(got)
@@ -380,7 +380,7 @@ fn a_stop_releases_table_references() {
 fn nobody_may_stop_a_critical_stream() {
   fn each<Ro: Role>() {
     for n in 0..3u64 {
-      let mut c = Connection::<Ro, General>::new();
+      let mut c = Connection::<Ro, General>::new(Limits::new());
       let control = start_and_open_setup(&mut c, if Ro::IS_CLIENT { 2 } else { 3 });
       let id = StreamId::new(control.get() + 4 * n);
       c.handle_stop_sending(id);
@@ -795,7 +795,7 @@ fn both_halves_end_in_either_order() {
 
 #[test]
 fn provide_says_what_happened() {
-  let mut s = Connection::<Server, General>::new();
+  let mut s = Connection::<Server, General>::new(Limits::new());
   let control = start_and_open_setup(&mut s, 3);
   let id = |n: u64| StreamId::new(4 * n);
   assert_eq!(
@@ -858,7 +858,7 @@ fn provide_says_what_happened() {
     Provided::Failed
   );
   // A critical role bound to a second stream.
-  let mut c = Connection::<Client, General>::new();
+  let mut c = Connection::<Client, General>::new(Limits::new());
   let control = start_and_open_setup(&mut c, 2);
   assert_eq!(
     c.provide_stream(StreamRole::ControlOut, StreamId::new(control.get() + 40)),

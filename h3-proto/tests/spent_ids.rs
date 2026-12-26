@@ -5,7 +5,7 @@
 #![cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 
 use h3_proto::{
-  Client, Connection, General, H3Error, Role, Server, StreamId, StreamKind, StreamRole,
+  Client, Connection, General, H3Error, Limits, Role, Server, StreamId, StreamKind, StreamRole,
 };
 
 /// The peer's control stream: its type byte, then an empty SETTINGS frame. Delivered
@@ -16,7 +16,7 @@ const PEER_CONTROL: &[u8] = &[0x00, 0x04, 0x00];
 /// A started connection that has sent its setup and has the peer's SETTINGS, which came on
 /// the peer's control stream `peer`.
 fn connection<Ro: Role>(peer: StreamId) -> Connection<Ro, General> {
-  let mut c = Connection::new();
+  let mut c = Connection::new(Limits::new());
   c.start().expect("start");
   while c.poll_transmit().is_some() {}
   let mut scratch = [0u8; 256];

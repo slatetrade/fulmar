@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use h3_proto::{
-  Client, Connection, Error, Event, Frame, General, Role, Server, StreamId, StreamKind, StreamRole,
+  Client, Connection, Error, Event, Frame, General, Limits, Role, Server, StreamId, StreamKind,
+  StreamRole,
 };
 
 type Conn<Ro> = Connection<Ro, General>;
@@ -320,7 +321,7 @@ macro_rules! read_frames {
             .is_some()
           {}
         }
-        Ok(Some(Frame::Data(d))) => $recs.push(Rec::Data(d.to_vec())),
+        Ok(Some(Frame::Data(d))) => $recs.push(Rec::Data(d.payload().to_vec())),
         Ok(Some(_)) => {}
         Ok(None) => break,
         Err(e) => panic!(
@@ -379,7 +380,8 @@ fn deliver<Ro: Role>(
     match conn.handle_stream(sid, &chunk, scratch) {
       Ok(mut frames) => {
         read_frames!(frames, side, id, recs);
-        h.buf.drain(..n);
+        // What lies behind a field section that waits is given again.
+        h.buf.drain(..frames.taken());
         return (recs, true);
       }
       Err(Error::Blocked) => return (recs, false),
@@ -443,26 +445,19 @@ struct Sim {
 impl Sim {
   fn new(seed: u64, dynamic: bool) -> Self {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(dynamic));
-    let mut client = Connection::<Client, General>::new();
-    let mut server = Connection::<Server, General>::new();
+    let mut limits = [Limits::new(); 2];
     if dynamic {
-      for side in [CLIENT, SERVER] {
+      for side in &mut limits {
         if rng.chance(4, 5) {
           let cap = rng.pick(&[0, 120, 256, 1024, 4096]);
           let blocked = rng.pick(&[0, 1, 2, 16]);
           let enc = rng.pick(&[0, 120, 400, 4096]);
-          if side == CLIENT {
-            client
-              .configure_qpack(cap, blocked, enc)
-              .expect("configure_qpack");
-          } else {
-            server
-              .configure_qpack(cap, blocked, enc)
-              .expect("configure_qpack");
-          }
+          *side = side.with_qpack(cap, blocked, enc);
         }
       }
     }
+    let mut client = Connection::<Client, General>::new(limits[CLIENT]);
+    let mut server = Connection::<Server, General>::new(limits[SERVER]);
     client.start().expect("client start");
     server.start().expect("server start");
     let whole = [rng.chance(1, 2), rng.chance(1, 2)];
