@@ -15974,7 +15974,7 @@ fn a_datagram_is_its_header_and_the_payload() {
     h.client.enable_stream_datagrams(id).unwrap();
     let most = h.client.max_datagram_payload_size(id).unwrap();
     assert_eq!(most, 1199 - header);
-    let payload = vec![0xa5; most + 1];
+    let payload = std::vec![0xa5; most + 1];
     for len in [0, 1, 100, most] {
       let start = h.client.start_datagram(id, len).unwrap();
       assert_eq!(start.header().len(), header);
