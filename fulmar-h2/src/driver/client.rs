@@ -136,7 +136,9 @@ impl<S: Sharing> DriverRole<S> for Client {
               }
               if !send_failed && engine.finish(now, key, trailers_for_engine).is_err() {
                 send_failed = true;
-                recovered_head = engine.take_unencoded_head_and_reset(now, key);
+                if !engine.has_pending_failure(key) {
+                  recovered_head = engine.take_unencoded_head_and_reset(now, key);
+                }
               }
               if send_failed
                 && !engine.has_pending_failure(key)

@@ -27,7 +27,7 @@ pub(crate) const GATE_CLAIMING: u8 = 1;
 #[cfg(feature = "net")]
 pub(crate) const GATE_CLAIMED: u8 = 2;
 
-/// Gate state: caller canceled the request (or open failed permanently) before claiming.
+/// Gate state: caller canceled the request before the owner claimed it.
 #[cfg(feature = "net")]
 pub(crate) const GATE_CANCELLED: u8 = 3;
 

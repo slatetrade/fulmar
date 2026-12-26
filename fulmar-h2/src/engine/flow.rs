@@ -835,7 +835,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     stream: StreamKey,
   ) -> Option<RequestHead<A>> {
     let head = self.streams.get_mut(stream).and_then(|slot| {
-      if !slot.is_encoded {
+      if !slot.is_encoded && slot.pending_failure.is_none() {
         slot.head.take()
       } else {
         None

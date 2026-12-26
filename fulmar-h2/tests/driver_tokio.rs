@@ -3656,3 +3656,54 @@ async fn shutdown_goaway_write_error_not_masked_by_protocol_fault() {
     panic!("unfinished request must resolve Err");
   };
 }
+
+#[tokio::test(start_paused = true)]
+async fn deferred_open_failure_with_empty_body_and_trailers_returns_request() {
+  let (c_end, s_end) = link(256, Plan::new());
+  let limits = CoreLimits::for_server().with_max_header_list_size(128);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake so client receives peer SETTINGS_MAX_HEADER_LIST_SIZE = 128.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Build a request with empty body + trailers (`end == false`, `body.is_empty() == true`)
+  // whose headers exceed the peer's 128-byte header list limit so `open_next` queues a
+  // deferred failure while `engine.finish` returns `Err(SendRefused::Gone)`.
+  let pad = "a".repeat(256);
+  let mut trailers = Fields::new();
+  trailers.append("x-tr", b"kept").unwrap();
+  let req = Request::post("https://api.example/oversized-head-with-trailers")
+    .unwrap()
+    .with_field("x-pad", pad.as_str())
+    .unwrap()
+    .with_body(Body::full_with_trailers(Bytes::new(), trailers));
+
+  let mut req_fut = std::pin::pin!(conn.send_request(req));
+  assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+  let Poll::Ready(Err(se)) = req_fut.as_mut().poll(&mut cx) else {
+    panic!(
+      "oversized head with empty body and trailers must fail immediately via deferred failure"
+    );
+  };
+  let (err, returned) = se.into_parts();
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  let back = returned.expect("deferred open failure must return the original request intact");
+  assert_eq!(back.head().path(), "/oversized-head-with-trailers");
+  assert_eq!(back.head().fields().get("x-pad"), Some(pad.as_bytes()));
+  let mut body = back.into_body();
+  assert!(body.data().await.is_none());
+  assert_eq!(
+    body.trailers().expect("trailers preserved").get("x-tr"),
+    Some(b"kept".as_slice())
+  );
+  assert_eq!(server.streams().len(), 0);
+}

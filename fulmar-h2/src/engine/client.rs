@@ -1,7 +1,7 @@
 //! Client-role constructors, request queueing, concurrency limits, and stream opening.
 
 #[cfg(feature = "net")]
-use crate::engine::slot::{GATE_CANCELLED, GATE_CLAIMED, GATE_CLAIMING, GATE_QUEUED};
+use crate::engine::slot::{GATE_CLAIMED, GATE_CLAIMING, GATE_QUEUED};
 use crate::{
   Options,
   engine::{
@@ -519,7 +519,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       if let Some(gate) = &gate {
         let _ = gate.compare_exchange(
           GATE_CLAIMING,
-          GATE_CANCELLED,
+          GATE_CLAIMED,
           Ordering::AcqRel,
           Ordering::Acquire,
         );
@@ -634,7 +634,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         if let Some(gate) = &gate {
           let _ = gate.compare_exchange(
             GATE_CLAIMING,
-            GATE_CANCELLED,
+            GATE_CLAIMED,
             Ordering::AcqRel,
             Ordering::Acquire,
           );
@@ -648,7 +648,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         if let Some(gate) = &gate {
           let _ = gate.compare_exchange(
             GATE_CLAIMING,
-            GATE_CANCELLED,
+            GATE_CLAIMED,
             Ordering::AcqRel,
             Ordering::Acquire,
           );
@@ -661,7 +661,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         if let Some(gate) = &gate {
           let _ = gate.compare_exchange(
             GATE_CLAIMING,
-            GATE_CANCELLED,
+            GATE_CLAIMED,
             Ordering::AcqRel,
             Ordering::Acquire,
           );
