@@ -30,7 +30,8 @@ tls-aws-lc-rs = [
 ]
 # The aws-lc-rs alias, as in fulmar-reactor and fulmar-compio.
 tls = ["tls-aws-lc-rs"]
-tracing = ["fulmar-trace/tracing", "rustls?/tracing"]
+# Not `rustls/tracing`: at its level `TRACE` rustls prints whole session tickets.
+tracing = ["fulmar-trace/tracing"]
 # The system's trust anchors, for `platform_client_config`. That also needs `std`
 # and a provider.
 platform-roots = ["dep:rustls-native-certs"]
