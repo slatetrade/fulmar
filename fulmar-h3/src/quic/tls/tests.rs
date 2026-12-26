@@ -355,6 +355,14 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
     }
   }
 
+  // The handshake is over and nothing waits to be written. Today rustls leaves an empty
+  // message there when it sends no tickets.
+  let (mut server, finished) = finish(&without_tickets);
+  server.session.read_handshake(&finished).unwrap();
+  server.session.events.clear();
+  let error = server.session.read_handshake(&[4]).unwrap_err();
+  assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+
   // What an honest peer does: a ServerHello alone, also in several frames of a packet,
   // and every other flight likewise.
   for cut in [1, 4, 40] {
