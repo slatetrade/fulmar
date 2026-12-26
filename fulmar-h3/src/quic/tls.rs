@@ -551,9 +551,8 @@ impl crypto::Session for Session {
     // quinn-proto calls `write_handshake` when it has gone through all frames of a
     // packet. So a packet can hold a message of the next level behind the last one of
     // its own, for example EncryptedExtensions in an Initial packet, which nothing
-    // protects. RFC 9001 section 4.1.3: "if there is data from a previous encryption
-    // level that TLS has not consumed, this MUST be treated as a connection error of
-    // type PROTOCOL_VIOLATION."
+    // protects. Octets that are left of a level when TLS has the keys of the next one
+    // are a PROTOCOL_VIOLATION (RFC 9001 section 4.1.3).
     if self.is_ahead() {
       fulmar_trace::debug!("a handshake message came at a level that is over");
       return Err(self.fail(TransportErrorCode::PROTOCOL_VIOLATION));

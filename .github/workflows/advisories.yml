@@ -26,4 +26,4 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      - run: cargo deny --all-features check --config .github/deny.toml advisories
+      - run: cargo deny --all-features --config .github/deny.toml check advisories

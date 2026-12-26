@@ -115,6 +115,8 @@ mod quinn {
     version::TLS13,
   };
 
+  // That of ring has no post-quantum group, and is compared all the same.
+  #[expect(deprecated)]
   fn provider(provider: Provider) -> CryptoProvider {
     match provider {
       Provider::Ring => ring::default_provider(),
