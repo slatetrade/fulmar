@@ -616,7 +616,7 @@ impl Stream {
   }
 
   /// How much memory waits for the rest of a field section.
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[cfg(test)]
   pub(crate) const fn held_capacity(&self) -> usize {
     self.held.capacity()
   }
