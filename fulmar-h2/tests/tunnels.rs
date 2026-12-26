@@ -331,40 +331,29 @@ fn an_echo() {
 
             let srv_opts = Options::server().with_extended_connect(true);
             let mut server = ServerConnection::<TokioNet>::new(s_stream, &srv_opts).unwrap();
-            let (srv_done_tx, srv_done_rx) = tokio::sync::oneshot::channel::<()>();
             let srv_task = tokio::spawn(async move {
-              let mut done_tx = Some(srv_done_tx);
+              let mut handlers = Vec::new();
               while let Some(ex) = server.next_request().await.unwrap() {
-                let (req, responder) = ex.into_parts();
-                if req.head().method() == &Method::CONNECT {
-                  let tx = done_tx.take();
-                  tokio::spawn(async move {
-                    let tunnel = responder
-                      .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
-                      .await
-                      .unwrap();
-                    common::drive_tunnel_duplex(
-                      tunnel,
-                      2,
-                      s_len,
-                      1,
-                      c_len,
-                      chunk_seed ^ 0xFF,
-                      !client_closes_first,
-                    )
-                    .await;
-                    if let Some(tx) = tx {
-                      let _ = tx.send(());
-                    }
-                  });
-                } else {
-                  tokio::spawn(async move {
-                    responder
-                      .respond(Response::new(StatusCode::OK))
-                      .await
-                      .unwrap();
-                  });
-                }
+                handlers.push(tokio::spawn(async move {
+                  let (_req, responder) = ex.into_parts();
+                  let tunnel = responder
+                    .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+                    .await
+                    .unwrap();
+                  common::drive_tunnel_duplex(
+                    tunnel,
+                    2,
+                    s_len,
+                    1,
+                    c_len,
+                    chunk_seed ^ 0xFF,
+                    !client_closes_first,
+                  )
+                  .await;
+                }));
+              }
+              for h in handlers {
+                h.await.unwrap();
               }
             });
 
@@ -386,15 +375,6 @@ fn an_echo() {
               client_closes_first,
             )
             .await;
-
-            // Wait for the server tunnel to receive our final bytes + END_STREAM and drain any
-            // in-flight server WINDOW_UPDATEs before tearing down the simulated link.
-            srv_done_rx.await.unwrap();
-            let sync_resp = conn
-              .send_request(Request::get("http://sim.test/sync").unwrap())
-              .await
-              .unwrap();
-            assert_eq!(sync_resp.head().status(), StatusCode::OK);
 
             conn.shutdown();
             drop(conn);
@@ -771,11 +751,24 @@ async fn a_clean_end_stays_clean() {
     assert_eq!(resp.head().status(), StatusCode::OK);
     assert_eq!(conn.stats().open(), 0);
 
-    // Connection becomes idle after 60 s and closes cleanly while `conn` is still held.
+    // Connection becomes idle after 60 s, sends GOAWAY + FIN, and closes cleanly once the peer
+    // closes its half while `conn` is still held.
     tokio::time::advance(Duration::from_secs(61)).await;
     for _ in 0..20 {
       yield_rounds(3).await;
       step_server(&mut srv);
+      if !srv.goaways().is_empty() {
+        break;
+      }
+    }
+    assert!(
+      !srv.goaways().is_empty(),
+      "connection must send idle GOAWAY after peer {peer_kind}"
+    );
+    let _ = srv.close().await;
+    drop(srv);
+    for _ in 0..20 {
+      yield_rounds(3).await;
       if drv.is_finished() {
         break;
       }
@@ -2691,10 +2684,14 @@ async fn a_thousand_tunnels() {
     .await
     .unwrap();
   assert_eq!(dl_resp.head().status(), StatusCode::OK);
+  let cli_stop = Arc::clone(&stop_download);
   let dl_task = tokio::spawn(async move {
     let mut got = 0usize;
-    while let Some(Ok(chunk)) = dl_resp.body_mut().data().await {
-      got += chunk.len();
+    while !cli_stop.load(Ordering::Relaxed) {
+      match dl_resp.body_mut().data().await {
+        Some(Ok(chunk)) => got += chunk.len(),
+        _ => break,
+      }
     }
     got
   });
@@ -2770,4 +2767,157 @@ async fn a_thousand_tunnels() {
 #[tokio::test]
 async fn against_hyper_tunnels() {
   common::run_against_hyper_tunnels::<TokioNet, _>(TokioSpawner).await;
+}
+
+// =========================================================================
+// 20. orderly_client_shutdown_delivers_tunnel_tail
+// =========================================================================
+
+#[tokio::test]
+async fn orderly_client_shutdown_delivers_tunnel_tail() {
+  use agnostic_net::TcpListener as _;
+
+  const TOTAL: usize = 1024 * 1024;
+  const SEED: usize = 0xB1;
+
+  let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+    .await
+    .unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let (srv_count_tx, srv_count_rx) = tokio::sync::oneshot::channel::<usize>();
+  let srv_task = tokio::spawn(async move {
+    let (tcp, peer) = listener.accept().await.unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(peer)));
+    let opts = Options::server()
+      .with_extended_connect(true)
+      .with_stream_window(64 * 1024);
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let mut handlers = Vec::new();
+    let mut count_tx = Some(srv_count_tx);
+    while let Some(ex) = server.next_request().await.unwrap() {
+      let tx = count_tx.take();
+      handlers.push(tokio::spawn(async move {
+        let (_req, responder) = ex.into_parts();
+        let mut tun = responder
+          .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+          .await
+          .unwrap();
+        // End the server write half first, then read the client's 1 MiB slowly so trailing
+        // WINDOW_UPDATE frames overlap with client close and orderly connection shutdown.
+        tun.close().await.unwrap();
+        let mut ver = common::ByteStream::new(SEED);
+        let mut buf = vec![0u8; 8 * 1024];
+        let mut got = 0usize;
+        let mut since_pause = 0usize;
+        loop {
+          let n = tun.read(&mut buf).await.unwrap();
+          if n == 0 {
+            break;
+          }
+          ver.verify(&buf[..n]);
+          got += n;
+          since_pause += n;
+          if since_pause >= 32 * 1024 {
+            since_pause = 0;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+          }
+        }
+        if let Some(tx) = tx {
+          let _ = tx.send(got);
+        }
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
+    }
+  });
+
+  let stream = common::connect_plain::<TokioNet>(addr).await;
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let req = Request::get(&format!("http://localhost:{}/tail", addr.port()))
+    .unwrap()
+    .with_upgrade("tail")
+    .unwrap();
+  let Switch::Switched(head, mut tunnel) = conn.open_tunnel(req).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  // Confirm the peer ended its write half first.
+  let mut eof = [0u8; 1];
+  assert_eq!(tunnel.read(&mut eof).await.unwrap(), 0);
+
+  let mut payload = vec![0u8; TOTAL];
+  common::ByteStream::new(SEED).fill(&mut payload);
+  tunnel.write_all(&payload).await.unwrap();
+  tunnel.close().await.unwrap();
+  drop(tunnel);
+
+  conn.shutdown();
+  drop(conn);
+  drv.await.unwrap().unwrap();
+  srv_task.await.unwrap();
+  assert_eq!(srv_count_rx.await.unwrap(), TOTAL);
+}
+
+// =========================================================================
+// 21. closed_tunnel_calls_preserve_goaway_code
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn closed_tunnel_calls_preserve_goaway_code() {
+  for (code, expected_kind) in [
+    (Reason::Http11Required, ErrorKind::OtherVersion),
+    (Reason::EnhanceYourCalm, ErrorKind::Closed),
+  ] {
+    let (c_end, s_end) = link(1600 + u64::from(code.code()), Plan::new());
+    let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut srv = H2Server::with_limits(
+      s_end,
+      CoreLimits::for_server().with_enable_connect_protocol(true),
+    );
+    for _ in 0..10 {
+      yield_rounds(3).await;
+      step_server(&mut srv);
+    }
+    srv.send_goaway(code, b"goaway").unwrap();
+    for _ in 0..10 {
+      step_server(&mut srv);
+      yield_rounds(3).await;
+    }
+    let _ = srv.close().await;
+    drop(srv);
+    drv.await.unwrap().unwrap();
+
+    // `open_tunnel` pushed into the closed inbox must preserve ErrorKind, code(), and Request.
+    let req = Request::get("http://sim.test/ws")
+      .unwrap()
+      .with_upgrade("websocket")
+      .unwrap();
+    let err = match conn.open_tunnel(req).await {
+      Ok(_) => panic!("expected open_tunnel to fail on closed inbox"),
+      Err(err) => err,
+    };
+    let (error, returned) = err.into_parts();
+    assert_eq!(error.kind(), expected_kind);
+    assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(error.code(), Some(u64::from(code.code())));
+    let back = returned.expect("original Request must come back on closed inbox");
+    assert_eq!(back.head().protocol(), Some("websocket"));
+
+    // `connect_to` pushed into the closed inbox must preserve ErrorKind and code().
+    let err = conn
+      .connect_to("target.example:443", Fields::new())
+      .await
+      .expect_err("expected connect_to to fail on closed inbox");
+    assert_eq!(err.kind(), expected_kind);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(err.code(), Some(u64::from(code.code())));
+  }
 }

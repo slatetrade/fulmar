@@ -570,7 +570,7 @@ impl<S: Sharing> DriverRole<S> for Client {
         Command::Open(open) => {
           let reply = open.reply.clone();
           let returned = open.into_request().map(Box::new);
-          let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+          let err = closed_error(hub);
           if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
             wake.push(waker);
           }
@@ -588,6 +588,15 @@ impl<S: Sharing> DriverRole<S> for Client {
       }
     }
     ports.finish_all(hub, conn_error, panicking, wake);
+  }
+}
+
+/// Builds the error for a request refused after the client inbox has closed, preserving any
+/// refusal reason recorded by the engine (such as a peer `GOAWAY` error code).
+fn closed_error<S: Sharing>(hub: &Hub<Client, S>) -> Error {
+  match hub.change.with(|told| told.refuse) {
+    Some(fault) => Error::from(fault),
+    None => Error::new(ErrorKind::Closed, RetryClass::Unprocessed),
   }
 }
 
@@ -647,7 +656,8 @@ impl<S: Sharing> Handle<S> {
     ));
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
     let ports = Ports::new(options.stream_window(), options.timeouts().body());
-    let owner = Owner::new(engine, stream, now, hub, ports, published);
+    let owner = Owner::new(engine, stream, now, hub, ports, published)
+      .with_linger(options.timeouts().linger());
     Ok((Self { guard }, owner))
   }
 
@@ -794,9 +804,12 @@ where
           return Poll::Pending;
         }
         Err(err) => {
-          let (kind, cmd) = match err {
-            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
-            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          let (err, cmd) = match err {
+            PushError::Full(cmd) => (
+              Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed),
+              cmd,
+            ),
+            PushError::Closed(cmd) => (closed_error(&self.hub), cmd),
           };
           let returned = match (cmd, pending_source) {
             (Command::Open(open), Some((_sender, source))) => {
@@ -811,7 +824,6 @@ where
             (Command::Open(open), None) => open.into_request().map(Box::new),
             _ => None,
           };
-          let err = Error::new(kind, RetryClass::Unprocessed);
           return Poll::Ready(Err(SendError::new(err, returned)));
         }
       }
@@ -926,15 +938,17 @@ where
           return Poll::Pending;
         }
         Err(err) => {
-          let (kind, cmd) = match err {
-            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
-            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          let (err, cmd) = match err {
+            PushError::Full(cmd) => (
+              Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed),
+              cmd,
+            ),
+            PushError::Closed(cmd) => (closed_error(&self.hub), cmd),
           };
           let returned = match cmd {
             Command::Open(open) => open.into_request().map(Box::new),
             _ => None,
           };
-          let err = Error::new(kind, RetryClass::Unprocessed);
           return Poll::Ready(Err(SendError::new(err, returned)));
         }
       }
@@ -1029,7 +1043,7 @@ impl<S: Sharing> Future for ConnectTo<S> {
           )));
         }
         Err(PushError::Closed(_)) => {
-          return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
+          return Poll::Ready(Err(closed_error(&self.hub)));
         }
       }
     }
@@ -1223,6 +1237,9 @@ impl SharedConnection for ClientConnection {
 /// connection ended by [`ClientConnection::shutdown`], `idle` timeout, dropping the last
 /// handle, or the transport ending while no request was open. Otherwise resolves to the
 /// [`Error`] that ended the connection.
+///
+/// The last octets written on a stream or tunnel are guaranteed to be flushed to the peer only
+/// once this driver future has resolved.
 #[must_use = "a ClientDriver does nothing unless polled or spawned"]
 pub struct ClientDriver<N: Net> {
   owner: Owner<Client, N, Threads>,
