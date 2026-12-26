@@ -636,6 +636,8 @@ async fn an_http2_preface_gets_505() {
   let server = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
     let options = ServerOptions::new(AcceptorOptions::new()).unwrap();
+    #[cfg(feature = "h2")]
+    let options = options.with_h2_prior_knowledge(false);
     let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
     let err = conn.next_request().await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Protocol);
@@ -793,7 +795,6 @@ mod tls_tests {
   use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
   use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
   use std::{
-    error::Error as _,
     future::pending,
     net::SocketAddr,
     sync::{
@@ -937,8 +938,8 @@ mod tls_tests {
       srv.await.unwrap();
     }
 
-    // 4. Caller's `TlsServer` offers `h2` and the client takes it -> `accept` fails with
-    //    `ErrorKind::Protocol` and its source says this build speaks HTTP/1.1 alone.
+    // 4. Caller's `TlsServer` offers `h2` and the client takes it: without `h2`, `accept` fails
+    //    with `ErrorKind::Protocol`; with `h2`, `accept` succeeds as `Version::H2`.
     {
       let (tls_client, tls_server) =
         build_configs(default_test_provider(), &[Version::H2, Version::Http11]);
@@ -951,13 +952,23 @@ mod tls_tests {
 
       let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let err = ServerConnection::accept(tcp, &options).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Protocol);
-        let source = err.source().expect("must carry a source error").to_string();
-        assert!(
-          source.contains("HTTP/1.1") && source.contains("alone"),
-          "unexpected source message: {source}"
-        );
+        #[cfg(not(feature = "h2"))]
+        {
+          use std::error::Error as _;
+          let err = ServerConnection::accept(tcp, &options).await.unwrap_err();
+          assert_eq!(err.kind(), ErrorKind::Protocol);
+          let source = err.source().expect("must carry a source error").to_string();
+          assert!(
+            source.contains("HTTP/1.1") && source.contains("alone"),
+            "unexpected source message: {source}"
+          );
+        }
+        #[cfg(feature = "h2")]
+        {
+          let conn = ServerConnection::accept(tcp, &options).await.unwrap();
+          assert_eq!(conn.version(), Version::H2);
+          assert_eq!(conn.info().version(), Some(Version::H2));
+        }
       });
 
       let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
