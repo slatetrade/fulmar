@@ -4823,3 +4823,131 @@ fn shutdown_goaway_is_not_starved_by_full_batch_and_header_only_responses() {
     );
   }
 }
+
+#[test]
+fn owing_431_is_not_starved_by_full_batch_and_header_only_responses() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+
+  for prefill_heads in [0usize, 4usize] {
+    let opts = Options::server()
+      .with_write_burst(burst)
+      .with_max_concurrent_streams(256)
+      .with_limits(
+        ProtoLimits::server()
+          .with_max_head_bytes(2_048)
+          .with_max_fields(6),
+      )
+      .with_keep_alive(None);
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+    for i in 0..prefill_heads {
+      let _ = client.send_get(&format!("/pre431/{prefill_heads}/{i}"), &[]);
+      let w = client.take_tx();
+      let mut k = None;
+      engine
+        .receive(t0, &w, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("recv pre");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp pre");
+      engine.release(t0, k);
+    }
+
+    // Trigger an automatic 431 (> 6 header fields) while `outbound` is at `burst`, queuing the
+    // 431 in `owing`.
+    let sid_431 = client
+      .send_request_head(
+        &[
+          (b":method".to_vec(), b"GET".to_vec()),
+          (b":scheme".to_vec(), b"https".to_vec()),
+          (b":authority".to_vec(), b"a.example".to_vec()),
+          (b":path".to_vec(), b"/too-many-fields".to_vec()),
+          (b"x-1".to_vec(), b"a".to_vec()),
+          (b"x-2".to_vec(), b"b".to_vec()),
+          (b"x-3".to_vec(), b"c".to_vec()),
+          (b"x-4".to_vec(), b"d".to_vec()),
+        ],
+        true,
+      )
+      .expect("431 req");
+    let w431 = client.take_tx();
+    engine
+      .receive(t0, &w431, |_| panic!("431 must not be delivered to app"))
+      .expect("recv 431");
+
+    // Repeatedly take small 16-byte partial writes while opening and answering new header-only
+    // GETs (> 16 B each): the queued 431 in `owing` must reach the peer without being starved.
+    let mut step = 0usize;
+    while !client
+      .streams
+      .get(&sid_431)
+      .is_some_and(|st| st.headers_complete)
+      && step < 4_000
+    {
+      step += 1;
+      let out = read_out(&engine);
+      let take = out.len().min(16);
+      assert!(
+        take > 0,
+        "prefill={prefill_heads}: outbound unexpectedly empty before 431"
+      );
+      engine.taken(take).expect("taken");
+      exposed += take as u64;
+      engine.written(t0, exposed, exposed);
+      client.feed(&out[..take]).expect("client feed");
+
+      if !client
+        .streams
+        .get(&sid_431)
+        .is_some_and(|st| st.headers_complete)
+        && client.conn.active_local_streams() < 200
+      {
+        let _ = client.send_get(&format!("/starve431/{prefill_heads}/{step}"), &[]);
+        let w = client.take_tx();
+        let mut k = None;
+        engine
+          .receive(t0, &w, |item| {
+            if let Inbound::Request(r) = item {
+              k = Some(r.key());
+            }
+          })
+          .expect("recv starve");
+        if let Some(k) = k {
+          let mut resp = ResponseHead::new(StatusCode::OK);
+          resp
+            .fields_mut()
+            .append("x-pad", b"0123456789abcdef01234567")
+            .expect("x-pad");
+          let _ = engine
+            .respond(t0, k, resp, BodyLength::Exact(0), true)
+            .expect("resp starve");
+          engine.release(t0, k);
+        }
+      }
+    }
+
+    let st = client.streams.get(&sid_431).expect("431 stream");
+    assert!(
+      st.headers_complete,
+      "prefill={prefill_heads}: queued 431 in owing was starved after {step} steps"
+    );
+    assert_eq!(st.headers[0].value, b"431");
+  }
+}
