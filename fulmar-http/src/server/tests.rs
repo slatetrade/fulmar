@@ -804,6 +804,552 @@ async fn drain_ends() {
   );
 }
 
+#[tokio::test(start_paused = true)]
+async fn forced_over_never_polls_handler_again() {
+  use std::sync::atomic::AtomicBool;
+
+  struct TrackedWork {
+    entered: Arc<AtomicBool>,
+    over_published: Arc<AtomicBool>,
+    polled_after_over: Arc<AtomicBool>,
+    _exchange: Exchange<TokioNet>,
+  }
+
+  impl std::future::Future for TrackedWork {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+      self.entered.store(true, Ordering::SeqCst);
+      if self.over_published.load(Ordering::SeqCst) {
+        self.polled_after_over.store(true, Ordering::SeqCst);
+      }
+      Poll::Pending
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41006);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let entered = Arc::new(AtomicBool::new(false));
+  let over_published = Arc::new(AtomicBool::new(false));
+  let polled_after_over = Arc::new(AtomicBool::new(false));
+
+  let entered_h = Arc::clone(&entered);
+  let over_published_h = Arc::clone(&over_published);
+  let polled_after_over_h = Arc::clone(&polled_after_over);
+
+  let handler = move |exchange: Exchange<TokioNet>| TrackedWork {
+    entered: Arc::clone(&entered_h),
+    over_published: Arc::clone(&over_published_h),
+    polled_after_over: Arc::clone(&polled_after_over_h),
+    _exchange: exchange,
+  };
+
+  let srv = tokio::spawn(serve_with(mock.clone(), options, handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  let mut client = mock.push_sim(addr, 501);
+  write_all_and_flush(
+    &mut client,
+    b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+  settle().await;
+  assert!(entered.load(Ordering::SeqCst));
+
+  let _ = stop_tx.send(());
+  settle().await;
+  tokio::time::advance(Duration::from_millis(29_999)).await;
+  settle().await;
+
+  // Mark that `Over` is about to fire at 30,000 ms; once `Over` wakes the connection task, the
+  // handler future must never be polled again before being dropped.
+  over_published.store(true, Ordering::SeqCst);
+  tokio::time::advance(Duration::from_millis(1)).await;
+  settle().await;
+
+  assert_eq!(srv.await.unwrap(), 1);
+  assert!(
+    !polled_after_over.load(Ordering::SeqCst),
+    "handler future must not be polled again after Phase::Over is published"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn newly_admitted_buffered_request_survives_immediate_stop() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41007);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+
+  // Push a client with a complete request already buffered BEFORE `serve` polls `accept_next`,
+  // and fire `stop` immediately on the very next poll of `serve` (before the spawned connection
+  // task gets its first poll on this single-threaded runtime).
+  let mut client = mock.push_sim(addr, 502);
+  write_all_and_flush(
+    &mut client,
+    b"GET /buffered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+
+  let stop_calls = Arc::new(AtomicUsize::new(0));
+  let stop_calls_f = Arc::clone(&stop_calls);
+  let stop_after_first_accept = poll_fn(move |cx| {
+    // Poll 1: `wait_for_slot` select; Poll 2: `accept_next` select (returns ready immediately on
+    // our pre-queued connection); Poll 3: next loop iteration's `wait_for_slot` select -> stop now,
+    // before the spawned connection task has ever been polled!
+    let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
+    if n >= 2 {
+      Poll::Ready(())
+    } else {
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  });
+
+  let srv = tokio::spawn(serve_with(
+    mock.clone(),
+    options,
+    ok_handler,
+    stop_after_first_accept,
+  ));
+
+  let resp = read_to_eof_str(&mut client).await;
+  assert!(
+    resp.starts_with("HTTP/1.1 200 OK\r\n"),
+    "newly admitted connection with buffered request must be answered cleanly: {resp:?}"
+  );
+  assert!(
+    resp.to_ascii_lowercase().contains("connection: close"),
+    "answer during shutdown must carry connection: close: {resp:?}"
+  );
+  assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_newly_admitted_connection_closes_immediately_on_stop() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41008);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+
+  // Client connects and sends nothing; `stop` fires immediately before the spawned connection task
+  // gets its first poll. The silent connection must close at 0 ms without waiting 30 s for `drain`.
+  let mut silent = mock.push_sim(addr, 503);
+
+  let stop_calls = Arc::new(AtomicUsize::new(0));
+  let stop_calls_f = Arc::clone(&stop_calls);
+  let stop_after_first_accept = poll_fn(move |cx| {
+    let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
+    if n >= 2 {
+      Poll::Ready(())
+    } else {
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  });
+
+  let t0 = tokio::time::Instant::now();
+  let srv = tokio::spawn(serve_with(
+    mock.clone(),
+    options,
+    ok_handler,
+    stop_after_first_accept,
+  ));
+
+  assert_eq!(read_to_eof_str(&mut silent).await, "");
+  assert_eq!(srv.await.unwrap(), 0);
+  assert_eq!(
+    tokio::time::Instant::now().duration_since(t0),
+    Duration::ZERO,
+    "silent newly admitted connection must close at 0 ms on stop"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn handler_clone_panic_does_not_terminate_serve() {
+  struct PanicOnceHandler {
+    clones: Arc<AtomicUsize>,
+  }
+
+  impl Clone for PanicOnceHandler {
+    fn clone(&self) -> Self {
+      let n = self.clones.fetch_add(1, Ordering::SeqCst);
+      assert!(
+        n != 0,
+        "intentional handler clone panic on first connection"
+      );
+      Self {
+        clones: Arc::clone(&self.clones),
+      }
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41009);
+  let mock = MockAccept::new();
+  let options =
+    ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap()).with_max_connections(1);
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let clone_state = PanicOnceHandler {
+    clones: Arc::new(AtomicUsize::new(0)),
+  };
+  let handler = move |exchange: Exchange<TokioNet>| {
+    let _keep = &clone_state;
+    async move {
+      let (_req, resp) = exchange.into_parts();
+      let _ = resp
+        .respond(Response::new(StatusCode::OK).with_body("survived"))
+        .await;
+    }
+  };
+
+  let srv = tokio::spawn(serve_with(mock.clone(), options, handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  // First connection triggers `H::clone` panic: socket closes immediately, slot is returned, and
+  // the accept loop continues to serve the second connection cleanly.
+  let mut dropped_client = mock.push_sim(addr, 504);
+  let mut good_client = mock.push_sim(addr, 505);
+  settle().await;
+
+  assert_eq!(read_to_eof_str(&mut dropped_client).await, "");
+
+  write_all_and_flush(
+    &mut good_client,
+    b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp = read_to_eof_str(&mut good_client).await;
+  assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+  assert!(resp.ends_with("\r\n\r\nsurvived"), "{resp}");
+
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[test]
+fn connection_task_drops_future_before_guard_even_when_unpolled() {
+  use super::serve::ConnectionTask;
+  use super::signal::ServeState;
+
+  struct CheckGuardStillHeld {
+    state: Arc<ServeState>,
+    saw_active_on_drop: Arc<AtomicUsize>,
+  }
+
+  impl std::future::Future for CheckGuardStillHeld {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+      Poll::Pending
+    }
+  }
+
+  impl Drop for CheckGuardStillHeld {
+    fn drop(&mut self) {
+      self
+        .saw_active_on_drop
+        .store(self.state.active_count(), Ordering::SeqCst);
+    }
+  }
+
+  let state = ServeState::new(1, None);
+  let guard = state
+    .try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    .expect("slot available");
+  let saw_active_on_drop = Arc::new(AtomicUsize::new(99));
+  let task = ConnectionTask::new(
+    CheckGuardStillHeld {
+      state: Arc::clone(&state),
+      saw_active_on_drop: Arc::clone(&saw_active_on_drop),
+    },
+    guard,
+  );
+
+  // Drop the task without ever polling it: the inner future (owning the socket) must drop while
+  // the slot guard is still active (`active_count == 1`), and only afterward does the slot free.
+  drop(task);
+  assert_eq!(saw_active_on_drop.load(Ordering::SeqCst), 1);
+  assert_eq!(state.active_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_limits_clamp_to_one() {
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41010);
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap())
+    .with_max_connections(0)
+    .with_max_per_address(0);
+  assert_eq!(options.max_connections(), 1);
+  assert_eq!(options.max_per_address(), Some(1));
+
+  let mock = MockAccept::new();
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+  let srv = tokio::spawn(serve_with(mock.clone(), options, ok_handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  let mut client = mock.push_sim(addr, 506);
+  write_all_and_flush(
+    &mut client,
+    b"GET /clamped HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp = read_to_eof_str(&mut client).await;
+  assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+  assert!(resp.ends_with("\r\n\r\nok"), "{resp}");
+
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn over_published_during_next_request_skips_handler() {
+  use super::serve::run_connection;
+  use super::signal::{Phase, ServeState};
+  use std::sync::atomic::AtomicBool;
+
+  /// Transport whose first read sets `Phase::Over` on `ServeState` and simultaneously delivers a
+  /// complete HTTP/1.1 request, modeling another worker publishing `Over` while `next_request()`
+  /// executes synchronously.
+  struct OverDuringReadStream {
+    state: Arc<ServeState>,
+    request: Vec<u8>,
+    pos: usize,
+  }
+
+  impl AsyncRead for OverDuringReadStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      self.state.set_phase(Phase::Over);
+      let rem = &self.request[self.pos..];
+      if rem.is_empty() {
+        return Poll::Ready(Ok(0));
+      }
+      let n = rem.len().min(buf.len());
+      buf[..n].copy_from_slice(&rem[..n]);
+      self.pos += n;
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for OverDuringReadStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let state = ServeState::new(4, None);
+  let stream = NetStream::<TokioTcp>::boxed(
+    OverDuringReadStream {
+      state: Arc::clone(&state),
+      request: b"GET /never HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+      pos: 0,
+    },
+    ConnectInfo::new(None),
+  );
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  #[cfg(feature = "h2")]
+  let options = options.with_h2_prior_knowledge(false);
+  let handler_called = Arc::new(AtomicBool::new(false));
+  let handler_called_c = Arc::clone(&handler_called);
+
+  run_connection(
+    Incoming::Boxed(stream),
+    options,
+    move |_exchange: Exchange<TokioNet>| {
+      handler_called_c.store(true, Ordering::SeqCst);
+      async {}
+    },
+    state,
+  )
+  .await;
+
+  assert!(
+    !handler_called.load(Ordering::SeqCst),
+    "handler closure must not be invoked when Phase::Over is published during next_request()"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn self_waking_transport_on_immediate_stop_is_served() {
+  /// Transport that returns `Poll::Pending` + wakes its own waker once on the first read, then
+  /// delegates all subsequent reads and writes to the underlying `http_sim::End`.
+  struct WakeOnceRead {
+    woke_once: bool,
+    inner: End,
+  }
+
+  impl AsyncRead for WakeOnceRead {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      if !self.woke_once {
+        self.woke_once = true;
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for WakeOnceRead {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41011);
+  let mock = MockAccept::new();
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+
+  let (mut client, server_end) = link(507, Plan::new());
+  write_all_and_flush(
+    &mut client,
+    b"GET /woke-once HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  )
+  .await;
+  let stream = NetStream::<TokioTcp>::boxed(
+    WakeOnceRead {
+      woke_once: false,
+      inner: server_end,
+    },
+    ConnectInfo::new(Some(addr)),
+  );
+  mock.push(Ok((Incoming::Boxed(stream), addr)));
+
+  let stop_calls = Arc::new(AtomicUsize::new(0));
+  let stop_calls_f = Arc::clone(&stop_calls);
+  let stop_after_first_accept = poll_fn(move |cx| {
+    let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
+    if n >= 2 {
+      Poll::Ready(())
+    } else {
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  });
+
+  let srv = tokio::spawn(serve_with(
+    mock.clone(),
+    options,
+    ok_handler,
+    stop_after_first_accept,
+  ));
+
+  let resp = read_to_eof_str(&mut client).await;
+  assert!(
+    resp.starts_with("HTTP/1.1 200 OK\r\n"),
+    "self-waking transport with buffered request must be served on immediate stop: {resp:?}"
+  );
+  assert!(
+    resp.to_ascii_lowercase().contains("connection: close"),
+    "{resp:?}"
+  );
+  assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_accept_rejections_yield_to_admitted_connection() {
+  /// Listener that first admits one real client, then infinitely produces immediately-ready
+  /// connections from the same IP (which hit `max_per_address = 1`) until the first client closes.
+  struct FloodAccept {
+    first: Option<(Incoming<TokioNet>, SocketAddr)>,
+    addr: SocketAddr,
+    rejected: Arc<AtomicUsize>,
+    next_seed: u64,
+  }
+
+  impl AcceptSource<TokioNet> for FloodAccept {
+    async fn accept_next(&mut self) -> io::Result<(Incoming<TokioNet>, SocketAddr)> {
+      if let Some(first) = self.first.take() {
+        return Ok(first);
+      }
+      self.rejected.fetch_add(1, Ordering::SeqCst);
+      self.next_seed += 1;
+      let (_client, server) = link(self.next_seed, Plan::new());
+      let stream = NetStream::<TokioTcp>::boxed(server, ConnectInfo::new(Some(self.addr)));
+      Ok((Incoming::Boxed(stream), self.addr))
+    }
+  }
+
+  let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41012);
+  let (mut admitted, server_end) = link(600, Plan::new());
+  let rejected = Arc::new(AtomicUsize::new(0));
+  let flood = FloodAccept {
+    first: Some((
+      Incoming::Boxed(NetStream::<TokioTcp>::boxed(
+        server_end,
+        ConnectInfo::new(Some(addr)),
+      )),
+      addr,
+    )),
+    addr,
+    rejected: Arc::clone(&rejected),
+    next_seed: 601,
+  };
+
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap())
+    .with_max_connections(16)
+    .with_max_per_address(1);
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let srv = tokio::spawn(serve_with(flood, options, ok_handler, async move {
+    let _ = stop_rx.await;
+  }));
+
+  // Even while `FloodAccept` continuously emits immediately-ready same-IP rejections on this
+  // single-threaded runtime, the accept loop yields after each ready streak so the admitted
+  // connection completes its request and `stop` cleanly ends `serve`.
+  write_all_and_flush(
+    &mut admitted,
+    b"GET /not-starved HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let resp = read_to_eof_str(&mut admitted).await;
+  assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+  assert!(resp.ends_with("\r\n\r\nok"), "{resp}");
+  assert!(
+    rejected.load(Ordering::SeqCst) > 0,
+    "flood listener must have produced rejections"
+  );
+
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+}
+
 #[cfg(feature = "websocket")]
 #[tokio::test(start_paused = true)]
 async fn into_websocket_write_timeout_ends_promptly() {

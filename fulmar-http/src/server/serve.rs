@@ -2,7 +2,7 @@
 
 use super::{
   Exchange, ServeOptions, ServerConnection, ServerOptions,
-  signal::{Phase, ServeDropGuard, ServeState, WaitSignal},
+  signal::{ConnectionGuard, Phase, ServeDropGuard, ServeState, WaitSignal},
 };
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
@@ -10,28 +10,35 @@ use agnostic_net::Net;
 use fulmar_net::NetStream;
 #[cfg(feature = "h2")]
 use fulmar_proto::Version;
-use futures_util::{
-  FutureExt as _,
-  future::{Either, select},
-};
+#[cfg(feature = "h2")]
+use futures_util::FutureExt as _;
+use futures_util::future::{Either, select};
+#[cfg(feature = "h2")]
+use std::sync::{Mutex, PoisonError};
 use std::{
-  future::Future,
+  future::{Future, poll_fn},
   io,
   net::SocketAddr,
-  panic::AssertUnwindSafe,
+  panic::{AssertUnwindSafe, catch_unwind},
   pin::{Pin, pin},
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
+  task::{Context, Poll, Wake, Waker},
   time::Duration,
-};
-#[cfg(feature = "h2")]
-use std::{
-  future::poll_fn,
-  sync::{Mutex, PoisonError},
-  task::{Poll, Waker},
 };
 
 /// Backoff after a non-transient `accept` error (such as running out of file descriptors).
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Maximum consecutive immediately-ready accept iterations before yielding back to the executor so
+/// admitted connections and `stop` cannot be starved on a single-worker runtime.
+const MAX_ACCEPT_READY_STREAK: usize = 32;
+
+/// Maximum synchronous self-waking polls when probing a newly accepted connection for an already
+/// buffered request after `stop`.
+const MAX_STOPPING_PROBE_POLLS: usize = 8;
 
 /// Accepted transport handed from an [`AcceptSource`] to its connection task.
 pub(crate) enum Incoming<N: Net> {
@@ -58,8 +65,9 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 /// Accepts connections on `listener` until `stop` resolves, then lets every active connection
 /// finish within `options.server().timeouts().drain()`.
 ///
-/// Returns how many connections were still open when `drain` expired: `0` means every in-flight
-/// request received its answer cleanly.
+/// Returns how many connections were still open when `drain` expired: `0` means no connections
+/// remained open when `drain` ended (every non-panicking in-flight connection finished cleanly
+/// before the deadline).
 ///
 /// **Dropped before its end:** the listener closes immediately, and every active connection and
 /// handler is cut and dropped as at the end of `drain`.
@@ -129,6 +137,7 @@ where
 
   let mut stop = pin!(stop);
   let mut listener = Some(listener);
+  let mut ready_streak: usize = 0;
 
   loop {
     let has_slot = {
@@ -145,45 +154,95 @@ where
     let Some(source) = listener.as_mut() else {
       break;
     };
-    let accepted = {
-      let accept_fut = pin!(source.accept_next());
-      match select(stop.as_mut(), accept_fut).await {
-        Either::Left(((), _)) => break,
-        Either::Right((res, _)) => res,
+    let (accepted, was_immediate) = {
+      let mut accept_fut = pin!(source.accept_next());
+      let mut polled_pending = false;
+      let outcome = poll_fn(|cx| {
+        if stop.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(None);
+        }
+        match accept_fut.as_mut().poll(cx) {
+          Poll::Ready(res) => Poll::Ready(Some(res)),
+          Poll::Pending => {
+            polled_pending = true;
+            Poll::Pending
+          }
+        }
+      })
+      .await;
+      match outcome {
+        Some(res) => (res, !polled_pending),
+        None => break,
       }
     };
+
+    if was_immediate {
+      ready_streak = ready_streak.saturating_add(1);
+    } else {
+      ready_streak = 0;
+    }
 
     match accepted {
       Ok((incoming, peer_addr)) => {
         let Some(guard) = state.try_acquire(peer_addr.ip()) else {
           drop(incoming);
+          if ready_streak >= MAX_ACCEPT_READY_STREAK {
+            ready_streak = 0;
+            if matches!(
+              select(stop.as_mut(), YieldOnce { yielded: false }).await,
+              Either::Left(_)
+            ) {
+              break;
+            }
+          }
           continue;
         };
 
-        let server_options = server_options.clone();
-        let handler = handler.clone();
-        let task_state = Arc::clone(&state);
-        N::Runtime::spawn_detach(async move {
-          // `_guard` is declared first so it drops last — only after the handler and connection
-          // (and its socket) have been dropped, even if the handler panics.
-          let _guard = guard;
-          let res = AssertUnwindSafe(run_connection::<N, H, F>(
-            incoming,
-            server_options,
-            handler,
-            task_state,
-          ))
-          .catch_unwind()
-          .await;
-          if res.is_err() {
-            fulmar_trace::warn!("server connection task panicked");
+        let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
+          fulmar_trace::warn!("server handler clone panicked; dropping connection");
+          drop(incoming);
+          drop(guard);
+          if ready_streak >= MAX_ACCEPT_READY_STREAK {
+            ready_streak = 0;
+            if matches!(
+              select(stop.as_mut(), YieldOnce { yielded: false }).await,
+              Either::Left(_)
+            ) {
+              break;
+            }
           }
-        });
+          continue;
+        };
+        let server_options = server_options.clone();
+        let task_state = Arc::clone(&state);
+        N::Runtime::spawn_detach(ConnectionTask::new(
+          run_connection::<N, H, F>(incoming, server_options, handler, task_state),
+          guard,
+        ));
+        if ready_streak >= MAX_ACCEPT_READY_STREAK {
+          ready_streak = 0;
+          if matches!(
+            select(stop.as_mut(), YieldOnce { yielded: false }).await,
+            Either::Left(_)
+          ) {
+            break;
+          }
+        }
       }
       Err(err) => {
         if is_transient_accept_error(&err) {
+          if ready_streak >= MAX_ACCEPT_READY_STREAK {
+            ready_streak = 0;
+            if matches!(
+              select(stop.as_mut(), YieldOnce { yielded: false }).await,
+              Either::Left(_)
+            ) {
+              break;
+            }
+          }
           continue;
         }
+        ready_streak = 0;
         fulmar_trace::warn!(
           error = %err,
           kind = ?err.kind(),
@@ -236,7 +295,123 @@ where
   }
 }
 
-async fn run_connection<N, H, F>(
+/// Wrapper future for each spawned connection task.
+///
+/// Field declaration order is significant: `fut` (holding the incoming stream, `ServerConnection`,
+/// and any in-flight handler) is declared before `_guard`, so Rust drops `fut` before `_guard`
+/// even if the executor drops the task before its first poll.
+pub(crate) struct ConnectionTask<F> {
+  fut: Pin<Box<F>>,
+  _guard: ConnectionGuard,
+}
+
+impl<F: Future<Output = ()>> ConnectionTask<F> {
+  pub(crate) fn new(fut: F, guard: ConnectionGuard) -> Self {
+    Self {
+      fut: Box::pin(fut),
+      _guard: guard,
+    }
+  }
+}
+
+impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    match catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll(cx))) {
+      Ok(poll) => poll,
+      Err(_) => {
+        fulmar_trace::warn!("server connection task panicked");
+        Poll::Ready(())
+      }
+    }
+  }
+}
+
+/// Cooperative yield future: wakes itself once and returns `Poll::Pending`, then `Poll::Ready`.
+struct YieldOnce {
+  yielded: bool,
+}
+
+impl Future for YieldOnce {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    if self.yielded {
+      Poll::Ready(())
+    } else {
+      self.yielded = true;
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  }
+}
+
+/// Waker recording whether a synchronous poll woke itself before returning `Poll::Pending`.
+struct FlagWaker(AtomicBool);
+
+impl FlagWaker {
+  fn new() -> Arc<Self> {
+    Arc::new(Self(AtomicBool::new(false)))
+  }
+
+  fn take(&self) -> bool {
+    self.0.swap(false, Ordering::AcqRel)
+  }
+}
+
+impl Wake for FlagWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.store(true, Ordering::Release);
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.store(true, Ordering::Release);
+  }
+}
+
+/// Synchronously probes `fut` without blocking, retrying while it self-wakes (up to
+/// [`MAX_STOPPING_PROBE_POLLS`]) and aborting immediately if [`Phase::Over`] is published.
+fn probe_now<F: Future>(mut fut: Pin<&mut F>, state: &ServeState) -> Option<F::Output> {
+  let flag = FlagWaker::new();
+  let probe_waker = Waker::from(Arc::clone(&flag));
+  let mut probe_cx = Context::from_waker(&probe_waker);
+  for _ in 0..MAX_STOPPING_PROBE_POLLS {
+    if state.phase() == Phase::Over {
+      return None;
+    }
+    flag.take();
+    match fut.as_mut().poll(&mut probe_cx) {
+      Poll::Ready(res) => return Some(res),
+      Poll::Pending => {
+        if !flag.take() {
+          return None;
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Polls `wait_sig` FIRST so that once the target phase (`Phase::Stopping` or `Phase::Over`) is
+/// reached, `fut` is never polled again on that wakeup.
+async fn race_signal<F: Future>(
+  mut fut: Pin<&mut F>,
+  mut wait_sig: Pin<&mut WaitSignal<'_>>,
+) -> Either<F::Output, Phase> {
+  poll_fn(|cx| {
+    if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+      return Poll::Ready(Either::Right(phase));
+    }
+    if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+      return Poll::Ready(Either::Left(out));
+    }
+    Poll::Pending
+  })
+  .await
+}
+
+pub(crate) async fn run_connection<N, H, F>(
   incoming: Incoming<N>,
   server_options: ServerOptions<N>,
   handler: H,
@@ -246,31 +421,92 @@ async fn run_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
   F: Future<Output = ()> + Send + 'static,
 {
-  if state.phase() >= Phase::Stopping {
+  if state.phase() == Phase::Over {
     return;
   }
 
   let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
+  let mut shut_down = false;
 
-  let connection = {
+  // Accept the incoming stream (applying TCP options, any TLS handshake, and any plain HTTP/2
+  // preface sniff). If `stop` already fired before this task's first poll, probe without blocking
+  // so a request already buffered on a newly accepted connection is served cleanly while a silent
+  // connection closes at 0 ms.
+  let mut connection = {
     let accept_fut = pin!(accept_incoming::<N>(incoming, &server_options));
-    match select(accept_fut, wait_sig.as_mut()).await {
-      Either::Left((Ok(conn), _)) => conn,
-      Either::Left((Err(err), _)) => {
-        fulmar_trace::debug!(error = %err, "server connection accept failed");
-        return;
+    if state.phase() == Phase::Stopping {
+      match probe_now(accept_fut, &state) {
+        Some(Ok(conn)) => conn,
+        Some(Err(err)) => {
+          fulmar_trace::debug!(error = %err, "server connection accept failed");
+          return;
+        }
+        None => return,
       }
-      Either::Right((_, _)) => return,
+    } else {
+      match race_signal(accept_fut, wait_sig.as_mut()).await {
+        Either::Left(Ok(conn)) => conn,
+        Either::Left(Err(err)) => {
+          fulmar_trace::debug!(error = %err, "server connection accept failed");
+          return;
+        }
+        Either::Right(_) => return,
+      }
     }
   };
 
+  // If `stop` is already active when this newly accepted connection became ready, probe
+  // `next_request()` without blocking before calling `shutdown()`: a buffered request (or partial
+  // request head) is consumed so `shutdown()` lets that first request complete with
+  // `Connection: close`, whereas a silent socket closes immediately upon `shutdown()`.
+  let mut initial_exchange = None;
+  if state.phase() == Phase::Stopping {
+    let outcome = {
+      let req_fut = pin!(connection.next_request());
+      probe_now(req_fut, &state)
+    };
+    match outcome {
+      Some(Ok(Some(exchange))) => {
+        initial_exchange = Some(exchange);
+      }
+      Some(Ok(None)) => return,
+      Some(Err(err)) => {
+        fulmar_trace::debug!(error = %err, "server connection ended");
+        return;
+      }
+      None => {}
+    }
+    if state.phase() == Phase::Over {
+      return;
+    }
+    connection.shutdown();
+    shut_down = true;
+    wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+  }
+
   #[cfg(feature = "h2")]
   if connection.version() == Version::H2 {
-    run_h2_connection(connection, handler, &state, wait_sig).await;
+    run_h2_connection(
+      connection,
+      handler,
+      &state,
+      wait_sig,
+      shut_down,
+      initial_exchange,
+    )
+    .await;
     return;
   }
 
-  run_h1_connection(connection, handler, &state, wait_sig).await;
+  run_h1_connection(
+    connection,
+    handler,
+    &state,
+    wait_sig,
+    shut_down,
+    initial_exchange,
+  )
+  .await;
 }
 
 async fn run_h1_connection<N, H, F>(
@@ -278,13 +514,13 @@ async fn run_h1_connection<N, H, F>(
   handler: H,
   state: &ServeState,
   mut wait_sig: Pin<&mut WaitSignal<'_>>,
+  mut shut_down: bool,
+  mut initial_exchange: Option<Exchange<N>>,
 ) where
   N: Net,
   H: Fn(Exchange<N>) -> F,
   F: Future<Output = ()>,
 {
-  let mut shut_down = false;
-
   loop {
     let phase = state.phase();
     if phase == Phase::Over {
@@ -296,44 +532,54 @@ async fn run_h1_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
-    let next = if !shut_down {
-      let outcome = {
-        let req_fut = pin!(connection.next_request());
-        match select(req_fut, wait_sig.as_mut()).await {
-          Either::Left((res, _)) => Some(res),
-          Either::Right((sig, _)) => {
-            if sig == Phase::Over {
-              return;
+    let exchange = if let Some(exchange) = initial_exchange.take() {
+      exchange
+    } else {
+      let next = if !shut_down {
+        let outcome = {
+          let req_fut = pin!(connection.next_request());
+          match race_signal(req_fut, wait_sig.as_mut()).await {
+            Either::Left(res) => Some(res),
+            Either::Right(sig) => {
+              if sig == Phase::Over {
+                return;
+              }
+              None
             }
-            None
+          }
+        };
+        match outcome {
+          Some(res) => res,
+          None => {
+            connection.shutdown();
+            shut_down = true;
+            wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+            continue;
           }
         }
-      };
-      match outcome {
-        Some(res) => res,
-        None => {
-          connection.shutdown();
-          shut_down = true;
-          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
-          continue;
+      } else {
+        let req_fut = pin!(connection.next_request());
+        match race_signal(req_fut, wait_sig.as_mut()).await {
+          Either::Left(res) => res,
+          Either::Right(_) => return,
         }
-      }
-    } else {
-      let req_fut = pin!(connection.next_request());
-      match select(req_fut, wait_sig.as_mut()).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => return,
+      };
+
+      match next {
+        Ok(Some(exchange)) => exchange,
+        Ok(None) => break,
+        Err(err) => {
+          fulmar_trace::debug!(error = %err, "server connection ended");
+          break;
+        }
       }
     };
 
-    let exchange = match next {
-      Ok(Some(exchange)) => exchange,
-      Ok(None) => break,
-      Err(err) => {
-        fulmar_trace::debug!(error = %err, "server connection ended");
-        break;
-      }
-    };
+    // Recheck `Phase::Over` immediately before invoking `handler(exchange)` in case another task
+    // published `Over` while `next_request()` was completing synchronously.
+    if state.phase() == Phase::Over {
+      return;
+    }
 
     // Keep the handler future outside `drive_with` so that when `stop` interrupts `drive_with`
     // only the borrow of `connection` is dropped, `shutdown()` runs immediately, and `work`
@@ -342,9 +588,9 @@ async fn run_h1_connection<N, H, F>(
     if !shut_down {
       let interrupted = {
         let drive_fut = pin!(connection.drive_with(work.as_mut()));
-        match select(drive_fut, wait_sig.as_mut()).await {
-          Either::Left(((), _)) => None,
-          Either::Right((sig, _)) => Some(sig),
+        match race_signal(drive_fut, wait_sig.as_mut()).await {
+          Either::Left(()) => None,
+          Either::Right(sig) => Some(sig),
         }
       };
       if let Some(sig) = interrupted {
@@ -355,13 +601,19 @@ async fn run_h1_connection<N, H, F>(
         shut_down = true;
         wait_sig.as_mut().get_mut().advance_to(Phase::Over);
         let drive_fut = pin!(connection.drive_with(work));
-        if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
+        if matches!(
+          race_signal(drive_fut, wait_sig.as_mut()).await,
+          Either::Right(_)
+        ) {
           return;
         }
       }
     } else {
       let drive_fut = pin!(connection.drive_with(work));
-      if matches!(select(drive_fut, wait_sig.as_mut()).await, Either::Right(_)) {
+      if matches!(
+        race_signal(drive_fut, wait_sig.as_mut()).await,
+        Either::Right(_)
+      ) {
         return;
       }
     }
@@ -443,13 +695,14 @@ async fn run_h2_connection<N, H, F>(
   handler: H,
   state: &Arc<ServeState>,
   mut wait_sig: Pin<&mut WaitSignal<'_>>,
+  mut shut_down: bool,
+  mut initial_exchange: Option<Exchange<N>>,
 ) where
   N: Net,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
   F: Future<Output = ()> + Send + 'static,
 {
   let handlers = ConnHandlers::new();
-  let mut shut_down = false;
 
   loop {
     let phase = state.phase();
@@ -462,50 +715,64 @@ async fn run_h2_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
-    let next = if !shut_down {
-      let outcome = {
-        let req_fut = pin!(connection.next_request());
-        match select(req_fut, wait_sig.as_mut()).await {
-          Either::Left((res, _)) => Some(res),
-          Either::Right((sig, _)) => {
-            if sig == Phase::Over {
-              break;
+    let exchange = if let Some(exchange) = initial_exchange.take() {
+      exchange
+    } else {
+      let next = if !shut_down {
+        let outcome = {
+          let req_fut = pin!(connection.next_request());
+          match race_signal(req_fut, wait_sig.as_mut()).await {
+            Either::Left(res) => Some(res),
+            Either::Right(sig) => {
+              if sig == Phase::Over {
+                break;
+              }
+              None
             }
-            None
+          }
+        };
+        match outcome {
+          Some(res) => res,
+          None => {
+            connection.shutdown();
+            shut_down = true;
+            wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+            continue;
           }
         }
-      };
-      match outcome {
-        Some(res) => res,
-        None => {
-          connection.shutdown();
-          shut_down = true;
-          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
-          continue;
+      } else {
+        let req_fut = pin!(connection.next_request());
+        match race_signal(req_fut, wait_sig.as_mut()).await {
+          Either::Left(res) => res,
+          Either::Right(_) => break,
         }
-      }
-    } else {
-      let req_fut = pin!(connection.next_request());
-      match select(req_fut, wait_sig.as_mut()).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => break,
+      };
+
+      match next {
+        Ok(Some(exchange)) => exchange,
+        Ok(None) => break,
+        Err(err) => {
+          fulmar_trace::debug!(error = %err, "server connection ended");
+          break;
+        }
       }
     };
 
-    let exchange = match next {
-      Ok(Some(exchange)) => exchange,
-      Ok(None) => break,
-      Err(err) => {
-        fulmar_trace::debug!(error = %err, "server connection ended");
-        break;
-      }
+    if state.phase() == Phase::Over {
+      drop(exchange);
+      break;
+    }
+
+    let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
+      fulmar_trace::warn!("server HTTP/2 handler clone panicked; dropping exchange");
+      drop(exchange);
+      continue;
     };
 
     // Acquire before spawning so `wait_zero` accounts for every handler even if the connection ends
     // before the spawned task gets its first poll.
     let handler_guard = handlers.acquire();
     let task_state = Arc::clone(state);
-    let handler = handler.clone();
     N::Runtime::spawn_detach(async move {
       // `_handler_guard` is declared first so it drops last — only after the handler future and
       // its `Exchange`/`Responder` have dropped, even on panic or `Phase::Over`.
@@ -516,11 +783,11 @@ async fn run_h2_connection<N, H, F>(
       }
       let work = pin!(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
       let over = pin!(task_state.wait_for(Phase::Over));
-      match select(work, over).await {
-        Either::Left((Err(_), _)) => {
+      match race_signal(work, over).await {
+        Either::Left(Err(_)) => {
           fulmar_trace::warn!("server HTTP/2 handler panicked");
         }
-        Either::Left((Ok(()), _)) | Either::Right(_) => {}
+        Either::Left(Ok(())) | Either::Right(_) => {}
       }
     });
   }
