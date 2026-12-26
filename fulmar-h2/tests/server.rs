@@ -3638,8 +3638,11 @@ fn inform_after_idle_gap_does_not_arm_stale_write_clock() {
     .expect("recv2");
   let k2 = k2.expect("k2");
   assert_eq!(stalled.inform(k2, &hints), Ok(()));
-  // Arm write clock at t=6 via fill(t6), then confirm timeout occurs at t=11.
-  stalled.fill(t6);
+  // At t=6: call handle_deadline(t=6) first (which flushes the pending write clock to t=11 and
+  // clears any stale handshake/write clocks via walk), verifying connection stays open with
+  // deadline = t=11.
+  let err_check = stalled.handle_deadline(t6, |_| {});
+  assert!(err_check.is_ok(), "stalled inform must not time out at t=6");
   assert_eq!(stalled.deadline(), Some(t0 + Duration::from_secs(11)));
   let err = stalled
     .handle_deadline(t0 + Duration::from_secs(11), |_| {})
@@ -3653,6 +3656,7 @@ fn stop_reading_after_recv_ended_returns_unread_connection_credit() {
   let t0 = Instant::now();
   let opts = Options::server()
     .with_stream_window(65_535)
+    .with_max_stream_window(65_535)
     .with_connection_window(128 * 1024);
   let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
   let mut client = ClientPeer::new();

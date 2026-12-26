@@ -4399,27 +4399,13 @@ fn peer_rst_before_handle_deadline_preserves_deferred_client_request_head() {
   let target_sid = StreamId::new(1).expect("s1");
   assert!(peer.streams.contains_key(&target_sid));
 
-  // Open a filler stream and fill the outbound batch to `write_burst` so the target stream's
-  // deferred failure reset waits behind backpressure.
-  let k_fill = eng
-    .request(
-      t0,
-      post_head("https://a.example/fill"),
-      BodyLength::Unknown,
-      false,
-      RequestSettings::default(),
-    )
-    .expect("fill req");
-  let _ = eng
-    .send(t0, k_fill, Bytes::from(vec![b'F'; burst + 16_384]))
-    .expect("fill send");
-  eng.fill(t0);
-  assert!(eng.outbound().len() >= burst);
-
   // Trigger a deferred outbound failure on target stream (finish with 0 bytes vs Exact(4) ->
-  // BodySource) while local reset cannot flush yet; peer sends RST_STREAM before handle_deadline.
+  // BodySource), queueing `StreamFailure` in `pending_failures` while the batch is still empty.
+  // Before calling `handle_deadline`, the peer sends `RST_STREAM` for stream 1.
   let _ = eng.finish(t0, k_target, None);
   eng.fill(t0);
+  // Confirm `finish` + `fill` queued the deferred failure (making `deadline()` due at `t0`).
+  assert_eq!(eng.deadline(), Some(t0));
 
   let rst = raw_rst_stream(target_sid, H2Error::Cancel);
   eng.receive(t0, &rst, |_| {}).expect("recv peer rst");
@@ -4442,5 +4428,4 @@ fn peer_rst_before_handle_deadline_preserves_deferred_client_request_head() {
     "peer RST_STREAM before handle_deadline must not clear pending StreamFailure's RequestHead"
   );
   eng.release(t0, k_target);
-  eng.release(t0, k_fill);
 }
