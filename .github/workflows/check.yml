@@ -16,6 +16,11 @@ name: Check
 # and runs its tests: without a feature, with `alloc` alone and with `no-atomic` alone.
 #
 #     gh workflow run check.yml -f ref=<branch> -f tiers=h3-proto
+#
+# With a crate as `fuzz` it runs the crate's fuzz targets, two minutes each, or those
+# alone that are named behind the crate.
+#
+#     gh workflow run check.yml -f ref=<branch> -f fuzz='h3-proto connection_handle'
 on:
   workflow_dispatch:
     inputs:
@@ -33,6 +38,11 @@ on:
         required: false
         default: ''
         type: string
+      fuzz:
+        description: A crate whose fuzz targets run in place of the check, or the crate and some of its targets
+        required: false
+        default: ''
+        type: string
 
 # Read the repository and nothing else. No job here writes through the token.
 permissions:
@@ -43,12 +53,13 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}
   cancel-in-progress: true
 
 jobs:
   check:
     name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    if: ${{ !inputs.fuzz }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -144,3 +155,38 @@ jobs:
             fulmar-net) cargo test -p fulmar-net --lib --release loom ;;
             *) echo "$CRATE has no model" ;;
           esac
+
+  fuzz:
+    name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}
+    if: ${{ inputs.fuzz }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # As the job `fuzz-smoke` in ci.yml does it, but by the clock alone. The log carries
+      # the input that broke a target. No `-Dwarnings`: this is another compiler.
+      - name: The fuzz targets of the crate
+        env:
+          FUZZ: ${{ inputs.fuzz }}
+          RUSTFLAGS: ''
+        run: |
+          read -r crate targets <<< "$FUZZ"
+          cd "$crate"
+          failed=0
+          for target in ${targets:-$(cargo fuzz list)}; do
+            echo "::group::$target"
+            inputs=("fuzz/corpus/$target")
+            mkdir -p "${inputs[0]}"
+            if [ -d "fuzz/seeds/$target" ]; then inputs+=("fuzz/seeds/$target"); fi
+            cargo fuzz run "$target" "${inputs[@]}" --target x86_64-unknown-linux-gnu -- -max_total_time=120 ||
+              { echo "::error::$target"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"
