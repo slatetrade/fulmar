@@ -15,11 +15,14 @@ publish = false
 
 [features]
 default = ["tls-aws-lc-rs"]
-# A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins.
+# A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins, but not
+# inside of quinn-proto: it seals the tokens that prove a client's address with ring.
 tls-ring = ["fulmar-tls/tls-ring", "quinn-proto/ring"]
 tls-aws-lc-rs = ["fulmar-tls/tls-aws-lc-rs", "quinn-proto/aws-lc-rs"]
 tls = ["tls-aws-lc-rs"]
-tracing = ["fulmar-trace/tracing", "fulmar-tls/tracing"]
+# Not `fulmar-tls/tracing`: that turns on the trace of rustls, which prints whole session
+# tickets at its level TRACE.
+tracing = ["fulmar-trace/tracing"]
 # For `tests/h3-tls-diff` and the fuzz target alone.
 test-harness = []
 

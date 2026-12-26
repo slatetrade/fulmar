@@ -13,9 +13,14 @@ use quinn_proto::{
 };
 use std::{net::SocketAddr, time::Instant};
 
+/// What a server accepts a connection with.
+type Accepting = (Arc<ServerTls>, quinn_proto::ServerConfig);
+
 /// One endpoint, with one connection at most.
 pub(super) struct Party {
   endpoint: Endpoint,
+  accepting: Option<Accepting>,
+  attempt: Option<Arc<ServerAttempt>>,
   address: SocketAddr,
   handle: Option<ConnectionHandle>,
   conn: Option<Connection>,
@@ -25,9 +30,14 @@ pub(super) struct Party {
 }
 
 impl Party {
-  fn new(address: &str, config: EndpointConfig, server: Option<quinn_proto::ServerConfig>) -> Self {
+  fn new(address: &str, config: EndpointConfig, accepting: Option<Accepting>) -> Self {
+    let server = accepting
+      .as_ref()
+      .map(|(_, config)| Arc::new(config.clone()));
     Self {
-      endpoint: Endpoint::new(Arc::new(config), server.map(Arc::new), false, None),
+      endpoint: Endpoint::new(Arc::new(config), server, false, None),
+      accepting,
+      attempt: None,
       address: address.parse().unwrap(),
       handle: None,
       conn: None,
@@ -38,6 +48,11 @@ impl Party {
 
   pub(super) fn conn(&mut self) -> &mut Connection {
     self.conn.as_mut().unwrap()
+  }
+
+  /// Why TLS has ended the connection that was accepted.
+  pub(super) fn take_failure(&self) -> Option<rustls::Error> {
+    self.attempt.as_ref().unwrap().take_failure()
   }
 
   pub(super) fn is_connected(&self) -> bool {
@@ -58,7 +73,13 @@ impl Party {
         None
       }
       DatagramEvent::NewConnection(incoming) => {
-        match self.endpoint.accept(incoming, now, &mut answer, None) {
+        let (tls, config) = self.accepting.as_ref().unwrap();
+        let attempt = tls.attempt();
+        let mut config = config.clone();
+        config.crypto = attempt.clone();
+        self.attempt = Some(attempt);
+        let config = Some(Arc::new(config));
+        match self.endpoint.accept(incoming, now, &mut answer, config) {
           Ok((handle, conn)) => {
             self.handle = Some(handle);
             self.conn = Some(conn);
@@ -131,12 +152,12 @@ impl Endpoints {
       config
     };
     let (client, server) = (endpoint(), endpoint());
-    let mut config = quinn_proto::ServerConfig::with_crypto(tls);
+    let mut config = quinn_proto::ServerConfig::with_crypto(tls.clone());
     change(&mut config);
     Self {
       now: Instant::now(),
       client: Party::new("192.0.2.1:50000", client, None),
-      server: Party::new("192.0.2.2:443", server, Some(config)),
+      server: Party::new("192.0.2.2:443", server, Some((tls, config))),
     }
   }
 

@@ -189,6 +189,8 @@ impl Party {
     let accepted = session.early_data_accepted();
     assert_eq!(accepted.is_some(), self.side.is_client());
     let has_early_keys = session.early_crypto().is_some();
+    // Not again when it has its 1-RTT keys. A server has these before it is asked.
+    assert!(!has_early_keys || self.side.is_server() || self.keys.len() < 2);
     match (session.transport_parameters(), self.failed) {
       (params, Some(code)) => {
         assert_eq!(params.unwrap_err().code, code);

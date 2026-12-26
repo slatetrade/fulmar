@@ -3,11 +3,14 @@
 //! resets.
 //!
 //! **Whoever knows the token of a connection ID can end its connection** (RFC 9000
-//! section 10.3). So neither key gives the other one away, nor the secret.
+//! section 10.3). So neither key gives the other one away, nor the secret, and no ID is
+//! made a second time with the same secret (section 10.3.2).
 //!
 //! The labels and the layout of an ID are a format. While one version of a program
 //! takes the place of another, both run with the same secret, and each has to read
-//! what the other one has made.
+//! what the other one has made. **Whoever runs both must not let the new one send
+//! stateless resets while the old one has connections:** it knows none of them, and
+//! would end them all (section 21.11).
 
 use core::{fmt, hint::black_box};
 use fulmar_tls::rustls::crypto::{
@@ -45,21 +48,28 @@ impl fmt::Debug for Secret {
   }
 }
 
-/// SipHash-2-4 with a key from the secret: makes and reads connection IDs of 8
+/// SipHash-2-4 with a key from the secret: makes and reads connection IDs of 12
 /// octets.
 ///
 /// ```text
-/// nonce (4 octets) | s (1 octet) | tag (3 octets)
+/// nonce (8 octets) | s (1 octet) | tag (3 octets)
 /// s:   shard XOR the first octet of H(0, nonce)
 /// tag: the first 3 octets of H(1, nonce, s)
 /// ```
 ///
 /// The octets of a hash are in the little-endian order in which SipHash gives them.
-/// With a new nonce for each ID nobody without the key can tell which IDs belong
+/// With a random nonce for each ID nobody without the key can tell which IDs belong
 /// together (RFC 9000 section 5.1), nor on which shard a connection is.
+///
+/// **The nonce has 8 octets so that no ID comes again,** because its reset token would
+/// come with it. Of a nonce of 4 a peer that asks for new IDs again and again could
+/// collect a good part, and end the connections of others.
 pub(crate) struct CidKey(Zeroizing<[u8; 16]>);
 
 impl CidKey {
+  /// The length of an ID.
+  pub(crate) const LEN: usize = 12;
+
   pub(crate) fn new(secret: &Secret, hkdf: &'static dyn Hkdf) -> Self {
     let block = secret.expand(hkdf, b"fulmar-h3 connection id");
     let mut key = Zeroizing::new([0; 16]);
@@ -69,30 +79,31 @@ impl CidKey {
     Self(key)
   }
 
-  pub(crate) fn make(&self, nonce: [u8; 4], shard: u8) -> [u8; 8] {
-    let [a, b, c, d] = nonce;
+  /// `nonce` is random, and a new one for each ID.
+  pub(crate) fn make(&self, nonce: [u8; 8], shard: u8) -> [u8; Self::LEN] {
+    let [a, b, c, d, e, f, g, h] = nonce;
     let s = shard ^ self.mask(nonce);
     let [x, y, z] = self.tag(nonce, s);
-    [a, b, c, d, s, x, y, z]
+    [a, b, c, d, e, f, g, h, s, x, y, z]
   }
 
-  /// The shard number in `id`. `None`: `id` has another length than 8 octets, or
+  /// The shard number in `id`. `None`: `id` has another length than 12 octets, or
   /// was not made with this key.
   pub(crate) fn shard(&self, id: &[u8]) -> Option<u8> {
-    let [a, b, c, d, s, x, y, z] = <[u8; 8]>::try_from(id).ok()?;
-    let nonce = [a, b, c, d];
+    let [a, b, c, d, e, f, g, h, s, x, y, z] = <[u8; Self::LEN]>::try_from(id).ok()?;
+    let nonce = [a, b, c, d, e, f, g, h];
     // Not in constant time: the tag is no secret from the one who sent the ID, and
     // whoever guesses one gains nothing. It spares us the work for invented IDs.
     (self.tag(nonce, s) == [x, y, z]).then(|| s ^ self.mask(nonce))
   }
 
-  fn mask(&self, [a, b, c, d]: [u8; 4]) -> u8 {
-    let [first, ..] = siphash24(&self.0, &[0, a, b, c, d]).to_le_bytes();
+  fn mask(&self, [a, b, c, d, e, f, g, h]: [u8; 8]) -> u8 {
+    let [first, ..] = siphash24(&self.0, &[0, a, b, c, d, e, f, g, h]).to_le_bytes();
     first
   }
 
-  fn tag(&self, [a, b, c, d]: [u8; 4], s: u8) -> [u8; 3] {
-    let [x, y, z, ..] = siphash24(&self.0, &[1, a, b, c, d, s]).to_le_bytes();
+  fn tag(&self, [a, b, c, d, e, f, g, h]: [u8; 8], s: u8) -> [u8; 3] {
+    let [x, y, z, ..] = siphash24(&self.0, &[1, a, b, c, d, e, f, g, h, s]).to_le_bytes();
     [x, y, z]
   }
 }

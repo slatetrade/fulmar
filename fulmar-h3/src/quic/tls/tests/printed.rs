@@ -111,10 +111,10 @@ fn play(configs: &Configs) -> (String, Vec<Vec<u8>>) {
   let mut tickets = Vec::new();
 
   for _ in 0..2 {
-    let attempt = client.attempt();
-    text += &format!("{attempt:?} {attempt:#?}");
-    let mut client = Driver::new(attempt.session(1, NAME, &params).unwrap());
-    let mut server = Driver::new(server.session(1, &params));
+    let (one, two) = (client.attempt(), server.attempt());
+    text += &format!("{one:?} {one:#?} {two:?} {two:#?}");
+    let mut client = Driver::new(one.session(1, NAME, &params).unwrap());
+    let mut server = Driver::new(two.session(1, &params));
     let deliver = &mut |side: &mut Driver, level: Level, flight: &[u8]| {
       if level == Level::Data {
         let (one, two) = split_message(flight);
@@ -217,8 +217,8 @@ fn traced<T>(play: impl FnOnce() -> T) -> (String, T) {
 /// Runs `play`, and returns every event and every span of this crate meanwhile, at every
 /// level.
 ///
-/// The events of rustls are its own affair: at its level TRACE it prints whole messages,
-/// and tickets with them.
+/// Those of rustls are its own affair. At its level TRACE it prints whole messages, and
+/// tickets with them, so no feature of this crate turns them on.
 #[cfg(feature = "tracing")]
 fn traced<T>(play: impl FnOnce() -> T) -> (String, T) {
   use core::fmt::Write;

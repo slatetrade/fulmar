@@ -388,6 +388,16 @@ jobs:
           done
           found="$(grep -E '^(quinn|tokio|smol|async|futures|agnostic)(-| )' <<<"$tree" | grep -v '^quinn-proto ' || true)"
           [ -z "$found" ] || { echo "::error::fulmar-h3 depends on" $found; exit 1; }
+      # At its level TRACE rustls prints whole session tickets. `-e features` names only
+      # what a manifest asks for by itself, so this reads the features of the package.
+      - name: the feature tracing of fulmar-h3 does not turn on the trace of rustls
+        run: |
+          set -euo pipefail
+          features="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tracing \
+            --prefix none --format '{p} {f}' | awk '$1 == "rustls" {print $3}' | sort -u)"
+          [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
+          ! grep -qwE 'tracing|log|logging' <<<"$features" \
+            || { echo "::error::fulmar-h3/tracing turns on rustls with $features"; exit 1; }
 
   test:
     strategy:

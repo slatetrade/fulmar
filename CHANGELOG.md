@@ -6,7 +6,7 @@ What HTTP/3 needs of cryptography: the `crypto` traits of quinn-proto over rustl
 
 ### Added
 
-- **The features `tls-aws-lc-rs` (alias `tls`, and the default) and `tls-ring`** choose who does the cryptography. With both, aws-lc-rs does. Without either, the crate is `proto` and `VERSION`, as before.
+- **The features `tls-aws-lc-rs` (alias `tls`, and the default) and `tls-ring`** choose who does the cryptography. With both, aws-lc-rs does, but for the tokens that prove a client's address: quinn-proto seals these itself, with ring. Without either, the crate is `proto` and `VERSION`, as before.
 - The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs` and `tls-ring` on to `fulmar-h3`.
 
 ## `fulmar-net` — TLS in the stream

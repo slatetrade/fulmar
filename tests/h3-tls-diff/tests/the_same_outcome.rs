@@ -393,6 +393,21 @@ const CASES: &[Case] = &[
     ..USUAL
   },
   Case {
+    name: "a certificate of the client that is refused",
+    change: Setup::ask_unknown_client,
+    check: |_, outcomes| {
+      let [one] = outcomes else { panic!() };
+      assert_eq!(one.client.lost, Some(Lost::There(Class::Alert)));
+      assert_eq!(one.server.lost, Some(Lost::Here(Class::Alert)));
+      // In TLS 1.3 a client is done before the server has looked at its certificate.
+      assert_eq!(
+        (one.client.connected, one.server.connected),
+        (Some(2), None)
+      );
+    },
+    ..USUAL
+  },
+  Case {
     name: "a wrong name",
     change: |setup| setup.name = "other.example",
     check: client_refuses,

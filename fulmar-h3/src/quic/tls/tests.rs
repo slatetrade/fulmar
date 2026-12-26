@@ -9,6 +9,7 @@ use faulty::{Fault, counters, fail_next, faulty, is_pending};
 use fulmar_tls::rustls::{
   client::{KeyShareSelection, KeyShareSelector, Resumption},
   crypto::{CipherSuite, CryptoProvider, kx::SupportedKxGroup},
+  enums::ApplicationProtocol,
   error::{ApiMisuse, CertificateError, InvalidMessage, PeerIncompatible, PeerMisbehaved},
   server::ServerSessionMemoryCache,
 };
@@ -40,6 +41,8 @@ for_each_provider! {
   a_handshake_in_pieces
   a_message_of_64_kib_and_one_byte
   contract_s1
+  the_error_of_tls_is_kept
+  a_client_that_is_refused
   contract_s2
   contract_s3
   contract_s4
@@ -78,7 +81,7 @@ fn client_of(configs: &Configs) -> Driver {
 }
 
 fn server_of(configs: &Configs) -> Driver {
-  Driver::new(tls(configs).1.session(1, &parameters(PARAMETERS)))
+  Driver::new(tls(configs).1.attempt().session(1, &parameters(PARAMETERS)))
 }
 
 /// Both sides of a new connection. Tickets of an earlier one with these
@@ -96,6 +99,7 @@ fn server_with(configs: &Configs, params: &[u8]) -> Driver {
     Some(Conn::Server(conn)),
     Side::Server,
     initial,
+    Failure::default(),
   ))
 }
 
@@ -140,7 +144,10 @@ fn rfc9001_a1_a2_a3(provider: &CryptoProvider) {
   // A server takes them from its configuration, and once more from its session.
   for server in [
     server.initial_keys(1, &cid).unwrap(),
-    server.session(1, &params).initial_keys(&cid, Side::Server),
+    server
+      .attempt()
+      .session(1, &params)
+      .initial_keys(&cid, Side::Server),
   ] {
     let header = hex(rfc9001::CLIENT_HEADER);
     let mut payload = hex(rfc9001::CLIENT_FRAMES);
@@ -225,13 +232,7 @@ impl KeyShareSelector for NoShare {
   }
 }
 
-/// Fails unless `side` has ended with PROTOCOL_VIOLATION, and gives nothing any more.
-fn assert_violation(mut side: Driver, result: Result<(), TransportError>) {
-  let violation = TransportErrorCode::PROTOCOL_VIOLATION;
-  assert_eq!(result.unwrap_err(), TransportError::from(violation));
-  assert_ended(&mut side.session, violation);
-}
-
+/// Fails unless `session` has ended with `why`, and gives nothing any more.
 fn assert_ended(session: &mut Session, why: TransportErrorCode) {
   for _ in 0..3 {
     let mut out = Vec::new();
@@ -257,52 +258,95 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
     shake_with(&mut client, &mut server, deliver).unwrap();
     split_message(&tickets).0.to_vec()
   };
-  // Begins anew, and stops where the server has answered the ClientHello.
   let configs = Configs::new(provider);
-  let begin = || {
-    let (mut client, mut server) = pair(&configs);
+  // Begins anew, and stops where the server has answered the ClientHello.
+  let begin = |configs: &Configs| {
+    let (mut client, mut server) = pair(configs);
     let hello = client.take(Level::Initial);
     server.packet(Level::Initial, &[&hello]).unwrap();
     let hello = server.take(Level::Initial);
     let flight = server.take(Level::Handshake);
     (client, server, hello, flight)
   };
-
-  // EncryptedExtensions behind the ServerHello, in an Initial packet. It would get
-  // through without protection. The same with all that a server says.
-  let (mut client, _, hello, flight) = begin();
-  let (extensions, _) = split_message(&flight);
-  let result = client.packet(Level::Initial, &[&hello, extensions]);
-  assert_violation(client, result);
-  let (mut client, _, hello, flight) = begin();
-  let result = client.packet(Level::Initial, &[&hello, &flight]);
-  assert_violation(client, result);
-  // One octet of it is enough.
-  let (mut client, _, hello, flight) = begin();
-  let result = client.packet(Level::Initial, &[&hello, &flight[..1]]);
-  assert_violation(client, result);
-
-  // A ticket behind the server's Finished message, in a Handshake packet.
-  let (mut client, _, hello, flight) = begin();
-  client.packet(Level::Initial, &[&hello]).unwrap();
-  let result = client.packet(Level::Handshake, &[&flight, &ticket]);
-  assert_violation(client, result);
-
-  // Something behind the client's. The server's keys have been out for long.
-  for behind in [&ticket[..], &ticket[..1]] {
-    let (mut client, mut server, hello, flight) = begin();
+  // The same, where the client has answered too.
+  let finish = || {
+    let (mut client, server, hello, flight) = begin(&configs);
     client.packet(Level::Initial, &[&hello]).unwrap();
     client.packet(Level::Handshake, &[&flight]).unwrap();
     let finished = client.take(Level::Handshake);
-    let result = server.packet(Level::Handshake, &[&finished, behind]);
-    assert_violation(server, result);
-  }
+    (server, finished)
+  };
+  let mut retried = Configs::new(provider);
+  retried.client.kx_selector = &NoShare;
 
-  // Something behind the ClientHello.
-  let (mut client, mut server) = pair(&configs);
-  let hello = client.take(Level::Initial);
-  let result = server.packet(Level::Initial, &[&hello, &hello]);
-  assert_violation(server, result);
+  // Each case reaches the end of a level: the side that reads, the level, its last
+  // flight there, and what stands behind it.
+  type Case<'a> = (&'a str, &'a dyn Fn() -> (Driver, Level, Vec<u8>, Vec<u8>));
+  let cases: &[Case<'_>] = &[
+    // It would get through without protection.
+    ("EncryptedExtensions behind a ServerHello", &|| {
+      let (client, _, hello, flight) = begin(&configs);
+      let extensions = split_message(&flight).0.to_vec();
+      (client, Level::Initial, hello, extensions)
+    }),
+    ("all that a server says", &|| {
+      let (client, _, hello, flight) = begin(&configs);
+      (client, Level::Initial, hello, flight)
+    }),
+    ("one octet of it", &|| {
+      let (client, _, hello, flight) = begin(&configs);
+      (client, Level::Initial, hello, flight[..1].to_vec())
+    }),
+    ("a ticket behind the server's Finished", &|| {
+      let (mut client, _, hello, flight) = begin(&configs);
+      client.packet(Level::Initial, &[&hello]).unwrap();
+      (client, Level::Handshake, flight, ticket.clone())
+    }),
+    // The server's 1-RTT keys have been out for long.
+    ("a ticket behind the client's Finished", &|| {
+      let (server, finished) = finish();
+      (server, Level::Handshake, finished, ticket.clone())
+    }),
+    ("one octet behind the client's Finished", &|| {
+      let (server, finished) = finish();
+      (server, Level::Handshake, finished, vec![4])
+    }),
+    ("a ClientHello behind a ClientHello", &|| {
+      let (mut client, server) = pair(&configs);
+      let hello = client.take(Level::Initial);
+      (server, Level::Initial, hello.clone(), hello)
+    }),
+    // No keys change here, but the other side has the turn.
+    ("a ServerHello behind a HelloRetryRequest", &|| {
+      let (client, _, request, _) = begin(&retried);
+      let (_, _, hello, _) = begin(&configs);
+      (client, Level::Initial, request, hello)
+    }),
+    (
+      "a ClientHello behind one that gets a HelloRetryRequest",
+      &|| {
+        let (mut client, server) = pair(&retried);
+        let hello = client.take(Level::Initial);
+        (server, Level::Initial, hello.clone(), hello)
+      },
+    ),
+  ];
+  for (name, reach) in cases {
+    for is_one_piece in [false, true] {
+      let (mut side, level, flight, behind) = reach();
+      let result = if is_one_piece {
+        side.packet(level, &[&[flight, behind].concat()])
+      } else {
+        side.packet(level, &[&flight, &behind])
+      };
+      let violation = TransportErrorCode::PROTOCOL_VIOLATION;
+      let context = format!("{name}, {is_one_piece}");
+      assert_eq!(result, Err(violation.into()), "{context}");
+      // It is this module that refuses. rustls does it too, and has not been asked.
+      assert_eq!(side.session.failure.take(), None, "{context}");
+      assert_ended(&mut side.session, violation);
+    }
+  }
 
   // What an honest peer does: a ServerHello alone, also in several frames of a packet,
   // and every other flight likewise.
@@ -412,7 +456,7 @@ fn each_call_gives_one_level(provider: &CryptoProvider) {
   let (client, server) = tls(&configs);
   let params = parameters(PARAMETERS);
   let mut client = client.attempt().session(1, NAME, &params).unwrap();
-  let mut server = server.session(1, &params);
+  let mut server = server.attempt().session(1, &params);
 
   let mut hello = Vec::new();
   assert!(client.write_handshake(&mut hello).is_none());
@@ -596,39 +640,86 @@ fn a_message_of_64_kib_and_one_byte(provider: &CryptoProvider) {
     assert_eq!(error.code, too_large);
     assert_ended(&mut client.session, too_large);
   }
-  // One octet less waits for its end.
+  // One octet less waits for its end. Then rustls finds no ClientHello in it.
   let mut server = server_of(&configs);
-  server
-    .packet(Level::Initial, &[&[1, 0, 0xff, 0xff]])
-    .unwrap();
-  let piece = [0; 16_384];
-  for n in 1..4 {
-    server.packet(Level::Initial, &[&piece]).unwrap();
-    assert_eq!(server.session.input.len(), 4 + n * piece.len());
+  let message = [&[1, 0, 0xff, 0xff][..], &[0; 0xffff]].concat();
+  let (front, last) = message.split_at(message.len() - 1);
+  let mut len = 0;
+  for piece in front.chunks(16_384) {
+    server.packet(Level::Initial, &[piece]).unwrap();
+    len += piece.len();
+    assert_eq!(server.session.input.len(), len);
   }
+  assert!(len < MAX_INPUT);
+  let error = server.packet(Level::Initial, &[last]).unwrap_err();
+  assert_eq!(code(error.code) & 0xff00, 0x0100, "an alert");
+  assert_ended(&mut server.session, error.code);
 
-  // rustls gives nothing back while a message is not whole. So messages that are never
-  // cut where a piece ends pile up, although each of them is small.
+  // A flight that is longer than the limit, and never cut where a message ends.
   let ticket = ticket_of(10_000);
-  let mut endless = ticket.iter().copied().cycle();
   let (mut client, mut server) = pair(&configs);
   shake(&mut client, &mut server).unwrap();
-  let exceeded = TransportErrorCode::CRYPTO_BUFFER_EXCEEDED;
-  let mut taken = 0;
-  loop {
-    let piece: Vec<u8> = endless.by_ref().take(16_384).collect();
-    match client.packet(Level::Data, &[&piece]) {
-      Ok(()) => taken += piece.len(),
-      Err(error) => {
-        assert_eq!(error.code, exceeded);
-        break;
-      }
-    }
-    assert_eq!(client.session.input.len(), taken);
-    assert!(taken <= MAX_INPUT);
+  for piece in ticket.repeat(30).chunks(16_384) {
+    client.packet(Level::Data, &[piece]).unwrap();
+    assert!(client.session.input.len() < ticket.len());
   }
-  assert_eq!(taken, 96 * 1024);
+  assert_eq!(client.session.input.len(), 0);
+
+  // The limit, should a later rustls keep what it has read.
+  let exceeded = TransportErrorCode::CRYPTO_BUFFER_EXCEEDED;
+  client.session.input = Input(vec![4; MAX_INPUT]);
+  let error = client.packet(Level::Data, &[&[4]]).unwrap_err();
+  assert_eq!(error.code, exceeded);
   assert_ended(&mut client.session, exceeded);
+}
+
+/// The ends of the messages in a stream, wherever it is cut.
+#[test]
+fn the_end_of_each_message_is_found() {
+  let bodies = vec(
+    prop_oneof![Just(0_usize), 1..5_usize, 250..600_usize],
+    1..12,
+  );
+  let cuts = vec(1..700_usize, 1..30);
+  let mut runner = TestRunner::new(Config::with_cases(500));
+  runner
+    .run(&(bodies, cuts), |(bodies, cuts)| {
+      let mut stream = Vec::new();
+      let mut ends = Vec::new();
+      for len in bodies {
+        let [_, a, b, c] = (len as u32).to_be_bytes();
+        stream.extend_from_slice(&[len as u8, a, b, c]);
+        stream.resize(stream.len() + len, 0xff);
+        ends.push(stream.len());
+      }
+
+      let mut framing = Framing::default();
+      let mut rest = stream.as_slice();
+      let mut at = 0;
+      for cut in cuts.iter().cycle() {
+        if rest.is_empty() {
+          break;
+        }
+        let mut octets = rest.split_off(..(*cut).min(rest.len())).unwrap();
+        while !octets.is_empty() {
+          let (piece, behind) = framing.split(octets);
+          assert!(!piece.is_empty());
+          at += piece.len();
+          // It goes up to the end of a message, or to that of the octets.
+          assert!(
+            ends
+              .iter()
+              .all(|end| *end <= at - piece.len() || *end >= at)
+          );
+          assert!(behind.is_empty() || ends.contains(&at));
+          octets = behind;
+        }
+      }
+      assert_eq!(at, stream.len());
+      assert_eq!((framing.known, framing.left), (0, 0));
+      Ok(())
+    })
+    .unwrap();
 }
 
 /// A NewSessionTicket message with a ticket of `len` octets (RFC 8446 section 4.6.1).
@@ -677,6 +768,81 @@ fn contract_s1(provider: &CryptoProvider) {
     assert_eq!(result.err(), Some(expected));
     assert!(attempt.take_failure().is_none());
   }
+}
+
+/// Whoever has begun a connection hears from TLS why it has ended, on both sides.
+fn the_error_of_tls_is_kept(provider: &CryptoProvider) {
+  type Failure = Option<rustls::Error>;
+  type Ends = (Result<(), (Side, u64)>, [Failure; 2]);
+  let play = |client: &Configs, server: &Configs| -> Ends {
+    let params = parameters(PARAMETERS);
+    let (one, two) = (tls(client).0.attempt(), tls(server).1.attempt());
+    let mut client = Driver::new(one.session(1, NAME, &params).unwrap());
+    let mut server = Driver::new(two.session(1, &params));
+    let end = shake(&mut client, &mut server);
+    let failures = [one.take_failure(), two.take_failure()];
+    // Once.
+    assert_eq!([one.take_failure(), two.take_failure()], [None, None]);
+    (
+      end.map_err(|(side, error)| (side, code(error.code))),
+      failures,
+    )
+  };
+  let certificate = rustls::Error::InvalidCertificate;
+  let unknown = || Some(certificate(CertificateError::UnknownIssuer));
+
+  let configs = Configs::new(provider);
+  assert_eq!(play(&configs, &configs), (Ok(()), [None, None]));
+  // The client trusts somebody else.
+  let ends = play(&Configs::new(provider), &configs);
+  assert_eq!(ends, (Err((Side::Client, 0x0130)), [unknown(), None]));
+  // The server does.
+  let refused = Configs::with_unknown_client(provider);
+  let ends = play(&refused, &refused);
+  assert_eq!(ends, (Err((Side::Server, 0x0130)), [None, unknown()]));
+  // No protocol that both know.
+  let mut other = configs.clone();
+  other.server.alpn_protocols = vec![ApplicationProtocol::Http2];
+  let no_protocol = Some(rustls::Error::NoApplicationProtocol);
+  let ends = play(&configs, &other);
+  assert_eq!(
+    ends,
+    (Err((Side::Server, 0x0178)), [None, no_protocol.clone()])
+  );
+
+  // Through quinn-proto, whose errors have only the number. With a short ClientHello the
+  // server's session is gone at once, and with a long one it lives on for a while.
+  let mut endpoints = Endpoints::new(&other, |_| ());
+  let attempt = tls(&other).0.attempt();
+  endpoints.connect(attempt.clone(), NAME).unwrap();
+  endpoints.drive();
+  assert!(!endpoints.client.is_connected() && !endpoints.server.is_connected());
+  assert_eq!(endpoints.server.take_failure(), no_protocol);
+  assert_eq!(attempt.take_failure(), None);
+}
+
+/// In TLS 1.3 a client is done before the server has looked at its certificate.
+fn a_client_that_is_refused(provider: &CryptoProvider) {
+  let (mut client, mut server) = pair(&Configs::with_unknown_client(provider));
+  let (side, error) = shake(&mut client, &mut server).unwrap_err();
+  assert_eq!(
+    (side, code(error.code)),
+    (Side::Server, 0x0130),
+    "unknown_ca"
+  );
+
+  let session = &mut server.session;
+  assert!(!server.established && session.is_handshaking());
+  assert!(session.peer_identity().is_none());
+  assert!(
+    session
+      .export_keying_material(&mut [0; 8], b"", b"")
+      .is_err()
+  );
+  assert_ended(session, error.code);
+  // No tickets, with which it would get in without a certificate.
+  assert!(server.take(Level::Data).is_empty());
+  assert!(client.established);
 }
 
 /// The keys of the next update are there in the moment in which the 1-RTT keys are, and
@@ -732,6 +898,9 @@ fn contract_s3(provider: &CryptoProvider) {
     assert_eq!(client.accepted, accepted);
     let answer = client.session.early_data_accepted();
     assert_eq!(answer, Some(accepted == Some(true)));
+    // The keys for it are not given again.
+    assert!(client.session.early_crypto().is_none());
+    assert!(server.session.early_crypto().is_none());
     assert_eq!(server.session.early_data_accepted(), None);
     assert_eq!(server.early.is_some(), accepted == Some(true));
     assert_same_keys(&mut client, &mut server);
@@ -867,37 +1036,46 @@ fn contract_s5(provider: &CryptoProvider) {
     }
   }
 
-  // rustls does not do this. What comes out of turn is another connection's.
+  // rustls does not do this. A server's answer: a ServerHello, the keys of the handshake,
+  // the rest of its flight, and the 1-RTT keys.
   let configs = Configs::new(provider);
+  let internal = TransportErrorCode::INTERNAL_ERROR;
+  let answered = || {
+    let (mut client, mut server) = pair(&configs);
+    let hello = client.take(Level::Initial);
+    server.session.read_handshake(&hello).unwrap();
+    assert_eq!(server.session.events.len(), 4);
+    let QuicEvent::Message(hello) = &server.session.events[0] else {
+      panic!("{:?}", server.session.events)
+    };
+    (hello.clone(), server)
+  };
+
+  // Keys for a third time, in a connection that is open.
   let (mut client, mut server) = pair(&configs);
   shake(&mut client, &mut server).unwrap();
-  let (mut stranger, mut other) = pair(&configs);
-  let hello = stranger.take(Level::Initial);
-  other.session.read_handshake(&hello).unwrap();
   let before = dropped_keys();
-  let is_change = |event: &QuicEvent| matches!(event, QuicEvent::KeyChange(_));
-  let changes = other.session.events.iter().filter(|event| is_change(event));
-  assert_eq!(changes.count(), 2);
+  let (hello, mut other) = answered();
   client.session.events.append(&mut other.session.events);
   let mut out = Vec::new();
-  while !client.session.events.is_empty() {
-    assert!(client.session.write_handshake(&mut out).is_none());
-  }
-  assert_eq!(dropped_keys(), before + 2);
-  // Its own keys go on.
+  assert!(client.session.write_handshake(&mut out).is_none());
+  // What stands in front of them goes out, and nothing behind them.
+  assert_eq!(out, hello);
+  assert_eq!(dropped_keys(), before + 1);
+  assert_ended(&mut client.session, internal);
+  // The keys that it has go on.
   assert_same_keys(&mut client, &mut server);
 
-  // And the second ones before the first.
-  let (mut stranger, mut other) = pair(&configs);
-  let hello = stranger.take(Level::Initial);
-  other.session.read_handshake(&hello).unwrap();
-  other.session.events.retain(is_change);
-  other.session.events.swap(0, 1);
-  let first = other.session.write_handshake(&mut out);
-  assert!(first.is_some(), "the keys of the handshake");
-  assert_eq!(dropped_keys(), before + 3);
-  assert_eq!(other.session.space, Space::Handshake);
-  assert!(other.session.next_1rtt_keys().is_none());
+  // The 1-RTT keys first. The flight behind them must not go out without protection.
+  let (hello, mut server) = answered();
+  server.session.events.swap(1, 3);
+  out.clear();
+  assert!(server.session.write_handshake(&mut out).is_none());
+  assert_eq!(out, hello);
+  assert_eq!(dropped_keys(), before + 2);
+  assert_eq!(server.session.space, Space::Initial);
+  assert!(server.session.next_1rtt_keys().is_none());
+  assert_ended(&mut server.session, internal);
 }
 
 /// Octets that rustls has not used stay in front of the next ones.
@@ -921,7 +1099,7 @@ fn contract_s6(provider: &CryptoProvider) {
   let (first, rest) = split_message(&flight);
   let (front, end) = flight.split_at(first.len() + rest.len() / 2);
   client.packet(Level::Handshake, &[front]).unwrap();
-  assert_eq!(client.session.input.0, front);
+  assert_eq!(client.session.input.0, front[first.len()..]);
   client.packet(Level::Handshake, &[end]).unwrap();
   assert_eq!(client.session.input.len(), 0);
   shake(&mut client, &mut server).unwrap();
@@ -1047,7 +1225,10 @@ fn a_server_that_rustls_refuses(provider: &CryptoProvider) {
   let mut configs = Configs::new(provider);
   configs.server.max_fragment_size = Some(1);
   let internal = TransportErrorCode::INTERNAL_ERROR;
-  let mut session = tls(&configs).1.start_session(1, &parameters(PARAMETERS));
+  let attempt = tls(&configs).1.attempt();
+  let mut session = attempt.clone().start_session(1, &parameters(PARAMETERS));
+  let failure = attempt.take_failure();
+  assert_eq!(failure, Some(rustls::Error::BadMaxFragmentSize));
   let cid = ConnectionId::new(&CID);
   let keys = session.initial_keys(&cid, Side::Server);
   assert_opens(&client_of(&configs).keys[0].take().unwrap(), &keys, 0);
@@ -1079,6 +1260,8 @@ fn a_server_that_rustls_refuses(provider: &CryptoProvider) {
     panic!("{:?}", endpoints.server.refused);
   };
   assert_eq!(refused.code, internal);
+  let failure = endpoints.server.take_failure();
+  assert_eq!(failure, Some(rustls::Error::BadMaxFragmentSize));
   let lost = endpoints
     .client
     .events
@@ -1314,7 +1497,9 @@ fn every_error_has_its_code() {
   for (error, expected) in [
     (rustls::Error::NoApplicationProtocol, 0x0178),
     (PeerMisbehaved::IncorrectFinished.into(), 0x0133),
-    (PeerMisbehaved::KeyEpochWithPendingFragment.into(), 0x010a),
+    // Octets behind the last message of a level: PROTOCOL_VIOLATION (RFC 9001 section
+    // 4.1.3), and not the alert that rustls has for it.
+    (PeerMisbehaved::KeyEpochWithPendingFragment.into(), 0x0a),
     (PeerIncompatible::Tls13RequiredForQuic.into(), 0x0146),
     (certificate(CertificateError::Expired), 0x012d),
     (certificate(CertificateError::UnknownIssuer), 0x0130),

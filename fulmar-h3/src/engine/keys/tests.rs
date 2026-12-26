@@ -6,6 +6,7 @@ use std::collections::HashSet;
 for_each_provider! {
   the_format_is_pinned
   connection_ids
+  no_id_comes_again
   reset_tokens
   a_random_secret_is_random
 }
@@ -109,22 +110,22 @@ fn the_format_is_pinned(provider: &CryptoProvider) {
 
   for (nonce, shard, id, token) in [
     (
-      [0; 4],
+      [0; 8],
       0,
-      "00000000307a9994",
-      "86f8d2434ffe62983731c1f1d5b0d93d",
+      "0000000000000000ab82a745",
+      "df8968f19ef1a340f84632cf517a13c2",
     ),
     (
-      [1, 2, 3, 4],
+      [1, 2, 3, 4, 5, 6, 7, 8],
       1,
-      "01020304ae7bf049",
-      "d7bcd59199064dcbb4a9703c3c2edcb5",
+      "010203040506070850469ee3",
+      "7d1be724769e097396a85d4abf162e84",
     ),
     (
-      [0xff; 4],
+      [0xff; 8],
       255,
-      "ffffffff0ad36749",
-      "a0968be3d37f047265e9501844758d44",
+      "ffffffffffffffff82d66fd7",
+      "f63224aa9484e6c4391d4f031ad58757",
     ),
   ] {
     let made = cids.make(nonce, shard);
@@ -132,7 +133,7 @@ fn the_format_is_pinned(provider: &CryptoProvider) {
     assert_eq!(cids.shard(&made), Some(shard));
     assert_eq!(resets.sign(&made)[..16], hex(token));
 
-    for bit in 0..64 {
+    for bit in 0..CidKey::LEN * 8 {
       let mut changed = made;
       changed[bit / 8] ^= 1 << (bit % 8);
       assert_eq!(cids.shard(&changed), None, "bit {bit} of {id}");
@@ -143,22 +144,21 @@ fn the_format_is_pinned(provider: &CryptoProvider) {
 fn connection_ids(provider: &CryptoProvider) {
   let key = CidKey::new(&secret(), hkdf(provider));
   for shard in 0..=255 {
-    let id = key.make([9, shard, 7, 200], shard);
+    let id = key.make([9, shard, 7, 200, 0, 1, shard, 3], shard);
     assert_eq!(key.shard(&id), Some(shard));
     // What was made with another key is nobody's.
     let other = CidKey::new(&Secret::from_bytes([shard; 32]), hkdf(provider));
     assert_eq!(other.shard(&id), None);
     // Nor is what has another length, whatever it begins with.
-    assert_eq!(key.shard(&id[..7]), None);
-    let mut longer = id.to_vec();
-    longer.push(0);
-    assert_eq!(key.shard(&longer), None);
+    let longer = [id.as_slice(), &[0; 8]].concat();
+    for len in (0..=longer.len()).filter(|len| *len != id.len()) {
+      assert_eq!(key.shard(&longer[..len]), None, "{len} octets");
+    }
   }
-  assert_eq!(key.shard(&[]), None);
 
   // One shard makes all of them, and nobody can see that it is one.
   let mut seen = [0; 256];
-  for nonce in 0..100_000_u32 {
+  for nonce in 0..100_000_u64 {
     let [.., s, _, _, _] = key.make(nonce.to_be_bytes(), 3);
     seen[usize::from(s)] += 1;
   }
@@ -167,8 +167,23 @@ fn connection_ids(provider: &CryptoProvider) {
   assert!((260..=530).contains(most), "{most}");
 }
 
+/// The token of an ID that came again would be known to whoever had it first. Of 300,000
+/// random nonces with 4 octets some ten are not the first of their kind.
+fn no_id_comes_again(provider: &CryptoProvider) {
+  let key = CidKey::new(&secret(), hkdf(provider));
+  let mut octets = vec![0; 300_000 * 8];
+  provider.secure_random.fill(&mut octets).unwrap();
+  let ids: HashSet<_> = octets
+    .as_chunks()
+    .0
+    .iter()
+    .map(|nonce| key.make(*nonce, 3))
+    .collect();
+  assert_eq!(ids.len(), 300_000);
+}
+
 fn reset_tokens(provider: &CryptoProvider) {
-  let id = [1, 2, 3, 4, 5, 6, 7, 8];
+  let id = CidKey::new(&secret(), hkdf(provider)).make([1, 2, 3, 4, 5, 6, 7, 8], 9);
   let key = ResetKey::new(&secret(), hkdf(provider));
   let signature = key.sign(&id);
   assert!(key.verify(&id, &signature));
@@ -182,7 +197,7 @@ fn reset_tokens(provider: &CryptoProvider) {
   assert_ne!(other.sign(&id)[..16], signature[..16]);
   assert!(!other.verify(&id, &signature));
   // Another ID.
-  assert!(!key.verify(&id[..7], &signature));
+  assert!(!key.verify(&id[..11], &signature));
 
   for bit in 0..ResetKey::LEN * 8 {
     let mut changed = signature;
@@ -202,8 +217,6 @@ fn a_random_secret_is_random(provider: &CryptoProvider) {
   for _ in 0..100 {
     let secret = Secret::random(provider.secure_random).unwrap();
     assert!(seen.insert(*secret.0));
-    let id = CidKey::new(&secret, hkdf(provider)).make([0; 4], 0);
-    assert_eq!(id.len(), 8);
   }
 
   // A source that fails gives no secret, and in particular not one of zeros.

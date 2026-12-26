@@ -23,7 +23,7 @@ use fulmar_tls::rustls::{
     Identity, SecureRandom,
     tls13::{Hkdf, OkmBlock},
   },
-  error::AlertDescription,
+  error::{AlertDescription, PeerMisbehaved},
   pki_types::{CertificateDer, ServerName},
   quic::{self, KeyChange, Quic, QuicEvent, Space, Version},
 };
@@ -41,8 +41,10 @@ use std::{
 
 /// The most octets of the peer's handshake that wait for the rest of a message.
 ///
-/// rustls takes no message above 64 KiB. One of that size and what quinn-proto gives
-/// at once by default, 16 KiB, fit.
+/// rustls takes no message above 64 KiB, and gives the octets of each one back when it is
+/// whole. So a flight of any length gets through, and nobody reaches this limit: it
+/// bounds our memory should a later rustls keep more. One message and what quinn-proto
+/// gives at once by default, 16 KiB, fit.
 const MAX_INPUT: usize = 96 * 1024;
 
 /// How many packets were overwritten because they could not be encrypted.
@@ -58,6 +60,24 @@ pub(crate) fn failed_seals() -> u64 {
 /// How many key changes this process has dropped, because they came out of turn.
 pub(crate) fn dropped_keys() -> u64 {
   DROPPED_KEYS.load(Ordering::Relaxed) as u64
+}
+
+/// Where a session leaves the error with which rustls has ended it, for whoever has begun
+/// the connection.
+///
+/// An error of quinn-proto has a number and no place for this. And a session that fails
+/// while an endpoint accepts its connection is gone before anybody can ask it.
+#[derive(Clone, Default)]
+struct Failure(Arc<Mutex<Option<rustls::Error>>>);
+
+impl Failure {
+  fn set(&self, error: rustls::Error) {
+    *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+  }
+
+  fn take(&self) -> Option<rustls::Error> {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+  }
 }
 
 /// What all connects of one client share.
@@ -79,7 +99,7 @@ impl ClientTls {
   pub(crate) fn attempt(self: &Arc<Self>) -> Arc<ClientAttempt> {
     Arc::new(ClientAttempt {
       tls: self.clone(),
-      failure: Mutex::new(None),
+      failure: Failure::default(),
     })
   }
 
@@ -103,21 +123,18 @@ impl fmt::Debug for ClientTls {
 /// One connect: `quinn_proto::crypto::ClientConfig`.
 pub(crate) struct ClientAttempt {
   tls: Arc<ClientTls>,
-  failure: Mutex<Option<rustls::Error>>,
+  failure: Failure,
 }
 
 impl ClientAttempt {
-  /// Why rustls did not begin.
+  /// The error with which rustls has ended the connection, or has not begun it. It is
+  /// here until the connection is over, and is given once.
   ///
-  /// quinn-proto's error for a failed connect has no place for it. So `start_session`
-  /// leaves it here and answers `EndpointStopping`. Look here first when a connect
-  /// fails.
+  /// Look here first when a connect or a connection fails: quinn-proto has a number at
+  /// most, and for a connect that rustls refuses only `EndpointStopping`. `None`: the
+  /// peer has ended it, or this module has, and the number says why.
   pub(crate) fn take_failure(&self) -> Option<rustls::Error> {
-    self
-      .failure
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .take()
+    self.failure.take()
   }
 
   fn session(
@@ -140,10 +157,11 @@ impl ClientAttempt {
         Some(Conn::Client(conn)),
         Side::Client,
         self.tls.initial.clone(),
+        self.failure.clone(),
       )),
       Err(error) => {
         fulmar_trace::debug!(error = %error, "TLS could not begin on a client");
-        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        self.failure.set(error);
         Err(ConnectError::EndpointStopping)
       }
     }
@@ -167,7 +185,8 @@ impl fmt::Debug for ClientAttempt {
   }
 }
 
-/// `quinn_proto::crypto::ServerConfig`.
+/// What all connections of one server share: `quinn_proto::crypto::ServerConfig`, for an
+/// endpoint.
 pub(crate) struct ServerTls {
   config: Arc<ServerConfig>,
   initial: Arc<Initial>,
@@ -182,6 +201,15 @@ impl ServerTls {
     Ok(Arc::new(Self { config, initial }))
   }
 
+  /// For one connection that comes in: `Endpoint::accept` takes a configuration for it
+  /// alone.
+  pub(crate) fn attempt(self: &Arc<Self>) -> Arc<ServerAttempt> {
+    Arc::new(ServerAttempt {
+      tls: self.clone(),
+      failure: Failure::default(),
+    })
+  }
+
   /// The key derivation of the suite that protects Initial packets, with SHA-256.
   pub(crate) fn hkdf(&self) -> &'static dyn Hkdf {
     self.initial.suite.inner.hkdf_provider
@@ -190,25 +218,6 @@ impl ServerTls {
   /// The random source of the provider.
   pub(crate) fn random(&self) -> &'static dyn SecureRandom {
     self.config.provider().secure_random
-  }
-
-  /// quinn-proto lets no error out of here. `new` has asked `check_quic`, and rustls
-  /// can still refuse: then the session is one that has failed already.
-  fn session(&self, version: u32, params: &TransportParameters) -> Session {
-    let conn = match check_version(version) {
-      Ok(()) => Connection::new_quic(self.config.clone(), Version::V1, encoded(params)),
-      Err(UnsupportedVersion) => Err(rustls::Error::Unreachable(
-        "a QUIC version that was refused",
-      )),
-    };
-    let conn = match conn {
-      Ok(conn) => Some(Conn::Server(conn)),
-      Err(error) => {
-        fulmar_trace::error!(error = %error, "TLS could not begin on a server");
-        None
-      }
-    };
-    Session::new(conn, Side::Server, self.initial.clone())
   }
 }
 
@@ -233,6 +242,71 @@ impl crypto::ServerConfig for ServerTls {
       })
   }
 
+  /// Nobody can ask why such a session has failed. With an `attempt` one can.
+  fn start_session(
+    self: Arc<Self>,
+    version: u32,
+    params: &TransportParameters,
+  ) -> Box<dyn crypto::Session> {
+    self.attempt().start_session(version, params)
+  }
+}
+
+impl fmt::Debug for ServerTls {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ServerTls").finish_non_exhaustive()
+  }
+}
+
+/// One connection that comes in: `quinn_proto::crypto::ServerConfig`.
+pub(crate) struct ServerAttempt {
+  tls: Arc<ServerTls>,
+  failure: Failure,
+}
+
+impl ServerAttempt {
+  /// The error with which rustls has ended the connection, or has not begun it. It is
+  /// here until the connection is over, and is given once. `None`: the peer has ended
+  /// it, or this module has, and the number in quinn-proto's error says why.
+  pub(crate) fn take_failure(&self) -> Option<rustls::Error> {
+    self.failure.take()
+  }
+
+  /// quinn-proto lets no error out of here. `ServerTls::new` has asked `check_quic`, and
+  /// rustls can still refuse: then the session is one that has failed already.
+  fn session(&self, version: u32, params: &TransportParameters) -> Session {
+    let conn = match check_version(version) {
+      Ok(()) => Connection::new_quic(self.tls.config.clone(), Version::V1, encoded(params)),
+      Err(UnsupportedVersion) => Err(rustls::Error::Unreachable(
+        "a QUIC version that was refused",
+      )),
+    };
+    let conn = match conn {
+      Ok(conn) => Some(Conn::Server(conn)),
+      Err(error) => {
+        fulmar_trace::error!(error = %error, "TLS could not begin on a server");
+        self.failure.set(error);
+        None
+      }
+    };
+    let initial = self.tls.initial.clone();
+    Session::new(conn, Side::Server, initial, self.failure.clone())
+  }
+}
+
+impl crypto::ServerConfig for ServerAttempt {
+  fn initial_keys(
+    &self,
+    version: u32,
+    dst_cid: &ConnectionId,
+  ) -> Result<crypto::Keys, UnsupportedVersion> {
+    self.tls.initial_keys(version, dst_cid)
+  }
+
+  fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+    self.tls.retry_tag(version, orig_dst_cid, packet)
+  }
+
   fn start_session(
     self: Arc<Self>,
     version: u32,
@@ -242,9 +316,9 @@ impl crypto::ServerConfig for ServerTls {
   }
 }
 
-impl fmt::Debug for ServerTls {
+impl fmt::Debug for ServerAttempt {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("ServerTls").finish_non_exhaustive()
+    f.debug_struct("ServerAttempt").finish_non_exhaustive()
   }
 }
 
@@ -386,6 +460,8 @@ struct Session {
   /// Which side we are.
   side: Side,
   initial: Arc<Initial>,
+  failure: Failure,
+  framing: Framing,
   input: Input,
   /// The level at which rustls is told that the next handshake message arrives.
   /// **It moves in `write_handshake` alone,** because there quinn-proto moves too. So
@@ -405,7 +481,7 @@ struct Session {
 
 impl Session {
   /// `conn` is `None` when rustls did not begin. The session has failed then.
-  fn new(mut conn: Option<Conn>, side: Side, initial: Arc<Initial>) -> Self {
+  fn new(mut conn: Option<Conn>, side: Side, initial: Arc<Initial>, failure: Failure) -> Self {
     let mut events = VecDeque::new();
     // A client's ClientHello is there before anything was read.
     if let Some(conn) = &mut conn {
@@ -416,6 +492,8 @@ impl Session {
       conn,
       side,
       initial,
+      failure,
+      framing: Framing::default(),
       input: Input::default(),
       space: Space::Initial,
       events,
@@ -425,13 +503,10 @@ impl Session {
     }
   }
 
-  /// Whether TLS has left the level at which quinn-proto still is: it has new keys that
-  /// `write_handshake` has not handed out, or its handshake is over and
-  /// `write_handshake` was not asked since.
+  /// Whether it is quinn-proto's turn to call `write_handshake`: TLS has an answer or new
+  /// keys that were not handed out, or its handshake is over and nobody has asked since.
   fn is_ahead(&self) -> bool {
-    let waits = |event: &QuicEvent| matches!(event, QuicEvent::KeyChange(_));
-    self.events.iter().any(waits)
-      || (self.space != Space::ApplicationData && !self.is_handshaking())
+    !self.events.is_empty() || (self.space != Space::ApplicationData && !self.is_handshaking())
   }
 
   /// Ends the session.
@@ -451,6 +526,9 @@ impl Session {
   /// The keys of `change`, if it is its turn: first those of the handshake, then the
   /// 1-RTT keys, and nothing after them. quinn-proto takes them in that order without
   /// a look, and panics at a third time.
+  ///
+  /// Out of turn the change is dropped, and the session ends with it: what TLS has
+  /// written behind it is for those keys, and must not go out under the old ones.
   fn install(&mut self, change: KeyChange) -> Option<crypto::Keys> {
     let keys = match change {
       KeyChange::Handshake { keys } if self.space == Space::Initial => {
@@ -466,10 +544,49 @@ impl Session {
       _ => {
         DROPPED_KEYS.fetch_add(1, Ordering::Relaxed);
         fulmar_trace::error!("TLS changed its keys out of turn");
+        let _ = self.fail(TransportErrorCode::INTERNAL_ERROR);
         return None;
       }
     };
     Some(packet_keys(keys))
+  }
+
+  /// Gives rustls `piece`, in which no message begins but at its start.
+  fn read_piece(&mut self, piece: &[u8]) -> Result<bool, TransportError> {
+    // quinn-proto calls `write_handshake` when it has gone through all frames of a
+    // packet. So a packet can hold a message of the next level behind the last one of
+    // its own, for example EncryptedExtensions in an Initial packet, which nothing
+    // protects. Octets that are left of a level when TLS has the keys of the next one
+    // are a PROTOCOL_VIOLATION (RFC 9001 section 4.1.3). An honest peer sends nothing
+    // behind a message that it needs an answer to.
+    if self.is_ahead() {
+      fulmar_trace::debug!("something came behind a handshake message that TLS has answered");
+      return Err(self.fail(TransportErrorCode::PROTOCOL_VIOLATION));
+    }
+    if self.input.len().saturating_add(piece.len()) > MAX_INPUT {
+      fulmar_trace::debug!(len = self.input.len(), "too much of a handshake waits");
+      return Err(self.fail(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED));
+    }
+    let Some(conn) = &mut self.conn else {
+      return Err(self.fail(TransportErrorCode::INTERNAL_ERROR));
+    };
+
+    self.input.append(piece);
+    if let Err(error) = conn.read(&mut self.input, self.space) {
+      fulmar_trace::debug!(error = %error, "TLS ended the connection");
+      let code = error_code(&error);
+      self.failure.set(error);
+      return Err(self.fail(code));
+    }
+    conn.take_events(&mut self.events);
+    // rustls gives the exporter once, and not before this.
+    if self.exporter.is_none() && !conn.state().is_handshaking() {
+      self.exporter = conn.take_exporter();
+    }
+    // Once and no more: each time quinn-proto makes an event of it.
+    let first = !self.told && conn.is_settled();
+    self.told |= first;
+    Ok(first)
   }
 }
 
@@ -517,8 +634,13 @@ impl crypto::Session for Session {
 
   /// quinn-proto then asks for the server's transport parameters at once, and panics if
   /// a client has none. So without them there is no early data.
+  ///
+  /// When the handshake is over and the 1-RTT keys are there, these are given no more
+  /// (RFC 9001 section 4.9.3). A server has its own 1-RTT keys earlier, and quinn-proto
+  /// asks it after that.
   fn early_crypto(&self) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
     if self.failed.is_some()
+      || self.space == Space::ApplicationData
       || (self.side.is_client() && !matches!(self.transport_parameters(), Ok(Some(_))))
     {
       return None;
@@ -544,41 +666,21 @@ impl crypto::Session for Session {
       .is_none_or(|conn| conn.state().is_handshaking())
   }
 
+  /// rustls gets one message at a time. It would go through all that `buf` has, and what
+  /// stands behind the last message of a level would be read at that level if rustls did
+  /// not look. So this is not left to rustls.
   fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
     if let Some(code) = self.failed {
       return Err(code.into());
     }
-    // quinn-proto calls `write_handshake` when it has gone through all frames of a
-    // packet. So a packet can hold a message of the next level behind the last one of
-    // its own, for example EncryptedExtensions in an Initial packet, which nothing
-    // protects. Octets that are left of a level when TLS has the keys of the next one
-    // are a PROTOCOL_VIOLATION (RFC 9001 section 4.1.3).
-    if self.is_ahead() {
-      fulmar_trace::debug!("a handshake message came at a level that is over");
-      return Err(self.fail(TransportErrorCode::PROTOCOL_VIOLATION));
+    let mut is_ready = false;
+    let mut rest = buf;
+    while !rest.is_empty() {
+      let (piece, behind) = self.framing.split(rest);
+      is_ready |= self.read_piece(piece)?;
+      rest = behind;
     }
-    if self.input.len().saturating_add(buf.len()) > MAX_INPUT {
-      fulmar_trace::debug!(len = self.input.len(), "too much of a handshake waits");
-      return Err(self.fail(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED));
-    }
-    let Some(conn) = &mut self.conn else {
-      return Err(self.fail(TransportErrorCode::INTERNAL_ERROR));
-    };
-
-    self.input.append(buf);
-    if let Err(error) = conn.read(&mut self.input, self.space) {
-      fulmar_trace::debug!(error = %error, "TLS ended the connection");
-      return Err(self.fail(error_code(&error)));
-    }
-    conn.take_events(&mut self.events);
-    // rustls gives the exporter once, and not before this.
-    if self.exporter.is_none() && !conn.state().is_handshaking() {
-      self.exporter = conn.take_exporter();
-    }
-    // Once and no more: each time quinn-proto makes an event of it.
-    let first = !self.told && conn.is_settled();
-    self.told |= first;
-    Ok(first)
+    Ok(is_ready)
   }
 
   fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
@@ -611,8 +713,12 @@ impl crypto::Session for Session {
     {
       match event {
         QuicEvent::Message(message) => buf.extend_from_slice(&message),
-        QuicEvent::KeyChange(change) => keys = self.install(change),
-        _ => fulmar_trace::error!("TLS emitted an event that nobody knows"),
+        QuicEvent::KeyChange(change) => keys = Some(self.install(change)?),
+        _ => {
+          fulmar_trace::error!("TLS emitted an event that nobody knows");
+          let _ = self.fail(TransportErrorCode::INTERNAL_ERROR);
+          return None;
+        }
       }
     }
     if !self.is_handshaking() {
@@ -673,11 +779,54 @@ impl fmt::Debug for Session {
 /// The code that tells the peer why we end the connection.
 ///
 /// An error without an alert is a fault of ours, such as a random source that fails.
-/// The text of an error can quote what the peer has sent, and stays in our trace.
+/// The text of an error can quote what the peer has sent, and stays with us.
 fn error_code(error: &rustls::Error) -> TransportErrorCode {
+  // Octets behind the last message of a level. rustls has an alert for them, and QUIC a
+  // code of its own (RFC 9001 section 4.1.3).
+  if let rustls::Error::PeerMisbehaved(PeerMisbehaved::KeyEpochWithPendingFragment) = error {
+    return TransportErrorCode::PROTOCOL_VIOLATION;
+  }
   match AlertDescription::try_from(error) {
     Ok(alert) => TransportErrorCode::crypto(alert.0),
     Err(()) => TransportErrorCode::INTERNAL_ERROR,
+  }
+}
+
+/// How far the handshake message has come that is coming in. Each one has a type, three
+/// octets for the length of its body, and the body (RFC 8446 section 4).
+#[derive(Default)]
+struct Framing {
+  /// The octets of the header that have come, as one number.
+  header: u32,
+  /// How many these are.
+  known: u8,
+  /// How many octets of the body are still to come, once the header is whole.
+  left: usize,
+}
+
+impl Framing {
+  const HEADER: u8 = 4;
+
+  /// Splits `octets`, the next ones, behind the message to which the first of them
+  /// belongs. Nothing is behind it if it does not end in them.
+  fn split<'o>(&mut self, octets: &'o [u8]) -> (&'o [u8], &'o [u8]) {
+    let mut rest = octets;
+    while self.known < Self::HEADER
+      && let Some((octet, behind)) = rest.split_first()
+    {
+      self.header = (self.header << 8) | u32::from(*octet);
+      self.known = self.known.saturating_add(1);
+      self.left = (self.header & 0x00ff_ffff) as usize;
+      rest = behind;
+    }
+    let body = self.left.min(rest.len());
+    self.left = self.left.saturating_sub(body);
+    let behind = rest.get(body..).unwrap_or_default();
+    if self.known == Self::HEADER && self.left == 0 {
+      *self = Self::default();
+    }
+    let end = octets.len().saturating_sub(behind.len());
+    octets.split_at_checked(end).unwrap_or((octets, &[]))
   }
 }
 

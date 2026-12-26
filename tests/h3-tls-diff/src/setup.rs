@@ -113,6 +113,11 @@ impl Setup {
     self.client = Some(issue(&self.authority, "client.example", 4_000));
   }
 
+  /// The same, but the client's is from an authority that the server does not know.
+  pub fn ask_unknown_client(&mut self) {
+    self.client = Some(issue(&authority(), "client.example", 4_000));
+  }
+
   /// For any number of connects. They share their tickets.
   pub fn client_config(&self, tls: Tls) -> Arc<dyn crypto::ClientConfig> {
     match tls {

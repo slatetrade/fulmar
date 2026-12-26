@@ -85,10 +85,21 @@ impl Configs {
 
   /// The server asks for a certificate, and the client has one.
   pub(super) fn with_client_auth(provider: &CryptoProvider) -> Self {
-    let mut configs = Self::new(provider);
+    let configs = Self::new(provider);
+    let client = configs.authority.issue(&["client.example"]);
+    configs.with_client(provider, client)
+  }
+
+  /// The same, but the client's is from an authority that the server does not know.
+  pub(super) fn with_unknown_client(provider: &CryptoProvider) -> Self {
+    let client = Authority::new().issue(&["client.example"]);
+    Self::new(provider).with_client(provider, client)
+  }
+
+  fn with_client(self, provider: &CryptoProvider, (identity, key): Certified) -> Self {
+    let mut configs = self;
     let shared = Arc::new(provider.clone());
     let roots = configs.authority.roots();
-    let (identity, key) = configs.authority.issue(&["client.example"]);
     let protocols = configs.client.alpn_protocols.clone();
     configs.client = ClientConfig::builder(shared.clone())
       .with_root_certificates(roots.clone())
