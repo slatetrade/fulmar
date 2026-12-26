@@ -411,18 +411,22 @@ enum StoppedAction {
   Over,
 }
 
-/// Polls `wait_sig` FIRST so that once the target phase (`Phase::Stopping` or `Phase::Over`) is
-/// reached, `fut` is never polled again on that wakeup.
+/// Checks the signal's atomic phase first so once the target phase (`Phase::Stopping` or
+/// `Phase::Over`) is reached, `fut` is never polled again; polls `fut` before registering the
+/// signal under the lock so an immediately-ready future takes zero locks on poll and drop.
 async fn race_signal<F: Future>(
   mut fut: Pin<&mut F>,
   mut wait_sig: Pin<&mut WaitSignal<'_>>,
 ) -> Either<F::Output, Phase> {
   poll_fn(|cx| {
-    if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+    if let Some(phase) = wait_sig.check_ready() {
       return Poll::Ready(Either::Right(phase));
     }
     if let Poll::Ready(out) = fut.as_mut().poll(cx) {
       return Poll::Ready(Either::Left(out));
+    }
+    if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+      return Poll::Ready(Either::Right(phase));
     }
     Poll::Pending
   })
@@ -818,4 +822,104 @@ async fn sleep_for<R: RuntimeLite>(duration: Duration) {
     return;
   }
   let _ = R::sleep(duration).await;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::{Context, Wake, Waker},
+  };
+
+  struct CountingWaker(AtomicUsize);
+
+  impl CountingWaker {
+    fn new() -> Arc<Self> {
+      Arc::new(Self(AtomicUsize::new(0)))
+    }
+
+    fn count(&self) -> usize {
+      self.0.load(Ordering::SeqCst)
+    }
+  }
+
+  impl Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  #[test]
+  fn race_signal_ready_future_takes_no_lock() {
+    let state = ServeState::new(16, None);
+    let w = CountingWaker::new();
+    let waker = Waker::from(Arc::clone(&w));
+    let mut cx = Context::from_waker(&waker);
+
+    // Hold the state mutex across poll AND drop of `race_signal` to prove neither locks.
+    let guard = state.hold_lock_for_test();
+    {
+      let mut fut = pin!(std::future::ready(42usize));
+      let mut wait_sig = pin!(state.wait_for(Phase::Over));
+      let mut raced = pin!(race_signal(fut.as_mut(), wait_sig.as_mut()));
+      assert!(matches!(
+        raced.as_mut().poll(&mut cx),
+        Poll::Ready(Either::Left(42))
+      ));
+    }
+    drop(guard);
+    assert_eq!(state.active_count(), 0);
+  }
+
+  #[test]
+  fn race_signal_checks_phase_before_polling_ready_future() {
+    let state = ServeState::new(16, None);
+    state.set_phase(Phase::Over);
+
+    let polled = AtomicBool::new(false);
+    let w = CountingWaker::new();
+    let waker = Waker::from(Arc::clone(&w));
+    let mut cx = Context::from_waker(&waker);
+
+    let _guard = state.hold_lock_for_test();
+    let mut fut = pin!(poll_fn(|_| -> Poll<()> {
+      polled.store(true, Ordering::SeqCst);
+      Poll::Ready(())
+    }));
+    let mut wait_sig = pin!(state.wait_for(Phase::Over));
+    let mut raced = pin!(race_signal(fut.as_mut(), wait_sig.as_mut()));
+    assert!(matches!(
+      raced.as_mut().poll(&mut cx),
+      Poll::Ready(Either::Right(Phase::Over))
+    ));
+    assert!(
+      !polled.load(Ordering::SeqCst),
+      "signal phase must take precedence before polling the future"
+    );
+  }
+
+  #[test]
+  fn race_signal_registers_only_when_future_pending_and_wakes() {
+    let state = ServeState::new(16, None);
+    let w = CountingWaker::new();
+    let waker = Waker::from(Arc::clone(&w));
+    let mut cx = Context::from_waker(&waker);
+
+    let mut fut = pin!(std::future::pending::<()>());
+    let mut wait_sig = pin!(state.wait_for(Phase::Over));
+    let mut raced = pin!(race_signal(fut.as_mut(), wait_sig.as_mut()));
+    assert!(matches!(raced.as_mut().poll(&mut cx), Poll::Pending));
+
+    state.set_phase(Phase::Over);
+    assert_eq!(w.count(), 1);
+    assert!(matches!(
+      raced.as_mut().poll(&mut cx),
+      Poll::Ready(Either::Right(Phase::Over))
+    ));
+  }
 }
