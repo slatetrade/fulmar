@@ -1954,3 +1954,148 @@ fn taken_does_not_settle_before_written_raises_exposed() {
   engine.release(t0, k1);
   engine.release(t0, k2);
 }
+
+#[test]
+fn receive_ending_one_stream_among_thousand_looks_at_one_slot() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(1_000);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(
+    h2_proto::Limits::for_server()
+      .with_max_concurrent_streams(1_000)
+      .with_max_events(2_048),
+  );
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let mut keys = Vec::with_capacity(1_000);
+  for i in 0..1_000u32 {
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/item"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("open request");
+    keys.push(k);
+    if i % 32 == 31 {
+      flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    }
+  }
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let _ = peer.take_tx();
+
+  engine.look_slots_checked = 0;
+  engine.refusal_queue_scans = 0;
+
+  // Complete just stream 1 out of 1,000 open requests.
+  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"", None);
+  let wire = peer.take_tx();
+  let mut got_response = false;
+  engine
+    .receive(t0, &wire, |item| {
+      if let Inbound::Response(r) = item
+        && r.key() == keys[0]
+      {
+        got_response = true;
+      }
+    })
+    .expect("receive");
+  assert!(got_response);
+  assert_eq!(
+    engine.look_slots_checked, 1,
+    "ending one stream among 1,000 must inspect only that one slot"
+  );
+  assert_eq!(
+    engine.refusal_queue_scans, 0,
+    "ending a stream with no queued refusal retry must not scan the queue"
+  );
+}
+
+#[test]
+fn waiting_refusal_counter_skips_queue_scan_when_zero() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(2);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(2));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k1 = engine
+    .request(
+      t0,
+      get_head("https://a.example/1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k1");
+  let k2 = engine
+    .request(
+      t0,
+      get_head("https://a.example/2"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k2");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Queue an ordinary request and a refusal retry, then cancel the refusal retry.
+  let k_norm = engine
+    .request(
+      t0,
+      get_head("https://a.example/norm"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("norm");
+  let k_ref1 = engine
+    .request(
+      t0,
+      get_head("https://a.example/ref1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .expect("ref1");
+  assert_eq!(engine.waiting_refusals, 1);
+  engine.reset(t0, k_ref1, Reason::Cancel);
+  engine.release(t0, k_ref1);
+  assert_eq!(engine.waiting_refusals, 0);
+
+  engine.refusal_queue_scans = 0;
+  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"", None);
+  let wire1 = peer.take_tx();
+  engine.receive(t0, &wire1, |_| {}).expect("recv 1");
+  engine.release(t0, k1);
+  assert_eq!(
+    engine.refusal_queue_scans, 0,
+    "queue scan must be skipped once waiting_refusals dropped to 0"
+  );
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Queue another refusal retry; now completing k2 scans once and decrements back to 0.
+  let k_ref2 = engine
+    .request(
+      t0,
+      get_head("https://a.example/ref2"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .expect("ref2");
+  assert_eq!(engine.waiting_refusals, 1);
+  peer.send_response(StreamId::new(3).expect("s3"), "200", &[], b"", None);
+  let wire2 = peer.take_tx();
+  engine.receive(t0, &wire2, |_| {}).expect("recv 2");
+  assert_eq!(engine.refusal_queue_scans, 1);
+  assert_eq!(engine.waiting_refusals, 0);
+
+  engine.release(t0, k2);
+  engine.release(t0, k_norm);
+  engine.release(t0, k_ref2);
+}

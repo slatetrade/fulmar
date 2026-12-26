@@ -1511,6 +1511,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   /// Releases the oldest `WaitingRefusal` request (if any) when a non-refused stream ends.
   pub(crate) fn on_non_refused_stream_ended(&mut self) {
+    if self.waiting_refusals == 0 {
+      return;
+    }
+    #[cfg(test)]
+    {
+      self.refusal_queue_scans = self.refusal_queue_scans.saturating_add(1);
+    }
     let mut oldest: Option<(usize, u64)> = None;
     for (idx, entry) in self.queue.items().iter().enumerate() {
       if entry.refusal == RefusalState::WaitingRefusal {
@@ -1525,7 +1532,30 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       && let Some(entry) = self.queue.items_mut().get_mut(idx)
     {
       entry.refusal = RefusalState::ReleasedRefusal;
+      self.waiting_refusals = self.waiting_refusals.saturating_sub(1);
     }
+  }
+
+  pub(crate) fn queue_remove_at(&mut self, pos: usize) -> Option<crate::engine::slot::QueueEntry> {
+    let entry = self.queue.remove(pos)?;
+    if entry.refusal == RefusalState::WaitingRefusal {
+      self.waiting_refusals = self.waiting_refusals.saturating_sub(1);
+    }
+    Some(entry)
+  }
+
+  pub(crate) fn queue_pop_front(&mut self) -> Option<crate::engine::slot::QueueEntry> {
+    let entry = self.queue.items().first().copied()?;
+    self.queue.drop_front(1);
+    if entry.refusal == RefusalState::WaitingRefusal {
+      self.waiting_refusals = self.waiting_refusals.saturating_sub(1);
+    }
+    Some(entry)
+  }
+
+  pub(crate) fn queue_clear(&mut self) {
+    self.queue.drop_front(self.queue.len());
+    self.waiting_refusals = 0;
   }
 
   pub(crate) fn push_owing(&mut self, key: StreamKey) {
@@ -1557,7 +1587,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   pub(crate) fn remove_from_queue(&mut self, key: StreamKey) {
     if let Some(pos) = self.queue.items().iter().position(|e| e.key == key) {
-      let _ = self.queue.remove(pos);
+      let _ = self.queue_remove_at(pos);
     }
   }
 
@@ -1797,7 +1827,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.conn_window_clock.stop();
 
     self.fail_all_live_deferred(kind, End::Other);
-    self.queue.drop_front(self.queue.len());
+    self.queue_clear();
     self.ended.drop_front(self.ended.len());
     self.hungry.drop_front(self.hungry.len());
 
@@ -1820,11 +1850,12 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
   }
 
   pub(crate) fn clear_aux_lists_after_silence(&mut self) {
-    self.queue.drop_front(self.queue.len());
+    self.queue_clear();
     self.owing.drop_front(self.owing.len());
     self.hungry.drop_front(self.hungry.len());
     self.ended.drop_front(self.ended.len());
     self.round_discards.drop_front(self.round_discards.len());
+    self.round_looks.drop_front(self.round_looks.len());
     self.round_attaches.drop_front(self.round_attaches.len());
     self
       .early_priorities

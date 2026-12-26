@@ -94,8 +94,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.drain.start(now);
       self.clocks.note(self.drain.end());
     }
-    while let Some(entry) = self.queue.items().first().copied() {
-      self.queue.drop_front(1);
+    while let Some(entry) = self.queue_pop_front() {
       self.fail_stream_deferred(entry.key, reason_kind, End::Other, None, None, None);
     }
   }

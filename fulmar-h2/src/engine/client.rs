@@ -113,6 +113,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       hungry: Belt::new_in(alloc.clone()),
       ended: Belt::new_in(alloc.clone()),
       round_discards: Belt::new_in(alloc.clone()),
+      round_looks: Belt::new_in(alloc.clone()),
       round_attaches: Belt::new_in(alloc.clone()),
       pending_failures: Belt::new_in(alloc.clone()),
       early_priorities: Belt::new_in(alloc),
@@ -143,6 +144,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       max_slot_index: 0,
       streams_with_octets: 0,
       counted_streams: 0,
+      waiting_refusals: 0,
       date: None,
       server_scheme: Scheme::Https,
       stage: Stage::Handshake,
@@ -164,6 +166,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       busy: None,
       #[cfg(test)]
       settings_walks: 0,
+      #[cfg(test)]
+      look_slots_checked: 0,
+      #[cfg(test)]
+      refusal_queue_scans: 0,
     };
 
     if engine.core.start().is_err() {
@@ -328,6 +334,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       .and_then(|()| self.hungry.reserve(slot_count))
       .and_then(|()| self.ended.reserve(slot_count))
       .and_then(|()| self.round_discards.reserve(slot_count))
+      .and_then(|()| self.round_looks.reserve(slot_count))
       .and_then(|()| self.pending_failures.reserve(slot_count));
 
     if reserved.is_err() {
@@ -346,6 +353,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     let seq = self.next_queue_seq;
     self.next_queue_seq = self.next_queue_seq.saturating_add(1);
     let refusal = if settings.after_refusal() {
+      self.waiting_refusals = self.waiting_refusals.saturating_add(1);
       RefusalState::WaitingRefusal
     } else {
       RefusalState::Normal
@@ -463,12 +471,13 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     // remaining waiting refusals only when no stream is open and nothing else is eligible, so a
     // batch of clean completions in one `receive` call does not release more retries than ended.
     let mut pos = self.pick_openable_queue_index(now);
-    if pos.is_none() && self.core.active_local_streams() == 0 {
+    if pos.is_none() && self.core.active_local_streams() == 0 && self.waiting_refusals > 0 {
       for entry in self.queue.items_mut() {
         if entry.refusal == RefusalState::WaitingRefusal {
           entry.refusal = RefusalState::ReleasedRefusal;
         }
       }
+      self.waiting_refusals = 0;
       pos = self.pick_openable_queue_index(now);
     }
     let Some(pos) = pos else {
@@ -480,11 +489,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     let key = entry.key;
 
     let Some(slot) = self.streams.get_mut(key) else {
-      let _ = self.queue.remove(pos);
+      let _ = self.queue_remove_at(pos);
       return true;
     };
     let Some(head) = slot.head.take_request() else {
-      let _ = self.queue.remove(pos);
+      let _ = self.queue_remove_at(pos);
       return true;
     };
     let length = slot.length;
@@ -505,7 +514,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     match res {
       Ok(id) => {
-        let _ = self.queue.remove(pos);
+        let _ = self.queue_remove_at(pos);
         if was_idle && self.carried {
           self.is_quiet = true;
         }
@@ -564,7 +573,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         | h2_proto::Error::Closed,
       ) => false,
       Err(h2_proto::Error::NoMemory) => {
-        let _ = self.queue.remove(pos);
+        let _ = self.queue_remove_at(pos);
         self.fail_stream_deferred(key, ErrorKind::Internal, End::Other, None, None, None);
         true
       }
@@ -573,7 +582,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         false
       }
       Err(other) => {
-        let _ = self.queue.remove(pos);
+        let _ = self.queue_remove_at(pos);
         self.fail_stream_deferred(
           key,
           ErrorKind::InvalidMessage,

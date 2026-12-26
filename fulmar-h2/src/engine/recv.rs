@@ -111,7 +111,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       let mut stray_discards: [(StreamId, u32); 8] = [(StreamId::ZERO, 0); 8];
       let mut stray_len: usize = 0;
       let mut round_ended_count: usize = 0;
-      let mut round_needs_look = false;
       let mut round_oom = false;
 
       // Step 1: feed `chunk` into `core.handle_bytes` while disjointly borrowing the rest of
@@ -138,6 +137,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           hungry: &mut self.hungry,
           ended: &mut self.ended,
           round_discards: &mut self.round_discards,
+          round_looks: &mut self.round_looks,
           round_attaches: &mut self.round_attaches,
           pending_failures: &mut self.pending_failures,
           early_priorities: &mut self.early_priorities,
@@ -150,7 +150,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           stray_discards: &mut stray_discards,
           stray_len: &mut stray_len,
           round_ended_count: &mut round_ended_count,
-          round_needs_look: &mut round_needs_look,
           round_oom: &mut round_oom,
           frame_or_block_completed: &mut self.frame_or_block_completed,
         };
@@ -208,43 +207,46 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           self.on_non_refused_stream_ended();
         }
       }
-      if round_needs_look {
-        let limit = self.max_slot_index;
-        for idx in 0..limit {
-          let Some(key) = self.streams.at(idx) else {
-            continue;
-          };
-          let core_gone = self
+      while let Some(key) = self.round_looks.items().first().copied() {
+        self.round_looks.drop_front(1);
+        #[cfg(test)]
+        {
+          self.look_slots_checked = self.look_slots_checked.saturating_add(1);
+        }
+        let check_core_gone = self.streams.get(key).is_some_and(|slot| {
+          slot.flag(FLAG_NEEDS_LOOK) && slot.flag(FLAG_INTERNAL_SLOT) && !slot.has_pending_head()
+        });
+        let core_gone = check_core_gone
+          && self
             .streams
             .id(key)
             .is_none_or(|id| self.core.stream(id).is_none());
-          let (needs_look, needs_ended, closed_in_sched) = match self.streams.get_mut(key) {
-            Some(slot) if slot.flag(FLAG_NEEDS_LOOK) => {
-              slot.set_flag(FLAG_NEEDS_LOOK, false);
-              if slot.flag(FLAG_INTERNAL_SLOT) && !slot.has_pending_head() && core_gone {
-                slot.pending_reset = None;
-              }
-              let ended = !slot.is_terminated()
-                && !slot.has_pending_head()
-                && !slot.flag(FLAG_HELD_FOR_CONTINUE)
-                && slot.send_state == SendState::Flush
-                && slot.queue.is_empty();
-              let close_sched = slot.is_terminated() || slot.send_state == SendState::Ended;
-              (true, ended, close_sched)
+        let (needs_look, needs_ended, closed_in_sched) = match self.streams.get_mut(key) {
+          Some(slot) if slot.flag(FLAG_NEEDS_LOOK) => {
+            slot.set_flag(FLAG_NEEDS_LOOK, false);
+            if core_gone {
+              slot.pending_reset = None;
             }
-            _ => (false, false, false),
-          };
-          if needs_look {
-            if closed_in_sched {
-              self.scheduler.close(key.index());
-            } else {
-              self.look_at_stream(now, key);
-            }
-            if needs_ended {
-              self.push_ended(key);
-            }
-            self.try_retire(key);
+            let ended = !slot.is_terminated()
+              && !slot.has_pending_head()
+              && !slot.flag(FLAG_HELD_FOR_CONTINUE)
+              && slot.send_state == SendState::Flush
+              && slot.queue.is_empty();
+            let close_sched = slot.is_terminated() || slot.send_state == SendState::Ended;
+            (true, ended, close_sched)
           }
+          _ => (false, false, false),
+        };
+        if needs_look {
+          if closed_in_sched {
+            self.scheduler.close(key.index());
+          } else {
+            self.look_at_stream(now, key);
+          }
+          if needs_ended {
+            self.push_ended(key);
+          }
+          self.try_retire(key);
         }
       }
 
@@ -719,7 +721,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         on,
       );
     }
-    self.queue.drop_front(self.queue.len());
+    self.queue_clear();
     self.ended.drop_front(self.ended.len());
     self.hungry.drop_front(self.hungry.len());
 
@@ -844,8 +846,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     code: Option<Reason>,
     on: &mut F,
   ) {
-    while let Some(entry) = self.queue.items().first().copied() {
-      self.queue.drop_front(1);
+    while let Some(entry) = self.queue_pop_front() {
       self.fail_stream_with_on(
         entry.key,
         FailSpec {
@@ -989,6 +990,7 @@ struct RecvCtx<'e, B, A: Allocator> {
   hungry: &'e mut Belt<StreamKey, A>,
   ended: &'e mut Belt<StreamKey, A>,
   round_discards: &'e mut Belt<StreamKey, A>,
+  round_looks: &'e mut Belt<StreamKey, A>,
   round_attaches: &'e mut Belt<StreamKey, A>,
   pending_failures: &'e mut Belt<StreamKey, A>,
   early_priorities: &'e mut Belt<(StreamId, Priority), A>,
@@ -1001,7 +1003,6 @@ struct RecvCtx<'e, B, A: Allocator> {
   stray_discards: &'e mut [(StreamId, u32); 8],
   stray_len: &'e mut usize,
   round_ended_count: &'e mut usize,
-  round_needs_look: &'e mut bool,
   round_oom: &'e mut bool,
   frame_or_block_completed: &'e mut bool,
 }
@@ -1049,6 +1050,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       .and_then(|()| self.hungry.reserve(slot_count))
       .and_then(|()| self.ended.reserve(slot_count))
       .and_then(|()| self.round_discards.reserve(slot_count))
+      .and_then(|()| self.round_looks.reserve(slot_count))
       .and_then(|()| self.round_attaches.reserve(slot_count))
       .and_then(|()| self.pending_failures.reserve(slot_count));
     if reserved.is_err() {
@@ -1168,9 +1170,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
   }
 
   fn mark_needs_look(&mut self, key: StreamKey) {
-    if let Some(slot) = self.streams.get_mut(key) {
+    if let Some(slot) = self.streams.get_mut(key)
+      && !slot.flag(FLAG_NEEDS_LOOK)
+    {
       slot.set_flag(FLAG_NEEDS_LOOK, true);
-      *self.round_needs_look = true;
+      let _ = self.round_looks.push(key);
     }
   }
 

@@ -156,6 +156,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) hungry: Belt<StreamKey, A>,
   pub(crate) ended: Belt<StreamKey, A>,
   pub(crate) round_discards: Belt<StreamKey, A>,
+  pub(crate) round_looks: Belt<StreamKey, A>,
   pub(crate) round_attaches: Belt<StreamKey, A>,
   pub(crate) pending_failures: Belt<StreamKey, A>,
   pub(crate) early_priorities: Belt<(StreamId, Priority), A>,
@@ -186,6 +187,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) max_slot_index: u32,
   pub(crate) streams_with_octets: usize,
   pub(crate) counted_streams: usize,
+  pub(crate) waiting_refusals: usize,
   pub(crate) date: Option<[u8; 29]>,
   pub(crate) server_scheme: Scheme,
   pub(crate) stage: Stage,
@@ -207,6 +209,10 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) busy: Option<(usize, h2_proto::Error)>,
   #[cfg(test)]
   pub(crate) settings_walks: usize,
+  #[cfg(test)]
+  pub(crate) look_slots_checked: usize,
+  #[cfg(test)]
+  pub(crate) refusal_queue_scans: usize,
 }
 
 impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {

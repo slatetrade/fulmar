@@ -108,6 +108,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       hungry: Belt::new_in(alloc.clone()),
       ended: Belt::new_in(alloc.clone()),
       round_discards: Belt::new_in(alloc.clone()),
+      round_looks: Belt::new_in(alloc.clone()),
       round_attaches: Belt::new_in(alloc.clone()),
       pending_failures: Belt::new_in(alloc.clone()),
       early_priorities: Belt::new_in(alloc),
@@ -138,6 +139,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       max_slot_index: 0,
       streams_with_octets: 0,
       counted_streams: 0,
+      waiting_refusals: 0,
       date: None,
       server_scheme: Scheme::Https,
       stage: Stage::Handshake,
@@ -159,6 +161,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       busy: None,
       #[cfg(test)]
       settings_walks: 0,
+      #[cfg(test)]
+      look_slots_checked: 0,
+      #[cfg(test)]
+      refusal_queue_scans: 0,
     };
 
     if engine.core.start().is_err() {
@@ -865,6 +871,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.hungry.reserve(slots)?;
     self.ended.reserve(slots)?;
     self.round_discards.reserve(slots)?;
+    self.round_looks.reserve(slots)?;
     self.round_attaches.reserve(slots)?;
     self.pending_failures.reserve(slots)?;
     self
