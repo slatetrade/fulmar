@@ -421,9 +421,7 @@ impl<H> Conn<H> {
                 length,
                 used,
               }) => {
-                if !*head_sent {
-                  // Send the request head before pulling the first piece from a slow reader.
-                } else if matches!(length, BodyLength::Exact(0)) {
+                if matches!(length, BodyLength::Exact(0)) {
                   match read_reader_chunk(reader.as_mut()) {
                     Err(err) => {
                       *used = true;
@@ -450,6 +448,8 @@ impl<H> Conn<H> {
                       }
                     }
                   }
+                } else if !*head_sent {
+                  // Send the request head before pulling the first piece from a slow reader.
                 } else if engine.may_send_body() && output.len() < *send_high_water {
                   // Pull one piece per round so slow readers stream steadily instead of stalling
                   // until the staging queue reaches `send_high_water`.
