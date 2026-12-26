@@ -409,7 +409,6 @@ impl<N: Net, H> Conn<N, H> {
           *sending = None;
           if !expected_zero {
             output.clear();
-            *unflushed = false;
           }
           moved = true;
         } else {
@@ -761,7 +760,7 @@ impl<N: Net, H> Conn<N, H> {
             *sending = None;
             output.clear();
             *unflushed = false;
-          } else if !engine.may_send_body() {
+          } else if !engine.may_send_body() && sending.is_some() {
             let expected_zero = matches!(
               sending,
               Some(Sending::Streamed {
@@ -772,7 +771,6 @@ impl<N: Net, H> Conn<N, H> {
             *sending = None;
             if !expected_zero {
               output.clear();
-              *unflushed = false;
             }
           }
           if failed.is_some() {

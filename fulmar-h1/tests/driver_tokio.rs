@@ -3794,7 +3794,7 @@ async fn expired_total_writes_nothing_and_returns_request() {
 async fn early_rejection_wakes_channel_producer_before_body_read() {
   let (c, s) = link(159, Plan::new());
   let resp_417 = response_counted(417, "connection: close\r\n", b"expectation failed");
-  let server = tokio::spawn(Script::new(s).answer(resp_417).run());
+  let server = tokio::spawn(Script::new(s).answer_after(16, resp_417).run());
 
   let (mut tx, body) = Body::channel(8);
   let mut conn = boxed_client(c, &ClientOptions::new());
@@ -3840,6 +3840,7 @@ async fn no_staged_request_bytes_written_after_upload_cancelled() {
     sent_after_413: Arc<AtomicUsize>,
     delivered_head: bool,
     delivered_body: bool,
+    head_returned_to_caller: Arc<AtomicBool>,
     head: Vec<u8>,
     body: Vec<u8>,
   }
@@ -3877,7 +3878,7 @@ async fn no_staged_request_bytes_written_after_upload_cancelled() {
       buf: &[u8],
     ) -> Poll<io::Result<usize>> {
       let this = self.get_mut();
-      if !this.delivered_head {
+      if !this.head_returned_to_caller.load(Ordering::SeqCst) {
         if this.sent_before_413 == 0 {
           // Accept only a prefix of the staged head + body, leaving the rest in `output`.
           let take = buf.len().min(32);
@@ -3886,7 +3887,7 @@ async fn no_staged_request_bytes_written_after_upload_cancelled() {
         }
         return Poll::Pending;
       }
-      // After the 413 head has been delivered, no further request bytes may be written.
+      // Once the 413 head has been delivered, no further staged bytes may be written.
       this.sent_after_413.fetch_add(buf.len(), Ordering::SeqCst);
       Poll::Ready(Ok(buf.len()))
     }
@@ -3901,12 +3902,14 @@ async fn no_staged_request_bytes_written_after_upload_cancelled() {
   }
 
   let sent_after_413 = Arc::new(AtomicUsize::new(0));
+  let head_returned_to_caller = Arc::new(AtomicBool::new(false));
   let stream = NetStream::boxed(
     Early413PartialWriteStream {
       sent_before_413: 0,
       sent_after_413: Arc::clone(&sent_after_413),
       delivered_head: false,
       delivered_body: false,
+      head_returned_to_caller: Arc::clone(&head_returned_to_caller),
       head: b"HTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: 8\r\n\r\n"
         .to_vec(),
       body: b"rejected".to_vec(),
@@ -3921,6 +3924,7 @@ async fn no_staged_request_bytes_written_after_upload_cancelled() {
     .send_request(req)
     .await
     .expect("early 413 head arrives while staged body still waits in output");
+  head_returned_to_caller.store(true, Ordering::SeqCst);
   assert_eq!(resp.status().code(), 413);
   assert_eq!(resp.into_body().collect(64).await.unwrap(), b"rejected");
   assert_eq!(
