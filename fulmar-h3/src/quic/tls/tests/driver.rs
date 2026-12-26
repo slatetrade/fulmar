@@ -6,7 +6,7 @@
 //! so each run of it is a test of what quinn-proto takes for granted.
 
 use super::super::*;
-use quinn_proto::crypto::{Keys, Session as _};
+use quinn_proto::crypto::Keys;
 
 /// The levels of CRYPTO data: quinn-proto's `SpaceId`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -173,12 +173,14 @@ impl Driver {
   }
 }
 
+/// Puts a flight into packets for one of the sides.
+type Deliver<'a> = dyn FnMut(&mut Driver, Level, &[u8]) -> Result<(), TransportError> + 'a;
+
 /// Gives each side what the other one has written, until neither has anything to say.
-/// Each flight goes through `deliver`, which puts it into packets.
 pub(super) fn shake_with(
   client: &mut Driver,
   server: &mut Driver,
-  deliver: &mut dyn FnMut(&mut Driver, Level, &[u8]) -> Result<(), TransportError>,
+  deliver: &mut Deliver<'_>,
 ) -> Result<(), (Side, TransportError)> {
   loop {
     let mut silent = true;

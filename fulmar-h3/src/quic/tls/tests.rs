@@ -14,15 +14,12 @@ use fulmar_tls::rustls::{
 };
 use proptest::{
   collection::vec,
-  prelude::{Just, Strategy, any, prop_oneof},
+  prelude::{Just, any, prop_oneof},
   test_runner::{Config, TestRunner},
 };
 use quinn_proto::{
   ConnectionError, Event,
-  crypto::{
-    ClientConfig as _, HeaderKey as _, HmacKey as _, PacketKey as _, ServerConfig as _,
-    Session as _,
-  },
+  crypto::{ClientConfig as _, HeaderKey as _, PacketKey as _, ServerConfig as _},
 };
 
 mod configs;
@@ -880,7 +877,7 @@ fn contract_s5(provider: &CryptoProvider) {
   let is_change = |event: &QuicEvent| matches!(event, QuicEvent::KeyChange(_));
   let changes = other.session.events.iter().filter(|event| is_change(event));
   assert_eq!(changes.count(), 2);
-  client.session.events.extend(other.session.events.drain(..));
+  client.session.events.append(&mut other.session.events);
   let mut out = Vec::new();
   while !client.session.events.is_empty() {
     assert!(client.session.write_handshake(&mut out).is_none());

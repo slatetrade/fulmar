@@ -10,7 +10,6 @@ use crate::{
   testing::for_each_provider,
 };
 use fulmar_tls::rustls::{KeyLog, crypto::CryptoProvider};
-use quinn_proto::crypto::Session as _;
 
 for_each_provider! {
   nothing_secret_is_printed
