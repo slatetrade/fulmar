@@ -13,9 +13,9 @@ use crate::{
     out::Outbound,
     sched::Scheduler,
     slot::{
-      End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_END_ANNOUNCED, FLAG_IS_TUNNEL,
-      FLAG_OMIT_BODY, FLAG_PENDING_100, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_RESPONDED,
-      FLAG_SHARES, SendState, SlotHead,
+      End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_END_ANNOUNCED, FLAG_IN_OWING,
+      FLAG_IS_TUNNEL, FLAG_OMIT_BODY, FLAG_PENDING_100, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD,
+      FLAG_RESPONDED, FLAG_SHARES, SendState, SlotHead,
     },
     streams::Streams,
     types::{BodyRule, InvalidHead, SendRefused, Stage, Stats},
@@ -262,9 +262,39 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     let new_urgency = prio.urgency();
     let new_shares = prio.incremental() || always_shares;
 
-    let res = if matches!(self.flush_owed_goaway(Some(now)), GoAwayStep::Fatal) {
+    if matches!(self.flush_owed_goaway(Some(now)), GoAwayStep::Fatal) {
       return Err(SendRefused::Gone);
-    } else if self.owes_goaway.is_some() {
+    }
+    // Do not bypass queued GOAWAY or other slots in `owing`: keep `core.tx` draining
+    // monotonically so waiting 431s, deferred heads, and resets cannot be starved while
+    // preserving outbound batch backpressure.
+    let mut blocked_by_owing = self.owes_goaway.is_some()
+      || self.owing.items().iter().any(|&k| k != stream)
+      || (self.out.len() >= self.options.write_burst()
+        && self
+          .streams
+          .get(stream)
+          .is_some_and(|s| s.pending_credit > 0));
+    if blocked_by_owing && self.out.len() < self.options.write_burst() {
+      self.settle(Some(now));
+      if self.stage == Stage::Closed
+        || self
+          .streams
+          .get(stream)
+          .is_none_or(|s| s.is_dead() || s.send_state == SendState::Ended)
+      {
+        return Err(SendRefused::Gone);
+      }
+      blocked_by_owing = self.owes_goaway.is_some()
+        || self.owing.items().iter().any(|&k| k != stream)
+        || (self.out.len() >= self.options.write_burst()
+          && self
+            .streams
+            .get(stream)
+            .is_some_and(|s| s.pending_credit > 0));
+    }
+
+    let res = if blocked_by_owing {
       Err(h2_proto::Error::WouldBlock)
     } else {
       let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
@@ -273,6 +303,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
 
     match res {
       Ok(()) => {
+        let mut drop_owing = false;
         if let Some(slot) = self.streams.get_mut(stream) {
           slot.set_flag(FLAG_RESPONDED, true);
           slot.set_flag(FLAG_OMIT_BODY, rule == BodyRule::Omit);
@@ -291,6 +322,13 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           if !wire_end {
             slot.send_state = SendState::Body;
           }
+          if slot.flag(FLAG_IN_OWING) && !slot.owes_work() {
+            slot.set_flag(FLAG_IN_OWING, false);
+            drop_owing = true;
+          }
+        }
+        if drop_owing && let Some(pos) = self.owing.items().iter().position(|&k| k == stream) {
+          let _ = self.owing.remove(pos);
         }
         self
           .scheduler
@@ -397,10 +435,39 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
 
     let status = head.status();
     let goaway_step = self.flush_owed_goaway(None);
-    let res = if matches!(goaway_step, GoAwayStep::Fatal) {
+    if matches!(goaway_step, GoAwayStep::Fatal) {
       self.note_pending_write_clock();
       return Err(SendRefused::Gone);
-    } else if self.owes_goaway.is_some() {
+    }
+    let mut settled_owing = false;
+    let mut blocked_by_owing = self.owes_goaway.is_some()
+      || self.owing.items().iter().any(|&k| k != stream)
+      || (self.out.len() >= self.options.write_burst()
+        && self
+          .streams
+          .get(stream)
+          .is_some_and(|s| s.pending_credit > 0));
+    if blocked_by_owing && self.out.len() < self.options.write_burst() {
+      self.settle(None);
+      settled_owing = true;
+      if self.stage == Stage::Closed
+        || self
+          .streams
+          .get(stream)
+          .is_none_or(|s| s.is_dead() || s.flag(FLAG_RESPONDED) || s.send_state == SendState::Ended)
+      {
+        self.note_pending_write_clock();
+        return Err(SendRefused::Gone);
+      }
+      blocked_by_owing = self.owes_goaway.is_some()
+        || self.owing.items().iter().any(|&k| k != stream)
+        || (self.out.len() >= self.options.write_burst()
+          && self
+            .streams
+            .get(stream)
+            .is_some_and(|s| s.pending_credit > 0));
+    }
+    let res = if blocked_by_owing {
       Err(h2_proto::Error::WouldBlock)
     } else {
       let adapter = InterimHeaders::new(head);
@@ -453,7 +520,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           }
           self.stats.interim_dropped = self.stats.interim_dropped.saturating_add(1);
         }
-        if matches!(goaway_step, GoAwayStep::Done) {
+        if matches!(goaway_step, GoAwayStep::Done) || settled_owing {
           self.settle(None);
           self.note_pending_write_clock();
         }

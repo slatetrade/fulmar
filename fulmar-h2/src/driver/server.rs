@@ -2130,6 +2130,13 @@ impl<S: Sharing> DriverRole<S> for Server {
     commands.push_back(cmd);
   }
 
+  fn prioritize_commands(
+    _commands: &mut VecDeque<Self::Command>,
+    _engine: &Engine<Self, Bytes>,
+    _ports: &Self::Ports,
+  ) {
+  }
+
   fn handle_command(
     cmd: Self::Command,
     now: Instant,

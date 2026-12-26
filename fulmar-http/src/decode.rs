@@ -520,6 +520,7 @@ impl fulmar_h1::blocking::__private::BodyStream for DecodeBodyStream {
         Ok(DecodeStep::NeedInput) => {}
         Ok(DecodeStep::Done) => return Ok(0),
         Err(err) => {
+          self.decoder.abort();
           self.inner = None;
           return Err(err);
         }

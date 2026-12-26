@@ -492,6 +492,23 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
+  /// Returns the stream key of the live port whose pending head reply matches `reply` by pointer
+  /// identity.
+  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<StreamKey> {
+    let target: *const Reply<Answer<S>, S> = &**reply;
+    self
+      .slots
+      .iter()
+      .flatten()
+      .find(|port| {
+        port
+          .reply
+          .as_ref()
+          .is_some_and(|r| std::ptr::eq(&**r, target))
+      })
+      .map(Port::key)
+  }
+
   /// Removes and returns the port whose pending head reply matches `reply` by pointer identity.
   pub(crate) fn remove_by_reply(&mut self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<Port<S>> {
     let target: *const Reply<Answer<S>, S> = &**reply;
@@ -1372,10 +1389,6 @@ impl<S: Sharing> Ports<S> {
     let mut retry_keys = Vec::new();
 
     for key in keys.drain(..) {
-      if engine.stage() == Stage::Closed {
-        break;
-      }
-
       enum StepAction {
         None,
         RetireImmediate,

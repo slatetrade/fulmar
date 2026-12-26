@@ -241,6 +241,13 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
 
+  /// Reorders drained commands before execution when role invariants require it.
+  fn prioritize_commands(
+    commands: &mut VecDeque<Self::Command>,
+    engine: &Engine<Self, Bytes>,
+    ports: &Self::Ports,
+  );
+
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
     cmd: Self::Command,
@@ -590,6 +597,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
+      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -846,9 +854,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 self.write_failed = true;
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if matches!(self.engine.stage(), Stage::Closed)
-                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
-                {
+                if self.engine.stage() == Stage::Closed {
+                  if Ro::IS_CLIENT {
+                    return Poll::Ready(self.finish_faulted());
+                  }
+                  return Poll::Ready(self.abrupt_end());
+                }
+                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
                   return Poll::Ready(self.abrupt_end());
                 }
                 break 'write;
@@ -933,9 +945,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 self.write_failed = true;
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if matches!(self.engine.stage(), Stage::Closed)
-                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
-                {
+                if self.engine.stage() == Stage::Closed {
+                  if Ro::IS_CLIENT {
+                    return Poll::Ready(self.finish_faulted());
+                  }
+                  return Poll::Ready(self.abrupt_end());
+                }
+                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
                   return Poll::Ready(self.abrupt_end());
                 }
                 break;
@@ -967,9 +983,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 self.write_failed = true;
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if matches!(self.engine.stage(), Stage::Closed)
-                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
-                {
+                if self.engine.stage() == Stage::Closed {
+                  if Ro::IS_CLIENT {
+                    return Poll::Ready(self.finish_faulted());
+                  }
+                  return Poll::Ready(self.abrupt_end());
+                }
+                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
                   return Poll::Ready(self.abrupt_end());
                 }
                 break;
@@ -1115,12 +1135,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   /// Completes a connection that reached `Stage::Closed` outside the write flush loop:
   /// orderly closes (no write failure, driver error, or fatal fault) enter `poll_shutdown` +
   /// `poll_discard` so unread peer frames do not trigger a TCP RST; faulted closes abort
-  /// immediately while preserving any saved write error.
+  /// immediately while preserving any saved client write error.
   fn on_stage_closed(&mut self, cx: &mut Context<'_>, now: Instant) -> Poll<Result<(), Error>> {
     if !self.write_failed && self.driver_error.is_none() && self.engine.fatal_fault.is_none() {
       self.enter_server_shutdown(cx, now)
     } else {
-      if let Some(err) = self.write_error.clone() {
+      if Ro::IS_CLIENT
+        && let Some(err) = self.write_error.clone()
+      {
         self.record_error(err);
       }
       Poll::Ready(self.abrupt_end())
@@ -1202,10 +1224,31 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
       let rest = self.hub.inbox.close();
       self.commands.extend(rest);
+
+      let info = &self.hub.info;
+      let ports = &mut self.ports;
+      if let Err(fault) = self
+        .engine
+        .handle_deadline(now, |item| Ro::on_item(ports, item, info))
+      {
+        self.record_error(Error::from(fault));
+      }
+      Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+      let _ = Ro::hand_over(
+        &mut self.ports,
+        now,
+        &mut self.engine,
+        &self.hub,
+        &mut self.was_low,
+        &mut self.wake,
+      );
       Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
     }
     for waker in self.wake.drain(..) {
       waker.wake();
+    }
+    if Ro::IS_CLIENT && !self.can_enter_orderly_end() {
+      return Poll::Ready(self.finish_faulted());
     }
     let deadline = self.linger.and_then(|limit| now.checked_add(limit));
     self.server_end = ServerEnd::Shutdown { deadline };
@@ -1377,12 +1420,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       });
     }
 
-    // 1. Close the inboxes so no new push succeeds, and collect any commands still waiting.
+    // 1. Publish closed admission counters BEFORE closing the inbox or answering replies so
+    //    no concurrent caller observing `Closed` can still see `open == true` or free budget.
+    self.published.open = false;
+    self.published.free = 0;
+    self.published.queued = 0;
+    self.hub.open.store(false, Ordering::Release);
+    self.hub.free.store(0, Ordering::Release);
+    self.hub.queued.store(0, Ordering::Release);
+
+    // 2. Close the inboxes so no new push succeeds, and collect any commands still waiting.
     let rest = self.hub.inbox.close();
     self.commands.extend(rest);
     let _ = self.hub.pulls.close();
 
-    // 2. Drop the stream BEFORE aborting the engine, filling replies, or publishing `Ended`.
+    // 3. Drop the stream BEFORE aborting the engine, filling replies, or publishing `Ended`.
     if self.io.is_some() {
       let mut cx = Context::from_waker(Waker::noop());
       if Ro::IS_CLIENT
@@ -1419,21 +1471,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       drop(self.io.take());
     }
 
-    // 3. Abort remaining streams in the engine (skipped during panic unwinding).
+    // 4. Abort remaining streams in the engine (skipped during panic unwinding).
     if !panicking {
       let info = &self.hub.info;
       let ports = &mut self.ports;
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
-
-    // 4. Publish closed counters BEFORE answering replies so a woken caller retrying
-    //    immediately cannot observe a stale `open == true` or non-zero stream budget.
-    self.published.open = false;
-    self.published.free = 0;
-    self.published.queued = 0;
-    self.hub.open.store(false, Ordering::Release);
-    self.hub.free.store(0, Ordering::Release);
-    self.hub.queued.store(0, Ordering::Release);
 
     // 5. Answer every remaining port, cell, collector, and queued command.
     Ro::finish_remaining(
