@@ -237,24 +237,24 @@ mod tokio_unit {
   type TokioNet = agnostic_net::tokio::Net;
   type TokioTcp = agnostic_net::tokio::TcpStream;
 
-  // --- Counting Sharing implementation for `the_counts` ---
+  // --- Counting Sharing implementation for `the_counts` and `server_the_counts` ---
 
-  static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+  static LOCK_COUNTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-  struct CountingLock<T>(Mutex<T>);
+  struct CountingLock<T, const SLOT: usize>(Mutex<T>);
 
-  impl<T> Lock<T> for CountingLock<T> {
+  impl<T, const SLOT: usize> Lock<T> for CountingLock<T, SLOT> {
     fn new(value: T) -> Self {
       Self(Mutex::new(value))
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-      LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+      LOCK_COUNTS[SLOT].fetch_add(1, Ordering::SeqCst);
       f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-      LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+      LOCK_COUNTS[SLOT].fetch_add(1, Ordering::SeqCst);
       match self.0.try_lock() {
         Ok(mut guard) => Some(f(&mut guard)),
         Err(TryLockError::Poisoned(err)) => Some(f(&mut err.into_inner())),
@@ -263,11 +263,11 @@ mod tokio_unit {
     }
   }
 
-  enum CountingSharing {}
+  struct CountingSharing<const SLOT: usize>;
 
-  impl Sharing for CountingSharing {
+  impl<const SLOT: usize> Sharing for CountingSharing<SLOT> {
     type Ref<T: 'static> = Arc<T>;
-    type Lock<T: 'static> = CountingLock<T>;
+    type Lock<T: 'static> = CountingLock<T, SLOT>;
     type Flag = AtomicBool;
   }
 
@@ -371,7 +371,8 @@ mod tokio_unit {
     };
     let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
     let (handle, mut owner) =
-      Handle::<CountingSharing>::new::<TokioNet>(stream, &Options::client()).expect("handle new");
+      Handle::<CountingSharing<0>>::new::<TokioNet>(stream, &Options::client())
+        .expect("handle new");
 
     let mut server = H2Server::new(s_end);
     let (owner_waker, owner_woken) = FlagWaker::new();
@@ -423,7 +424,7 @@ mod tokio_unit {
     ] {
       let _ = owner_woken.take();
       io_counters.reset();
-      LOCK_COUNT.store(0, Ordering::SeqCst);
+      LOCK_COUNTS[0].store(0, Ordering::SeqCst);
 
       let mut fut = handle.send_request(req);
       let (caller_waker, caller_woken) = FlagWaker::new();
@@ -456,7 +457,7 @@ mod tokio_unit {
       assert_eq!(resp.status(), StatusCode::OK);
       assert_eq!(resp.into_body().collect(1024).await.unwrap(), resp_400);
 
-      let locks = LOCK_COUNT.load(Ordering::SeqCst);
+      let locks = LOCK_COUNTS[0].load(Ordering::SeqCst);
       let reads = io_counters.read_bytes_calls.load(Ordering::SeqCst);
       let writes = io_counters.write_calls.load(Ordering::SeqCst);
       assert_eq!(locks, 6, "{label}: expected 6 locks, got {locks}");
@@ -474,7 +475,7 @@ mod tokio_unit {
     // 2. 16 requests pushed before the owner is polled: at most 4 locks each, 1 poll_write.
     let _ = owner_woken.take();
     io_counters.reset();
-    LOCK_COUNT.store(0, Ordering::SeqCst);
+    LOCK_COUNTS[0].store(0, Ordering::SeqCst);
 
     let mut futs = Vec::with_capacity(16);
     let mut wakers = Vec::with_capacity(16);
@@ -506,7 +507,7 @@ mod tokio_unit {
       assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    let total_locks = LOCK_COUNT.load(Ordering::SeqCst);
+    let total_locks = LOCK_COUNTS[0].load(Ordering::SeqCst);
     assert!(
       total_locks <= 16 * 4,
       "16 batched requests used {total_locks} locks (> 64 = 4 each)"
@@ -2025,8 +2026,8 @@ mod tokio_unit {
       counters: Arc::clone(&io_counters),
     };
     let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
-    let mut conn =
-      ServerConn::<TokioNet, CountingSharing>::new(stream, &Options::server()).expect("server new");
+    let mut conn = ServerConn::<TokioNet, CountingSharing<1>>::new(stream, &Options::server())
+      .expect("server new");
     let mut client = H2Client::new(c_end);
 
     let (owner_waker, owner_woken) = FlagWaker::new();
@@ -2061,7 +2062,7 @@ mod tokio_unit {
     {
       let _ = owner_woken.take();
       io_counters.reset();
-      LOCK_COUNT.store(0, Ordering::SeqCst);
+      LOCK_COUNTS[1].store(0, Ordering::SeqCst);
 
       let resp_400 = vec![b'a'; 400];
       let sid = client
@@ -2101,7 +2102,7 @@ mod tokio_unit {
       woken_polls += 1;
       assert!(conn.poll_next_request(&mut owner_cx).is_pending());
 
-      let locks = LOCK_COUNT.load(Ordering::SeqCst);
+      let locks = LOCK_COUNTS[1].load(Ordering::SeqCst);
       let reads = io_counters.read_bytes_calls.load(Ordering::SeqCst);
       let writes = io_counters.write_calls.load(Ordering::SeqCst);
       assert_eq!(
@@ -2124,7 +2125,7 @@ mod tokio_unit {
     {
       let _ = owner_woken.take();
       io_counters.reset();
-      LOCK_COUNT.store(0, Ordering::SeqCst);
+      LOCK_COUNTS[1].store(0, Ordering::SeqCst);
 
       let resp_400 = vec![b'b'; 400];
       let sid = client
@@ -2147,7 +2148,7 @@ mod tokio_unit {
         .unwrap();
       assert!(conn.poll_next_request(&mut owner_cx).is_pending());
 
-      let locks = LOCK_COUNT.load(Ordering::SeqCst);
+      let locks = LOCK_COUNTS[1].load(Ordering::SeqCst);
       let reads = io_counters.read_bytes_calls.load(Ordering::SeqCst);
       let writes = io_counters.write_calls.load(Ordering::SeqCst);
       assert_eq!(
@@ -2483,7 +2484,9 @@ mod tokio_unit {
       let mut srv = ServerConnection::<TokioNet>::new(stream, &make_opts()).unwrap();
       let mut client = H2Client::with_limits(
         c_end,
-        CoreLimits::for_client().with_max_concurrent_streams(2048),
+        CoreLimits::for_client()
+          .with_max_concurrent_streams(2048)
+          .with_max_local_streams(2048),
       );
       let mut sleepers = open_server_sleepers(&mut srv, &mut client, 100, &mut cx);
       drop(srv);

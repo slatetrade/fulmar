@@ -454,7 +454,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   }
 
   /// Borrows the port table for internal unit tests.
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn ports(&self) -> &Ro::Ports {
     &self.ports
   }
@@ -503,6 +503,41 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       "owner requested graceful http2 shutdown"
     );
     self.engine.shutdown(now);
+  }
+
+  /// Drains any pending inbox commands directly on the owner's task so an immediate on-task
+  /// action (such as `ServerConnection::respond` right after `Responder::inform`) preserves FIFO
+  /// command ordering. Takes no lock when the inbox is empty.
+  pub(crate) fn drain_inbox_direct(&mut self, now: Instant) -> Result<(), Error> {
+    if self.finished || self.server_end != ServerEnd::Active {
+      return Ok(());
+    }
+    self.last_now = now;
+    self.hub.inbox.take(&mut self.taken);
+    for cmd in self.taken.drain(..) {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    if !self.commands.is_empty() {
+      Ro::before_round(&mut self.engine);
+    }
+    while let Some(cmd) = self.commands.pop_front() {
+      let _ = Ro::handle_command(
+        cmd,
+        now,
+        &mut self.engine,
+        &mut self.ports,
+        &self.hub,
+        &mut self.handles_gone,
+        &mut self.wake,
+      );
+      if self.engine.stage() == Stage::Closed {
+        return self.abrupt_end();
+      }
+    }
+    for waker in self.wake.drain(..) {
+      waker.wake();
+    }
+    Ok(())
   }
 
   /// Advances the connection through at most [`MAX_ROUNDS`] rounds.
@@ -934,9 +969,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         waker.wake();
       }
 
-      // 7. closing: during an orderly client shutdown (`Closing` with no error), finish writing
-      // and flushing any remaining frames in `outbound` (such as the tail `DATA(END_STREAM)` of a
-      // completing upload) before tearing down the stream.
+      // 7. closing: on a client during an orderly shutdown (`Closing` with no error), finish
+      // writing and flushing any remaining frames in `outbound` (such as the tail
+      // `DATA(END_STREAM)` of a completing upload) before tearing down the stream.
       if Ro::IS_CLIENT {
         let closing_needs_flush = self.engine.stage() == Stage::Closing
           && self.driver_error.is_none()

@@ -474,7 +474,6 @@ async fn h2_peers_exchange_out_of_order_and_trailers() {
             peer
               .send_response(first, 200, &[("x-order", "first")], b1, None)
               .unwrap();
-            return ScriptControl::FlushAndClose;
           }
         }
         ScriptControl::Continue
@@ -521,8 +520,8 @@ async fn h2_peers_exchange_out_of_order_and_trailers() {
     })
     .await;
 
-  let c_rep = client.into_report();
   let s_rep = server_task.await.unwrap();
+  let c_rep = client.into_report();
   assert_eq!(order, vec![s2, s1]);
   assert_eq!(c_rep.streams[&s1].data, b"alpha");
   assert_eq!(c_rep.streams[&s2].data, b"beta");
