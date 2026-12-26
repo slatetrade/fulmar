@@ -4,8 +4,8 @@ use crate::driver::conn::H1Connection;
 use agnostic_net::Net;
 use fulmar_net::{Exclusive, LazyTimer, NetStream, Parking};
 use fulmar_proto::{
-  ConnectInfo, Error, ErrorKind, Limits, Request, Response, ResponseHead, RetryClass, SendError,
-  Timeouts,
+  ConnectInfo, Error, ErrorKind, Limits, Phase, Request, Response, ResponseHead, RetryClass,
+  SendError, Timeouts,
 };
 use futures_util::{AsyncRead, AsyncWrite};
 use std::{
@@ -15,7 +15,7 @@ use std::{
   pin::Pin,
   sync::{Arc, Mutex, PoisonError},
   task::{Context, Poll, Waker},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// Limits and timeouts for an HTTP/1.1 client connection.
@@ -232,17 +232,27 @@ impl<N: Net> ClientConnection<N> {
 
   /// Sends one HTTP/1.1 request and resolves with the final response head.
   ///
-  /// Waits without a clock until the previous response's body has ended or been
-  /// dropped; a caller that still holds the last response body on the same task
-  /// waits for itself. Returns [`ErrorKind::Closed`] with
+  /// Waits until the previous response's body has ended or been dropped,
+  /// bounded by any `total` timeout on the request or connection; without a
+  /// `total` timeout, a caller that still holds the last response body on the
+  /// same task waits for itself. Returns [`ErrorKind::Closed`] with
   /// [`RetryClass::Unprocessed`] (and hands the request back) once the
   /// connection is spent or spoiled.
   pub async fn send_request(&mut self, request: Request) -> Result<Response, SendError> {
-    let Some((mut conn, home)) = self.acquire().await else {
-      return Err(SendError::new(
-        Error::new(ErrorKind::Closed, RetryClass::Unprocessed),
-        Some(Box::new(request)),
-      ));
+    let total = request
+      .options()
+      .total_timeout()
+      .or(self.default_total)
+      .and_then(|dur| LazyTimer::<N::Runtime>::now().checked_add(dur));
+
+    let (mut conn, home) = match self.acquire(total).await {
+      Ok(pair) => pair,
+      Err(kind) => {
+        return Err(SendError::new(
+          Error::new(kind, RetryClass::Unprocessed),
+          Some(Box::new(request)),
+        ));
+      }
     };
 
     let spoiled = {
@@ -259,12 +269,6 @@ impl<N: Net> ClientConnection<N> {
       ));
     }
 
-    let total = request
-      .options()
-      .total_timeout()
-      .or(self.default_total)
-      .and_then(|dur| LazyTimer::<N::Runtime>::now().checked_add(dur));
-
     conn.send_request(home, request, total).await
   }
 
@@ -273,11 +277,20 @@ impl<N: Net> ClientConnection<N> {
   /// Consumes the connection whether the server accepts (`101`) or refuses.
   pub async fn upgrade(self, request: Request) -> Result<Switch<N>, SendError> {
     let mut this = self;
-    let Some((mut conn, _home)) = this.acquire().await else {
-      return Err(SendError::new(
-        Error::new(ErrorKind::Closed, RetryClass::Unprocessed),
-        Some(Box::new(request)),
-      ));
+    let total = request
+      .options()
+      .total_timeout()
+      .or(this.default_total)
+      .and_then(|dur| LazyTimer::<N::Runtime>::now().checked_add(dur));
+
+    let (mut conn, _home) = match this.acquire(total).await {
+      Ok(pair) => pair,
+      Err(kind) => {
+        return Err(SendError::new(
+          Error::new(kind, RetryClass::Unprocessed),
+          Some(Box::new(request)),
+        ));
+      }
     };
 
     let spoiled = {
@@ -293,34 +306,48 @@ impl<N: Net> ClientConnection<N> {
       ));
     }
 
-    let total = request
-      .options()
-      .total_timeout()
-      .or(this.default_total)
-      .and_then(|dur| LazyTimer::<N::Runtime>::now().checked_add(dur));
-
     conn.upgrade(request, total).await
   }
 
-  /// Waits until the single connection slot holds the connection or is spent.
-  async fn acquire(&mut self) -> Option<(H1Connection<N, SingleHome<N>>, SingleHome<N>)> {
+  /// Waits until the single connection slot holds the connection, is spent, or
+  /// `total` expires.
+  async fn acquire(
+    &mut self,
+    total: Option<Instant>,
+  ) -> Result<(H1Connection<N, SingleHome<N>>, SingleHome<N>), ErrorKind> {
     let slot = Arc::clone(&self.slot);
+    let mut timer = LazyTimer::<N::Runtime>::new();
     poll_fn(move |cx| {
-      let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some(conn) = guard.conn.take() {
-        guard.waiter = None;
-        let home = SingleHome {
-          slot: Arc::clone(&slot),
-          parked: false,
-          reused: guard.reused,
-        };
-        return Poll::Ready(Some((conn, home)));
+      if let Some(deadline) = total
+        && LazyTimer::<N::Runtime>::now() >= deadline
+      {
+        return Poll::Ready(Err(ErrorKind::Timeout(Phase::Total)));
       }
-      if guard.spent {
-        guard.waiter = None;
-        return Poll::Ready(None);
+      {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(conn) = guard.conn.take() {
+          guard.waiter = None;
+          let home = SingleHome {
+            slot: Arc::clone(&slot),
+            parked: false,
+            reused: guard.reused,
+          };
+          return Poll::Ready(Ok((conn, home)));
+        }
+        if guard.spent {
+          guard.waiter = None;
+          return Poll::Ready(Err(ErrorKind::Closed));
+        }
+        guard.waiter = Some(cx.waker().clone());
       }
-      guard.waiter = Some(cx.waker().clone());
+      if let Some(deadline) = total {
+        let now = LazyTimer::<N::Runtime>::now();
+        if timer.poll(cx, now, Some(deadline)).is_ready() {
+          let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+          guard.waiter = None;
+          return Poll::Ready(Err(ErrorKind::Timeout(Phase::Total)));
+        }
+      }
       Poll::Pending
     })
     .await

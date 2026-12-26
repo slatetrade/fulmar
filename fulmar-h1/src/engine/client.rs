@@ -1052,6 +1052,12 @@ impl ClientConnection {
     }
   }
 
+  /// The active response body size limit for the current exchange, if any.
+  #[inline]
+  pub const fn max_body(&self) -> Option<u64> {
+    self.max_body
+  }
+
   /// Whether reading more bytes from the transport can advance the engine.
   ///
   /// Before the final response head, delegates to `h1-proto`. While receiving a

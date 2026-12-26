@@ -378,6 +378,7 @@ impl<N: Net, H> Conn<N, H> {
     }
 
     let mut result = None;
+    let mut skip_outbound_for_input = *lent > 0 || !io.filled().is_empty();
 
     for _ in 0..MAX_ROUNDS {
       let levels_before = (
@@ -388,6 +389,13 @@ impl<N: Net, H> Conn<N, H> {
       let mut moved = false;
 
       // 0. Request body.
+      // When unread input is waiting in the receive window, defer outbound
+      // staging and writing until step 2 hands those bytes to the engine so an
+      // early rejection (e.g. 413) cancels the upload before polling `sending` or
+      // writing another batch.
+      let defer_outbound = skip_outbound_for_input;
+      skip_outbound_for_input = false;
+
       if engine.upload_cancelled() {
         if sending.take().is_some() {
           moved = true;
@@ -397,7 +405,7 @@ impl<N: Net, H> Conn<N, H> {
           moved = true;
         }
         *unflushed = false;
-      } else if sending.is_some() && failed.is_none() {
+      } else if !defer_outbound && sending.is_some() && failed.is_none() {
         if *final_head && !engine.may_send_body() {
           let expected_zero = matches!(
             sending,
@@ -550,7 +558,8 @@ impl<N: Net, H> Conn<N, H> {
       }
 
       // 1. Output.
-      if failed.is_none()
+      if !defer_outbound
+        && failed.is_none()
         && !engine.upload_cancelled()
         && (!output.is_empty() || io.waiting() > 0 || *unflushed)
       {
@@ -898,9 +907,11 @@ impl<N: Net, H> Conn<N, H> {
               match io.poll_fill(&mut wcx, usize::MAX) {
                 Poll::Ready(Ok(0)) => {
                   engine.handle_eof(now, io.input_end().unwrap_or(InputEnd::Clean));
+                  skip_outbound_for_input = true;
                   continue;
                 }
                 Poll::Ready(Ok(_)) => {
+                  skip_outbound_for_input = true;
                   continue;
                 }
                 Poll::Ready(Err(err)) => {
@@ -944,6 +955,16 @@ impl<N: Net, H> Conn<N, H> {
       }
 
       // 3. Time.
+      // If buffered input deferred steps 0–1 this round and step 2 has now
+      // inspected the buffered bytes without filling more, run one more round
+      // with outbound enabled before timing out or yielding `Pending`.
+      if defer_outbound
+        && failed.is_none()
+        && !engine.upload_cancelled()
+        && (sending.is_some() || !output.is_empty() || io.waiting() > 0 || *unflushed)
+      {
+        continue;
+      }
       let levels_after = (
         engine.may_send_body(),
         engine.wants_read(),
@@ -1351,6 +1372,32 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> BodySource for Conn<N, H> {
 
   fn direct(&mut self) -> Option<&mut dyn DirectRead> {
     Some(self)
+  }
+
+  fn poll_collect(
+    &mut self,
+    _cx: &mut Context<'_>,
+    _limit: usize,
+  ) -> Option<Poll<Result<Vec<u8>, Error>>> {
+    if let BodyLength::Exact(len) = self.to_come
+      && let Some(max) = self.engine.max_body()
+      && len > max
+    {
+      let now = LazyTimer::<N::Runtime>::now();
+      let err = match self.engine.handle(now, &[]) {
+        Err(fault) => Error::from(fault),
+        Ok(_) => Error::new(ErrorKind::Refused(Limit::Body), self.engine.retry_class()),
+      };
+      if self.failed.is_none() {
+        self.failed = Some(err.clone());
+      }
+      self.output.settle();
+      if let Some(io) = self.io.as_mut() {
+        io.settle();
+      }
+      return Some(Poll::Ready(Err(err)));
+    }
+    None
   }
 
   fn length(&self) -> BodyLength {
