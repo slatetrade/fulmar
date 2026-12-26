@@ -2865,3 +2865,90 @@ fn send_enqueue_failure_stops_conn_window_clock_for_next_sender() {
   engine.release(t1 + Duration::from_secs(10), k_a);
   engine.release(t1 + Duration::from_secs(10), k_b);
 }
+
+#[test]
+fn recv_failure_stops_conn_window_clock_before_same_round_continue_sender() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_timeouts(
+    Timeouts::client()
+      .with_write(Some(Duration::from_secs(10)))
+      .with_continue_wait(None)
+      .with_response_head(None)
+      .with_body(None)
+      .with_idle(None),
+  );
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::new();
+  peer.auto_release = false;
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k_a = engine
+    .request(
+      t0,
+      post_head("https://a.example/a"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("k_a");
+  engine.set_max_body(k_a, Some(4));
+  let k_b = engine
+    .request(
+      t0,
+      post_head("https://a.example/b"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default().with_expects_continue(true),
+    )
+    .expect("k_b");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let sid_a = engine.streams.id(k_a).expect("sid_a");
+  let sid_b = engine.streams.id(k_b).expect("sid_b");
+
+  // Queue data on B while it is held for `100 Continue`, and deplete the connection send window on
+  // A alone so A starts `conn_window_clock` at `t0`.
+  let _ = engine
+    .send(t0, k_b, Bytes::from(vec![b'b'; 4_096]))
+    .expect("send b");
+  let _ = engine
+    .send(t0, k_a, Bytes::from(vec![b'a'; 65_535 + 4_096]))
+    .expect("send a");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert_eq!(engine.core.conn_send_window_available(), 0);
+  assert_eq!(engine.streams_with_octets, 1);
+  assert!(engine.conn_window_clock.runs());
+
+  // At `t1 = t0 + 9s`, deliver a response on A exceeding `max_body` (failing A in `receive`) and a
+  // `100 Continue` on B (releasing B's hold into `round_looks`) in the same wire buffer.
+  let t1 = t0 + Duration::from_secs(9);
+  peer.send_response_head(sid_a, "200", &[("content-length", "100")]);
+  peer.send_interim(sid_b, "100", &[]);
+  let wire = peer.take_tx();
+
+  let mut a_failed = false;
+  engine
+    .receive(t1, &wire, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == k_a
+      {
+        a_failed = true;
+      }
+    })
+    .expect("recv");
+  assert!(a_failed);
+  assert_eq!(engine.streams_with_octets, 1);
+  assert!(engine.conn_window_clock.runs());
+
+  // B must receive a fresh 10s deadline from `t1`, not A's expired `t0 + 10s` deadline.
+  engine
+    .handle_deadline(t0 + Duration::from_secs(11), |_| {})
+    .expect("B must not inherit A's t0+10s deadline across a single receive round");
+  let err = engine
+    .handle_deadline(t1 + Duration::from_secs(10), |_| {})
+    .expect_err("B's fresh 10s connection-window deadline must fire at t1+10s");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+
+  engine.release(t1 + Duration::from_secs(10), k_a);
+  engine.release(t1 + Duration::from_secs(10), k_b);
+}

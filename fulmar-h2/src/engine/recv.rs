@@ -207,6 +207,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           self.on_non_refused_stream_ended();
         }
       }
+      if self.streams_with_octets == 0 {
+        self.conn_window_clock.stop();
+      }
       while let Some(key) = self.round_looks.items().first().copied() {
         self.round_looks.drop_front(1);
         #[cfg(test)]
@@ -484,6 +487,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
             if slot.flag(FLAG_COUNTS_WAITING) {
               slot.set_flag(FLAG_COUNTS_WAITING, false);
               self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+            }
+            if self.streams_with_octets == 0 {
+              self.conn_window_clock.stop();
             }
             if !slot.flag(FLAG_COUNTED_ENDED) {
               slot.set_flag(FLAG_COUNTED_ENDED, true);

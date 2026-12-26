@@ -1448,13 +1448,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.scheduler.close(stream.index());
     }
     self.clocks.note(note_tunnel_end);
+    if self.streams_with_octets == 0 {
+      self.conn_window_clock.stop();
+    }
     if need_look_tunnel {
       self.look_at_stream(now, stream);
     }
     self.try_retire(stream);
-    if self.streams_with_octets == 0 {
-      self.conn_window_clock.stop();
-    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
