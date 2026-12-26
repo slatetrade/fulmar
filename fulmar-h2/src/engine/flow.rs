@@ -99,22 +99,17 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         if self.out.copy(piece).is_err() {
           None
         } else {
-          let streams = &mut self.streams;
-          let end_headers_end = &mut self.end_headers_end;
-          let pending_end_headers = &mut self.pending_end_headers;
-          self.walk.go(at, piece, |id, end_pos, ends_stream| {
-            if ends_stream {
-              *pending_end_headers = pending_end_headers.saturating_sub(1);
-              *end_headers_end = (*end_headers_end).max(end_pos);
-            }
-            if Ro::IS_CLIENT
-              && let Some(key) = streams.find(id)
-              && let Some(slot) = streams.get_mut(key)
-              && slot.head_end.is_none()
-            {
-              slot.head_end = Some(end_pos);
-            }
-          });
+          if Ro::IS_CLIENT {
+            let streams = &mut self.streams;
+            self.walk.go(at, piece, |id, end_pos| {
+              if let Some(key) = streams.find(id)
+                && let Some(slot) = streams.get_mut(key)
+                && slot.head_end.is_none()
+              {
+                slot.head_end = Some(end_pos);
+              }
+            });
+          }
           Some(n)
         }
       };
@@ -813,7 +808,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let res = self.ask(|core| core.send_trailers(id, &adapter));
     match res {
       Ok(()) => {
-        self.pending_end_headers = self.pending_end_headers.saturating_add(1);
         self.on_send_half_ended(now, key);
         TrailerOutcome::Sent
       }
@@ -878,11 +872,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
       }
-      if self.streams_with_octets == 0 {
-        self.conn_window_clock.stop();
-      }
       match slot.recv_state {
-        RecvState::Head | RecvState::HeadDiscard => {
+        RecvState::Head => {
           if Ro::IS_CLIENT {
             slot.response_head.start(now);
             start_resp_head = slot.response_head.end();
@@ -971,7 +962,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         None,
         Some(Self::own_fault_reset()),
       );
-      self.update_conn_window_clock(now);
       self.settle(Some(now));
       self.update_conn_write_clock(now);
       self.update_conn_window_clock(now);
@@ -1095,9 +1085,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.scheduler.close(stream.index());
-    if self.streams_with_octets == 0 {
-      self.conn_window_clock.stop();
-    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -1209,11 +1196,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let Some(slot) = self.streams.get_mut(stream) else {
         return;
       };
-      if slot.is_dead() || matches!(slot.recv_state, RecvState::Discard | RecvState::HeadDiscard) {
-        return;
-      }
-      if Ro::IS_CLIENT && slot.recv_state == RecvState::Head {
-        slot.recv_state = RecvState::HeadDiscard;
+      if slot.is_dead()
+        || slot.recv_state == RecvState::Discard
+        || (Ro::IS_CLIENT && slot.recv_state == RecvState::Head)
+      {
         return;
       }
       let already_ended = slot.recv_state == RecvState::Ended;
@@ -1439,9 +1425,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.scheduler.close(stream.index());
     }
     self.clocks.note(note_tunnel_end);
-    if self.streams_with_octets == 0 {
-      self.conn_window_clock.stop();
-    }
     if need_look_tunnel {
       self.look_at_stream(now, stream);
     }
@@ -1568,19 +1551,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
   }
 
   /// Releases the oldest eligible `WaitingRefusal` request (if any) when a non-refused stream
-  /// ends, or defers the turn while [`defer_open`](Self::defer_open) holds back batched opens.
+  /// ends.
   pub(crate) fn on_non_refused_stream_ended(&mut self) {
-    #[cfg(feature = "net")]
-    if self.defer_open {
-      self.deferred_refusal_releases = self.deferred_refusal_releases.saturating_add(1);
-      return;
-    }
-    let _ = self.on_non_refused_stream_ended_now();
-  }
-
-  fn on_non_refused_stream_ended_now(&mut self) -> bool {
     if self.waiting_refusals == 0 {
-      return false;
+      return;
     }
     #[cfg(test)]
     {
@@ -1602,9 +1576,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     {
       entry.refusal = RefusalState::ReleasedRefusal;
       self.waiting_refusals = self.waiting_refusals.saturating_sub(1);
-      return true;
     }
-    false
   }
 
   pub(crate) fn queue_remove_at(&mut self, pos: usize) -> Option<crate::engine::slot::QueueEntry> {
@@ -1678,13 +1650,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     };
     if can_remove {
       if let Some(mut slot) = self.streams.remove(key) {
-        if slot.flag(FLAG_COUNTS_WAITING) {
-          slot.set_flag(FLAG_COUNTS_WAITING, false);
-          self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
-          if self.streams_with_octets == 0 {
-            self.conn_window_clock.stop();
-          }
-        }
         if !Ro::IS_CLIENT && slot.flag(FLAG_COUNTED_CONCURRENCY) {
           self.counted_streams = self.counted_streams.saturating_sub(1);
         }
@@ -1816,9 +1781,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       if slot.flag(FLAG_COUNTS_WAITING) {
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
-      }
-      if self.streams_with_octets == 0 {
-        self.conn_window_clock.stop();
       }
 
       let unread = slot.unread;
@@ -1953,45 +1915,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.head_over_limit = false;
     self.head_saw_authority = false;
     self.head_saw_scheme = false;
-    self.pending_end_headers = 0;
-    self.defer_open = false;
-    #[cfg(feature = "net")]
-    {
-      self.deferred_refusal_releases = 0;
-    }
-  }
-
-  /// Clears [`defer_open`](Self::defer_open) and any deferred refusal-retry releases without
-  /// settling queued requests.
-  #[cfg(feature = "net")]
-  pub(crate) fn clear_defer_open(&mut self) {
-    self.defer_open = false;
-    self.deferred_refusal_releases = 0;
-  }
-
-  /// Clears [`defer_open`](Self::defer_open), applies deferred refusal-retry turns, and settles
-  /// queued requests and clocks.
-  #[cfg(feature = "net")]
-  pub(crate) fn resume_open(&mut self, now: Instant) {
-    if !self.defer_open {
-      return;
-    }
-    self.defer_open = false;
-    let releases = std::mem::take(&mut self.deferred_refusal_releases);
-    if self.stage == Stage::Closed {
-      return;
-    }
-    self.last_now = now;
-    for _ in 0..releases {
-      if !self.on_non_refused_stream_ended_now() {
-        break;
-      }
-    }
-    self.settle(Some(now));
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
   }
 }
 

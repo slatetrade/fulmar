@@ -207,9 +207,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           self.on_non_refused_stream_ended();
         }
       }
-      if self.streams_with_octets == 0 {
-        self.conn_window_clock.stop();
-      }
 
       // Step 3: drain all events queued by the core before `round_looks` can retire released
       // slots that still have a batched `RstStream` or `StreamError` event queued in `core`.
@@ -226,9 +223,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         );
       }
 
-      if self.streams_with_octets == 0 {
-        self.conn_window_clock.stop();
-      }
       while let Some(key) = self.round_looks.items().first().copied() {
         self.round_looks.drop_front(1);
         #[cfg(test)]
@@ -340,9 +334,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
     }
 
-    if self.streams_with_octets == 0 {
-      self.conn_window_clock.stop();
-    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -494,9 +485,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
             if slot.flag(FLAG_COUNTS_WAITING) {
               slot.set_flag(FLAG_COUNTS_WAITING, false);
               self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
-            }
-            if self.streams_with_octets == 0 {
-              self.conn_window_clock.stop();
             }
             if !slot.flag(FLAG_COUNTED_ENDED) {
               slot.set_flag(FLAG_COUNTED_ENDED, true);
@@ -957,9 +945,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         slot.set_flag(FLAG_COUNTS_WAITING, false);
         self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
       }
-      if self.streams_with_octets == 0 {
-        self.conn_window_clock.stop();
-      }
 
       let unread = slot.unread;
       let pending_credit = u64::from(slot.pending_credit);
@@ -1365,9 +1350,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
               {
                 true
               } else {
-                if self.is_client
-                  && matches!(slot.recv_state, RecvState::Head | RecvState::HeadDiscard)
-                {
+                if self.is_client && slot.recv_state == RecvState::Head {
                   slot.is_answered = true;
                 }
                 false
@@ -1703,7 +1686,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         let mut start_body_end = None;
         let mut released_hold_for_final = false;
         let mut slot_released = false;
-        let mut discard_body = false;
         let mut tunnel_urgency = None;
         let is_success = hc
           .meta()
@@ -1712,7 +1694,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
         if let Some(slot) = self.streams.get_mut(key) {
           slot_released = slot.flag(FLAG_RELEASED);
-          discard_body = slot.recv_state == RecvState::HeadDiscard;
           slot.response_head.stop();
           slot.head.clear();
           req_head_method = slot.flag(FLAG_REQ_METHOD_HEAD);
@@ -1743,8 +1724,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
 
           if hc.end_stream() {
             slot.recv_state = RecvState::Ended;
-          } else if discard_body {
-            slot.recv_state = RecvState::Discard;
           } else {
             slot.recv_state = RecvState::Body;
             slot.body.start(self.now);
@@ -1767,8 +1746,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         )));
         self.reset_head_state();
 
-        if !discard_body
-          && let Some(limit) = max_body
+        if let Some(limit) = max_body
           && let Some(cl) = hc.meta().content_length()
           && !hc
             .meta()

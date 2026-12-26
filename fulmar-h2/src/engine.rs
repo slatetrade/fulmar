@@ -185,8 +185,6 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) wire: u64,
   pub(crate) conn_write_wire_base: u64,
   pub(crate) data_end: u64,
-  pub(crate) end_headers_end: u64,
-  pub(crate) pending_end_headers: usize,
   pub(crate) record_size: Option<NonZeroUsize>,
   pub(crate) max_slot_index: u32,
   pub(crate) streams_with_octets: usize,
@@ -200,9 +198,6 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) carried: bool,
   pub(crate) is_quiet: bool,
   pub(crate) prio_signaled: bool,
-  pub(crate) defer_open: bool,
-  #[cfg(feature = "net")]
-  pub(crate) deferred_refusal_releases: usize,
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
   pub(crate) fatal_fault_due: bool,

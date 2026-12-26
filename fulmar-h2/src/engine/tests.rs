@@ -297,14 +297,13 @@ proptest! {
   ) {
     let mut wire = Vec::new();
     wire.extend_from_slice(CLIENT_CONNECTION_PREFACE);
-    let mut expected: Vec<(StreamId, u64, bool)> = Vec::new();
+    let mut expected: Vec<(StreamId, u64)> = Vec::new();
 
     for f in &frames {
       let sid = StreamId::new(f.stream_id).expect("odd sid");
       match f.kind {
         // Header block in 1..=4 frames (HEADERS + 0..=3 CONTINUATIONs).
         0..=3 => {
-          let ends_stream = f.kind & 1 == 1;
           let total_parts = 1 + f.cont_lens.len();
           for part_idx in 0..total_parts {
             let is_first = part_idx == 0;
@@ -319,21 +318,18 @@ proptest! {
             } else {
               FrameType::Continuation
             };
-            let mut bits = 0u8;
-            if is_first && ends_stream {
-              bits |= Flags::END_STREAM;
-            }
-            if is_last {
-              bits |= Flags::END_HEADERS;
-            }
-            let flags = Flags::from_bits(bits);
+            let flags = if is_last {
+              Flags::from_bits(Flags::END_HEADERS)
+            } else {
+              Flags::EMPTY
+            };
             let hdr = FrameHeader::new(len as u32, ftype, flags, sid).expect("hdr");
             let mut hbuf = [0u8; FRAME_HEADER_LEN];
             encode_header(hdr, &mut hbuf).expect("encode");
             wire.extend_from_slice(&hbuf);
             wire.resize(wire.len() + len, 0xAB);
             if is_last {
-              expected.push((sid, base_at + wire.len() as u64, ends_stream));
+              expected.push((sid, base_at + wire.len() as u64));
             }
           }
         }
@@ -358,15 +354,15 @@ proptest! {
     // 1. Whole stream in one piece (explicitly tests head_end != end of piece when frames follow).
     let mut whole_found = Vec::new();
     let mut w1 = Walk::new(true);
-    w1.go(base_at, &wire, |id, pos, es| whole_found.push((id, pos, es)));
+    w1.go(base_at, &wire, |id, pos| whole_found.push((id, pos)));
     prop_assert_eq!(&whole_found, &expected);
 
     // 2. Octet by octet.
     let mut byte_found = Vec::new();
     let mut w2 = Walk::new(true);
     for (i, b) in wire.iter().enumerate() {
-      w2.go(base_at + i as u64, std::slice::from_ref(b), |id, pos, es| {
-        byte_found.push((id, pos, es));
+      w2.go(base_at + i as u64, std::slice::from_ref(b), |id, pos| {
+        byte_found.push((id, pos));
       });
     }
     prop_assert_eq!(&byte_found, &expected);
@@ -380,8 +376,8 @@ proptest! {
       let step = cuts[ci % cuts.len()];
       ci += 1;
       let end = (pos + step).min(wire.len());
-      w3.go(base_at + pos as u64, &wire[pos..end], |id, end_pos, es| {
-        cut_found.push((id, end_pos, es));
+      w3.go(base_at + pos as u64, &wire[pos..end], |id, end_pos| {
+        cut_found.push((id, end_pos));
       });
       pos = end;
     }
@@ -2221,14 +2217,9 @@ fn final_head_while_held_for_continue_emits_stopped() {
 }
 
 #[test]
-fn client_stop_reading_before_final_head_delivers_head_and_discards_body() {
+fn client_stop_reading_before_final_head_is_noop() {
   let t0 = Instant::now();
-  let opts = Options::client()
-    .with_connection_window(128 * 1024)
-    .with_stream_window(64 * 1024)
-    .with_max_stream_window(64 * 1024)
-    .with_timeouts(Timeouts::client().with_body(Some(Duration::from_secs(1))));
-  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
   let mut peer = Peer::new();
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
@@ -2244,75 +2235,24 @@ fn client_stop_reading_before_final_head_delivers_head_and_discards_body() {
     .expect("req");
   flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
 
-  // Calling stop_reading before the final head must keep interim and final response heads intact
-  // while discarding coalesced and future DATA back to the connection window without starting the
-  // body clock.
+  // Calling stop_reading before the final head arrives must do nothing on a client.
   engine.stop_reading(t0, k);
 
-  let sid = StreamId::new(1).expect("s1");
-  peer.send_interim(sid, "103", &[("link", "</a.css>; rel=preload")]);
-  peer.send_response_head(sid, "200", &[]);
-  let payload = vec![b'd'; 40 * 1024];
-  let mut sent = 0usize;
-  while sent < payload.len() {
-    let n = peer
-      .send_data_chunk(sid, &payload[sent..], false)
-      .expect("send_data_chunk");
-    assert!(n > 0);
-    sent += n;
-  }
-  let peer_win_before = peer.conn.conn_send_window_available();
+  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"hi", None);
   let wire = peer.take_tx();
-
-  let mut got_interim = false;
   let mut got_response = false;
-  let mut got_data = false;
   engine
-    .receive(t0, &wire, |item| match item {
-      Inbound::Interim(r) if r.key() == k => got_interim = true,
-      Inbound::Response(r) if r.key() == k => got_response = true,
-      Inbound::Data(d) if d.key() == k => got_data = true,
-      _ => {}
+    .receive(t0, &wire, |item| {
+      if let Inbound::Response(r) = item
+        && r.key() == k
+      {
+        got_response = true;
+      }
     })
     .expect("recv");
   assert!(
-    got_interim,
-    "client stop_reading in Head state must not swallow interim headers"
-  );
-  assert!(
     got_response,
     "client stop_reading in Head state must not swallow the response head"
-  );
-  assert!(
-    !got_data,
-    "coalesced DATA behind a pre-head stop_reading must be discarded"
-  );
-  assert_eq!(
-    engine.stats().unread(),
-    0,
-    "discarded coalesced DATA must not accumulate unread bytes"
-  );
-
-  // Flushing back to the peer must restore connection flow-control credit via WINDOW_UPDATE.
-  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
-  assert!(
-    peer.conn.conn_send_window_available() > peer_win_before,
-    "discarding coalesced DATA must restore connection receive credit"
-  );
-
-  // Advancing past the body timeout must not fire BodyLate or Failed because Discard never starts
-  // the body clock.
-  let mut body_timeout_event = false;
-  engine
-    .handle_deadline(t0 + Duration::from_secs(5), |item| match item {
-      Inbound::BodyLate(key) if key == k => body_timeout_event = true,
-      Inbound::Failed(f) if f.key() == k => body_timeout_event = true,
-      _ => {}
-    })
-    .expect("handle_deadline");
-  assert!(
-    !body_timeout_event,
-    "body clock must not run after pre-head stop_reading enters Discard"
   );
   engine.release(t0, k);
 }
@@ -2874,122 +2814,6 @@ fn send_enqueue_failure_stops_conn_window_clock_for_next_sender() {
   assert!(
     !b_failed_early,
     "B must not inherit A's t0+10s connection-window deadline"
-  );
-  assert!(engine.conn_window_clock.runs());
-
-  let mut b_failed_kind = None;
-  engine
-    .handle_deadline(t1 + Duration::from_secs(10), |item| {
-      if let Inbound::Failed(f) = item
-        && f.key() == k_b
-      {
-        b_failed_kind = Some(f.fault().kind());
-      }
-    })
-    .expect("handle_deadline at t1+10s");
-  assert_eq!(
-    b_failed_kind,
-    Some(ErrorKind::Timeout(Phase::Write)),
-    "B's fresh 10s connection-window deadline must fire at t1+10s"
-  );
-
-  engine.release(t1 + Duration::from_secs(10), k_a);
-  engine.release(t1 + Duration::from_secs(10), k_b);
-}
-
-#[test]
-fn recv_failure_stops_conn_window_clock_before_same_round_continue_sender() {
-  let t0 = Instant::now();
-  let opts = Options::client().with_timeouts(
-    Timeouts::client()
-      .with_write(Some(Duration::from_secs(10)))
-      .with_continue_wait(None)
-      .with_response_head(None)
-      .with_body(None)
-      .with_idle(None),
-  );
-  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
-  let mut peer = Peer::with_limits(
-    h2_proto::Limits::for_server()
-      .with_connection_window_size(65_535)
-      .expect("conn win"),
-  );
-  peer.auto_release = false;
-  let mut exposed = 0u64;
-  handshake(&mut engine, &mut peer, t0, &mut exposed);
-
-  let k_a = engine
-    .request(
-      t0,
-      post_head("https://a.example/a"),
-      BodyLength::Unknown,
-      false,
-      RequestSettings::default(),
-    )
-    .expect("k_a");
-  engine.set_max_body(k_a, Some(4));
-  let k_b = engine
-    .request(
-      t0,
-      post_head("https://a.example/b"),
-      BodyLength::Unknown,
-      false,
-      RequestSettings::default().with_expects_continue(true),
-    )
-    .expect("k_b");
-  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
-  let sid_a = engine.streams.id(k_a).expect("sid_a");
-  let sid_b = engine.streams.id(k_b).expect("sid_b");
-
-  // Queue data on B while it is held for `100 Continue`, and deplete the connection send window on
-  // A alone so A starts `conn_window_clock` at `t0`.
-  let _ = engine
-    .send(t0, k_b, Bytes::from(vec![b'b'; 4_096]))
-    .expect("send b");
-  let _ = engine
-    .send(t0, k_a, Bytes::from(vec![b'a'; 65_535 + 4_096]))
-    .expect("send a");
-  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
-  assert_eq!(engine.core.conn_send_window_available(), 0);
-  assert_eq!(engine.streams_with_octets, 1);
-  assert!(engine.conn_window_clock.runs());
-
-  // At `t1 = t0 + 9s`, deliver a response on A exceeding `max_body` (failing A in `receive`) and a
-  // `100 Continue` on B (releasing B's hold into `round_looks`) in the same wire buffer.
-  let t1 = t0 + Duration::from_secs(9);
-  peer.send_response_head(sid_a, "200", &[("content-length", "100")]);
-  peer.send_interim(sid_b, "100", &[]);
-  let wire = peer.take_tx();
-
-  let mut a_failed = false;
-  engine
-    .receive(t1, &wire, |item| {
-      if let Inbound::Failed(f) = item
-        && f.key() == k_a
-      {
-        a_failed = true;
-      }
-    })
-    .expect("recv");
-  assert!(a_failed);
-  assert_eq!(engine.streams_with_octets, 1);
-  assert!(engine.conn_window_clock.runs());
-  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
-
-  // B must receive a fresh 10s deadline from `t1`, not A's expired `t0 + 10s` deadline.
-  let mut b_failed_early = false;
-  engine
-    .handle_deadline(t0 + Duration::from_secs(11), |item| {
-      if let Inbound::Failed(f) = item
-        && f.key() == k_b
-      {
-        b_failed_early = true;
-      }
-    })
-    .expect("handle_deadline at t0+11s");
-  assert!(
-    !b_failed_early,
-    "B must not inherit A's t0+10s deadline across a single receive round"
   );
   assert!(engine.conn_window_clock.runs());
 

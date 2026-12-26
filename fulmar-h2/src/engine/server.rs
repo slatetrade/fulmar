@@ -135,8 +135,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
-      end_headers_end: 0,
-      pending_end_headers: 0,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
@@ -150,9 +148,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       carried: false,
       is_quiet: false,
       prio_signaled: false,
-      defer_open: false,
-      #[cfg(feature = "net")]
-      deferred_refusal_releases: 0,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
@@ -314,9 +309,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
 
     match res {
       Ok(()) => {
-        if wire_end {
-          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
-        }
         let mut drop_owing = false;
         if let Some(slot) = self.streams.get_mut(stream) {
           slot.set_flag(FLAG_RESPONDED, true);
@@ -698,7 +690,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       let adapter = AutoResponseHeaders::new(status, self.date);
       return match self.ask(|core| core.send_response(id, &adapter, true)) {
         Ok(()) => {
-          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
           if let Some(slot) = self.streams.get_mut(key) {
             slot.head.clear();
             slot.send_state = SendState::Ended;
@@ -757,7 +748,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       Ok(()) => {
         let t = now.unwrap_or(self.last_now);
         if wire_end {
-          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
           self.on_send_half_ended(t, key);
         } else {
           self.look_at_stream(t, key);
