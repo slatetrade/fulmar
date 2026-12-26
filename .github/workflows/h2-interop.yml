@@ -141,7 +141,7 @@ jobs:
             $probe client http://localhost:10001 "$case"
             $probe client https://localhost:10002 "$case" cert.pem
             ./bin/client --server_host 127.0.0.1 --server_port 10003 --test_case "$case"
-            ./bin/client --server_host 127.0.0.1 --server_port 10004 --use_tls --ca_file cert.pem --test_case "$case"
+            ./bin/client --server_host 127.0.0.1 --server_port 10004 --use_tls --use_test_ca --ca_file cert.pem --test_case "$case"
             echo "$case: 4 of 4"
           done
           $probe client http://localhost:10001 keepalive_and_its_policy
