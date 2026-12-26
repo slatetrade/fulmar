@@ -4,7 +4,7 @@
 //! (RFC 9114 §7.1/§7.2), and yielding placement-tagged decoded headers + data
 //! chunks. Read-side only; the connection builds the outbound frames.
 
-use core::marker::PhantomData;
+use std::vec::Vec;
 
 use derive_more::IsVariant;
 
@@ -19,99 +19,16 @@ use crate::{
 // two 8-byte varints.
 const MAX_HEADER_LEN: usize = 16;
 
-/// The default HEADERS field-section accumulator size (QPACK-encoded, on the
-/// wire) used by the alloc/std owned constructor and by the recommended borrowed
-/// buffer size. A field section larger than the configured accumulator is
-/// rejected with a graceful [`H3Error::FrameError`] (never a panic). This is
-/// purely an internal *encoded*-payload memory bound; we do NOT advertise it as
-/// `SETTINGS_MAX_FIELD_SECTION_SIZE` (that setting limits the *decoded*
-/// field-section size, which our lazy decoder never accumulates — see
-/// [`Settings::for_client`](crate::settings::Settings::for_client)). The CONNECT
-/// request/response field sections are a handful of pseudo-header lines, far
-/// below this.
-pub const HDR_CAP: usize = 4096;
+/// How many octets of an encoded HEADERS field section a stream takes. A larger
+/// section is refused with a graceful error (never a panic). This is purely an
+/// internal *encoded*-payload memory bound; `SETTINGS_MAX_FIELD_SECTION_SIZE` limits
+/// the *decoded* field-section size (see
+/// [`Settings::for_client`](crate::settings::Settings::for_client)).
+pub(crate) const HDR_CAP: usize = 4096;
 
-/// Default request HEADERS accumulator storage.
-///
-/// With `std` or `alloc`, the default read FSM stores this in a heap-backed
-/// `Vec<u8>` so `RequestStream<'static>` and the default owned `Connection`
-/// stay small.
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub type DefaultReqBuf<'a> = std::vec::Vec<u8>;
-
-/// Default request HEADERS accumulator storage.
-///
-/// With no allocator available, the default is borrowed caller-owned storage so
-/// `RequestStream<'a>` and borrowed connections stay small. Construct it with
-/// [`RequestStream::with_buffer`].
-#[cfg(not(any(feature = "std", feature = "alloc")))]
-pub type DefaultReqBuf<'a> = &'a mut [u8];
-
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub(crate) fn default_req_buf() -> std::vec::Vec<u8> {
+/// A fresh HEADERS accumulator of [`HDR_CAP`] octets for one request stream.
+pub(crate) fn new_req_buf() -> Vec<u8> {
   std::vec![0u8; HDR_CAP]
-}
-
-/// Mints a fresh, correctly-sized HEADERS accumulator for a NEWLY-registered request
-/// stream (the connection holds one [`Stream`] FSM per concurrent stream, each needing
-/// its own accumulator). Replaces a bare `Default` bound on the multi-stream registration
-/// paths, because `Vec::<u8>::default()` is EMPTY (zero capacity) — an empty accumulator
-/// rejects the first HEADERS section with [`H3Error::FrameError`], so a second concurrent
-/// request stream could never decode its HEADERS.
-///
-/// - Heap accumulators ([`Vec<u8>`], the default owned buffer) allocate [`HDR_CAP`]
-///   bytes, so every concurrent stream gets a usable buffer.
-/// - A borrowed `&mut [u8]` accumulator cannot allocate, so `fresh` yields an empty
-///   borrow: a borrowed-buffer connection (any tier) therefore supports only the single
-///   tunnel stream seeded at construction (`req_seed`); bare multi-stream buffering is a
-///   later task.
-///
-/// Crate-internal (a `pub(crate)` bound on the otherwise-public registration methods, via
-/// `#[allow(private_bounds)]`), so it adds no public API surface.
-pub(crate) trait ReqBufAlloc {
-  /// Whether [`fresh`](Self::fresh) yields a real [`HDR_CAP`]-sized buffer
-  /// capable of decoding inbound HEADERS on concurrently opened streams (such
-  /// as server push streams). `false` for borrowed slices that cannot allocate.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  const CAN_ALLOC: bool;
-
-  /// A fresh accumulator for one new request stream (heap: sized [`HDR_CAP`]; borrowed:
-  /// an empty slice).
-  fn fresh() -> Self;
-  /// An empty zero-capacity buffer for outbound-only streams (such as a
-  /// server's unidirectional push stream) that never receive HTTP/3 frames.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn empty() -> Self;
-}
-
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-impl ReqBufAlloc for std::vec::Vec<u8> {
-  const CAN_ALLOC: bool = true;
-
-  fn fresh() -> Self {
-    default_req_buf()
-  }
-
-  fn empty() -> Self {
-    std::vec::Vec::new()
-  }
-}
-
-impl ReqBufAlloc for &mut [u8] {
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  const CAN_ALLOC: bool = false;
-
-  fn fresh() -> Self {
-    // Borrowed storage cannot allocate; an empty slice is the only honest value. Only
-    // ever reached for an ADDITIONAL stream — the single tunnel stream takes the
-    // construction-time `req_seed` — which a borrowed-buffer connection does not open.
-    &mut []
-  }
-
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn empty() -> Self {
-    &mut []
-  }
 }
 
 /// Which placement a decoded HEADERS section occupies in the RFC 9114 §4.1
@@ -126,7 +43,7 @@ impl ReqBufAlloc for &mut [u8] {
 /// connection from its role, not here.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, IsVariant)]
 #[non_exhaustive]
-pub enum HeadersKind {
+pub(crate) enum HeadersKind {
   /// A leading HEADERS section (request, final response, or an interim 1xx —
   /// disambiguated by `:status` at a higher layer). Repeats are allowed (interim
   /// responses) until the connection signals the leading message complete (the FSM's
@@ -217,7 +134,7 @@ enum Cur {
 ///
 /// [`handle`]: Stream::handle
 /// [`fin`]: Stream::fin
-pub struct Stream<'a, B = DefaultReqBuf<'a>> {
+pub(crate) struct Stream {
   phase: Phase,
   cur: Cur,
   /// Whether at least one HEADERS section has completed. Gates the leading-phase
@@ -229,7 +146,7 @@ pub struct Stream<'a, B = DefaultReqBuf<'a>> {
   /// completed) instead.
   headers_seen: bool,
   /// First terminal framing / protocol error latched on this stream.
-  /// Once set, every subsequent `Items::next` / `Stream::fin` call returns this
+  /// Once set, every subsequent `Items::advance` / `Stream::fin` call returns this
   /// error rather than reinterpreting remaining payload bytes as fresh frames.
   failed: Option<H3Error>,
   /// Partial frame-header bytes (type varint + length varint, `<= 16`).
@@ -238,49 +155,19 @@ pub struct Stream<'a, B = DefaultReqBuf<'a>> {
   /// The in-progress HEADERS field section, accumulated across [`handle`] calls
   /// into FSM-owned storage so the caller's `scratch` need not be preserved
   /// between calls. The valid prefix is `hdr_acc[..acc]` where `acc` lives in the
-  /// active [`Cur::Headers`]; bounded by the configured accumulator length. The
-  /// alloc/std owned constructor uses [`HDR_CAP`]; borrowed storage uses the
-  /// caller-provided slice length. Oversize is a graceful [`H3Error::FrameError`].
+  /// active [`Cur::Headers`]; bounded by its length, [`HDR_CAP`]. Oversize is a
+  /// graceful [`H3Error::FrameError`].
   ///
   /// [`handle`]: Stream::handle
-  hdr_acc: B,
-  _storage: PhantomData<&'a mut ()>,
+  hdr_acc: Vec<u8>,
 }
 
-/// Back-compat alias: the CONNECT tunnel's single request stream is a [`Stream`].
-pub type RequestStream<'a, B = DefaultReqBuf<'a>> = Stream<'a, B>;
-
-/// One parsed item, borrowed from the current [`Stream::handle`] call.
-///
-/// Valid only until the next [`Items::next`] call (lending iterator): a `Data`
-/// chunk borrows the fed input and a `Headers` set borrows the FSM-owned field
-/// accumulator plus the caller's Huffman scratch.
-///
-// `Unwrap`/`TryUnwrap` are not derived: `derive_more` cannot generate them for a
-// struct (anonymous-record) variant, and nothing in the crate unwraps a
-// `StreamItem` — callers match it directly. `IsVariant` supports struct variants.
-#[derive(IsVariant)]
-#[non_exhaustive]
-pub enum StreamItem<'a> {
-  /// A decoded HEADERS field section, tagged by placement (drain it before the
-  /// next `next()`).
-  Headers {
-    /// The placement (initial vs trailers).
-    kind: HeadersKind,
-    /// The decoded field lines (borrows the field accumulator + scratch).
-    headers: HeaderSet<'a>,
-  },
-  /// A chunk of DATA-frame payload (borrows the input).
-  Data(&'a [u8]),
-}
-
-/// A lending iterator over the items produced by one [`Stream::handle`]
-/// call. Drive it with [`Items::next`] until it returns `Ok(None)`.
-pub struct Items<'a, 'buf, B = DefaultReqBuf<'buf>> {
-  fsm: &'a mut Stream<'buf, B>,
+/// The items produced by one [`Stream::handle`] call. Drive it with
+/// [`Items::advance`] until it returns `Ok(None)`.
+pub(crate) struct Items<'a> {
+  fsm: &'a mut Stream,
   input: &'a [u8],
   pos: usize,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   tail_next: &'a [u8],
   scratch: &'a mut [u8],
   hdr_cache: qpack::SectionCache,
@@ -477,7 +364,6 @@ pub(crate) enum Advanced {
   Headers { acc_end: usize, kind: HeadersKind },
   /// A completed dynamically decoded HEADERS field section whose UTF-8 pairs
   /// have already been written into the caller's dynamic decoded buffer.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   DynamicHeaders { kind: HeadersKind },
   /// A completed `PUSH_PROMISE` frame (`0x05`) now lives in
   /// `hdr_acc[section_start..acc_end]` (with its QPACK encoding already validated).
@@ -488,7 +374,6 @@ pub(crate) enum Advanced {
   },
   /// A completed dynamically decoded `PUSH_PROMISE` frame (`0x05`) whose UTF-8
   /// pairs have already been written into the caller's dynamic decoded buffer.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   DynamicPushPromise { push_id: u64 },
   /// A DATA-frame header declaring `length` payload octets was just parsed
   /// (reported before any payload chunk of that frame is handed out so the
@@ -523,31 +408,15 @@ pub(crate) enum AdvanceError {
   InvalidFieldName,
   /// A dynamic QPACK field section requires `insert_count >= ric` before it can
   /// be decoded (RFC 9204 §2.1.2). The accumulated frame stays in `hdr_acc`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   Blocked(u64),
 }
 
-impl AdvanceError {
-  /// Projects onto [`H3Error`] for standalone [`Items::next`] callers.
-  const fn into_h3(self) -> H3Error {
-    match self {
-      Self::Protocol(e) => e,
-      Self::PushPromise => H3Error::IdError,
-      Self::HeaderBufferFull => H3Error::FrameError,
-      Self::LocalQpackLimit | Self::InvalidFieldName => H3Error::QpackDecompressionFailed,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      Self::Blocked(_) => H3Error::QpackDecompressionFailed,
-    }
-  }
-}
-
-/// Dynamic QPACK decoding context passed by `Connection` on heap tiers when
+/// Dynamic QPACK decoding context passed by `Connection` when
 /// `Connection::configure_qpack` enabled dynamic-table support.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) struct DynamicDecodeCtx<'q> {
   pub(crate) stream_id: crate::event::StreamId,
   pub(crate) decoder: &'q mut qpack::QpackDecoder,
-  pub(crate) decoded: &'q mut std::vec::Vec<qpack::OwnedHeaderField>,
+  pub(crate) decoded: &'q mut Vec<qpack::OwnedHeaderField>,
   pub(crate) replay_prefix: &'q mut Option<qpack::DynamicPrefix>,
   pub(crate) second_initial_illegal: bool,
 }
@@ -557,30 +426,16 @@ pub(crate) struct DynamicDecodeCtx<'q> {
 /// RFC 9204 §4.5.1), so it can take the zero-allocation static-table
 /// decode/cache fast path. Sections with non-zero `DeltaBase` or `RIC > 0`
 /// route through the full dynamic decoder.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[inline]
 fn is_static_qpack_prefix(section: &[u8]) -> bool {
   matches!(section.get(..2), Some([0, 0]))
 }
 
-#[cfg(any(feature = "std", feature = "alloc"))]
-impl Stream<'static> {
-  /// A fresh read FSM expecting a HEADERS frame first.
-  ///
-  /// No `Default` is implemented: in the bare no-alloc tier the default storage
-  /// is borrowed slices, so there is no honest feature-independent default read
-  /// FSM value.
+impl Stream {
+  /// A fresh read FSM expecting a HEADERS frame first, which accumulates field
+  /// sections of up to `hdr_acc.len()` octets.
   #[inline]
-  #[allow(clippy::new_without_default)]
-  pub fn new() -> Self {
-    Self::with_buffer(default_req_buf())
-  }
-}
-
-impl<'buf, B> Stream<'buf, B> {
-  /// A fresh read FSM backed by caller-provided persistent HEADERS storage.
-  #[inline]
-  pub fn with_buffer(hdr_acc: B) -> Self {
+  pub(crate) fn with_buffer(hdr_acc: Vec<u8>) -> Self {
     Self {
       phase: Phase::Headers,
       cur: Cur::None,
@@ -589,15 +444,13 @@ impl<'buf, B> Stream<'buf, B> {
       hdr_buf: [0u8; MAX_HEADER_LEN],
       hdr_len: 0,
       hdr_acc,
-      _storage: PhantomData,
     }
   }
 
-  /// Recovers the persistent HEADERS accumulator storage when the stream entry is
-  /// removed, allowing borrowed-buffer connections to recycle their seeded buffer
-  /// across sequential request streams.
+  /// Recovers the HEADERS accumulator when the stream entry is removed, so that
+  /// sequential request streams share one.
   #[inline]
-  pub(crate) fn into_buffer(self) -> B {
+  pub(crate) fn into_buffer(self) -> Vec<u8> {
     self.hdr_acc
   }
 
@@ -612,12 +465,11 @@ impl<'buf, B> Stream<'buf, B> {
   /// [`Items`] and be large enough for the longest single field line's decoded
   /// name+value.
   #[inline]
-  pub fn handle<'a>(&'a mut self, bytes: &'a [u8], scratch: &'a mut [u8]) -> Items<'a, 'buf, B> {
+  pub(crate) fn handle<'a>(&'a mut self, bytes: &'a [u8], scratch: &'a mut [u8]) -> Items<'a> {
     Items {
       fsm: self,
       input: bytes,
       pos: 0,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       tail_next: &[],
       scratch,
       hdr_cache: qpack::SectionCache::empty(),
@@ -628,14 +480,13 @@ impl<'buf, B> Stream<'buf, B> {
   /// concatenating or copying `second`, used by QPACK blocked-stream replay so a
   /// parked single-read tail and a fresh read stream sequentially with zero copy
   /// of `second`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   #[inline]
   pub(crate) fn handle_chained<'a>(
     &'a mut self,
     first: &'a [u8],
     second: &'a [u8],
     scratch: &'a mut [u8],
-  ) -> Items<'a, 'buf, B> {
+  ) -> Items<'a> {
     if first.is_empty() {
       self.handle(second, scratch)
     } else {
@@ -668,7 +519,7 @@ impl<'buf, B> Stream<'buf, B> {
   /// - `Err(`[`H3Error::FrameError`]`)` — a FIN mid-frame (a header or payload was
   ///   cut off), which is malformed framing.
   #[inline]
-  pub fn fin(&self) -> Result<(), H3Error> {
+  pub(crate) fn fin(&self) -> Result<(), H3Error> {
     if let Some(err) = self.failed {
       return Err(err);
     }
@@ -703,11 +554,8 @@ impl<'buf, B> Stream<'buf, B> {
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn buf_len(&self) -> usize
-  where
-    B: AsRef<[u8]>,
-  {
-    self.hdr_acc.as_ref().len()
+  pub(crate) fn buf_len(&self) -> usize {
+    self.hdr_acc.len()
   }
 
   /// Whether the LEADING message has completed on the recv half — the FSM has left the
@@ -755,7 +603,7 @@ impl<'buf, B> Stream<'buf, B> {
   }
 }
 
-impl<'a, B> Items<'a, '_, B> {
+impl<'a> Items<'a> {
   /// The fed input slice (input lifetime), so a caller that drove the FSM with
   /// [`advance`](Self::advance) can re-derive a DATA chunk's bytes from the reported
   /// offsets independently of any `&mut self` borrow.
@@ -765,14 +613,12 @@ impl<'a, B> Items<'a, '_, B> {
 
   /// Unconsumed tail bytes remaining across the active segment and any chained
   /// second segment after the current cursor.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn remaining_inputs(&self) -> (&'a [u8], &'a [u8]) {
     (self.input.get(self.pos..).unwrap_or(&[]), self.tail_next)
   }
 
   /// Marks all remaining bytes in `input` (and any chained segment) consumed
   /// (used after parking the tail of a QPACK-blocked stream).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn consume_all_input(&mut self) {
     self.pos = self.input.len();
     self.tail_next = &[];
@@ -794,55 +640,7 @@ impl<'a, B> Items<'a, '_, B> {
   pub(crate) fn leading_complete(&self) -> bool {
     self.fsm.leading_complete()
   }
-}
 
-impl<B> Items<'_, '_, B>
-where
-  B: AsRef<[u8]> + AsMut<[u8]>,
-{
-  /// The next item these bytes complete, or `Ok(None)` when they are exhausted.
-  ///
-  /// The returned [`StreamItem`] borrows the fed input (`Data`) or the FSM-owned
-  /// field accumulator plus the caller's Huffman scratch (`Headers`) and is
-  /// invalidated by the next call.
-  // This is a lending iterator: each item borrows `self` (a `Data` chunk borrows
-  // the input, a `Headers` set borrows the field accumulator + scratch), so
-  // `std::iter::Iterator` cannot be implemented. It is a thin shell over the
-  // borrow-free `advance`, re-deriving the borrow for whichever kind `advance`
-  // reports; the FSM logic lives once in `advance`.
-  #[allow(clippy::should_implement_trait)]
-  pub fn next(&mut self) -> Result<Option<StreamItem<'_>>, H3Error> {
-    let advanced = loop {
-      match self.advance().map_err(AdvanceError::into_h3)? {
-        None => return Ok(None),
-        Some(Advanced::DataHeader(0)) => return Ok(Some(StreamItem::Data(&[]))),
-        Some(Advanced::DataHeader(_)) => continue,
-        Some(other) => break other,
-      }
-    };
-    match advanced {
-      Advanced::Headers { acc_end, kind } => Ok(Some(StreamItem::Headers {
-        kind,
-        headers: self.decode_buffered_headers(acc_end)?,
-      })),
-      Advanced::PushPromise { .. } => Err(H3Error::IdError),
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      Advanced::DynamicHeaders { .. } | Advanced::DynamicPushPromise { .. } => {
-        Err(H3Error::QpackDecompressionFailed)
-      }
-      Advanced::DataHeader(_) => Ok(Some(StreamItem::Data(&[]))),
-      Advanced::Data { start, end } => {
-        let chunk = self.input.get(start..end).ok_or(H3Error::FrameError)?;
-        Ok(Some(StreamItem::Data(chunk)))
-      }
-    }
-  }
-}
-
-impl<B> Items<'_, '_, B>
-where
-  B: AsRef<[u8]>,
-{
   /// Yields a [`HeaderSet`] over the completed HEADERS field section sitting in the
   /// FSM-owned `hdr_acc[..acc_end]` (the section [`advance`](Self::advance) reported as
   /// [`Advanced::Headers`]).
@@ -874,11 +672,7 @@ where
       ..
     } = self;
     let scratch: &mut [u8] = scratch;
-    let fs = fsm
-      .hdr_acc
-      .as_ref()
-      .get(start..end)
-      .ok_or(H3Error::FrameError)?;
+    let fs = fsm.hdr_acc.get(start..end).ok_or(H3Error::FrameError)?;
     if hdr_cache.has_lines_for(fs.len()) {
       let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
@@ -888,23 +682,18 @@ where
     }
   }
 
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[cfg(test)]
   pub(crate) fn headers_cached_for(&self, acc_end: usize) -> bool {
     self.hdr_cache.has_lines_for(acc_end)
   }
 
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[cfg(test)]
   pub(crate) fn cache_is_empty(&self) -> bool {
     self.hdr_cache.is_empty()
   }
-}
 
-impl<B> Items<'_, '_, B>
-where
-  B: AsMut<[u8]>,
-{
   /// Advances the FSM by one item, returning a borrow-free [`Advanced`] (offsets /
-  /// the completed-section length) rather than a borrowing [`StreamItem`]. The FSM
+  /// the completed-section length) rather than a borrowing item. The FSM
   /// state is left positioned PAST the returned item; `Ok(None)` means the fed bytes
   /// are exhausted. Skipped frames (a Huffman/GREASE payload, RFC 9114 §9) are
   /// consumed internally so the caller only ever sees a real HEADERS / DATA item.
@@ -918,78 +707,31 @@ where
   /// QPACK pass), so a malformed section surfaces as `Err` from `advance` regardless of
   /// how the caller re-decodes.
   ///
-  /// This is for a stream that is no established CONNECT tunnel and accepts no
-  /// `PUSH_PROMISE`; [`advance_with`](Self::advance_with) takes both as arguments.
-  pub(crate) fn advance(&mut self) -> Result<Option<Advanced>, AdvanceError> {
-    self.advance_with(false, false)
-  }
-
-  /// Advances the FSM to the next item, enforcing RFC 9114 §4.4 established
-  /// CONNECT tunnel restrictions when `connect_tunnel_open` is `true` and
-  /// accepting RFC 9114 §7.2.5 `PUSH_PROMISE` frames when `allow_push_promise`
-  /// is `true` (client `General` request stream with server push enabled).
-  pub(crate) fn advance_with(
-    &mut self,
-    connect_tunnel_open: bool,
-    allow_push_promise: bool,
-  ) -> Result<Option<Advanced>, AdvanceError> {
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    {
-      self.advance_with_qpack(connect_tunnel_open, allow_push_promise, None)
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    {
-      self.advance_inner(connect_tunnel_open, allow_push_promise)
-    }
-  }
-
-  /// Advances the FSM with optional RFC 9204 dynamic-table QPACK decoding on
-  /// heap tiers.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub(crate) fn advance_with_qpack(
+  /// Enforces the RFC 9114 §4.4 restrictions of an established CONNECT tunnel when
+  /// `connect_tunnel_open` is `true`, accepts RFC 9114 §7.2.5 `PUSH_PROMISE` frames
+  /// when `allow_push_promise` is `true` (a client's `General` request stream with
+  /// server push enabled), and decodes with the RFC 9204 dynamic table that `dyn_ctx`
+  /// brings.
+  pub(crate) fn advance(
     &mut self,
     connect_tunnel_open: bool,
     allow_push_promise: bool,
     mut dyn_ctx: Option<DynamicDecodeCtx<'_>>,
   ) -> Result<Option<Advanced>, AdvanceError> {
-    self.advance_inner(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut())
-  }
-
-  fn advance_inner(
-    &mut self,
-    connect_tunnel_open: bool,
-    allow_push_promise: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] dyn_ctx: Option<
-      &mut DynamicDecodeCtx<'_>,
-    >,
-  ) -> Result<Option<Advanced>, AdvanceError> {
     if let Some(err) = self.fsm.failed {
       return Err(AdvanceError::Protocol(err));
     }
-    let res = self.advance_step(
-      connect_tunnel_open,
-      allow_push_promise,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      dyn_ctx,
-    );
-    if let Err(ref err) = res {
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      let is_blocked = matches!(err, AdvanceError::Blocked(_));
-      #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-      let is_blocked = false;
-      if !is_blocked {
-        self.fsm.failed = Some(match *err {
-          AdvanceError::Protocol(e) => e,
-          AdvanceError::PushPromise => H3Error::IdError,
-          AdvanceError::HeaderBufferFull => H3Error::FrameError,
-          AdvanceError::LocalQpackLimit | AdvanceError::InvalidFieldName => {
-            H3Error::QpackDecompressionFailed
-          }
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-          AdvanceError::Blocked(_) => H3Error::QpackDecompressionFailed,
-        });
+    let res = self.advance_step(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut());
+    let latched = match res {
+      Ok(_) | Err(AdvanceError::Blocked(_)) => return res,
+      Err(AdvanceError::Protocol(e)) => e,
+      Err(AdvanceError::PushPromise) => H3Error::IdError,
+      Err(AdvanceError::HeaderBufferFull) => H3Error::FrameError,
+      Err(AdvanceError::LocalQpackLimit | AdvanceError::InvalidFieldName) => {
+        H3Error::QpackDecompressionFailed
       }
-    }
+    };
+    self.fsm.failed = Some(latched);
     res
   }
 
@@ -997,9 +739,7 @@ where
     &mut self,
     connect_tunnel_open: bool,
     allow_push_promise: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] mut dyn_ctx: Option<
-      &mut DynamicDecodeCtx<'_>,
-    >,
+    mut dyn_ctx: Option<&mut DynamicDecodeCtx<'_>>,
   ) -> Result<Option<Advanced>, AdvanceError> {
     // Destructure into disjoint field borrows so the borrow checker can see that
     // the input and scratch are separate from the FSM's own state, mirroring the
@@ -1008,7 +748,6 @@ where
       fsm,
       input,
       pos,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       tail_next,
       scratch,
       hdr_cache,
@@ -1021,11 +760,9 @@ where
       hdr_buf,
       hdr_len,
       hdr_acc,
-      _storage,
     } = &mut **fsm;
-    let hdr_acc = hdr_acc.as_mut();
+    let hdr_acc = hdr_acc.as_mut_slice();
     loop {
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if *pos >= input.len() && !tail_next.is_empty() {
         *input = core::mem::take(tail_next);
         *pos = 0;
@@ -1036,7 +773,6 @@ where
           // straddling two reads reassembles and we never over-consume the
           // payload that follows it.
           loop {
-            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
             if *pos >= input.len() && !tail_next.is_empty() {
               *input = core::mem::take(tail_next);
               *pos = 0;
@@ -1230,7 +966,6 @@ where
             let fs = hdr_acc
               .get(..acc_end)
               .ok_or(AdvanceError::HeaderBufferFull)?;
-            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
             if let Some(ctx) = dyn_ctx.as_deref_mut()
               && (trailers || !ctx.second_initial_illegal)
               && !is_static_qpack_prefix(fs)
@@ -1327,7 +1062,6 @@ where
             acc: acc_end,
             trailers,
           };
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if !tail_next.is_empty() {
             continue;
           }
@@ -1359,7 +1093,6 @@ where
               .ok_or(AdvanceError::HeaderBufferFull)?;
             let (push_id, section) =
               frame::split_push_promise(full).map_err(AdvanceError::Protocol)?;
-            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
             if let Some(ctx) = dyn_ctx.as_deref_mut()
               && !is_static_qpack_prefix(section)
             {
@@ -1414,7 +1147,6 @@ where
             remaining,
             acc: acc_end,
           };
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if !tail_next.is_empty() {
             continue;
           }
@@ -1474,7 +1206,6 @@ where
             *cur = Cur::None; // loop to the next frame
           } else {
             *cur = Cur::Skip { remaining };
-            #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
             if !tail_next.is_empty() {
               continue;
             }
@@ -1486,5 +1217,5 @@ where
   }
 }
 
-#[cfg(all(test, any(feature = "std", feature = "alloc")))]
+#[cfg(test)]
 mod tests;

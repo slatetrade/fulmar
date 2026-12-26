@@ -101,7 +101,7 @@ pub enum StreamKind {
   /// has empty [`bytes`](Transmit::bytes) and a `false` [`fin`](Transmit::fin); the
   /// driver issues `reset_stream(id, code)` on the QUIC stream instead of `write`.
   /// Emitted for a stream-scoped HTTP/3 error (a malformed message on a general
-  /// request stream, or the capacity backstop with
+  /// request stream, or a request rejected after our GOAWAY with
   /// [`H3Error`](crate::error::H3Error)`::RequestRejected`), which resets just that
   /// stream while the connection and every other stream stay live — unlike a
   /// connection-fatal error, which surfaces an [`Event::ConnError`] and closes the
@@ -127,8 +127,7 @@ pub enum StreamKind {
   /// `ResetStream` whenever both directions of a request stream are aborted while the
   /// peer's sending half is still open (RFC 9114 §4.1.1) — including requests rejected
   /// after our GOAWAY with [`H3Error`](crate::error::H3Error)`::RequestRejected`,
-  /// capacity cancellations, deferred stream-error resets, and explicit
-  /// `Connection::reset_stream` calls. Bytes the peer sent before it saw the stop may
+  /// deferred stream-error resets, and explicit `Connection::reset_stream` calls. Bytes the peer sent before it saw the stop may
   /// still arrive on `id`; `Connection::handle_stream` absorbs them.
   // Struct-like, so skipped by `Unwrap` / `TryUnwrap` for the reason `ResetStream` is.
   #[unwrap(ignore)]

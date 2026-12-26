@@ -9,11 +9,6 @@ use crate::{
   stream::HDR_CAP,
 };
 
-type StaticConnection<Ro, Mo = Tunnel> =
-  Connection<'static, 'static, 'static, 'static, 'static, Ro, Mo>;
-type StaticBorrowedConnection<Ro, Mo = Tunnel> =
-  BorrowedConnection<'static, 'static, 'static, 'static, 'static, Ro, Mo>;
-
 /// The CONNECT request a WebSocket client sends (RFC 9220 Extended CONNECT).
 const CONNECT_REQUEST: [(&str, &str); 5] = [
   (":method", "CONNECT"),
@@ -27,56 +22,16 @@ const CONNECT_REQUEST: [(&str, &str); 5] = [
 const RESPONSE: [(&str, &str); 1] = [(":status", "200")];
 
 #[test]
-fn connection_value_is_small_with_handle_backed_storage() {
-  let borrowed = core::mem::size_of::<StaticBorrowedConnection<Client>>();
-  let default = core::mem::size_of::<StaticConnection<Client>>();
-  // The connection stores buffer *handles* and state inline — never the byte
-  // buffers. On the heap tiers the transmit ring additionally holds one optional
-  // refcounted DATA body (`DataBuf`) per slot so queued DATA is vectored
-  // zero-copy; those are still small handles (a refcounted pointer each), but
-  // `TX_N` of them widen the inline ring past the original 1 KiB bound, hence the
-  // ceiling here.
-  assert!(
-    borrowed < 1320,
-    "borrowed connection should only store buffer handles and state, got {borrowed}"
-  );
-  assert!(
-    default < 1320,
-    "default std/alloc connection should only store buffer handles and state, got {default}"
-  );
-}
-
-#[test]
-fn borrowed_transmit_storage_controls_queue_capacity() {
-  let mut request_headers = [0u8; HDR_CAP];
-  let mut control_payload = [0u8; CTRL_CAP];
-  let mut tx_bytes = [0u8; super::queue::TX_CAP * 3];
-  let mut event_slots = [None; EVENT_QUEUE_CAP];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
-  let mut c = BorrowedConnection::<Client>::with_buffers(
-    &mut request_headers[..],
-    &mut control_payload[..],
-    &mut tx_bytes[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
-
-  assert!(c.tx.has_capacity_mut(3));
-  assert!(!c.tx.has_capacity_mut(4));
-  c.start().expect("three setup transmits fit");
-  assert!(!c.tx.has_capacity_mut(1));
-
-  let mut drained = 0usize;
-  while c.poll_transmit().is_some() {
-    drained = drained.saturating_add(1);
-  }
-  assert_eq!(drained, 3);
-  assert!(c.tx.has_capacity_mut(3));
+fn a_connection_keeps_its_buffers_elsewhere() {
+  // The value holds state and handles, never the octets themselves. The widest part is
+  // the transmit ring, with one optional refcounted DATA body for each of its slots.
+  let size = core::mem::size_of::<Connection<Client>>();
+  assert!(size < 1320, "a connection takes {size} octets inline");
 }
 
 /// Fills the next free transmit slot with `n` zero bytes via `enqueue`, asserting
 /// it succeeds.
-fn push_tx<B: AsMut<[u8]>>(ring: &mut super::queue::TxRing<'_, B>, n: usize) {
+fn push_tx(ring: &mut super::queue::TxRing, n: usize) {
   ring
     .enqueue(StreamKind::OpenRequest, false, |buf| {
       let take = n.min(buf.len());
@@ -90,75 +45,45 @@ fn push_tx<B: AsMut<[u8]>>(ring: &mut super::queue::TxRing<'_, B>, n: usize) {
 }
 
 #[test]
-fn tx_ring_trailing_partial_chunk_is_ignored() {
-  // TX_CAP*3 + 100: three whole slots plus a partial that must NOT count.
-  let mut bytes = std::vec![0u8; super::queue::TX_CAP * 3 + 100];
-  let mut ring = super::queue::TxRing::with_buffer(&mut bytes[..]);
-  assert!(ring.has_capacity_mut(3));
-  assert!(!ring.has_capacity_mut(4));
-  for _ in 0..3 {
-    push_tx(&mut ring, 1);
+fn the_ring_holds_tx_n_transmits() {
+  let mut ring = super::queue::TxRing::new();
+  // Twice, and the second time from the middle of the ring: `head` wraps.
+  for _ in 0..2 {
+    assert!(ring.has_capacity(super::queue::TX_N));
+    assert!(!ring.has_capacity(super::queue::TX_N + 1));
+    for _ in 0..super::queue::TX_N {
+      push_tx(&mut ring, 1);
+    }
+    assert!(!ring.has_capacity(1));
+    let mut drained = 0usize;
+    while ring.poll().is_some() {
+      drained += 1;
+    }
+    assert_eq!(drained, super::queue::TX_N);
+    for _ in 0..3 {
+      push_tx(&mut ring, 1);
+    }
+    while ring.poll().is_some() {}
   }
-  // The partial chunk yields no fourth slot.
-  assert!(!ring.has_capacity_mut(1));
 }
 
 #[test]
-fn tx_ring_oversized_buffer_caps_at_tx_n() {
-  // A buffer far larger than the default still yields only TX_N slots, so the
-  // fixed `slots` array is never indexed out of range.
-  let mut bytes = std::vec![0u8; super::queue::TX_BYTES_CAP + super::queue::TX_CAP * 4];
-  let mut ring = super::queue::TxRing::with_buffer(&mut bytes[..]);
-  assert!(ring.has_capacity_mut(super::queue::TX_N));
-  assert!(!ring.has_capacity_mut(super::queue::TX_N + 1));
-  // Fill every slot and drain it: exercises enqueue/poll wrap at the TX_N cap.
-  for _ in 0..super::queue::TX_N {
-    push_tx(&mut ring, 1);
+fn the_event_queue_holds_its_places() {
+  for places in [1, EVENT_CAP - 2, EVENT_CAP, EVENT_CAP + 4] {
+    let mut q = super::queue::BoundedQueue::new(places);
+    for _ in 0..places {
+      q.push(Event::Established).expect("a place is free");
+    }
+    assert!(q.push(Event::Established).is_err(), "{places} places");
+    assert!(matches!(q.pop(), Some(Event::Established)));
+    // After a clear the queue is reusable to the same bound.
+    q.clear();
+    assert!(q.pop().is_none());
+    for _ in 0..places {
+      q.push(Event::Established).expect("reusable after clear");
+    }
+    assert!(q.push(Event::Established).is_err(), "{places} places");
   }
-  assert!(!ring.has_capacity_mut(1));
-  let mut drained = 0usize;
-  while ring.poll().is_some() {
-    drained = drained.saturating_add(1);
-  }
-  assert_eq!(drained, super::queue::TX_N);
-}
-
-#[test]
-fn bounded_queue_shorter_slice_uses_shorter_capacity() {
-  // A slice SHORTER than EVENT_CAP caps the queue at the slice length.
-  let short = EVENT_QUEUE_CAP - 2;
-  let mut slots = std::vec![None; short];
-  let mut q = super::queue::BoundedQueue::<Event, _>::with_buffer(&mut slots[..]);
-  for _ in 0..short {
-    q.push(Event::Established)
-      .expect("fits under the shorter cap");
-  }
-  // Full at the shorter cap, not at EVENT_CAP.
-  assert!(q.push(Event::Established).is_err());
-  assert!(matches!(q.pop(), Some(Event::Established)));
-  // After a clear the shorter-capacity queue is reusable to the same bound.
-  q.clear();
-  assert!(q.pop().is_none());
-  for _ in 0..short {
-    q.push(Event::Established).expect("reusable after clear");
-  }
-  assert!(q.push(Event::Established).is_err());
-}
-
-#[test]
-fn bounded_queue_longer_slice_uses_full_capacity() {
-  // The backing slice's length is the capacity: a slice LONGER than the default
-  // EVENT_CAP is NOT capped — it uses its full length (consistent with `TxRing`,
-  // which bounds capacity by its byte buffer's length and never caps it).
-  let long = EVENT_QUEUE_CAP + 4;
-  let mut slots = std::vec![None; long];
-  let mut q = super::queue::BoundedQueue::<Event, _>::with_buffer(&mut slots[..]);
-  for _ in 0..long {
-    q.push(Event::Established)
-      .expect("fits up to the full slice length");
-  }
-  // Full at the full slice length, NOT at EVENT_CAP.
-  assert!(q.push(Event::Established).is_err());
 }
 
 /// A captured transmit: owned bytes plus the routing metadata.
@@ -176,8 +101,8 @@ struct Captured {
 /// bidirectional (`4k`), the client's unidirectional streams are `2 + 4k`, and the
 /// server's are `3 + 4k`.
 struct Harness<Mo: Mode = Tunnel> {
-  client: StaticConnection<Client, Mo>,
-  server: StaticConnection<Server, Mo>,
+  client: Connection<Client, Mo>,
+  server: Connection<Server, Mo>,
   /// The next client-initiated unidirectional stream id (`2 + 4k`).
   next_client_uni: u64,
   /// The next server-initiated unidirectional stream id (`3 + 4k`).
@@ -727,8 +652,8 @@ fn request_body_and_response_body_flow_both_directions() {
 fn send_data_zero_copy_vectored_output() {
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
-  // Heap tier: send_data_on takes impl Into<DataBuf> (Bytes). Zero-copy: the body
-  // slice in the transmit points into the held buffer.
+  // `send_data_on` takes `impl Into<DataBuf>` (`Bytes`). Zero-copy: the body slice in
+  // the transmit points into the held buffer.
   let body = bytes::Bytes::from_static(b"hello world");
   h.client.send_data_on(id, body).expect("send");
   // The transmit is vectored: segment 0 = DATA frame header, segment 1 = body.
@@ -841,19 +766,6 @@ fn partial_write_mid_body_yields_only_remaining_body() {
   assert_eq!(segs.len(), 2, "still a vectored DATA transmit");
   assert!(segs[0].is_empty(), "header fully written");
   assert_eq!(segs[1], b"bcdef", "only the unwritten body tail remains");
-}
-
-#[test]
-fn bare_tier_send_data_on_copies() {
-  // Bare tier path is exercised by tiers.rs; here just assert &[u8] arity on the
-  // heap tier still compiles via Into<DataBuf> for a slice copy.
-  // (Heap: bytes::Bytes::copy_from_slice path.)
-  let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::copy_from_slice(b"x"))
-    .unwrap();
-  assert!(h.client.poll_transmit().is_some());
 }
 
 #[test]
@@ -2118,10 +2030,7 @@ fn send_data_on_condemned_general_stream_is_rejected() {
   // The DATA is never enqueued onto a condemned stream.
   let id = StreamId::new(0);
   let mut h = general_server_with_condemned_request(id);
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   let res = h.server.send_data_on(id, bytes::Bytes::from_static(b"x"));
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  let res = h.server.send_data_on(id, b"x");
   assert_eq!(
     res,
     Err(Error::Closed),
@@ -2710,7 +2619,7 @@ fn general_server_dropped_request_body_is_not_premature() {
 #[test]
 fn client_response_body_after_interim_is_still_premature() {
   let req_id = StreamId::new(0);
-  let mut c: StaticConnection<Client, General> = Connection::new();
+  let mut c: Connection<Client, General> = Connection::new();
   c.start().expect("client start");
   drain_transmits(&mut c);
   // Feed the peer's (server's) SETTINGS so the client can open its request.
@@ -3513,7 +3422,7 @@ fn reset_enqueues_reset_event_and_closes() {
 
 #[test]
 fn server_accept_before_request_errors() {
-  let mut s: StaticConnection<Server> = Connection::new();
+  let mut s: Connection<Server> = Connection::new();
   s.start().unwrap();
   // No request HEADERS decoded (and no peer SETTINGS) yet → not ready to respond,
   // so accept_with is the retriable WouldBlock, not a terminal error.
@@ -3533,16 +3442,15 @@ fn data_split_across_transmits_reassembles() {
 
 #[test]
 fn send_data_body_larger_than_slot_is_zero_copy_not_an_error() {
-  // On the heap tiers the DATA body is held zero-copy in the refcounted `DataBuf`,
-  // so only the small frame header is bounded by a transmit slot — a body larger
-  // than `TX_CAP` is no longer the v1 no-alloc error it is on the bare tier; it is
-  // sent as a vectored transmit whose body segment is the whole payload.
+  // The DATA body is held zero-copy in the refcounted `DataBuf`, so only the small
+  // frame header is bounded by a transmit slot: a body larger than `TX_CAP` is sent as
+  // a vectored transmit whose body segment is the whole payload.
   let mut h = Harness::new();
   h.run_until_established();
   let big = std::vec![7u8; super::queue::TX_CAP + 1];
   h.client
     .send_data(&big)
-    .expect("an over-slot body is fine on heap tiers (held zero-copy)");
+    .expect("an over-slot body is held zero-copy");
   let t = h.client.poll_transmit().expect("vectored DATA transmit");
   let segs = t.segments();
   assert_eq!(segs.len(), 2, "DATA is vectored: [header, body]");
@@ -3572,7 +3480,7 @@ fn filling_transmit_queue_returns_would_block() {
 
 #[test]
 fn grease_uni_stream_is_ignored() {
-  let mut c: StaticConnection<Client> = Connection::new();
+  let mut c: Connection<Client> = Connection::new();
   let id = StreamId::new(43);
   let mut scratch = std::vec![0u8; 64];
   // 0x21 is a reserved/GREASE stream type (0x1f * N + 0x21); its bytes are
@@ -3624,7 +3532,7 @@ fn tunnel_client_fin_before_final_response_fails_with_message_error() {
 
 #[test]
 fn handle_stream_fin_mid_frame_enqueues_conn_error() {
-  let mut c: StaticConnection<Client> = Connection::new();
+  let mut c: Connection<Client> = Connection::new();
   let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // Feed one byte of a frame header (0x01 = HEADERS type, length varint missing),
@@ -3749,7 +3657,7 @@ fn peer_control_settings(settings_payload: &[u8]) -> Vec<u8> {
 }
 
 /// Drains and discards a connection's queued transmits, returning their count.
-fn drain_transmits<Ro: Role, Mo: Mode>(c: &mut StaticConnection<Ro, Mo>) -> usize {
+fn drain_transmits<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>) -> usize {
   let mut n = 0usize;
   while c.poll_transmit().is_some() {
     n += 1;
@@ -3760,7 +3668,7 @@ fn drain_transmits<Ro: Role, Mo: Mode>(c: &mut StaticConnection<Ro, Mo>) -> usiz
 /// Feeds a fresh client its setup transmits, then the peer's control-stream
 /// SETTINGS (`settings_payload`), so `open_with` can be exercised against a known
 /// peer-SETTINGS state. Leaves the transmit ring drained.
-fn client_after_peer_settings(settings_payload: &[u8]) -> StaticConnection<Client> {
+fn client_after_peer_settings(settings_payload: &[u8]) -> Connection<Client> {
   let mut c = Connection::<Client>::new();
   c.start().expect("client start");
   drain_transmits(&mut c);
@@ -3967,7 +3875,7 @@ fn accept_with_over_peer_max_field_section_size_is_field_section_too_large() {
 /// the peer's (client's) control-stream SETTINGS are NOT yet delivered, so this is
 /// the pre-SETTINGS state in which `accept_with` must block. Leaves the transmit
 /// ring drained.
-fn server_request_registered_no_peer_settings() -> StaticConnection<Server> {
+fn server_request_registered_no_peer_settings() -> Connection<Server> {
   let mut s = Connection::<Server>::new();
   s.start().expect("server start");
   drain_transmits(&mut s);
@@ -4052,7 +3960,7 @@ const MALFORMED_QPACK_FIRST_LINE: [u8; 3] = [0x00, 0x00, 0x80];
 /// `req_id`, asserting the server yields exactly the `Frame::Request` (which sets
 /// `request_received`, the gate `accept_with` waits on). The request stream must
 /// already be registered (via `provide_stream`).
-fn deliver_connect_request(s: &mut StaticConnection<Server>, req_id: StreamId) {
+fn deliver_connect_request(s: &mut Connection<Server>, req_id: StreamId) {
   let frame = request_headers_frame(&CONNECT_REQUEST[..]);
   let mut sc = std::vec![0u8; 512];
   let mut frames = s
@@ -4143,7 +4051,7 @@ fn accept_with_after_peer_settings_succeeds() {
 /// A server whose peer SETTINGS are decoded AND whose CONNECT request HEADERS have been
 /// observed, so `accept_with`'s readiness gates are open and the only remaining decision
 /// is the response itself. The request is on stream 0 (`request_id`).
-fn server_ready_to_accept() -> StaticConnection<Server> {
+fn server_ready_to_accept() -> Connection<Server> {
   let mut s = server_request_registered_no_peer_settings();
   let mut sc = [0u8; 128];
   let bytes = peer_control_settings(&[0x08, 0x01]);
@@ -6480,10 +6388,9 @@ fn client_final_then_fin_on_general_emits_no_connection_peer_closed() {
 // stream's lifecycle is per-stream — RFC 9114 §2). `handle_stream_fin` retires the entry
 // when the PEER FINs AFTER the local `finish` (it observes `send == Closed`). The mirror —
 // the peer FINs FIRST, then a later `finish` closes the local half — must retire it too:
-// `finish` consults `peer_closed` so the entry does not leak (which would consume
-// `StreamStore` capacity on bare tiers and grow heap state under normal
-// peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a reset, so no
-// abort is recorded.
+// `finish` consults `peer_closed` so the entry does not leak (which would grow the store
+// under normal peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a
+// reset, so no abort is recorded.
 #[test]
 fn general_full_close_retires_stream_in_both_orders() {
   // Order (b): the peer FINs FIRST, then the local side `finish`es. The peer FIN records
@@ -6595,7 +6502,7 @@ fn server_request_then_fin_no_body_is_clean_no_regression() {
 /// stream at a frame boundary in Tunnel, the transmit ring drained, and the
 /// `Established` event drained — so a follow-on fatal inbound error is observable
 /// in isolation.
-fn client_open_at_tunnel_boundary(req_id: StreamId) -> StaticConnection<Client> {
+fn client_open_at_tunnel_boundary(req_id: StreamId) -> Connection<Client> {
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   c.provide_stream(StreamRole::Request, req_id);
@@ -7153,7 +7060,7 @@ fn start_on_a_near_full_ring_enqueues_no_partial_setup_and_retry_is_single() {
     );
   }
   assert!(
-    c.tx.has_capacity_mut(2) && !c.tx.has_capacity_mut(3),
+    c.tx.has_capacity(2) && !c.tx.has_capacity(3),
     "ring has 2 free slots"
   );
   // start cannot fit its three setup transmits: WouldBlock, nothing enqueued.
@@ -7786,7 +7693,7 @@ fn drop_request_frames_unobserved_then_later_data_is_message_error_server() {
 /// and request stream id 0 registered, but with no response sent yet. The General twin
 /// of [`server_handshaking_with_peer_settings`]: the state in which a peer can send (or
 /// coalesce) a request body before the server has responded.
-fn general_server_handshaking_with_peer_settings() -> StaticConnection<Server, General> {
+fn general_server_handshaking_with_peer_settings() -> Connection<Server, General> {
   let mut s = Connection::<Server, General>::new();
   s.start().expect("server start");
   drain_transmits(&mut s);
@@ -7807,7 +7714,7 @@ fn general_server_handshaking_with_peer_settings() -> StaticConnection<Server, G
 /// SETTINGS decoded and the request stream (id 0) registered, but NOT yet accepted.
 /// This is the state in which a peer can coalesce the request HEADERS and a DATA
 /// frame before the server has sent its 2xx.
-fn server_handshaking_with_peer_settings() -> StaticConnection<Server> {
+fn server_handshaking_with_peer_settings() -> Connection<Server> {
   let mut s = server_request_registered_no_peer_settings();
   let mut sc = [0u8; 128];
   let bytes = peer_control_settings(&[0x08, 0x01]);
@@ -8070,7 +7977,7 @@ fn drop_response_frames_unobserved_then_later_data_is_message_error_client() {
 fn drop_request_frames_unobserved_then_clean_fin_no_peer_closed_server() {
   // A clean FIN after an UNOBSERVED first HEADERS. Dropping `Frames` before any
   // `next()` over a valid CONNECT request HEADERS leaves the FSM
-  // in Tunnel, so `RequestStream::fin()` returns `Ok(())` (clean half-close) and
+  // in Tunnel, so `Stream::fin()` returns `Ok(())` (clean half-close) and
   // `handle_stream_fin` would enqueue `Event::PeerClosed`. But the tunnel was never
   // observed/established, so the `request_abandoned` guard must make the FIN a no-op:
   // NO `PeerClosed`, and readiness never granted.
@@ -8588,7 +8495,7 @@ fn abandoned_request_then_midframe_fin_is_frame_error_server() {
     !s.is_terminal(),
     "a partial header alone is not yet a violation"
   );
-  // Now FIN mid-frame: the abandoned-stream FIN path validates `RequestStream::fin()`,
+  // Now FIN mid-frame: the abandoned-stream FIN path validates `Stream::fin()`,
   // which reports the mid-frame truncation as a frame error and fails the connection.
   let _ = s.handle_stream_fin(req_id);
   assert!(
@@ -8656,7 +8563,7 @@ fn fully_drained_first_headers_path_is_unchanged() {
 /// `PeerClosed` events directly, so a subsequent fatal path cannot enqueue its
 /// `ConnError` into the queue — proving the terminal error survives via the
 /// dedicated `conn_error` slot. Returns the number pushed (the full capacity).
-fn saturate_event_queue<Ro: Role, Mo: Mode>(c: &mut StaticConnection<Ro, Mo>) -> usize {
+fn saturate_event_queue<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>) -> usize {
   let mut n = 0usize;
   // `push` returns Err(item) once full; stop there.
   while c.events.push(Event::PeerClosed).is_ok() {
@@ -8677,7 +8584,7 @@ fn saturate_event_queue<Ro: Role, Mo: Mode>(c: &mut StaticConnection<Ro, Mo>) ->
 /// Drains `poll_event`, returning the count of terminal `ConnError`s seen and the
 /// first such error. Asserts exactly one `ConnError` is delivered (the terminal
 /// code), regardless of how many benign events preceded it in the queue.
-fn drain_until_single_conn_error<Ro: Role, Mo: Mode>(c: &mut StaticConnection<Ro, Mo>) -> H3Error {
+fn drain_until_single_conn_error<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>) -> H3Error {
   let mut conn_errors = std::vec::Vec::new();
   while let Some(ev) = c.poll_event() {
     if let Event::ConnError(e) = ev {
@@ -8948,7 +8855,7 @@ fn handle_stream_fin_after_fail_emits_no_peer_closed_before_conn_error() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // Fail via a no-return fatal path: FIN the inbound control stream (id 3). The
-  // request FSM stays in Tunnel, so `RequestStream::fin()` would otherwise be a
+  // request FSM stays in Tunnel, so `Stream::fin()` would otherwise be a
   // clean Ok(()) → PeerClosed.
   let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
@@ -8966,7 +8873,7 @@ fn handle_stream_fin_after_fail_emits_no_peer_closed_before_conn_error() {
 #[test]
 fn clean_request_fin_twice_emits_at_most_one_peer_closed() {
   // Idempotency: a clean request-stream FIN at a Tunnel frame boundary is
-  // `PeerClosed` (a graceful half-close). `RequestStream::fin()` is a pure read that
+  // `PeerClosed` (a graceful half-close). `Stream::fin()` is a pure read that
   // keeps returning Ok(()) at that boundary, so a SECOND clean FIN would re-push
   // `PeerClosed` without the `peer_closed` de-dup. It must be emitted exactly once.
   // Use the helper that drives a client to Open with the request FSM at a Tunnel
@@ -8998,7 +8905,7 @@ fn clean_request_fin_twice_emits_at_most_one_peer_closed() {
 /// calling `accept_with`, so the tunnel is NOT yet established. This is the exact
 /// pre-establishment window in which a peer can FIN its request stream after its
 /// HEADERS but before the server sends the 2xx. Leaves the transmit ring drained.
-fn server_request_observed_not_yet_accepted(req_id: StreamId) -> StaticConnection<Server> {
+fn server_request_observed_not_yet_accepted(req_id: StreamId) -> Connection<Server> {
   let mut s = server_request_registered_no_peer_settings();
   // Deliver the client's control-stream SETTINGS so the peer-SETTINGS gate is met.
   let bytes = peer_control_settings(&[0x08, 0x01]);
@@ -9026,7 +8933,7 @@ fn pre_establishment_clean_request_fin_defers_peer_closed_until_after_establishe
   // peer can cleanly FIN its request stream AFTER its CONNECT HEADERS but
   // BEFORE `accept_with` sends the 2xx (the establish point): the request FSM has
   // reached `Tunnel`, but the tunnel is not yet established (`tunnel_established` is
-  // still false). `RequestStream::fin()` returns Ok(()) here, but emitting
+  // still false). `Stream::fin()` returns Ok(()) here, but emitting
   // `PeerClosed` now would surface a tunnel-lifecycle event before `Established`. So
   // the FIN is DEFERRED (`peer_fin_pending` set, nothing emitted), and `establish`
   // (which `accept_with` calls) flushes it RIGHT AFTER pushing `Established` — so the
@@ -9078,7 +8985,7 @@ fn pre_establishment_clean_request_fin_defers_peer_closed_until_after_establishe
 fn second_fin_after_deferred_peer_closed_emits_no_duplicate() {
   // Idempotency: after a deferred pre-establishment FIN has been flushed as a single
   // `PeerClosed` (post-`accept_with`), a SECOND clean FIN on the (still
-  // `Tunnel`) request stream must NOT enqueue a duplicate. `RequestStream::fin()` is
+  // `Tunnel`) request stream must NOT enqueue a duplicate. `Stream::fin()` is
   // a pure read that keeps returning Ok(()) at the Tunnel frame boundary, but the
   // `peer_closed` flag — set by the deferred flush — de-dups it: the peer FINs its
   // send side at most once.
@@ -9533,7 +9440,7 @@ fn goaway_frame(id: u64) -> Vec<u8> {
 /// client's id 2 on a server, where every helper here delivers the peer's SETTINGS —
 /// returning the `handle_stream` result.
 fn feed_control<Ro: Role, Mo: Mode>(
-  c: &mut StaticConnection<Ro, Mo>,
+  c: &mut Connection<Ro, Mo>,
   bytes: &[u8],
 ) -> Result<(), H3Error> {
   let id = if Ro::IS_CLIENT { 3 } else { 2 };
@@ -9548,7 +9455,7 @@ fn feed_control<Ro: Role, Mo: Mode>(
 
 /// A fresh GENERAL client whose peer control stream (id 3) has delivered its
 /// SETTINGS, with the setup transmits drained: ready to `open_request`.
-fn general_client_after_peer_settings() -> StaticConnection<Client, General> {
+fn general_client_after_peer_settings() -> Connection<Client, General> {
   let mut c = Connection::<Client, General>::new();
   c.start().expect("client start");
   drain_transmits(&mut c);
@@ -9936,10 +9843,7 @@ fn goaway_on_an_open_tunnel_keeps_it_open_and_close_unchanged() {
 /// uni stream it asks for and reporting the id it got — numbering them from
 /// `first_id` in steps of 4, QUIC's spacing between one endpoint's uni streams.
 /// Returns the id our control stream got.
-fn start_and_open_setup<Ro: Role, Mo: Mode>(
-  c: &mut StaticConnection<Ro, Mo>,
-  first_id: u64,
-) -> StreamId {
+fn start_and_open_setup<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>, first_id: u64) -> StreamId {
   c.start().expect("start");
   let mut opened = Vec::new();
   while let Some(t) = c.poll_transmit() {
@@ -10211,40 +10115,38 @@ fn goaway_waits_for_the_control_stream_then_goes_out_once() {
 }
 
 #[test]
-fn goaway_under_a_full_ring_is_deferred_not_lost() {
-  // A ring with room for the three setup transmits only: the GOAWAY cannot be
-  // enqueued until one of them drains, and then goes out once, after them.
-  let mut request_headers = [0u8; HDR_CAP];
-  let mut control_payload = [0u8; CTRL_CAP];
-  let mut tx_bytes = [0u8; super::queue::TX_CAP * 3];
-  let mut event_slots = [None; EVENT_QUEUE_CAP];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
-  let mut c = BorrowedConnection::<Client>::with_buffers(
-    &mut request_headers[..],
-    &mut control_payload[..],
-    &mut tx_bytes[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
-  c.start().expect("three setup transmits fit");
+fn goaway_under_a_full_ring_is_not_lost() {
+  // Requests fill the ring to its last place. The GOAWAY needs none: it goes out once,
+  // and every request that was opened before it goes out too.
+  let mut c = general_client_after_peer_settings();
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  let mut opened = 0u64;
+  while c.tx.has_capacity(1) {
+    c.open_request(StreamId::new(4 * opened), &GET_REQUEST[..])
+      .expect("a place is free");
+    opened += 1;
+  }
   assert_eq!(
     c.goaway(),
     Ok(Some(0)),
-    "the shutdown begins even with no room to send it"
+    "the shutdown begins even with no room in the ring"
   );
-  let mut sent = Vec::new();
+  let mut goaways = 0;
+  let mut requests = 0;
   while let Some(t) = c.poll_transmit() {
-    sent.push((t.kind(), t.bytes().to_vec()));
+    match t.kind() {
+      StreamKind::Existing(id) if id == StreamId::new(2) => {
+        assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+        goaways += 1;
+      }
+      StreamKind::Existing(id) => {
+        assert!(id.get() < 4 * opened);
+        requests += 1;
+      }
+      other => panic!("neither a GOAWAY nor a request: {other:?}"),
+    }
   }
-  assert_eq!(sent.len(), 4, "the three setup transmits, then the GOAWAY");
-  assert_eq!(
-    sent[3],
-    (
-      StreamKind::Existing(StreamId::new(2)),
-      std::vec![0x07, 0x01, 0x00]
-    )
-  );
+  assert_eq!((goaways, requests), (1, opened));
 }
 
 #[test]
@@ -10471,21 +10373,11 @@ fn a_required_reset_displaces_a_best_effort_rejection() {
 
 #[test]
 fn goaway_notice_and_lifecycle_events_never_displace_each_other() {
-  // A caller-sized event queue of ONE slot. The GOAWAY notice is kept apart from it:
-  // `Established` filling the slot cannot lose the notice, and an undelivered notice
-  // cannot take the slot a later `PeerClosed` needs.
-  let mut request_headers = [0u8; HDR_CAP];
-  let mut control_payload = [0u8; CTRL_CAP];
-  let mut tx_bytes = [0u8; TX_BYTES_CAP];
-  let mut event_slots = [None; 1];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
-  let mut c = BorrowedConnection::<Client>::with_buffers(
-    &mut request_headers[..],
-    &mut control_payload[..],
-    &mut tx_bytes[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
+  // An event queue of ONE place. The GOAWAY notice is kept apart from it:
+  // `Established` filling the place cannot lose the notice, and an undelivered notice
+  // cannot take the place a later `PeerClosed` needs.
+  let mut c = Connection::<Client>::new();
+  c.events = BoundedQueue::new(1);
   c.start().expect("start");
   while c.poll_transmit().is_some() {}
   let control = StreamId::new(3);
@@ -10508,7 +10400,7 @@ fn goaway_notice_and_lifecycle_events_never_displace_each_other() {
       .expect("response");
     while frames.next().expect("response frame").is_some() {}
   }
-  // `Established` fills the one slot, and a GOAWAY arrives before it is polled.
+  // `Established` fills the one place, and a GOAWAY arrives before it is polled.
   let goaway = goaway_frame(4);
   {
     let mut frames = c.handle_stream(control, &goaway, &mut sc).expect("GOAWAY");
@@ -10586,7 +10478,7 @@ fn transmit_all_bytes(t: &Transmit<'_>) -> Vec<u8> {
 /// A General-mode server past setup and peer SETTINGS, with request stream 0
 /// accepted, its GET request observed, and its 200 response HEADERS already drained.
 /// Returns `(server, control_out_id, accepted_stream_id)`.
-fn server_ready_for_response_data() -> (StaticConnection<Server, General>, StreamId, StreamId) {
+fn server_ready_for_response_data() -> (Connection<Server, General>, StreamId, StreamId) {
   let mut s = Connection::<Server, General>::new();
   let control = start_and_open_setup(&mut s, 7);
   assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
@@ -13489,8 +13381,8 @@ fn general_client_incomplete_response_fin_emits_message_error() {
 
 #[test]
 fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
-  // On heap tiers (`SlabStore`), parked peer-reset cancellations must stay bounded by
-  // `MAX_PENDING_PEER_CANCELS` even if QUIC returns stream credit and new streams open
+  // The store itself has no bound, so parked peer-reset cancellations must stay bounded
+  // by `MAX_PENDING_PEER_CANCELS` even if QUIC returns stream credit and new streams open
   // faster than `poll_transmit` drains cancellations.
   let cap = usize::from(MAX_PENDING_PEER_CANCELS);
   let cap_u64 = u64::from(MAX_PENDING_PEER_CANCELS);
@@ -13517,7 +13409,7 @@ fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
   }
   let expected: Vec<StreamId> = (0..cap_u64).map(|i| StreamId::new(i * 4)).collect();
   assert_eq!(drained, expected);
-  assert!(s.streams.is_empty());
+  assert_eq!(s.streams.len(), 0);
   assert_eq!(s.cancel_len, 0);
   assert!(!s.is_failed());
 
@@ -13620,7 +13512,7 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
 type UniSlotSnapshot = Option<(u64, Option<UniRole>, Vec<u8>)>;
 
 /// A comparable snapshot of the inbound-uni table, one [`UniSlotSnapshot`] per slot.
-fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
+fn uni_snapshot(s: &Connection<Server, General>) -> Vec<UniSlotSnapshot> {
   s.uni
     .iter()
     .map(|slot| {
@@ -13636,11 +13528,11 @@ fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
 
 #[test]
 fn spent_request_ids_leave_the_uni_table_and_critical_streams_unchanged() {
-  // Heap tier: bytes on spent client-initiated bidirectional ids — reset ones and
+  // Bytes on spent client-initiated bidirectional ids — reset ones and
   // never-provided ones — whatever their first byte (`0x00` the control type, `0x01` push,
   // `0x21` GREASE, `0x40` the first byte of a two-byte varint), never reach the
   // inbound-uni table, and the peer's control stream, SETTINGS and QPACK streams carry on
-  // exactly as before. (The bare-tier twin proves the same by behaviour, in `tiers.rs`.)
+  // exactly as before.
   let mut s = Connection::<Server, General>::new();
   start_and_open_setup(&mut s, 7);
   assert_eq!(
@@ -15150,18 +15042,8 @@ fn origin_deduplicates_across_65_frames_and_when_retained_buffer_is_full() {
 fn origin_ignores_invalid_entries_even_when_retained_storage_is_full() {
   let mut scratch = [0u8; 256];
   // 11-byte control buffer: holds exactly `https://a` (2 + 9 = 11 bytes).
-  let mut req_buf = std::vec![0u8; HDR_CAP];
-  let mut ctrl_buf = [0u8; 11];
-  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
-  let mut event_slots = [None; 8];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
-  let mut client = BorrowedConnection::<Client, General>::with_buffers(
-    &mut req_buf[..],
-    &mut ctrl_buf[..],
-    &mut tx_buf[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
+  let mut client = Connection::<Client, General>::new();
+  client.ctrl.payload = std::vec![0u8; 11];
   client.start().unwrap();
 
   let mut frame_buf = [0u8; 64];
@@ -15273,19 +15155,9 @@ fn same_target_priority_update_coalesces_to_newest_in_1_slot_and_default_queues(
   wire.extend_from_slice(&f1[..n1]);
   wire.extend_from_slice(&f2[..n2]);
 
-  // 1-slot caller-provided queue: second update for stream 0 replaces u=7 with u=0, i.
-  let mut req_buf = std::vec![0u8; HDR_CAP];
-  let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
-  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
-  let mut event_slots = [None; 1];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
-  let mut server = BorrowedConnection::<Server, General>::with_buffers(
-    &mut req_buf[..],
-    &mut ctrl_buf[..],
-    &mut tx_buf[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
+  // One place in the queue: the second update for stream 0 replaces u=7 with u=0, i.
+  let mut server = Connection::<Server, General>::new();
+  server.events = BoundedQueue::new(1);
   server.start().unwrap();
   {
     let mut f = server
@@ -15608,18 +15480,8 @@ fn origin_oversized_frame_65_entries_and_small_ctrl_buf_skip_without_closing() {
 
   // 3) A 72-byte entry on a 64-byte control buffer is skipped while a following
   //    smaller entry fits and is retained, reporting is_complete() == false.
-  let mut req_buf = std::vec![0u8; HDR_CAP];
-  let mut ctrl_buf = [0u8; 64];
-  let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
-  let mut event_slots = [None; 8];
-  let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
-  let mut c3 = BorrowedConnection::<Client, General>::with_buffers(
-    &mut req_buf[..],
-    &mut ctrl_buf[..],
-    &mut tx_buf[..],
-    &mut event_slots[..],
-    &mut uni_slots[..],
-  );
+  let mut c3 = Connection::<Client, General>::new();
+  c3.ctrl.payload = std::vec![0u8; 64];
   c3.start().unwrap();
   let long_origin = std::format!("https://{}.example", "a".repeat(54)); // 70B body (72B record)
   assert_eq!(long_origin.len(), 70);
@@ -15840,18 +15702,8 @@ fn priority_updates_never_suppress_lifecycle_events_at_capacities_1_through_5() 
   // Verify Reset delivery across capacities 1..=5 even when the queue is
   // completely filled with advisory PriorityUpdate events first.
   for cap in 1..=5usize {
-    let mut req_buf = std::vec![0u8; HDR_CAP];
-    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
-    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
-    let mut event_slots = [None; 5];
-    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
-    let mut server = BorrowedConnection::<Server>::with_buffers(
-      &mut req_buf[..],
-      &mut ctrl_buf[..],
-      &mut tx_buf[..],
-      &mut event_slots[..cap],
-      &mut uni_slots[..],
-    );
+    let mut server = Connection::<Server>::new();
+    server.events = BoundedQueue::new(cap);
     server.start().unwrap();
     {
       let mut f = server
@@ -15888,18 +15740,8 @@ fn priority_updates_never_suppress_lifecycle_events_at_capacities_1_through_5() 
   let connect_req_wire = connect_client.poll_transmit().unwrap().bytes().to_vec();
 
   for cap in 2..=5usize {
-    let mut req_buf = std::vec![0u8; HDR_CAP];
-    let mut ctrl_buf = std::vec![0u8; CTRL_CAP];
-    let mut tx_buf = std::vec![0u8; super::queue::TX_BYTES_CAP];
-    let mut event_slots = [None; 5];
-    let mut uni_slots = [UniSlot::EMPTY; UNI_CAP];
-    let mut server = BorrowedConnection::<Server>::with_buffers(
-      &mut req_buf[..],
-      &mut ctrl_buf[..],
-      &mut tx_buf[..],
-      &mut event_slots[..cap],
-      &mut uni_slots[..],
-    );
+    let mut server = Connection::<Server>::new();
+    server.events = BoundedQueue::new(cap);
     server.start().unwrap();
     while server.poll_transmit().is_some() {}
     {
@@ -16544,7 +16386,7 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   h.client.open_request(s_close, udp_req).unwrap();
   assert_eq!(h.client.max_datagram_payload_size(s_close), Some(1198));
   // encode_datagram works through a shared `&Connection` reference.
-  let shared_ref: &Connection<'_, '_, '_, '_, '_, Client, General> = &h.client;
+  let shared_ref: &Connection<Client, General> = &h.client;
   let mut enc_out = [0u8; 16];
   assert_eq!(
     shared_ref.encode_datagram(s_close, b"\x00ok", &mut enc_out),
@@ -16833,10 +16675,7 @@ fn push_promise_frame(push_id: u64, headers: &[(&str, &str)]) -> Vec<u8> {
   out
 }
 
-fn setup_general_pair_for_push() -> (
-  Connection<'static, 'static, 'static, 'static, 'static, Client, General>,
-  Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
-) {
+fn setup_general_pair_for_push() -> (Connection<Client, General>, Connection<Server, General>) {
   let mut client = Connection::<Client, General>::new();
   let mut server = Connection::<Server, General>::new();
   client.start().unwrap();
@@ -17596,73 +17435,6 @@ fn server_push_batch_cancellations_unpromised_rejections_and_borrowed_guard() {
     }
   }
   assert_eq!(got_events, std::vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-
-  // 3) Borrowed-buffer client rejects set_max_push_id before advertising credit,
-  // and generic handle_stream compiles without crate-private ReqBufAlloc!
-  type BorrowedClientGen<'a, ReqBuf> = Connection<
-    'a,
-    'a,
-    'a,
-    'a,
-    'a,
-    Client,
-    General,
-    ReqBuf,
-    &'a mut [u8],
-    &'a mut [u8],
-    &'a mut [Option<Event>],
-    &'a mut [UniSlot],
-  >;
-  fn generic_handle<ReqBuf>(
-    conn: &mut BorrowedClientGen<'_, ReqBuf>,
-    id: StreamId,
-    bytes: &[u8],
-    scratch: &mut [u8],
-  ) -> Result<(), Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-  {
-    let mut frames = conn.handle_stream(id, bytes, scratch)?;
-    while frames.next()?.is_some() {}
-    Ok(())
-  }
-
-  let mut req_buf = [0u8; crate::stream::HDR_CAP];
-  let mut ctrl_buf = [0u8; CTRL_CAP];
-  let mut tx_buf = [0u8; TX_BYTES_CAP];
-  let mut ev_buf = [None; EVENT_QUEUE_CAP];
-  let mut uni_buf = [UniSlot::EMPTY; UNI_TRACKING_CAP];
-  let mut borrowed = BorrowedConnection::<Client, General>::with_buffers(
-    &mut req_buf[..],
-    &mut ctrl_buf[..],
-    &mut tx_buf[..],
-    &mut ev_buf[..],
-    &mut uni_buf[..],
-  );
-  borrowed.start().unwrap();
-  while let Some(tx) = borrowed.poll_transmit() {
-    if let StreamKind::OpenUni(role) = tx.kind() {
-      let id = match role {
-        StreamRole::ControlOut => StreamId::new(2),
-        StreamRole::QpackEncOut => StreamId::new(6),
-        StreamRole::QpackDecOut => StreamId::new(10),
-        _ => StreamId::new(14),
-      };
-      borrowed.provide_stream(role, id);
-    }
-  }
-  assert_eq!(
-    borrowed.set_max_push_id(1),
-    Err(Error::Protocol(H3Error::ExcessiveLoad))
-  );
-  assert_eq!(borrowed.local_max_push_id(), None);
-  generic_handle(
-    &mut borrowed,
-    StreamId::new(3),
-    &[0x00, 0x04, 0x00],
-    &mut sc,
-  )
-  .unwrap();
 }
 
 #[test]
@@ -18045,8 +17817,8 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
 
   let mut sc = [0u8; 4096];
   // Helper: pump all pending transmits from client -> server and server -> client.
-  let pump_both = |client: &mut Connection<'_, '_, '_, '_, '_, Client, General>,
-                   server: &mut Connection<'_, '_, '_, '_, '_, Server, General>,
+  let pump_both = |client: &mut Connection<Client, General>,
+                   server: &mut Connection<Server, General>,
                    sc: &mut [u8]| {
     let mut c_frames_count = 0usize;
     let mut s_frames_count = 0usize;
@@ -22171,8 +21943,8 @@ mod qpack_loop_properties {
   }
 
   struct LoopHarness {
-    client: StaticConnection<Client, General>,
-    server: StaticConnection<Server, General>,
+    client: Connection<Client, General>,
+    server: Connection<Server, General>,
     c_ctrl: StreamId,
     c_enc: StreamId,
     c_dec: StreamId,
@@ -22819,7 +22591,7 @@ mod qpack_loop_properties {
 
 /// A client with dynamic QPACK and push enabled up to 8 that has read the server's
 /// control SETTINGS (stream 3) and encoder stream preamble (stream 7).
-fn fin_verdict_dynamic_client() -> StaticConnection<Client, General> {
+fn fin_verdict_dynamic_client() -> Connection<Client, General> {
   let mut c = Connection::<Client, General>::new();
   c.configure_qpack(4096, 4, 4096).unwrap();
   c.start().unwrap();
@@ -22839,7 +22611,7 @@ fn fin_verdict_dynamic_client() -> StaticConnection<Client, General> {
 
 /// A server with dynamic QPACK that has read the client's control SETTINGS (stream
 /// 2) and encoder stream preamble (stream 6), with request stream 0 registered.
-fn fin_verdict_dynamic_server() -> StaticConnection<Server, General> {
+fn fin_verdict_dynamic_server() -> Connection<Server, General> {
   let mut s = Connection::<Server, General>::new();
   s.configure_qpack(4096, 4, 4096).unwrap();
   s.start().unwrap();
@@ -22865,7 +22637,7 @@ fn fin_verdict_insert_content_length() -> Vec<u8> {
 }
 
 /// Polls events until `Event::StreamUnblocked(id)`.
-fn fin_verdict_await_unblocked<Ro: Role>(c: &mut StaticConnection<Ro, General>, id: StreamId) {
+fn fin_verdict_await_unblocked<Ro: Role>(c: &mut Connection<Ro, General>, id: StreamId) {
   for _ in 0..64 {
     match c.poll_event() {
       Some(Event::StreamUnblocked(sid)) if sid == id => return,
@@ -22972,7 +22744,7 @@ fn fin_verdict_behind_a_blocked_head_is_blocked_then_judged_on_both_roles() {
 }
 
 /// A client with push enabled up to 8 and request stream 0 open.
-fn fin_verdict_push_client() -> StaticConnection<Client, General> {
+fn fin_verdict_push_client() -> Connection<Client, General> {
   let (mut c, _s) = setup_general_pair_for_push();
   c.set_max_push_id(8).unwrap();
   drain_transmits(&mut c);
@@ -22984,7 +22756,7 @@ fn fin_verdict_push_client() -> StaticConnection<Client, General> {
 /// Feeds `wire` on client stream `id` (a request stream, or a push stream whose
 /// stream header `wire` carries), drains every frame, and returns the FIN verdict.
 fn fin_verdict_after<Ro: Role>(
-  c: &mut StaticConnection<Ro, General>,
+  c: &mut Connection<Ro, General>,
   id: StreamId,
   wire: &[u8],
 ) -> Result<(), Error> {
@@ -23216,10 +22988,7 @@ fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
 /// stream 0 is open, seen by the server.
 fn withdrawn_push_pair(
   max_push_id: u64,
-) -> (
-  StaticConnection<Client, General>,
-  StaticConnection<Server, General>,
-) {
+) -> (Connection<Client, General>, Connection<Server, General>) {
   let (mut client, mut server) = setup_general_pair_for_push();
   let mut sc = [0u8; 512];
   client.set_max_push_id(max_push_id).unwrap();
@@ -23239,10 +23008,7 @@ fn withdrawn_push_pair(
 
 /// Polls every server transmit, refusing any on `forbidden`, and returns the bytes
 /// written on the server's control stream (3).
-fn server_control_bytes(
-  server: &mut StaticConnection<Server, General>,
-  forbidden: StreamId,
-) -> Vec<u8> {
+fn server_control_bytes(server: &mut Connection<Server, General>, forbidden: StreamId) -> Vec<u8> {
   let mut ctrl = Vec::new();
   while let Some(tx) = server.poll_transmit() {
     assert_ne!(tx.kind(), StreamKind::Existing(forbidden));

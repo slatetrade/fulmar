@@ -25,23 +25,15 @@
   )
 )]
 
-// Aliased so alloc-gated modules can name heap items via `std::` on the `std`,
-// `no_std + alloc`, and `no-atomic` (a no-`std` heap) tiers (the QPACK decoder's
-// owned scratch is a consumer). The `no-atomic` tier carries the alias for the
-// heap-backed stores wired in later phases; until then it has no consumer on
-// that tier, so the unused-crate lint is suppressed here rather than letting the
-// gate drift between tiers.
-#[cfg_attr(
-  all(not(feature = "std"), feature = "no-atomic", not(feature = "alloc")),
-  allow(unused_extern_crates)
-)]
+// Aliased so heap-gated modules can name heap items via `std::` on the `std`,
+// `no_std + alloc` and `no-atomic` (a heap without `std`) tiers.
 #[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
 extern crate alloc as std;
 
 #[cfg(feature = "std")]
 extern crate std;
 
-// Must precede any module that uses `cfg_heap!` (e.g. `backend`).
+// Must precede any use of `cfg_heap!`.
 #[macro_use]
 mod macros;
 
@@ -50,30 +42,52 @@ pub mod error;
 pub use error::{BufferTooSmallDetail, Error, H3Error, TruncatedDetail};
 
 /// Storage-backend alias for outbound DATA payload bytes (tier-selected).
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
 pub mod backend;
 
 /// QUIC variable-length integer codec (RFC 9000 §16).
 pub mod varint;
 
+// `frame`, `qpack`, `origin`, `event` and `validate` also serve `connection`, which a
+// build without a heap does not have: some of their private parts have no caller
+// there. They are compiled and tested in that build all the same.
+
 /// HTTP/3 frame header codec (RFC 9114 §7.1): type + length varints.
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub mod frame;
 
 /// QPACK (RFC 9204) field-section compression: the static table on every tier,
-/// and an optional dynamic table on heap tiers.
+/// and an optional dynamic table with a heap.
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code, unused_imports)
+)]
 pub mod qpack;
 
 /// HTTP/3 SETTINGS frame payload codec (RFC 9114 §7.2.4, RFC 9204 §5, RFC 9220 §3).
 pub mod settings;
 
 /// RFC 9412 HTTP/3 `ORIGIN` frame (`0x0c`) payload codec and ASCII origin validation.
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub mod origin;
 pub use origin::{OriginError, OriginIter, PeerOrigins};
 
 /// RFC 9114 §4.6 / §6.2.2 / §7.2.3 / §7.2.5 / §7.2.7 Server Push state tracking.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 pub(crate) mod push;
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub use push::MAX_TRACKED_PUSHES;
+cfg_heap! {
+  pub use push::MAX_TRACKED_PUSHES;
+}
 
 /// RFC 9297 HTTP Datagrams over HTTP/3 and Quarter Stream ID framing.
 pub mod datagram;
@@ -81,8 +95,9 @@ pub use datagram::{DatagramError, HttpDatagram};
 
 /// RFC 9297 §3 HTTP Capsule Protocol codec and incremental Sans-I/O decoder.
 pub mod capsule;
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub use capsule::OwnedCapsuleBuf;
+cfg_heap! {
+  pub use capsule::OwnedCapsuleBuf;
+}
 pub use capsule::{
   CAPSULE_PROTOCOL_HEADER, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, CapsuleError,
   CapsuleFilter, CapsuleHeader, CapsuleItem, CapsuleItems, DefaultCapsuleBuf,
@@ -99,6 +114,10 @@ pub use connect_ip::{
 };
 
 /// Driver-facing vocabulary: stream identity, transmit intents, and connection events.
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub mod event;
 pub use event::{
   Event, OriginInfo, PriorityTarget, PriorityUpdate, StreamId, StreamKind, StreamRole, Transmit,
@@ -111,31 +130,35 @@ pub use headers::{HeaderField, Headers};
 
 /// The inbound stream FSM: leading/interim HEADERS, DATA, then optional trailers
 /// (RFC 9114 §4.1/§7).
-pub mod stream;
-pub use stream::{HeadersKind, Items, RequestStream, Stream, StreamItem};
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod stream;
 
-/// Per-tier keyed storage for request/response streams.
-pub mod stream_store;
-pub use stream_store::{ArraySlot, ArrayStore, StreamStore};
-cfg_heap! {
-  pub use stream_store::SlabStore;
-}
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod stream_store;
 
 pub use qpack::{FieldLines as HeaderSet, Pair};
 
 /// Role-aware HTTP/3 message semantic validation (RFC 9114 §4/§5).
+#[cfg_attr(
+  not(any(feature = "alloc", feature = "std", feature = "no-atomic")),
+  allow(dead_code)
+)]
 pub mod validate;
 pub use validate::MessageKind;
 
-/// The top-level HTTP/3 Extended-CONNECT tunnel connection state machine.
+/// The state machine of an HTTP/3 connection: many requests at once, or one
+/// Extended-CONNECT tunnel.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
 pub mod connection;
-#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-pub use connection::StreamSlot;
-pub use connection::{
-  BorrowedConnection, Client, Connection, DefaultCtrlBuf, DefaultEventBuf, DefaultReqBuf,
-  DefaultStreamStore, DefaultTxBuf, DefaultUniBuf, Frame, Frames, General, Mode, PushPromise, Role,
-  Server, StreamEntry, Tunnel, UniSlot,
-};
+cfg_heap! {
+  pub use connection::{
+    Client, Connection, Frame, Frames, General, Mode, PushPromise, Role, Server, Tunnel,
+  };
+}
 
 /// Internal hot-path accessors for the `no-panic` link-time test
 /// (`tests/no_panic.rs`). Gated behind `test-no-panic`, doc-hidden, and exempt

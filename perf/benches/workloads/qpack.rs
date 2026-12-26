@@ -12,8 +12,9 @@
 //! - `h3_stream_data_1b` drives `Connection::handle_stream` on an open `General` server request
 //!   stream across one DATA frame header followed by `n` single-byte DATA reads (`hi = 4096`),
 //!   isolating per-call `Items` / `Frames` overhead on the DATA path.
-//! - `h3_stream_first_headers` feeds one HTTP/3 `HEADERS` frame carrying the first `n` lines of
-//!   `REQUEST` into `Stream::with_buffer` + `Stream::handle` and walks the cached `HeaderSet`.
+//! - `h3_request_head` gives a server one request whose `HEADERS` frame carries the first `n`
+//!   lines of `REQUEST`, and walks its `HeaderSet`. The stream is then reset, so that the next
+//!   request finds the connection as this one did.
 //!
 //! The sections were encoded the way a browser's encoder writes them: a static entry where the
 //! table holds the pair, a static name with a literal value where it holds the name, and a
@@ -24,9 +25,8 @@
 use std::hint::black_box;
 
 use h3_proto::{
-  Connection, Frame, General, Server, Stream, StreamId, StreamItem, StreamRole,
+  Connection, Frame, General, Server, StreamId, StreamRole,
   qpack::{self, static_table},
-  stream::HDR_CAP,
 };
 
 use super::{Region, lines};
@@ -76,18 +76,8 @@ pub(super) fn stream_data_1b(n: usize, region: &mut Region<'_>) {
   push_varint(&mut data_hdr, n as u64);
   let one_byte = [b'a'; 1];
 
-  let mut conn = Connection::<Server, General>::new();
-  conn.start().expect("perf server starts");
-  while conn.poll_transmit().is_some() {}
-
   let mut scratch = vec![0u8; 4096];
-  {
-    let mut frames = conn
-      .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], &mut scratch)
-      .expect("perf peer SETTINGS decode");
-    while frames.next().expect("perf peer SETTINGS").is_some() {}
-  }
-
+  let mut conn = started_server(&mut scratch);
   let req_id = StreamId::new(0);
   conn.provide_stream(StreamRole::Request, req_id);
   let mut saw_request = false;
@@ -122,43 +112,77 @@ pub(super) fn stream_data_1b(n: usize, region: &mut Region<'_>) {
   });
 }
 
-pub(super) fn stream_first_headers(n: usize, region: &mut Region<'_>) {
+pub(super) fn request_head(n: usize, region: &mut Region<'_>) {
   let (section, expected) = build_section(REQUEST, n);
   let frame = wrap_frame(0x01, &section);
-  let mut hdr_buf = vec![0u8; HDR_CAP];
   let mut scratch = vec![0u8; section.len() * 4 + 64];
+  let mut conn = started_server(&mut scratch);
+  let mut next = 0u64;
+  let mut want = expected.iter();
+  let seen = read_head(&mut conn, &mut next, &frame, &mut scratch, |name, value| {
+    let &(want_name, want_value) = want.next().expect("perf HEADERS holds no extra line");
+    assert_eq!((name, value), (want_name, want_value.as_bytes()));
+  });
+  assert!(seen, "perf server observed the request");
+  assert!(
+    want.next().is_none(),
+    "perf HEADERS holds every fixture line"
+  );
+  region(&mut || {
+    let mut octets = 0usize;
+    read_head(
+      &mut conn,
+      &mut next,
+      black_box(&frame),
+      &mut scratch,
+      |name, value| octets += name.len() + value.len(),
+    );
+    black_box(octets);
+  });
+}
+
+/// One request on the stream after the last: its head read, its lines given to `line`, and the
+/// stream reset. Whether the head was there.
+fn read_head(
+  conn: &mut Connection<Server, General>,
+  next: &mut u64,
+  frame: &[u8],
+  scratch: &mut [u8],
+  mut line: impl FnMut(&str, &[u8]),
+) -> bool {
+  let id = StreamId::new(*next);
+  *next += 4;
+  conn.provide_stream(StreamRole::Request, id);
+  let mut seen = false;
   {
-    let mut stream = Stream::with_buffer(&mut hdr_buf[..]);
-    let mut items = stream.handle(&frame, &mut scratch);
-    let mut saw_headers = false;
-    while let Some(item) = items.next().expect("perf HEADERS frame decodes") {
-      if let StreamItem::Headers { mut headers, .. } = item {
-        for &(name, value) in &expected {
-          let pair = headers
-            .next()
-            .expect("perf HEADERS pair decodes")
-            .expect("perf HEADERS holds every fixture line");
-          assert_eq!(
-            (pair.name(), value_bytes(pair.value())),
-            (name, value.as_bytes())
-          );
+    let mut frames = conn
+      .handle_stream(id, frame, scratch)
+      .expect("perf request arrives");
+    while let Some(item) = frames.next().expect("perf HEADERS frame decodes") {
+      if let Frame::Request(mut headers) = item {
+        while let Some(pair) = headers.next().expect("perf HEADERS pair decodes") {
+          line(pair.name(), value_bytes(pair.value()));
         }
-        assert!(
-          headers.next().expect("perf HEADERS end").is_none(),
-          "perf HEADERS holds no extra line"
-        );
-        saw_headers = true;
+        seen = true;
       }
     }
-    assert!(saw_headers, "perf HEADERS frame yielded Headers item");
   }
-  region(&mut || {
-    black_box(walk_first_headers(
-      black_box(&frame),
-      &mut hdr_buf,
-      &mut scratch,
-    ));
-  });
+  conn.reset_stream(id, 0x010c);
+  while conn.poll_transmit().is_some() {}
+  seen
+}
+
+/// A server that has sent its setup and has the client's SETTINGS.
+fn started_server(scratch: &mut [u8]) -> Connection<Server, General> {
+  let mut conn = Connection::<Server, General>::new();
+  conn.start().expect("perf server starts");
+  while conn.poll_transmit().is_some() {}
+  let mut frames = conn
+    .handle_stream(StreamId::new(2), &[0x00, 0x04, 0x00], scratch)
+    .expect("perf peer SETTINGS decode");
+  while frames.next().expect("perf peer SETTINGS").is_some() {}
+  drop(frames);
+  conn
 }
 
 #[inline]
@@ -212,7 +236,7 @@ fn push_varint(out: &mut Vec<u8>, value: u64) {
 }
 
 fn feed_data_1b(
-  conn: &mut Connection<'_, '_, '_, '_, '_, Server, General>,
+  conn: &mut Connection<Server, General>,
   req_id: StreamId,
   data_hdr: &[u8],
   one_byte: &[u8; 1],
@@ -237,20 +261,6 @@ fn feed_data_1b(
     while let Some(frame) = frames.next().expect("perf 1-byte DATA frame") {
       if let Frame::Data(chunk) = frame {
         seen += chunk.len();
-      }
-    }
-  }
-  seen
-}
-
-fn walk_first_headers(frame: &[u8], hdr_buf: &mut [u8], scratch: &mut [u8]) -> usize {
-  let mut stream = Stream::with_buffer(hdr_buf);
-  let mut items = stream.handle(frame, scratch);
-  let mut seen = 0usize;
-  while let Some(item) = items.next().expect("perf HEADERS frame decodes") {
-    if let StreamItem::Headers { mut headers, .. } = item {
-      while let Some(pair) = headers.next().expect("perf HEADERS pair decodes") {
-        seen += pair.name().len() + pair.value().len();
       }
     }
   }

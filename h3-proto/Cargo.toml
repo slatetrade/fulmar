@@ -7,7 +7,7 @@ edition.workspace = true
 autobenches = false
 rust-version.workspace = true
 license.workspace = true
-description = "Sans-I/O HTTP/3 Extended-CONNECT tunnel state machine (RFC 9114/9204/9220; no_std, no_alloc capable, panic-free)."
+description = "Sans-I/O HTTP/3 connection state machine (RFC 9114/9204/9220; no_std, panic-free)."
 repository.workspace = true
 documentation = "https://docs.rs/h3-proto"
 keywords = ["h3", "http3", "quic", "no-std", "sans-io"]
@@ -46,7 +46,6 @@ no-atomic = [
   "dep:hashbrown",
   "hashbrown/default-hasher",
 ]
-slab = ["dep:slab"]
 # Internal: exposes `pub(crate)` hot paths so `tests/no_panic.rs` can wrap them
 # in `#[no_panic]` shims. Implies `std` (the test driver is std-only). Not for
 # downstream use — the re-exports are doc-hidden and unstable.

@@ -1,11 +1,7 @@
-//! Internal `cfg` macros that bundle a feature gate with its matching docs.rs
-//! `doc(cfg(...))` badge, so each storage-tier predicate lives in exactly one
-//! place and cannot drift between the gate and the badge.
+//! Internal `cfg` macro that bundles a feature gate with its matching docs.rs
+//! `doc(cfg(...))` badge, so the two cannot drift apart.
 
-#![allow(unused_macros)]
-
-/// Items that need a heap allocator AND a refcounted DATA buffer — the
-/// `alloc` / `std` / `no-atomic` tiers (excludes bare `no_std`).
+/// Items that need a heap allocator: the `alloc` / `std` / `no-atomic` tiers.
 macro_rules! cfg_heap {
   ($($item:item)*) => {
     $(

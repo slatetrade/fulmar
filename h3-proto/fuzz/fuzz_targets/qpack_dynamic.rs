@@ -101,8 +101,8 @@ fn as_header_fields(fields: &ExpectedFields) -> Vec<HeaderField<'_>> {
 }
 
 struct FuzzLoop {
-  client: Connection<'static, 'static, 'static, 'static, 'static, Client, General>,
-  server: Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
+  client: Connection<Client, General>,
+  server: Connection<Server, General>,
   c_ctrl: StreamId,
   c_enc: StreamId,
   c_dec: StreamId,
