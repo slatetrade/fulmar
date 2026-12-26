@@ -241,6 +241,9 @@ fuzz_target!(|data: &[u8]| {
     .expect("a good request");
   assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
   drop(frames);
+  // A head that the client takes under its limits.
+  let value: String = value.chars().take(512).collect();
+  let resp_headers = [(":status", "200"), ("x-fuzz", value.as_str())];
   let mut answer = Vec::new();
   let mut ended = false;
   for &step in data.iter().take(64) {
@@ -248,7 +251,7 @@ fuzz_target!(|data: &[u8]| {
     let before = answer.len();
     let done = match step & 0x07 {
       0 => server.send_response_into(id, &[(":status", "103")][..], false, &mut answer),
-      1 => server.send_response_into(id, resp_headers, true, &mut answer),
+      1 => server.send_response_into(id, &resp_headers[..], true, &mut answer),
       2 => {
         let status = ["200", "204", "304", "431"][len & 3];
         let length = (len >> 2).to_string();
@@ -256,7 +259,7 @@ fuzz_target!(|data: &[u8]| {
         let lines = if status == "204" { 1 } else { 2 };
         server.send_response_into(id, &headers[..lines], true, &mut answer)
       }
-      3 => server.send_trailers_into(id, &[("x-fuzz", value.as_ref())][..], &mut answer),
+      3 => server.send_trailers_into(id, &resp_headers[1..], &mut answer),
       kind => server.start_data(id, len, kind & 1 == 1).map(|start| {
         assert_eq!(start.len(), len);
         answer.extend_from_slice(start.header());
@@ -352,7 +355,11 @@ fn in_pieces(limits: Limits, mut encoder: &[u8], stream: &[u8], step: usize) -> 
     assert!(from == upto || server.is_stream_blocked(id));
   }
   while let Some(event) = server.poll_event() {
-    assert!(matches!(event, Event::StreamUnblocked(_)));
+    // The octets of the encoder stream are arbitrary too, and can fail the connection.
+    assert!(matches!(
+      event,
+      Event::StreamUnblocked(_) | Event::ConnError(_)
+    ));
   }
   got
 }

@@ -209,7 +209,7 @@ mod both {
     steps: &[(bool, Step)],
     head: impl Fn(&mut Side<Ro>, StreamId, &Step) -> Result<(), Error>,
     ready: impl Fn(&mut Connection<Ro, General>),
-  ) {
+  ) -> Wire {
     let (limits, settings): (_, &[u8]) = if dynamic {
       (encoding(), &TABLE)
     } else {
@@ -249,6 +249,29 @@ mod both {
         );
       }
     }
+    let [ring, _] = sides;
+    ring.wire
+  }
+
+  /// Whatever a server is allowed to send is a good message for its client, which asked for
+  /// [`REQUEST`] with GET and for [`NEXT`] with HEAD.
+  fn is_good(wire: &Wire) {
+    let mut c = started::<Client>(Limits::new().with_qpack(4096, 4, 0), &[]);
+    let mut head = GET_REQUEST;
+    head[0].1 = "HEAD";
+    c.open_request(REQUEST, &GET_REQUEST[..])
+      .expect("a request");
+    c.open_request(NEXT, &head[..]).expect("a request");
+    let nothing = (Vec::new(), false);
+    let encoder = peer_encoder::<Client>();
+    for id in [encoder, REQUEST, NEXT] {
+      let (octets, ended) = wire.get(&id.get()).unwrap_or(&nothing);
+      let read = read(&mut c, id, octets).map(|(_, taken)| taken);
+      assert_eq!(read, Ok(octets.len()));
+      if *ended {
+        assert_eq!(c.handle_stream_fin(id), Ok(()));
+      }
+    }
   }
 
   proptest! {
@@ -264,7 +287,7 @@ mod both {
         1..=(if cfg!(miri) { 5 } else { 12 }),
       ),
     ) {
-      run::<Server>(
+      let answers = run::<Server>(
         dynamic,
         &steps,
         |side, id, step| {
@@ -286,7 +309,8 @@ mod both {
           see_request(s, NEXT, "HEAD");
         },
       );
-      run::<Client>(
+      is_good(&answers);
+      let _ = run::<Client>(
         dynamic,
         &steps,
         |side, id, step| {

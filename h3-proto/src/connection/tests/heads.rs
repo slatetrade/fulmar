@@ -926,3 +926,123 @@ fn aborts_have_their_places() {
     }
   }
 }
+
+mod cut {
+  use super::*;
+  use proptest::prelude::*;
+
+  /// A part of a request stream, legal there or not.
+  #[derive(Debug, Clone)]
+  enum Part {
+    /// A HEADERS frame of a request, or of trailers, that refers to so many entries of the
+    /// table and has a value of so many octets.
+    Section {
+      trailers: bool,
+      entries: u8,
+      fill: usize,
+    },
+    Data(usize),
+    Extension(usize),
+    Octets(Vec<u8>),
+  }
+
+  fn part() -> impl Strategy<Value = Part> {
+    let fill = prop_oneof![0usize..200, 900usize..1_100, 1_800usize..2_200];
+    prop_oneof![
+      6 => (any::<bool>(), 0u8..=3, fill).prop_map(|(trailers, entries, fill)| Part::Section {
+        trailers,
+        entries,
+        fill,
+      }),
+      4 => (0usize..300).prop_map(Part::Data),
+      1 => (0usize..100).prop_map(Part::Extension),
+      1 => proptest::collection::vec(any::<u8>(), 0..8).prop_map(Part::Octets),
+    ]
+  }
+
+  fn stream(parts: &[Part]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+      match part {
+        Part::Section {
+          trailers,
+          entries,
+          fill,
+        } => {
+          let mut frame = section_with(if *trailers { &[] } else { &GET_REQUEST }, *entries);
+          let (_, header) = crate::frame::decode_header(&frame).expect("a frame");
+          let mut section = frame.split_off(frame.len() - header.length() as usize);
+          section.extend_from_slice(&[0x23, b'x', b'-', b'a']);
+          integer(&mut section, 0x00, 7, *fill);
+          section.resize(section.len() + fill, b'a');
+          out.extend_from_slice(&headers_frame_from_qpack(&section));
+        }
+        Part::Data(len) => out.extend_from_slice(&data_frame_bytes(&std::vec![b'd'; *len])),
+        Part::Extension(len) => {
+          out.push(0x21);
+          out.extend_from_slice(&header(FrameType::Data, *len as u64)[1..]);
+          out.resize(out.len() + len, 0);
+        }
+        Part::Octets(octets) => out.extend_from_slice(octets),
+      }
+    }
+    out
+  }
+
+  /// What a server makes of `octets` in pieces of `step`: its driver gives again what was not
+  /// taken, and the peer's encoder has two entries for it when it waits.
+  fn outcome(limits: Limits, octets: &[u8], step: usize) -> (Vec<Got>, Option<Error>, usize) {
+    let mut s = serving(limits);
+    let mut table = [FIRST, SECOND].into_iter();
+    let mut scratch = std::vec![0u8; limits.max_field_section_bytes()];
+    let mut got = Vec::new();
+    let (mut from, mut upto) = (0, 0);
+    while from < octets.len() {
+      if s.is_stream_blocked(REQUEST) {
+        let Some(field) = table.next() else {
+          break;
+        };
+        insert(&mut s, field);
+        continue;
+      }
+      if from == upto {
+        upto = octets.len().min(upto + step);
+      }
+      let given = octets.get(from..upto).expect("within the stream");
+      match read_into(&mut s, REQUEST, given, &mut scratch, &mut got) {
+        Ok(taken) => from += taken,
+        Err(e) => return (got, Some(e), from),
+      }
+      assert!(from == upto || s.is_stream_blocked(REQUEST));
+    }
+    (got, None, from)
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 512 }))]
+
+    /// How the octets of a stream are cut changes nothing of what comes out, whatever the
+    /// limits are and however often a field section has to wait.
+    #[test]
+    fn the_cut_changes_nothing(
+      parts in proptest::collection::vec(part(), 1..=(if cfg!(miri) { 3 } else { 6 })),
+      bytes in prop_oneof![Just(1_024usize), 1_024usize..3_000],
+      table in prop_oneof![Just(0usize), Just(4096)],
+      blocked in 0u64..=2,
+      step in 1usize..=40,
+    ) {
+      let limits = Limits::new()
+        .with_max_field_section(bytes, 16)
+        .with_qpack(table, blocked, 0);
+      let octets = stream(&parts);
+      let (whole, error, at) = outcome(limits, &octets, octets.len().max(1));
+      let (pieces, same_error, same_at) = outcome(limits, &octets, step);
+      prop_assert_eq!(&whole, &pieces);
+      prop_assert_eq!(&error, &same_error);
+      // Without an error both have taken the same octets.
+      if error.is_none() {
+        prop_assert_eq!(at, same_at);
+      }
+    }
+  }
+}
