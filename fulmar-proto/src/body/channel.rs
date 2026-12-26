@@ -214,10 +214,13 @@ impl BodyReceiver {
     trailers.map(|trailers| *trailers)
   }
 
-  /// How much is still to come. It is known once the sender has finished.
+  /// How much is still to come. It is known once the sender has finished without trailers.
   pub(super) fn length(&self) -> BodyLength {
-    self.channel.with(|channel| match channel.end {
-      Some(End::Clean(_)) => BodyLength::Exact(channel.bytes as u64),
+    self.channel.with(|channel| match &channel.end {
+      Some(End::Clean(None)) => BodyLength::Exact(channel.bytes as u64),
+      Some(End::Clean(Some(trailers))) if trailers.is_empty() => {
+        BodyLength::Exact(channel.bytes as u64)
+      }
       _ => BodyLength::Unknown,
     })
   }

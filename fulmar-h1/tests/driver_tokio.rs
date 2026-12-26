@@ -3309,3 +3309,437 @@ async fn idle_reused_home_marks_peer_close_idle_closed() {
   assert!(!trace.sent().is_empty());
   peer.await.unwrap();
 }
+
+/// Already-arrived response head or body bytes are handed to the engine before
+/// checking whether the `response_head` or `body` deadline has elapsed.
+#[tokio::test(start_paused = true)]
+async fn arrived_bytes_beat_expired_clock() {
+  // (a) Head arrives at 1 s; caller only polls again at 61 s (> 60 s response_head).
+  {
+    let (c, mut s) = link(153, Plan::new());
+    let server = tokio::spawn(async move {
+      let mut buf = [0u8; 256];
+      let n = s.read(&mut buf).await.unwrap();
+      assert!(n > 0);
+      tokio::time::sleep(Duration::from_secs(1)).await;
+      s.write_all(&response_counted(200, "", b"late-poll-ok"))
+        .await
+        .unwrap();
+    });
+
+    let mut conn = boxed_client(c, &ClientOptions::new());
+    let req = Request::get("http://example.com/arrived-head").unwrap();
+    let mut fut = Box::pin(conn.send_request(req));
+    {
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      assert!(fut.as_mut().poll(&mut cx).is_pending());
+    }
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let resp = fut
+      .await
+      .expect("already-arrived 200 head must win over expired response_head clock");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect(64).await.unwrap();
+    assert_eq!(body, b"late-poll-ok");
+    drop(conn);
+    server.await.unwrap();
+  }
+
+  // (b) Body bytes arrive at 1 s after one Pending `data()` poll; caller polls
+  // again at 40 s (> 30 s body timeout) and still receives the bytes.
+  {
+    let (c, mut s) = link(154, Plan::new());
+    let server = tokio::spawn(async move {
+      let mut buf = [0u8; 256];
+      let n = s.read(&mut buf).await.unwrap();
+      assert!(n > 0);
+      s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+        .await
+        .unwrap();
+      tokio::time::sleep(Duration::from_secs(1)).await;
+      s.write_all(b"hello").await.unwrap();
+    });
+
+    let mut conn = boxed_client(c, &ClientOptions::new());
+    let resp = conn
+      .send_request(Request::get("http://example.com/arrived-body").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    {
+      let mut data_fut = Box::pin(body.data());
+      let waker = Waker::noop();
+      let mut cx = Context::from_waker(waker);
+      assert!(data_fut.as_mut().poll(&mut cx).is_pending());
+    }
+
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let chunk = body
+      .data()
+      .await
+      .expect("expected body chunk")
+      .expect("already-arrived body bytes must win over expired body clock");
+    assert_eq!(&chunk[..], b"hello");
+    assert!(body.data().await.is_none());
+    drop(conn);
+    server.await.unwrap();
+  }
+}
+
+/// After an outbound write fails before the final response head, a first
+/// `Poll::Pending` from the read side does not abort immediately; a ready 413
+/// arriving on the next read is delivered, while a silent dead socket fails
+/// within 1 second.
+#[tokio::test(start_paused = true)]
+async fn failed_write_waits_past_first_pending_for_early_answer() {
+  struct PendingOnceThen413 {
+    written: usize,
+    write_failed: bool,
+    read_pended_once: bool,
+    response: Vec<u8>,
+    pos: usize,
+  }
+
+  impl AsyncRead for PendingOnceThen413 {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.write_failed {
+        return Poll::Pending;
+      }
+      if !this.read_pended_once {
+        this.read_pended_once = true;
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      if this.pos >= this.response.len() {
+        return Poll::Ready(Ok(0));
+      }
+      let n = buf.len().min(this.response.len() - this.pos);
+      buf[..n].copy_from_slice(&this.response[this.pos..this.pos + n]);
+      this.pos += n;
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for PendingOnceThen413 {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if this.written == 0 {
+        let take = buf.len().min(32);
+        this.written += take;
+        return Poll::Ready(Ok(take));
+      }
+      this.write_failed = true;
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  // Case 1: first read after failed write returns Pending with a wake, second gives 413.
+  {
+    let resp_413 = response_counted(413, "connection: close\r\n", b"too big");
+    let stream = NetStream::boxed(
+      PendingOnceThen413 {
+        written: 0,
+        write_failed: false,
+        read_pended_once: false,
+        response: resp_413,
+        pos: 0,
+      },
+      ConnectInfo::new(None),
+    );
+    let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
+    let req = Request::post("http://example.com/early-413")
+      .unwrap()
+      .with_body(Body::from(vec![b'u'; 4096]));
+    let resp = conn
+      .send_request(req)
+      .await
+      .expect("client must wait past first Pending and receive 413");
+    assert_eq!(resp.status().code(), 413);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"too big");
+  }
+
+  // Case 2: silent read side after failed write caps the wait at 1 second.
+  {
+    struct SilentAfterWriteFail {
+      written: usize,
+    }
+    impl AsyncRead for SilentAfterWriteFail {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+      }
+    }
+    impl AsyncWrite for SilentAfterWriteFail {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.written == 0 {
+          let take = buf.len().min(32);
+          this.written += take;
+          return Poll::Ready(Ok(take));
+        }
+        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+      }
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    let t0 = TokioInstant::now();
+    let stream = NetStream::boxed(SilentAfterWriteFail { written: 0 }, ConnectInfo::new(None));
+    let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
+    let req = Request::post("http://example.com/silent-fail")
+      .unwrap()
+      .with_body(Body::from(vec![b'u'; 4096]));
+    let err = conn
+      .send_request(req)
+      .await
+      .expect_err("silent socket after failed write must fail");
+    assert_eq!(err.error().kind(), ErrorKind::Closed);
+    assert_eq!(TokioInstant::now() - t0, Duration::from_secs(1));
+  }
+}
+
+/// A write failure after the final response head has arrived clears the write
+/// clock so a slow response body lasting longer than `write` timeout still
+/// completes cleanly.
+#[tokio::test(start_paused = true)]
+async fn failed_write_behind_final_head_stops_write_clock() {
+  struct EarlyHeadWriteFailStream {
+    head_sent: bool,
+    body_sent: bool,
+    writes: usize,
+    body_at: TokioInstant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+  }
+
+  impl AsyncRead for EarlyHeadWriteFailStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.head_sent {
+        if this.writes == 0 {
+          return Poll::Pending;
+        }
+        this.head_sent = true;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n";
+        let n = head.len().min(buf.len());
+        buf[..n].copy_from_slice(&head[..n]);
+        return Poll::Ready(Ok(n));
+      }
+      if !this.body_sent {
+        if TokioInstant::now() < this.body_at {
+          let sleep = this
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(this.body_at)));
+          if sleep.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+          }
+        }
+        this.body_sent = true;
+        let body = b"done";
+        let n = body.len().min(buf.len());
+        buf[..n].copy_from_slice(&body[..n]);
+        return Poll::Ready(Ok(n));
+      }
+      Poll::Ready(Ok(0))
+    }
+  }
+
+  impl AsyncWrite for EarlyHeadWriteFailStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if this.writes == 0 {
+        this.writes = 1;
+        // Take the request head and leave the upload body pending.
+        let take = buf.len().min(128);
+        return Poll::Ready(Ok(take));
+      }
+      if !this.head_sent {
+        return Poll::Pending;
+      }
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  // Short write timeout (500 ms), long body timeout (10 s); body arrives at 2 s.
+  let timeouts = Timeouts::client()
+    .with_write(Some(Duration::from_millis(500)))
+    .with_body(Some(Duration::from_secs(10)));
+  let opts = ClientOptions::new().with_timeouts(timeouts);
+  let body_at = TokioInstant::now() + Duration::from_secs(2);
+  let stream = NetStream::boxed(
+    EarlyHeadWriteFailStream {
+      head_sent: false,
+      body_sent: false,
+      writes: 0,
+      body_at,
+      sleep: None,
+    },
+    ConnectInfo::new(None),
+  );
+
+  let mut conn = ClientConnection::<TokioNet>::new(stream, &opts);
+  let req = Request::post("http://example.com/post-head-write-fail")
+    .unwrap()
+    .with_body(Body::from(vec![b'x'; 256 * 1024]));
+  let resp = conn
+    .send_request(req)
+    .await
+    .expect("early 200 head arrives while upload is still open");
+  assert_eq!(resp.status(), StatusCode::OK);
+  let got = resp
+    .into_body()
+    .collect(64)
+    .await
+    .expect("write clock must not kill body after write failure behind final head");
+  assert_eq!(got, b"done");
+}
+
+/// `total` is checked at the start of every body read even when response body
+/// bytes are already buffered locally.
+#[tokio::test(start_paused = true)]
+async fn buffered_body_cannot_run_past_total_deadline() {
+  let (c, s) = link(155, Plan::new());
+  let server = tokio::spawn(
+    Script::new(s)
+      .answer(response_counted(200, "", b"already-buffered-payload"))
+      .run(),
+  );
+  let mut conn = boxed_client(c, &ClientOptions::new());
+  let req = Request::get("http://example.com/total-buffered")
+    .unwrap()
+    .with_total_timeout(Duration::from_secs(5));
+  let resp = conn.send_request(req).await.unwrap();
+  let mut body = resp.into_body();
+  let mut prefix = [0u8; 4];
+  assert_eq!(body.read(&mut prefix).await.unwrap(), 4);
+  assert_eq!(&prefix, b"alre");
+
+  // Remaining bytes are already buffered in the receive window (`lent > 0`).
+  tokio::time::sleep(Duration::from_secs(6)).await;
+  let err = body
+    .read(&mut prefix)
+    .await
+    .expect_err("reading buffered bytes after total deadline must time out");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+  drop(body);
+  drop(conn);
+  let _ = server.await;
+}
+
+/// A pre-finished `Body::channel` carrying trailers that is returned inside
+/// `SendError` and retried over a fresh HTTP/1.1 connection keeps its trailers
+/// and is framed as chunked on the second attempt too.
+#[tokio::test(start_paused = true)]
+async fn retried_finished_channel_keeps_trailers() {
+  let (mut tx, body) = Body::channel(1024);
+  tx.send(Bytes::copy_from_slice(b"channel-data"))
+    .await
+    .unwrap();
+  let mut tr = Fields::new();
+  tr.append("x-chan-trailer", "kept").unwrap();
+  tx.finish(Some(tr));
+
+  let req = Request::post("http://example.com/chan-retry")
+    .unwrap()
+    .with_body(body);
+
+  // Attempt 1 fails on a pre-existing buffered byte in `NetStream`'s receive
+  // window (exercising `reconstruct_request_from_parts` -> `Body::from`),
+  // returning the request with its pre-finished channel intact.
+  let (c1, mut s1) = link(156, Plan::new());
+  s1.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+    .await
+    .unwrap();
+  let mut stream1 = NetStream::<agnostic_net::tokio::TcpStream>::boxed(c1, ConnectInfo::new(None));
+  let filled = poll_fn(|cx| stream1.poll_fill(cx, usize::MAX))
+    .await
+    .expect("fill window");
+  assert!(filled > 0);
+  let rec1 = HomeRecord::new();
+  let h1 = H1Connection::<TokioNet, CountingHome>::new(stream1, &ClientOptions::new());
+  let err = h1
+    .send_request(rec1.home(), req, None)
+    .await
+    .expect_err("buffered unsolicited response rejects attempt 1");
+  let (error, returned) = err.into_parts();
+  assert_eq!(error.kind(), ErrorKind::Closed);
+  assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+  let retry_req = *returned.expect("untouched channel request must come back");
+
+  // Attempt 2 sends the returned request on a clean connection and must frame it
+  // chunked with its trailer preserved.
+  let (c2, s2) = link(157, Plan::new());
+  let server = tokio::spawn(
+    Script::new(s2)
+      .answer(response_counted(200, "", b"ok"))
+      .run(),
+  );
+  let mut conn2 = boxed_client(c2, &ClientOptions::new());
+  let resp = conn2
+    .send_request(retry_req)
+    .await
+    .expect("retried channel request succeeds");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(16).await.unwrap(), b"ok");
+  drop(conn2);
+  let seen = server.await.unwrap();
+  let wire = String::from_utf8_lossy(&seen[0]).to_ascii_lowercase();
+  assert!(
+    wire.contains("transfer-encoding: chunked"),
+    "retried channel with trailers must use chunked framing: {wire}"
+  );
+  assert!(
+    wire.contains("channel-data"),
+    "retried channel must carry payload: {wire}"
+  );
+  assert!(
+    wire.contains("x-chan-trailer: kept"),
+    "retried channel must preserve trailers: {wire}"
+  );
+}

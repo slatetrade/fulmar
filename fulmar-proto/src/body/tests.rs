@@ -571,12 +571,22 @@ fn known_bodies_know_their_end() {
   drop(body);
   assert_eq!(calls.ends(), (0, 1));
 
-  // A channel knows it when its sender has finished.
+  // A channel knows it when its sender has finished without trailers.
   let (mut sender, body) = Body::channel(1);
   run(sender.send(fixed(b"abc"))).unwrap();
   assert_eq!(body.length(), BodyLength::Unknown);
   sender.finish(None);
   assert_eq!(body.length(), BodyLength::Exact(3));
+
+  // A finished channel with trailers stays unknown so drivers frame it for trailers,
+  // and keeps its channel representation across `into_parts()` -> `Body::from`.
+  let (mut sender, body) = Body::channel(1);
+  run(sender.send(fixed(b"abc"))).unwrap();
+  sender.finish(Some(trailers()));
+  assert_eq!(body.length(), BodyLength::Unknown);
+  let rebuilt = Body::from(body.into_parts());
+  assert_eq!(rebuilt.length(), BodyLength::Unknown);
+  assert!(matches!(rebuilt.into_parts(), BodyParts::Channel(_)));
 
   let (_, body) = Body::channel(1);
   assert_eq!((body.length(), body.is_end()), (BodyLength::Unknown, false));
