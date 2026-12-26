@@ -305,6 +305,13 @@ pub(crate) fn park_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wake
   }
 }
 
+/// Outcome of checking the engine's next deadline in [`Owner::step_deadline`].
+enum DeadlineStep {
+  Idle,
+  Continued,
+  Finished(Result<(), Error>),
+}
+
 /// Single-task owner driving one HTTP/2 [`Engine`], [`NetStream`], [`LazyTimer`], and [`Hub`].
 pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   engine: Engine<Ro, Bytes>,
@@ -463,6 +470,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
       }
 
+      // When sealed bytes wait unsent and a deadline has arrived, run the clock before reading so
+      // a late write cannot flush during `poll_fill` at the very instant the timer expires. With
+      // nothing waiting, reading stays ahead of the clock so an already-arrived answer wins.
+      if self.io.as_ref().is_some_and(|io| io.waiting() > 0) {
+        match self.step_deadline(now) {
+          DeadlineStep::Idle => {}
+          DeadlineStep::Continued => did_work = true,
+          DeadlineStep::Finished(res) => return Poll::Ready(res),
+        }
+      }
+
       // 2. read
       let mut read_in_round: usize = 0;
       while !matches!(self.engine.stage(), Stage::Closing | Stage::Closed)
@@ -555,25 +573,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
 
       // 3. time
-      if let Some(deadline) = self.engine.deadline()
-        && deadline <= now
-      {
-        did_work = true;
-        let info = &self.hub.info;
-        let ports = &mut self.ports;
-        let res = self
-          .engine
-          .handle_deadline(now, |item| Ro::on_item(ports, item, info));
-        if let Err(fault) = res {
-          self.record_error(Error::from(fault));
-        }
-        if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.finish());
-        }
-        Ro::apply_notes(&mut self.ports, now, &mut self.engine);
-        if self.engine.stage() == Stage::Closed {
-          return Poll::Ready(self.finish());
-        }
+      match self.step_deadline(now) {
+        DeadlineStep::Idle => {}
+        DeadlineStep::Continued => did_work = true,
+        DeadlineStep::Finished(res) => return Poll::Ready(res),
       }
 
       // 4. the end?
@@ -786,6 +789,33 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
 
     Poll::Pending
+  }
+
+  /// Runs the engine's deadline step when its next deadline has arrived.
+  fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
+    if !self
+      .engine
+      .deadline()
+      .is_some_and(|deadline| deadline <= now)
+    {
+      return DeadlineStep::Idle;
+    }
+    let info = &self.hub.info;
+    let ports = &mut self.ports;
+    let res = self
+      .engine
+      .handle_deadline(now, |item| Ro::on_item(ports, item, info));
+    if let Err(fault) = res {
+      self.record_error(Error::from(fault));
+    }
+    if self.engine.stage() == Stage::Closed {
+      return DeadlineStep::Finished(self.finish());
+    }
+    Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    if self.engine.stage() == Stage::Closed {
+      return DeadlineStep::Finished(self.finish());
+    }
+    DeadlineStep::Continued
   }
 
   /// Reconciles the engine's outbound progress with `io.progress()`.

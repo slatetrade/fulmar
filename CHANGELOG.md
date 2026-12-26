@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `fulmar-h2` — HTTP/2 for the pool, over TLS or without
+
+### Added
+
+- **`H2<N>`, `Never`, and `tcp_options()`** behind the `net` feature: implements
+  `fulmar_net::Protocol` for `ClientPool` (`Exclusive` as `Never`, `Shared` as
+  `ClientConnection`, `only_exclusive` false), offering `h2` alone by ALPN on `https` origins
+  (RFC 9113 §3.3), rejecting non-`h2` negotiations and `at_most < Version::H2` with
+  `ErrorKind::OtherVersion` and `RetryClass::Unprocessed`, adopting pre-negotiated streams via
+  `H2::adopt` on `N::Runtime`, and providing `tcp_options()` (`TCP_NODELAY` and 128 KiB
+  `TCP_NOTSENT_LOWAT`).
+- **TLS feature forwarding:** forwarded `fulmar-net`'s `tls`, `tls-aws-lc-rs`, `tls-ring`, and
+  `platform-roots` features weakly so the engine-only default build gains no async, network, or TLS
+  dependencies.
+- **Pooled client example and verification:** added `examples/pooled.rs` (requiring the `tokio`
+  feature), `Plan::with_stop_and_eof` and `Plan::with_write_error` in `tests/http-sim`, and
+  integration suites covering `ClientPool` lifecycle over `http-sim`, loopback TLS/prior-knowledge
+  sockets on `tokio` and `smol` with both crypto providers, and TLS 1.3 record-boundary retry
+  classification, abort silence, backpressure, alignment, 413 behind a failed write, clean
+  `close_notify` shutdown, and post-handshake session tickets.
+
 ## `fulmar-h2` — streamed request and response bodies and credit
 
 ### Added
@@ -235,6 +256,63 @@
 - **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
   `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
 
+## `fulmar-net` — TLS in the stream
+
+An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
+
+### Added
+
+- **`TlsClient` and `TlsServer`,** with the features `tls-aws-lc-rs` (alias `tls`) and `tls-ring`. `TlsClient::default_roots` trusts Mozilla's roots, `TlsClient::platform_roots` (feature `platform-roots`) the system's, and `from_config` takes a configuration of rustls. `connect` and `accept` run a handshake over any stream. `quic_config` is a copy for HTTP/3 with a session store of its own.
+- **`DialOptions::with_tls` and `with_peer_certificates`,** and **`AcceptorOptions::with_tls` and `with_tls_timeout`.** `Dialer::dial` and `Acceptor::accept` limit a handshake to 10 s, `ErrorKind::Timeout(Phase::Tls)`.
+- **Records are opened where they were received,** and up to four full ones go out in one system call. `NetStream::poll_read` over TLS makes one copy, and no block of the heap is needed for traffic.
+- **`Progress::exposed` over TLS** counts a byte when the socket has the last byte of its record. It is never too small.
+- **`ConnectInfo`** of such a stream has the version that ALPN agreed on and a `TlsInfo`.
+- **`fulmar_net::rustls`,** the version that the configurations are made with.
+- The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs`, `tls-ring` and the new `platform-roots` on to `fulmar-net`.
+
+### Changed
+
+- `Dialer::dial` refuses an `https` origin with `ErrorKind::InvalidMessage` only without a provider feature, for a host that no certificate can be for, or for a version of HTTP that does not run over TLS and TCP.
+- `NetStream::poll_discard` before `poll_shutdown` is `ErrorKind::Internal`, on every stream. Over TLS no closure alert could follow it.
+- `AsyncRead` for `NetStream` ends with `UnexpectedEof` when TLS has ended without a closure alert.
+
+## `fulmar-net` — the pool of a client on a work-stealing runtime
+
+`fulmar-net` now provides the asynchronous client connection pool over `fulmar_proto::pool::Pool`
+for every HTTP version, with one background janitor task per client and zero-allocation warm
+checkouts.
+
+### Added
+
+- **`ClientPool`, `WeakClientPool`, `Lease`, and `Home`:** per-origin locked pool slots over
+  `fulmar_proto::pool::Pool` with global `max_connections` permits and `max_idle` eviction across
+  all origins, drop-safe checkout/wait/dial futures, detached background dials for lost exclusive
+  races, `offer` for out-of-band shared connections, and weak handles (`WeakClientPool` and `Home`)
+  so dropping the last client handle immediately closes idle connections and ends the janitor.
+- **Background janitor task:** started on first checkout and restarted automatically if a client
+  outlives its runtime, polling only marked idle or shared connections through their own `Mark`
+  waker and enforcing idle and peer-hint deadlines.
+
+## `fulmar-net` — TLS in the stream
+
+An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
+
+### Added
+
+- **`TlsClient` and `TlsServer`,** with the features `tls-aws-lc-rs` (alias `tls`) and `tls-ring`. `TlsClient::default_roots` trusts Mozilla's roots, `TlsClient::platform_roots` (feature `platform-roots`) the system's, and `from_config` takes a configuration of rustls. `connect` and `accept` run a handshake over any stream. `quic_config` is a copy for HTTP/3 with a session store of its own.
+- **`DialOptions::with_tls` and `with_peer_certificates`,** and **`AcceptorOptions::with_tls` and `with_tls_timeout`.** `Dialer::dial` and `Acceptor::accept` limit a handshake to 10 s, `ErrorKind::Timeout(Phase::Tls)`.
+- **Records are opened where they were received,** and up to four full ones go out in one system call. `NetStream::poll_read` over TLS makes one copy, and no block of the heap is needed for traffic.
+- **`Progress::exposed` over TLS** counts a byte when the socket has the last byte of its record. It is never too small.
+- **`ConnectInfo`** of such a stream has the version that ALPN agreed on and a `TlsInfo`.
+- **`fulmar_net::rustls`,** the version that the configurations are made with.
+- The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs`, `tls-ring` and the new `platform-roots` on to `fulmar-net`.
+
+### Changed
+
+- `Dialer::dial` refuses an `https` origin with `ErrorKind::InvalidMessage` only without a provider feature, for a host that no certificate can be for, or for a version of HTTP that does not run over TLS and TCP.
+- `NetStream::poll_discard` before `poll_shutdown` is `ErrorKind::Internal`, on every stream. Over TLS no closure alert could follow it.
+- `AsyncRead` for `NetStream` ends with `UnexpectedEof` when TLS has ended without a closure alert.
+
 ## `fulmar-net` — from an origin to a byte stream
 
 `fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
@@ -406,17 +484,22 @@ No `Debug` and no `Display` of these prints a value of a field, a path or a body
 - **The crates need Rust 1.100,** and no longer 1.95. From that version on the allocators of the standard
   library are stable, so a crate that keeps something can take the memory for it from its caller.
 
-## `fulmar-tls` — the TLS record layer on rustls 0.24, client side
+## `fulmar-tls` — the TLS record layer on rustls 0.24
 
 A new workspace crate, not published until rustls 0.24.0 is stable. It has no I/O, no `unsafe` and no panic path of its own.
 
 ### Added
 
-- **`RecordIo`:** the record layer of one connection, for TLS (`RecordIo::client`) and for plaintext (`RecordIo::passthrough`).
+- **`RecordIo`:** the record layer of one connection, for TLS (`RecordIo::client`, `RecordIo::server`) and for plaintext (`RecordIo::passthrough`).
   - `process` opens records inside the caller's receive window (`RxBuf`), and keeps the plaintext as one contiguous prefix of it. A record that is consumed whole never moves.
   - `seal` gathers plaintext slices into records at the end of the caller's `Vec`, without an allocation when that has `sealed_capacity` bytes to spare. When a record cannot be sealed, what it left there is removed and wiped.
   - `plaintext_in` says how much of a sealed stream the peer can have read.
+  - A server holds at most `MAX_TLS_PENDING_SERVER` bytes of an unfinished handshake message, and refuses a configuration that allows early data (`RecordIoError::EarlyDataEnabled`). `Tls::server_name` has the name that the client asked for, once the handshake is complete.
 - **`VecRx`,** the reference receive window, and `harness` (feature `test-harness`), which tests any other.
+- **Configurations,** with `std` and a provider. `SystemClock` and the copies of a configuration need no provider:
+  - `default_client_config` trusts Mozilla's roots, and is built once for the process. `platform_client_config` (feature `platform-roots`, `rustls-native-certs` 0.8.5) trusts the anchors of the system, or those that `SSL_CERT_FILE` and `SSL_CERT_DIR` name. If there is none that can be read, it is an error, `RecordIoError::NoRoots`.
+  - `default_provider` is aws-lc-rs when both providers are on. `SystemClock` answers a clock before 1970 with an error, and never panics. `server_config_builder` begins a server's configuration with both.
+  - `quic_client_config`, `quic_server_config` and `default_quic_client_config` are copies for HTTP/3. A copy offers `h3` alone, and never shares a session store with its original.
 - **Re-exports:** `rustls` (feature `rustls`, `=0.24.0-dev.4`), `rustls_ring` (`tls-ring`, `=0.24.0-dev.3`) and `rustls_aws_lc_rs` (`tls-aws-lc-rs` or its alias `tls`, `=0.24.0-dev.4`). `fulmar-reactor` and `fulmar-compio` stay on rustls 0.23.
 
 ## `h1-proto` — stateless chunked body and trailer parsers

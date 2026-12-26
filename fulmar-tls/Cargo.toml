@@ -31,6 +31,9 @@ tls-aws-lc-rs = [
 # The aws-lc-rs alias, as in fulmar-reactor and fulmar-compio.
 tls = ["tls-aws-lc-rs"]
 tracing = ["fulmar-trace/tracing", "rustls?/tracing"]
+# The system's trust anchors, for `platform_client_config`. That also needs `std`
+# and a provider.
+platform-roots = ["dep:rustls-native-certs"]
 # The harness for receive windows, for the tests of a crate that writes one.
 test-harness = ["std", "rustls"]
 # Internal: compiles `tests/no_panic.rs`.
@@ -49,11 +52,19 @@ rustls = { version = "=0.24.0-dev.4", default-features = false, optional = true 
 rustls-ring = { version = "=0.24.0-dev.3", default-features = false, optional = true }
 rustls-aws-lc-rs = { version = "=0.24.0-dev.4", default-features = false, optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
 
 [dev-dependencies]
 no-panic = "0.1"
 proptest = "1"
 rcgen.workspace = true
+# A server of the drivers' rustls, for the tests of resumption alone. The crate
+# itself never names this line.
+rustls_0_23 = { package = "rustls", version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
 
 [package.metadata.docs.rs]
 all-features = true

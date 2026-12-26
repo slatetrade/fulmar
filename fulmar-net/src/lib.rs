@@ -25,12 +25,15 @@
 mod dial;
 mod eyeballs;
 mod options;
+mod pool;
 mod protocol;
 mod resolve;
 mod stream;
 #[cfg(test)]
 mod testing;
 mod timer;
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+mod tls;
 mod watch;
 
 pub use dial::{Acceptor, Dialer};
@@ -38,11 +41,20 @@ pub use eyeballs::{Eyeballs, Next};
 pub use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, InputEnd, OptionsError, Origin, Timeouts, Version,
 };
+/// The version of rustls that [`TlsClient::from_config`] and [`TlsServer::from_config`] take a
+/// configuration of.
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+pub use fulmar_tls::rustls;
 pub use options::{AcceptorOptions, DialOptions, Family, Keepalive, TcpOptions};
+pub use pool::{ClientPool, Home, Lease, WeakClientPool};
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
 pub use resolve::{Resolve, ServiceHint, SystemResolver};
 pub use stream::{Duplex, NetStream, Progress};
 pub use timer::LazyTimer;
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+pub use tls::{TlsClient, TlsServer};
 pub use watch::Watch;
 
 #[cfg(test)]

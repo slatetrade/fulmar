@@ -428,14 +428,24 @@ impl<S: Sharing> Clone for Handle<S> {
 
 impl<S: Sharing> Handle<S> {
   /// Constructs a handle and matching owner over `stream` using `options`.
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn new<N: Net>(
     stream: NetStream<N::TcpStream>,
     options: &Options,
   ) -> Result<(Self, Owner<Client, N, S>), OptionsError> {
     options.check()?;
+    Ok(Self::new_checked::<N>(stream, options))
+  }
+
+  /// Constructs a handle and matching owner over `stream` using options that have already passed
+  /// [`Options::check`].
+  pub(crate) fn new_checked<N: Net>(
+    stream: NetStream<N::TcpStream>,
+    options: &Options,
+  ) -> (Self, Owner<Client, N, S>) {
     let clock: fn() -> Instant = LazyTimer::<N::Runtime>::now;
     let now = clock();
-    let engine = Engine::<Client, Bytes>::new(options, now)?;
+    let engine = Engine::<Client, Bytes>::new_checked(options, now);
     let info = if stream.info().version().is_none() {
       Arc::new((**stream.info()).clone().with_version(Version::H2))
     } else {
@@ -459,7 +469,7 @@ impl<S: Sharing> Handle<S> {
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
     let ports = Ports::new(options.stream_window(), options.timeouts().body());
     let owner = Owner::new(engine, stream, now, hub, ports, published);
-    Ok((Self { guard }, owner))
+    (Self { guard }, owner)
   }
 
   /// Creates the future for one request. Nothing is sent until its first poll.
@@ -687,8 +697,18 @@ impl ClientConnection {
     stream: NetStream<N::TcpStream>,
     options: &Options,
   ) -> Result<(Self, ClientDriver<N>), OptionsError> {
-    let (handle, owner) = Handle::<Threads>::new::<N>(stream, options)?;
-    Ok((Self { handle }, ClientDriver { owner }))
+    options.check()?;
+    Ok(Self::new_checked::<N>(stream, options))
+  }
+
+  /// Creates a client connection handle and driver from options that have already passed
+  /// [`Options::check`].
+  pub(crate) fn new_checked<N: Net>(
+    stream: NetStream<N::TcpStream>,
+    options: &Options,
+  ) -> (Self, ClientDriver<N>) {
+    let (handle, owner) = Handle::<Threads>::new_checked::<N>(stream, options);
+    (Self { handle }, ClientDriver { owner })
   }
 
   /// Resolves with the response's head.

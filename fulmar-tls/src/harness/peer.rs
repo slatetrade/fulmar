@@ -3,10 +3,11 @@
 
 use core::{hash::Hasher, time::Duration};
 use rustls::{
-  CipherSuiteCommon, ClientConfig, Connection, ConnectionTrafficSecrets, Error, ServerConfig,
-  SideData, SliceInput, SupportedCipherSuite, Tcp, Tls12CipherSuite, Tls13CipherSuite,
+  CipherSuiteCommon, ClientConfig, ConfigBuilder, Connection, ConnectionTrafficSecrets,
+  DistinguishedName, Error, ServerConfig, SideData, SliceInput, SupportedCipherSuite, Tcp,
+  Tls12CipherSuite, Tls13CipherSuite,
   client::{
-    Resumption,
+    Resumption, WantsClientCert,
     danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput},
   },
   crypto::{
@@ -20,6 +21,7 @@ use rustls::{
   },
   enums::ContentType,
   pki_types::{CertificateDer, IpAddr, Ipv4Addr, ServerName, SubjectPublicKeyInfoDer, UnixTime},
+  server::danger::{ClientIdentity, ClientVerifier},
   time_provider::TimeProvider,
 };
 use std::{borrow::Cow, boxed::Box, sync::Arc, vec, vec::Vec};
@@ -77,13 +79,36 @@ pub fn frozen(provider: &CryptoProvider, suite: SupportedCipherSuite) -> CryptoP
 ///
 /// The error of rustls, when it refuses `provider`.
 pub fn client_config(provider: CryptoProvider) -> Result<ClientConfig, Error> {
-  let mut config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(FrozenClock))
+  Ok(forgetful(client_builder(provider).with_no_client_auth()?))
+}
+
+/// The same client. When a server asks for certificates, it shows some with the
+/// lengths in `chain`, which are none.
+///
+/// # Errors
+///
+/// The error of rustls, when it refuses `provider` or an empty `chain`.
+pub fn client_config_with(
+  provider: CryptoProvider,
+  chain: &[usize],
+) -> Result<ClientConfig, Error> {
+  let credentials = SingleCredential::from(credentials(chain)?);
+  let builder = client_builder(provider);
+  Ok(forgetful(
+    builder.with_client_credential_resolver(Arc::new(credentials))?,
+  ))
+}
+
+fn client_builder(provider: CryptoProvider) -> ConfigBuilder<ClientConfig, WantsClientCert> {
+  ClientConfig::builder_with_details(Arc::new(provider), Arc::new(FrozenClock))
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AnyServer))
-    .with_no_client_auth()?;
-  // A session remembered from one client would change the next ClientHello.
+}
+
+/// A session remembered from one client would change the next ClientHello.
+fn forgetful(mut config: ClientConfig) -> ClientConfig {
   config.resumption = Resumption::disabled();
-  Ok(config)
+  config
 }
 
 /// A server whose certificates have the lengths in `chain`, and are none.
@@ -92,15 +117,33 @@ pub fn client_config(provider: CryptoProvider) -> Result<ClientConfig, Error> {
 ///
 /// The error of rustls, when it refuses `provider` or an empty `chain`.
 pub fn server_config(provider: CryptoProvider, chain: &[usize]) -> Result<ServerConfig, Error> {
+  ServerConfig::builder_with_details(Arc::new(provider), Arc::new(FrozenClock))
+    .with_no_client_auth()
+    .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials(chain)?)))
+}
+
+/// The same server, which demands a certificate from its client, and takes any.
+///
+/// # Errors
+///
+/// Those of [`server_config`].
+pub fn asking_server_config(
+  provider: CryptoProvider,
+  chain: &[usize],
+) -> Result<ServerConfig, Error> {
+  ServerConfig::builder_with_details(Arc::new(provider), Arc::new(FrozenClock))
+    .with_client_cert_verifier(Arc::new(AnyClient))
+    .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials(chain)?)))
+}
+
+/// Certificates of these lengths, and a key that signs for them.
+fn credentials(chain: &[usize]) -> Result<Credentials, Error> {
   let chain = chain
     .iter()
     .map(|len| CertificateDer::from(vec![0x30; *len]))
     .collect();
   let identity = Arc::new(Identity::from_cert_chain(chain)?);
-  let credentials = Credentials::new_unchecked(identity, Box::new(AnyKey));
-  ServerConfig::builder_with_details(Arc::new(provider), Arc::new(FrozenClock))
-    .with_no_client_auth()
-    .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials)))
+  Ok(Credentials::new_unchecked(identity, Box::new(AnyKey)))
 }
 
 /// `provider`, whose sender makes use of what the record layer allows: an empty
@@ -370,10 +413,7 @@ impl ServerVerifier for AnyServer {
   }
 
   fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-    vec![
-      SignatureScheme::ECDSA_NISTP256_SHA256,
-      SignatureScheme::RSA_PSS_SHA256,
-    ]
+    schemes()
   }
 
   fn request_ocsp_response(&self) -> bool {
@@ -383,7 +423,50 @@ impl ServerVerifier for AnyServer {
   fn hash_config(&self, _: &mut dyn Hasher) {}
 }
 
-/// A key that signs with whatever scheme the client likes best.
+/// A verifier that demands a certificate, and accepts any.
+#[derive(Debug)]
+struct AnyClient;
+
+impl ClientVerifier for AnyClient {
+  fn verify_identity<'a>(
+    &self,
+    identity: &ClientIdentity<'a, '_>,
+  ) -> Result<VerifiedIdentity<'a>, Error> {
+    Ok(VerifiedIdentity::assertion(identity.identity.clone(), None))
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    _: &SignatureVerificationInput<'_>,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    Ok(HandshakeSignatureValid::assertion())
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    _: &SignatureVerificationInput<'_>,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    Ok(HandshakeSignatureValid::assertion())
+  }
+
+  fn root_hint_subjects(&self) -> Arc<[DistinguishedName]> {
+    Arc::new([])
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    schemes()
+  }
+}
+
+/// One scheme for each kind of key that a suite of TLS 1.2 may name.
+fn schemes() -> Vec<SignatureScheme> {
+  vec![
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::RSA_PSS_SHA256,
+  ]
+}
+
+/// A key that signs with whatever scheme the other side likes best.
 #[derive(Debug)]
 struct AnyKey;
 

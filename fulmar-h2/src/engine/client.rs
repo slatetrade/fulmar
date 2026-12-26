@@ -45,6 +45,13 @@ impl<B: AsRef<[u8]>> Engine<Client, B> {
   pub fn new(options: &Options, now: Instant) -> Result<Self, OptionsError> {
     Self::new_in(options, now, Global)
   }
+
+  /// Constructs a client HTTP/2 engine on the global allocator from options that have already
+  /// passed [`Options::check`].
+  #[cfg(feature = "net")]
+  pub(crate) fn new_checked(options: &Options, now: Instant) -> Self {
+    Self::new_checked_in(options, now, Global)
+  }
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
@@ -52,27 +59,34 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// `SETTINGS` into [`outbound`](Self::outbound).
   pub fn new_in(options: &Options, now: Instant, alloc: A) -> Result<Self, OptionsError> {
     options.check()?;
+    Ok(Self::new_checked_in(options, now, alloc))
+  }
 
+  /// Constructs a client HTTP/2 engine backed by `alloc` from options that have already passed
+  /// [`Options::check`].
+  pub(crate) fn new_checked_in(options: &Options, now: Instant, alloc: A) -> Self {
     let head_list = options
       .limits()
       .max_fields()
       .checked_mul(HEADER_FIELD_OVERHEAD)
       .and_then(|overhead| options.limits().max_head_bytes().checked_add(overhead))
       .and_then(|total| u32::try_from(total).ok())
-      .ok_or_else(|| OptionsError::new("limits"))?;
+      .unwrap_or(u32::MAX);
 
     let stream_win = options.stream_window();
     let conn_win = options.connection_window();
-    let core_limits = CoreLimits::for_client()
+    let mut core_limits = CoreLimits::for_client()
       .with_enable_push(false)
       .with_max_header_list_size(head_list)
-      .with_initial_window_size(stream_win)
-      .map_err(|_| OptionsError::new("stream_window"))?
-      .with_connection_window_size(conn_win)
-      .map_err(|_| OptionsError::new("connection_window"))?
       .with_stream_update_threshold(stream_win.checked_div(4).unwrap_or(1))
       .with_connection_update_threshold(conn_win.checked_div(4).unwrap_or(1))
       .with_max_local_streams(options.max_concurrent_streams());
+    if let Ok(updated) = core_limits.with_initial_window_size(stream_win) {
+      core_limits = updated;
+    }
+    if let Ok(updated) = core_limits.with_connection_window_size(conn_win) {
+      core_limits = updated;
+    }
 
     let core = Connection::<Client, A>::new_in(core_limits, alloc.clone());
     let mut handshake = Clock::new(options.handshake());
@@ -144,7 +158,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     if engine.core.start().is_err() {
       engine.fail_no_memory();
-      return Ok(engine);
+      return engine;
     }
 
     engine.settle(Some(now));
@@ -154,7 +168,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       engine.clocks.note(engine.idle.end());
       engine.clocks.note(engine.keepalive_deadline());
     }
-    Ok(engine)
+    engine
   }
 
   /// Queues a request. It opens when there is a stream for it.

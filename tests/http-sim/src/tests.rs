@@ -322,6 +322,53 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
   assert_eq!(seen[0], req1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn with_stop_and_eof_pauses_writes_and_delivers_read_eof() {
+  let (mut left, mut right) = link(21, Plan::new().with_stop_and_eof(Side::Left, 6));
+  right.write_all(b"reply").await.unwrap();
+
+  let (waker, _) = counting_waker();
+  let mut cx = Context::from_waker(&waker);
+  let Poll::Ready(Ok(6)) = Pin::new(&mut left).poll_write(&mut cx, b"0123456789") else {
+    panic!("expected exact 6-byte write");
+  };
+  assert!(
+    Pin::new(&mut left)
+      .poll_write(&mut cx, b"6789")
+      .is_pending()
+  );
+
+  // Left reads the buffered reply followed by clean EOF.
+  let mut back = Vec::new();
+  left.read_to_end(&mut back).await.unwrap();
+  assert_eq!(back, b"reply");
+
+  // Right reads all 6 accepted bytes followed by clean EOF.
+  let mut got = Vec::new();
+  right.read_to_end(&mut got).await.unwrap();
+  assert_eq!(got, b"012345");
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_write_error_fails_writes_while_reads_continue() {
+  let (mut left, mut right) = link(22, Plan::new().with_write_error(Side::Left, 4));
+  assert_eq!(left.write(b"abcdefgh").await.unwrap(), 4);
+  assert_eq!(
+    left.write(b"efgh").await.unwrap_err().kind(),
+    io::ErrorKind::BrokenPipe
+  );
+
+  right.write_all(b"413").await.unwrap();
+  right.close().await.unwrap();
+  let mut ans = Vec::new();
+  left.read_to_end(&mut ans).await.unwrap();
+  assert_eq!(ans, b"413");
+
+  let mut got = [0u8; 4];
+  right.read_exact(&mut got).await.unwrap();
+  assert_eq!(&got, b"abcd");
+}
+
 #[cfg(feature = "h2")]
 #[tokio::test(start_paused = true)]
 async fn h2_peers_exchange_out_of_order_and_trailers() {
