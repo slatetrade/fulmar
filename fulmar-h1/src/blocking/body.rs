@@ -114,7 +114,7 @@ enum State {
 ///
 /// [`std::io::Read::read`] wraps protocol, timeout, and transport errors in [`std::io::Error`]
 /// whose inner error is our [`Error`]. Reach it through [`std::io::Error::get_ref`] or
-/// [`std::io::Error::into_inner`]:
+/// `std::io::Error::into_inner`:
 ///
 /// ```no_run
 /// use std::io::Read;
