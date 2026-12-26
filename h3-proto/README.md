@@ -200,6 +200,25 @@ or never provided) whose bytes are absorbed, so a request's bytes must follow it
 per QUIC stream (RFC 9114 §4.1); the core does not detect an id reused after its
 abort was polled.
 
+### Ending one half of a stream
+
+QUIC ends each half of a request stream by itself, and so does the core:
+
+- **The peer asks us to stop** (a `STOP_SENDING` frame): call
+  `handle_stop_sending(id)`, and send the `RESET_STREAM` that RFC 9000 §3.5
+  demands. What was queued for the stream is dropped, later sends on it are
+  refused, and what the peer sends still arrives.
+- **We want no more of what the peer sends:** `stop_receiving(id, code)` queues a
+  `STOP_SENDING` for `poll_transmit`, and our half goes on. What still arrives is
+  taken unseen, so `handle_stream_fin(id)` is `Err(Error::Closed)`: nobody can say
+  that the message was whole.
+- **Both halves at once:** `reset_stream(id, code)`.
+
+`provide_stream` answers what became of a stream: `Provided::Registered`,
+`Provided::Rejected` (it came after our GOAWAY, or its abort is still pending), or
+`Provided::Failed` with the connection. `is_stream_blocked(id)` says whether
+`handle_stream` would answer `Error::Blocked` for it now.
+
 ### Lifecycle
 
 Internally the connection is a single explicit state machine, moving through the

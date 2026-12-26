@@ -217,17 +217,18 @@ impl BoundedQueue {
   }
 }
 
-/// One pending stream abort: the stream `id`, its application error `code`, and the
-/// halves still to signal. It is emitted as wire `RESET_STREAM` / `STOP_SENDING`
-/// directly from the dedicated reset channel (never stored in the byte [`TxRing`]).
+/// One pending stream abort: the stream `id`, and for each half that is still to
+/// signal the application error code. It is emitted as wire `RESET_STREAM` /
+/// `STOP_SENDING` directly from the dedicated reset channel (never stored in the byte
+/// [`TxRing`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PendingReset {
   id: StreamId,
-  code: u64,
-  /// Our sending half still awaits its `RESET_STREAM`.
-  reset: bool,
-  /// The peer's sending half still awaits a `STOP_SENDING`, signalled after the reset.
-  stop: bool,
+  /// Our sending half still awaits its `RESET_STREAM`, with this code.
+  reset: Option<u64>,
+  /// The peer's sending half still awaits a `STOP_SENDING` with this code, signalled
+  /// after the reset.
+  stop: Option<u64>,
   /// A best-effort abort: a server's rejection of a request stream at or above its
   /// GOAWAY, which the GOAWAY has already announced. A required abort that finds the
   /// channel full takes its place.
@@ -244,7 +245,7 @@ pub(crate) struct PendingReset {
 /// emitted as `RESET_STREAM` (and, for a GOAWAY rejection, `STOP_SENDING`) directly by
 /// [`poll_transmit`], so — unlike the byte [`TxRing`] — it is NEVER gated by ring slot
 /// capacity. The channel dedups by stream id (at most one entry per stream, FIRST code
-/// wins), and [`poll_transmit`] drains one signal per call, so it cannot hold more than
+/// wins for each half), and [`poll_transmit`] drains one signal per call, so it cannot hold more than
 /// the number of distinct streams aborted since the last poll. A handful of slots is
 /// generous headroom. A best-effort GOAWAY rejection that finds it full is skipped, and
 /// a required abort that finds it full displaces one of those; only a channel full of
@@ -264,13 +265,16 @@ pub(crate) const RESET_CAP: usize = 4;
 /// [`poll_transmit`] emits one signal per call FIRST and unconditionally (before
 /// polling the byte [`TxRing`]), so an abort can never be byte-ring-gated, dropped, or
 /// stranded behind a held front transmit. Three sources feed it: the lending `Frames`
-/// carrier records a stream-scoped error it cannot reset in place, `reset_stream` and
-/// the stream-scoped errors that the connection finds by itself record theirs, and a
-/// server that sent GOAWAY records a best-effort rejection — `RESET_STREAM` then
+/// carrier records a stream-scoped error it cannot reset in place, `reset_stream`,
+/// `stop_receiving` and the stream-scoped errors that the connection finds by itself
+/// record theirs, and a server that sent GOAWAY records a best-effort rejection — `RESET_STREAM` then
 /// `STOP_SENDING` — for each request stream at or above its identifier.
 ///
 /// Recording is DEDUPED by stream id ([`record`](Self::record)): at most one entry per
-/// stream, the FIRST code wins (exactly-once per RFC 9114 §4.1.2). FIFO is incidental —
+/// stream, the FIRST code wins (exactly-once per RFC 9114 §4.1.2). Only the two halves
+/// of a stream may end one after the other, each with a code of its own: a reset joins a
+/// stop that still waits (see [`record_reconciled`](Self::record_reconciled)). FIFO is
+/// incidental —
 /// emission order among distinct streams does not matter, which is what lets a required
 /// abort take a best-effort one's place; the queue exists only so a recorded abort
 /// survives until the next `poll_transmit`.
@@ -290,14 +294,23 @@ impl PendingResets {
     }
   }
 
-  /// Whether a reset for `id` is already recorded in the inline slots (O(1)).
-  /// The carrier's "first stream error wins" guard and the reset call sites use this
-  /// so a stream is never reset twice.
+  /// Whether a signal for `id` is recorded in the inline slots (O(1)), of either half.
+  /// The carrier's "first stream error wins" guard and the registration paths use this,
+  /// so a stream that is over is never reset twice nor taken for a new one.
   pub(crate) fn contains(&self, id: StreamId) -> bool {
     self
       .slots
       .iter()
       .any(|s| matches!(s, Some(r) if r.id == id))
+  }
+
+  /// Whether a `RESET_STREAM` for `id` is recorded (O(1)): our sending half is over. A
+  /// recorded `STOP_SENDING` alone says nothing about it.
+  pub(crate) fn resets(&self, id: StreamId) -> bool {
+    self
+      .slots
+      .iter()
+      .any(|s| matches!(s, Some(r) if r.id == id && r.reset.is_some()))
   }
 
   /// Whether at least one REQUIRED abort is queued in the inline channel (O(1)).
@@ -339,9 +352,8 @@ impl PendingResets {
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
-      code,
-      reset: true,
-      stop: true,
+      reset: Some(code),
+      stop: Some(code),
       best_effort: false,
       reconciled: false,
     })
@@ -350,12 +362,19 @@ impl PendingResets {
   /// Records a REQUIRED abort whose store removal / DATA purge bookkeeping has already
   /// run synchronously (`reset_stream`). DEDUPED by id (FIRST code wins); displaces a
   /// best-effort GOAWAY rejection when full.
+  ///
+  /// If the `STOP_SENDING` of a live stream (`stop_receiving`) still waits, the reset
+  /// joins it in its place, and both go out, each with its own code. The caller knows
+  /// that the stream was live, so no reset of it has gone out before.
   pub(crate) fn record_reconciled(&mut self, id: StreamId, code: u64, stop: bool) -> bool {
+    if let Some(waiting) = self.slots.iter_mut().flatten().find(|r| r.id == id) {
+      waiting.reset.get_or_insert(code);
+      return true;
+    }
     self.insert(PendingReset {
       id,
-      code,
-      reset: true,
-      stop,
+      reset: Some(code),
+      stop: stop.then_some(code),
       best_effort: false,
       reconciled: true,
     })
@@ -368,22 +387,21 @@ impl PendingResets {
   pub(crate) fn record_stop(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
-      code,
-      reset: false,
-      stop: true,
+      reset: None,
+      stop: Some(code),
       best_effort: false,
       reconciled: false,
     })
   }
 
-  /// Records a REQUIRED `STOP_SENDING`-only abort whose stream-slot cleanup has
-  /// already run synchronously (e.g. client push cancellation).
+  /// Records a REQUIRED `STOP_SENDING`-only abort whose stream bookkeeping has already
+  /// run synchronously: a client's push stream that is given up, or a request stream of
+  /// which the driver wants no more (`stop_receiving`).
   pub(crate) fn record_stop_reconciled(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
-      code,
-      reset: false,
-      stop: true,
+      reset: None,
+      stop: Some(code),
       best_effort: false,
       reconciled: true,
     })
@@ -397,9 +415,8 @@ impl PendingResets {
   pub(crate) fn record_rejection(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
-      code,
-      reset: true,
-      stop: true,
+      reset: Some(code),
+      stop: Some(code),
       best_effort: true,
       reconciled: true,
     })
@@ -467,62 +484,57 @@ impl PendingResets {
       if entry.best_effort != best_effort {
         continue;
       }
-      if entry.reset && entry.stop {
+      let Some(code) = entry.reset else {
+        self.remove_at(pos);
+        return entry
+          .stop
+          .map(|code| StreamKind::StopSending { id: entry.id, code });
+      };
+      if entry.stop.is_some() {
         // The reset now; the entry stays in place for its STOP_SENDING.
         if let Some(slot) = self.slots.get_mut(pos) {
           *slot = Some(PendingReset {
-            reset: false,
-            ..entry
-          });
-        }
-        return Some(StreamKind::ResetStream {
-          id: entry.id,
-          code: entry.code,
-        });
-      }
-      self.remove_at(pos);
-      return Some(if entry.reset {
-        StreamKind::ResetStream {
-          id: entry.id,
-          code: entry.code,
-        }
-      } else {
-        StreamKind::StopSending {
-          id: entry.id,
-          code: entry.code,
-        }
-      });
-    }
-    None
-  }
-
-  /// Clears any pending `STOP_SENDING` for `id` once the peer has terminated its
-  /// sending half (`RESET_STREAM` or `FIN`, RFC 9000 §3.5), while retaining any
-  /// outstanding response-side `RESET_STREAM`. Removes the entry if neither half
-  /// remains to signal.
-  pub(crate) fn clear_stop(&mut self, id: StreamId) {
-    let live = self.len.min(RESET_CAP);
-    for pos in 0..live {
-      let Some(entry) = self.slots.get(pos).copied().flatten() else {
-        continue;
-      };
-      if entry.id != id {
-        continue;
-      }
-      if !entry.stop {
-        return;
-      }
-      if entry.reset {
-        if let Some(slot) = self.slots.get_mut(pos) {
-          *slot = Some(PendingReset {
-            stop: false,
+            reset: None,
             ..entry
           });
         }
       } else {
         self.remove_at(pos);
       }
+      return Some(StreamKind::ResetStream { id: entry.id, code });
+    }
+    None
+  }
+
+  /// Clears any pending `STOP_SENDING` for `id` once the peer has terminated its
+  /// sending half (`RESET_STREAM` or `FIN`, RFC 9000 §3.5), while retaining any
+  /// outstanding response-side `RESET_STREAM`.
+  pub(crate) fn clear_stop(&mut self, id: StreamId) {
+    self.amend(id, |entry| entry.stop = None);
+  }
+
+  /// Clears any pending `RESET_STREAM` for `id`, whose sending half the driver has reset
+  /// itself, while retaining any outstanding `STOP_SENDING`.
+  pub(crate) fn clear_reset(&mut self, id: StreamId) {
+    self.amend(id, |entry| entry.reset = None);
+  }
+
+  /// Changes the entry of `id`, if there is one, and removes it if neither half remains to
+  /// signal.
+  fn amend(&mut self, id: StreamId, change: impl FnOnce(&mut PendingReset)) {
+    let Some(pos) = self
+      .slots
+      .iter()
+      .position(|s| matches!(s, Some(r) if r.id == id))
+    else {
       return;
+    };
+    let Some(entry) = self.slots.get_mut(pos).and_then(Option::as_mut) else {
+      return;
+    };
+    change(entry);
+    if entry.reset.is_none() && entry.stop.is_none() {
+      self.remove_at(pos);
     }
   }
 

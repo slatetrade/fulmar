@@ -84,6 +84,19 @@ impl StreamRole {
   }
 }
 
+/// What became of a stream that a driver gave to `Connection::provide_stream`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant)]
+pub enum Provided {
+  /// The connection knows the stream, or knew it already.
+  Registered,
+  /// The stream was turned away, and the connection goes on. The transmits that abort
+  /// it are queued. A stream that came after our GOAWAY gets none while four other
+  /// aborts wait, for the GOAWAY has told the client already.
+  Rejected,
+  /// The connection has failed, now or before. [`Event::ConnError`] says why.
+  Failed,
+}
+
 /// What kind of stream a [`Transmit`] targets — so the driver knows the quinn call.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap)]
 #[unwrap(ref, ref_mut)]

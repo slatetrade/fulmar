@@ -843,7 +843,6 @@ impl QpackEncoder {
 
   /// Fatal decoder-stream error detected when explicit consumption or purge
   /// disproved a previously deferred provisional acknowledgment.
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   #[inline]
   pub(crate) const fn decoder_stream_error(&self) -> Option<H3Error> {
     self.deferred_decoder_error
@@ -1732,7 +1731,6 @@ pub(crate) struct QpackDecoder {
   /// deduplicated by `StreamId`, so bursts of `> EVENT_CAP` unblocked streams
   /// are never silently dropped).
   pending_unblocked: VecDeque<StreamId>,
-  pub(crate) deferred_retire: Vec<(StreamId, bool)>,
   pub(crate) out: QpackOutBuf,
 }
 
@@ -1749,7 +1747,6 @@ impl QpackDecoder {
       last_blocked_prefix: None,
       blocked: Vec::new(),
       pending_unblocked: VecDeque::new(),
-      deferred_retire: Vec::new(),
       out: QpackOutBuf::new(),
     }
   }
