@@ -17,3 +17,10 @@ fn a_thousand_requests() {
 fn against_hyper() {
   smol::block_on(common::run_against_hyper::<SmolNet, _, _>(smol::spawn));
 }
+
+#[test]
+fn both_ways_at_once() {
+  smol::block_on(common::run_both_ways_at_once_loopback::<SmolNet, _, _>(
+    smol::spawn,
+  ));
+}

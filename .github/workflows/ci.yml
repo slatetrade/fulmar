@@ -1488,6 +1488,10 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
 
   uri-corpus:
     runs-on: ubuntu-latest
