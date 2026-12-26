@@ -23,7 +23,7 @@ use h2_proto::{
 };
 use libnghttp2_sys as ng;
 
-use crate::c_ffi::{Ng2Headers, nghttp2_mem_table, to_nghttp2_nvs};
+use crate::c_ffi::{Ng2Headers, nghttp2_mem_ptr, to_nghttp2_nvs};
 
 const CONCURRENT_STREAMS: usize = 100;
 const MAX_CONCURRENT_SETTING: u32 = 256;
@@ -433,14 +433,14 @@ impl NgPair {
     // SAFETY: Create client and server sessions with optional tracked allocator.
     unsafe {
       if track_allocs {
-        let mut mem = nghttp2_mem_table();
+        let mem = nghttp2_mem_ptr();
         assert_eq!(
           ng::nghttp2_session_client_new3(
             &mut client,
             cbs,
             (&mut *cli_state as *mut NgRecvState).cast(),
             ptr::null(),
-            &mut mem,
+            mem,
           ),
           0
         );
@@ -450,7 +450,7 @@ impl NgPair {
             cbs,
             (&mut *srv_state as *mut NgRecvState).cast(),
             ptr::null(),
-            &mut mem,
+            mem,
           ),
           0
         );

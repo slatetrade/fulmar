@@ -1,6 +1,7 @@
 //! C FFI wrappers for `nghttp2` (`libnghttp2-sys`) and optional `ls-hpack`
 //! (`LSHPACK_DIR`), with exact C allocation accounting when running `_alloc`.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -99,14 +100,24 @@ unsafe extern "C" fn tracked_realloc(
   unsafe { new_raw.add(HDR_SIZE) as *mut c_void }
 }
 
-pub fn nghttp2_mem_table() -> ng::nghttp2_mem {
-  ng::nghttp2_mem {
-    mem_user_data: ptr::null_mut(),
-    malloc: Some(tracked_malloc),
-    free: Some(tracked_free),
-    calloc: Some(tracked_calloc),
-    realloc: Some(tracked_realloc),
-  }
+struct SyncNg2Mem(UnsafeCell<ng::nghttp2_mem>);
+// SAFETY: `TRACKED_NG2_MEM` holds only immutable function pointers and a null user_data;
+// nghttp2 takes `*mut nghttp2_mem` by signature and never mutates the vtable.
+unsafe impl Sync for SyncNg2Mem {}
+
+static TRACKED_NG2_MEM: SyncNg2Mem = SyncNg2Mem(UnsafeCell::new(ng::nghttp2_mem {
+  mem_user_data: ptr::null_mut(),
+  malloc: Some(tracked_malloc),
+  free: Some(tracked_free),
+  calloc: Some(tracked_calloc),
+  realloc: Some(tracked_realloc),
+}));
+
+/// Returns a `'static` pointer to the tracked `nghttp2_mem` table.
+/// `nghttp2_hd_inflate_new2` and `nghttp2_hd_deflate_new2` retain this pointer
+/// directly in `ctx.mem` for the lifetime of the inflater/deflater.
+pub fn nghttp2_mem_ptr() -> *mut ng::nghttp2_mem {
+  TRACKED_NG2_MEM.0.get()
 }
 
 /// Converts a `FieldListOracle` into `nghttp2_nv` descriptors borrowing directly
@@ -173,9 +184,8 @@ impl NgInflater {
   pub fn new(track_allocs: bool) -> Self {
     let mut raw = ptr::null_mut();
     let rc = if track_allocs {
-      let mut mem = nghttp2_mem_table();
-      // SAFETY: `raw` and `mem` are valid pointers; nghttp2 copies `mem` by value.
-      unsafe { ng::nghttp2_hd_inflate_new2(&mut raw, &mut mem) }
+      // SAFETY: `raw` is a valid out-pointer and `nghttp2_mem_ptr()` lives for `'static`.
+      unsafe { ng::nghttp2_hd_inflate_new2(&mut raw, nghttp2_mem_ptr()) }
     } else {
       // SAFETY: `raw` is a valid out-pointer.
       unsafe { ng::nghttp2_hd_inflate_new(&mut raw) }
@@ -254,9 +264,8 @@ impl NgDeflater {
   pub fn new(max_table_size: usize, track_allocs: bool) -> Self {
     let mut raw = ptr::null_mut();
     let rc = if track_allocs {
-      let mut mem = nghttp2_mem_table();
-      // SAFETY: `raw` and `mem` are valid pointers.
-      unsafe { ng::nghttp2_hd_deflate_new2(&mut raw, max_table_size, &mut mem) }
+      // SAFETY: `raw` is a valid out-pointer and `nghttp2_mem_ptr()` lives for `'static`.
+      unsafe { ng::nghttp2_hd_deflate_new2(&mut raw, max_table_size, nghttp2_mem_ptr()) }
     } else {
       // SAFETY: `raw` is a valid out-pointer.
       unsafe { ng::nghttp2_hd_deflate_new(&mut raw, max_table_size) }
