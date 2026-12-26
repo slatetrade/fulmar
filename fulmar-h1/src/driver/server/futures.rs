@@ -626,8 +626,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     head: fulmar_proto::ResponseHead,
     parts: BodyParts,
   ) -> Result<(), Error> {
+    // Channels can carry trailers even when already finished; frame them as chunked so HTTP/1.1
+    // preserves trailers instead of selecting a counted body from `Body::length`.
+    let is_channel = matches!(parts, BodyParts::Channel(_));
     let mut body = Some(Body::from_source(parts.into_source()));
-    let expected = body.as_ref().map_or(BodyLength::Exact(0), Body::length);
+    let expected = if is_channel {
+      BodyLength::Unknown
+    } else {
+      body.as_ref().map_or(BodyLength::Exact(0), Body::length)
+    };
     let has_trailers = matches!(expected, BodyLength::Unknown);
     let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
 

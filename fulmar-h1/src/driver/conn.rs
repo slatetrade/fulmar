@@ -977,6 +977,20 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         };
         (len, has_t, sending, saved)
       }
+      BodyParts::Channel(receiver) => {
+        // A channel may already carry trailing fields even after its sender called `finish`, while
+        // `Body::length` reports payload octets excluding trailers. Frame channels as chunked so
+        // HTTP/1.1 never drops trailers attached to a pre-finished channel.
+        let body = Body::from_source(BodyParts::Channel(receiver).into_source());
+        let saved = SavedRequest::Streamed { head, options };
+        let sending = Some(Sending::Streamed {
+          body,
+          has_trailers: true,
+          expected_zero: false,
+          used: false,
+        });
+        (BodyLength::Unknown, true, sending, saved)
+      }
       other => {
         let body = Body::from_source(other.into_source());
         let len = body.length();
