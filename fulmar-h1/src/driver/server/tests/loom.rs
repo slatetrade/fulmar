@@ -728,6 +728,7 @@ fn run_pause(faults: FaultSwitches) {
     let (mut conn, peer) = make_server(&initial, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
+    begin_body(&mut body);
     let pc_done = Signal::new();
     let pc_done_r = pc_done.clone();
     let peer_t = peer.clone();
@@ -747,7 +748,7 @@ fn run_pause(faults: FaultSwitches) {
     let t_writer = thread::spawn(move || {
       block_on(resp1.peer_closed());
       pc_done.fire();
-      drop(resp1);
+      let _ = block_on(resp1.respond(Response::new(StatusCode::OK)));
     });
 
     let t_peer = thread::spawn(move || {
