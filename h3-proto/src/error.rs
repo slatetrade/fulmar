@@ -102,17 +102,14 @@ pub enum H3Error {
   #[error("H3_ID_ERROR")]
   IdError,
   /// `H3_REQUEST_REJECTED` (0x010b): the request was rejected without being
-  /// processed. Used by a server as a capacity backstop or after GOAWAY — a
-  /// stream the driver presents beyond the server's `StreamStore` capacity or
-  /// cutoff is reset with this code (RFC 9114 §4.1.1 / §8.1) without failing
-  /// the connection, since HTTP/3 has no `SETTINGS_MAX_CONCURRENT_STREAMS` and
-  /// the real bound is QUIC's `MAX_STREAMS`.
+  /// processed. Used by a server after GOAWAY: a request stream at or above the
+  /// identifier it sent is reset with this code (RFC 9114 §4.1.1 / §8.1) without
+  /// failing the connection.
   #[error("H3_REQUEST_REJECTED")]
   RequestRejected,
   /// `H3_REQUEST_CANCELLED` (0x010c): the request or its response is no longer
   /// needed (RFC 9114 §8.1). Used when a client cancels an outbound request
-  /// stream, including when the client's local `StreamStore` is at capacity
-  /// (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers).
+  /// stream (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers).
   #[error("H3_REQUEST_CANCELLED")]
   RequestCancelled,
   /// `H3_EXCESSIVE_LOAD` (0x0107): the peer placed an implausibly large load on a

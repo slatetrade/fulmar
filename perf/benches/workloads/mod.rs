@@ -19,7 +19,7 @@
 //! | W5 | `form_dispositions`, `form_fields_and_file` | formdata-proto reads a whole form |
 //! | W6 | `ws_recv_*`, `ws_assemble_*`, `ws_send_*`, `ws_send_in_place_*` | WebSocket frames read (unmasked), assembled into owned messages, or written (copying or in place) |
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
-//! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_stream_first_headers` | QPACK field sections and h3-proto stream reads |
+//! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_request_head` | QPACK field sections and h3-proto stream reads |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
 //! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
@@ -489,11 +489,11 @@ pub const WORKLOADS: &[Workload] = &[
     run: qpack::stream_data_1b,
   },
   Workload {
-    name: "h3_stream_first_headers",
+    name: "h3_request_head",
     family: Family::Qpack,
     lo: 9,
     hi: 18,
-    run: qpack::stream_first_headers,
+    run: qpack::request_head,
   },
   // ── W9: uri-proto, n endpoints, references, URIs, or query values ──
   Workload {

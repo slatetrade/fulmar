@@ -1,6 +1,6 @@
 //! QPACK header compression (RFC 9204): static-table zero-alloc codec on all
 //! tiers, plus optional dynamic table, encoder/decoder streams, and bounded
-//! blocked-stream support on heap tiers.
+//! blocked-stream support with a heap.
 
 mod decode;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -40,8 +40,8 @@ pub(crate) fn is_sensitive_header(name: &str) -> bool {
   )
 }
 
-/// Owned `(name, value, never_index)` field used internally by the heap-tier
-/// QPACK dynamic codec. Field values are raw bytes so RFC 9110 §5.5 `obs-text`
+/// Owned `(name, value, never_index)` field used internally by the QPACK dynamic
+/// codec. Field values are raw bytes so RFC 9110 §5.5 `obs-text`
 /// (`0x80..=0xFF`) is preserved verbatim.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Eq, PartialEq)]
