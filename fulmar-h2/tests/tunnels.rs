@@ -331,25 +331,40 @@ fn an_echo() {
 
             let srv_opts = Options::server().with_extended_connect(true);
             let mut server = ServerConnection::<TokioNet>::new(s_stream, &srv_opts).unwrap();
+            let (srv_done_tx, srv_done_rx) = tokio::sync::oneshot::channel::<()>();
             let srv_task = tokio::spawn(async move {
+              let mut done_tx = Some(srv_done_tx);
               while let Some(ex) = server.next_request().await.unwrap() {
-                tokio::spawn(async move {
-                  let (_req, responder) = ex.into_parts();
-                  let tunnel = responder
-                    .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
-                    .await
-                    .unwrap();
-                  common::drive_tunnel_duplex(
-                    tunnel,
-                    2,
-                    s_len,
-                    1,
-                    c_len,
-                    chunk_seed ^ 0xFF,
-                    !client_closes_first,
-                  )
-                  .await;
-                });
+                let (req, responder) = ex.into_parts();
+                if req.head().method() == &Method::CONNECT {
+                  let tx = done_tx.take();
+                  tokio::spawn(async move {
+                    let tunnel = responder
+                      .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+                      .await
+                      .unwrap();
+                    common::drive_tunnel_duplex(
+                      tunnel,
+                      2,
+                      s_len,
+                      1,
+                      c_len,
+                      chunk_seed ^ 0xFF,
+                      !client_closes_first,
+                    )
+                    .await;
+                    if let Some(tx) = tx {
+                      let _ = tx.send(());
+                    }
+                  });
+                } else {
+                  tokio::spawn(async move {
+                    responder
+                      .respond(Response::new(StatusCode::OK))
+                      .await
+                      .unwrap();
+                  });
+                }
               }
             });
 
@@ -371,6 +386,15 @@ fn an_echo() {
               client_closes_first,
             )
             .await;
+
+            // Wait for the server tunnel to receive our final bytes + END_STREAM and drain any
+            // in-flight server WINDOW_UPDATEs before tearing down the simulated link.
+            srv_done_rx.await.unwrap();
+            let sync_resp = conn
+              .send_request(Request::get("http://sim.test/sync").unwrap())
+              .await
+              .unwrap();
+            assert_eq!(sync_resp.head().status(), StatusCode::OK);
 
             conn.shutdown();
             drop(conn);
