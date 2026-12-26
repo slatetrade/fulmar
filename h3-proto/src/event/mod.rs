@@ -90,7 +90,8 @@ pub enum Provided {
   /// The connection knows the stream, or knew it already.
   Registered,
   /// The stream was turned away, and the connection goes on. The transmits that abort
-  /// it are queued, or were sent before.
+  /// it are queued. A stream that came after our GOAWAY gets none while four other
+  /// aborts wait, for the GOAWAY has told the client already.
   Rejected,
   /// The connection has failed, now or before. [`Event::ConnError`] says why.
   Failed,
