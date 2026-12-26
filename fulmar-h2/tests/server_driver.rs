@@ -562,11 +562,22 @@ async fn a_thousand_exchanges() {
       }
       if (id + 1).is_multiple_of(25) {
         let target = id + 1;
-        while client.streams().values().filter(|s| s.end_stream).count() < target {
-          let evs = client.next_events().await;
-          assert!(
-            !evs.is_empty(),
-            "H2Client ended early before batch {target} finished"
+        let batch_res = tokio::time::timeout(Duration::from_secs(60), async {
+          while client.streams().values().filter(|s| s.end_stream).count() < target {
+            let evs = client.next_events().await;
+            assert!(
+              !evs.is_empty(),
+              "H2Client ended early before batch {target} finished (done={})",
+              client.streams().values().filter(|s| s.end_stream).count()
+            );
+          }
+        })
+        .await;
+        if batch_res.is_err() {
+          panic!(
+            "H2Client batch {target} timed out (done={} open={})",
+            client.streams().values().filter(|s| s.end_stream).count(),
+            client.open_stream_count()
           );
         }
       }
@@ -3125,6 +3136,7 @@ async fn slow_and_hostile() {
           .with_idle(Some(Duration::from_millis(250)))
           .with_write(Some(Duration::from_millis(250)))
           .with_request_head(Some(Duration::from_millis(250)))
+          .with_drain(Some(Duration::from_millis(250)))
           .with_linger(Some(Duration::from_millis(100))),
       )
   };
@@ -3463,23 +3475,20 @@ async fn slow_and_hostile() {
     assert_eq!(server.stats().open(), 0);
   }
 
-  // 5. PRIORITY_UPDATE flood without end -> Protocol (ENHANCE_YOUR_CALM).
+  // 5. PRIORITY_UPDATE flood without end (distinct idle stream IDs exceeding max_concurrent_streams)
+  // -> Protocol (PROTOCOL_ERROR).
   {
     let res = run_hostile_case("priority_update_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let mut payload = Vec::from(1u32.to_be_bytes());
-      payload.extend_from_slice(b"u=1, i");
-      let frame = raw_frame(0x10, 0x00, 0, &payload);
-      let mut batch = Vec::with_capacity(frame.len() * 256);
-      for _ in 0..256 {
-        batch.extend_from_slice(&frame);
+      let mut batch = Vec::with_capacity(512 * 20);
+      for i in 0..512u32 {
+        let sid = 1 + i * 2;
+        let mut payload = Vec::from(sid.to_be_bytes());
+        payload.extend_from_slice(b"u=1, i");
+        batch.extend_from_slice(&raw_frame(0x10, 0x00, 0, &payload));
       }
-      for _ in 0..50 {
-        if tcp.write_all(&batch).is_err() {
-          break;
-        }
-      }
+      let _ = tcp.write_all(&batch);
       let mut drain = [0u8; 4096];
       while let Ok(n) = tcp.read(&mut drain) {
         if n == 0 {
@@ -3500,11 +3509,12 @@ async fn slow_and_hostile() {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
       let frame = raw_frame(0x04, 0x00, 0, &[]);
-      let mut batch = Vec::with_capacity(frame.len() * 256);
-      for _ in 0..256 {
+      // 2,048 frames (18 KiB) fit in a single loopback read, overflowing max_pending_control_frames (1,024).
+      let mut batch = Vec::with_capacity(frame.len() * 2048);
+      for _ in 0..2048 {
         batch.extend_from_slice(&frame);
       }
-      for _ in 0..25 {
+      for _ in 0..64 {
         if tcp.write_all(&batch).is_err() {
           break;
         }
@@ -3525,7 +3535,15 @@ async fn slow_and_hostile() {
 
   // 7. No ACK for SETTINGS -> handshake timeout (SETTINGS_TIMEOUT).
   {
-    let res = run_hostile_case("no_settings_ack", fast_opts(), |addr| {
+    let handshake_opts = fast_opts().with_timeouts(
+      Timeouts::server()
+        .with_idle(Some(Duration::from_secs(5)))
+        .with_write(Some(Duration::from_millis(250)))
+        .with_request_head(Some(Duration::from_millis(250)))
+        .with_drain(Some(Duration::from_millis(250)))
+        .with_linger(Some(Duration::from_millis(100))),
+    );
+    let res = run_hostile_case("no_settings_ack", handshake_opts, |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, false);
       let mut buf = [0u8; 512];
@@ -3559,6 +3577,12 @@ async fn slow_and_hostile() {
       let cont = raw_frame(0x09, 0x00, 1, &block);
       for _ in 0..200 {
         if tcp.write_all(&cont).is_err() {
+          break;
+        }
+      }
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
           break;
         }
       }
