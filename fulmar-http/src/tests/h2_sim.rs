@@ -573,6 +573,9 @@ async fn a_version_that_changes() {
     // Expire idle connections and verify `stats()` is all zeros.
     tokio::time::advance(Duration::from_secs(120)).await;
     settle().await;
+    // Allow delayed FIN / orderly client linger (5 s) on any idle H2 connection to finish.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
     let stats = client.stats();
     assert_eq!(stats.busy(), 0);
     assert_eq!(stats.dialing(), 0);
@@ -759,6 +762,9 @@ async fn a_version_that_changes() {
     }
 
     tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    // Allow delayed FIN / orderly client linger (5 s) on any idle H2 connection to finish.
+    tokio::time::advance(Duration::from_secs(10)).await;
     settle().await;
     let stats = client.stats();
     assert_eq!(stats.busy(), 0);

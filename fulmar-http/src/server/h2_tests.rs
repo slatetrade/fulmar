@@ -772,6 +772,16 @@ async fn plain_h1_after_preface_sniff_keeps_accept_request_head_deadline() {
   client_end.write_all(b"G").await.unwrap();
   client_end.flush().await.unwrap();
 
+  let mut buf = [0u8; 512];
+  let n = client_end.read(&mut buf).await.unwrap();
+  let reply = String::from_utf8_lossy(&buf[..n]);
+  assert!(
+    reply.starts_with("HTTP/1.1 408 "),
+    "expected 408 Request Timeout at accept + request_head, got {reply:?}"
+  );
+  assert_eq!(t0.elapsed(), Duration::from_secs(30));
+  drop(client_end);
+
   let err = srv
     .await
     .unwrap()
