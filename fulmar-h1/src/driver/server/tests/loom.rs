@@ -38,23 +38,23 @@ fn run_model(f: impl Fn() + Send + Sync + 'static) {
 /// missed wakeups.
 #[derive(Clone)]
 struct Signal {
-  inner: Arc<LoomMutex<(bool, Option<Waker>)>>,
+  inner: Arc<LoomMutex<(bool, Vec<Waker>)>>,
 }
 
 impl Signal {
   fn new() -> Self {
     Self {
-      inner: Arc::new(LoomMutex::new((false, None))),
+      inner: Arc::new(LoomMutex::new((false, Vec::new()))),
     }
   }
 
   fn fire(&self) {
-    let waker = {
+    let wakers = {
       let mut st = self.inner.lock().unwrap();
       st.0 = true;
-      st.1.take()
+      std::mem::take(&mut st.1)
     };
-    if let Some(w) = waker {
+    for w in wakers {
       w.wake();
     }
   }
@@ -64,7 +64,7 @@ impl Signal {
     if st.0 {
       Poll::Ready(())
     } else {
-      st.1 = Some(cx.waker().clone());
+      st.1.push(cx.waker().clone());
       Poll::Pending
     }
   }
