@@ -492,11 +492,15 @@ impl<S: Sharing> Ports<S> {
         let Some((receiver, waker, wants)) = port.outgoing.receiver_mut() else {
           break;
         };
-        if !*wants {
-          break;
-        }
         let mut cx = Context::from_waker(waker);
-        receiver.poll_data(&mut cx)
+        if !*wants {
+          match receiver.poll_failed(&mut cx) {
+            Poll::Ready(err) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => Poll::Pending,
+          }
+        } else {
+          receiver.poll_data(&mut cx)
+        }
       };
 
       match poll {

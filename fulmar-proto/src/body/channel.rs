@@ -31,6 +31,8 @@ struct Channel {
   sender: Option<Waker>,
   /// A `closed` that waits for the reader's end.
   watcher: Option<Waker>,
+  /// A reader waiting only for the sender to fail (not chunks or a clean end).
+  fail_watcher: Option<Waker>,
 }
 
 enum End {
@@ -56,6 +58,7 @@ pub(super) fn channel(most: usize) -> (BodySender, BodyReceiver) {
     reader: None,
     sender: None,
     watcher: None,
+    fail_watcher: None,
   }));
   let sender = BodySender {
     channel: channel.clone(),
@@ -128,13 +131,22 @@ impl BodySender {
 
   fn end(&mut self, end: End) {
     self.has_ended = true;
-    let (reader, _own, _replaced) = self.channel.with(|channel| {
+    let is_failed = matches!(end, End::Failed(_));
+    let (reader, fail_watcher, _own, _replaced) = self.channel.with(|channel| {
       // A `send` or a `closed` that was dropped has left its waker, which holds the memory of its
       // task.
       let own = (channel.sender.take(), channel.watcher.take());
-      (channel.reader.take(), own, channel.end.replace(end))
+      (
+        channel.reader.take(),
+        channel.fail_watcher.take(),
+        own,
+        channel.end.replace(end),
+      )
     });
     wake(reader);
+    if is_failed {
+      wake(fail_watcher);
+    }
   }
 
   /// Waits until nobody reads the body any more, for a sender that would do its work in vain then.
@@ -205,6 +217,25 @@ impl BodyReceiver {
     data
   }
 
+  /// Ready with the error once the sender has failed or been dropped without
+  /// [`BodySender::finish`].
+  ///
+  /// Parks a waker that is woken only when the sender fails (never on chunks or a clean end),
+  /// so a backpressured driver can detect a dropped sender even while it stops pulling chunks.
+  pub fn poll_failed(&mut self, cx: &mut Context<'_>) -> Poll<Error> {
+    let mut replaced = None;
+    let failed = self.channel.with(|channel| match &channel.end {
+      Some(End::Failed(error)) => Poll::Ready(error.clone()),
+      Some(End::Clean(_)) => Poll::Pending,
+      None => {
+        replaced = park(&mut channel.fail_watcher, cx.waker());
+        Poll::Pending
+      }
+    });
+    drop(replaced);
+    failed
+  }
+
   /// The trailers, once, behind the last chunk. `None` if there are none.
   pub fn trailers(&mut self) -> Option<Fields> {
     let trailers = self.channel.with(|channel| match &mut channel.end {
@@ -239,7 +270,11 @@ impl Drop for BodyReceiver {
       channel.is_read = false;
       channel.bytes = 0;
       // The waker of the reader holds the memory of its task, as the chunks hold theirs.
-      let own = (mem::take(&mut channel.chunks), channel.reader.take());
+      let own = (
+        mem::take(&mut channel.chunks),
+        channel.reader.take(),
+        channel.fail_watcher.take(),
+      );
       (own, channel.sender.take(), channel.watcher.take())
     });
     wake(sender);

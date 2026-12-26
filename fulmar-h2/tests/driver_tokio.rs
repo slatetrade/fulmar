@@ -3993,6 +3993,119 @@ async fn a_sender_that_is_dropped() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn dropped_sender_resets_while_backpressured_without_write_timeout() {
+  const ONE_MIB: usize = 1024 * 1024;
+  let (c_end, s_end) = link(331, Plan::new().with_buffer(256 * 1024));
+  let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+  let srv_limits = CoreLimits::for_server()
+    .with_connection_window_size(65_535)
+    .unwrap()
+    .with_initial_window_size(65_535)
+    .unwrap();
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::with_limits(s_end, srv_limits);
+    // Never release inbound DATA so the peer stream window stays shut at 0.
+    server.set_auto_release(false);
+    let mut shut_tx = Some(shut_tx);
+    let mut cancel_tx = Some(cancel_tx);
+    let mut received = 0usize;
+    server
+      .run_script(|_peer, ev| {
+        match ev {
+          PeerEvent::Data { len, .. } => {
+            received += len;
+            if received >= 65_535
+              && let Some(tx) = shut_tx.take()
+            {
+              let _ = tx.send(());
+            }
+          }
+          PeerEvent::Reset {
+            code: H2Error::Cancel,
+            ..
+          } => {
+            if let Some(tx) = cancel_tx.take() {
+              let _ = tx.send(());
+            }
+          }
+          _ => {}
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  // Disable `Wait::Write` so only channel failure detection can reclaim the slot.
+  let opts = Options::client().with_timeouts(Timeouts::client().with_write(None).with_idle(None));
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let driver_task = tokio::spawn(driver);
+
+  let (mut tx, body) = Body::channel(64 * 1024);
+  let req_task = tokio::spawn({
+    let c = conn.clone();
+    async move {
+      c.send_request(
+        Request::post("http://sim.test/backpressured-drop")
+          .unwrap()
+          .with_body(body),
+      )
+      .await
+    }
+  });
+
+  // Push a 1 MiB chunk so the engine fills the 65,535-byte peer stream window and retains
+  // > 32 KiB queued (`wants == false`, so `feed` stops pulling chunks).
+  tx.send(Bytes::from(vec![b'B'; ONE_MIB])).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), shut_rx)
+    .await
+    .expect("peer stream window must fill to 0")
+    .unwrap();
+  assert_eq!(conn.stats().open(), 1);
+
+  // Drop the sender without `finish()` while the peer does nothing.
+  drop(tx);
+
+  // `RST_STREAM(CANCEL)` must arrive immediately and `stats().open()` must fall to 0.
+  tokio::time::timeout(Duration::from_secs(5), cancel_rx)
+    .await
+    .expect("dropped sender under backpressure must send RST_STREAM(CANCEL)")
+    .unwrap();
+  let err = tokio::time::timeout(Duration::from_secs(5), req_task)
+    .await
+    .expect("request future must resolve after sender drop")
+    .unwrap()
+    .expect_err("request must fail with BodySource")
+    .into_parts()
+    .0;
+  assert_eq!(err.kind(), ErrorKind::BodySource);
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+  for _ in 0..8 {
+    if conn.stats().open() == 0 {
+      break;
+    }
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(
+    conn.stats().open(),
+    0,
+    "open stream count must drop to 0 while peer stays quiet"
+  );
+
+  conn.shutdown();
+  drop(conn);
+  assert!(driver_task.await.unwrap().is_ok());
+  let report = server_task.await.unwrap();
+  let s1 = report.streams.get(&StreamId::new(1).unwrap()).expect("s1");
+  assert_eq!(s1.reset_code, Some(H2Error::Cancel));
+  assert!(!s1.end_stream);
+}
+
 // =========================================================================
 // 34. the_answer_comes_first
 // =========================================================================

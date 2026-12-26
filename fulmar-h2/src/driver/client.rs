@@ -458,7 +458,8 @@ impl<S: Sharing> Handle<S> {
     ));
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
     let ports = Ports::new(options.stream_window(), options.timeouts().body());
-    let owner = Owner::new(engine, stream, now, hub, ports, published);
+    let owner = Owner::new(engine, stream, now, hub, ports, published)
+      .with_linger(options.timeouts().linger());
     Ok((Self { guard }, owner))
   }
 
@@ -775,6 +776,9 @@ impl SharedConnection for ClientConnection {
 /// connection ended by [`ClientConnection::shutdown`], `idle` timeout, dropping the last
 /// handle, or the transport ending while no request was open. Otherwise resolves to the
 /// [`Error`] that ended the connection.
+///
+/// The last octets sent on the connection are guaranteed to have been flushed to the peer
+/// only once this future has resolved.
 #[must_use = "a ClientDriver does nothing unless polled or spawned"]
 pub struct ClientDriver<N: Net> {
   owner: Owner<Client, N, Threads>,
