@@ -2168,7 +2168,7 @@ mod tests {
 
     let (addr_tx, addr_rx) = mpsc::channel();
     let (head_seen_tx, head_seen_rx) = mpsc::channel();
-    let (send_413_head_tx, send_413_head_rx) = mpsc::channel();
+    let (sent_413_head_tx, sent_413_head_rx) = mpsc::channel();
     let (head_413_seen_tx, head_413_seen_rx) = mpsc::channel();
 
     let srv = std::thread::spawn(move || {
@@ -2205,9 +2205,8 @@ mod tests {
         }
         let _ = head_seen_tx.send(());
 
-        // Wait until the client stalls with sealed TLS bytes pending in `io.waiting()`, then send
-        // ONLY the 413 response headers first.
-        send_413_head_rx.recv().unwrap();
+        // Send ONLY the 413 response headers first without reading any request body bytes so the
+        // client can fill the socket buffer and immediately read 413 while `io.waiting() > 0`.
         let resp_head =
           b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 16\r\n\r\n";
         let mut written = 0usize;
@@ -2218,6 +2217,7 @@ mod tests {
           written += n;
         }
         poll_fn(|cx| server.poll_flush(cx)).await.unwrap();
+        let _ = sent_413_head_tx.send(());
 
         // Wait until the client has processed the 413 head, then drain kernel buffers so socket
         // write capacity returns BEFORE sending the 16-byte response body separately.
@@ -2279,17 +2279,19 @@ mod tests {
       io.flush(None).unwrap();
     }
     head_seen_rx.recv().unwrap();
+    sent_413_head_rx.recv().unwrap();
     conn.head_sent = true;
 
-    // Fill TLS backpressure so `io.waiting() > 0` with sealed upload records.
-    let payload = Bytes::from(vec![b't'; 4096]);
+    // Fill TLS backpressure AFTER the 413 head is already waiting on the socket so `io.waiting()`
+    // is non-empty when `pump(Goal::Head)` receives 413 on its very first round.
+    let payload = Bytes::from(vec![b't'; 16_384]);
     let mut stalled_tls = false;
     for _ in 0..4096 {
       assert!(
         conn
           .output
           .frame_and_push(payload.clone(), false, |buf| {
-            conn.engine.frame_data(4096, buf)
+            conn.engine.frame_data(16_384, buf)
           })
           .is_ok()
       );
@@ -2308,8 +2310,6 @@ mod tests {
     assert!(stalled_tls, "expected stalled TLS upload with waiting > 0");
     conn.unflushed = true;
     conn.write_stalled = true;
-
-    send_413_head_tx.send(()).unwrap();
 
     // Receive the 413 head; this cancels the upload and suppresses further TLS writes.
     let PumpExit::Response(head) = conn.pump(Goal::Head) else {
