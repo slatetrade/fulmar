@@ -20,6 +20,8 @@ fluke-h2-parse = "=0.1.1"
 fluke-buffet = "=0.2.0"
 loona-h2 = "=0.4.2"
 buffet = "=0.3.3"
+# buffet 0.3.3 calls socket2::Socket::set_reuse_port on Linux without enabling socket2/all.
+socket2 = { version = "0.5", features = ["all"] }
 httlib-hpack = "=0.1.3"
 httlib-huffman = "=0.3.4"
 ntex-h2 = "=4.10.0"
