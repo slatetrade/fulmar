@@ -274,37 +274,43 @@ fn run_four(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
     // count. Three entries take up to 36 of them, and the fourth needs 12. It is the
     // first one of the next round, and looked up before that has its load: the two run
     // side by side.
+    let mut next = wide(window(input, at));
     while let Some(octets) = rest_at(input, at).first_chunk::<8>() {
       let bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
-      let a = look_up(bits);
+      let a = next;
+      let a_bits = bits;
       let bits = bits.wrapping_shl(a);
-      let b = look_up(bits);
+      let b = wide(bits);
+      let b_bits = bits;
       let bits = bits.wrapping_shl(b);
-      let c = look_up(bits);
-      let bits = bits.wrapping_shl(c);
-      let d = look_up(bits);
-      let abc = a.wrapping_add(b).wrapping_add(c);
-      let (taken, len) = totals(abc.wrapping_add(d));
-      let word = join(a, b, c) | u64::from(d.wrapping_shr(16)).wrapping_shl(abc.wrapping_shr(8));
-      if !sink.put(word, len) {
+      let c = wide(bits);
+      let c_bits = bits;
+      next = wide(bits.wrapping_shl(c));
+      let (taken, len) = wide_totals(a.wrapping_add(b).wrapping_add(c));
+      if !sink.put(wide_join([(a, a_bits), (b, b_bits), (c, c_bits)]), len) {
         return Err(NO_ROOM);
       }
       at = at.wrapping_add(taken);
-      if d == 0 {
+      if c == 0 {
+        // 21 bits are left at least, so this is not the padding.
         at = long_codes(input, at, end, sink)?;
+        next = wide(window(input, at));
       }
     }
     // The rest is all in one load.
     let mut bits = window(input, at);
     loop {
-      let a = look_up(bits);
+      let a = wide(bits);
+      let a_bits = bits;
       bits = bits.wrapping_shl(a);
-      let b = look_up(bits);
+      let b = wide(bits);
+      let b_bits = bits;
       bits = bits.wrapping_shl(b);
-      let c = look_up(bits);
+      let c = wide(bits);
+      let c_bits = bits;
       bits = bits.wrapping_shl(c);
-      let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
-      if !sink.put(join(a, b, c), len) {
+      let (taken, len) = wide_totals(a.wrapping_add(b).wrapping_add(c));
+      if !sink.put(wide_join([(a, a_bits), (b, b_bits), (c, c_bits)]), len) {
         return Err(NO_ROOM);
       }
       at = at.wrapping_add(taken);
@@ -323,7 +329,114 @@ fn run_four(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
   }
 }
 
-/// As [`decode`], with four look-ups for each load.
+const WIDE_BITS: u32 = 14;
+/// Bits 0 to 5: how many bits, bits 6 and 7: how many octets.
+static WIDE: [u8; 1 << WIDE_BITS] = wide_table();
+/// By the next eight bits, or behind 256 by bits 8 to 12 of a code of ten bits and more:
+/// the octet, and its length from bit 8 on.
+static OCTETS: [u16; 288] = octets_table();
+
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn wide_table() -> [u8; 1 << WIDE_BITS] {
+  let mut table = [0; 1 << WIDE_BITS];
+  let mut first = 0;
+  while first < CODES.len() {
+    let (code, len) = CODES[first];
+    if len as u32 <= 12 {
+      let left = WIDE_BITS - len as u32;
+      let start = code << left;
+      let mut rest = 0;
+      while rest < 1 << left {
+        table[(1 << WIDE_BITS) - 1 - (start | rest) as usize] = 1 << 6 | len;
+        rest += 1;
+      }
+      let mut second = 0;
+      while second < CODES.len() {
+        let (code, two) = CODES[second];
+        if two as u32 <= left && two <= 8 {
+          let left = left - two as u32;
+          let mut rest = 0;
+          while rest < 1 << left {
+            table[(1 << WIDE_BITS) - 1 - (start | code << left | rest) as usize] =
+              2 << 6 | (len + two);
+            rest += 1;
+          }
+        }
+        second += 1;
+      }
+    }
+    first += 1;
+  }
+  table
+}
+
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn octets_table() -> [u16; 288] {
+  let mut table = [0; 288];
+  let mut octet = 0;
+  while octet < CODES.len() {
+    let (code, len) = CODES[octet];
+    let entry = octet as u16 | (len as u16) << 8;
+    if len <= 8 {
+      let left = 8 - len as u32;
+      let mut rest = 0;
+      while rest < 1 << left {
+        table[255 - (code << left | rest) as usize] = entry;
+        rest += 1;
+      }
+    } else if len <= 12 {
+      let left = 12 - len as u32;
+      let mut rest = 0;
+      while rest < 1 << left {
+        table[256 + 31 - ((code << left | rest) & 31) as usize] = entry;
+        rest += 1;
+      }
+    }
+    octet += 1;
+  }
+  table
+}
+
+#[inline(always)]
+fn wide(bits: u64) -> u32 {
+  let index = bits.wrapping_shr(u64::BITS.wrapping_sub(WIDE_BITS));
+  u32::from(WIDE.get(index as usize).copied().unwrap_or(0))
+}
+
+#[inline(always)]
+fn wide_totals(sum: u32) -> (u64, usize) {
+  (u64::from(sum & 63), sum.wrapping_shr(6) as usize)
+}
+
+/// The octets that `entry` has found at the front of `bits`.
+#[inline(always)]
+fn wide_octets(entry: u32, bits: u64) -> u64 {
+  let top = bits.wrapping_shr(56) as usize;
+  let long = (bits.wrapping_shr(52) as usize & 31) | 256;
+  let first = OCTETS
+    .get(if top < 2 { long } else { top })
+    .copied()
+    .unwrap_or(0);
+  let next = bits
+    .wrapping_shl(u32::from(first.wrapping_shr(8)))
+    .wrapping_shr(56);
+  let second = OCTETS.get(next as usize).copied().unwrap_or(0);
+  let is_two = 0u64.wrapping_sub(u64::from(entry.wrapping_shr(7)));
+  let has_one = 0u64.wrapping_sub(u64::from(entry != 0));
+  u64::from(first & 0xff) & has_one | u64::from(second & 0xff).wrapping_shl(8) & is_two
+}
+
+#[inline(always)]
+fn wide_join([(a, a_bits), (b, b_bits), (c, c_bits)]: [(u32, u64); 3]) -> u64 {
+  let ab = a.wrapping_add(b);
+  let at_b = a.wrapping_shr(6).wrapping_mul(8);
+  let at_c = ab.wrapping_shr(6).wrapping_mul(8);
+  wide_octets(a, a_bits)
+    | wide_octets(b, b_bits).wrapping_shl(at_b)
+    | wide_octets(c, c_bits).wrapping_shl(at_c)
+}
+
+/// As [`decode`], with look-ups of 14 bits in a table of lengths alone.
 pub fn decode_four(input: &[u8], out: &mut [u8]) -> Result<usize, HuffmanError> {
   let mut sink = Slice { out, written: 0 };
   run_four(input, &mut sink)?;

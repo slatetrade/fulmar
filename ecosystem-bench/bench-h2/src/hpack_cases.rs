@@ -2524,7 +2524,7 @@ fn huffman_cases() -> Vec<BenchCase> {
         operation_group: "huffman_decode",
         contender_id: "fulmar-four",
         input_bytes: dec_in_bytes,
-        implementation: "h2-proto::hpack::huffman::decode (four)",
+        implementation: "h2-proto::hpack::huffman::decode (wide)",
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
