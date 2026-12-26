@@ -28,6 +28,7 @@ h3-proto = { version = "0.0.1", path = "h3-proto", default-features = false }
 fulmar-trace = { version = "0.0.1", path = "fulmar-trace", default-features = false }
 fulmar-proto = { version = "0.0.0", path = "fulmar-proto", default-features = false }
 fulmar-net = { version = "0.0.0", path = "fulmar-net", default-features = false }
+fulmar-http = { version = "0.0.0", path = "fulmar-http", default-features = false }
 fulmar-compio = { version = "0.0.1", path = "fulmar-compio", default-features = false }
 fulmar-reactor = { version = "0.0.1", path = "fulmar-reactor", default-features = false }
 fulmar-h1 = { version = "0.0.1", path = "fulmar-h1", default-features = false }
