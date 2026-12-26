@@ -412,15 +412,19 @@ fn parse_proxy_uri(uri: &str, option: &'static str) -> Result<ProxyEndpoint, Opt
 
 /// Decodes RFC 3986 userinfo halves with [`pct::decode_to_vec`] and encodes `Basic <base64>`.
 ///
-/// Refuses a decoded username containing `:` per RFC 7617 §2.
+/// Refuses a decoded username containing `:` and ASCII control bytes in either decoded username or
+/// password per RFC 7617 §2.
 fn encode_basic_userinfo(userinfo: &str, option: &'static str) -> Result<Bytes, OptionsError> {
   let fail = || OptionsError::new(option);
   let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
   let user = pct::decode_to_vec(raw_user.as_bytes()).map_err(|_| fail())?;
-  if user.contains(&b':') {
+  if user.contains(&b':') || user.iter().any(u8::is_ascii_control) {
     return Err(fail());
   }
   let pass = pct::decode_to_vec(raw_pass.as_bytes()).map_err(|_| fail())?;
+  if pass.iter().any(u8::is_ascii_control) {
+    return Err(fail());
+  }
 
   let mut combined = Vec::with_capacity(user.len().saturating_add(1).saturating_add(pass.len()));
   combined.extend_from_slice(&user);
