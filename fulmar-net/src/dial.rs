@@ -48,9 +48,9 @@ impl<N: Net> Open<N::TcpStream> for TcpOpen<N> {
 }
 
 /// Source error attached to [`ErrorKind::Connect`] when every connection attempt failed.
-struct ConnectFailed {
-  attempts: usize,
-  first: Option<io::Error>,
+pub(crate) struct ConnectFailed {
+  pub(crate) attempts: usize,
+  pub(crate) first: Option<io::Error>,
 }
 
 impl fmt::Debug for ConnectFailed {
@@ -440,7 +440,7 @@ struct Attempt<T> {
   fut: Pin<Box<dyn Future<Output = io::Result<T>> + Send>>,
 }
 
-fn earlier_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+pub(crate) fn earlier_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
   match (a, b) {
     (Some(a), Some(b)) => Some(a.min(b)),
     (Some(a), None) => Some(a),
@@ -449,7 +449,7 @@ fn earlier_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
   }
 }
 
-const fn family_label(addr: SocketAddr) -> &'static str {
+pub(crate) const fn family_label(addr: SocketAddr) -> &'static str {
   match addr {
     SocketAddr::V4(_) => "ipv4",
     SocketAddr::V6(_) => "ipv6",
@@ -556,7 +556,7 @@ async fn within_proxy<R: RuntimeLite, T>(
   .await
 }
 
-fn unprocessed(err: Error) -> Error {
+pub(crate) fn unprocessed(err: Error) -> Error {
   if err.retry_class() == RetryClass::Unprocessed {
     return err;
   }

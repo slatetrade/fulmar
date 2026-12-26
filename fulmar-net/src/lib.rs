@@ -22,6 +22,10 @@
   )
 )]
 
+/// Blocking byte streams and dialer over `std::net::TcpStream` with no async runtime.
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
 mod dial;
 mod eyeballs;
 mod options;

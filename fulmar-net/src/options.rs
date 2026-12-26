@@ -175,50 +175,71 @@ impl TcpOptions {
     }
 
     #[cfg(any(unix, windows))]
-    {
-      let sock = socket2::SockRef::from(tcp);
-
-      if let Some(keepalive) = self.keepalive {
-        let params = build_keepalive(keepalive);
-        if let Err(err) = sock.set_tcp_keepalive(&params) {
-          fulmar_trace::warn!(
-            option = "tcp_keepalive",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-      }
-
-      #[cfg(any(target_os = "linux", target_os = "android"))]
-      {
-        if let Some(limit) = self.user_timeout
-          && let Err(err) = sock.set_tcp_user_timeout(Some(limit))
-        {
-          fulmar_trace::warn!(
-            option = "tcp_user_timeout",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-        if let Some(bytes) = self.notsent_lowat
-          && let Err(err) = sock.set_tcp_notsent_lowat(bytes)
-        {
-          fulmar_trace::warn!(
-            option = "tcp_notsent_lowat",
-            error = %err,
-            "could not set TCP option"
-          );
-        }
-      }
-      #[cfg(not(any(target_os = "linux", target_os = "android")))]
-      {
-        let _ = (self.user_timeout, self.notsent_lowat);
-      }
-    }
+    self.apply_socket_options(socket2::SockRef::from(tcp));
 
     #[cfg(not(any(unix, windows)))]
     {
       let _ = (self.keepalive, self.user_timeout, self.notsent_lowat);
+    }
+  }
+
+  /// Applies the configured options to a blocking TCP stream, logging a warning on any refusal.
+  #[cfg(feature = "blocking")]
+  pub(crate) fn apply_std(&self, tcp: &std::net::TcpStream) {
+    if let Err(err) = tcp.set_nodelay(self.nodelay) {
+      fulmar_trace::warn!(
+        option = "tcp_nodelay",
+        error = %err,
+        "could not set TCP option"
+      );
+    }
+
+    #[cfg(any(unix, windows))]
+    self.apply_socket_options(socket2::SockRef::from(tcp));
+
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (self.keepalive, self.user_timeout, self.notsent_lowat);
+    }
+  }
+
+  #[cfg(any(unix, windows))]
+  fn apply_socket_options(&self, sock: socket2::SockRef<'_>) {
+    if let Some(keepalive) = self.keepalive {
+      let params = build_keepalive(keepalive);
+      if let Err(err) = sock.set_tcp_keepalive(&params) {
+        fulmar_trace::warn!(
+          option = "tcp_keepalive",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+      if let Some(limit) = self.user_timeout
+        && let Err(err) = sock.set_tcp_user_timeout(Some(limit))
+      {
+        fulmar_trace::warn!(
+          option = "tcp_user_timeout",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+      if let Some(bytes) = self.notsent_lowat
+        && let Err(err) = sock.set_tcp_notsent_lowat(bytes)
+      {
+        fulmar_trace::warn!(
+          option = "tcp_notsent_lowat",
+          error = %err,
+          "could not set TCP option"
+        );
+      }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+      let _ = (self.user_timeout, self.notsent_lowat);
     }
   }
 }

@@ -31,6 +31,9 @@ clone shares the same pool, and all idle connections close when the last clone i
   into caller buffers under `max_decoded_bytes` and `max_expansion` limits.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
+- **Blocking client (`blocking` feature):** one thread-safe `blocking::Client` backed by a shared
+  pool over `std::net::TcpStream` with the same options, wire preservation, retry rules, and
+  decompression, and no async runtime in the dependency graph.
 
 ## Example
 
@@ -51,6 +54,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
   let response = client.send_request(request).await?;
   let status = response.status();
   let body = response.into_body().collect(16 << 20).await?;
+  let _ = (status, body);
+  Ok(())
+}
+```
+
+Without an async runtime (`default-features = false, features = ["blocking", "tls"]`):
+
+```rust,no_run
+#[cfg(feature = "blocking")]
+fn run_blocking() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+  use fulmar_http::{ClientOptions, Request, blocking::Client};
+  use std::time::Duration;
+
+  let client = Client::new(
+    ClientOptions::new().with_total_timeout(Duration::from_secs(10)),
+  )?;
+  let request = Request::post("http://127.0.0.1:8080/items")?
+    .with_field("content-type", "application/json")?
+    .with_retry(false)
+    .with_body(r#"{"ok":true}"#);
+
+  let response = client.send_request(request)?;
+  let status = response.status();
+  let body = response.into_body().collect(16 << 20)?;
   let _ = (status, body);
   Ok(())
 }

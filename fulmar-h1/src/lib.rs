@@ -22,27 +22,42 @@
   )
 )]
 
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
+#[cfg(any(feature = "net", feature = "blocking"))]
+mod common;
 #[cfg(feature = "net")]
 mod driver;
 /// Sans-I/O HTTP/1.1 connection engines without sockets, clocks, locks, or allocation.
 pub mod engine;
+#[cfg(any(feature = "net", feature = "blocking"))]
+mod options;
+#[cfg(any(feature = "net", feature = "blocking"))]
+mod output;
 
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
 pub use agnostic_net::Net;
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
-pub use driver::{ClientConnection, ClientOptions, H1Connection, Switch, Upgraded};
+pub use driver::{ClientConnection, H1Connection, Switch, Upgraded};
+#[cfg(any(feature = "net", feature = "blocking"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "net", feature = "blocking"))))]
+pub use fulmar_net::Parking;
 #[cfg(feature = "net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "net")))]
-pub use fulmar_net::{Duplex, Exclusive, NetStream, Parking};
-#[cfg(feature = "net")]
-#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
+pub use fulmar_net::{Duplex, Exclusive, NetStream};
+#[cfg(any(feature = "net", feature = "blocking"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "net", feature = "blocking"))))]
 pub use fulmar_proto::{
   ConnectInfo, Error, ErrorKind, Limits, Request, Response, ResponseHead, SendError, Timeouts,
 };
 /// Sans-I/O HTTP/1.1 protocol state machine re-exported from [`h1_proto`].
 pub use h1_proto as proto;
+#[cfg(any(feature = "net", feature = "blocking"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "net", feature = "blocking"))))]
+pub use options::ClientOptions;
 
 /// The version of this crate, as `Cargo.toml` declares it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

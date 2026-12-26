@@ -2,7 +2,6 @@
 
 mod client;
 mod conn;
-pub(crate) mod output;
 
-pub use client::{ClientConnection, ClientOptions, Switch, Upgraded};
+pub use client::{ClientConnection, Switch, Upgraded};
 pub use conn::H1Connection;

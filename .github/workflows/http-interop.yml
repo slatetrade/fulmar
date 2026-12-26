@@ -52,7 +52,7 @@ jobs:
           node_pid=$!
           trap 'kill "$node_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
           for port in 8080 8442 8443 8090; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
-          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress --test interop -- --ignored --nocapture --test-threads=1
+          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress,blocking --test interop -- --ignored --nocapture --test-threads=1
 
   h1-proxy:
     runs-on: ubuntu-latest
@@ -87,4 +87,4 @@ jobs:
           trap 'kill "$tinyproxy_pid" "$squid_pid" 2>/dev/null || true; sudo nginx -s stop 2>/dev/null || true' EXIT
           cd ..
           for port in 8080 8443 8888 3129; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
-          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs --test interop_proxy -- --ignored --nocapture --test-threads=1
+          FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,blocking --test interop_proxy -- --ignored --nocapture --test-threads=1

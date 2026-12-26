@@ -5,19 +5,21 @@
 //! [`Parking`] home and one place (`Drop` for `Conn`) that closes it.
 
 use crate::{
-  driver::{
-    client::{ClientOptions, Switch, Upgraded},
-    output::{Output, StageError},
+  common::{
+    DIRECT_CHUNK_MIN, HandleOutcome, MAX_SPOILED_READS, RESERVED_FIELDS, earlier_instant,
+    encode_request_head, handle_engine_step, resolve_connect_info, stage_body_error,
   },
-  engine::{self, ClientEvent, FieldList, RequestStart, Target},
+  driver::client::{Switch, Upgraded},
+  engine::{self, ClientEvent, FieldList},
+  options::ClientOptions,
+  output::{Output, StageError},
 };
 use agnostic_net::Net;
 use fulmar_net::{Exclusive, LazyTimer, NetStream, Parking, Watch};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySource, Bytes, ConnectInfo, DirectRead, Error, ErrorKind,
-  Fields, HeadBuilder, InputEnd, InvalidFieldKind, InvalidRequestKind, Limit, Phase, Request,
-  RequestHead, RequestOptions, Response, ResponseHead, RetryClass, SendError, StatusCode, Version,
-  Wait,
+  Fields, InputEnd, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
+  RetryClass, SendError,
 };
 use std::{
   alloc::Global,
@@ -31,17 +33,6 @@ use std::{
 
 /// Maximum pump rounds in a single poll before yielding back to the executor.
 const MAX_ROUNDS: usize = 32;
-
-/// Minimum remaining chunk payload size that reads directly into caller memory
-/// when the response body length is unknown.
-const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
-
-/// Maximum idle reads permitted in one [`Exclusive::poll_spoiled`] poll before
-/// declaring the connection spoiled.
-const MAX_SPOILED_READS: u8 = 4;
-
-/// Request header fields controlled exclusively by typed request methods.
-const RESERVED_FIELDS: [&str; 4] = ["content-length", "transfer-encoding", "expect", "upgrade"];
 
 /// An HTTP/1.1 client connection as a connection pool holds it.
 ///
@@ -186,11 +177,7 @@ struct Conn<N: Net, H> {
 
 impl<N: Net, H> Conn<N, H> {
   fn new(stream: NetStream<N::TcpStream>, options: &ClientOptions) -> Self {
-    let info = if stream.info().version().is_none() {
-      Arc::new((**stream.info()).clone().with_version(Version::Http11))
-    } else {
-      Arc::clone(stream.info())
-    };
+    let info = resolve_connect_info(stream.info());
     let limits = options.limits();
     let timeouts = options.timeouts();
     Self {
@@ -624,84 +611,7 @@ impl<N: Net, H> Conn<N, H> {
         }
       }
 
-      enum HandleOutcome {
-        Response {
-          consumed: usize,
-          length: BodyLength,
-          head: Result<ResponseHead, ErrorKind>,
-        },
-        Data {
-          prefix: usize,
-          data_len: usize,
-        },
-        Trailer {
-          consumed: usize,
-          err: Option<ErrorKind>,
-        },
-        Interim {
-          consumed: usize,
-        },
-        End {
-          consumed: usize,
-        },
-        Switched {
-          consumed: usize,
-          head: Result<ResponseHead, ErrorKind>,
-        },
-        NeedMore {
-          consumed: usize,
-        },
-        Fault(Error),
-      }
-
-      let outcome = match engine.handle(now, io.filled()) {
-        Err(fault) => HandleOutcome::Fault(Error::from(fault)),
-        Ok(step) => {
-          let consumed = step.consumed();
-          match step.into_event() {
-            Some(ClientEvent::Response(view)) => HandleOutcome::Response {
-              consumed,
-              length: view.length(),
-              head: build_response_head(view.version(), view.status(), view.fields()),
-            },
-            Some(ClientEvent::Data(bytes)) => {
-              let data_len = bytes.len();
-              HandleOutcome::Data {
-                prefix: consumed.saturating_sub(data_len),
-                data_len,
-              }
-            }
-            Some(ClientEvent::Trailer(line)) => {
-              let map = trailers.get_or_insert_with(Fields::new);
-              let err = match map.append(line.name(), line.value()) {
-                Ok(()) => None,
-                Err(err) => Some(match err.kind() {
-                  InvalidFieldKind::NoMemory => ErrorKind::Refused(Limit::Head),
-                  _ => ErrorKind::Protocol,
-                }),
-              };
-              HandleOutcome::Trailer { consumed, err }
-            }
-            Some(ClientEvent::Interim(view)) => {
-              fulmar_trace::debug!(
-                status = view.status().code(),
-                "received interim HTTP/1.1 response"
-              );
-              HandleOutcome::Interim { consumed }
-            }
-            Some(ClientEvent::End) => HandleOutcome::End { consumed },
-            Some(ClientEvent::Switched(head_view)) => HandleOutcome::Switched {
-              consumed,
-              head: build_response_head(
-                Version::Http11,
-                StatusCode::SWITCHING_PROTOCOLS,
-                head_view.headers(),
-              ),
-            },
-            None => HandleOutcome::NeedMore { consumed },
-          }
-        }
-      };
+      let outcome = handle_engine_step(engine, now, io.filled(), trailers);
 
       match outcome {
         HandleOutcome::Fault(err) => {
@@ -1106,59 +1016,17 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         }
       };
 
-      let pq = head_ref.path_and_query();
-      let mut absolute_uri = String::new();
-      let target = if *forward_proxy {
-        let suffix = if pq == "*" { "" } else { pq };
-        let scheme = head_ref.scheme().as_str();
-        let authority = head_ref.authority();
-        absolute_uri.reserve(
-          scheme
-            .len()
-            .saturating_add(3)
-            .saturating_add(authority.len())
-            .saturating_add(suffix.len()),
-        );
-        absolute_uri.push_str(scheme);
-        absolute_uri.push_str("://");
-        absolute_uri.push_str(authority);
-        absolute_uri.push_str(suffix);
-        Target::Absolute { uri: &absolute_uri }
-      } else if pq == "*" {
-        Target::Asterisk
-      } else {
-        Target::Origin { path_and_query: pq }
-      };
-      let mut start = RequestStart::new(head_ref.method().as_str(), target)
-        .with_fields(FieldList::from(head_ref.fields()))
-        .with_body(body_len)
-        .with_trailers(has_trailers)
-        .with_expect_continue(options_ref.expects_continue());
-      if !head_ref.fields().contains("host") {
-        start = start.with_host(head_ref.authority());
-      }
-      if let Some(protocol) = head_ref.protocol() {
-        start = start.with_upgrade(protocol);
-      }
-      if *forward_proxy
-        && let Some(auth) = proxy_authorization.as_ref().map(Bytes::as_slice)
-        && !head_ref.fields().contains("proxy-authorization")
-      {
-        start = start.with_proxy_authorization(auth);
-      }
-
-      let res = output.write_with(|buf| engine.send_request(now, start, buf));
-      if res.is_ok() {
-        for wait in [Wait::ResponseHead, Wait::Body, Wait::Write] {
-          if let Some(limit) = options_ref.limit_for(wait) {
-            engine.set_limit_for(now, wait, limit);
-          }
-        }
-        if let Some(max_body) = options_ref.max_body() {
-          engine.set_max_body(max_body);
-        }
-      }
-      res
+      encode_request_head(
+        engine,
+        output,
+        now,
+        head_ref,
+        options_ref,
+        body_len,
+        has_trailers,
+        *forward_proxy,
+        proxy_authorization.as_ref().map(Bytes::as_slice),
+      )
     };
 
     if let Err(err) = stage_result {
@@ -1558,20 +1426,6 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Future for UpgradeFuture<N, H> {
   }
 }
 
-fn earlier_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-  match (a, b) {
-    (Some(a), Some(b)) => Some(a.min(b)),
-    (a, b) => a.or(b),
-  }
-}
-
-fn stage_body_error(err: StageError, class: RetryClass) -> Error {
-  match err {
-    StageError::NoMemory => Error::new(ErrorKind::Internal, class),
-    StageError::Refused(h1_err) => Error::new(ErrorKind::InvalidMessage, class).with_source(h1_err),
-  }
-}
-
 fn reconstruct_request_from_parts(
   head: RequestHead,
   parts: BodyParts,
@@ -1585,43 +1439,4 @@ fn reconstruct_request_from_parts(
     other => Body::from_source(other.into_source()),
   };
   Request::from_parts(head, body, options)
-}
-
-/// Builds a [`ResponseHead`] sized in a first pass so its fields allocate at most
-/// two blocks (the text buffer and the index).
-fn build_response_head<'a>(
-  version: Version,
-  status: StatusCode,
-  fields: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
-) -> Result<ResponseHead, ErrorKind> {
-  let mut bytes = 0usize;
-  let mut count = 0usize;
-  for (name, value) in fields.clone() {
-    bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
-    count = count.saturating_add(1);
-  }
-  let mut builder = HeadBuilder::new(version).with_capacity(bytes, count);
-  let code = status.code();
-  let hundreds = u8::try_from(code.checked_div(100).unwrap_or(0)).unwrap_or(0);
-  let tens = u8::try_from(
-    code
-      .checked_div(10)
-      .and_then(|v| v.checked_rem(10))
-      .unwrap_or(0),
-  )
-  .unwrap_or(0);
-  let ones = u8::try_from(code.checked_rem(10).unwrap_or(0)).unwrap_or(0);
-  let status_buf = [
-    b'0'.wrapping_add(hundreds),
-    b'0'.wrapping_add(tens),
-    b'0'.wrapping_add(ones),
-  ];
-  builder.status(&status_buf);
-  for (name, value) in fields {
-    builder.field(name.as_bytes(), value, false);
-  }
-  builder.take_response().map_err(|err| match err.kind() {
-    InvalidRequestKind::NoMemory => ErrorKind::Refused(Limit::Head),
-    _ => ErrorKind::Protocol,
-  })
 }

@@ -4,21 +4,29 @@
 //! Every test is `#[ignore]`d and runs in `.github/workflows/http-interop.yml` (`h1-proxy`).
 
 #![cfg(all(
-  feature = "tokio",
+  any(feature = "tokio", feature = "blocking"),
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
+#[cfg(feature = "blocking")]
+use fulmar_http::blocking::Client as BlockingClient;
+#[cfg(feature = "tokio")]
+use fulmar_http::tokio::ClientHandle;
 use fulmar_http::{
   ClientOptions, DialOptions, ErrorKind, Origin, ProxyOptions, Request, RetryClass, StatusCode,
-  TlsClient, tokio::ClientHandle,
+  TlsClient,
 };
+#[cfg(feature = "tokio")]
 use fulmar_net::Dialer;
+#[cfg(feature = "blocking")]
+use fulmar_net::blocking::Dialer as BlockingDialer;
 use fulmar_tls::{
   SystemClock,
   rustls::{ClientConfig, RootCertStore, crypto::CryptoProvider, pki_types::CertificateDer},
 };
 use std::{fs, sync::Arc};
 
+#[cfg(feature = "tokio")]
 type TokioNet = agnostic_net::tokio::Net;
 
 fn parse_pem_certs(pem: &str) -> Vec<CertificateDer<'static>> {
@@ -93,6 +101,7 @@ fn tls_client_for(provider: CryptoProvider) -> TlsClient {
   TlsClient::from_config(Arc::new(config))
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn tinyproxy_https() {
@@ -117,6 +126,7 @@ async fn tinyproxy_https() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn tinyproxy_http() {
@@ -136,6 +146,7 @@ async fn tinyproxy_http() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn squid_with_a_password() {
@@ -175,6 +186,7 @@ async fn squid_with_a_password() {
   }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn squid_with_a_wrong_password() {
@@ -212,6 +224,7 @@ async fn squid_with_a_wrong_password() {
   assert!(resp.fields().contains("proxy-authenticate"));
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 #[ignore]
 async fn squid_forbids_a_port() {
@@ -243,6 +256,156 @@ async fn squid_forbids_a_port() {
   assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
   assert_eq!(
     err.error().head().expect("403 ProxyRefused head").status(),
+    StatusCode::FORBIDDEN
+  );
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_tinyproxy_https() {
+  for provider in enabled_providers() {
+    let client = BlockingClient::new(
+      ClientOptions::new().with_dial(
+        DialOptions::new()
+          .with_proxy(ProxyOptions::new("http://127.0.0.1:8888").unwrap())
+          .with_tls(tls_client_for(provider)),
+      ),
+    )
+    .unwrap();
+    for _ in 0..20 {
+      let resp = client
+        .send_request(Request::get("https://127.0.0.1:8443/small").unwrap())
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      let body = resp.into_body().collect(1024).unwrap();
+      assert_eq!(body, b"hello");
+    }
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_tinyproxy_http() {
+  let client =
+    BlockingClient::new(ClientOptions::new().with_dial(
+      DialOptions::new().with_proxy(ProxyOptions::new("http://127.0.0.1:8888").unwrap()),
+    ))
+    .unwrap();
+  for _ in 0..20 {
+    let resp = client
+      .send_request(Request::get("http://127.0.0.1:8080/small").unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect(1024).unwrap();
+    assert_eq!(body, b"hello");
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_squid_with_a_password() {
+  let proxy = ProxyOptions::new("http://user:secret@127.0.0.1:3129").unwrap();
+
+  for provider in enabled_providers() {
+    let client = BlockingClient::new(
+      ClientOptions::new().with_dial(
+        DialOptions::new()
+          .with_proxy(proxy.clone())
+          .with_tls(tls_client_for(provider)),
+      ),
+    )
+    .unwrap();
+    for _ in 0..20 {
+      let resp = client
+        .send_request(Request::get("https://127.0.0.1:8443/small").unwrap())
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      let body = resp.into_body().collect(1024).unwrap();
+      assert_eq!(body, b"hello");
+    }
+  }
+
+  let http_client =
+    BlockingClient::new(ClientOptions::new().with_dial(DialOptions::new().with_proxy(proxy)))
+      .unwrap();
+  for _ in 0..20 {
+    let resp = http_client
+      .send_request(Request::get("http://127.0.0.1:8080/small").unwrap())
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect(1024).unwrap();
+    assert_eq!(body, b"hello");
+  }
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_squid_with_a_wrong_password() {
+  let proxy = ProxyOptions::new("http://user:wrong@127.0.0.1:3129").unwrap();
+  let provider = enabled_providers().into_iter().next().unwrap();
+  let client = BlockingClient::new(
+    ClientOptions::new().with_dial(
+      DialOptions::new()
+        .with_proxy(proxy)
+        .with_tls(tls_client_for(provider)),
+    ),
+  )
+  .unwrap();
+
+  let err = client
+    .send_request(Request::get("https://127.0.0.1:8443/small").unwrap())
+    .unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::ProxyRefused);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  let head = err.head().expect("407 ProxyRefused head");
+  assert_eq!(head.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+  assert!(
+    head.fields().contains("proxy-authenticate"),
+    "407 head must carry proxy-authenticate"
+  );
+
+  let resp = client
+    .send_request(Request::get("http://127.0.0.1:8080/small").unwrap())
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+  assert!(resp.fields().contains("proxy-authenticate"));
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+#[ignore]
+fn blocking_squid_forbids_a_port() {
+  let proxy = ProxyOptions::new("http://user:secret@127.0.0.1:3129").unwrap();
+  let dialer = BlockingDialer::new(DialOptions::new().with_proxy(proxy.clone())).unwrap();
+  let origin_8080 = Origin::parse("http://127.0.0.1:8080").unwrap();
+  let err = dialer.dial(&origin_8080, &[], None).unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::ProxyRefused);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    err.head().expect("403 ProxyRefused head").status(),
+    StatusCode::FORBIDDEN
+  );
+
+  let provider = enabled_providers().into_iter().next().unwrap();
+  let client = BlockingClient::new(
+    ClientOptions::new().with_dial(
+      DialOptions::new()
+        .with_proxy(proxy)
+        .with_tls(tls_client_for(provider)),
+    ),
+  )
+  .unwrap();
+  let err = client
+    .send_request(Request::get("https://127.0.0.1:8080/small").unwrap())
+    .unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::ProxyRefused);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    err.head().expect("403 ProxyRefused head").status(),
     StatusCode::FORBIDDEN
   );
 }

@@ -18,6 +18,7 @@ publish = false
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
+blocking = []
 tracing = ["fulmar-trace/tracing", "fulmar-tls?/tracing"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the
 # configurations that this crate makes by itself use aws-lc-rs.

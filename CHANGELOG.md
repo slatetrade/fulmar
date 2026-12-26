@@ -1,5 +1,32 @@
 # UNRELEASED
 
+## `fulmar-net`, `fulmar-h1`, `fulmar-http`, `fulmar` — blocking HTTP/1.1 client (`blocking` feature)
+
+Programs without an async runtime can now use the same pooled HTTP/1.1 client, options, wire
+encoding, retry rules, proxy support, TLS record layer, and bounded response decompression behind
+the opt-in `blocking` feature, bringing no async runtime or reactor (`tokio`, `mio`, `smol`,
+`async-io`, `async-net`, `polling`, or `compio`) into the dependency graph.
+
+### Added
+
+- **`fulmar_net::blocking::{NetStream, Dialer, Forward}`:** blocking TCP and TLS stream over
+  `std::net::TcpStream` driving the shared `fulmar-tls` record layer with 10 ms-rounded socket
+  timeout caching and RAII nonblocking peeks, plus a blocking dialer with a 4-thread lookup limit,
+  sequential address attempts (1 s per address except the last), `CONNECT` tunnels, forward proxy
+  routing, and explicit refusal of custom async resolvers (`OptionsError::new("resolver")`).
+- **`fulmar_h1::blocking::{H1Connection, SendBody, BodyReader}`:** single-owner blocking HTTP/1.1
+  client driver over the shared `engine::ClientConnection` and `Output` staging queue, supporting
+  `SendBody::Known` and streaming `SendBody::Reader` in 16 KiB chunks, 50 ms write slices during
+  uploads for full-duplex and early responses, `std::io::Read` + `collect` + `trailers` on
+  `BodyReader` (wrapping `fulmar_proto::Error` inside `io::Error`), and nonblocking bounded
+  `abandon` draining.
+- **`fulmar_http::blocking::{Client, BodyReader, SendBody}` and umbrella `blocking` feature:**
+  cloneable thread-safe pooled blocking client over `fulmar_proto::pool::Pool` with per-origin
+  mutexes, `thread::park_timeout` / `unpark` wait hand-overs, once-per-second lazy idle expiry
+  sweeps with no background thread, shared request preparation / retry / decompression logic, CI
+  runtime-free dependency gate, and blocking interoperability coverage against `nginx`, `node`,
+  `tinyproxy`, and `squid`.
+
 ## `fulmar-net`, `fulmar-h1`, `fulmar-http` — HTTP proxy support (`CONNECT` tunnels and forward proxies)
 
 Origins can now be reached through an HTTP proxy with one `ProxyOptions` setting on `DialOptions`,

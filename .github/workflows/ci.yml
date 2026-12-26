@@ -300,6 +300,15 @@ jobs:
       - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps --exclude-features tls,default
       - run: cargo hack test -p fulmar-http --each-feature
       - run: cargo hack build -p fulmar-http --each-feature --no-dev-deps
+      - run: cargo hack build -p fulmar-http --no-default-features --features blocking,tls-ring --no-dev-deps
+      - name: the blocking client brings no runtime
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features blocking,tls --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-net <<<"$names" || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          found="$(grep -Ex 'tokio|mio|smol|async-io|async-net|polling|compio' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::the blocking client brings" $found; exit 1; }
       # Powerset over the provider features tls-ring/tls-aws-lc-rs and
       # deflate/tracing: feature-interaction bugs (tls+deflate, both providers
       # at once) escape an each-feature pass. Two aliases are excluded, since a

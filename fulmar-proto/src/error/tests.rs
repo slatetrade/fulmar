@@ -110,3 +110,35 @@ fn a_refusal_says_where() {
   let option = nested().to_string();
   assert_eq!(option, "the option `max_idle` cannot be used as it is set");
 }
+
+#[test]
+fn with_worse_class_only_worsens_and_keeps_metadata() {
+  let classes = [
+    RetryClass::Unprocessed,
+    RetryClass::IdleClosed,
+    RetryClass::Unknown,
+  ];
+  for (i, initial) in classes.into_iter().enumerate() {
+    for (j, other) in classes.into_iter().enumerate() {
+      let mut head = ResponseHead::new(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+      head
+        .fields_mut()
+        .append("proxy-authenticate", "Basic")
+        .unwrap();
+      let err = Error::new(ErrorKind::Connect, initial)
+        .with_code(42)
+        .with_head(head)
+        .with_source(nested())
+        .with_worse_class(other);
+      let expected = classes[i.max(j)];
+      assert_eq!(err.retry_class(), expected, "({initial:?}, {other:?})");
+      assert_eq!(err.kind(), ErrorKind::Connect);
+      assert_eq!(err.code(), Some(42));
+      assert_eq!(
+        err.head().unwrap().status(),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED
+      );
+      assert!(err.source().is_some());
+    }
+  }
+}

@@ -1,16 +1,14 @@
 //! Ordered outbound staging queue combining a [`Window`] with zero-copy [`Bytes`] parts.
 
 use crate::engine::{OutError, PayloadFraming};
-use fulmar_net::NetStream;
 use fulmar_proto::{Bytes, Error, buf::Window};
-use std::{
-  collections::VecDeque,
-  fmt,
-  io::IoSlice,
-  task::{Context, Poll},
-};
+#[cfg(feature = "net")]
+use std::task::{Context, Poll};
+#[cfg(feature = "blocking")]
+use std::time::Instant;
+use std::{collections::VecDeque, fmt, io::IoSlice};
 
-/// Maximum number of `IoSlice` entries handed to a single `NetStream::poll_write`.
+/// Maximum number of `IoSlice` entries handed to a single vectored write.
 const MAX_WRITE_PARTS: usize = 64;
 
 /// Payload chunks at or below this size are coalesced behind staged framing bytes
@@ -35,7 +33,7 @@ enum Part {
   Owned { data: Vec<u8>, pos: usize },
 }
 
-/// Outbound byte queue shared by HTTP/1.1 client and server drivers.
+/// Outbound byte queue shared by HTTP/1.1 async and blocking drivers.
 ///
 /// Heads and framing prefixes/suffixes go into a [`Window`]; payload chunks stay in
 /// their [`Bytes`] handles unless coalesced behind staged framing for non-vectored
@@ -168,10 +166,11 @@ impl Output {
     Ok(())
   }
 
-  /// Writes up to 64 queued parts to `io` and advances past whatever `io` accepted.
+  /// Writes up to 64 queued parts to an async `io` and advances past whatever `io` accepted.
+  #[cfg(feature = "net")]
   pub(crate) fn poll_write<T: agnostic_net::TcpStream>(
     &mut self,
-    io: &mut NetStream<T>,
+    io: &mut fulmar_net::NetStream<T>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<usize, Error>> {
     if self.total == 0 {
@@ -179,32 +178,7 @@ impl Output {
     }
 
     let mut slices = [IoSlice::new(&[]); MAX_WRITE_PARTS];
-    let mut count = 0usize;
-    {
-      let staged_filled = self.staged.filled();
-      let mut staged_pos = 0usize;
-      for part in &self.parts {
-        let bytes = match part {
-          Part::Staged(len) => {
-            let end = staged_pos.saturating_add(*len);
-            let slice = staged_filled.get(staged_pos..end).unwrap_or_default();
-            staged_pos = end;
-            slice
-          }
-          Part::Shared(bytes) => bytes.as_slice(),
-          Part::Owned { data, pos } => data.get(*pos..).unwrap_or_default(),
-        };
-        if bytes.is_empty() {
-          continue;
-        }
-        let Some(slot) = slices.get_mut(count) else {
-          break;
-        };
-        *slot = IoSlice::new(bytes);
-        count = count.saturating_add(1);
-      }
-    }
-
+    let count = self.collect_slices(&mut slices);
     if count == 0 {
       return Poll::Ready(Ok(0));
     }
@@ -220,6 +194,34 @@ impl Output {
     }
   }
 
+  /// Writes up to 64 queued parts to a blocking `io` bounded by `until` and advances past whatever
+  /// `io` accepted.
+  #[cfg(feature = "blocking")]
+  pub(crate) fn write_blocking(
+    &mut self,
+    io: &mut fulmar_net::blocking::NetStream,
+    until: Option<Instant>,
+  ) -> Result<Option<usize>, Error> {
+    if self.total == 0 {
+      return Ok(Some(0));
+    }
+
+    let mut slices = [IoSlice::new(&[]); MAX_WRITE_PARTS];
+    let count = self.collect_slices(&mut slices);
+    if count == 0 {
+      return Ok(Some(0));
+    }
+
+    let offered = slices.get(..count).unwrap_or_default();
+    match io.write(offered, until)? {
+      None => Ok(None),
+      Some(n) => {
+        self.advance(n);
+        Ok(Some(n))
+      }
+    }
+  }
+
   /// Drops all queued parts and returns any staged memory to the thread-local pool.
   pub(crate) fn clear(&mut self) {
     self.parts.clear();
@@ -231,9 +233,36 @@ impl Output {
     self.staged.settle();
   }
 
-  /// Returns any lent staging buffer to the thread-local pool before a poll exits.
+  /// Returns any lent staging buffer to the thread-local pool before returning to the caller.
   pub(crate) fn settle(&mut self) {
     self.staged.settle();
+  }
+
+  fn collect_slices<'a>(&'a self, slices: &mut [IoSlice<'a>; MAX_WRITE_PARTS]) -> usize {
+    let staged_filled = self.staged.filled();
+    let mut staged_pos = 0usize;
+    let mut count = 0usize;
+    for part in &self.parts {
+      let bytes = match part {
+        Part::Staged(len) => {
+          let end = staged_pos.saturating_add(*len);
+          let slice = staged_filled.get(staged_pos..end).unwrap_or_default();
+          staged_pos = end;
+          slice
+        }
+        Part::Shared(bytes) => bytes.as_slice(),
+        Part::Owned { data, pos } => data.get(*pos..).unwrap_or_default(),
+      };
+      if bytes.is_empty() {
+        continue;
+      }
+      let Some(slot) = slices.get_mut(count) else {
+        break;
+      };
+      *slot = IoSlice::new(bytes);
+      count = count.saturating_add(1);
+    }
+    count
   }
 
   fn can_append_staged(&self) -> bool {
