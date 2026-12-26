@@ -175,6 +175,12 @@ impl<T: Copy, A: Allocator> Belt<T, A> {
     self.buf.get(self.head..).unwrap_or_default()
   }
 
+  /// Backing allocator of this belt.
+  #[inline]
+  pub(crate) fn allocator(&self) -> &A {
+    self.buf.allocator()
+  }
+
   /// Mutable view of the live items in order.
   #[inline]
   pub(crate) fn items_mut(&mut self) -> &mut [T] {

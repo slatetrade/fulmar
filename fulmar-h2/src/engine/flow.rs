@@ -4,15 +4,17 @@
 use crate::{
   Reason,
   engine::{
-    Engine,
+    Engine, HeadStep, KeepAliveState, OwedGoAway,
     head::TrailerHeaders,
     key::StreamKey,
     out::WriteOverrun,
     slot::{
-      End, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING, FLAG_END_ANNOUNCED, FLAG_FAILED,
-      FLAG_HELD_FOR_CONTINUE, FLAG_IN_ENDED, FLAG_IN_HUNGRY, FLAG_IN_OWING,
-      FLAG_IN_PENDING_FAILURES, FLAG_RELEASED, FLAG_SHARES, FLAG_USER_RESET, FLAG_WAS_FULL,
-      PendingFailure, RecvState, RefusalState, SendState,
+      End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING,
+      FLAG_END_ANNOUNCED, FLAG_END_WITH_NO_ERROR, FLAG_FAILED, FLAG_HELD_FOR_CONTINUE,
+      FLAG_IN_ENDED, FLAG_IN_HUNGRY, FLAG_IN_OWING, FLAG_IN_PENDING_FAILURES, FLAG_INTERNAL_SLOT,
+      FLAG_OMIT_BODY, FLAG_OMIT_FINISHED, FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG,
+      FLAG_RELEASED, FLAG_SHARES, FLAG_USER_RESET, FLAG_WAS_FULL, PendingFailure, RecvState,
+      RefusalState, SendState,
     },
     types::{Fault, InvalidHead, SendRefused, Stage},
   },
@@ -36,6 +38,17 @@ const MIN_FRAME_BURST_LEFT: usize = 1_024;
 pub(crate) const MIN_WINDOW_OPEN: usize = 1_024;
 
 impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
+  /// Reset code used for local faults (body length mismatch, rejected trailers, chunk OOM,
+  /// incomplete release): `CANCEL` on clients, `INTERNAL_ERROR` on servers.
+  #[inline]
+  pub(crate) const fn own_fault_reset() -> Reason {
+    if Ro::IS_CLIENT {
+      Reason::Cancel
+    } else {
+      Reason::InternalError
+    }
+  }
+
   /// Runs one outbound call against the protocol core, honouring the test `busy` injection hook.
   pub(crate) fn ask<T>(
     &mut self,
@@ -62,29 +75,38 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let mut drained_any = false;
     while self.out.len() < burst {
       let avail = burst.saturating_sub(self.out.len());
-      let Some(tx) = self.core.poll_transmit() else {
-        break;
+      let copied = {
+        let Some(tx) = self.core.poll_transmit() else {
+          break;
+        };
+        let run = tx.bytes();
+        let n = run.len().min(avail);
+        if n == 0 {
+          break;
+        }
+        let piece = run.get(..n).unwrap_or_default();
+        let at = self.out.end();
+        if self.out.copy(piece).is_err() {
+          None
+        } else {
+          if Ro::IS_CLIENT {
+            let streams = &mut self.streams;
+            self.walk.go(at, piece, |id, end_pos| {
+              if let Some(key) = streams.find(id)
+                && let Some(slot) = streams.get_mut(key)
+                && slot.head_end.is_none()
+              {
+                slot.head_end = Some(end_pos);
+              }
+            });
+          }
+          Some(n)
+        }
       };
-      let run = tx.bytes();
-      let n = run.len().min(avail);
-      if n == 0 {
-        break;
-      }
-      let piece = run.get(..n).unwrap_or_default();
-      let at = self.out.end();
-      if self.out.copy(piece).is_err() {
+      let Some(n) = copied else {
         self.fail_no_memory();
         return DrainResult::NoMemory;
-      }
-      let streams = &mut self.streams;
-      self.walk.go(at, piece, |id, end_pos| {
-        if let Some(key) = streams.find(id)
-          && let Some(slot) = streams.get_mut(key)
-          && slot.head_end.is_none()
-        {
-          slot.head_end = Some(end_pos);
-        }
-      });
+      };
       let _ = self.core.consume_transmit(n);
       drained_any = true;
     }
@@ -95,6 +117,38 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
   }
 
+  /// Attempts to hand any owed `GOAWAY` (or server graceful-shutdown step) to the protocol core,
+  /// independent of whether the outbound batch is currently at `write_burst`.
+  pub(crate) fn flush_owed_goaway(&mut self, now: Option<Instant>) -> GoAwayStep {
+    let Some(goaway) = self.owes_goaway else {
+      return GoAwayStep::None;
+    };
+    let res = match goaway {
+      OwedGoAway::Immediate(code) => self.ask(|core| core.go_away(code, &[])),
+      OwedGoAway::BeginGraceful(opaque) => self.ask(|core| core.begin_graceful_shutdown(opaque)),
+      OwedGoAway::FinishGraceful => self.ask(|core| core.finish_graceful_shutdown()),
+    };
+    match res {
+      Ok(()) => {
+        self.owes_goaway = None;
+        GoAwayStep::Done
+      }
+      Err(h2_proto::Error::WouldBlock) => GoAwayStep::Blocked,
+      Err(h2_proto::Error::NoMemory) => {
+        self.fail_no_memory();
+        GoAwayStep::Fatal
+      }
+      Err(h2_proto::Error::Protocol(err_code)) => {
+        self.fail_protocol_no_on(now, err_code);
+        GoAwayStep::Fatal
+      }
+      Err(_) => {
+        self.owes_goaway = None;
+        GoAwayStep::Done
+      }
+    }
+  }
+
   /// Moves queued frames from `core` into `out`, flushes connection-level and per-stream owed
   /// control frames, and (when `now` is known) opens eligible queued requests while `out` stays
   /// below `write_burst`.
@@ -102,6 +156,15 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if self.stage == Stage::Closed {
       return;
     }
+
+    // Always attempt an owed GOAWAY into `core` even while `out` is at `write_burst`, so
+    // sustained header-only responses with partial writes cannot starve graceful shutdown.
+    let mut goaway_blocked = match self.flush_owed_goaway(now) {
+      GoAwayStep::None | GoAwayStep::Done => false,
+      GoAwayStep::Blocked => true,
+      GoAwayStep::Fatal => return,
+    };
+
     let burst = self.options.write_burst();
     while self.out.len() < burst {
       if self.stage == Stage::Closed {
@@ -110,31 +173,24 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
       // 1. Drain whatever the core already has queued.
       match self.drain_core_tx() {
-        DrainResult::Drained => continue,
+        DrainResult::Drained => {
+          goaway_blocked = false;
+          continue;
+        }
         DrainResult::NoMemory => return,
         DrainResult::Empty => {}
       }
 
-      // 2. Connection-level owed GOAWAY or PING.
-      if let Some(code) = self.owes_goaway {
-        match self.ask(|core| core.go_away(code, &[])) {
-          Ok(()) => {
-            self.owes_goaway = None;
-            continue;
-          }
-          Err(h2_proto::Error::WouldBlock) => break,
-          Err(h2_proto::Error::NoMemory) => {
-            self.fail_no_memory();
-            return;
-          }
-          Err(h2_proto::Error::Protocol(err_code)) => {
-            self.fail_protocol_no_on(now, err_code);
-            return;
-          }
-          Err(_) => {
-            self.owes_goaway = None;
-            continue;
-          }
+      // 2. Connection-level owed GOAWAY (retry once `drain_core_tx` freed room) or PING.
+      if self.owes_goaway.is_some() {
+        if goaway_blocked {
+          break;
+        }
+        match self.flush_owed_goaway(now) {
+          GoAwayStep::None => {}
+          GoAwayStep::Done => continue,
+          GoAwayStep::Blocked => break,
+          GoAwayStep::Fatal => return,
         }
       }
 
@@ -197,16 +253,18 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
     let Some(id) = id else {
       slot.pending_credit = 0;
+      slot.set_flag(FLAG_PENDING_100, false);
       slot.pending_priority = None;
       slot.pending_reset = None;
+      slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
       slot.set_flag(FLAG_IN_OWING, false);
       self.owing.drop_front(1);
       self.try_retire(key);
       return OwingStep::Progress;
     };
 
-    // 3a. Credit (`release_data`), dropped if reset is owed or stream is dead.
-    let credit = if slot.pending_reset.is_some() || slot.flag(FLAG_FAILED | FLAG_USER_RESET) {
+    // 3a. Credit (`release_data`), dropped if reset is owed or stream is terminated.
+    let credit = if slot.pending_reset.is_some() || slot.is_terminated() {
       slot.pending_credit = 0;
       0
     } else {
@@ -247,7 +305,31 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
     }
 
-    // 3b. Priority (`send_priority_update`), dropped if reset is owed or stream is dead.
+    // 3b. Deferred head (`send_response` on server: 100 Continue, application head, or 431/501/400).
+    let send_head = self.send_head;
+    match send_head(self, key, id, now) {
+      HeadStep::None => {}
+      HeadStep::Progress => {
+        let mut done_owing = false;
+        if let Some(slot) = self.streams.get_mut(key)
+          && !slot.owes_work()
+        {
+          slot.set_flag(FLAG_IN_OWING, false);
+          done_owing = true;
+        }
+        if done_owing {
+          if self.owing.items().first() == Some(&key) {
+            self.owing.drop_front(1);
+          }
+          self.try_retire(key);
+        }
+        return OwingStep::Progress;
+      }
+      HeadStep::Blocked => return OwingStep::Blocked,
+      HeadStep::Fatal => return OwingStep::Fatal,
+    }
+
+    // 3c. Priority (`send_priority_update`, client only), dropped if reset is owed or stream is dead.
     let prio = if let Some(slot) = self.streams.get_mut(key) {
       if slot.pending_reset.is_some() || slot.is_dead() {
         slot.pending_priority = None;
@@ -296,21 +378,42 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
     }
 
-    // 3c. Reset (`reset_stream`): dropped ONLY if `core.stream(id)` is `None`.
+    // 3d. Reset (`reset_stream`): dropped ONLY if `core.stream(id)` is `None`.
     let reset = self.streams.get(key).and_then(|s| s.pending_reset);
     if let Some(reason) = reset {
       if self.core.stream(id).is_none() {
+        let mut completed_clean = false;
         if let Some(slot) = self.streams.get_mut(key) {
           slot.pending_reset = None;
+          if slot.flag(FLAG_END_WITH_NO_ERROR) {
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+            if !slot.is_terminated() && slot.send_state == SendState::Ended {
+              slot.recv_state = RecvState::Ended;
+              slot.stop_clocks();
+              completed_clean = true;
+            }
+          }
+        }
+        if completed_clean {
+          self.uncount_server_slot(key);
         }
       } else {
         match self.ask(|core| core.reset_stream(id, reason)) {
           Ok(()) => {
             let mut count_end = false;
+            let mut completed_clean = false;
             let mut done_owing = false;
             if let Some(slot) = self.streams.get_mut(key) {
               slot.pending_reset = None;
-              if !slot.flag(FLAG_COUNTED_ENDED) {
+              if slot.flag(FLAG_END_WITH_NO_ERROR) {
+                slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+                if !slot.is_terminated() && slot.send_state == SendState::Ended {
+                  slot.recv_state = RecvState::Ended;
+                  slot.stop_clocks();
+                  completed_clean = true;
+                }
+              }
+              if Ro::IS_CLIENT && !slot.flag(FLAG_COUNTED_ENDED) {
                 slot.set_flag(FLAG_COUNTED_ENDED, true);
                 count_end = true;
               }
@@ -321,6 +424,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             }
             if done_owing {
               self.owing.drop_front(1);
+            }
+            if completed_clean {
+              self.uncount_server_slot(key);
             }
             if count_end {
               self.on_non_refused_stream_ended();
@@ -338,8 +444,20 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             return OwingStep::Fatal;
           }
           Err(_) => {
+            let mut completed_clean = false;
             if let Some(slot) = self.streams.get_mut(key) {
               slot.pending_reset = None;
+              if slot.flag(FLAG_END_WITH_NO_ERROR) {
+                slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+                if !slot.is_terminated() && slot.send_state == SendState::Ended {
+                  slot.recv_state = RecvState::Ended;
+                  slot.stop_clocks();
+                  completed_clean = true;
+                }
+              }
+            }
+            if completed_clean {
+              self.uncount_server_slot(key);
             }
           }
         }
@@ -350,7 +468,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if let Some(slot) = self.streams.get_mut(key) {
       slot.set_flag(FLAG_IN_OWING, false);
     }
-    self.owing.drop_front(1);
+    if self.owing.items().first() == Some(&key) {
+      self.owing.drop_front(1);
+    }
     self.try_retire(key);
     OwingStep::Progress
   }
@@ -361,12 +481,18 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if self.stage == Stage::Closed {
       return;
     }
+    self.flush_pending_write_clock(now);
     self.settle(Some(now));
+    self.update_conn_write_clock(now);
+    self.update_conn_window_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
     if matches!(self.stage, Stage::Closed | Stage::Closing) {
       return;
     }
     let burst = self.options.write_burst();
-    if self.out.len() >= burst || self.core.poll_transmit().is_some() {
+    if self.out.len() >= burst || self.owes_goaway.is_some() || self.core.poll_transmit().is_some()
+    {
       return;
     }
     if self.data_end > self.out.taken() || self.exposed < self.out.taken() {
@@ -385,8 +511,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
       let (eligible, has_trailers) = match self.streams.get(key) {
         Some(slot)
-          if !slot.is_dead()
+          if !slot.is_terminated()
             && slot.is_encoded
+            && !slot.has_pending_head()
             && !slot.flag(FLAG_HELD_FOR_CONTINUE)
             && slot.send_state == SendState::Flush
             && slot.queue.is_empty() =>
@@ -399,14 +526,18 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         if let Some(slot) = self.streams.get_mut(key) {
           slot.set_flag(FLAG_IN_ENDED, false);
         }
-        self.ended.drop_front(1);
+        if self.ended.items().first() == Some(&key) {
+          self.ended.drop_front(1);
+        }
         continue;
       }
       let Some(id) = self.streams.id(key) else {
         if let Some(slot) = self.streams.get_mut(key) {
           slot.set_flag(FLAG_IN_ENDED, false);
         }
-        self.ended.drop_front(1);
+        if self.ended.items().first() == Some(&key) {
+          self.ended.drop_front(1);
+        }
         continue;
       };
 
@@ -416,7 +547,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             if matches!(self.drain_core_tx(), DrainResult::NoMemory) {
               return;
             }
@@ -426,7 +559,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
           }
           TrailerOutcome::Fatal => return,
         }
@@ -446,7 +581,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
               let _ = self.out.frame(start.header(), &mut slot.queue, 0);
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             any_data_frame = true;
             self.on_send_half_ended(now, key);
           }
@@ -463,21 +600,25 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
             self.fail_stream_deferred(
               key,
               ErrorKind::BodySource,
               End::Other,
               None,
               None,
-              Some(Reason::Cancel),
+              Some(Self::own_fault_reset()),
             );
           }
           Err(_) => {
             if let Some(slot) = self.streams.get_mut(key) {
               slot.set_flag(FLAG_IN_ENDED, false);
             }
-            self.ended.drop_front(1);
+            if self.ended.items().first() == Some(&key) {
+              self.ended.drop_front(1);
+            }
           }
         }
       }
@@ -503,8 +644,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       };
       let (queued, is_flushing, has_trailers) = match self.streams.get(key) {
         Some(slot)
-          if !slot.is_dead()
+          if !slot.is_terminated()
             && slot.is_encoded
+            && !slot.has_pending_head()
             && !slot.flag(FLAG_HELD_FOR_CONTINUE)
             && matches!(slot.send_state, SendState::Body | SendState::Flush)
             && !slot.queue.is_empty() =>
@@ -559,7 +701,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             let _ = self.out.frame(start.header(), &mut slot.queue, sent_len);
             let rem = slot.queue.octets();
             queue_now_empty = rem == 0;
-            if slot.flag(FLAG_WAS_FULL) && rem < HUNGRY_LIMIT && slot.send_state == SendState::Body
+            if !slot.is_dead()
+              && slot.flag(FLAG_WAS_FULL)
+              && rem < HUNGRY_LIMIT
+              && slot.send_state == SendState::Body
             {
               slot.set_flag(FLAG_WAS_FULL, false);
               became_hungry = true;
@@ -610,7 +755,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             End::Other,
             None,
             None,
-            Some(Reason::Cancel),
+            Some(Self::own_fault_reset()),
           );
         }
         Err(h2_proto::Error::Closed) => {
@@ -640,6 +785,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   fn send_stream_trailers(&mut self, now: Instant, key: StreamKey, id: StreamId) -> TrailerOutcome {
@@ -674,7 +820,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           End::Other,
           None,
           None,
-          Some(Reason::Cancel),
+          Some(Self::own_fault_reset()),
         );
         TrailerOutcome::DoneOrFailed
       }
@@ -692,18 +838,20 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           End::Other,
           None,
           Some(InvalidHead::Core(other)),
-          Some(Reason::Cancel),
+          Some(Self::own_fault_reset()),
         );
         TrailerOutcome::DoneOrFailed
       }
     }
   }
 
-  /// Marks the local sending half ended, starting `response_head` or finishing the exchange when
-  /// the remote half has already ended.
+  /// Marks the local sending half ended, starting `response_head` (client), queueing
+  /// `RST_STREAM(NO_ERROR)` when a server stopped reading an ongoing request (RFC 9113 §8.1),
+  /// or finishing the exchange when the remote half has already ended.
   pub(crate) fn on_send_half_ended(&mut self, now: Instant, key: StreamKey) {
     let mut start_resp_head = None;
     let mut exchange_over = false;
+    let mut owe_no_error = false;
     if let Some(slot) = self.streams.get_mut(key) {
       slot.send_state = SendState::Ended;
       slot.write.stop();
@@ -713,22 +861,37 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
       match slot.recv_state {
         RecvState::Head => {
-          slot.response_head.start(now);
-          start_resp_head = slot.response_head.end();
+          if Ro::IS_CLIENT {
+            slot.response_head.start(now);
+            start_resp_head = slot.response_head.end();
+          }
         }
         RecvState::Ended => {
           slot.stop_clocks();
           exchange_over = !slot.flag(FLAG_COUNTED_ENDED);
           slot.set_flag(FLAG_COUNTED_ENDED, true);
         }
-        RecvState::Body | RecvState::Discard | RecvState::Failed => {}
+        RecvState::Discard => {
+          if !Ro::IS_CLIENT && !slot.is_terminated() && slot.pending_reset.is_none() {
+            slot.pending_reset = Some(Reason::NoError);
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
+            owe_no_error = true;
+          }
+        }
+        RecvState::Body | RecvState::Failed => {}
       }
     }
     self.scheduler.close(key.index());
     self.clocks.note(start_resp_head);
+    if owe_no_error {
+      self.push_owing(key);
+    }
     if exchange_over {
       self.carried = true;
-      self.on_non_refused_stream_ended();
+      self.uncount_server_slot(key);
+      if Ro::IS_CLIENT {
+        self.on_non_refused_stream_ended();
+      }
       self.try_retire(key);
     }
     self.update_conn_window_clock(now);
@@ -736,10 +899,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   pub(crate) fn taken_impl(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.out.advance(octets)?;
-    self.settle(None);
-    if self.streams.is_empty() && self.out.is_empty() {
-      self.out.shrink();
-    }
     Ok(())
   }
 
@@ -756,6 +915,16 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if slot.is_dead() {
       return Err(SendRefused::Gone);
     }
+    if slot.send_state == SendState::Head {
+      return Err(SendRefused::NotNow);
+    }
+    if slot.flag(FLAG_OMIT_BODY) {
+      if slot.flag(FLAG_OMIT_FINISHED) {
+        return Err(SendRefused::Gone);
+      }
+      drop(chunk);
+      return Ok(true);
+    }
     if slot.flag(FLAG_END_ANNOUNCED) {
       return Err(SendRefused::NotNow);
     }
@@ -763,15 +932,15 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       return Err(SendRefused::Gone);
     }
     if self.out.push(&mut slot.queue, chunk).is_err() {
-      self.reset_impl(now, stream, Reason::Cancel);
+      self.reset_impl(now, stream, Self::own_fault_reset());
       return Err(SendRefused::Gone);
     }
     let hungry = slot.queue.octets() < HUNGRY_LIMIT;
     if !hungry {
       slot.set_flag(FLAG_WAS_FULL, true);
     }
-    let is_encoded = slot.is_encoded;
-    if is_encoded {
+    let can_schedule = slot.is_encoded && !slot.has_pending_head();
+    if can_schedule {
       self.look_at_stream(now, stream);
     }
     Ok(hungry)
@@ -787,13 +956,29 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let Some(slot) = self.streams.get_mut(stream) else {
       return Err(SendRefused::Gone);
     };
-    if slot.is_dead() || slot.send_state != SendState::Body {
+    if slot.is_dead() {
+      return Err(SendRefused::Gone);
+    }
+    if slot.send_state == SendState::Head {
+      return Err(SendRefused::NotNow);
+    }
+    if slot.flag(FLAG_OMIT_BODY) {
+      if slot.flag(FLAG_OMIT_FINISHED) {
+        return Err(SendRefused::Gone);
+      }
+      slot.set_flag(FLAG_OMIT_FINISHED, true);
+      drop(trailers);
+      return Ok(());
+    }
+    if slot.send_state != SendState::Body {
       return Err(SendRefused::Gone);
     }
     slot.send_state = SendState::Flush;
     slot.trailers = trailers;
-    let ready_to_end =
-      slot.is_encoded && !slot.flag(FLAG_HELD_FOR_CONTINUE) && slot.queue.is_empty();
+    let ready_to_end = slot.is_encoded
+      && !slot.has_pending_head()
+      && !slot.flag(FLAG_HELD_FOR_CONTINUE)
+      && slot.queue.is_empty();
     if ready_to_end {
       self.push_ended(stream);
     }
@@ -818,16 +1003,20 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   pub(crate) fn reset_impl(&mut self, now: Instant, stream: StreamKey, reason: Reason) {
     self.last_now = now;
+    let id = self.streams.id(stream);
     let Some(slot) = self.streams.get_mut(stream) else {
       return;
     };
-    if slot.is_dead() {
+    if slot.is_dead() || slot.is_complete() {
       return;
     }
     slot.set_flag(FLAG_USER_RESET, true);
+    slot.set_flag(FLAG_PENDING_100, false);
+    slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+    slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
     slot.stop_clocks();
     self.out.clear(&mut slot.queue);
-    slot.head = None;
+    slot.head.clear();
     slot.trailers = None;
     slot.pending_priority = None;
     slot.send_state = SendState::Failed;
@@ -848,7 +1037,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.remove_from_queue(stream);
     } else {
       self.carried = true;
-      let id = self.streams.id(stream);
       let discard_total = unread.saturating_add(pending_credit);
       if discard_total > 0
         && let Some(id) = id
@@ -868,6 +1056,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   pub(crate) fn consumed_impl(
@@ -961,105 +1150,204 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.update_conn_write_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   pub(crate) fn stop_reading_impl(&mut self, now: Instant, stream: StreamKey) {
     self.last_now = now;
     let id = self.streams.id(stream);
-    let Some(slot) = self.streams.get_mut(stream) else {
-      return;
-    };
-    if slot.is_dead() || matches!(slot.recv_state, RecvState::Discard | RecvState::Ended) {
-      return;
+    let mut owe_no_error = false;
+    let total;
+    {
+      let Some(slot) = self.streams.get_mut(stream) else {
+        return;
+      };
+      if slot.is_dead() || slot.recv_state == RecvState::Discard {
+        return;
+      }
+      let already_ended = slot.recv_state == RecvState::Ended;
+      if !already_ended {
+        slot.recv_state = RecvState::Discard;
+      }
+      slot.body.stop();
+      let unread = slot.unread;
+      let pending = u64::from(slot.pending_credit);
+      slot.unread = 0;
+      slot.pending_credit = 0;
+      self.stats.unread = self.stats.unread.saturating_sub(unread);
+      total = unread.saturating_add(pending);
+      if !already_ended
+        && !Ro::IS_CLIENT
+        && slot.send_state == SendState::Ended
+        && !slot.is_terminated()
+        && slot.pending_reset.is_none()
+      {
+        slot.pending_reset = Some(Reason::NoError);
+        slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
+        owe_no_error = true;
+      }
     }
-    slot.recv_state = RecvState::Discard;
-    slot.body.stop();
-    let unread = slot.unread;
-    let pending = u64::from(slot.pending_credit);
-    slot.unread = 0;
-    slot.pending_credit = 0;
-    self.stats.unread = self.stats.unread.saturating_sub(unread);
-    let total = unread.saturating_add(pending);
     if total > 0
       && let Some(id) = id
     {
       discard_data_u64(&mut self.core, id, total);
     }
+    if owe_no_error {
+      self.push_owing(stream);
+    }
     self.settle(Some(now));
     self.update_conn_write_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   pub(crate) fn release_impl(&mut self, now: Instant, stream: StreamKey) {
     self.last_now = now;
     let id = self.streams.id(stream);
-    let Some(slot) = self.streams.get_mut(stream) else {
-      return;
-    };
-    if slot.flag(FLAG_RELEASED) {
-      return;
-    }
-    slot.set_flag(FLAG_RELEASED, true);
-    slot.stop_clocks();
-    self.out.clear(&mut slot.queue);
-    slot.head = None;
-    slot.trailers = None;
-    slot.pending_priority = None;
-    slot.pending_failure = None;
-    if slot.flag(FLAG_COUNTS_WAITING) {
-      slot.set_flag(FLAG_COUNTS_WAITING, false);
-      self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
-    }
+    let mut need_owing = false;
+    let mut close_sched = false;
+    let mut remove_queued = false;
+    let mut discard_total = 0u64;
 
-    let unread = slot.unread;
-    let pending_credit = u64::from(slot.pending_credit);
-    slot.unread = 0;
-    slot.pending_credit = 0;
-    self.stats.unread = self.stats.unread.saturating_sub(unread);
-
-    let was_encoded = slot.is_encoded;
-    let already_failed_or_reset = slot.flag(FLAG_FAILED | FLAG_USER_RESET);
-    let exchange_over = already_failed_or_reset
-      || (slot.send_state == SendState::Ended
-        && matches!(slot.recv_state, RecvState::Ended | RecvState::Failed));
-
-    if !was_encoded {
-      self.remove_from_queue(stream);
-    } else if let Some(id) = id {
-      let total = unread.saturating_add(pending_credit);
-      if total > 0 && !already_failed_or_reset {
-        discard_data_u64(&mut self.core, id, total);
+    {
+      let Some(slot) = self.streams.get_mut(stream) else {
+        return;
+      };
+      if slot.flag(FLAG_RELEASED) {
+        return;
       }
-      if !exchange_over && self.core.stream(id).is_some() {
-        self.carried = true;
-        if let Some(slot) = self.streams.get_mut(stream) {
-          slot.pending_reset = Some(Reason::Cancel);
+      slot.set_flag(FLAG_RELEASED, true);
+      slot.pending_failure = None;
+      slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+
+      let unread = slot.unread;
+      let pending_credit = u64::from(slot.pending_credit);
+      slot.unread = 0;
+      slot.pending_credit = 0;
+      self.stats.unread = self.stats.unread.saturating_sub(unread);
+
+      let was_encoded = slot.is_encoded;
+      let already_terminated = slot.is_terminated();
+
+      if Ro::IS_CLIENT {
+        slot.stop_clocks();
+        self.out.clear(&mut slot.queue);
+        slot.head.clear();
+        slot.trailers = None;
+        slot.pending_priority = None;
+        if slot.flag(FLAG_COUNTS_WAITING) {
+          slot.set_flag(FLAG_COUNTS_WAITING, false);
+          self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+        }
+        close_sched = true;
+
+        let exchange_over = already_terminated
+          || (slot.send_state == SendState::Ended
+            && matches!(slot.recv_state, RecvState::Ended | RecvState::Failed));
+
+        if !was_encoded {
+          remove_queued = true;
+        } else {
+          if !already_terminated {
+            discard_total = unread.saturating_add(pending_credit);
+          }
+          if !exchange_over && id.is_some_and(|id| self.core.stream(id).is_some()) {
+            self.carried = true;
+            slot.set_flag(FLAG_USER_RESET, true);
+            slot.pending_reset = Some(Reason::Cancel);
+            slot.send_state = SendState::Failed;
+            slot.recv_state = RecvState::Failed;
+            need_owing = true;
+          }
+        }
+      } else {
+        // Server role:
+        // - An answer that was never whole is reset with INTERNAL_ERROR.
+        // - A whole answer continues draining on the wire (head, chunks, trailers, write clock);
+        //   if the request is still coming, it acts as `stop_reading` (discard + NO_ERROR).
+        slot.body.stop();
+        if !already_terminated {
+          discard_total = unread.saturating_add(pending_credit);
+        }
+        let answer_whole = matches!(slot.send_state, SendState::Ended | SendState::Flush)
+          || slot.flag(FLAG_END_ANNOUNCED | FLAG_OMIT_BODY);
+
+        if already_terminated {
+          close_sched = true;
+        } else if answer_whole {
+          if slot.recv_state == RecvState::Body {
+            slot.recv_state = RecvState::Discard;
+            if slot.send_state == SendState::Ended && slot.pending_reset.is_none() {
+              slot.pending_reset = Some(Reason::NoError);
+              slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
+              need_owing = true;
+            }
+          }
+        } else {
+          slot.stop_clocks();
+          self.out.clear(&mut slot.queue);
+          slot.head.clear();
+          slot.trailers = None;
+          slot.set_flag(FLAG_PENDING_100, false);
+          slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+          if slot.flag(FLAG_COUNTS_WAITING) {
+            slot.set_flag(FLAG_COUNTS_WAITING, false);
+            self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+          }
+          slot.set_flag(FLAG_USER_RESET, true);
           slot.send_state = SendState::Failed;
           slot.recv_state = RecvState::Failed;
+          close_sched = true;
+          if id.is_some_and(|id| self.core.stream(id).is_some()) {
+            self.carried = true;
+            slot.pending_reset = Some(Reason::InternalError);
+            need_owing = true;
+          }
         }
-        self.push_owing(stream);
       }
     }
 
-    self.scheduler.close(stream.index());
+    if remove_queued {
+      self.remove_from_queue(stream);
+    }
+    if discard_total > 0
+      && let Some(id) = id
+    {
+      discard_data_u64(&mut self.core, id, discard_total);
+    }
+    if need_owing {
+      self.push_owing(stream);
+    }
+    if close_sched {
+      self.scheduler.close(stream.index());
+    }
     self.try_retire(stream);
     self.settle(Some(now));
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
     self.update_idle_clock(now);
+    self.update_request_head_clock(now);
   }
 
   pub(crate) fn set_priority_impl(&mut self, stream: StreamKey, priority: Priority) {
-    let Some(slot) = self.streams.get_mut(stream) else {
-      return;
-    };
-    if slot.is_dead() {
-      return;
+    let shares;
+    let is_encoded;
+    {
+      let Some(slot) = self.streams.get_mut(stream) else {
+        return;
+      };
+      if slot.is_dead() {
+        return;
+      }
+      shares = priority.incremental() || (!Ro::IS_CLIENT && slot.flag(FLAG_ALWAYS_SHARES));
+      slot.urgency = priority.urgency();
+      slot.set_flag(FLAG_SHARES, shares);
+      slot.req_priority = Some(priority);
+      is_encoded = slot.is_encoded;
     }
-    slot.urgency = priority.urgency();
-    slot.set_flag(FLAG_SHARES, priority.incremental());
-    slot.req_priority = Some(priority);
 
-    if !slot.is_encoded {
+    if !is_encoded {
       // Reposition inside the request queue preserving lane and age.
       if let Some(pos) = self.queue.items().iter().position(|e| e.key == stream)
         && let Some(mut entry) = self.queue.remove(pos)
@@ -1076,13 +1364,15 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
     self
       .scheduler
-      .priority(stream.index(), priority.urgency(), priority.incremental());
-    if let Some(slot) = self.streams.get_mut(stream) {
-      slot.pending_priority = Some(priority);
+      .priority(stream.index(), priority.urgency(), shares);
+    if Ro::IS_CLIENT {
+      if let Some(slot) = self.streams.get_mut(stream) {
+        slot.pending_priority = Some(priority);
+      }
+      self.push_owing(stream);
+      self.settle(None);
+      self.note_pending_write_clock();
     }
-    self.push_owing(stream);
-    self.settle(None);
-    self.update_conn_write_clock(self.last_now);
   }
 
   /// Single control point for one stream's readiness in the scheduler and its `write` clock.
@@ -1095,8 +1385,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let Some(slot) = self.streams.get_mut(key) else {
       return;
     };
-    let active = !slot.is_dead()
+    let active = !slot.is_terminated()
       && slot.is_encoded
+      && !slot.has_pending_head()
       && matches!(slot.send_state, SendState::Body | SendState::Flush);
     let held = slot.flag(FLAG_HELD_FOR_CONTINUE);
     let waits = slot.queue.octets();
@@ -1201,10 +1492,34 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     };
     if can_remove {
       if let Some(mut slot) = self.streams.remove(key) {
+        if !Ro::IS_CLIENT && slot.flag(FLAG_COUNTED_CONCURRENCY) {
+          self.counted_streams = self.counted_streams.saturating_sub(1);
+        }
+        if slot.flag(FLAG_IN_OWING)
+          && let Some(pos) = self.owing.items().iter().position(|&k| k == key)
+        {
+          let _ = self.owing.remove(pos);
+        }
+        if slot.flag(FLAG_IN_HUNGRY)
+          && let Some(pos) = self.hungry.items().iter().position(|&k| k == key)
+        {
+          let _ = self.hungry.remove(pos);
+        }
+        if slot.flag(FLAG_IN_ENDED)
+          && let Some(pos) = self.ended.items().iter().position(|&k| k == key)
+        {
+          let _ = self.ended.remove(pos);
+        }
+        if slot.flag(FLAG_IN_PENDING_FAILURES)
+          && let Some(pos) = self.pending_failures.items().iter().position(|&k| k == key)
+        {
+          let _ = self.pending_failures.remove(pos);
+        }
         self.out.clear(&mut slot.queue);
       }
       self.scheduler.close(key.index());
       self.maybe_shrink();
+      self.check_server_slot_bound();
     }
   }
 
@@ -1215,22 +1530,52 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.streams.shrink();
       self.scheduler.shrink();
       self.out.shrink();
+      self.round_attaches.shrink();
+      if self.early_priorities.is_empty() {
+        self.early_priorities.shrink();
+      }
     }
   }
 
-  /// Moves `Draining` to `Closing` once no stream remains and nothing waits in the core.
+  /// Moves `Draining` to `Closing` once no stream remains and the core's shutdown is complete,
+  /// and directly to `Closed` if every outbound octet has already been exposed.
   pub(crate) fn maybe_transition_draining_to_closing(&mut self) {
     if self.stage == Stage::Draining
       && self.core.active_local_streams() == 0
       && self.core.active_peer_streams() == 0
       && self.queue.is_empty()
       && self.owes_goaway.is_none()
-      && self.owes_ping.is_none()
+      && (!Ro::IS_CLIENT || self.owes_ping.is_none())
       && self.owing.is_empty()
       && self.core.is_shutdown_complete()
     {
       self.stage = Stage::Closing;
+      self.ka_state = KeepAliveState::Off;
+      self.owes_ping = None;
+      self.handshake.stop();
+      self.idle.stop();
+      self.conn_window_clock.stop();
       self.drain.stop();
+      self.max_age.stop();
+      self.request_head.stop();
+      self.request_head_stream = None;
+      self.frame_or_block_completed = false;
+    }
+    self.maybe_transition_closing_to_closed();
+  }
+
+  /// Moves `Closing` to `Closed` once every outbound octet has been exposed and no control frame
+  /// remains queued.
+  pub(crate) fn maybe_transition_closing_to_closed(&mut self) {
+    if self.stage == Stage::Closing
+      && self.out.is_empty()
+      && self.exposed >= self.out.taken()
+      && self.owes_goaway.is_none()
+      && self.owing.is_empty()
+      && self.core.poll_transmit().is_none()
+    {
+      self.stage = Stage::Closed;
+      self.stop_all_connection_clocks();
     }
   }
 
@@ -1245,9 +1590,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     send_reset: Option<Reason>,
   ) {
     let class = match self.streams.get(key) {
-      Some(slot) if !slot.flag(FLAG_FAILED | FLAG_USER_RESET) && !slot.is_complete() => {
-        self.class(slot, end)
-      }
+      Some(slot) if !slot.is_terminated() && !slot.is_complete() => self.class(slot, end),
       _ => return,
     };
     let fault = Fault::new(kind, class, code);
@@ -1258,7 +1601,12 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
     if let Some(slot) = self.streams.get_mut(key) {
       slot.set_flag(FLAG_FAILED, true);
-      self.stats.failed = self.stats.failed.saturating_add(1);
+      slot.set_flag(FLAG_PENDING_100, false);
+      slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+      slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+      if !slot.flag(FLAG_INTERNAL_SLOT) {
+        self.stats.failed = self.stats.failed.saturating_add(1);
+      }
       if slot.is_encoded {
         self.carried = true;
       }
@@ -1295,8 +1643,11 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           slot.set_flag(FLAG_IN_PENDING_FAILURES, true);
           queue_pending = true;
         }
+        if !Ro::IS_CLIENT {
+          slot.head.clear();
+        }
       } else {
-        slot.head = None;
+        slot.head.clear();
       }
     }
 
@@ -1350,9 +1701,14 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
     self.owes_goaway = None;
     self.owes_ping = None;
+    self.ka_state = KeepAliveState::Off;
     self.handshake.stop();
     self.idle.stop();
     self.drain.stop();
+    self.max_age.stop();
+    self.request_head.stop();
+    self.request_head_stream = None;
+    self.frame_or_block_completed = false;
     self.conn_window_clock.stop();
 
     self.fail_all_live_deferred(kind, End::Other);
@@ -1384,11 +1740,17 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.hungry.drop_front(self.hungry.len());
     self.ended.drop_front(self.ended.len());
     self.round_discards.drop_front(self.round_discards.len());
+    self.round_attaches.drop_front(self.round_attaches.len());
+    self
+      .early_priorities
+      .drop_front(self.early_priorities.len());
     self.head_builder.clear();
     self.head_stream = None;
     self.head_fields = 0;
     self.head_bytes = 0;
     self.head_over_limit = false;
+    self.head_saw_authority = false;
+    self.head_saw_scheme = false;
   }
 }
 
@@ -1396,6 +1758,13 @@ pub(crate) enum DrainResult {
   Empty,
   Drained,
   NoMemory,
+}
+
+pub(crate) enum GoAwayStep {
+  None,
+  Done,
+  Blocked,
+  Fatal,
 }
 
 enum OwingStep {

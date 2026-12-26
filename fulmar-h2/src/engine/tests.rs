@@ -1,7 +1,7 @@
 //! Unit, hook, OOM, redaction, size, and property tests for `fulmar_h2::engine`.
 
 #[path = "../../tests/peer/mod.rs"]
-mod peer;
+pub(super) mod peer;
 
 use crate::{
   KeepAlive, Options, Reason, Scheduling,
@@ -1893,4 +1893,64 @@ proptest! {
       assert_engine_never_hangs(&mut engine, now);
     }
   }
+}
+
+#[test]
+fn taken_does_not_settle_before_written_raises_exposed() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k1 = engine
+    .request(
+      t0,
+      get_head("https://a.example/r1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("r1");
+  let k2 = engine
+    .request(
+      t0,
+      post_head("https://a.example/r2"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("r2");
+  let _ = engine
+    .send(t0, k2, Bytes::from(b"payload".to_vec()))
+    .expect("send r2");
+  engine.fill(t0);
+  let out_len = engine.outbound().len();
+  assert!(out_len > 0);
+
+  // Force `reset(k2)` to leave `k2` queued in `owing`.
+  engine.busy = Some((1, h2_proto::Error::WouldBlock));
+  engine.reset(t0, k2, Reason::Cancel);
+
+  // Next `settle` call hits `NoMemory` when flushing `k2`'s pending reset.
+  engine.busy = Some((1, h2_proto::Error::NoMemory));
+  engine.taken(out_len).expect("taken");
+  exposed += out_len as u64;
+  engine.written(t0, exposed, exposed);
+
+  let mut r1_class = None;
+  let _ = engine.handle_deadline(t0, |item| {
+    if let Inbound::Failed(f) = item
+      && f.key() == k1
+    {
+      r1_class = Some(f.fault().retry_class());
+    }
+  });
+  assert_eq!(
+    r1_class,
+    Some(RetryClass::Unknown),
+    "R1 was already exposed by written() before settle hit NoMemory, so it must be Unknown"
+  );
+  engine.release(t0, k1);
+  engine.release(t0, k2);
 }
