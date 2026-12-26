@@ -24,7 +24,9 @@ async HTTP/3 over QUIC and Extended-CONNECT WebSocket tunneling drivers are unde
 
 ## Features
 
-- `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`].
+- `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`]. At the level
+  `DEBUG` it has the text of a TLS error, which can quote names from the peer's certificate. It
+  does not turn on the trace of rustls, which prints whole session tickets.
 
 ## License
 
