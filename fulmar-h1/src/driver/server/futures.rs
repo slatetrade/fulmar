@@ -57,6 +57,15 @@ pub(super) struct UpgradeInnerErr<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) suggestion: SuggestedStatus,
 }
 
+impl<T: agnostic_net::TcpStream, C: Clock> fmt::Debug for UpgradeInnerErr<T, C> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UpgradeInnerErr")
+      .field("error", &self.error)
+      .field("has_responder", &self.responder.is_some())
+      .finish()
+  }
+}
+
 /// Clears `fan.connection` if a loop future (`next_request` or `drive_with`) is
 /// dropped while pending.
 struct LoopSlotGuard<'a, T: agnostic_net::TcpStream, C: Clock> {
