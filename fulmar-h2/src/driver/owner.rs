@@ -1227,11 +1227,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.finished = true;
     let panicking = std::thread::panicking();
 
-    // Publish any client refusal reason (such as a peer GOAWAY error code) before closing the
-    // inbox so late pushes and drained Open commands preserve ErrorKind and code().
+    // Publish any peer GOAWAY refusal reason (carrying an HTTP/2 error code) before closing the
+    // inbox so late pushes and drained Open commands preserve ErrorKind and code() while local
+    // shutdown and idle closes still report Closed.
     if Ro::IS_CLIENT
       && !panicking
       && let Some(reason) = self.engine.refuse_reason
+      && reason.code().is_some()
     {
       self.hub.change.with(|told| {
         told.refuse.get_or_insert(reason);
