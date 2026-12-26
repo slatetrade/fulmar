@@ -16,9 +16,10 @@ use crate::{
       End, FLAG_ALWAYS_SHARES, FLAG_BODY_TOO_LONG, FLAG_CANCEL_ON_RECV_END,
       FLAG_COUNTED_CONCURRENCY, FLAG_COUNTED_ENDED, FLAG_COUNTS_WAITING, FLAG_END_ANNOUNCED,
       FLAG_END_WITH_NO_ERROR, FLAG_FAILED, FLAG_HELD_FOR_CONTINUE, FLAG_IN_OWING,
-      FLAG_IN_PENDING_FAILURES, FLAG_IN_ROUND_DISCARDS, FLAG_INTERNAL_SLOT, FLAG_NEEDS_LOOK,
-      FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED, FLAG_REQ_ANY_CONNECT,
-      FLAG_REQ_METHOD_HEAD, FLAG_SHARES, FailSpec, RecvState, SendState, Slot, SlotHead,
+      FLAG_IN_PENDING_FAILURES, FLAG_IN_ROUND_DISCARDS, FLAG_INTERNAL_SLOT, FLAG_IS_TUNNEL,
+      FLAG_NEEDS_LOOK, FLAG_PENDING_100, FLAG_PENDING_BODY_TOO_LONG, FLAG_RELEASED,
+      FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_SHARES, FailSpec, RecvState, SendState,
+      Slot, SlotHead,
     },
     streams::Streams,
     types::{
@@ -1058,6 +1059,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       head_end: None,
       length: BodyLength::Exact(0),
       total_deadline: None,
+      tunnel_end: None,
       wait_start: None,
       response_head: Clock::new(None),
       body: Clock::new(None),
@@ -1096,6 +1098,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       head_end: None,
       length: BodyLength::Exact(0),
       total_deadline: None,
+      tunnel_end: None,
       wait_start: None,
       response_head: Clock::new(None),
       body: Clock::new(None),
@@ -1235,6 +1238,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     if let Some(slot) = self.streams.get_mut(key) {
       slot.recv_state = RecvState::Ended;
       slot.body.stop();
+      slot.tunnel_end = None;
       if slot.pending_credit > 0 {
         move_credit = slot.pending_credit;
         slot.pending_credit = 0;
@@ -1456,6 +1460,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
             head_end: None,
             length: BodyLength::Unknown,
             total_deadline: None,
+            tunnel_end: None,
             wait_start: None,
             response_head: Clock::new(None),
             body: body_clock,
@@ -1627,12 +1632,25 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         let mut max_body = None;
         let mut start_body_end = None;
         let mut released_hold_for_final = false;
+        let mut tunnel_urgency = None;
+        let is_success = hc
+          .meta()
+          .status_code()
+          .is_some_and(|code| (200..300).contains(&code));
 
         if let Some(slot) = self.streams.get_mut(key) {
           slot.response_head.stop();
           slot.head.clear();
           req_head_method = slot.flag(FLAG_REQ_METHOD_HEAD);
           req_any_connect = slot.flag(FLAG_REQ_ANY_CONNECT);
+          if req_any_connect && is_success {
+            slot.set_flag(FLAG_IS_TUNNEL, true);
+            slot.set_flag(FLAG_ALWAYS_SHARES, true);
+            slot.set_flag(FLAG_SHARES, true);
+            slot.total_deadline = None;
+            slot.max_body = None;
+            tunnel_urgency = Some(slot.urgency);
+          }
           max_body = slot.max_body;
 
           if slot.flag(FLAG_HELD_FOR_CONTINUE) {
@@ -1656,6 +1674,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
             slot.body.start(self.now);
             start_body_end = slot.body.end();
           }
+        }
+        if let Some(urgency) = tunnel_urgency {
+          self.scheduler.priority(key.index(), urgency, true);
         }
         if released_hold_for_final {
           self.mark_needs_look(key);

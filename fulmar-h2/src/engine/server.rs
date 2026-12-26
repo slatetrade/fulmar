@@ -12,9 +12,9 @@ use crate::{
     out::Outbound,
     sched::Scheduler,
     slot::{
-      End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_END_ANNOUNCED, FLAG_OMIT_BODY,
-      FLAG_PENDING_100, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_RESPONDED, FLAG_SHARES,
-      SendState, SlotHead,
+      End, FLAG_ALWAYS_SHARES, FLAG_COUNTED_CONCURRENCY, FLAG_END_ANNOUNCED, FLAG_IS_TUNNEL,
+      FLAG_OMIT_BODY, FLAG_PENDING_100, FLAG_REQ_ANY_CONNECT, FLAG_REQ_METHOD_HEAD, FLAG_RESPONDED,
+      FLAG_SHARES, SendState, SlotHead,
     },
     streams::Streams,
     types::{BodyRule, InvalidHead, SendRefused, Stage, Stats},
@@ -220,12 +220,14 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       return Err(SendRefused::Invalid);
     }
 
-    let rule =
-      if is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
-        BodyRule::Omit
-      } else {
-        BodyRule::Send
-      };
+    let is_tunnel = is_any_connect && status.is_success();
+    let rule = if !is_tunnel
+      && (is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED)
+    {
+      BodyRule::Omit
+    } else {
+      BodyRule::Send
+    };
 
     if end && rule == BodyRule::Send && length != BodyLength::Exact(0) {
       return Err(SendRefused::Invalid);
@@ -245,7 +247,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         prio = ov.apply_to(prio);
       }
     }
-    let always_shares = cur_always_shares || (is_any_connect && status.is_success());
+    let always_shares = cur_always_shares || is_tunnel;
     let new_urgency = prio.urgency();
     let new_shares = prio.incremental() || always_shares;
 
@@ -261,6 +263,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_PENDING_100, false);
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
+          if is_tunnel {
+            slot.set_flag(FLAG_IS_TUNNEL, true);
+            slot.total_deadline = None;
+            slot.max_body = None;
+          }
           slot.urgency = new_urgency;
           slot.length = length;
           slot.head.clear();
@@ -288,6 +295,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_PENDING_100, false);
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
+          if is_tunnel {
+            slot.set_flag(FLAG_IS_TUNNEL, true);
+            slot.total_deadline = None;
+            slot.max_body = None;
+          }
           slot.urgency = new_urgency;
           slot.length = length;
           slot.head = SlotHead::Response(head);

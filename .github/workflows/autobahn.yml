@@ -51,6 +51,10 @@ jobs:
         run: |
           cargo build -p websocket-proto --release --features std,deflate \
             --example autobahn-server --example autobahn-client
+          cargo build -p fulmar-reactor --release --features tokio,deflate \
+            --example reactor-autobahn-server --example reactor-autobahn-client
+          cargo build -p fulmar-h2 --release --features tokio,websocket,deflate \
+            --example autobahn-bridge
 
       - name: Write Autobahn specs
         run: |
@@ -58,7 +62,11 @@ jobs:
           cat > autobahn/fuzzingclient.json <<'JSON'
           {
             "outdir": "/reports/servers",
-            "servers": [{ "agent": "websocket-proto", "url": "ws://127.0.0.1:9001" }],
+            "servers": [
+              { "agent": "websocket-proto", "url": "ws://127.0.0.1:9001" },
+              { "agent": "fulmar-reactor", "url": "ws://127.0.0.1:9002" },
+              { "agent": "fulmar-h2", "url": "ws://127.0.0.1:9004" }
+            ],
             "cases": ["*"],
             "exclude-cases": [],
             "exclude-agent-cases": {}
@@ -74,18 +82,24 @@ jobs:
           }
           JSON
 
-      # ── Phase 1: our SERVER vs the dockerized fuzzing CLIENT ──────────────────
-      - name: Start the server harness
+      # ── Phase 1: our SERVERS vs the dockerized fuzzing CLIENT ─────────────────
+      - name: Start the server harnesses
         run: |
           ./target/release/examples/autobahn-server &
           echo "SERVER_PID=$!" >> "$GITHUB_ENV"
-          # Wait for the listener.
-          for _ in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/127.0.0.1/9001) 2>/dev/null; then exec 3>&- 3<&-; break; fi
-            sleep 0.5
+          ./target/release/examples/reactor-autobahn-server &
+          echo "REACTOR_SERVER_PID=$!" >> "$GITHUB_ENV"
+          ./target/release/examples/autobahn-bridge server &
+          echo "H2_SERVER_PID=$!" >> "$GITHUB_ENV"
+          # Wait for all listeners.
+          for port in 9001 9002 9004; do
+            for _ in $(seq 1 30); do
+              if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then exec 3>&- 3<&-; break; fi
+              sleep 0.5
+            done
           done
 
-      - name: Run fuzzingclient against the server (all cases incl. 12/13)
+      - name: Run fuzzingclient against the servers (all cases incl. 12/13)
         run: |
           docker run --rm --network host \
             -v "$PWD/autobahn:/config" \
@@ -93,11 +107,11 @@ jobs:
             "$AUTOBAHN_IMAGE" \
             wstest -m fuzzingclient -s /config/fuzzingclient.json
 
-      - name: Stop the server harness
+      - name: Stop the server harnesses
         if: always()
-        run: kill "$SERVER_PID" 2>/dev/null || true
+        run: kill "$SERVER_PID" "$REACTOR_SERVER_PID" "$H2_SERVER_PID" 2>/dev/null || true
 
-      # ── Phase 2: the dockerized fuzzing SERVER vs our CLIENT ──────────────────
+      # ── Phase 2: the dockerized fuzzing SERVER vs our CLIENTS ─────────────────
       - name: Start the fuzzingserver
         run: |
           docker run --rm --network host --name fuzzingserver -d \
@@ -111,8 +125,11 @@ jobs:
             sleep 0.5
           done
 
-      - name: Run the client harness against the fuzzingserver
-        run: ./target/release/examples/autobahn-client
+      - name: Run the client harnesses against the fuzzingserver
+        run: |
+          ./target/release/examples/autobahn-client
+          ./target/release/examples/reactor-autobahn-client
+          ./target/release/examples/autobahn-bridge client
 
       - name: Stop the fuzzingserver
         if: always()

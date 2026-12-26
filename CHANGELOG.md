@@ -1,5 +1,32 @@
 # UNRELEASED
 
+## `fulmar-h2` — tunnels and WebSocket over HTTP/2
+
+### Added
+
+- **Bidirectional HTTP/2 tunnels (`Tunnel`, `Switch`, `UpgradeError`):** `Tunnel` implements
+  `futures_io::AsyncRead`, `futures_io::AsyncWrite`, `reset(reason)`, and `fulmar_net::Duplex`
+  (`Unpin + Send + 'static`), backed by `InboundCell` and a 64 KiB `OutboundCell` that batches
+  small writes until `poll_flush` or 16 KiB.
+- **Client and server tunnel entry points:** `ClientConnection::open_tunnel` (RFC 8441 Extended
+  `CONNECT` with `Switch::Switched` / `Switch::Refused`), `ClientConnection::connect_to` (plain
+  RFC 9113 §8.5 `CONNECT` with `ErrorKind::ProxyRefused`), and `Responder::upgrade` (returning
+  `UpgradeError` with the responder still usable when refused; `respond` and `start` reject `2xx`
+  answers to `CONNECT` with `ErrorKind::InvalidMessage` and send `500`).
+- **Tunnel lifecycle and scheduling:** accepted `CONNECT` streams enable incremental sharing in
+  the scheduler, disable `total`, `max_body`, and stream wait timeouts while open, reset with
+  `Reason::Cancel` when dropped before `poll_close`, and drain remaining octets and `END_STREAM`
+  (bounded by the connection `write` timeout, then a 5 s grace period for the peer's `END_STREAM`)
+  when dropped after `poll_close`.
+- **WebSocket over HTTP/2 (`websocket` and `deflate` features):** `ClientConnection::connect_websocket`,
+  `Responder::into_websocket`, and `UpgradeError::suggested_response` wired to `fulmar-reactor`'s
+  `WebSocket::after_handshake` and `websocket-proto`'s `handshake::connect`, with umbrella
+  forwarding from `fulmar`'s `reactor` and `deflate` features.
+- **Autobahn bridge and tests:** `fulmar-h2/examples/autobahn-bridge.rs` and `fulmar-h2` server
+  and client agents in `.github/workflows/autobahn.yml`, plus `loom` (`a_writer_never_sleeps_on_room`),
+  property (`an_echo`, `two_doors_answer_the_same`), `hyper` tunnel interop, and `tokio`/`smol`
+  integration suites.
+
 ## `fulmar-h2` — pulled HTTP/2 server connection and driver
 
 ### Added
@@ -276,6 +303,26 @@
 - **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
   `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
 
+## `fulmar-reactor` — dialing and TLS through `fulmar-net`
+
+`fulmar-reactor` now dials TCP and speaks TLS through `fulmar-net` and `fulmar-tls` (rustls 0.24), gaining Happy Eyeballs, per-step dialing limits, large TLS reads, and shared TLS session caching while dropping its direct dependency on `futures-rustls` and rustls 0.23. **Because `fulmar-reactor` now depends on `fulmar-net` (pre-release rustls 0.24), it is marked `publish = false` until rustls 0.24.0 is stable.**
+
+### Changed
+
+- **Breaking: `ClientOptions::with_tls_connector` is gone.** Pass a custom TLS configuration through `ClientOptions::with_dial(DialOptions::new().with_tls(net::TlsClient::from_config(..)))` using a rustls 0.24 `ClientConfig` (re-exported via `fulmar_reactor::net::rustls`).
+- **Breaking: `ClientOptions::with_nodelay` and `ClientOptions::nodelay` are gone.** Configure `TCP_NODELAY` and other socket options via `ClientOptions::with_dial(DialOptions::new().with_tcp(net::TcpOptions::new().with_nodelay(..)))`.
+- **Breaking (silent behavior change): a crypto provider installed as the rustls 0.23 process default (`CryptoProvider::install_default`) is no longer used.** Crate features select the provider (`tls-aws-lc-rs`, its alias `tls`, or `tls-ring`), and `aws-lc-rs` wins when both provider features are enabled. A FIPS or custom provider must be supplied explicitly in a `ClientConfig` passed through `with_dial`; nothing returns an error if a process default is installed and forgotten.
+- **Breaking: `MaybeTls` is gone; `connect` now returns `WebSocket<N::Runtime, ClientRole, NetStream<N::TcpStream>>`** (`tokio::ClientWebSocket` and `smol::ClientWebSocket` keep their names over `NetStream`). Inspect negotiated connection and TLS details via `socket.get_ref().info()`.
+- **Breaking: dial and TLS failures in `connect` now return `ConnectError::Dial(fulmar_proto::Error)`** (with `ConnectError::InvalidOptions` for contradictory dial options, and `ConnectError::InvalidServerName` removed). `DialOptions::new()` applies default per-step limits (5 s resolve, 10 s connect, 10 s TLS); the WebSocket opening handshake itself still has no timeout.
+- **Caller-provided TLS streams continue to work unchanged** with `client`, `accept`, and `accept_pending` over any `Duplex` transport, including streams built on rustls 0.23 or any other TLS library.
+
+### Added
+
+- `ClientOptions::with_dial`, `subprotocols`, `extra_headers`, and `deflate` (under `deflate`).
+- `AcceptOptions::answer_to`, `answer_to_connect`, and `extra_headers`.
+- `WebSocket::after_handshake` (for both client and server roles), `WebSocket::get_ref`, and `WebSocket::map_stream`.
+- Crate-root re-exports `net`, `DialOptions`, `Duplex` (now `fulmar_net::Duplex`), and `NetStream`, plus the `platform-roots` feature (also forwarded from the `fulmar` umbrella crate).
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
@@ -338,6 +385,14 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   §9.8 close-delimited truncation checks, trailing-byte reuse checks, and failure retry
   classification (`Unprocessed`, `IdleClosed`, `Unknown`).
 - **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
+
+## `websocket-proto` — a screen for the extra fields of an extended CONNECT
+
+### Added
+
+- **`handshake::connect::validate_connect_extras`** screens what a caller adds to an extended CONNECT, or to the
+  answer to one: names and values as over HTTP/1.1, no field that the handshake writes itself, `host` among
+  them, and none that has no place on HTTP/2 and HTTP/3. What passes it passes `validate_connect_request`.
 
 ## `h2-proto` — one storage for a connection
 

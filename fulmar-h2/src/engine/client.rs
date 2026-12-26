@@ -263,6 +263,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       head_end: None,
       length,
       total_deadline: settings.deadline(),
+      tunnel_end: None,
       wait_start: Some(now),
       response_head: Clock::new(
         settings
