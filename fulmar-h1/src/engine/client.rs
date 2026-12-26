@@ -578,6 +578,14 @@ impl ClientConnection {
       && matches!(self.request_body, RequestBody::Open)
   }
 
+  /// Whether the engine cancelled the outbound request upload (for example
+  /// after an early final response with `Connection: close` or in place of
+  /// `100 Continue`).
+  #[inline]
+  pub const fn upload_cancelled(&self) -> bool {
+    matches!(self.request_body, RequestBody::Cancelled) || self.spent_after_end
+  }
+
   /// Writes framing prefix bytes for `len` payload octets into `out` and
   /// returns the [`PayloadFraming`] describing the prefix length and suffix.
   ///
@@ -1044,6 +1052,12 @@ impl ClientConnection {
     }
   }
 
+  /// The active response body size limit for the current exchange, if any.
+  #[inline]
+  pub const fn max_body(&self) -> Option<u64> {
+    self.max_body
+  }
+
   /// Whether reading more bytes from the transport can advance the engine.
   ///
   /// Before the final response head, delegates to `h1-proto`. While receiving a
@@ -1110,6 +1124,16 @@ impl ClientConnection {
       return RetryClass::IdleClosed;
     }
     RetryClass::Unknown
+  }
+
+  /// Marks the connection as reused even before it has completed an exchange.
+  ///
+  /// Used by a connection pool when a connection waited idle in the pool before
+  /// carrying its first request, so a peer close before any response byte is
+  /// classified as [`RetryClass::IdleClosed`].
+  #[inline]
+  pub fn mark_reused(&mut self) {
+    self.reused = true;
   }
 
   /// Whether the connection is ready to carry a (next) request.

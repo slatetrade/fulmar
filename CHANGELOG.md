@@ -1,5 +1,51 @@
 # UNRELEASED
 
+## `fulmar-h1` — caller-driven HTTP/1.1 client driver and `http-sim` test harness
+
+### Added
+
+- **`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`:** caller-driven
+  HTTP/1.1 client driver behind the `net` feature (with `tokio` and `smol` runtime features),
+  with no background connection task. One party drives the connection at a time: first the request
+  future, then the response `Body`, parking reusable connections back into their `Parking` home
+  and closing connections through `Drop`. Supports direct reads into caller memory, vectored and
+  coalesced outbound staging (`Output`), bounded `abandon` draining without touching the runtime
+  timer, `Exclusive::poll_spoiled`, and `101 Switching Protocols` upgrades preserving early bytes.
+- **`tests/http-sim`:** deterministic seeded in-memory network simulator (`link`, `End`, `Trace`,
+  `Plan`, `Side`) and standalone scripted HTTP/1.1 peer (`Script`) over `tokio`'s paused clock.
+- **Umbrella runtime forwarding:** `fulmar`'s `tokio` and `smol` features forward weakly to
+  `fulmar-h1?/tokio` and `fulmar-h1?/smol`.
+
+## `fulmar-net` — from an origin to a byte stream
+
+`fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the
+same stream surface, without TLS, proxies, or the async pool yet. The `fulmar` umbrella crate
+re-exports it as `fulmar::net` behind the new `net` feature.
+
+### Added
+
+- **`Duplex`, `NetStream`, and `Progress`:** plain TCP and boxed byte streams over `fulmar-proto`'s
+  `buf::Window`, with `poll_fill`/`filled`/`consume`/`settle`, direct `poll_read` when the window
+  is empty, vectored writes (up to 64 parts) with monotonic `taken`/`exposed`/`wire` accounting,
+  `poll_shutdown`, `poll_discard`, `abort` (`SO_LINGER(0)` reset on drop), and `AsyncRead`/
+  `AsyncWrite` implementations that settle the receive window on `Pending`, EOF, error, or a ready
+  flush.
+- **`Resolve`, `ServiceHint`, `SystemResolver`, `Eyeballs`, and `Next`:** asynchronous DNS lookup
+  through `agnostic-net` and a pure-state RFC 8305 §4–§5 Happy Eyeballs attempt scheduler (at most
+  8 distinct addresses, alternating address families, 10 ms minimum spacing between starts).
+- **`Dialer`, `DialOptions`, `Family`, `TcpOptions`, `Keepalive`, `Acceptor`, and
+  `AcceptorOptions`:** IP-literal short-circuiting, family filtering, per-step `resolve` and
+  `connect` timeouts on the runtime's clock, option validation, and best-effort TCP socket options
+  (`TCP_NODELAY`, keepalive, and Linux/Android `TCP_USER_TIMEOUT` and `TCP_NOTSENT_LOWAT`). `https`
+  origins are refused with `ErrorKind::InvalidMessage` before name lookup until TLS is added.
+- **`Watch` and `LazyTimer`:** one stable per-connection waker over `AtomicWaker` (preventing
+  spurious reactor wakeups across ownership changes) and one lazily allocated runtime sleep that
+  avoids resetting the timer wheel when deadlines move later.
+- **Connection-pool traits:** `Protocol`, `Established`, `Exclusive`, `Parking`,
+  `SharedConnection`, and `Change`.
+- **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
+  `tokio`, `smol`, and `tracing` weakly.
+
 ## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
 
 ### Added
@@ -100,14 +146,23 @@ come `fulmar-net` and `fulmar-http`, which are empty and only hold their names.
 
 ### Added
 
-- **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version`, `Scheme`, and a
-  first `Body`, which is empty or has bytes that are here already, and trailers. The target of a request
-  goes out byte for byte as it stood in the URI.
-- **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself. A `Vec<u8>`, a
-  `String` and what is `'static` become a body without a copy, and with the feature `bytes` so does a
-  `bytes::Bytes`.
+- **Messages:** `Request`, `Response` and their heads, `Method`, `StatusCode`, `Version` and `Scheme`. The
+  target of a request goes out byte for byte as it stood in the URI.
+- **`Body`:** nothing, bytes that are here already, or a stream of them, with trailers. It is read chunk by
+  chunk, into the caller's memory without a copy where the source can do that, or as a whole up to a limit.
+  A `BodySource` hears whether its body was read to the end or given up, and `Body::channel` lets another
+  task send one.
+- **`buf::Window`:** the memory that a connection receives into. It follows its content: an idle one has none, a
+  busy one reads into a large buffer that its thread lends, and one that waits with a rest has a buffer of its own.
+- **`mux`:** an `Inbox` and a `Reply` between the task that owns a connection and its handles, on any thread or
+  on one.
+- **The feature `http`:** conversions to and from the types of the crates `http` and `http-body`.
+- **`Bytes`,** what a body holds, is a handle of `packvec` that never has bytes in itself, over any
+  allocator. A `Vec<u8>`, a `String` and what is `'static` become a body without a copy, and with the feature
+  `bytes` so does a `bytes::Bytes`.
 - **`Fields`,** the lines of a message in their order. Names are in lower case, lookups take any case, and
-  values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`.
+  values are kept byte for byte. A sensitive mark belongs to a name, and outlasts `set` and `remove`. One
+  that came with a line belongs to that line alone.
 - **`HeadBuilder`** makes a head out of what a protocol core has checked, and lends it from memory that it
   keeps. For HTTP/2 and HTTP/3 it joins split `cookie` lines (RFC 9113 §8.2.3).
 - **Memory from the caller:** `Fields`, `RequestHead`, `ResponseHead` and `HeadBuilder` have a parameter for

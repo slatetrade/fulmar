@@ -52,7 +52,7 @@ fn a_head_has_the_parts_that_came() {
   let expected = [
     ("x-one".to_owned(), b"1".to_vec(), false),
     ("x-key".to_owned(), b"2".to_vec(), true),
-    ("x-key".to_owned(), b"3".to_vec(), true),
+    ("x-key".to_owned(), b"3".to_vec(), false),
   ];
   assert_eq!(lines(head.fields()), expected);
 
@@ -276,12 +276,13 @@ proptest! {
     let mut fields = Fields::new();
     for (name, value, sensitive) in &input {
       builder.field(name.as_bytes(), value.as_bytes(), *sensitive);
-      if *sensitive {
-        fields.mark_sensitive(name).unwrap();
-      }
       fields.append(name, value).unwrap();
     }
-    prop_assert_eq!(lines(builder.fields().unwrap()), lines(&fields));
-    prop_assert_eq!(lines(&builder.take_fields().unwrap()), lines(&fields));
+    let mut expected = lines(&fields);
+    for ((.., marked), (.., sensitive)) in expected.iter_mut().zip(&input) {
+      *marked |= sensitive;
+    }
+    prop_assert_eq!(lines(builder.fields().unwrap()), expected.clone());
+    prop_assert_eq!(lines(&builder.take_fields().unwrap()), expected);
   }
 }
