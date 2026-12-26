@@ -81,13 +81,17 @@ fuzz_target!(|data: &[u8]| {
   // The fuzz data continues each role's peer control stream, so GOAWAY's payload
   // parse, its identifier checks (the client's stream-ID form, the ordering rule)
   // and the GOAWAY gate on a later request all run on arbitrary bytes. Each role then
-  // sends its own GOAWAY, and the server takes a request stream after it.
+  // shuts down, in one step or in two, and the server takes request streams on the way.
   let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = client.start();
   for bytes in [PEER_SETTINGS, data] {
     if let Ok(mut frames) = client.handle_stream(StreamId::new(3), bytes, &mut scratch) {
       while let Ok(Some(_)) = frames.next() {}
     }
+  }
+  let announce = data.last().is_some_and(|octet| octet & 1 == 1);
+  if announce {
+    let _ = client.announce_goaway();
   }
   let _ = client.open_request(StreamId::new(8), req_headers);
   let _ = client.goaway();
@@ -100,8 +104,14 @@ fuzz_target!(|data: &[u8]| {
       while let Ok(Some(_)) = frames.next() {}
     }
   }
+  if announce {
+    let _ = server.announce_goaway();
+  }
   server.provide_stream(StreamRole::Request, StreamId::new(0));
-  let _ = server.goaway();
+  assert!(
+    matches!(server.goaway(), Ok(Some(4)) | Err(_)),
+    "the line is right above the one request that was taken"
+  );
   server.provide_stream(StreamRole::Request, StreamId::new(4));
   while server.poll_transmit().is_some() {}
   while server.poll_event().is_some() {}

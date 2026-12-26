@@ -7,6 +7,8 @@ use super::*;
 use crate::event::{StreamKind, StreamRole};
 
 mod before_settings;
+mod early_priorities;
+mod going_away;
 mod halves;
 mod heads;
 mod ways_out;
