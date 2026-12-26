@@ -721,37 +721,14 @@ fn socket_flush(
   }
 }
 
-/// Flushes `tcp` bounded by `until` without `SO_SNDTIMEO`.
+/// `TcpStream::flush` is a no-op; return immediately on Windows without toggling nonblocking mode.
 #[cfg(windows)]
 fn socket_flush(
-  tcp: &mut TcpStream,
-  cached_timeout: &mut Option<Duration>,
-  until: Option<Instant>,
+  _tcp: &mut TcpStream,
+  _cached_timeout: &mut Option<Duration>,
+  _until: Option<Instant>,
 ) -> Result<Option<()>, io::Error> {
-  let _ = cached_timeout;
-  tcp.set_nonblocking(true)?;
-  let guard = NonblockingGuard(&mut *tcp);
-  loop {
-    match guard.0.flush() {
-      Ok(()) => return Ok(Some(())),
-      Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-      Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-        if let Some(deadline) = until {
-          let now = Instant::now();
-          let Some(remains) = deadline.checked_duration_since(now) else {
-            return Ok(None);
-          };
-          if remains.is_zero() {
-            return Ok(None);
-          }
-          std::thread::sleep(remains.min(Duration::from_millis(1)));
-        } else {
-          std::thread::sleep(Duration::from_millis(1));
-        }
-      }
-      Err(err) => return Err(err),
-    }
-  }
+  Ok(Some(()))
 }
 
 fn write_slices(tcp: &mut TcpStream, bufs: &[IoSlice<'_>]) -> io::Result<usize> {

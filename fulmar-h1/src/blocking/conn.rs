@@ -718,7 +718,14 @@ impl<H> Conn<H> {
                 Ok(None) => {}
               }
             } else {
-              let fill = io.fill(usize::MAX, read_until);
+              let fill = if cfg!(windows)
+                && engine.awaiting_continue()
+                && let Some(deadline) = read_until
+              {
+                fill_without_rcvtimeo(io, deadline)
+              } else {
+                io.fill(usize::MAX, read_until)
+              };
               // A read over TLS flushes first, so the request may have gone out in it. A failure
               // can be judged before the next write reports that.
               engine.note_exposed(io.progress().exposed() > *mark);
@@ -1254,6 +1261,25 @@ impl ParsedBody {
   }
 }
 
+/// Waits for inbound bytes up to `deadline` using nonblocking looks and 1 ms sleeps, avoiding
+/// `SO_RCVTIMEO` while awaiting `100 Continue` on Windows.
+fn fill_without_rcvtimeo(io: &mut NetStream, deadline: Instant) -> Result<Option<usize>, Error> {
+  loop {
+    match io.fill(usize::MAX, Some(Instant::now())) {
+      Ok(None) => {
+        let Some(remains) = deadline.checked_duration_since(Instant::now()) else {
+          return Ok(None);
+        };
+        if remains.is_zero() {
+          return Ok(None);
+        }
+        std::thread::sleep(remains.min(Duration::from_millis(1)));
+      }
+      other => return other,
+    }
+  }
+}
+
 /// Reads up to 16 KiB from `reader`, retrying on `Interrupted`. Returns `Ok(None)` at EOF.
 fn read_reader_chunk(reader: &mut dyn io::Read) -> io::Result<Option<Bytes>> {
   let mut buf = Vec::new();
@@ -1483,6 +1509,102 @@ mod tests {
 
     let _ = done_tx.send(());
     drop(conn);
+    srv.join().unwrap();
+  }
+
+  #[test]
+  fn fill_without_rcvtimeo_avoids_so_rcvtimeo_and_reads_on_arrival() {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      send_rx.recv().unwrap();
+      thread::sleep(Duration::from_millis(15));
+      sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+      sock.flush().unwrap();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let probe = tcp.try_clone().unwrap();
+    let mut stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+
+    // Silence until deadline returns `Ok(None)` without setting `SO_RCVTIMEO`.
+    let deadline = Instant::now() + Duration::from_millis(25);
+    assert_eq!(fill_without_rcvtimeo(&mut stream, deadline).unwrap(), None);
+    assert_eq!(
+      probe.read_timeout().unwrap(),
+      None,
+      "polling without SO_RCVTIMEO must never set a socket read timeout"
+    );
+
+    // Bytes arriving before the next deadline are read without `SO_RCVTIMEO` either.
+    send_tx.send(()).unwrap();
+    let n = fill_without_rcvtimeo(&mut stream, Instant::now() + Duration::from_secs(2))
+      .unwrap()
+      .expect("expected 100 Continue bytes");
+    assert_eq!(n, b"HTTP/1.1 100 Continue\r\n\r\n".len());
+    assert_eq!(stream.filled(), b"HTTP/1.1 100 Continue\r\n\r\n");
+    assert_eq!(probe.read_timeout().unwrap(), None);
+
+    stream.close();
+    srv.join().unwrap();
+  }
+
+  #[test]
+  fn expect_continue_timeout_sends_body_and_reads_response() {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut buf = Vec::new();
+      let mut byte = [0u8; 1];
+      while !buf.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).unwrap();
+        assert!(n > 0);
+        buf.push(byte[0]);
+      }
+      // Do not send `100 Continue`; wait for the client to send the body after `continue_wait`.
+      let mut body = [0u8; 7];
+      sock.read_exact(&mut body).unwrap();
+      assert_eq!(&body, b"payload");
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .unwrap();
+      sock.flush().unwrap();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let timeouts =
+      fulmar_proto::Timeouts::client().with_continue_wait(Some(Duration::from_millis(40)));
+    let options = ClientOptions::new().with_timeouts(timeouts);
+    let conn = H1Connection::new(stream, &options);
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::post(&format!("http://{addr}/upload"))
+      .unwrap()
+      .with_expect_continue(true)
+      .with_body("payload")
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.status(), fulmar_proto::StatusCode::OK);
+    let mut reader = resp.into_body();
+    let mut reply = String::new();
+    reader.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "ok");
+    drop(reader);
+    assert!(parked.lock().unwrap().is_some());
+    *parked.lock().unwrap() = None;
     srv.join().unwrap();
   }
 }

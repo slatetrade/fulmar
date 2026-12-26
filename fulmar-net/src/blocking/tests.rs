@@ -412,3 +412,23 @@ fn nonblocking_look_restores_blocking_mode() {
   stream.close();
   server.join().unwrap();
 }
+
+#[test]
+fn plain_flush_returns_ready_even_with_past_deadline() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+
+  let server = thread::spawn(move || {
+    let (_sock, _) = listener.accept().unwrap();
+  });
+
+  let tcp = TcpStream::connect(addr).unwrap();
+  let mut stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+  let past = Instant::now()
+    .checked_sub(Duration::from_millis(1))
+    .unwrap_or_else(Instant::now);
+  assert_eq!(stream.flush(Some(past)).unwrap(), Some(()));
+
+  stream.close();
+  server.join().unwrap();
+}
