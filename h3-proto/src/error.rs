@@ -55,9 +55,18 @@ impl TruncatedDetail {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum H3Error {
+  /// `H3_NO_ERROR` (0x0100, RFC 9114 §8.1): the code of a close, a reset or a
+  /// `STOP_SENDING` for which there is no error. A connection never reports it as one.
+  #[error("H3_NO_ERROR")]
+  NoError,
   /// `H3_GENERAL_PROTOCOL_ERROR` (0x0101).
   #[error("H3_GENERAL_PROTOCOL_ERROR")]
   GeneralProtocol,
+  /// `H3_INTERNAL_ERROR` (0x0102, RFC 9114 §8.1): the HTTP stack that sends it failed
+  /// by itself. For a driver to close or to reset with; the connection does not report
+  /// it.
+  #[error("H3_INTERNAL_ERROR")]
+  InternalError,
   /// `H3_FRAME_UNEXPECTED` (0x0105).
   #[error("H3_FRAME_UNEXPECTED")]
   FrameUnexpected,
@@ -81,6 +90,15 @@ pub enum H3Error {
   /// the connection is closed rather than processing pre-accept tunnel bytes.
   #[error("H3_MESSAGE_ERROR")]
   MessageError,
+  /// `H3_CONNECT_ERROR` (0x010f, RFC 9114 §8.1): the TCP connection behind a CONNECT
+  /// request was reset or closed abnormally. For the driver of a proxy to reset the
+  /// request stream with.
+  #[error("H3_CONNECT_ERROR")]
+  ConnectError,
+  /// `H3_VERSION_FALLBACK` (0x0110, RFC 9114 §8.1): the operation cannot be served over
+  /// HTTP/3, and the peer should try it again over HTTP/1.1.
+  #[error("H3_VERSION_FALLBACK")]
+  VersionFallback,
   /// `H3_SETTINGS_ERROR` (0x0109).
   #[error("H3_SETTINGS_ERROR")]
   SettingsError,
@@ -145,13 +163,17 @@ impl H3Error {
   #[inline(always)]
   pub const fn code(self) -> u64 {
     match self {
+      Self::NoError => 0x0100,
       Self::GeneralProtocol => 0x0101,
+      Self::InternalError => 0x0102,
       Self::FrameUnexpected => 0x0105,
       Self::FrameError => 0x0106,
       Self::RequestIncomplete => 0x010d,
       Self::RequestRejected => 0x010b,
       Self::RequestCancelled => 0x010c,
       Self::MessageError => 0x010e,
+      Self::ConnectError => 0x010f,
+      Self::VersionFallback => 0x0110,
       Self::SettingsError => 0x0109,
       Self::MissingSettings => 0x010a,
       Self::StreamCreation => 0x0103,
@@ -163,6 +185,36 @@ impl H3Error {
       Self::QpackEncoderStreamError => 0x0201,
       Self::QpackDecoderStreamError => 0x0202,
     }
+  }
+
+  /// The error of the wire code `code`: the inverse of [`code`](Self::code). `None` for a
+  /// code that no RFC here defines, which an endpoint takes for `H3_NO_ERROR`
+  /// (RFC 9114 §8 and §9).
+  pub const fn from_code(code: u64) -> Option<Self> {
+    Some(match code {
+      0x33 => Self::DatagramError,
+      0x0100 => Self::NoError,
+      0x0101 => Self::GeneralProtocol,
+      0x0102 => Self::InternalError,
+      0x0103 => Self::StreamCreation,
+      0x0104 => Self::ClosedCriticalStream,
+      0x0105 => Self::FrameUnexpected,
+      0x0106 => Self::FrameError,
+      0x0107 => Self::ExcessiveLoad,
+      0x0108 => Self::IdError,
+      0x0109 => Self::SettingsError,
+      0x010a => Self::MissingSettings,
+      0x010b => Self::RequestRejected,
+      0x010c => Self::RequestCancelled,
+      0x010d => Self::RequestIncomplete,
+      0x010e => Self::MessageError,
+      0x010f => Self::ConnectError,
+      0x0110 => Self::VersionFallback,
+      0x0200 => Self::QpackDecompressionFailed,
+      0x0201 => Self::QpackEncoderStreamError,
+      0x0202 => Self::QpackDecoderStreamError,
+      _ => return None,
+    })
   }
 }
 
@@ -257,6 +309,63 @@ mod tests {
     assert_eq!(H3Error::QpackDecompressionFailed.code(), 0x0200);
     assert_eq!(H3Error::QpackEncoderStreamError.code(), 0x0201);
     assert_eq!(H3Error::QpackDecoderStreamError.code(), 0x0202);
+  }
+
+  #[test]
+  fn codes_there_and_back() {
+    // The variant after this one: a new one does not compile until it stands here.
+    fn next(error: H3Error) -> Option<H3Error> {
+      Some(match error {
+        H3Error::NoError => H3Error::GeneralProtocol,
+        H3Error::GeneralProtocol => H3Error::InternalError,
+        H3Error::InternalError => H3Error::FrameUnexpected,
+        H3Error::FrameUnexpected => H3Error::FrameError,
+        H3Error::FrameError => H3Error::RequestIncomplete,
+        H3Error::RequestIncomplete => H3Error::MessageError,
+        H3Error::MessageError => H3Error::ConnectError,
+        H3Error::ConnectError => H3Error::VersionFallback,
+        H3Error::VersionFallback => H3Error::SettingsError,
+        H3Error::SettingsError => H3Error::MissingSettings,
+        H3Error::MissingSettings => H3Error::StreamCreation,
+        H3Error::StreamCreation => H3Error::ClosedCriticalStream,
+        H3Error::ClosedCriticalStream => H3Error::IdError,
+        H3Error::IdError => H3Error::RequestRejected,
+        H3Error::RequestRejected => H3Error::RequestCancelled,
+        H3Error::RequestCancelled => H3Error::ExcessiveLoad,
+        H3Error::ExcessiveLoad => H3Error::DatagramError,
+        H3Error::DatagramError => H3Error::QpackDecompressionFailed,
+        H3Error::QpackDecompressionFailed => H3Error::QpackEncoderStreamError,
+        H3Error::QpackEncoderStreamError => H3Error::QpackDecoderStreamError,
+        H3Error::QpackDecoderStreamError => return None,
+      })
+    }
+    let mut count = 0;
+    let mut error = Some(H3Error::NoError);
+    while let Some(e) = error {
+      assert_eq!(H3Error::from_code(e.code()), Some(e));
+      count += 1;
+      error = next(e);
+    }
+    // Every code has one variant, and no code has a second.
+    let known = (0..0x400)
+      .filter(|&code| H3Error::from_code(code).is_some())
+      .count();
+    assert_eq!((count, known), (21, 21));
+    assert_eq!(
+      [0x0100, 0x0102, 0x010f, 0x0110].map(H3Error::from_code),
+      [
+        Some(H3Error::NoError),
+        Some(H3Error::InternalError),
+        Some(H3Error::ConnectError),
+        Some(H3Error::VersionFallback),
+      ]
+    );
+    assert_eq!(H3Error::from_code(0), None);
+    assert_eq!(H3Error::from_code(0x010d + 0x100), None);
+    // The codes that are kept free for greasing (RFC 9114 §8.1).
+    for n in 0..200u64 {
+      assert_eq!(H3Error::from_code(0x1f * n + 0x21), None, "{n}");
+    }
   }
 
   #[test]

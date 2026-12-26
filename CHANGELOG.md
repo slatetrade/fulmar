@@ -1,5 +1,23 @@
 # UNRELEASED
 
+## `h3-proto` — signals for a driver
+
+### Added
+
+- **`Connection::handle_stop_sending`**: the peer has asked us to stop sending on a stream. What is queued for it goes,
+  every later send on it is refused, and what the peer sends still arrives. For one of our critical streams the
+  connection fails with `H3_CLOSED_CRITICAL_STREAM`.
+- **`Connection::stop_receiving`**: the driver wants no more of what the peer sends on a request stream. A
+  `STOP_SENDING` is queued, our half goes on, and what still arrives is taken unseen.
+- **`Connection::is_stream_blocked`** says whether `handle_stream` would answer `Error::Blocked` for a stream now.
+- **`H3Error::NoError`, `InternalError`, `ConnectError` and `VersionFallback`,** and **`H3Error::from_code`,** the
+  inverse of `code`.
+
+### Changed
+
+- **Breaking: `Connection::provide_stream` answers a `Provided`:** `Registered`, `Rejected` after our GOAWAY or
+  while the abort of the stream is pending, or `Failed` with the connection.
+
 ## `h3-proto` — one storage for a connection
 
 ### Removed

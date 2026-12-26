@@ -120,7 +120,8 @@ pub use connect_ip::{
 )]
 pub mod event;
 pub use event::{
-  Event, OriginInfo, PriorityTarget, PriorityUpdate, StreamId, StreamKind, StreamRole, Transmit,
+  Event, OriginInfo, PriorityTarget, PriorityUpdate, Provided, StreamId, StreamKind, StreamRole,
+  Transmit,
 };
 pub use http_semantics::priority::{Priority, PriorityError, PriorityOverride};
 
