@@ -238,6 +238,9 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Builds a body-release command for `key`.
   fn released_cmd(key: StreamKey, kind: ReleaseKind) -> Self::Command;
 
+  /// Returns `true` if `cmd` is a client graceful `Shutdown` command.
+  fn is_shutdown_cmd(cmd: &Self::Command) -> bool;
+
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
 
@@ -323,6 +326,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    shutdown: bool,
     wake: &mut Vec<Waker>,
   );
 
@@ -341,6 +345,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   );
@@ -685,6 +690,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           match poll {
             Poll::Pending => {
               if self.write_failed {
+                self.fail_queued_if_client_shutdown();
                 if self.has_open_or_queued_stream() || (Ro::IS_CLIENT && self.write_lost_stream) {
                   let err = self
                     .write_error
@@ -702,6 +708,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               break;
             }
             Poll::Ready(Ok(0)) => {
+              self.fail_queued_if_client_shutdown();
               let has_unfinished = Ro::has_unfinished(&self.ports, &self.engine);
               if has_unfinished {
                 let err = self
@@ -729,6 +736,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               return Poll::Ready(self.abrupt_end());
             }
             Poll::Ready(Err(err)) => {
+              self.fail_queued_if_client_shutdown();
               if Ro::IS_CLIENT
                 && (self.has_open_or_queued_stream() || self.write_lost_stream)
                 && let Some(write_err) = self.write_error.clone()
@@ -853,6 +861,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -1240,7 +1249,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
       std::thread::yield_now();
     }
-    Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
+    let shutdown = self.is_client_explicit_shutdown();
+    Ro::fail_queued_commands(&mut self.commands, &self.hub, shutdown, &mut self.wake);
     Ro::finish_door_collects(
       &mut self.ports,
       &mut self.commands,
@@ -1398,6 +1408,38 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.driver_error.get_or_insert(err);
   }
 
+  /// Returns `true` when this client connection is ending under a local `shutdown()` (already
+  /// recorded by the engine or still waiting in `self.commands`), without an earlier refusal
+  /// reason such as a peer `GOAWAY` or idle close.
+  fn is_client_explicit_shutdown(&self) -> bool {
+    Ro::IS_CLIENT
+      && (self
+        .engine
+        .refuse_reason
+        .is_some_and(|r| r.kind() == ErrorKind::ShutDown)
+        || (self.engine.refuse_reason.is_none() && self.commands.iter().any(Ro::is_shutdown_cmd)))
+  }
+
+  /// Drains any commands pushed into the client inbox since Step 1 and, if a local `shutdown()`
+  /// is active or waiting, fails queued engine requests with `ShutDown` / `Unprocessed` before an
+  /// abrupt `receive_end` turns them into `Closed` or `Io`.
+  fn fail_queued_if_client_shutdown(&mut self) {
+    if !Ro::IS_CLIENT {
+      return;
+    }
+    self.hub.inbox.take(&mut self.taken);
+    for cmd in self.taken.drain(..) {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    if self.is_client_explicit_shutdown() {
+      let info = &self.hub.info;
+      let ports = &mut self.ports;
+      self
+        .engine
+        .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+    }
+  }
+
   /// Ends the connection: closes the inboxes, drops the stream first, aborts the engine
   /// (unless unwinding from a panic), answers every remaining port, cell, collector, and
   /// queued command, publishes `Change::Ended`, and wakes every waiter.
@@ -1472,10 +1514,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       drop(self.io.take());
     }
 
-    // 4. Abort remaining streams in the engine (skipped during panic unwinding).
+    // 4. Abort remaining streams in the engine (skipped during panic unwinding). If a local
+    //    `shutdown()` was requested before close, fail queued requests with `ShutDown` first.
+    let shutdown = !panicking && self.is_client_explicit_shutdown();
     if !panicking {
       let info = &self.hub.info;
       let ports = &mut self.ports;
+      if shutdown {
+        self
+          .engine
+          .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+      }
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
@@ -1485,6 +1534,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       &mut self.commands,
       &self.hub,
       self.driver_error.as_ref(),
+      shutdown,
       panicking,
       &mut self.wake,
     );

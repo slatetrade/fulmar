@@ -248,6 +248,10 @@ impl<S: Sharing> DriverRole<S> for Client {
     Command::Released(key, kind)
   }
 
+  fn is_shutdown_cmd(cmd: &Self::Command) -> bool {
+    matches!(cmd, Command::Shutdown)
+  }
+
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
     if let Command::Cancel(cancel_reply) = cmd {
       let target: *const Reply<Answer<S>, S> = &*cancel_reply;
@@ -565,6 +569,7 @@ impl<S: Sharing> DriverRole<S> for Client {
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    shutdown: bool,
     wake: &mut Vec<Waker>,
   ) {
     let mut kept = VecDeque::new();
@@ -573,7 +578,14 @@ impl<S: Sharing> DriverRole<S> for Client {
         Command::Open(open) => {
           let reply = open.reply.clone();
           let returned = open.into_request().map(Box::new);
-          let err = closed_error(hub);
+          let err = if shutdown {
+            match hub.change.with(|told| told.refuse) {
+              Some(fault) => Error::from(fault),
+              None => Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed),
+            }
+          } else {
+            closed_error(hub)
+          };
           if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
             wake.push(waker);
           }
@@ -612,10 +624,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
-    Self::fail_queued_commands(commands, hub, wake);
+    Self::fail_queued_commands(commands, hub, shutdown, wake);
     while let Some(cmd) = commands.pop_front() {
       if let Command::Collect(collect) = cmd {
         ports.finish_collect(*collect, conn_error, panicking, wake);
@@ -1212,9 +1225,10 @@ impl ClientConnection {
   /// [`BodySource`](fulmar_proto::BodySource) moves only while this future or the response's
   /// body is polled.
   ///
-  /// Dropping the returned future before completion cancels the request (without transmitting
-  /// anything if it is still queued, or by sending `RST_STREAM(CANCEL)` once opened). A
-  /// request with [`Request::with_upgrade`] is refused with [`ErrorKind::InvalidMessage`].
+  /// Dropping the returned future before completion cancels the request, though a request that
+  /// was already queued may still go out before the driver sees the drop (sending
+  /// `RST_STREAM(CANCEL)` once opened). A request with [`Request::with_upgrade`] is refused with
+  /// [`ErrorKind::InvalidMessage`].
   ///
   /// # Errors
   ///
@@ -1290,10 +1304,11 @@ impl ClientConnection {
     self.handle.info()
   }
 
-  /// Starts graceful shutdown: no new requests are accepted from now on.
+  /// Starts graceful shutdown: no new requests are accepted once the driver handles it.
   ///
-  /// Requests already open continue for at most the configured `drain` timeout; requests
-  /// waiting in the queue fail with [`ErrorKind::ShutDown`].
+  /// Requests already open continue for at most the configured `drain` timeout; a request
+  /// waiting when `shutdown` is called may still go out, or returns [`ErrorKind::ShutDown`]
+  /// with [`RetryClass::Unprocessed`].
   pub fn shutdown(&self) {
     self.handle.shutdown();
   }

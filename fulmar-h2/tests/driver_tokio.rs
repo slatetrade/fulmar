@@ -5706,3 +5706,204 @@ async fn door_collect_resolves_immediately_before_linger() {
   assert_eq!(bytes, b"hello-door");
   drop(server);
 }
+
+struct OnEofEnd {
+  inner: End,
+  on_eof: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl AsyncRead for OnEofEnd {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+    if matches!(poll, Poll::Ready(Ok(0)))
+      && let Some(hook) = self.on_eof.lock().unwrap().take()
+    {
+      hook();
+    }
+    poll
+  }
+}
+
+impl AsyncWrite for OnEofEnd {
+  fn poll_write(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    Pin::new(&mut self.inner).poll_write(cx, buf)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_flush(cx)
+  }
+
+  fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Pin::new(&mut self.inner).poll_close(cx)
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_round_eof_after_shutdown_preserves_shutdown_for_queue_and_inbox() {
+  type BoxedSend =
+    Pin<Box<dyn Future<Output = Result<fulmar_proto::Response, fulmar_proto::SendError>> + Send>>;
+
+  let (c_end, s_end) = link(255, Plan::new());
+  let on_eof: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+    Arc::new(std::sync::Mutex::new(None));
+  let wrapped = OnEofEnd {
+    inner: c_end,
+    on_eof: Arc::clone(&on_eof),
+  };
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake with server stream cap = 1.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Fill the single active stream with `r1` and queue `r2` in the engine queue.
+  let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/open").unwrap()));
+  let mut r2 =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/queued-engine").unwrap()));
+  assert!(r1.as_mut().poll(&mut cx).is_pending());
+  assert!(r2.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Enqueue `r3` and `shutdown()` between Step 1 (inbox drain) and Step 2 EOF in the same round.
+  async fn send_owned(
+    conn: ClientConnection,
+    req: Request,
+  ) -> Result<fulmar_proto::Response, fulmar_proto::SendError> {
+    conn.send_request(req).await
+  }
+
+  let r3_slot: Arc<std::sync::Mutex<Option<BoxedSend>>> = Arc::new(std::sync::Mutex::new(None));
+  let r3_slot_hook = Arc::clone(&r3_slot);
+  let conn_hook = conn.clone();
+  *on_eof.lock().unwrap() = Some(Box::new(move || {
+    let mut fut: BoxedSend = Box::pin(send_owned(
+      conn_hook.clone(),
+      Request::get("http://sim.test/queued-inbox").unwrap(),
+    ));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(fut.as_mut().poll(&mut noop).is_pending());
+    conn_hook.shutdown();
+    *r3_slot_hook.lock().unwrap() = Some(fut);
+  }));
+
+  drop(server);
+
+  let Poll::Ready(Err(drv_err)) = Pin::new(&mut driver).poll(&mut cx) else {
+    panic!("peer EOF with an open stream must fail the driver");
+  };
+  assert_eq!(drv_err.kind(), ErrorKind::Closed);
+
+  let Poll::Ready(Err(se1)) = r1.as_mut().poll(&mut cx) else {
+    panic!("open stream must fail on peer EOF");
+  };
+  assert_eq!(se1.error().kind(), ErrorKind::Closed);
+
+  let Poll::Ready(Err(se2)) = r2.as_mut().poll(&mut cx) else {
+    panic!("request waiting in engine queue must fail with ShutDown");
+  };
+  let (e2, back2) = se2.into_parts();
+  assert_eq!(e2.kind(), ErrorKind::ShutDown);
+  assert_eq!(e2.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    back2
+      .expect("engine-queued request must be returned")
+      .head()
+      .path(),
+    "/queued-engine"
+  );
+
+  let mut r3 = r3_slot.lock().unwrap().take().expect("r3 must be queued");
+  let Poll::Ready(Err(se3)) = r3.as_mut().poll(&mut cx) else {
+    panic!("request waiting in inbox must fail with ShutDown");
+  };
+  let (e3, back3) = se3.into_parts();
+  assert_eq!(e3.kind(), ErrorKind::ShutDown);
+  assert_eq!(e3.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    back3
+      .expect("inbox-queued request must be returned")
+      .head()
+      .path(),
+    "/queued-inbox"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_drop_after_shutdown_preserves_shutdown_for_queue_and_inbox() {
+  let (c_end, s_end) = link(256, Plan::new());
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let mut r1 = std::pin::pin!(conn.send_request(Request::get("http://sim.test/open").unwrap()));
+  let mut r2 =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/drop-engine").unwrap()));
+  assert!(r1.as_mut().poll(&mut cx).is_pending());
+  assert!(r2.as_mut().poll(&mut cx).is_pending());
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  let mut r3 =
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/drop-inbox").unwrap()));
+  assert!(r3.as_mut().poll(&mut cx).is_pending());
+  conn.shutdown();
+
+  // Drop the driver before it polls again so `finish()` tears down both queues together.
+  drop(driver);
+
+  let Poll::Ready(Err(se1)) = r1.as_mut().poll(&mut cx) else {
+    panic!("open stream must fail on driver drop");
+  };
+  assert_eq!(se1.error().kind(), ErrorKind::Closed);
+
+  let Poll::Ready(Err(se2)) = r2.as_mut().poll(&mut cx) else {
+    panic!("engine-queued request must fail with ShutDown on drop after shutdown()");
+  };
+  let (e2, back2) = se2.into_parts();
+  assert_eq!(e2.kind(), ErrorKind::ShutDown);
+  assert_eq!(e2.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    back2
+      .expect("engine-queued request must be returned")
+      .head()
+      .path(),
+    "/drop-engine"
+  );
+
+  let Poll::Ready(Err(se3)) = r3.as_mut().poll(&mut cx) else {
+    panic!("inbox-queued request must fail with ShutDown on drop after shutdown()");
+  };
+  let (e3, back3) = se3.into_parts();
+  assert_eq!(e3.kind(), ErrorKind::ShutDown);
+  assert_eq!(e3.retry_class(), RetryClass::Unprocessed);
+  assert_eq!(
+    back3
+      .expect("inbox-queued request must be returned")
+      .head()
+      .path(),
+    "/drop-inbox"
+  );
+  drop(server);
+}

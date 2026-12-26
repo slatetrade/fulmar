@@ -2157,6 +2157,10 @@ impl<S: Sharing> DriverRole<S> for Server {
     ServerCommand::Released(key, kind)
   }
 
+  fn is_shutdown_cmd(_cmd: &Self::Command) -> bool {
+    false
+  }
+
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
     commands.push_back(cmd);
   }
@@ -2384,6 +2388,7 @@ impl<S: Sharing> DriverRole<S> for Server {
   fn fail_queued_commands(
     _commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
+    _shutdown: bool,
     _wake: &mut Vec<Waker>,
   ) {
   }
@@ -2409,6 +2414,7 @@ impl<S: Sharing> DriverRole<S> for Server {
     commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    _shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
