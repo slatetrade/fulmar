@@ -145,11 +145,35 @@ fn small_control_frames_have_a_bound_of_their_own() {
   tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
 }
 
+#[test]
+fn the_last_goaway_has_a_place_when_every_bound_is_reached() {
+  let zero = StreamId::ZERO;
+  // A limit of no header blocks still lets one wait.
+  let limits = limits().with_max_outbound_octets(1 << 16);
+  let limits = limits.with_max_outbound_frames(0);
+  let mut tx = TxEngine::new_in(&limits, Global);
+  queue_head(&mut tx, sid(1), b"block", 0, 100, true, true).expect("head");
+  for _ in 0..MAX_QUEUED_CONTROL {
+    tx.queue(Kind::Own, zero, &[0; 9], b"").expect("control");
+  }
+  for _ in 0..MAX_QUEUED_WINDOW_UPDATES {
+    tx.queue(Kind::WindowUpdate, zero, &[0; 13], b"")
+      .expect("credit");
+  }
+  for _ in 0..limits.max_pending_control_frames() {
+    tx.queue(Kind::Reply, zero, &[0; 9], b"").expect("reply");
+  }
+  tx.queue(Kind::LastGoAway, zero, &[7; 17], b"")
+    .expect("GOAWAY");
+  assert!(offered(&mut tx).ends_with(&[7; 17]));
+}
+
 /// A queue with a `Vec` for each frame.
 struct Model {
   frames: Vec<(Kind, StreamId, Vec<u8>)>,
   taken: usize,
   fixed: usize,
+  moved: usize,
 }
 
 impl Model {
@@ -197,6 +221,13 @@ impl Model {
         at = at.max(i + 1);
       }
     }
+    if self.moved > 1_000 {
+      at = self.frames.len();
+    }
+    self.moved += self.frames[at..]
+      .iter()
+      .map(|(_, _, frame)| frame.len())
+      .sum::<usize>();
     self.frames.insert(at, (kind, stream_id, frame));
   }
 
@@ -210,6 +241,7 @@ impl Model {
   }
 
   fn consume(&mut self, written: usize) {
+    self.moved = self.moved.saturating_sub(written);
     self.taken += written;
     while let Some((_, _, frame)) = self.frames.first()
       && frame.len() <= self.taken
@@ -280,7 +312,7 @@ proptest! {
   fn the_run_is_what_a_queue_of_frames_gives(steps in prop::collection::vec(step(), 1..=80)) {
     let limits = limits();
     let mut tx = TxEngine::new_in(&limits, Global);
-    let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0 };
+    let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0, moved: 0 };
     for (number, step) in (0u8..).zip(steps) {
       match step {
         Step::Queue(kind, stream, len) => {
@@ -322,6 +354,7 @@ proptest! {
         }
       }
       prop_assert_eq!(tx.queued_octets(), model.run().len());
+      prop_assert_eq!(tx.moved_octets(), model.moved);
       prop_assert_eq!(tx.is_empty(), model.frames.is_empty());
       prop_assert_eq!(tx.queued_window_updates(), model.count(|kind| kind == Kind::WindowUpdate));
       prop_assert!(tx.memory() <= most_octets(&limits));

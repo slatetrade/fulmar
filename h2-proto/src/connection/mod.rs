@@ -1368,6 +1368,10 @@ impl<Ro: Role, A: Allocator> Connection<Ro, A> {
   /// stream carries the number from then on, so nobody has to look the stream up
   /// by its identifier.
   ///
+  /// An [`Event`] that already waits when its stream ends still carries the number.
+  /// So take the events before a number goes to another stream, or compare the
+  /// event's `stream_id()` with the stream that has the number now.
+  ///
   /// A stream that the peer opens has no number yet in the call that brings its
   /// first header block. What the same call delivers for it further on has none
   /// either: with `None`, look the stream up by its identifier.
@@ -1766,8 +1770,10 @@ impl<Ro: Role, A: Allocator> Connection<Ro, A> {
         let need = payload_len.saturating_sub(self.rx_payload_pos);
         let take = remaining.len().min(need);
         if take > 0 {
-          // The first chunk of a frame makes room for all of it.
-          if self.rx_payload.grow(payload_len, payload_len).is_err() {
+          let end = self.rx_payload_pos.saturating_add(take);
+          // The buffer grows with what has come: a header can claim a frame of
+          // which little ever arrives.
+          if self.rx_payload.ensure(end).is_err() {
             // RFC 9113 §4.3: a header block is not decompressed then.
             let code = match header.frame_type() {
               FrameType::Headers | FrameType::PushPromise | FrameType::Continuation => {
@@ -1777,7 +1783,6 @@ impl<Ro: Role, A: Allocator> Connection<Ro, A> {
             };
             return self.core.fail_connection(code);
           }
-          let end = self.rx_payload_pos.saturating_add(take);
           if let Some(dst) = self.rx_payload.as_mut().get_mut(self.rx_payload_pos..end)
             && let Some(src) = remaining.get(..take)
           {

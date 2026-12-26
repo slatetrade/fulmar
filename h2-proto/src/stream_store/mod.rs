@@ -88,7 +88,7 @@ impl Cursor {
   }
 
   /// How many streams live.
-  #[cfg(any(test, feature = "test-no-panic"))]
+  #[cfg(feature = "test-no-panic")]
   pub const fn live(&self) -> usize {
     self.live
   }

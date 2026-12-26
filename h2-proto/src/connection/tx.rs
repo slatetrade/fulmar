@@ -20,6 +20,13 @@
 //! - nothing jumps ahead of what `poll_transmit` has offered until
 //!   `consume_transmit` says how much of it is gone, nor ahead of a frame that has
 //!   gone in part;
+//! - what goes in front moves the octets behind it, and the peer says how often.
+//!   That has a budget of `max_outbound_octets`, and what the transport takes
+//!   gives as much of it back. While it is used up, every frame goes behind all
+//!   that waits. None of them needs to be in
+//!   front of a frame that waits there, and behind all of them each is still behind
+//!   what it must follow: a `WINDOW_UPDATE` behind the `HEADERS` that open its
+//!   stream, a `RST_STREAM` behind the frames of its stream;
 //! - the entry queued by `Connection::start` (client preface, initial
 //!   `SETTINGS`, and its connection `WINDOW_UPDATE`) is urgent, so no later
 //!   reply is ever placed in front of it (RFC 9113 §3.4);
@@ -151,11 +158,17 @@ pub(crate) const fn most_octets(limits: &Limits) -> usize {
     .saturating_add(GOAWAY_LEN)
 }
 
+/// The most header blocks that wait at once. A limit of none counts as one.
+const fn most_header_blocks(limits: &Limits) -> usize {
+  match limits.max_outbound_frames() {
+    0 => 1,
+    most => most,
+  }
+}
+
 /// The most frames that wait at once. None of ours is shorter than its header.
 const fn most_entries(limits: &Limits) -> usize {
-  let own = limits
-    .max_outbound_frames()
-    .saturating_add(MAX_QUEUED_CONTROL);
+  let own = most_header_blocks(limits).saturating_add(MAX_QUEUED_CONTROL);
   let own = match limits.max_outbound_octets().checked_div(FRAME_HEADER_LEN) {
     Some(fit) if fit < own => fit,
     _ => own,
@@ -185,6 +198,9 @@ pub(crate) struct TxEngine<A: Allocator = Global> {
   taken: usize,
   /// So many entries at the front stay where they are.
   fixed: usize,
+  /// How far the octets that frames in front have moved are ahead of those that
+  /// the transport has taken since.
+  moved_octets: usize,
   queued_header_blocks: usize,
   max_header_blocks: usize,
   own_octets: usize,
@@ -209,8 +225,9 @@ impl<A: Allocator + Clone> TxEngine<A> {
       entries: Ring::new_in(most_entries(limits), alloc),
       taken: 0,
       fixed: 0,
+      moved_octets: 0,
       queued_header_blocks: 0,
-      max_header_blocks: limits.max_outbound_frames().max(1),
+      max_header_blocks: most_header_blocks(limits),
       own_octets: 0,
       max_own_octets: limits.max_outbound_octets(),
       queued_control: 0,
@@ -262,6 +279,13 @@ impl<A: Allocator> TxEngine<A> {
   #[cfg(test)]
   pub(crate) const fn queued_octets(&self) -> usize {
     self.end.saturating_sub(self.start)
+  }
+
+  /// Returns how far the octets that frames in front have moved are ahead of those
+  /// that the transport has taken since.
+  #[cfg(test)]
+  pub(crate) const fn moved_octets(&self) -> usize {
+    self.moved_octets
   }
 
   /// Returns how much memory the octets have.
@@ -331,6 +355,7 @@ impl<A: Allocator> TxEngine<A> {
     let behind = (at..self.entries.len())
       .filter_map(|at| self.entries.get(at))
       .fold(0usize, |sum, entry| sum.saturating_add(entry.len));
+    self.moved_octets = self.moved_octets.saturating_add(behind);
     let from = self.end.saturating_sub(behind);
     let octets = self.octets.as_mut();
     move_on(octets, from, behind, len);
@@ -437,6 +462,7 @@ impl<A: Allocator> TxEngine<A> {
         "consumed more octets than poll_transmit has offered",
       ));
     }
+    self.moved_octets = self.moved_octets.saturating_sub(written);
     self.start = self.start.saturating_add(written);
     let mut gone = self.taken.saturating_add(written);
     while let Some(&front) = self.entries.get(0)
@@ -552,6 +578,10 @@ impl<A: Allocator> TxEngine<A> {
   /// Where in the order of the entries a new one goes.
   #[inline]
   fn place_of(&self, kind: Kind, stream_id: StreamId) -> usize {
+    // What the peer can make the queue move has a budget.
+    if self.moved_octets > self.max_own_octets {
+      return self.entries.len();
+    }
     match kind {
       Kind::Own | Kind::Shutdown | Kind::Head { .. } | Kind::Reply | Kind::LastGoAway => {
         self.entries.len()

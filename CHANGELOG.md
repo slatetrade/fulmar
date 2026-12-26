@@ -622,6 +622,261 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+## `h2-proto` — memory from the caller
+
+### Added
+
+- **`Connection<Ro, A>`** takes all its memory from an allocator of the caller. `Global` is the default, so nothing
+  changes for who names none.
+- **`Connection::new_in`** makes a connection over an allocator. It grows as it needs to.
+- **`Connection::with_reserved`** takes everything that the connection can need under its limits, or refuses with
+  `NoMemory`. After that no call allocates, and nothing goes back before the connection does.
+- **`Limits::max_memory`** says how much that is for a role: `Reserved::octets`, with each piece rounded up to 16, and
+  `Reserved::pieces`.
+
+### Changed
+
+- **What a connection answers without memory:** `Error::NoMemory` for a call that sends, `COMPRESSION_ERROR` for a
+  header block that is not decompressed for want of it (it was `INTERNAL_ERROR`), and `INTERNAL_ERROR` for what else
+  a frame of the peer needs. Credit for the peer waits until there is memory for its frame.
+- `HpackError::to_h2` says `COMPRESSION_ERROR` for a table or a scratch that is too small.
+- A stream that has just closed is found at once in the list of closed ones, and one that is new needs no search. Each
+  exchange went through all 64 of them several times.
+
+## `h2-proto` — queues with a bound
+
+### Removed
+
+- **Breaking: the feature `no-atomic`.** `alloc` needs no atomics, so it takes its place on a Cortex-M0+.
+
+### Changed
+
+- The events, the frames that wait and the `PING`s without an answer lie in memory that can be refused, up to bounds
+  that follow from `Limits`.
+- **At most 256 control frames of ours wait at once,** besides the header blocks. The next is `Error::WouldBlock`.
+  Many small ones would otherwise need more memory than `Limits::max_outbound_octets` says.
+
+## `h2-proto` — one run of octets
+
+### Changed
+
+- **`Connection::poll_transmit` offers all that waits in one run.** It was one frame at a time. Whatever is queued
+  before the next `consume_transmit` goes behind the run, urgent or not. After it only a frame that has gone in part
+  stays in front.
+- **A header block is encoded where it waits.** It went through a scratch and into a vector of its own. A small answer
+  no longer asks for memory once the queue has some.
+- A call that finds no memory for its frame answers `Error::NoMemory`. It was `Error::BufferTooSmall`.
+- **What goes in front has a budget.** A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` move what they go in front
+  of, at most `Limits::max_outbound_octets` more than the transport has taken in the meantime. Beyond that they wait
+  behind all of it, so a peer cannot make a connection move its queue over and over.
+
+## `h2-proto` — streams in slots
+
+### Added
+
+- **`Connection::attach`** gives a stream a number of the caller's choice, such as the place where it keeps its own
+  state of the stream. Each item and event of the stream carries it (`attached`), and so does `StreamView`. Nobody
+  has to look a stream up by its identifier.
+- **`Error::NoMemory`**: there is no memory for what a call needs, and it has changed nothing. So far
+  `send_request` and `send_priority_update` answer it.
+
+### Changed
+
+- **The place of a stream is taken before its header block is touched.** A request of ours without one is
+  `Error::NoMemory` before the table of the encoder has moved. A request of the peer without one is decoded and
+  refused with `REFUSED_STREAM`.
+- A stream lies in a slot, and a sorted list of identifiers says in which. `slab` and `hashbrown` are no
+  dependencies any more.
+- `send_priority_update` answers `Error::MaxConcurrentStreams` at `Limits::max_local_streams` too. It looked at the
+  limit of the peer alone.
+- After a `GOAWAY` of the peer, `Event::StreamGoAway` comes in the order of the identifiers.
+
+## `h2-proto` — memory that can be refused
+
+### Changed
+
+- **What a connection keeps for HPACK and for split frames lies in blocks that grow up to a bound,** and no longer in
+  vectors that grow as they like. The bounds follow from `Limits`.
+- **An encoder without memory for an entry sends the field without indexing.** It used to answer an error, after
+  several tries to make room. `Encoder::encode_field`, `encode_field_vec` and `encode_block` do so.
+- A dynamic table on the heap gives its memory back when it is empty after `set_max_size`. A table that still has
+  entries keeps the memory it has, where it moved them into a smaller one.
+- A large buffer that nobody uses any more is given back whole, where it shrank to 4 KiB.
+- **A frame that arrives in pieces takes memory as it arrives.** The first octet of its payload made room for all
+  that its header claims, up to `max_frame_size`.
+
+## `h2-proto` — a connection has bounds
+
+### Added
+
+- **`Limits::with_max_events`** (256): how many events may wait for `poll_event`. When the next frame may need more
+  places than are left, `handle_bytes` stops in front of it and returns what it took, even if that is nothing. The
+  queue used to grow without an end.
+- **`Limits::with_max_outbound_octets`** (64 KiB): how many octets of the caller's own frames may wait, and the
+  largest header block that can go out. `send_ping`, `reset_stream`, `send_priority_update`, `update_settings`,
+  `go_away` and both calls of a graceful shutdown answer `Error::WouldBlock` at it, as the calls for header blocks
+  do. A block that will never fit is `Error::BufferTooSmall`. Replies to the peer, `WINDOW_UPDATE` and the last
+  `GOAWAY` have room of their own, so every frame of the peer is still taken.
+- **`Limits::with_max_local_streams`** (256 for a client): how many streams of ours may be open, whatever more the
+  peer allows.
+- **`Limits::with_max_pending_pings`** (16): how many `PING` frames of ours may wait for their answer.
+
+### Changed
+
+- **Breaking: `Connection::update_settings` refuses a value above that in `Limits`** for the header table, the
+  streams, the size of a frame and the size of a header list. Those are what the connection keeps memory for.
+
+## `h2-proto` — a connection holds no payload
+
+### Removed
+
+- **Breaking: `Connection::send_data`, `Connection::send_data_buf`, and the module `backend` with `DataBuf`.** A
+  body goes out through `Connection::start_data` alone: the connection gives the header of the frame, and the
+  caller sends header and payload with one vectored call. `bytes`, `portable-atomic` and `portable-atomic-util`
+  are no dependencies any more.
+- **Breaking: `Transmit::segments` and `Transmit::with_segments`.** What the connection sends itself is one run of
+  octets, `Transmit::bytes`.
+
+### Changed
+
+- **What `reset_stream` and a reset of the peer do to `DATA`:** nothing. A frame that has begun goes out, and the
+  peer gives its credit back. The connection used to take unsent `DATA` out of its queue.
+- `Limits::with_max_outbound_frames` counts header blocks, since nothing else of a stream waits in the queue.
+
+## `h2-proto` — what a driver asks of a connection
+
+### Added
+
+- **`Connection::start_data`** gives the header of a `DATA` frame, and the caller sends the payload itself, from
+  wherever it lies: no octet of it goes through the connection. It is refused while anything else waits to be sent.
+- **`Connection::grant_stream_window`** raises the window of one stream, as `grant_connection_window` does for
+  the connection. Its frame waits behind the `HEADERS` of a request of ours that opens the stream, and behind
+  nothing else.
+- **`Connection::discard_data`** gives octets that nobody will read back to the connection's window alone. The
+  other streams lose nothing, and a peer that goes on sending them stops at the stream's window.
+- **`Connection::inbound_state`** says whether the input ended between two frames, inside a frame, or inside a
+  header block.
+
+### Changed
+
+- **Breaking: a request whose header list is over the limit can be answered.** Its stream is open, and
+  `InboundItem::HeadersTooLarge` asks for a 431. It was reset with `ENHANCE_YOUR_CALM`. Trailers over the limit,
+  and a response over it, are reset as before.
+- **Breaking: two thresholds for `WINDOW_UPDATE` in place of one:** `Limits::with_stream_update_threshold` and
+  `Limits::with_connection_update_threshold`. `with_auto_window_update_threshold`, its getter and
+  `DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD` are gone. Both are 32 KiB, as the one was.
+- HPACK fills a buffer that it grows with one write, where it pushed octet after octet.
+- **Breaking: a body is lent as it arrives.** `InboundItem::Data` was a whole `DATA` frame, and a frame that came
+  in several reads was copied together. Now it is what one read holds of the frame, `DataItem::place` says where
+  that lies in the input, and nothing is copied. `end_stream` comes with the last octet of the frame, if need be on
+  an empty piece. `DataItem::new` takes the place as well.
+- A `DATA` frame is judged when its header is there, and no longer when all of it has arrived.
+- The buffer for frames that come in several reads holds header blocks and frames of the connection only, and
+  shrinks to 4 KiB behind each of them. An idle server kept 16 KiB.
+
+## `http-semantics` — which fields belong to a connection
+
+### Added
+
+- **`forwarding::is_connection_specific`** says whether a field line stays out of an HTTP/2 or HTTP/3 message, and
+  out of one that is sent on (RFC 9110 §7.6.1, RFC 9113 §8.2.2): the five names, `TE` unless a request says
+  `trailers`, and what `Connection` lists.
+
+## `fulmar-h2` — options and error codes
+
+### Added
+
+- **`Options`, `Scheduling` and `KeepAlive`:** HTTP/2 connection options with defaults for clients
+  and servers, and `Options::check` to reject values that contradict each other or cannot be
+  announced.
+- **`Reason`:** HTTP/2 error code re-exported from `h2_proto::H2Error`.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 server connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 server engine (`ServerConnection`) over
+  `h1-proto` and `fulmar-proto`, with borrowed request views (`RequestView`, `ServerEvent`), outbound
+  response configuration (`ResponseStart`), ownership and closing levels (`InputFor`, `Close`,
+  `UpgradeRefused`), monotonic wait clocks (`request_head`, `idle`, `body`, `write`, `linger`),
+  automatic `100 Continue`, head-error, half-head `408`, and dropped-responder refusals, keep-alive
+  and HTTP/1.0/1.1 framing decisions, per-exchange body and non-payload limits, bounded unread-body
+  draining, staged close (RFC 9112 §9.6), and reversible tunnel handover (`upgrade`).
+- **`fulmar-h1/fuzz`:** `h1_server_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
+
+## `fulmar-h1` — Sans-I/O HTTP/1.1 client connection engine
+
+### Added
+
+- **`fulmar_h1::engine`:** zero-allocation, Sans-I/O HTTP/1.1 client engine (`ClientConnection`) over
+  `h1-proto` and `fulmar-proto`, with shared vocabulary (`Step`, `Fault`, `OutError`, `FieldList`,
+  `TrailerLine`), request head building (`RequestStart`), borrowed response views (`ResponseView`,
+  `ClientEvent`), monotonic wait clocks (`write`, `continue_wait`, `response_head`, `body`),
+  per-exchange body and non-payload framing limits, backpressure, deferred EOF handling, RFC 9112
+  §9.8 close-delimited truncation checks, trailing-byte reuse checks, and failure retry
+  classification (`Unprocessed`, `IdleClosed`, `Unknown`).
+- **`fulmar-h1/fuzz`:** `h1_client_engine` cargo-fuzz target wired into CI `fuzz-smoke`.
+
+## `http-semantics` — the rules of a redirect
+
+### Added
+
+- **`redirect::method_after`** says for 301, 302, 303, 307 and 308 what becomes of the method: a `POST`
+  becomes a `GET` on 301 and 302, as in browsers, every method but `GET` and `HEAD` does on 303, and none
+  changes on 307 and 308.
+- **`redirect::keeps_field`** says which fields of the redirected request go into the next one. Credentials,
+  `host`, `origin` and `referer` go to no other origin, and what describes content does not go with a
+  request that became a `GET`.
+
+## `http-semantics` — builds on 32-bit x86
+
+### Fixed
+
+- **It compiles for 32-bit x86,** such as `i686-unknown-linux-gnu` and `i686-linux-android`, and so do the
+  crates over it. A `u64` is aligned to 4 there, and four checks of a size at compile time asked for the
+  sizes of targets that align it to 8.
+
+## `websocket-proto` — a screen for the extra fields of an extended CONNECT
+
+### Added
+
+- **`handshake::connect::validate_connect_extras`** screens what a caller adds to an extended CONNECT, or to the
+  answer to one: names and values as over HTTP/1.1, no field that the handshake writes itself, `host` among
+  them, and none that has no place on HTTP/2 and HTTP/3. What passes it passes `validate_connect_request`.
+
+## `websocket-proto` — messages stored in `packvec` handles with caller-supplied allocators
+
+### Changed
+
+- **Breaking:** `TextBuf<A = Global>` is now `packvec::Utf8BytesN<0, A>` and `BinaryBuf<A = Global>` is
+  now `packvec::BytesN<0, A>` on every heap tier (`std`, `alloc`, and `no-atomic`), replacing
+  `smol_str::SmolStr`, `bytes::Bytes`, and `portable_atomic_util::Arc`. Both handles remain four words
+  with O(1) cloning, and text messages past 23 bytes are now frozen in place without a second payload copy.
+  - **Migrating from `SmolStr` and `bytes::Bytes`:** construct messages from `&str` or `&[u8]` with
+    `Message::text` and `Message::binary` (or `Message::try_text_in` / `Message::try_binary_in` for a
+    custom allocator) instead of `Message::Text(s.into())` on non-`String` slices; enable the opt-in
+    `bytes` feature (forwarding to `packvec/bytes`) to convert `TextBuf` or `BinaryBuf` into `bytes::Bytes`
+    without copying.
+- **Breaking:** `Message<A: Allocator = Global>` and `MessageAssembler<A: Allocator = Global>` are now
+  parameterized by an allocator (defaulting to `Global`), and `AssembleError` gains `OutOfMemory`,
+  returned with the assembler reset to idle whenever growth or freezing is refused. `fulmar-reactor` and
+  `fulmar-compio` keep `Message` over `Global`.
+
+### Added
+
+- `MessageAssembler::new_in(max_message_size, alloc)` for `A: Allocator + Clone` (each assembled message
+  clones its own allocator handle and frees back into it).
+- `Message::text`, `Message::binary`, `Message::try_text_in`, and `Message::try_binary_in`.
+- Opt-in `bytes` feature on `websocket-proto`, forwarding to `packvec/bytes`.
+
+## `h1-proto` — `OwnedHead` in the caller's allocator
+
+### Added
+
+- **`OwnedHead<A: Allocator = Global>` and `HeadView::to_owned_in`:** `OwnedHead` takes an allocator
+  parameter that defaults to `Global`, and `HeadView::to_owned_in(&self, alloc)` copies the head
+  block into `alloc` in one request for its exact length, returning `Err(AllocError)` with nothing
+  changed when `alloc` refuses. `From<HeadView<'_>> for OwnedHead` stays as before.
 
 ## `fulmar-h1` — Sans-I/O HTTP/1.1 server connection engine
 

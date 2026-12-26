@@ -191,7 +191,7 @@ Sec-WebSocket-Version: 13\r\n\r\n";
   // was sent long ago.
   drop(client);
   let msg = ws.next().await.unwrap().unwrap();
-  assert_eq!(msg, crate::Message::Text("abc".into()));
+  assert_eq!(msg, crate::Message::text("abc"));
 }
 
 /// RFC 9110 §15.2 lets any number of 1xx responses precede the final one, and

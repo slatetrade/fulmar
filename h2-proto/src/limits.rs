@@ -321,6 +321,10 @@ impl Limits {
 
   /// Sets the maximum queued peer-triggered control responses before closing
   /// with `ENHANCE_YOUR_CALM`.
+  ///
+  /// Some of them go in front of what waits in the send queue, which moves it.
+  /// What all of them move does not grow with this number times the length of the
+  /// queue: see [`Limits::with_max_outbound_octets`].
   #[must_use]
   #[inline]
   pub const fn with_max_pending_control_frames(mut self, max: u32) -> Self {
@@ -359,6 +363,13 @@ impl Limits {
   /// last `GOAWAY` of 17. So the queue never holds more than this number and
   /// 18,257 octets, if `max_pending_control_frames` is the default: 83,793 with
   /// both defaults, or a little less than 82 KiB.
+  ///
+  /// A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` go in front of what waits,
+  /// and the octets behind them move on. The peer says how often, so that has a
+  /// budget of this number of octets, and what the transport takes gives as much
+  /// of it back. While it is used up, every frame goes behind all that waits. So
+  /// the queue never moves more octets than the transport has taken, this number,
+  /// and once more all that it holds, however many frames the peer sends.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_octets(mut self, max: usize) -> Self {

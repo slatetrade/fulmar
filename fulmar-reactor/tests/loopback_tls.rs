@@ -116,10 +116,7 @@ async fn wss_suite<N: Net>() {
     let (mut ws, _resp) = connect::<N>(&url, opts).await.unwrap();
     assert!(ws.get_ref().info().tls().is_some());
     ws.send_text("over tls").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("over tls".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("over tls"));
     assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
   };
 
