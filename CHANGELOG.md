@@ -1,5 +1,25 @@
 # UNRELEASED
 
+## `h3-proto` — one storage for a connection
+
+### Removed
+
+- **Breaking: a connection needs a heap,** so one of the features `std`, `alloc` and `no-atomic`. The storage
+  in buffers of the caller is gone: `Connection::with_buffers`, `BorrowedConnection`, `UniSlot`, `StreamSlot`,
+  `StreamEntry`, the `Default*Buf` names, `DefaultStreamStore`, `backend::DataBufMarker`, and the sizes
+  `CTRL_CAP`, `TX_BYTES_CAP`, `EVENT_QUEUE_CAP` and `UNI_TRACKING_CAP`. Without an allocator the crate still
+  has its codecs, over memory of the caller.
+- **Breaking: the modules `stream` and `stream_store` are private,** with `Stream`, `RequestStream`, `Items`,
+  `StreamItem`, `HeadersKind`, `StreamStore`, `ArrayStore`, `ArraySlot` and `SlabStore`. A driver never needed them:
+  `Connection::handle_stream` reads a stream.
+- **Breaking: the feature `slab`,** which only chose a store for those buffers.
+
+### Changed
+
+- **Breaking: `Connection<'a, …, Ro, Mo, …>` is `Connection<Ro, Mo>`,** and `Frames<'a, …>` is `Frames<'a, Ro>`.
+  What a connection does and answers is what it did over the heap. `Connection::new` is also there with
+  `no-atomic`.
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**

@@ -169,8 +169,8 @@ jobs:
       - run: cargo clippy -p uri-proto -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
-      # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
-      # no such feature), so the lint wall is checked on it too.
+      # h1-proto carries websocket-proto's `no-atomic` tier, so the lint wall is
+      # checked on it too.
       - run: cargo clippy -p h1-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features memspan -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc,memspan -- -D warnings
@@ -179,6 +179,7 @@ jobs:
       - run: cargo clippy -p h2-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p h3-proto --no-default-features --features no-atomic -- -D warnings
       # fulmar-tls: the core and `alloc` tiers, `alloc` with rustls, and `std`.
       # The workspace line at the top of this job has both providers.
       - run: cargo clippy -p fulmar-tls --no-default-features -- -D warnings
@@ -700,13 +701,12 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h1-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       # The `no-atomic` tier, checked on the core that motivates it — mirroring
-      # websocket-proto above. h3-proto has no such feature, so nothing here
-      # corresponds to it.
+      # websocket-proto above.
       - run: cargo check -p h1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      # Run the bare tier on the host (x86_64), the same reason as h3-proto's
-      # `--test tiers` below: a cross-compiled target cannot execute tests in CI
-      # without QEMU. h1-proto has no separate tier smoke — its whole suite is
-      # tier-agnostic and runs at `--no-default-features`, so that IS the smoke.
+      # Run the bare tier on the host (x86_64): a cross-compiled target cannot
+      # execute tests in CI without QEMU. h1-proto has no separate tier smoke — its
+      # whole suite is tier-agnostic and runs at `--no-default-features`, so that IS
+      # the smoke.
       - run: cargo test -p h1-proto --no-default-features
       # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
       - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv7em-none-eabihf
@@ -723,15 +723,14 @@ jobs:
       - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p h2-proto --no-default-features
-      # h3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
-      # the Connection state machine must compile without any allocator.
+      # h3-proto: the codecs over slices without any allocator, and the whole crate
+      # with each kind of heap.
       - run: cargo check -p h3-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h3-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
-      # Run the bare-tier smoke test on the host (x86_64) to confirm it executes
-      # without panics (cross-compiled targets cannot run tests in CI without QEMU).
-      - run: cargo test -p h3-proto --no-default-features --test tiers
+      - run: cargo check -p h3-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p h3-proto --no-default-features
       # fulmar-tls: the core tier, and `alloc` with rustls, which links `alloc`
       # and needs pointer-width atomics, so it has no thumbv6m row.
       - run: cargo check -p fulmar-tls --no-default-features --target thumbv6m-none-eabi
