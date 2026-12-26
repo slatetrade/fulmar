@@ -626,6 +626,25 @@ fn a_fifth_stop_that_nobody_polled_fails_the_connection() {
   );
 }
 
+#[test]
+fn only_a_request_is_stopped_this_way() {
+  // A push is given up with `cancel_push`, and the other ids name no request.
+  let mut c = fin_verdict_push_client();
+  let push = StreamId::new(15);
+  let mut wire = std::vec![0x01u8, 0x00];
+  wire.extend_from_slice(&request_headers_frame(&ANSWER));
+  assert_eq!(feed(&mut c, push, &wire), Ok(std::vec![Got::Head]));
+  for id in [push.get(), 2, 3, 40, 41] {
+    c.stop_receiving(StreamId::new(id), CODE);
+  }
+  assert_eq!(sent(&mut c), Vec::new());
+  assert_eq!(
+    feed(&mut c, push, &data_frame(b"pushed")),
+    Ok(std::vec![data(b"pushed")])
+  );
+  assert!(!c.is_failed());
+}
+
 /// One way in which one half of a stream ends, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -651,19 +670,24 @@ const EACH_END: [End; 6] = [
 fn end_in_order<Ro: Role>(mut c: Connection<Ro, General>, ends: &[End], eager: bool) {
   let case = std::format!("client={} ends={ends:?} eager={eager}", Ro::IS_CLIENT);
   let (mut ours, mut theirs) = (true, true);
+  // The signals that must go out, and the FIN. What nobody has polled may be taken back.
+  let (mut reset, mut stop, mut fin) = (false, false, false);
   let mut out = Vec::new();
   for &end in ends {
     match end {
       End::Finish => {
         assert_eq!(c.finish(REQUEST).is_ok(), ours, "{case}");
+        fin |= ours;
         ours = false;
       }
       End::StopSending => {
         c.handle_stop_sending(REQUEST);
+        fin &= eager;
         ours = false;
       }
       End::StopReceiving => {
         c.stop_receiving(REQUEST, CODE);
+        stop |= theirs;
         theirs = false;
       }
       End::PeerFin => {
@@ -673,6 +697,7 @@ fn end_in_order<Ro: Role>(mut c: Connection<Ro, General>, ends: &[End], eager: b
           if theirs { Ok(()) } else { Err(Error::Closed) },
           "{case}"
         );
+        stop &= eager;
         theirs = false;
       }
       End::PeerReset | End::PeerResetNoError => {
@@ -683,8 +708,12 @@ fn end_in_order<Ro: Role>(mut c: Connection<Ro, General>, ends: &[End], eager: b
         };
         c.handle_stream_reset(REQUEST, code);
         if theirs && (Ro::IS_CLIENT || end == End::PeerReset) {
+          // The peer gives the whole exchange up. A FIN that has gone out stands.
+          reset = ours || (fin && !eager);
+          fin &= eager;
           ours = false;
         }
+        stop &= eager;
         theirs = false;
       }
     }
@@ -693,12 +722,20 @@ fn end_in_order<Ro: Role>(mut c: Connection<Ro, General>, ends: &[End], eager: b
     }
   }
   out.extend(sent_on(&mut c, REQUEST));
-  let count = |f: &dyn Fn(&Sent) -> bool| out.iter().filter(|t| f(t)).count();
-  let resets = count(&|t| matches!(t.0, StreamKind::ResetStream { .. }));
-  let stops = count(&|t| matches!(t.0, StreamKind::StopSending { .. }));
-  let fins = count(&|t| t.2);
-  assert!(resets <= 1 && stops <= 1 && fins <= 1, "{case}: {out:?}");
-  assert!(resets + fins <= 1, "one end of our half: {case}: {out:?}");
+  let resets = out
+    .iter()
+    .filter(|t| matches!(t.0, StreamKind::ResetStream { .. }))
+    .count();
+  let stops = out
+    .iter()
+    .filter(|t| matches!(t.0, StreamKind::StopSending { .. }))
+    .count();
+  let fins = out.iter().filter(|t| t.2).count();
+  assert_eq!(
+    (resets, stops, fins),
+    (usize::from(reset), usize::from(stop), usize::from(fin)),
+    "{case}: {out:?}"
+  );
   assert_eq!(
     c.streams.get(REQUEST).is_some(),
     ours || theirs,
