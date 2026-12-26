@@ -96,9 +96,10 @@ impl<N: Net> ClientHandle<N> {
   /// Nothing is sent before the first poll. Dropping the future gives up on the request: if a
   /// connection had not yet started the exchange it returns to the pool, otherwise it closes.
   ///
-  /// If a failure returns the request inside [`SendError`], any default fields, `User-Agent`, or
-  /// `Accept-Encoding` added before the first attempt remain on it so a subsequent call does not
-  /// duplicate them.
+  /// If a failure returns the request inside [`SendError`], any default fields or `User-Agent`
+  /// added before the first attempt remain on it so a subsequent call does not duplicate them,
+  /// while an auto-inserted `Accept-Encoding` header is stripped so automatic decompression still
+  /// runs if the caller resubmits the request.
   ///
   /// # Errors
   ///

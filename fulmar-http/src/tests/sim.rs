@@ -1953,3 +1953,56 @@ async fn failed_retry_keeps_worse_retry_class() {
   let received = srv1.await.unwrap();
   assert_eq!(received.len(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn returned_requests_clear_after_refusal() {
+  let opts = plain_options();
+
+  // 1. After a stream-refusal retry sets `after_refusal = true` and attempt 1 also fails, the
+  // request returned to the caller must have `after_refusal() == false`.
+  {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cl = Arc::clone(&seen);
+    let shared = SimShared {
+      version: Version::H2,
+      open: Arc::new(AtomicBool::new(true)),
+      exchange: Arc::new(move |req, _total| {
+        let mut guard = seen_cl.lock().unwrap();
+        guard.push(req.options().after_refusal());
+        drop(guard);
+        Box::pin(async move {
+          Err(SendError::new(
+            Error::new(ErrorKind::Reset, RetryClass::Unprocessed).with_code(7),
+            Some(Box::new(req)),
+          ))
+        })
+      }),
+    };
+    let wire = SimWire::new(false);
+    wire.push(Box::new(move |_origin, _at_most| {
+      let sh = shared.clone();
+      Box::pin(async move { Ok(Established::Shared(sh)) })
+    }));
+    let (client, _dials) = make_sim_client(wire, opts.clone());
+    let send_err = client
+      .send_request(Request::post("https://h/").unwrap().with_body("x"))
+      .await
+      .unwrap_err();
+    assert_eq!(seen.lock().unwrap().as_slice(), &[false, true]);
+    let returned = send_err.into_parts().1.expect("request returned");
+    assert!(!returned.options().after_refusal());
+  }
+
+  // 2. A request that fails during initial checkout also has `after_refusal() == false`.
+  {
+    let wire = SimWire::new(true);
+    wire.push_error(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+    let (client, _dials) = make_sim_client(wire, opts);
+    let mut req = Request::get("http://h/").unwrap();
+    req.options_mut().set_after_refusal(true);
+    let send_err = client.send_request(req).await.unwrap_err();
+    assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+    let returned = send_err.into_parts().1.expect("request returned");
+    assert!(!returned.options().after_refusal());
+  }
+}

@@ -4,7 +4,7 @@
 //! client can drive it directly; [`DecodeSource`] is a thin async [`BodySource`] over it.
 
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits,
+  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, Limit, Limits, Phase,
   Response, RetryClass,
 };
 use http_semantics::coding::{
@@ -14,6 +14,7 @@ use http_semantics::coding::{
 use std::{
   num::NonZeroU32,
   task::{Context, Poll, ready},
+  time::Instant,
 };
 
 /// Upper bound on decoded chunk size returned by [`BodySource::poll_data`] (32 KiB).
@@ -36,7 +37,13 @@ pub(crate) fn decompress_limits(limits: &Limits) -> DecompressLimits {
 ///
 /// Any other action or planning error returns `response` untouched with its original fields.
 #[inline(never)]
-pub(crate) fn maybe_decode(response: Response, method: &str, limits: &Limits) -> Response {
+pub(crate) fn maybe_decode(
+  response: Response,
+  method: &str,
+  limits: &Limits,
+  total: Option<Instant>,
+  now: fn() -> Instant,
+) -> Response {
   let limits = decompress_limits(limits);
   let plan = ResponseCodingPlan::plan(
     method,
@@ -62,7 +69,7 @@ pub(crate) fn maybe_decode(response: Response, method: &str, limits: &Limits) ->
   if plan.should_strip_content_length() {
     head.fields_mut().remove("content-length");
   }
-  let decoded = Body::from_source(build_decode_source(body, coding, limits));
+  let decoded = Body::from_source(build_decode_source(body, coding, limits, total, now));
   Response::from_parts(head, decoded, info)
 }
 
@@ -73,8 +80,10 @@ fn build_decode_source(
   body: Body,
   coding: Coding,
   limits: DecompressLimits,
+  total: Option<Instant>,
+  now: fn() -> Instant,
 ) -> Box<dyn BodySource> {
-  Box::new(DecodeSource::new(body, coding, limits))
+  Box::new(DecodeSource::new(body, coding, limits, total, now))
 }
 
 /// Outcome of one synchronous [`Decoder::decode`] call.
@@ -132,6 +141,14 @@ impl Decoder {
   /// Records that the underlying transport reported clean EOF.
   pub(crate) const fn mark_eof(&mut self) {
     self.input_eof = true;
+  }
+
+  /// Drops buffered input and marks the decoder finished after a fatal error such as timeout.
+  pub(crate) fn abort(&mut self) {
+    self.leftover = Bytes::new();
+    self.pending_output = false;
+    self.input_eof = true;
+    self.finished = true;
   }
 
   /// Decodes into `output` (which must be non-empty).
@@ -228,16 +245,43 @@ struct DecodeSource {
   /// being reused.
   inner: Option<Body>,
   trailers: Option<Fields>,
+  total: Option<Instant>,
+  now: fn() -> Instant,
   decoder: Decoder,
 }
 
 impl DecodeSource {
-  fn new(inner: Body, coding: Coding, limits: DecompressLimits) -> Self {
+  fn new(
+    inner: Body,
+    coding: Coding,
+    limits: DecompressLimits,
+    total: Option<Instant>,
+    now: fn() -> Instant,
+  ) -> Self {
     Self {
       inner: Some(inner),
       trailers: None,
+      total,
+      now,
       decoder: Decoder::new(coding, limits),
     }
+  }
+
+  /// Fails with `Timeout(Total)` if `self.total` has already elapsed, before draining any
+  /// buffered compressed or decompressed bytes.
+  fn check_total(&mut self) -> Result<(), Error> {
+    if let Some(deadline) = self.total
+      && (self.now)() >= deadline
+    {
+      self.inner = None;
+      self.trailers = None;
+      self.decoder.abort();
+      return Err(Error::new(
+        ErrorKind::Timeout(Phase::Total),
+        RetryClass::Unknown,
+      ));
+    }
+    Ok(())
   }
 
   /// Pulls the next chunk or EOF from `self.inner` into `self.decoder`.
@@ -270,6 +314,9 @@ impl DecodeSource {
 
 impl BodySource for DecodeSource {
   fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if let Err(err) = self.check_total() {
+      return Poll::Ready(Some(Err(err)));
+    }
     let mut buf = Vec::new();
     loop {
       if self.decoder.is_finished() {
@@ -331,6 +378,9 @@ impl DirectRead for DecodeSource {
   fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut [u8]) -> Poll<Result<usize, Error>> {
     if into.is_empty() {
       return Poll::Ready(Ok(0));
+    }
+    if let Err(err) = self.check_total() {
+      return Poll::Ready(Err(err));
     }
     loop {
       if self.decoder.is_finished() {
