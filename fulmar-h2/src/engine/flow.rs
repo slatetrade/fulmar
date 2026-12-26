@@ -33,6 +33,9 @@ pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 /// Below this queued payload size a stream is considered hungry for more chunks.
 const HUNGRY_LIMIT: usize = 32 * 1024;
 
+/// Maximum per-stream table capacity kept warm when the last slot retires.
+pub(crate) const RETAIN_SLOTS: usize = 8;
+
 /// Maximum `DATA` payload octets emitted in one HTTP/2 frame.
 const MAX_DATA_FRAME_PAYLOAD: usize = 16_384;
 
@@ -1638,16 +1641,23 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
   }
 
-  /// Releases backing memory of empty tables once the last slot has been removed.
+  /// Releases backing memory of empty tables that grew beyond [`RETAIN_SLOTS`].
   pub(crate) fn maybe_shrink(&mut self) {
     if self.streams.is_empty() {
       self.max_slot_index = 0;
-      self.streams.shrink();
-      self.scheduler.shrink();
-      self.out.shrink();
-      self.round_attaches.shrink();
+      self.streams.shrink_if_over(RETAIN_SLOTS);
+      self.scheduler.shrink_if_over(RETAIN_SLOTS);
+      self.out.shrink_if_large(RETAIN_SLOTS);
+      self.queue.shrink_if_over(RETAIN_SLOTS);
+      self.owing.shrink_if_over(RETAIN_SLOTS);
+      self.hungry.shrink_if_over(RETAIN_SLOTS);
+      self.ended.shrink_if_over(RETAIN_SLOTS);
+      self.round_discards.shrink_if_over(RETAIN_SLOTS);
+      self.round_looks.shrink_if_over(RETAIN_SLOTS);
+      self.round_attaches.shrink_if_over(RETAIN_SLOTS);
+      self.pending_failures.shrink_if_over(RETAIN_SLOTS);
       if self.early_priorities.is_empty() {
-        self.early_priorities.shrink();
+        self.early_priorities.shrink_if_over(RETAIN_SLOTS);
       }
     }
   }

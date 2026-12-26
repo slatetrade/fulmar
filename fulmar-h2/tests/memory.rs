@@ -488,9 +488,9 @@ fn the_engine_asks_the_heap_for_nothing() {
     "100 concurrent exchanges with System must allocate 0 global blocks"
   );
 
-  // 6. With `Engine::new` (Global allocator): after warm-up (with 1 anchor stream keeping the
-  //    tables warm), a GET that calls `take_head()` costs exactly 2 global blocks (the `Fields`
-  //    text and index allocations for its `ResponseHead`), and 0 blocks when `head()` is lent.
+  // 6. With `Engine::new` (Global allocator): without any anchor stream, tables up to 8 slots
+  //    stay warm across idle gaps, so 100 sequential GETs calling `take_head()` cost exactly 2
+  //    global blocks each (the `Fields` text and index allocations for each `ResponseHead`).
   let mut g_engine = Engine::<Client, &'static [u8]>::new(&options, t0).expect("global engine");
   let mut g_peer = Peer::new();
   let mut g_exposed = 0u64;
@@ -500,20 +500,7 @@ fn the_engine_asks_the_heap_for_nothing() {
   drain_to_peer(&mut g_engine, &mut g_peer, t0, &mut g_exposed);
   let _ = g_peer.take_tx();
 
-  // Keep 1 anchor stream open so steady-state tables stay warm across exchanges.
-  let _anchor = g_engine
-    .request(
-      t0,
-      make_head_in(b"GET", b"/anchor", Global),
-      BodyLength::Exact(0),
-      true,
-      RequestSettings::default(),
-    )
-    .expect("anchor");
-  drain_to_peer(&mut g_engine, &mut g_peer, t0, &mut g_exposed);
-
-  // Warm-up GET (stream 3) taking head so HeadBuilder needs to allocate fresh storage on the
-  // measured GET.
+  // Warm-up GET (stream 1), then release back to 0 live streams (no anchor stream).
   let k_w = g_engine
     .request(
       t0,
@@ -525,7 +512,7 @@ fn the_engine_asks_the_heap_for_nothing() {
     .expect("warm g");
   drain_to_peer(&mut g_engine, &mut g_peer, t0, &mut g_exposed);
   g_peer.send_response(
-    StreamId::new(3).expect("s3"),
+    StreamId::new(1).expect("s1"),
     "200",
     &[("x-ok", "1")],
     b"",
@@ -542,53 +529,64 @@ fn the_engine_asks_the_heap_for_nothing() {
   g_engine.release(t0, k_w);
   drain_to_peer(&mut g_engine, &mut g_peer, t0, &mut g_exposed);
 
-  // Pre-build the measured GET head and pre-record the server's reply for stream 5.
-  let req5 = make_head_in(b"GET", b"/g", Global);
-  let mut twin_g = g_peer;
-  // Record stream 5 reply by driving the request first into `twin_g`? Even simpler: let the
-  // request run, feed to `twin_g` outside `allocations`, then measure `request` + `drain` and
-  // `receive` separately and sum them!
-  let (allocs_req, k5) = common::allocations(|| {
-    g_engine
-      .request(
-        t0,
-        req5,
-        BodyLength::Exact(0),
-        true,
-        RequestSettings::default(),
-      )
-      .expect("g5")
-  });
-  // Flush stream 5 to peer (outside counter) so peer encodes the exact stream 5 reply.
-  drain_to_peer(&mut g_engine, &mut twin_g, t0, &mut g_exposed);
-  twin_g.send_response(
-    StreamId::new(5).expect("s5"),
-    "200",
-    &[("x-ok", "1")],
-    b"",
-    None,
-  );
-  let rep5 = twin_g.take_tx();
-
-  let (allocs_recv, taken_head) = common::allocations(|| {
-    let mut got = None;
-    g_engine
-      .receive(t0, &rep5, |item| {
-        if let Inbound::Response(mut r) = item {
-          got = r.take_head();
+  // Measure 100 sequential GETs one after another (streams 3, 5, ..., 201).
+  let mut wire = Vec::with_capacity(256);
+  for i in 0..100u32 {
+    let sid = StreamId::new(3 + i * 2).expect("sid");
+    let req = make_head_in(b"GET", b"/g", Global);
+    wire.clear();
+    let (allocs_req, k) = common::allocations(|| {
+      let k = g_engine
+        .request(
+          t0,
+          req,
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .expect("g req");
+      loop {
+        g_engine.fill(t0);
+        if g_engine.outbound().is_empty() {
+          break;
         }
-      })
-      .expect("g5 recv");
-    g_engine.release(t0, k5);
-    drain_zero_alloc(&mut g_engine, t0, &mut g_exposed);
-    got
-  });
-  assert!(taken_head.is_some());
-  let total_get_blocks = allocs_req + allocs_recv;
-  assert_eq!(
-    total_get_blocks, 2,
-    "Engine::new steady-state GET with take_head() must cost exactly 2 global blocks (got {allocs_req} + {allocs_recv})"
-  );
+        let mut slices = [IoSlice::new(&[]); 64];
+        let n = g_engine.outbound().slices(&mut slices);
+        let mut chunk_len = 0usize;
+        for s in &slices[..n] {
+          wire.extend_from_slice(s);
+          chunk_len += s.len();
+        }
+        g_engine.taken(chunk_len).expect("taken");
+        g_exposed += chunk_len as u64;
+        g_engine.written(t0, g_exposed, g_exposed);
+      }
+      k
+    });
+    g_peer.feed(&wire).expect("peer feed");
+    g_peer.send_response(sid, "200", &[("x-ok", "1")], b"", None);
+    let rep = g_peer.take_tx();
+
+    let (allocs_recv, taken_head) = common::allocations(|| {
+      let mut got = None;
+      g_engine
+        .receive(t0, &rep, |item| {
+          if let Inbound::Response(mut r) = item {
+            got = r.take_head();
+          }
+        })
+        .expect("g recv");
+      g_engine.release(t0, k);
+      drain_zero_alloc(&mut g_engine, t0, &mut g_exposed);
+      got
+    });
+    assert!(taken_head.is_some());
+    let total_get_blocks = allocs_req + allocs_recv;
+    assert_eq!(
+      total_get_blocks, 2,
+      "Engine::new sequential GET #{i} with take_head() must cost exactly 2 global blocks (got {allocs_req} + {allocs_recv})"
+    );
+  }
 
   // =========================================================================
   // Server engine: System allocator (0 global blocks) & Global allocator
@@ -1067,9 +1065,9 @@ fn verify_server_allocations(t0: Instant) {
     "server 100 concurrent GETs with System must allocate 0 global blocks"
   );
 
-  // 6. With `Engine::new` (Global allocator): once tables are warm (1 anchor stream open),
-  //    a GET + empty answer allocates 0 global blocks when lent via `head()`, and 3 global blocks
-  //    (request target + `Fields` text & index) when owned via `take_head()`.
+  // 6. With `Engine::new` (Global allocator): without any anchor stream, tables up to 8 slots
+  //    stay warm across idle gaps; 100 sequential GETs + empty answers allocate 0 global blocks
+  //    when lent via `head()`, and 3 global blocks each (target + `Fields` text & index) via `take_head()`.
   let mut g_srv = Engine::<Server, &'static [u8]>::new(&options, t0).expect("g srv");
   let mut g_cli = ClientPeer::new();
   let mut g_exp = 0u64;
@@ -1082,20 +1080,7 @@ fn verify_server_allocations(t0: Instant) {
   }
   drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
 
-  // Open 1 anchor stream (kept open so tables stay warm).
-  let _ = g_cli.send_get("/anchor", &[("x-ok", "1")]);
-  let anchor_w = g_cli.take_tx();
-  let mut anchor_key = None;
-  g_srv
-    .receive(t0, &anchor_w, |item| {
-      if let Inbound::Request(r) = item {
-        anchor_key = Some(r.key());
-      }
-    })
-    .expect("anchor");
-  assert!(anchor_key.is_some());
-
-  // Warm-up GET (lending head so HeadBuilder and HPACK tables stay warm for Case A).
+  // Warm-up GET (lending head so HeadBuilder and HPACK tables stay warm for Case A, with no anchor).
   let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
   let warm_w = g_cli.take_tx();
   let mut wk = None;
@@ -1120,36 +1105,38 @@ fn verify_server_allocations(t0: Instant) {
   g_srv.release(t0, wk);
   drain_server_to_client(&mut g_srv, &mut g_cli, t0, &mut g_exp);
 
-  // Measure Case A: lent `head()` -> 0 global blocks!
-  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
-  let lent_w = g_cli.take_tx();
-  let (allocs_lent, ()) = common::allocations(|| {
-    let mut k = None;
-    g_srv
-      .receive(t0, &lent_w, |item| {
-        if let Inbound::Request(mut r) = item {
-          let _ = r.head();
-          k = Some(r.key());
-        }
-      })
-      .expect("lent");
-    let k = k.expect("k");
-    let _ = g_srv
-      .respond(
-        t0,
-        k,
-        ResponseHead::new(StatusCode::OK),
-        BodyLength::Exact(0),
-        true,
-      )
-      .expect("lent resp");
-    g_srv.release(t0, k);
-    drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
-  });
-  assert_eq!(
-    allocs_lent, 0,
-    "Engine<Server>::new steady-state GET with lent head() must allocate 0 global blocks"
-  );
+  // Measure Case A: 100 sequential GETs with lent `head()` -> 0 global blocks each.
+  for i in 0..100u32 {
+    let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+    let lent_w = g_cli.take_tx();
+    let (allocs_lent, ()) = common::allocations(|| {
+      let mut k = None;
+      g_srv
+        .receive(t0, &lent_w, |item| {
+          if let Inbound::Request(mut r) = item {
+            let _ = r.head();
+            k = Some(r.key());
+          }
+        })
+        .expect("lent");
+      let k = k.expect("k");
+      let _ = g_srv
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("lent resp");
+      g_srv.release(t0, k);
+      drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+    });
+    assert_eq!(
+      allocs_lent, 0,
+      "Engine<Server>::new sequential GET #{i} with lent head() must allocate 0 global blocks"
+    );
+  }
 
   // Empty HeadBuilder with one take_head() warm-up so Case B measures allocating the request head.
   let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
@@ -1176,37 +1163,39 @@ fn verify_server_allocations(t0: Instant) {
   g_srv.release(t0, ek);
   drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
 
-  // Measure Case B: owned `take_head()` -> 3 global blocks (target + Fields text & index).
-  let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
-  let take_w = g_cli.take_tx();
-  let (allocs_taken, taken_req) = common::allocations(|| {
-    let mut k = None;
-    let mut head = None;
-    g_srv
-      .receive(t0, &take_w, |item| {
-        if let Inbound::Request(mut r) = item {
-          head = r.take_head();
-          k = Some(r.key());
-        }
-      })
-      .expect("take");
-    let k = k.expect("k");
-    let _ = g_srv
-      .respond(
-        t0,
-        k,
-        ResponseHead::new(StatusCode::OK),
-        BodyLength::Exact(0),
-        true,
-      )
-      .expect("take resp");
-    g_srv.release(t0, k);
-    drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
-    head
-  });
-  assert!(taken_req.is_some());
-  assert_eq!(
-    allocs_taken, 3,
-    "Engine<Server>::new steady-state GET with take_head() must cost exactly 3 global blocks (target + Fields text & index)"
-  );
+  // Measure Case B: 100 sequential GETs with owned `take_head()` -> 3 global blocks each.
+  for i in 0..100u32 {
+    let _ = g_cli.send_get("/g", &[("x-ok", "1")]);
+    let take_w = g_cli.take_tx();
+    let (allocs_taken, taken_req) = common::allocations(|| {
+      let mut k = None;
+      let mut head = None;
+      g_srv
+        .receive(t0, &take_w, |item| {
+          if let Inbound::Request(mut r) = item {
+            head = r.take_head();
+            k = Some(r.key());
+          }
+        })
+        .expect("take");
+      let k = k.expect("k");
+      let _ = g_srv
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("take resp");
+      g_srv.release(t0, k);
+      drain_server_zero_alloc(&mut g_srv, t0, &mut g_exp);
+      head
+    });
+    assert!(taken_req.is_some());
+    assert_eq!(
+      allocs_taken, 3,
+      "Engine<Server>::new sequential GET #{i} with take_head() must cost exactly 3 global blocks"
+    );
+  }
 }

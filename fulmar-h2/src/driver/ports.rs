@@ -371,6 +371,9 @@ impl<S: Sharing> Port<S> {
   }
 }
 
+/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
+const RETAIN_PORTS: usize = 8;
+
 /// Slot-indexed collection of live client ports beside the engine.
 pub(crate) struct Ports<S: Sharing> {
   slots: Vec<Option<Port<S>>>,
@@ -484,7 +487,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
       port
     } else {
@@ -530,7 +533,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
     }
     found
@@ -1727,10 +1730,11 @@ impl<S: Sharing> Ports<S> {
       }
     }
 
-    if self.live > 0 {
-      keys.extend(retry_keys);
-      self.news_keys = keys;
+    keys.extend(retry_keys);
+    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
+      keys.shrink_to_fit();
     }
+    self.news_keys = keys;
 
     if self.retire_flushed(now, engine) {
       did_work = true;
@@ -2043,6 +2047,33 @@ impl<S: Sharing> Ports<S> {
 
   fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S>> {
     Self::slot_mut(&mut self.slots, key)
+  }
+
+  fn maybe_shrink(&mut self) {
+    self.slots.clear();
+    if self.slots.capacity() > RETAIN_PORTS {
+      self.slots.shrink_to_fit();
+    }
+    self.news_keys.clear();
+    if self.news_keys.capacity() > RETAIN_PORTS {
+      self.news_keys.shrink_to_fit();
+    }
+    self.consumed_keys.clear();
+    if self.consumed_keys.capacity() > RETAIN_PORTS {
+      self.consumed_keys.shrink_to_fit();
+    }
+    self.late_keys.clear();
+    if self.late_keys.capacity() > RETAIN_PORTS {
+      self.late_keys.shrink_to_fit();
+    }
+    self.reset_keys.clear();
+    if self.reset_keys.capacity() > RETAIN_PORTS {
+      self.reset_keys.shrink_to_fit();
+    }
+    self.flushing_retires.clear();
+    if self.flushing_retires.capacity() > RETAIN_PORTS {
+      self.flushing_retires.shrink_to_fit();
+    }
   }
 
   fn shrink(&mut self) {

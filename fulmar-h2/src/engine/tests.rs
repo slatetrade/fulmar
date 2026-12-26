@@ -2099,3 +2099,76 @@ fn waiting_refusal_counter_skips_queue_scan_when_zero() {
   engine.release(t0, k_norm);
   engine.release(t0, k_ref2);
 }
+
+#[test]
+fn tables_up_to_eight_slots_stay_warm_and_larger_tables_shrink() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Up to 8 concurrent slots stay allocated when all 8 retire.
+  let mut keys = Vec::new();
+  for i in 0..8u32 {
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/small"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("req");
+    keys.push((StreamId::new(1 + i * 2).expect("sid"), k));
+  }
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  for &(sid, _) in &keys {
+    peer.send_response(sid, "200", &[], b"", None);
+  }
+  let wire = peer.take_tx();
+  engine.receive(t0, &wire, |_| {}).expect("recv 8");
+  for &(_, k) in &keys {
+    engine.release(t0, k);
+  }
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  let (slots_cap, by_id_cap) = engine.streams.capacities();
+  assert!(
+    slots_cap > 0 && slots_cap <= 8,
+    "table of <= 8 slots must stay warm (got slots_cap={slots_cap})"
+  );
+  assert!(
+    by_id_cap > 0 && by_id_cap <= 16,
+    "by_id for <= 8 slots must stay warm (got by_id_cap={by_id_cap})"
+  );
+
+  // A burst of 16 concurrent slots exceeds 8 and shrinks back when the last slot retires.
+  keys.clear();
+  for i in 0..16u32 {
+    let k = engine
+      .request(
+        t0,
+        get_head("https://a.example/burst"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("burst req");
+    keys.push((StreamId::new(17 + i * 2).expect("sid"), k));
+  }
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  for &(sid, _) in &keys {
+    peer.send_response(sid, "200", &[], b"", None);
+  }
+  let wire = peer.take_tx();
+  engine.receive(t0, &wire, |_| {}).expect("recv 16");
+  for &(_, k) in &keys {
+    engine.release(t0, k);
+  }
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert_eq!(
+    engine.streams.capacities(),
+    (0, 0),
+    "table larger than 8 slots must release memory when empty"
+  );
+}

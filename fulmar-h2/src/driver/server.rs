@@ -342,6 +342,9 @@ struct OmitSink {
 }
 
 /// Slot-indexed collection of live server ports beside the engine.
+/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
+const RETAIN_PORTS: usize = 8;
+
 pub(crate) struct ServerPorts<S: Sharing> {
   slots: Vec<Option<ServerPort<S>>>,
   live: usize,
@@ -453,7 +456,7 @@ impl<S: Sharing> ServerPorts<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
       port
     } else {
@@ -1858,10 +1861,11 @@ impl<S: Sharing> ServerPorts<S> {
       }
     }
 
-    if self.live > 0 {
-      keys.extend(retry_keys);
-      self.news_keys = keys;
+    keys.extend(retry_keys);
+    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
+      keys.shrink_to_fit();
     }
+    self.news_keys = keys;
 
     if engine.stage() != Stage::Closed {
       let mut sink = EngineCredit { engine, now };
@@ -2079,6 +2083,32 @@ impl<S: Sharing> ServerPorts<S> {
   fn slot_mut(slots: &mut [Option<ServerPort<S>>], key: StreamKey) -> Option<&mut ServerPort<S>> {
     let idx = usize::try_from(key.index()).ok()?;
     slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
+  }
+
+  fn maybe_shrink(&mut self) {
+    self.slots.clear();
+    if self.slots.capacity() > RETAIN_PORTS {
+      self.slots.shrink_to_fit();
+    }
+    self.news_keys.clear();
+    if self.news_keys.capacity() > RETAIN_PORTS {
+      self.news_keys.shrink_to_fit();
+    }
+    self.consumed_keys.clear();
+    if self.consumed_keys.capacity() > RETAIN_PORTS {
+      self.consumed_keys.shrink_to_fit();
+    }
+    self.late_keys.clear();
+    if self.late_keys.capacity() > RETAIN_PORTS {
+      self.late_keys.shrink_to_fit();
+    }
+    self.stop_reading_keys.clear();
+    if self.stop_reading_keys.capacity() > RETAIN_PORTS {
+      self.stop_reading_keys.shrink_to_fit();
+    }
+    if self.ready.is_empty() && self.ready.capacity() > RETAIN_PORTS {
+      self.ready.shrink_to_fit();
+    }
   }
 
   fn shrink(&mut self) {
