@@ -10,6 +10,49 @@ use super::{
 };
 use crate::{Error, error::BufferTooSmallDetail, headers::Headers};
 
+/// What the framing of one field line can take besides its name and its value: two
+/// integers of up to 10 octets, and what stands in front of them.
+const LINE_OVERHEAD: usize = 24;
+
+/// Where a field section is written.
+trait SectionBuf {
+  /// The octets from the front of the section on, `len` of them behind the first `at` if
+  /// there can be so many.
+  fn room(&mut self, at: usize, len: usize) -> &mut [u8];
+}
+
+/// A buffer that is as large as it is.
+struct Fixed<'a>(&'a mut [u8]);
+
+impl SectionBuf for Fixed<'_> {
+  #[inline]
+  fn room(&mut self, _: usize, _: usize) -> &mut [u8] {
+    self.0
+  }
+}
+
+/// A section behind the first `front` octets of a `Vec` that grows with it.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+struct Growing<'a> {
+  out: &'a mut std::vec::Vec<u8>,
+  front: usize,
+}
+
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl SectionBuf for Growing<'_> {
+  #[inline]
+  fn room(&mut self, at: usize, len: usize) -> &mut [u8] {
+    /// What the first call makes room for: nearly every head fits.
+    const FIRST: usize = 512;
+    let end = self.front.saturating_add(at.saturating_add(len));
+    if self.out.len() < end {
+      let end = end.max(self.front.saturating_add(FIRST));
+      self.out.resize(end, 0);
+    }
+    self.out.get_mut(self.front..).unwrap_or_default()
+  }
+}
+
 /// Why [`encode_field_section_from`] stopped before encoding the whole section.
 ///
 /// The two "too large" outcomes are kept distinct from a genuine coding fault so
@@ -156,7 +199,28 @@ pub fn encode_field_section_from<H: Headers + ?Sized>(
   out: &mut [u8],
   max_decoded: Option<usize>,
 ) -> Result<(usize, usize), EncodeError> {
-  let at = encode_prefix(out).map_err(map_encode_err)?;
+  encode_section(headers, &mut Fixed(out), max_decoded)
+}
+
+/// [`encode_field_section_from`] for a section that goes behind the first `front` octets of
+/// `out`, which grows as the section does. What lies behind the section is of no use, and
+/// after an error so is all behind `front`. Returns the length of the section.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn encode_field_section_behind<H: Headers + ?Sized>(
+  headers: &H,
+  out: &mut std::vec::Vec<u8>,
+  front: usize,
+  max_decoded: usize,
+) -> Result<usize, EncodeError> {
+  encode_section(headers, &mut Growing { out, front }, Some(max_decoded)).map(|(len, _)| len)
+}
+
+fn encode_section<H: Headers + ?Sized>(
+  headers: &H,
+  out: &mut impl SectionBuf,
+  max_decoded: Option<usize>,
+) -> Result<(usize, usize), EncodeError> {
+  let at = encode_prefix(out.room(0, LINE_OVERHEAD)).map_err(map_encode_err)?;
   let mut cursor = at;
   let mut decoded_size: usize = 0;
   let mut enc_err: Option<EncodeError> = None;
@@ -181,7 +245,11 @@ pub fn encode_field_section_from<H: Headers + ?Sized>(
         enc_err = Some(EncodeError::TooLarge);
         return;
       }
-      match encode_line(out, cursor, n, v, field.never_index()) {
+      let len = n
+        .len()
+        .saturating_add(v.len())
+        .saturating_add(LINE_OVERHEAD);
+      match encode_line(out.room(cursor, len), cursor, n, v, field.never_index()) {
         Ok(next) => cursor = next,
         Err(e) => enc_err = Some(map_encode_err(e)),
       }

@@ -17,15 +17,29 @@ pub mod static_table;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod stream_codec;
 
-/// Upper bound on aggregate decoded field-section bytes (sum of
-/// `name.len() + value.len() + 32` per line, RFC 9114 §4.2.2) accepted by the
-/// connection's inbound header decoders and announced in
-/// `SETTINGS_MAX_FIELD_SECTION_SIZE` (64 KiB).
+/// The largest decoded field section that a connection takes unless its `Limits` say
+/// otherwise: the sum of `name.len() + value.len() + 32` of its lines (RFC 9114 §4.2.2).
+/// It is announced as `SETTINGS_MAX_FIELD_SECTION_SIZE` (64 KiB).
 pub const MAX_DECODED_FIELD_SECTION_BYTES: usize = 65_536;
 
-/// Upper bound on the number of field lines accepted in one decoded HTTP/3
-/// field section.
+/// The most field lines of such a section unless a connection's `Limits` say otherwise.
 pub(crate) const MAX_DECODED_FIELD_LINES: usize = 512;
+
+/// The largest field section that is taken from a peer, once it is decoded.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct SectionLimits {
+  /// Octets as RFC 9114 §4.2.2 counts them: the name, the value and 32 for each line.
+  pub(crate) bytes: usize,
+  /// Field lines.
+  pub(crate) lines: usize,
+}
+
+impl SectionLimits {
+  pub(crate) const DEFAULT: Self = Self {
+    bytes: MAX_DECODED_FIELD_SECTION_BYTES,
+    lines: MAX_DECODED_FIELD_LINES,
+  };
+}
 
 /// Per-field decoded overhead defined by RFC 9114 §4.2.2 / RFC 9204 §3.2.1 (32 octets).
 pub(crate) const FIELD_LINE_OVERHEAD: usize = 32;
@@ -88,8 +102,8 @@ pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub use dynamic::MAX_QPACK_BLOCKED_STREAMS;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use dynamic::{
-  DynamicDecodeError, DynamicPrefix, DynamicQpack, QpackDecoder, QpackEncoder,
-  collect_headers_with_limit,
+  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder,
+  QpackEncoder, collect_headers_with_limit,
 };
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use dynamic::{decode_field_section_dynamic, parse_dynamic_prefix};
@@ -99,6 +113,8 @@ pub(crate) use dynamic_table::DynamicTable;
 pub use dynamic_table::MAX_DYNAMIC_TABLE_CAPACITY;
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use dynamic_table::{decode_required_insert_count, encode_required_insert_count};
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) use encode::encode_field_section_behind;
 pub use encode::{EncodeError, encode_field_section, encode_field_section_from};
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use stream_codec::{

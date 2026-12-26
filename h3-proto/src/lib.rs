@@ -120,8 +120,8 @@ pub use connect_ip::{
 )]
 pub mod event;
 pub use event::{
-  Event, OriginInfo, PriorityTarget, PriorityUpdate, Provided, StreamId, StreamKind, StreamRole,
-  Transmit,
+  DataItem, Event, OriginInfo, PriorityTarget, PriorityUpdate, Provided, StreamId, StreamKind,
+  StreamRole, Transmit,
 };
 pub use http_semantics::priority::{Priority, PriorityError, PriorityOverride};
 
@@ -147,6 +147,9 @@ pub use qpack::{FieldLines as HeaderSet, Pair};
 pub mod validate;
 pub use validate::MessageKind;
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod limits;
+
 /// The state machine of an HTTP/3 connection: many requests at once, or one
 /// Extended-CONNECT tunnel.
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -157,8 +160,9 @@ pub use validate::MessageKind;
 pub mod connection;
 cfg_heap! {
   pub use connection::{
-    Client, Connection, Frame, Frames, General, Mode, PushPromise, Role, Server, Tunnel,
+    Client, Connection, DataStart, Frame, Frames, General, Mode, PushPromise, Role, Server, Tunnel,
   };
+  pub use limits::Limits;
 }
 
 /// Internal hot-path accessors for the `no-panic` link-time test

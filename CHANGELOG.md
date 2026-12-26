@@ -1,5 +1,41 @@
 # UNRELEASED
 
+## `h3-proto` — heads of any size, and the octets with the driver
+
+### Added
+
+- **`Limits`,** the bounds of a connection: the largest field section that is taken (`with_max_field_section`), the
+  dynamic QPACK table (`with_qpack`), and the places for events and for aborts that wait (`with_max_events`,
+  `with_max_aborts`).
+- **`Connection::open_request_into`, `send_response_into` and `send_trailers_into`** put a HEADERS frame behind what a
+  `Vec<u8>` of the driver holds. A head may take as much as the peer allows, up to 1 MiB; through `poll_transmit` it is
+  still 2,048 octets.
+- **`Connection::start_data`** counts a piece of a body as sent and gives its frame header (`DataStart`). The driver
+  sends the payload itself, so a body goes out without a copy and without `bytes`.
+- **`Frames::taken`** says how many octets of the input were used up.
+- **`Frame::HeadersTooLarge`:** a request or a response is larger than the limits allow. The connection goes on, and a
+  server can still answer.
+
+### Changed
+
+- **Breaking: `Connection::new` takes `Limits`.** `Limits::new()` has the numbers that a connection had.
+- **Breaking: `Frame::Data` has a `DataItem`:** `payload()`, and `place()`, which says where the octets lie in the input.
+- **Breaking: nothing behind a field section that waits is taken.** The connection kept the rest of the input when a
+  section had to wait for the peer's QPACK encoder stream. Now `Frames::taken` ends with that section, and the driver
+  gives the rest again after `Event::StreamUnblocked`.
+- **A field section may take 65,536 octets on the wire too,** or what `Limits` say. More than 4,096 encoded octets
+  were refused with `H3_EXCESSIVE_LOAD`.
+- **No event is dropped.** The connection stops in front of a `PRIORITY_UPDATE` whose event finds no place, where the
+  oldest one was pushed out.
+- **A head that arrives whole is read where it lies.** It was copied first.
+- **An idle connection holds 712 octets of heap** beside its value of 1,304, on a 64-bit target. It was 22 KiB, and 4 KiB
+  more for each request at the same time, which is nothing now until a part of its head has come.
+
+### Removed
+
+- **Breaking: `Connection::configure_qpack`.** `Limits::with_qpack` takes its place, before the connection exists. A
+  number that is too large is taken for the largest one that can be.
+
 ## `h3-proto` — signals for a driver
 
 ### Added
