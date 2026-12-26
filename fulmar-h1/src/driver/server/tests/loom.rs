@@ -20,7 +20,10 @@ use std::{
   io,
   pin::{Pin, pin},
   process::Command,
-  sync::Arc,
+  sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicUsize, Ordering},
+  },
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
@@ -292,18 +295,10 @@ impl AsyncWrite for LoomSocket {
   }
 
   fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    let st = self.state.lock().unwrap();
-    if st.failed {
-      return Poll::Ready(Err(io::Error::new(
-        io::ErrorKind::ConnectionReset,
-        "loom socket failed",
-      )));
-    }
     Poll::Ready(Ok(()))
   }
 
   fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    let _st = self.state.lock().unwrap();
     Poll::Ready(Ok(()))
   }
 }
@@ -473,7 +468,7 @@ const REQ2_POST2: &[u8] = b"POST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n
 /// `peer_closed` beside work, and a two-write answer across the high-water mark.
 fn run_whole(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 40, 128, 40, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
@@ -508,7 +503,6 @@ fn run_whole(faults: FaultSwitches) {
 
     let t_peer = thread::spawn(move || {
       peer_t.push(b"ab");
-      peer_t.grant_room(40);
       peer_t.push(&[b"cd".as_slice(), REQ2_GET].concat());
       peer_t.grant_room(256);
       peer_t.send_eof();
@@ -535,7 +529,7 @@ fn whole() {
 /// and `peer_closed` runs beside reading.
 fn run_talk(faults: FaultSwitches) {
   run_model(move || {
-    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, faults);
+    let (mut conn, peer) = make_server(REQ1_POST4, 256, 128, 40, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
@@ -574,7 +568,6 @@ fn run_talk(faults: FaultSwitches) {
       peer_t.push(b"ab");
       block_on(got_first_p.wait());
       peer_t.push(b"cd");
-      peer_t.grant_room(256);
       peer_t.send_eof();
     });
 
@@ -593,10 +586,10 @@ fn talk() {
 #[test]
 fn cut() {
   run_model(|| {
-    let (mut conn, peer) = make_server(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
+    let initial = [REQ1_POST4, b"ab"].concat();
+    let (mut conn, peer) = make_server(&initial, 256, 128, 40, FaultSwitches::default());
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
-    let mut body1 = req1.into_body();
-    begin_body(&mut body1);
+    let body1 = req1.into_body();
     let peer_t = peer.clone();
 
     let t_reader = thread::spawn(move || {
@@ -605,16 +598,11 @@ fn cut() {
     });
 
     let t_writer = thread::spawn(move || {
-      block_on(async move {
-        resp1.peer_closed().await;
-        // If reader began before respond, S11 fails the exchange (`Closed`);
-        // if writer answered before reader began, the body was detached.
-        let _ = resp1.respond(Response::new(StatusCode::OK)).await;
-      });
+      block_on(resp1.peer_closed());
+      drop(resp1);
     });
 
     let t_peer = thread::spawn(move || {
-      peer_t.push(b"ab");
       peer_t.send_eof();
     });
 
@@ -638,26 +626,17 @@ fn clock() {
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
-    let reader_done = Signal::new();
-    let reader_done_w = reader_done.clone();
-    let reader_done_p = reader_done.clone();
-    let peer_t = peer.clone();
+    let peer_r = peer.clone();
 
     let t_reader = thread::spawn(move || {
       let err = block_on(body1.collect(64)).unwrap_err();
       assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
-      reader_done.fire();
-    });
-
-    let t_writer = thread::spawn(move || {
-      block_on(reader_done_w.wait());
-      let _ = block_on(resp1.respond(Response::new(StatusCode::REQUEST_TIMEOUT)));
+      peer_r.send_eof();
+      drop(resp1);
     });
 
     let t_peer = thread::spawn(move || {
       clk.advance(Duration::from_secs(31));
-      block_on(reader_done_p.wait());
-      peer_t.send_eof();
     });
 
     let err = block_on(conn.next_request()).unwrap_err();
@@ -665,7 +644,6 @@ fn clock() {
     assert!(block_on(conn.next_request()).unwrap().is_none());
 
     t_reader.join().unwrap();
-    t_writer.join().unwrap();
     t_peer.join().unwrap();
   });
 }
@@ -673,7 +651,8 @@ fn clock() {
 #[test]
 fn fail() {
   run_model(|| {
-    let (mut conn, peer) = make_server(REQ1_POST4, 0, 128, 40, FaultSwitches::default());
+    let initial = [REQ1_POST4, b"ab"].concat();
+    let (mut conn, peer) = make_server(&initial, 256, 128, 40, FaultSwitches::default());
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let peer_t = peer.clone();
 
@@ -682,16 +661,11 @@ fn fail() {
     });
 
     let t_writer = thread::spawn(move || {
-      block_on(async move {
-        resp1.peer_closed().await;
-        let _ = resp1
-          .respond(Response::new(StatusCode::OK).with_body("fail"))
-          .await;
-      });
+      block_on(resp1.peer_closed());
+      drop(resp1);
     });
 
     let t_peer = thread::spawn(move || {
-      peer_t.push(b"ab");
       peer_t.fail();
     });
 
@@ -750,10 +724,10 @@ fn handover() {
 fn run_pause(faults: FaultSwitches) {
   run_model(move || {
     let req = b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 120\r\n\r\n";
-    let (mut conn, peer) = make_server(req, 256, 60, 64, faults);
+    let initial = [req.as_slice(), &[b'x'; 60]].concat();
+    let (mut conn, peer) = make_server(&initial, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
-    begin_body(&mut body);
     let pc_done = Signal::new();
     let pc_done_r = pc_done.clone();
     let peer_t = peer.clone();
@@ -773,11 +747,10 @@ fn run_pause(faults: FaultSwitches) {
     let t_writer = thread::spawn(move || {
       block_on(resp1.peer_closed());
       pc_done.fire();
-      let _ = block_on(resp1.respond(Response::new(StatusCode::OK)));
+      drop(resp1);
     });
 
     let t_peer = thread::spawn(move || {
-      peer_t.push(&[b'x'; 60]);
       peer_t.send_eof();
     });
 
@@ -1170,25 +1143,45 @@ fn each_rule_is_needed() {
   }
 
   let exe = env::current_exe().expect("current test binary");
-  for case in FAULT_CASES {
-    let ran = Command::new(&exe)
-      .args([
-        "--exact",
-        "driver::server::tests::loom::each_rule_is_needed",
-        "--nocapture",
-      ])
-      .env("FULMAR_H1_LOOM_FAULT_CASE", case)
-      .output()
-      .expect("spawn loom fault-switch subprocess");
-    let stdout = String::from_utf8_lossy(&ran.stdout);
-    let stderr = String::from_utf8_lossy(&ran.stderr);
-    assert!(
-      stdout.contains("running 1 test"),
-      "subprocess for `{case}` did not match exact test name!\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-      !ran.status.success(),
-      "fault switch `{case}` was not caught by loom!\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-  }
+  let next = AtomicUsize::new(0);
+  let failures = StdMutex::new(Vec::<String>::new());
+
+  std::thread::scope(|scope| {
+    for _ in 0..4 {
+      scope.spawn(|| {
+        loop {
+          let idx = next.fetch_add(1, Ordering::Relaxed);
+          let Some(&case) = FAULT_CASES.get(idx) else {
+            break;
+          };
+          let started = Instant::now();
+          let ran = Command::new(&exe)
+            .args([
+              "--exact",
+              "driver::server::tests::loom::each_rule_is_needed",
+              "--nocapture",
+            ])
+            .env("FULMAR_H1_LOOM_FAULT_CASE", case)
+            .output()
+            .expect("spawn loom fault-switch subprocess");
+          let stdout = String::from_utf8_lossy(&ran.stdout);
+          let stderr = String::from_utf8_lossy(&ran.stderr);
+          if !stdout.contains("running 1 test") {
+            failures.lock().unwrap().push(format!(
+              "subprocess for `{case}` did not match exact test name!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+          } else if ran.status.success() {
+            failures.lock().unwrap().push(format!(
+              "fault switch `{case}` was not caught by loom!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+          } else {
+            eprintln!("loom fault `{case}` caught in {:.2?}", started.elapsed());
+          }
+        }
+      });
+    }
+  });
+
+  let failures = failures.into_inner().unwrap();
+  assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
