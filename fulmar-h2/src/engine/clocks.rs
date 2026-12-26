@@ -87,9 +87,16 @@ impl Clock {
   }
 
   /// Instant at which the clock was last started, if running.
+  #[allow(dead_code)] // the server's engine uses it
   #[inline]
   pub(crate) fn since(&self) -> Option<Instant> {
     self.started
+  }
+
+  /// Whether this clock has a duration limit configured.
+  #[inline]
+  pub(crate) const fn has_limit(&self) -> bool {
+    self.limit.is_some()
   }
 
   /// Replaces the duration limit while preserving the start instant if the clock is running.

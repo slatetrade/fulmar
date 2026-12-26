@@ -32,6 +32,7 @@ pub(crate) struct Streams<S, A: Allocator = Global> {
 
 impl<S> Streams<S> {
   /// Creates an empty stream table on the global allocator.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new() -> Self {
     Self::new_in(Global)
   }
@@ -52,6 +53,7 @@ impl<S, A: Allocator + Clone> Streams<S, A> {
 
 impl<S, A: Allocator> Streams<S, A> {
   /// Reserves storage for up to `streams` concurrent slots and their ID mappings.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn reserve(&mut self, streams: usize) -> Result<(), NoMemory> {
     let more_slots = streams.saturating_sub(self.slots.len());
     memory::reserve(&mut self.slots, more_slots)?;
@@ -159,6 +161,7 @@ impl<S, A: Allocator> Streams<S, A> {
   }
 
   /// Detaches any [`StreamId`] bound to `key` while keeping its slot occupied.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn unbind(&mut self, key: StreamKey) {
     let Ok(idx_usize) = usize::try_from(key.index()) else {
       return;
@@ -267,6 +270,7 @@ impl<S, A: Allocator> Streams<S, A> {
   }
 
   /// Iterates over every live `(StreamKey, &S)` pair.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn iter(&self) -> impl Iterator<Item = (StreamKey, &S)> {
     self.slots.iter().enumerate().filter_map(|(i, entry)| {
       let idx = u32::try_from(i).ok()?;
@@ -278,6 +282,7 @@ impl<S, A: Allocator> Streams<S, A> {
   }
 
   /// Iterates mutably over every live `(StreamKey, &mut S)` pair.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (StreamKey, &mut S)> {
     self.slots.iter_mut().enumerate().filter_map(|(i, entry)| {
       let idx = u32::try_from(i).ok()?;

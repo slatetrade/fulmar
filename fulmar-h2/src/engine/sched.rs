@@ -83,6 +83,7 @@ pub(crate) struct Scheduler<A: Allocator = Global> {
 
 impl Scheduler {
   /// Creates an empty scheduler on the global allocator.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new(rfc9218: bool) -> Self {
     Self::new_in(rfc9218, Global)
   }

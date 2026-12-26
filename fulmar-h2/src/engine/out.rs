@@ -86,7 +86,7 @@ enum Part {
 ///
 /// Small pieces (under 2 KiB, or all pieces when vectored writes are off) are copied into one
 /// contiguous buffer so neighboring headers and small payloads form a single [`IoSlice`]. Large
-/// chunks are referenced in place and dropped as soon as neither their [`Queue`] nor any batch
+/// chunks are referenced in place and dropped as soon as neither their `Queue` nor any batch
 /// part refers to them.
 ///
 /// `Debug` prints only lengths and counts, never payload octets.
@@ -99,10 +99,13 @@ pub struct Outbound<B, A: Allocator = Global> {
   batch_len: usize,
   taken: u64,
   vectored: bool,
+  #[cfg(test)]
+  pub(crate) fail_next_push: bool,
 }
 
 impl<B: AsRef<[u8]>> Outbound<B> {
   /// Creates an empty outbound store on the global allocator with vectored writes enabled.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new() -> Self {
     Self::new_in(Global)
   }
@@ -120,6 +123,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Outbound<B, A> {
       batch_len: 0,
       taken: 0,
       vectored: true,
+      #[cfg(test)]
+      fail_next_push: false,
     }
   }
 }
@@ -175,6 +180,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   /// Reserves storage so no operation allocates while the batch holds at most `batch` octets
   /// (`copied` of them small, including [`make_room`](Self::make_room) worst-case slack) and at
   /// most `chunks` chunks live across all queues and the batch.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn reserve(
     &mut self,
     batch: usize,
@@ -209,6 +215,11 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   /// An empty chunk is dropped immediately and changes nothing. Returns `Err(chunk)` unchanged on
   /// [`NoMemory`].
   pub(crate) fn push(&mut self, queue: &mut Queue, chunk: B) -> Result<(), B> {
+    #[cfg(test)]
+    if self.fail_next_push {
+      self.fail_next_push = false;
+      return Err(chunk);
+    }
     let len = chunk.as_ref().len();
     if len == 0 {
       drop(chunk);
