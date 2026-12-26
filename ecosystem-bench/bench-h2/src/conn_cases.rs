@@ -66,6 +66,19 @@ impl FulmarStats {
   }
 }
 
+/// Zero-allocation `h2_proto::Headers` adapter over owned `(String, String)` pairs.
+struct OwnedH2Headers<'a>(&'a [(String, String)]);
+
+impl h2_proto::Headers for OwnedH2Headers<'_> {
+  #[inline]
+  fn for_each(&self, f: &mut dyn FnMut(h2_proto::HeaderField<'_>)) -> Result<(), h2_proto::Error> {
+    for (k, v) in self.0 {
+      f(h2_proto::HeaderField::new(k.as_bytes(), v.as_bytes()));
+    }
+    Ok(())
+  }
+}
+
 struct FulmarPair {
   client: H2Conn<Client>,
   server: H2Conn<Server>,
@@ -125,13 +138,14 @@ impl FulmarPair {
       let taken = dst
         .handle_bytes(input, |item| match item {
           InboundItem::HeaderField(hf) => {
+            let field = hf.field();
             stats.hdr_count += 1;
             if check_hashes {
-              stats.hdr_hash = hash_header_ordered(stats.hdr_hash, hf.name(), hf.value());
+              stats.hdr_hash = hash_header_ordered(stats.hdr_hash, field.name(), field.value());
             } else {
               stats.hdr_hash = stats
                 .hdr_hash
-                .wrapping_add(hf.name().len() as u64 + hf.value().len() as u64);
+                .wrapping_add(field.name().len() as u64 + field.value().len() as u64);
             }
           }
           InboundItem::HeadersComplete(hc) => {
@@ -198,8 +212,7 @@ impl FulmarPair {
       match self.client.start_data(sid, ask, is_last) {
         Ok(start) => {
           let n = start.len();
-          let hdr = *start.header();
-          Self::feed_conn(&mut self.server, &hdr, srv_stats, check_hashes);
+          Self::feed_conn(&mut self.server, start.header(), srv_stats, check_hashes);
           Self::feed_conn(
             &mut self.server,
             &body[off..off + n],
@@ -242,8 +255,7 @@ impl FulmarPair {
       match self.server.start_data(sid, ask, is_last) {
         Ok(start) => {
           let n = start.len();
-          let hdr = *start.header();
-          Self::feed_conn(&mut self.client, &hdr, cli_stats, check_hashes);
+          Self::feed_conn(&mut self.client, start.header(), cli_stats, check_hashes);
           Self::feed_conn(
             &mut self.client,
             &body[off..off + n],
@@ -860,8 +872,8 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
     let mut c_stats = FulmarStats::new();
     // Warm HPACK dynamic tables on both ends so `run()` runs on a warm connection.
     {
-      let rq = req_r.as_str_pairs();
-      let rs = resp_r.as_str_pairs();
+      let rq = OwnedH2Headers(&req_r.fields);
+      let rs = OwnedH2Headers(&resp_r.fields);
       for _ in 0..4 {
         let sid = pair.client.send_request(&rq, true).expect("warm req");
         pair.pump_c2s(&mut s_stats, false);
@@ -891,8 +903,8 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         let mut p = FulmarPair::new();
         let mut ss = FulmarStats::new();
         let mut cs = FulmarStats::new();
-        let rq = req_c.as_str_pairs();
-        let rs = resp_c.as_str_pairs();
+        let rq = OwnedH2Headers(&req_c.fields);
+        let rs = OwnedH2Headers(&resp_c.fields);
         let sid = p.client.send_request(&rq, true).map_err(|e| format!("req: {e:?}"))?;
         p.pump_c2s(&mut ss, true);
         if ss.hdr_count != req_c.count || ss.hdr_hash != req_c.ordered_hash {
@@ -910,16 +922,13 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = req_r.as_str_pairs();
-        let rs = resp_r.as_str_pairs();
+        let rq = OwnedH2Headers(black_box(&req_r.fields));
+        let rs = OwnedH2Headers(black_box(&resp_r.fields));
         s_stats.reset();
         c_stats.reset();
-        let sid = pair.client.send_request(black_box(&rq), true).expect("req");
+        let sid = pair.client.send_request(&rq, true).expect("req");
         pair.pump_c2s(&mut s_stats, false);
-        pair
-          .server
-          .send_response(sid, black_box(&rs), false)
-          .expect("resp");
+        pair.server.send_response(sid, &rs, false).expect("resp");
         pair.pump_s2c(&mut c_stats, false);
         pair.send_body_s2c(sid, black_box(&body_r), &mut c_stats, &mut s_stats, false);
         s_stats.hdr_hash ^ c_stats.hdr_hash ^ c_stats.data_hash
@@ -1321,8 +1330,8 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
     let mut sids = Vec::with_capacity(CONCURRENT_STREAMS);
     // Warm up HPACK tables and buffers.
     {
-      let rq = req_r.as_str_pairs();
-      let rs = resp_r.as_str_pairs();
+      let rq = OwnedH2Headers(&req_r.fields);
+      let rs = OwnedH2Headers(&resp_r.fields);
       for _ in 0..2 {
         sids.clear();
         for _ in 0..CONCURRENT_STREAMS {
@@ -1371,8 +1380,8 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         let mut p = FulmarPair::new();
         let mut ss = FulmarStats::new();
         let mut cs = FulmarStats::new();
-        let rq = req_c.as_str_pairs();
-        let rs = resp_c.as_str_pairs();
+        let rq = OwnedH2Headers(&req_c.fields);
+        let rs = OwnedH2Headers(&resp_c.fields);
         let mut ids = Vec::with_capacity(CONCURRENT_STREAMS);
         for _ in 0..CONCURRENT_STREAMS {
           loop {
@@ -1415,14 +1424,14 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = req_r.as_str_pairs();
-        let rs = resp_r.as_str_pairs();
+        let rq = OwnedH2Headers(black_box(&req_r.fields));
+        let rs = OwnedH2Headers(black_box(&resp_r.fields));
         s_stats.reset();
         c_stats.reset();
         sids.clear();
         for _ in 0..CONCURRENT_STREAMS {
           loop {
-            match pair.client.send_request(black_box(&rq), true) {
+            match pair.client.send_request(&rq, true) {
               Ok(sid) => {
                 sids.push(sid);
                 break;
@@ -1435,7 +1444,7 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         pair.pump_c2s(&mut s_stats, false);
         for &sid in &sids {
           loop {
-            match pair.server.send_response(sid, black_box(&rs), false) {
+            match pair.server.send_response(sid, &rs, false) {
               Ok(()) => break,
               Err(h2_proto::Error::WouldBlock) => pair.pump_s2c(&mut c_stats, false),
               Err(e) => panic!("6h resp: {e:?}"),
@@ -1926,8 +1935,8 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
         let mut p = FulmarPair::new();
         let mut ss = FulmarStats::new();
         let mut cs = FulmarStats::new();
-        let rq = req_c.as_str_pairs();
-        let rs = resp_c.as_str_pairs();
+        let rq = OwnedH2Headers(&req_c.fields);
+        let rs = OwnedH2Headers(&resp_c.fields);
         match dir {
           BulkDir::Down => {
             let sid = p.client.send_request(&rq, true).map_err(|e| format!("{e:?}"))?;
@@ -1953,30 +1962,24 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = req_r.as_str_pairs();
-        let rs = resp_r.as_str_pairs();
+        let rq = OwnedH2Headers(black_box(&req_r.fields));
+        let rs = OwnedH2Headers(black_box(&resp_r.fields));
         s_stats.reset();
         c_stats.reset();
         match dir {
           BulkDir::Down => {
-            let sid = pair.client.send_request(black_box(&rq), true).expect("req");
+            let sid = pair.client.send_request(&rq, true).expect("req");
             pair.pump_c2s(&mut s_stats, false);
-            pair
-              .server
-              .send_response(sid, black_box(&rs), false)
-              .expect("resp");
+            pair.server.send_response(sid, &rs, false).expect("resp");
             pair.pump_s2c(&mut c_stats, false);
             pair.send_body_s2c(sid, black_box(&body_r), &mut c_stats, &mut s_stats, false);
             c_stats.data_hash
           }
           BulkDir::Up => {
-            let sid = pair.client.send_request(black_box(&rq), false).expect("req");
+            let sid = pair.client.send_request(&rq, false).expect("req");
             pair.pump_c2s(&mut s_stats, false);
             pair.send_body_c2s(sid, black_box(&body_r), &mut s_stats, &mut c_stats, false);
-            pair
-              .server
-              .send_response(sid, black_box(&rs), true)
-              .expect("resp");
+            pair.server.send_response(sid, &rs, true).expect("resp");
             pair.pump_s2c(&mut c_stats, false);
             s_stats.data_hash
           }

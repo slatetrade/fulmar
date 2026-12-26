@@ -291,6 +291,42 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
     });
   }
 
+  #[inline]
+  fn fluke_type_flags(ft: fluke_h2_parse::FrameType) -> (u8, u8) {
+    use fluke_h2_parse::FrameType as FT;
+    match ft {
+      FT::Data(f) => (0x0, f.bits()),
+      FT::Headers(f) => (0x1, f.bits()),
+      FT::Priority => (0x2, 0),
+      FT::RstStream => (0x3, 0),
+      FT::Settings(f) => (0x4, f.bits()),
+      FT::PushPromise => (0x5, 0),
+      FT::Ping(f) => (0x6, f.bits()),
+      FT::GoAway => (0x7, 0),
+      FT::WindowUpdate => (0x8, 0),
+      FT::Continuation(f) => (0x9, f.bits()),
+      FT::Unknown(u) => (u.ty, u.flags),
+    }
+  }
+
+  #[inline]
+  fn loona_type_flags(ft: loona_h2::FrameType) -> (u8, u8) {
+    use loona_h2::FrameType as FT;
+    match ft {
+      FT::Data(f) => (0x0, f.bits()),
+      FT::Headers(f) => (0x1, f.bits()),
+      FT::Priority => (0x2, 0),
+      FT::RstStream => (0x3, 0),
+      FT::Settings(f) => (0x4, f.bits()),
+      FT::PushPromise => (0x5, 0),
+      FT::Ping(f) => (0x6, f.bits()),
+      FT::GoAway => (0x7, 0),
+      FT::WindowUpdate => (0x8, 0),
+      FT::Continuation(f) => (0x9, f.bits()),
+      FT::Unknown(u) => (u.ty, u.flags),
+    }
+  }
+
   // 4. fluke-h2-parse::Frame::parse
   {
     let wire_check = corpus.wire.clone();
@@ -322,8 +358,8 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         while !cur.is_empty() {
           let (rest, f) =
             fluke_h2_parse::Frame::parse(cur).map_err(|e| format!("fluke-h2-parse err: {e:?}"))?;
-          let enc = f.frame_type.encode();
-          h = hash_frame_header(h, f.len, enc.ty, enc.flags, f.stream_id.0);
+          let (ty, flags) = fluke_type_flags(f.frame_type);
+          h = hash_frame_header(h, f.len, ty, flags, f.stream_id.0);
           let (_, next) = rest.split_at(f.len as usize);
           cur = next;
           count += 1;
@@ -340,9 +376,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         let mut acc = 0u64;
         while !cur.is_empty() {
           let (rest, f) = fluke_h2_parse::Frame::parse(cur).expect("fluke-h2-parse");
-          let enc = f.frame_type.encode();
+          let (ty, flags) = fluke_type_flags(f.frame_type);
           acc = acc.wrapping_add(
-            u64::from(f.len) + u64::from(enc.ty) + u64::from(enc.flags) + u64::from(f.stream_id.0),
+            u64::from(f.len) + u64::from(ty) + u64::from(flags) + u64::from(f.stream_id.0),
           );
           let (_, next) = rest.split_at(f.len as usize);
           cur = next;
@@ -383,8 +419,8 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         while !cur.is_empty() {
           let (rest, f) =
             loona_h2::Frame::parse(cur).map_err(|e| format!("loona-h2 err: {e:?}"))?;
-          let enc = f.frame_type.encode();
-          h = hash_frame_header(h, f.len, enc.ty, enc.flags, f.stream_id.0);
+          let (ty, flags) = loona_type_flags(f.frame_type);
+          h = hash_frame_header(h, f.len, ty, flags, f.stream_id.0);
           let (_, next) = rest.split_at(f.len as usize);
           cur = next;
           count += 1;
@@ -399,9 +435,9 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         let mut acc = 0u64;
         while !cur.is_empty() {
           let (rest, f) = loona_h2::Frame::parse(cur).expect("loona-h2");
-          let enc = f.frame_type.encode();
+          let (ty, flags) = loona_type_flags(f.frame_type);
           acc = acc.wrapping_add(
-            u64::from(f.len) + u64::from(enc.ty) + u64::from(enc.flags) + u64::from(f.stream_id.0),
+            u64::from(f.len) + u64::from(ty) + u64::from(flags) + u64::from(f.stream_id.0),
           );
           let (_, next) = rest.split_at(f.len as usize);
           cur = next;
