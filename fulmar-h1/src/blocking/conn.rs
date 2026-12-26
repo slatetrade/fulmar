@@ -2158,12 +2158,12 @@ mod tests {
   #[cfg(feature = "tokio")]
   #[test]
   fn cancelled_tls_upload_does_not_flush_sealed_bytes_during_response_body_read() {
+    use agnostic_net::TcpListener as _;
     use fulmar_net::{
-      Acceptor, AcceptorOptions, TlsClient, TlsServer,
-      blocking::{DialOptions, Dialer},
+      Acceptor, AcceptorOptions, DialOptions, TlsClient, TlsServer, blocking::Dialer,
     };
     use fulmar_proto::{Origin, Scheme, Version};
-    use fulmar_tls::testing::{DEFAULT_PROVIDER, peer};
+    use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
     use std::{future::poll_fn, io::IoSlice, sync::mpsc};
 
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -2173,11 +2173,15 @@ mod tests {
 
     let srv = std::thread::spawn(move || {
       let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
+        .enable_io()
+        .enable_time()
         .build()
         .unwrap();
       rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener =
+          <agnostic_net::tokio::Net as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
         addr_tx.send(listener.local_addr().unwrap()).unwrap();
 
         let srv_cfg = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
@@ -2311,7 +2315,7 @@ mod tests {
     let PumpExit::Response(head) = conn.pump(Goal::Head) else {
       panic!("expected early 413 response head");
     };
-    assert_eq!(head.status().as_u16(), 413);
+    assert_eq!(head.status(), fulmar_proto::StatusCode::CONTENT_TOO_LARGE);
     let wire_at_413 = conn.io.as_ref().unwrap().progress().wire();
     let waiting_at_413 = conn.io.as_ref().unwrap().waiting();
     assert!(waiting_at_413 > 0, "sealed TLS bytes must still wait");
