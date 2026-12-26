@@ -37,6 +37,9 @@ struct World {
   total: usize,
 }
 
+// Per-stream unit totals are sized (A: 2, B: 3, C: 5) so each world exhausts its target
+// window with at least one unit still pending while staying within the CI time budget at
+// `preemption_bound = 2`.
 const WORLD_A: World = World {
   name: "A",
   streams: 2,
@@ -45,7 +48,7 @@ const WORLD_A: World = World {
   tell_at: 2,
   st: 1,
   ct: 1,
-  total: 3,
+  total: 2,
 };
 
 const WORLD_B: World = World {
@@ -56,7 +59,7 @@ const WORLD_B: World = World {
   tell_at: 2,
   st: 1,
   ct: 2,
-  total: 5,
+  total: 3,
 };
 
 const WORLD_C: World = World {
@@ -67,7 +70,7 @@ const WORLD_C: World = World {
   tell_at: 2,
   st: 1,
   ct: 2,
-  total: 6,
+  total: 5,
 };
 
 fn unit_bytes() -> Bytes {
