@@ -110,3 +110,37 @@ fn a_refusal_says_where() {
   let option = nested().to_string();
   assert_eq!(option, "the option `max_idle` cannot be used as it is set");
 }
+
+#[test]
+fn with_worse_class_never_improves_and_preserves_fields() {
+  use RetryClass::{IdleClosed, Unknown, Unprocessed};
+
+  let cases = [
+    (Unprocessed, Unprocessed, Unprocessed),
+    (Unprocessed, IdleClosed, IdleClosed),
+    (Unprocessed, Unknown, Unknown),
+    (IdleClosed, Unprocessed, IdleClosed),
+    (IdleClosed, IdleClosed, IdleClosed),
+    (IdleClosed, Unknown, Unknown),
+    (Unknown, Unprocessed, Unknown),
+    (Unknown, IdleClosed, Unknown),
+    (Unknown, Unknown, Unknown),
+  ];
+
+  for (initial, other, expected) in cases {
+    let head = ResponseHead::new(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    let err = Error::new(ErrorKind::Connect, initial)
+      .with_code(42)
+      .with_head(head)
+      .with_source(nested())
+      .with_worse_class(other);
+    assert_eq!(err.retry_class(), expected);
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.code(), Some(42));
+    assert_eq!(
+      err.head().unwrap().status(),
+      StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    );
+    assert!(err.source().unwrap().is::<OptionsError>());
+  }
+}

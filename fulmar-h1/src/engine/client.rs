@@ -54,6 +54,7 @@ pub struct RequestStart<'a> {
   trailers: bool,
   expect_continue: bool,
   upgrade: Option<&'a str>,
+  proxy_authorization: Option<&'a [u8]>,
 }
 
 impl<'a> RequestStart<'a> {
@@ -70,6 +71,7 @@ impl<'a> RequestStart<'a> {
       trailers: false,
       expect_continue: false,
       upgrade: None,
+      proxy_authorization: None,
     }
   }
 
@@ -133,6 +135,14 @@ impl<'a> RequestStart<'a> {
     self
   }
 
+  /// Writes `proxy-authorization` as the last line of the request head.
+  #[must_use]
+  #[inline]
+  pub const fn with_proxy_authorization(mut self, value: &'a [u8]) -> Self {
+    self.proxy_authorization = Some(value);
+    self
+  }
+
   /// The request method.
   #[inline]
   pub const fn method(&self) -> &'a str {
@@ -192,6 +202,10 @@ impl fmt::Debug for RequestStart<'_> {
       .field("trailers", &self.trailers)
       .field("expect_continue", &self.expect_continue)
       .field("has_upgrade", &self.upgrade.is_some())
+      .field(
+        "has_proxy_authorization",
+        &self.proxy_authorization.is_some(),
+      )
       .finish_non_exhaustive()
   }
 }
@@ -314,14 +328,15 @@ impl fmt::Debug for ClientEvent<'_> {
 /// `h1_proto::Connection::open_request`.
 ///
 /// Emits lines in exact required order: `host`, framing (`content-length` or
-/// `transfer-encoding`), `expect`, `connection: upgrade` and `upgrade`, then
-/// the caller's field list verbatim.
+/// `transfer-encoding`), `expect`, `connection: upgrade` and `upgrade`, the
+/// caller's field list verbatim, and optional `proxy-authorization` last.
 struct RequestHeaders<'a> {
   host: Option<&'a str>,
   framing: Option<(&'static str, &'a [u8])>,
   expect_continue: bool,
   upgrade: Option<&'a str>,
   fields: FieldList<'a>,
+  proxy_authorization: Option<&'a [u8]>,
 }
 
 impl Headers for RequestHeaders<'_> {
@@ -340,6 +355,9 @@ impl Headers for RequestHeaders<'_> {
       f("upgrade", protocol.as_bytes());
     }
     self.fields.visit(f);
+    if let Some(value) = self.proxy_authorization {
+      f("proxy-authorization", value);
+    }
     Ok(())
   }
 }
@@ -530,6 +548,7 @@ impl ClientConnection {
       expect_continue,
       upgrade: start.upgrade,
       fields: start.fields,
+      proxy_authorization: start.proxy_authorization,
     };
 
     let written = self
@@ -576,6 +595,14 @@ impl ClientConnection {
   pub fn may_send_body(&self) -> bool {
     matches!(self.state, State::Sending | State::Receiving)
       && matches!(self.request_body, RequestBody::Open)
+  }
+
+  /// Whether the engine cancelled the outbound request upload (for example
+  /// after an early final response with `Connection: close` or in place of
+  /// `100 Continue`).
+  #[inline]
+  pub const fn upload_cancelled(&self) -> bool {
+    matches!(self.request_body, RequestBody::Cancelled) || self.spent_after_end
   }
 
   /// Writes framing prefix bytes for `len` payload octets into `out` and
@@ -1044,6 +1071,12 @@ impl ClientConnection {
     }
   }
 
+  /// The active response body size limit for the current exchange, if any.
+  #[inline]
+  pub const fn max_body(&self) -> Option<u64> {
+    self.max_body
+  }
+
   /// Whether reading more bytes from the transport can advance the engine.
   ///
   /// Before the final response head, delegates to `h1-proto`. While receiving a
@@ -1110,6 +1143,25 @@ impl ClientConnection {
       return RetryClass::IdleClosed;
     }
     RetryClass::Unknown
+  }
+
+  /// Marks the connection as reused even before it has completed an exchange.
+  ///
+  /// Used by a connection pool when a connection waited idle in the pool before
+  /// carrying its first request, so a peer close before any response byte is
+  /// classified as [`RetryClass::IdleClosed`].
+  #[inline]
+  pub fn mark_reused(&mut self) {
+    self.reused = true;
+  }
+
+  /// Notes that the peer may have read a byte of the request, without a write
+  /// attempt to report through [`handle_sent`](Self::handle_sent).
+  ///
+  /// As there, [`retry_class`](Self::retry_class) can worsen and never improve.
+  #[inline]
+  pub fn note_exposed(&mut self, exposed: bool) {
+    self.exposed |= exposed;
   }
 
   /// Whether the connection is ready to carry a (next) request.

@@ -18,6 +18,7 @@ publish = false
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
+blocking = []
 tracing = ["fulmar-trace/tracing", "fulmar-tls?/tracing"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the
 # configurations that this crate makes by itself use aws-lc-rs.
@@ -30,17 +31,24 @@ platform-roots = ["fulmar-tls?/platform-roots"]
 [dependencies]
 fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+h1-proto = { workspace = true, features = ["std"] }
+uri-proto = { workspace = true, features = ["std"] }
 agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
+slab = "0.4"
 socket2 = { version = "0.6", features = ["all"] }
 fulmar-tls = { version = "0.0.0", path = "../fulmar-tls", default-features = false, features = [
   "std",
 ], optional = true }
 
+[target.'cfg(fulmar_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [dev-dependencies]
 proptest = "1"
 rcgen.workspace = true
+tracing = { workspace = true, features = ["std"] }
 # The peers of the tests, whichever provider is on.
 fulmar-tls = { path = "../fulmar-tls", features = ["test-harness"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
