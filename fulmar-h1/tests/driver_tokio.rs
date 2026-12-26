@@ -1592,17 +1592,28 @@ async fn reads_go_into_the_callers_memory() {
       .send_request(Request::get("http://example.com/k-collect").unwrap())
       .await
       .unwrap();
-    let got = resp.into_body().collect(chunk_len + 1024).await.unwrap();
+    // Pass `chunk_len` as the limit so `Body::collect` stops doubling at 1 MiB
+    // and probes EOF on the stack instead of reallocating and moving `got`
+    // after the final 512 KiB direct-read step has already landed in it.
+    let got = resp.into_body().collect(chunk_len).await.unwrap();
     assert_eq!(got, chunk_body);
 
     let buf_start = got.as_ptr() as usize;
     let buf_end = buf_start + got.capacity();
     let reads = trace.read_into();
-    // At least the final doubling step (>= 512 KiB) went straight into the final Vec.
+    // At least the final doubling step (>= 512 KiB minus the 16 KiB floor)
+    // went straight into the final Vec, and only the initial head read plus
+    // the trailing tail touched the receive window.
     let direct_final = bytes_in_range(&reads, buf_start, buf_end);
     assert!(
       direct_final >= 512 * 1024 - 32 * 1024,
       "expected direct collect reads into final Vec, got {direct_final}"
+    );
+    let win_start = reads[0].0;
+    let via_window = bytes_in_range(&reads, win_start, win_start.saturating_add(68 * 1024));
+    assert!(
+      via_window <= 68 * 1024 + 16 * 1024,
+      "expected chunk payload to bypass the receive window, got {via_window}"
     );
     drop(conn);
     let _ = server_task.await;

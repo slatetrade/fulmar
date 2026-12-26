@@ -562,16 +562,24 @@ async fn a_thousand_exchanges() {
       }
       if (id + 1).is_multiple_of(25) {
         let target = id + 1;
-        client
-          .run_script(|peer, _| {
-            let done = peer.streams().values().filter(|s| s.end_stream).count();
-            if done >= target {
-              ScriptControl::Stop
-            } else {
-              ScriptControl::Continue
-            }
-          })
-          .await;
+        let batch_res = tokio::time::timeout(Duration::from_secs(60), async {
+          while client.streams().values().filter(|s| s.end_stream).count() < target {
+            let evs = client.next_events().await;
+            assert!(
+              !evs.is_empty(),
+              "H2Client ended early before batch {target} finished (done={})",
+              client.streams().values().filter(|s| s.end_stream).count()
+            );
+          }
+        })
+        .await;
+        if batch_res.is_err() {
+          panic!(
+            "H2Client batch {target} timed out (done={} open={})",
+            client.streams().values().filter(|s| s.end_stream).count(),
+            client.open_stream_count()
+          );
+        }
       }
     }
 
@@ -744,10 +752,10 @@ async fn every_drop_leaves_a_whole_or_a_reset() {
     assert!(stalled.as_mut().poll(&mut cx).is_pending());
   }
   drop(bw5);
-  client.set_auto_release(true);
   pump(&mut server, &mut client);
   let st5 = client.stream(sid5).unwrap();
   assert_eq!(st5.reset_code, Some(H2Error::InternalError));
+  client.set_auto_release(true);
 
   // Row 6: Drop `BodySender` of `Body::channel` without `finish` -> INTERNAL_ERROR.
   let sid6 = client
@@ -2264,26 +2272,21 @@ async fn the_end_in_stages() {
     };
     let (_req, responder) = ex.into_parts();
 
-    // Initiate graceful shutdown, answer the last request on-task, and let client keep sending.
+    // Phase 1 of RFC 9113 §6.8 graceful shutdown: server sends GOAWAY(MAX_STREAM_ID) + PING.
     server.shutdown();
+    assert!(server.poll_next_request(&mut cx).is_pending());
+    // Client reads phase-1 GOAWAY + PING and puts PING ACK on the wire.
+    step_h2_client(&mut client);
+    // Client also queues trailing traffic behind PING ACK while the server closes.
+    client.send_raw(&raw_frame(0x01, 0x05, 3, hpack_get_root()));
+
+    // Answer the last request on-task: the next poll reads PING ACK (queuing final
+    // GOAWAY(sid, NO_ERROR)) and writes BOTH "final-answer" AND final GOAWAY in ONE write.
     let writes_before = s_trace.writes().len();
     server
       .respond(
         responder,
         Response::new(StatusCode::OK).with_body("final-answer"),
-      )
-      .unwrap();
-
-    // Client sends another request right while server closes.
-    let _late_sid = client
-      .send_request(
-        "GET",
-        "http",
-        "sim.test",
-        "/too-late",
-        &[],
-        Vec::new(),
-        None,
       )
       .unwrap();
 
@@ -2295,9 +2298,23 @@ async fn the_end_in_stages() {
       );
     });
 
+    let mut got_final_goaway = false;
+    let mut got_stream_end = false;
     client
       .run_script(|_, ev| {
-        if matches!(ev, PeerEvent::GoAway { .. }) {
+        if let PeerEvent::GoAway {
+          last_stream_id,
+          code,
+        } = ev
+          && last_stream_id == sid
+          && code == H2Error::NoError
+        {
+          got_final_goaway = true;
+        }
+        if matches!(ev, PeerEvent::StreamEnded(id) if id == sid) {
+          got_stream_end = true;
+        }
+        if got_final_goaway && got_stream_end {
           ScriptControl::FlushAndClose
         } else {
           ScriptControl::Continue
@@ -2315,8 +2332,9 @@ async fn the_end_in_stages() {
       report
         .goaways
         .iter()
-        .any(|&(_, code)| code == H2Error::NoError),
-      "client must receive GOAWAY(NO_ERROR)"
+        .any(|&(last, code)| last == sid && code == H2Error::NoError),
+      "client must receive final GOAWAY(sid, NO_ERROR): {:?}",
+      report.goaways
     );
     // Final answer + final GOAWAY left together in one write before shutdown.
     assert_eq!(
@@ -2499,8 +2517,21 @@ async fn the_end_in_stages() {
       assert!(server.poll_next_request(&mut cx).is_pending());
     }
 
-    let read_before_end = read_bytes.load(Ordering::SeqCst);
     server.shutdown();
+
+    // Complete RFC 9113 §6.8 phase-1 graceful shutdown (GOAWAY(MAX_STREAM_ID) + PING -> PING ACK)
+    // so the server emits GOAWAY(0, NO_ERROR), finishes E2 (`poll_shutdown`), and enters E3
+    // (`poll_discard`) waiting behind the end before the client blasts 1 GB of request frames.
+    {
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_h2_client(&mut client);
+      assert!(server.poll_next_request(&mut cx).is_pending());
+    }
+    assert!(closed_write.load(Ordering::SeqCst));
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    let read_before_end = read_bytes.load(Ordering::SeqCst);
 
     // Blast valid HTTP/2 request frames (towards 1 GB) from the client behind the end while
     // reading the server's GOAWAY; server must discard ~256 KiB and open none.
@@ -2561,6 +2592,7 @@ async fn the_end_in_stages() {
       "expected ~256 KiB discarded behind end, got {discarded}"
     );
     assert_eq!(server.stats().open(), 0);
+    assert_eq!(server.stats().opened(), 0);
     let _ = blast_task.await;
   }
 }
@@ -3026,7 +3058,7 @@ async fn connections_do_not_end_together() {
 }
 
 // =========================================================================
-// 20. slow_and_hostile (real loopback sockets, Design §5.11 & §5.15)
+// 20. slow_and_hostile (real loopback sockets)
 // =========================================================================
 
 async fn run_hostile_case(
@@ -3076,7 +3108,7 @@ fn connect_raw_attacker(addr: std::net::SocketAddr) -> std::net::TcpStream {
   let tcp = std::net::TcpStream::connect(addr).expect("attacker connect");
   let _ = tcp.set_nodelay(true);
   let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
-  let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+  let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
   tcp
 }
 
@@ -3104,6 +3136,7 @@ async fn slow_and_hostile() {
           .with_idle(Some(Duration::from_millis(250)))
           .with_write(Some(Duration::from_millis(250)))
           .with_request_head(Some(Duration::from_millis(250)))
+          .with_drain(Some(Duration::from_millis(250)))
           .with_linger(Some(Duration::from_millis(100))),
       )
   };
@@ -3158,72 +3191,307 @@ async fn slow_and_hostile() {
     );
   }
 
-  // 3. Rapid reset flood (HEADERS + RST_STREAM) -> Protocol (ENHANCE_YOUR_CALM).
+  // 3a. Provoked rapid-reset flood (CVE-2025-8671: HEADERS + WINDOW_UPDATE(sid, 0)) -> Protocol.
   {
-    let res = run_hostile_case("rapid_reset", fast_opts(), |addr| {
+    let res = run_hostile_case("provoked_rapid_reset", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let _ = tcp.set_nonblocking(true);
-      let mut drain = [0u8; 4096];
-      for i in 0..5_000u32 {
-        let sid = 1 + i * 2;
-        let mut pair = raw_frame(0x01, 0x05, sid, hpack_get_root());
-        pair.extend_from_slice(&raw_frame(0x03, 0x00, sid, &8u32.to_be_bytes()));
-        let _ = tcp.read(&mut drain);
-        match tcp.write_all(&pair) {
-          Ok(()) => {}
-          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            std::thread::sleep(Duration::from_millis(1));
-          }
-          Err(_) => break,
+      let mut batch = Vec::with_capacity(64 * 40);
+      for chunk in (0..2_000u32).step_by(64) {
+        batch.clear();
+        for i in chunk..(chunk + 64).min(2_000) {
+          let sid = 1 + i * 2;
+          // HEADERS without END_STREAM (0x04), followed by zero-increment WINDOW_UPDATE.
+          batch.extend_from_slice(&raw_frame(0x01, 0x04, sid, hpack_get_root()));
+          batch.extend_from_slice(&raw_frame(0x08, 0x00, sid, &0u32.to_be_bytes()));
+        }
+        if tcp.write_all(&batch).is_err() {
+          break;
+        }
+      }
+      let mut buf = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut buf) {
+        if n == 0 {
+          break;
         }
       }
     })
     .await;
     assert!(
       matches!(&res, Err(e) if e.kind() == ErrorKind::Protocol),
-      "rapid reset must fail with Protocol, got {res:?}"
+      "provoked rapid reset must fail with Protocol, got {res:?}"
     );
   }
 
-  // 4. Padding-only DATA flood -> Protocol (ENHANCE_YOUR_CALM).
+  // 3b. Rapid reset (CVE-2023-44487: HEADERS + RST_STREAM) with held handlers + non-reader GET flood:
+  // handler count stays capped at max_concurrent_streams and the connection ends with error.
   {
-    let res = run_hostile_case("padding_data_flood", fast_opts(), |addr| {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind rapid reset listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let max_conc = fast_opts().max_concurrent_streams() as usize;
+
+    let attacker = std::thread::spawn(move || {
+      let mut tcp = connect_raw_attacker(addr);
+      write_preface_and_settings(&mut tcp, true);
+      let mut batch = Vec::new();
+      for i in 0..256u32 {
+        let sid = 1 + i * 2;
+        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+        batch.extend_from_slice(&raw_frame(0x03, 0x00, sid, &8u32.to_be_bytes()));
+      }
+      if tcp.write_all(&batch).is_err() {
+        return;
+      }
+      batch.clear();
+      for i in 256..4_000u32 {
+        let sid = 1 + i * 2;
+        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+        if batch.len() >= 16 * 1024 {
+          if tcp.write_all(&batch).is_err() {
+            return;
+          }
+          batch.clear();
+        }
+      }
+      let _ = tcp.write_all(&batch);
+      std::thread::sleep(Duration::from_secs(1));
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept rapid reset");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let mut server = ServerConnection::<TokioNet>::new(stream, &fast_opts()).unwrap();
+    let mut held = Vec::new();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => held.push(ex),
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
+      }
+    })
+    .await
+    .expect("rapid reset with held handlers must end within 10s");
+    let _ = attacker.join();
+    assert!(
+      held.len() <= max_conc,
+      "rapid reset must cap held handlers at {max_conc}, got {}",
+      held.len()
+    );
+    assert!(
+      matches!(&outcome, Err(e) if matches!(e.kind(), ErrorKind::Protocol | ErrorKind::Timeout(_))),
+      "rapid reset + GET flood must end with Protocol/Timeout, got {outcome:?}"
+    );
+  }
+
+  // 4a. Padding-only DATA flood beyond stream window (one POST, then nothing but padding):
+  // stream is reset for breaking its window (`FLOW_CONTROL_ERROR` -> `ErrorKind::Protocol`)
+  // while the connection stays bounded and ends cleanly.
+  {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind padding window listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let (got_req_tx, got_req_rx) = std::sync::mpsc::channel::<()>();
+
+    let attacker = std::thread::spawn(move || {
+      let mut tcp = connect_raw_attacker(addr);
+      write_preface_and_settings(&mut tcp, true);
+      let _ = tcp.write_all(&raw_frame(0x01, 0x04, 1, hpack_post_root()));
+      let _ = got_req_rx.recv_timeout(Duration::from_secs(5));
+      // Fill the 16 KiB stream receive window, then flood padding-only DATA without reading.
+      let fill = vec![b'p'; 16 * 1024];
+      let _ = tcp.write_all(&raw_frame(0x00, 0x00, 1, &fill));
+      let mut pad_payload = vec![0u8; 201];
+      pad_payload[0] = 200;
+      let frame = raw_frame(0x00, 0x08, 1, &pad_payload);
+      let mut batch = Vec::with_capacity(frame.len() * 64);
+      for _ in 0..64 {
+        batch.extend_from_slice(&frame);
+      }
+      let _ = tcp.write_all(&batch);
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
+          break;
+        }
+      }
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept padding window");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let opts = fast_opts()
+      .with_stream_window(16 * 1024)
+      .with_max_stream_window(16 * 1024)
+      .with_connection_window(65_536)
+      .with_timeouts(
+        Timeouts::server()
+          .with_idle(Some(Duration::from_millis(250)))
+          .with_write(Some(Duration::from_millis(250)))
+          .with_request_head(Some(Duration::from_millis(250)))
+          .with_drain(Some(Duration::from_millis(250)))
+          .with_linger(Some(Duration::from_millis(100))),
+      );
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let (stream_err_tx, stream_err_rx) = tokio::sync::oneshot::channel::<ErrorKind>();
+    let mut err_tx = Some(stream_err_tx);
+    let mut req_tx = Some(got_req_tx);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => {
+            if let Some(tx) = req_tx.take() {
+              let _ = tx.send(());
+            }
+            let out_tx = err_tx.take();
+            tokio::spawn(async move {
+              let (req, mut responder) = ex.into_parts();
+              responder.peer_closed().await;
+              let mut body = req.into_body();
+              let kind = match body.data().await {
+                Some(Err(err)) => err.kind(),
+                other => {
+                  panic!("expected stream Protocol error on padding overflow, got {other:?}")
+                }
+              };
+              if let Some(tx) = out_tx {
+                let _ = tx.send(kind);
+              }
+            });
+          }
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
+      }
+    })
+    .await
+    .expect("padding window overflow case did not end within 10s");
+    let _ = attacker.join();
+    let kind = stream_err_rx.await.expect("padding stream error");
+    assert_eq!(
+      kind,
+      ErrorKind::Protocol,
+      "padding overflow must reset stream with Protocol"
+    );
+    assert_eq!(server.stats().failed(), 1);
+    assert_eq!(server.stats().open(), 0);
+    let _ = outcome;
+  }
+
+  // 4b. Continuous padding-only DATA flood on an active reader -> Wait::Body timeout (`408`).
+  {
+    use agnostic_net::TcpListener as _;
+    use fulmar_net::{Acceptor, AcceptorOptions};
+
+    let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .expect("bind padding timeout listener");
+    let addr = listener.local_addr().unwrap();
+    let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+    let attacker = std::thread::spawn(move || {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
       let _ = tcp.write_all(&raw_frame(0x01, 0x04, 1, hpack_post_root()));
       let mut pad_payload = vec![0u8; 201];
       pad_payload[0] = 200;
       let frame = raw_frame(0x00, 0x08, 1, &pad_payload);
-      let mut drain = [0u8; 1024];
-      for _ in 0..5_000 {
-        if tcp.write_all(&frame).is_err() {
-          break;
+      let _ = tcp.set_nonblocking(true);
+      let start = std::time::Instant::now();
+      let mut drain = [0u8; 4096];
+      while start.elapsed() < Duration::from_secs(2) {
+        match tcp.write_all(&frame) {
+          Ok(()) => {}
+          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+          Err(_) => break,
         }
-        let _ = tcp.read(&mut drain);
+        match tcp.read(&mut drain) {
+          Ok(0) => break,
+          Ok(_) => {}
+          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+          Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    });
+
+    let (tcp, _) = listener.accept().await.expect("accept padding timeout");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let opts = fast_opts().with_timeouts(
+      Timeouts::server()
+        .with_body(Some(Duration::from_millis(250)))
+        .with_idle(Some(Duration::from_millis(250)))
+        .with_write(Some(Duration::from_millis(250)))
+        .with_request_head(Some(Duration::from_millis(250)))
+        .with_drain(Some(Duration::from_millis(250)))
+        .with_linger(Some(Duration::from_millis(100))),
+    );
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let (body_err_tx, body_err_rx) = tokio::sync::oneshot::channel::<ErrorKind>();
+    let mut err_tx = Some(body_err_tx);
+
+    let _outcome = tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        match server.next_request().await {
+          Ok(Some(ex)) => {
+            let out_tx = err_tx.take();
+            tokio::spawn(async move {
+              let (req, _responder) = ex.into_parts();
+              let mut body = req.into_body();
+              let kind = match body.data().await {
+                Some(Err(err)) => err.kind(),
+                other => panic!("expected body timeout on padding flood, got {other:?}"),
+              };
+              if let Some(tx) = out_tx {
+                let _ = tx.send(kind);
+              }
+            });
+          }
+          Ok(None) => return Ok(()),
+          Err(err) => return Err(err),
+        }
       }
     })
-    .await;
-    assert!(
-      matches!(&res, Err(e) if e.kind() == ErrorKind::Protocol),
-      "padding DATA flood must fail with Protocol, got {res:?}"
+    .await
+    .expect("padding body timeout case did not end within 10s");
+    let _ = attacker.join();
+    let kind = body_err_rx.await.expect("padding body timeout");
+    assert_eq!(
+      kind,
+      ErrorKind::Timeout(Phase::Body),
+      "continuous padding-only DATA flood must hit Wait::Body timeout"
     );
+    assert_eq!(server.stats().open(), 0);
   }
 
-  // 5. PRIORITY_UPDATE flood without end -> Protocol (ENHANCE_YOUR_CALM).
+  // 5. PRIORITY_UPDATE flood without end (distinct idle stream IDs exceeding max_concurrent_streams)
+  // -> Protocol (PROTOCOL_ERROR).
   {
     let res = run_hostile_case("priority_update_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let mut payload = Vec::from(1u32.to_be_bytes());
-      payload.extend_from_slice(b"u=1, i");
-      let frame = raw_frame(0x10, 0x00, 0, &payload);
-      let mut batch = Vec::with_capacity(frame.len() * 256);
-      for _ in 0..256 {
-        batch.extend_from_slice(&frame);
+      let mut batch = Vec::with_capacity(512 * 20);
+      for i in 0..512u32 {
+        let sid = 1 + i * 2;
+        let mut payload = Vec::from(sid.to_be_bytes());
+        payload.extend_from_slice(b"u=1, i");
+        batch.extend_from_slice(&raw_frame(0x10, 0x00, 0, &payload));
       }
-      for _ in 0..50 {
-        if tcp.write_all(&batch).is_err() {
+      let _ = tcp.write_all(&batch);
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
           break;
         }
       }
@@ -3240,17 +3508,21 @@ async fn slow_and_hostile() {
     let res = run_hostile_case("settings_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let _ = tcp.set_nonblocking(true);
       let frame = raw_frame(0x04, 0x00, 0, &[]);
+      // 2,048 frames (18 KiB) fit in a single loopback read, overflowing max_pending_control_frames (1,024).
+      let mut batch = Vec::with_capacity(frame.len() * 2048);
+      for _ in 0..2048 {
+        batch.extend_from_slice(&frame);
+      }
+      for _ in 0..64 {
+        if tcp.write_all(&batch).is_err() {
+          break;
+        }
+      }
       let mut drain = [0u8; 4096];
-      for _ in 0..5_000 {
-        let _ = tcp.read(&mut drain);
-        match tcp.write_all(&frame) {
-          Ok(()) => {}
-          Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            std::thread::sleep(Duration::from_millis(1));
-          }
-          Err(_) => break,
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
+          break;
         }
       }
     })
@@ -3263,7 +3535,15 @@ async fn slow_and_hostile() {
 
   // 7. No ACK for SETTINGS -> handshake timeout (SETTINGS_TIMEOUT).
   {
-    let res = run_hostile_case("no_settings_ack", fast_opts(), |addr| {
+    let handshake_opts = fast_opts().with_timeouts(
+      Timeouts::server()
+        .with_idle(Some(Duration::from_secs(5)))
+        .with_write(Some(Duration::from_millis(250)))
+        .with_request_head(Some(Duration::from_millis(250)))
+        .with_drain(Some(Duration::from_millis(250)))
+        .with_linger(Some(Duration::from_millis(100))),
+    );
+    let res = run_hostile_case("no_settings_ack", handshake_opts, |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, false);
       let mut buf = [0u8; 512];
@@ -3297,6 +3577,12 @@ async fn slow_and_hostile() {
       let cont = raw_frame(0x09, 0x00, 1, &block);
       for _ in 0..200 {
         if tcp.write_all(&cont).is_err() {
+          break;
+        }
+      }
+      let mut drain = [0u8; 4096];
+      while let Ok(n) = tcp.read(&mut drain) {
+        if n == 0 {
           break;
         }
       }

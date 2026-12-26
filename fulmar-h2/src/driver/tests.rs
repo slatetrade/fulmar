@@ -2475,7 +2475,9 @@ mod tokio_unit {
       let mut srv = ServerConnection::<TokioNet>::new(stream, &make_opts()).unwrap();
       let mut client = H2Client::with_limits(
         c_end,
-        CoreLimits::for_client().with_max_concurrent_streams(2048),
+        CoreLimits::for_client()
+          .with_max_concurrent_streams(2048)
+          .with_max_local_streams(2048),
       );
       let mut sleepers = open_server_sleepers(&mut srv, &mut client, 100, &mut cx);
       drop(srv);
