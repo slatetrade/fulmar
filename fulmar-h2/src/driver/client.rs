@@ -570,7 +570,7 @@ impl<S: Sharing> DriverRole<S> for Client {
         Command::Open(open) => {
           let reply = open.reply.clone();
           let returned = open.into_request().map(Box::new);
-          let err = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+          let err = closed_error(hub);
           if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
             wake.push(waker);
           }
@@ -588,6 +588,15 @@ impl<S: Sharing> DriverRole<S> for Client {
       }
     }
     ports.finish_all(hub, conn_error, panicking, wake);
+  }
+}
+
+/// Builds the error for a request refused after the client inbox has closed, preserving any
+/// refusal reason recorded by the engine (such as a peer `GOAWAY` error code).
+fn closed_error<S: Sharing>(hub: &Hub<Client, S>) -> Error {
+  match hub.change.with(|told| told.refuse) {
+    Some(fault) => Error::from(fault),
+    None => Error::new(ErrorKind::Closed, RetryClass::Unprocessed),
   }
 }
 
@@ -841,9 +850,12 @@ where
           return Poll::Pending;
         }
         Err(err) => {
-          let (kind, cmd) = match err {
-            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
-            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          let (err, cmd) = match err {
+            PushError::Full(cmd) => (
+              Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed),
+              cmd,
+            ),
+            PushError::Closed(cmd) => (closed_error(&self.hub), cmd),
           };
           let returned = match (cmd, pending_source) {
             (Command::Open(open), Some((_sender, source))) => {
@@ -858,7 +870,6 @@ where
             (Command::Open(open), None) => open.into_request().map(Box::new),
             _ => None,
           };
-          let err = Error::new(kind, RetryClass::Unprocessed);
           return Poll::Ready(Err(SendError::new(err, returned)));
         }
       }
