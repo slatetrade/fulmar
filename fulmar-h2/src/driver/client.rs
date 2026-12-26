@@ -626,7 +626,7 @@ impl<S: Sharing> Clone for Handle<S> {
 
 impl<S: Sharing> Handle<S> {
   /// Constructs a handle and matching owner over `stream` using `options`.
-  #[cfg(all(test, not(fulmar_loom)))]
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn new<N: Net>(
     stream: NetStream<N::TcpStream>,
     options: &Options,
