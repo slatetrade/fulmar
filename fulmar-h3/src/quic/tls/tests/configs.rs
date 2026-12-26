@@ -9,8 +9,13 @@ use fulmar_tls::rustls::{
   server::WebPkiClientVerifier,
 };
 use quinn_proto::{Side, transport_parameters::TransportParameters};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-use std::sync::Arc;
+use rcgen::{
+  BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+};
+use std::sync::{
+  Arc,
+  atomic::{AtomicUsize, Ordering},
+};
 
 /// The name in the server's certificate.
 pub(super) const NAME: &str = "localhost";
@@ -21,8 +26,16 @@ pub(super) type Certified = (Arc<Identity<'static>>, PrivateKeyDer<'static>);
 pub(super) struct Authority(CertifiedIssuer<'static, KeyPair>);
 
 impl Authority {
+  /// Each one has another name. With the same name the issuer of a certificate would be
+  /// known to whoever trusts another authority, and only its key would be wrong.
   pub(super) fn new() -> Self {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name = DistinguishedName::new();
+    params
+      .distinguished_name
+      .push(DnType::CommonName, format!("authority {number}"));
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
     Self(CertifiedIssuer::self_signed(params, key).unwrap())

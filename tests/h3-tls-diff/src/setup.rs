@@ -4,7 +4,9 @@
 use crate::{Provider, Tls};
 use fulmar_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn_proto::crypto;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{
+  BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+};
 use std::sync::Arc;
 
 /// The name in the server's certificate.
@@ -64,8 +66,11 @@ fn choose<G>(groups: &mut Vec<G>, wanted: &[u16], number: impl Fn(&G) -> u16) {
   groups.sort_by_key(place);
 }
 
-fn authority() -> CertifiedIssuer<'static, KeyPair> {
+/// With another name it is an unknown issuer, and not a known one with a wrong key.
+fn authority(name: &str) -> CertifiedIssuer<'static, KeyPair> {
   let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  params.distinguished_name = DistinguishedName::new();
+  params.distinguished_name.push(DnType::CommonName, name);
   params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
   CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
 }
@@ -84,7 +89,7 @@ fn issue(authority: &CertifiedIssuer<'static, KeyPair>, name: &str, last_year: i
 impl Setup {
   /// A client and a server that understand each other.
   pub fn new(provider: Provider) -> Self {
-    let authority = authority();
+    let authority = authority("known");
     Self {
       provider,
       name: NAME,
@@ -105,7 +110,7 @@ impl Setup {
 
   /// The client trusts somebody else.
   pub fn distrust(&mut self) {
-    self.trusted = authority().der().clone();
+    self.trusted = authority("unknown").der().clone();
   }
 
   /// The server asks for a certificate, and the client has one.
@@ -115,7 +120,7 @@ impl Setup {
 
   /// The same, but the client's is from an authority that the server does not know.
   pub fn ask_unknown_client(&mut self) {
-    self.client = Some(issue(&authority(), "client.example", 4_000));
+    self.client = Some(issue(&authority("unknown"), "client.example", 4_000));
   }
 
   /// For any number of connects. They share their tickets.

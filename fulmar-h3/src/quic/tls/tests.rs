@@ -269,8 +269,8 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
     (client, server, hello, flight)
   };
   // The same, where the client has answered too.
-  let finish = || {
-    let (mut client, server, hello, flight) = begin(&configs);
+  let finish = |configs: &Configs| {
+    let (mut client, server, hello, flight) = begin(configs);
     client.packet(Level::Initial, &[&hello]).unwrap();
     client.packet(Level::Handshake, &[&flight]).unwrap();
     let finished = client.take(Level::Handshake);
@@ -278,6 +278,9 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
   };
   let mut retried = Configs::new(provider);
   retried.client.kx_selector = &NoShare;
+  let mut without_tickets = Configs::new(provider);
+  without_tickets.server.send_tls13_tickets.default = 0;
+  without_tickets.server.send_tls13_tickets.max = 0;
 
   // Each case reaches the end of a level: the side that reads, the level, its last
   // flight there, and what stands behind it.
@@ -304,11 +307,12 @@ fn two_levels_in_one_packet(provider: &CryptoProvider) {
     }),
     // The server's 1-RTT keys have been out for long.
     ("a ticket behind the client's Finished", &|| {
-      let (server, finished) = finish();
+      let (server, finished) = finish(&configs);
       (server, Level::Handshake, finished, ticket.clone())
     }),
+    // And here it has nothing more to say.
     ("one octet behind the client's Finished", &|| {
-      let (server, finished) = finish();
+      let (server, finished) = finish(&without_tickets);
       (server, Level::Handshake, finished, vec![4])
     }),
     ("a ClientHello behind a ClientHello", &|| {
