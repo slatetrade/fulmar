@@ -1,4 +1,4 @@
-//! Encoding, four octets at a time.
+//! Encoding, eight octets at a time.
 
 use super::{HuffmanError, codes::CODES, put};
 
@@ -61,18 +61,26 @@ fn run(input: &[u8], out: &mut [u8]) -> Option<usize> {
     pending: 0,
     written: 0,
   };
-  let (groups, rest) = input.as_chunks::<4>();
-  for group in groups {
-    if !writer.group(*group, out) {
-      for &octet in group {
-        writer.one(octet, out)?;
-      }
+  let (eights, rest) = input.as_chunks::<8>();
+  for eight in eights {
+    if !writer.eight(eight, out) {
+      writer.fours(eight, out)?;
     }
   }
-  for &octet in rest {
-    writer.one(octet, out)?;
-  }
+  writer.fours(rest, out)?;
   writer.end(out)
+}
+
+/// The codes of four entries one behind the other, and how many bits they have. They are
+/// right up to 56 bits, but for the lowest eight, where the lengths are.
+#[inline(always)]
+fn join([a, b, c, d]: [u64; 4]) -> (u64, u32) {
+  // Two pairs, and the second behind the first. A length moves down only.
+  let ab = a.wrapping_add(b);
+  let front = a | b.wrapping_shr(a as u32);
+  let back = c | d.wrapping_shr(c as u32);
+  let len = (ab.wrapping_add(c).wrapping_add(d) & !CODE) as u32;
+  (front | back.wrapping_shr(ab as u32), len)
 }
 
 struct Writer {
@@ -84,13 +92,39 @@ struct Writer {
 }
 
 impl Writer {
-  /// Encodes four octets with one store. `false` means that their codes are too long for
-  /// that or the room is too short, and that nothing has changed.
+  /// Encodes eight octets with one store. `false` means that their codes are too long for
+  /// that or the room is too short, and that nothing has changed. Eight octets of a head
+  /// have about 50 bits.
   #[inline(always)]
-  fn group(&mut self, octets: [u8; 4], out: &mut [u8]) -> bool {
-    let [a, b, c, d] = octets.map(entry);
-    let ab = a.wrapping_add(b);
-    let len = (ab.wrapping_add(c).wrapping_add(d) & !CODE) as u32;
+  fn eight(&mut self, octets: &[u8; 8], out: &mut [u8]) -> bool {
+    let [a, b, c, d, e, f, g, h] = octets.map(entry);
+    let (front, front_len) = join([a, b, c, d]);
+    let (back, back_len) = join([e, f, g, h]);
+    let codes = front | back.wrapping_shr(front_len);
+    self.codes(codes, front_len.wrapping_add(back_len), out)
+  }
+
+  /// Encodes octets by fours, as [`eight`](Self::eight) does, and what is left or has
+  /// long codes one by one. `None` means that there is no room.
+  fn fours(&mut self, octets: &[u8], out: &mut [u8]) -> Option<()> {
+    let (fours, rest) = octets.as_chunks::<4>();
+    for four in fours {
+      let (codes, len) = join(four.map(entry));
+      if !self.codes(codes, len, out) {
+        for &octet in four {
+          self.one(octet, out)?;
+        }
+      }
+    }
+    for &octet in rest {
+      self.one(octet, out)?;
+    }
+    Some(())
+  }
+
+  /// Takes `len` bits of `codes`, whose lowest eight bits say nothing.
+  #[inline(always)]
+  fn codes(&mut self, codes: u64, len: u32, out: &mut [u8]) -> bool {
     // With seven that wait, 63 bits.
     if len > 56 {
       return false;
@@ -101,12 +135,7 @@ impl Writer {
     let Some(room) = room.first_chunk_mut::<8>() else {
       return false;
     };
-    // Two pairs, and the second behind the first. The lengths move down only, so they
-    // stay in the lowest eight bits.
-    let front = a | b.wrapping_shr(a as u32);
-    let back = c | d.wrapping_shr(c as u32);
-    let codes = (front | back.wrapping_shr(ab as u32)) & CODE;
-    self.bits |= codes.wrapping_shr(self.pending);
+    self.bits |= (codes & CODE).wrapping_shr(self.pending);
     *room = self.bits.to_be_bytes();
     self.take(len);
     true
