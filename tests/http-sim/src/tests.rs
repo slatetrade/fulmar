@@ -324,12 +324,14 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
 
 #[tokio::test(start_paused = true)]
 async fn caller_decodes_counted_chunked_trailers_head_and_endings() {
+  const REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
   let (client, mut server) = link(23, Plan::new().with_cuts());
   let mut caller = Caller::new(client);
 
   let server_task = tokio::spawn(async move {
-    let mut buf = [0u8; 256];
-    let _ = server.read(&mut buf).await.unwrap();
+    let mut buf = [0u8; REQ.len()];
+    server.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, REQ);
     server
       .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
       .await
@@ -351,10 +353,7 @@ async fn caller_decodes_counted_chunked_trailers_head_and_endings() {
     server.close().await.unwrap();
   });
 
-  caller
-    .send(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
-    .await
-    .unwrap();
+  caller.send(REQ).await.unwrap();
   let a100 = caller.answer(false).await.unwrap();
   assert_eq!(a100.status(), 100);
   assert!(a100.body().is_empty());
