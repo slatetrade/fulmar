@@ -41,6 +41,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     // `settle` queues fresh bytes.
     self.update_conn_write_on_written(now);
     self.settle(Some(now));
+    if self.streams.is_empty() && self.out.is_empty() {
+      self.out.shrink();
+    }
     self.update_conn_write_clock(now);
 
     if self.stage == Stage::Closing

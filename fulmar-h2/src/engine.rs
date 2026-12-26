@@ -170,7 +170,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// Reports that the transport took `octets` from the front of [`outbound`](Self::outbound).
   ///
-  /// Those octets are forgotten from the batch. Always call [`written`](Self::written) behind it.
+  /// Those octets are forgotten from the batch without running `settle`. Always call
+  /// [`written`](Self::written) right behind it, also after `taken(0)`, so exposure is updated
+  /// before any queued work settles.
   pub fn taken(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.taken_impl(octets)
   }
@@ -179,8 +181,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   ///
   /// `exposed`: the peer may have read at most this many octets. `wire`: any monotonic count that
   /// grows whenever the socket accepts octets. Without TLS both equal the number of octets taken.
-  /// Call this after every write and flush, **including after one that failed**: failure retry
-  /// classification rests on it.
+  /// Always call this right behind [`taken`](Self::taken) (also after `taken(0)` and after any
+  /// failed write or flush): exposure is raised before settling so failure retry classification
+  /// sees the new count.
   pub fn written(&mut self, now: Instant, exposed: u64, wire: u64) {
     self.written_impl(now, exposed, wire);
   }

@@ -736,10 +736,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   pub(crate) fn taken_impl(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.out.advance(octets)?;
-    self.settle(None);
-    if self.streams.is_empty() && self.out.is_empty() {
-      self.out.shrink();
-    }
     Ok(())
   }
 

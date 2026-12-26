@@ -299,6 +299,7 @@ impl<S: Sharing> Handle<S> {
       engine,
       stream,
       now,
+      options.timeouts().linger(),
       hub,
       Ports::new(),
       Published { open, free, queued },
@@ -557,6 +558,9 @@ impl SharedConnection for ClientConnection {
 /// connection ended by [`ClientConnection::shutdown`], `idle` timeout, dropping the last
 /// handle, or the transport ending while no request was open. Otherwise resolves to the
 /// [`Error`] that ended the connection.
+///
+/// On an orderly close, the last octets sent by the client are guaranteed to be flushed and
+/// closed cleanly with the peer only once this future has resolved.
 #[must_use = "a ClientDriver does nothing unless polled or spawned"]
 pub struct ClientDriver<N: Net> {
   owner: Owner<Client, N, Threads>,

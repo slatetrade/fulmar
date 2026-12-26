@@ -965,6 +965,67 @@ fn a_core_without_memory() {
     assert_silent_oom(&mut engine, None);
   }
 
+  // 3f. Memory failure during settle after `taken` must see the new `exposed` from `written`
+  //     and classify an already-taken request as `Unknown` (never `Unprocessed`).
+  {
+    let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+    let mut peer = Peer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+    let r1 = engine
+      .request(
+        t0,
+        get_head("https://a.example/r1"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("r1");
+    let r2 = engine
+      .request(
+        t0,
+        post_head("https://a.example/r2"),
+        BodyLength::Exact(4),
+        false,
+        RequestSettings::default(),
+      )
+      .expect("r2");
+    engine
+      .send(t0, r2, Bytes::from(b"body".to_vec()))
+      .expect("send r2");
+    engine.finish(t0, r2, None).expect("finish r2");
+    engine.fill(t0);
+
+    // Block `reset_stream` so R2's reset remains queued in `owing`.
+    engine.busy = Some((1, h2_proto::Error::WouldBlock));
+    engine.reset(t0, r2, Reason::Cancel);
+
+    // Next core call fails with `NoMemory`. `taken` must not settle before `written` raises
+    // `exposed`, so R1 (whose header block was just taken) must be classified `Unknown`.
+    let batch_len = engine.outbound().len();
+    assert!(batch_len > 0);
+    let all = exposed.saturating_add(batch_len as u64);
+    engine.busy = Some((1, h2_proto::Error::NoMemory));
+    engine.taken(batch_len).expect("taken");
+    engine.written(t0, all, all);
+
+    let mut r1_fault = None;
+    let err = engine
+      .handle_deadline(t0, |item| {
+        if let Inbound::Failed(f) = item
+          && f.key() == r1
+        {
+          r1_fault = Some(f.fault());
+        }
+      })
+      .expect_err("fatal Internal");
+    assert_eq!(err.kind(), ErrorKind::Internal);
+    let fault = r1_fault.expect("r1 failed");
+    assert_eq!(fault.kind(), ErrorKind::Internal);
+    assert_eq!(fault.retry_class(), RetryClass::Unknown);
+  }
+
   // 3b. send_priority_update.
   {
     let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
