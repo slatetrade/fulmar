@@ -6,11 +6,15 @@
 
 mod client;
 pub(crate) mod clock;
+mod server;
 mod shared;
 
 pub use client::{ClientConnection, ClientEvent, RequestStart, ResponseView};
-pub use h1_proto::{HeadView, PayloadFraming, Target};
+pub use h1_proto::{HeadView, PayloadFraming, Target, TunnelWithRefused as UpgradeRefused};
+pub use server::{Close, InputFor, RequestView, ResponseStart, ServerConnection, ServerEvent};
 pub use shared::{Fault, FieldList, OutError, Step, TrailerLine};
 
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;

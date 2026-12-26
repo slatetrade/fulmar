@@ -1,0 +1,155 @@
+//! Unit tests for the HTTP/1.1 server driver, including `idle_is_small` and
+//! `cfg(fulmar_loom)` exhaustive interleaving tests.
+
+#[cfg(all(feature = "tokio", fulmar_loom))]
+mod loom;
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+mod idle {
+  use super::super::{
+    BodyWriter, Exchange, Responder, ServerConnection, ServerOptions, UpgradeError,
+    core::{Link, NetClock},
+  };
+  use crate::driver::sync;
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, Response, StatusCode};
+  use http_sim::{Caller, Plan, link};
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  fn assert_send<T: Send>() {}
+  fn assert_send_static<T: Send + 'static>() {}
+
+  #[tokio::test(start_paused = true)]
+  async fn idle_is_small() {
+    assert_send::<ServerConnection<TokioNet>>();
+    assert_send_static::<Exchange<TokioNet>>();
+    assert_send_static::<Responder<TokioNet>>();
+    assert_send_static::<BodyWriter<TokioNet>>();
+    assert_send_static::<UpgradeError<TokioNet>>();
+
+    let link_size = std::mem::size_of::<Link<agnostic_net::tokio::TcpStream, NetClock<TokioNet>>>();
+    assert!(
+      link_size <= 1024,
+      "idle Arc<Link> inner size must be at most 1024 bytes, got {link_size}"
+    );
+
+    let (client, server) = link(1, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(server, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+
+    // Check freshly constructed idle connection holds no window memory.
+    {
+      let core = sync::lock(&conn.inner.link.core);
+      assert_eq!(core.output.staged_capacity(), 0);
+      let io_dbg = format!("{:?}", core.io);
+      assert!(
+        io_dbg.contains("window_capacity: 0"),
+        "expected empty receive window on fresh idle connection, got {io_dbg}"
+      );
+    }
+
+    // Complete one keep-alive exchange and verify both windows return to 0 capacity.
+    caller
+      .send(b"GET /idle HTTP/1.1\r\nHost: example.com\r\n\r\n")
+      .await
+      .unwrap();
+    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    let ans = caller.answer(false).await.expect("answer");
+    assert_eq!(ans.status(), 200);
+    assert_eq!(ans.body(), b"ok");
+
+    {
+      let core = sync::lock(&conn.inner.link.core);
+      assert_eq!(
+        core.output.staged_capacity(),
+        0,
+        "staging window must have no allocated memory when idle"
+      );
+      let io_dbg = format!("{:?}", core.io);
+      assert!(
+        io_dbg.contains("window_capacity: 0"),
+        "receive window must have no allocated memory when idle, got {io_dbg}"
+      );
+    }
+  }
+
+  /// Verifies that `output_empty()` treats `io_failed == true` as having no
+  /// remaining writable output, even when `output` is empty and `io` would
+  /// otherwise still report pending sealed bytes, and that `BodyState::None`
+  /// with a matching exchange number fails immediately instead of hanging.
+  #[tokio::test(start_paused = true)]
+  async fn failed_write_and_none_body_state_do_not_hang() {
+    use super::super::core::BodyState;
+    use fulmar_proto::{Error, ErrorKind, RetryClass};
+
+    // 1. `output_empty()` returns true once `io_failed` is set, and `Core::settle_turn`
+    //    / `Close::Now` can finish closing instead of waiting forever.
+    {
+      let (client, server) = link(2, Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(server, ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      caller
+        .send(b"GET /fail HTTP/1.1\r\nHost: h\r\n\r\n")
+        .await
+        .unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      {
+        let mut core = sync::lock(&conn.inner.link.core);
+        core.unflushed = true;
+        assert!(!core.output_empty());
+        core.io_failed = true;
+        assert!(core.output_empty());
+        core.unflushed = false;
+        let now = core.now_monotonic();
+        core.engine.handle_failed(now);
+        core.record_conn_error(Error::new(ErrorKind::Io, RetryClass::Unknown));
+        core.write_error = Some(Error::new(ErrorKind::Io, RetryClass::Unknown));
+      }
+      let werr = resp
+        .respond(Response::new(StatusCode::OK).with_body("x"))
+        .await
+        .unwrap_err();
+      assert_eq!(werr.kind(), ErrorKind::Io);
+      let lerr = conn.next_request().await.unwrap_err();
+      assert_eq!(lerr.kind(), ErrorKind::Io);
+      assert!(conn.next_request().await.unwrap().is_none());
+    }
+
+    // 2. Late first read of an unread body after `body_state` became `None`
+    //    (e.g. refused next request head) returns `Err(Closed)` immediately.
+    {
+      let (client, server) = link(3, Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(server, ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      caller
+        .send(b"POST /unread HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n")
+        .await
+        .unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (req, resp) = ex.into_parts();
+      {
+        let mut core = sync::lock(&conn.inner.link.core);
+        core.body_state = BodyState::None;
+      }
+      let err = req.into_body().collect(64).await.unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Closed);
+      drop(resp);
+    }
+  }
+}
