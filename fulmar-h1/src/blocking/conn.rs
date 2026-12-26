@@ -356,10 +356,11 @@ impl<H> Conn<H> {
       engine.want_body(now);
     }
 
-    // When the previous write took nothing during a duplex transfer, inspect inbound data first
-    // before waiting another write slice so buffered responses drain at full speed.
-    let mut just_read = *write_stalled;
-    *write_stalled = false;
+    // When the previous write took nothing during a duplex transfer, probe the first write round
+    // with `now` (no wait) instead of 50 ms so buffered response reads drain without pausing while
+    // still advancing the upload as soon as socket room appears.
+    let mut instant_write = *write_stalled;
+    let mut just_read = false;
 
     let exit = loop {
       let now = Instant::now();
@@ -496,11 +497,15 @@ impl<H> Conn<H> {
           let deadline = earlier_instant(engine.deadline(), *total);
           // While a request body is on its way, cap each write wait to 50 ms so an early answer or
           // duplex response is heard promptly instead of blocking for the whole write timeout.
-          let write_until = if *has_request_body {
+          // After a stalled write, give the first round of the next pump call no wait time.
+          let write_until = if instant_write {
+            earlier_instant(Some(now), deadline)
+          } else if *has_request_body {
             earlier_instant(Instant::now().checked_add(BODY_WRITE_SLICE), deadline)
           } else {
             deadline
           };
+          instant_write = false;
 
           let mut took_nothing = false;
           if !output.is_empty() {
@@ -559,6 +564,9 @@ impl<H> Conn<H> {
               *sending = None;
             }
           }
+        } else {
+          *write_stalled = false;
+          instant_write = false;
         }
       }
       just_read = false;
@@ -1383,6 +1391,98 @@ mod tests {
     };
     assert_eq!(err.kind(), ErrorKind::Closed);
     assert_eq!(err.retry_class(), RetryClass::Unknown);
+    srv.join().unwrap();
+  }
+
+  /// After a stalled write during a duplex exchange, every following read probes the socket write
+  /// without waiting 50 ms until a write actually makes progress.
+  #[test]
+  fn stalled_duplex_reads_do_not_wait_every_second_call() {
+    use std::io::Write as _;
+
+    const BODY_LEN: usize = 16 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut head = Vec::new();
+      let mut byte = [0u8; 1];
+      while !head.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).unwrap();
+        assert!(n > 0);
+        head.push(byte[0]);
+      }
+      // Stop reading the request body so the client's send buffer fills up, and send the response.
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\n\r\n");
+      sock.write_all(resp.as_bytes()).unwrap();
+      sock.write_all(&vec![b'r'; BODY_LEN]).unwrap();
+      sock.flush().unwrap();
+      let _ = done_rx.recv();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+
+    // Large upload body so the client fills the loopback send buffer and stalls.
+    let upload = vec![b'u'; 8 * 1024 * 1024];
+    let req = Request::post(&format!("http://{addr}/duplex"))
+      .unwrap()
+      .map_body(|_| SendBody::Known(Body::from(upload)));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("request must stage");
+    };
+
+    let PumpExit::Response(head) = conn.pump(Goal::Head) else {
+      panic!("expected 200 response head");
+    };
+    assert_eq!(head.status(), fulmar_proto::StatusCode::OK);
+
+    // Ensure the first write stall has occurred (at most one 50 ms slice), then read 12 consecutive
+    // 1 KiB chunks. Without instant write probes, every second read would stall for 50 ms (>= 300 ms).
+    let mut chunk = [0u8; 1024];
+    let mut total_read = 0usize;
+    while !conn.write_stalled && total_read < 4096 {
+      match conn.pump(Goal::Direct(&mut chunk)) {
+        PumpExit::Direct(n) if n > 0 => total_read += n,
+        other => panic!(
+          "unexpected pump exit before stall: {}",
+          matches!(other, PumpExit::Err(_))
+        ),
+      }
+    }
+    assert!(
+      conn.write_stalled,
+      "send buffer should stall while server stops reading the upload"
+    );
+
+    let start = Instant::now();
+    for _ in 0..12 {
+      match conn.pump(Goal::Direct(&mut chunk)) {
+        PumpExit::Direct(n) if n > 0 => {
+          total_read += n;
+          assert!(
+            conn.write_stalled,
+            "write_stalled must remain set while socket accepts 0 bytes"
+          );
+        }
+        _ => panic!("expected response chunk during stalled duplex read"),
+      }
+    }
+    let elapsed = start.elapsed();
+    assert!(
+      elapsed < Duration::from_millis(200),
+      "12 reads after a stalled write took {elapsed:?}; every second read must not wait 50 ms"
+    );
+    assert!(total_read >= 12 * 1024);
+
+    let _ = done_tx.send(());
+    drop(conn);
     srv.join().unwrap();
   }
 }
