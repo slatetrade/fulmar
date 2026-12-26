@@ -354,6 +354,26 @@ checkouts.
   outlives its runtime, polling only marked idle or shared connections through their own `Mark`
   waker and enforcing idle and peer-hint deadlines.
 
+## `fulmar-net` — TLS in the stream
+
+An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
+
+### Added
+
+- **`TlsClient` and `TlsServer`,** with the features `tls-aws-lc-rs` (alias `tls`) and `tls-ring`. `TlsClient::default_roots` trusts Mozilla's roots, `TlsClient::platform_roots` (feature `platform-roots`) the system's, and `from_config` takes a configuration of rustls. `connect` and `accept` run a handshake over any stream. `quic_config` is a copy for HTTP/3 with a session store of its own.
+- **`DialOptions::with_tls` and `with_peer_certificates`,** and **`AcceptorOptions::with_tls` and `with_tls_timeout`.** `Dialer::dial` and `Acceptor::accept` limit a handshake to 10 s, `ErrorKind::Timeout(Phase::Tls)`.
+- **Records are opened where they were received,** and up to four full ones go out in one system call. `NetStream::poll_read` over TLS makes one copy, and no block of the heap is needed for traffic.
+- **`Progress::exposed` over TLS** counts a byte when the socket has the last byte of its record. It is never too small.
+- **`ConnectInfo`** of such a stream has the version that ALPN agreed on and a `TlsInfo`.
+- **`fulmar_net::rustls`,** the version that the configurations are made with.
+- The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs`, `tls-ring` and the new `platform-roots` on to `fulmar-net`.
+
+### Changed
+
+- `Dialer::dial` refuses an `https` origin with `ErrorKind::InvalidMessage` only without a provider feature, for a host that no certificate can be for, or for a version of HTTP that does not run over TLS and TCP.
+- `NetStream::poll_discard` before `poll_shutdown` is `ErrorKind::Internal`, on every stream. Over TLS no closure alert could follow it.
+- `AsyncRead` for `NetStream` ends with `UnexpectedEof` when TLS has ended without a closure alert.
+
 ## `fulmar-net` — from an origin to a byte stream
 
 `fulmar-net` now turns an `Origin` into a `NetStream` and wraps an accepted TCP socket into the

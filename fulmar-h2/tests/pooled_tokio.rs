@@ -314,7 +314,9 @@ async fn two_hundred_requests_and_a_hundred_streams() {
         let _ = server.flush().await;
       }
 
-      if eof || (received == 200 && held.is_empty()) {
+      // Stay open until `drop(pool)` closes the client side so `pool.stats().shared()` remains 1
+      // after all 200 requests complete.
+      if eof {
         break;
       }
     }
