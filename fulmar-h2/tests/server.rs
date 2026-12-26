@@ -4724,3 +4724,102 @@ fn second_100_while_pending_returns_not_now_without_overwriting() {
     engine.release(t0, key);
   }
 }
+
+#[test]
+fn shutdown_goaway_is_not_starved_by_full_batch_and_header_only_responses() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+
+  // Test both: (a) batch full with a few frames queued in core, and (b) batch full AND core.tx
+  // full with 128 queued heads so `begin_graceful_shutdown` initially hits `WouldBlock`.
+  for prefill_heads in [4usize, 128usize] {
+    let opts = Options::server()
+      .with_write_burst(burst)
+      .with_max_concurrent_streams(256)
+      .with_timeouts(Timeouts::server().with_drain(None))
+      .with_keep_alive(None);
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+    for i in 0..prefill_heads {
+      let _ = client.send_get(&format!("/pre/{prefill_heads}/{i}"), &[]);
+      let w = client.take_tx();
+      let mut k = None;
+      engine
+        .receive(t0, &w, |item| {
+          if let Inbound::Request(r) = item {
+            k = Some(r.key());
+          }
+        })
+        .expect("recv pre");
+      let k = k.expect("k");
+      let _ = engine
+        .respond(
+          t0,
+          k,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp pre");
+      engine.release(t0, k);
+    }
+
+    // Begin graceful shutdown while `outbound` is at `burst` (and in case b, `core.tx` is full).
+    engine.shutdown(t0);
+    assert_eq!(engine.stage(), Stage::Draining);
+
+    // Repeatedly take small partial writes while opening and answering fresh header-only GETs;
+    // the initial graceful GOAWAY must enter core ahead of the new responses and reach the peer
+    // once the pre-shutdown bytes finish draining.
+    let mut sent_before_goaway = 0usize;
+    let mut step = 0usize;
+    while client.goaways_received.is_empty() && step < 4_000 {
+      step += 1;
+      let out = read_out(&engine);
+      let take = out.len().min(16);
+      assert!(
+        take > 0,
+        "prefill={prefill_heads}: outbound unexpectedly empty before GOAWAY"
+      );
+      engine.taken(take).expect("taken");
+      exposed += take as u64;
+      engine.written(t0, exposed, exposed);
+      client.feed(&out[..take]).expect("client feed");
+      sent_before_goaway += take;
+
+      if client.goaways_received.is_empty() && client.conn.active_local_streams() < 200 {
+        let _ = client.send_get(&format!("/starve/{prefill_heads}/{step}"), &[]);
+        let w = client.take_tx();
+        let mut k = None;
+        engine
+          .receive(t0, &w, |item| {
+            if let Inbound::Request(r) = item {
+              k = Some(r.key());
+            }
+          })
+          .expect("recv starve");
+        if let Some(k) = k {
+          let mut resp = ResponseHead::new(StatusCode::OK);
+          resp
+            .fields_mut()
+            .append("x-pad", b"0123456789abcdef01234567")
+            .expect("x-pad");
+          let _ = engine
+            .respond(t0, k, resp, BodyLength::Exact(0), true)
+            .expect("resp starve");
+          engine.release(t0, k);
+        }
+      }
+    }
+
+    assert!(
+      !client.goaways_received.is_empty(),
+      "prefill={prefill_heads}: graceful GOAWAY was starved after {sent_before_goaway} bytes / {step} steps"
+    );
+  }
+}

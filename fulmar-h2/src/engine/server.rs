@@ -6,6 +6,7 @@ use crate::{
   engine::{
     Engine, HeadStep, KeepAliveState, Server,
     clocks::{Clock, Clocks},
+    flow::GoAwayStep,
     head::{AutoResponseHeaders, Continue100Headers, InterimHeaders, ResponseHeaders},
     key::StreamKey,
     memory::{Belt, NoMemory},
@@ -261,8 +262,14 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     let new_urgency = prio.urgency();
     let new_shares = prio.incremental() || always_shares;
 
-    let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
-    let res = self.ask(|core| core.send_response(id, &adapter, wire_end));
+    let res = if matches!(self.flush_owed_goaway(Some(now)), GoAwayStep::Fatal) {
+      return Err(SendRefused::Gone);
+    } else if self.owes_goaway.is_some() {
+      Err(h2_proto::Error::WouldBlock)
+    } else {
+      let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
+      self.ask(|core| core.send_response(id, &adapter, wire_end))
+    };
 
     match res {
       Ok(()) => {
@@ -379,8 +386,17 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     };
 
     let status = head.status();
-    let adapter = InterimHeaders::new(head);
-    match self.ask(|core| core.send_response(id, &adapter, false)) {
+    let goaway_step = self.flush_owed_goaway(None);
+    let res = if matches!(goaway_step, GoAwayStep::Fatal) {
+      self.note_pending_write_clock();
+      return Err(SendRefused::Gone);
+    } else if self.owes_goaway.is_some() {
+      Err(h2_proto::Error::WouldBlock)
+    } else {
+      let adapter = InterimHeaders::new(head);
+      self.ask(|core| core.send_response(id, &adapter, false))
+    };
+    match res {
       Ok(()) => {
         if let Some(slot) = self.streams.get_mut(stream) {
           slot.interim_count = slot.interim_count.saturating_add(1);
@@ -426,6 +442,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
             slot.interim_count = slot.interim_count.saturating_add(1);
           }
           self.stats.interim_dropped = self.stats.interim_dropped.saturating_add(1);
+        }
+        if matches!(goaway_step, GoAwayStep::Done) {
+          self.settle(None);
+          self.note_pending_write_clock();
         }
         Ok(())
       }

@@ -117,6 +117,38 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
   }
 
+  /// Attempts to hand any owed `GOAWAY` (or server graceful-shutdown step) to the protocol core,
+  /// independent of whether the outbound batch is currently at `write_burst`.
+  pub(crate) fn flush_owed_goaway(&mut self, now: Option<Instant>) -> GoAwayStep {
+    let Some(goaway) = self.owes_goaway else {
+      return GoAwayStep::None;
+    };
+    let res = match goaway {
+      OwedGoAway::Immediate(code) => self.ask(|core| core.go_away(code, &[])),
+      OwedGoAway::BeginGraceful(opaque) => self.ask(|core| core.begin_graceful_shutdown(opaque)),
+      OwedGoAway::FinishGraceful => self.ask(|core| core.finish_graceful_shutdown()),
+    };
+    match res {
+      Ok(()) => {
+        self.owes_goaway = None;
+        GoAwayStep::Done
+      }
+      Err(h2_proto::Error::WouldBlock) => GoAwayStep::Blocked,
+      Err(h2_proto::Error::NoMemory) => {
+        self.fail_no_memory();
+        GoAwayStep::Fatal
+      }
+      Err(h2_proto::Error::Protocol(err_code)) => {
+        self.fail_protocol_no_on(now, err_code);
+        GoAwayStep::Fatal
+      }
+      Err(_) => {
+        self.owes_goaway = None;
+        GoAwayStep::Done
+      }
+    }
+  }
+
   /// Moves queued frames from `core` into `out`, flushes connection-level and per-stream owed
   /// control frames, and (when `now` is known) opens eligible queued requests while `out` stays
   /// below `write_burst`.
@@ -124,6 +156,15 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if self.stage == Stage::Closed {
       return;
     }
+
+    // Always attempt an owed GOAWAY into `core` even while `out` is at `write_burst`, so
+    // sustained header-only responses with partial writes cannot starve graceful shutdown.
+    let mut goaway_blocked = match self.flush_owed_goaway(now) {
+      GoAwayStep::None | GoAwayStep::Done => false,
+      GoAwayStep::Blocked => true,
+      GoAwayStep::Fatal => return,
+    };
+
     let burst = self.options.write_burst();
     while self.out.len() < burst {
       if self.stage == Stage::Closed {
@@ -132,38 +173,24 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
       // 1. Drain whatever the core already has queued.
       match self.drain_core_tx() {
-        DrainResult::Drained => continue,
+        DrainResult::Drained => {
+          goaway_blocked = false;
+          continue;
+        }
         DrainResult::NoMemory => return,
         DrainResult::Empty => {}
       }
 
-      // 2. Connection-level owed GOAWAY (or two-step graceful shutdown) or PING.
-      if let Some(goaway) = self.owes_goaway {
-        let res = match goaway {
-          OwedGoAway::Immediate(code) => self.ask(|core| core.go_away(code, &[])),
-          OwedGoAway::BeginGraceful(opaque) => {
-            self.ask(|core| core.begin_graceful_shutdown(opaque))
-          }
-          OwedGoAway::FinishGraceful => self.ask(|core| core.finish_graceful_shutdown()),
-        };
-        match res {
-          Ok(()) => {
-            self.owes_goaway = None;
-            continue;
-          }
-          Err(h2_proto::Error::WouldBlock) => break,
-          Err(h2_proto::Error::NoMemory) => {
-            self.fail_no_memory();
-            return;
-          }
-          Err(h2_proto::Error::Protocol(err_code)) => {
-            self.fail_protocol_no_on(now, err_code);
-            return;
-          }
-          Err(_) => {
-            self.owes_goaway = None;
-            continue;
-          }
+      // 2. Connection-level owed GOAWAY (retry once `drain_core_tx` freed room) or PING.
+      if self.owes_goaway.is_some() {
+        if goaway_blocked {
+          break;
+        }
+        match self.flush_owed_goaway(now) {
+          GoAwayStep::None => {}
+          GoAwayStep::Done => continue,
+          GoAwayStep::Blocked => break,
+          GoAwayStep::Fatal => return,
         }
       }
 
@@ -464,7 +491,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       return;
     }
     let burst = self.options.write_burst();
-    if self.out.len() >= burst || self.core.poll_transmit().is_some() {
+    if self.out.len() >= burst || self.owes_goaway.is_some() || self.core.poll_transmit().is_some()
+    {
       return;
     }
     if self.data_end > self.out.taken() || self.exposed < self.out.taken() {
@@ -1730,6 +1758,13 @@ pub(crate) enum DrainResult {
   Empty,
   Drained,
   NoMemory,
+}
+
+pub(crate) enum GoAwayStep {
+  None,
+  Done,
+  Blocked,
+  Fatal,
 }
 
 enum OwingStep {
