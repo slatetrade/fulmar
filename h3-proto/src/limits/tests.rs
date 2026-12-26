@@ -1,0 +1,50 @@
+use super::*;
+
+#[test]
+fn a_number_that_cannot_be_is_the_nearest_that_can() {
+  let least = Limits::new()
+    .with_max_field_section(0, 0)
+    .with_max_events(0)
+    .with_max_aborts(0);
+  assert_eq!(
+    (
+      least.max_field_section_bytes(),
+      least.max_field_section_lines(),
+      least.max_events(),
+      least.max_aborts()
+    ),
+    (1_024, 16, 1, 4)
+  );
+  let most = Limits::new()
+    .with_max_field_section(usize::MAX, usize::MAX)
+    .with_qpack(usize::MAX, u64::MAX, usize::MAX);
+  assert_eq!(
+    (
+      most.max_field_section_bytes(),
+      most.max_field_section_lines(),
+      most.qpack_table(),
+      most.qpack_blocked(),
+      most.qpack_encoder()
+    ),
+    (1_048_576, 4_096, 65_536, 256, 65_536)
+  );
+  let within = Limits::new()
+    .with_max_field_section(16_384, 100)
+    .with_qpack(4_096, 16, 0)
+    .with_max_events(1_000)
+    .with_max_aborts(64);
+  assert_eq!(
+    (
+      within.max_field_section_bytes(),
+      within.max_field_section_lines(),
+      within.qpack_table(),
+      within.qpack_blocked(),
+      within.qpack_encoder(),
+      within.max_events(),
+      within.max_aborts()
+    ),
+    (16_384, 100, 4_096, 16, 0, 1_000, 64)
+  );
+  assert_ne!(within, Limits::new());
+  assert_eq!(Limits::default(), Limits::new());
+}

@@ -9,6 +9,115 @@ What HTTP/3 needs of cryptography: the `crypto` traits of quinn-proto over rustl
 - **The features `tls-aws-lc-rs` (alias `tls`, and the default) and `tls-ring`** choose who does the cryptography. With both, aws-lc-rs does, but for the tokens that prove a client's address: quinn-proto seals these itself, with ring. Without either, the crate is `proto` and `VERSION`, as before.
 - The `fulmar` umbrella hands `tls`, `tls-aws-lc-rs` and `tls-ring` on to `fulmar-h3`.
 
+## `h3-proto` — a shutdown in two steps, priorities that come early, and the header of a datagram
+
+### Added
+
+- **`Connection::announce_goaway`:** the first of the two GOAWAYs of RFC 9114 §5.2, with the largest identifier there
+  is. The peer opens nothing new, and what was on its way is still accepted, until `goaway` says where the line is.
+- **`Connection::start_datagram`** checks an HTTP datagram and gives its header (`DatagramStart`), 1 to 8 octets. The
+  driver sends the payload behind it, so a datagram goes out without a copy.
+
+### Changed
+
+- **`Connection::stream_priority` knows a request that is not here yet.** A `General` server keeps the last priority for
+  each of 32 such requests, and the oldest gives up its place. An update that overtook its request was an event alone.
+
+### Removed
+
+- **Breaking: `Connection::encode_datagram`, `send_datagram` and `poll_datagram`, and
+  `connection::MAX_QUEUED_DATAGRAMS`.** `start_datagram` takes their place. The connection has no queue for datagrams
+  any more: the driver and its QUIC stack have one.
+
+## `h3-proto` — a head before the peer's SETTINGS
+
+### Added
+
+- **`Connection::set_extended_connect`:** a server can take the offer of Extended CONNECT out of its SETTINGS. A request
+  with `:protocol` is malformed to it then.
+- **`Settings::with_enable_connect_protocol`.**
+
+### Changed
+
+- **A head does not wait for the peer's SETTINGS.** `open_request`, `send_response`, `send_trailers`, their `_into` calls
+  and `accept_with` go with the values that every setting begins with (RFC 9114 §7.2.4.2). They were `WouldBlock`, so a
+  server could not answer a client whose SETTINGS were lost, and a client could send nothing in 0-RTT. Extended CONNECT,
+  promises and datagrams still wait, for the peer has to allow them.
+
+## `h3-proto` — heads of any size, and the octets with the driver
+
+### Added
+
+- **`Limits`,** the bounds of a connection: the largest field section that is taken (`with_max_field_section`), the
+  dynamic QPACK table (`with_qpack`), and the places for events and for aborts that wait (`with_max_events`,
+  `with_max_aborts`).
+- **`Connection::open_request_into`, `send_response_into` and `send_trailers_into`** put a HEADERS frame behind what a
+  `Vec<u8>` of the driver holds. A head may take as much as the peer allows, up to 1 MiB; through `poll_transmit` it is
+  still 2,048 octets.
+- **`Connection::start_data`** counts a piece of a body as sent and gives its frame header (`DataStart`). The driver
+  sends the payload itself, so a body goes out without a copy and without `bytes`.
+- **`Frames::taken`** says how many octets of the input were used up.
+- **`Frame::HeadersTooLarge`:** a request or a response is larger than the limits allow. The connection goes on, and a
+  server can still answer.
+
+### Changed
+
+- **Breaking: `Connection::new` takes `Limits`.** `Limits::new()` has the numbers that a connection had.
+- **Breaking: `Frame::Data` has a `DataItem`:** `payload()`, and `place()`, which says where the octets lie in the input.
+- **Breaking: nothing behind a field section that waits is taken.** The connection kept the rest of the input when a
+  section had to wait for the peer's QPACK encoder stream. Now `Frames::taken` ends with that section, and the driver
+  gives the rest again after `Event::StreamUnblocked`.
+- **A field section may take 65,536 octets on the wire too,** or what `Limits` say. More than 4,096 encoded octets
+  were refused with `H3_EXCESSIVE_LOAD`.
+- **No event is dropped.** The connection stops in front of a `PRIORITY_UPDATE` whose event finds no place, where the
+  oldest one was pushed out.
+- **A head that arrives whole is read where it lies.** It was copied first.
+- **An idle connection holds 712 octets of heap** beside its value of 1,304, on a 64-bit target. It was 22 KiB, and 4 KiB
+  more for each request at the same time, which is nothing now until a part of its head has come.
+
+### Removed
+
+- **Breaking: `Connection::configure_qpack`.** `Limits::with_qpack` takes its place, before the connection exists. A
+  number that is too large is taken for the largest one that can be.
+
+## `h3-proto` — signals for a driver
+
+### Added
+
+- **`Connection::handle_stop_sending`**: the peer has asked us to stop sending on a stream. What is queued for it goes,
+  every later send on it is refused, and what the peer sends still arrives. For one of our critical streams the
+  connection fails with `H3_CLOSED_CRITICAL_STREAM`.
+- **`Connection::stop_receiving`**: the driver wants no more of what the peer sends on a request stream. A
+  `STOP_SENDING` is queued, our half goes on, and what still arrives is taken unseen.
+- **`Connection::is_stream_blocked`** says whether `handle_stream` would answer `Error::Blocked` for a stream now.
+- **`H3Error::NoError`, `InternalError`, `ConnectError` and `VersionFallback`,** and **`H3Error::from_code`,** the
+  inverse of `code`.
+
+### Changed
+
+- **Breaking: `Connection::provide_stream` answers a `Provided`:** `Registered`, `Rejected` after our GOAWAY or
+  while the abort of the stream is pending, or `Failed` with the connection.
+
+## `h3-proto` — one storage for a connection
+
+### Removed
+
+- **Breaking: a connection needs a heap,** so one of the features `std`, `alloc` and `no-atomic`. The storage
+  in buffers of the caller is gone: `Connection::with_buffers`, `BorrowedConnection`, `UniSlot`, `StreamSlot`,
+  `StreamEntry`, the `Default*Buf` names, `DefaultStreamStore`, `backend::DataBufMarker`, and the sizes
+  `CTRL_CAP`, `TX_BYTES_CAP`, `EVENT_QUEUE_CAP` and `UNI_TRACKING_CAP`. Without an allocator the crate still
+  has its codecs, over memory of the caller.
+- **Breaking: the modules `stream` and `stream_store` are private,** with `Stream`, `RequestStream`, `Items`,
+  `StreamItem`, `HeadersKind`, `StreamStore`, `ArrayStore`, `ArraySlot` and `SlabStore`. A driver never needed them:
+  `Connection::handle_stream` reads a stream.
+- **Breaking: the feature `slab`,** which only chose a store for those buffers.
+
+### Changed
+
+- **Breaking: `Connection<'a, …, Ro, Mo, …>` is `Connection<Ro, Mo>`,** and `Frames<'a, …>` is `Frames<'a, Ro>`.
+  What a connection does and answers is what it did over the heap. `Connection::new` is also there with
+  `no-atomic`.
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**
