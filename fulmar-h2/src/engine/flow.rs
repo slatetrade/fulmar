@@ -391,6 +391,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let reset = self.streams.get(key).and_then(|s| s.pending_reset);
     if let Some(reason) = reset {
       if self.core.stream(id).is_none() {
+        let mut count_end = false;
         let mut completed_clean = false;
         if let Some(slot) = self.streams.get_mut(key) {
           slot.pending_reset = None;
@@ -402,9 +403,16 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
               completed_clean = true;
             }
           }
+          if Ro::IS_CLIENT && !slot.flag(FLAG_COUNTED_ENDED) {
+            slot.set_flag(FLAG_COUNTED_ENDED, true);
+            count_end = true;
+          }
         }
         if completed_clean {
           self.uncount_server_slot(key);
+        }
+        if count_end {
+          self.on_non_refused_stream_ended();
         }
       } else {
         match self.ask(|core| core.reset_stream(id, reason)) {
@@ -1051,7 +1059,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if !is_encoded {
       self.remove_from_queue(stream);
     } else {
-      self.carried = true;
       let discard_total = unread.saturating_add(pending_credit);
       if discard_total > 0
         && let Some(id) = id
@@ -1181,6 +1188,9 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       if slot.is_dead() || slot.recv_state == RecvState::Discard {
         return;
       }
+      if Ro::IS_CLIENT && slot.recv_state == RecvState::Head {
+        return;
+      }
       let already_ended = slot.recv_state == RecvState::Ended;
       if !already_ended {
         slot.recv_state = RecvState::Discard;
@@ -1308,7 +1318,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             slot.send_state = SendState::Failed;
             slot.recv_state = RecvState::Failed;
             if id.is_some_and(|id| self.core.stream(id).is_some()) {
-              self.carried = true;
               slot.pending_reset = Some(Reason::Cancel);
               need_owing = true;
             }
@@ -1337,7 +1346,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             discard_total = unread.saturating_add(pending_credit);
           }
           if !exchange_over && id.is_some_and(|id| self.core.stream(id).is_some()) {
-            self.carried = true;
             slot.set_flag(FLAG_USER_RESET, true);
             slot.pending_reset = Some(Reason::Cancel);
             slot.send_state = SendState::Failed;
@@ -1384,7 +1392,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
           slot.recv_state = RecvState::Failed;
           close_sched = true;
           if id.is_some_and(|id| self.core.stream(id).is_some()) {
-            self.carried = true;
             slot.pending_reset = Some(Reason::InternalError);
             need_owing = true;
           }
@@ -1731,9 +1738,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
       if !slot.flag(FLAG_INTERNAL_SLOT) {
         self.stats.failed = self.stats.failed.saturating_add(1);
-      }
-      if slot.is_encoded {
-        self.carried = true;
       }
       slot.stop_clocks();
       self.out.clear(&mut slot.queue);

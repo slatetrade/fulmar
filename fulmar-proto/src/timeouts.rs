@@ -73,7 +73,9 @@ impl Timeouts {
     /// From a connection to the end of the TLS handshake, on either side: 10 s.
     tls, with_tls: Option<Duration>;
 
-    /// While a request waits for a connection: 30 s.
+    /// While a request waits for a connection: 30 s. On an HTTP/2 connection whose open streams
+    /// live long (such as tunnels or long-lived streams), a request retrying after a refusal waits
+    /// for an open stream to finish and may reach this limit even while the peer has capacity.
     pool_wait, with_pool_wait: Option<Duration>;
 
     /// From the first byte of a head, or from the beginning of a connection, to the head's end:

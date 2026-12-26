@@ -2172,3 +2172,245 @@ fn tables_up_to_eight_slots_stay_warm_and_larger_tables_shrink() {
     "table larger than 8 slots must release memory when empty"
   );
 }
+
+#[test]
+fn final_head_while_held_for_continue_emits_stopped() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k = engine
+    .request(
+      t0,
+      post_head("https://a.example/upload"),
+      BodyLength::Exact(64 * 1024),
+      false,
+      RequestSettings::default().with_expects_continue(true),
+    )
+    .expect("req");
+  let hungry = engine
+    .send(t0, k, Bytes::from(vec![b'a'; 64 * 1024]))
+    .expect("send held body");
+  assert!(!hungry);
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Server rejects with 413 without ever sending 100 Continue.
+  peer.send_response(StreamId::new(1).expect("s1"), "413", &[], b"", None);
+  let wire = peer.take_tx();
+  let mut got_response = false;
+  let mut got_stopped = false;
+  engine
+    .receive(t0, &wire, |item| match item {
+      Inbound::Response(r) if r.key() == k => got_response = true,
+      Inbound::Stopped(sk) if sk == k => got_stopped = true,
+      _ => {}
+    })
+    .expect("recv 413");
+  assert!(got_response, "413 head must arrive");
+  assert!(
+    got_stopped,
+    "final head while held for 100-continue must emit Inbound::Stopped"
+  );
+  engine.release(t0, k);
+}
+
+#[test]
+fn client_stop_reading_before_final_head_is_noop() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k = engine
+    .request(
+      t0,
+      get_head("https://a.example/head"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("req");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Calling stop_reading before the final head arrives must do nothing on a client.
+  engine.stop_reading(t0, k);
+
+  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"hi", None);
+  let wire = peer.take_tx();
+  let mut got_response = false;
+  engine
+    .receive(t0, &wire, |item| {
+      if let Inbound::Response(r) = item
+        && r.key() == k
+      {
+        got_response = true;
+      }
+    })
+    .expect("recv");
+  assert!(
+    got_response,
+    "client stop_reading in Head state must not swallow the response head"
+  );
+  engine.release(t0, k);
+}
+
+#[test]
+fn carried_is_not_set_after_reset_or_timeout_only() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // First request is cancelled before completing cleanly; connection has not served a request.
+  let k1 = engine
+    .request(
+      t0,
+      get_head("https://a.example/cancelled"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k1");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  engine.reset(t0, k1, Reason::Cancel);
+  engine.release(t0, k1);
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Second request opens on the connection and is exposed, then the transport closes silently.
+  let k2 = engine
+    .request(
+      t0,
+      get_head("https://a.example/second"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k2");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  let mut class = None;
+  engine.receive_end(t0, false, |item| {
+    if let Inbound::Failed(f) = item
+      && f.key() == k2
+    {
+      class = Some(f.fault().retry_class());
+    }
+  });
+  assert_eq!(
+    class,
+    Some(RetryClass::Unknown),
+    "connection that never completed an exchange must not classify a silent close as IdleClosed"
+  );
+  engine.release(t0, k2);
+}
+
+#[test]
+fn dropped_reset_for_closed_core_stream_releases_waiting_refusal() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(2);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(2));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k1 = engine
+    .request(
+      t0,
+      get_head("https://a.example/1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k1");
+  let k2 = engine
+    .request(
+      t0,
+      get_head("https://a.example/2"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k2");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k_ref = engine
+    .request(
+      t0,
+      get_head("https://a.example/ref"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .expect("k_ref");
+  assert_eq!(engine.waiting_refusals, 1);
+
+  // Hold k1's reset in `owing` via WouldBlock, then let the peer end stream 1 first so the core
+  // has already removed stream 1 when `settle` retries the pending reset.
+  engine.busy = Some((1, h2_proto::Error::WouldBlock));
+  engine.reset(t0, k1, Reason::Cancel);
+  engine.busy = None;
+
+  peer.send_response(StreamId::new(1).expect("s1"), "200", &[], b"", None);
+  let wire = peer.take_tx();
+  engine.receive(t0, &wire, |_| {}).expect("recv peer end");
+  assert_eq!(
+    engine.waiting_refusals, 0,
+    "dropping a queued reset for a core-closed stream must count the end and release the refusal retry"
+  );
+  assert_eq!(engine.queued(), 0, "released refusal retry must open");
+
+  engine.release(t0, k1);
+  engine.release(t0, k2);
+  engine.release(t0, k_ref);
+}
+
+#[test]
+fn refusal_gate_lifts_at_zero_open_streams_even_with_ordinary_queued() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_max_concurrent_streams(1);
+  let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+  let mut peer = Peer::with_limits(h2_proto::Limits::for_server().with_max_concurrent_streams(1));
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  // Block opening while queueing both an ordinary request and a refusal retry at 0 open streams.
+  engine.busy = Some((2, h2_proto::Error::WouldBlock));
+  let k_norm = engine
+    .request(
+      t0,
+      get_head("https://a.example/norm"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .expect("k_norm");
+  let k_ref = engine
+    .request(
+      t0,
+      get_head("https://a.example/ref"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .expect("k_ref");
+  engine.busy = None;
+  assert_eq!(engine.queued(), 2);
+  assert_eq!(engine.waiting_refusals, 1);
+
+  // Next settle sees 0 open streams and must lift the refusal gate immediately, opening k_ref
+  // ahead of k_norm rather than opening k_norm and keeping k_ref gated.
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert_eq!(engine.waiting_refusals, 0);
+  assert!(
+    engine.streams.id(k_ref).is_some(),
+    "refusal retry must open at 0 open streams even when an ordinary request is also queued"
+  );
+  assert!(engine.streams.id(k_norm).is_none());
+
+  engine.release(t0, k_ref);
+  engine.release(t0, k_norm);
+}

@@ -847,7 +847,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     on: &mut F,
   ) {
     while let Some(entry) = self.queue_pop_front() {
-      self.fail_stream_with_on(
+      self.fail_stream_with_on_inner(
         entry.key,
         FailSpec {
           kind,
@@ -856,6 +856,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           cause: None,
           send_reset: None,
         },
+        false,
         on,
       );
     }
@@ -866,6 +867,16 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     &mut self,
     key: StreamKey,
     spec: FailSpec,
+    on: &mut F,
+  ) {
+    self.fail_stream_with_on_inner(key, spec, true, on);
+  }
+
+  fn fail_stream_with_on_inner<F: FnMut(Inbound<'_, A>)>(
+    &mut self,
+    key: StreamKey,
+    spec: FailSpec,
+    remove_from_queue: bool,
     on: &mut F,
   ) {
     let FailSpec {
@@ -894,9 +905,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       if !slot.flag(FLAG_INTERNAL_SLOT) {
         self.stats.failed = self.stats.failed.saturating_add(1);
       }
-      if slot.is_encoded {
-        self.carried = true;
-      } else {
+      if !slot.is_encoded {
         was_queued = true;
       }
       slot.stop_clocks();
@@ -933,7 +942,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
     }
 
-    if was_queued {
+    if was_queued && remove_from_queue {
       self.remove_from_queue(key);
     }
     if discard_total > 0
@@ -1199,9 +1208,6 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
       if !slot.flag(FLAG_INTERNAL_SLOT) {
         self.stats.failed = self.stats.failed.saturating_add(1);
-      }
-      if slot.is_encoded {
-        *self.carried = true;
       }
       slot.stop_clocks();
       self.out.clear(&mut slot.queue);
@@ -1652,6 +1658,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         let mut max_body = None;
         let mut start_body_end = None;
         let mut released_hold_for_final = false;
+        let mut slot_released = false;
         let mut tunnel_urgency = None;
         let is_success = hc
           .meta()
@@ -1659,6 +1666,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           .is_some_and(|code| (200..300).contains(&code));
 
         if let Some(slot) = self.streams.get_mut(key) {
+          slot_released = slot.flag(FLAG_RELEASED);
           slot.response_head.stop();
           slot.head.clear();
           req_head_method = slot.flag(FLAG_REQ_METHOD_HEAD);
@@ -1720,6 +1728,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         {
           self.fail_in_recv(key, ErrorKind::Refused(Limit::Body), Reason::Cancel, on);
           return;
+        }
+
+        if released_hold_for_final && !slot_released {
+          on(Inbound::Stopped(key));
         }
 
         if hc.end_stream() {
