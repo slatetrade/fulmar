@@ -25,6 +25,8 @@ mod tests;
 pub use h2_proto::{Client, Role, Server};
 pub use key::StreamKey;
 pub use out::{Outbound, WriteOverrun};
+#[cfg(feature = "net")]
+pub(crate) use time::WIRE_PROGRESS_THRESHOLD;
 pub use types::{
   BodyRule, Fault, Inbound, InboundData, InboundRequest, InboundResponse, InboundTrailers,
   InvalidHead, OpenRefused, RequestSettings, SendRefused, Stage, Stats, StreamFailure,

@@ -539,6 +539,15 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           H2Error::Http11Required => (ErrorKind::OtherVersion, End::Other),
           _ => (ErrorKind::Reset, End::Other),
         };
+        let mut count_end = false;
+        if Ro::IS_CLIENT
+          && !is_refused
+          && let Some(slot) = self.streams.get_mut(key)
+          && !slot.flag(FLAG_COUNTED_ENDED)
+        {
+          slot.set_flag(FLAG_COUNTED_ENDED, true);
+          count_end = true;
+        }
         self.fail_stream_with_on(
           key,
           FailSpec {
@@ -550,17 +559,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           },
           on,
         );
-        if Ro::IS_CLIENT && !is_refused {
-          let mut count_end = false;
-          if let Some(slot) = self.streams.get_mut(key)
-            && !slot.flag(FLAG_COUNTED_ENDED)
-          {
-            slot.set_flag(FLAG_COUNTED_ENDED, true);
-            count_end = true;
-          }
-          if count_end {
-            self.on_non_refused_stream_ended();
-          }
+        if count_end {
+          self.on_non_refused_stream_ended();
         }
         self.try_retire(key);
       }
@@ -642,6 +642,15 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if let Some(slot) = self.streams.get_mut(key) {
           slot.pending_reset = None;
         }
+        let mut count_end = false;
+        if Ro::IS_CLIENT
+          && ev.error_code() != H2Error::RefusedStream
+          && let Some(slot) = self.streams.get_mut(key)
+          && !slot.flag(FLAG_COUNTED_ENDED)
+        {
+          slot.set_flag(FLAG_COUNTED_ENDED, true);
+          count_end = true;
+        }
         self.fail_stream_with_on(
           key,
           FailSpec {
@@ -653,17 +662,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           },
           on,
         );
-        if Ro::IS_CLIENT {
-          let mut count_end = false;
-          if let Some(slot) = self.streams.get_mut(key)
-            && !slot.flag(FLAG_COUNTED_ENDED)
-          {
-            slot.set_flag(FLAG_COUNTED_ENDED, true);
-            count_end = true;
-          }
-          if count_end {
-            self.on_non_refused_stream_ended();
-          }
+        if count_end {
+          self.on_non_refused_stream_ended();
         }
         self.try_retire(key);
       }

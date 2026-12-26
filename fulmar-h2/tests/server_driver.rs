@@ -2925,7 +2925,7 @@ async fn an_answer_behind_a_failed_write() {
         }
       }
       Poll::Ready(Err(err)) => {
-        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(err.kind(), ErrorKind::Closed);
         saw_err = true;
         break;
       }
@@ -4226,4 +4226,286 @@ async fn peer_goaway_unknown_code_then_ping_closes_cleanly_without_rst() {
   }
   drop(cli);
   srv_task.await.expect("server task");
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_flush_failure_on_final_server_response_fails_next_request() {
+  struct BufferedServerFlushEnd {
+    inner: End,
+    pending_out: VecDeque<u8>,
+    hold_flush: Arc<AtomicBool>,
+    fail_flush: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for BufferedServerFlushEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for BufferedServerFlushEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.pending_out.extend(buf.iter().copied());
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.hold_flush.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      if self.fail_flush.load(Ordering::SeqCst) {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      while !self.pending_out.is_empty() {
+        let (front, _) = self.pending_out.as_slices();
+        let copy = front.to_vec();
+        match Pin::new(&mut self.inner).poll_write(cx, &copy) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+          }
+          Poll::Ready(Ok(n)) => {
+            self.pending_out.drain(..n);
+          }
+          Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        }
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  #[derive(Copy, Clone)]
+  enum FlushFailure {
+    ImmediateError,
+    DeferredError,
+    DeferredTimeout,
+  }
+
+  let mut seed = 19_100u64;
+  for with_body in [true, false] {
+    for mode in [
+      FlushFailure::ImmediateError,
+      FlushFailure::DeferredError,
+      FlushFailure::DeferredTimeout,
+    ] {
+      seed += 1;
+      let (c_end, s_end) = link(seed, Plan::new());
+      let hold_flush = Arc::new(AtomicBool::new(false));
+      let fail_flush = Arc::new(AtomicBool::new(false));
+      let end = BufferedServerFlushEnd {
+        inner: s_end,
+        pending_out: VecDeque::new(),
+        hold_flush: Arc::clone(&hold_flush),
+        fail_flush: Arc::clone(&fail_flush),
+      };
+      let opts = Options::server().with_keep_alive(None).with_timeouts(
+        Timeouts::server()
+          .with_write(Some(Duration::from_millis(150)))
+          .with_linger(Some(Duration::from_secs(5)))
+          .with_idle(None)
+          .with_request_head(None)
+          .with_body(None),
+      );
+      let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+      let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+      let mut client = H2Client::new(c_end);
+      let mut cx = Context::from_waker(Waker::noop());
+
+      step_h2_client(&mut client);
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_h2_client(&mut client);
+      assert!(server.poll_next_request(&mut cx).is_pending());
+
+      let _sid = client
+        .send_request("GET", "http", "sim.test", "/final", &[], Vec::new(), None)
+        .unwrap();
+      step_h2_client(&mut client);
+      let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut cx) else {
+        panic!("final request must arrive");
+      };
+      let (_req, responder) = ex.into_parts();
+
+      server.shutdown();
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_h2_client(&mut client);
+
+      let response = if with_body {
+        Response::new(StatusCode::OK).with_body("final-server-body")
+      } else {
+        Response::new(StatusCode::NO_CONTENT)
+      };
+      server.respond(responder, response).unwrap();
+
+      let t0 = TokioInstant::now();
+      match mode {
+        FlushFailure::ImmediateError => {
+          fail_flush.store(true, Ordering::SeqCst);
+          let err = server
+            .next_request()
+            .await
+            .expect_err("immediate final response flush error must surface");
+          assert_eq!(err.kind(), ErrorKind::Closed);
+        }
+        FlushFailure::DeferredError => {
+          hold_flush.store(true, Ordering::SeqCst);
+          assert!(
+            server.poll_next_request(&mut cx).is_pending(),
+            "server must park in ServerEnd::Flush while final response is unflushed"
+          );
+          fail_flush.store(true, Ordering::SeqCst);
+          hold_flush.store(false, Ordering::SeqCst);
+          let err = server
+            .next_request()
+            .await
+            .expect_err("deferred ServerEnd::Flush error must surface");
+          assert_eq!(err.kind(), ErrorKind::Closed);
+        }
+        FlushFailure::DeferredTimeout => {
+          hold_flush.store(true, Ordering::SeqCst);
+          assert!(
+            server.poll_next_request(&mut cx).is_pending(),
+            "server must park in ServerEnd::Flush while final response is unflushed"
+          );
+          let err = server
+            .next_request()
+            .await
+            .expect_err("stalled ServerEnd::Flush must fail with write timeout");
+          assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+          let elapsed = TokioInstant::now().duration_since(t0);
+          assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+            "expected 150ms write timeout (not 5s linger), elapsed = {elapsed:?}"
+          );
+        }
+      }
+      drop(client);
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_buffered_flush_before_closed_times_out_server() {
+  struct BufferedServerHoldEnd {
+    inner: End,
+    pending_out: VecDeque<u8>,
+    hold_flush: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for BufferedServerHoldEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for BufferedServerHoldEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.pending_out.extend(buf.iter().copied());
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.hold_flush.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      while !self.pending_out.is_empty() {
+        let (front, _) = self.pending_out.as_slices();
+        let copy = front.to_vec();
+        match Pin::new(&mut self.inner).poll_write(cx, &copy) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+          }
+          Poll::Ready(Ok(n)) => {
+            self.pending_out.drain(..n);
+          }
+          Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        }
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(19_200, Plan::new());
+  let hold_flush = Arc::new(AtomicBool::new(false));
+  let end = BufferedServerHoldEnd {
+    inner: s_end,
+    pending_out: VecDeque::new(),
+    hold_flush: Arc::clone(&hold_flush),
+  };
+  let opts = Options::server().with_keep_alive(None).with_timeouts(
+    Timeouts::server()
+      .with_write(Some(Duration::from_millis(200)))
+      .with_idle(None)
+      .with_request_head(None)
+      .with_body(None),
+  );
+  let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+  let mut client = H2Client::new(c_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  step_h2_client(&mut client);
+  assert!(server.poll_next_request(&mut cx).is_pending());
+  step_h2_client(&mut client);
+  assert!(server.poll_next_request(&mut cx).is_pending());
+
+  let _sid = client
+    .send_request_head("POST", "http", "sim.test", "/stall-srv", &[], false)
+    .unwrap();
+  step_h2_client(&mut client);
+  let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut cx) else {
+    panic!("request must arrive");
+  };
+  let (_req, responder) = ex.into_parts();
+
+  let (mut tx, body) = Body::channel(64 * 1024);
+  server
+    .respond(responder, Response::new(StatusCode::OK).with_body(body))
+    .unwrap();
+  hold_flush.store(true, Ordering::SeqCst);
+  tx.send(Bytes::from(b"stalled-server-chunk".to_vec()))
+    .await
+    .unwrap();
+  assert!(server.poll_next_request(&mut cx).is_pending());
+
+  let t0 = TokioInstant::now();
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert!(server.poll_next_request(&mut cx).is_pending());
+
+  let err = server
+    .next_request()
+    .await
+    .expect_err("stalled buffered flush before Closed must hit write timeout");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+  let elapsed = TokioInstant::now().duration_since(t0);
+  assert!(
+    elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
+    "expected 200ms write timeout, elapsed = {elapsed:?}"
+  );
+  drop(tx);
+  drop(client);
 }

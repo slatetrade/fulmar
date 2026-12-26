@@ -6237,7 +6237,7 @@ async fn trailer_write_failure_during_shutdown_fails_client_driver() {
     let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
       .await
       .expect_err("losing unexposed trailing HEADERS/CONTINUATION during shutdown must fail");
-    assert_eq!(err.kind(), ErrorKind::Io);
+    assert_eq!(err.kind(), ErrorKind::Closed);
     drop(server);
   }
 }
@@ -6662,7 +6662,206 @@ async fn buffered_flush_failure_on_final_stream_bytes_fails_client_driver() {
     let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
       .await
       .expect_err("losing unflushed final stream bytes during shutdown must fail ClientDriver");
-    assert_eq!(err.kind(), ErrorKind::Io);
+    assert_eq!(err.kind(), ErrorKind::Closed);
+    drop(server);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_buffered_flush_before_closed_times_out_client_driver() {
+  struct BufferedHoldEnd {
+    inner: End,
+    pending_out: VecDeque<u8>,
+    hold_flush: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for BufferedHoldEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for BufferedHoldEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.pending_out.extend(buf.iter().copied());
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.hold_flush.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      while !self.pending_out.is_empty() {
+        let (front, _) = self.pending_out.as_slices();
+        let copy = front.to_vec();
+        match Pin::new(&mut self.inner).poll_write(cx, &copy) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Ok(0)) => {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+          }
+          Poll::Ready(Ok(n)) => {
+            self.pending_out.drain(..n);
+          }
+          Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        }
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let opts = Options::client().with_keep_alive(None).with_timeouts(
+    Timeouts::client()
+      .with_write(Some(Duration::from_secs(2)))
+      .with_response_head(None)
+      .with_body(None)
+      .with_idle(None)
+      .with_linger(Some(Duration::from_secs(10))),
+  );
+
+  // Part A: stalled buffered flush in `Stage::Open` times out at `timeouts().write()`.
+  {
+    let (c_end, s_end) = link(271, Plan::new());
+    let hold_flush = Arc::new(AtomicBool::new(false));
+    let end = BufferedHoldEnd {
+      inner: c_end,
+      pending_out: VecDeque::new(),
+      hold_flush: Arc::clone(&hold_flush),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut driver = std::pin::pin!(driver);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let mut req_fut = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/stall-open")
+          .unwrap()
+          .with_body(body)
+      )
+    );
+    assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+    hold_flush.store(true, Ordering::SeqCst);
+    tx.send(Bytes::from(b"buffered-chunk".to_vec()))
+      .await
+      .unwrap();
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+    let t0 = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+    let err = driver
+      .await
+      .expect_err("stalled buffered flush before Closed must hit write timeout");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    let elapsed = tokio::time::Instant::now().duration_since(t0);
+    assert!(
+      elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(3),
+      "expected 2s write timeout, elapsed = {elapsed:?}"
+    );
+    drop(tx);
+    drop(conn);
+    drop(server);
+  }
+
+  // Part B: remaining write-timeout budget is preserved when entering `ServerEnd::Flush`.
+  {
+    let (c_end, s_end) = link(272, Plan::new());
+    let hold_flush = Arc::new(AtomicBool::new(false));
+    let end = BufferedHoldEnd {
+      inner: c_end,
+      pending_out: VecDeque::new(),
+      hold_flush: Arc::clone(&hold_flush),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut driver = std::pin::pin!(driver);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = driver.as_mut().poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    let (mut tx, body) = Body::channel(64 * 1024);
+    let mut req_fut = std::pin::pin!(
+      conn.send_request(
+        Request::post("http://sim.test/stall-budget")
+          .unwrap()
+          .with_body(body)
+      )
+    );
+    assert!(req_fut.as_mut().poll(&mut cx).is_pending());
+    tx.send(Bytes::from(b"head-part".to_vec())).await.unwrap();
+    let _ = driver.as_mut().poll(&mut cx);
+
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::Headers {
+        stream_id,
+        is_trailers: false,
+        ..
+      } = ev
+      {
+        peer
+          .send_response(stream_id, 200, &[], Vec::new(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    let _ = driver.as_mut().poll(&mut cx);
+
+    let Poll::Ready(Ok(resp)) = req_fut.as_mut().poll(&mut cx) else {
+      panic!("early 200 response must arrive");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let _ = driver.as_mut().poll(&mut cx);
+
+    // Hold flush while final DATA(END_STREAM) is taken into the transport buffer at `t0`.
+    let t0 = tokio::time::Instant::now();
+    hold_flush.store(true, Ordering::SeqCst);
+    tx.send(Bytes::from(b"final-tail".to_vec())).await.unwrap();
+    tx.finish(None);
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+    // After 1.2s, peer sends GOAWAY(NO_ERROR) so the engine transitions to `Closed` and enters
+    // `ServerEnd::Flush` with 800ms remaining on the 2s write deadline (not a fresh 2s or 10s
+    // linger).
+    tokio::time::advance(Duration::from_millis(1_200)).await;
+    server.send_goaway(H2Error::NoError, &[]).unwrap();
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+
+    let err = driver
+      .await
+      .expect_err("ServerEnd::Flush must expire on preserved write-timeout budget");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    let elapsed = tokio::time::Instant::now().duration_since(t0);
+    assert!(
+      elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2_500),
+      "expected preserved 2s write deadline across ServerEnd::Flush, elapsed = {elapsed:?}"
+    );
+    drop(conn);
     drop(server);
   }
 }

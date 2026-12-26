@@ -99,23 +99,22 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         if self.out.copy(piece).is_err() {
           None
         } else {
-          if Ro::IS_CLIENT {
-            let streams = &mut self.streams;
-            let end_headers_end = &mut self.end_headers_end;
-            let pending_end_headers = &mut self.pending_end_headers;
-            self.walk.go(at, piece, |id, end_pos, ends_stream| {
-              if ends_stream {
-                *pending_end_headers = pending_end_headers.saturating_sub(1);
-                *end_headers_end = (*end_headers_end).max(end_pos);
-              }
-              if let Some(key) = streams.find(id)
-                && let Some(slot) = streams.get_mut(key)
-                && slot.head_end.is_none()
-              {
-                slot.head_end = Some(end_pos);
-              }
-            });
-          }
+          let streams = &mut self.streams;
+          let end_headers_end = &mut self.end_headers_end;
+          let pending_end_headers = &mut self.pending_end_headers;
+          self.walk.go(at, piece, |id, end_pos, ends_stream| {
+            if ends_stream {
+              *pending_end_headers = pending_end_headers.saturating_sub(1);
+              *end_headers_end = (*end_headers_end).max(end_pos);
+            }
+            if Ro::IS_CLIENT
+              && let Some(key) = streams.find(id)
+              && let Some(slot) = streams.get_mut(key)
+              && slot.head_end.is_none()
+            {
+              slot.head_end = Some(end_pos);
+            }
+          });
           Some(n)
         }
       };
@@ -523,12 +522,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       return;
     }
 
-    let mut any_data_frame = false;
-
     // 1. Streams whose body has ended and whose queue is empty: trailers or empty END_STREAM DATA.
     while let Some(&key) = self.ended.items().first() {
       if matches!(self.stage, Stage::Closed | Stage::Closing) {
-        return;
+        break;
       }
       if self.out.len() >= burst || self.core.poll_transmit().is_some() {
         break;
@@ -608,7 +605,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             if self.ended.items().first() == Some(&key) {
               self.ended.drop_front(1);
             }
-            any_data_frame = true;
+            self.data_end = self.out.end();
             self.on_send_half_ended(now, key);
           }
           Err(h2_proto::Error::WouldBlock) => break,
@@ -734,7 +731,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
               became_hungry = true;
             }
           }
-          any_data_frame = true;
+          self.data_end = self.out.end();
 
           if became_hungry {
             self.push_hungry(key);
@@ -800,10 +797,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
     }
 
-    if any_data_frame {
-      self.data_end = self.out.end();
-    }
-
     // Flush any resets queued by deferred stream failures discovered in `fill`.
     self.settle(Some(now));
     self.update_conn_write_clock(now);
@@ -820,9 +813,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     let res = self.ask(|core| core.send_trailers(id, &adapter));
     match res {
       Ok(()) => {
-        if Ro::IS_CLIENT {
-          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
-        }
+        self.pending_end_headers = self.pending_end_headers.saturating_add(1);
         self.on_send_half_ended(now, key);
         TrailerOutcome::Sent
       }

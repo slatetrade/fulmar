@@ -2974,6 +2974,7 @@ fn recv_failure_stops_conn_window_clock_before_same_round_continue_sender() {
   assert!(a_failed);
   assert_eq!(engine.streams_with_octets, 1);
   assert!(engine.conn_window_clock.runs());
+  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
 
   // B must receive a fresh 10s deadline from `t1`, not A's expired `t0 + 10s` deadline.
   let mut b_failed_early = false;
@@ -3156,4 +3157,151 @@ fn released_server_stream_batched_end_stream_and_reset_updates_clocks_and_counts
     engine.streams.is_empty(),
     "released slot must retire cleanly"
   );
+}
+
+#[test]
+fn released_tunnel_batched_end_stream_and_reset_or_stream_error_retry_turns() {
+  #[derive(Copy, Clone)]
+  enum TailEvent {
+    Cancel,
+    StreamError,
+    RefusedStream,
+  }
+
+  for tail in [
+    TailEvent::Cancel,
+    TailEvent::StreamError,
+    TailEvent::RefusedStream,
+  ] {
+    let t0 = Instant::now();
+    let opts = Options::client()
+      .with_max_concurrent_streams(2)
+      .with_keep_alive(None)
+      .with_timeouts(
+        Timeouts::client()
+          .with_write(Some(Duration::from_secs(10)))
+          .with_response_head(None)
+          .with_body(None)
+          .with_idle(None),
+      );
+    let mut engine = Engine::<Client, Bytes>::new(&opts, t0).expect("engine");
+    let mut peer = Peer::with_limits(
+      h2_proto::Limits::for_server()
+        .with_max_concurrent_streams(2)
+        .with_connection_window_size(65_535)
+        .expect("conn win"),
+    );
+    peer.auto_release = false;
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+    // Stream A has window-blocked outbound DATA and is released after headers arrive; stream B
+    // stays active so `active_local_streams` never drops to 0.
+    let k_a = engine
+      .request(
+        t0,
+        post_head("https://a.example/a"),
+        BodyLength::Unknown,
+        false,
+        RequestSettings::default(),
+      )
+      .expect("k_a");
+    let k_b = engine
+      .request(
+        t0,
+        get_head("https://a.example/b"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("k_b");
+    let _ = engine
+      .send(t0, k_a, Bytes::from(vec![b'a'; 65_535 + 4_096]))
+      .expect("send a");
+    engine.finish(t0, k_a, None).expect("finish a");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid_a = engine.streams.id(k_a).expect("sid_a");
+    assert_eq!(engine.core.conn_send_window_available(), 0);
+
+    peer.send_response_head(sid_a, "200", &[]);
+    let head_wire = peer.take_tx();
+    engine.receive(t0, &head_wire, |_| {}).expect("recv head");
+    engine.release(t0, k_a);
+
+    // Queue two refusal retries behind the full concurrency limit.
+    let k_r1 = engine
+      .request(
+        t0,
+        get_head("https://a.example/retry-1"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_after_refusal(true),
+      )
+      .expect("k_r1");
+    let k_r2 = engine
+      .request(
+        t0,
+        get_head("https://a.example/retry-2"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_after_refusal(true),
+      )
+      .expect("k_r2");
+    assert_eq!(engine.waiting_refusals, 2);
+    assert!(engine.streams.id(k_r1).is_none());
+
+    // Batch `DATA(END_STREAM)` + terminal event on the released stream A in one wire buffer.
+    let _ = peer.send_data_chunk(sid_a, b"fin", true).expect("data end");
+    let mut batch = match tail {
+      TailEvent::Cancel => {
+        peer.reset(sid_a, H2Error::Cancel);
+        peer.take_tx()
+      }
+      TailEvent::RefusedStream => {
+        peer.reset(sid_a, H2Error::RefusedStream);
+        peer.take_tx()
+      }
+      TailEvent::StreamError => {
+        let mut wire = peer.take_tx();
+        let raw_id = sid_a.get().to_be_bytes();
+        // Zero-length PRIORITY frame triggers `Event::StreamError(FrameSizeError)` on `sid_a`.
+        wire.extend_from_slice(&[0, 0, 0, 0x02, 0, raw_id[0], raw_id[1], raw_id[2], raw_id[3]]);
+        wire
+      }
+    };
+    let t1 = t0 + Duration::from_secs(1);
+    engine.receive(t1, &batch, |_| {}).expect("recv batch");
+    batch.clear();
+    flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+
+    assert!(
+      engine.streams.get(k_a).is_none(),
+      "released stream A must retire"
+    );
+    match tail {
+      TailEvent::Cancel | TailEvent::StreamError => {
+        assert!(
+          engine.streams.id(k_r1).is_some(),
+          "non-refused termination of released stream must release one waiting retry"
+        );
+        assert!(
+          engine.streams.id(k_r2).is_none(),
+          "at most one waiting retry may open per terminated stream"
+        );
+        assert_eq!(engine.waiting_refusals, 1);
+      }
+      TailEvent::RefusedStream => {
+        assert!(
+          engine.streams.id(k_r1).is_none(),
+          "REFUSED_STREAM must not release any waiting retry"
+        );
+        assert!(engine.streams.id(k_r2).is_none());
+        assert_eq!(engine.waiting_refusals, 2);
+      }
+    }
+
+    engine.release(t1, k_b);
+    engine.release(t1, k_r1);
+    engine.release(t1, k_r2);
+  }
 }

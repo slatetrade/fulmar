@@ -2098,12 +2098,14 @@ mod tests {
     let mut stalled_tls = false;
     for _ in 0..4096 {
       let before = conn.output.len();
-      conn
-        .output
-        .frame_and_push(payload.clone(), false, |buf| {
-          conn.engine.frame_data(4096, buf)
-        })
-        .unwrap();
+      assert!(
+        conn
+          .output
+          .frame_and_push(payload.clone(), false, |buf| {
+            conn.engine.frame_data(4096, buf)
+          })
+          .is_ok()
+      );
       staged_body_wire += conn.output.len() - before;
 
       let now = Instant::now();
