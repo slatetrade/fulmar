@@ -11,6 +11,16 @@ name: Check
 # what is red without a turn:
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
+#
+# And with a crate as `tiers` it builds that crate as `--all-features` never does,
+# and runs its tests: without a feature, with `alloc` alone and with `no-atomic` alone.
+#
+#     gh workflow run check.yml -f ref=<branch> -f tiers=h3-proto
+#
+# With a crate as `fuzz` it runs the crate's fuzz targets, two minutes each, or those
+# alone that are named behind the crate.
+#
+#     gh workflow run check.yml -f ref=<branch> -f fuzz='h3-proto connection_handle'
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +30,16 @@ on:
         type: string
       test:
         description: A crate whose tests run in place of the check
+        required: false
+        default: ''
+        type: string
+      tiers:
+        description: A crate that is built and tested without features, with `alloc` and with `no-atomic`, in place of the check
+        required: false
+        default: ''
+        type: string
+      fuzz:
+        description: A crate whose fuzz targets run in place of the check, or the crate and some of its targets
         required: false
         default: ''
         type: string
@@ -33,12 +53,13 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: check ${{ inputs.ref }} ${{ inputs.test }}
+    name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    if: ${{ !inputs.fuzz }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -49,24 +70,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ inputs.tiers && 'thumbv6m-none-eabi' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check${{ inputs.test && '-test' }}
+          shared-key: check${{ inputs.test && '-test' }}${{ inputs.tiers && '-tiers' }}
       # The command of the job `clippy` in ci.yml. `--keep-going` shows the errors of
       # every crate, and not of the first alone.
       - name: The workspace with every feature
-        if: ${{ !inputs.test }}
+        if: ${{ !inputs.test && !inputs.tiers }}
         run: cargo clippy --workspace --all-features --tests --examples --keep-going -- -D warnings
       # The tests under loom stand behind a cfg of their own.
       - name: The tests under loom
-        if: ${{ !cancelled() && !inputs.test }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
         run: cargo check -p fulmar-proto -p fulmar-net --all-features --tests --release --keep-going
       # Each fuzz crate is a workspace of its own, which the first step does not see.
       # `cargo fuzz` sets this cfg, and some targets need what stands behind it.
       - name: The fuzz targets
-        if: ${{ !cancelled() && !inputs.test }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fuzzing
         run: |
@@ -76,6 +98,44 @@ jobs:
             cargo check --manifest-path "$manifest" --keep-going || failed=1
             echo "::endgroup::"
           done
+          exit "$failed"
+      # The bare and the `no-atomic` build are for cores without an atomic
+      # compare-and-swap too, so both are also built for one, the Cortex-M0+. A crate
+      # that does not have one of the two features is not built with it. A warning fails
+      # the build of the library, but must not hide a test.
+      - name: The crate on each tier
+        if: ${{ !cancelled() && inputs.tiers }}
+        env:
+          CRATE: ${{ inputs.tiers }}
+        run: |
+          failed=0
+          build() {
+            echo "::group::cargo check --no-default-features $*"
+            cargo check -p "$CRATE" --lib --no-default-features "$@" || failed=1
+            echo "::endgroup::"
+          }
+          tests() {
+            echo "::group::cargo test --no-default-features $*"
+            RUSTFLAGS='' cargo test -p "$CRATE" --no-default-features "$@" || failed=1
+            echo "::endgroup::"
+          }
+          has() {
+            cargo metadata --no-deps --format-version 1 |
+              jq -e --arg crate "$CRATE" --arg feature "$1" \
+                'any(.packages[]; .name == $crate and (.features | has($feature)))' > /dev/null
+          }
+          build
+          build --target thumbv6m-none-eabi
+          tests
+          if has alloc; then
+            build --features alloc
+            tests --features alloc
+          fi
+          if has no-atomic; then
+            build --features no-atomic
+            build --features no-atomic --target thumbv6m-none-eabi
+            tests --features no-atomic
+          fi
           exit "$failed"
       # No `-Dwarnings` here: a warning must not hide a test.
       - name: The tests of the crate
@@ -95,3 +155,38 @@ jobs:
             fulmar-net) cargo test -p fulmar-net --lib --release loom ;;
             *) echo "$CRATE has no model" ;;
           esac
+
+  fuzz:
+    name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}
+    if: ${{ inputs.fuzz }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # As the job `fuzz-smoke` in ci.yml does it, but by the clock alone. The log carries
+      # the input that broke a target. No `-Dwarnings`: this is another compiler.
+      - name: The fuzz targets of the crate
+        env:
+          FUZZ: ${{ inputs.fuzz }}
+          RUSTFLAGS: ''
+        run: |
+          read -r crate targets <<< "$FUZZ"
+          cd "$crate"
+          failed=0
+          for target in ${targets:-$(cargo fuzz list)}; do
+            echo "::group::$target"
+            inputs=("fuzz/corpus/$target")
+            mkdir -p "${inputs[0]}"
+            if [ -d "fuzz/seeds/$target" ]; then inputs+=("fuzz/seeds/$target"); fi
+            cargo fuzz run "$target" "${inputs[@]}" --target x86_64-unknown-linux-gnu -- -max_total_time=120 ||
+              { echo "::error::$target"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"
