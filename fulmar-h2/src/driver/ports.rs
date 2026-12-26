@@ -283,21 +283,6 @@ impl<S: Sharing> Port<S> {
     self.key
   }
 
-  /// Resolves this port's reply immediately with `err` (consuming the port) and pushes any waker.
-  pub(crate) fn fail_immediately(mut self, err: Error, wake: &mut Vec<Waker>) {
-    if let Some(reply) = self.reply.take() {
-      let answer = Err(
-        self
-          .ready_err
-          .take()
-          .unwrap_or_else(|| SendError::new(err, None)),
-      );
-      if let Some(waker) = reply.put(answer) {
-        wake.push(waker);
-      }
-    }
-  }
-
   /// Active collector capacity, for internal reservation tests.
   #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
   pub(crate) fn collecting_capacity(&self) -> Option<usize> {
@@ -370,6 +355,9 @@ impl<S: Sharing> Port<S> {
     self.reply.is_none() && !self.reads && !self.writes
   }
 }
+
+/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
+const RETAIN_PORTS: usize = 8;
 
 /// Slot-indexed collection of live client ports beside the engine.
 pub(crate) struct Ports<S: Sharing> {
@@ -484,7 +472,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
       port
     } else {
@@ -492,21 +480,10 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  /// Returns the stream key of the live port whose pending head reply matches `reply` by pointer
-  /// identity.
-  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<StreamKey> {
-    let target: *const Reply<Answer<S>, S> = &**reply;
-    self
-      .slots
-      .iter()
-      .flatten()
-      .find(|port| {
-        port
-          .reply
-          .as_ref()
-          .is_some_and(|r| std::ptr::eq(&**r, target))
-      })
-      .map(Port::key)
+  /// Returns `true` when at least one port still awaits a retried hand-over pass.
+  #[inline]
+  pub(crate) fn has_pending_news(&self) -> bool {
+    !self.news_keys.is_empty()
   }
 
   /// Removes and returns the port whose pending head reply matches `reply` by pointer identity.
@@ -530,7 +507,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
     }
     found
@@ -574,9 +551,26 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  fn take_outgoing_trailers_and_drop(&mut self, key: StreamKey) -> Option<Fields> {
+  /// Extracts trailers when an outbound channel ends; if no data chunk was ever taken from a
+  /// [`Body::channel`](fulmar_proto::Body::channel), retains the recoverable empty body and
+  /// trailers as [`Outgoing::Known`] so a later `Unprocessed` failure still returns the request.
+  fn finish_outgoing_on_eof(&mut self, key: StreamKey) -> Option<Fields> {
     let mut outgoing = self.take_port_outgoing(key);
     match &mut outgoing {
+      Outgoing::Channel {
+        receiver,
+        chunk_taken: false,
+        ..
+      } => {
+        let trailers = receiver.trailers();
+        if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+          port.outgoing = Outgoing::Known {
+            data: Bytes::new(),
+            trailers: trailers.clone(),
+          };
+        }
+        trailers
+      }
       Outgoing::Channel { receiver, .. } | Outgoing::Pumped { receiver, .. } => receiver.trailers(),
       Outgoing::None | Outgoing::Known { .. } | Outgoing::Tunnel { .. } => None,
     }
@@ -704,7 +698,7 @@ impl<S: Sharing> Ports<S> {
         }
         Poll::Ready(None) => {
           did_work = true;
-          let trailers = self.take_outgoing_trailers_and_drop(key);
+          let trailers = self.finish_outgoing_on_eof(key);
           let _ = engine.finish(now, key, trailers);
           self.mark_news(key);
           break;
@@ -1727,10 +1721,11 @@ impl<S: Sharing> Ports<S> {
       }
     }
 
-    if self.live > 0 {
-      keys.extend(retry_keys);
-      self.news_keys = keys;
+    keys.extend(retry_keys);
+    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
+      keys.shrink_to_fit();
     }
+    self.news_keys = keys;
 
     if self.retire_flushed(now, engine) {
       did_work = true;
@@ -2043,6 +2038,33 @@ impl<S: Sharing> Ports<S> {
 
   fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S>> {
     Self::slot_mut(&mut self.slots, key)
+  }
+
+  fn maybe_shrink(&mut self) {
+    self.slots.clear();
+    if self.slots.capacity() > RETAIN_PORTS {
+      self.slots.shrink_to_fit();
+    }
+    self.news_keys.clear();
+    if self.news_keys.capacity() > RETAIN_PORTS {
+      self.news_keys.shrink_to_fit();
+    }
+    self.consumed_keys.clear();
+    if self.consumed_keys.capacity() > RETAIN_PORTS {
+      self.consumed_keys.shrink_to_fit();
+    }
+    self.late_keys.clear();
+    if self.late_keys.capacity() > RETAIN_PORTS {
+      self.late_keys.shrink_to_fit();
+    }
+    self.reset_keys.clear();
+    if self.reset_keys.capacity() > RETAIN_PORTS {
+      self.reset_keys.shrink_to_fit();
+    }
+    self.flushing_retires.clear();
+    if self.flushing_retires.capacity() > RETAIN_PORTS {
+      self.flushing_retires.shrink_to_fit();
+    }
   }
 
   fn shrink(&mut self) {

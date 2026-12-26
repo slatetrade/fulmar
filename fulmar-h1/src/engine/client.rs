@@ -605,6 +605,13 @@ impl ClientConnection {
     matches!(self.request_body, RequestBody::Cancelled) || self.spent_after_end
   }
 
+  /// Whether the outbound request body is currently held back waiting for `100 Continue`.
+  #[cfg(feature = "blocking")]
+  #[inline]
+  pub(crate) const fn awaiting_continue(&self) -> bool {
+    matches!(self.request_body, RequestBody::AwaitingContinue)
+  }
+
   /// Writes framing prefix bytes for `len` payload octets into `out` and
   /// returns the [`PayloadFraming`] describing the prefix length and suffix.
   ///

@@ -342,6 +342,9 @@ struct OmitSink {
 }
 
 /// Slot-indexed collection of live server ports beside the engine.
+/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
+const RETAIN_PORTS: usize = 8;
+
 pub(crate) struct ServerPorts<S: Sharing> {
   slots: Vec<Option<ServerPort<S>>>,
   live: usize,
@@ -408,6 +411,11 @@ impl<S: Sharing> ServerPorts<S> {
   }
 
   #[inline]
+  pub(crate) fn has_pending_news(&self) -> bool {
+    !self.news_keys.is_empty()
+  }
+
+  #[inline]
   pub(crate) fn has_open_receivers(&self) -> bool {
     self.open_receivers > 0 || !self.omit_sinks.is_empty()
   }
@@ -453,7 +461,7 @@ impl<S: Sharing> ServerPorts<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.shrink();
+        self.maybe_shrink();
       }
       port
     } else {
@@ -1683,10 +1691,6 @@ impl<S: Sharing> ServerPorts<S> {
     let mut retry_keys = Vec::new();
 
     for key in keys.drain(..) {
-      if engine.stage() == Stage::Closed {
-        break;
-      }
-
       enum StepAction {
         None,
         Retry,
@@ -1858,10 +1862,11 @@ impl<S: Sharing> ServerPorts<S> {
       }
     }
 
-    if self.live > 0 {
-      keys.extend(retry_keys);
-      self.news_keys = keys;
+    keys.extend(retry_keys);
+    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
+      keys.shrink_to_fit();
     }
+    self.news_keys = keys;
 
     if engine.stage() != Stage::Closed {
       let mut sink = EngineCredit { engine, now };
@@ -2081,6 +2086,32 @@ impl<S: Sharing> ServerPorts<S> {
     slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
   }
 
+  fn maybe_shrink(&mut self) {
+    self.slots.clear();
+    if self.slots.capacity() > RETAIN_PORTS {
+      self.slots.shrink_to_fit();
+    }
+    self.news_keys.clear();
+    if self.news_keys.capacity() > RETAIN_PORTS {
+      self.news_keys.shrink_to_fit();
+    }
+    self.consumed_keys.clear();
+    if self.consumed_keys.capacity() > RETAIN_PORTS {
+      self.consumed_keys.shrink_to_fit();
+    }
+    self.late_keys.clear();
+    if self.late_keys.capacity() > RETAIN_PORTS {
+      self.late_keys.shrink_to_fit();
+    }
+    self.stop_reading_keys.clear();
+    if self.stop_reading_keys.capacity() > RETAIN_PORTS {
+      self.stop_reading_keys.shrink_to_fit();
+    }
+    if self.ready.is_empty() && self.ready.capacity() > RETAIN_PORTS {
+      self.ready.shrink_to_fit();
+    }
+  }
+
   fn shrink(&mut self) {
     self.slots.clear();
     self.slots.shrink_to_fit();
@@ -2126,15 +2157,16 @@ impl<S: Sharing> DriverRole<S> for Server {
     ServerCommand::Released(key, kind)
   }
 
-  fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
-    commands.push_back(cmd);
+  fn is_cancel_cmd(_cmd: &Self::Command) -> bool {
+    false
   }
 
-  fn prioritize_commands(
-    _commands: &mut VecDeque<Self::Command>,
-    _engine: &Engine<Self, Bytes>,
-    _ports: &Self::Ports,
-  ) {
+  fn is_shutdown_cmd(_cmd: &Self::Command) -> bool {
+    false
+  }
+
+  fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
+    commands.push_back(cmd);
   }
 
   fn handle_command(
@@ -2353,9 +2385,14 @@ impl<S: Sharing> DriverRole<S> for Server {
     ports.len()
   }
 
+  fn has_pending_news(ports: &Self::Ports) -> bool {
+    ports.has_pending_news()
+  }
+
   fn fail_queued_commands(
     _commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
+    _shutdown: bool,
     _wake: &mut Vec<Waker>,
   ) {
   }
@@ -2365,6 +2402,7 @@ impl<S: Sharing> DriverRole<S> for Server {
     commands: &mut VecDeque<Self::Command>,
     _hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    _shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
@@ -2565,7 +2603,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
     if !std::ptr::eq(&*responder.hub, &**self.owner.hub()) {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
-    if self.ended || self.owner.is_finished() {
+    if self.ended || self.owner.is_finished() || self.owner.in_orderly_end() {
       responder.answered = true;
       if let Some(reply) = responder.watch.take() {
         let _ = reply.give_up();

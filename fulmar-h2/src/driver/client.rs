@@ -187,7 +187,7 @@ impl<S: Sharing> Open<S> {
   pub(crate) fn into_request(self) -> Option<Request> {
     let body = match self.body {
       OpenBody::Known { data, trailers } => known_body(data, trailers),
-      OpenBody::Channel(receiver) => Body::from_source(BodyParts::Channel(receiver).into_source()),
+      OpenBody::Channel(receiver) => Body::from(BodyParts::Channel(receiver)),
       OpenBody::Pumped(_) => return None,
       OpenBody::Tunnel => {
         return match self.mode {
@@ -219,21 +219,6 @@ pub(crate) enum Command<S: Sharing> {
 #[cfg(not(fulmar_loom))]
 const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
 
-/// Returns `true` when `cmd` cancels a request still queued in the engine (not yet encoded).
-fn is_queued_cancel<S: Sharing>(
-  cmd: &Command<S>,
-  engine: &Engine<Client, Bytes>,
-  ports: &Ports<S>,
-) -> bool {
-  let Command::Cancel(reply) = cmd else {
-    return false;
-  };
-  ports
-    .key_by_reply(reply)
-    .and_then(|key| engine.streams.get(key))
-    .is_some_and(|slot| !slot.is_encoded)
-}
-
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
@@ -263,6 +248,14 @@ impl<S: Sharing> DriverRole<S> for Client {
     Command::Released(key, kind)
   }
 
+  fn is_cancel_cmd(cmd: &Self::Command) -> bool {
+    matches!(cmd, Command::Cancel(_))
+  }
+
+  fn is_shutdown_cmd(cmd: &Self::Command) -> bool {
+    matches!(cmd, Command::Shutdown)
+  }
+
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command) {
     if let Command::Cancel(cancel_reply) = cmd {
       let target: *const Reply<Answer<S>, S> = &*cancel_reply;
@@ -277,33 +270,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     } else {
       commands.push_back(cmd);
     }
-  }
-
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  ) {
-    // Run queued-stream cancels before active-stream cancels so releasing an active stream
-    // cannot promote and transmit an already-canceled queued request in the same batch.
-    if commands.len() <= 1
-      || !commands
-        .iter()
-        .any(|cmd| is_queued_cancel(cmd, engine, ports))
-    {
-      return;
-    }
-    let mut queued_cancels = Vec::new();
-    let mut rest = Vec::with_capacity(commands.len());
-    while let Some(cmd) = commands.pop_front() {
-      if is_queued_cancel(&cmd, engine, ports) {
-        queued_cancels.push(cmd);
-      } else {
-        rest.push(cmd);
-      }
-    }
-    commands.extend(queued_cancels);
-    commands.extend(rest);
   }
 
   fn handle_command(
@@ -357,25 +323,10 @@ impl<S: Sharing> DriverRole<S> for Client {
                 );
                 ports.insert(key, port);
                 if !end {
-                  let mut send_err = None;
-                  if !data_for_engine.is_empty()
-                    && let Err(err) = engine.send(now, key, data_for_engine)
-                  {
-                    send_err = Some(err);
-                  }
-                  if send_err.is_none()
-                    && let Err(err) = engine.finish(now, key, trailers_for_engine)
-                  {
-                    send_err = Some(err);
-                  }
-                  if send_err.is_some()
-                    && let Some(port) = ports.remove(key)
-                  {
-                    // A failed send/finish on a newly opened stream resets the stream locally
-                    // without queuing `Inbound::Failed`, so complete the reply and release here.
-                    engine.release(now, key);
-                    port
-                      .fail_immediately(Error::new(ErrorKind::Internal, RetryClass::Unknown), wake);
+                  let ok =
+                    data_for_engine.is_empty() || engine.send(now, key, data_for_engine).is_ok();
+                  if ok {
+                    let _ = engine.finish(now, key, trailers_for_engine);
                   }
                 }
               }
@@ -431,7 +382,7 @@ impl<S: Sharing> DriverRole<S> for Client {
               ))),
               OpenBody::Channel(receiver) => Some(Box::new(Request::from_parts(
                 head,
-                Body::from_source(BodyParts::Channel(receiver).into_source()),
+                Body::from(BodyParts::Channel(receiver)),
                 options,
               ))),
               OpenBody::Pumped(_) => None,
@@ -498,6 +449,8 @@ impl<S: Sharing> DriverRole<S> for Client {
       Command::Shutdown => {
         fulmar_trace::debug!("client requested graceful http2 shutdown");
         engine.shutdown(now);
+        let info = &hub.info;
+        engine.flush_pending_failures(|item| ports.on_item(item, info));
         true
       }
       Command::HandlesGone => {
@@ -505,6 +458,8 @@ impl<S: Sharing> DriverRole<S> for Client {
         if ports.is_empty() && matches!(engine.stage(), Stage::Handshake | Stage::Open) {
           fulmar_trace::debug!("all client handles dropped while idle; shutting down");
           engine.shutdown(now);
+          let info = &hub.info;
+          engine.flush_pending_failures(|item| ports.on_item(item, info));
         }
         true
       }
@@ -615,9 +570,14 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
+  fn has_pending_news(ports: &Self::Ports) -> bool {
+    ports.has_pending_news()
+  }
+
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    shutdown: bool,
     wake: &mut Vec<Waker>,
   ) {
     let mut kept = VecDeque::new();
@@ -626,7 +586,14 @@ impl<S: Sharing> DriverRole<S> for Client {
         Command::Open(open) => {
           let reply = open.reply.clone();
           let returned = open.into_request().map(Box::new);
-          let err = closed_error(hub);
+          let err = if shutdown {
+            match hub.change.with(|told| told.refuse) {
+              Some(fault) => Error::from(fault),
+              None => Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed),
+            }
+          } else {
+            closed_error(hub)
+          };
           if let Some(waker) = reply.put(Err(SendError::new(err, returned))) {
             wake.push(waker);
           }
@@ -649,10 +616,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   ) {
-    Self::fail_queued_commands(commands, hub, wake);
+    Self::fail_queued_commands(commands, hub, shutdown, wake);
     while let Some(cmd) = commands.pop_front() {
       if let Command::Collect(collect) = cmd {
         ports.finish_collect(*collect, conn_error, panicking, wake);
@@ -1249,9 +1217,10 @@ impl ClientConnection {
   /// [`BodySource`](fulmar_proto::BodySource) moves only while this future or the response's
   /// body is polled.
   ///
-  /// Dropping the returned future before completion cancels the request (without transmitting
-  /// anything if it is still queued, or by sending `RST_STREAM(CANCEL)` once opened). A
-  /// request with [`Request::with_upgrade`] is refused with [`ErrorKind::InvalidMessage`].
+  /// Dropping the returned future before completion cancels the request, though a request that
+  /// was already queued may still go out before the driver sees the drop (sending
+  /// `RST_STREAM(CANCEL)` once opened). A request with [`Request::with_upgrade`] is refused with
+  /// [`ErrorKind::InvalidMessage`].
   ///
   /// # Errors
   ///
@@ -1327,10 +1296,11 @@ impl ClientConnection {
     self.handle.info()
   }
 
-  /// Starts graceful shutdown: no new requests are accepted from now on.
+  /// Starts graceful shutdown: no new requests are accepted once the driver handles it.
   ///
-  /// Requests already open continue for at most the configured `drain` timeout; requests
-  /// waiting in the queue fail with [`ErrorKind::ShutDown`].
+  /// Requests already open continue for at most the configured `drain` timeout; a request
+  /// waiting when `shutdown` is called may still go out, or returns [`ErrorKind::ShutDown`]
+  /// with [`RetryClass::Unprocessed`].
   pub fn shutdown(&self) {
     self.handle.shutdown();
   }
@@ -1378,10 +1348,11 @@ impl SharedConnection for ClientConnection {
 
 /// The owner task driving a [`ClientConnection`].
 ///
-/// Somebody must spawn or poll this future, or nothing moves. Resolves to `Ok(())` when the
-/// connection ended by [`ClientConnection::shutdown`], `idle` timeout, dropping the last
-/// handle, or the transport ending while no request was open. Otherwise resolves to the
-/// [`Error`] that ended the connection.
+/// Somebody must spawn or poll this future, or nothing moves. Resolves to `Err` only on a fatal
+/// connection fault or a transport failure while a stream was still open or had payload octets
+/// queued. An orderly close (including a closing shutdown or `linger` that fails or times out once
+/// nothing is open), `idle` timeout, dropping the last handle, or the transport ending while no
+/// stream is open resolves to `Ok(())`.
 ///
 /// The last octets written on a stream or tunnel are guaranteed to be flushed to the peer only
 /// once this driver future has resolved.

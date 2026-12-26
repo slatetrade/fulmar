@@ -113,6 +113,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       hungry: Belt::new_in(alloc.clone()),
       ended: Belt::new_in(alloc.clone()),
       round_discards: Belt::new_in(alloc.clone()),
+      round_looks: Belt::new_in(alloc.clone()),
       round_attaches: Belt::new_in(alloc.clone()),
       pending_failures: Belt::new_in(alloc.clone()),
       early_priorities: Belt::new_in(alloc),
@@ -139,10 +140,13 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
+      end_headers_end: 0,
+      pending_end_headers: 0,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
       counted_streams: 0,
+      waiting_refusals: 0,
       date: None,
       server_scheme: Scheme::Https,
       stage: Stage::Handshake,
@@ -151,6 +155,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       carried: false,
       is_quiet: false,
       prio_signaled: false,
+      defer_open: false,
+      #[cfg(feature = "net")]
+      deferred_refusal_releases: 0,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
@@ -164,6 +171,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       busy: None,
       #[cfg(test)]
       settings_walks: 0,
+      #[cfg(test)]
+      look_slots_checked: 0,
+      #[cfg(test)]
+      refusal_queue_scans: 0,
     };
 
     if engine.core.start().is_err() {
@@ -328,6 +339,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       .and_then(|()| self.hungry.reserve(slot_count))
       .and_then(|()| self.ended.reserve(slot_count))
       .and_then(|()| self.round_discards.reserve(slot_count))
+      .and_then(|()| self.round_looks.reserve(slot_count))
       .and_then(|()| self.pending_failures.reserve(slot_count));
 
     if reserved.is_err() {
@@ -346,6 +358,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     let seq = self.next_queue_seq;
     self.next_queue_seq = self.next_queue_seq.saturating_add(1);
     let refusal = if settings.after_refusal() {
+      self.waiting_refusals = self.waiting_refusals.saturating_add(1);
       RefusalState::WaitingRefusal
     } else {
       RefusalState::Normal
@@ -452,26 +465,31 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// Attempts to open the next eligible queued request and returns `true` when progress was made
   /// (either a stream opened or a queued request failed and left the queue).
   fn open_next(&mut self, now: Instant) -> bool {
-    if !matches!(self.stage, Stage::Handshake | Stage::Open) {
+    if self.defer_open || !matches!(self.stage, Stage::Handshake | Stage::Open) {
       return false;
     }
     if (self.core.active_local_streams() as usize) >= self.max_open_streams() {
       return false;
     }
 
-    // Open already-released refusal retries and ordinary requests first. Lift the gate on
-    // remaining waiting refusals only when no stream is open and nothing else is eligible, so a
-    // batch of clean completions in one `receive` call does not release more retries than ended.
-    let mut pos = self.pick_openable_queue_index(now);
-    if pos.is_none() && self.core.active_local_streams() == 0 {
+    // When no stream is open and no eligible refusal retry is already released, lift the gate on
+    // waiting refusals so they open ahead of ordinary queued requests instead of waiting behind
+    // them. Leaving the gate in place while an eligible released retry exists keeps a batch of
+    // clean completions from releasing more retries than ended.
+    if self.core.active_local_streams() == 0
+      && self.waiting_refusals > 0
+      && !self.queue.items().iter().any(|entry| {
+        entry.refusal == RefusalState::ReleasedRefusal && self.is_queue_entry_eligible(entry, now)
+      })
+    {
       for entry in self.queue.items_mut() {
         if entry.refusal == RefusalState::WaitingRefusal {
           entry.refusal = RefusalState::ReleasedRefusal;
         }
       }
-      pos = self.pick_openable_queue_index(now);
+      self.waiting_refusals = 0;
     }
-    let Some(pos) = pos else {
+    let Some(pos) = self.pick_openable_queue_index(now) else {
       return false;
     };
     let Some(entry) = self.queue.items().get(pos).copied() else {
@@ -480,11 +498,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     let key = entry.key;
 
     let Some(slot) = self.streams.get_mut(key) else {
-      let _ = self.queue.remove(pos);
+      let _ = self.queue_remove_at(pos);
       return true;
     };
     let Some(head) = slot.head.take_request() else {
-      let _ = self.queue.remove(pos);
+      let _ = self.queue_remove_at(pos);
       return true;
     };
     let length = slot.length;
@@ -505,7 +523,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     match res {
       Ok(id) => {
-        let _ = self.queue.remove(pos);
+        if end {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
+        }
+        let _ = self.queue_remove_at(pos);
         if was_idle && self.carried {
           self.is_quiet = true;
         }
@@ -564,7 +585,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         | h2_proto::Error::Closed,
       ) => false,
       Err(h2_proto::Error::NoMemory) => {
-        let _ = self.queue.remove(pos);
+        let _ = self.queue_remove_at(pos);
         self.fail_stream_deferred(key, ErrorKind::Internal, End::Other, None, None, None);
         true
       }
@@ -573,7 +594,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         false
       }
       Err(other) => {
-        let _ = self.queue.remove(pos);
+        let _ = self.queue_remove_at(pos);
         self.fail_stream_deferred(
           key,
           ErrorKind::InvalidMessage,
@@ -591,31 +612,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
   /// ordinary requests (oldest first); expired requests and extended CONNECT before peer
   /// `SETTINGS` are passed over without holding up requests behind them.
   pub(crate) fn pick_openable_queue_index(&self, now: Instant) -> Option<usize> {
-    let peer_settings_here = self.core.peer_settings_received();
-    let pool_wait_limit = self.options.timeouts().pool_wait();
-
-    let is_eligible = |entry: &QueueEntry| -> bool {
-      let Some(slot) = self.streams.get(entry.key) else {
-        return false;
-      };
-      if slot.is_dead() {
-        return false;
-      }
-      if slot.total_deadline.is_some_and(|d| now >= d) {
-        return false;
-      }
-      if let (Some(start), Some(limit)) = (slot.wait_start, pool_wait_limit)
-        && start.checked_add(limit).is_some_and(|end| now >= end)
-      {
-        return false;
-      }
-      !(slot.flag(FLAG_IS_EXTENDED_CONNECT) && !peer_settings_here)
-    };
-
-    // First look for the oldest ReleasedRefusal entry.
+    // First look for the oldest eligible ReleasedRefusal entry.
     let mut best_refusal: Option<(usize, u64)> = None;
     for (idx, entry) in self.queue.items().iter().enumerate() {
-      if entry.refusal == RefusalState::ReleasedRefusal && is_eligible(entry) {
+      if entry.refusal == RefusalState::ReleasedRefusal && self.is_queue_entry_eligible(entry, now)
+      {
         match best_refusal {
           None => best_refusal = Some((idx, entry.seq)),
           Some((_, best_seq)) if entry.seq < best_seq => best_refusal = Some((idx, entry.seq)),
@@ -628,10 +629,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     }
 
     // Otherwise pick the first eligible Normal entry (queue is sorted by lane, urgency, age).
-    self
-      .queue
-      .items()
-      .iter()
-      .position(|entry| entry.refusal == RefusalState::Normal && is_eligible(entry))
+    self.queue.items().iter().position(|entry| {
+      entry.refusal == RefusalState::Normal && self.is_queue_entry_eligible(entry, now)
+    })
   }
 }

@@ -14,6 +14,8 @@ pub(crate) struct Walk {
   have: usize,
   /// The stream whose header block ends with this payload.
   block: Option<StreamId>,
+  /// Whether the `HEADERS` frame that opened the current header block carried `END_STREAM`.
+  block_ends_stream: bool,
 }
 
 impl Walk {
@@ -29,17 +31,18 @@ impl Walk {
       header: [0; FRAME_HEADER_LEN],
       have: 0,
       block: None,
+      block_ends_stream: false,
     }
   }
 
   /// `octets` go out at the position `at`. `found` hears of each header block that ends in them,
-  /// with the position behind its last octet: not behind the last one of `octets`, where another
-  /// frame may stand.
+  /// with the position behind its last octet (not behind the last one of `octets`, where another
+  /// frame may stand) and whether its opening `HEADERS` frame carried `END_STREAM`.
   pub(crate) fn go(
     &mut self,
     mut at: u64,
     mut octets: &[u8],
-    mut found: impl FnMut(StreamId, u64),
+    mut found: impl FnMut(StreamId, u64, bool),
   ) {
     while !octets.is_empty() {
       if self.left == 0 {
@@ -62,6 +65,15 @@ impl Walk {
           return;
         };
         self.left = header.length() as usize;
+        match header.frame_type() {
+          FrameType::Headers => {
+            self.block_ends_stream = header.flags().contains(Flags::END_STREAM);
+          }
+          FrameType::Continuation => {}
+          _ => {
+            self.block_ends_stream = false;
+          }
+        }
         let ends_block = matches!(
           header.frame_type(),
           FrameType::Headers | FrameType::Continuation
@@ -77,7 +89,9 @@ impl Walk {
       if self.left == 0
         && let Some(id) = self.block.take()
       {
-        found(id, at);
+        let ends_stream = self.block_ends_stream;
+        self.block_ends_stream = false;
+        found(id, at, ends_stream);
       }
     }
   }

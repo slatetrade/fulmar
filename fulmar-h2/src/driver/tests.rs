@@ -3163,3 +3163,267 @@ async fn send_request_until_enforces_absolute_deadline_and_ignores_request_timeo
   let _ = drv.await;
   srv.abort();
 }
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn idle_peer_fin_runs_poll_shutdown_before_drop() {
+  use crate::Options;
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use futures_util::io::{AsyncRead, AsyncWrite};
+  use http_sim::{Plan, h2::H2Server, link};
+  use std::{
+    future::Future as _,
+    io,
+    pin::Pin,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+  };
+
+  struct SpyCloseEnd {
+    inner: http_sim::End,
+    closed: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for SpyCloseEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for SpyCloseEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      self.closed.store(true, Ordering::SeqCst);
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(250, Plan::new());
+  let closed = Arc::new(AtomicBool::new(false));
+  let stream = NetStream::<TokioTcp>::boxed(
+    SpyCloseEnd {
+      inner: c_end,
+      closed: Arc::clone(&closed),
+    },
+    ConnectInfo::new(None),
+  );
+  let (_conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake on an idle connection, then let peer send FIN without GOAWAY.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  {
+    let mut srv = std::pin::pin!(server.run_script(|_, _| http_sim::h2::ScriptControl::Continue));
+    let _ = srv.as_mut().poll(&mut cx);
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  server.close().await.unwrap();
+
+  let res = driver.await;
+  assert!(res.is_ok(), "idle peer FIN must resolve Ok: {res:?}");
+  assert!(
+    closed.load(Ordering::SeqCst),
+    "plain drop behind idle peer FIN must call poll_shutdown (for TLS close_notify) before drop"
+  );
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
+  use crate::{Options, ServerConnection};
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, ErrorKind, Timeouts};
+  use futures_util::io::{AsyncRead, AsyncWrite};
+  use http_sim::{Plan, link};
+  use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+  };
+
+  struct StallWritesEnd {
+    inner: http_sim::End,
+    stall_writes: bool,
+  }
+
+  impl AsyncRead for StallWritesEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for StallWritesEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.stall_writes {
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.stall_writes {
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(251, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(
+    StallWritesEnd {
+      inner: s_end,
+      stall_writes: true,
+    },
+    ConnectInfo::new(None),
+  );
+  let opts = Options::server().with_timeouts(
+    Timeouts::server()
+      .with_write(Some(Duration::from_secs(2)))
+      .with_linger(Some(Duration::from_secs(1))),
+  );
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+
+  // Send a malformed HTTP/2 client preface so the server engine records a fatal Protocol fault
+  // and enters `Closing` while writes stay stalled.
+  use futures_util::io::AsyncWriteExt as _;
+  let mut c_end = c_end;
+  c_end.write_all(b"NOT A VALID H2 PREFACE!!").await.unwrap();
+  c_end.flush().await.unwrap();
+
+  let err = server
+    .next_request()
+    .await
+    .expect_err("bad preface must yield Protocol fault once write clock expires");
+  assert_eq!(err.kind(), ErrorKind::Protocol);
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn server_unlimited_linger_resolves_watch_and_late_collect() {
+  use crate::{Options, ServerConnection};
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, Response, StatusCode, Timeouts};
+  use h2_proto::H2Error;
+  use http_sim::{
+    Plan,
+    h2::{H2Client, ScriptControl},
+    link,
+  };
+  use std::{
+    future::Future as _,
+    task::{Context, Poll, Waker},
+  };
+
+  let (c_end, s_end) = link(257, Plan::new());
+  let mut client = H2Client::new(c_end);
+  let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+  // Unlimited linger (`None`) while peer keeps its sending half open after server enters
+  // `ServerEnd::Discard`.
+  let opts = Options::server().with_timeouts(Timeouts::server().with_linger(None));
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+  let mut cx = Context::from_waker(Waker::noop());
+
+  let step_client = |client: &mut H2Client, cx: &mut Context<'_>| {
+    let mut f = std::pin::pin!(client.run_script(|_, _| ScriptControl::Continue));
+    let _ = f.as_mut().poll(cx);
+  };
+
+  // Handshake and open two streaming POSTs (`end_stream = false`) so `Received` stays a cell.
+  let sid1 = client
+    .send_request_head("POST", "http", "sim.test", "/linger-watch-1", &[], false)
+    .unwrap();
+  let sid2 = client
+    .send_request_head("POST", "http", "sim.test", "/linger-watch-2", &[], false)
+    .unwrap();
+  step_client(&mut client, &mut cx);
+  let Poll::Ready(Ok(Some(exchange1))) = server.poll_next_request(&mut cx) else {
+    panic!("server must yield first POST exchange");
+  };
+  let Poll::Ready(Ok(Some(exchange2))) = server.poll_next_request(&mut cx) else {
+    panic!("server must yield second POST exchange");
+  };
+  let (_req1, mut responder1) = exchange1.into_parts();
+  let (req2, mut responder2) = exchange2.into_parts();
+
+  // Initiate server graceful shutdown and reset both streams from the client while keeping the
+  // client transport open without sending FIN.
+  server.shutdown();
+  let _ = client.reset_stream(sid1, H2Error::Cancel);
+  let _ = client.reset_stream(sid2, H2Error::Cancel);
+  step_client(&mut client, &mut cx);
+
+  // Enqueue `peer_closed()` on responder 1 BEFORE the server enters `ServerEnd::Shutdown`, then
+  // advance graceful shutdown (GOAWAY + PING / PING ACK) into unlimited `linger`.
+  let mut watch_before = std::pin::pin!(responder1.peer_closed());
+  assert!(watch_before.as_mut().poll(&mut cx).is_pending());
+
+  let _ = server.poll_next_request(&mut cx);
+  step_client(&mut client, &mut cx);
+  assert!(
+    server.poll_next_request(&mut cx).is_pending(),
+    "server with linger=None must remain pending while peer keeps socket open"
+  );
+
+  // Pre-shutdown `peer_closed()` MUST already be resolved instead of hanging on linger=None.
+  assert!(
+    watch_before.as_mut().poll(&mut cx).is_ready(),
+    "queued Watch command must resolve at the door before unlimited linger"
+  );
+
+  // Late `peer_closed()`, `collect()`, and `respond()` submitted while lingering MUST all
+  // resolve immediately once the server inbox is closed.
+  {
+    let mut watch_after = std::pin::pin!(responder2.peer_closed());
+    assert!(
+      watch_after.as_mut().poll(&mut cx).is_ready(),
+      "late peer_closed() during unlimited linger must resolve immediately once inbox is closed"
+    );
+  }
+  let mut late_collect = std::pin::pin!(req2.into_body().collect(64 * 1024));
+  assert!(
+    late_collect.as_mut().poll(&mut cx).is_ready(),
+    "late collect() during unlimited linger must resolve immediately once inbox is closed"
+  );
+  let mut late_resp = std::pin::pin!(responder2.respond(Response::new(StatusCode::OK)));
+  assert!(
+    matches!(late_resp.as_mut().poll(&mut cx), Poll::Ready(Err(_))),
+    "late respond() during unlimited linger must return Err immediately"
+  );
+  drop(client);
+}

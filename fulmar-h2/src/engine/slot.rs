@@ -18,6 +18,9 @@ use std::{alloc::Allocator, time::Instant};
 pub(crate) enum RecvState {
   /// Waiting for the final response head (interims may still arrive).
   Head,
+  /// Waiting for the final response head after `stop_reading`; interim and final headers are still
+  /// delivered, and a non-terminal response transitions directly to `Discard`.
+  HeadDiscard,
   /// Final response head arrived without `END_STREAM`; receiving `DATA` or trailers.
   Body,
   /// Application stopped reading; incoming `DATA` is discarded back to the connection window.

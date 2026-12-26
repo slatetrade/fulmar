@@ -4,7 +4,7 @@ use crate::{
   Reason,
   engine::{
     Engine, KeepAliveState, OwedGoAway,
-    flow::MIN_WINDOW_OPEN,
+    flow::{MIN_WINDOW_OPEN, RETAIN_SLOTS},
     key::StreamKey,
     slot::{End, FLAG_COUNTS_WAITING, FLAG_HELD_FOR_CONTINUE, FailSpec, RecvState, SendState},
     types::{Fault, Inbound, Stage},
@@ -18,7 +18,8 @@ use std::{
 };
 
 /// Minimum growth in `wire` before the connection's `write` clock restarts.
-const WIRE_PROGRESS_THRESHOLD: u64 = 1_024;
+/// Minimum wire byte advance before `conn_write` or a pending transport flush resets its deadline.
+pub(crate) const WIRE_PROGRESS_THRESHOLD: u64 = 1_024;
 
 impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   pub(crate) fn deadline_impl(&self) -> Option<Instant> {
@@ -45,7 +46,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_on_written(now);
     self.settle(Some(now));
     if self.streams.is_empty() && self.out.is_empty() {
-      self.out.shrink();
+      self.out.shrink_if_large(RETAIN_SLOTS);
     }
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -94,8 +95,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.drain.start(now);
       self.clocks.note(self.drain.end());
     }
-    while let Some(entry) = self.queue.items().first().copied() {
-      self.queue.drop_front(1);
+    while let Some(entry) = self.queue_pop_front() {
       self.fail_stream_deferred(entry.key, reason_kind, End::Other, None, None, None);
     }
   }
@@ -438,6 +438,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.clocks.note(self.keepalive_deadline());
 
     Ok(())
+  }
+
+  /// Fails the connection with a silent `Timeout(Phase::Write)` fault (used when a pending
+  /// transport flush exceeds `timeouts().write()` after the engine's outbound batch emptied).
+  #[cfg(feature = "net")]
+  pub(crate) fn fail_write_timeout<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) -> Fault {
+    self.fail_silent_clock(Phase::Write, &mut on)
   }
 
   fn fail_silent_clock<F: FnMut(Inbound<'_, A>)>(&mut self, phase: Phase, on: &mut F) -> Fault {

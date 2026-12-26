@@ -113,6 +113,7 @@ pub struct NetStream {
   input_end: Option<InputEnd>,
   read_error: Option<Error>,
   write_error: Option<Error>,
+  write_stopped: bool,
   closed: bool,
   aborted: bool,
   progress: Progress,
@@ -125,6 +126,7 @@ impl fmt::Debug for NetStream {
     if let Some(layer) = &self.tls {
       return f
         .field("tls", layer)
+        .field("write_stopped", &self.write_stopped)
         .field("closed", &self.closed)
         .field("aborted", &self.aborted)
         .finish();
@@ -134,6 +136,7 @@ impl fmt::Debug for NetStream {
       .field("input_end", &self.input_end)
       .field("has_read_error", &self.read_error.is_some())
       .field("has_write_error", &self.write_error.is_some())
+      .field("write_stopped", &self.write_stopped)
       .field("closed", &self.closed)
       .field("aborted", &self.aborted)
       .field("progress", &self.progress)
@@ -157,6 +160,7 @@ impl NetStream {
       input_end: None,
       read_error: None,
       write_error: None,
+      write_stopped: false,
       closed: false,
       aborted: false,
       progress: Progress::zero(),
@@ -186,6 +190,7 @@ impl NetStream {
         &mut self.write_timeout,
         room,
         until,
+        !self.write_stopped,
       );
     }
     if let Some(err) = &self.read_error {
@@ -267,6 +272,7 @@ impl NetStream {
         &mut self.write_timeout,
         into,
         until,
+        !self.write_stopped,
       );
     }
     if let Some(err) = &self.read_error {
@@ -358,7 +364,7 @@ impl NetStream {
     if let Some(err) = &self.write_error {
       return Err(err.clone());
     }
-    if self.closed {
+    if self.closed || self.write_stopped {
       return Err(closed_error());
     }
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -414,7 +420,7 @@ impl NetStream {
   /// Returns `Ok(Some(()))` once the socket has everything written so far, or `Ok(None)` when
   /// `until` expires before all waiting bytes were taken.
   pub fn flush(&mut self, until: Option<Instant>) -> Result<Option<()>, Error> {
-    if self.aborted {
+    if self.aborted || self.write_stopped {
       return Err(closed_error());
     }
     if let Some(err) = &self.write_error {
@@ -465,9 +471,27 @@ impl NetStream {
     self.progress
   }
 
+  /// Suppresses all further outbound writes on this stream while still allowing reads to drain.
+  ///
+  /// After this is called, [`write`](Self::write) and [`flush`](Self::flush) return
+  /// [`ErrorKind::Closed`], reads do not flush pending sealed TLS records, and
+  /// [`close`](Self::close) aborts instead of transmitting unsent ciphertext.
+  pub fn stop_writing(&mut self) {
+    self.write_stopped = true;
+  }
+
   /// Sends the closure alert and FIN, as far as the socket takes them at once without blocking.
   pub fn close(&mut self) {
     if self.aborted || self.closed {
+      return;
+    }
+    if self.write_stopped {
+      if self.waiting() > 0 {
+        self.abort();
+      } else {
+        self.closed = true;
+        let _ = self.tcp.shutdown(Shutdown::Write);
+      }
       return;
     }
     self.closed = true;
@@ -721,37 +745,14 @@ fn socket_flush(
   }
 }
 
-/// Flushes `tcp` bounded by `until` without `SO_SNDTIMEO`.
+/// `TcpStream::flush` is a no-op; return immediately on Windows without toggling nonblocking mode.
 #[cfg(windows)]
 fn socket_flush(
-  tcp: &mut TcpStream,
-  cached_timeout: &mut Option<Duration>,
-  until: Option<Instant>,
+  _tcp: &mut TcpStream,
+  _cached_timeout: &mut Option<Duration>,
+  _until: Option<Instant>,
 ) -> Result<Option<()>, io::Error> {
-  let _ = cached_timeout;
-  tcp.set_nonblocking(true)?;
-  let guard = NonblockingGuard(&mut *tcp);
-  loop {
-    match guard.0.flush() {
-      Ok(()) => return Ok(Some(())),
-      Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-      Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-        if let Some(deadline) = until {
-          let now = Instant::now();
-          let Some(remains) = deadline.checked_duration_since(now) else {
-            return Ok(None);
-          };
-          if remains.is_zero() {
-            return Ok(None);
-          }
-          std::thread::sleep(remains.min(Duration::from_millis(1)));
-        } else {
-          std::thread::sleep(Duration::from_millis(1));
-        }
-      }
-      Err(err) => return Err(err),
-    }
-  }
+  Ok(Some(()))
 }
 
 fn write_slices(tcp: &mut TcpStream, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -846,6 +847,7 @@ fn tls_handshake(
       write_timeout,
       usize::MAX,
       deadline,
+      true,
     ) {
       Ok(OpenWait::Ready(LayerNext::Established)) => {}
       Ok(OpenWait::Ready(LayerNext::End)) => {
@@ -892,11 +894,20 @@ fn tls_fill(
   write_timeout: &mut Option<Duration>,
   room: usize,
   until: Option<Instant>,
+  flush_unsent: bool,
 ) -> Result<Option<usize>, Error> {
   if room == 0 {
     return Err(internal_error());
   }
-  match tls_open(layer, tcp, read_timeout, write_timeout, room, until)? {
+  match tls_open(
+    layer,
+    tcp,
+    read_timeout,
+    write_timeout,
+    room,
+    until,
+    flush_unsent,
+  )? {
     OpenWait::Ready(LayerNext::Filled(new)) => Ok(Some(new.get())),
     OpenWait::Ready(LayerNext::End) => Ok(Some(0)),
     OpenWait::Wait | OpenWait::Yield => Ok(None),
@@ -912,12 +923,21 @@ fn tls_read(
   write_timeout: &mut Option<Duration>,
   into: &mut [u8],
   until: Option<Instant>,
+  flush_unsent: bool,
 ) -> Result<Option<usize>, Error> {
   if into.is_empty() {
     return Ok(Some(0));
   }
   if layer.filled().is_empty() {
-    match tls_fill(layer, tcp, read_timeout, write_timeout, usize::MAX, until)? {
+    match tls_fill(
+      layer,
+      tcp,
+      read_timeout,
+      write_timeout,
+      usize::MAX,
+      until,
+      flush_unsent,
+    )? {
       None => return Ok(None),
       Some(0) => return Ok(Some(0)),
       Some(_) => {}
@@ -940,11 +960,12 @@ fn tls_open(
   write_timeout: &mut Option<Duration>,
   room: usize,
   until: Option<Instant>,
+  flush_unsent: bool,
 ) -> Result<OpenWait, Error> {
   let mut reads = 0usize;
   loop {
     let next = layer.open(room);
-    if !layer.unsent().is_empty() {
+    if flush_unsent && !layer.unsent().is_empty() {
       // During a handshake, flush flights with `until`. Once open, never block a read waiting on a
       // stalled write buffer (for example an early 413 behind an upload).
       let flush_until = if layer.is_handshaking() {

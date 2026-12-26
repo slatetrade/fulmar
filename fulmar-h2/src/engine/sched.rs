@@ -399,6 +399,16 @@ impl<A: Allocator> Scheduler<A> {
     }
   }
 
+  /// Releases backing memory when no stream is open if storage grew past `keep_slots`.
+  pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
+    if self.open_count == 0
+      && (self.nodes.capacity() > keep_slots
+        || self.sequence.capacity() > keep_slots.saturating_mul(2))
+    {
+      self.shrink();
+    }
+  }
+
   fn put(&mut self, at: u32) {
     let Ok(idx) = usize::try_from(at) else {
       return;

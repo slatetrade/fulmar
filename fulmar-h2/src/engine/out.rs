@@ -604,6 +604,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   }
 
   /// Releases backing memory if both the batch and all queues are empty.
+  #[cfg(test)]
   pub(crate) fn shrink(&mut self) {
     if self.batch_len == 0 && self.live_chunks == 0 {
       self.small.shrink();
@@ -611,6 +612,23 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
       self.places.clear();
       self.places.shrink_to_fit();
       self.free_head = NONE;
+    }
+  }
+
+  /// Releases empty backing buffers that grew beyond a table of `keep_slots` streams.
+  pub(crate) fn shrink_if_large(&mut self, keep_slots: usize) {
+    if self.batch_len == 0 && self.live_chunks == 0 {
+      if self.small.capacity() > keep_slots.saturating_mul(SMALL_LIMIT) {
+        self.small.shrink();
+      }
+      if self.parts.capacity() > keep_slots.saturating_mul(4) {
+        self.parts.shrink();
+      }
+      if self.places.capacity() > keep_slots {
+        self.places.clear();
+        self.places.shrink_to_fit();
+        self.free_head = NONE;
+      }
     }
   }
 

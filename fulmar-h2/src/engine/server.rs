@@ -108,6 +108,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       hungry: Belt::new_in(alloc.clone()),
       ended: Belt::new_in(alloc.clone()),
       round_discards: Belt::new_in(alloc.clone()),
+      round_looks: Belt::new_in(alloc.clone()),
       round_attaches: Belt::new_in(alloc.clone()),
       pending_failures: Belt::new_in(alloc.clone()),
       early_priorities: Belt::new_in(alloc),
@@ -134,10 +135,13 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
+      end_headers_end: 0,
+      pending_end_headers: 0,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
       counted_streams: 0,
+      waiting_refusals: 0,
       date: None,
       server_scheme: Scheme::Https,
       stage: Stage::Handshake,
@@ -146,6 +150,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       carried: false,
       is_quiet: false,
       prio_signaled: false,
+      defer_open: false,
+      #[cfg(feature = "net")]
+      deferred_refusal_releases: 0,
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
@@ -159,6 +166,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       busy: None,
       #[cfg(test)]
       settings_walks: 0,
+      #[cfg(test)]
+      look_slots_checked: 0,
+      #[cfg(test)]
+      refusal_queue_scans: 0,
     };
 
     if engine.core.start().is_err() {
@@ -303,6 +314,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
 
     match res {
       Ok(()) => {
+        if wire_end {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
+        }
         let mut drop_owing = false;
         if let Some(slot) = self.streams.get_mut(stream) {
           slot.set_flag(FLAG_RESPONDED, true);
@@ -370,6 +384,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         self.push_owing(stream);
         self.settle(Some(now));
         self.update_conn_write_clock(now);
+        self.update_idle_clock(now);
+        self.update_request_head_clock(now);
         Ok(rule)
       }
       Err(h2_proto::Error::NoMemory) => {
@@ -682,6 +698,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       let adapter = AutoResponseHeaders::new(status, self.date);
       return match self.ask(|core| core.send_response(id, &adapter, true)) {
         Ok(()) => {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
           if let Some(slot) = self.streams.get_mut(key) {
             slot.head.clear();
             slot.send_state = SendState::Ended;
@@ -740,6 +757,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       Ok(()) => {
         let t = now.unwrap_or(self.last_now);
         if wire_end {
+          self.pending_end_headers = self.pending_end_headers.saturating_add(1);
           self.on_send_half_ended(t, key);
         } else {
           self.look_at_stream(t, key);
@@ -865,6 +883,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.hungry.reserve(slots)?;
     self.ended.reserve(slots)?;
     self.round_discards.reserve(slots)?;
+    self.round_looks.reserve(slots)?;
     self.round_attaches.reserve(slots)?;
     self.pending_failures.reserve(slots)?;
     self

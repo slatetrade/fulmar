@@ -7,7 +7,7 @@
 
 use crate::{
   driver::body::{Collect, ReleaseKind},
-  engine::{Engine, Fault, Inbound, Role, Stage, Stats, StreamKey},
+  engine::{Engine, Fault, Inbound, Role, Stage, Stats, StreamKey, WIRE_PROGRESS_THRESHOLD},
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, Progress};
@@ -48,11 +48,17 @@ const SERVER_DISCARD_LIMIT: usize = 256 * 1024;
 /// Sentinel stored in [`HubStats::round_trip_nanos`] when no RTT has been measured.
 const NO_RTT: u64 = u64::MAX;
 
-/// Stages of an orderly close behind [`Stage::Closed`] (`poll_shutdown`, then `poll_discard`).
+/// Stages of an orderly close behind [`Stage::Closed`] (`poll_flush`, `poll_shutdown`, then
+/// `poll_discard`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ServerEnd {
   /// Normal operation or `Stage::Closing`.
   Active,
+  /// Final frames are in the transport buffer; driving `NetStream::poll_flush` before shutdown.
+  Flush {
+    deadline: Option<Instant>,
+    linger_deadline: Option<Instant>,
+  },
   /// Everything is out; driving `NetStream::poll_shutdown` within `linger`.
   Shutdown { deadline: Option<Instant> },
   /// `poll_shutdown` completed; discarding unread input via `NetStream::poll_discard`
@@ -238,15 +244,14 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Builds a body-release command for `key`.
   fn released_cmd(key: StreamKey, kind: ReleaseKind) -> Self::Command;
 
+  /// Returns `true` if `cmd` is a client cancellation of a pending request.
+  fn is_cancel_cmd(cmd: &Self::Command) -> bool;
+
+  /// Returns `true` if `cmd` is a client graceful `Shutdown` command.
+  fn is_shutdown_cmd(cmd: &Self::Command) -> bool;
+
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
-
-  /// Reorders drained commands before execution when role invariants require it.
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  );
 
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
@@ -323,19 +328,25 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
+  /// Returns `true` when at least one port still awaits a retried hand-over pass.
+  fn has_pending_news(ports: &Self::Ports) -> bool;
+
   /// Answers queued admission commands that never reached the engine when entering orderly close.
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    shutdown: bool,
     wake: &mut Vec<Waker>,
   );
 
-  /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`].
+  /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`]
+  /// or at the door of orderly close before `linger`.
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
+    shutdown: bool,
     panicking: bool,
     wake: &mut Vec<Waker>,
   );
@@ -355,7 +366,6 @@ enum DeadlineStep {
   Idle,
   Continued,
   Closed,
-  Finished(Result<(), Error>),
 }
 
 /// Single-task owner driving one HTTP/2 [`Engine`], [`NetStream`], [`LazyTimer`], and [`Hub`].
@@ -364,11 +374,16 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   io: Option<NetStream<N::TcpStream>>,
   base: Progress,
   told: u64,
+  flushed_exposed: u64,
+  flush_deadline: Option<Instant>,
+  flush_wire_base: u64,
   unflushed: bool,
   write_failed: bool,
+  write_lost_stream: bool,
   write_error: Option<Error>,
   driver_error: Option<Error>,
   handles_gone: bool,
+  pending_shutdown: bool,
   finished: bool,
   was_low: bool,
   last_now: Instant,
@@ -435,11 +450,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       io: Some(io),
       base,
       told: 0,
+      flushed_exposed: 0,
+      flush_deadline: None,
+      flush_wire_base: 0,
       unflushed: false,
       write_failed: false,
+      write_lost_stream: false,
       write_error: None,
       driver_error: None,
       handles_gone: false,
+      pending_shutdown: false,
       finished: false,
       was_low: false,
       last_now: now,
@@ -497,6 +517,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   #[inline]
   pub(crate) const fn is_finished(&self) -> bool {
     self.finished
+  }
+
+  /// Whether orderly transport close (`poll_shutdown` / `poll_discard`) has begun.
+  #[inline]
+  pub(crate) fn in_orderly_end(&self) -> bool {
+    self.server_end != ServerEnd::Active
   }
 
   /// Returns live engine statistics while active, or the final snapshot once finished.
@@ -597,7 +623,45 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
-      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
+      // On a client batch with multiple commands including cancellations, apply all
+      // cancellations first while deferring stream promotion and refusal-retry turns so capacity
+      // freed by one cancellation cannot promote or spend a retry turn on another already-cancelled
+      // queued request before its own cancellation runs.
+      let mut pending_cancels = 0usize;
+      let mut batch_has_shutdown = false;
+      if Ro::IS_CLIENT && self.commands.len() > 1 {
+        let mut saw_non_cancel = false;
+        let mut needs_reorder = false;
+        for cmd in &self.commands {
+          if Ro::is_cancel_cmd(cmd) {
+            pending_cancels = pending_cancels.saturating_add(1);
+            if saw_non_cancel {
+              needs_reorder = true;
+            }
+          } else {
+            saw_non_cancel = true;
+            if Ro::is_shutdown_cmd(cmd) {
+              batch_has_shutdown = true;
+            }
+          }
+        }
+        if needs_reorder {
+          let len = self.commands.len();
+          for _ in 0..len {
+            if let Some(cmd) = self.commands.pop_front() {
+              if Ro::is_cancel_cmd(&cmd) {
+                self.commands.push_back(cmd);
+              } else {
+                self.taken.push(cmd);
+              }
+            }
+          }
+          self.commands.extend(self.taken.drain(..));
+        }
+        if pending_cancels > 0 {
+          self.engine.defer_open = true;
+        }
+      }
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -605,11 +669,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         if let Some(limit) = self.panic_after
           && carried_out >= limit
         {
+          self.engine.clear_defer_open();
           panic!("test panic_after hook triggered");
         }
         let Some(cmd) = self.commands.pop_front() else {
           break;
         };
+        let was_cancel = pending_cancels > 0 && Ro::is_cancel_cmd(&cmd);
+        let was_shutdown = Ro::is_shutdown_cmd(&cmd);
         #[cfg(test)]
         {
           carried_out = carried_out.saturating_add(1);
@@ -625,11 +692,31 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         ) {
           did_work = true;
         }
+        if was_cancel {
+          pending_cancels = pending_cancels.saturating_sub(1);
+          if pending_cancels == 0 && !batch_has_shutdown {
+            self.engine.resume_open(now);
+          }
+        } else if was_shutdown && self.engine.defer_open {
+          self.engine.resume_open(now);
+        }
+        if self.engine.stage() == Stage::Closed {
+          self.engine.clear_defer_open();
+          return self.on_stage_closed(cx, now);
+        }
+      }
+      if self.engine.defer_open {
+        self.engine.resume_open(now);
         if self.engine.stage() == Stage::Closed {
           return self.on_stage_closed(cx, now);
         }
       }
       if Ro::has_open_receivers(&self.ports) {
+        let info = &self.hub.info;
+        let ports = &mut self.ports;
+        self
+          .engine
+          .flush_pending_failures(|item| Ro::on_item(ports, item, info));
         self.hub.pulls.take(&mut self.pulled);
         let mut finish_now = false;
         for key in self.pulled.drain(..) {
@@ -654,7 +741,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           DeadlineStep::Idle => {}
           DeadlineStep::Continued => did_work = true,
           DeadlineStep::Closed => return self.on_stage_closed(cx, now),
-          DeadlineStep::Finished(res) => return Poll::Ready(res),
         }
       }
 
@@ -681,9 +767,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           match poll {
             Poll::Pending => {
               if self.write_failed {
-                if Ro::has_unfinished(&self.ports, &self.engine)
-                  || (Ro::IS_CLIENT && self.is_shutting_down())
-                {
+                self.fail_queued_if_client_shutdown();
+                if self.has_open_or_queued_stream() || self.write_lost_stream {
                   let err = self
                     .write_error
                     .clone()
@@ -700,20 +785,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               break;
             }
             Poll::Ready(Ok(0)) => {
-              let has_unfinished = Ro::has_unfinished(&self.ports, &self.engine);
-              if has_unfinished {
+              self.fail_queued_if_client_shutdown();
+              let has_active = self.has_open_or_queued_stream() || self.write_lost_stream;
+              if has_active {
                 let err = self
                   .write_error
                   .clone()
                   .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
                 self.record_error(err);
-              } else if Ro::IS_CLIENT
-                && self.is_shutting_down()
-                && let Some(err) = self.write_error.clone()
-              {
-                self.record_error(err);
               }
-              let plain_drop = !has_unfinished
+              let plain_drop = !has_active
                 && Ro::is_ports_empty(&self.ports)
                 && (!Ro::IS_CLIENT || (!self.write_failed && self.driver_error.is_none()));
               let info = &self.hub.info;
@@ -722,20 +803,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 .engine
                 .receive_end(now, false, |item| Ro::on_item(ports, item, info));
               if plain_drop {
-                drop(self.io.take());
                 return Poll::Ready(self.finish());
               }
               return Poll::Ready(self.abrupt_end());
             }
             Poll::Ready(Err(err)) => {
-              if Ro::IS_CLIENT
-                && self.is_shutting_down()
-                && let Some(write_err) = self.write_error.clone()
-              {
-                self.record_error(write_err);
-              }
-              if Ro::has_unfinished(&self.ports, &self.engine) {
-                self.record_error(err);
+              self.fail_queued_if_client_shutdown();
+              let has_active = self.has_open_or_queued_stream() || self.write_lost_stream;
+              if has_active {
+                let recorded = self.write_error.clone().unwrap_or(err);
+                self.record_error(recorded);
               }
               let info = &self.hub.info;
               let ports = &mut self.ports;
@@ -781,7 +858,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         DeadlineStep::Idle => {}
         DeadlineStep::Continued => did_work = true,
         DeadlineStep::Closed => return self.on_stage_closed(cx, now),
-        DeadlineStep::Finished(res) => return Poll::Ready(res),
       }
 
       // 4. the end?
@@ -840,9 +916,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             match poll {
               Poll::Ready(Ok(())) => {
                 self.unflushed = false;
+                self.flush_deadline = None;
+                self.flushed_exposed = self.engine.exposed;
                 did_work = true;
               }
               Poll::Pending => {
+                self.note_flush_pending(now);
                 if self.engine.stage() == Stage::Closed {
                   if self.can_enter_orderly_end() {
                     return self.enter_server_shutdown(cx, now);
@@ -853,16 +932,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.flush_deadline = None;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish_faulted());
-                  }
-                  return Poll::Ready(self.abrupt_end());
-                }
-                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
-                  return Poll::Ready(self.abrupt_end());
+                if self.engine.stage() == Stage::Closed
+                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
+                {
+                  return Poll::Ready(self.finish_faulted());
                 }
                 break 'write;
               }
@@ -923,17 +1000,24 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                   written_in_round = written_in_round.saturating_add(delta.max(n));
                   did_work = true;
                 }
-                if self.engine.stage() == Stage::Closed {
-                  if self.can_enter_orderly_end() {
-                    return self.enter_server_shutdown(cx, now);
-                  }
-                  return Poll::Ready(self.finish_faulted());
-                }
                 if n == 0 {
+                  if self.unflushed || self.io.as_ref().is_some_and(|io| io.waiting() > 0) {
+                    self.note_flush_pending(now);
+                  }
+                  if self.engine.stage() == Stage::Closed {
+                    if self.can_enter_orderly_end() {
+                      return self.enter_server_shutdown(cx, now);
+                    }
+                    return Poll::Ready(self.finish_faulted());
+                  }
                   break;
                 }
               }
               Poll::Pending => {
+                if delta > 0 {
+                  self.unflushed = true;
+                  self.note_flush_pending(now);
+                }
                 if self.engine.stage() == Stage::Closed {
                   if self.can_enter_orderly_end() {
                     return self.enter_server_shutdown(cx, now);
@@ -944,16 +1028,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.flush_deadline = None;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish_faulted());
-                  }
-                  return Poll::Ready(self.abrupt_end());
-                }
-                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
-                  return Poll::Ready(self.abrupt_end());
+                if self.engine.stage() == Stage::Closed
+                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
+                {
+                  return Poll::Ready(self.finish_faulted());
                 }
                 break;
               }
@@ -969,9 +1051,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             match flush_poll {
               Poll::Ready(Ok(())) => {
                 self.unflushed = false;
+                self.flush_deadline = None;
+                self.flushed_exposed = self.engine.exposed;
                 did_work = true;
               }
               Poll::Pending => {
+                self.note_flush_pending(now);
                 if self.engine.stage() == Stage::Closed {
                   if self.can_enter_orderly_end() {
                     return self.enter_server_shutdown(cx, now);
@@ -982,16 +1067,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.flush_deadline = None;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
-                if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish_faulted());
-                  }
-                  return Poll::Ready(self.abrupt_end());
-                }
-                if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
-                  return Poll::Ready(self.abrupt_end());
+                if self.engine.stage() == Stage::Closed
+                  || (!Ro::IS_CLIENT && self.engine.stage() == Stage::Closing)
+                {
+                  return Poll::Ready(self.finish_faulted());
                 }
                 break;
               }
@@ -1023,7 +1106,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           }
         }
       } else if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing {
-        return Poll::Ready(self.abrupt_end());
+        return Poll::Ready(self.finish_faulted());
       }
 
       for waker in self.wake.drain(..) {
@@ -1074,13 +1157,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
       if !did_work {
         self.hub.stats.store(self.engine.stats());
-        let deadline = if !Ro::IS_CLIENT
-          && self.engine.stage() == Stage::Closing
-          && self.engine.fatal_fault.is_some()
-        {
-          self.engine.conn_write.end()
-        } else {
-          self.engine.deadline()
+        let engine_deadline = self.engine.deadline();
+        let deadline = match (engine_deadline, self.flush_deadline) {
+          (Some(a), Some(b)) => Some(a.min(b)),
+          (a, b) => a.or(b),
         };
         let timer_ready = self.timer.poll(cx, now, deadline).is_ready();
         let inbox_ready = if timer_ready {
@@ -1114,14 +1194,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
-  /// Returns `true` once local shutdown or graceful draining/closing has begun.
+  /// Returns `true` when any stream is still open or has outbound payload or stream-ending
+  /// header octets that have not yet been flushed through the transport.
   #[inline]
-  fn is_shutting_down(&self) -> bool {
-    self.engine.local_shutdown
-      || matches!(
-        self.engine.stage(),
-        Stage::Draining | Stage::Closing | Stage::Closed
-      )
+  fn has_open_or_queued_stream(&self) -> bool {
+    Ro::has_unfinished(&self.ports, &self.engine)
+      || self.engine.stats().open() > 0
+      || self.engine.streams_with_octets > 0
+      || self.engine.data_end > self.flushed_exposed
+      || self.engine.pending_end_headers > 0
+      || self.engine.end_headers_end > self.flushed_exposed
   }
 
   /// Returns `true` when closing may enter the staged orderly shutdown (`poll_shutdown` +
@@ -1133,15 +1215,34 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       && (!Ro::IS_CLIENT || (self.driver_error.is_none() && self.engine.fatal_fault.is_none()))
   }
 
+  /// Arms `flush_deadline` from `timeouts().write()`, or refreshes it once at least
+  /// [`WIRE_PROGRESS_THRESHOLD`] wire octets have left since the last baseline.
+  fn note_flush_pending(&mut self, now: Instant) {
+    let Some(limit) = self.engine.options.timeouts().write() else {
+      self.flush_deadline = None;
+      return;
+    };
+    if self.flush_deadline.is_some_and(|d| d <= now) {
+      return;
+    }
+    let wire = self.engine.wire;
+    if self.flush_deadline.is_none()
+      || wire.saturating_sub(self.flush_wire_base) >= WIRE_PROGRESS_THRESHOLD
+    {
+      self.flush_deadline = now.checked_add(limit);
+      self.flush_wire_base = wire;
+    }
+  }
+
   /// Completes a connection that reached `Stage::Closed` outside the write flush loop:
   /// orderly closes (no write failure, driver error, or fatal fault) enter `poll_shutdown` +
   /// `poll_discard` so unread peer frames do not trigger a TCP RST; faulted closes abort
-  /// immediately while preserving any saved client write error.
+  /// immediately while preserving any saved write error if a stream was open or queued.
   fn on_stage_closed(&mut self, cx: &mut Context<'_>, now: Instant) -> Poll<Result<(), Error>> {
     if !self.write_failed && self.driver_error.is_none() && self.engine.fatal_fault.is_none() {
       self.enter_server_shutdown(cx, now)
     } else {
-      if Ro::IS_CLIENT
+      if (self.has_open_or_queued_stream() || self.write_lost_stream)
         && let Some(err) = self.write_error.clone()
       {
         self.record_error(err);
@@ -1150,42 +1251,51 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
   }
 
-  /// Runs the engine's deadline step when its next deadline has arrived.
+  /// Runs the engine's deadline step and any pending transport-flush write deadline when due.
   fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
-    if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing && self.engine.fatal_fault.is_some()
-    {
-      if self.engine.conn_write.has_ended(now) {
-        self.record_error(Error::new(
-          ErrorKind::Timeout(Phase::Write),
-          RetryClass::Unknown,
-        ));
-        return DeadlineStep::Finished(self.abrupt_end());
-      }
-      return DeadlineStep::Idle;
-    }
-    if !self
+    let mut progressed = false;
+    if self
       .engine
       .deadline()
       .is_some_and(|deadline| deadline <= now)
     {
-      return DeadlineStep::Idle;
+      let info = &self.hub.info;
+      let ports = &mut self.ports;
+      let res = self
+        .engine
+        .handle_deadline(now, |item| Ro::on_item(ports, item, info));
+      if let Err(fault) = res {
+        self.record_error(Error::from(fault));
+      }
+      if self.engine.stage() == Stage::Closed {
+        return DeadlineStep::Closed;
+      }
+      Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+      if self.engine.stage() == Stage::Closed {
+        return DeadlineStep::Closed;
+      }
+      progressed = true;
     }
-    let info = &self.hub.info;
-    let ports = &mut self.ports;
-    let res = self
-      .engine
-      .handle_deadline(now, |item| Ro::on_item(ports, item, info));
-    if let Err(fault) = res {
-      self.record_error(Error::from(fault));
+    if let Some(deadline) = self.flush_deadline {
+      let has_pending_flush = self.unflushed || self.io.as_ref().is_some_and(|io| io.waiting() > 0);
+      if !has_pending_flush {
+        self.flush_deadline = None;
+      } else if deadline <= now {
+        self.flush_deadline = None;
+        let info = &self.hub.info;
+        let ports = &mut self.ports;
+        let fault = self
+          .engine
+          .fail_write_timeout(|item| Ro::on_item(ports, item, info));
+        self.record_error(Error::from(fault));
+        return DeadlineStep::Closed;
+      }
     }
-    if self.engine.stage() == Stage::Closed {
-      return DeadlineStep::Closed;
+    if progressed {
+      DeadlineStep::Continued
+    } else {
+      DeadlineStep::Idle
     }
-    Ro::apply_notes(&mut self.ports, now, &mut self.engine);
-    if self.engine.stage() == Stage::Closed {
-      return DeadlineStep::Closed;
-    }
-    DeadlineStep::Continued
   }
 
   /// Begins orderly close (`poll_shutdown`, then `poll_discard`) under `linger`.
@@ -1223,18 +1333,23 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       if let Some(waker) = janitor {
         self.wake.push(waker);
       }
-      let rest = self.hub.inbox.close();
-      self.commands.extend(rest);
+    }
+    let rest = self.hub.inbox.close();
+    for cmd in rest {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    let _ = self.hub.pulls.close();
 
-      let info = &self.hub.info;
-      let ports = &mut self.ports;
-      if let Err(fault) = self
-        .engine
-        .handle_deadline(now, |item| Ro::on_item(ports, item, info))
-      {
-        self.record_error(Error::from(fault));
-      }
-      Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    let info = &self.hub.info;
+    let ports = &mut self.ports;
+    if let Err(fault) = self
+      .engine
+      .handle_deadline(now, |item| Ro::on_item(ports, item, info))
+    {
+      self.record_error(Error::from(fault));
+    }
+    Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    loop {
       let _ = Ro::hand_over(
         &mut self.ports,
         now,
@@ -1243,35 +1358,145 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         &mut self.was_low,
         &mut self.wake,
       );
-      Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
-    }
-    for waker in self.wake.drain(..) {
-      waker.wake();
+      if !Ro::has_pending_news(&self.ports) {
+        break;
+      }
+      std::thread::yield_now();
     }
     if Ro::IS_CLIENT && !self.can_enter_orderly_end() {
       return Poll::Ready(self.finish_faulted());
     }
-    let deadline = self.linger.and_then(|limit| now.checked_add(limit));
-    self.server_end = ServerEnd::Shutdown { deadline };
+    let shutdown = self.is_client_explicit_shutdown();
+    Ro::finish_remaining(
+      &mut self.ports,
+      &mut self.commands,
+      &self.hub,
+      self.driver_error.as_ref(),
+      shutdown,
+      false,
+      &mut self.wake,
+    );
+    for waker in self.wake.drain(..) {
+      waker.wake();
+    }
+    let linger_deadline = self.linger.and_then(|limit| now.checked_add(limit));
+    let needs_flush = self.unflushed || self.io.as_ref().is_some_and(|io| io.waiting() > 0);
+    if needs_flush {
+      let deadline = if self.has_open_or_queued_stream() || self.write_lost_stream {
+        self.note_flush_pending(now);
+        self.flush_deadline
+      } else {
+        self.flush_deadline = None;
+        linger_deadline
+      };
+      self.server_end = ServerEnd::Flush {
+        deadline,
+        linger_deadline,
+      };
+    } else {
+      self.flush_deadline = None;
+      self.server_end = ServerEnd::Shutdown {
+        deadline: linger_deadline,
+      };
+    }
     self.poll_server_end(cx)
   }
 
-  /// Propagates any saved write error before finishing a faulted `Closing` or `Closed` exit.
+  /// Propagates any saved write error (when a stream was still open or had octets queued) before
+  /// finishing a faulted `Closing` or `Closed` exit.
   fn finish_faulted(&mut self) -> Result<(), Error> {
-    if let Some(err) = self.write_error.clone() {
+    if (self.has_open_or_queued_stream() || self.write_lost_stream)
+      && let Some(err) = self.write_error.clone()
+    {
       self.record_error(err);
     }
-    self.finish()
+    self.abrupt_end()
   }
 
-  /// Drives orderly close (`poll_shutdown`, then `poll_discard`), finishing when the peer closes,
-  /// [`SERVER_DISCARD_LIMIT`] octets are discarded, an error occurs, or `linger` expires.
+  /// Drives orderly close (`poll_flush`, `poll_shutdown`, then `poll_discard`), finishing when
+  /// the peer closes, [`SERVER_DISCARD_LIMIT`] octets are discarded, an error occurs, or the
+  /// active deadline expires.
   fn poll_server_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     loop {
       let now = (self.hub.clock)();
       self.last_now = now;
       match self.server_end {
         ServerEnd::Active => return Poll::Ready(self.abort_stream_and_finish()),
+        ServerEnd::Flush {
+          deadline,
+          linger_deadline,
+        } => {
+          let has_stream = self.has_open_or_queued_stream() || self.write_lost_stream;
+          if deadline.is_some_and(|d| d <= now) {
+            self.flush_deadline = None;
+            if has_stream {
+              self.record_error(Error::new(
+                ErrorKind::Timeout(Phase::Write),
+                RetryClass::Unknown,
+              ));
+            }
+            return Poll::Ready(self.abort_stream_and_finish());
+          }
+          let poll = match self.io.as_mut() {
+            Some(io) => io.poll_flush(cx),
+            None => return Poll::Ready(self.finish()),
+          };
+          if self.account(now).is_none() {
+            return Poll::Ready(self.abort_stream_and_finish());
+          }
+          match poll {
+            Poll::Ready(Ok(())) => {
+              let had_stream = self.has_open_or_queued_stream() || self.write_lost_stream;
+              self.unflushed = false;
+              self.flush_deadline = None;
+              self.flushed_exposed = self.engine.exposed;
+              let shutdown_deadline = if had_stream {
+                self.linger.and_then(|limit| now.checked_add(limit))
+              } else {
+                linger_deadline
+              };
+              self.server_end = ServerEnd::Shutdown {
+                deadline: shutdown_deadline,
+              };
+            }
+            Poll::Ready(Err(err)) => {
+              self.flush_deadline = None;
+              if self.has_open_or_queued_stream() || self.write_lost_stream {
+                self.record_error(err);
+              }
+              return Poll::Ready(self.abort_stream_and_finish());
+            }
+            Poll::Pending => {
+              let has_stream = self.has_open_or_queued_stream() || self.write_lost_stream;
+              let effective_deadline = if has_stream {
+                self.note_flush_pending(now);
+                self.flush_deadline
+              } else {
+                deadline
+              };
+              if effective_deadline != deadline {
+                self.server_end = ServerEnd::Flush {
+                  deadline: effective_deadline,
+                  linger_deadline,
+                };
+              }
+              if self.timer.poll(cx, now, effective_deadline).is_ready() {
+                self.flush_deadline = None;
+                if has_stream {
+                  self.record_error(Error::new(
+                    ErrorKind::Timeout(Phase::Write),
+                    RetryClass::Unknown,
+                  ));
+                }
+                return Poll::Ready(self.abort_stream_and_finish());
+              }
+              if let Some(io) = self.io.as_mut() {
+                io.settle();
+              }
+              return Poll::Pending;
+            }
+          }
+        }
         ServerEnd::Shutdown { deadline } => {
           let poll = match self.io.as_mut() {
             Some(io) => io.poll_shutdown(cx),
@@ -1287,20 +1512,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 discarded: 0,
               };
             }
-            Poll::Ready(Err(err)) => {
-              if Ro::IS_CLIENT {
-                self.record_error(err);
-              }
+            Poll::Ready(Err(_)) => {
               return Poll::Ready(self.abort_stream_and_finish());
             }
             Poll::Pending => {
               if self.timer.poll(cx, now, deadline).is_ready() {
-                if Ro::IS_CLIENT {
-                  self.record_error(Error::new(
-                    ErrorKind::Timeout(Phase::Write),
-                    RetryClass::Unknown,
-                  ));
-                }
                 return Poll::Ready(self.abort_stream_and_finish());
               }
               if let Some(io) = self.io.as_mut() {
@@ -1377,25 +1593,61 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       return Some(0);
     };
     let p = io.progress();
+    let exposed = p.exposed().saturating_sub(self.base.taken());
+    let wire = p.wire().saturating_sub(self.base.wire());
     let taken_since_base = p.taken().saturating_sub(self.base.taken());
     let delta_u64 = taken_since_base.saturating_sub(self.told);
     let Ok(delta) = usize::try_from(delta_u64) else {
+      self.write_failed = true;
+      self.engine.written(now, exposed, wire);
       self.record_error(Error::new(ErrorKind::Internal, RetryClass::Unknown));
       return None;
     };
     if self.engine.taken(delta).is_err() {
+      self.write_failed = true;
+      self.engine.written(now, exposed, wire);
       self.record_error(Error::new(ErrorKind::Internal, RetryClass::Unknown));
       return None;
     }
     self.told = self.told.saturating_add(delta as u64);
-    let exposed = p.exposed().saturating_sub(self.base.taken());
-    let wire = p.wire().saturating_sub(self.base.wire());
     self.engine.written(now, exposed, wire);
     Some(delta)
   }
 
   fn record_error(&mut self, err: Error) {
     self.driver_error.get_or_insert(err);
+  }
+
+  /// Returns `true` when this client connection is ending under an unprocessed local `shutdown()`
+  /// command (racing EOF, error, or driver drop before the engine handled `Command::Shutdown`),
+  /// without an earlier refusal reason such as a peer `GOAWAY` or idle close.
+  fn is_client_explicit_shutdown(&self) -> bool {
+    Ro::IS_CLIENT
+      && (self.pending_shutdown
+        || (!self.engine.local_shutdown
+          && self.engine.refuse_reason.is_none()
+          && self.commands.iter().any(Ro::is_shutdown_cmd)))
+  }
+
+  /// Drains any commands pushed into the client inbox since Step 1 and, if an unprocessed local
+  /// `shutdown()` is waiting, latches `pending_shutdown` and fails queued engine requests with
+  /// `ShutDown` / `Unprocessed` before an abrupt `receive_end` turns them into `Closed` or `Io`.
+  fn fail_queued_if_client_shutdown(&mut self) {
+    if !Ro::IS_CLIENT {
+      return;
+    }
+    self.hub.inbox.take(&mut self.taken);
+    for cmd in self.taken.drain(..) {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    if self.is_client_explicit_shutdown() {
+      self.pending_shutdown = true;
+      let info = &self.hub.info;
+      let ports = &mut self.ports;
+      self
+        .engine
+        .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+    }
   }
 
   /// Ends the connection: closes the inboxes, drops the stream first, aborts the engine
@@ -1472,10 +1724,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       drop(self.io.take());
     }
 
-    // 4. Abort remaining streams in the engine (skipped during panic unwinding).
+    // 4. Abort remaining streams in the engine (skipped during panic unwinding). If a local
+    //    `shutdown()` was requested before close, fail queued requests with `ShutDown` first.
+    let shutdown = !panicking && self.is_client_explicit_shutdown();
     if !panicking {
       let info = &self.hub.info;
       let ports = &mut self.ports;
+      if shutdown {
+        self
+          .engine
+          .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+      }
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
@@ -1485,6 +1744,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       &mut self.commands,
       &self.hub,
       self.driver_error.as_ref(),
+      shutdown,
       panicking,
       &mut self.wake,
     );
@@ -1527,5 +1787,104 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Drop for Owner<Ro, N, S> {
     if !self.finished {
       let _ = self.finish();
     }
+  }
+}
+
+#[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+mod overrun_tests {
+  use super::*;
+  use crate::{
+    Options,
+    driver::ports::Ports,
+    engine::{Client, RequestSettings},
+  };
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_proto::{BodyLength, ConnectInfo, Request};
+  use http_sim::{Plan, h2::H2Server, link};
+  use std::{future::Future as _, sync::Arc};
+
+  #[tokio::test(start_paused = true)]
+  async fn account_write_overrun_updates_exposed_and_marks_write_failed() {
+    let (c_end, s_end) = link(249, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let clock = || fulmar_net::LazyTimer::<<TokioNet as agnostic_net::Net>::Runtime>::now();
+    let now = clock();
+    let opts = Options::client();
+    let engine = Engine::<Client, Bytes>::new(&opts, now).expect("engine");
+    let published = Published {
+      open: engine.is_open(),
+      free: engine.free_streams(),
+      queued: engine.queued(),
+    };
+    let hub = Arc::new(Hub::<Client, Threads>::new(
+      published,
+      opts.max_queued(),
+      opts.limits().send_high_water(),
+      engine.stats(),
+      Arc::new(ConnectInfo::new(None)),
+      clock,
+    ));
+    let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
+    let mut owner =
+      Owner::<Client, TokioNet, Threads>::new(engine, stream, now, hub, ports, published);
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so client can open a request immediately.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut srv = std::pin::pin!(server.run_script(|_, _| http_sim::h2::ScriptControl::Continue));
+      let _ = srv.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+
+    let req = Request::post("http://sim.test/overrun")
+      .unwrap()
+      .into_parts()
+      .0;
+    let key = owner
+      .engine
+      .request(
+        now,
+        req,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("open");
+    owner.engine.fill(now);
+    assert!(!owner.engine.outbound().is_empty());
+
+    // Write the request bytes to the transport so `io.progress().exposed()` advances past the
+    // request's header block, then artificially roll `owner.told` back so `account` hits
+    // `WriteOverrun`.
+    {
+      let mut slices = [IoSlice::new(&[]); MAX_WRITE_SLICES];
+      let n = owner.engine.outbound().slices(&mut slices);
+      let io = owner.io.as_mut().expect("io");
+      let _ = io.poll_write(&mut cx, &slices[..n]);
+      let _ = io.poll_flush(&mut cx);
+    }
+    owner.told = 0;
+
+    assert!(owner.account(now).is_none(), "overrun must return None");
+    assert!(
+      owner.write_failed,
+      "WriteOverrun must set write_failed so finish writes nothing more"
+    );
+
+    let mut class = None;
+    owner.engine.abort(|item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == key
+      {
+        class = Some(f.fault().retry_class());
+      }
+    });
+    assert_eq!(
+      class,
+      Some(RetryClass::Unknown),
+      "WriteOverrun must still advance engine.exposed via written() so K3 is Unknown"
+    );
   }
 }

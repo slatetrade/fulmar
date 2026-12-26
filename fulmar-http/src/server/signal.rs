@@ -99,6 +99,11 @@ impl ServeState {
     self.inner.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
+  #[cfg(test)]
+  pub(super) fn hold_lock_for_test(&self) -> impl Drop + '_ {
+    self.lock()
+  }
+
   pub(crate) fn phase(&self) -> Phase {
     Phase::from_u8(self.phase_atomic.load(Ordering::Acquire))
   }
@@ -269,6 +274,13 @@ pub(crate) struct WaitSignal<'a> {
 }
 
 impl WaitSignal<'_> {
+  /// Returns the current phase if it has already reached `self.target`, without locking.
+  #[inline]
+  pub(crate) fn check_ready(&self) -> Option<Phase> {
+    let observed = self.state.phase();
+    (observed >= self.target).then_some(observed)
+  }
+
   /// Advances the target phase this waiter watches (for example, from [`Phase::Stopping`] to
   /// [`Phase::Over`]) so the same waiter is reused across the whole connection.
   pub(crate) fn advance_to(&mut self, target: Phase) {

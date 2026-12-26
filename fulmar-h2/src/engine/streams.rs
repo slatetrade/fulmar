@@ -322,6 +322,16 @@ impl<S, A: Allocator> Streams<S, A> {
     }
   }
 
+  /// Releases backing memory when empty if the table grew past `keep_slots`.
+  pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
+    if self.is_empty()
+      && (self.slots.capacity() > keep_slots
+        || self.by_id.capacity() > keep_slots.saturating_mul(2))
+    {
+      self.shrink();
+    }
+  }
+
   fn remove_id_entry(&mut self, id: StreamId) {
     if let Ok(pos) = self
       .by_id
