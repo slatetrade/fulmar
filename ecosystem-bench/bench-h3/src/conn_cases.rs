@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bench_common::h2_h3::{
-  FieldOracle, exchange_body_400, request_oracle, response_oracle_with_len, verify_fields,
+  FieldListOracle, exchange_body_400, request_oracle, response_oracle_with_len, verify_fields,
 };
 use bench_common::{BenchCase, CaseMeta};
 use bytes::{Buf, Bytes, BytesMut};
@@ -336,7 +336,7 @@ fn mem_quic_pair() -> (MemQuicConn, MemQuicConn) {
   (client, server)
 }
 
-fn build_http_request(oracle: &FieldOracle) -> http::Request<()> {
+fn build_http_request(oracle: &FieldListOracle) -> http::Request<()> {
   let mut method = http::Method::GET;
   let mut scheme = "https";
   let mut authority = "www.example.com";
@@ -367,7 +367,7 @@ fn build_http_request(oracle: &FieldOracle) -> http::Request<()> {
   req
 }
 
-fn build_http_response(oracle: &FieldOracle) -> http::Response<()> {
+fn build_http_response(oracle: &FieldListOracle) -> http::Response<()> {
   let mut status = http::StatusCode::OK;
   let mut headers = http::HeaderMap::new();
   for (k, v) in &oracle.fields {
@@ -427,7 +427,7 @@ impl H3AsyncPair {
     req_tpl: &http::Request<()>,
     resp_tpl: &http::Response<()>,
     body: &Bytes,
-    verify: Option<(&FieldOracle, &FieldOracle)>,
+    verify: Option<(&FieldListOracle, &FieldListOracle)>,
   ) -> Result<u64, String> {
     let req = req_tpl.clone();
     let resp = resp_tpl.clone();
@@ -533,8 +533,8 @@ impl H3AsyncPair {
           rq_fields.push((k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()));
         }
         verify_fields(
-          rq_fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
           req_orc,
+          rq_fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
         )?;
 
         let mut rs_fields: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -546,8 +546,8 @@ impl H3AsyncPair {
           rs_fields.push((k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()));
         }
         verify_fields(
-          rs_fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
           resp_orc,
+          rs_fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
         )?;
 
         if got_body.as_slice() != body.as_ref() {
@@ -577,8 +577,8 @@ impl Drop for H3AsyncPair {
 pub fn build_conn_cases(track_alloc: bool) -> Vec<BenchCase> {
   let req = request_oracle();
   let resp = response_oracle_with_len("400");
-  let body_vec = exchange_body_400();
-  let input_bytes = req.plain_bytes + resp.plain_bytes + body_vec.len();
+  let (body_vec, _body_hash) = exchange_body_400();
+  let input_bytes = req.raw_bytes + resp.raw_bytes + body_vec.len();
   let mut out = Vec::new();
 
   // 1. fulmar h3-proto::Connection (sans-I/O, static QPACK)

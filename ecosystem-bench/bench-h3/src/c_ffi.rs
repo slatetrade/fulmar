@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use bench_common::h2_h3::{FieldOracle, verify_fields};
+use bench_common::h2_h3::{FieldListOracle, verify_fields};
 use bench_common::{record_external_alloc, record_external_free, record_external_realloc};
 use libc::{c_int, size_t};
 use ls_qpack_rs_sys as lsq;
@@ -98,18 +98,22 @@ unsafe extern "C" fn tracked_free(ptr_in: *mut c_void, _user_data: *mut c_void) 
   unsafe { libc::free(raw as *mut c_void) };
 }
 
-static TRACKED_NG3_MEM: ng3::nghttp3_mem = ng3::nghttp3_mem {
+struct SyncNg3Mem(ng3::nghttp3_mem);
+// SAFETY: `TRACKED_NG3_MEM` contains only immutable function pointers and a null `user_data`.
+unsafe impl Sync for SyncNg3Mem {}
+
+static TRACKED_NG3_MEM: SyncNg3Mem = SyncNg3Mem(ng3::nghttp3_mem {
   user_data: ptr::null_mut(),
   malloc: Some(tracked_malloc),
   free: Some(tracked_free),
   calloc: Some(tracked_calloc),
   realloc: Some(tracked_realloc),
-};
+});
 
 #[inline]
 pub fn ng3_mem(track_alloc: bool) -> *const ng3::nghttp3_mem {
   if track_alloc {
-    &TRACKED_NG3_MEM
+    &TRACKED_NG3_MEM.0
   } else {
     unsafe { ng3::nghttp3_mem_default() }
   }
@@ -122,7 +126,7 @@ pub struct Ng3Headers {
 }
 
 impl Ng3Headers {
-  pub fn from_oracle(oracle: &FieldOracle) -> Self {
+  pub fn from_oracle(oracle: &FieldListOracle) -> Self {
     let storage: Vec<(Vec<u8>, Vec<u8>)> = oracle
       .fields
       .iter()
@@ -554,7 +558,7 @@ pub struct LsqHeaders {
 }
 
 impl LsqHeaders {
-  pub fn from_oracle(oracle: &FieldOracle) -> Self {
+  pub fn from_oracle(oracle: &FieldListOracle) -> Self {
     let total: usize = oracle.fields.iter().map(|(n, v)| n.len() + v.len()).sum();
     let mut buf = Vec::with_capacity(total);
     let mut hdrs = Vec::with_capacity(oracle.fields.len());
@@ -1061,10 +1065,10 @@ impl Drop for Ng3ConnPair {
 
 pub fn verify_recorded(
   recorded: &[(Vec<u8>, Vec<u8>)],
-  oracle: &FieldOracle,
+  oracle: &FieldListOracle,
 ) -> Result<(), String> {
   verify_fields(
-    recorded.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
     oracle,
+    recorded.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
   )
 }

@@ -4,8 +4,8 @@ use std::hint::black_box;
 
 use bench_common::fixtures::{QPACK_REQUEST_SRC, QPACK_RESPONSE_SRC, QpackFixture};
 use bench_common::h2_h3::{
-  FieldOracle, changing_request_oracles, request_oracle, response_oracle, response_oracle_with_len,
-  verify_fields,
+  FieldListOracle, changing_request_oracles, request_oracle, response_oracle,
+  response_oracle_with_len, verify_fields,
 };
 use bench_common::{BenchCase, CaseMeta};
 use bytes::{Bytes, BytesMut};
@@ -17,7 +17,7 @@ use crate::c_ffi::{
   verify_recorded,
 };
 
-fn decode_h3_proto_verify(wire: &[u8], oracle: &FieldOracle) -> Result<(), String> {
+fn decode_h3_proto_verify(wire: &[u8], oracle: &FieldListOracle) -> Result<(), String> {
   let mut scratch = vec![0u8; wire.len() * 4 + 256];
   let mut lines = h3_proto::qpack::decode_field_section_into(wire, &mut scratch)
     .map_err(|e| format!("h3-proto reference decode failed: {e:?}"))?;
@@ -29,8 +29,8 @@ fn decode_h3_proto_verify(wire: &[u8], oracle: &FieldOracle) -> Result<(), Strin
     got.push((pair.name().as_bytes().to_vec(), pair.value().to_vec()));
   }
   verify_fields(
-    got.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
     oracle,
+    got.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
   )
 }
 
@@ -42,7 +42,7 @@ fn build_7a_for(
   workload_id: &'static str,
   workload_label: &'static str,
   src: &'static str,
-  oracle: FieldOracle,
+  oracle: FieldListOracle,
   track_alloc: bool,
 ) -> Vec<BenchCase> {
   let fixture = QpackFixture::build(src);
@@ -185,11 +185,11 @@ fn build_7a_for(
           return Err(format!("verilith-qpack decode failed: {res:?}"));
         }
         verify_fields(
+          &orc,
           (0..f.len()).map(|i| {
             let (n, v, _) = f.get(i);
             (n, v)
           }),
-          &orc,
         )
       }),
       run: Box::new(move || {
@@ -230,7 +230,7 @@ fn build_7a_for(
         let hdrs = d
           .decode(&wire_chk, 65_536)
           .map_err(|e| format!("quiche qpack decode failed: {e:?}"))?;
-        verify_fields(hdrs.iter().map(|h| (h.name(), h.value())), &orc)
+        verify_fields(&orc, hdrs.iter().map(|h| (h.name(), h.value())))
       }),
       run: Box::new(move || {
         let hdrs = dec
@@ -270,11 +270,11 @@ fn build_7a_for(
         let dec = h3::qpack::decode_stateless(&mut cur, 65_536)
           .map_err(|e| format!("h3 decode_stateless failed: {e:?}"))?;
         verify_fields(
+          &orc,
           dec
             .fields
             .iter()
             .map(|f| (f.name.as_ref(), f.value.as_ref())),
-          &orc,
         )
       }),
       run: Box::new(move || {
@@ -315,11 +315,11 @@ fn build_7a_for(
         let dec = qpack::decode_stateless(&mut cur, 65_536)
           .map_err(|e| format!("qpack decode_stateless failed: {e:?}"))?;
         verify_fields(
+          &orc,
           dec
             .fields
             .iter()
             .map(|f| (f.name.as_ref(), f.value.as_ref())),
-          &orc,
         )
       }),
       run: Box::new(move || {
@@ -346,10 +346,10 @@ fn build_7a_for(
 fn build_7b_for(
   workload_id: &'static str,
   workload_label: &'static str,
-  oracle: FieldOracle,
+  oracle: FieldListOracle,
   track_alloc: bool,
 ) -> Vec<BenchCase> {
-  let input_bytes = oracle.plain_bytes;
+  let input_bytes = oracle.raw_bytes;
   let mut out = Vec::new();
 
   // 1. fulmar h3-proto::qpack::encode_field_section
@@ -960,12 +960,9 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
   let req = request_oracle();
   let resp0 = response_oracle_with_len("0");
   let changing = changing_request_oracles();
-  let repeat_bytes = req.plain_bytes + resp0.plain_bytes;
-  let changing_conn_bytes: usize = changing
-    .iter()
-    .map(|o| o.plain_bytes + resp0.plain_bytes)
-    .sum();
-  let changing_codec_bytes: usize = changing.iter().map(|o| o.plain_bytes).sum();
+  let repeat_bytes = req.raw_bytes + resp0.raw_bytes;
+  let changing_conn_bytes: usize = changing.iter().map(|o| o.raw_bytes + resp0.raw_bytes).sum();
+  let changing_codec_bytes: usize = changing.iter().map(|o| o.raw_bytes).sum();
 
   let mut out = Vec::new();
 
@@ -1515,11 +1512,11 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
               return Err(format!("verilith-qpack decode failed: {res:?}"));
             }
             verify_fields(
+              orc,
               (0..out_f.len()).map(|i| {
                 let (n, v, _) = out_f.get(i);
                 (n, v)
               }),
-              orc,
             )?;
             ds_b.clear();
             d.take_output(&mut ds_b);
@@ -1765,11 +1762,11 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
             return Err(format!("verilith-qpack decode failed: {res:?}"));
           }
           verify_fields(
+            orc,
             (0..out_f.len()).map(|i| {
               let (n, v, _) = out_f.get(i);
               (n, v)
             }),
-            orc,
           )?;
           ds_b.clear();
           d.take_output(&mut ds_b);

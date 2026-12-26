@@ -402,8 +402,8 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
         }
         let fields = got_hdrs.ok_or_else(|| String::from("h3 missing HEADERS frame"))?;
         verify_fields(
-          fields.iter().map(|f| (f.name.as_ref(), f.value.as_ref())),
           &orc,
+          fields.iter().map(|f| (f.name.as_ref(), f.value.as_ref())),
         )?;
         if got_body != exp_body {
           return Err(format!(

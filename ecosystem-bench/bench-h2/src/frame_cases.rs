@@ -19,6 +19,7 @@ const FRAME_COUNT: usize = 1_000;
 struct FrameCorpus {
   wire: Vec<u8>,
   header_hash: u64,
+  header_hash_no_push_flags: u64,
   frame_count: usize,
 }
 
@@ -39,6 +40,7 @@ fn build_frame_corpus() -> FrameCorpus {
   let settings = Limits::for_server().to_settings(false);
   let prio = h2_proto::frame::PrioritySpec::new(false, dep, 15);
   let mut header_hash = FNV_OFFSET;
+  let mut header_hash_no_push_flags = FNV_OFFSET;
 
   for i in 0..FRAME_COUNT {
     let n = match i % 12 {
@@ -69,12 +71,16 @@ fn build_frame_corpus() -> FrameCorpus {
     let fl = tmp[4];
     let st = u32::from_be_bytes([tmp[5], tmp[6], tmp[7], tmp[8]]) & 0x7fff_ffff;
     header_hash = hash_frame_header(header_hash, len, ty, fl, st);
+    let fl_no_push = if ty == 0x05 { 0 } else { fl };
+    header_hash_no_push_flags =
+      hash_frame_header(header_hash_no_push_flags, len, ty, fl_no_push, st);
     wire.extend_from_slice(&tmp[..n]);
   }
 
   FrameCorpus {
     wire,
     header_hash,
+    header_hash_no_push_flags,
     frame_count: FRAME_COUNT,
   }
 }
@@ -330,7 +336,7 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
   // 4. fluke-h2-parse::Frame::parse
   {
     let wire_check = corpus.wire.clone();
-    let expected_hash = corpus.header_hash;
+    let expected_hash = corpus.header_hash_no_push_flags;
     let expected_count = corpus.frame_count;
     let mut rm = fluke_buffet::RollMut::alloc().expect("fluke_buffet RollMut::alloc");
     while rm.cap() < corpus.wire.len() {
@@ -350,7 +356,7 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "nom-based 9-byte header parser over `fluke-buffet::Roll`",
+        scope_note: "nom-based 9-byte header parser over `fluke-buffet::Roll` (`FrameType::PushPromise` drops flags byte)",
       },
       check: Box::new(move || {
         let mut rm = fluke_buffet::RollMut::alloc().map_err(|e| format!("alloc: {e:?}"))?;
@@ -400,7 +406,7 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
       buffet::bufpool::initialize_allocator_with_num_bufs(64).expect("buffet pool init");
     }
     let wire_check = corpus.wire.clone();
-    let expected_hash = corpus.header_hash;
+    let expected_hash = corpus.header_hash_no_push_flags;
     let expected_count = corpus.frame_count;
     let mut rm = buffet::RollMut::alloc().expect("buffet RollMut::alloc");
     while rm.cap() < corpus.wire.len() {
@@ -420,7 +426,7 @@ pub fn build_frame_cases() -> Vec<BenchCase> {
         is_fulmar: false,
         fulmar_variant: "",
         is_reference_floor: false,
-        scope_note: "nom-based 9-byte header parser over `buffet::Roll` (successor to fluke-h2-parse)",
+        scope_note: "nom-based 9-byte header parser over `buffet::Roll` (`FrameType::PushPromise` drops flags byte)",
       },
       check: Box::new(move || {
         let mut rm = buffet::RollMut::alloc().map_err(|e| format!("alloc: {e:?}"))?;
