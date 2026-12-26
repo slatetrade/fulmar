@@ -94,6 +94,37 @@ fn basic_is_base64() {
 }
 
 #[test]
+fn basic_credentials_refuse_control_bytes() {
+  let origin = Origin::parse("https://example.com").unwrap();
+
+  // Percent-encoded ASCII control bytes in username or password are refused without leaking them.
+  for bad in [
+    "http://user%0A:pass@proxy:8080",
+    "http://user%00:pass@proxy:8080",
+    "http://user%1F:pass@proxy:8080",
+    "http://user%7F:pass@proxy:8080",
+    "http://user:pass%0A@proxy:8080",
+    "http://user:pass%00@proxy:8080",
+    "http://user:pass%0D@proxy:8080",
+    "http://user:pass%7F@proxy:8080",
+  ] {
+    let err = ProxyOptions::new(bad).unwrap_err();
+    assert_eq!(err.option(), "proxy", "expected refusal for {bad:?}");
+    let disp = err.to_string();
+    let dbg = format!("{err:?} {err:#?}");
+    assert!(!disp.contains("user") && !disp.contains("pass"));
+    assert!(!dbg.contains("user") && !dbg.contains("pass"));
+  }
+
+  // Printable UTF-8 and `:` in password remain accepted.
+  let utf8_opts = ProxyOptions::new("http://al%C3%A9:s%3A%E2%9C%93@proxy:8080").unwrap();
+  let utf8_route = utf8_opts.route(&origin).unwrap();
+  let mut expected = b"Basic ".to_vec();
+  encode_base64("alé:s:✓".as_bytes(), &mut expected);
+  assert_eq!(utf8_route.authorization(), Some(expected.as_slice()));
+}
+
+#[test]
 fn every_split_of_every_answer() {
   let origin = Origin::parse("https://e.org").unwrap();
 

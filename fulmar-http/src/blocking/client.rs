@@ -214,15 +214,16 @@ impl<P: BlockingWire> BlockingClientCore<P> {
           Err((err, mut returned)) => {
             let time_left = total.is_none_or(|deadline| Instant::now() < deadline);
             let options = returned.as_deref().map_or(&saved_options, Request::options);
-            let next_want = retry::again(
-              &err,
-              Version::Http11,
+            let next_want = retry::again(retry::Attempt {
+              error: &err,
+              version: Version::Http11,
+              versions: &[Version::Http11],
               reused,
               options,
-              returned.is_some(),
+              came_back: returned.is_some(),
               attempt,
               time_left,
-            );
+            });
             if let Some(retry_want) = next_want
               && let Some(mut retry_req) = returned.take()
             {
@@ -261,7 +262,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
       #[cfg(feature = "decompress")]
       let response = if asked_decompress {
-        decode::maybe_decode_blocking(response, hop_method.as_str(), &self.config.limits)
+        decode::maybe_decode_blocking(response, hop_method.as_str(), &self.config.limits, total)
       } else {
         response
       };
@@ -301,18 +302,25 @@ impl Clone for Client {
 impl Client {
   /// Creates a blocking client with the validated `options`.
   ///
+  /// The blocking client speaks HTTP/1.1 alone. When the `h2` feature is enabled, `versions` must
+  /// include [`Version::Http11`], and HTTP/2 options are ignored.
+  ///
   /// # Errors
   ///
   /// Returns [`OptionsError`] naming `"resolver"` if a custom async resolver was installed on
-  /// `options.dial()`, or naming any other invalid timeout, pool limit, default field, or dial
-  /// option.
+  /// `options.dial()`, `"versions"` if HTTP/1.1 is not allowed, or any other invalid timeout, pool
+  /// limit, default field, or dial option.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
-    let (dial_options, pool_limits, limits, timeouts, config) = options.validate_and_split()?;
-    let dialer = Dialer::new(dial_options)?;
-    let protocol = BlockingHttp::new(dialer, limits, timeouts);
-    let pool = BlockingPool::new(protocol, pool_limits, &timeouts);
+    let split = options.validate_and_split()?;
+    #[cfg(feature = "h2")]
+    if !split.config.versions.contains(Version::Http11) {
+      return Err(OptionsError::new("versions"));
+    }
+    let dialer = Dialer::new(split.dial)?;
+    let protocol = BlockingHttp::new(dialer, split.limits, split.timeouts);
+    let pool = BlockingPool::new(protocol, split.pool, &split.timeouts);
     Ok(Self {
-      inner: Arc::new(BlockingClientCore::new(pool, config)),
+      inner: Arc::new(BlockingClientCore::new(pool, split.config)),
     })
   }
 

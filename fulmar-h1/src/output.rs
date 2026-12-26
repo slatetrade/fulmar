@@ -238,6 +238,12 @@ impl Output {
     self.staged.settle();
   }
 
+  /// Allocated capacity of the internal staging window, for idle-memory assertions.
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) const fn staged_capacity(&self) -> usize {
+    self.staged.capacity()
+  }
+
   fn collect_slices<'a>(&'a self, slices: &mut [IoSlice<'a>; MAX_WRITE_PARTS]) -> usize {
     let staged_filled = self.staged.filled();
     let mut staged_pos = 0usize;

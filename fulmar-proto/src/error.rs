@@ -180,7 +180,8 @@ pub enum ErrorKind {
   Protocol,
   /// The peer gave up on this exchange, and not on the connection.
   Reset,
-  /// The peer wants this request over an older version of HTTP.
+  /// The peer wants another version of HTTP, or refused the offered protocol in the TLS
+  /// handshake (ALPN).
   OtherVersion,
   /// A fault of this library. One connection has paid for it.
   Internal,

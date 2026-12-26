@@ -190,6 +190,19 @@ pub struct ValidatedMeta {
 }
 
 impl ValidatedMeta {
+  /// What is taken for granted of a request whose header list was too long to
+  /// be read: no `HEAD`, no `CONNECT`, and no `content-length`.
+  #[inline]
+  pub(crate) const fn unread_request() -> Self {
+    Self {
+      method_head: false,
+      is_connect: false,
+      is_extended_connect: false,
+      status_code: None,
+      content_length: None,
+    }
+  }
+
   /// Returns `true` for a `HEAD` request.
   #[inline]
   pub const fn method_head(&self) -> bool {

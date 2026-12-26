@@ -1,8 +1,8 @@
 //! Streaming response decompression tests (`gzip`, `deflate`, bombs, pass-throughs, and faults).
 
 use crate::{
-  ClientOptions, ConnectInfo, Error, ErrorKind, Limit, Limits, Origin, Request, Response,
-  RetryClass, SendError, StatusCode, Version, client::Client, wire::Wire,
+  ClientOptions, ConnectInfo, Error, ErrorKind, Limit, Limits, Origin, Phase, Request, Response,
+  RetryClass, SendError, StatusCode, Timeouts, Version, client::Client, wire::Wire,
 };
 use agnostic_lite::tokio::TokioRuntime;
 use fulmar_h1::{ClientOptions as H1ClientOptions, H1Connection};
@@ -104,9 +104,9 @@ impl Wire for DecodeWire {
 
 fn make_client(ends: impl IntoIterator<Item = End>, options: ClientOptions) -> Client<DecodeWire> {
   let wire = DecodeWire::new(ends, &options);
-  let (_dial, pool_limits, _limits, timeouts, config) = options.validate_and_split().unwrap();
-  let pool = ClientPool::new(wire, pool_limits, &timeouts);
-  Client::new(pool, config)
+  let split = options.validate_and_split().unwrap();
+  let pool = ClientPool::new(wire, split.pool, &split.timeouts);
+  Client::new(pool, split.config)
 }
 
 /// Standard IEEE CRC-32 for building RFC 1952 gzip test fixtures without external crates.
@@ -844,4 +844,94 @@ async fn broken_bodies() {
     let err = resp.into_body().collect(1024).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Closed);
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_decode_honors_total_deadline() {
+  use std::time::Duration;
+
+  // Compress a payload larger than one chunk so bytes remain buffered inside the decoder after
+  // reading the first byte or chunk.
+  let plain = vec![b'z'; 96 * 1024];
+  let (gz, _) = gzip_member(&plain);
+  let wire = coded_response("gzip", &gz);
+
+  let opts = ClientOptions::new()
+    .with_decompress(true)
+    .with_timeouts(Timeouts::client().with_total(Some(Duration::from_secs(5))));
+
+  // 1. `read()` after advancing past `total` must fail with `Timeout(Total)` (`Unknown`).
+  {
+    let (c, s) = http_sim::link(230, Plan::new());
+    let _srv = tokio::spawn(Script::new(s).answer(wire.clone()).run());
+    let client = make_client([c], opts.clone());
+
+    let resp = client
+      .send_request(Request::get("http://h/total-read").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let mut one = [0u8; 1];
+    assert_eq!(body.read(&mut one).await.unwrap(), 1);
+    assert_eq!(one[0], b'z');
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    let mut more = [0u8; 1024];
+    let err = body.read(&mut more).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+  }
+
+  // 2. `data()` after advancing past `total` must also fail with `Timeout(Total)` (`Unknown`).
+  {
+    let (c, s) = http_sim::link(231, Plan::new());
+    let _srv = tokio::spawn(Script::new(s).answer(wire).run());
+    let client = make_client([c], opts);
+
+    let resp = client
+      .send_request(Request::get("http://h/total-data").unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let first = body.data().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    assert!(first.len() < plain.len());
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    let err = body.data().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resubmitted_returned_request_still_decodes() {
+  let plain = b"hello-resubmitted-gzip-body";
+  let (gz, _) = gzip_member(plain);
+  let wire = coded_response("gzip", &gz);
+
+  let opts = ClientOptions::new().with_decompress(true);
+
+  // First call fails on dial (no connection queued), returning the request inside `SendError`.
+  let failing_client = make_client([], opts.clone());
+  let send_err = failing_client
+    .send_request(Request::get("http://h/retry-gzip").unwrap())
+    .await
+    .unwrap_err();
+  assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+  let returned = send_err.into_parts().1.expect("request returned");
+  assert!(
+    returned.head().fields().get("accept-encoding").is_none(),
+    "auto-inserted accept-encoding must be stripped from returned request"
+  );
+
+  // Resubmitting the returned request against a gzip server must still decode automatically.
+  let (c, s) = http_sim::link(232, Plan::new());
+  let _srv = tokio::spawn(Script::new(s).answer(wire).run());
+  let working_client = make_client([c], opts);
+  let resp = working_client.send_request(*returned).await.unwrap();
+  assert!(resp.fields().get("content-encoding").is_none());
+  assert_eq!(resp.into_body().collect(1024).await.unwrap(), plain);
 }

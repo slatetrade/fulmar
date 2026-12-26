@@ -116,10 +116,7 @@ async fn wss_suite<N: Net>() {
     let (mut ws, _resp) = connect::<N>(&url, opts).await.unwrap();
     assert!(ws.get_ref().info().tls().is_some());
     ws.send_text("over tls").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("over tls".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("over tls"));
     assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
   };
 
@@ -347,10 +344,7 @@ async fn a_configuration_of_your_own_is_used() {
     );
     let (mut ws, _) = connect::<N>(&url, opts).await.unwrap();
     ws.send_text("p384").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("p384".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("p384"));
     assert!(ws.close(CloseCode::Normal, "").await.unwrap().clean());
   };
 
@@ -400,10 +394,7 @@ async fn no_alpn_goes_out() {
     let (mut ws, _) = connect::<N>(&url, opts).await.unwrap();
     assert_eq!(ws.get_ref().info().version(), None);
     ws.send_text("no alpn").await.unwrap();
-    assert_eq!(
-      ws.next().await.unwrap().unwrap(),
-      Message::Text("no alpn".into())
-    );
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("no alpn"));
     assert!(ws.close(CloseCode::Normal, "").await.unwrap().clean());
   };
 
@@ -464,10 +455,7 @@ async fn sessions_are_shared() {
       "first connection must be a full handshake"
     );
     ws1.send_text("first").await.unwrap();
-    assert_eq!(
-      ws1.next().await.unwrap().unwrap(),
-      Message::Text("first".into())
-    );
+    assert_eq!(ws1.next().await.unwrap().unwrap(), Message::text("first"));
     assert!(ws1.close(CloseCode::Normal, "1").await.unwrap().clean());
 
     // Second connection uses another clone of the same `ClientOptions` and resumes.
@@ -482,10 +470,7 @@ async fn sessions_are_shared() {
       "second connection with cloned ClientOptions must resume the TLS session"
     );
     ws2.send_text("second").await.unwrap();
-    assert_eq!(
-      ws2.next().await.unwrap().unwrap(),
-      Message::Text("second".into())
-    );
+    assert_eq!(ws2.next().await.unwrap().unwrap(), Message::text("second"));
     assert!(ws2.close(CloseCode::Normal, "2").await.unwrap().clean());
   };
 
@@ -494,4 +479,153 @@ async fn sessions_are_shared() {
   })
   .await
   .expect("session resumption timed out");
+}
+
+#[tokio::test]
+async fn wss_upgrade_settles_tls_receive_window_and_preserves_pipelined_frames() {
+  use fulmar_reactor::{
+    ServerRole, WebSocket,
+    proto::{
+      Connection, ConnectionConfig,
+      connection::role,
+      handshake::{
+        ExtraHeaders,
+        h1::{Accept, ServerHandshake, ServerProgress},
+      },
+    },
+  };
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+  use std::time::Instant;
+
+  type N = agnostic_net::tokio::Net;
+  type Rt = <N as Net>::Runtime;
+
+  tokio::time::timeout(Duration::from_secs(20), async {
+    let (cert_der, key_der) = self_signed();
+    let provider = fulmar_tls::default_provider();
+    let acceptor = tls_acceptor::<N>(Arc::clone(&provider), cert_der.clone(), key_der);
+    let client_config = Arc::new(client_config_trusting(provider, cert_der));
+
+    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("wss://localhost:{}/settle", addr.port());
+
+    let make_opts = || {
+      ClientOptions::new().with_dial(
+        DialOptions::new()
+          .with_resolver(Arc::new(FixedResolver(addr)))
+          .with_tls(TlsClient::from_config(Arc::clone(&client_config))),
+      )
+    };
+
+    // Part 1: an idle WSS connection releases its empty 68 KiB thread-lent TLS
+    // receive window immediately on return from `connect`.
+    {
+      let (checked_tx, checked_rx) = futures_channel::oneshot::channel::<()>();
+      let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let (mut ws, _) = accept::<Rt, _>(tls, AcceptOptions::new()).await.unwrap();
+        let _ = checked_rx.await;
+        while let Some(msg) = ws.next().await {
+          ws.send(msg.unwrap()).await.unwrap();
+        }
+        assert!(ws.closed().unwrap().clean());
+      };
+
+      let client = async {
+        let (mut ws, _) = connect::<N>(&url, make_opts()).await.unwrap();
+        let dbg = format!("{:?}", ws.get_ref());
+        assert!(
+          dbg.contains("Window { len: 0, capacity: 0 }"),
+          "idle WSS connection must release its empty TLS receive window after upgrade, got: {dbg}"
+        );
+        let _ = checked_tx.send(());
+        ws.send_text("after-settle").await.unwrap();
+        assert_eq!(
+          ws.next().await.unwrap().unwrap(),
+          Message::text("after-settle")
+        );
+        assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
+      };
+
+      futures_util::join!(server, client);
+    }
+
+    // Part 2: a >4 KiB frame pipelined behind the 101 in the same TLS record
+    // survives `stream.settle()` while still returning the 68 KiB lent buffer.
+    {
+      let expected = "p".repeat(10 * 1024);
+      let server_payload = expected.clone();
+
+      let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut hs = ServerHandshake::new();
+        let mut acc = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+          let got = tls.read(&mut chunk).await.unwrap();
+          assert!(got > 0, "client upgrade request reached server");
+          acc.extend_from_slice(&chunk[..got]);
+          match hs.handle(&acc).unwrap() {
+            ServerProgress::NeedMore => continue,
+            ServerProgress::Upgrade(mut pending) => {
+              pending.validate_accept(&Accept::new()).unwrap();
+              break;
+            }
+            other => panic!("expected Upgrade request, got {other:?}"),
+          }
+        }
+
+        let mut resp_buf = vec![0u8; 4096];
+        let (resp_len, negotiated) = hs
+          .encode_response(&ExtraHeaders::from(&[][..]), &mut resp_buf)
+          .unwrap();
+
+        let mut conn = Connection::new(
+          &negotiated,
+          ConnectionConfig::new(),
+          role::Server::new(),
+          Instant::now(),
+        );
+        let mut frame_buf = vec![0u8; server_payload.len() + 64];
+        let frame_len = conn.encode_text(&server_payload, &mut frame_buf).unwrap();
+
+        let mut combined = Vec::with_capacity(resp_len + frame_len);
+        combined.extend_from_slice(&resp_buf[..resp_len]);
+        combined.extend_from_slice(&frame_buf[..frame_len]);
+        tls.write_all(&combined).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut ws = WebSocket::<Rt, ServerRole, _>::after_handshake(
+          tls,
+          &negotiated,
+          &AcceptOptions::new(),
+        );
+        while let Some(msg) = ws.next().await {
+          ws.send(msg.unwrap()).await.unwrap();
+        }
+        assert!(ws.closed().unwrap().clean());
+      };
+
+      let client = async {
+        let (mut ws, _) = connect::<N>(&url, make_opts()).await.unwrap();
+        let dbg = format!("{:?}", ws.get_ref());
+        assert!(
+          !dbg.contains("capacity: 69632"),
+          "pipelined WSS connection must release the 68 KiB thread-lent buffer on settle, got: {dbg}"
+        );
+        assert_eq!(
+          ws.next().await.unwrap().unwrap(),
+          Message::text(&expected)
+        );
+        assert!(ws.close(CloseCode::Normal, "bye").await.unwrap().clean());
+      };
+
+      futures_util::join!(server, client);
+    }
+  })
+  .await
+  .expect("wss settle test timed out");
 }

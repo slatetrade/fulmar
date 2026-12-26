@@ -2,7 +2,7 @@
 //! and `PRIORITY_UPDATE` frame payload codec).
 //!
 //! Operates in a single linear pass with zero allocation and zero panics across
-//! all four capability tiers (`std`, `alloc`, `no-atomic`, and bare `no_std`).
+//! all capability tiers (`std`, `alloc`, and bare `no_std`).
 //! Uses the crate's RFC 8941 §4.2.2 Structured Fields Dictionary parser so
 //! `PRIORITY_UPDATE` frame framing and semantic priority decoding share one
 //! exact grammar.

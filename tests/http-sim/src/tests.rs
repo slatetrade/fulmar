@@ -1,4 +1,4 @@
-use crate::{Plan, Script, Side, link};
+use crate::{Caller, Ending, Plan, Script, Side, link};
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::{
   future::poll_fn,
@@ -320,4 +320,214 @@ async fn script_handles_counted_chunked_interims_early_answers_and_close() {
 
   let seen = server_task.await.unwrap();
   assert_eq!(seen[0], req1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn caller_decodes_counted_chunked_trailers_head_and_endings() {
+  const REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+  let (client, mut server) = link(23, Plan::new().with_cuts());
+  let mut caller = Caller::new(client);
+
+  let server_task = tokio::spawn(async move {
+    let mut buf = [0u8; REQ.len()];
+    server.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, REQ);
+    server
+      .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+      .await
+      .unwrap();
+    server
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+      .await
+      .unwrap();
+    server
+      .write_all(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nX-End: yes\r\n\r\n",
+      )
+      .await
+      .unwrap();
+    server
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")
+      .await
+      .unwrap();
+    server.close().await.unwrap();
+  });
+
+  caller.send(REQ).await.unwrap();
+  let a100 = caller.answer(false).await.unwrap();
+  assert_eq!(a100.status(), 100);
+  assert!(a100.body().is_empty());
+
+  let a1 = caller.answer(false).await.unwrap();
+  assert_eq!(a1.status(), 200);
+  assert_eq!(a1.body(), b"hello");
+
+  let a2 = caller.answer(false).await.unwrap();
+  assert_eq!(a2.status(), 200);
+  assert_eq!(a2.body(), b"abcde");
+  assert_eq!(a2.trailers(), b"X-End: yes\r\n");
+
+  let a3 = caller.answer(true).await.unwrap();
+  assert_eq!(a3.status(), 200);
+  assert!(a3.body().is_empty());
+
+  assert!(caller.answer(false).await.is_none());
+  assert_eq!(caller.end().await, Ending::Fin);
+  server_task.await.unwrap();
+
+  // Reset case.
+  let (client, server) = link(29, Plan::new().with_reset(Side::Right, 10));
+  let mut caller = Caller::new(client);
+  let mut srv = server;
+  let srv_task = tokio::spawn(async move {
+    let _ = srv
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npart")
+      .await;
+  });
+  assert!(caller.answer(false).await.is_none());
+  assert_eq!(caller.end().await, Ending::Reset);
+  srv_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_stop_and_eof_pauses_writes_and_delivers_read_eof() {
+  let (mut left, mut right) = link(21, Plan::new().with_stop_and_eof(Side::Left, 6));
+  right.write_all(b"reply").await.unwrap();
+
+  let (waker, _) = counting_waker();
+  let mut cx = Context::from_waker(&waker);
+  let Poll::Ready(Ok(6)) = Pin::new(&mut left).poll_write(&mut cx, b"0123456789") else {
+    panic!("expected exact 6-byte write");
+  };
+  assert!(
+    Pin::new(&mut left)
+      .poll_write(&mut cx, b"6789")
+      .is_pending()
+  );
+
+  // Left reads the buffered reply followed by clean EOF.
+  let mut back = Vec::new();
+  left.read_to_end(&mut back).await.unwrap();
+  assert_eq!(back, b"reply");
+
+  // Right reads all 6 accepted bytes followed by clean EOF.
+  let mut got = Vec::new();
+  right.read_to_end(&mut got).await.unwrap();
+  assert_eq!(got, b"012345");
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_write_error_fails_writes_while_reads_continue() {
+  let (mut left, mut right) = link(22, Plan::new().with_write_error(Side::Left, 4));
+  assert_eq!(left.write(b"abcdefgh").await.unwrap(), 4);
+  assert_eq!(
+    left.write(b"efgh").await.unwrap_err().kind(),
+    io::ErrorKind::BrokenPipe
+  );
+
+  right.write_all(b"413").await.unwrap();
+  right.close().await.unwrap();
+  let mut ans = Vec::new();
+  left.read_to_end(&mut ans).await.unwrap();
+  assert_eq!(ans, b"413");
+
+  let mut got = [0u8; 4];
+  right.read_exact(&mut got).await.unwrap();
+  assert_eq!(&got, b"abcd");
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test(start_paused = true)]
+async fn h2_peers_exchange_out_of_order_and_trailers() {
+  use crate::h2::{H2Client, H2Server, PeerEvent, ScriptControl};
+  use h2_proto::{H2Error, StreamId};
+
+  let (c_end, s_end) = link(
+    11,
+    Plan::new()
+      .with_cuts()
+      .with_delays(Duration::from_millis(1)..Duration::from_millis(5)),
+  );
+
+  let server_task = tokio::spawn(async move {
+    let mut server = H2Server::new(s_end);
+    let mut held: Vec<StreamId> = Vec::new();
+    server
+      .run_script(|peer, ev| {
+        if let PeerEvent::StreamEnded(sid) = ev {
+          held.push(sid);
+          if held.len() == 2 {
+            let second = held.pop().unwrap();
+            let first = held.pop().unwrap();
+            let b2 = peer.stream(second).unwrap().data.clone();
+            peer
+              .send_response(
+                second,
+                200,
+                &[("x-order", "second")],
+                b2,
+                Some(vec![("x-tr".into(), "s2".into())]),
+              )
+              .unwrap();
+            let b1 = peer.stream(first).unwrap().data.clone();
+            peer
+              .send_response(first, 200, &[("x-order", "first")], b1, None)
+              .unwrap();
+          }
+        }
+        ScriptControl::Continue
+      })
+      .await;
+    server.into_report()
+  });
+
+  let mut client = H2Client::new(c_end);
+  let s1 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/one",
+      &[],
+      b"alpha".to_vec(),
+      None,
+    )
+    .unwrap();
+  let s2 = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/two",
+      &[],
+      b"beta".to_vec(),
+      Some(vec![("x-req-tr".into(), "r2".into())]),
+    )
+    .unwrap();
+
+  let mut order = Vec::new();
+  client
+    .run_script(|peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        order.push(sid);
+        if order.len() == 2 {
+          let _ = peer.send_goaway(H2Error::NoError, &[]);
+          return ScriptControl::FlushAndClose;
+        }
+      }
+      ScriptControl::Continue
+    })
+    .await;
+
+  let s_rep = server_task.await.unwrap();
+  let c_rep = client.into_report();
+  assert_eq!(order, vec![s2, s1]);
+  assert_eq!(c_rep.streams[&s1].data, b"alpha");
+  assert_eq!(c_rep.streams[&s2].data, b"beta");
+  assert_eq!(c_rep.streams[&s2].trailer("x-tr"), Some(b"s2".as_slice()));
+  assert_eq!(
+    s_rep.streams[&s2].trailer("x-req-tr"),
+    Some(b"r2".as_slice())
+  );
+  assert_eq!(s_rep.open_streams, 0);
 }

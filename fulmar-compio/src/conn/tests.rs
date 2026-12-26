@@ -41,7 +41,7 @@ async fn echo_text_round_trip() {
     server
   });
   let msg = client.next().await.unwrap().unwrap();
-  assert_eq!(msg, Message::Text("hello".into()));
+  assert_eq!(msg, Message::text("hello"));
   drop(echo.await);
 }
 
@@ -164,7 +164,7 @@ async fn cancelled_send_flushes_before_close() {
   // The orphaned frame still precedes the Close on the wire (RFC 6455
   // §5.5.1: no data frames after the Close).
   let m = client.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("zombie".into()));
+  assert_eq!(m, Message::text("zombie"));
   assert!(client.next().await.is_none());
   assert!(client.closed().unwrap().clean());
   let sread = reader.await.unwrap();
@@ -198,11 +198,11 @@ async fn cancelled_next_preserves_the_connection() {
   // connection when the future dropped, and nothing was lost.
   client.send_text("after cancel").await.unwrap();
   let m = server.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("after cancel".into()));
+  assert_eq!(m, Message::text("after cancel"));
   // And the reverse direction too.
   server.send_text("echo").await.unwrap();
   let m = client.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("echo".into()));
+  assert_eq!(m, Message::text("echo"));
 }
 
 #[compio::test]
@@ -245,7 +245,7 @@ async fn cancelled_send_resumes_without_corruption() {
     let first = server.next().await.unwrap().unwrap();
     assert_eq!(first, Message::Binary(expect.into()));
     let second = server.next().await.unwrap().unwrap();
-    assert_eq!(second, Message::Text("tail".into()));
+    assert_eq!(second, Message::text("tail"));
     server
   });
   client.send_text("tail").await.unwrap();
@@ -325,7 +325,7 @@ async fn close_echo_flushes_before_buffered_data_delivery() {
   // not help by polling the server again) must complete cleanly rather
   // than hit its close deadline.
   let m = server.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("data".into()));
+  assert_eq!(m, Message::text("data"));
   let closed = close_fut.await.unwrap();
   assert!(
     closed.clean(),
@@ -343,7 +343,7 @@ async fn write_half_close_flushes_despite_buffered_messages() {
   client.send_text("a").await.unwrap();
   client.send_text("b").await.unwrap();
   let m = sread.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("a".into()));
+  assert_eq!(m, Message::text("a"));
   // Close while "b" is still buffered.
   let closer = compio_runtime::spawn(async move {
     swrite.close(CloseCode::Normal, "done").await.unwrap();
@@ -353,7 +353,7 @@ async fn write_half_close_flushes_despite_buffered_messages() {
   // The reader takes ONE more message and stops polling. The Close must
   // have been flushed before that delivery — the closer may not hang.
   let m = sread.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("b".into()));
+  assert_eq!(m, Message::text("b"));
   compio::time::timeout(std::time::Duration::from_secs(2), closer)
     .await
     .expect("the close must flush before buffered delivery")
@@ -401,7 +401,7 @@ async fn peer_close_echo_flushes_behind_a_parked_batch() {
   // One server poll: the parked batch and the echo behind it must both
   // flush before "data" is delivered.
   let m = server.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("data".into()));
+  assert_eq!(m, Message::text("data"));
   let closed = compio::time::timeout(std::time::Duration::from_secs(2), closer)
     .await
     .expect("the close completes without further server polls")
@@ -482,7 +482,7 @@ async fn pong_flushes_before_buffered_data_delivery() {
   client.ping(b"are-you-there").await.unwrap();
   client.send_text("data").await.unwrap();
   let m = server.next().await.unwrap().unwrap();
-  assert_eq!(m, Message::Text("data".into()));
+  assert_eq!(m, Message::text("data"));
   // The Pong must already be on the wire — the client sees it without
   // any further server polls (RFC 6455 §5.5.3 "as soon as practical").
   let outcome = compio::time::timeout(std::time::Duration::from_millis(100), client.next()).await;
@@ -3628,7 +3628,7 @@ async fn a_timeout_close_still_hands_out_the_messages_it_already_holds() {
     .expect("the first message is already assembled")
     .expect("a message")
     .expect("a message, not an error");
-  assert_eq!(first, Message::Text("one".into()));
+  assert_eq!(first, Message::text("one"));
   compio::time::timeout(std::time::Duration::from_secs(2), closer.as_mut())
     .await
     .expect("the Close flushed on that pass")
@@ -3655,7 +3655,7 @@ async fn a_timeout_close_still_hands_out_the_messages_it_already_holds() {
     .expect("the settle fires on this pass rather than parking")
     .expect("the message queued before the close is still owed")
     .expect("a message, not an error");
-  assert_eq!(second, Message::Text("two".into()));
+  assert_eq!(second, Message::text("two"));
   assert!(
     cread.closed().is_some(),
     "and the outcome was recorded by the settle on that same pass"
@@ -4444,7 +4444,7 @@ async fn a_cancelled_read_gives_back_the_window_it_armed() {
     .await
     .expect("a message rather than a terminal outcome")
     .expect("and not a protocol error over zeros nobody sent");
-  assert_eq!(m, Message::Text("after cancel".into()));
+  assert_eq!(m, Message::text("after cancel"));
 }
 
 // `connect` sets `TCP_NODELAY` on the socket it dials, both ways: on by
@@ -4600,7 +4600,7 @@ async fn solicited_ping_advances_last_pong() {
     client.ping(b"probe").await.unwrap();
     client.send_text("marker").await.unwrap();
     let msg = client.next().await.unwrap().unwrap();
-    assert_eq!(msg, Message::Text("marker".into()));
+    assert_eq!(msg, Message::text("marker"));
     assert!(client.last_pong().is_some());
     let closed = client.close(CloseCode::Normal, "").await.unwrap();
     assert!(closed.clean());
@@ -4752,7 +4752,7 @@ async fn compressed_sends_round_trip_tiny_and_large_payloads_unsplit_and_split()
       let received = server_task.await.unwrap();
       assert_eq!(received.len(), 6);
       for (i, expect) in expected_texts.iter().enumerate() {
-        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(received[i * 2], Message::text(expect.as_str()));
         assert_eq!(
           received[i * 2 + 1],
           Message::Binary(expect.as_bytes().to_vec().into())
@@ -4806,7 +4806,7 @@ async fn compressed_sends_round_trip_tiny_and_large_payloads_unsplit_and_split()
       let received = server_task.await.unwrap();
       assert_eq!(received.len(), 6);
       for (i, expect) in expected_texts.iter().enumerate() {
-        assert_eq!(received[i * 2], Message::Text(expect.as_str().into()));
+        assert_eq!(received[i * 2], Message::text(expect.as_str()));
         assert_eq!(
           received[i * 2 + 1],
           Message::Binary(expect.as_bytes().to_vec().into())
@@ -4925,10 +4925,7 @@ async fn cancelling_an_unsplit_compressed_send_preserves_deflate_history_in_both
       let got = reader.await.unwrap();
       assert_eq!(
         got,
-        vec![
-          Message::Text(seed.into()),
-          Message::Text(msg_b.as_str().into()),
-        ]
+        vec![Message::text(seed), Message::text(msg_b.as_str()),]
       );
     })
     .await
@@ -4981,10 +4978,7 @@ async fn cancelling_an_unsplit_compressed_send_preserves_deflate_history_in_both
       let got = reader.await.unwrap();
       assert_eq!(
         got,
-        vec![
-          Message::Text(msg_a.as_str().into()),
-          Message::Text(msg_b.as_str().into()),
-        ]
+        vec![Message::text(msg_a.as_str()), Message::text(msg_b.as_str()),]
       );
     })
     .await
@@ -5535,7 +5529,7 @@ async fn encode_with_oom_returns_out_of_memory_error_without_panic() {
   let (mut client, mut server) = pair();
   let server_task = compio_runtime::spawn(async move {
     let msg = server.next().await.unwrap().unwrap();
-    assert_eq!(msg, Message::Text("after-oom".into()));
+    assert_eq!(msg, Message::text("after-oom"));
     let closed = server.next().await;
     assert!(closed.is_none());
   });

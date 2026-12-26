@@ -168,7 +168,7 @@ async fn ws_and_wss_through_proxy<N: Net>() {
     ws.send_text("hello ws through proxy").await.unwrap();
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
-      Message::Text("hello ws through proxy".into())
+      Message::text("hello ws through proxy")
     );
     assert!(ws.close(CloseCode::Normal, "done").await.unwrap().clean());
     drop(ws);
@@ -252,7 +252,7 @@ async fn ws_and_wss_through_proxy<N: Net>() {
       ws.send_text("hello wss through proxy").await.unwrap();
       assert_eq!(
         ws.next().await.unwrap().unwrap(),
-        Message::Text("hello wss through proxy".into())
+        Message::text("hello wss through proxy")
       );
       assert!(ws.close(CloseCode::Normal, "done").await.unwrap().clean());
       drop(ws);

@@ -33,7 +33,8 @@ default = ["std", "websocket", "trace", "tokio"]
 
 # Capability tiers, forwarded weakly to whichever protocol cores are enabled.
 # `std`, `alloc`, and `no-atomic` mirror the cores' own tier flags so callers
-# use one vocabulary across the whole family.
+# use one vocabulary across the whole family. `h2-proto` needs no atomics, so its
+# `alloc` serves `no-atomic` too.
 std = [
   "http-semantics?/std",
   "formdata-proto?/std",
@@ -58,7 +59,7 @@ no-atomic = [
   "http-semantics?/no-atomic",
   "formdata-proto?/no-atomic",
   "h1-proto?/no-atomic",
-  "h2-proto?/no-atomic",
+  "h2-proto?/alloc",
   "h3-proto?/no-atomic",
   "uri-proto?/no-atomic",
   "websocket-proto?/no-atomic",
@@ -81,15 +82,24 @@ trace = ["dep:fulmar-trace"]
 net = ["dep:fulmar-net", "trace", "std"]
 http = ["dep:fulmar-http", "trace", "std"]
 h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
-h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
+h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std", "fulmar-http?/h2"]
 h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
-reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
+reactor = [
+  "dep:fulmar-reactor",
+  "websocket",
+  "trace",
+  "std",
+  "fulmar-h1?/websocket",
+  "fulmar-h2?/websocket",
+  "fulmar-http?/websocket",
+]
 tokio = [
   "reactor",
   "fulmar-reactor/tokio",
   "fulmar-net?/tokio",
   "fulmar-http?/tokio",
   "fulmar-h1?/tokio",
+  "fulmar-h2?/tokio",
 ]
 smol = [
   "reactor",
@@ -97,6 +107,7 @@ smol = [
   "fulmar-net?/smol",
   "fulmar-http?/smol",
   "fulmar-h1?/smol",
+  "fulmar-h2?/smol",
 ]
 blocking = [
   "fulmar-net?/blocking",
@@ -131,6 +142,7 @@ platform-roots = [
 ]
 deflate = [
   "websocket-proto?/deflate",
+  "fulmar-h2?/deflate",
   "fulmar-reactor?/deflate",
   "fulmar-compio?/deflate",
 ]

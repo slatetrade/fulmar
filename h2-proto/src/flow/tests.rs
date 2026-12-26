@@ -85,7 +85,7 @@ fn recv_window_accounting_release_and_replenishment() {
   assert_eq!(r.unconsumed(), 0);
   assert_eq!(r.pending_update(), 0);
 
-  // Receive 1000 bytes (e.g., 900 payload + 100 padding).
+  // Receive 1000 bytes.
   r.receive(1_000).expect("recv 1000");
   assert_eq!(r.available(), 64_535);
   assert_eq!(r.unconsumed(), 1_000);
@@ -96,10 +96,10 @@ fn recv_window_accounting_release_and_replenishment() {
   assert_eq!(err.to_h2(), Some(H2Error::FlowControlError));
   assert_eq!(r.available(), 64_535);
 
-  // Release padding immediately, then payload.
-  r.release(100).expect("release padding");
+  // Release them in two parts.
+  r.release(100).expect("release 100");
   assert_eq!(r.take_window_update(500), None);
-  r.release(900).expect("release payload");
+  r.release(900).expect("release 900");
   assert_eq!(r.release(1).unwrap_err(), FlowError::ExcessiveRelease);
 
   let inc = r.take_window_update(500).expect("replenish");
@@ -128,8 +128,8 @@ fn recv_window_negative_local_settings_caps_single_update_to_max_window() {
     .expect("reduce to 0");
   assert_eq!(r.available(), -i64::from(MAX_WINDOW_SIZE));
   assert_eq!(r.receive(0).unwrap_err(), FlowError::Underflow);
-  assert_eq!(r.receive_data(0, false).unwrap_err(), FlowError::Underflow);
-  r.receive_data(0, true)
+  assert_eq!(r.charge(0, false).unwrap_err(), FlowError::Underflow);
+  r.charge(0, true)
     .expect("empty DATA(END_STREAM) permitted while recv window negative");
 
   // Single WINDOW_UPDATE never exceeds 2^31 - 1.
@@ -137,4 +137,35 @@ fn recv_window_negative_local_settings_caps_single_update_to_max_window() {
   assert_eq!(inc, MAX_WINDOW_SIZE);
   assert_eq!(r.available(), 0);
   assert_eq!(r.pending_update(), 0);
+}
+
+#[test]
+fn a_frame_is_charged_at_once_and_lent_in_pieces() {
+  // 1,000 octets, 900 of them payload.
+  let mut r = RecvWindow::default_initial();
+  assert_eq!(r.charge(65_536, false).unwrap_err(), FlowError::Underflow);
+  r.charge(1_000, false).expect("charge");
+  assert_eq!(r.available(), 64_535);
+  assert_eq!(r.unconsumed(), 0);
+  r.lend(400);
+  assert_eq!(r.release(401).unwrap_err(), FlowError::ExcessiveRelease);
+  r.release(400).expect("the first piece");
+  r.lend(500);
+  r.pass_over(100);
+  assert_eq!(r.available(), 64_535);
+  assert_eq!(r.unconsumed(), 500);
+  assert_eq!(r.pending_update(), 500);
+}
+
+#[test]
+fn discarded_octets_are_no_credit() {
+  let mut r = RecvWindow::default_initial();
+  r.receive(1_000).expect("receive");
+  r.release(300).expect("release");
+  assert_eq!(r.discard(701).unwrap_err(), FlowError::ExcessiveRelease);
+  assert_eq!(r.unconsumed(), 700);
+  r.discard(700).expect("discard");
+  assert_eq!(r.unconsumed(), 0);
+  assert_eq!(r.available(), 64_535);
+  assert_eq!(r.pending_update(), 300);
 }

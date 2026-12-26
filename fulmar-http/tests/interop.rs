@@ -8,6 +8,8 @@
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
+#[cfg(all(feature = "tokio", feature = "h2"))]
+use fulmar_http::Version;
 #[cfg(feature = "blocking")]
 use fulmar_http::blocking::Client as BlockingClient;
 #[cfg(feature = "tokio")]
@@ -102,7 +104,12 @@ fn expected_nginx_rows_json() -> Vec<u8> {
 }
 
 #[cfg(feature = "tokio")]
-async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Option<TlsVersion>) {
+async fn run_nginx_suite(
+  client: &ClientHandle,
+  origin: &str,
+  expected_tls: Option<TlsVersion>,
+  #[cfg(feature = "h2")] expected_version: Option<Version>,
+) {
   let expected_json = expected_nginx_rows_json();
   let mut first_large: Option<Vec<u8>> = None;
 
@@ -116,6 +123,10 @@ async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Opti
     if let Some(ver) = expected_tls {
       assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
     }
+    #[cfg(feature = "h2")]
+    if let Some(ver) = expected_version {
+      assert_eq!(resp.info().unwrap().version(), Some(ver));
+    }
     let small = resp.into_body().collect(1024).await.unwrap();
     assert_eq!(small, b"hello");
     assert_one_connection(client);
@@ -128,6 +139,10 @@ async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Opti
     assert_eq!(resp.status(), StatusCode::OK);
     if let Some(ver) = expected_tls {
       assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
+    }
+    #[cfg(feature = "h2")]
+    if let Some(ver) = expected_version {
+      assert_eq!(resp.info().unwrap().version(), Some(ver));
     }
     let large = resp.into_body().collect(2 * 1024 * 1024).await.unwrap();
     assert_eq!(large.len(), 1_048_576);
@@ -150,6 +165,10 @@ async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Opti
     if let Some(ver) = expected_tls {
       assert_eq!(resp.info().unwrap().tls().unwrap().version(), ver);
     }
+    #[cfg(feature = "h2")]
+    if let Some(ver) = expected_version {
+      assert_eq!(resp.info().unwrap().version(), Some(ver));
+    }
     let json = resp.into_body().collect(2 * 1024 * 1024).await.unwrap();
     assert_eq!(json, expected_json);
     assert_one_connection(client);
@@ -159,7 +178,7 @@ async fn run_nginx_suite(client: &ClientHandle, origin: &str, expected_tls: Opti
 #[cfg(feature = "tokio")]
 fn assert_one_connection(client: &ClientHandle) {
   let stats = client.stats();
-  let total = stats.dialing() + stats.busy() + stats.idle();
+  let total = stats.dialing() + stats.busy() + stats.idle() + stats.shared();
   assert!(
     total <= 1,
     "expected at most 1 pooled connection, stats={stats:?}"
@@ -171,7 +190,14 @@ fn assert_one_connection(client: &ClientHandle) {
 #[ignore]
 async fn nginx_plain() {
   let client = ClientHandle::new(ClientOptions::new().with_decompress(true)).unwrap();
-  run_nginx_suite(&client, "http://127.0.0.1:8080", None).await;
+  run_nginx_suite(
+    &client,
+    "http://127.0.0.1:8080",
+    None,
+    #[cfg(feature = "h2")]
+    None,
+  )
+  .await;
 }
 
 #[cfg(feature = "tokio")]
@@ -191,7 +217,14 @@ async fn nginx_tls_12() {
         .with_dial(DialOptions::new().with_tls(tls)),
     )
     .unwrap();
-    run_nginx_suite(&client, "https://127.0.0.1:8442", Some(TlsVersion::Tls12)).await;
+    run_nginx_suite(
+      &client,
+      "https://127.0.0.1:8442",
+      Some(TlsVersion::Tls12),
+      #[cfg(feature = "h2")]
+      None,
+    )
+    .await;
   }
 }
 
@@ -212,8 +245,49 @@ async fn nginx_tls_13() {
         .with_dial(DialOptions::new().with_tls(tls)),
     )
     .unwrap();
-    run_nginx_suite(&client, "https://127.0.0.1:8443", Some(TlsVersion::Tls13)).await;
+    run_nginx_suite(
+      &client,
+      "https://127.0.0.1:8443",
+      Some(TlsVersion::Tls13),
+      #[cfg(feature = "h2")]
+      None,
+    )
+    .await;
   }
+}
+
+#[cfg(all(feature = "tokio", feature = "h2"))]
+#[tokio::test]
+#[ignore]
+async fn nginx_chooses_http2() {
+  for provider in enabled_providers() {
+    let roots = load_interop_roots();
+    let config = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+    let tls = TlsClient::from_config(Arc::new(config));
+    let client = ClientHandle::new(
+      ClientOptions::new()
+        .with_decompress(true)
+        .with_dial(DialOptions::new().with_tls(tls)),
+    )
+    .unwrap();
+    run_nginx_suite(&client, "https://127.0.0.1:8444", None, Some(Version::H2)).await;
+  }
+}
+
+#[cfg(all(feature = "tokio", feature = "h2"))]
+#[tokio::test]
+#[ignore]
+async fn nginx_with_prior_knowledge() {
+  let client = ClientHandle::new(
+    ClientOptions::new()
+      .with_decompress(true)
+      .with_h2_prior_knowledge(true),
+  )
+  .unwrap();
+  run_nginx_suite(&client, "http://127.0.0.1:8081", None, Some(Version::H2)).await;
 }
 
 #[cfg(feature = "tokio")]

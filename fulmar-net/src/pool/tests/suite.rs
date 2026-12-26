@@ -1725,6 +1725,83 @@ async fn reused_means_used() {
     assert_eq!(counts.opened(), counts.closed());
   }
 
+  // Exclusive: a dialled-beside connection that lost its race and waited idle counts as reused.
+  {
+    let counts = MockCounts::new();
+    let proto = MockProto::exclusive(Arc::clone(&counts));
+    let gate1 = Gate::new();
+    let gate2 = Gate::new();
+    let c1 = MockExclusiveCtrl::new(Arc::clone(&counts));
+    let c2 = MockExclusiveCtrl::new(Arc::clone(&counts));
+    let c2_id = c2.id;
+    proto.push_gated(Arc::clone(&gate1));
+    proto.push_gated(Arc::clone(&gate2));
+
+    let limits = PoolLimits::default().with_max_connections_per_origin(2);
+    let pool = ClientPool::<TokioRuntime, MockProto>::new(proto, limits, &Timeouts::client());
+    let target = Arc::new(origin("reused-race-idle.example"));
+
+    let req1 = {
+      let pool = pool.clone();
+      let target = Arc::clone(&target);
+      tokio::spawn(async move { pool.checkout(&target, Want::new()).await.unwrap() })
+    };
+    yield_many().await;
+    gate1.send(Ok(Established::Exclusive(MockExclusive::new(c1))));
+    let Lease::Exclusive {
+      connection: conn1,
+      home: home1,
+    } = req1.await.unwrap()
+    else {
+      panic!("expected exclusive");
+    };
+    assert!(!home1.is_reused());
+
+    // Origin is now known exclusive: Request 2 dials beside while waiting for a parked connection.
+    let req2 = {
+      let pool = pool.clone();
+      let target = Arc::clone(&target);
+      tokio::spawn(async move { pool.checkout(&target, Want::new()).await.unwrap() })
+    };
+    yield_many().await;
+    assert_eq!(pool.stats().dialing(), 1);
+
+    // Request 1 parks `conn1`, winning the race for Request 2 and detaching `gate2`.
+    home1.park(conn1, None);
+    let Lease::Exclusive {
+      connection: conn2,
+      home: home2,
+    } = req2.await.unwrap()
+    else {
+      panic!("expected exclusive");
+    };
+    assert!(home2.is_reused());
+    drop((conn2, home2));
+    yield_many().await;
+
+    // The losing dial finishes with no waiter and rests idle in the pool.
+    gate2.send(Ok(Established::Exclusive(MockExclusive::new(c2))));
+    yield_many().await;
+    assert_eq!(pool.stats().idle(), 1);
+
+    // Request 3 pops that never-used connection from `idle`: it MUST be marked reused.
+    let Lease::Exclusive {
+      connection: conn3,
+      home: home3,
+    } = pool.checkout(&target, Want::new()).await.unwrap()
+    else {
+      panic!("expected exclusive");
+    };
+    assert_eq!(conn3.ctrl.id, c2_id);
+    assert!(
+      home3.is_reused(),
+      "exclusive connection popped from idle after losing a race must count as reused"
+    );
+    drop((conn3, home3, pool));
+    flush_timers().await;
+    assert_eq!(counts.opened(), counts.closed());
+  }
+
   // Shared: reused by its age relative to checkout start.
   {
     let counts = MockCounts::new();

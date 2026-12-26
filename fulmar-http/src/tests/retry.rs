@@ -2,7 +2,8 @@
 
 use crate::{
   ClientOptions, Error, ErrorKind, Fields, Lane, Limit, Limits, Phase, PoolLimits, Request,
-  RetryClass, Timeouts, Version, retry::again,
+  RetryClass, Timeouts, Version,
+  retry::{Attempt, again},
 };
 use fulmar_proto::pool::Want;
 use std::time::Duration;
@@ -149,7 +150,16 @@ fn the_retry_table() {
                           attempt,
                           time_left,
                         });
-                        let got = again(&err, version, reused, opts, came_back, attempt, time_left);
+                        let got = again(Attempt {
+                          error: &err,
+                          version,
+                          versions: &[Version::H3, Version::H2, Version::Http11],
+                          reused,
+                          options: opts,
+                          came_back,
+                          attempt,
+                          time_left,
+                        });
                         assert_eq!(
                           got, expected,
                           "mismatch for kind={kind:?} class={class:?} code={code:?} \
@@ -175,6 +185,77 @@ fn the_retry_table() {
 
   assert!(checked > 100_000);
   assert!(positive > 0);
+}
+
+#[test]
+fn other_version_respects_configured_versions() {
+  let req = Request::get("https://h/").unwrap();
+  let opts = req.options();
+  let err_unprocessed = Error::new(ErrorKind::OtherVersion, RetryClass::Unprocessed);
+  let err_unknown = Error::new(ErrorKind::OtherVersion, RetryClass::Unknown);
+
+  // `[H2]` alone has no lower version in the list, so `OtherVersion` is never retried.
+  assert_eq!(
+    again(Attempt {
+      error: &err_unprocessed,
+      version: Version::H2,
+      versions: &[Version::H2],
+      reused: true,
+      options: opts,
+      came_back: true,
+      attempt: 0,
+      time_left: true,
+    }),
+    None
+  );
+  assert_eq!(
+    again(Attempt {
+      error: &err_unknown,
+      version: Version::H2,
+      versions: &[Version::H2],
+      reused: true,
+      options: opts,
+      came_back: true,
+      attempt: 0,
+      time_left: true,
+    }),
+    None
+  );
+
+  // Both `[H2, Http11]` and `[Http11, H2]` step down from `H2` to `Http11`.
+  for list in [
+    &[Version::H2, Version::Http11][..],
+    &[Version::Http11, Version::H2][..],
+  ] {
+    assert_eq!(
+      again(Attempt {
+        error: &err_unprocessed,
+        version: Version::H2,
+        versions: list,
+        reused: false,
+        options: opts,
+        came_back: true,
+        attempt: 0,
+        time_left: true,
+      }),
+      Some(Want::new().with_at_most(Version::Http11))
+    );
+  }
+
+  // `[H3, Http11]` skips absent `H2` and steps straight to `Http11`.
+  assert_eq!(
+    again(Attempt {
+      error: &err_unprocessed,
+      version: Version::H3,
+      versions: &[Version::H3, Version::Http11],
+      reused: false,
+      options: opts,
+      came_back: true,
+      attempt: 0,
+      time_left: true,
+    }),
+    Some(Want::new().with_at_most(Version::Http11))
+  );
 }
 
 #[test]

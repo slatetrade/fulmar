@@ -164,14 +164,14 @@ fn bare_buffer_too_small_checked_after_protocol_limits() {
     err,
     ContinuationError::Buffer(BufferTooSmallDetail::new(5, 4))
   );
-  assert_eq!(err.to_h2(), H2Error::InternalError);
+  assert_eq!(err.to_h2(), H2Error::CompressionError);
   assert!(!asm.is_in_progress());
 }
 
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
-fn heap_assembler_reuses_and_releases_buffer() {
-  let mut asm = ContinuationAssembler::new();
+fn a_block_grows_with_the_fragments_and_goes_back_when_it_is_large() {
+  let mut asm = ContinuationAssembler::new(Block::<u8>::new(20_000));
   let h = HeadersFrame::new(sid(1), b"hello ", false, false).expect("h");
   assert_eq!(asm.push_headers(&h), Ok(AssemblyOutput::InProgress));
   let c = ContinuationFrame::new(sid(1), b"world", true).expect("c");
@@ -182,6 +182,27 @@ fn heap_assembler_reuses_and_releases_buffer() {
     .expect("complete");
   assert_eq!(blk.block(), b"hello world");
   assert_eq!(blk.continuation_count(), 1);
-  asm.release_idle_buffer();
-  assert!(!asm.is_in_progress());
+  let small = asm.store_len();
+  asm.idle();
+  assert_eq!(asm.store_len(), small);
+
+  // A block in progress keeps what it has.
+  let large = [b'l'; 10_000];
+  let h = HeadersFrame::new(sid(3), &large, false, false).expect("h");
+  assert_eq!(asm.push_headers(&h), Ok(AssemblyOutput::InProgress));
+  asm.idle();
+  assert!(asm.store_len() >= 10_000);
+  // More than the block may have is refused, and does not come in pieces.
+  let c = ContinuationFrame::new(sid(3), &large[..1], false).expect("c");
+  assert_eq!(asm.push_continuation(&c), Ok(AssemblyOutput::InProgress));
+  let c = ContinuationFrame::new(sid(3), &large, true).expect("c");
+  assert_eq!(
+    asm.push_continuation(&c),
+    Err(ContinuationError::Buffer(BufferTooSmallDetail::new(
+      20_001, 20_000
+    )))
+  );
+  asm.reset();
+  asm.idle();
+  assert_eq!(asm.store_len(), 0);
 }

@@ -9,6 +9,10 @@ use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 /// Default Happy Eyeballs attempt delay (RFC 8305 §5).
 const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
+/// Default TCP socket options returned by [`DialOptions::tcp`] and [`AcceptorOptions::tcp`] when
+/// the caller has not installed an override.
+const DEFAULT_TCP: TcpOptions = TcpOptions::new();
+
 /// Which IP address families a [`Dialer`](crate::Dialer) considers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -299,7 +303,7 @@ impl Default for TcpOptions {
 /// resolver's contents.
 #[derive(Clone)]
 pub struct DialOptions {
-  tcp: TcpOptions,
+  tcp: Option<TcpOptions>,
   resolver: Option<Arc<dyn Resolve>>,
   proxy: Option<ProxyOptions>,
   family: Family,
@@ -316,7 +320,7 @@ impl DialOptions {
   /// attempt delay, and [`Timeouts::client`].
   pub fn new() -> Self {
     Self {
-      tcp: TcpOptions::new(),
+      tcp: None,
       resolver: None,
       proxy: None,
       family: Family::Any,
@@ -329,9 +333,18 @@ impl DialOptions {
     }
   }
 
-  /// Configured TCP socket options.
+  /// Effective TCP socket options (the caller's override or [`TcpOptions::new`]).
   pub const fn tcp(&self) -> &TcpOptions {
-    &self.tcp
+    match &self.tcp {
+      Some(tcp) => tcp,
+      None => &DEFAULT_TCP,
+    }
+  }
+
+  /// TCP socket options explicitly set through [`with_tcp`](Self::with_tcp), or `None` when none
+  /// were set.
+  pub const fn tcp_override(&self) -> Option<&TcpOptions> {
+    self.tcp.as_ref()
   }
 
   /// Configured custom resolver, or `None` when [`SystemResolver`](crate::SystemResolver) is used.
@@ -362,7 +375,7 @@ impl DialOptions {
   /// Sets [`tcp`](Self::tcp).
   #[must_use]
   pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
-    self.tcp = tcp;
+    self.tcp = Some(tcp);
     self
   }
 
@@ -453,13 +466,15 @@ impl DialOptions {
     if self.timeouts.tls().is_some_and(|limit| limit.is_zero()) {
       return Err(OptionsError::new("tls"));
     }
-    self.tcp.validate()?;
+    if let Some(tcp) = &self.tcp {
+      tcp.validate()?;
+    }
     Ok(())
   }
 
   pub(crate) fn into_parts(self) -> DialParts {
     DialParts {
-      tcp: self.tcp,
+      tcp: self.tcp.unwrap_or(DEFAULT_TCP),
       resolver: self.resolver,
       proxy: self.proxy,
       family: self.family,
@@ -490,7 +505,7 @@ impl fmt::Debug for DialOptions {
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     f.field("has_tls", &self.tls.is_some())
       .field("peer_certificates", &self.peer_certificates);
-    f.field("tcp", &self.tcp)
+    f.field("tcp", self.tcp())
       .field("has_custom_resolver", &self.resolver.is_some())
       .field("proxy", &self.proxy)
       .field("family", &self.family)
@@ -501,9 +516,9 @@ impl fmt::Debug for DialOptions {
 }
 
 /// Configuration for [`Acceptor`](crate::Acceptor).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcceptorOptions {
-  tcp: TcpOptions,
+  tcp: Option<TcpOptions>,
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
   tls: Option<TlsServer>,
   #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -514,7 +529,7 @@ impl AcceptorOptions {
   /// Default acceptor options with default [`TcpOptions`], and without TLS.
   pub fn new() -> Self {
     Self {
-      tcp: TcpOptions::new(),
+      tcp: None,
       #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
       tls: None,
       #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -522,15 +537,24 @@ impl AcceptorOptions {
     }
   }
 
-  /// Configured TCP socket options.
+  /// Effective TCP socket options (the caller's override or [`TcpOptions::new`]).
   pub const fn tcp(&self) -> &TcpOptions {
-    &self.tcp
+    match &self.tcp {
+      Some(tcp) => tcp,
+      None => &DEFAULT_TCP,
+    }
+  }
+
+  /// TCP socket options explicitly set through [`with_tcp`](Self::with_tcp), or `None` when none
+  /// were set.
+  pub const fn tcp_override(&self) -> Option<&TcpOptions> {
+    self.tcp.as_ref()
   }
 
   /// Sets [`tcp`](Self::tcp).
   #[must_use]
   pub fn with_tcp(mut self, tcp: TcpOptions) -> Self {
-    self.tcp = tcp;
+    self.tcp = Some(tcp);
     self
   }
 
@@ -570,6 +594,17 @@ impl AcceptorOptions {
 impl Default for AcceptorOptions {
   fn default() -> Self {
     Self::new()
+  }
+}
+
+impl fmt::Debug for AcceptorOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut f = f.debug_struct("AcceptorOptions");
+    f.field("tcp", self.tcp());
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    f.field("tls", &self.tls)
+      .field("tls_timeout", &self.tls_timeout);
+    f.finish()
   }
 }
 

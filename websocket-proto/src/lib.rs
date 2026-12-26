@@ -98,11 +98,6 @@ pub use h1_proto;
 /// Protocol-level constants (RFC 6455 limits and well-known values).
 pub mod constants;
 
-cfg_heap! {
-  // Refcounted text / binary storage-backend aliases (atomic vs portable-atomic).
-  mod backend;
-}
-
 /// Monotonic time abstraction.
 pub mod time;
 

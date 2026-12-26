@@ -126,9 +126,15 @@ fn a_gift_at_the_last_moment() {
     let holder = pool.checkout(&origin, Want::new(), None).unwrap();
     req_tx.send(()).unwrap();
 
-    // Wait until the worker has entered the waiter queue.
+    // Wait until the worker has entered the waiter queue, or has already entered and timed out
+    // while this thread was preempted.
     let wait_enter = Instant::now();
+    let mut already_done = None;
     while pool.stats().waiting() == 0 {
+      if let Ok(got) = res_rx.try_recv() {
+        already_done = Some(got);
+        break;
+      }
       assert!(
         wait_enter.elapsed() < Duration::from_secs(2),
         "iter {i}: waiter did not enter queue"
@@ -136,14 +142,18 @@ fn a_gift_at_the_last_moment() {
       thread::yield_now();
     }
 
-    // Sweep right across the timeout moment.
-    let spin_until = Instant::now() + Duration::from_micros(delay_us);
-    while Instant::now() < spin_until {
-      thread::yield_now();
-    }
-    holder.home.park(holder.connection, None);
-
-    let worker_got_conn = res_rx.recv().unwrap();
+    let worker_got_conn = if let Some(got) = already_done {
+      holder.home.park(holder.connection, None);
+      got
+    } else {
+      // Sweep right across the timeout moment.
+      let spin_until = Instant::now() + Duration::from_micros(delay_us);
+      while Instant::now() < spin_until {
+        thread::yield_now();
+      }
+      holder.home.park(holder.connection, None);
+      res_rx.recv().unwrap()
+    };
     if worker_got_conn {
       got_gift += 1;
       if timed_out == 0 {
@@ -241,15 +251,15 @@ fn each_limit_at_its_time() {
       }
     }
 
-    let (_, pool_limits, _, timeouts, config) = ClientOptions::new().validate_and_split().unwrap();
+    let split = ClientOptions::new().validate_and_split().unwrap();
     let dials = Arc::new(AtomicUsize::new(0));
     let proto = SilentDial {
       phase,
       step_limit: limit,
       dials: Arc::clone(&dials),
     };
-    let pool = BlockingPool::new(proto, pool_limits, &timeouts);
-    let core = BlockingClientCore::new(pool, config);
+    let pool = BlockingPool::new(proto, split.pool, &split.timeouts);
+    let core = BlockingClientCore::new(pool, split.config);
     let t0 = Instant::now();
     let err = core
       .send_request(Request::get("http://silent.example/").unwrap())
@@ -824,9 +834,9 @@ fn both_clients_do_the_same() {
     wire: ScriptBlockingWire,
     options: ClientOptions,
   ) -> BlockingClientCore<ScriptBlockingWire> {
-    let (_, pool_limits, _, timeouts, config) = options.validate_and_split().unwrap();
-    let pool = BlockingPool::new(wire, pool_limits, &timeouts);
-    BlockingClientCore::new(pool, config)
+    let split = options.validate_and_split().unwrap();
+    let pool = BlockingPool::new(wire, split.pool, &split.timeouts);
+    BlockingClientCore::new(pool, split.config)
   }
 
   fn join_all(handles: &ThreadList) {
@@ -1713,4 +1723,217 @@ fn both_clients_do_the_same() {
       "POST /clean HTTP/1.1\r\nhost: b:8080\r\ncontent-length: 4\r\n\r\ndata"
     );
   }
+}
+
+#[test]
+fn retry_keeps_worse_class_from_first_attempt() {
+  use fulmar_h1::{
+    ClientOptions as H1ClientOptions,
+    blocking::{H1Connection, SendBody},
+  };
+  use fulmar_net::blocking::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use std::net::{Shutdown, SocketAddr, TcpStream};
+
+  struct OneConnThenRefuse {
+    addr: SocketAddr,
+    dials: AtomicUsize,
+    h1_opts: H1ClientOptions,
+  }
+
+  impl BlockingProtocol for OneConnThenRefuse {
+    type Exclusive = H1Connection<super::pool::BlockingHome<Self>>;
+
+    fn connect(&self, _to: &Origin, _until: Option<Instant>) -> Result<Self::Exclusive, Error> {
+      if self.dials.fetch_add(1, Ordering::SeqCst) > 0 {
+        return Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      }
+      let tcp = TcpStream::connect(self.addr)
+        .map_err(|err| Error::new(ErrorKind::Connect, RetryClass::Unprocessed).with_source(err))?;
+      let info = ConnectInfo::new(Some(self.addr)).with_local(tcp.local_addr().ok());
+      Ok(H1Connection::new(
+        NetStream::plain(tcp, info),
+        &self.h1_opts,
+      ))
+    }
+  }
+
+  impl BlockingWire for OneConnThenRefuse {
+    fn exchange(
+      lease: BlockingLease<Self>,
+      request: Request<SendBody>,
+      total: Option<Instant>,
+    ) -> SendOutcome {
+      lease.connection.send_request(lease.home, request, total)
+    }
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+
+    // Serve warm-up GET so the connection becomes reused in the pool.
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    buf.drain(..head_end);
+    sock
+      .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      .unwrap();
+    sock.flush().unwrap();
+
+    // Read the idempotent POST whole (head + 7-byte body) and close without answering so the
+    // first attempt ends with `Closed`/`IdleClosed`.
+    let post_head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    while buf.len() < post_head_end + 7 {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[post_head_end..post_head_end + 7], b"order=1");
+    let _ = sock.shutdown(Shutdown::Both);
+  });
+
+  let split = ClientOptions::new().validate_and_split().unwrap();
+  let proto = OneConnThenRefuse {
+    addr,
+    dials: AtomicUsize::new(0),
+    h1_opts: H1ClientOptions::new()
+      .with_limits(split.limits)
+      .with_timeouts(split.timeouts),
+  };
+  let pool = BlockingPool::new(proto, split.pool, &split.timeouts);
+  let core = BlockingClientCore::new(pool, split.config);
+
+  let warm = core
+    .send_request(Request::get(&format!("http://{addr}/warm")).unwrap())
+    .unwrap();
+  assert_eq!(warm.into_body().collect(64).unwrap(), b"ok");
+
+  let post = Request::post(&format!("http://{addr}/order"))
+    .unwrap()
+    .with_idempotent(true)
+    .with_body("order=1");
+  let err = core.send_request(post).unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::Connect);
+  assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+
+  srv.join().unwrap();
+}
+
+#[cfg(feature = "decompress")]
+#[test]
+fn buffered_decompression_stops_at_total_deadline() {
+  fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+      crc ^= u32::from(b);
+      for _ in 0..8 {
+        let mask = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+      }
+    }
+    !crc
+  }
+
+  fn gzip_encode(data: &[u8]) -> Vec<u8> {
+    let deflated = miniz_oxide::deflate::compress_to_vec(data, 6);
+    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]);
+    out.extend_from_slice(&deflated);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+  }
+
+  // Highly compressible payload that fits in one compressed read while expanding to 32 KiB.
+  let plain = vec![b'A'; 32 * 1024];
+  let gz = gzip_encode(&plain);
+  assert!(
+    gz.len() < 16 * 1024,
+    "compressed body must arrive in one inner read"
+  );
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+      if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        break;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    let mut reply = format!(
+      "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+      gz.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(&gz);
+    sock.write_all(&reply).unwrap();
+    sock.flush().unwrap();
+  });
+
+  let client = Client::new(
+    ClientOptions::new()
+      .with_decompress(true)
+      .with_timeouts(Timeouts::client().with_total(Some(Duration::from_millis(120)))),
+  )
+  .unwrap();
+
+  let mut resp = client
+    .send_request(Request::get(&format!("http://{addr}/gz")).unwrap())
+    .unwrap();
+  assert!(resp.fields().get("content-encoding").is_none());
+
+  // First 1-byte read pulls the full compressed body into the decoder's internal buffer.
+  let mut first = [0u8; 1];
+  assert_eq!(resp.body_mut().read(&mut first).unwrap(), 1);
+  assert_eq!(first[0], b'A');
+
+  // Sleep past `total` while decoded output and compressed input remain buffered inside `Decoder`.
+  thread::sleep(Duration::from_millis(180));
+
+  let mut next = [0u8; 64];
+  let io_err = resp.body_mut().read(&mut next).unwrap_err();
+  let inner = io_err
+    .get_ref()
+    .and_then(|e| e.downcast_ref::<Error>())
+    .expect("BodyReader io::Error wraps fulmar Error");
+  assert_eq!(inner.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(inner.retry_class(), RetryClass::Unknown);
+
+  // Subsequent reads must keep failing with `Timeout(Total)` and never emit buffered bytes.
+  let io_err_again = resp.body_mut().read(&mut next).unwrap_err();
+  let inner_again = io_err_again
+    .get_ref()
+    .and_then(|e| e.downcast_ref::<Error>())
+    .expect("BodyReader io::Error wraps fulmar Error");
+  assert_eq!(inner_again.kind(), ErrorKind::Timeout(Phase::Total));
+  assert_eq!(inner_again.retry_class(), RetryClass::Unknown);
+
+  drop(resp);
+  drop(client);
+  srv.join().unwrap();
 }

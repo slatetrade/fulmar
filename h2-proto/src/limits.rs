@@ -31,12 +31,29 @@ pub const DEFAULT_MAX_PENDING_CONTROL_FRAMES: u32 = 1_024;
 /// Default connection-lifetime cap on stream errors caused by bad peer frames (`1_024`).
 pub const DEFAULT_MAX_PEER_STREAM_ERRORS: u32 = 1_024;
 
-/// Default cap on queued outbound stream frames (`128`).
+/// Default cap on queued outbound header blocks (`128`).
 pub const DEFAULT_MAX_OUTBOUND_FRAMES: usize = 128;
 
-/// Default threshold in octets at which `release_data` automatically queues a
-/// `WINDOW_UPDATE` frame (`32 KiB`).
-pub const DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
+/// Default cap on the octets of our own frames that wait in the send queue
+/// (`64 KiB`), and with it the largest header block that can go out.
+pub const DEFAULT_MAX_OUTBOUND_OCTETS: usize = 65_536;
+
+/// Least cap on the octets of our own frames: the client's preface, `SETTINGS`
+/// and `WINDOW_UPDATE` of `Connection::start` fit into it.
+const MIN_MAX_OUTBOUND_OCTETS: usize = 128;
+
+/// Default cap on the streams that a client has open at once (`256`).
+pub const DEFAULT_MAX_LOCAL_STREAMS: u32 = 256;
+
+/// Default cap on the events that wait for the driver (`256`).
+pub const DEFAULT_MAX_EVENTS: usize = 256;
+
+/// Default cap on the `PING` frames of ours that wait for their answer (`16`).
+pub const DEFAULT_MAX_PENDING_PINGS: usize = 16;
+
+/// Default of both thresholds at which released octets become a `WINDOW_UPDATE`
+/// frame (`32 KiB`).
+const DEFAULT_UPDATE_THRESHOLD: u32 = 32_768;
 
 /// Default connection-level receive window size (`1 MiB`).
 ///
@@ -63,7 +80,12 @@ pub struct Limits {
   max_pending_control_frames: u32,
   max_peer_stream_errors: u32,
   max_outbound_frames: usize,
-  auto_window_update_threshold: u32,
+  max_outbound_octets: usize,
+  max_local_streams: u32,
+  max_events: usize,
+  max_pending_pings: usize,
+  stream_update_threshold: u32,
+  connection_update_threshold: u32,
 }
 
 impl Limits {
@@ -90,7 +112,12 @@ impl Limits {
       max_pending_control_frames: DEFAULT_MAX_PENDING_CONTROL_FRAMES,
       max_peer_stream_errors: DEFAULT_MAX_PEER_STREAM_ERRORS,
       max_outbound_frames: DEFAULT_MAX_OUTBOUND_FRAMES,
-      auto_window_update_threshold: DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD,
+      max_outbound_octets: DEFAULT_MAX_OUTBOUND_OCTETS,
+      max_local_streams: DEFAULT_MAX_LOCAL_STREAMS,
+      max_events: DEFAULT_MAX_EVENTS,
+      max_pending_pings: DEFAULT_MAX_PENDING_PINGS,
+      stream_update_threshold: DEFAULT_UPDATE_THRESHOLD,
+      connection_update_threshold: DEFAULT_UPDATE_THRESHOLD,
     }
   }
 
@@ -119,7 +146,12 @@ impl Limits {
       max_pending_control_frames: DEFAULT_MAX_PENDING_CONTROL_FRAMES,
       max_peer_stream_errors: DEFAULT_MAX_PEER_STREAM_ERRORS,
       max_outbound_frames: DEFAULT_MAX_OUTBOUND_FRAMES,
-      auto_window_update_threshold: DEFAULT_AUTO_WINDOW_UPDATE_THRESHOLD,
+      max_outbound_octets: DEFAULT_MAX_OUTBOUND_OCTETS,
+      max_local_streams: 0,
+      max_events: DEFAULT_MAX_EVENTS,
+      max_pending_pings: DEFAULT_MAX_PENDING_PINGS,
+      stream_update_threshold: DEFAULT_UPDATE_THRESHOLD,
+      connection_update_threshold: DEFAULT_UPDATE_THRESHOLD,
     }
   }
 
@@ -289,6 +321,10 @@ impl Limits {
 
   /// Sets the maximum queued peer-triggered control responses before closing
   /// with `ENHANCE_YOUR_CALM`.
+  ///
+  /// Some of them go in front of what waits in the send queue, which moves it.
+  /// What all of them move does not grow with this number times the length of the
+  /// queue: see [`Limits::with_max_outbound_octets`].
   #[must_use]
   #[inline]
   pub const fn with_max_pending_control_frames(mut self, max: u32) -> Self {
@@ -305,7 +341,7 @@ impl Limits {
     self
   }
 
-  /// Sets the maximum queued outbound stream frames.
+  /// Sets the maximum queued outbound header blocks.
   #[must_use]
   #[inline]
   pub const fn with_max_outbound_frames(mut self, max: usize) -> Self {
@@ -313,12 +349,94 @@ impl Limits {
     self
   }
 
-  /// Sets the automatic `WINDOW_UPDATE` emission threshold in octets (`1`
-  /// emits on every release).
+  /// Sets how many octets of our own frames may wait in the send queue (default
+  /// `64 KiB`; less than `128` counts as `128`). A call that finds no room for its
+  /// frame answers [`Error::WouldBlock`]. So does the 257th control frame of ours
+  /// that would wait, whatever this number is.
+  ///
+  /// It is also the largest header block that can go out, counted as it would be
+  /// without compression. A larger one is [`Error::BufferTooSmall`].
+  ///
+  /// The connection keeps room for its replies on top of this, so that no frame
+  /// of the peer has to wait for ours: 17 octets for each of
+  /// [`Limits::max_pending_control_frames`], 64 `WINDOW_UPDATE` frames of 13, and a
+  /// last `GOAWAY` of 17. So the queue never holds more than this number and
+  /// 18,257 octets, if `max_pending_control_frames` is the default: 83,793 with
+  /// both defaults, or a little less than 82 KiB.
+  ///
+  /// A `PING ACK`, a `WINDOW_UPDATE` and a `RST_STREAM` go in front of what waits,
+  /// and the octets behind them move on. The peer says how often, so that has a
+  /// budget of this number of octets, and what the transport takes gives as much
+  /// of it back. While it is used up, every frame goes behind all that waits. So
+  /// the queue never moves more octets than the transport has taken, this number,
+  /// and once more all that it holds, however many frames the peer sends.
   #[must_use]
   #[inline]
-  pub const fn with_auto_window_update_threshold(mut self, threshold: u32) -> Self {
-    self.auto_window_update_threshold = if threshold == 0 { 1 } else { threshold };
+  pub const fn with_max_outbound_octets(mut self, max: usize) -> Self {
+    self.max_outbound_octets = if max < MIN_MAX_OUTBOUND_OCTETS {
+      MIN_MAX_OUTBOUND_OCTETS
+    } else {
+      max
+    };
+    self
+  }
+
+  /// Sets how many streams of our own may be open at once, whatever more the peer
+  /// allows (default `256` for a client). One more is
+  /// [`Error::MaxConcurrentStreams`]. A stream that has only a priority so far
+  /// (`Connection::send_priority_update`) counts too when the next one gets one.
+  ///
+  /// A server opens no streams, and has no use for it.
+  #[must_use]
+  #[inline]
+  pub const fn with_max_local_streams(mut self, max: u32) -> Self {
+    self.max_local_streams = max;
+    self
+  }
+
+  /// Sets how many events may wait for `Connection::poll_event` (default `256`).
+  /// When no place is left, `Connection::handle_bytes` stops in front of the next
+  /// frame that needs one.
+  ///
+  /// A `GOAWAY` can end every stream of ours, with an event for each and one for
+  /// itself. So a number below [`Limits::max_local_streams`] and one more counts as
+  /// that.
+  #[must_use]
+  #[inline]
+  pub const fn with_max_events(mut self, max: usize) -> Self {
+    self.max_events = max;
+    self
+  }
+
+  /// Sets how many `PING` frames of ours may wait for their answer (default
+  /// `16`). One more is [`Error::WouldBlock`]. The `PING` of
+  /// `Connection::begin_graceful_shutdown` has a place of its own.
+  #[must_use]
+  #[inline]
+  pub const fn with_max_pending_pings(mut self, max: usize) -> Self {
+    self.max_pending_pings = max;
+    self
+  }
+
+  /// Sets how many released octets of one stream become a `WINDOW_UPDATE` for
+  /// it (default `32 KiB`; `0` counts as `1`, which sends one on every release).
+  ///
+  /// The credit goes out earlier when it reaches half of the stream's window,
+  /// and at once when that window is empty.
+  #[must_use]
+  #[inline]
+  pub const fn with_stream_update_threshold(mut self, octets: u32) -> Self {
+    self.stream_update_threshold = if octets == 0 { 1 } else { octets };
+    self
+  }
+
+  /// Sets how many released octets of all streams together become a
+  /// `WINDOW_UPDATE` for the connection. Its default and its two exceptions are
+  /// those of [`Limits::with_stream_update_threshold`].
+  #[must_use]
+  #[inline]
+  pub const fn with_connection_update_threshold(mut self, octets: u32) -> Self {
+    self.connection_update_threshold = if octets == 0 { 1 } else { octets };
     self
   }
 
@@ -465,16 +583,52 @@ impl Limits {
     self.max_peer_stream_errors
   }
 
-  /// Returns the outbound stream-frame queue cap.
+  /// Returns the outbound header-block queue cap.
   #[inline]
   pub const fn max_outbound_frames(&self) -> usize {
     self.max_outbound_frames
   }
 
-  /// Returns the automatic `WINDOW_UPDATE` emission threshold in octets.
+  /// Returns how many octets of our own frames may wait in the send queue.
   #[inline]
-  pub const fn auto_window_update_threshold(&self) -> u32 {
-    self.auto_window_update_threshold
+  pub const fn max_outbound_octets(&self) -> usize {
+    self.max_outbound_octets
+  }
+
+  /// Returns how many streams of our own may be open at once.
+  #[inline]
+  pub const fn max_local_streams(&self) -> u32 {
+    self.max_local_streams
+  }
+
+  /// Returns how many events may wait, at least one more than
+  /// [`Limits::max_local_streams`].
+  #[inline]
+  pub const fn max_events(&self) -> usize {
+    let least = (self.max_local_streams as usize).saturating_add(1);
+    if self.max_events < least {
+      least
+    } else {
+      self.max_events
+    }
+  }
+
+  /// Returns how many `PING` frames of ours may wait for their answer.
+  #[inline]
+  pub const fn max_pending_pings(&self) -> usize {
+    self.max_pending_pings
+  }
+
+  /// Returns the `WINDOW_UPDATE` threshold of a stream in octets.
+  #[inline]
+  pub const fn stream_update_threshold(&self) -> u32 {
+    self.stream_update_threshold
+  }
+
+  /// Returns the `WINDOW_UPDATE` threshold of the connection in octets.
+  #[inline]
+  pub const fn connection_update_threshold(&self) -> u32 {
+    self.connection_update_threshold
   }
 }
 

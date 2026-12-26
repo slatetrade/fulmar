@@ -18,7 +18,7 @@ use agnostic_net::Net;
 use fulmar_net::{Exclusive, LazyTimer, NetStream, Parking, Watch};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySource, Bytes, ConnectInfo, DirectRead, Error, ErrorKind,
-  Fields, InputEnd, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
+  Fields, InputEnd, Limit, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
   RetryClass, SendError,
 };
 use std::{
@@ -28,12 +28,15 @@ use std::{
   pin::Pin,
   sync::Arc,
   task::{Context, Poll, Waker},
-  time::Instant,
+  time::{Duration, Instant},
 };
 
 /// Maximum pump rounds in a single poll before yielding back to the executor.
 const MAX_ROUNDS: usize = 32;
 
+/// Maximum time to wait for an early response after an outbound write fails
+/// before the final response head has arrived.
+const FAILED_WRITE_READ_WAIT: Duration = Duration::from_secs(1);
 /// An HTTP/1.1 client connection as a connection pool holds it.
 ///
 /// Stored behind one pointer (`Box`). `H` is where the connection returns when
@@ -166,6 +169,7 @@ struct Conn<N: Net, H> {
   saved: Option<SavedRequest>,
   mark: u64,
   failed: Option<Error>,
+  failed_read_until: Option<Instant>,
   unflushed: bool,
   final_head: bool,
   lent: usize,
@@ -187,7 +191,7 @@ impl<N: Net, H> Conn<N, H> {
       timer: LazyTimer::new(),
       watch: Watch::new(),
       info,
-      send_high_water: limits.send_high_water(),
+      send_high_water: limits.send_high_water().max(1),
       max_drain: limits.max_drain_bytes(),
       forward_proxy: options.is_forward_proxy(),
       proxy_authorization: options.proxy_authorization(),
@@ -195,6 +199,7 @@ impl<N: Net, H> Conn<N, H> {
       saved: None,
       mark: 0,
       failed: None,
+      failed_read_until: None,
       unflushed: false,
       final_head: false,
       lent: 0,
@@ -211,6 +216,7 @@ impl<N: Net, H> Conn<N, H> {
     self.saved = None;
     self.mark = 0;
     self.failed = None;
+    self.failed_read_until = None;
     self.unflushed = false;
     self.final_head = false;
     self.lent = 0;
@@ -324,6 +330,7 @@ impl<N: Net, H> Conn<N, H> {
       sending,
       mark,
       failed,
+      failed_read_until,
       unflushed,
       final_head,
       lent,
@@ -340,11 +347,28 @@ impl<N: Net, H> Conn<N, H> {
     let mut wcx = Context::from_waker(watch.waker());
     let now = LazyTimer::<N::Runtime>::now();
     let is_body_goal = matches!(goal, Goal::Bytes | Goal::Direct(_));
+    if let Some(total_at) = *total
+      && total_at <= now
+    {
+      let class = if io.progress().exposed() > *mark {
+        RetryClass::Unknown
+      } else {
+        RetryClass::Unprocessed
+      };
+      let err = Error::new(ErrorKind::Timeout(Phase::Total), class);
+      if is_body_goal && failed.is_none() {
+        *failed = Some(err.clone());
+      }
+      output.settle();
+      io.settle();
+      return PumpExit::Err(err);
+    }
     if is_body_goal {
       engine.want_body(now);
     }
 
     let mut result = None;
+    let mut skip_outbound_for_input = *lent > 0 || !io.filled().is_empty();
 
     for _ in 0..MAX_ROUNDS {
       let levels_before = (
@@ -355,7 +379,23 @@ impl<N: Net, H> Conn<N, H> {
       let mut moved = false;
 
       // 0. Request body.
-      if sending.is_some() && failed.is_none() {
+      // When unread input is waiting in the receive window, defer outbound
+      // staging and writing until step 2 hands those bytes to the engine so an
+      // early rejection (e.g. 413) cancels the upload before polling `sending` or
+      // writing another batch.
+      let defer_outbound = skip_outbound_for_input;
+      skip_outbound_for_input = false;
+
+      if engine.upload_cancelled() {
+        if sending.take().is_some() {
+          moved = true;
+        }
+        if !output.is_empty() {
+          output.clear();
+          moved = true;
+        }
+        *unflushed = false;
+      } else if !defer_outbound && sending.is_some() && failed.is_none() {
         if *final_head && !engine.may_send_body() {
           let expected_zero = matches!(
             sending,
@@ -378,7 +418,7 @@ impl<N: Net, H> Conn<N, H> {
             }) => {
               while engine.may_send_body() && output.len() < *send_high_water {
                 if !data.is_empty() {
-                  let take = data.len().min((*send_high_water).max(1));
+                  let take = data.len().min(*send_high_water);
                   let piece = data.split_to(take);
                   let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
                   if let Err(err) =
@@ -508,7 +548,11 @@ impl<N: Net, H> Conn<N, H> {
       }
 
       // 1. Output.
-      if failed.is_none() && (!output.is_empty() || io.waiting() > 0 || *unflushed) {
+      if !defer_outbound
+        && failed.is_none()
+        && !engine.upload_cancelled()
+        && (!output.is_empty() || io.waiting() > 0 || *unflushed)
+      {
         let wire_before = io.progress().wire();
         let mut write_err: Option<Error> = None;
 
@@ -548,19 +592,26 @@ impl<N: Net, H> Conn<N, H> {
         if sent > 0 {
           moved = true;
         }
-        let left = output.len().saturating_add(io.waiting());
         let exposed = progress.exposed() > *mark;
-        engine.handle_sent(now, sent, left, exposed);
 
         if let Some(err) = write_err {
           *failed = Some(err);
           output.clear();
+          *unflushed = false;
           let keep_for_recovery =
             !*final_head && matches!(sending, Some(Sending::Streamed { used: false, .. }));
           if !keep_for_recovery {
             *sending = None;
           }
+          // Behind the final head the upload is abandoned; tell the engine `left = 0` so
+          // the write clock stops and cannot abort an ongoing response body read.
+          // Before the final head we are no longer writing either, so clear `left` as well
+          // and let `failed_read_until` / `response_head` / `total` bound the read wait.
+          engine.handle_sent(now, sent, 0, exposed);
           moved = true;
+        } else {
+          let left = output.len().saturating_add(io.waiting());
+          engine.handle_sent(now, sent, left, exposed);
         }
       }
 
@@ -625,7 +676,28 @@ impl<N: Net, H> Conn<N, H> {
         } => {
           io.consume(consumed);
           *final_head = true;
+          *failed_read_until = None;
           *to_come = length;
+          if engine.upload_cancelled() {
+            *sending = None;
+            output.clear();
+            *unflushed = false;
+          } else if !engine.may_send_body() && sending.is_some() {
+            let expected_zero = matches!(
+              sending,
+              Some(Sending::Streamed {
+                expected_zero: true,
+                ..
+              })
+            );
+            *sending = None;
+            if !expected_zero {
+              output.clear();
+            }
+          }
+          if failed.is_some() {
+            engine.handle_sent(now, 0, 0, io.progress().exposed() > *mark);
+          }
           result = Some(match head {
             Ok(head) => PumpExit::Response(head),
             Err(kind) => PumpExit::Err(Error::new(kind, engine.retry_class())),
@@ -635,6 +707,7 @@ impl<N: Net, H> Conn<N, H> {
         HandleOutcome::Data { prefix, data_len } => {
           io.consume(prefix);
           *lent = data_len;
+          skip_outbound_for_input = true;
           continue;
         }
         HandleOutcome::Trailer { consumed, err } => {
@@ -643,10 +716,14 @@ impl<N: Net, H> Conn<N, H> {
             result = Some(PumpExit::Err(Error::new(kind, engine.retry_class())));
             break;
           }
+          skip_outbound_for_input = true;
           continue;
         }
         HandleOutcome::Interim { consumed } => {
           io.consume(consumed);
+          if !io.filled().is_empty() {
+            skip_outbound_for_input = true;
+          }
           continue;
         }
         HandleOutcome::End { consumed } => {
@@ -748,10 +825,12 @@ impl<N: Net, H> Conn<N, H> {
               match io.poll_fill(&mut wcx, usize::MAX) {
                 Poll::Ready(Ok(0)) => {
                   engine.handle_eof(now, io.input_end().unwrap_or(InputEnd::Clean));
+                  skip_outbound_for_input = true;
                   continue;
                 }
                 Poll::Ready(Ok(_)) => {
-                  moved = true;
+                  skip_outbound_for_input = true;
+                  continue;
                 }
                 Poll::Ready(Err(err)) => {
                   engine.handle_failed(now, io.progress().exposed() > *mark);
@@ -762,11 +841,23 @@ impl<N: Net, H> Conn<N, H> {
                 }
                 Poll::Pending => {
                   if !*final_head && let Some(write_err) = failed.clone() {
-                    engine.handle_failed(now, io.progress().exposed() > *mark);
-                    result = Some(PumpExit::Err(
-                      Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
-                    ));
-                    break;
+                    if let Some(until) = *failed_read_until {
+                      if now >= until {
+                        engine.handle_failed(now, io.progress().exposed() > *mark);
+                        result = Some(PumpExit::Err(
+                          Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
+                        ));
+                        break;
+                      }
+                    } else if let Some(until) = now.checked_add(FAILED_WRITE_READ_WAIT) {
+                      *failed_read_until = Some(until);
+                    } else {
+                      engine.handle_failed(now, io.progress().exposed() > *mark);
+                      result = Some(PumpExit::Err(
+                        Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
+                      ));
+                      break;
+                    }
                   }
                 }
               }
@@ -782,13 +873,30 @@ impl<N: Net, H> Conn<N, H> {
       }
 
       // 3. Time.
+      // If buffered input deferred steps 0–1 this round and step 2 has now
+      // inspected the buffered bytes without filling more, run one more round
+      // with outbound enabled before timing out or yielding `Pending`.
+      if defer_outbound
+        && failed.is_none()
+        && !engine.upload_cancelled()
+        && (sending.is_some() || !output.is_empty() || io.waiting() > 0 || *unflushed)
+      {
+        continue;
+      }
       let levels_after = (
         engine.may_send_body(),
         engine.wants_read(),
         engine.readable_directly(),
       );
       let round_moved = moved || levels_before != levels_after;
-      let deadline = earlier_instant(engine.deadline(), *total);
+      let deadline = earlier_instant(
+        earlier_instant(engine.deadline(), *total),
+        if !*final_head {
+          *failed_read_until
+        } else {
+          None
+        },
+      );
 
       // Check expired deadlines immediately; arm the runtime sleep only when
       // nothing moved so synchronous exchanges never touch or allocate a timer.
@@ -809,6 +917,17 @@ impl<N: Net, H> Conn<N, H> {
             ErrorKind::Timeout(Phase::Total),
             class,
           )));
+          break;
+        }
+        if !*final_head
+          && let Some(until) = *failed_read_until
+          && until <= at
+          && let Some(write_err) = failed.clone()
+        {
+          engine.handle_failed(at, io.progress().exposed() > *mark);
+          result = Some(PumpExit::Err(
+            Error::new(write_err.kind(), engine.retry_class()).with_source(write_err),
+          ));
           break;
         }
         match engine.handle_timeout(at) {
@@ -900,6 +1019,9 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
     self.home = home;
     self.clear_exchange();
     self.total = total;
+    if self.home.as_ref().is_some_and(Parking::is_reused) {
+      self.engine.mark_reused();
+    }
 
     // Validate reserved header lines, protocol offer, and body presence for upgrades.
     let has_reserved = RESERVED_FIELDS
@@ -956,9 +1078,20 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       ));
     }
 
-    // Note progress mark, encode the request head, and apply per-exchange options.
+    // Note progress mark, check `total` before staging, encode the request head,
+    // and apply per-exchange options.
     self.mark = taken;
     let now = LazyTimer::<N::Runtime>::now();
+    if let Some(total_at) = total
+      && total_at <= now
+    {
+      let req = reconstruct_request_from_parts(head, parts, options);
+      self.park();
+      return Err(SendError::new(
+        Error::new(ErrorKind::Timeout(Phase::Total), RetryClass::Unprocessed),
+        Some(Box::new(req)),
+      ));
+    }
 
     let (body_len, has_trailers, sending, saved) = match parts {
       BodyParts::Known { data, trailers } => {
@@ -978,7 +1111,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         (len, has_t, sending, saved)
       }
       other => {
-        let body = Body::from_source(other.into_source());
+        let body = Body::from(other);
         let len = body.length();
         let has_t = matches!(len, BodyLength::Unknown);
         let expected_zero = matches!(len, BodyLength::Exact(0));
@@ -1140,6 +1273,32 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> BodySource for Conn<N, H> {
 
   fn direct(&mut self) -> Option<&mut dyn DirectRead> {
     Some(self)
+  }
+
+  fn poll_collect(
+    &mut self,
+    _cx: &mut Context<'_>,
+    _limit: usize,
+  ) -> Option<Poll<Result<Vec<u8>, Error>>> {
+    if let BodyLength::Exact(len) = self.to_come
+      && let Some(max) = self.engine.max_body()
+      && len > max
+    {
+      let now = LazyTimer::<N::Runtime>::now();
+      let err = match self.engine.handle(now, &[]) {
+        Err(fault) => Error::from(fault),
+        Ok(_) => Error::new(ErrorKind::Refused(Limit::Body), self.engine.retry_class()),
+      };
+      if self.failed.is_none() {
+        self.failed = Some(err.clone());
+      }
+      self.output.settle();
+      if let Some(io) = self.io.as_mut() {
+        io.settle();
+      }
+      return Some(Poll::Ready(Err(err)));
+    }
+    None
   }
 
   fn length(&self) -> BodyLength {
@@ -1431,12 +1590,5 @@ fn reconstruct_request_from_parts(
   parts: BodyParts,
   options: RequestOptions,
 ) -> Request {
-  let body = match parts {
-    BodyParts::Known { data, trailers } => match trailers {
-      Some(trailers) => Body::full_with_trailers(data, trailers),
-      None => Body::full(data),
-    },
-    other => Body::from_source(other.into_source()),
-  };
-  Request::from_parts(head, body, options)
+  Request::from_parts(head, Body::from(parts), options)
 }

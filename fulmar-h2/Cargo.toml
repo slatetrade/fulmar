@@ -9,14 +9,73 @@ repository.workspace = true
 documentation = "https://docs.rs/fulmar-h2"
 keywords = ["http", "http2", "h2", "async", "websocket"]
 categories = ["network-programming", "asynchronous", "web-programming"]
+exclude = ["src/engine/sched/vectors.txt"]
 
 [features]
 default = []
-tracing = ["fulmar-trace/tracing"]
+net = ["dep:fulmar-net", "dep:agnostic-net", "dep:futures-util"]
+tokio = ["net", "fulmar-net/tokio"]
+smol = ["net", "fulmar-net/smol"]
+tls = ["tls-aws-lc-rs", "fulmar-net?/tls"]
+tls-aws-lc-rs = ["fulmar-net?/tls-aws-lc-rs"]
+tls-ring = ["fulmar-net?/tls-ring"]
+platform-roots = ["fulmar-net?/platform-roots"]
+websocket = [
+  "net",
+  "dep:fulmar-reactor",
+  "dep:websocket-proto",
+  "dep:uri-proto",
+  "dep:agnostic-lite",
+]
+deflate = ["fulmar-reactor?/deflate", "websocket-proto?/deflate"]
+tracing = [
+  "fulmar-trace/tracing",
+  "fulmar-proto/tracing",
+  "fulmar-net?/tracing",
+  "fulmar-reactor?/tracing",
+]
 
 [dependencies]
 h2-proto = { workspace = true, features = ["std"] }
+fulmar-proto.workspace = true
 fulmar-trace.workspace = true
+http-semantics.workspace = true
+fulmar-net = { workspace = true, optional = true }
+agnostic-net = { workspace = true, features = ["std"], optional = true }
+futures-util = { workspace = true, features = ["std", "io"], optional = true }
+fulmar-reactor = { workspace = true, optional = true }
+websocket-proto = { workspace = true, features = ["std"], optional = true }
+uri-proto = { workspace = true, features = ["std"], optional = true }
+agnostic-lite = { workspace = true, features = ["std"], optional = true }
+
+[dev-dependencies]
+proptest = "1"
+http-sim = { path = "../tests/http-sim", features = ["h2"] }
+rcgen.workspace = true
+# Without a version: only examples and tests need it, and cargo leaves such a line out when it publishes.
+fulmar-tls = { path = "../fulmar-tls", features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+smol = "2"
+hyper = { version = "1", features = ["http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http-body = "1"
+bytes = { workspace = true, features = ["std"] }
+
+[[example]]
+name = "pooled"
+required-features = ["tokio"]
+
+[[example]]
+name = "server"
+required-features = ["tokio"]
+
+[[example]]
+name = "autobahn-bridge"
+required-features = ["tokio", "websocket", "deflate"]
+[target.'cfg(fulmar_loom)'.dev-dependencies]
+loom = { version = "0.7", features = ["futures"] }
 
 [package.metadata.docs.rs]
 all-features = true
