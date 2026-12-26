@@ -673,7 +673,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           match poll {
             Poll::Pending => {
               if self.write_failed {
-                if Ro::has_unfinished(&self.ports, &self.engine) {
+                if Ro::has_unfinished(&self.ports, &self.engine)
+                  || (Ro::IS_CLIENT && self.is_shutting_down())
+                {
                   let err = self
                     .write_error
                     .clone()
@@ -691,14 +693,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Ok(0)) => {
               let has_unfinished = Ro::has_unfinished(&self.ports, &self.engine);
-              let plain_drop = !has_unfinished && Ro::is_ports_empty(&self.ports);
               if has_unfinished {
                 let err = self
                   .write_error
                   .clone()
                   .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
                 self.record_error(err);
+              } else if Ro::IS_CLIENT
+                && self.is_shutting_down()
+                && let Some(err) = self.write_error.clone()
+              {
+                self.record_error(err);
               }
+              let plain_drop = !has_unfinished
+                && Ro::is_ports_empty(&self.ports)
+                && (!Ro::IS_CLIENT || (!self.write_failed && self.driver_error.is_none()));
               let info = &self.hub.info;
               let ports = &mut self.ports;
               self
@@ -713,6 +722,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             Poll::Ready(Err(err)) => {
               if Ro::has_unfinished(&self.ports, &self.engine) {
                 self.record_error(err);
+              } else if Ro::IS_CLIENT
+                && self.is_shutting_down()
+                && let Some(write_err) = self.write_error.clone()
+              {
+                self.record_error(write_err);
               }
               let info = &self.hub.info;
               let ports = &mut self.ports;
@@ -1079,6 +1093,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
+  /// Returns `true` once local shutdown or graceful draining/closing has begun.
+  #[inline]
+  fn is_shutting_down(&self) -> bool {
+    self.engine.local_shutdown
+      || matches!(
+        self.engine.stage(),
+        Stage::Draining | Stage::Closing | Stage::Closed
+      )
+  }
+
   /// Returns `true` when closing may enter the staged orderly shutdown (`poll_shutdown` +
   /// `poll_discard`): servers do so whenever writes did not fail so a queued `GOAWAY` reaches the
   /// peer; clients do so only when neither a driver error nor a fatal engine fault occurred.
@@ -1220,15 +1244,19 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               };
             }
             Poll::Ready(Err(err)) => {
-              self.record_error(err);
+              if Ro::IS_CLIENT {
+                self.record_error(err);
+              }
               return Poll::Ready(self.abort_stream_and_finish());
             }
             Poll::Pending => {
               if self.timer.poll(cx, now, deadline).is_ready() {
-                self.record_error(Error::new(
-                  ErrorKind::Timeout(Phase::Write),
-                  RetryClass::Unknown,
-                ));
+                if Ro::IS_CLIENT {
+                  self.record_error(Error::new(
+                    ErrorKind::Timeout(Phase::Write),
+                    RetryClass::Unknown,
+                  ));
+                }
                 return Poll::Ready(self.abort_stream_and_finish());
               }
               if let Some(io) = self.io.as_mut() {
