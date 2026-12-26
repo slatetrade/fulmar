@@ -633,13 +633,15 @@ fn cut() {
 #[test]
 fn clock() {
   run_model(|| {
-    let (mut conn, _peer, clk) =
+    let (mut conn, peer, clk) =
       make_server_clock(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
     let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
     let reader_done = Signal::new();
     let reader_done_w = reader_done.clone();
+    let reader_done_p = reader_done.clone();
+    let peer_t = peer.clone();
 
     let t_reader = thread::spawn(move || {
       let err = block_on(body1.collect(64)).unwrap_err();
@@ -654,6 +656,8 @@ fn clock() {
 
     let t_peer = thread::spawn(move || {
       clk.advance(Duration::from_secs(31));
+      block_on(reader_done_p.wait());
+      peer_t.send_eof();
     });
 
     let err = block_on(conn.next_request()).unwrap_err();
