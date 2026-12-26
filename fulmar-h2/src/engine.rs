@@ -12,7 +12,7 @@ mod flow;
 mod head;
 mod recv;
 mod server;
-mod slot;
+pub(crate) mod slot;
 mod time;
 mod types;
 mod walk;
@@ -87,6 +87,8 @@ use crate::{
 use fulmar_proto::{Bytes, Fields, HeadBuilder, OptionsError, Scheme, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
+#[cfg(feature = "net")]
+use std::sync::{Arc, atomic::AtomicBool};
 use std::{
   alloc::{Allocator, Global},
   fmt,
@@ -201,6 +203,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
   pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
   pub(crate) send_head: SendHeadFn<Ro, B, A>,
+  #[cfg(feature = "net")]
+  pub(crate) shutdown_flag: Option<Arc<AtomicBool>>,
   #[cfg(test)]
   pub(crate) bite: Option<usize>,
   #[cfg(test)]
@@ -297,6 +301,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   #[inline]
   pub fn set_record_size(&mut self, octets: Option<NonZeroUsize>) {
     self.record_size = octets;
+  }
+
+  /// Attaches a shared shutdown flag checked before opening queued requests.
+  #[cfg(feature = "net")]
+  #[inline]
+  pub(crate) fn set_shutdown_flag(&mut self, flag: Arc<AtomicBool>) {
+    self.shutdown_flag = Some(flag);
   }
 
   /// Selects whether outbound large chunks are kept as separate slices (`true`, default) or copied

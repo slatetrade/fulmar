@@ -171,6 +171,7 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) open: AtomicBool,
   pub(crate) free: AtomicUsize,
   pub(crate) queued: AtomicUsize,
+  pub(crate) shutdown_requested: Arc<AtomicBool>,
   pub(crate) max_queued: usize,
   pub(crate) send_high_water: usize,
   pub(crate) stats: HubStats,
@@ -195,6 +196,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       open: AtomicBool::new(published.open),
       free: AtomicUsize::new(published.free),
       queued: AtomicUsize::new(published.queued),
+      shutdown_requested: Arc::new(AtomicBool::new(false)),
       max_queued,
       send_high_water,
       stats: HubStats::new(stats),
@@ -240,13 +242,6 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
 
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
-
-  /// Reorders drained commands before execution when role invariants require it.
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  );
 
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
@@ -327,6 +322,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   fn fail_queued_commands(
     commands: &mut VecDeque<Self::Command>,
     hub: &S::Ref<Hub<Self, S>>,
+    shutdown_requested: bool,
     wake: &mut Vec<Waker>,
   );
 
@@ -337,6 +333,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     hub: &S::Ref<Hub<Self, S>>,
     conn_error: Option<&Error>,
     panicking: bool,
+    shutdown_requested: bool,
     wake: &mut Vec<Waker>,
   );
 }
@@ -424,6 +421,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   ) -> Self {
     engine.set_vectored(io.is_write_vectored());
     engine.set_record_size(io.record_plaintext());
+    if Ro::IS_CLIENT {
+      engine.set_shutdown_flag(Arc::clone(&hub.shutdown_requested));
+    }
     let base = io.progress();
     fulmar_trace::debug!(
       is_client = Ro::IS_CLIENT,
@@ -597,7 +597,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
-      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -690,8 +689,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                     .unwrap_or_else(|| Error::new(ErrorKind::Io, RetryClass::Unknown));
                   self.record_error(err);
                 }
+                let pending_shutdown = self.pending_explicit_shutdown();
                 let info = &self.hub.info;
                 let ports = &mut self.ports;
+                if pending_shutdown {
+                  self
+                    .engine
+                    .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+                }
                 self
                   .engine
                   .receive_end(now, true, |item| Ro::on_item(ports, item, info));
@@ -716,8 +721,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               let plain_drop = !has_unfinished
                 && Ro::is_ports_empty(&self.ports)
                 && (!Ro::IS_CLIENT || (!self.write_failed && self.driver_error.is_none()));
+              let pending_shutdown = self.pending_explicit_shutdown();
               let info = &self.hub.info;
               let ports = &mut self.ports;
+              if pending_shutdown {
+                self
+                  .engine
+                  .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+              }
               self
                 .engine
                 .receive_end(now, false, |item| Ro::on_item(ports, item, info));
@@ -737,8 +748,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               if Ro::has_unfinished(&self.ports, &self.engine) {
                 self.record_error(err);
               }
+              let pending_shutdown = self.pending_explicit_shutdown();
               let info = &self.hub.info;
               let ports = &mut self.ports;
+              if pending_shutdown {
+                self
+                  .engine
+                  .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+              }
               self
                 .engine
                 .receive_end(now, true, |item| Ro::on_item(ports, item, info));
@@ -765,6 +782,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           .receive(now, input, |item| Ro::on_item(ports, item, info));
         io.consume(len);
         if let Err(fault) = res {
+          if Ro::IS_CLIENT
+            && self.is_shutting_down()
+            && let Some(write_err) = self.write_error.clone()
+          {
+            self.record_error(write_err);
+          }
           self.record_error(Error::from(fault));
         }
         if self.engine.stage() == Stage::Closed {
@@ -853,6 +876,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if Ro::IS_CLIENT && self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -944,6 +970,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if Ro::IS_CLIENT && self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -982,6 +1011,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if Ro::IS_CLIENT && self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -1114,10 +1146,20 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
+  /// Returns `true` when explicit client shutdown was requested via the handle but the engine
+  /// has not yet processed `Command::Shutdown`.
+  #[inline]
+  fn pending_explicit_shutdown(&self) -> bool {
+    Ro::IS_CLIENT
+      && self.hub.shutdown_requested.load(Ordering::Acquire)
+      && !self.engine.local_shutdown
+  }
+
   /// Returns `true` once local shutdown or graceful draining/closing has begun.
   #[inline]
   fn is_shutting_down(&self) -> bool {
     self.engine.local_shutdown
+      || (Ro::IS_CLIENT && self.hub.shutdown_requested.load(Ordering::Acquire))
       || matches!(
         self.engine.stage(),
         Stage::Draining | Stage::Closing | Stage::Closed
@@ -1176,6 +1218,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       .engine
       .handle_deadline(now, |item| Ro::on_item(ports, item, info));
     if let Err(fault) = res {
+      if Ro::IS_CLIENT
+        && self.is_shutting_down()
+        && let Some(write_err) = self.write_error.clone()
+      {
+        self.record_error(write_err);
+      }
       self.record_error(Error::from(fault));
     }
     if self.engine.stage() == Stage::Closed {
@@ -1243,7 +1291,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         &mut self.was_low,
         &mut self.wake,
       );
-      Ro::fail_queued_commands(&mut self.commands, &self.hub, &mut self.wake);
+      let pending_shutdown = self.pending_explicit_shutdown();
+      Ro::fail_queued_commands(
+        &mut self.commands,
+        &self.hub,
+        pending_shutdown,
+        &mut self.wake,
+      );
     }
     for waker in self.wake.drain(..) {
       waker.wake();
@@ -1473,9 +1527,15 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
 
     // 4. Abort remaining streams in the engine (skipped during panic unwinding).
+    let pending_shutdown = !panicking && self.pending_explicit_shutdown();
     if !panicking {
       let info = &self.hub.info;
       let ports = &mut self.ports;
+      if pending_shutdown {
+        self
+          .engine
+          .fail_queued_shutdown(|item| Ro::on_item(ports, item, info));
+      }
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
@@ -1486,6 +1546,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       &self.hub,
       self.driver_error.as_ref(),
       panicking,
+      pending_shutdown,
       &mut self.wake,
     );
 

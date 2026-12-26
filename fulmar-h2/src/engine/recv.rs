@@ -860,6 +860,12 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
   }
 
+  /// Fails every unencoded queued request with `ShutDown` / `Unprocessed` and its intact head.
+  #[cfg(feature = "net")]
+  pub(crate) fn fail_queued_shutdown<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) {
+    self.fail_queued_with_on(ErrorKind::ShutDown, None, &mut on);
+  }
+
   /// Fails one stream immediately and delivers `Inbound::Failed` to `on` if not released.
   pub(crate) fn fail_stream_with_on<F: FnMut(Inbound<'_, A>)>(
     &mut self,
@@ -1096,6 +1102,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       is_answered: false,
       urgency: Priority::DEFAULT.urgency(),
       flags: FLAG_INTERNAL_SLOT | FLAG_RELEASED | FLAG_FAILED | FLAG_COUNTED_CONCURRENCY,
+      #[cfg(feature = "net")]
+      open_gate: None,
     };
     if let Some(key) = self.insert_server_slot(sid, slot) {
       self.push_owing(key);
@@ -1139,6 +1147,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       is_answered: false,
       urgency: Priority::DEFAULT.urgency(),
       flags: FLAG_INTERNAL_SLOT | FLAG_RELEASED | FLAG_END_ANNOUNCED | FLAG_COUNTED_CONCURRENCY,
+      #[cfg(feature = "net")]
+      open_gate: None,
     };
     if let Some(key) = self.insert_server_slot(sid, slot) {
       self.push_owing(key);
@@ -1503,6 +1513,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
             is_answered: false,
             urgency: prio.urgency(),
             flags,
+            #[cfg(feature = "net")]
+            open_gate: None,
           };
 
           let Some(key) = self.insert_server_slot(sid, slot) else {

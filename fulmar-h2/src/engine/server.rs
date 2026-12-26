@@ -153,6 +153,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       open: Self::open_server_noop,
       send_priority: Self::send_priority_server_noop,
       send_head: Self::send_head_server,
+      #[cfg(feature = "net")]
+      shutdown_flag: None,
       #[cfg(test)]
       bite: None,
       #[cfg(test)]

@@ -19,6 +19,8 @@ use crate::{
     types::{Fault, InvalidHead, SendRefused, Stage},
   },
 };
+#[cfg(feature = "net")]
+use fulmar_proto::RequestHead;
 use fulmar_proto::{ErrorKind, Fields, RetryClass};
 use h2_proto::{Connection, FRAME_HEADER_LEN, H2Error, StreamId};
 use http_semantics::priority::Priority;
@@ -958,6 +960,120 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     Ok(hungry)
   }
 
+  /// Driver-internal `send` that recovers the still-unencoded `RequestHead` before resetting
+  /// when pushing the chunk fails on a queued request.
+  #[cfg(feature = "net")]
+  #[allow(clippy::result_large_err)] // Returns RequestHead by value on unencoded enqueue failure without heap allocation
+  pub(crate) fn send_for_driver(
+    &mut self,
+    now: Instant,
+    stream: StreamKey,
+    chunk: B,
+  ) -> Result<bool, (SendRefused, Option<RequestHead<A>>)> {
+    self.last_now = now;
+    let Some(slot) = self.streams.get_mut(stream) else {
+      return Err((SendRefused::Gone, None));
+    };
+    if slot.is_dead() {
+      return Err((SendRefused::Gone, None));
+    }
+    if slot.send_state == SendState::Head {
+      return Err((SendRefused::NotNow, None));
+    }
+    if slot.flag(FLAG_OMIT_BODY) {
+      if slot.flag(FLAG_OMIT_FINISHED) {
+        return Err((SendRefused::Gone, None));
+      }
+      drop(chunk);
+      return Ok(true);
+    }
+    if slot.flag(FLAG_END_ANNOUNCED) {
+      return Err((SendRefused::NotNow, None));
+    }
+    if slot.send_state != SendState::Body {
+      return Err((SendRefused::Gone, None));
+    }
+    if self.out.push(&mut slot.queue, chunk).is_err() {
+      let head = if !slot.is_encoded {
+        slot.head.take_request()
+      } else {
+        None
+      };
+      self.reset_impl(now, stream, Self::own_fault_reset());
+      return Err((SendRefused::Gone, head));
+    }
+    let hungry = slot.queue.octets() < HUNGRY_LIMIT;
+    if !hungry {
+      slot.set_flag(FLAG_WAS_FULL, true);
+    }
+    let can_schedule = slot.is_encoded && !slot.has_pending_head();
+    if can_schedule {
+      self.look_at_stream(now, stream);
+    }
+    Ok(hungry)
+  }
+
+  /// Returns `true` when `stream` already has a deferred failure queued for `handle_deadline`.
+  #[cfg(feature = "net")]
+  pub(crate) fn has_pending_failure(&self, stream: StreamKey) -> bool {
+    self
+      .streams
+      .get(stream)
+      .is_some_and(|slot| slot.pending_failure.is_some())
+  }
+
+  /// Recovers the `RequestHead` of an unencoded stream and resets it locally without wire traffic.
+  #[cfg(feature = "net")]
+  pub(crate) fn take_unencoded_head_and_reset(
+    &mut self,
+    now: Instant,
+    stream: StreamKey,
+  ) -> Option<RequestHead<A>> {
+    let head = self.streams.get_mut(stream).and_then(|slot| {
+      if !slot.is_encoded && slot.pending_failure.is_none() {
+        slot.head.take_request()
+      } else {
+        None
+      }
+    });
+    if head.is_some() {
+      self.reset_impl(now, stream, Self::own_fault_reset());
+    }
+    head
+  }
+
+  /// Marks an unencoded queued slot canceled without re-entering `settle`.
+  #[cfg(feature = "net")]
+  pub(crate) fn cancel_queued_slot(&mut self, stream: StreamKey) {
+    let Some(slot) = self.streams.get_mut(stream) else {
+      return;
+    };
+    if slot.is_dead() {
+      return;
+    }
+    slot.set_flag(FLAG_USER_RESET, true);
+    slot.set_flag(FLAG_PENDING_100, false);
+    slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+    slot.set_flag(FLAG_END_WITH_NO_ERROR, false);
+    slot.stop_clocks();
+    self.out.clear(&mut slot.queue);
+    slot.head.clear();
+    slot.trailers = None;
+    slot.pending_priority = None;
+    slot.open_gate = None;
+    slot.send_state = SendState::Failed;
+    slot.recv_state = RecvState::Failed;
+    if slot.flag(FLAG_COUNTS_WAITING) {
+      slot.set_flag(FLAG_COUNTS_WAITING, false);
+      self.streams_with_octets = self.streams_with_octets.saturating_sub(1);
+    }
+    let unread = slot.unread;
+    slot.unread = 0;
+    slot.pending_credit = 0;
+    self.stats.unread = self.stats.unread.saturating_sub(unread);
+    self.scheduler.close(stream.index());
+  }
+
   pub(crate) fn finish_impl(
     &mut self,
     now: Instant,
@@ -1031,6 +1147,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     slot.head.clear();
     slot.trailers = None;
     slot.pending_priority = None;
+    #[cfg(feature = "net")]
+    {
+      slot.open_gate = None;
+    }
     slot.send_state = SendState::Failed;
     slot.recv_state = RecvState::Failed;
     if slot.flag(FLAG_COUNTS_WAITING) {
@@ -1234,6 +1354,10 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       slot.set_flag(FLAG_RELEASED, true);
       slot.pending_failure = None;
       slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
+      #[cfg(feature = "net")]
+      {
+        slot.open_gate = None;
+      }
 
       let unread = slot.unread;
       let pending_credit = u64::from(slot.pending_credit);

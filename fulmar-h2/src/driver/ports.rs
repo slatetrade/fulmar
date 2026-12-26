@@ -13,7 +13,7 @@ use crate::{
     owner::Hub,
     tunnel::{OutboundCell, TunnelInner},
   },
-  engine::{Client, Engine, Inbound, SendRefused, Stage, StreamKey},
+  engine::{Client, Engine, Inbound, SendRefused, Stage, StreamKey, slot::GATE_CANCELLED},
 };
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase,
@@ -23,7 +23,10 @@ use fulmar_proto::{
 use std::{
   collections::VecDeque,
   mem,
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+  },
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
@@ -157,6 +160,7 @@ impl<S: Sharing> Outgoing<S> {
 pub(crate) struct Port<S: Sharing> {
   key: StreamKey,
   reply: Option<S::Ref<Reply<Answer<S>, S>>>,
+  gate: Arc<AtomicU8>,
   options: RequestOptions,
   open_mode: OpenMode,
   orig_head: Option<RequestHead>,
@@ -192,6 +196,7 @@ impl<S: Sharing> Port<S> {
   pub(crate) fn new(
     key: StreamKey,
     reply: S::Ref<Reply<Answer<S>, S>>,
+    gate: Arc<AtomicU8>,
     outgoing: Outgoing<S>,
     options: RequestOptions,
     is_head: bool,
@@ -202,6 +207,7 @@ impl<S: Sharing> Port<S> {
     Self {
       key,
       reply: Some(reply),
+      gate,
       options,
       open_mode: OpenMode::Request,
       orig_head: None,
@@ -237,6 +243,7 @@ impl<S: Sharing> Port<S> {
   pub(crate) fn new_tunnel_open(
     key: StreamKey,
     reply: S::Ref<Reply<Answer<S>, S>>,
+    gate: Arc<AtomicU8>,
     options: RequestOptions,
     default_body_limit: Option<Duration>,
     open_mode: OpenMode,
@@ -246,6 +253,7 @@ impl<S: Sharing> Port<S> {
     Self {
       key,
       reply: Some(reply),
+      gate,
       options,
       open_mode,
       orig_head,
@@ -283,15 +291,25 @@ impl<S: Sharing> Port<S> {
     self.key
   }
 
-  /// Resolves this port's reply immediately with `err` (consuming the port) and pushes any waker.
-  pub(crate) fn fail_immediately(mut self, err: Error, wake: &mut Vec<Waker>) {
+  /// Resolves this port's reply immediately with `err` (and `head` if unprocessed) and pushes any waker.
+  pub(crate) fn fail_immediately(
+    mut self,
+    err: Error,
+    head: Option<RequestHead>,
+    wake: &mut Vec<Waker>,
+  ) {
     if let Some(reply) = self.reply.take() {
-      let answer = Err(
-        self
-          .ready_err
-          .take()
-          .unwrap_or_else(|| SendError::new(err, None)),
-      );
+      let answer = Err(self.ready_err.take().unwrap_or_else(|| {
+        let returned = head.and_then(|head| match self.outgoing {
+          Outgoing::Known { data, trailers } => Some(Box::new(Request::from_parts(
+            head,
+            known_body(data, trailers),
+            self.options,
+          ))),
+          _ => None,
+        });
+        SendError::new(err, returned)
+      }));
       if let Some(waker) = reply.put(answer) {
         wake.push(waker);
       }
@@ -441,13 +459,11 @@ impl<S: Sharing> Ports<S> {
       .collect()
   }
 
-  /// Returns `true` if any live port still has an unfinished request upload or response body.
+  /// Returns `true` if any live, non-canceled port still has an unfinished upload or response body.
   pub(crate) fn has_unfinished(&self) -> bool {
-    self
-      .slots
-      .iter()
-      .flatten()
-      .any(|port| !port.recv_ended || port.writes)
+    self.slots.iter().flatten().any(|port| {
+      (!port.recv_ended || port.writes) && port.gate.load(Ordering::Acquire) != GATE_CANCELLED
+    })
   }
 
   /// Inserts `port` at `key.index()`.
@@ -490,23 +506,6 @@ impl<S: Sharing> Ports<S> {
     } else {
       None
     }
-  }
-
-  /// Returns the stream key of the live port whose pending head reply matches `reply` by pointer
-  /// identity.
-  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<StreamKey> {
-    let target: *const Reply<Answer<S>, S> = &**reply;
-    self
-      .slots
-      .iter()
-      .flatten()
-      .find(|port| {
-        port
-          .reply
-          .as_ref()
-          .is_some_and(|r| std::ptr::eq(&**r, target))
-      })
-      .map(Port::key)
   }
 
   /// Removes and returns the port whose pending head reply matches `reply` by pointer identity.

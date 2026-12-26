@@ -2313,6 +2313,129 @@ mod tokio_unit {
     };
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn failed_body_enqueue_on_unencoded_queued_request_returns_unprocessed_request() {
+    use fulmar_proto::Fields;
+
+    let (c_end, s_end) = link(252, Plan::new());
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<fulmar_proto::mux::Threads>::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so client learns MAX_CONCURRENT_STREAMS = 1.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+
+    // Saturate peer concurrency = 1 with an active anchor stream so the next request stays
+    // queued (`!is_encoded`) when `send_for_driver` runs.
+    let mut anchor = handle.send_request(Request::get("http://sim.test/anchor-unencoded").unwrap());
+    assert!(Pin::new(&mut anchor).poll(&mut cx).is_pending());
+    assert!(owner.poll(&mut cx).is_pending());
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    assert_eq!(server.streams().len(), 1);
+
+    // Force `out.push` to fail while the new POST request is queued and unencoded.
+    owner.engine.out.fail_next_push = true;
+    let mut trailers = Fields::new();
+    trailers.append("x-tr", b"kept").unwrap();
+    let mut req = Request::post("https://api.example/queued-fail-body")
+      .unwrap()
+      .with_field("x-custom", "keep")
+      .unwrap()
+      .with_field("x-secret", "hush")
+      .unwrap()
+      .with_idempotent(true)
+      .with_total_timeout(Duration::from_secs(9))
+      .with_body(Body::full_with_trailers(
+        Bytes::from(b"unencoded-body".to_vec()),
+        trailers,
+      ));
+    req
+      .head_mut()
+      .fields_mut()
+      .mark_sensitive("x-secret")
+      .unwrap();
+
+    let mut failing = handle.send_request(req);
+    assert!(Pin::new(&mut failing).poll(&mut cx).is_pending());
+    assert!(owner.poll(&mut cx).is_pending());
+
+    let Poll::Ready(Err(se)) = Pin::new(&mut failing).poll(&mut cx) else {
+      panic!("failed body enqueue on unencoded queued request must resolve immediately");
+    };
+    let (err, returned) = se.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Internal);
+    assert_eq!(
+      err.retry_class(),
+      RetryClass::Unprocessed,
+      "unencoded queued request must be classified Unprocessed"
+    );
+    let back = returned.expect("unencoded queued request must be returned intact");
+    assert_eq!(back.head().path(), "/queued-fail-body");
+    assert_eq!(
+      back.head().fields().get("x-custom"),
+      Some(b"keep".as_slice())
+    );
+    let secret = back
+      .head()
+      .fields()
+      .iter()
+      .find(|f| f.name() == "x-secret")
+      .expect("secret header preserved");
+    assert_eq!(secret.value(), b"hush");
+    assert!(secret.is_sensitive());
+    assert!(back.options().is_idempotent());
+    assert_eq!(back.options().total_timeout(), Some(Duration::from_secs(9)));
+    let mut back_body = back.into_body();
+    let mut payload = Vec::new();
+    while let Some(chunk) = back_body.data().await {
+      payload.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(payload, b"unencoded-body");
+    assert_eq!(
+      back_body
+        .trailers()
+        .expect("trailers preserved")
+        .get("x-tr"),
+      Some(b"kept".as_slice())
+    );
+
+    // Complete the anchor stream to verify the connection stays healthy.
+    server
+      .send_response(
+        h2_proto::StreamId::new(1).unwrap(),
+        200,
+        &[],
+        b"anchor-ok".to_vec(),
+        None,
+      )
+      .unwrap();
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    assert!(owner.poll(&mut cx).is_pending());
+    let Poll::Ready(Ok(resp)) = Pin::new(&mut anchor).poll(&mut cx) else {
+      panic!("anchor stream must still complete");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"anchor-ok");
+  }
+
   async fn send_owned(
     conn: ClientConnection,
     req: Request,
