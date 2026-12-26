@@ -6,7 +6,10 @@ use crate::{
     owner::{DriverRole, Hub, Owner, Published, park_waker},
     ports::{Answer, Port, Ports, known_body},
   },
-  engine::{Client, Engine, Inbound, RequestSettings, Stage, Stats},
+  engine::{
+    Client, Engine, Inbound, RequestSettings, Stage, Stats,
+    slot::{GATE_CANCELLED, GATE_CLAIMING, GATE_QUEUED},
+  },
 };
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, SharedConnection};
@@ -21,7 +24,10 @@ use std::{
   fmt,
   future::Future,
   pin::Pin,
-  sync::{Arc, atomic::Ordering},
+  sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+  },
   task::{Context, Poll, Waker},
   time::Instant,
 };
@@ -34,6 +40,7 @@ pub(crate) struct Open<S: Sharing> {
   pub(crate) options: RequestOptions,
   pub(crate) deadline: Option<Instant>,
   pub(crate) reply: S::Ref<Reply<Answer, S>>,
+  pub(crate) gate: Arc<AtomicU8>,
 }
 
 impl<S: Sharing> Open<S> {
@@ -52,21 +59,6 @@ pub(crate) enum Command<S: Sharing> {
 }
 
 const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
-
-/// Returns `true` when `cmd` cancels a request still queued in the engine (not yet encoded).
-fn is_queued_cancel<S: Sharing>(
-  cmd: &Command<S>,
-  engine: &Engine<Client, Bytes>,
-  ports: &Ports<S>,
-) -> bool {
-  let Command::Cancel(reply) = cmd else {
-    return false;
-  };
-  ports
-    .key_by_reply(reply)
-    .and_then(|key| engine.streams.get(key))
-    .is_some_and(|slot| !slot.is_encoded)
-}
 
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
@@ -88,48 +80,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
   }
 
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  ) {
-    // Run queued-stream cancels before active-stream cancels so releasing an active stream
-    // cannot promote and transmit an already-canceled queued request in the same batch.
-    if commands.len() <= 1
-      || !commands
-        .iter()
-        .any(|cmd| is_queued_cancel(cmd, engine, ports))
-    {
-      return;
-    }
-    let mut queued_cancels = Vec::new();
-    let mut rest = Vec::with_capacity(commands.len());
-    while let Some(cmd) = commands.pop_front() {
-      if is_queued_cancel(&cmd, engine, ports) {
-        queued_cancels.push(cmd);
-      } else {
-        rest.push(cmd);
-      }
-    }
-    commands.extend(queued_cancels);
-    commands.extend(rest);
-  }
-
-  fn pop_queued_cancel(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  ) -> Option<Self::Command> {
-    if commands
-      .front()
-      .is_some_and(|cmd| is_queued_cancel(cmd, engine, ports))
-    {
-      commands.pop_front()
-    } else {
-      None
-    }
-  }
-
   fn handle_command(
     cmd: Self::Command,
     now: Instant,
@@ -147,7 +97,11 @@ impl<S: Sharing> DriverRole<S> for Client {
           options,
           deadline,
           reply,
+          gate,
         } = *open;
+        if gate.load(Ordering::Acquire) == GATE_CANCELLED {
+          return true;
+        }
         let is_head = head.method() == &Method::HEAD;
         let length = BodyLength::Exact(body.len() as u64);
         let end = body.is_empty() && trailers.is_none();
@@ -155,30 +109,54 @@ impl<S: Sharing> DriverRole<S> for Client {
         if let Some(at) = deadline {
           settings = settings.with_deadline(at);
         }
-        match engine.request(now, head, length, end, settings) {
+        match engine.request_with_gate(now, head, length, end, settings, Some(Arc::clone(&gate))) {
           Ok(key) => {
             let body_for_engine = body.clone();
             let trailers_for_engine = trailers.clone();
-            ports.insert(key, Port::new(key, reply, body, trailers, options, is_head));
+            ports.insert(
+              key,
+              Port::new(
+                key,
+                reply,
+                Arc::clone(&gate),
+                body,
+                trailers,
+                options,
+                is_head,
+              ),
+            );
             if !end {
-              let mut send_err = None;
+              let mut send_failed = false;
+              let mut recovered_head = None;
               if !body_for_engine.is_empty()
-                && let Err(err) = engine.send(now, key, body_for_engine)
+                && let Err((_, head)) = engine.send_for_driver(now, key, body_for_engine)
               {
-                send_err = Some(err);
+                send_failed = true;
+                recovered_head = head;
               }
-              if send_err.is_none()
-                && let Err(err) = engine.finish(now, key, trailers_for_engine)
-              {
-                send_err = Some(err);
+              if !send_failed && engine.finish(now, key, trailers_for_engine).is_err() {
+                send_failed = true;
+                recovered_head = engine.take_unencoded_head_and_reset(now, key);
               }
-              if send_err.is_some()
+              if send_failed
+                && !engine.has_pending_failure(key)
                 && let Some(port) = ports.remove(key)
               {
-                // A failed send/finish on a newly opened stream resets the stream locally
-                // without queuing `Inbound::Failed`, so complete the reply and release here.
+                // A failed send/finish without a deferred engine failure resets the stream
+                // locally without queuing `Inbound::Failed`, so complete the reply and release.
                 engine.release(now, key);
-                port.fail_immediately(Error::new(ErrorKind::Internal, RetryClass::Unknown), wake);
+                if gate.load(Ordering::Acquire) != GATE_CANCELLED {
+                  let class = if recovered_head.is_some() {
+                    RetryClass::Unprocessed
+                  } else {
+                    RetryClass::Unknown
+                  };
+                  port.fail_immediately(
+                    Error::new(ErrorKind::Internal, class),
+                    recovered_head,
+                    wake,
+                  );
+                }
               }
             }
           }
@@ -389,6 +367,7 @@ impl<S: Sharing> Handle<S> {
       hub: self.guard.hub.clone(),
       request: Some(request),
       reply: None,
+      gate: None,
     }
   }
 
@@ -440,6 +419,7 @@ pub(crate) struct SendRequest<S: Sharing> {
   hub: S::Ref<Hub<Client, S>>,
   request: Option<Request>,
   reply: Option<S::Ref<Reply<Answer, S>>>,
+  gate: Option<Arc<AtomicU8>>,
 }
 
 impl<S: Sharing> Unpin for SendRequest<S> {}
@@ -473,6 +453,7 @@ impl<S: Sharing> Future for SendRequest<S> {
 
       // 4. Create reply with caller's waker already registered and push into inbox.
       let reply = Reply::<Answer, S>::waiting(cx.waker());
+      let gate = Arc::new(AtomicU8::new(GATE_QUEUED));
       let cmd = Command::Open(Box::new(Open {
         head,
         body: data,
@@ -480,10 +461,12 @@ impl<S: Sharing> Future for SendRequest<S> {
         options,
         deadline,
         reply: reply.clone(),
+        gate: Arc::clone(&gate),
       }));
       match self.hub.inbox.push(cmd, Some(self.hub.max_queued)) {
         Ok(()) => {
           self.reply = Some(reply);
+          self.gate = Some(gate);
           return Poll::Pending;
         }
         Err(PushError::Full(cmd)) => {
@@ -510,6 +493,7 @@ impl<S: Sharing> Future for SendRequest<S> {
         Poll::Pending => Poll::Pending,
         Poll::Ready(answer) => {
           self.reply = None;
+          self.gate = None;
           Poll::Ready(answer)
         }
       }
@@ -522,6 +506,25 @@ impl<S: Sharing> Future for SendRequest<S> {
 
 impl<S: Sharing> Drop for SendRequest<S> {
   fn drop(&mut self) {
+    if let Some(gate) = self.gate.take() {
+      let mut cur = gate.load(Ordering::Acquire);
+      loop {
+        match cur {
+          GATE_QUEUED | GATE_CLAIMING => {
+            match gate.compare_exchange_weak(
+              cur,
+              GATE_CANCELLED,
+              Ordering::AcqRel,
+              Ordering::Acquire,
+            ) {
+              Ok(_) => break,
+              Err(next) => cur = next,
+            }
+          }
+          _ => break,
+        }
+      }
+    }
     if let Some(reply) = self.reply.take() {
       if let Some(answer) = reply.give_up() {
         drop(answer);

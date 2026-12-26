@@ -11,7 +11,7 @@ mod client;
 mod flow;
 mod head;
 mod recv;
-mod slot;
+pub(crate) mod slot;
 mod time;
 mod types;
 mod walk;

@@ -1,5 +1,7 @@
 //! Client-role constructors, request queueing, concurrency limits, and stream opening.
 
+#[cfg(feature = "net")]
+use crate::engine::slot::{GATE_CANCELLED, GATE_CLAIMED, GATE_CLAIMING, GATE_QUEUED};
 use crate::{
   Options,
   engine::{
@@ -25,6 +27,11 @@ use fulmar_proto::{
   Version, Wait, pool::Lane,
 };
 use h2_proto::{Connection, Limits as CoreLimits, MAX_STREAM_ID, StreamId};
+#[cfg(feature = "net")]
+use std::sync::{
+  Arc,
+  atomic::{AtomicU8, Ordering},
+};
 use std::{
   alloc::{Allocator, Global},
   time::Instant,
@@ -169,6 +176,42 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     end: bool,
     settings: RequestSettings,
   ) -> Result<StreamKey, OpenRefused<A>> {
+    self.request_inner(
+      now,
+      head,
+      length,
+      end,
+      settings,
+      #[cfg(feature = "net")]
+      None,
+    )
+  }
+
+  /// Queues a request with an optional atomic cancellation gate checked right before encoding.
+  #[cfg(feature = "net")]
+  #[allow(clippy::result_large_err)] // OpenRefused returns RequestHead by value per API contract without heap allocation
+  pub(crate) fn request_with_gate(
+    &mut self,
+    now: Instant,
+    head: RequestHead<A>,
+    length: BodyLength,
+    end: bool,
+    settings: RequestSettings,
+    open_gate: Option<Arc<AtomicU8>>,
+  ) -> Result<StreamKey, OpenRefused<A>> {
+    self.request_inner(now, head, length, end, settings, open_gate)
+  }
+
+  #[allow(clippy::result_large_err)] // OpenRefused returns RequestHead by value per API contract without heap allocation
+  fn request_inner(
+    &mut self,
+    now: Instant,
+    head: RequestHead<A>,
+    length: BodyLength,
+    end: bool,
+    settings: RequestSettings,
+    #[cfg(feature = "net")] open_gate: Option<Arc<AtomicU8>>,
+  ) -> Result<StreamKey, OpenRefused<A>> {
     self.last_now = now;
 
     // 1. Head validation before anything is encoded.
@@ -281,6 +324,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       is_answered: false,
       urgency,
       flags,
+      #[cfg(feature = "net")]
+      open_gate,
     };
 
     let key = match self.streams.insert(slot) {
@@ -444,11 +489,41 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     };
     let key = entry.key;
 
+    #[cfg(feature = "net")]
+    let gate = self
+      .streams
+      .get(key)
+      .and_then(|slot| slot.open_gate.clone());
+    #[cfg(feature = "net")]
+    if let Some(gate) = &gate
+      && gate
+        .compare_exchange(
+          GATE_QUEUED,
+          GATE_CLAIMING,
+          Ordering::AcqRel,
+          Ordering::Acquire,
+        )
+        .is_err()
+    {
+      let _ = self.queue.remove(pos);
+      self.cancel_queued_slot(key);
+      return true;
+    }
+
     let Some(slot) = self.streams.get_mut(key) else {
       let _ = self.queue.remove(pos);
       return true;
     };
     let Some(head) = slot.head.take() else {
+      #[cfg(feature = "net")]
+      if let Some(gate) = &gate {
+        let _ = gate.compare_exchange(
+          GATE_CLAIMING,
+          GATE_CANCELLED,
+          Ordering::AcqRel,
+          Ordering::Acquire,
+        );
+      }
       let _ = self.queue.remove(pos);
       return true;
     };
@@ -470,6 +545,15 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
 
     match res {
       Ok(id) => {
+        #[cfg(feature = "net")]
+        if let Some(gate) = &gate {
+          let _ = gate.compare_exchange(
+            GATE_CLAIMING,
+            GATE_CLAIMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+          );
+        }
         let _ = self.queue.remove(pos);
         if was_idle && self.carried {
           self.is_quiet = true;
@@ -527,17 +611,61 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
         | h2_proto::Error::WouldBlock
         | h2_proto::Error::GoingAway
         | h2_proto::Error::Closed,
-      ) => false,
+      ) => {
+        #[cfg(feature = "net")]
+        if let Some(gate) = &gate
+          && gate
+            .compare_exchange(
+              GATE_CLAIMING,
+              GATE_QUEUED,
+              Ordering::AcqRel,
+              Ordering::Acquire,
+            )
+            .is_err()
+        {
+          let _ = self.queue.remove(pos);
+          self.cancel_queued_slot(key);
+          return true;
+        }
+        false
+      }
       Err(h2_proto::Error::NoMemory) => {
+        #[cfg(feature = "net")]
+        if let Some(gate) = &gate {
+          let _ = gate.compare_exchange(
+            GATE_CLAIMING,
+            GATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+          );
+        }
         let _ = self.queue.remove(pos);
         self.fail_stream_deferred(key, ErrorKind::Internal, End::Other, None, None, None);
         true
       }
       Err(h2_proto::Error::Protocol(code)) => {
+        #[cfg(feature = "net")]
+        if let Some(gate) = &gate {
+          let _ = gate.compare_exchange(
+            GATE_CLAIMING,
+            GATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+          );
+        }
         self.fail_protocol_no_on(Some(now), code);
         false
       }
       Err(other) => {
+        #[cfg(feature = "net")]
+        if let Some(gate) = &gate {
+          let _ = gate.compare_exchange(
+            GATE_CLAIMING,
+            GATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+          );
+        }
         let _ = self.queue.remove(pos);
         self.fail_stream_deferred(
           key,

@@ -11,7 +11,25 @@ use crate::{
 };
 use fulmar_proto::{BodyLength, Fields, RequestHead};
 use http_semantics::priority::Priority;
+#[cfg(feature = "net")]
+use std::sync::{Arc, atomic::AtomicU8};
 use std::{alloc::Allocator, time::Instant};
+
+/// Gate state: request is queued and has not started opening.
+#[cfg(feature = "net")]
+pub(crate) const GATE_QUEUED: u8 = 0;
+
+/// Gate state: owner is actively attempting to open the request in `core.send_request`.
+#[cfg(feature = "net")]
+pub(crate) const GATE_CLAIMING: u8 = 1;
+
+/// Gate state: request was opened and assigned a wire stream ID.
+#[cfg(feature = "net")]
+pub(crate) const GATE_CLAIMED: u8 = 2;
+
+/// Gate state: caller canceled the request (or open failed permanently) before claiming.
+#[cfg(feature = "net")]
+pub(crate) const GATE_CANCELLED: u8 = 3;
 
 /// Inbound half state of one stream.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -149,6 +167,8 @@ pub(crate) struct Slot<A: Allocator> {
   pub(crate) is_answered: bool,
   pub(crate) urgency: u8,
   pub(crate) flags: u32,
+  #[cfg(feature = "net")]
+  pub(crate) open_gate: Option<Arc<AtomicU8>>,
 }
 
 impl<A: Allocator> Slot<A> {

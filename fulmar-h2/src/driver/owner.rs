@@ -208,20 +208,6 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
 
-  /// Reorders drained commands before execution when role invariants require it.
-  fn prioritize_commands(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  );
-
-  /// Pops the front command if it cancels a request still queued in the engine (not yet encoded).
-  fn pop_queued_cancel(
-    commands: &mut VecDeque<Self::Command>,
-    engine: &Engine<Self, Bytes>,
-    ports: &Self::Ports,
-  ) -> Option<Self::Command>;
-
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
     cmd: Self::Command,
@@ -392,7 +378,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
-      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -435,9 +420,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             Some(io) => io.poll_fill(cx, READ_CHUNK_LIMIT),
             None => Poll::Ready(Ok(0)),
           };
-          if self.drain_queued_cancels(now) {
-            did_work = true;
-          }
           if self.account(now).is_none() {
             return Poll::Ready(self.abrupt_end());
           }
@@ -509,8 +491,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Ok(_)) => {}
           }
-        } else if self.drain_queued_cancels(now) {
-          did_work = true;
         }
 
         let Some(io) = self.io.as_mut() else {
@@ -530,13 +510,15 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           .receive(now, input, |item| Ro::on_item(ports, item, info));
         io.consume(len);
         if let Err(fault) = res {
+          if self.is_shutting_down()
+            && let Some(write_err) = self.write_error.clone()
+          {
+            self.record_error(write_err);
+          }
           self.record_error(Error::from(fault));
         }
         if self.engine.stage() == Stage::Closed {
           return Poll::Ready(self.finish());
-        }
-        if self.drain_queued_cancels(now) {
-          did_work = true;
         }
         Ro::apply_notes(&mut self.ports, now, &mut self.engine);
         if self.engine.stage() == Stage::Closed {
@@ -549,19 +531,22 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         && deadline <= now
       {
         did_work = true;
-        let _ = self.drain_queued_cancels(now);
         let info = &self.hub.info;
         let ports = &mut self.ports;
         let res = self
           .engine
           .handle_deadline(now, |item| Ro::on_item(ports, item, info));
         if let Err(fault) = res {
+          if self.is_shutting_down()
+            && let Some(write_err) = self.write_error.clone()
+          {
+            self.record_error(write_err);
+          }
           self.record_error(Error::from(fault));
         }
         if self.engine.stage() == Stage::Closed {
           return Poll::Ready(self.finish());
         }
-        let _ = self.drain_queued_cancels(now);
         Ro::apply_notes(&mut self.ports, now, &mut self.engine);
         if self.engine.stage() == Stage::Closed {
           return Poll::Ready(self.finish());
@@ -574,9 +559,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
 
       // 5. hand over
-      if self.drain_queued_cancels(now) {
-        did_work = true;
-      }
       if Ro::hand_over(&mut self.ports, now, &mut self.engine, &mut self.wake) {
         did_work = true;
       }
@@ -614,9 +596,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               Some(io) => io.poll_flush(cx),
               None => break 'write,
             };
-            if self.drain_queued_cancels(now) {
-              did_work = true;
-            }
             if self.account(now).is_none() {
               return Poll::Ready(self.abrupt_end());
             }
@@ -636,6 +615,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -648,9 +630,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
           let mut written_in_round: usize = 0;
           while written_in_round < WRITE_ROUND_LIMIT {
-            if self.drain_queued_cancels(now) {
-              did_work = true;
-            }
             self.engine.fill(now);
             if self.engine.stage() == Stage::Closed {
               return Poll::Ready(self.abrupt_end());
@@ -667,9 +646,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 None => break,
               }
             };
-            if self.drain_queued_cancels(now) {
-              did_work = true;
-            }
             let Some(delta) = self.account(now) else {
               return Poll::Ready(self.abrupt_end());
             };
@@ -695,6 +671,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -708,9 +687,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               Some(io) => io.poll_flush(cx),
               None => break,
             };
-            if self.drain_queued_cancels(now) {
-              did_work = true;
-            }
             if self.account(now).is_none() {
               return Poll::Ready(self.abrupt_end());
             }
@@ -730,6 +706,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                if self.is_shutting_down() {
+                  self.record_error(err.clone());
+                }
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -771,7 +750,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         did_work = true;
       }
 
-      if !did_work && self.commands.is_empty() {
+      if !did_work {
         self.hub.stats.store(self.engine.stats());
         let timer_ready = self.timer.poll(cx, now, self.engine.deadline()).is_ready();
         let inbox_ready = if timer_ready {
@@ -798,39 +777,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
 
     Poll::Pending
-  }
-
-  /// Drains pending queued-stream `Cancel` commands from the inbox before an engine call
-  /// that may settle and promote a queued request onto the wire.
-  ///
-  /// Non-cancel commands pulled from the inbox stay in `self.commands` for the next round's
-  /// command step; returns `true` when any queued cancel executed or commands remain buffered.
-  fn drain_queued_cancels(&mut self, now: Instant) -> bool {
-    if self.engine.queue.is_empty() {
-      return false;
-    }
-    self.hub.inbox.take(&mut self.taken);
-    if self.taken.is_empty() {
-      return !self.commands.is_empty();
-    }
-    for cmd in self.taken.drain(..) {
-      Ro::enqueue_command(&mut self.commands, cmd);
-    }
-    Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
-    let mut progress = !self.commands.is_empty();
-    while let Some(cmd) = Ro::pop_queued_cancel(&mut self.commands, &self.engine, &self.ports) {
-      if Ro::handle_command(
-        cmd,
-        now,
-        &mut self.engine,
-        &mut self.ports,
-        &mut self.handles_gone,
-        &mut self.wake,
-      ) {
-        progress = true;
-      }
-    }
-    progress
   }
 
   fn is_shutting_down(&self) -> bool {

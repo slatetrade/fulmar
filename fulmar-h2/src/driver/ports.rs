@@ -7,14 +7,22 @@
 
 use crate::{
   Reason,
-  engine::{Client, Engine, Inbound, Stage, StreamKey},
+  engine::{Client, Engine, Inbound, Stage, StreamKey, slot::GATE_CANCELLED},
 };
 use fulmar_proto::{
-  Body, Bytes, ConnectInfo, Error, ErrorKind, Fields, Limit, Phase, Request, RequestOptions,
-  Response, ResponseHead, RetryClass, SendError,
+  Body, Bytes, ConnectInfo, Error, ErrorKind, Fields, Limit, Phase, Request, RequestHead,
+  RequestOptions, Response, ResponseHead, RetryClass, SendError,
   mux::{Reply, Sharing},
 };
-use std::{mem, sync::Arc, task::Waker, time::Instant};
+use std::{
+  mem,
+  sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+  },
+  task::Waker,
+  time::Instant,
+};
 
 /// Upper bound on an inline-gathered response body until streaming bodies arrive.
 const MAX_GATHERED_BODY: usize = 1024 * 1024;
@@ -44,6 +52,7 @@ fn parse_content_length(value: Option<&[u8]>) -> Option<u64> {
 pub(crate) struct Port<S: Sharing> {
   key: StreamKey,
   reply: S::Ref<Reply<Answer, S>>,
+  gate: Arc<AtomicU8>,
   body: Bytes,
   trailers: Option<Fields>,
   options: RequestOptions,
@@ -62,6 +71,7 @@ impl<S: Sharing> Port<S> {
   pub(crate) fn new(
     key: StreamKey,
     reply: S::Ref<Reply<Answer, S>>,
+    gate: Arc<AtomicU8>,
     body: Bytes,
     trailers: Option<Fields>,
     options: RequestOptions,
@@ -70,6 +80,7 @@ impl<S: Sharing> Port<S> {
     Self {
       key,
       reply,
+      gate,
       body,
       trailers,
       options,
@@ -90,9 +101,23 @@ impl<S: Sharing> Port<S> {
     self.key
   }
 
-  /// Resolves this port's reply immediately with `err` (consuming the port) and pushes any waker.
-  pub(crate) fn fail_immediately(self, err: Error, wake: &mut Vec<Waker>) {
-    let answer = self.ready.unwrap_or_else(|| Err(SendError::new(err, None)));
+  /// Resolves this port's reply immediately with `err` (and `head` if unprocessed) and pushes any waker.
+  pub(crate) fn fail_immediately(
+    self,
+    err: Error,
+    head: Option<RequestHead>,
+    wake: &mut Vec<Waker>,
+  ) {
+    let answer = self.ready.unwrap_or_else(|| {
+      let returned = head.map(|head| {
+        Box::new(Request::from_parts(
+          head,
+          known_body(self.body, self.trailers),
+          self.options,
+        ))
+      });
+      Err(SendError::new(err, returned))
+    });
     if let Some(waker) = self.reply.put(answer) {
       wake.push(waker);
     }
@@ -141,9 +166,13 @@ impl<S: Sharing> Ports<S> {
     self.live == 0
   }
 
-  /// Returns `true` if any live port has neither a complete response nor an already-recorded error.
+  /// Returns `true` if any live, non-canceled port still awaits a complete answer or error.
   pub(crate) fn has_unfinished(&self) -> bool {
-    self.slots.iter().flatten().any(|port| port.ready.is_none())
+    self
+      .slots
+      .iter()
+      .flatten()
+      .any(|port| port.ready.is_none() && port.gate.load(Ordering::Acquire) != GATE_CANCELLED)
   }
 
   /// Inserts `port` at `key.index()`.
@@ -176,17 +205,6 @@ impl<S: Sharing> Ports<S> {
     } else {
       None
     }
-  }
-
-  /// Returns the stream key of the live port whose reply matches `reply` by pointer identity.
-  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer, S>>) -> Option<StreamKey> {
-    let target: *const Reply<Answer, S> = &**reply;
-    self
-      .slots
-      .iter()
-      .flatten()
-      .find(|port| std::ptr::eq(&*port.reply, target))
-      .map(Port::key)
   }
 
   /// Removes and returns the port whose reply matches `reply` by pointer identity.
