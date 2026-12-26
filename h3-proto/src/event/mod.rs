@@ -84,6 +84,44 @@ impl StreamRole {
   }
 }
 
+/// A piece of a body, lent out of the input of the `Connection::handle_stream` call that
+/// found it.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DataItem<'a> {
+  payload: &'a [u8],
+  offset: usize,
+}
+
+impl core::fmt::Debug for DataItem<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("DataItem")
+      .field("payload_len", &self.payload.len())
+      .field("offset", &self.offset)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<'a> DataItem<'a> {
+  /// A piece whose `payload` lies at `offset` of the input.
+  #[inline]
+  pub const fn new(payload: &'a [u8], offset: usize) -> Self {
+    Self { payload, offset }
+  }
+
+  /// The octets of the body.
+  #[inline]
+  pub const fn payload(&self) -> &'a [u8] {
+    self.payload
+  }
+
+  /// Where [`payload`](Self::payload) lies in the input. Who owns that input can keep the
+  /// octets where they are.
+  #[inline]
+  pub const fn place(&self) -> core::ops::Range<usize> {
+    self.offset..self.offset.saturating_add(self.payload.len())
+  }
+}
+
 /// What became of a stream that a driver gave to `Connection::provide_stream`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant)]
 pub enum Provided {
@@ -448,20 +486,22 @@ pub enum Event {
   /// [`OriginInfo`] describes the received frame itself. Read the accumulated
   /// peer origins with `Connection::peer_origins`, and add the connection's
   /// initial origin (scheme `https`, SNI host, remote port) in the driver per
-  /// RFC 8336 §2.3. Kept apart from the caller-sized event queue so an `ORIGIN`
-  /// notice never displaces lifecycle events.
+  /// RFC 8336 §2.3. It takes none of the places that `Limits::with_max_events` counts.
   #[unwrap(ignore)]
   Origin(OriginInfo),
   /// The client sent an RFC 9218 `PRIORITY_UPDATE` frame (`0xf0700` or
   /// `0xf0701`) on its control stream. Scheduling policy remains with the driver.
   ///
   /// For tracked request streams, the latest priority is also recorded on the
-  /// stream and readable via `Connection::stream_priority` even if a burst of
-  /// updates overflows the bounded event queue. Updates may arrive for closed,
-  /// never-opened, or far-future client-initiated bidirectional stream IDs
+  /// stream and readable via `Connection::stream_priority`. Updates may arrive for
+  /// closed, never-opened, or far-future client-initiated bidirectional stream IDs
   /// (RFC 9218 §7.2); the driver must bound any storage it retains for streams
-  /// that do not yet exist. Advisory updates yield to lifecycle events
-  /// (`Established`, `PeerClosed`, `Reset`) when the bounded event queue is full.
+  /// that do not yet exist.
+  ///
+  /// None is dropped. A later update takes the place of an earlier one for the same
+  /// stream that still waits; and when every place of `Limits::with_max_events` is
+  /// taken, the connection stops in front of the next `PRIORITY_UPDATE` frame
+  /// (`Frames::taken`).
   #[unwrap(ignore)]
   PriorityUpdate(PriorityUpdate),
   /// The client advertised a new maximum Push ID in an RFC 9114 §7.2.7

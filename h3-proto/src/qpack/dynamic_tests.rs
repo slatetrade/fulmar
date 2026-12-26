@@ -302,7 +302,7 @@ fn insert_count_increment_not_suppressed_while_still_blocked_and_nonzero_delta_b
   // 1) A still-blocked stream (ric = 2) MUST NOT suppress InsertCountIncrement
   //    when insert_count advances to 1 (prevents RFC 9204 wrap-around deadlock).
   let mut dec = QpackDecoder::new(256, 4);
-  dec.park_blocked(StreamId::new(0), 2, &[]).unwrap();
+  dec.park_blocked(StreamId::new(0), 2).unwrap();
   let mut enc_wire = Vec::new();
   push_set_capacity(&mut enc_wire, 256).unwrap();
   push_insert_literal(&mut enc_wire, b"x-k1", b"v1").unwrap();
@@ -518,12 +518,12 @@ fn decoded_budget_encoder_global_caps_and_tx_insert_count() {
 }
 
 #[test]
-fn ready_streams_free_blocked_budget_and_ceiling_precedes_tail_cap() {
-  // Ready-to-replay stream A must NOT consume the blocked-stream budget!
+fn ready_streams_free_the_blocked_budget() {
+  // Stream A, which could go on, must NOT consume the blocked-stream budget!
   let mut dec = QpackDecoder::new(4096, 1);
-  dec.park_blocked(StreamId::new(0), 1, &[]).unwrap();
+  dec.park_blocked(StreamId::new(0), 1).unwrap();
   assert_eq!(dec.blocked_count(), 1);
-  // Feed SetCapacity + 2 inserts so A (ric=1) is unblocked (ic=2) BEFORE A is replayed.
+  // Feed SetCapacity + 2 inserts so A (ric=1) is unblocked (ic=2) BEFORE A is taken up again.
   let mut enc_wire = Vec::new();
   push_set_capacity(&mut enc_wire, 4096).unwrap();
   push_insert_literal(&mut enc_wire, b"x-a", b"1").unwrap();
@@ -536,18 +536,18 @@ fn ready_streams_free_blocked_budget_and_ceiling_precedes_tail_cap() {
   assert_eq!(dec.blocked_count(), 0);
   assert!(dec.is_ready_to_unblock(StreamId::new(0)));
   // Stream B requiring RIC 3 must succeed while A is still parked-ready!
-  dec.park_blocked(StreamId::new(4), 3, &[]).unwrap();
+  dec.park_blocked(StreamId::new(4), 3).unwrap();
   assert_eq!(dec.blocked_count(), 1);
   // Taking A clears its pending notification and leaves B blocked.
-  assert!(dec.take_ready(StreamId::new(0)).is_some());
+  let _ = dec.take_ready(StreamId::new(0));
+  assert!(!dec.is_blocked(StreamId::new(0)) && dec.is_blocked(StreamId::new(4)));
+  assert_eq!(dec.pop_unblocked(), None);
   assert_eq!(dec.blocked_count(), 1);
 
-  // max_blocked_streams == 0 must return QpackDecompressionFailed even
-  // with a large coalesced tail.
+  // With max_blocked_streams == 0 no stream may wait.
   let mut dec0 = QpackDecoder::new(4096, 0);
-  let big_tail = std::vec![0u8; 70_000];
   assert_eq!(
-    dec0.park_blocked(StreamId::new(0), 1, &big_tail),
+    dec0.park_blocked(StreamId::new(0), 1),
     Err(crate::error::H3Error::QpackDecompressionFailed)
   );
 }
@@ -685,7 +685,7 @@ fn standalone_prefix_retention_provisional_tx_cancel_and_atomic_encode() {
   assert_eq!(enc_atom.pending_encoder_bytes(), 0);
   assert!(enc_atom.poll_encoder_stream().is_none());
 
-  // collect_headers_with_limit enforces independent local byte and line ceilings.
+  // collect_headers_with_limit enforces a local byte ceiling, and none for lines.
   struct ManyHeaders(usize);
   impl crate::headers::Headers for ManyHeaders {
     fn for_each(
@@ -698,11 +698,15 @@ fn standalone_prefix_retention_provisional_tx_cancel_and_atomic_encode() {
       Ok(())
     }
   }
-  assert!(matches!(
-    collect_headers_with_limit(&ManyHeaders(MAX_DECODED_FIELD_LINES + 1), None),
-    Err(EncodeError::TooLarge)
-  ));
-  let big_val = String::from_utf8(std::vec![b'z'; MAX_DECODED_FIELD_SECTION_BYTES]).unwrap();
+  let many = collect_headers_with_limit(&ManyHeaders(MAX_DECODED_FIELD_LINES + 1), None);
+  assert_eq!(
+    many.map(|(fields, size)| (fields.len(), size)),
+    Ok((
+      MAX_DECODED_FIELD_LINES + 1,
+      (MAX_DECODED_FIELD_LINES + 1) * 36
+    ))
+  );
+  let big_val = String::from_utf8(std::vec![b'z'; MAX_SENT_FIELD_SECTION_BYTES]).unwrap();
   let big_slice: &[(&str, &str)] = &[("x-big", big_val.as_str())];
   assert!(matches!(
     collect_headers_with_limit(big_slice, None),

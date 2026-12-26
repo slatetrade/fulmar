@@ -1,10 +1,8 @@
-//! Fixed-capacity storage backing the connection's event queue and transmit
-//! ring. Both are simple bounded rings; pushes fail (rather than allocate or
-//! overwrite) when full, which the connection treats as a capacity-exceeded
-//! error.
+//! What a connection holds until its driver has taken it: events, the aborts of streams,
+//! and transmits. Each has a bound, and takes memory only for what waits.
 
 use core::ops::Range;
-use std::vec::Vec;
+use std::{collections::VecDeque, vec::Vec};
 
 use crate::backend::DataBuf;
 use crate::event::{Event, StreamId, StreamKind, StreamRole, Transmit};
@@ -22,198 +20,76 @@ const fn wrap_add(a: usize, b: usize, cap: usize) -> usize {
   }
 }
 
-/// How many lifecycle events the connection's queue holds.
-pub(crate) const EVENT_CAP: usize = 8;
-
-/// A ring of queued [`Event`]s with a fixed number of places.
-pub(crate) struct BoundedQueue {
-  slots: Vec<Option<Event>>,
-  head: usize,
-  len: usize,
+/// The queue of [`Event`]s that have no place of their own.
+///
+/// Its bound is for [`Event::PriorityUpdate`], of which a peer can send any number: the
+/// connection stops in front of the next one while [`is_full`](Self::is_full). The
+/// lifecycle events of a tunnel (`Established`, `PeerClosed`, `Reset`) come once each, and
+/// always find a place.
+pub(crate) struct EventQueue {
+  events: VecDeque<Event>,
+  places: usize,
 }
 
-impl BoundedQueue {
-  /// An empty queue of `places` places.
-  pub(crate) fn new(places: usize) -> Self {
+impl EventQueue {
+  /// An empty queue of `places` places. It takes no memory yet.
+  pub(crate) const fn new(places: usize) -> Self {
     Self {
-      slots: std::vec![None; places],
-      head: 0,
-      len: 0,
+      events: VecDeque::new(),
+      places,
     }
   }
 
-  /// Pushes `item` to the back, returning `Err(item)` if the queue is full.
-  pub(crate) fn push(&mut self, item: Event) -> Result<(), Event> {
-    let capacity = self.slots.len();
-    if capacity == 0 || self.len >= capacity {
-      return Err(item);
-    }
-    let tail = wrap_add(self.head, self.len, capacity);
-    if let Some(slot) = self.slots.get_mut(tail) {
-      *slot = Some(item);
-      self.len = self.len.saturating_add(1);
-      Ok(())
-    } else {
-      // `tail < capacity == slots.len()`, so `get_mut` always succeeds;
-      // this `else` is a panic-free fallback.
-      Err(item)
-    }
+  /// Whether no place is left for an event that the peer can send again and again.
+  pub(crate) fn is_full(&self) -> bool {
+    self.events.len() >= self.places
   }
 
-  /// Pops the front item, or `None` if empty.
+  /// Pops the front event, or `None` if empty.
   pub(crate) fn pop(&mut self) -> Option<Event> {
-    if self.len == 0 {
-      return None;
-    }
-    let capacity = self.slots.len();
-    if capacity == 0 {
-      return None;
-    }
-    let item = self.slots.get_mut(self.head).and_then(Option::take);
-    self.head = wrap_add(self.head, 1, capacity);
-    self.len = self.len.saturating_sub(1);
-    item
+    self.events.pop_front()
   }
 
-  /// Discards every queued item, leaving the queue empty. Used by the connection's
-  /// fail transition to drop stale nonfatal lifecycle events the moment it becomes
-  /// terminal-priority (the terminal `ConnError` then supersedes them).
+  /// Discards every queued event. Used by the connection's fail transition to drop stale
+  /// nonfatal events the moment it becomes terminal-priority (the terminal `ConnError`
+  /// then supersedes them).
   pub(crate) fn clear(&mut self) {
-    self.slots.fill(None);
-    self.head = 0;
-    self.len = 0;
+    self.events.clear();
   }
 
-  /// Removes and returns the oldest non-advisory lifecycle event anywhere in
-  /// the ring (`Established`, `PeerClosed`, `Reset`) while preserving FIFO
-  /// ordering among all remaining items. Returns `None` when the queue is empty
-  /// or holds only advisory [`Event::PriorityUpdate`] items.
+  /// Removes and returns the oldest lifecycle event while preserving FIFO ordering among
+  /// all remaining events. Returns `None` when the queue is empty or holds only advisory
+  /// [`Event::PriorityUpdate`]s.
   ///
   /// Used by `Connection::poll_event` when `goaway_event_due` is armed so
   /// queued lifecycle events are never delayed behind repeated GOAWAYs AND
   /// continuous priority updates cannot starve GOAWAY delivery.
   pub(crate) fn pop_lifecycle(&mut self) -> Option<Event> {
-    let capacity = self.slots.len();
-    if capacity == 0 || self.len == 0 {
-      return None;
-    }
-    let mut found: Option<(usize, Event)> = None;
-    for offset in 0..self.len {
-      let idx = wrap_add(self.head, offset, capacity);
-      if let Some(ev) = self.slots.get(idx).copied().flatten()
-        && !matches!(ev, Event::PriorityUpdate(_))
-      {
-        found = Some((offset, ev));
-        break;
-      }
-    }
-    let (victim_offset, ev) = found?;
-    let last_offset = self.len.saturating_sub(1);
-    for offset in victim_offset..last_offset {
-      let dst_idx = wrap_add(self.head, offset, capacity);
-      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
-      let next_val = self.slots.get(src_idx).copied().flatten();
-      if let Some(slot) = self.slots.get_mut(dst_idx) {
-        *slot = next_val;
-      }
-    }
-    let tail_idx = wrap_add(self.head, last_offset, capacity);
-    if let Some(slot) = self.slots.get_mut(tail_idx) {
-      *slot = None;
-    }
-    self.len = last_offset;
-    Some(ev)
+    let at = self
+      .events
+      .iter()
+      .position(|event| !matches!(event, Event::PriorityUpdate(_)))?;
+    self.events.remove(at)
   }
 
-  /// Enqueues an advisory [`Event::PriorityUpdate`], coalescing in place if an
-  /// update for the same target is already queued so the newest priority is
-  /// always retained (RFC 9218 §7), or evicting the oldest advisory when full
-  /// without ever displacing a lifecycle event.
+  /// Enqueues an [`Event::PriorityUpdate`]. If an update for the same target is queued, the
+  /// new one takes its place, so the newest priority is always retained (RFC 9218 §7).
   pub(crate) fn push_priority_update(&mut self, update: crate::event::PriorityUpdate) {
-    let capacity = self.slots.len();
-    if capacity == 0 {
-      return;
-    }
     let target = update.target();
-    let mut oldest_advisory: Option<usize> = None;
-    for offset in 0..self.len {
-      let idx = wrap_add(self.head, offset, capacity);
-      if let Some(Event::PriorityUpdate(existing)) = self.slots.get(idx).copied().flatten() {
-        if existing.target() == target {
-          if let Some(slot) = self.slots.get_mut(idx) {
-            *slot = Some(Event::PriorityUpdate(update));
-          }
-          return;
-        }
-        oldest_advisory.get_or_insert(offset);
+    for event in &mut self.events {
+      if let Event::PriorityUpdate(queued) = event
+        && queued.target() == target
+      {
+        *queued = update;
+        return;
       }
     }
-    if self.len < capacity {
-      let _ = self.push(Event::PriorityUpdate(update));
-      return;
-    }
-    // Queue is full and no matching target exists: evict the oldest advisory
-    // (never a lifecycle event) and append the newest priority update.
-    let Some(victim_offset) = oldest_advisory else {
-      return;
-    };
-    let last_offset = self.len.saturating_sub(1);
-    for offset in victim_offset..last_offset {
-      let dst_idx = wrap_add(self.head, offset, capacity);
-      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
-      let next_val = self.slots.get(src_idx).copied().flatten();
-      if let Some(slot) = self.slots.get_mut(dst_idx) {
-        *slot = next_val;
-      }
-    }
-    let tail_idx = wrap_add(self.head, last_offset, capacity);
-    if let Some(slot) = self.slots.get_mut(tail_idx) {
-      *slot = Some(Event::PriorityUpdate(update));
-    }
+    self.events.push_back(Event::PriorityUpdate(update));
   }
 
-  /// Pushes a non-advisory lifecycle event (`Established`, `PeerClosed`,
-  /// `Reset`), evicting the oldest queued advisory [`Event::PriorityUpdate`] if
-  /// the queue is full so advisory updates can never suppress lifecycle signals
-  /// at any queue capacity.
-  pub(crate) fn push_lifecycle(&mut self, item: Event) -> Result<(), Event> {
-    if self.push(item).is_ok() {
-      return Ok(());
-    }
-    let capacity = self.slots.len();
-    if capacity == 0 || self.len == 0 {
-      return Err(item);
-    }
-    let mut victim: Option<usize> = None;
-    for offset in 0..self.len {
-      let idx = wrap_add(self.head, offset, capacity);
-      if matches!(
-        self.slots.get(idx).copied().flatten(),
-        Some(Event::PriorityUpdate(_))
-      ) {
-        victim = Some(offset);
-        break;
-      }
-    }
-    let Some(victim_offset) = victim else {
-      return Err(item);
-    };
-    let last_offset = self.len.saturating_sub(1);
-    for offset in victim_offset..last_offset {
-      let dst_idx = wrap_add(self.head, offset, capacity);
-      let src_idx = wrap_add(self.head, offset.saturating_add(1), capacity);
-      let next_val = self.slots.get(src_idx).copied().flatten();
-      if let Some(slot) = self.slots.get_mut(dst_idx) {
-        *slot = next_val;
-      }
-    }
-    let tail_idx = wrap_add(self.head, last_offset, capacity);
-    if let Some(slot) = self.slots.get_mut(tail_idx) {
-      *slot = Some(item);
-      Ok(())
-    } else {
-      Err(item)
-    }
+  /// Enqueues a lifecycle event (`Established`, `PeerClosed`, `Reset`).
+  pub(crate) fn push_lifecycle(&mut self, event: Event) {
+    self.events.push_back(event);
   }
 }
 
@@ -239,27 +115,17 @@ pub(crate) struct PendingReset {
   reconciled: bool,
 }
 
-/// The number of distinct stream aborts the dedicated reset channel holds.
+/// A bounded, id-keyed FIFO of stream aborts — the dedicated reset control-signal
+/// channel, the SOLE source of `RESET_STREAM` and `STOP_SENDING`.
 ///
-/// A stream abort is a per-stream control SIGNAL, not bytes: it is recorded here and
-/// emitted as `RESET_STREAM` (and, for a GOAWAY rejection, `STOP_SENDING`) directly by
-/// [`poll_transmit`], so — unlike the byte [`TxRing`] — it is NEVER gated by ring slot
-/// capacity. The channel dedups by stream id (at most one entry per stream, FIRST code
-/// wins for each half), and [`poll_transmit`] drains one signal per call, so it cannot hold more than
-/// the number of distinct streams aborted since the last poll. A handful of slots is
-/// generous headroom. A best-effort GOAWAY rejection that finds it full is skipped, and
-/// a required abort that finds it full displaces one of those; only a channel full of
-/// required aborts is pathological (a flood of distinct streams reset without a single
-/// intervening `poll_transmit`), so then the connection fails closed
-/// ([`H3Error::ExcessiveLoad`]) rather than silently dropping a reset. Kept small so
-/// the inline channel does not bloat the connection value.
+/// It has a place for as many distinct streams as `Limits::with_max_aborts` says, and
+/// [`poll_transmit`] empties it, one signal per call. A best-effort GOAWAY rejection that
+/// finds it full is skipped, and a required abort that finds it full displaces one of
+/// those. Only a channel full of required aborts is pathological (a flood of distinct
+/// streams reset without a single intervening `poll_transmit`): then the connection fails
+/// closed ([`H3Error::ExcessiveLoad`]) rather than silently dropping a reset.
 ///
-/// [`poll_transmit`]: crate::connection::Connection::poll_transmit
 /// [`H3Error::ExcessiveLoad`]: crate::error::H3Error::ExcessiveLoad
-pub(crate) const RESET_CAP: usize = 4;
-
-/// A small bounded, id-keyed FIFO of stream aborts — the dedicated reset
-/// control-signal channel, the SOLE source of `RESET_STREAM` and `STOP_SENDING`.
 ///
 /// A stream abort is modeled as a per-stream SIGNAL rather than queued bytes:
 /// [`poll_transmit`] emits one signal per call FIRST and unconditionally (before
@@ -281,65 +147,45 @@ pub(crate) const RESET_CAP: usize = 4;
 ///
 /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
 pub(crate) struct PendingResets {
-  slots: [Option<PendingReset>; RESET_CAP],
-  len: usize,
+  queue: VecDeque<PendingReset>,
+  places: usize,
 }
 
 impl PendingResets {
-  /// An empty reset channel.
-  pub(crate) const fn new() -> Self {
+  /// An empty reset channel of `places` places. It takes no memory yet.
+  pub(crate) const fn new(places: usize) -> Self {
     Self {
-      slots: [None; RESET_CAP],
-      len: 0,
+      queue: VecDeque::new(),
+      places,
     }
   }
 
-  /// Whether a signal for `id` is recorded in the inline slots (O(1)), of either half.
-  /// The carrier's "first stream error wins" guard and the registration paths use this,
-  /// so a stream that is over is never reset twice nor taken for a new one.
+  /// Whether a signal for `id` is recorded, of either half. The carrier's "first stream
+  /// error wins" guard and the registration paths use this, so a stream that is over is
+  /// never reset twice nor taken for a new one.
   pub(crate) fn contains(&self, id: StreamId) -> bool {
-    self
-      .slots
-      .iter()
-      .any(|s| matches!(s, Some(r) if r.id == id))
+    self.queue.iter().any(|r| r.id == id)
   }
 
-  /// Whether a `RESET_STREAM` for `id` is recorded (O(1)): our sending half is over. A
-  /// recorded `STOP_SENDING` alone says nothing about it.
+  /// Whether a `RESET_STREAM` for `id` is recorded: our sending half is over. A recorded
+  /// `STOP_SENDING` alone says nothing about it.
   pub(crate) fn resets(&self, id: StreamId) -> bool {
-    self
-      .slots
-      .iter()
-      .any(|s| matches!(s, Some(r) if r.id == id && r.reset.is_some()))
+    self.queue.iter().any(|r| r.id == id && r.reset.is_some())
   }
 
-  /// Whether at least one REQUIRED abort is queued in the inline channel (O(1)).
+  /// Whether at least one REQUIRED abort is queued.
   pub(crate) fn has_required(&self) -> bool {
-    self
-      .slots
-      .iter()
-      .take(self.len.min(RESET_CAP))
-      .any(|s| matches!(s, Some(r) if !r.best_effort))
+    self.queue.iter().any(|r| !r.best_effort)
   }
 
-  /// Snapshots the ids of every NOT-YET-RECONCILED recorded reset into a fixed array
-  /// (trailing slots stay `None`) and marks each returned entry reconciled. The
-  /// reconcile (`reconcile_pending_resets`) copies the ids out FIRST so it can call
-  /// `&mut self` store / ring methods without holding a borrow of this channel, and runs
-  /// AT MOST ONCE per reset.
-  pub(crate) fn take_unreconciled_ids(&mut self) -> [Option<StreamId>; RESET_CAP] {
-    let mut out = [None; RESET_CAP];
-    let mut n = 0usize;
-    for reset in self.slots.iter_mut().flatten() {
-      if !reset.reconciled {
-        reset.reconciled = true;
-        if let Some(dst) = out.get_mut(n) {
-          *dst = Some(reset.id);
-          n = n.saturating_add(1);
-        }
-      }
-    }
-    out
+  /// The id of the next NOT-YET-RECONCILED recorded reset, which is marked reconciled. The
+  /// reconcile (`reconcile_pending_resets`) asks until there is none, and holds no borrow of
+  /// this channel while it calls `&mut self` store / ring methods. Each reset comes AT MOST
+  /// ONCE.
+  pub(crate) fn take_unreconciled(&mut self) -> Option<StreamId> {
+    let reset = self.queue.iter_mut().find(|r| !r.reconciled)?;
+    reset.reconciled = true;
+    Some(reset.id)
   }
 
   /// Records a deferred REQUIRED abort for `id` with `code` — `RESET_STREAM` followed by
@@ -367,7 +213,7 @@ impl PendingResets {
   /// joins it in its place, and both go out, each with its own code. The caller knows
   /// that the stream was live, so no reset of it has gone out before.
   pub(crate) fn record_reconciled(&mut self, id: StreamId, code: u64, stop: bool) -> bool {
-    if let Some(waiting) = self.slots.iter_mut().flatten().find(|r| r.id == id) {
+    if let Some(waiting) = self.queue.iter_mut().find(|r| r.id == id) {
       waiting.reset.get_or_insert(code);
       return true;
     }
@@ -423,40 +269,22 @@ impl PendingResets {
   }
 
   /// Inserts `entry` unless its stream is already recorded. A full channel takes a
-  /// required entry in place of its first best-effort one; a best-effort entry finds
-  /// no room there.
+  /// required entry in place of its first best-effort one, and the others keep their order;
+  /// a best-effort entry finds no room there.
   fn insert(&mut self, entry: PendingReset) -> bool {
     if self.contains(entry.id) {
       return true;
     }
-    if self.len < RESET_CAP {
-      let Some(slot) = self.slots.get_mut(self.len) else {
+    if self.queue.len() >= self.places {
+      if entry.best_effort {
+        return false;
+      }
+      let Some(at) = self.queue.iter().position(|r| r.best_effort) else {
         return false;
       };
-      *slot = Some(entry);
-      self.len = self.len.saturating_add(1);
-      return true;
+      self.queue.remove(at);
     }
-    if entry.best_effort {
-      return false;
-    }
-    // Full, so every slot is live: remove the earliest best-effort entry, compact the
-    // remaining entries left, and append the new required entry at the tail so
-    // required-reset FIFO order is preserved.
-    let Some(pos) = self
-      .slots
-      .iter()
-      .take(self.len.min(RESET_CAP))
-      .position(|slot| matches!(slot, Some(queued) if queued.best_effort))
-    else {
-      return false;
-    };
-    self.remove_at(pos);
-    let Some(tail) = self.slots.get_mut(self.len) else {
-      return false;
-    };
-    *tail = Some(entry);
-    self.len = self.len.saturating_add(1);
+    self.queue.push_back(entry);
     true
   }
 
@@ -476,34 +304,20 @@ impl PendingResets {
   /// Pops the earliest queued signal matching `best_effort`, preserving FIFO order
   /// among remaining entries.
   fn pop_matching(&mut self, best_effort: bool) -> Option<StreamKind> {
-    let live = self.len.min(RESET_CAP);
-    for pos in 0..live {
-      let Some(entry) = self.slots.get(pos).copied().flatten() else {
-        continue;
-      };
-      if entry.best_effort != best_effort {
-        continue;
-      }
-      let Some(code) = entry.reset else {
-        self.remove_at(pos);
-        return entry
-          .stop
-          .map(|code| StreamKind::StopSending { id: entry.id, code });
-      };
-      if entry.stop.is_some() {
-        // The reset now; the entry stays in place for its STOP_SENDING.
-        if let Some(slot) = self.slots.get_mut(pos) {
-          *slot = Some(PendingReset {
-            reset: None,
-            ..entry
-          });
-        }
-      } else {
-        self.remove_at(pos);
-      }
-      return Some(StreamKind::ResetStream { id: entry.id, code });
-    }
-    None
+    let at = self
+      .queue
+      .iter()
+      .position(|r| r.best_effort == best_effort)?;
+    let entry = self.queue.get_mut(at)?;
+    let id = entry.id;
+    let signal = match (entry.reset.take(), entry.stop) {
+      // The reset now; the entry stays in place for its STOP_SENDING.
+      (Some(code), Some(_)) => return Some(StreamKind::ResetStream { id, code }),
+      (Some(code), None) => Some(StreamKind::ResetStream { id, code }),
+      (None, stop) => stop.map(|code| StreamKind::StopSending { id, code }),
+    };
+    self.queue.remove(at);
+    signal
   }
 
   /// Clears any pending `STOP_SENDING` for `id` once the peer has terminated its
@@ -522,40 +336,16 @@ impl PendingResets {
   /// Changes the entry of `id`, if there is one, and removes it if neither half remains to
   /// signal.
   fn amend(&mut self, id: StreamId, change: impl FnOnce(&mut PendingReset)) {
-    let Some(pos) = self
-      .slots
-      .iter()
-      .position(|s| matches!(s, Some(r) if r.id == id))
-    else {
+    let Some(at) = self.queue.iter().position(|r| r.id == id) else {
       return;
     };
-    let Some(entry) = self.slots.get_mut(pos).and_then(Option::as_mut) else {
+    let Some(entry) = self.queue.get_mut(at) else {
       return;
     };
     change(entry);
     if entry.reset.is_none() && entry.stop.is_none() {
-      self.remove_at(pos);
+      self.queue.remove(at);
     }
-  }
-
-  /// Removes the entry at `pos` and shifts later live entries left to preserve FIFO
-  /// order.
-  fn remove_at(&mut self, pos: usize) {
-    let live = self.len.min(RESET_CAP);
-    if pos >= live {
-      return;
-    }
-    let last = live.saturating_sub(1);
-    for i in pos..last {
-      let next = self.slots.get(i.saturating_add(1)).copied().flatten();
-      if let Some(dst) = self.slots.get_mut(i) {
-        *dst = next;
-      }
-    }
-    if let Some(tail) = self.slots.get_mut(last) {
-      *tail = None;
-    }
-    self.len = last;
   }
 }
 
@@ -703,11 +493,12 @@ impl GoAwayTx {
 /// only the header counts.
 pub(crate) const TX_CAP: usize = 2048;
 
+/// The room for a transmit that is known to be short: the header of a frame, a stream's
+/// first octets, a frame whose payload is an integer or two, our SETTINGS.
+pub(crate) const TX_SMALL: usize = 96;
+
 /// The number of in-flight transmit slots the ring holds.
 pub(crate) const TX_N: usize = 8;
-
-/// Total byte storage of the transmit ring.
-const TX_BYTES_CAP: usize = TX_CAP * TX_N;
 
 /// Metadata for one queued transmit slot.
 ///
@@ -717,6 +508,8 @@ const TX_BYTES_CAP: usize = TX_CAP * TX_N;
 /// ring with `body == None` (a single segment).
 #[derive(Clone)]
 struct TxMeta {
+  /// Where the slot's octets begin in the ring's storage, and how many there are.
+  start: usize,
   len: usize,
   kind: StreamKind,
   fin: bool,
@@ -724,7 +517,7 @@ struct TxMeta {
   /// A purged slot ([`purge_stream`](TxRing::purge_stream)): its held body is freed
   /// and [`poll`](TxRing::poll) skips it. Used to drop a reset stream's already-queued
   /// `Existing(id)` DATA/FIN so no ordinary same-stream transmit precedes its
-  /// `RESET_STREAM`, without moving the ring's positionally-indexed bytes.
+  /// `RESET_STREAM`, without moving the bytes of the others.
   tombstone: bool,
   /// Non-`None` for the three connection-setup transmits (`ControlOut`, `QpackEncOut`,
   /// `QpackDecOut`), preserved even after `bind_open_uni` rebinds `kind` from
@@ -750,6 +543,7 @@ struct TxMeta {
 
 fn empty_tx_meta() -> TxMeta {
   TxMeta {
+    start: 0,
     len: 0,
     kind: StreamKind::OpenRequest,
     fin: false,
@@ -834,9 +628,13 @@ struct TxFront {
 /// [`consume`](TxRing::consume) acknowledges the previously polled transmit as
 /// fully written and advances to the next; a `consume(n)` records a partial write
 /// so the next `poll` re-yields the remaining segments (re-sliced by `consumed`).
+///
+/// The octets of the queued transmits lie one behind the other in one storage, which is as
+/// large as the most that has waited there at once.
 pub(crate) struct TxRing {
-  /// [`TX_CAP`] octets for each of the [`TX_N`] slots.
   bytes: Vec<u8>,
+  /// Where the next transmit's octets begin in `bytes`.
+  tail: usize,
   slots: [TxMeta; TX_N],
   head: usize,
   len: usize,
@@ -844,10 +642,11 @@ pub(crate) struct TxRing {
 }
 
 impl TxRing {
-  /// An empty transmit ring.
+  /// An empty transmit ring. It takes no memory yet.
   pub(crate) fn new() -> Self {
     Self {
-      bytes: std::vec![0u8; TX_BYTES_CAP],
+      bytes: Vec::new(),
+      tail: 0,
       slots: core::array::from_fn(|_| empty_tx_meta()),
       head: 0,
       len: 0,
@@ -1070,8 +869,7 @@ impl TxRing {
   /// bytes across its (header, body) segments.
   fn build_transmit(&self, head: usize, consumed: usize) -> Option<Transmit<'_>> {
     let slot = self.slots.get(head)?;
-    let range = slot_range(head, slot.len)?;
-    let header = self.bytes.get(range)?;
+    let header = self.bytes.get(slot_range(slot)?)?;
     transmit_for_slot(slot, header, consumed)
   }
 
@@ -1328,11 +1126,11 @@ impl TxRing {
   /// these tombstones drain. The purge only guarantees no stale same-stream DATA is
   /// yielded; it does not gate, and is not gated by, the abort.
   ///
-  /// Tombstone-and-skip rather than compaction: the byte ring is positionally indexed
-  /// (slot `i`'s bytes live at `i * TX_CAP`), so removing interior slots would mean
-  /// moving survivors' bytes; marking them skip-on-poll avoids that. Tombstoned slots
-  /// count against `len` until `poll` drains them (a no-op to the driver: `poll` skips
-  /// straight past them to the next live transmit or to empty).
+  /// Tombstone-and-skip rather than compaction: the queued transmits lie one behind the
+  /// other, so removing an interior slot would mean moving survivors' bytes; marking it
+  /// skip-on-poll avoids that. Tombstoned slots count against `len` until `poll` drains
+  /// them (a no-op to the driver: `poll` skips straight past them to the next live
+  /// transmit or to empty).
   ///
   /// Held-front edge case: if the in-flight front transmit (a partial `writev` recorded
   /// via [`consume`](Self::consume)) is `id`'s data, it is tombstoned too and `front` is
@@ -1407,43 +1205,117 @@ impl TxRing {
     summary
   }
 
-  /// Reserves the next free slot's writable buffer and metadata, calling `fill`
-  /// to write the bytes (it returns the number written). Errors if the ring is
-  /// full or `fill` errors.
+  /// How much memory the octets of the queued transmits have.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) const fn capacity(&self) -> usize {
+    self.bytes.capacity()
+  }
+
+  /// Whether a transmit for stream `id` waits here, one that is lent out and not yet
+  /// written among them.
+  pub(crate) fn holds(&self, id: StreamId) -> bool {
+    (0..self.len).any(|offset| {
+      let index = wrap_add(self.head, offset, TX_N);
+      let written = offset == 0
+        && self
+          .front
+          .is_some_and(|front| front.consume_seen && front.consumed >= self.front_total(index));
+      !written
+        && self
+          .slots
+          .get(index)
+          .is_some_and(|slot| !slot.tombstone && slot.kind == StreamKind::Existing(id))
+    })
+  }
+
+  /// `room` octets behind those that wait, to write the next transmit into.
+  fn workspace(&mut self, room: usize) -> Option<&mut [u8]> {
+    if self.len == 0 {
+      self.tail = 0;
+    }
+    if self.bytes.len().saturating_sub(self.tail) < room {
+      // What went out has left its octets in front.
+      let front = match self.slots.get(self.head) {
+        Some(slot) if self.len > 0 => slot.start,
+        _ => self.tail,
+      };
+      if front > 0 && self.bytes.get(front..self.tail).is_some() {
+        self.bytes.copy_within(front..self.tail, 0);
+        self.tail = self.tail.saturating_sub(front);
+        for slot in &mut self.slots {
+          slot.start = slot.start.saturating_sub(front);
+        }
+      }
+      let need = self.tail.checked_add(room)?;
+      if self.bytes.len() < need {
+        self.bytes.resize(need, 0);
+      }
+    }
+    let end = self.tail.checked_add(room)?;
+    self.bytes.get_mut(self.tail..end)
+  }
+
+  /// Takes the next free slot for what `fill` writes into at most `room` octets (it returns
+  /// how many), with `body` behind them. Errors if the ring is full or `fill` errors.
+  fn enqueue_slot<E>(
+    &mut self,
+    kind: StreamKind,
+    fin: bool,
+    room: usize,
+    body: Option<DataBuf>,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+  ) -> Result<(), TxError<E>> {
+    if self.len >= TX_N {
+      return Err(TxError::Full);
+    }
+    let workspace = self.workspace(room).ok_or(TxError::Full)?;
+    let written = fill(workspace).map_err(TxError::Fill)?.min(room);
+    let start = self.tail;
+    let slot = self
+      .slots
+      .get_mut(wrap_add(self.head, self.len, TX_N))
+      .ok_or(TxError::Full)?;
+    *slot = TxMeta {
+      start,
+      len: written,
+      kind,
+      fin,
+      setup_role: match kind {
+        StreamKind::OpenUni(role) => Some(role),
+        _ => None,
+      },
+      body,
+      ..empty_tx_meta()
+    };
+    self.tail = start.saturating_add(written);
+    self.len = self.len.saturating_add(1);
+    Ok(())
+  }
+
+  /// Takes the next free slot for a transmit, calling `fill` to write its octets (it
+  /// returns the number written). Errors if the ring is full or `fill` errors.
   ///
-  /// `fill` receives the slot's full `[u8; TX_CAP]` buffer; the connection's
-  /// frame writers bounds-check against it and surface a too-large error.
+  /// `fill` receives a buffer of [`TX_CAP`] octets; the connection's frame writers
+  /// bounds-check against it and surface a too-large error.
   pub(crate) fn enqueue<E>(
     &mut self,
     kind: StreamKind,
     fin: bool,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    if self.len >= TX_N {
-      return Err(TxError::Full);
-    }
-    let tail = wrap_add(self.head, self.len, TX_N);
-    let range = slot_range(tail, TX_CAP).ok_or(TxError::Full)?;
-    let slot_bytes = self.bytes.get_mut(range).ok_or(TxError::Full)?;
-    let written = fill(slot_bytes).map_err(TxError::Fill)?;
-    let slot = self.slots.get_mut(tail).ok_or(TxError::Full)?;
-    slot.len = written.min(TX_CAP);
-    slot.kind = kind;
-    slot.fin = fin;
-    slot.tombstone = false;
-    slot.setup_role = match kind {
-      StreamKind::OpenUni(role) => Some(role),
-      _ => None,
-    };
-    {
-      slot.is_push_promise = false;
-      slot.is_push_preamble = false;
-      slot.is_max_push_id = false;
-      slot.qpack_token = 0;
-    }
-    clear_slot_body(slot);
-    self.len = self.len.saturating_add(1);
-    Ok(())
+    self.enqueue_slot(kind, fin, TX_CAP, None, fill)
+  }
+
+  /// [`enqueue`](Self::enqueue) for a transmit that is known to be short: `fill` receives a
+  /// buffer of [`TX_SMALL`] octets, so that the ring stays small for a driver that sends
+  /// nothing else through it.
+  pub(crate) fn enqueue_small<E>(
+    &mut self,
+    kind: StreamKind,
+    fin: bool,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+  ) -> Result<(), TxError<E>> {
+    self.enqueue_slot(kind, fin, TX_SMALL, None, fill)
   }
 
   /// Enqueues an outbound server `PUSH_PROMISE` frame on `request_stream`,
@@ -1470,7 +1342,7 @@ impl TxRing {
     push_stream: StreamId,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    self.enqueue(StreamKind::Existing(push_stream), false, fill)?;
+    self.enqueue_small(StreamKind::Existing(push_stream), false, fill)?;
     let idx = wrap_add(self.head, self.len.saturating_sub(1), TX_N);
     if let Some(slot) = self.slots.get_mut(idx) {
       slot.is_push_preamble = true;
@@ -1485,7 +1357,7 @@ impl TxRing {
     control: StreamId,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    self.enqueue(StreamKind::Existing(control), false, fill)?;
+    self.enqueue_small(StreamKind::Existing(control), false, fill)?;
     let idx = wrap_add(self.head, self.len.saturating_sub(1), TX_N);
     if let Some(slot) = self.slots.get_mut(idx) {
       slot.is_max_push_id = true;
@@ -1548,12 +1420,9 @@ impl TxRing {
   }
 
   /// Enqueues a **vectored** DATA transmit: `fill` writes just the DATA frame
-  /// header into the slot's byte-ring workspace (returning its length) and `body`
-  /// is held zero-copy as segment 1 (a cheap clone of the caller's [`DataBuf`], not
-  /// a memcpy into the ring). [`poll`](Self::poll) then yields `[header, body]`.
-  ///
-  /// Only the small frame header is bounded by [`TX_CAP`]; the body's size is
-  /// bounded by the held [`DataBuf`], not the ring.
+  /// header into the ring (returning its length) and `body` is held zero-copy as
+  /// segment 1 (a cheap clone of the caller's [`DataBuf`], not a memcpy into the ring).
+  /// [`poll`](Self::poll) then yields `[header, body]`.
   pub(crate) fn enqueue_data<E>(
     &mut self,
     kind: StreamKind,
@@ -1561,33 +1430,13 @@ impl TxRing {
     body: DataBuf,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    if self.len >= TX_N {
-      return Err(TxError::Full);
-    }
-    let tail = wrap_add(self.head, self.len, TX_N);
-    let range = slot_range(tail, TX_CAP).ok_or(TxError::Full)?;
-    let slot_bytes = self.bytes.get_mut(range).ok_or(TxError::Full)?;
-    let written = fill(slot_bytes).map_err(TxError::Fill)?;
-    let slot = self.slots.get_mut(tail).ok_or(TxError::Full)?;
-    slot.len = written.min(TX_CAP);
-    slot.kind = kind;
-    slot.fin = fin;
-    slot.tombstone = false;
-    slot.setup_role = None;
-    slot.is_push_promise = false;
-    slot.is_push_preamble = false;
-    slot.is_max_push_id = false;
-    slot.qpack_token = 0;
-    slot.body = Some(body);
-    self.len = self.len.saturating_add(1);
-    Ok(())
+    self.enqueue_slot(kind, fin, TX_SMALL, Some(body), fill)
   }
 }
 
-fn slot_range(index: usize, len: usize) -> Option<Range<usize>> {
-  let start = index.checked_mul(TX_CAP)?;
-  let end = start.checked_add(len)?;
-  Some(start..end)
+/// Where the octets of `slot` lie in the ring's storage.
+fn slot_range(slot: &TxMeta) -> Option<Range<usize>> {
+  Some(slot.start..slot.start.checked_add(slot.len)?)
 }
 
 /// The total byte length (header in the ring + any held body) of `slot`.

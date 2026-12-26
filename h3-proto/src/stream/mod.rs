@@ -12,24 +12,12 @@ use crate::{
   HeaderSet,
   error::H3Error,
   frame::{self, FrameError, FrameKind},
-  qpack,
+  qpack::{self, SectionLimits},
 };
 
 // The largest a frame header (type varint + length varint) can be on the wire:
 // two 8-byte varints.
 const MAX_HEADER_LEN: usize = 16;
-
-/// How many octets of an encoded HEADERS field section a stream takes. A larger
-/// section is refused with a graceful error (never a panic). This is purely an
-/// internal *encoded*-payload memory bound; `SETTINGS_MAX_FIELD_SECTION_SIZE` limits
-/// the *decoded* field-section size (see
-/// [`Settings::for_client`](crate::settings::Settings::for_client)).
-pub(crate) const HDR_CAP: usize = 4096;
-
-/// A fresh HEADERS accumulator of [`HDR_CAP`] octets for one request stream.
-pub(crate) fn new_req_buf() -> Vec<u8> {
-  std::vec![0u8; HDR_CAP]
-}
 
 /// Which placement a decoded HEADERS section occupies in the RFC 9114 §4.1
 /// request-stream sequence `HEADERS(interim)* HEADERS(final) DATA* HEADERS(trailers)?`.
@@ -86,19 +74,17 @@ enum Phase {
 enum Cur {
   /// At a frame boundary; the next bytes begin a frame header.
   None,
-  /// Accumulating a HEADERS field section into the FSM-owned `hdr_acc[0..acc]`.
+  /// Taking a HEADERS field section, of which `remaining` octets are still to come. Those
+  /// of earlier calls are in [`Stream::held`]. A section that waits for the peer's QPACK
+  /// encoder stream lies there whole, with `remaining` 0.
   /// `trailers` records whether the placement match classified this section as a
   /// trailing HEADERS (after the body, or after the leading message completed with no
   /// DATA — bodyless trailers), so the completion arm reports the right [`HeadersKind`]
   /// and enters the right [`Phase`].
-  Headers {
-    remaining: u64,
-    acc: usize,
-    trailers: bool,
-  },
-  /// Accumulating a `PUSH_PROMISE` payload (`[push_id varint][field section]`)
-  /// into `hdr_acc[0..acc]` on an enabled client `General` request stream.
-  PushPromise { remaining: u64, acc: usize },
+  Headers { remaining: u64, trailers: bool },
+  /// Taking a `PUSH_PROMISE` payload (`[push_id varint][field section]`) in the same way,
+  /// on an enabled client `General` request stream.
+  PushPromise { remaining: u64 },
   /// Streaming a DATA payload.
   Data { remaining: u64 },
   /// Discarding an unknown (GREASE / extension) frame's payload.
@@ -128,9 +114,10 @@ enum Cur {
 /// RFC 9114-legal). Without the signal a further HEADERS is another leading section
 /// (an interim 1xx repeat).
 ///
-/// A naturally-fragmented HEADERS frame is accumulated into FSM-owned storage
-/// (`hdr_acc`), so the caller's `scratch` is needed only as transient
-/// Huffman-decode space and may be a fresh buffer on every [`handle`] call.
+/// A field section that lies in one input whole is read where it lies. The octets of one
+/// that comes in pieces are held until it is whole, so the caller's `scratch` is needed
+/// only as transient Huffman-decode space and may be a fresh buffer on every [`handle`]
+/// call.
 ///
 /// [`handle`]: Stream::handle
 /// [`fin`]: Stream::fin
@@ -152,14 +139,10 @@ pub(crate) struct Stream {
   /// Partial frame-header bytes (type varint + length varint, `<= 16`).
   hdr_buf: [u8; MAX_HEADER_LEN],
   hdr_len: usize,
-  /// The in-progress HEADERS field section, accumulated across [`handle`] calls
-  /// into FSM-owned storage so the caller's `scratch` need not be preserved
-  /// between calls. The valid prefix is `hdr_acc[..acc]` where `acc` lives in the
-  /// active [`Cur::Headers`]; bounded by its length, [`HDR_CAP`]. Oversize is a
-  /// graceful [`H3Error::FrameError`].
-  ///
-  /// [`handle`]: Stream::handle
-  hdr_acc: Vec<u8>,
+  /// What has arrived of a field section that does not lie in one input whole, or a whole
+  /// one that waits for the peer's QPACK encoder stream. It grows with what arrives, never
+  /// with what a frame header announces, and holds no memory while no section is under way.
+  held: Vec<u8>,
 }
 
 /// The items produced by one [`Stream::handle`] call. Drive it with
@@ -168,9 +151,42 @@ pub(crate) struct Items<'a> {
   fsm: &'a mut Stream,
   input: &'a [u8],
   pos: usize,
-  tail_next: &'a [u8],
   scratch: &'a mut [u8],
   hdr_cache: qpack::SectionCache,
+  limits: SectionLimits,
+}
+
+/// Where the octets of a completed field section lie until the next
+/// [`Items::advance`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Section {
+  /// `start..end` of the input: it came whole.
+  Input { start: usize, end: usize },
+  /// From `start` on in what the stream holds: it came in pieces, or had to wait.
+  Held { start: usize },
+}
+
+impl Section {
+  fn octets<'b>(self, input: &'b [u8], held: &'b [u8]) -> &'b [u8] {
+    match self {
+      Self::Input { start, end } => input.get(start..end),
+      Self::Held { start } => held.get(start..),
+    }
+    .unwrap_or(&[])
+  }
+
+  /// The section without its first `n` octets.
+  const fn skip(self, n: usize) -> Self {
+    match self {
+      Self::Input { start, end } => Self::Input {
+        start: start.saturating_add(n),
+        end,
+      },
+      Self::Held { start } => Self::Held {
+        start: start.saturating_add(n),
+      },
+    }
+  }
 }
 
 /// Byte progress for a body-bearing HTTP/3 message carrying an optional
@@ -352,26 +368,21 @@ impl BodyPhase {
 }
 
 /// One advance of the FSM, described WITHOUT borrowing `self` — offsets into the
-/// fed input (a DATA chunk) or the completed-section length (a HEADERS frame). This
+/// fed input (a DATA chunk) or the place of a completed section (a HEADERS frame). This
 /// is the borrow-free shape [`Items::advance`] returns so a caller can loop over the
 /// items (e.g. to skip an established-but-empty DATA frame) without a returned-borrow
 /// crossing the loop back-edge, then re-derive the actual borrow once it stops. The
 /// FSM has already advanced past the described item when this is returned.
 pub(crate) enum Advanced {
-  /// A completed HEADERS field section now lives in the FSM-owned `hdr_acc[..acc_end]`
-  /// (already validated by [`Items::advance`]), tagged by placement; decode it with
-  /// [`Items::decode_buffered_headers`].
-  Headers { acc_end: usize, kind: HeadersKind },
+  /// A completed HEADERS field section, tagged by placement; decode it with
+  /// [`Items::decode_section`].
+  Headers { section: Section, kind: HeadersKind },
   /// A completed dynamically decoded HEADERS field section whose UTF-8 pairs
   /// have already been written into the caller's dynamic decoded buffer.
   DynamicHeaders { kind: HeadersKind },
-  /// A completed `PUSH_PROMISE` frame (`0x05`) now lives in
-  /// `hdr_acc[section_start..acc_end]` (with its QPACK encoding already validated).
-  PushPromise {
-    push_id: u64,
-    section_start: usize,
-    acc_end: usize,
-  },
+  /// A completed `PUSH_PROMISE` frame (`0x05`), with its QPACK encoding already
+  /// validated.
+  PushPromise { push_id: u64, section: Section },
   /// A completed dynamically decoded `PUSH_PROMISE` frame (`0x05`) whose UTF-8
   /// pairs have already been written into the caller's dynamic decoded buffer.
   DynamicPushPromise { push_id: u64 },
@@ -398,21 +409,21 @@ pub(crate) enum AdvanceError {
   /// A `PUSH_PROMISE` frame on a request stream (RFC 9114 §7.2.5: `H3_FRAME_UNEXPECTED`
   /// on a server, `H3_ID_ERROR` on a client that never enabled server push).
   PushPromise,
-  /// A valid HEADERS section exceeded this stream's local accumulator capacity.
-  HeaderBufferFull,
-  /// A valid HEADERS section exceeded a local QPACK decoder limit (caller Huffman
-  /// scratch capacity or decoded field-section byte/line ceiling).
-  LocalQpackLimit,
+  /// A field section that is larger than this connection takes (RFC 9114 §4.2.2), or
+  /// that has a line whose Huffman-coded strings do not fit into the caller's `scratch`.
+  /// `leading` says that it is no trailing section and no promised request.
+  TooLarge { leading: bool },
   /// A QPACK field line carried a non-UTF-8 field name (malformed HTTP field
   /// name, `H3_MESSAGE_ERROR`, with no wire QPACK error anywhere in the section).
   InvalidFieldName,
   /// A dynamic QPACK field section requires `insert_count >= ric` before it can
-  /// be decoded (RFC 9204 §2.1.2). The accumulated frame stays in `hdr_acc`.
+  /// be decoded (RFC 9204 §2.1.2). The stream holds the section, and the cursor stands
+  /// behind it.
   Blocked(u64),
 }
 
-/// Dynamic QPACK decoding context passed by `Connection` when
-/// `Connection::configure_qpack` enabled dynamic-table support.
+/// Dynamic QPACK decoding context passed by a `Connection` whose `Limits` ask for a
+/// dynamic table.
 pub(crate) struct DynamicDecodeCtx<'q> {
   pub(crate) stream_id: crate::event::StreamId,
   pub(crate) decoder: &'q mut qpack::QpackDecoder,
@@ -431,11 +442,83 @@ fn is_static_qpack_prefix(section: &[u8]) -> bool {
   matches!(section.get(..2), Some([0, 0]))
 }
 
+/// Decodes the field section `octets` with the dynamic table of `ctx`.
+fn decode_dynamic(
+  ctx: &mut DynamicDecodeCtx<'_>,
+  octets: &[u8],
+  leading: bool,
+) -> Result<(), AdvanceError> {
+  let prefix = ctx.replay_prefix.take();
+  ctx
+    .decoder
+    .decode_section_replayed(ctx.stream_id, octets, prefix, ctx.decoded)
+    .map_err(|e| match e {
+      qpack::DynamicDecodeError::Blocked(ric) => AdvanceError::Blocked(ric),
+      qpack::DynamicDecodeError::LocalLimit => AdvanceError::TooLarge { leading },
+      qpack::DynamicDecodeError::InvalidFieldName => AdvanceError::InvalidFieldName,
+      qpack::DynamicDecodeError::Protocol(e) => AdvanceError::Protocol(e.to_h3()),
+    })
+}
+
+/// Validates every line of the static field section `octets`, and keeps in `cache` where
+/// each lies.
+fn decode_static(
+  octets: &[u8],
+  scratch: &mut [u8],
+  cache: &mut qpack::SectionCache,
+  limits: SectionLimits,
+  leading: bool,
+) -> Result<(), AdvanceError> {
+  qpack::decode_and_cache(octets, scratch, cache, limits).map_err(|e| match e {
+    qpack::DecodeSectionError::LocalLimit => AdvanceError::TooLarge { leading },
+    qpack::DecodeSectionError::InvalidFieldName => AdvanceError::InvalidFieldName,
+    qpack::DecodeSectionError::Protocol(e) => AdvanceError::Protocol(e.to_h3()),
+  })
+}
+
+/// Takes from `input` what has arrived of the frame payload under way, `remaining` octets
+/// of which are still to come. Once it is whole, says where it lies: in the input, if all
+/// of it is there; else in `held`, which gets every octet that has to wait for others.
+fn take_section(
+  held: &mut Vec<u8>,
+  input: &[u8],
+  pos: &mut usize,
+  remaining: &mut u64,
+) -> Option<Section> {
+  let start = *pos;
+  let arrived = input.get(start..).unwrap_or(&[]);
+  let whole = usize::try_from(*remaining)
+    .ok()
+    .and_then(|len| arrived.get(..len));
+  let octets = whole.unwrap_or(arrived);
+  let end = start.saturating_add(octets.len());
+  *pos = end;
+  if whole.is_some() && held.is_empty() {
+    *remaining = 0;
+    return Some(Section::Input { start, end });
+  }
+  held.extend_from_slice(octets);
+  *remaining = remaining.saturating_sub(u64::try_from(octets.len()).unwrap_or(u64::MAX));
+  whole.map(|_| Section::Held { start: 0 })
+}
+
+/// Whether a payload of `length` octets is longer than `bytes`.
+fn is_longer(length: u64, bytes: usize) -> bool {
+  !usize::try_from(length).is_ok_and(|length| length <= bytes)
+}
+
+/// Sees to it that `held` has the octets of `payload`, which has to wait.
+fn hold(held: &mut Vec<u8>, input: &[u8], payload: Section) {
+  if let Section::Input { .. } = payload {
+    held.clear();
+    held.extend_from_slice(payload.octets(input, &[]));
+  }
+}
+
 impl Stream {
-  /// A fresh read FSM expecting a HEADERS frame first, which accumulates field
-  /// sections of up to `hdr_acc.len()` octets.
+  /// A fresh read FSM expecting a HEADERS frame first. It takes no memory yet.
   #[inline]
-  pub(crate) fn with_buffer(hdr_acc: Vec<u8>) -> Self {
+  pub(crate) const fn new() -> Self {
     Self {
       phase: Phase::Headers,
       cur: Cur::None,
@@ -443,61 +526,40 @@ impl Stream {
       failed: None,
       hdr_buf: [0u8; MAX_HEADER_LEN],
       hdr_len: 0,
-      hdr_acc,
+      held: Vec::new(),
     }
   }
 
-  /// Recovers the HEADERS accumulator when the stream entry is removed, so that
-  /// sequential request streams share one.
-  #[inline]
-  pub(crate) fn into_buffer(self) -> Vec<u8> {
-    self.hdr_acc
+  /// Gives back the memory of a field section under way, for a stream that is not read any
+  /// more.
+  pub(crate) fn release(&mut self) {
+    self.held = Vec::new();
   }
 
-  /// Feed inbound stream bytes. Returns a lending iterator over the items they
-  /// complete.
+  /// Feed inbound stream bytes, those of `bytes` from `at` on. Returns a lending iterator
+  /// over the items they complete, whose places count from the front of `bytes`.
   ///
   /// `scratch` is transient Huffman-decode space: when a HEADERS field section
   /// completes, its QPACK decode writes each Huffman-coded field line's
-  /// name+value here. The in-progress field section itself is accumulated into
-  /// FSM-owned storage, so `scratch` need NOT be preserved across calls — it MAY
-  /// be a fresh (even zeroed) buffer on every call. It must outlive the returned
-  /// [`Items`] and be large enough for the longest single field line's decoded
-  /// name+value.
+  /// name+value here. What has to be kept of a section is held by the FSM, so `scratch`
+  /// need NOT be preserved across calls — it MAY be a fresh (even zeroed) buffer on every
+  /// call. It must outlive the returned [`Items`] and be large enough for the longest
+  /// single field line's decoded name+value. A section over `limits` is refused.
   #[inline]
-  pub(crate) fn handle<'a>(&'a mut self, bytes: &'a [u8], scratch: &'a mut [u8]) -> Items<'a> {
+  pub(crate) fn handle<'a>(
+    &'a mut self,
+    bytes: &'a [u8],
+    at: usize,
+    scratch: &'a mut [u8],
+    limits: SectionLimits,
+  ) -> Items<'a> {
     Items {
       fsm: self,
       input: bytes,
-      pos: 0,
-      tail_next: &[],
+      pos: at,
       scratch,
       hdr_cache: qpack::SectionCache::empty(),
-    }
-  }
-
-  /// Feeds two sequential borrowed slices (`first` followed by `second`) without
-  /// concatenating or copying `second`, used by QPACK blocked-stream replay so a
-  /// parked single-read tail and a fresh read stream sequentially with zero copy
-  /// of `second`.
-  #[inline]
-  pub(crate) fn handle_chained<'a>(
-    &'a mut self,
-    first: &'a [u8],
-    second: &'a [u8],
-    scratch: &'a mut [u8],
-  ) -> Items<'a> {
-    if first.is_empty() {
-      self.handle(second, scratch)
-    } else {
-      Items {
-        fsm: self,
-        input: first,
-        pos: 0,
-        tail_next: second,
-        scratch,
-        hdr_cache: qpack::SectionCache::empty(),
-      }
+      limits,
     }
   }
 
@@ -553,9 +615,10 @@ impl Stream {
     self.headers_seen
   }
 
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn buf_len(&self) -> usize {
-    self.hdr_acc.len()
+  /// How much memory waits for the rest of a field section.
+  #[cfg(test)]
+  pub(crate) const fn held_capacity(&self) -> usize {
+    self.held.capacity()
   }
 
   /// Whether the LEADING message has completed on the recv half — the FSM has left the
@@ -611,17 +674,17 @@ impl<'a> Items<'a> {
     self.input
   }
 
-  /// Unconsumed tail bytes remaining across the active segment and any chained
-  /// second segment after the current cursor.
-  pub(crate) fn remaining_inputs(&self) -> (&'a [u8], &'a [u8]) {
-    (self.input.get(self.pos..).unwrap_or(&[]), self.tail_next)
+  /// How many octets of the input are taken: where the cursor stands.
+  pub(crate) const fn taken(&self) -> usize {
+    self.pos
   }
 
-  /// Marks all remaining bytes in `input` (and any chained segment) consumed
-  /// (used after parking the tail of a QPACK-blocked stream).
-  pub(crate) fn consume_all_input(&mut self) {
+  /// Takes the rest of the input unseen, and gives back what the FSM holds: the stream is
+  /// not read any more.
+  pub(crate) fn give_up(&mut self) {
     self.pos = self.input.len();
-    self.tail_next = &[];
+    self.hdr_cache.clear();
+    self.fsm.release();
   }
 
   /// Signal the driven FSM that the leading message is complete (see
@@ -641,38 +704,25 @@ impl<'a> Items<'a> {
     self.fsm.leading_complete()
   }
 
-  /// Yields a [`HeaderSet`] over the completed HEADERS field section sitting in the
-  /// FSM-owned `hdr_acc[..acc_end]` (the section [`advance`](Self::advance) reported as
-  /// [`Advanced::Headers`]).
+  /// Yields a [`HeaderSet`] over the completed field `section` that
+  /// [`advance`](Self::advance) reported last.
   ///
-  /// When [`advance`](Self::advance) already populated `hdr_cache` for `acc_end`
-  /// (the first HEADERS section), returns a cached iterator backed by `hdr_acc` and
-  /// the append-only Huffman regions in `scratch` without re-running QPACK parsing
-  /// or Huffman decoding. Otherwise (non-first sections or sections exceeding cache
-  /// or cumulative `scratch` capacity) clears any stale cache entry and falls back
-  /// transparently to a fresh streaming decode over `hdr_acc[..acc_end]`.
-  pub(crate) fn decode_buffered_headers(
-    &mut self,
-    acc_end: usize,
-  ) -> Result<HeaderSet<'_>, H3Error> {
-    self.decode_buffered_slice(0, acc_end)
-  }
-
-  /// Yields a [`HeaderSet`] over `hdr_acc[start..end]` (used by both HEADERS
-  /// with `start == 0` and `PUSH_PROMISE` with `start == push_id_varint_len`).
-  pub(crate) fn decode_buffered_slice(
-    &mut self,
-    start: usize,
-    end: usize,
-  ) -> Result<HeaderSet<'_>, H3Error> {
+  /// When [`advance`](Self::advance) already populated `hdr_cache` for it (the first
+  /// HEADERS section, and every promise), returns a cached iterator backed by the section
+  /// itself and the append-only Huffman regions in `scratch` without re-running QPACK
+  /// parsing or Huffman decoding. Otherwise (non-first sections or sections exceeding
+  /// cache or cumulative `scratch` capacity) clears any stale cache entry and falls back
+  /// transparently to a fresh streaming decode.
+  pub(crate) fn decode_section(&mut self, section: Section) -> Result<HeaderSet<'_>, H3Error> {
     let Self {
       fsm,
+      input,
       scratch,
       hdr_cache,
       ..
     } = self;
     let scratch: &mut [u8] = scratch;
-    let fs = fsm.hdr_acc.get(start..end).ok_or(H3Error::FrameError)?;
+    let fs = section.octets(input, &fsm.held);
     if hdr_cache.has_lines_for(fs.len()) {
       let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
@@ -683,8 +733,8 @@ impl<'a> Items<'a> {
   }
 
   #[cfg(test)]
-  pub(crate) fn headers_cached_for(&self, acc_end: usize) -> bool {
-    self.hdr_cache.has_lines_for(acc_end)
+  pub(crate) fn headers_cached_for(&self, len: usize) -> bool {
+    self.hdr_cache.has_lines_for(len)
   }
 
   #[cfg(test)]
@@ -693,7 +743,7 @@ impl<'a> Items<'a> {
   }
 
   /// Advances the FSM by one item, returning a borrow-free [`Advanced`] (offsets /
-  /// the completed-section length) rather than a borrowing item. The FSM
+  /// the place of a completed section) rather than a borrowing item. The FSM
   /// state is left positioned PAST the returned item; `Ok(None)` means the fed bytes
   /// are exhausted. Skipped frames (a Huffman/GREASE payload, RFC 9114 §9) are
   /// consumed internally so the caller only ever sees a real HEADERS / DATA item.
@@ -702,7 +752,7 @@ impl<'a> Items<'a> {
   /// established-but-empty DATA frame while still passing every DATA frame through the
   /// connection's establishment gate — without a returned borrow crossing the loop
   /// back-edge (which stable NLL rejects); the caller re-derives the borrow via
-  /// [`input`](Self::input) / [`decode_buffered_headers`](Self::decode_buffered_headers)
+  /// [`input`](Self::input) / [`decode_section`](Self::decode_section)
   /// once it stops. A completed HEADERS section is fully validated here (the throwaway
   /// QPACK pass), so a malformed section surfaces as `Err` from `advance` regardless of
   /// how the caller re-decodes.
@@ -726,10 +776,8 @@ impl<'a> Items<'a> {
       Ok(_) | Err(AdvanceError::Blocked(_)) => return res,
       Err(AdvanceError::Protocol(e)) => e,
       Err(AdvanceError::PushPromise) => H3Error::IdError,
-      Err(AdvanceError::HeaderBufferFull) => H3Error::FrameError,
-      Err(AdvanceError::LocalQpackLimit | AdvanceError::InvalidFieldName) => {
-        H3Error::QpackDecompressionFailed
-      }
+      Err(AdvanceError::TooLarge { .. }) => H3Error::ExcessiveLoad,
+      Err(AdvanceError::InvalidFieldName) => H3Error::QpackDecompressionFailed,
     };
     self.fsm.failed = Some(latched);
     res
@@ -748,9 +796,9 @@ impl<'a> Items<'a> {
       fsm,
       input,
       pos,
-      tail_next,
       scratch,
       hdr_cache,
+      limits,
     } = self;
     let Stream {
       phase,
@@ -759,24 +807,20 @@ impl<'a> Items<'a> {
       failed: _,
       hdr_buf,
       hdr_len,
-      hdr_acc,
+      held,
     } = &mut **fsm;
-    let hdr_acc = hdr_acc.as_mut_slice();
+    let (input, limits) = (*input, *limits);
     loop {
-      if *pos >= input.len() && !tail_next.is_empty() {
-        *input = core::mem::take(tail_next);
-        *pos = 0;
-      }
       match *cur {
         Cur::None => {
+          // The section before has been read.
+          if held.capacity() > 0 {
+            *held = Vec::new();
+          }
           // Assemble a frame header byte-by-byte into `hdr_buf` so a header
           // straddling two reads reassembles and we never over-consume the
           // payload that follows it.
           loop {
-            if *pos >= input.len() && !tail_next.is_empty() {
-              *input = core::mem::take(tail_next);
-              *pos = 0;
-            }
             let Some(&b) = input.get(*pos) else {
               return Ok(None); // need more bytes
             };
@@ -808,9 +852,11 @@ impl<'a> Items<'a> {
                   // `:status`, so the FSM keeps reporting `Initial` here.
                   (Phase::Headers, FrameKind::Headers) => {
                     hdr_cache.clear();
+                    if is_longer(hdr.length(), limits.bytes) {
+                      return Err(AdvanceError::TooLarge { leading: true });
+                    }
                     *cur = Cur::Headers {
                       remaining: hdr.length(),
-                      acc: 0,
                       trailers: false,
                     };
                   }
@@ -868,9 +914,11 @@ impl<'a> Items<'a> {
                   // the Body→Trailers transition on completion guards a second one).
                   | (Phase::Body, FrameKind::Headers) => {
                     hdr_cache.clear();
+                    if is_longer(hdr.length(), limits.bytes) {
+                      return Err(AdvanceError::TooLarge { leading: false });
+                    }
                     *cur = Cur::Headers {
                       remaining: hdr.length(),
-                      acc: 0,
                       trailers: true,
                     };
                   }
@@ -903,9 +951,12 @@ impl<'a> Items<'a> {
                       return Err(AdvanceError::Protocol(H3Error::FrameError));
                     }
                     hdr_cache.clear();
+                    // The Push ID in front of the section takes up to 8 octets.
+                    if is_longer(hdr.length(), limits.bytes.saturating_add(8)) {
+                      return Err(AdvanceError::TooLarge { leading: false });
+                    }
                     *cur = Cur::PushPromise {
                       remaining: hdr.length(),
-                      acc: 0,
                     };
                   }
                   (_, FrameKind::PushPromise) => {
@@ -935,118 +986,32 @@ impl<'a> Items<'a> {
           }
         }
         Cur::Headers {
-          remaining,
-          acc,
+          mut remaining,
           trailers,
         } => {
           hdr_cache.clear();
-          let avail = input.len().saturating_sub(*pos);
-          let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
-          let end = pos
-            .checked_add(take)
-            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
-          let src = input
-            .get(*pos..end)
-            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
-          let acc_end = acc
-            .checked_add(take)
-            .ok_or(AdvanceError::HeaderBufferFull)?;
-          // Accumulate the field section into FSM-owned storage (not the caller's
-          // scratch, which may be fresh each call). A field section larger than
-          // the configured accumulator is surfaced as `HeaderBufferFull` (never a
-          // panic) so `Connection` keeps it stream-scoped in `General` mode.
-          let dst = hdr_acc
-            .get_mut(acc..acc_end)
-            .ok_or(AdvanceError::HeaderBufferFull)?;
-          dst.copy_from_slice(src);
-          *pos = end;
-          let taken = u64::try_from(take).unwrap_or(u64::MAX);
-          let remaining = remaining.saturating_sub(taken);
-          if remaining == 0 {
-            let fs = hdr_acc
-              .get(..acc_end)
-              .ok_or(AdvanceError::HeaderBufferFull)?;
-            if let Some(ctx) = dyn_ctx.as_deref_mut()
-              && (trailers || !ctx.second_initial_illegal)
-              && !is_static_qpack_prefix(fs)
-            {
-              let pre = ctx.replay_prefix.take();
-              match ctx
-                .decoder
-                .decode_section_replayed(ctx.stream_id, fs, pre, ctx.decoded)
-              {
-                Ok(()) => {
-                  *cur = Cur::None;
-                  *headers_seen = true;
-                  let kind = if trailers {
-                    *phase = Phase::Trailers;
-                    HeadersKind::Trailers
-                  } else {
-                    HeadersKind::Initial
-                  };
-                  return Ok(Some(Advanced::DynamicHeaders { kind }));
-                }
-                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
-                  *cur = Cur::Headers {
-                    remaining: 0,
-                    acc: acc_end,
-                    trailers,
-                  };
-                  return Err(AdvanceError::Blocked(ric));
-                }
-                Err(qpack::DynamicDecodeError::LocalLimit) => {
-                  return Err(AdvanceError::LocalQpackLimit);
-                }
-                Err(qpack::DynamicDecodeError::InvalidFieldName) => {
-                  return Err(AdvanceError::InvalidFieldName);
-                }
-                Err(qpack::DynamicDecodeError::Protocol(e)) => {
-                  return Err(AdvanceError::Protocol(e.to_h3()));
-                }
+          let Some(section) = take_section(held, input, pos, &mut remaining) else {
+            *cur = Cur::Headers {
+              remaining,
+              trailers,
+            };
+            return Ok(None); // need more
+          };
+          let fs = section.octets(input, held);
+          if let Some(ctx) = dyn_ctx.as_deref_mut()
+            && (trailers || !ctx.second_initial_illegal)
+            && !is_static_qpack_prefix(fs)
+          {
+            if let Err(e) = decode_dynamic(ctx, fs, !trailers) {
+              if matches!(e, AdvanceError::Blocked(_)) {
+                hold(held, input, section);
+                *cur = Cur::Headers {
+                  remaining: 0,
+                  trailers,
+                };
               }
+              return Err(e);
             }
-            // Eager-validate and cache the FIRST field section in one pass: the yielded
-            // `HeaderSet` is a lazy lending iterator, so a QPACK error in a LATER field
-            // line (e.g. a dynamic/post-base reference after a valid `:status`) would
-            // otherwise surface only if the driver fully drains it — a driver that reads
-            // one field and stops could act on a malformed section. `decode_and_cache`
-            // validates every field line up front and records the decoded descriptors into
-            // `hdr_cache` (with Huffman bytes appended into `scratch`), so subsequent
-            // `decode_buffered_headers` calls serve from the cache without re-running
-            // QPACK parsing or Huffman decoding (falling back seamlessly to streaming if
-            // the section exceeds cache capacity or cumulative `scratch` space).
-            //
-            // A NON-first section (a repeated leading / interim or a trailing HEADERS,
-            // i.e. `headers_seen` already set) is NOT eager-validated here: it is
-            // reported by placement first, so the caller can apply its own placement
-            // policy (the CONNECT tunnel rejects any second HEADERS as
-            // `FrameUnexpected`) BEFORE a body decode — matching the legacy
-            // reject-on-frame-kind ordering. Such a caller decodes/validates the section
-            // itself (via `decode_buffered_headers` / the validator) only if it accepts
-            // the placement.
-            if !*headers_seen {
-              match qpack::decode_and_cache(fs, scratch, hdr_cache) {
-                Ok(()) => {}
-                Err(qpack::DecodeSectionError::LocalLimit) => {
-                  return Err(AdvanceError::LocalQpackLimit);
-                }
-                Err(qpack::DecodeSectionError::InvalidFieldName) => {
-                  return Err(AdvanceError::InvalidFieldName);
-                }
-                Err(qpack::DecodeSectionError::Protocol(e)) => {
-                  return Err(AdvanceError::Protocol(e.to_h3()));
-                }
-              }
-            }
-            // Validation passed (or was deferred): only now commit the phase transition
-            // and report the completed section's length + placement. The bytes stay in
-            // `hdr_acc` until the next HEADERS frame overwrites them (an initial /
-            // trailers pair never overlap in time), so the caller's fresh decode reads
-            // them back. A trailing section ends the recv message (Phase::Trailers); a
-            // leading section keeps us in Phase::Headers (a later interim 1xx repeats)
-            // until the connection signals the leading message complete
-            // (`complete_leading` → LeadingDone) or the first DATA frame moves us to
-            // Phase::Body.
             *cur = Cur::None;
             *headers_seen = true;
             let kind = if trailers {
@@ -1055,102 +1020,73 @@ impl<'a> Items<'a> {
             } else {
               HeadersKind::Initial
             };
-            return Ok(Some(Advanced::Headers { acc_end, kind }));
+            return Ok(Some(Advanced::DynamicHeaders { kind }));
           }
-          *cur = Cur::Headers {
-            remaining,
-            acc: acc_end,
-            trailers,
+          // Eager-validate and cache the FIRST field section in one pass: the yielded
+          // `HeaderSet` is a lazy lending iterator, so a QPACK error in a LATER field
+          // line (e.g. a dynamic/post-base reference after a valid `:status`) would
+          // otherwise surface only if the driver fully drains it — a driver that reads
+          // one field and stops could act on a malformed section. `decode_and_cache`
+          // validates every field line up front and records the decoded descriptors into
+          // `hdr_cache` (with Huffman bytes appended into `scratch`), so subsequent
+          // `decode_section` calls serve from the cache without re-running
+          // QPACK parsing or Huffman decoding (falling back seamlessly to streaming if
+          // the section exceeds cache capacity or cumulative `scratch` space).
+          //
+          // A NON-first section (a repeated leading / interim or a trailing HEADERS,
+          // i.e. `headers_seen` already set) is NOT eager-validated here: it is
+          // reported by placement first, so the caller can apply its own placement
+          // policy (the CONNECT tunnel rejects any second HEADERS as
+          // `FrameUnexpected`) BEFORE a body decode — matching the legacy
+          // reject-on-frame-kind ordering. Such a caller decodes/validates the section
+          // itself (via `decode_section` / the validator) only if it accepts
+          // the placement.
+          if !*headers_seen {
+            decode_static(fs, scratch, hdr_cache, limits, !trailers)?;
+          }
+          // Validation passed (or was deferred): only now commit the phase transition
+          // and report where the completed section lies + its placement. It stays there
+          // until the next call, so the caller's fresh decode reads it back. A trailing
+          // section ends the recv message (Phase::Trailers); a
+          // leading section keeps us in Phase::Headers (a later interim 1xx repeats)
+          // until the connection signals the leading message complete
+          // (`complete_leading` → LeadingDone) or the first DATA frame moves us to
+          // Phase::Body.
+          *cur = Cur::None;
+          *headers_seen = true;
+          let kind = if trailers {
+            *phase = Phase::Trailers;
+            HeadersKind::Trailers
+          } else {
+            HeadersKind::Initial
           };
-          if !tail_next.is_empty() {
-            continue;
-          }
-          return Ok(None); // need more
+          return Ok(Some(Advanced::Headers { section, kind }));
         }
-        Cur::PushPromise { remaining, acc } => {
+        Cur::PushPromise { mut remaining } => {
           hdr_cache.clear();
-          let avail = input.len().saturating_sub(*pos);
-          let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(avail);
-          let end = pos
-            .checked_add(take)
-            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
-          let src = input
-            .get(*pos..end)
-            .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
-          let acc_end = acc
-            .checked_add(take)
-            .ok_or(AdvanceError::HeaderBufferFull)?;
-          let dst = hdr_acc
-            .get_mut(acc..acc_end)
-            .ok_or(AdvanceError::HeaderBufferFull)?;
-          dst.copy_from_slice(src);
-          *pos = end;
-          let taken = u64::try_from(take).unwrap_or(u64::MAX);
-          let remaining = remaining.saturating_sub(taken);
-          if remaining == 0 {
-            let full = hdr_acc
-              .get(..acc_end)
-              .ok_or(AdvanceError::HeaderBufferFull)?;
-            let (push_id, section) =
-              frame::split_push_promise(full).map_err(AdvanceError::Protocol)?;
-            if let Some(ctx) = dyn_ctx.as_deref_mut()
-              && !is_static_qpack_prefix(section)
-            {
-              let pre = ctx.replay_prefix.take();
-              match ctx
-                .decoder
-                .decode_section_replayed(ctx.stream_id, section, pre, ctx.decoded)
-              {
-                Ok(()) => {
-                  *cur = Cur::None;
-                  return Ok(Some(Advanced::DynamicPushPromise { push_id }));
-                }
-                Err(qpack::DynamicDecodeError::Blocked(ric)) => {
-                  *cur = Cur::PushPromise {
-                    remaining: 0,
-                    acc: acc_end,
-                  };
-                  return Err(AdvanceError::Blocked(ric));
-                }
-                Err(qpack::DynamicDecodeError::LocalLimit) => {
-                  return Err(AdvanceError::LocalQpackLimit);
-                }
-                Err(qpack::DynamicDecodeError::InvalidFieldName) => {
-                  return Err(AdvanceError::InvalidFieldName);
-                }
-                Err(qpack::DynamicDecodeError::Protocol(e)) => {
-                  return Err(AdvanceError::Protocol(e.to_h3()));
-                }
+          let Some(payload) = take_section(held, input, pos, &mut remaining) else {
+            *cur = Cur::PushPromise { remaining };
+            return Ok(None);
+          };
+          let octets = payload.octets(input, held);
+          let (push_id, fs) = frame::split_push_promise(octets).map_err(AdvanceError::Protocol)?;
+          if let Some(ctx) = dyn_ctx.as_deref_mut()
+            && !is_static_qpack_prefix(fs)
+          {
+            if let Err(e) = decode_dynamic(ctx, fs, false) {
+              if matches!(e, AdvanceError::Blocked(_)) {
+                hold(held, input, payload);
+                *cur = Cur::PushPromise { remaining: 0 };
               }
-            }
-            let section_start = acc_end.saturating_sub(section.len());
-            match qpack::decode_and_cache(section, scratch, hdr_cache) {
-              Ok(()) => {}
-              Err(qpack::DecodeSectionError::LocalLimit) => {
-                return Err(AdvanceError::LocalQpackLimit);
-              }
-              Err(qpack::DecodeSectionError::InvalidFieldName) => {
-                return Err(AdvanceError::InvalidFieldName);
-              }
-              Err(qpack::DecodeSectionError::Protocol(e)) => {
-                return Err(AdvanceError::Protocol(e.to_h3()));
-              }
+              return Err(e);
             }
             *cur = Cur::None;
-            return Ok(Some(Advanced::PushPromise {
-              push_id,
-              section_start,
-              acc_end,
-            }));
+            return Ok(Some(Advanced::DynamicPushPromise { push_id }));
           }
-          *cur = Cur::PushPromise {
-            remaining,
-            acc: acc_end,
-          };
-          if !tail_next.is_empty() {
-            continue;
-          }
-          return Ok(None);
+          decode_static(fs, scratch, hdr_cache, limits, false)?;
+          let section = payload.skip(octets.len().saturating_sub(fs.len()));
+          *cur = Cur::None;
+          return Ok(Some(Advanced::PushPromise { push_id, section }));
         }
         Cur::Data { remaining } => {
           // A zero-length DATA frame yields ONE empty occurrence, then advances.
@@ -1206,9 +1142,6 @@ impl<'a> Items<'a> {
             *cur = Cur::None; // loop to the next frame
           } else {
             *cur = Cur::Skip { remaining };
-            if !tail_next.is_empty() {
-              continue;
-            }
             return Ok(None);
           }
         }

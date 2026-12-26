@@ -14,12 +14,18 @@ enum StreamItem<'a> {
 }
 
 impl Stream {
-  fn new() -> Self {
-    Self::with_buffer(new_req_buf())
+  /// All of `bytes`, under the limits that a connection has unless told otherwise.
+  fn feed<'a>(&'a mut self, bytes: &'a [u8], scratch: &'a mut [u8]) -> Items<'a> {
+    self.handle(bytes, 0, scratch, SectionLimits::DEFAULT)
   }
 }
 
 impl Items<'_> {
+  /// Whether the lines of `section` are cached.
+  fn is_cached(&self, section: Section) -> bool {
+    self.headers_cached_for(section.octets(self.input, &self.fsm.held).len())
+  }
+
   /// One step of a stream that is no tunnel, takes no promise and has no dynamic
   /// table.
   fn step(&mut self) -> Result<Option<Advanced>, AdvanceError> {
@@ -36,16 +42,16 @@ impl Items<'_> {
         Ok(Some(other)) => break other,
         Err(AdvanceError::Protocol(e)) => return Err(e),
         Err(AdvanceError::PushPromise) => return Err(H3Error::IdError),
-        Err(AdvanceError::HeaderBufferFull) => return Err(H3Error::FrameError),
-        Err(
-          AdvanceError::LocalQpackLimit | AdvanceError::InvalidFieldName | AdvanceError::Blocked(_),
-        ) => return Err(H3Error::QpackDecompressionFailed),
+        Err(AdvanceError::TooLarge { .. }) => return Err(H3Error::ExcessiveLoad),
+        Err(AdvanceError::InvalidFieldName | AdvanceError::Blocked(_)) => {
+          return Err(H3Error::QpackDecompressionFailed);
+        }
       }
     };
     match advanced {
-      Advanced::Headers { acc_end, kind } => Ok(Some(StreamItem::Headers {
+      Advanced::Headers { section, kind } => Ok(Some(StreamItem::Headers {
         kind,
-        headers: self.decode_buffered_headers(acc_end)?,
+        headers: self.decode_section(section)?,
       })),
       Advanced::Data { start, end } => Ok(Some(StreamItem::Data(&self.input()[start..end]))),
       _ => panic!("a stream without push and without a dynamic table"),
@@ -79,7 +85,7 @@ fn reads_headers_then_data() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT"), (":protocol", "websocket")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     match items.next().unwrap().unwrap() {
       StreamItem::Headers {
         headers: mut hs, ..
@@ -98,7 +104,7 @@ fn reads_headers_then_data() {
     assert!(items.next().unwrap().is_none());
   }
   let data = data_frame(b"hi");
-  let mut items = s.handle(&data, &mut scratch);
+  let mut items = s.feed(&data, &mut scratch);
   match items.next().unwrap().unwrap() {
     StreamItem::Data(chunk) => assert_eq!(chunk, b"hi"),
     _ => panic!("expected Data"),
@@ -113,7 +119,7 @@ fn split_reads_reassemble() {
   let req = headers_frame(&[(":method", "CONNECT")]);
   let mut saw = false;
   for b in &req {
-    let mut items = s.handle(core::slice::from_ref(b), &mut scratch);
+    let mut items = s.feed(core::slice::from_ref(b), &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Headers {
         headers: mut hs, ..
@@ -152,7 +158,7 @@ fn fragmented_headers_decode_with_fresh_scratch_each_call() {
   // Feed one byte at a time, each time with a brand-new zeroed scratch buffer.
   for b in &req {
     let mut scratch = [0u8; 512]; // fresh, distinct buffer per call
-    let mut items = s.handle(core::slice::from_ref(b), &mut scratch);
+    let mut items = s.feed(core::slice::from_ref(b), &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Headers {
         headers: mut hs, ..
@@ -192,7 +198,7 @@ fn fragmented_huffman_headers_decode_with_fresh_scratch_each_call() {
   let mut saw = false;
   for b in &frame {
     let mut scratch = [0u8; 512]; // fresh per call
-    let mut items = s.handle(core::slice::from_ref(b), &mut scratch);
+    let mut items = s.feed(core::slice::from_ref(b), &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Headers {
         headers: mut hs, ..
@@ -211,25 +217,43 @@ fn fragmented_huffman_headers_decode_with_fresh_scratch_each_call() {
 }
 
 #[test]
-fn oversize_field_section_is_frame_error_not_panic() {
-  // A HEADERS frame whose field section exceeds HDR_CAP must be a graceful frame
-  // error, never a panic or an out-of-bounds copy. We claim a length larger than
-  // HDR_CAP in the frame header; the FSM rejects it once accumulation overflows.
-  let mut s = Stream::new();
+fn a_section_over_the_limit_is_refused_at_its_header() {
+  // One octet more than the limit is refused as soon as the header is here, and nothing of
+  // it is held. The limit itself is no promise either: only what has arrived is held.
+  let limits = SectionLimits {
+    bytes: 1024,
+    lines: 16,
+  };
+  let header = |len: u64| {
+    let mut hdr = [0u8; 16];
+    let n = encode_header(FrameType::Headers, len, &mut hdr).unwrap();
+    hdr[..n].to_vec()
+  };
   let mut scratch = [0u8; 512];
-  let mut hdr = [0u8; 16];
-  let claim = (super::HDR_CAP + 1) as u64;
-  let hn = encode_header(FrameType::Headers, claim, &mut hdr).unwrap();
-  // Feed the header plus a chunk of payload large enough to drive accumulation
-  // past HDR_CAP (more than HDR_CAP bytes of "payload").
-  let mut buf = std::vec::Vec::new();
-  buf.extend_from_slice(&hdr[..hn]);
-  buf.resize(buf.len() + super::HDR_CAP + 1, 0u8);
-  let mut items = s.handle(&buf, &mut scratch);
+  for len in [1025, 16_384, 1 << 60] {
+    let mut s = Stream::new();
+    let bytes = header(len);
+    let mut items = s.handle(&bytes, 0, &mut scratch, limits);
+    assert!(matches!(
+      items.step(),
+      Err(AdvanceError::TooLarge { leading: true })
+    ));
+    assert_eq!(s.held_capacity(), 0);
+    assert_eq!(s.fin(), Err(H3Error::ExcessiveLoad));
+  }
+  let mut s = Stream::new();
+  let mut bytes = header(1024);
   assert!(matches!(
-    items.next(),
-    Err(crate::error::H3Error::FrameError)
+    s.handle(&bytes, 0, &mut scratch, limits).step(),
+    Ok(None)
   ));
+  assert_eq!(s.held_capacity(), 0, "a length is no promise");
+  bytes = std::vec![0u8; 100];
+  assert!(matches!(
+    s.handle(&bytes, 0, &mut scratch, limits).step(),
+    Ok(None)
+  ));
+  assert!((100..=200).contains(&s.held_capacity()));
 }
 
 #[test]
@@ -253,7 +277,7 @@ fn malformed_later_field_line_errors_without_draining_headers() {
   frame.extend_from_slice(&fs);
   let mut scratch = [0u8; 512];
   let mut s = Stream::new();
-  let mut items = s.handle(&frame, &mut scratch);
+  let mut items = s.feed(&frame, &mut scratch);
   // The very first `next()` must be the error — NOT a `Headers` item the caller
   // would then have to drain to discover the fault.
   assert!(matches!(
@@ -267,7 +291,7 @@ fn data_before_headers_is_unexpected() {
   let mut scratch = [0u8; 64];
   let mut s = Stream::new();
   let data = data_frame(b"");
-  let mut items = s.handle(&data, &mut scratch);
+  let mut items = s.feed(&data, &mut scratch);
   assert!(matches!(
     items.next(),
     Err(crate::error::H3Error::FrameUnexpected)
@@ -285,11 +309,11 @@ fn second_leading_headers_is_a_second_initial_section() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   let second = headers_frame(&[(":status", "200")]);
-  let mut items = s.handle(&second, &mut scratch);
+  let mut items = s.feed(&second, &mut scratch);
   assert!(matches!(
     items.next().unwrap().unwrap(),
     StreamItem::Headers {
@@ -305,7 +329,7 @@ fn settings_on_request_stream_is_unexpected() {
   let mut s = Stream::new();
   let mut hdr = [0u8; 16];
   let hn = encode_header(FrameType::Settings, 0, &mut hdr).unwrap();
-  let mut items = s.handle(&hdr[..hn], &mut scratch);
+  let mut items = s.feed(&hdr[..hn], &mut scratch);
   assert!(matches!(
     items.next(),
     Err(crate::error::H3Error::FrameUnexpected)
@@ -318,7 +342,7 @@ fn reserved_frame_on_request_stream_is_unexpected() {
   // (RFC 9114 §7.2.8): H3_FRAME_UNEXPECTED, not silently skipped.
   let mut scratch = [0u8; 64];
   let mut s = Stream::new();
-  let mut items = s.handle(&[0x02, 0x00], &mut scratch);
+  let mut items = s.feed(&[0x02, 0x00], &mut scratch);
   assert!(matches!(
     items.next(),
     Err(crate::error::H3Error::FrameUnexpected)
@@ -331,7 +355,7 @@ fn goaway_frame_on_request_stream_is_unexpected() {
   // misplaced (RFC 9114 §7.2.6): H3_FRAME_UNEXPECTED.
   let mut scratch = [0u8; 64];
   let mut s = Stream::new();
-  let mut items = s.handle(&[0x07, 0x00], &mut scratch);
+  let mut items = s.feed(&[0x07, 0x00], &mut scratch);
   assert!(matches!(
     items.next(),
     Err(crate::error::H3Error::FrameUnexpected)
@@ -346,7 +370,7 @@ fn push_promise_on_request_stream_is_id_error() {
   // §7.2.5 / §8.1) — distinct from the FrameUnexpected placement errors.
   let mut scratch = [0u8; 64];
   let mut s = Stream::new();
-  let mut items = s.handle(&[0x05, 0x00], &mut scratch);
+  let mut items = s.feed(&[0x05, 0x00], &mut scratch);
   assert!(matches!(items.next(), Err(crate::error::H3Error::IdError)));
 }
 
@@ -357,7 +381,7 @@ fn unknown_frame_is_skipped() {
   let mut buf = std::vec::Vec::new();
   buf.extend_from_slice(&[0x21, 0x02, 0xaa, 0xbb]); // GREASE type 0x21, len 2, payload
   buf.extend_from_slice(&headers_frame(&[(":method", "CONNECT")]));
-  let mut items = s.handle(&buf, &mut scratch);
+  let mut items = s.feed(&buf, &mut scratch);
   match items.next().unwrap().unwrap() {
     StreamItem::Headers {
       headers: mut hs, ..
@@ -380,7 +404,7 @@ fn fin_after_leading_headers_without_complete_signal_is_request_incomplete() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   assert_eq!(
@@ -396,7 +420,7 @@ fn fin_mid_frame_is_error() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req[..1], &mut scratch);
+    let mut items = s.feed(&req[..1], &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   assert_eq!(s.fin(), Err(H3Error::FrameError));
@@ -417,7 +441,7 @@ fn zero_length_data_frame_yields_one_empty_occurrence() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   // A zero-length DATA frame (header only, no payload) is a real DATA occurrence: it
@@ -426,7 +450,7 @@ fn zero_length_data_frame_yields_one_empty_occurrence() {
   // resumes at a clean frame boundary (no stuck `Cur::Data`).
   let empty = data_frame(b"");
   {
-    let mut items = s.handle(&empty, &mut scratch);
+    let mut items = s.feed(&empty, &mut scratch);
     match items.next().unwrap() {
       Some(StreamItem::Data(chunk)) => assert!(chunk.is_empty(), "one empty DATA occurrence"),
       other => panic!(
@@ -452,7 +476,7 @@ fn zero_length_then_nonempty_data_yields_both_occurrences() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   let mut buf = std::vec::Vec::new();
@@ -460,7 +484,7 @@ fn zero_length_then_nonempty_data_yields_both_occurrences() {
   buf.extend_from_slice(&data_frame(b"tail"));
   let mut chunks: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
   {
-    let mut items = s.handle(&buf, &mut scratch);
+    let mut items = s.feed(&buf, &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Data(c) = item {
         chunks.push(c.to_vec());
@@ -481,14 +505,14 @@ fn multiple_data_frames_in_one_buffer() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   let mut buf = std::vec::Vec::new();
   buf.extend_from_slice(&data_frame(b"aa"));
   buf.extend_from_slice(&data_frame(b"bb"));
   let mut chunks: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
-  let mut items = s.handle(&buf, &mut scratch);
+  let mut items = s.feed(&buf, &mut scratch);
   while let Some(item) = items.next().unwrap() {
     if let StreamItem::Data(c) = item {
       chunks.push(c.to_vec());
@@ -503,14 +527,14 @@ fn data_frame_split_across_calls() {
   let mut s = Stream::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
-    let mut items = s.handle(&req, &mut scratch);
+    let mut items = s.feed(&req, &mut scratch);
     while items.next().unwrap().is_some() {}
   }
   let data = data_frame(b"hello");
   let mid = data.len() - 2;
   let mut collected = std::vec::Vec::new();
   {
-    let mut items = s.handle(&data[..mid], &mut scratch);
+    let mut items = s.feed(&data[..mid], &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Data(c) = item {
         collected.extend_from_slice(c);
@@ -518,7 +542,7 @@ fn data_frame_split_across_calls() {
     }
   }
   {
-    let mut items = s.handle(&data[mid..], &mut scratch);
+    let mut items = s.feed(&data[mid..], &mut scratch);
     while let Some(item) = items.next().unwrap() {
       if let StreamItem::Data(c) = item {
         collected.extend_from_slice(c);
@@ -542,7 +566,7 @@ fn decodes_huffman_value_through_fsm() {
   frame.extend_from_slice(&fs);
   let mut scratch = [0u8; 512];
   let mut s = Stream::new();
-  let mut items = s.handle(&frame, &mut scratch);
+  let mut items = s.feed(&frame, &mut scratch);
   match items.next().unwrap().unwrap() {
     StreamItem::Headers {
       headers: mut hs, ..
@@ -570,7 +594,7 @@ fn headers_then_data_then_trailers_are_tagged() {
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS after DATA = trailers
   ];
   let mut scratch = [0u8; 256];
-  let mut items = s.handle(&bytes, &mut scratch);
+  let mut items = s.feed(&bytes, &mut scratch);
   // First item: a header section, placement-kind Initial.
   let first = items.next().expect("ok").expect("some");
   let StreamItem::Headers { kind, .. } = first else {
@@ -599,7 +623,7 @@ fn repeated_initial_headers_before_data_are_allowed() {
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS #2 (final candidate)
   ];
   let mut scratch = [0u8; 256];
-  let mut items = s.handle(&bytes, &mut scratch);
+  let mut items = s.feed(&bytes, &mut scratch);
   assert!(matches!(
     items.next().expect("ok").expect("some"),
     StreamItem::Headers {
@@ -629,7 +653,7 @@ fn complete_leading_makes_next_headers_bodyless_trailers() {
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
     let mut scratch = [0u8; 256];
-    let mut items = s.handle(&bytes, &mut scratch);
+    let mut items = s.feed(&bytes, &mut scratch);
     assert!(matches!(
       items.next().expect("ok").expect("some"),
       StreamItem::Headers {
@@ -645,7 +669,7 @@ fn complete_leading_makes_next_headers_bodyless_trailers() {
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (bodyless trailers)
     let mut scratch = [0u8; 256];
-    let mut items = s.handle(&bytes, &mut scratch);
+    let mut items = s.feed(&bytes, &mut scratch);
     assert!(matches!(
       items.next().expect("ok").expect("some"),
       StreamItem::Headers {
@@ -668,7 +692,7 @@ fn complete_leading_then_fin_is_clean_half_close() {
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
     let mut scratch = [0u8; 256];
-    let mut items = s.handle(&bytes, &mut scratch);
+    let mut items = s.feed(&bytes, &mut scratch);
     let _ = items.next().expect("ok").expect("some");
   }
   s.complete_leading();
@@ -688,7 +712,7 @@ fn complete_leading_then_data_then_trailers() {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
     let mut scratch = [0u8; 256];
     let _ = s
-      .handle(&bytes, &mut scratch)
+      .feed(&bytes, &mut scratch)
       .next()
       .expect("ok")
       .expect("some");
@@ -699,7 +723,7 @@ fn complete_leading_then_data_then_trailers() {
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS after DATA = trailers
   ];
   let mut scratch = [0u8; 256];
-  let mut items = s.handle(&bytes, &mut scratch);
+  let mut items = s.feed(&bytes, &mut scratch);
   assert!(matches!(items.next().expect("ok").expect("some"), StreamItem::Data(b) if b == b"hi"));
   assert!(matches!(
     items.next().expect("ok").expect("some"),
@@ -722,7 +746,7 @@ fn data_after_trailers_is_frame_unexpected() {
     0x00, 0x01, b'y', // DATA after trailers — illegal
   ];
   let mut scratch = [0u8; 256];
-  let mut items = s.handle(&bytes, &mut scratch);
+  let mut items = s.feed(&bytes, &mut scratch);
   let _ = items.next(); // Initial
   let _ = items.next(); // Data
   let _ = items.next(); // Trailers
@@ -742,7 +766,7 @@ fn unknown_frame_is_skipped_in_leading_done_body_and_after_trailers() {
   // Leading HEADERS -> complete_leading() puts FSM in Phase::LeadingDone.
   let initial = [0x01, 0x03, 0x00, 0x00, 0xd1];
   {
-    let mut items = s.handle(&initial, &mut scratch);
+    let mut items = s.feed(&initial, &mut scratch);
     assert!(matches!(
       items.next().expect("ok").expect("some"),
       StreamItem::Headers {
@@ -765,7 +789,7 @@ fn unknown_frame_is_skipped_in_leading_done_body_and_after_trailers() {
     0x03, // GREASE after Trailers (excluded from nothing-after-trailers)
   ];
   {
-    let mut items = s.handle(&wire, &mut scratch);
+    let mut items = s.feed(&wire, &mut scratch);
     assert!(matches!(
       items.next().expect("ok").expect("some"),
       StreamItem::Data(b) if b == b"ok"
@@ -794,7 +818,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
   // Control: as the FIRST HEADERS section, `advance` rejects it eagerly.
   {
     let mut s = Stream::new();
-    let mut items = s.handle(&bad_headers, &mut scratch);
+    let mut items = s.feed(&bad_headers, &mut scratch);
     assert!(matches!(
       items.step(),
       Err(AdvanceError::Protocol(H3Error::QpackDecompressionFailed))
@@ -807,7 +831,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
     let mut wire = std::vec::Vec::new();
     wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid first Initial
     wire.extend_from_slice(&bad_headers); // malformed second Initial
-    let mut items = s.handle(&wire, &mut scratch);
+    let mut items = s.feed(&wire, &mut scratch);
     assert!(matches!(
       items.step(),
       Ok(Some(Advanced::Headers {
@@ -815,15 +839,15 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
         ..
       }))
     ));
-    let acc_end = match items.step() {
+    let section = match items.step() {
       Ok(Some(Advanced::Headers {
-        acc_end,
+        section,
         kind: HeadersKind::Initial,
-      })) => acc_end,
+      })) => section,
       _ => panic!("second Initial HEADERS must defer QPACK validation past advance"),
     };
     assert!(matches!(
-      items.decode_buffered_headers(acc_end),
+      items.decode_section(section),
       Err(H3Error::QpackDecompressionFailed)
     ));
   }
@@ -835,19 +859,19 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
     wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid Initial
     wire.extend_from_slice(&[0x00, 0x01, b'a']); // DATA
     wire.extend_from_slice(&bad_headers); // malformed Trailers
-    let mut items = s.handle(&wire, &mut scratch);
+    let mut items = s.feed(&wire, &mut scratch);
     assert!(matches!(items.step(), Ok(Some(Advanced::Headers { .. }))));
     assert!(matches!(items.step(), Ok(Some(Advanced::DataHeader(1)))));
     assert!(matches!(items.step(), Ok(Some(Advanced::Data { .. }))));
-    let acc_end = match items.step() {
+    let section = match items.step() {
       Ok(Some(Advanced::Headers {
-        acc_end,
+        section,
         kind: HeadersKind::Trailers,
-      })) => acc_end,
+      })) => section,
       _ => panic!("Trailers HEADERS must defer QPACK validation past advance"),
     };
     assert!(matches!(
-      items.decode_buffered_headers(acc_end),
+      items.decode_section(section),
       Err(H3Error::QpackDecompressionFailed)
     ));
   }
@@ -877,18 +901,18 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
 
   let mut scratch = [0u8; 256];
   let mut s = Stream::new();
-  let mut items = s.handle(&wire, &mut scratch);
+  let mut items = s.feed(&wire, &mut scratch);
 
-  let first_acc = match items.step() {
+  let first = match items.step() {
     Ok(Some(Advanced::Headers {
-      acc_end,
+      section,
       kind: HeadersKind::Initial,
-    })) => acc_end,
+    })) => section,
     _ => panic!("expected Initial HEADERS"),
   };
-  assert!(items.headers_cached_for(first_acc));
+  assert!(items.is_cached(first));
   for _ in 0..2 {
-    let mut hs = items.decode_buffered_headers(first_acc).expect("cached");
+    let mut hs = items.decode_section(first).expect("cached");
     let p0 = hs.next().unwrap().unwrap();
     assert_eq!((p0.name(), p0.value()), (":method", b"CONNECT".as_slice()));
     let p1 = hs.next().unwrap().unwrap();
@@ -904,18 +928,16 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
   assert!(matches!(items.step(), Ok(Some(Advanced::DataHeader(_)))));
   assert!(matches!(items.step(), Ok(Some(Advanced::Data { .. }))));
 
-  let trl_acc = match items.step() {
+  let trailers = match items.step() {
     Ok(Some(Advanced::Headers {
-      acc_end,
+      section,
       kind: HeadersKind::Trailers,
-    })) => acc_end,
+    })) => section,
     _ => panic!("expected Trailers HEADERS"),
   };
-  assert!(!items.headers_cached_for(trl_acc));
+  assert!(!items.is_cached(trailers));
   {
-    let mut hs = items
-      .decode_buffered_headers(trl_acc)
-      .expect("streaming trailers");
+    let mut hs = items.decode_section(trailers).expect("streaming trailers");
     let p = hs.next().unwrap().unwrap();
     assert_eq!((p.name(), p.value()), ("x-trlr", b"aaaaaa".as_slice()));
     assert!(hs.next().unwrap().is_none());
@@ -940,7 +962,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
   let mut small_scratch = [0u8; 8];
   let mut s = Stream::new();
   {
-    let mut items = s.handle(&wire, &mut small_scratch);
+    let mut items = s.feed(&wire, &mut small_scratch);
     match items.next().expect("fallback ok").expect("headers") {
       StreamItem::Headers {
         kind: HeadersKind::Initial,
@@ -969,7 +991,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
 
   let mut scratch = [0u8; 64];
   let mut s2 = Stream::new();
-  let mut items = s2.handle(&many_wire, &mut scratch);
+  let mut items = s2.feed(&many_wire, &mut scratch);
   match items
     .next()
     .expect("over-cap fallback ok")
@@ -1007,7 +1029,7 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
 
   // Fragmented first HEADERS: cache stays empty (`None`) while incomplete.
   {
-    let mut items = s.handle(&req_frame[..req_frame.len() - 1], &mut scratch);
+    let mut items = s.feed(&req_frame[..req_frame.len() - 1], &mut scratch);
     assert!(items.cache_is_empty());
     assert!(matches!(items.step(), Ok(None)));
     assert!(items.cache_is_empty());
@@ -1015,18 +1037,18 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
 
   // Final byte completes the first HEADERS section and populates the cache.
   {
-    let mut items = s.handle(&req_frame[req_frame.len() - 1..], &mut scratch);
+    let mut items = s.feed(&req_frame[req_frame.len() - 1..], &mut scratch);
     assert!(items.cache_is_empty());
-    let acc_end = match items.step() {
+    let section = match items.step() {
       Ok(Some(Advanced::Headers {
-        acc_end,
+        section,
         kind: HeadersKind::Initial,
-      })) => acc_end,
+      })) => section,
       _ => panic!("expected Initial HEADERS"),
     };
     assert!(!items.cache_is_empty());
-    assert!(items.headers_cached_for(acc_end));
-    let mut hs = items.decode_buffered_headers(acc_end).unwrap();
+    assert!(items.is_cached(section));
+    let mut hs = items.decode_section(section).unwrap();
     let p = hs.next().unwrap().unwrap();
     assert_eq!((p.name(), p.value()), (":method", b"CONNECT".as_slice()));
     assert!(hs.next().unwrap().is_none());
@@ -1035,7 +1057,7 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
   // Subsequent DATA-only reads never populate the cache.
   let mut got = std::vec::Vec::new();
   for chunk in data_wire.chunks(1) {
-    let mut items = s.handle(chunk, &mut scratch);
+    let mut items = s.feed(chunk, &mut scratch);
     assert!(items.cache_is_empty());
     loop {
       match items.step() {
@@ -1061,13 +1083,13 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
   let mut scratch = [0u8; 64];
   let mut s = Stream::new();
   {
-    let mut items = s.handle(&[0x00, 0x04, 0x01, 0x02, 0x00, 0x00], &mut scratch);
+    let mut items = s.feed(&[0x00, 0x04, 0x01, 0x02, 0x00, 0x00], &mut scratch);
     assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
     assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
   }
   assert_eq!(s.fin(), Err(H3Error::FrameUnexpected));
   {
-    let mut items2 = s.handle(&[0x01, 0x02, 0x00, 0x00], &mut scratch);
+    let mut items2 = s.feed(&[0x01, 0x02, 0x00, 0x00], &mut scratch);
     assert!(matches!(items2.next(), Err(H3Error::FrameUnexpected)));
   }
 
@@ -1076,7 +1098,7 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
   let mut s2 = Stream::new();
   let bad_hdr = [0x01u8, 0x02, 0x01, 0x00]; // RIC=1 -> QpackDecompressionFailed
   {
-    let mut items = s2.handle(&bad_hdr, &mut scratch);
+    let mut items = s2.feed(&bad_hdr, &mut scratch);
     assert!(matches!(
       items.next(),
       Err(H3Error::QpackDecompressionFailed)
@@ -1088,7 +1110,7 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
   }
   assert_eq!(s2.fin(), Err(H3Error::QpackDecompressionFailed));
   {
-    let mut items2 = s2.handle(&[0x00, 0x00], &mut scratch);
+    let mut items2 = s2.feed(&[0x00, 0x00], &mut scratch);
     assert!(matches!(
       items2.next(),
       Err(H3Error::QpackDecompressionFailed)

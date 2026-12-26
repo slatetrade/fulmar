@@ -10,8 +10,7 @@ use crate::backend::{self, DataBuf};
 /// Per-entry fixed overhead defined by RFC 9204 §3.2.1 (32 octets).
 pub(crate) const ENTRY_OVERHEAD: usize = 32;
 
-/// Maximum local dynamic table capacity accepted by `Connection::configure_qpack`
-/// (64 KiB) to bound memory and lookup cost even when a peer advertises a larger
+/// Maximum local dynamic table capacity that `Limits` take (64 KiB), to bound memory and lookup cost even when a peer advertises a larger
 /// limit.
 pub const MAX_DYNAMIC_TABLE_CAPACITY: usize = 65_536;
 

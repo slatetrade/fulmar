@@ -5,8 +5,8 @@
 #![no_main]
 
 use h3_proto::{
-  Client, Connection, General, Server,
-  event::{StreamId, StreamRole},
+  Client, Connection, Event, Frame, General, H3Error, Limits, Server,
+  event::{StreamId, StreamKind, StreamRole},
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
   let mut scratch = [0u8; 4096];
 
   // ── 1) Inbound request-FSM drive (the original target). ──────────────────────
-  let mut conn = Connection::<Client>::new();
+  let mut conn = Connection::<Client>::new(Limits::new());
   // Register a request stream (id 0) so handle_stream reaches the request FSM.
   conn.provide_stream(StreamRole::Request, StreamId::new(0));
   // Feed the fuzz data as request-stream bytes; ignore errors (they are protocol
@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
   let value = String::from_utf8_lossy(data);
 
   // ── 2) Client general request path: open_request + send_data_on. ─────────────
-  let mut client = Connection::<Client, General>::new();
+  let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = client.start();
   // Opt the peer in so open_request reaches the encode path (id 3 = the server's
   // control stream).
@@ -61,7 +61,7 @@ fuzz_target!(|data: &[u8]| {
   while client.poll_event().is_some() {}
 
   // ── 3) Server general response path: provide_stream + send_response. ─────────
-  let mut server = Connection::<Server, General>::new();
+  let mut server = Connection::<Server, General>::new(Limits::new());
   let _ = server.start();
   if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
@@ -82,7 +82,7 @@ fuzz_target!(|data: &[u8]| {
   // parse, its identifier checks (the client's stream-ID form, the ordering rule)
   // and the GOAWAY gate on a later request all run on arbitrary bytes. Each role then
   // sends its own GOAWAY, and the server takes a request stream after it.
-  let mut client = Connection::<Client, General>::new();
+  let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = client.start();
   for bytes in [PEER_SETTINGS, data] {
     if let Ok(mut frames) = client.handle_stream(StreamId::new(3), bytes, &mut scratch) {
@@ -93,7 +93,7 @@ fuzz_target!(|data: &[u8]| {
   let _ = client.goaway();
   while client.poll_transmit().is_some() {}
   while client.poll_event().is_some() {}
-  let mut server = Connection::<Server, General>::new();
+  let mut server = Connection::<Server, General>::new(Limits::new());
   let _ = server.start();
   for bytes in [PEER_SETTINGS, data] {
     if let Ok(mut frames) = server.handle_stream(StreamId::new(2), bytes, &mut scratch) {
@@ -110,7 +110,7 @@ fuzz_target!(|data: &[u8]| {
   // An id with no request entry is routed by its QUIC type, so bytes on a
   // client-initiated bidirectional id the store does not hold — never provided, or
   // already reset — produce no frame, no event and no transmit, on either role.
-  let mut server = Connection::<Server, General>::new();
+  let mut server = Connection::<Server, General>::new(Limits::new());
   let _ = server.start();
   if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
@@ -137,7 +137,7 @@ fuzz_target!(|data: &[u8]| {
       "server: bytes on a spent request id queued a transmit"
     );
   }
-  let mut client = Connection::<Client, General>::new();
+  let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = client.start();
   if let Ok(mut frames) = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
@@ -164,8 +164,8 @@ fuzz_target!(|data: &[u8]| {
   // Each octet is one step on one of four streams of a server or of a client, among
   // them the two calls that end one half. What is_stream_blocked says is what
   // handle_stream answers.
-  let mut server = Connection::<Server, General>::new();
-  let mut client = Connection::<Client, General>::new();
+  let mut server = Connection::<Server, General>::new(Limits::new());
+  let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = server.start();
   let _ = client.start();
   let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
@@ -173,7 +173,7 @@ fuzz_target!(|data: &[u8]| {
   let head = client.open_request(StreamId::new(0), req_headers).is_ok();
   let mut request = Vec::new();
   while let Some(t) = client.poll_transmit() {
-    if head && t.kind() == h3_proto::StreamKind::Existing(StreamId::new(0)) {
+    if head && t.kind() == StreamKind::Existing(StreamId::new(0)) {
       request.extend_from_slice(t.bytes());
     }
   }
@@ -193,7 +193,176 @@ fuzz_target!(|data: &[u8]| {
       &mut scratch,
     );
   }
+
+  // ── 7) Any limits; the octets in one piece and in many. ───────────────────────────
+  // How the octets of a stream are cut changes nothing of what comes out, whatever the
+  // limits are and however often a field section has to wait.
+  if let Some((numbers, rest)) = data.split_first_chunk::<8>() {
+    let number = |at: usize| usize::from(numbers[at]);
+    let limits = Limits::new()
+      .with_max_field_section(number(0) * 64, number(1) * 4)
+      .with_qpack(number(2) * 16, u64::from(numbers[3] & 3), number(2) * 16)
+      .with_max_events(number(4) & 7)
+      .with_max_aborts(number(5) & 7);
+    let (encoder, stream) = rest.split_at(rest.len().min(number(6)));
+    let whole = in_pieces(limits, encoder, stream, stream.len().max(1));
+    let pieces = in_pieces(limits, encoder, stream, number(7).max(1));
+    assert_eq!(whole, pieces);
+  }
+
+  // ── 8) The way out that leaves the octets to the driver. ──────────────────────────
+  // Whatever a server is allowed to send, one step for each octet, is a good message for
+  // its client.
+  let id = StreamId::new(0);
+  let mut client = Connection::<Client, General>::new(Limits::new());
+  let mut server = Connection::<Server, General>::new(Limits::new());
+  let _ = server.start();
+  let _ = client.start();
+  let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
+  let _ = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch);
+  let method = if data.first().is_some_and(|octet| octet & 1 == 1) {
+    "HEAD"
+  } else {
+    "GET"
+  };
+  let request_headers = [
+    (":method", method),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+  ];
+  let mut request = Vec::new();
+  client
+    .open_request_into(id, &request_headers[..], &mut request)
+    .expect("a good request");
+  server.provide_stream(StreamRole::Request, id);
+  let mut frames = server
+    .handle_stream(id, &request, &mut scratch)
+    .expect("a good request");
+  assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  drop(frames);
+  // A head that the client takes under its limits.
+  let value: String = value.chars().take(512).collect();
+  let resp_headers = [(":status", "200"), ("x-fuzz", value.as_str())];
+  let mut answer = Vec::new();
+  let mut ended = false;
+  for &step in data.iter().take(64) {
+    let len = usize::from(step >> 3);
+    let before = answer.len();
+    let done = match step & 0x07 {
+      0 => server.send_response_into(id, &[(":status", "103")][..], false, &mut answer),
+      1 => server.send_response_into(id, &resp_headers[..], true, &mut answer),
+      2 => {
+        let status = ["200", "204", "304", "431"][len & 3];
+        let length = (len >> 2).to_string();
+        let headers = [(":status", status), ("content-length", length.as_str())];
+        let lines = if status == "204" { 1 } else { 2 };
+        server.send_response_into(id, &headers[..lines], true, &mut answer)
+      }
+      3 => server.send_trailers_into(id, &resp_headers[1..], &mut answer),
+      kind => server.start_data(id, len, kind & 1 == 1).map(|start| {
+        assert_eq!(start.len(), len);
+        answer.extend_from_slice(start.header());
+        answer.resize(answer.len() + len, b'b');
+        ended |= start.end_stream();
+      }),
+    };
+    if done.is_err() {
+      assert_eq!(answer.len(), before, "an error leaves the buffer as it was");
+    }
+  }
+  let mut frames = client
+    .handle_stream(id, &answer, &mut scratch)
+    .expect("a good answer");
+  while frames.next().expect("a good answer").is_some() {}
+  assert_eq!(frames.taken(), answer.len());
+  drop(frames);
+  if ended {
+    assert_eq!(client.handle_stream_fin(id), Ok(()));
+  }
 });
+
+/// What a request stream gave the driver of part 7.
+#[derive(Debug, PartialEq)]
+enum Got {
+  Head(Vec<(String, Vec<u8>)>),
+  Trailers(Vec<(String, Vec<u8>)>),
+  Data(Vec<u8>),
+  TooLarge,
+  Failed(H3Error),
+}
+
+/// Gives a server the request `stream` in pieces of `step` octets, and the octets of its
+/// peer's QPACK encoder stream whenever the request waits for them, all of them at last.
+/// What the connection does not take is given again.
+fn in_pieces(limits: Limits, mut encoder: &[u8], stream: &[u8], step: usize) -> Vec<Got> {
+  let mut scratch = [0u8; 4096];
+  let mut server = Connection::<Server, General>::new(limits);
+  let _ = server.start();
+  while server.poll_transmit().is_some() {}
+  let _ = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch);
+  let _ = server.handle_stream(StreamId::new(6), &[0x02], &mut scratch);
+  let id = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, id);
+  let mut got = Vec::new();
+  let (mut from, mut upto) = (0, 0);
+  while from < stream.len() {
+    if from == upto {
+      upto = stream.len().min(upto + step);
+    }
+    if server.is_stream_blocked(id) {
+      // One octet at a time, so that the table has the same entries in every run.
+      let Some((next, rest)) = encoder.split_first() else {
+        break;
+      };
+      encoder = rest;
+      let _ = server.handle_stream(StreamId::new(6), &[*next], &mut scratch);
+      continue;
+    }
+    let mut frames = server
+      .handle_stream(id, &stream[from..upto], &mut scratch)
+      .expect("a request that does not wait");
+    loop {
+      let fields = |head: &mut h3_proto::HeaderSet<'_>| {
+        let mut fields = Vec::new();
+        while let Ok(Some(field)) = head.next() {
+          fields.push((field.name().to_owned(), field.value().to_vec()));
+        }
+        fields
+      };
+      match frames.next() {
+        Ok(Some(Frame::Request(mut head))) => got.push(Got::Head(fields(&mut head))),
+        Ok(Some(Frame::Trailers(mut head))) => got.push(Got::Trailers(fields(&mut head))),
+        Ok(Some(Frame::Data(piece))) => {
+          assert_eq!(&stream[from..upto][piece.place()], piece.payload());
+          if let Some(Got::Data(body)) = got.last_mut() {
+            body.extend_from_slice(piece.payload());
+          } else {
+            got.push(Got::Data(piece.payload().to_vec()));
+          }
+        }
+        Ok(Some(Frame::HeadersTooLarge)) => got.push(Got::TooLarge),
+        Ok(Some(_)) => panic!("a request has no other frames"),
+        Ok(None) => break,
+        Err(e) => {
+          got.push(Got::Failed(e));
+          return got;
+        }
+      }
+    }
+    from += frames.taken();
+    drop(frames);
+    assert!(from == upto || server.is_stream_blocked(id));
+  }
+  while let Some(event) = server.poll_event() {
+    // The octets of the encoder stream are arbitrary too, and can fail the connection.
+    assert!(matches!(
+      event,
+      Event::StreamUnblocked(_) | Event::ConnError(_)
+    ));
+  }
+  got
+}
 
 /// One step of part 6 on stream `id` of either side.
 fn halves<Ro: h3_proto::Role>(

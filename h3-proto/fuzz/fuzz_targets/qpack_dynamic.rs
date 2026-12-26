@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use h3_proto::{
-  Client, Connection, Error, Event, Frame, General, H3Error, HeaderField, Server, StreamId,
+  Client, Connection, Error, Event, Frame, General, H3Error, HeaderField, Limits, Server, StreamId,
   StreamKind, StreamRole,
 };
 use libfuzzer_sys::fuzz_target;
@@ -129,14 +129,10 @@ struct FuzzLoop {
 impl FuzzLoop {
   fn new(table_cap: usize, max_blocked: u64, enc_cap: usize) -> Self {
     let mut sc = [0u8; 4096];
-    let mut client = Connection::<Client, General>::new();
-    let mut server = Connection::<Server, General>::new();
-    client
-      .configure_qpack(table_cap, max_blocked, enc_cap)
-      .expect("client configure_qpack");
-    server
-      .configure_qpack(table_cap, max_blocked, enc_cap)
-      .expect("server configure_qpack");
+    let mut client =
+      Connection::<Client, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
+    let mut server =
+      Connection::<Server, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
     client.start().expect("client start");
     server.start().expect("server start");
 
@@ -225,9 +221,11 @@ impl FuzzLoop {
     }
   }
 
-  fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> bool {
+  /// Gives the server octets of a request, and returns how many it took: none of a stream
+  /// that waits, and none behind a section that has to wait.
+  fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> usize {
     let sid = StreamId::new(sid_u64);
-    let consumed = match self.server.handle_stream(sid, chunk, &mut self.sc) {
+    let taken = match self.server.handle_stream(sid, chunk, &mut self.sc) {
       Ok(mut frames) => {
         while let Some(frame) = frames.next().expect("server request frame must decode") {
           match frame {
@@ -249,16 +247,16 @@ impl FuzzLoop {
             _ => panic!("unexpected frame variant on server request stream"),
           }
         }
-        true
+        frames.taken()
       }
       Err(Error::Blocked) => {
         self.server_blocked.insert(sid_u64);
-        false
+        0
       }
       Err(e) => panic!("unexpected server handle_stream error on stream {sid_u64}: {e:?}"),
     };
     self.drain_server_events();
-    consumed
+    taken
   }
 
   fn poll_client(&mut self, partial: Option<u8>) -> bool {
@@ -447,10 +445,9 @@ impl FuzzLoop {
               .take(k)
               .copied()
               .collect();
-            if self.feed_server_request(sid_u64, &bytes)
-              && let Some(q) = self.net_c_req.get_mut(&sid_u64)
-            {
-              q.drain(..k);
+            let taken = self.feed_server_request(sid_u64, &bytes);
+            if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
+              q.drain(..taken);
             }
           }
         }
@@ -542,12 +539,11 @@ impl FuzzLoop {
         if bytes.is_empty() {
           continue;
         }
-        if self.feed_server_request(sid_u64, &bytes) {
-          if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
-            q.clear();
-          }
-          progress = true;
+        let taken = self.feed_server_request(sid_u64, &bytes);
+        if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
+          q.drain(..taken);
         }
+        progress |= taken > 0;
       }
       let fins: Vec<u64> = self.net_c_fin.iter().copied().collect();
       for sid_u64 in fins {
@@ -648,13 +644,8 @@ fn fuzz_raw_wire(data: &[u8]) {
   let split = tail.len() / 2;
   let (req_bytes, dec_bytes) = tail.split_at(split);
 
-  let mut server = Connection::<Server, General>::new();
-  if server
-    .configure_qpack(max_cap, max_blocked, max_cap)
-    .is_err()
-  {
-    return;
-  }
+  let limits = Limits::new().with_qpack(max_cap, max_blocked, max_cap);
+  let mut server = Connection::<Server, General>::new(limits);
   let _ = server.start();
   server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
   server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));

@@ -685,7 +685,7 @@ fn handle_step(
 #[test]
 fn connection_handle_step_runs_clean() {
   use h3_proto::Connection;
-  let mut conn = Connection::<h3_proto::Client>::new();
+  let mut conn = Connection::<h3_proto::Client>::new(h3_proto::Limits::new());
   let mut scratch = [0u8; 4096];
 
   // Arbitrary bytes: a partial HEADERS frame header (type=0x01, length=5).
@@ -734,7 +734,7 @@ fn control_step(
 #[test]
 fn connection_goaway_step_runs_clean() {
   use h3_proto::Connection;
-  let mut conn = Connection::<h3_proto::Client>::new();
+  let mut conn = Connection::<h3_proto::Client>::new(h3_proto::Limits::new());
   let mut scratch = [0u8; 256];
 
   // The peer's control stream: its type byte, then an empty SETTINGS frame.
@@ -794,7 +794,7 @@ fn connection_goaway_send_runs_clean() {
     Connection,
     event::{StreamId, StreamRole},
   };
-  let mut conn = Connection::<h3_proto::Server>::new();
+  let mut conn = Connection::<h3_proto::Server>::new(h3_proto::Limits::new());
   assert!(black_box(conn.start()).is_ok());
   conn.provide_stream(
     black_box(StreamRole::ControlOut),
@@ -806,7 +806,7 @@ fn connection_goaway_send_runs_clean() {
   assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
   // A request id past the QUIC range — the largest `u64` that is a client-initiated
   // bidirectional ID — leaves no ID to carry: no GOAWAY, no overflow.
-  let mut far = Connection::<h3_proto::Server>::new();
+  let mut far = Connection::<h3_proto::Server>::new(h3_proto::Limits::new());
   assert!(black_box(far.start()).is_ok());
   far.provide_stream(
     black_box(StreamRole::ControlOut),

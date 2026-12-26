@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 use h3_proto::{
-  Connection, Error, Event, Frame, General, H3Error, Server, StreamId, StreamKind, StreamRole,
-  qpack, varint,
+  Connection, Error, Event, Frame, General, H3Error, Limits, Server, StreamId, StreamKind,
+  StreamRole, qpack, varint,
 };
 
 const CTRL_IN: StreamId = StreamId::new(2);
@@ -38,12 +38,8 @@ fn encode_headers_frame(fields: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn start_server(qpack_cap: usize, qpack_blocked: u64) -> Connection<Server, General> {
-  let mut conn = Connection::<Server, General>::new();
-  if qpack_cap > 0 || qpack_blocked > 0 {
-    conn
-      .configure_qpack(qpack_cap, qpack_blocked, qpack_cap)
-      .expect("configure_qpack");
-  }
+  let limits = Limits::new().with_qpack(qpack_cap, qpack_blocked, qpack_cap);
+  let mut conn = Connection::<Server, General>::new(limits);
   conn.start().expect("server start");
 
   let mut next_uni = 3u64;

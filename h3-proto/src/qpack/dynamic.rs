@@ -1,15 +1,15 @@
 //! RFC 9204 QPACK dynamic field-section codec, encoder/decoder state machines,
 //! blocked-stream tracking, and outbound encoder/decoder stream buffering.
 //!
-//! Used only when `Connection::configure_qpack` enables dynamic-table support
-//! on heap tiers (`std` / `alloc` / `no-atomic`). Bare `no_std` and default
+//! Used only when a connection's `Limits` ask for a dynamic table, on heap tiers
+//! (`std` / `alloc` / `no-atomic`). Bare `no_std` and default
 //! static-only connections leave `HeapExtras::qpack` as `None` with zero heap
 //! allocation and zero overhead.
 
 use std::{collections::VecDeque, vec::Vec};
 
 use super::{
-  MAX_DECODED_FIELD_LINES, MAX_DECODED_FIELD_SECTION_BYTES, OwnedHeaderField, QpackError,
+  OwnedHeaderField, QpackError, SectionLimits,
   dynamic_table::{
     DynamicTable, ENTRY_OVERHEAD, InsertJournal, MAX_DYNAMIC_TABLE_CAPACITY,
     decode_required_insert_count, encode_required_insert_count, entry_size,
@@ -29,9 +29,8 @@ use crate::{
   event::StreamId,
 };
 
-/// Upper bound on `SETTINGS_QPACK_BLOCKED_STREAMS` accepted by
-/// `Connection::configure_qpack` so advertised capacity never exceeds what the
-/// decoder can park.
+/// Upper bound on `SETTINGS_QPACK_BLOCKED_STREAMS` that `Limits` take, so advertised
+/// capacity never exceeds what the decoder can park.
 pub const MAX_QPACK_BLOCKED_STREAMS: u64 = 256;
 
 /// Upper bound on pending outbound bytes queued for either the QPACK encoder
@@ -54,8 +53,8 @@ const MAX_TOTAL_UNACKED_SECTIONS: usize = 256;
 /// unacknowledged sections on the QPACK encoder.
 const MAX_TOTAL_UNACKED_REFS: usize = 2048;
 
-/// Local ceiling on ready-to-replay parked streams awaiting driver replay
-/// calls, kept separate from the protocol `SETTINGS_QPACK_BLOCKED_STREAMS`
+/// Local ceiling on parked streams that could go on, but that the driver has not
+/// taken up yet, kept separate from the protocol `SETTINGS_QPACK_BLOCKED_STREAMS`
 /// budget.
 const MAX_READY_PARKED_STREAMS: usize = 64;
 
@@ -160,16 +159,17 @@ impl DecodedString<'_> {
 /// triggered or the fixed per-line / name overhead leaves no room.
 #[inline]
 fn remaining_string_budget(
+  limits: SectionLimits,
   local_err: bool,
   line_count: usize,
   decoded_bytes: usize,
   overhead: usize,
 ) -> Option<usize> {
-  if local_err || line_count >= MAX_DECODED_FIELD_LINES {
+  if local_err || line_count >= limits.lines {
     return None;
   }
   let used = decoded_bytes.checked_add(overhead)?;
-  MAX_DECODED_FIELD_SECTION_BYTES.checked_sub(used)
+  limits.bytes.checked_sub(used)
 }
 
 /// Decodes a prefixed string (raw or Huffman-coded) from `input[*pos..]`,
@@ -254,13 +254,14 @@ pub(crate) fn decode_field_section_dynamic(
   if prefix.ric > table.insert_count() {
     return Err(DynamicDecodeError::Blocked(prefix.ric));
   }
-  decode_field_section_body(input, prefix, table, out)
+  decode_field_section_body(input, prefix, table, SectionLimits::DEFAULT, out)
 }
 
 fn decode_field_section_body(
   input: &[u8],
   prefix: DynamicPrefix,
   table: &DynamicTable,
+  limits: SectionLimits,
   out: &mut Vec<OwnedHeaderField>,
 ) -> Result<u64, DynamicDecodeError> {
   out.clear();
@@ -295,6 +296,7 @@ fn decode_field_section_body(
         let (name, value) = static_table::entry(sidx)
           .ok_or(DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?;
         push_bytes_pair(
+          limits,
           name.as_bytes(),
           value.as_bytes(),
           false,
@@ -308,6 +310,7 @@ fn decode_field_section_body(
           .get_pre_base(prefix.base, prefix.ric, idx)
           .map_err(DynamicDecodeError::Protocol)?;
         push_bytes_pair(
+          limits,
           name_b,
           value_b,
           false,
@@ -337,6 +340,7 @@ fn decode_field_section_body(
           .0
       };
       let val_budget = remaining_string_budget(
+        limits,
         stream_err.is_some(),
         line_count,
         decoded_bytes,
@@ -346,6 +350,7 @@ fn decode_field_section_body(
         .map_err(DynamicDecodeError::Protocol)?;
       if let Some(val_bytes) = val.as_bytes() {
         push_bytes_pair(
+          limits,
           name_bytes,
           val_bytes,
           never_index,
@@ -362,6 +367,7 @@ fn decode_field_section_body(
       // RFC 9204 §4.5.6: Literal Field Line With Literal Name (0 0 1 N H NameLen(3+)).
       let never_index = (b & 0x10) != 0;
       let name_budget = remaining_string_budget(
+        limits,
         stream_err.is_some(),
         line_count,
         decoded_bytes,
@@ -371,6 +377,7 @@ fn decode_field_section_body(
         .map_err(DynamicDecodeError::Protocol)?;
       let val_budget = name.as_bytes().and_then(|nb| {
         remaining_string_budget(
+          limits,
           stream_err.is_some(),
           line_count,
           decoded_bytes,
@@ -381,6 +388,7 @@ fn decode_field_section_body(
         .map_err(DynamicDecodeError::Protocol)?;
       if let (Some(name_bytes), Some(val_bytes)) = (name.as_bytes(), val.as_bytes()) {
         push_bytes_pair(
+          limits,
           name_bytes,
           val_bytes,
           never_index,
@@ -401,6 +409,7 @@ fn decode_field_section_body(
         .get_post_base(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
       push_bytes_pair(
+        limits,
         name_b,
         value_b,
         false,
@@ -418,6 +427,7 @@ fn decode_field_section_body(
         .get_post_base(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
       let val_budget = remaining_string_budget(
+        limits,
         stream_err.is_some(),
         line_count,
         decoded_bytes,
@@ -427,6 +437,7 @@ fn decode_field_section_body(
         .map_err(DynamicDecodeError::Protocol)?;
       if let Some(val_bytes) = val.as_bytes() {
         push_bytes_pair(
+          limits,
           name_b,
           val_bytes,
           never_index,
@@ -448,7 +459,9 @@ fn decode_field_section_body(
   Ok(prefix.ric)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_bytes_pair(
+  limits: SectionLimits,
   name_b: &[u8],
   value_b: &[u8],
   never_index: bool,
@@ -475,7 +488,7 @@ fn push_bytes_pair(
     out.clear();
     return;
   };
-  if next_lines > MAX_DECODED_FIELD_LINES || next_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+  if next_lines > limits.lines || next_bytes > limits.bytes {
     *stream_err = Some(DynamicDecodeError::LocalLimit);
     out.clear();
     return;
@@ -1699,15 +1712,15 @@ impl QpackEncoder {
   }
 }
 
-/// Parked state for a stream blocked waiting for `insert_count >= ric`.
-pub(crate) struct BlockedEntry {
-  pub(crate) id: StreamId,
-  pub(crate) ric: u64,
+/// A stream blocked waiting for `insert_count >= ric`. The stream itself holds the
+/// section.
+struct BlockedEntry {
+  id: StreamId,
+  ric: u64,
   /// Resolved field-section prefix captured when the section first blocked, so
-  /// replay never re-parses `EncodedInsertCount` against a wrapped `insert_count`.
-  pub(crate) prefix: Option<DynamicPrefix>,
-  pub(crate) tail: Vec<u8>,
-  pub(crate) signalled: bool,
+  /// that `EncodedInsertCount` is never re-parsed against a wrapped `insert_count`.
+  prefix: Option<DynamicPrefix>,
+  signalled: bool,
 }
 
 /// Stateful RFC 9204 QPACK decoder with dynamic table, encoder-stream
@@ -1718,6 +1731,8 @@ pub(crate) struct BlockedEntry {
 /// corrupt table state or yield mismatched headers.
 pub(crate) struct QpackDecoder {
   table: DynamicTable,
+  /// The largest field section that is decoded.
+  pub(crate) limits: SectionLimits,
   max_blocked_streams: u64,
   enc_stream: EncoderStreamDecoder,
   decoder_known_received: u64,
@@ -1728,7 +1743,7 @@ pub(crate) struct QpackDecoder {
   blocked: Vec<BlockedEntry>,
   /// Guaranteed-delivery FIFO of newly unblocked stream IDs awaiting
   /// `Connection::poll_event()` (bounded by `max_blocked_streams` and
-  /// deduplicated by `StreamId`, so bursts of `> EVENT_CAP` unblocked streams
+  /// deduplicated by `StreamId`, so bursts of unblocked streams
   /// are never silently dropped).
   pending_unblocked: VecDeque<StreamId>,
   pub(crate) out: QpackOutBuf,
@@ -1740,6 +1755,7 @@ impl QpackDecoder {
   pub(crate) fn new(max_table_capacity: usize, max_blocked_streams: u64) -> Self {
     Self {
       table: DynamicTable::new(max_table_capacity),
+      limits: SectionLimits::DEFAULT,
       max_blocked_streams,
       enc_stream: EncoderStreamDecoder::with_max_string_len(max_table_capacity),
       decoder_known_received: 0,
@@ -1796,56 +1812,36 @@ impl QpackDecoder {
   }
 
   /// Whether `id` currently has a parked blocked entry (either still waiting
-  /// or ready to replay on the next `handle_stream`).
+  /// or ready to go on with the next `handle_stream`).
   pub(crate) fn is_blocked(&self, id: StreamId) -> bool {
     self.blocked.iter().any(|b| b.id == id)
   }
 
-  /// Whether `id` is parked AND its `ric <= table.insert_count()` (ready for
-  /// replay).
+  /// Whether `id` is parked AND its `ric <= table.insert_count()` (it can go on).
   pub(crate) fn is_ready_to_unblock(&self, id: StreamId) -> bool {
     let ic = self.table.insert_count();
     self.blocked.iter().any(|b| b.id == id && b.ric <= ic)
   }
 
-  /// Takes `id`'s parked entry once it is ready to replay (`ric <= insert_count`),
-  /// removing any stale queued unblock notification for `id`.
-  pub(crate) fn take_ready(&mut self, id: StreamId) -> Option<BlockedEntry> {
+  /// Takes `id`'s parked entry out once it can go on (`ric <= insert_count`), and the
+  /// notification for `id` that nobody has polled. Returns the prefix of the section that
+  /// waited.
+  pub(crate) fn take_ready(&mut self, id: StreamId) -> Option<DynamicPrefix> {
     let ic = self.table.insert_count();
     let pos = self
       .blocked
       .iter()
       .position(|b| b.id == id && b.ric <= ic)?;
     self.pending_unblocked.retain(|&sid| sid != id);
-    Some(self.blocked.swap_remove(pos))
+    self.blocked.swap_remove(pos).prefix
   }
 
   /// Parks stream `id` waiting for `ric`, enforcing `max_blocked_streams`
   /// (`QPACK_DECOMPRESSION_FAILED`, RFC 9204 §2.1.2 / §2.2.1) before the local
   /// ready-queue storage cap (`H3_EXCESSIVE_LOAD`) so protocol errors remain
   /// invariant to chunking.
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn park_blocked(
-    &mut self,
-    id: StreamId,
-    ric: u64,
-    tail: &[u8],
-  ) -> Result<(), H3Error> {
-    self.park_blocked_parts(id, ric, tail, &[])
-  }
-
-  /// Two-segment twin of `park_blocked` for chained replay buffers
-  /// (`tail_head || tail_next`), parking the remainder of the read in which
-  /// the stream blocked.
-  pub(crate) fn park_blocked_parts(
-    &mut self,
-    id: StreamId,
-    ric: u64,
-    tail_head: &[u8],
-    tail_next: &[u8],
-  ) -> Result<(), H3Error> {
+  pub(crate) fn park_blocked(&mut self, id: StreamId, ric: u64) -> Result<(), H3Error> {
     let prefix = self.last_blocked_prefix.take().filter(|p| p.ric == ric);
-    let total_tail = tail_head.len().saturating_add(tail_next.len());
     let ic = self.table.insert_count();
     if let Some(pos) = self.blocked.iter().position(|b| b.id == id) {
       let was_blocked = self.blocked.get(pos).is_some_and(|b| b.ric > ic);
@@ -1858,10 +1854,6 @@ impl QpackDecoder {
       if let Some(existing) = self.blocked.get_mut(pos) {
         existing.ric = ric;
         existing.prefix = prefix;
-        existing.tail.clear();
-        existing.tail.reserve(total_tail);
-        existing.tail.extend_from_slice(tail_head);
-        existing.tail.extend_from_slice(tail_next);
         existing.signalled = false;
       }
       return Ok(());
@@ -1878,14 +1870,10 @@ impl QpackDecoder {
     if self.blocked.len() >= max_total {
       return Err(H3Error::ExcessiveLoad);
     }
-    let mut tail = Vec::with_capacity(total_tail);
-    tail.extend_from_slice(tail_head);
-    tail.extend_from_slice(tail_next);
     self.blocked.push(BlockedEntry {
       id,
       ric,
       prefix,
-      tail,
       signalled: false,
     });
     Ok(())
@@ -1949,10 +1937,10 @@ impl QpackDecoder {
     {
       return Err(DynamicDecodeError::Blocked(existing.ric));
     }
-    let pre_parsed = self.take_ready(stream_id).and_then(|b| b.prefix);
+    let pre_parsed = self.take_ready(stream_id);
     match self.decode_section_replayed(stream_id, input, pre_parsed, out) {
       Ok(()) => Ok(()),
-      Err(DynamicDecodeError::Blocked(ric)) => match self.park_blocked(stream_id, ric, &[]) {
+      Err(DynamicDecodeError::Blocked(ric)) => match self.park_blocked(stream_id, ric) {
         Ok(()) => Err(DynamicDecodeError::Blocked(ric)),
         Err(H3Error::QpackDecompressionFailed) => {
           self.failed = Some(H3Error::QpackDecompressionFailed);
@@ -1998,7 +1986,7 @@ impl QpackDecoder {
       self.last_blocked_prefix = Some(prefix);
       return Err(DynamicDecodeError::Blocked(prefix.ric));
     }
-    let ric = match decode_field_section_body(input, prefix, &self.table, out) {
+    let ric = match decode_field_section_body(input, prefix, &self.table, self.limits, out) {
       Ok(r) => r,
       Err(err) => {
         if matches!(err, DynamicDecodeError::Protocol(_)) {
@@ -2113,14 +2101,11 @@ fn apply_encoder_instruction(
 }
 
 /// Connection-owned bundle of RFC 9204 QPACK dynamic encoder, dynamic decoder,
-/// and transient single-call replay/decoded buffers (boxed behind `Option` on
+/// and the transient buffer of decoded lines (boxed behind `Option` on
 /// `Connection` so idle/static-only connections pay zero heap allocation).
 pub(crate) struct DynamicQpack {
   pub(crate) encoder: QpackEncoder,
   pub(crate) decoder: QpackDecoder,
-  /// Transient buffer holding replayed tail bytes + new input while an
-  /// unblocked stream drains inside one `Connection::handle_stream` call.
-  pub(crate) replay_buf: Vec<u8>,
   /// Transient buffer holding the decoded UTF-8 field lines of the most recent
   /// dynamically decoded HEADERS / PUSH_PROMISE section.
   pub(crate) decoded: Vec<OwnedHeaderField>,
@@ -2141,16 +2126,19 @@ pub(crate) struct DynamicQpack {
 impl DynamicQpack {
   /// Constructs a dynamic QPACK pair with independent decoder and encoder
   /// table capacity ceilings (`0` disables dynamic table usage in that
-  /// direction) and `max_blocked_streams`.
+  /// direction) and `max_blocked_streams`. The decoder takes field sections up to
+  /// `limits`.
   pub(crate) fn new(
     decoder_max_table_capacity: usize,
     max_blocked_streams: u64,
     encoder_max_table_capacity: usize,
+    limits: SectionLimits,
   ) -> Self {
+    let mut decoder = QpackDecoder::new(decoder_max_table_capacity, max_blocked_streams);
+    decoder.limits = limits;
     Self {
       encoder: QpackEncoder::new(encoder_max_table_capacity),
-      decoder: QpackDecoder::new(decoder_max_table_capacity, max_blocked_streams),
-      replay_buf: Vec::new(),
+      decoder,
       decoded: Vec::new(),
       stall_rr: 0,
       qpack_tx_streak: 0,
@@ -2180,45 +2168,35 @@ impl DynamicQpack {
   }
 
   /// Drops queued outbound encoder/decoder stream bytes, pending unblocked
-  /// notifications, and transient replay/decode buffers when the connection
-  /// fails.
+  /// notifications, and the decoded lines when the connection fails.
   pub(crate) fn clear_outbound(&mut self) {
     self.encoder.out.clear();
     self.decoder.out.clear();
     self.decoder.pending_unblocked.clear();
-    self.replay_buf.clear();
     self.decoded.clear();
   }
 }
 
-/// Local ceiling on aggregate outbound field-section bytes (`name.len() +
-/// value.len() + 32` per line) cloned by [`collect_headers_with_limit`] when
-/// the peer omits or advertises a larger `SETTINGS_MAX_FIELD_SECTION_SIZE`.
-const MAX_ENCODE_HEADER_BYTES: usize = MAX_DECODED_FIELD_SECTION_BYTES;
-
-/// Local ceiling on the number of field lines cloned by
-/// [`collect_headers_with_limit`].
-const MAX_ENCODE_HEADER_LINES: usize = MAX_DECODED_FIELD_LINES;
+/// The largest decoded field section that we send (`name.len() + value.len() + 32` per
+/// line), whatever the peer allows.
+pub(crate) const MAX_SENT_FIELD_SECTION_BYTES: usize = 1_048_576;
 
 /// Collects a [`Headers`](crate::headers::Headers) supplier in a single traversal into `(fields, decoded_size)`
-/// while enforcing both `max_decoded` (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2)
-/// and independent local byte/line ceilings before cloning each field.
+/// while enforcing `max_decoded` (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2) and our own
+/// ceiling before cloning each field.
 pub(crate) fn collect_headers_with_limit<H: crate::headers::Headers + ?Sized>(
   headers: &H,
   max_decoded: Option<usize>,
 ) -> Result<(Vec<OwnedHeaderField>, usize), EncodeError> {
-  let byte_ceiling =
-    max_decoded.map_or(MAX_ENCODE_HEADER_BYTES, |l| l.min(MAX_ENCODE_HEADER_BYTES));
+  let byte_ceiling = max_decoded.map_or(MAX_SENT_FIELD_SECTION_BYTES, |l| {
+    l.min(MAX_SENT_FIELD_SECTION_BYTES)
+  });
   let mut fields = Vec::new();
   let mut decoded_size = 0usize;
   let mut enc_err: Option<EncodeError> = None;
   headers
     .for_each(&mut |field| {
       if enc_err.is_some() {
-        return;
-      }
-      if fields.len() >= MAX_ENCODE_HEADER_LINES {
-        enc_err = Some(EncodeError::TooLarge);
         return;
       }
       let n = field.name();

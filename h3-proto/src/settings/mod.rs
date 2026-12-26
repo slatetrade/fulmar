@@ -123,6 +123,20 @@ impl Settings {
     self
   }
 
+  /// Returns a copy with `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`) set to `size`, or to
+  /// the largest number that a setting can carry.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_max_field_section_size(mut self, size: u64) -> Self {
+    let size = if size > crate::varint::MAX {
+      crate::varint::MAX
+    } else {
+      size
+    };
+    self.max_field_section_size = core::num::NonZeroU64::new(size.wrapping_add(1));
+    self
+  }
+
   /// Returns a copy with `SETTINGS_H3_DATAGRAM` (`0x33`) set to `enabled`.
   #[inline]
   #[must_use = "returns the updated Settings without mutating self"]

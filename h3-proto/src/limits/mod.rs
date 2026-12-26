@@ -1,0 +1,166 @@
+//! What a connection takes from its peer, and what it holds until its driver has taken
+//! it ([`Limits`]).
+
+use crate::qpack::{MAX_DYNAMIC_TABLE_CAPACITY, MAX_QPACK_BLOCKED_STREAMS, SectionLimits};
+
+/// The bounds of a [`Connection`](crate::Connection), given to it when it is made.
+///
+/// Every `with_` function takes a number that cannot be for the nearest one that can.
+///
+/// ```
+/// use h3_proto::Limits;
+///
+/// let limits = Limits::new().with_max_field_section(16_384, 128);
+/// assert_eq!(limits.max_field_section_bytes(), 16_384);
+/// ```
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Limits {
+  section: SectionLimits,
+  qpack_table: usize,
+  qpack_blocked: u64,
+  qpack_encoder: usize,
+  max_events: usize,
+  max_aborts: usize,
+}
+
+impl Limits {
+  /// Field sections of up to 65,536 octets and 512 lines, no dynamic table, 8 events and
+  /// 4 aborts.
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      section: SectionLimits::DEFAULT,
+      qpack_table: 0,
+      qpack_blocked: 0,
+      qpack_encoder: 0,
+      max_events: 8,
+      max_aborts: 4,
+    }
+  }
+
+  /// The largest field section that is taken from the peer: `bytes` as RFC 9114 §4.2.2
+  /// counts them, the name, the value and 32 for each line, from 1,024 to 1,048,576; and
+  /// `lines`, from 16 to 4,096.
+  ///
+  /// `bytes` is announced as `SETTINGS_MAX_FIELD_SECTION_SIZE`, and it is what is enforced: on
+  /// the section once it is decoded, and on the length that its frame announces, before any of
+  /// it is held.
+  #[inline]
+  pub const fn with_max_field_section(mut self, bytes: usize, lines: usize) -> Self {
+    self.section = SectionLimits {
+      bytes: between(bytes, 1_024, 1_048_576),
+      lines: between(lines, 16, 4_096),
+    };
+    self
+  }
+
+  /// QPACK with a dynamic table (RFC 9204): `table` octets of it for the peer's encoder,
+  /// `blocked` streams that may wait for one of its entries, and `encoder` octets for our
+  /// own encoder, which takes no more than the peer allows. Up to
+  /// [`MAX_DYNAMIC_TABLE_CAPACITY`] octets for each table and
+  /// [`MAX_QPACK_BLOCKED_STREAMS`] streams.
+  ///
+  /// `table` and `blocked` are announced as `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and
+  /// `SETTINGS_QPACK_BLOCKED_STREAMS`. With `(0, 0, 0)` there is no dynamic table in either
+  /// direction, and it costs nothing. A stream that waits holds the field section that
+  /// waits, and nothing that comes behind it.
+  #[inline]
+  pub const fn with_qpack(mut self, table: usize, blocked: u64, encoder: usize) -> Self {
+    self.qpack_table = between(table, 0, MAX_DYNAMIC_TABLE_CAPACITY);
+    self.qpack_blocked = if blocked > MAX_QPACK_BLOCKED_STREAMS {
+      MAX_QPACK_BLOCKED_STREAMS
+    } else {
+      blocked
+    };
+    self.qpack_encoder = between(encoder, 0, MAX_DYNAMIC_TABLE_CAPACITY);
+    self
+  }
+
+  /// How many events may wait for [`poll_event`](crate::Connection::poll_event), at least
+  /// one. A connection stops in front of a frame whose event finds no place, and takes it
+  /// when the driver has made one (see [`Frames::taken`](crate::Frames::taken)).
+  ///
+  /// Only a server's [`Event::PriorityUpdate`](crate::Event::PriorityUpdate) can find none:
+  /// every other event comes once, or has a place of its own.
+  #[inline]
+  pub const fn with_max_events(mut self, places: usize) -> Self {
+    self.max_events = between(places, 1, usize::MAX);
+    self
+  }
+
+  /// How many streams may wait for their `RESET_STREAM` or `STOP_SENDING` to be polled, at
+  /// least four. One more fails the connection with
+  /// [`H3Error::ExcessiveLoad`](crate::H3Error::ExcessiveLoad).
+  #[inline]
+  pub const fn with_max_aborts(mut self, places: usize) -> Self {
+    self.max_aborts = between(places, 4, usize::MAX);
+    self
+  }
+
+  /// The octets of the largest field section that is taken.
+  #[inline]
+  pub const fn max_field_section_bytes(&self) -> usize {
+    self.section.bytes
+  }
+
+  /// The lines of the largest field section that is taken.
+  #[inline]
+  pub const fn max_field_section_lines(&self) -> usize {
+    self.section.lines
+  }
+
+  /// The octets of the dynamic table that the peer's encoder may fill.
+  #[inline]
+  pub const fn qpack_table(&self) -> usize {
+    self.qpack_table
+  }
+
+  /// How many streams may wait for an entry of the dynamic table.
+  #[inline]
+  pub const fn qpack_blocked(&self) -> u64 {
+    self.qpack_blocked
+  }
+
+  /// The octets of the dynamic table that our own encoder may fill.
+  #[inline]
+  pub const fn qpack_encoder(&self) -> usize {
+    self.qpack_encoder
+  }
+
+  /// How many events may wait.
+  #[inline]
+  pub const fn max_events(&self) -> usize {
+    self.max_events
+  }
+
+  /// How many aborts may wait.
+  #[inline]
+  pub const fn max_aborts(&self) -> usize {
+    self.max_aborts
+  }
+
+  pub(crate) const fn section(&self) -> SectionLimits {
+    self.section
+  }
+}
+
+impl Default for Limits {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// The number from `least` to `most` that is nearest to `n`.
+const fn between(n: usize, least: usize, most: usize) -> usize {
+  if n < least {
+    least
+  } else if n > most {
+    most
+  } else {
+    n
+  }
+}
+
+#[cfg(test)]
+mod tests;
