@@ -311,14 +311,18 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
   }
 
   #[cfg(feature = "h2")]
-  async fn exchange(
+  fn exchange(
     lease: Lease<Self>,
     request: Request,
     total: Option<Instant>,
-  ) -> Result<Response, SendError> {
+  ) -> impl Future<Output = Result<Response, SendError>> + Send {
     match lease {
-      Lease::Exclusive { connection, home } => connection.send_request(home, request, total).await,
-      Lease::Shared { connection, .. } => exchange_h2(connection, request, total).await,
+      Lease::Exclusive { connection, home } => {
+        futures_util::future::Either::Left(connection.send_request(home, request, total))
+      }
+      Lease::Shared { connection, .. } => {
+        futures_util::future::Either::Right(exchange_h2(connection, request, total))
+      }
     }
   }
 }

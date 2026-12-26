@@ -29,10 +29,6 @@ use std::{
   time::Duration,
 };
 
-/// Maximum octets pulled by one `poll_fill` while checking plain TCP input for the HTTP/2 preface.
-#[cfg(feature = "h2")]
-const PREFACE_READ_CAP: usize = 16 * 1024;
-
 /// Source error attached to [`ErrorKind::Protocol`] when ALPN negotiates a version this build does
 /// not implement.
 #[derive(Debug, Clone, Copy)]
@@ -79,10 +75,11 @@ async fn sniff_preface<N: Net>(
       if filled.get(..common) != PREFACE.get(..common) {
         return Poll::Ready(Ok(Version::Http11));
       }
-      if filled.len() >= PREFACE.len() {
+      let want = PREFACE.len().saturating_sub(filled.len());
+      if want == 0 {
         return Poll::Ready(Ok(Version::H2));
       }
-      match stream.poll_fill(cx, PREFACE_READ_CAP) {
+      match stream.poll_fill(cx, want) {
         Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
           // EOF and transport errors stay cached inside `NetStream` for the HTTP/1.1 driver.
           return Poll::Ready(Ok(Version::Http11));
@@ -150,10 +147,11 @@ impl<N: Net> ServerConnection<N> {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Tls`] or [`ErrorKind::Timeout`] (`Phase::Tls`) if the TLS handshake
-  /// fails or exceeds the acceptor's TLS timeout, [`ErrorKind::Timeout`] (`Phase::RequestHead`) if
-  /// a plain client sends no full preface or HTTP/1.1 divergence within `request_head`, or
-  /// [`ErrorKind::Protocol`] if ALPN negotiated a version this build does not speak.
+  /// Returns [`ErrorKind::OtherVersion`], [`ErrorKind::Tls`], or [`ErrorKind::Timeout`]
+  /// (`Phase::Tls`) if the TLS handshake rejects ALPN, fails, or exceeds the acceptor's TLS
+  /// timeout, [`ErrorKind::Timeout`] (`Phase::RequestHead`) if a plain client sends no full
+  /// preface or HTTP/1.1 divergence within `request_head`, or [`ErrorKind::Protocol`] if ALPN
+  /// negotiated a version this build does not speak.
   pub async fn accept(tcp: N::TcpStream, options: &ServerOptions<N>) -> Result<Self, Error> {
     let stream = options.acceptor().accept(tcp).await?;
     Self::from_stream(stream, options).await
