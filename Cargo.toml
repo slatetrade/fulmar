@@ -1,6 +1,7 @@
 [workspace]
 members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-http", "fulmar-net", "fulmar-proto", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
 exclude = [
+  "tests/h3-tls-diff",
   "ecosystem-bench/bench-common",
   "ecosystem-bench/bench-h1",
   "ecosystem-bench/bench-h1-swar",
@@ -28,6 +29,7 @@ h3-proto = { version = "0.0.1", path = "h3-proto", default-features = false }
 fulmar-trace = { version = "0.0.1", path = "fulmar-trace", default-features = false }
 fulmar-proto = { version = "0.0.0", path = "fulmar-proto", default-features = false }
 fulmar-net = { version = "0.0.0", path = "fulmar-net", default-features = false }
+fulmar-tls = { version = "0.0.0", path = "fulmar-tls", default-features = false }
 fulmar-compio = { version = "0.0.1", path = "fulmar-compio", default-features = false }
 fulmar-reactor = { version = "0.0.1", path = "fulmar-reactor", default-features = false }
 fulmar-h1 = { version = "0.0.1", path = "fulmar-h1", default-features = false }
@@ -56,6 +58,7 @@ sha1 = { version = "0.11", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false }
 smol_str = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 memspan = { version = "0.2.1", default-features = false }
