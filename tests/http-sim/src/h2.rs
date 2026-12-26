@@ -537,6 +537,7 @@ impl<Ro: Role> H2Peer<Ro> {
     &mut self,
     mut on_event: impl FnMut(&mut Self, PeerEvent) -> ScriptControl,
   ) {
+    self.stopped = false;
     poll_fn(|cx| self.poll_drive(cx, &mut on_event)).await;
   }
 
@@ -544,19 +545,23 @@ impl<Ro: Role> H2Peer<Ro> {
   pub async fn next_events(&mut self) -> Vec<PeerEvent> {
     let mut out = Vec::new();
     poll_fn(|cx| {
-      if !self.pending_events.is_empty() {
-        out.extend(self.pending_events.drain(..));
-        return Poll::Ready(());
+      loop {
+        if !self.pending_events.is_empty() {
+          out.extend(self.pending_events.drain(..));
+          return Poll::Ready(());
+        }
+        let progressed = self.poll_io_step(cx);
+        if !self.pending_events.is_empty() {
+          out.extend(self.pending_events.drain(..));
+          return Poll::Ready(());
+        }
+        if self.stopped || (self.read_done && (self.write_done || self.tx_buf.is_empty())) {
+          return Poll::Ready(());
+        }
+        if !progressed {
+          return Poll::Pending;
+        }
       }
-      let _ = self.poll_io_step(cx);
-      if !self.pending_events.is_empty() {
-        out.extend(self.pending_events.drain(..));
-        return Poll::Ready(());
-      }
-      if self.stopped || (self.read_done && (self.write_done || self.tx_buf.is_empty())) {
-        return Poll::Ready(());
-      }
-      Poll::Pending
     })
     .await;
     out

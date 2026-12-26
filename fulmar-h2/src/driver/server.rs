@@ -110,6 +110,7 @@ pub(crate) enum ServerCommand<S: Sharing> {
   Upgrade(Box<UpgradeCmd<S>>),
   Inform(Box<InformCmd>),
   Reset(StreamKey, Reason),
+  CutBody(StreamKey),
   SetLimit(Box<SetLimitCmd>),
   SetMaxBody(Box<SetMaxBodyCmd>),
   Begin(StreamKey),
@@ -397,7 +398,13 @@ impl<S: Sharing> ServerPorts<S> {
 
   #[inline]
   pub(crate) fn has_ready(&self) -> bool {
-    !self.ready.is_empty()
+    self.ready.iter().any(|&key| {
+      usize::try_from(key.index())
+        .ok()
+        .and_then(|idx| self.slots.get(idx))
+        .and_then(Option::as_ref)
+        .is_some_and(|port| port.key == key && !port.peer_failed && port.head.is_some())
+    })
   }
 
   #[inline]
@@ -2171,6 +2178,22 @@ impl<S: Sharing> DriverRole<S> for Server {
         }
         true
       }
+      ServerCommand::CutBody(key) => {
+        let active = ServerPorts::slot_mut(&mut ports.slots, key)
+          .is_some_and(|port| port.writes && !port.send_ended);
+        if active {
+          if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
+            port.responder_held = false;
+            port.responded = true;
+            port.watch = None;
+          }
+          ports.drop_port_outgoing(key);
+          engine.reset(now, key, Reason::InternalError);
+          ports.fail_inbound_locally(key, wake);
+          ports.try_retire(key, now, engine);
+        }
+        true
+      }
       ServerCommand::SetLimit(set) => {
         let SetLimitCmd { key, wait, limit } = *set;
         match wait {
@@ -2347,6 +2370,7 @@ impl<S: Sharing> DriverRole<S> for Server {
         }
         ServerCommand::Inform(_)
         | ServerCommand::Reset(_, _)
+        | ServerCommand::CutBody(_)
         | ServerCommand::SetLimit(_)
         | ServerCommand::SetMaxBody(_)
         | ServerCommand::Begin(_)
@@ -2531,12 +2555,27 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     }
 
+    let now = (self.owner.hub().clock)();
+    if let Err(err) = self.owner.drain_inbox_direct(now) {
+      self.ended = true;
+      self.end_error.get_or_insert(err);
+    }
+    if self.owner.is_finished() {
+      self.ended = true;
+    }
+    if self.ended {
+      responder.answered = true;
+      if let Some(reply) = responder.watch.take() {
+        let _ = reply.give_up();
+      }
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+
     if responder.is_connect && response.head().status().is_success() {
       responder.answered = true;
       if let Some(reply) = responder.watch.take() {
         let _ = reply.give_up();
       }
-      let now = (self.owner.hub().clock)();
       let OwnerParts {
         engine,
         ports,
@@ -2562,7 +2601,6 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
         if let Some(reply) = responder.watch.take() {
           let _ = reply.give_up();
         }
-        let now = (self.owner.hub().clock)();
         let OwnerParts {
           engine,
           ports,
@@ -2582,7 +2620,6 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
     if let Some(reply) = responder.watch.take() {
       let _ = reply.give_up();
     }
-    let now = (self.owner.hub().clock)();
     let OwnerParts {
       engine,
       ports,
@@ -2796,7 +2833,7 @@ impl<S: Sharing> ServerResponder<S> {
     mut self,
     response: Response<()>,
     length: BodyLength,
-  ) -> Result<BodyWriter, Error> {
+  ) -> Result<ServerBodyWriter<S>, Error> {
     if self.is_connect && response.head().status().is_success() {
       self.answered = true;
       if let Some(reply) = self.watch.take() {
@@ -2808,7 +2845,6 @@ impl<S: Sharing> ServerResponder<S> {
         .push(ServerCommand::Unanswered(self.key), None);
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
-
     let (head, (), _info) = response.into_parts();
     let (sender, ch_body) = Body::channel(self.hub.send_high_water);
     let BodyParts::Channel(receiver) = ch_body.into_parts() else {
@@ -2828,7 +2864,11 @@ impl<S: Sharing> ServerResponder<S> {
     if self.hub.inbox.push(cmd, None).is_err() {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     }
-    Ok(BodyWriter { sender })
+    Ok(ServerBodyWriter {
+      hub: self.hub.clone(),
+      key: self.key,
+      sender: Some(sender),
+    })
   }
 
   pub(crate) async fn upgrade(
@@ -2970,6 +3010,48 @@ impl<S: Sharing> fmt::Debug for ServerResponder<S> {
       .field("interim_sent", &self.interim_sent)
       .field("peer_gone", &self.peer_gone)
       .finish()
+  }
+}
+
+/// Generic internal streaming response body writer paired with one server exchange.
+pub(crate) struct ServerBodyWriter<S: Sharing> {
+  hub: S::Ref<Hub<Server, S>>,
+  key: StreamKey,
+  sender: Option<BodySender>,
+}
+
+impl<S: Sharing> ServerBodyWriter<S> {
+  pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
+    let Some(sender) = self.sender.as_mut() else {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    };
+    sender
+      .send(data.into())
+      .await
+      .map_err(|_| Error::new(ErrorKind::Closed, RetryClass::Unknown))
+  }
+
+  pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
+    let Some(sender) = self.sender.as_mut() else {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    };
+    if sender.send(Bytes::new()).await.is_err() {
+      let _ = self.sender.take();
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    if let Some(sender) = self.sender.take() {
+      sender.finish(trailers.cloned());
+    }
+    Ok(())
+  }
+}
+
+impl<S: Sharing> Drop for ServerBodyWriter<S> {
+  fn drop(&mut self) {
+    if let Some(sender) = self.sender.take() {
+      drop(sender);
+      let _ = self.hub.inbox.push(ServerCommand::CutBody(self.key), None);
+    }
   }
 }
 
@@ -3278,7 +3360,11 @@ impl Responder {
     response: Response<()>,
     length: BodyLength,
   ) -> Result<BodyWriter, Error> {
-    self.inner.start(response, length).await
+    self
+      .inner
+      .start(response, length)
+      .await
+      .map(|inner| BodyWriter { inner })
   }
 
   /// Sends an informational `1xx` response head (at most `max_interim`, neither `100` nor `101`).
@@ -3404,7 +3490,7 @@ impl StdError for UpgradeError {
 /// [`Reason::InternalError`] unless the response carries no body (`HEAD`, `204`, or `304`), so
 /// the client never takes a truncated body for a complete one.
 pub struct BodyWriter {
-  sender: BodySender,
+  inner: ServerBodyWriter<Threads>,
 }
 
 impl BodyWriter {
@@ -3416,11 +3502,7 @@ impl BodyWriter {
   ///
   /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
   pub async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
-    self
-      .sender
-      .send(data.into())
-      .await
-      .map_err(|_| Error::new(ErrorKind::Closed, RetryClass::Unknown))
+    self.inner.send(data).await
   }
 
   /// Ends the response body cleanly, optionally followed by `trailers`.
@@ -3428,14 +3510,8 @@ impl BodyWriter {
   /// # Errors
   ///
   /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
-  pub async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
-    self
-      .sender
-      .send(Bytes::new())
-      .await
-      .map_err(|_| Error::new(ErrorKind::Closed, RetryClass::Unknown))?;
-    self.sender.finish(trailers.cloned());
-    Ok(())
+  pub async fn finish(self, trailers: Option<&Fields>) -> Result<(), Error> {
+    self.inner.finish(trailers).await
   }
 }
 

@@ -236,7 +236,7 @@ async fn handle_hyper_h2(
 /// trailers both ways, concurrency 1..=100) against `conn` pointing at `base`.
 pub async fn drive_thousand_workload(conn: &ClientConnection, base: &str) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 
@@ -490,6 +490,7 @@ where
     let mut out_bodies: BTreeMap<StreamId, OutStream> = BTreeMap::new();
     let mut read_buf = [0u8; 64 * 1024];
     let mut eof = false;
+    let mut write_closed = false;
 
     let drain_tx = |c: &mut Connection<Server>, out: &mut VecDeque<u8>| {
       while let Some(tx) = c.poll_transmit() {
@@ -507,7 +508,10 @@ where
 
       // Pump outbound response bodies via `start_data`.
       drain_tx(&mut conn, &mut tx_buf);
-      if tx_buf.len() < 128 * 1024 {
+      if write_closed {
+        tx_buf.clear();
+        out_bodies.clear();
+      } else if tx_buf.len() < 128 * 1024 {
         let sids: Vec<StreamId> = out_bodies.keys().copied().collect();
         for sid in sids {
           while tx_buf.len() < 128 * 1024 {
@@ -558,11 +562,13 @@ where
       }
 
       // Write tx_buf.
-      while !tx_buf.is_empty() {
+      while !write_closed && !tx_buf.is_empty() {
         let (front, _) = tx_buf.as_slices();
         match tcp.write(front) {
           Ok(0) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
           Ok(n) => {
@@ -571,7 +577,9 @@ where
           }
           Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
           Err(_) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
         }
@@ -721,10 +729,17 @@ where
                 }
               }
 
+              let tx_before = tx_buf.len();
+              drain_tx(&mut conn, &mut tx_buf);
+              let drained_any = tx_buf.len() > tx_before;
+              if write_closed {
+                tx_buf.clear();
+              }
+
               match res {
                 Ok(taken) => {
                   pos += taken;
-                  if taken == 0 && evs == 0 {
+                  if taken == 0 && evs == 0 && !drained_any {
                     break;
                   }
                 }
@@ -742,7 +757,7 @@ where
         }
       }
 
-      if eof && tx_buf.is_empty() && out_bodies.is_empty() {
+      if eof && (write_closed || (tx_buf.is_empty() && out_bodies.is_empty())) {
         break;
       }
       if !progressed {
@@ -861,8 +876,10 @@ where
     let mut out_bodies: BTreeMap<StreamId, StreamOut> = BTreeMap::new();
     let mut duplex_done = false;
     let mut sides_done = 0usize;
+    let mut sync_sid: Option<StreamId> = None;
     let mut read_buf = [0u8; 64 * 1024];
     let mut eof = false;
+    let mut write_closed = false;
 
     let drain_tx = |c: &mut Connection<Server>, out: &mut VecDeque<u8>| {
       while let Some(tx) = c.poll_transmit() {
@@ -879,7 +896,10 @@ where
       let mut progressed = false;
       drain_tx(&mut conn, &mut tx_buf);
 
-      if tx_buf.len() < 128 * 1024 {
+      if write_closed {
+        tx_buf.clear();
+        out_bodies.clear();
+      } else if tx_buf.len() < 128 * 1024 {
         let sids: Vec<StreamId> = out_bodies.keys().copied().collect();
         for sid in sids {
           while tx_buf.len() < 128 * 1024 {
@@ -924,11 +944,13 @@ where
         }
       }
 
-      while !tx_buf.is_empty() {
+      while !write_closed && !tx_buf.is_empty() {
         let (front, _) = tx_buf.as_slices();
         match tcp.write(front) {
           Ok(0) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
           Ok(n) => {
@@ -937,7 +959,9 @@ where
           }
           Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
           Err(_) => {
-            eof = true;
+            write_closed = true;
+            tx_buf.clear();
+            out_bodies.clear();
             break;
           }
         }
@@ -988,6 +1012,8 @@ where
                         sides_done += 1;
                         start_resp.push((sid, 2000 + idx, SIDE_LEN));
                       }
+                    } else if path == "/sync" {
+                      sync_sid = Some(sid);
                     }
                   }
                 }
@@ -1030,7 +1056,10 @@ where
               for (sid, seed, total) in start_resp {
                 drain_tx(&mut conn, &mut tx_buf);
                 let hdrs = VecHeaders(vec![(b":status".to_vec(), b"200".to_vec())]);
-                let _ = conn.send_response(sid, &hdrs, false);
+                if conn.send_response(sid, &hdrs, false) == Err(h2_proto::Error::WouldBlock) {
+                  drain_tx(&mut conn, &mut tx_buf);
+                  conn.send_response(sid, &hdrs, false).unwrap();
+                }
                 out_bodies.insert(sid, StreamOut::new(seed, total));
                 drain_tx(&mut conn, &mut tx_buf);
               }
@@ -1043,10 +1072,17 @@ where
                 }
               }
 
+              let tx_before = tx_buf.len();
+              drain_tx(&mut conn, &mut tx_buf);
+              let drained_any = tx_buf.len() > tx_before;
+              if write_closed {
+                tx_buf.clear();
+              }
+
               match res {
                 Ok(taken) => {
                   pos += taken;
-                  if taken == 0 && evs == 0 {
+                  if taken == 0 && evs == 0 && !drained_any {
                     break;
                   }
                 }
@@ -1064,7 +1100,22 @@ where
         }
       }
 
-      if eof && tx_buf.is_empty() && out_bodies.is_empty() {
+      if !write_closed
+        && duplex_done
+        && sides_done == SIDE_STREAMS
+        && let Some(sid) = sync_sid.take()
+      {
+        drain_tx(&mut conn, &mut tx_buf);
+        let hdrs = VecHeaders(vec![(b":status".to_vec(), b"200".to_vec())]);
+        if conn.send_response(sid, &hdrs, true) == Err(h2_proto::Error::WouldBlock) {
+          drain_tx(&mut conn, &mut tx_buf);
+          conn.send_response(sid, &hdrs, true).unwrap();
+        }
+        drain_tx(&mut conn, &mut tx_buf);
+        progressed = true;
+      }
+
+      if eof && (write_closed || (tx_buf.is_empty() && out_bodies.is_empty())) {
         break;
       }
       if !progressed {
@@ -1152,6 +1203,15 @@ where
 
   futures_util::future::join3(down_fut, up_fut, sides_fut).await;
 
+  // Confirm the server received the entire 50 MB upload + END_STREAM and all 20 side streams
+  // before closing the TCP socket (avoiding a loopback close/RST race with trailing WINDOW_UPDATEs).
+  let sync_resp = conn
+    .send_request(Request::get(&format!("{base}/sync")).unwrap())
+    .await
+    .expect("duplex sync response");
+  assert_eq!(sync_resp.status(), StatusCode::OK);
+  assert!(sync_resp.into_body().collect(64).await.unwrap().is_empty());
+
   conn.shutdown();
   drop(conn);
   let drv_res = driver_handle.await;
@@ -1231,10 +1291,108 @@ async fn yield_n(n: usize) {
   }
 }
 
+/// Lightweight per-exchange progress tracker used by loopback and `hyper` 1,000-exchange tests
+/// to report exact client/server state on error or timeout.
+#[derive(Default)]
+struct ThousandDiagInner {
+  server_stage: String,
+  accepted: usize,
+  last_server_stats: String,
+  handlers: std::collections::BTreeMap<usize, (&'static str, usize)>,
+  clients: std::collections::BTreeMap<usize, (&'static str, usize)>,
+}
+
+#[derive(Clone, Default)]
+struct ThousandDiag(std::sync::Arc<std::sync::Mutex<ThousandDiagInner>>);
+
+impl ThousandDiag {
+  fn set_server_stage(&self, stage: impl Into<String>) {
+    if let Ok(mut g) = self.0.lock() {
+      g.server_stage = stage.into();
+    }
+  }
+
+  fn note_accepted(&self, stats: fulmar_h2::engine::Stats) {
+    if let Ok(mut g) = self.0.lock() {
+      g.accepted += 1;
+      g.last_server_stats = format!("{stats:?}");
+    }
+  }
+
+  fn handler(&self, id: usize, stage: &'static str, bytes: usize) {
+    if let Ok(mut g) = self.0.lock() {
+      g.handlers.insert(id, (stage, bytes));
+    }
+  }
+
+  fn client(&self, id: usize, stage: &'static str, bytes: usize) {
+    if let Ok(mut g) = self.0.lock() {
+      g.clients.insert(id, (stage, bytes));
+    }
+  }
+
+  fn dump(&self) -> String {
+    match self.0.lock() {
+      Ok(g) => {
+        let active_h: Vec<_> = g
+          .handlers
+          .iter()
+          .filter(|(_, (st, _))| *st != "done")
+          .take(16)
+          .collect();
+        let active_c: Vec<_> = g
+          .clients
+          .iter()
+          .filter(|(_, (st, _))| *st != "done")
+          .take(16)
+          .collect();
+        format!(
+          "server_stage={:?} accepted={} last_server_stats={} handlers_seen={} active_handlers={active_h:?} clients_seen={} active_clients={active_c:?}",
+          g.server_stage,
+          g.accepted,
+          g.last_server_stats,
+          g.handlers.len(),
+          g.clients.len(),
+        )
+      }
+      Err(_) => "diag poisoned".to_owned(),
+    }
+  }
+}
+
+/// Runtime-neutral timeout helper built on `fulmar_net::LazyTimer`.
+async fn timeout_on<N, F>(limit: std::time::Duration, fut: F) -> Result<F::Output, ()>
+where
+  N: agnostic_net::Net,
+  F: Future,
+{
+  let mut timer = fulmar_net::LazyTimer::<N::Runtime>::new();
+  let deadline = fulmar_net::LazyTimer::<N::Runtime>::now() + limit;
+  let mut fut = std::pin::pin!(fut);
+  std::future::poll_fn(|cx| {
+    if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+      return Poll::Ready(Ok(out));
+    }
+    let now = fulmar_net::LazyTimer::<N::Runtime>::now();
+    if timer.poll(cx, now, Some(deadline)).is_ready() {
+      return Poll::Ready(Err(()));
+    }
+    Poll::Pending
+  })
+  .await
+}
+
 /// Shared handler for the 1,000-exchange server workload: handles `HEAD /head/<n>`,
 /// `GET /get/<n>`, and `POST /echo` with known, channel, and `BodyWriter` responses,
 /// bodies up to 1 MiB both ways, trailers both ways, and mixed completion order.
-pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
+pub async fn handle_thousand_exchange(exchange: fulmar_h2::Exchange) {
+  handle_thousand_exchange_traced(exchange, None).await;
+}
+
+async fn handle_thousand_exchange_traced(
+  mut exchange: fulmar_h2::Exchange,
+  diag: Option<ThousandDiag>,
+) {
   use fulmar_proto::{BodyLength, Response};
 
   exchange.set_max_body(None);
@@ -1254,8 +1412,16 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
     .and_then(|s| s.parse().ok())
     .unwrap_or(0);
 
+  let note = |stage: &'static str, bytes: usize| {
+    if let Some(d) = diag.as_ref() {
+      d.handler(seed, stage, bytes);
+    }
+  };
+  note("start", 0);
+
   // Yield a deterministic number of times so concurrent handlers answer out of order.
   yield_n(seed % 4).await;
+  note("after_yield", 0);
 
   let (req, responder) = exchange.into_parts();
 
@@ -1264,6 +1430,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
     let mode = seed % 3;
     match mode {
       0 => {
+        note("head_m0", 0);
         let resp = Response::new(StatusCode::OK)
           .with_field("content-length", len_str)
           .unwrap()
@@ -1271,6 +1438,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
         let _ = responder.respond(resp).await;
       }
       1 => {
+        note("head_m1", 0);
         let (mut tx, body) = Body::channel(4096);
         let resp = Response::new(StatusCode::OK)
           .with_field("content-length", len_str)
@@ -1282,6 +1450,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
         }
       }
       _ => {
+        note("head_m2", 0);
         let head = Response::new(StatusCode::OK)
           .with_field("content-length", len_str)
           .unwrap()
@@ -1292,17 +1461,25 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
         }
       }
     }
+    note("done", 0);
     return;
   }
 
   let (payload, req_tr) = if method == Method::POST && path.starts_with("/echo") {
+    note("req_read", 0);
     let mut body = req.into_body();
     let data = if seed.is_multiple_of(2) {
       let mut out = Vec::new();
       while let Some(chunk) = body.data().await {
         match chunk {
-          Ok(bytes) => out.extend_from_slice(&bytes),
-          Err(_) => return,
+          Ok(bytes) => {
+            out.extend_from_slice(&bytes);
+            note("req_read_data", out.len());
+          }
+          Err(_) => {
+            note("req_read_err", out.len());
+            return;
+          }
         }
       }
       out
@@ -1312,8 +1489,14 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
       loop {
         match body.read(&mut buf).await {
           Ok(0) => break,
-          Ok(n) => out.extend_from_slice(&buf[..n]),
-          Err(_) => return,
+          Ok(n) => {
+            out.extend_from_slice(&buf[..n]);
+            note("req_read_buf", out.len());
+          }
+          Err(_) => {
+            note("req_read_err", out.len());
+            return;
+          }
         }
       }
       out
@@ -1334,6 +1517,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
     let _ = responder
       .respond(Response::new(StatusCode::NOT_FOUND))
       .await;
+    note("done", 0);
     return;
   };
 
@@ -1355,9 +1539,11 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
     None
   };
 
+  let payload_len = payload.len();
   let mode = seed % 3;
   match mode {
     0 => {
+      note("resp_m0", payload_len);
       let body = match trailers {
         Some(tr) => Body::full_with_trailers(Bytes::from(payload), tr),
         None => Body::full(Bytes::from(payload)),
@@ -1367,6 +1553,7 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
         .await;
     }
     1 => {
+      note("resp_m1_respond", 0);
       let (mut tx, body) = Body::channel(16 * 1024);
       if responder
         .respond(Response::new(StatusCode::OK).with_body(body))
@@ -1375,20 +1562,26 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
       {
         let mut off = 0usize;
         while off < payload.len() {
+          note("resp_m1_send", off);
           let end = (off + 16 * 1024).min(payload.len());
           if tx
             .send(Bytes::from(payload[off..end].to_vec()))
             .await
             .is_err()
           {
+            note("resp_m1_err", off);
             return;
           }
           off = end;
         }
+        note("resp_m1_finish", off);
         tx.finish(trailers);
+      } else {
+        note("resp_m1_respond_err", 0);
       }
     }
     _ => {
+      note("resp_m2_start", 0);
       let head = Response::new(StatusCode::OK).map_body(|_| ());
       let length = if trailers.is_some() {
         BodyLength::Unknown
@@ -1398,48 +1591,87 @@ pub async fn handle_thousand_exchange(mut exchange: fulmar_h2::Exchange) {
       if let Ok(mut writer) = responder.start(head, length).await {
         let mut off = 0usize;
         while off < payload.len() {
+          note("resp_m2_send", off);
           let end = (off + 16 * 1024).min(payload.len());
           if writer
             .send(Bytes::from(payload[off..end].to_vec()))
             .await
             .is_err()
           {
+            note("resp_m2_err", off);
             return;
           }
           off = end;
         }
+        note("resp_m2_finish", off);
         let _ = writer.finish(trailers.as_ref()).await;
+      } else {
+        note("resp_m2_start_err", 0);
       }
     }
   }
+  note("done", payload_len);
 }
 
 /// Runs the full 1,000-exchange server workload (0 to 1 MiB both ways, HEAD/GET/POST, trailers
 /// both ways, concurrency 1..=100) from a `ClientConnection`.
 pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
+  drive_server_thousand_client_traced(conn, base, None).await;
+}
+
+async fn drive_server_thousand_client_traced(
+  conn: &ClientConnection,
+  base: &str,
+  diag: Option<ThousandDiag>,
+) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 
   let mut idx: usize = 0;
-  for &batch in &batch_sizes {
+  for (batch_idx, &batch) in batch_sizes.iter().enumerate() {
     let mut futs = Vec::with_capacity(batch);
     for _ in 0..batch {
       let id = idx;
       idx += 1;
       let conn = conn.clone();
       let base = base.to_owned();
+      let diag = diag.clone();
       futs.push(async move {
+        let note = |stage: &'static str, bytes: usize| {
+          if let Some(d) = diag.as_ref() {
+            d.client(id, stage, bytes);
+          }
+        };
+        let dump = || {
+          diag
+            .as_ref()
+            .map_or_else(|| "no diag".to_owned(), ThousandDiag::dump)
+        };
+        note("send", 0);
         match id % 10 {
           0 => {
             let req = Request::new(Method::HEAD, &format!("{base}/head/{}", (id * 37) % 50_000))
               .unwrap()
               .with_field("x-seed", id.to_string())
               .unwrap();
-            let resp = conn.send_request(req).await.expect("HEAD");
+            let resp = conn.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} HEAD failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert_eq!(resp.status(), StatusCode::OK);
-            let body = resp.into_body().collect(1024).await.unwrap();
+            note("collect", 0);
+            let body = resp.into_body().collect(1024).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} HEAD body failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert!(body.is_empty());
           }
           1 if id % 200 == 1 => {
@@ -1450,12 +1682,28 @@ pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
               .unwrap()
               .with_field("x-want-trailers", "1")
               .unwrap();
-            let resp = conn.send_request(req).await.expect("1MiB GET");
+            let resp = conn.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} 1MiB GET failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert_eq!(resp.status(), StatusCode::OK);
             let mut body = resp.into_body();
             let mut got = Vec::with_capacity(len);
+            note("body", 0);
             while let Some(chunk) = body.data().await {
-              got.extend_from_slice(&chunk.unwrap());
+              let bytes = chunk.unwrap_or_else(|e| {
+                panic!(
+                  "batch={batch_idx} id={id} 1MiB GET body failed at {}/{len}: {e:?}; client_stats={:?}; {}",
+                  got.len(),
+                  conn.stats(),
+                  dump()
+                )
+              });
+              got.extend_from_slice(&bytes);
+              note("body", got.len());
             }
             assert_eq!(got, pattern(id, len));
             let tr = body.trailers().expect("1MiB GET trailers");
@@ -1479,12 +1727,28 @@ pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
             if want_tr {
               req = req.with_field("x-want-trailers", "1").unwrap();
             }
-            let resp = conn.send_request(req).await.expect("GET");
+            let resp = conn.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} GET({len}) failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert_eq!(resp.status(), StatusCode::OK);
             let mut body = resp.into_body();
             let mut got = Vec::new();
+            note("body", 0);
             while let Some(chunk) = body.data().await {
-              got.extend_from_slice(&chunk.unwrap());
+              let bytes = chunk.unwrap_or_else(|e| {
+                panic!(
+                  "batch={batch_idx} id={id} GET({len}) body failed at {}/{len}: {e:?}; client_stats={:?}; {}",
+                  got.len(),
+                  conn.stats(),
+                  dump()
+                )
+              });
+              got.extend_from_slice(&bytes);
+              note("body", got.len());
             }
             assert_eq!(got, pattern(id, len));
             if want_tr {
@@ -1508,12 +1772,29 @@ pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
                 Bytes::from(payload.clone()),
                 req_tr,
               ));
-            let resp = conn.send_request(req).await.expect("1MiB POST");
+            let resp = conn.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} 1MiB POST failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert_eq!(resp.status(), StatusCode::OK);
             let mut body = resp.into_body();
             let mut got = Vec::with_capacity(payload.len());
+            note("body", 0);
             while let Some(chunk) = body.data().await {
-              got.extend_from_slice(&chunk.unwrap());
+              let bytes = chunk.unwrap_or_else(|e| {
+                panic!(
+                  "batch={batch_idx} id={id} 1MiB POST body failed at {}/{}: {e:?}; client_stats={:?}; {}",
+                  got.len(),
+                  payload.len(),
+                  conn.stats(),
+                  dump()
+                )
+              });
+              got.extend_from_slice(&bytes);
+              note("body", got.len());
             }
             assert_eq!(got, payload);
             let tr = body.trailers().expect("1MiB POST trailers");
@@ -1542,12 +1823,28 @@ pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
               .with_field("x-seed", id.to_string())
               .unwrap()
               .with_body(body);
-            let resp = conn.send_request(req).await.expect("POST");
+            let resp = conn.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "batch={batch_idx} id={id} POST({len}) failed: {e:?}; client_stats={:?}; {}",
+                conn.stats(),
+                dump()
+              )
+            });
             assert_eq!(resp.status(), StatusCode::OK);
             let mut body = resp.into_body();
             let mut got = Vec::new();
+            note("body", 0);
             while let Some(chunk) = body.data().await {
-              got.extend_from_slice(&chunk.unwrap());
+              let bytes = chunk.unwrap_or_else(|e| {
+                panic!(
+                  "batch={batch_idx} id={id} POST({len}) body failed at {}/{len}: {e:?}; client_stats={:?}; {}",
+                  got.len(),
+                  conn.stats(),
+                  dump()
+                )
+              });
+              got.extend_from_slice(&bytes);
+              note("body", got.len());
             }
             assert_eq!(got, payload);
             if with_tr {
@@ -1556,6 +1853,7 @@ pub async fn drive_server_thousand_client(conn: &ClientConnection, base: &str) {
             }
           }
         }
+        note("done", 0);
       });
     }
     futures_util::future::join_all(futs).await;
@@ -1599,22 +1897,32 @@ where
   let (srv_done_tx, srv_done_rx) =
     tokio::sync::oneshot::channel::<Result<(), fulmar_proto::Error>>();
   let srv_spawner = spawner.clone();
+  let diag = ThousandDiag::default();
+  let srv_diag = diag.clone();
 
   spawner.spawn_bg(async move {
+    srv_diag.set_server_stage("listening");
     let (tcp, _) = listener.accept().await.expect("accept");
+    srv_diag.set_server_stage("accepting");
     let stream = acceptor.accept(tcp).await.expect("acceptor.accept");
+    srv_diag.set_server_stage("serving");
     let opts = Options::server().with_max_concurrent_streams(200);
     let mut server = ServerConnection::<N>::new(stream, &opts).expect("ServerConnection::new");
     let res = loop {
       match server.next_request().await {
         Ok(Some(exchange)) => {
-          srv_spawner.spawn_bg(handle_thousand_exchange(exchange));
+          srv_diag.note_accepted(server.stats());
+          srv_spawner.spawn_bg(handle_thousand_exchange_traced(
+            exchange,
+            Some(srv_diag.clone()),
+          ));
         }
         Ok(None) => break Ok(()),
         Err(err) => break Err(err),
       }
     };
     let stats = server.stats();
+    srv_diag.set_server_stage(format!("ended:{res:?} stats:{stats:?}"));
     assert_eq!(stats.open(), 0, "server open streams must be 0 at end");
     assert_eq!(stats.unread(), 0, "server unread bytes must be 0 at end");
     let _ = srv_done_tx.send(res);
@@ -1640,13 +1948,40 @@ where
 
   let scheme = if use_tls { "https" } else { "http" };
   let base = format!("{scheme}://localhost:{}", addr.port());
-  drive_server_thousand_client(&conn, &base).await;
+  let client_res = timeout_on::<N, _>(
+    std::time::Duration::from_secs(35),
+    drive_server_thousand_client_traced(&conn, &base, Some(diag.clone())),
+  )
+  .await;
+  if client_res.is_err() {
+    panic!(
+      "run_server_thousand_loopback(use_tls={use_tls}) timed out at 35s; client_stats={:?}; {}",
+      conn.stats(),
+      diag.dump()
+    );
+  }
 
   conn.shutdown();
   drop(conn);
-  let drv_res = drv_done_rx.await.expect("client driver done");
+  let drv_res = timeout_on::<N, _>(std::time::Duration::from_secs(15), drv_done_rx)
+    .await
+    .unwrap_or_else(|()| {
+      panic!(
+        "client driver shutdown timed out (use_tls={use_tls}); {}",
+        diag.dump()
+      )
+    })
+    .expect("client driver done");
   assert!(drv_res.is_ok(), "client driver must end Ok: {drv_res:?}");
-  let srv_res = srv_done_rx.await.expect("server done");
+  let srv_res = timeout_on::<N, _>(std::time::Duration::from_secs(15), srv_done_rx)
+    .await
+    .unwrap_or_else(|()| {
+      panic!(
+        "server shutdown timed out (use_tls={use_tls}); {}",
+        diag.dump()
+      )
+    })
+    .expect("server done");
   assert!(srv_res.is_ok(), "server must end Ok: {srv_res:?}");
 }
 
@@ -1768,22 +2103,31 @@ impl<T: agnostic_net::TcpStream> hyper::rt::Write for NetStreamHyperIo<T> {
 async fn drive_hyper_client_thousand(
   sender: hyper::client::conn::http2::SendRequest<FramesBody>,
   base: &str,
+  diag: ThousandDiag,
 ) {
   let batch_sizes = [
-    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
+    1usize, 4, 16, 50, 100, 100, 100, 100, 100, 100, 100, 100, 100, 29,
   ];
   assert_eq!(batch_sizes.iter().sum::<usize>(), 1000);
 
   let mut idx: usize = 0;
-  for &batch in &batch_sizes {
+  for (batch_idx, &batch) in batch_sizes.iter().enumerate() {
     let mut futs = Vec::with_capacity(batch);
     for _ in 0..batch {
       let id = idx;
       idx += 1;
       let mut sender = sender.clone();
       let base = base.to_owned();
+      let diag = diag.clone();
       futs.push(async move {
-        sender.ready().await.expect("hyper sender ready");
+        diag.client(id, "ready", 0);
+        sender.ready().await.unwrap_or_else(|e| {
+          panic!(
+            "hyper batch={batch_idx} id={id} ready failed: {e:?}; {}",
+            diag.dump()
+          )
+        });
+        diag.client(id, "send", 0);
         match id % 10 {
           0 => {
             let req = HyperRequest::builder()
@@ -1792,9 +2136,20 @@ async fn drive_hyper_client_thousand(
               .header("x-seed", id.to_string())
               .body(FramesBody::from_chunks(Vec::new(), None))
               .unwrap();
-            let resp = sender.send_request(req).await.expect("hyper HEAD");
+            let resp = sender.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} HEAD failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert_eq!(resp.status(), HyperStatus::OK);
-            let collected = resp.into_body().collect().await.expect("collect HEAD");
+            diag.client(id, "collect", 0);
+            let collected = resp.into_body().collect().await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} HEAD body failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert!(collected.to_bytes().is_empty());
           }
           1 if id % 200 == 1 => {
@@ -1806,9 +2161,20 @@ async fn drive_hyper_client_thousand(
               .header("x-want-trailers", "1")
               .body(FramesBody::from_chunks(Vec::new(), None))
               .unwrap();
-            let resp = sender.send_request(req).await.expect("hyper 1MiB GET");
+            let resp = sender.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} 1MiB GET failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert_eq!(resp.status(), HyperStatus::OK);
-            let collected = resp.into_body().collect().await.expect("collect 1MiB GET");
+            diag.client(id, "collect", 0);
+            let collected = resp.into_body().collect().await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} 1MiB GET body failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             let tr = collected
               .trailers()
               .and_then(|t| t.get("x-resp-tr"))
@@ -1835,9 +2201,20 @@ async fn drive_hyper_client_thousand(
             let req = builder
               .body(FramesBody::from_chunks(Vec::new(), None))
               .unwrap();
-            let resp = sender.send_request(req).await.expect("hyper GET");
+            let resp = sender.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} GET({len}) failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert_eq!(resp.status(), HyperStatus::OK);
-            let collected = resp.into_body().collect().await.expect("collect GET");
+            diag.client(id, "collect", 0);
+            let collected = resp.into_body().collect().await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} GET({len}) body failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             let tr = collected
               .trailers()
               .and_then(|t| t.get("x-resp-tr"))
@@ -1866,9 +2243,20 @@ async fn drive_hyper_client_thousand(
               .header("x-seed", id.to_string())
               .body(FramesBody::from_chunks(chunks, Some(tr_map)))
               .unwrap();
-            let resp = sender.send_request(req).await.expect("hyper 1MiB POST");
+            let resp = sender.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} 1MiB POST failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert_eq!(resp.status(), HyperStatus::OK);
-            let collected = resp.into_body().collect().await.expect("collect 1MiB POST");
+            diag.client(id, "collect", 0);
+            let collected = resp.into_body().collect().await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} 1MiB POST body failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             let tr = collected
               .trailers()
               .and_then(|t| t.get("x-resp-tr"))
@@ -1907,9 +2295,20 @@ async fn drive_hyper_client_thousand(
               .header("x-seed", id.to_string())
               .body(FramesBody::from_chunks(chunks, tr_map))
               .unwrap();
-            let resp = sender.send_request(req).await.expect("hyper POST");
+            let resp = sender.send_request(req).await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} POST({len}) failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             assert_eq!(resp.status(), HyperStatus::OK);
-            let collected = resp.into_body().collect().await.expect("collect POST");
+            diag.client(id, "collect", 0);
+            let collected = resp.into_body().collect().await.unwrap_or_else(|e| {
+              panic!(
+                "hyper batch={batch_idx} id={id} POST({len}) body failed: {e:?}; {}",
+                diag.dump()
+              )
+            });
             let tr = collected
               .trailers()
               .and_then(|t| t.get("x-resp-tr"))
@@ -1921,6 +2320,7 @@ async fn drive_hyper_client_thousand(
             }
           }
         }
+        diag.client(id, "done", 0);
       });
     }
     futures_util::future::join_all(futs).await;
@@ -1964,28 +2364,39 @@ where
   let (srv_done_tx, srv_done_rx) =
     tokio::sync::oneshot::channel::<Result<(), fulmar_proto::Error>>();
   let srv_spawner = spawner.clone();
+  let diag = ThousandDiag::default();
+  let srv_diag = diag.clone();
 
   spawner.spawn_bg(async move {
+    srv_diag.set_server_stage("listening");
     let (tcp, _) = listener.accept().await.expect("accept hyper client");
+    srv_diag.set_server_stage("accepting");
     let stream = acceptor.accept(tcp).await.expect("acceptor.accept");
+    srv_diag.set_server_stage("serving");
     let opts = Options::server().with_max_concurrent_streams(200);
     let mut server = ServerConnection::<N>::new(stream, &opts).expect("ServerConnection::new");
     let res = loop {
       match server.next_request().await {
         Ok(Some(exchange)) => {
-          srv_spawner.spawn_bg(handle_thousand_exchange(exchange));
+          srv_diag.note_accepted(server.stats());
+          srv_spawner.spawn_bg(handle_thousand_exchange_traced(
+            exchange,
+            Some(srv_diag.clone()),
+          ));
         }
         Ok(None) => break Ok(()),
         Err(err) => break Err(err),
       }
     };
     let stats = server.stats();
+    srv_diag.set_server_stage(format!("ended:{res:?} stats:{stats:?}"));
     assert_eq!(stats.open(), 0, "server open streams must be 0 at end");
     assert_eq!(stats.unread(), 0, "server unread bytes must be 0 at end");
     let _ = srv_done_tx.send(res);
   });
 
   let (client_done_tx, client_done_rx) = tokio::sync::oneshot::channel::<()>();
+  let client_diag = diag.clone();
   let client_thread = thread::spawn(move || {
     let rt = tokio::runtime::Builder::new_current_thread()
       .enable_all()
@@ -2006,44 +2417,122 @@ where
       #[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
       if let Some(tls_client) = tls_client {
         let raw = NetStream::<N::TcpStream>::boxed(TokioAsyncIo(tcp), ConnectInfo::new(Some(addr)));
-        let tls_stream = tls_client
-          .connect(raw, "localhost", &[fulmar_proto::Version::H2])
-          .await
-          .expect("hyper client TlsClient::connect");
-        let (sender, conn) = builder
-          .handshake(NetStreamHyperIo::new(tls_stream))
-          .await
-          .expect("hyper TLS h2 handshake");
+        let tls_stream = tokio::time::timeout(
+          std::time::Duration::from_secs(15),
+          tls_client.connect(raw, "localhost", &[fulmar_proto::Version::H2]),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper TLS connect timed out (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        })
+        .expect("hyper client TlsClient::connect");
+        let (sender, conn) = tokio::time::timeout(
+          std::time::Duration::from_secs(15),
+          builder.handshake(NetStreamHyperIo::new(tls_stream)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper TLS h2 handshake timed out (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        })
+        .expect("hyper TLS h2 handshake");
         let conn_task = tokio::spawn(conn);
-        drive_hyper_client_thousand(sender, &base).await;
-        let _ = conn_task.await;
+        tokio::time::timeout(
+          std::time::Duration::from_secs(25),
+          drive_hyper_client_thousand(sender, &base, client_diag.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper TLS client timed out at 25s (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), conn_task).await;
       } else {
-        let (sender, conn) = builder
-          .handshake(TokioIo::new(tcp))
-          .await
-          .expect("hyper plain h2 handshake");
+        let (sender, conn) = tokio::time::timeout(
+          std::time::Duration::from_secs(15),
+          builder.handshake(TokioIo::new(tcp)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper plain h2 handshake timed out (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        })
+        .expect("hyper plain h2 handshake");
         let conn_task = tokio::spawn(conn);
-        drive_hyper_client_thousand(sender, &base).await;
-        let _ = conn_task.await;
+        tokio::time::timeout(
+          std::time::Duration::from_secs(25),
+          drive_hyper_client_thousand(sender, &base, client_diag.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper plain client timed out at 25s (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), conn_task).await;
       }
 
       #[cfg(not(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs")))]
       {
-        let (sender, conn) = builder
-          .handshake(TokioIo::new(tcp))
-          .await
-          .expect("hyper plain h2 handshake");
+        let (sender, conn) = tokio::time::timeout(
+          std::time::Duration::from_secs(15),
+          builder.handshake(TokioIo::new(tcp)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper plain h2 handshake timed out (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        })
+        .expect("hyper plain h2 handshake");
         let conn_task = tokio::spawn(conn);
-        drive_hyper_client_thousand(sender, &base).await;
-        let _ = conn_task.await;
+        tokio::time::timeout(
+          std::time::Duration::from_secs(25),
+          drive_hyper_client_thousand(sender, &base, client_diag.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+          panic!(
+            "hyper plain client timed out at 25s (use_tls={use_tls}); {}",
+            client_diag.dump()
+          )
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), conn_task).await;
       }
     });
     let _ = client_done_tx.send(());
   });
 
-  client_done_rx.await.expect("hyper client finished");
-  client_thread.join().expect("hyper client thread");
-  let srv_res = srv_done_rx.await.expect("server finished");
+  let client_wait = timeout_on::<N, _>(std::time::Duration::from_secs(45), client_done_rx).await;
+  if client_wait.is_err() {
+    panic!(
+      "run_server_against_hyper_client(use_tls={use_tls}) timed out waiting for client thread; {}",
+      diag.dump()
+    );
+  }
+  if let Err(payload) = client_thread.join() {
+    std::panic::resume_unwind(payload);
+  }
+  let srv_res = timeout_on::<N, _>(std::time::Duration::from_secs(15), srv_done_rx)
+    .await
+    .unwrap_or_else(|()| {
+      panic!(
+        "run_server_against_hyper_client(use_tls={use_tls}) server shutdown timed out; {}",
+        diag.dump()
+      )
+    })
+    .expect("server finished");
   assert!(srv_res.is_ok(), "server must end Ok: {srv_res:?}");
 }
 

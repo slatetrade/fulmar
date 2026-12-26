@@ -498,6 +498,41 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.engine.shutdown(now);
   }
 
+  /// Drains any pending inbox commands directly on the owner's task so an immediate on-task
+  /// action (such as `ServerConnection::respond` right after `Responder::inform`) preserves FIFO
+  /// command ordering. Takes no lock when the inbox is empty.
+  pub(crate) fn drain_inbox_direct(&mut self, now: Instant) -> Result<(), Error> {
+    if self.finished || self.server_end != ServerEnd::Active {
+      return Ok(());
+    }
+    self.last_now = now;
+    self.hub.inbox.take(&mut self.taken);
+    for cmd in self.taken.drain(..) {
+      Ro::enqueue_command(&mut self.commands, cmd);
+    }
+    if !self.commands.is_empty() {
+      Ro::before_round(&mut self.engine);
+    }
+    while let Some(cmd) = self.commands.pop_front() {
+      let _ = Ro::handle_command(
+        cmd,
+        now,
+        &mut self.engine,
+        &mut self.ports,
+        &self.hub,
+        &mut self.handles_gone,
+        &mut self.wake,
+      );
+      if self.engine.stage() == Stage::Closed {
+        return self.abrupt_end();
+      }
+    }
+    for waker in self.wake.drain(..) {
+      waker.wake();
+    }
+    Ok(())
+  }
+
   /// Advances the connection through at most [`MAX_ROUNDS`] rounds.
   pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.poll_with_options(cx, false)
@@ -942,9 +977,19 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         waker.wake();
       }
 
-      // 7. closing
+      // 7. closing: on a client during an orderly shutdown (`Closing` with no error), finish
+      // writing and flushing any remaining frames in `outbound` (such as the tail
+      // `DATA(END_STREAM)` of a completing upload) before tearing down the stream.
       if Ro::IS_CLIENT {
-        if matches!(self.engine.stage(), Stage::Closing | Stage::Closed) {
+        let closing_needs_flush = self.engine.stage() == Stage::Closing
+          && self.driver_error.is_none()
+          && !self.write_failed
+          && (!self.engine.outbound().is_empty()
+            || self.unflushed
+            || self.io.as_ref().is_some_and(|io| io.waiting() > 0));
+        if self.engine.stage() == Stage::Closed
+          || (self.engine.stage() == Stage::Closing && !closing_needs_flush)
+        {
           return Poll::Ready(self.finish());
         }
       } else if self.engine.stage() == Stage::Closed {
