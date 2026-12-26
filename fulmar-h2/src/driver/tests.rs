@@ -1272,6 +1272,151 @@ mod tokio_unit {
     assert_eq!(resp.into_body().collect(64).await.unwrap(), b"anchor-ok");
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn finish_publishes_closed_counters_before_closing_inbox() {
+    // Observes `Handle` admission counters on the VERY FIRST lock acquisition inside
+    // `Owner::finish` (`hub.inbox.close()`) during an abrupt transport teardown.
+    thread_local! {
+      static CHECK_IN_ABRUPT_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+      static ABRUPT_LOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+      static SAW_STALE_ON_INBOX_CLOSE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+      static ABRUPT_HANDLE: std::cell::RefCell<Option<Handle<AbruptOrderSharing>>> =
+        const { std::cell::RefCell::new(None) };
+    }
+
+    struct AbruptOrderLock<T>(Mutex<T>);
+
+    impl<T> Lock<T> for AbruptOrderLock<T> {
+      fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+      }
+
+      fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if CHECK_IN_ABRUPT_FINISH.with(std::cell::Cell::get) {
+          ABRUPT_LOCK_CALLS.with(|c| c.set(c.get() + 1));
+          // Call #1 is `hub.inbox.close()`, followed by `Reply::put` and `hub.change.with`.
+          ABRUPT_HANDLE.with(|cell| {
+            if let Some(h) = cell.borrow().as_ref()
+              && (h.is_open() || h.free_streams() != 0 || h.queued() != 0)
+            {
+              SAW_STALE_ON_INBOX_CLOSE.with(|s| s.set(true));
+            }
+          });
+        }
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+      }
+
+      fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        match self.0.try_lock() {
+          Ok(mut guard) => Some(f(&mut guard)),
+          Err(TryLockError::Poisoned(err)) => Some(f(&mut err.into_inner())),
+          Err(TryLockError::WouldBlock) => None,
+        }
+      }
+    }
+
+    enum AbruptOrderSharing {}
+
+    impl Sharing for AbruptOrderSharing {
+      type Ref<T: 'static> = Arc<T>;
+      type Lock<T: 'static> = AbruptOrderLock<T>;
+      type Flag = AtomicBool;
+    }
+
+    struct FailOnArmEnd {
+      inner: End,
+      arm: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for FailOnArmEnd {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        if self.arm.load(Ordering::SeqCst) {
+          CHECK_IN_ABRUPT_FINISH.with(|c| c.set(true));
+          return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+      }
+    }
+
+    impl AsyncWrite for FailOnArmEnd {
+      fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+      }
+
+      fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+      }
+
+      fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+      }
+    }
+
+    let (c_end, s_end) = link(245, Plan::new());
+    let arm = Arc::new(AtomicBool::new(false));
+    let wrapped = FailOnArmEnd {
+      inner: c_end,
+      arm: Arc::clone(&arm),
+    };
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (handle, mut owner) =
+      Handle::<AbruptOrderSharing>::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so `is_open() == true` and `free_streams() > 0`.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut f = std::pin::pin!(server.run_script(|_, _| ScriptControl::Continue));
+      let _ = f.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+    assert!(handle.is_open());
+    assert!(handle.free_streams() > 0);
+
+    // Open an active stream so abrupt transport failure runs `abrupt_end` -> `finish`.
+    let mut fut = handle.send_request(Request::get("http://sim.test/abrupt-close-order").unwrap());
+    assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+    assert!(owner.poll(&mut cx).is_pending());
+
+    ABRUPT_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle.clone()));
+    ABRUPT_LOCK_CALLS.with(|c| c.set(0));
+    SAW_STALE_ON_INBOX_CLOSE.with(|s| s.set(false));
+    arm.store(true, Ordering::SeqCst);
+
+    let Poll::Ready(Err(_)) = owner.poll(&mut cx) else {
+      panic!("abrupt transport reset with active request must end driver with Err");
+    };
+
+    CHECK_IN_ABRUPT_FINISH.with(|c| c.set(false));
+    ABRUPT_HANDLE.with(|cell| *cell.borrow_mut() = None);
+
+    assert!(
+      ABRUPT_LOCK_CALLS.with(std::cell::Cell::get) >= 3,
+      "expected finish() to acquire inbox.close, Reply::put, and change locks"
+    );
+    assert!(
+      !SAW_STALE_ON_INBOX_CLOSE.with(std::cell::Cell::get),
+      "hub.inbox.close() ran before closed admission counters were published"
+    );
+    assert!(!handle.is_open());
+    assert_eq!(handle.free_streams(), 0);
+    assert_eq!(handle.queued(), 0);
+
+    let Poll::Ready(Err(_)) = Pin::new(&mut fut).poll(&mut cx) else {
+      panic!("in-flight request must resolve Err on abrupt teardown");
+    };
+  }
+
   async fn send_owned(
     conn: ClientConnection,
     req: Request,

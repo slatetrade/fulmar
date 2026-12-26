@@ -2693,3 +2693,302 @@ async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
     );
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn canceling_active_before_queued_never_sends_queued_headers() {
+  let (c_end, s_end) = link(246, Plan::new());
+  let limits = CoreLimits::for_server().with_max_concurrent_streams(1);
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake so client learns peer MAX_CONCURRENT_STREAMS = 1.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(conn.free_streams(), 1);
+
+  // Open active stream A (stream 1) and keep it open.
+  let mut req_a = Box::pin(conn.send_request(Request::get("http://sim.test/active-a").unwrap()));
+  assert!(req_a.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+  assert_eq!(conn.free_streams(), 0);
+
+  // Queue bodiless POST B while concurrency limit (1) is saturated.
+  let mut req_b = Box::pin(conn.send_request(Request::post("http://sim.test/queued-b").unwrap()));
+  assert!(req_b.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 1);
+  assert_eq!(conn.queued(), 1);
+
+  // Drop active stream A FIRST, then drop queued POST B SECOND, before polling the driver.
+  // The driver must remove queued B before releasing active A so B's HEADERS never hit the wire.
+  drop(req_a);
+  drop(req_b);
+
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  assert_eq!(
+    server.streams().len(),
+    1,
+    "canceled queued POST B must never be opened or transmitted on the wire"
+  );
+  assert_eq!(
+    server
+      .stream(StreamId::new(1).unwrap())
+      .expect("stream 1")
+      .reset_code,
+    Some(H2Error::Cancel)
+  );
+  assert!(server.stream(StreamId::new(3).unwrap()).is_none());
+  assert_eq!(conn.queued(), 0);
+  assert_eq!(conn.free_streams(), 1);
+
+  // Verify the connection remains healthy and assigns stream 3 to the next real request.
+  let mut req_c =
+    Box::pin(conn.send_request(Request::get("http://sim.test/after-cancel").unwrap()));
+  assert!(req_c.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |peer, ev| {
+    if let PeerEvent::StreamEnded(sid) = ev {
+      peer
+        .send_response(sid, 200, &[], b"ok-c".to_vec(), None)
+        .unwrap();
+    }
+    ScriptControl::Continue
+  });
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  let Poll::Ready(Ok(resp)) = req_c.as_mut().poll(&mut cx) else {
+    panic!("follow-up request must succeed");
+  };
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    server
+      .stream(StreamId::new(3).unwrap())
+      .expect("stream 3")
+      .path(),
+    Some("/after-cancel")
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_failure_during_orderly_shutdown_resolves_before_linger() {
+  let (c_end, s_end) = link(247, Plan::new());
+  let limits = CoreLimits::for_server()
+    .with_initial_window_size(16)
+    .unwrap();
+  let opts =
+    Options::client().with_timeouts(Timeouts::client().with_linger(Some(Duration::from_secs(10))));
+  let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = H2Server::with_limits(s_end, limits);
+  server.set_auto_release(false);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake so client sees peer INITIAL_WINDOW_SIZE = 16.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+  // Open two POST streams whose 32-byte bodies exceed the 16-byte initial stream window and
+  // whose trailers contain `content-length` (rejected by the protocol core during `fill`).
+  let make_bad_post = |url: &str| {
+    let mut bad_trailers = Fields::new();
+    bad_trailers.append("content-length", b"0").unwrap();
+    Request::post(url)
+      .unwrap()
+      .with_body(Body::full_with_trailers(
+        Bytes::from(vec![b'a'; 32]),
+        bad_trailers,
+      ))
+  };
+
+  let mut req1 = Box::pin(conn.send_request(make_bad_post("http://sim.test/deferred-1")));
+  let mut req2 = Box::pin(conn.send_request(make_bad_post("http://sim.test/deferred-2")));
+  assert!(req1.as_mut().poll(&mut cx).is_pending());
+  assert!(req2.as_mut().poll(&mut cx).is_pending());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert_eq!(server.streams().len(), 2);
+
+  // Begin graceful shutdown while both uploads are blocked on stream flow control.
+  conn.shutdown();
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+  assert!(req1.as_mut().poll(&mut cx).is_pending());
+  assert!(req2.as_mut().poll(&mut cx).is_pending());
+
+  // Grant stream send windows for both streams so the final `engine.fill` sends the remaining
+  // DATA, fails both trailers deferred, resets both streams, and transitions directly to Closed
+  // and into orderly shutdown (`linger = 10 s`). Keep the peer socket open and silent.
+  server
+    .grant_stream_window(StreamId::new(1).unwrap(), 64)
+    .unwrap();
+  server
+    .grant_stream_window(StreamId::new(3).unwrap(), 64)
+    .unwrap();
+  server.flush().await.unwrap();
+
+  let started = TokioInstant::now();
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver should remain parked in linger waiting for silent peer FIN"
+  );
+  assert_eq!(started.elapsed(), Duration::ZERO);
+
+  // Both ports MUST resolve immediately at 0 ms with the engine's original `InvalidMessage`
+  // failure, without waiting for the 10 s `linger` timeout.
+  for (label, fut) in [("req1", &mut req1), ("req2", &mut req2)] {
+    let Poll::Ready(Err(se)) = fut.as_mut().poll(&mut cx) else {
+      panic!("{label}: deferred failure must resolve immediately before linger");
+    };
+    assert_eq!(se.error().kind(), ErrorKind::InvalidMessage);
+    assert_eq!(se.error().retry_class(), RetryClass::Unknown);
+  }
+
+  // Once the 10 s `linger` expires, the driver finishes cleanly with Ok(()).
+  tokio::time::advance(Duration::from_secs(10)).await;
+  let drv_res = poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await;
+  assert!(
+    drv_res.is_ok(),
+    "orderly linger expiry should finish Ok: {drv_res:?}"
+  );
+  drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_goaway_write_error_reported_after_early_response() {
+  struct HoldReadUntilWriteFailEnd {
+    inner: End,
+    arm_fail: Arc<AtomicBool>,
+    hold_read: Arc<AtomicBool>,
+    error_after_read: bool,
+    failed: bool,
+    read_seen: bool,
+  }
+
+  impl AsyncRead for HoldReadUntilWriteFailEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.hold_read.load(Ordering::SeqCst) {
+        return Poll::Pending;
+      }
+      if self.read_seen && self.error_after_read {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+      }
+      let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+      if let Poll::Ready(Ok(n)) = poll
+        && n > 0
+      {
+        self.read_seen = true;
+      }
+      poll
+    }
+  }
+
+  impl AsyncWrite for HoldReadUntilWriteFailEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.failed {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      if self.arm_fail.load(Ordering::SeqCst) {
+        self.failed = true;
+        self.hold_read.store(false, Ordering::SeqCst);
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  for mode in ["pending", "eof", "err"] {
+    let (c_end, s_end) = link(248, Plan::new());
+    let limits = CoreLimits::for_server()
+      .with_initial_window_size(16)
+      .unwrap();
+    let arm_fail = Arc::new(AtomicBool::new(false));
+    let hold_read = Arc::new(AtomicBool::new(false));
+    let wrapped = HoldReadUntilWriteFailEnd {
+      inner: c_end,
+      arm_fail: Arc::clone(&arm_fail),
+      hold_read: Arc::clone(&hold_read),
+      error_after_read: mode == "err",
+      failed: false,
+      read_seen: false,
+    };
+    let stream = NetStream::<TokioTcp>::boxed(wrapped, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
+    server.set_auto_release(false);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so client learns peer INITIAL_WINDOW_SIZE = 16.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+
+    // Open a POST whose 64-byte upload stalls behind the 16-byte stream window so the
+    // send half remains open even after the server sends a complete early 413 response.
+    let mut req = Box::pin(
+      conn.send_request(
+        Request::post("http://sim.test/early-shutdown")
+          .unwrap()
+          .with_body(vec![b'u'; 64]),
+      ),
+    );
+    assert!(req.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(server.streams().len(), 1);
+
+    // Queue the early complete 413 response from the server before failing the client's
+    // GOAWAY write; `hold_read` ensures the GOAWAY write fails first in round 0, and then
+    // round 1 reads the 413 (`has_unfinished` becomes `false`) before hitting Pending/EOF/Err.
+    server
+      .send_response(StreamId::new(1).unwrap(), 413, &[], Vec::new(), None)
+      .unwrap();
+    server.flush().await.unwrap();
+    if mode == "eof" {
+      server.close().await.unwrap();
+    }
+
+    hold_read.store(true, Ordering::SeqCst);
+    arm_fail.store(true, Ordering::SeqCst);
+    conn.shutdown();
+
+    let drv_err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
+      .await
+      .expect_err("failed GOAWAY write during shutdown must fail the driver future");
+    assert!(
+      matches!(drv_err.kind(), ErrorKind::Closed | ErrorKind::Io),
+      "{mode}: expected Closed or Io, got {drv_err:?}"
+    );
+
+    let Poll::Ready(Ok(resp)) = req.as_mut().poll(&mut cx) else {
+      panic!("{mode}: already-complete early 413 response must still succeed");
+    };
+    assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  }
+}

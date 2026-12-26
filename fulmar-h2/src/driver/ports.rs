@@ -178,6 +178,17 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
+  /// Returns the stream key of the live port whose reply matches `reply` by pointer identity.
+  pub(crate) fn key_by_reply(&self, reply: &S::Ref<Reply<Answer, S>>) -> Option<StreamKey> {
+    let target: *const Reply<Answer, S> = &**reply;
+    self
+      .slots
+      .iter()
+      .flatten()
+      .find(|port| std::ptr::eq(&*port.reply, target))
+      .map(Port::key)
+  }
+
   /// Removes and returns the port whose reply matches `reply` by pointer identity.
   pub(crate) fn remove_by_reply(&mut self, reply: &S::Ref<Reply<Answer, S>>) -> Option<Port<S>> {
     let target: *const Reply<Answer, S> = &**reply;
@@ -451,9 +462,6 @@ impl<S: Sharing> Ports<S> {
       }
       engine.release(now, port.key);
       handed_over = true;
-      if engine.stage() == Stage::Closed {
-        break;
-      }
     }
     if self.live > 0 {
       self.ready_keys = keys;

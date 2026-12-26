@@ -208,6 +208,13 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Enqueues a newly drained command into `commands`.
   fn enqueue_command(commands: &mut VecDeque<Self::Command>, cmd: Self::Command);
 
+  /// Reorders drained commands before execution when role invariants require it.
+  fn prioritize_commands(
+    commands: &mut VecDeque<Self::Command>,
+    engine: &Engine<Self, Bytes>,
+    ports: &Self::Ports,
+  );
+
   /// Carries out one command from the front of `commands`; returns `true` if work was done.
   fn handle_command(
     cmd: Self::Command,
@@ -378,6 +385,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       for cmd in self.taken.drain(..) {
         Ro::enqueue_command(&mut self.commands, cmd);
       }
+      Ro::prioritize_commands(&mut self.commands, &self.engine, &self.ports);
       #[cfg(test)]
       let mut carried_out: usize = 0;
       while !self.commands.is_empty() {
@@ -429,7 +437,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           match poll {
             Poll::Pending => {
               if self.write_failed {
-                if Ro::has_unfinished(&self.ports) {
+                if Ro::has_unfinished(&self.ports) || self.is_shutting_down() {
                   let err = self
                     .write_error
                     .clone()
@@ -447,14 +455,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Ok(0)) => {
               let has_unfinished = Ro::has_unfinished(&self.ports);
-              let plain_drop = !has_unfinished && Ro::is_ports_empty(&self.ports);
               if has_unfinished {
                 let err = self
                   .write_error
                   .clone()
                   .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
                 self.record_error(err);
+              } else if self.is_shutting_down()
+                && let Some(err) = self.write_error.clone()
+              {
+                self.record_error(err);
               }
+              let plain_drop = !has_unfinished
+                && Ro::is_ports_empty(&self.ports)
+                && !self.write_failed
+                && self.driver_error.is_none();
               let info = &self.hub.info;
               let ports = &mut self.ports;
               self
@@ -469,6 +484,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             Poll::Ready(Err(err)) => {
               if Ro::has_unfinished(&self.ports) {
                 self.record_error(err);
+              } else if self.is_shutting_down()
+                && let Some(write_err) = self.write_error.clone()
+              {
+                self.record_error(write_err);
               }
               let info = &self.hub.info;
               let ports = &mut self.ports;
@@ -748,6 +767,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
+  fn is_shutting_down(&self) -> bool {
+    self.engine.local_shutdown
+      || matches!(
+        self.engine.stage(),
+        Stage::Draining | Stage::Closing | Stage::Closed
+      )
+  }
+
   fn is_orderly_closing(&self) -> bool {
     self.driver_error.is_none() && self.engine.fatal_fault.is_none() && !self.write_failed
   }
@@ -767,9 +794,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
   /// Begins orderly close stage 1 (`poll_shutdown`) under `linger`.
   ///
-  /// Closes the inbox and publishes closed admission counters up front so any request racing
-  /// into the connection during shutdown fails immediately as `Closed` / `Unprocessed` instead
-  /// of waiting through `linger`.
+  /// Publishes closed admission counters, closes the inbox, drains any deferred engine
+  /// stream failures, and fails queued commands up front so every request resolves
+  /// immediately with its true error instead of waiting through `linger`.
   fn enter_orderly_shutdown(
     &mut self,
     cx: &mut Context<'_>,
@@ -794,9 +821,23 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
     let rest = self.hub.inbox.close();
     self.commands.extend(rest);
+
+    let info = &self.hub.info;
+    let ports = &mut self.ports;
+    if let Err(fault) = self
+      .engine
+      .handle_deadline(now, |item| Ro::on_item(ports, item, info))
+    {
+      self.record_error(Error::from(fault));
+    }
+    Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+    Ro::hand_over(&mut self.ports, now, &mut self.engine, &mut self.wake);
     Ro::fail_queued_commands(&mut self.commands, &mut self.wake);
     for waker in self.wake.drain(..) {
       waker.wake();
+    }
+    if !self.is_orderly_closing() {
+      return Poll::Ready(self.abrupt_end());
     }
     let deadline = self.linger.and_then(|limit| now.checked_add(limit));
     self.orderly_end = OrderlyEnd::Shutdown { deadline };
@@ -922,9 +963,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.driver_error.get_or_insert(err);
   }
 
-  /// Ends the connection: closes the inbox, drops the stream first, aborts the engine
-  /// (unless unwinding from a panic), answers every remaining port and queued command,
-  /// publishes `Change::Ended`, and wakes every waiter.
+  /// Ends the connection: publishes closed counters, closes the inbox, drops the stream first,
+  /// aborts the engine (unless unwinding from a panic), answers every remaining port and queued
+  /// command, publishes `Change::Ended`, and wakes every waiter.
   fn finish(&mut self) -> Result<(), Error> {
     if self.finished {
       return Ok(());
@@ -932,11 +973,20 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.finished = true;
     let panicking = std::thread::panicking();
 
-    // 1. Close the inbox so no new push succeeds, and collect any items still waiting.
+    // 1. Publish closed admission counters BEFORE closing the inbox or answering replies so
+    //    no concurrent caller observing `Closed` can still see `open == true` or free budget.
+    self.published.open = false;
+    self.published.free = 0;
+    self.published.queued = 0;
+    self.hub.open.store(false, Ordering::Release);
+    self.hub.free.store(0, Ordering::Release);
+    self.hub.queued.store(0, Ordering::Release);
+
+    // 2. Close the inbox so no new push succeeds, and collect any items still waiting.
     let rest = self.hub.inbox.close();
     self.commands.extend(rest);
 
-    // 2. Drop the stream BEFORE aborting the engine, filling replies, or publishing `Ended`.
+    // 3. Drop the stream BEFORE aborting the engine, filling replies, or publishing `Ended`.
     if self.io.is_some() {
       let mut cx = Context::from_waker(Waker::noop());
       if !panicking
@@ -970,21 +1020,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       drop(self.io.take());
     }
 
-    // 3. Abort remaining streams in the engine (skipped during panic unwinding).
+    // 4. Abort remaining streams in the engine (skipped during panic unwinding).
     if !panicking {
       let info = &self.hub.info;
       let ports = &mut self.ports;
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
-
-    // 4. Publish closed counters BEFORE answering replies so a woken caller retrying
-    //    immediately cannot observe a stale `open == true` or non-zero stream budget.
-    self.published.open = false;
-    self.published.free = 0;
-    self.published.queued = 0;
-    self.hub.open.store(false, Ordering::Release);
-    self.hub.free.store(0, Ordering::Release);
-    self.hub.queued.store(0, Ordering::Release);
 
     // 5. Answer every remaining port and every remaining command.
     Ro::finish_remaining(

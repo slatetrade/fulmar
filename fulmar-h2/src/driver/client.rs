@@ -53,6 +53,21 @@ pub(crate) enum Command<S: Sharing> {
 
 const _: () = assert!(std::mem::size_of::<Command<Threads>>() <= 32);
 
+/// Returns `true` when `cmd` cancels a request still queued in the engine (not yet encoded).
+fn is_queued_cancel<S: Sharing>(
+  cmd: &Command<S>,
+  engine: &Engine<Client, Bytes>,
+  ports: &Ports<S>,
+) -> bool {
+  let Command::Cancel(reply) = cmd else {
+    return false;
+  };
+  ports
+    .key_by_reply(reply)
+    .and_then(|key| engine.streams.get(key))
+    .is_some_and(|slot| !slot.is_encoded)
+}
+
 impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
@@ -71,6 +86,33 @@ impl<S: Sharing> DriverRole<S> for Client {
     } else {
       commands.push_back(cmd);
     }
+  }
+
+  fn prioritize_commands(
+    commands: &mut VecDeque<Self::Command>,
+    engine: &Engine<Self, Bytes>,
+    ports: &Self::Ports,
+  ) {
+    // Run queued-stream cancels before active-stream cancels so releasing an active stream
+    // cannot promote and transmit an already-canceled queued request in the same batch.
+    if commands.len() <= 1
+      || !commands
+        .iter()
+        .any(|cmd| is_queued_cancel(cmd, engine, ports))
+    {
+      return;
+    }
+    let mut queued_cancels = Vec::new();
+    let mut rest = Vec::with_capacity(commands.len());
+    while let Some(cmd) = commands.pop_front() {
+      if is_queued_cancel(&cmd, engine, ports) {
+        queued_cancels.push(cmd);
+      } else {
+        rest.push(cmd);
+      }
+    }
+    commands.extend(queued_cancels);
+    commands.extend(rest);
   }
 
   fn handle_command(
