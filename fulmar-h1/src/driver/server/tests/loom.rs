@@ -311,6 +311,8 @@ struct LoomClockState {
   now: Instant,
   armed_at: Option<Instant>,
   waker: Option<Waker>,
+  arm_seq: usize,
+  arm_waiter: Option<(usize, Waker)>,
 }
 
 #[derive(Clone)]
@@ -327,6 +329,8 @@ fn loom_clock() -> (LoomClock, LoomClockHandle) {
     now: Instant::now(),
     armed_at: None,
     waker: None,
+    arm_seq: 0,
+    arm_waiter: None,
   }));
   (
     LoomClock {
@@ -337,6 +341,23 @@ fn loom_clock() -> (LoomClock, LoomClockHandle) {
 }
 
 impl LoomClockHandle {
+  fn arm_seq(&self) -> usize {
+    self.state.lock().unwrap().arm_seq
+  }
+
+  async fn wait_armed_after(&self, after: usize) {
+    poll_fn(|cx| {
+      let mut st = self.state.lock().unwrap();
+      if st.arm_seq > after {
+        Poll::Ready(())
+      } else {
+        st.arm_waiter = Some((after + 1, cx.waker().clone()));
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
   fn advance(&self, by: Duration) {
     {
       let mut st = self.state.lock().unwrap();
@@ -369,13 +390,23 @@ impl Clock for LoomClock {
     if deadline <= now {
       return Poll::Ready(());
     }
-    let mut st = self.state.lock().unwrap();
-    if deadline <= st.now {
-      st.armed_at = None;
-      return Poll::Ready(());
+    let waiter = {
+      let mut st = self.state.lock().unwrap();
+      if deadline <= st.now {
+        st.armed_at = None;
+        return Poll::Ready(());
+      }
+      st.armed_at = Some(deadline);
+      st.waker = Some(cx.waker().clone());
+      st.arm_seq += 1;
+      let seq = st.arm_seq;
+      st.arm_waiter
+        .take_if(|(need, _)| seq >= *need)
+        .map(|(_, w)| w)
+    };
+    if let Some(w) = waiter {
+      w.wake();
     }
-    st.armed_at = Some(deadline);
-    st.waker = Some(cx.waker().clone());
     Poll::Pending
   }
 }
@@ -602,12 +633,26 @@ fn clock() {
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body1 = req1.into_body();
     begin_body(&mut body1);
+    let got_ab = Signal::new();
+    let got_ab_p = got_ab.clone();
+    let got_ab_seq = Arc::new(LoomMutex::new(0usize));
+    let got_ab_seq_p = Arc::clone(&got_ab_seq);
     let reader_done = Signal::new();
     let reader_done_w = reader_done.clone();
     let reader_done_p = reader_done.clone();
+    let clk_r = clk.clone();
     let peer_t = peer.clone();
 
     let t_reader = thread::spawn(move || {
+      let mut got = Vec::new();
+      while got.len() < 2 {
+        let chunk = block_on(body1.data()).unwrap().unwrap();
+        got.extend_from_slice(&chunk);
+      }
+      assert_eq!(got, b"ab");
+      let seq = clk_r.arm_seq();
+      *got_ab_seq.lock().unwrap() = seq;
+      got_ab.fire();
       let err = block_on(body1.collect(64)).unwrap_err();
       assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
       reader_done.fire();
@@ -624,6 +669,9 @@ fn clock() {
 
     let t_peer = thread::spawn(move || {
       peer_t.push(b"ab");
+      block_on(got_ab_p.wait());
+      let seq = *got_ab_seq_p.lock().unwrap();
+      block_on(clk.wait_armed_after(seq));
       clk.advance(Duration::from_secs(31));
       block_on(reader_done_p.wait());
       peer_t.send_eof();
