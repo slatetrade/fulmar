@@ -49,6 +49,7 @@ futures-util = { workspace = true, features = ["std", "io"] }
 miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
+tracing = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util"] }
 smol = "2"
 hyper = { version = "1", features = ["http1", "server"] }

@@ -22,15 +22,9 @@ pub enum ConnectError {
   #[error("invalid url: {0}")]
   InvalidUrl(#[source] uri_proto::EndpointError),
 
-  /// The URL's host is not a valid TLS server name.
-  #[error("the url's host is not a valid TLS server name")]
-  InvalidServerName,
-
-  /// Transport-level failure (TCP connect, read, write, TLS). TLS covers the
-  /// handshake and, for a connection without a caller-built connector, a
-  /// default configuration the crypto provider could not build, which arrives
-  /// as an error of kind [`Other`](std::io::ErrorKind::Other) wrapping the
-  /// rustls error.
+  /// Transport-level failure during the opening handshake (read, write, or
+  /// flush on the stream). Failures while resolving, connecting, or running
+  /// TLS in [`connect`](crate::connect) arrive as [`ConnectError::Dial`].
   #[error("io: {0}")]
   Io(#[from] std::io::Error),
 
@@ -67,6 +61,19 @@ pub enum ConnectError {
     /// How many interim responses were read before the attempt was abandoned.
     limit: usize,
   },
+
+  /// The host was not reached, or TLS failed.
+  ///
+  /// [`Error::kind`](fulmar_proto::Error::kind) says which step failed
+  /// (name lookup, TCP connect, TLS, or a step timeout), and
+  /// [`std::error::Error::source`] says why.
+  #[error("dial: {0}")]
+  Dial(#[source] fulmar_proto::Error),
+
+  /// The dial options supplied through [`ClientOptions::with_dial`](crate::ClientOptions::with_dial)
+  /// contradict each other or carry an unusable value.
+  #[error("invalid dial options: {0}")]
+  InvalidOptions(#[source] fulmar_net::OptionsError),
 }
 
 /// Errors accepting a server connection.

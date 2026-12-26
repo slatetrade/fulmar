@@ -54,6 +54,7 @@ pub struct RequestStart<'a> {
   trailers: bool,
   expect_continue: bool,
   upgrade: Option<&'a str>,
+  proxy_authorization: Option<&'a [u8]>,
 }
 
 impl<'a> RequestStart<'a> {
@@ -70,6 +71,7 @@ impl<'a> RequestStart<'a> {
       trailers: false,
       expect_continue: false,
       upgrade: None,
+      proxy_authorization: None,
     }
   }
 
@@ -133,6 +135,14 @@ impl<'a> RequestStart<'a> {
     self
   }
 
+  /// Writes `proxy-authorization` as the last line of the request head.
+  #[must_use]
+  #[inline]
+  pub const fn with_proxy_authorization(mut self, value: &'a [u8]) -> Self {
+    self.proxy_authorization = Some(value);
+    self
+  }
+
   /// The request method.
   #[inline]
   pub const fn method(&self) -> &'a str {
@@ -192,6 +202,10 @@ impl fmt::Debug for RequestStart<'_> {
       .field("trailers", &self.trailers)
       .field("expect_continue", &self.expect_continue)
       .field("has_upgrade", &self.upgrade.is_some())
+      .field(
+        "has_proxy_authorization",
+        &self.proxy_authorization.is_some(),
+      )
       .finish_non_exhaustive()
   }
 }
@@ -314,14 +328,15 @@ impl fmt::Debug for ClientEvent<'_> {
 /// `h1_proto::Connection::open_request`.
 ///
 /// Emits lines in exact required order: `host`, framing (`content-length` or
-/// `transfer-encoding`), `expect`, `connection: upgrade` and `upgrade`, then
-/// the caller's field list verbatim.
+/// `transfer-encoding`), `expect`, `connection: upgrade` and `upgrade`, the
+/// caller's field list verbatim, and optional `proxy-authorization` last.
 struct RequestHeaders<'a> {
   host: Option<&'a str>,
   framing: Option<(&'static str, &'a [u8])>,
   expect_continue: bool,
   upgrade: Option<&'a str>,
   fields: FieldList<'a>,
+  proxy_authorization: Option<&'a [u8]>,
 }
 
 impl Headers for RequestHeaders<'_> {
@@ -340,6 +355,9 @@ impl Headers for RequestHeaders<'_> {
       f("upgrade", protocol.as_bytes());
     }
     self.fields.visit(f);
+    if let Some(value) = self.proxy_authorization {
+      f("proxy-authorization", value);
+    }
     Ok(())
   }
 }
@@ -530,6 +548,7 @@ impl ClientConnection {
       expect_continue,
       upgrade: start.upgrade,
       fields: start.fields,
+      proxy_authorization: start.proxy_authorization,
     };
 
     let written = self

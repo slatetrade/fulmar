@@ -33,8 +33,9 @@ pub(crate) fn default_tls_connector() -> std::io::Result<compio_tls::TlsConnecto
 /// Built once on the first call and handed out as clones of one `Arc` after it.
 /// Sharing one configuration shares its in-memory session store (rustls's
 /// default), so TLS 1.3 resumption works across reconnects. The cache belongs
-/// to this crate: a process that uses both `fulmar-reactor` and
-/// `fulmar-compio` holds two configs and two TLS session stores. It also fixes
+/// to this crate: `fulmar-reactor` uses `fulmar-tls`'s cache through
+/// `fulmar-net`, so a process using both holds two configs and two TLS session
+/// stores. It also fixes
 /// the provider at the first call: a process default installed after it is not
 /// picked up. A caller that wants isolated sessions or another provider passes
 /// its own connector through

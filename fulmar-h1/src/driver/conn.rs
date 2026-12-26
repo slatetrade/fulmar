@@ -168,6 +168,8 @@ struct Conn<N: Net, H> {
   info: Arc<ConnectInfo>,
   send_high_water: usize,
   max_drain: u64,
+  forward_proxy: bool,
+  proxy_authorization: Option<Bytes>,
   // Current exchange state:
   sending: Option<Sending>,
   saved: Option<SavedRequest>,
@@ -200,6 +202,8 @@ impl<N: Net, H> Conn<N, H> {
       info,
       send_high_water: limits.send_high_water(),
       max_drain: limits.max_drain_bytes(),
+      forward_proxy: options.is_forward_proxy(),
+      proxy_authorization: options.proxy_authorization(),
       sending: None,
       saved: None,
       mark: 0,
@@ -1087,6 +1091,8 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         engine,
         output,
         saved,
+        forward_proxy,
+        proxy_authorization,
         ..
       } = &mut *self;
       let (head_ref, options_ref) = match saved.as_ref() {
@@ -1101,7 +1107,24 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       };
 
       let pq = head_ref.path_and_query();
-      let target = if pq == "*" {
+      let mut absolute_uri = String::new();
+      let target = if *forward_proxy {
+        let suffix = if pq == "*" { "" } else { pq };
+        let scheme = head_ref.scheme().as_str();
+        let authority = head_ref.authority();
+        absolute_uri.reserve(
+          scheme
+            .len()
+            .saturating_add(3)
+            .saturating_add(authority.len())
+            .saturating_add(suffix.len()),
+        );
+        absolute_uri.push_str(scheme);
+        absolute_uri.push_str("://");
+        absolute_uri.push_str(authority);
+        absolute_uri.push_str(suffix);
+        Target::Absolute { uri: &absolute_uri }
+      } else if pq == "*" {
         Target::Asterisk
       } else {
         Target::Origin { path_and_query: pq }
@@ -1116,6 +1139,12 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
       }
       if let Some(protocol) = head_ref.protocol() {
         start = start.with_upgrade(protocol);
+      }
+      if *forward_proxy
+        && let Some(auth) = proxy_authorization.as_ref().map(Bytes::as_slice)
+        && !head_ref.fields().contains("proxy-authorization")
+      {
+        start = start.with_proxy_authorization(auth);
       }
 
       let res = output.write_with(|buf| engine.send_request(now, start, buf));
@@ -1401,6 +1430,11 @@ impl<N: Net, H> fmt::Debug for Conn<N, H> {
       .field("has_io", &self.io.is_some())
       .field("output", &self.output)
       .field("info", &self.info)
+      .field("forward_proxy", &self.forward_proxy)
+      .field(
+        "has_proxy_authorization",
+        &self.proxy_authorization.is_some(),
+      )
       .field("unflushed", &self.unflushed)
       .field("final_head", &self.final_head)
       .field("lent", &self.lent)
