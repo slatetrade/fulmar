@@ -158,6 +158,10 @@ impl Options {
   }
 
   /// Shared connection and exchange timeouts.
+  ///
+  /// [`Timeouts::write`] also bounds what the transport has taken and not flushed. A boxed
+  /// transport shows no progress before its flush is done, so it must pass on one batch of up to
+  /// [`write_burst`](Self::write_burst) octets within that time.
   #[inline]
   pub const fn timeouts(&self) -> &Timeouts {
     &self.timeouts

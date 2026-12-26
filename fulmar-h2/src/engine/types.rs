@@ -51,7 +51,7 @@ pub enum Inbound<'a, A: Allocator = Global> {
   /// No `DATA` for as long as [`Wait::Body`] allows. Only the caller knows whether the application
   /// waits.
   BodyLate(StreamKey),
-  /// The peer has answered in full and wants no more of our body.
+  /// The peer wants no more of our body. Its answer may still go on.
   Stopped(StreamKey),
   /// The exchange has failed. Nothing else comes for this key. It must still be released.
   ///

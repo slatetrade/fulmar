@@ -1313,11 +1313,16 @@ impl SharedConnection for ClientConnection {
 
 /// The owner task driving a [`ClientConnection`].
 ///
-/// Somebody must spawn or poll this future, or nothing moves. Resolves to `Err` only on a fatal
-/// connection fault or a transport failure while a stream was still open or had payload octets
-/// queued. An orderly close (including a closing shutdown or `linger` that fails or times out once
-/// nothing is open), `idle` timeout, dropping the last handle, or the transport ending while no
-/// stream is open resolves to `Ok(())`.
+/// Somebody must spawn or poll this future, or nothing moves.
+///
+/// # Errors
+///
+/// It resolves to the fault that ended the connection: the peer broke the protocol, or a timeout
+/// of the connection itself ran out. Otherwise it resolves to the error of the transport, if that
+/// ended while a stream was open, a request was queued, or an octet of a request body was not
+/// flushed. In all other cases it is `Ok(())`: after [`ClientConnection::shutdown`], the `idle`
+/// timeout or the last handle's drop, and when the transport ends with nothing open. What fails
+/// while the connection lingers behind its own end does not count either.
 ///
 /// The last octets written on a stream or tunnel are guaranteed to be flushed to the peer only
 /// once this driver future has resolved.
