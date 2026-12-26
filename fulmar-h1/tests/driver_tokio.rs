@@ -4332,3 +4332,145 @@ async fn buffered_103_then_413_beats_dropped_channel_upload() {
   assert_eq!(resp.status().code(), 413);
   assert!(resp.into_body().collect(64).await.unwrap().is_empty());
 }
+
+/// A read over TLS sends what is sealed before it reads, so a request can go out in a step that no
+/// write reports. Whatever ends the exchange then, its error is `Unprocessed` if and only if the
+/// wire has taken nothing.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
+  use fulmar_net::{TlsClient, TlsServer};
+  use fulmar_proto::Version;
+  use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
+
+  /// What ends the exchange.
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  enum By {
+    /// The peer, which closes as soon as the request is there.
+    Peer,
+    /// A clock, because nobody says anything.
+    Clock,
+    /// The source of the request's body, which fails at its second poll.
+    Source,
+  }
+
+  /// The wire behind the handshake. It refuses `refusals` writes and wakes nobody for them, and
+  /// takes every later one whole.
+  struct Late {
+    is_on: bool,
+    refusals: usize,
+    taken: usize,
+    ends: bool,
+  }
+
+  struct LateWire {
+    handshake: End,
+    late: Arc<Mutex<Late>>,
+  }
+
+  impl AsyncRead for LateWire {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      let late = this.late.lock().unwrap();
+      if !late.is_on {
+        return Pin::new(&mut this.handshake).poll_read(cx, buf);
+      }
+      if late.ends && late.taken > 0 {
+        return Poll::Ready(Ok(0));
+      }
+      Poll::Pending
+    }
+  }
+
+  impl AsyncWrite for LateWire {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      let mut late = this.late.lock().unwrap();
+      if !late.is_on {
+        return Pin::new(&mut this.handshake).poll_write(cx, buf);
+      }
+      if late.refusals > 0 {
+        late.refusals -= 1;
+        return Poll::Pending;
+      }
+      late.taken += buf.len();
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      let this = self.get_mut();
+      if this.late.lock().unwrap().is_on {
+        return Poll::Ready(Ok(()));
+      }
+      Pin::new(&mut this.handshake).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn boxed(stream: impl Duplex) -> NetStream<agnostic_net::tokio::TcpStream> {
+    NetStream::boxed(stream, ConnectInfo::new(None))
+  }
+
+  let config = peer::client_config(DEFAULT_PROVIDER).unwrap();
+  let tls_client = TlsClient::from_config(Arc::new(config));
+  let config = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+  let tls_server = TlsServer::from_config(config, &[Version::Http11]).unwrap();
+
+  let mut wrong = Vec::new();
+  for by in [By::Peer, By::Clock, By::Source] {
+    // The first poll tries to write five times, and the one at the clock twice. The third, the
+    // fifth and the last of these belong to a read.
+    for refusals in 0..8 {
+      let late = Arc::new(Mutex::new(Late {
+        is_on: false,
+        refusals,
+        taken: 0,
+        ends: by == By::Peer,
+      }));
+      let (handshake, server_end) = link(155, Plan::new());
+      let wire = LateWire {
+        handshake,
+        late: Arc::clone(&late),
+      };
+      let (stream, _peer) = tokio::join!(
+        tls_client.connect(boxed(wire), "127.0.0.1", &[Version::Http11]),
+        tls_server.accept(boxed(server_end)),
+      );
+      let mut conn = ClientConnection::<TokioNet>::new(stream.unwrap(), &ClientOptions::new());
+      late.lock().unwrap().is_on = true;
+
+      let body = if by == By::Source {
+        let error = Error::new(ErrorKind::BodySource, RetryClass::Unknown);
+        let steps = vec![SourceStep::PendingOnce, SourceStep::Error(error)];
+        Body::from_source(Box::new(
+          TrackedSource::new(BodyLength::Unknown, steps, None).0,
+        ))
+      } else {
+        Body::from("order")
+      };
+      let request = Request::post("https://127.0.0.1/orders")
+        .unwrap()
+        .with_body(body);
+      let err = conn
+        .send_request(request)
+        .await
+        .expect_err("nobody answers");
+      let err = err.error();
+      let is_unprocessed = err.retry_class() == RetryClass::Unprocessed;
+      if is_unprocessed != (late.lock().unwrap().taken == 0) {
+        wrong.push((by, refusals, err.kind()));
+      }
+    }
+  }
+  assert!(wrong.is_empty(), "the class is not the truth: {wrong:?}");
+}

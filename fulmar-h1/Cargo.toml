@@ -40,6 +40,9 @@ loom = { version = "0.7", features = ["futures"] }
 [dev-dependencies]
 proptest = "1"
 http-sim = { path = "../tests/http-sim" }
+fulmar-net = { workspace = true, features = ["tls-ring"] }
+# Without a version: only tests need it, and cargo leaves such a line out when it publishes.
+fulmar-tls = { path = "../fulmar-tls", features = ["test-harness", "tls-ring"] }
 fulmar-reactor = { workspace = true, features = ["deflate"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util", "net"] }

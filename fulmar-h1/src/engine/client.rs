@@ -1155,6 +1155,15 @@ impl ClientConnection {
     self.reused = true;
   }
 
+  /// Notes that the peer may have read a byte of the request, without a write
+  /// attempt to report through [`handle_sent`](Self::handle_sent).
+  ///
+  /// As there, [`retry_class`](Self::retry_class) can worsen and never improve.
+  #[inline]
+  pub fn note_exposed(&mut self, exposed: bool) {
+    self.exposed |= exposed;
+  }
+
   /// Whether the connection is ready to carry a (next) request.
   ///
   /// After [`ClientEvent::End`], this is `true` only if the request was sent

@@ -96,7 +96,9 @@ impl Error {
     self.0.code
   }
 
-  /// The head of the answer with which a proxy refused.
+  /// The head of the answer that the failure came with, if there was one: the refusal of a proxy,
+  /// but also an ordinary answer whose body was over the limit, or the redirect that was one too
+  /// many. [`kind`](Self::kind) tells them apart.
   pub fn head(&self) -> Option<&ResponseHead> {
     self.0.head.as_ref()
   }

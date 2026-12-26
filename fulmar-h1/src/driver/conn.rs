@@ -822,7 +822,11 @@ impl<N: Net, H> Conn<N, H> {
                 Poll::Pending => {}
               }
             } else {
-              match io.poll_fill(&mut wcx, usize::MAX) {
+              let fill = io.poll_fill(&mut wcx, usize::MAX);
+              // A read over TLS flushes first, so the request may have gone out in it. A failure
+              // can be judged before the next write reports that.
+              engine.note_exposed(io.progress().exposed() > *mark);
+              match fill {
                 Poll::Ready(Ok(0)) => {
                   engine.handle_eof(now, io.input_end().unwrap_or(InputEnd::Clean));
                   skip_outbound_for_input = true;

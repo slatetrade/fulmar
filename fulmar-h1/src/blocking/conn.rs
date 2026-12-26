@@ -710,7 +710,11 @@ impl<H> Conn<H> {
                 Ok(None) => {}
               }
             } else {
-              match io.fill(usize::MAX, read_until) {
+              let fill = io.fill(usize::MAX, read_until);
+              // A read over TLS flushes first, so the request may have gone out in it. A failure
+              // can be judged before the next write reports that.
+              engine.note_exposed(io.progress().exposed() > *mark);
+              match fill {
                 Ok(Some(0)) => {
                   engine.handle_eof(Instant::now(), io.input_end().unwrap_or(InputEnd::Clean));
                   just_read = true;
@@ -1340,5 +1344,45 @@ mod tests {
       !saw_bytes.load(Ordering::SeqCst),
       "no request byte may be transmitted after total has already expired"
     );
+  }
+
+  /// A read over TLS sends what is sealed before it reads, and no write step reports that. Here the
+  /// request goes out beside the pump, whose first round then only reads.
+  #[test]
+  fn a_request_that_goes_out_in_a_read_is_not_unprocessed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut buf = [0u8; 1024];
+      assert!(sock.read(&mut buf).unwrap() > 0, "the request must arrive");
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let home = RecordingHome {
+      parked: Arc::new(Mutex::new(None)),
+    };
+    let req = Request::post(&format!("http://{addr}/orders"))
+      .unwrap()
+      .map_body(SendBody::Known);
+    let Ok(mut conn) = Box::new(Conn::new(stream, &ClientOptions::new())).begin(home, req, None)
+    else {
+      panic!("the request must be staged");
+    };
+
+    let Conn { io, output, .. } = &mut *conn;
+    let io = io.as_mut().unwrap();
+    while !output.is_empty() {
+      output.write_blocking(io, None).unwrap();
+    }
+    conn.write_stalled = true;
+
+    let PumpExit::Err(err) = conn.pump(Goal::Head) else {
+      panic!("nobody answers");
+    };
+    assert_eq!(err.kind(), ErrorKind::Closed);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    srv.join().unwrap();
   }
 }
