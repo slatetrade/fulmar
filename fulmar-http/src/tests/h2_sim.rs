@@ -2132,9 +2132,12 @@ async fn the_same_limits_over_both() {
     )
     .with_timeouts(Timeouts::server().with_body(Some(Duration::from_secs(3600))));
 
+  // `h1-proto` enforces a fixed 16 KiB head cap, so use 16 KiB for both HTTP/1.1 and HTTP/2
+  // (still far below the 1 MiB cap on `huge_h2_*`) and send a 17 KiB field that stays below
+  // HTTP/2's advertised `SETTINGS_MAX_HEADER_LIST_SIZE` (`16 KiB + 32 * max_fields`).
   let server_limits = Limits::server()
     .with_max_body_bytes(Some(64))
-    .with_max_head_bytes(256);
+    .with_max_head_bytes(16 * 1024);
   let server_timeouts = Timeouts::server().with_body(Some(Duration::from_secs(2)));
 
   for version in [Version::Http11, Version::H2] {
@@ -2155,7 +2158,7 @@ async fn the_same_limits_over_both() {
           .respond(Response::new(StatusCode::OK).with_body(vec![b'a'; 128]))
           .await;
       } else if path == "/big-resp-head" {
-        let big_val = "v".repeat(512);
+        let big_val = "v".repeat(17 * 1024);
         let _ = resp
           .respond(
             Response::new(StatusCode::OK)
@@ -2228,7 +2231,7 @@ async fn the_same_limits_over_both() {
       .with_limits(
         Limits::client()
           .with_max_body_bytes(Some(64))
-          .with_max_head_bytes(256),
+          .with_max_head_bytes(16 * 1024),
       )
       .with_timeouts(
         Timeouts::client()
@@ -2248,10 +2251,10 @@ async fn the_same_limits_over_both() {
       .unwrap();
     assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE, "{version:?}");
 
-    // 2. Server max_head_bytes -> 431 (or H2 refused head error).
+    // 2. Server max_head_bytes -> 431.
     let req_big_head = Request::get("http://h/head")
       .unwrap()
-      .with_field("x-big", "h".repeat(512))
+      .with_field("x-big", "h".repeat(17 * 1024))
       .unwrap();
     let resp = client.send_request(req_big_head).await.unwrap();
     assert_eq!(
