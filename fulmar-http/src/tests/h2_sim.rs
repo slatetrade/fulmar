@@ -2273,12 +2273,15 @@ async fn the_same_limits_over_both() {
     drop(tx);
     assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT, "{version:?}");
 
-    // 4. Client max_body_bytes -> Refused(Body).
-    let resp = client
+    // 4. Client max_body_bytes -> Refused(Body) (rejected at head for known Content-Length or
+    //    while collecting the body).
+    let err = match client
       .send_request(Request::get("http://h/big-resp-body").unwrap())
       .await
-      .unwrap();
-    let err = resp.into_body().collect(1024).await.unwrap_err();
+    {
+      Ok(resp) => resp.into_body().collect(1024).await.unwrap_err(),
+      Err(err) => err.into_parts().0,
+    };
     assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body), "{version:?}");
 
     // 5. Client max_head_bytes -> Refused(Head).
