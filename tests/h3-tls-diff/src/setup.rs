@@ -39,6 +39,33 @@ impl Certified {
   }
 }
 
+/// The groups for the key exchange, by their numbers, with the first choice first:
+/// X25519MLKEM768, x25519, secp256r1 and secp384r1.
+///
+/// The defaults of the two rustls are in another order. A server of 0.23 insists on its
+/// first choice, so with them the versions would ask for another ClientHello, and not the
+/// adapters.
+const GROUPS: &[u16] = &[0x11ec, 0x001d, 0x0017, 0x0018];
+/// The one for which a client sends no key share before it is asked.
+const LAST_GROUP: &[u16] = &[0x0018];
+
+impl Setup {
+  fn server_groups(&self) -> &'static [u16] {
+    if self.retries_hello {
+      LAST_GROUP
+    } else {
+      GROUPS
+    }
+  }
+}
+
+/// Leaves those of `wanted` that are there, in its order.
+fn choose<G>(groups: &mut Vec<G>, wanted: &[u16], number: impl Fn(&G) -> u16) {
+  let place = |group: &G| wanted.iter().position(|one| *one == number(group));
+  groups.retain(|group| place(group).is_some());
+  groups.sort_by_key(place);
+}
+
 fn authority() -> CertifiedIssuer<'static, KeyPair> {
   let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
   params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -109,7 +136,7 @@ mod quinn {
   use super::*;
   use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
   use rustls_023::{
-    ClientConfig, NamedGroup, RootCertStore, ServerConfig,
+    ClientConfig, RootCertStore, ServerConfig,
     crypto::{CryptoProvider, aws_lc_rs, ring},
     server::WebPkiClientVerifier,
     version::TLS13,
@@ -117,11 +144,13 @@ mod quinn {
 
   // That of ring has no post-quantum group, and is compared all the same.
   #[expect(deprecated)]
-  fn provider(provider: Provider) -> CryptoProvider {
-    match provider {
+  fn provider(provider: Provider, groups: &[u16]) -> Arc<CryptoProvider> {
+    let mut provider = match provider {
       Provider::Ring => ring::default_provider(),
       Provider::AwsLcRs => aws_lc_rs::default_provider(),
-    }
+    };
+    choose(&mut provider.kx_groups, groups, |group| group.name().into());
+    Arc::new(provider)
   }
 
   fn roots(root: &CertificateDer<'static>) -> RootCertStore {
@@ -131,7 +160,8 @@ mod quinn {
   }
 
   pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider(setup.provider)))
+    let provider = provider(setup.provider, GROUPS);
+    let builder = ClientConfig::builder_with_provider(provider)
       .with_protocol_versions(&[&TLS13])
       .unwrap()
       .with_root_certificates(roots(&setup.trusted));
@@ -147,12 +177,7 @@ mod quinn {
   }
 
   pub(super) fn server(setup: &Setup) -> [Arc<dyn crypto::ServerConfig>; 2] {
-    let mut provider = provider(setup.provider);
-    if setup.retries_hello {
-      let is_asked = |group: NamedGroup| group == NamedGroup::secp384r1;
-      provider.kx_groups.retain(|group| is_asked(group.name()));
-    }
-    let provider = Arc::new(provider);
+    let provider = provider(setup.provider, setup.server_groups());
     let builder = ServerConfig::builder_with_provider(provider.clone())
       .with_protocol_versions(&[&TLS13])
       .unwrap();
@@ -183,17 +208,20 @@ mod fulmar {
   use fulmar_tls::{
     rustls::{
       ClientConfig, RootCertStore, ServerConfig,
-      crypto::{CryptoProvider, Identity, kx::NamedGroup},
+      crypto::{CryptoProvider, Identity},
       server::WebPkiClientVerifier,
     },
     rustls_aws_lc_rs, rustls_ring,
   };
 
-  fn provider(provider: Provider) -> CryptoProvider {
-    match provider {
+  fn provider(provider: Provider, groups: &[u16]) -> Arc<CryptoProvider> {
+    let mut provider = match provider {
       Provider::Ring => rustls_ring::DEFAULT_PROVIDER.clone(),
       Provider::AwsLcRs => rustls_aws_lc_rs::DEFAULT_PROVIDER.clone(),
-    }
+    };
+    let known = provider.kx_groups.to_mut();
+    choose(known, groups, |group| group.name().into());
+    Arc::new(provider)
   }
 
   fn roots(root: &CertificateDer<'static>) -> Arc<RootCertStore> {
@@ -207,7 +235,7 @@ mod fulmar {
   }
 
   pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
-    let builder = ClientConfig::builder(Arc::new(provider(setup.provider)))
+    let builder = ClientConfig::builder(provider(setup.provider, GROUPS))
       .with_root_certificates(roots(&setup.trusted));
     let mut config = match &setup.client {
       Some(own) => builder.with_client_auth_cert(identity(own), own.key.clone_key()),
@@ -220,15 +248,7 @@ mod fulmar {
   }
 
   pub(super) fn server(setup: &Setup) -> [Arc<dyn crypto::ServerConfig>; 2] {
-    let mut provider = provider(setup.provider);
-    if setup.retries_hello {
-      let is_asked = |group: NamedGroup| group == NamedGroup::secp384r1;
-      provider
-        .kx_groups
-        .to_mut()
-        .retain(|group| is_asked(group.name()));
-    }
-    let provider = Arc::new(provider);
+    let provider = provider(setup.provider, setup.server_groups());
     let builder = ServerConfig::builder(provider.clone());
     let builder = if setup.client.is_some() {
       let roots = roots(setup.authority.der());
