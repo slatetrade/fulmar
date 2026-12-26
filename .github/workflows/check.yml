@@ -11,6 +11,11 @@ name: Check
 # what is red without a turn:
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
+#
+# And with a crate as `tiers` it builds the library of that crate as `--all-features`
+# never does: without a feature, with `alloc` alone and with `no-atomic` alone.
+#
+#     gh workflow run check.yml -f ref=<branch> -f tiers=h3-proto
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +25,11 @@ on:
         type: string
       test:
         description: A crate whose tests run in place of the check
+        required: false
+        default: ''
+        type: string
+      tiers:
+        description: A crate that is built without features, with `alloc` and with `no-atomic`, in place of the check
         required: false
         default: ''
         type: string
@@ -33,12 +43,12 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: check ${{ inputs.ref }} ${{ inputs.test }}
+    name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -49,24 +59,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ inputs.tiers && 'thumbv6m-none-eabi' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check${{ inputs.test && '-test' }}
+          shared-key: check${{ inputs.test && '-test' }}${{ inputs.tiers && '-tiers' }}
       # The command of the job `clippy` in ci.yml. `--keep-going` shows the errors of
       # every crate, and not of the first alone.
       - name: The workspace with every feature
-        if: ${{ !inputs.test }}
+        if: ${{ !inputs.test && !inputs.tiers }}
         run: cargo clippy --workspace --all-features --tests --examples --keep-going -- -D warnings
       # The tests under loom stand behind a cfg of their own.
       - name: The tests under loom
-        if: ${{ !cancelled() && !inputs.test }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
         run: cargo check -p fulmar-proto -p fulmar-net --all-features --tests --release --keep-going
       # Each fuzz crate is a workspace of its own, which the first step does not see.
       # `cargo fuzz` sets this cfg, and some targets need what stands behind it.
       - name: The fuzz targets
-        if: ${{ !cancelled() && !inputs.test }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fuzzing
         run: |
@@ -76,6 +87,33 @@ jobs:
             cargo check --manifest-path "$manifest" --keep-going || failed=1
             echo "::endgroup::"
           done
+          exit "$failed"
+      # The bare and the `no-atomic` build are for cores without an atomic
+      # compare-and-swap too, so both are also built for one, the Cortex-M0+. A crate
+      # that does not have one of the two features is not built with it.
+      - name: The library on each tier
+        if: ${{ !cancelled() && inputs.tiers }}
+        env:
+          CRATE: ${{ inputs.tiers }}
+        run: |
+          failed=0
+          build() {
+            echo "::group::cargo check --no-default-features $*"
+            cargo check -p "$CRATE" --lib --no-default-features "$@" || failed=1
+            echo "::endgroup::"
+          }
+          has() {
+            cargo metadata --no-deps --format-version 1 |
+              jq -e --arg crate "$CRATE" --arg feature "$1" \
+                'any(.packages[]; .name == $crate and (.features | has($feature)))' > /dev/null
+          }
+          build
+          build --target thumbv6m-none-eabi
+          if has alloc; then build --features alloc; fi
+          if has no-atomic; then
+            build --features no-atomic
+            build --features no-atomic --target thumbv6m-none-eabi
+          fi
           exit "$failed"
       # No `-Dwarnings` here: a warning must not hide a test.
       - name: The tests of the crate
