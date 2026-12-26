@@ -15,6 +15,7 @@ use core::{
   any::Any,
   fmt,
   sync::atomic::{AtomicUsize, Ordering},
+  time::Duration,
 };
 use fulmar_tls::rustls::{
   self, ClientConfig, ClientSide, CommonState, Connection, KeyingMaterialExporter, ServerConfig,
@@ -615,6 +616,7 @@ impl crypto::Session for Session {
         Some(rustls::HandshakeKind::Resumed | rustls::HandshakeKind::ResumedWithHelloRetryRequest)
       ),
       may_migrate: conn.peer_parameters().is_some_and(allow_migration),
+      idle_timeout: conn.peer_parameters().and_then(idle_timeout),
     }))
   }
 
@@ -876,6 +878,7 @@ pub(crate) struct HandshakeData {
   suite: u16,
   resumed: bool,
   may_migrate: bool,
+  idle_timeout: Option<Duration>,
 }
 
 impl HandshakeData {
@@ -903,6 +906,12 @@ impl HandshakeData {
   pub(crate) fn may_migrate(&self) -> bool {
     self.may_migrate
   }
+
+  /// How long the peer keeps a connection on which nothing comes. `None`: it has set no limit.
+  #[allow(dead_code)] // for the clocks of a client
+  pub(crate) fn idle_timeout(&self) -> Option<Duration> {
+    self.idle_timeout
+  }
 }
 
 impl fmt::Debug for HandshakeData {
@@ -913,6 +922,7 @@ impl fmt::Debug for HandshakeData {
       .field("suite", &self.suite)
       .field("resumed", &self.resumed)
       .field("may_migrate", &self.may_migrate)
+      .field("idle_timeout", &self.idle_timeout)
       .finish()
   }
 }
@@ -926,20 +936,38 @@ fn allow_migration(mut parameters: &[u8]) -> bool {
 
   while !parameters.is_empty() {
     match parameter(parameters) {
-      Some((id, rest)) if id != DISABLE_ACTIVE_MIGRATION => parameters = rest,
+      Some((id, _, rest)) if id != DISABLE_ACTIVE_MIGRATION => parameters = rest,
       _ => return false,
     }
   }
   true
 }
 
-/// The identifier of the first of `parameters`, and what comes behind it.
-fn parameter(parameters: &[u8]) -> Option<(u64, &[u8])> {
+/// How long the peer keeps a connection on which nothing comes: `max_idle_timeout` of its
+/// `parameters` (RFC 9000 section 18.2). `None`: it has set no limit, or the octets up to it
+/// cannot be read. quinn-proto goes by it, and tells nobody.
+fn idle_timeout(mut parameters: &[u8]) -> Option<Duration> {
+  const MAX_IDLE_TIMEOUT: u64 = 0x01;
+
+  while !parameters.is_empty() {
+    let (id, value, rest) = parameter(parameters)?;
+    if id == MAX_IDLE_TIMEOUT {
+      let (_, millis) = h3_proto::varint::decode(value).ok()?;
+      return (millis > 0).then(|| Duration::from_millis(millis));
+    }
+    parameters = rest;
+  }
+  None
+}
+
+/// The identifier of the first of `parameters`, its value, and what comes behind it.
+fn parameter(parameters: &[u8]) -> Option<(u64, &[u8], &[u8])> {
   let (used, id) = h3_proto::varint::decode(parameters).ok()?;
   let rest = parameters.get(used..)?;
   let (used, len) = h3_proto::varint::decode(rest).ok()?;
-  let value = rest.get(used..)?;
-  Some((id, value.get(usize::try_from(len).ok()?..)?))
+  let len = usize::try_from(len).ok()?;
+  let (value, rest) = rest.get(used..)?.split_at_checked(len)?;
+  Some((id, value, rest))
 }
 
 /// What `Session::peer_identity` gives as `Any`: the peer's certificates, its own first.
