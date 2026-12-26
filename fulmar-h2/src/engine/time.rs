@@ -28,6 +28,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     if self.stage == Stage::Closed {
       return None;
     }
+    if self.pending_write_clock && self.options.timeouts().write().is_some() {
+      return Some(self.last_now);
+    }
     self.clocks.deadline()
   }
 
@@ -152,11 +155,14 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     mut on: F,
   ) -> Result<(), Fault> {
     self.last_now = now;
+    self.flush_pending_write_clock(now);
 
     // Always deliver failures queued by calls without `on`.
     self.drain_pending_failures(&mut on);
 
-    if let Some(fault) = self.fatal_fault {
+    if self.fatal_fault_due
+      && let Some(fault) = self.fatal_fault
+    {
       self.fatal_fault_due = false;
       return Err(fault);
     }
@@ -171,7 +177,11 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
     // 1. Fatal silent connection clocks: connection `write` and keepalive timeout.
     if self.conn_write.has_ended(now) {
+      let already_fatal = self.fatal_fault.is_some();
       let fault = self.fail_silent_clock(Phase::Write, &mut on);
+      if already_fatal {
+        return Ok(());
+      }
       return Err(fault);
     }
     if let KeepAliveState::Waiting { started } = self.ka_state
@@ -182,6 +192,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     {
       let fault = self.fail_silent_clock(Phase::KeepAlive, &mut on);
       return Err(fault);
+    }
+
+    if self.stage == Stage::Closing {
+      // Only connection write timeout may fire while draining final GOAWAY frames; re-note it
+      // and return without firing handshake/idle/max_age/drain/stream clocks again.
+      self.clocks.note(self.conn_write.end());
+      return Ok(());
     }
 
     // 2. Handshake clock: GOAWAY(SETTINGS_TIMEOUT), `Closing`, `End::Other`.
@@ -234,7 +251,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     if !Ro::IS_CLIENT
       && self.max_age.has_ended(now)
-      && matches!(self.stage, Stage::Handshake | Stage::Open)
+      && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
+      && !self.local_shutdown
     {
       self.max_age.stop();
       self.begin_shutdown(now, ErrorKind::Closed);
@@ -375,7 +393,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.settle(Some(now));
     self.drain_pending_failures(&mut on);
 
-    if let Some(fault) = self.fatal_fault {
+    if self.fatal_fault_due
+      && let Some(fault) = self.fatal_fault
+    {
       self.fatal_fault_due = false;
       return Err(fault);
     }
@@ -431,7 +451,36 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     conn_fault
   }
 
+  /// Records that a call without a `now` argument queued outbound bytes while `conn_write` is not
+  /// yet running, so the next timestamped entry point arms `conn_write` from fresh `now`.
+  pub(crate) fn note_pending_write_clock(&mut self) {
+    if self.stage == Stage::Closed {
+      self.pending_write_clock = false;
+      self.conn_write.stop();
+      return;
+    }
+    let needs_write = !self.out.is_empty() || self.exposed < self.out.taken();
+    if needs_write {
+      if !self.conn_write.runs() {
+        self.pending_write_clock = true;
+      }
+    } else {
+      self.pending_write_clock = false;
+      self.conn_write.stop();
+    }
+  }
+
+  /// Arms `conn_write` from fresh `now` if a non-timestamped call (`inform`, `set_max_body`,
+  /// `set_priority`) queued bytes while `conn_write` was stopped.
+  pub(crate) fn flush_pending_write_clock(&mut self, now: Instant) {
+    if self.pending_write_clock {
+      self.pending_write_clock = false;
+      self.update_conn_write_clock(now);
+    }
+  }
+
   pub(crate) fn update_conn_write_on_written(&mut self, now: Instant) {
+    self.pending_write_clock = false;
     if self.stage == Stage::Closed {
       self.conn_write.stop();
       return;
@@ -452,6 +501,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   }
 
   pub(crate) fn update_conn_write_clock(&mut self, now: Instant) {
+    self.pending_write_clock = false;
     if self.stage == Stage::Closed {
       self.conn_write.stop();
       return;
@@ -520,6 +570,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   }
 
   pub(crate) fn update_request_head_clock(&mut self, now: Instant) {
+    let completed = std::mem::replace(&mut self.field_block_completed, false);
     if Ro::IS_CLIENT {
       return;
     }
@@ -530,7 +581,10 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     match self.core.inbound_state() {
       InboundState::InFieldBlock(sid) => {
-        if !self.request_head.runs() || self.request_head_stream.is_some_and(|prev| prev != sid) {
+        if completed
+          || !self.request_head.runs()
+          || self.request_head_stream.is_some_and(|prev| prev != sid)
+        {
           self.request_head.start(now);
           self.clocks.note(self.request_head.end());
         }
@@ -557,6 +611,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   pub(crate) fn stop_all_connection_clocks(&mut self) {
     self.clocks.begin_walk();
+    self.pending_write_clock = false;
     self.handshake.stop();
     self.conn_write.stop();
     self.conn_window_clock.stop();

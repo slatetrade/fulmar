@@ -127,6 +127,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) drain: Clock,
   pub(crate) request_head: Clock,
   pub(crate) request_head_stream: Option<StreamId>,
+  pub(crate) field_block_completed: bool,
+  pub(crate) pending_write_clock: bool,
   pub(crate) max_age: Clock,
   pub(crate) ka_state: KeepAliveState,
   pub(crate) last_recv: Instant,
@@ -398,7 +400,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     if discard_total > 0 || need_owing {
       self.settle(None);
-      self.update_conn_write_clock(self.last_now);
+      self.note_pending_write_clock();
     }
   }
 

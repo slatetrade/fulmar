@@ -4373,3 +4373,74 @@ fn a_server_that_never_reads() {
     assert!(eng.outbound().is_empty());
   }
 }
+
+#[test]
+fn peer_rst_before_handle_deadline_preserves_deferred_client_request_head() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+  let opts = Options::client().with_write_burst(burst);
+  let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
+  let mut peer = Peer::new();
+  let mut exp = 0u64;
+  let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+  // Open target POST stream with declared Exact(4) body length and flush its request HEADERS to
+  // the peer so the peer knows stream ID 1.
+  let k_target = eng
+    .request(
+      t0,
+      post_head("https://a.example/preserve-head"),
+      BodyLength::Exact(4),
+      false,
+      RequestSettings::default(),
+    )
+    .expect("target req");
+  let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+  let target_sid = StreamId::new(1).expect("s1");
+  assert!(peer.streams.contains_key(&target_sid));
+
+  // Open a filler stream and fill the outbound batch to `write_burst` so the target stream's
+  // deferred failure reset waits behind backpressure.
+  let k_fill = eng
+    .request(
+      t0,
+      post_head("https://a.example/fill"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .expect("fill req");
+  let _ = eng
+    .send(t0, k_fill, Bytes::from(vec![b'F'; burst + 16_384]))
+    .expect("fill send");
+  eng.fill(t0);
+  assert!(eng.outbound().len() >= burst);
+
+  // Trigger a deferred outbound failure on target stream (finish with 0 bytes vs Exact(4) ->
+  // BodySource) while local reset cannot flush yet; peer sends RST_STREAM before handle_deadline.
+  let _ = eng.finish(t0, k_target, None);
+  eng.fill(t0);
+
+  let rst = raw_rst_stream(target_sid, H2Error::Cancel);
+  eng.receive(t0, &rst, |_| {}).expect("recv peer rst");
+
+  // handle_deadline must deliver StreamFailure still carrying the saved RequestHead!
+  let mut saved_path: Option<String> = None;
+  eng
+    .handle_deadline(t0, |item| {
+      if let Inbound::Failed(mut f) = item
+        && f.key() == k_target
+      {
+        assert_eq!(f.fault().kind(), ErrorKind::BodySource);
+        saved_path = f.take_head().map(|h| h.path().to_string());
+      }
+    })
+    .expect("handle_deadline");
+  assert_eq!(
+    saved_path.as_deref(),
+    Some("/preserve-head"),
+    "peer RST_STREAM before handle_deadline must not clear pending StreamFailure's RequestHead"
+  );
+  eng.release(t0, k_target);
+  eng.release(t0, k_fill);
+}

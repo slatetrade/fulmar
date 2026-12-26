@@ -122,6 +122,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(options.timeouts().request_head()),
       request_head_stream: None,
+      field_block_completed: false,
+      pending_write_clock: false,
       max_age,
       ka_state,
       last_recv: now,
@@ -220,14 +222,23 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       return Err(SendRefused::Invalid);
     }
 
-    let rule =
-      if is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
-        BodyRule::Omit
-      } else {
-        BodyRule::Send
-      };
+    // RFC 9113 §8.5 / RFC 9110 §8.6: any 2xx response to CONNECT (plain or extended) establishes
+    // a bidirectional tunnel (`BodyRule::Send`, never `Omit`) and must not carry `content-length`.
+    let is_connect_success = is_any_connect && status.is_success();
+    let rule = if is_connect_success {
+      BodyRule::Send
+    } else if is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
+    {
+      BodyRule::Omit
+    } else {
+      BodyRule::Send
+    };
 
-    if end && rule == BodyRule::Send && length != BodyLength::Exact(0) {
+    if end
+      && rule == BodyRule::Send
+      && !matches!(length, BodyLength::Exact(0))
+      && !(is_connect_success && length == BodyLength::Unknown)
+    {
       return Err(SendRefused::Invalid);
     }
 
@@ -236,6 +247,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     };
 
     let wire_end = end || rule == BodyRule::Omit;
+    let effective_length = if is_connect_success {
+      BodyLength::Unknown
+    } else {
+      length
+    };
 
     // Derive updated priority from response `priority` header lines (RFC 9218 §8) and the
     // CONNECT 2xx sharing rule before moving `head`.
@@ -245,11 +261,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
         prio = ov.apply_to(prio);
       }
     }
-    let always_shares = cur_always_shares || (is_any_connect && status.is_success());
+    let always_shares = cur_always_shares || is_connect_success;
     let new_urgency = prio.urgency();
     let new_shares = prio.incremental() || always_shares;
 
-    let adapter = ResponseHeaders::new(&head, self.date, length, rule, is_req_head);
+    let adapter = ResponseHeaders::new(&head, self.date, effective_length, rule, is_req_head);
     let res = self.ask(|core| core.send_response(id, &adapter, wire_end));
 
     match res {
@@ -262,7 +278,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
           slot.urgency = new_urgency;
-          slot.length = length;
+          slot.length = effective_length;
           slot.head.clear();
           if !wire_end {
             slot.send_state = SendState::Body;
@@ -289,7 +305,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           slot.set_flag(FLAG_ALWAYS_SHARES, always_shares);
           slot.set_flag(FLAG_SHARES, new_shares);
           slot.urgency = new_urgency;
-          slot.length = length;
+          slot.length = effective_length;
           slot.head = SlotHead::Response(head);
           slot.send_state = if wire_end {
             SendState::Flush
@@ -370,7 +386,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           }
         }
         self.settle(None);
-        self.update_conn_write_clock(self.last_now);
+        self.note_pending_write_clock();
         Ok(())
       }
       Err(h2_proto::Error::WouldBlock) => {
@@ -398,12 +414,13 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
           Some(Reason::InternalError),
         );
         self.settle(None);
-        self.update_conn_write_clock(self.last_now);
+        self.note_pending_write_clock();
         Err(SendRefused::Gone)
       }
       Err(h2_proto::Error::Closed) => Err(SendRefused::Gone),
       Err(h2_proto::Error::Protocol(code)) => {
-        self.fail_protocol_no_on(Some(self.last_now), code);
+        self.fail_protocol_no_on(None, code);
+        self.note_pending_write_clock();
         Err(SendRefused::Gone)
       }
       Err(_) => Err(SendRefused::Invalid),
