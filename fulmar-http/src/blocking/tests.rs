@@ -126,9 +126,15 @@ fn a_gift_at_the_last_moment() {
     let holder = pool.checkout(&origin, Want::new(), None).unwrap();
     req_tx.send(()).unwrap();
 
-    // Wait until the worker has entered the waiter queue.
+    // Wait until the worker has entered the waiter queue, or has already entered and timed out
+    // while this thread was preempted.
     let wait_enter = Instant::now();
+    let mut already_done = None;
     while pool.stats().waiting() == 0 {
+      if let Ok(got) = res_rx.try_recv() {
+        already_done = Some(got);
+        break;
+      }
       assert!(
         wait_enter.elapsed() < Duration::from_secs(2),
         "iter {i}: waiter did not enter queue"
@@ -136,14 +142,18 @@ fn a_gift_at_the_last_moment() {
       thread::yield_now();
     }
 
-    // Sweep right across the timeout moment.
-    let spin_until = Instant::now() + Duration::from_micros(delay_us);
-    while Instant::now() < spin_until {
-      thread::yield_now();
-    }
-    holder.home.park(holder.connection, None);
-
-    let worker_got_conn = res_rx.recv().unwrap();
+    let worker_got_conn = if let Some(got) = already_done {
+      holder.home.park(holder.connection, None);
+      got
+    } else {
+      // Sweep right across the timeout moment.
+      let spin_until = Instant::now() + Duration::from_micros(delay_us);
+      while Instant::now() < spin_until {
+        thread::yield_now();
+      }
+      holder.home.park(holder.connection, None);
+      res_rx.recv().unwrap()
+    };
     if worker_got_conn {
       got_gift += 1;
       if timed_out == 0 {
@@ -576,4 +586,117 @@ fn each_limit_at_its_time() {
     assert_wait_window("total", t0.elapsed(), total_limit);
     srv.join().unwrap();
   }
+}
+
+#[test]
+fn retry_keeps_worse_class_from_first_attempt() {
+  use fulmar_h1::{
+    ClientOptions as H1ClientOptions,
+    blocking::{H1Connection, SendBody},
+  };
+  use fulmar_net::blocking::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use std::net::{Shutdown, SocketAddr, TcpStream};
+
+  struct OneConnThenRefuse {
+    addr: SocketAddr,
+    dials: AtomicUsize,
+    h1_opts: H1ClientOptions,
+  }
+
+  impl BlockingProtocol for OneConnThenRefuse {
+    type Exclusive = H1Connection<super::pool::BlockingHome<Self>>;
+
+    fn connect(&self, _to: &Origin, _until: Option<Instant>) -> Result<Self::Exclusive, Error> {
+      if self.dials.fetch_add(1, Ordering::SeqCst) > 0 {
+        return Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      }
+      let tcp = TcpStream::connect(self.addr)
+        .map_err(|err| Error::new(ErrorKind::Connect, RetryClass::Unprocessed).with_source(err))?;
+      let info = ConnectInfo::new(Some(self.addr)).with_local(tcp.local_addr().ok());
+      Ok(H1Connection::new(
+        NetStream::plain(tcp, info),
+        &self.h1_opts,
+      ))
+    }
+  }
+
+  impl BlockingWire for OneConnThenRefuse {
+    fn exchange(
+      lease: BlockingLease<Self>,
+      request: Request<SendBody>,
+      total: Option<Instant>,
+    ) -> SendOutcome {
+      lease.connection.send_request(lease.home, request, total)
+    }
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+
+    // Serve warm-up GET so the connection becomes reused in the pool.
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    buf.drain(..head_end);
+    sock
+      .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+      .unwrap();
+    sock.flush().unwrap();
+
+    // Read the idempotent POST whole (head + 7-byte body) and close without answering so the
+    // first attempt ends with `Closed`/`IdleClosed`.
+    let post_head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    while buf.len() < post_head_end + 7 {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0);
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&buf[post_head_end..post_head_end + 7], b"order=1");
+    let _ = sock.shutdown(Shutdown::Both);
+  });
+
+  let (_, pool_limits, limits, timeouts, config) =
+    ClientOptions::new().validate_and_split().unwrap();
+  let proto = OneConnThenRefuse {
+    addr,
+    dials: AtomicUsize::new(0),
+    h1_opts: H1ClientOptions::new()
+      .with_limits(limits)
+      .with_timeouts(timeouts),
+  };
+  let pool = BlockingPool::new(proto, pool_limits, &timeouts);
+  let core = BlockingClientCore::new(pool, config);
+
+  let warm = core
+    .send_request(Request::get(&format!("http://{addr}/warm")).unwrap())
+    .unwrap();
+  assert_eq!(warm.into_body().collect(64).unwrap(), b"ok");
+
+  let post = Request::post(&format!("http://{addr}/order"))
+    .unwrap()
+    .with_idempotent(true)
+    .with_body("order=1");
+  let err = core.send_request(post).unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::Connect);
+  assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+
+  srv.join().unwrap();
 }

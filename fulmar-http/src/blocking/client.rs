@@ -163,9 +163,13 @@ impl<P: BlockingWire> BlockingClientCore<P> {
 
     let mut want = Want::new().with_lane(lane);
     let mut attempt: u32 = 0;
+    let mut first_class = RetryClass::Unprocessed;
 
     loop {
-      let lease = self.pool.checkout(&prepared.origin, want, total)?;
+      let lease = self
+        .pool
+        .checkout(&prepared.origin, want, total)
+        .map_err(|err| err.with_worse_class(first_class))?;
       let reused = lease.home.is_reused();
       let saved_options = request.options().clone();
 
@@ -197,6 +201,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
           return Ok(response);
         }
         Err((err, mut returned)) => {
+          let err = err.with_worse_class(first_class);
           let time_left = total.is_none_or(|deadline| Instant::now() < deadline);
           let options = returned.as_deref().map_or(&saved_options, Request::options);
           let next_want = retry::again(
@@ -214,6 +219,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
             if retry::is_stream_refusal(&err) {
               retry_req.options_mut().set_after_refusal(true);
             }
+            first_class = err.retry_class();
             request = *retry_req;
             want = retry_want;
             attempt = 1;
