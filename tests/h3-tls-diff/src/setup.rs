@@ -39,22 +39,20 @@ impl Certified {
   }
 }
 
-/// The groups for the key exchange, by their numbers, with the first choice first:
-/// X25519MLKEM768, x25519, secp256r1 and secp384r1.
-///
-/// The defaults of the two rustls are in another order. A server of 0.23 insists on its
-/// first choice, so with them the versions would ask for another ClientHello, and not the
-/// adapters.
-const GROUPS: &[u16] = &[0x11ec, 0x001d, 0x0017, 0x0018];
-/// The one for which a client sends no key share before it is asked.
-const LAST_GROUP: &[u16] = &[0x0018];
+/// The client's groups for the key exchange, by their numbers: X25519MLKEM768, x25519 and
+/// secp384r1. It sends key shares for the first two alone, if it knows them.
+const CLIENT_GROUPS: &[u16] = &[0x11ec, 0x001d, 0x0018];
 
 impl Setup {
+  /// Either groups for which the client has sent a key share, or one for which it has not.
+  ///
+  /// rustls 0.23 ranks the groups by itself. A server of it that knew all three would ask
+  /// for a share of secp384r1, and one of 0.24 would take what is there.
   fn server_groups(&self) -> &'static [u16] {
     if self.retries_hello {
-      LAST_GROUP
+      &[0x0018]
     } else {
-      GROUPS
+      &[0x11ec, 0x001d]
     }
   }
 }
@@ -160,7 +158,7 @@ mod quinn {
   }
 
   pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
-    let provider = provider(setup.provider, GROUPS);
+    let provider = provider(setup.provider, CLIENT_GROUPS);
     let builder = ClientConfig::builder_with_provider(provider)
       .with_protocol_versions(&[&TLS13])
       .unwrap()
@@ -235,7 +233,7 @@ mod fulmar {
   }
 
   pub(super) fn client(setup: &Setup) -> Arc<dyn crypto::ClientConfig> {
-    let builder = ClientConfig::builder(provider(setup.provider, GROUPS))
+    let builder = ClientConfig::builder(provider(setup.provider, CLIENT_GROUPS))
       .with_root_certificates(roots(&setup.trusted));
     let mut config = match &setup.client {
       Some(own) => builder.with_client_auth_cert(identity(own), own.key.clone_key()),
