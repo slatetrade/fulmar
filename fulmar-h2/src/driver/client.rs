@@ -516,7 +516,7 @@ impl<S: Sharing> DriverRole<S> for Client {
 
     if published.open != is_open {
       published.open = is_open;
-      hub.open.store(is_open, Ordering::Relaxed);
+      hub.open.store(is_open, Ordering::Release);
       if !is_open {
         let janitor = hub.change.with(|told| {
           if told.state == Change::Open {
@@ -533,11 +533,11 @@ impl<S: Sharing> DriverRole<S> for Client {
     }
     if published.free != free {
       published.free = free;
-      hub.free.store(free, Ordering::Relaxed);
+      hub.free.store(free, Ordering::Release);
     }
     if published.queued != queued {
       published.queued = queued;
-      hub.queued.store(queued, Ordering::Relaxed);
+      hub.queued.store(queued, Ordering::Release);
     }
   }
 
@@ -666,7 +666,8 @@ impl<S: Sharing> Handle<S> {
     ));
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
     let ports = Ports::new(options.stream_window(), options.timeouts().body());
-    let owner = Owner::new(engine, stream, now, hub, ports, published);
+    let owner = Owner::new(engine, stream, now, hub, ports, published)
+      .with_linger(options.timeouts().linger());
     (Self { guard }, owner)
   }
 
@@ -731,17 +732,17 @@ impl<S: Sharing> Handle<S> {
 
   #[inline]
   pub(crate) fn is_open(&self) -> bool {
-    self.guard.hub.open.load(Ordering::Relaxed)
+    self.guard.hub.open.load(Ordering::Acquire)
   }
 
   #[inline]
   pub(crate) fn free_streams(&self) -> usize {
-    self.guard.hub.free.load(Ordering::Relaxed)
+    self.guard.hub.free.load(Ordering::Acquire)
   }
 
   #[inline]
   pub(crate) fn queued(&self) -> usize {
-    self.guard.hub.queued.load(Ordering::Relaxed)
+    self.guard.hub.queued.load(Ordering::Acquire)
   }
 
   pub(crate) fn poll_change(&self, cx: &mut Context<'_>) -> Poll<Change> {
@@ -984,15 +985,17 @@ where
           return Poll::Pending;
         }
         Err(err) => {
-          let (kind, cmd) = match err {
-            PushError::Full(cmd) => (ErrorKind::PoolFull, cmd),
-            PushError::Closed(cmd) => (ErrorKind::Closed, cmd),
+          let (err, cmd) = match err {
+            PushError::Full(cmd) => (
+              Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed),
+              cmd,
+            ),
+            PushError::Closed(cmd) => (closed_error(&self.hub), cmd),
           };
           let returned = match cmd {
             Command::Open(open) => open.into_request().map(Box::new),
             _ => None,
           };
-          let err = Error::new(kind, RetryClass::Unprocessed);
           return Poll::Ready(Err(SendError::new(err, returned)));
         }
       }
@@ -1087,7 +1090,7 @@ impl<S: Sharing> Future for ConnectTo<S> {
           )));
         }
         Err(PushError::Closed(_)) => {
-          return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
+          return Poll::Ready(Err(closed_error(&self.hub)));
         }
       }
     }
@@ -1308,6 +1311,9 @@ impl SharedConnection for ClientConnection {
 /// connection ended by [`ClientConnection::shutdown`], `idle` timeout, dropping the last
 /// handle, or the transport ending while no request was open. Otherwise resolves to the
 /// [`Error`] that ended the connection.
+///
+/// The last octets written on a stream or tunnel are guaranteed to be flushed to the peer only
+/// once this driver future has resolved.
 #[must_use = "a ClientDriver does nothing unless polled or spawned"]
 pub struct ClientDriver<N: Net> {
   owner: Owner<Client, N, Threads>,

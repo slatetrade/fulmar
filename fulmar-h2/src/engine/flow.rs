@@ -460,6 +460,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     if self.stage == Stage::Closed {
       return;
     }
+    self.flush_pending_write_clock(now);
     self.settle(Some(now));
     if matches!(self.stage, Stage::Closed | Stage::Closing) {
       return;
@@ -878,10 +879,6 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
 
   pub(crate) fn taken_impl(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.out.advance(octets)?;
-    self.settle(None);
-    if self.streams.is_empty() && self.out.is_empty() {
-      self.out.shrink();
-    }
     Ok(())
   }
 
@@ -1144,10 +1141,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let Some(slot) = self.streams.get_mut(stream) else {
         return;
       };
-      if slot.is_dead() || matches!(slot.recv_state, RecvState::Discard | RecvState::Ended) {
+      if slot.is_dead() || slot.recv_state == RecvState::Discard {
         return;
       }
-      slot.recv_state = RecvState::Discard;
+      let already_ended = slot.recv_state == RecvState::Ended;
+      if !already_ended {
+        slot.recv_state = RecvState::Discard;
+      }
       slot.body.stop();
       let unread = slot.unread;
       let pending = u64::from(slot.pending_credit);
@@ -1155,7 +1155,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       slot.pending_credit = 0;
       self.stats.unread = self.stats.unread.saturating_sub(unread);
       total = unread.saturating_add(pending);
-      if !Ro::IS_CLIENT
+      if !already_ended
+        && !Ro::IS_CLIENT
         && slot.send_state == SendState::Ended
         && !slot.is_terminated()
         && slot.pending_reset.is_none()
@@ -1421,7 +1422,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
       self.push_owing(stream);
       self.settle(None);
-      self.update_conn_write_clock(self.last_now);
+      self.note_pending_write_clock();
     }
   }
 

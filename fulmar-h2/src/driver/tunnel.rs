@@ -561,11 +561,17 @@ impl<S: Sharing> fmt::Debug for TunnelInner<S> {
 /// `Tunnel` is `Unpin + Send + 'static`, so it implements [`fulmar_net::Duplex`] and can carry
 /// `fulmar-reactor`'s WebSocket driver directly.
 ///
+/// **Writes below 16 KiB are buffered until `poll_flush` or `poll_close` (or until 16 KiB is
+/// reached).** Unlike a raw TCP socket, calling `write_all` on a short message and then waiting to
+/// read the peer's reply without flushing will wait forever, and helpers such as
+/// `futures_util::io::copy` flush only at EOF. Flush after every message that expects a reply.
+///
 /// Dropping a `Tunnel` before `poll_close` sends `RST_STREAM(CANCEL)` and discards buffered
 /// outbound octets (RFC 8441 §5). Dropping it after `poll_close` lets queued outbound octets and
 /// `END_STREAM` drain (bounded by the connection's `write` timeout), discards remaining peer
 /// octets to the connection window, and waits up to 5 s for the peer's `END_STREAM` before
-/// resetting with [`Reason::Cancel`].
+/// resetting with [`Reason::Cancel`]. The last octets written on a tunnel are with the peer only
+/// once the connection driver has resolved.
 ///
 /// **WebSocket over HTTP/2 cost:** every message takes one hand-over between tasks between the
 /// tunnel caller and the HTTP/2 connection owner. A latency-sensitive client that counts

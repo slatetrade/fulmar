@@ -127,6 +127,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) drain: Clock,
   pub(crate) request_head: Clock,
   pub(crate) request_head_stream: Option<StreamId>,
+  pub(crate) field_block_completed: bool,
+  pub(crate) pending_write_clock: bool,
   pub(crate) max_age: Clock,
   pub(crate) ka_state: KeepAliveState,
   pub(crate) last_recv: Instant,
@@ -217,7 +219,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
 
   /// Reports that the transport took `octets` from the front of [`outbound`](Self::outbound).
   ///
-  /// Those octets are forgotten from the batch. Always call [`written`](Self::written) behind it.
+  /// Those octets are forgotten from the batch. Always call [`written`](Self::written) behind it,
+  /// also after `taken(0)`: `written` updates `exposed` before settling queued frames.
   pub fn taken(&mut self, octets: usize) -> Result<(), WriteOverrun> {
     self.taken_impl(octets)
   }
@@ -226,8 +229,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   ///
   /// `exposed`: the peer may have read at most this many octets. `wire`: any monotonic count that
   /// grows whenever the socket accepts octets. Without TLS both equal the number of octets taken.
-  /// Call this after every write and flush, **including after one that failed**: failure retry
-  /// classification rests on it.
+  /// Always call this behind [`taken`](Self::taken), also after `taken(0)`, and after every write
+  /// and flush **including after one that failed**: failure retry classification and settling
+  /// queued frames rest on it.
   pub fn written(&mut self, now: Instant, exposed: u64, wire: u64) {
     self.written_impl(now, exposed, wire);
   }
@@ -398,7 +402,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     if discard_total > 0 || need_owing {
       self.settle(None);
-      self.update_conn_write_clock(self.last_now);
+      self.note_pending_write_clock();
     }
   }
 

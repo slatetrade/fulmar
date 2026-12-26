@@ -628,11 +628,15 @@ impl<S: Sharing> Ports<S> {
         let Some((receiver, waker, wants)) = port.outgoing.receiver_mut() else {
           break;
         };
-        if !*wants {
-          break;
-        }
         let mut cx = Context::from_waker(waker);
-        receiver.poll_data(&mut cx)
+        if !*wants {
+          match receiver.poll_failed(&mut cx) {
+            Poll::Ready(err) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => Poll::Pending,
+          }
+        } else {
+          receiver.poll_data(&mut cx)
+        }
       };
 
       match poll {
@@ -692,14 +696,16 @@ impl<S: Sharing> Ports<S> {
     self.feed(key, now, engine, wake)
   }
 
-  fn fail_from_body_source(&mut self, key: StreamKey, failure: Error) {
+  fn fail_from_body_source(&mut self, key: StreamKey, mut failure: Error) {
     let Some(port) = Self::slot_mut(&mut self.slots, key) else {
       return;
     };
     if port.reply.is_some() {
       let already_complete = port.head.is_some() && matches!(port.end, Some(Ok(_)));
       if !already_complete && port.ready_err.is_none() {
-        port.head = None;
+        if let Some(head) = port.head.take() {
+          failure = failure.with_head(head);
+        }
         port.clear_arrived();
         port.recv_ended = true;
         port.needs_reset = false;
@@ -1188,9 +1194,7 @@ impl<S: Sharing> Ports<S> {
                     receiver,
                     chunk_taken: false,
                     ..
-                  } if can_retry_channel => {
-                    Body::from_source(BodyParts::Channel(receiver).into_source())
-                  }
+                  } if can_retry_channel => Body::from(BodyParts::Channel(receiver)),
                   Outgoing::Channel { .. }
                   | Outgoing::Pumped { .. }
                   | Outgoing::Tunnel { .. }
@@ -1201,10 +1205,12 @@ impl<S: Sharing> Ports<S> {
               }
             }
           });
-          let error = Error::from(failure);
+          let mut error = Error::from(failure);
           if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+            if let Some(head) = port.head.take() {
+              error = error.with_head(head);
+            }
             port.clear_arrived();
-            port.head = None;
             port.orig_head = None;
             port.received_in_call = 0;
             port.needs_reset = false;

@@ -1054,11 +1054,15 @@ impl<S: Sharing> ServerPorts<S> {
         let Some((receiver, waker, wants)) = port.outgoing.receiver_mut() else {
           break;
         };
-        if !*wants {
-          break;
-        }
         let mut cx = Context::from_waker(waker);
-        receiver.poll_data(&mut cx)
+        if !*wants {
+          match receiver.poll_failed(&mut cx) {
+            Poll::Ready(err) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => break,
+          }
+        } else {
+          receiver.poll_data(&mut cx)
+        }
       };
 
       match poll {
@@ -1358,7 +1362,7 @@ impl<S: Sharing> ServerPorts<S> {
           ReleaseKind::Cut => ReleaseAction::TunnelCut,
         }
       } else {
-        let stop = if kind == ReleaseKind::Cut && !port.recv_ended {
+        let stop = if kind == ReleaseKind::Cut {
           port.recv_ended = true;
           true
         } else {

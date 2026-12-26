@@ -130,6 +130,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(None),
       request_head_stream: None,
+      field_block_completed: false,
+      pending_write_clock: false,
       max_age: Clock::new(None),
       ka_state,
       last_recv: now,

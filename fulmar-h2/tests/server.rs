@@ -17,9 +17,9 @@ use h2_proto::{
   frame::{FrameHeader, FrameType, SETTING_INITIAL_WINDOW_SIZE, decode_header, encode_header},
 };
 use peer::{
-  ClientPeer, hpack_literal_new, minimal_get_block, raw_continuation_frame, raw_headers_frame,
-  raw_ping, raw_priority_update, raw_rst_stream, raw_settings, raw_settings_empty,
-  raw_window_update, raw_window_update_zero,
+  ClientPeer, hpack_literal_new, minimal_get_block, minimal_post_block, raw_continuation_frame,
+  raw_goaway, raw_headers_frame, raw_ping, raw_priority_update, raw_rst_stream, raw_settings,
+  raw_settings_empty, raw_window_update, raw_window_update_zero,
 };
 use std::{
   io::IoSlice,
@@ -3473,4 +3473,589 @@ fn released_trailer_stream_does_not_drop_next_ended_stream() {
     "second ended stream must receive END_STREAM"
   );
   assert_eq!(engine.stats().open(), 0, "both streams must retire");
+}
+
+#[test]
+fn deferred_body_too_long_preserves_released_pending_response() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+  let opts = Options::server()
+    .with_write_burst(burst)
+    .with_max_concurrent_streams(256);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+
+  // Fill `core.tx` with 128 queued response heads so the next `respond` hits `WouldBlock`.
+  for i in 0..128 {
+    let _ = client.send_get(&format!("/fill-resp/{i}"), &[]);
+    let w = client.take_tx();
+    let mut k = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          k = Some(r.key());
+        }
+      })
+      .expect("recv");
+    let k = k.expect("k");
+    let _ = engine
+      .respond(
+        t0,
+        k,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .expect("resp");
+    engine.release(t0, k);
+  }
+
+  // Open a POST stream and deliver 100 bytes of request body.
+  let post_hdrs = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/btl-resp".to_vec()),
+  ];
+  let sid = client.send_request_head(&post_hdrs, false).expect("post");
+  client
+    .send_data_chunk(sid, &[b'X'; 100], true)
+    .expect("data");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv post");
+  let key = key.expect("post key");
+
+  // Lower max_body below already-received bytes (queues pending BodyTooLong), then respond with
+  // end=true under core backpressure (head waits in SlotHead::Response), release, and run
+  // handle_deadline before draining output.
+  engine.set_max_body(key, Some(10));
+  assert_eq!(
+    engine.respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::CONTENT_TOO_LARGE),
+      BodyLength::Exact(0),
+      true,
+    ),
+    Ok(BodyRule::Send)
+  );
+  engine.release(t0, key);
+  engine.handle_deadline(t0, |_| {}).expect("deadline");
+
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+  let st = client.streams.get(&sid).expect("client stream");
+  assert!(
+    st.headers_complete,
+    "accepted pending response head must still be transmitted"
+  );
+  assert_eq!(st.headers[0].value, b"413");
+  assert!(st.headers_end_stream);
+}
+
+#[test]
+fn inform_after_idle_gap_does_not_arm_stale_write_clock() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_write(Some(Duration::from_secs(5)))
+        .with_idle(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let sid = client.send_get("/early-hints", &[]);
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let key = key.expect("key");
+  assert!(engine.outbound().is_empty());
+
+  // 6 s elapse with empty outbound; inform(103) queues output without taking `now`.
+  let t6 = t0 + Duration::from_secs(6);
+  let mut hints = ResponseHead::new(StatusCode::EARLY_HINTS);
+  hints
+    .fields_mut()
+    .append("link", b"</app.css>; rel=preload")
+    .expect("link");
+  assert_eq!(engine.inform(key, &hints), Ok(()));
+  assert!(!engine.outbound().is_empty());
+
+  // handle_deadline at t=6 must arm conn_write at t=6+5=11, NOT time out from stale t=0+5=5.
+  engine
+    .handle_deadline(t6, |_| {})
+    .expect("no stale timeout");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(11)));
+
+  // At t=10 (before t=11), connection is still open and 103 drains cleanly.
+  let t10 = t0 + Duration::from_secs(10);
+  engine.handle_deadline(t10, |_| {}).expect("still open");
+  assert_eq!(engine.stage(), Stage::Open);
+
+  flush_to_client(&mut engine, &mut client, t10, &mut exposed);
+  let st = client.streams.get(&sid).expect("st");
+  assert_eq!(st.interims.len(), 1);
+  assert_eq!(st.interims[0][0].value, b"103");
+  engine.release(t10, key);
+
+  // Also verify that when output from inform(103) at t=6 stays stalled, write timeout fires at
+  // t=11 (not t=5).
+  let mut stalled = Engine::<Server, Bytes>::new(&opts, t0).expect("srv2");
+  let mut client2 = ClientPeer::new();
+  let mut exposed2 = 0u64;
+  handshake(&mut stalled, &mut client2, t0, &mut exposed2);
+  let _s2 = client2.send_get("/stalled-103", &[]);
+  let w2 = client2.take_tx();
+  let mut k2 = None;
+  stalled
+    .receive(t0, &w2, |item| {
+      if let Inbound::Request(r) = item {
+        k2 = Some(r.key());
+      }
+    })
+    .expect("recv2");
+  let k2 = k2.expect("k2");
+  assert_eq!(stalled.inform(k2, &hints), Ok(()));
+  // At t=6: call handle_deadline(t=6) first (which flushes the pending write clock to t=11 and
+  // clears any stale handshake/write clocks via walk), verifying connection stays open with
+  // deadline = t=11.
+  let err_check = stalled.handle_deadline(t6, |_| {});
+  assert!(err_check.is_ok(), "stalled inform must not time out at t=6");
+  assert_eq!(stalled.deadline(), Some(t0 + Duration::from_secs(11)));
+  let err = stalled
+    .handle_deadline(t0 + Duration::from_secs(11), |_| {})
+    .expect_err("stalled inform must time out at t=11");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+  assert_eq!(stalled.stage(), Stage::Closed);
+}
+
+#[test]
+fn stop_reading_after_recv_ended_returns_unread_connection_credit() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_stream_window(65_535)
+    .with_max_stream_window(65_535)
+    .with_connection_window(128 * 1024);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let post_hdrs = [
+    (b":method".to_vec(), b"POST".to_vec()),
+    (b":scheme".to_vec(), b"https".to_vec()),
+    (b":authority".to_vec(), b"a.example".to_vec()),
+    (b":path".to_vec(), b"/ended-unread".to_vec()),
+  ];
+  let payload = vec![b'U'; 50_000];
+  let sid = client
+    .send_request(&post_hdrs, &payload, None)
+    .expect("post");
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let key = key.expect("key");
+  assert_eq!(engine.stats().unread(), payload.len() as u64);
+
+  // Request body already ended (`RecvState::Ended`), handler stops reading while keeping stream
+  // open for its response.
+  engine.stop_reading(t0, key);
+  assert_eq!(engine.stats().unread(), 0, "unread credit must be cleared");
+
+  let wire = take_and_write(&mut engine, t0, &mut exposed);
+  let frames = decode_wire_frames(&wire);
+  assert!(
+    frames
+      .iter()
+      .any(|(h, _)| h.frame_type() == FrameType::WindowUpdate && h.stream_id() == StreamId::ZERO),
+    "connection-level WINDOW_UPDATE must be emitted for discarded unread bytes"
+  );
+  assert!(
+    !frames
+      .iter()
+      .any(|(h, _)| h.frame_type() == FrameType::RstStream && h.stream_id() == sid),
+    "no RST_STREAM should be queued when peer half already ended"
+  );
+
+  // Stream stays open to answer normally.
+  assert_eq!(
+    engine.respond(
+      t0,
+      key,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    ),
+    Ok(BodyRule::Send)
+  );
+  engine.release(t0, key);
+}
+
+#[test]
+fn fragmented_headers_and_trailers_on_same_stream_get_fresh_request_head_clock() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_idle(None)
+        .with_body(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  let sid = StreamId::new(1).expect("s1");
+  let post_block = minimal_post_block();
+  let split = post_block.len() / 2;
+
+  // At t=0: start fragmented request HEADERS without END_HEADERS or END_STREAM.
+  let part1 = raw_headers_frame(sid, &post_block[..split], false, false);
+  engine.receive(t0, &part1, |_| {}).expect("part1");
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(5)));
+
+  // At t=4: complete the request head AND start fragmented trailers on the SAME stream ID in one
+  // `receive` call.
+  let t4 = t0 + Duration::from_secs(4);
+  let mut trailer_block = Vec::new();
+  hpack_literal_new(&mut trailer_block, b"x-tr", b"value");
+  let mut combined = raw_continuation_frame(sid, &post_block[split..], true);
+  combined.extend_from_slice(&raw_headers_frame(sid, &trailer_block[..4], true, false));
+
+  let mut key = None;
+  engine
+    .receive(t4, &combined, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("combined recv");
+  assert!(key.is_some());
+
+  // At t=5: must NOT time out (trailer block started at t=4, deadline is t=9).
+  let t5 = t0 + Duration::from_secs(5);
+  engine
+    .handle_deadline(t5, |_| {})
+    .expect("fresh trailer block must not inherit t=0 request_head clock");
+  assert_eq!(engine.stage(), Stage::Open);
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(9)));
+
+  // At t=9: trailer block times out with RequestHead.
+  let t9 = t0 + Duration::from_secs(9);
+  let err = engine
+    .handle_deadline(t9, |_| {})
+    .expect_err("trailer block timeout at t=9");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+}
+
+#[test]
+fn peer_goaway_does_not_disable_server_max_age_and_drain() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_max_age(Some(Duration::from_secs(10)))
+    .with_timeouts(
+      Timeouts::server()
+        .with_drain(Some(Duration::from_secs(5)))
+        .with_idle(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  let _sid = client.send_get("/open", &[]);
+  let w = client.take_tx();
+  let mut key = None;
+  engine
+    .receive(t0, &w, |item| {
+      if let Inbound::Request(r) = item {
+        key = Some(r.key());
+      }
+    })
+    .expect("recv");
+  let key = key.expect("key");
+
+  // Peer sends GOAWAY while response stream is open -> server enters Draining, but max_age stays
+  // armed.
+  let ga = raw_goaway(StreamId::ZERO, H2Error::NoError);
+  engine
+    .receive(t0 + Duration::from_secs(2), &ga, |_| {})
+    .expect("peer goaway");
+  assert_eq!(engine.stage(), Stage::Draining);
+
+  // At t=10: max_age expires -> server initiates local graceful shutdown (GOAWAY + PING) and arms
+  // drain for t=15.
+  let t10 = t0 + Duration::from_secs(10);
+  engine.handle_deadline(t10, |_| {}).expect("max_age fires");
+  let wire = take_and_write(&mut engine, t10, &mut exposed);
+  let frames = decode_wire_frames(&wire);
+  assert!(
+    frames
+      .iter()
+      .any(|(h, _)| h.frame_type() == FrameType::GoAway),
+    "server must emit GOAWAY when max_age expires after peer GOAWAY"
+  );
+
+  // At t=15: drain expires -> open stream fails with Drain and server enters Closing.
+  let t15 = t0 + Duration::from_secs(15);
+  let mut failed_drain = false;
+  engine
+    .handle_deadline(t15, |item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == key
+      {
+        assert_eq!(f.fault().kind(), ErrorKind::Timeout(Phase::Drain));
+        failed_drain = true;
+      }
+    })
+    .expect("drain fires");
+  assert!(failed_drain, "open stream must time out on drain");
+  assert_eq!(engine.stage(), Stage::Closing);
+  engine.release(t15, key);
+}
+
+#[test]
+fn connect_2xx_establishes_tunnel_and_suppresses_content_length() {
+  let t0 = Instant::now();
+  let burst = 16_384;
+  let opts = Options::server()
+    .with_extended_connect(true)
+    .with_write_burst(burst)
+    .with_max_concurrent_streams(256);
+
+  // Part A: 204 response to CONNECT with end=false must NOT set END_STREAM and allows tunnel data.
+  {
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    let connect_hdrs = [
+      (b":method".to_vec(), b"CONNECT".to_vec()),
+      (b":authority".to_vec(), b"tunnel.example:443".to_vec()),
+    ];
+    let sid = client
+      .send_request_head(&connect_hdrs, false)
+      .expect("connect");
+    let w = client.take_tx();
+    let mut key = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          key = Some(r.key());
+        }
+      })
+      .expect("recv");
+    let key = key.expect("key");
+
+    let rule = engine
+      .respond(
+        t0,
+        key,
+        ResponseHead::new(StatusCode::NO_CONTENT),
+        BodyLength::Unknown,
+        false,
+      )
+      .expect("204 connect respond");
+    assert_eq!(
+      rule,
+      BodyRule::Send,
+      "2xx CONNECT must return BodyRule::Send"
+    );
+    let _ = engine
+      .send(t0, key, Bytes::from(b"tunnel-bytes".to_vec()))
+      .expect("tunnel send");
+    engine.finish(t0, key, None).expect("tunnel finish");
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+    let st = client.streams.get(&sid).expect("st");
+    assert!(st.headers_complete);
+    assert!(
+      !st.headers_end_stream,
+      "204 CONNECT must not force END_STREAM"
+    );
+    assert_eq!(st.headers[0].value, b"204");
+    assert_eq!(st.data, b"tunnel-bytes");
+    engine.release(t0, key);
+  }
+
+  // Part B: 200 CONNECT with BodyLength::Exact(10) suppresses content-length both immediately
+  // and when deferred behind 128 queued heads (`WouldBlock`).
+  {
+    let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+    let mut client = ClientPeer::new();
+    let mut exposed = 0u64;
+    handshake(&mut engine, &mut client, t0, &mut exposed);
+
+    // Immediate path.
+    let connect_hdrs = [
+      (b":method".to_vec(), b"CONNECT".to_vec()),
+      (b":authority".to_vec(), b"imm.example:443".to_vec()),
+    ];
+    let s_imm = client
+      .send_request_head(&connect_hdrs, false)
+      .expect("connect imm");
+    let w = client.take_tx();
+    let mut k_imm = None;
+    engine
+      .receive(t0, &w, |item| {
+        if let Inbound::Request(r) = item {
+          k_imm = Some(r.key());
+        }
+      })
+      .expect("recv imm");
+    let k_imm = k_imm.expect("k_imm");
+
+    assert_eq!(
+      engine.respond(
+        t0,
+        k_imm,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(10),
+        false,
+      ),
+      Ok(BodyRule::Send)
+    );
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+    let st_imm = client.streams.get(&s_imm).expect("imm st");
+    assert!(
+      !st_imm.headers.iter().any(|f| f.name == b"content-length"),
+      "immediate 200 CONNECT must not emit content-length"
+    );
+    engine.release(t0, k_imm);
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+
+    // Deferred (`WouldBlock`) path behind full batch + 128 queued heads.
+    let _filler = fill_server_batch(&mut engine, &mut client, t0, &mut exposed, burst);
+    for i in 0..128 {
+      let _ = client.send_get(&format!("/cfill/{i}"), &[]);
+      let wq = client.take_tx();
+      let mut kq = None;
+      engine
+        .receive(t0, &wq, |item| {
+          if let Inbound::Request(r) = item {
+            kq = Some(r.key());
+          }
+        })
+        .expect("recv q");
+      let kq = kq.expect("kq");
+      let _ = engine
+        .respond(
+          t0,
+          kq,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp q");
+      engine.release(t0, kq);
+    }
+
+    let s_def = client
+      .send_request_head(&connect_hdrs, false)
+      .expect("connect def");
+    let wd = client.take_tx();
+    let mut k_def = None;
+    engine
+      .receive(t0, &wd, |item| {
+        if let Inbound::Request(r) = item {
+          k_def = Some(r.key());
+        }
+      })
+      .expect("recv def");
+    let k_def = k_def.expect("k_def");
+
+    assert_eq!(
+      engine.respond(
+        t0,
+        k_def,
+        ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(10),
+        false,
+      ),
+      Ok(BodyRule::Send)
+    );
+    flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+    let st_def = client.streams.get(&s_def).expect("def st");
+    assert!(st_def.headers_complete);
+    assert!(
+      !st_def.headers.iter().any(|f| f.name == b"content-length"),
+      "deferred 200 CONNECT must not emit content-length"
+    );
+    engine.release(t0, k_def);
+  }
+}
+
+#[test]
+fn closing_after_request_head_timeout_closes_on_write_timeout() {
+  let t0 = Instant::now();
+  let opts = Options::server()
+    .with_timeouts(
+      Timeouts::server()
+        .with_request_head(Some(Duration::from_secs(5)))
+        .with_write(Some(Duration::from_secs(10)))
+        .with_idle(None),
+    )
+    .with_keep_alive(None);
+  let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
+  let mut exposed = 0u64;
+  raw_handshake(&mut engine, t0, &mut exposed);
+
+  // Send partial HEADERS without END_HEADERS so request_head expires at t=5.
+  let sid = StreamId::new(1).expect("s1");
+  let get_block = minimal_get_block();
+  let part1 = raw_headers_frame(sid, &get_block[..4], true, false);
+  engine.receive(t0, &part1, |_| {}).expect("part1");
+
+  // At t=5: request_head fires -> GOAWAY queued, stage enters Closing, conn_write armed for t=15.
+  let t5 = t0 + Duration::from_secs(5);
+  let err = engine
+    .handle_deadline(t5, |_| {})
+    .expect_err("request_head timeout");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  assert_eq!(engine.stage(), Stage::Closing);
+  assert!(!engine.outbound().is_empty());
+  assert_eq!(engine.deadline(), Some(t0 + Duration::from_secs(15)));
+
+  // Output stays blocked until t=15 -> handle_deadline transitions Closing -> Closed with no
+  // duplicate stream failures and deadline becomes None.
+  let t15 = t0 + Duration::from_secs(15);
+  let mut extra_items = 0usize;
+  engine
+    .handle_deadline(t15, |_| extra_items += 1)
+    .expect("Closing -> Closed on write timeout");
+  assert_eq!(extra_items, 0);
+  assert_eq!(engine.stage(), Stage::Closed);
+  assert!(engine.outbound().is_empty());
+  assert_eq!(engine.deadline(), None);
 }

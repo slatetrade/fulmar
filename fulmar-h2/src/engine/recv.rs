@@ -72,6 +72,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     mut on: F,
   ) -> Result<(), Fault> {
     self.last_now = now;
+    self.flush_pending_write_clock(now);
     if let Some(fault) = self.fatal_fault {
       self.fatal_fault_due = false;
       return Err(fault);
@@ -151,6 +152,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           round_ended_count: &mut round_ended_count,
           round_needs_look: &mut round_needs_look,
           round_oom: &mut round_oom,
+          field_block_completed: &mut self.field_block_completed,
         };
         self
           .core
@@ -439,7 +441,11 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if slot.is_terminated() {
           let mut count_end = false;
           if let Some(slot) = self.streams.get_mut(key) {
-            slot.head.clear();
+            if slot.pending_failure.is_none() {
+              slot.head.clear();
+            } else {
+              let _ = slot.head.take_response();
+            }
             slot.pending_reset = None;
             slot.pending_credit = 0;
             slot.set_flag(FLAG_PENDING_100, false);
@@ -580,7 +586,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if matches!(self.stage, Stage::Handshake | Stage::Open) {
           self.stage = Stage::Draining;
           self.idle.stop();
-          self.max_age.stop();
+          if Ro::IS_CLIENT {
+            self.max_age.stop();
+          }
         }
         self.fail_queued_with_on(kind, Some(code), on);
       }
@@ -713,7 +721,9 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.hungry.drop_front(self.hungry.len());
 
     self.settle(Some(now));
+    self.clocks.begin_walk();
     self.update_conn_write_clock(now);
+    self.clocks.note(self.conn_write.end());
     conn_fault
   }
 
@@ -798,7 +808,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if slot.flag(FLAG_RELEASED) {
           slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, false);
           slot.pending_failure = None;
-          slot.head.clear();
+          let _ = slot.head.take_request();
           None
         } else {
           let pf = slot.pending_failure.take();
@@ -990,6 +1000,7 @@ struct RecvCtx<'e, B, A: Allocator> {
   round_ended_count: &'e mut usize,
   round_needs_look: &'e mut bool,
   round_oom: &'e mut bool,
+  field_block_completed: &'e mut bool,
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
@@ -1335,6 +1346,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         );
       }
       InboundItem::HeadersTooLarge(htl) => {
+        *self.field_block_completed = true;
         self.reset_head_state();
         if self.is_client {
           return;
@@ -1352,6 +1364,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         }
       }
       InboundItem::HeadersComplete(hc) => {
+        *self.field_block_completed = true;
         let over_limit = *self.head_over_limit;
         if !self.is_client && !hc.is_trailers() {
           let sid = hc.stream_id();
@@ -1707,6 +1720,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
         }
       }
       InboundItem::HeadersRejected(ev) => {
+        *self.field_block_completed = true;
         self.reset_head_state();
         if let Some(key) = resolve_stream(self.streams, ev.stream_id(), ev.attached())
           && let Some(slot) = self.streams.get_mut(key)

@@ -48,14 +48,14 @@ const SERVER_DISCARD_LIMIT: usize = 256 * 1024;
 /// Sentinel stored in [`HubStats::round_trip_nanos`] when no RTT has been measured.
 const NO_RTT: u64 = u64::MAX;
 
-/// Stages of a server connection's orderly close behind [`Stage::Closed`] (E2 and E3).
+/// Stages of an orderly close behind [`Stage::Closed`] (`poll_shutdown`, then `poll_discard`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ServerEnd {
-  /// Normal operation or `Stage::Closing` (E1).
+  /// Normal operation or `Stage::Closing`.
   Active,
-  /// E2: everything is out; driving `NetStream::poll_shutdown` within `linger`.
+  /// Everything is out; driving `NetStream::poll_shutdown` within `linger`.
   Shutdown { deadline: Option<Instant> },
-  /// E3: `poll_shutdown` completed; discarding unread input via `NetStream::poll_discard`
+  /// `poll_shutdown` completed; discarding unread input via `NetStream::poll_discard`
   /// up to [`SERVER_DISCARD_LIMIT`] octets or `linger`.
   Discard {
     deadline: Option<Instant>,
@@ -443,7 +443,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
   }
 
-  /// Configures the server orderly-close `linger` timeout.
+  /// Configures the orderly-close `linger` timeout.
   pub(crate) const fn with_linger(mut self, linger: Option<Duration>) -> Self {
     self.linger = linger;
     self
@@ -560,7 +560,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     if self.finished {
       return Poll::Ready(Ok(()));
     }
-    if !Ro::IS_CLIENT && self.server_end != ServerEnd::Active {
+    if self.server_end != ServerEnd::Active {
       return self.poll_server_end(cx);
     }
 
@@ -650,7 +650,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             return Poll::Ready(self.abrupt_end());
           }
           if self.engine.stage() == Stage::Closed {
-            if !Ro::IS_CLIENT && !matches!(poll, Poll::Ready(Err(_))) && !self.write_failed {
+            if !matches!(poll, Poll::Ready(Err(_))) && self.can_enter_orderly_end() {
               return self.enter_server_shutdown(cx, now);
             }
             return Poll::Ready(self.abrupt_end());
@@ -675,7 +675,9 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               break;
             }
             Poll::Ready(Ok(0)) => {
-              if Ro::has_unfinished(&self.ports, &self.engine) {
+              let has_unfinished = Ro::has_unfinished(&self.ports, &self.engine);
+              let plain_drop = !has_unfinished && Ro::is_ports_empty(&self.ports);
+              if has_unfinished {
                 let err = self
                   .write_error
                   .clone()
@@ -687,6 +689,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               self
                 .engine
                 .receive_end(now, false, |item| Ro::on_item(ports, item, info));
+              if plain_drop {
+                drop(self.io.take());
+                return Poll::Ready(self.finish());
+              }
               return Poll::Ready(self.abrupt_end());
             }
             Poll::Ready(Err(err)) => {
@@ -799,10 +805,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Pending => {
                 if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish());
+                  if self.can_enter_orderly_end() {
+                    return self.enter_server_shutdown(cx, now);
                   }
-                  return self.enter_server_shutdown(cx, now);
+                  return Poll::Ready(self.finish());
                 }
                 break 'write;
               }
@@ -819,10 +825,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
             }
             if self.engine.stage() == Stage::Closed {
-              if Ro::IS_CLIENT {
-                return Poll::Ready(self.finish());
+              if self.can_enter_orderly_end() {
+                return self.enter_server_shutdown(cx, now);
               }
-              return self.enter_server_shutdown(cx, now);
+              return Poll::Ready(self.finish());
             }
           }
 
@@ -875,10 +881,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                   did_work = true;
                 }
                 if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish());
+                  if self.can_enter_orderly_end() {
+                    return self.enter_server_shutdown(cx, now);
                   }
-                  return self.enter_server_shutdown(cx, now);
+                  return Poll::Ready(self.finish());
                 }
                 if n == 0 {
                   break;
@@ -886,10 +892,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Pending => {
                 if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish());
+                  if self.can_enter_orderly_end() {
+                    return self.enter_server_shutdown(cx, now);
                   }
-                  return self.enter_server_shutdown(cx, now);
+                  return Poll::Ready(self.finish());
                 }
                 break;
               }
@@ -920,10 +926,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Pending => {
                 if self.engine.stage() == Stage::Closed {
-                  if Ro::IS_CLIENT {
-                    return Poll::Ready(self.finish());
+                  if self.can_enter_orderly_end() {
+                    return self.enter_server_shutdown(cx, now);
                   }
-                  return self.enter_server_shutdown(cx, now);
+                  return Poll::Ready(self.finish());
                 }
                 break;
               }
@@ -940,17 +946,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
             }
             if self.engine.stage() == Stage::Closed {
-              if Ro::IS_CLIENT {
-                return Poll::Ready(self.finish());
+              if self.can_enter_orderly_end() {
+                return self.enter_server_shutdown(cx, now);
               }
-              return self.enter_server_shutdown(cx, now);
+              return Poll::Ready(self.finish());
             }
           }
 
-          // If a server entered `Closing` with nothing left to write or flush, give `written`
-          // one call so the engine can settle `Closing -> Closed` and begin E2.
-          if !Ro::IS_CLIENT
-            && self.engine.stage() == Stage::Closing
+          // If a connection entered `Closing` with nothing left to write or flush, give `written`
+          // one call so the engine can settle `Closing -> Closed` and begin orderly shutdown.
+          if self.engine.stage() == Stage::Closing
             && self.engine.outbound().is_empty()
             && !self.unflushed
             && self.io.as_ref().is_none_or(|io| io.waiting() == 0)
@@ -959,7 +964,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               return Poll::Ready(self.abrupt_end());
             }
             if self.engine.stage() == Stage::Closed {
-              return self.enter_server_shutdown(cx, now);
+              if self.can_enter_orderly_end() {
+                return self.enter_server_shutdown(cx, now);
+              }
+              return Poll::Ready(self.finish());
             }
           }
         }
@@ -973,17 +981,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
       // 7. closing: on a client during an orderly shutdown (`Closing` with no error), finish
       // writing and flushing any remaining frames in `outbound` (such as the tail
-      // `DATA(END_STREAM)` of a completing upload) before tearing down the stream.
+      // `DATA(END_STREAM)` of a completing upload), then take the orderly shutdown stages so
+      // unread peer frames (such as trailing `WINDOW_UPDATE`s) do not trigger a reset.
       if Ro::IS_CLIENT {
+        let orderly = self.can_enter_orderly_end();
         let closing_needs_flush = self.engine.stage() == Stage::Closing
-          && self.driver_error.is_none()
-          && !self.write_failed
+          && orderly
           && (!self.engine.outbound().is_empty()
             || self.unflushed
             || self.io.as_ref().is_some_and(|io| io.waiting() > 0));
         if self.engine.stage() == Stage::Closed
           || (self.engine.stage() == Stage::Closing && !closing_needs_flush)
         {
+          if orderly {
+            return self.enter_server_shutdown(cx, now);
+          }
           return Poll::Ready(self.finish());
         }
       } else if self.engine.stage() == Stage::Closed {
@@ -1051,6 +1063,15 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
+  /// Returns `true` when closing may enter the staged orderly shutdown (`poll_shutdown` +
+  /// `poll_discard`): servers do so whenever writes did not fail so a queued `GOAWAY` reaches the
+  /// peer; clients do so only when neither a driver error nor a fatal engine fault occurred.
+  #[inline]
+  fn can_enter_orderly_end(&self) -> bool {
+    !self.write_failed
+      && (!Ro::IS_CLIENT || (self.driver_error.is_none() && self.engine.fatal_fault.is_none()))
+  }
+
   /// Runs the engine's deadline step when its next deadline has arrived.
   fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
     if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing && self.engine.fatal_fault.is_some()
@@ -1089,7 +1110,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     DeadlineStep::Continued
   }
 
-  /// Begins server orderly close stage E2 (`poll_shutdown`) under `linger`.
+  /// Begins orderly close (`poll_shutdown`, then `poll_discard`) under `linger`.
   fn enter_server_shutdown(
     &mut self,
     cx: &mut Context<'_>,
@@ -1103,20 +1124,22 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.poll_server_end(cx)
   }
 
-  /// Drives server close stages E2 (`poll_shutdown`) and E3 (`poll_discard`), entering E4 when
-  /// the peer closes, [`SERVER_DISCARD_LIMIT`] octets are discarded, an error occurs, or `linger`
-  /// expires.
+  /// Drives orderly close (`poll_shutdown`, then `poll_discard`), finishing when the peer closes,
+  /// [`SERVER_DISCARD_LIMIT`] octets are discarded, an error occurs, or `linger` expires.
   fn poll_server_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     loop {
       let now = (self.hub.clock)();
       self.last_now = now;
       match self.server_end {
-        ServerEnd::Active => return Poll::Ready(self.abrupt_end()),
+        ServerEnd::Active => return Poll::Ready(self.abort_stream_and_finish()),
         ServerEnd::Shutdown { deadline } => {
           let poll = match self.io.as_mut() {
             Some(io) => io.poll_shutdown(cx),
             None => return Poll::Ready(self.finish()),
           };
+          if self.account(now).is_none() {
+            return Poll::Ready(self.abort_stream_and_finish());
+          }
           match poll {
             Poll::Ready(Ok(())) => {
               self.server_end = ServerEnd::Discard {
@@ -1125,11 +1148,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               };
             }
             Poll::Ready(Err(_)) => {
-              return Poll::Ready(self.abrupt_end());
+              return Poll::Ready(self.abort_stream_and_finish());
             }
             Poll::Pending => {
               if self.timer.poll(cx, now, deadline).is_ready() {
-                return Poll::Ready(self.abrupt_end());
+                return Poll::Ready(self.abort_stream_and_finish());
               }
               if let Some(io) = self.io.as_mut() {
                 io.settle();
@@ -1173,6 +1196,15 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         },
       }
     }
+  }
+
+  /// Aborts and drops the transport stream, then finishes teardown.
+  fn abort_stream_and_finish(&mut self) -> Result<(), Error> {
+    if let Some(io) = self.io.as_mut() {
+      io.abort();
+    }
+    drop(self.io.take());
+    self.finish()
   }
 
   /// Abrupt teardown path (E4 on a server: `io.abort()` then drop stream then `finish`).
@@ -1266,7 +1298,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
         let _ = self.account(self.last_now);
       }
-      let should_abort = (panicking && !Ro::IS_CLIENT)
+      let should_abort = panicking
         || (!Ro::IS_CLIENT && self.write_failed)
         || self.io.as_ref().is_some_and(|io| io.waiting() > 0);
       if should_abort {
@@ -1277,9 +1309,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         if let Some(io) = self.io.as_mut() {
           let _ = io.poll_shutdown(&mut cx);
         }
-        if !panicking {
-          let _ = self.account(self.last_now);
-        }
+        let _ = self.account(self.last_now);
       }
       drop(self.io.take());
     }
@@ -1291,7 +1321,16 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.engine.abort(|item| Ro::on_item(ports, item, info));
     }
 
-    // 4. Answer every remaining port, cell, collector, and queued command.
+    // 4. Publish closed counters BEFORE answering replies so a woken caller retrying
+    //    immediately cannot observe a stale `open == true` or non-zero stream budget.
+    self.published.open = false;
+    self.published.free = 0;
+    self.published.queued = 0;
+    self.hub.open.store(false, Ordering::Release);
+    self.hub.free.store(0, Ordering::Release);
+    self.hub.queued.store(0, Ordering::Release);
+
+    // 5. Answer every remaining port, cell, collector, and queued command.
     Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
@@ -1301,13 +1340,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       &mut self.wake,
     );
 
-    // 5. Publish `Ended` and closed counters, then wake all collected wakers outside any lock.
-    self.published.open = false;
-    self.published.free = 0;
-    self.published.queued = 0;
-    self.hub.open.store(false, Ordering::Relaxed);
-    self.hub.free.store(0, Ordering::Relaxed);
-    self.hub.queued.store(0, Ordering::Relaxed);
+    // 6. Publish final stats and `Ended`, then wake all collected wakers outside any lock.
     if !panicking {
       self.hub.stats.store(self.engine.stats());
     }
@@ -1320,6 +1353,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
     for waker in self.wake.drain(..) {
       waker.wake();
+    }
+
+    if let Some(fault) = self.engine.fatal_fault {
+      self.record_error(Error::from(fault));
     }
 
     fulmar_trace::debug!(
