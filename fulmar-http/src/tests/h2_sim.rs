@@ -38,14 +38,8 @@ use tokio::sync::oneshot;
 type TokioNet = agnostic_net::tokio::Net;
 type TokioTcp = <TokioNet as agnostic_net::Net>::TcpStream;
 
-type DialFn = Arc<
-  dyn Fn(
-      Origin,
-      Vec<Version>,
-    ) -> Pin<Box<dyn Future<Output = Result<NetStream<TokioTcp>, Error>> + Send>>
-    + Send
-    + Sync,
->;
+type DialFuture = Pin<Box<dyn Future<Output = Result<NetStream<TokioTcp>, Error>> + Send>>;
+type DialFn = Arc<dyn Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync>;
 
 /// Simulated [`Connector`] invoking a user-supplied async factory for each dial and recording
 /// counts and offered ALPN lists.
@@ -57,15 +51,7 @@ struct SimConnector {
 }
 
 impl SimConnector {
-  fn new(
-    f: impl Fn(
-      Origin,
-      Vec<Version>,
-    ) -> Pin<Box<dyn Future<Output = Result<NetStream<TokioTcp>, Error>> + Send>>
-    + Send
-    + Sync
-    + 'static,
-  ) -> Self {
+  fn new(f: impl Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync + 'static) -> Self {
     Self {
       dials: Arc::new(AtomicUsize::new(0)),
       offered: Arc::new(Mutex::new(Vec::new())),
@@ -262,7 +248,7 @@ async fn one_dial_for_an_origin_that_nobody_knows() {
     let dial_delay = Duration::from_millis(10);
     let seed = Arc::new(AtomicUsize::new(1));
     let connector = SimConnector::new(move |_origin, alpn| {
-      assert_eq!(alpn, vec![Version::H2, Version::Http11]);
+      assert_eq!(alpn, [Version::H2, Version::Http11]);
       let s = seed.fetch_add(1, Ordering::SeqCst) as u64;
       Box::pin(async move {
         tokio::time::sleep(dial_delay).await;
@@ -1044,7 +1030,13 @@ async fn http_1_1_required() {
       .unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::OtherVersion);
 
-    assert!(offered.lock().unwrap().contains(&vec![Version::Http11]));
+    assert!(
+      offered
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_slice() == [Version::Http11])
+    );
   }
 
   // 2. GOAWAY(HTTP_1_1_REQUIRED): requests left out (stream > last_stream_id) AND requests queued
@@ -1599,7 +1591,8 @@ async fn an_order_goes_out_once() {
   // octet k of the POST request (Side::Left) and of its answer (Side::Right).
   async fn measure_spans(opts: &ClientOptions, reused: bool) -> (usize, usize, usize, usize) {
     let (c, srv) = link(10_000, Plan::new());
-    let trace = c.trace();
+    let c_trace = c.trace();
+    let s_trace = srv.trace();
     let _srv = spawn_h2_echo_server(srv, 16);
     let slot = Arc::new(Mutex::new(Some(c)));
     let connector = SimConnector::new(move |_origin, _alpn| {
@@ -1617,15 +1610,15 @@ async fn an_order_goes_out_once() {
         .unwrap();
       assert_eq!(w.into_body().collect(64).await.unwrap(), b"/w");
     }
-    let tx_before = trace.sent().len();
-    let rx_before = trace.received().len();
+    let tx_before = c_trace.sent().len();
+    let rx_before = s_trace.sent().len();
     let p = client
       .send_request(Request::post("https://h/o").unwrap().with_body("order=1"))
       .await
       .unwrap();
     assert_eq!(p.into_body().collect(64).await.unwrap(), b"/o");
-    let tx_after = trace.sent().len();
-    let rx_after = trace.received().len();
+    let tx_after = c_trace.sent().len();
+    let rx_after = s_trace.sent().len();
     (tx_before, tx_after, rx_before, rx_after)
   }
 
@@ -1969,14 +1962,22 @@ async fn a_drop_at_every_pending() {
   assert!(reached_done, "H2 exchange and body must complete");
 }
 
+struct VecAcceptInner {
+  queue: VecDeque<(Incoming<TokioNet>, SocketAddr)>,
+  waker: Option<Waker>,
+}
+
 struct VecAccept {
-  inner: Arc<Mutex<(VecDeque<(Incoming<TokioNet>, SocketAddr)>, Option<Waker>)>>,
+  inner: Arc<Mutex<VecAcceptInner>>,
 }
 
 impl VecAccept {
   fn new() -> Self {
     Self {
-      inner: Arc::new(Mutex::new((VecDeque::new(), None))),
+      inner: Arc::new(Mutex::new(VecAcceptInner {
+        queue: VecDeque::new(),
+        waker: None,
+      })),
     }
   }
 
@@ -1984,8 +1985,8 @@ impl VecAccept {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43_000);
     let waker = {
       let mut g = self.inner.lock().unwrap();
-      g.0.push_back((Incoming::Boxed(stream), addr));
-      g.1.take()
+      g.queue.push_back((Incoming::Boxed(stream), addr));
+      g.waker.take()
     };
     if let Some(w) = waker {
       w.wake();
@@ -2005,10 +2006,10 @@ impl AcceptSource<TokioNet> for VecAccept {
   async fn accept_next(&mut self) -> io::Result<(Incoming<TokioNet>, SocketAddr)> {
     poll_fn(|cx| {
       let mut g = self.inner.lock().unwrap();
-      if let Some(item) = g.0.pop_front() {
+      if let Some(item) = g.queue.pop_front() {
         return Poll::Ready(Ok(item));
       }
-      g.1 = Some(cx.waker().clone());
+      g.waker = Some(cx.waker().clone());
       Poll::Pending
     })
     .await
@@ -2078,7 +2079,7 @@ async fn the_same_limits_over_both() {
           )
           .await
         {
-          let _ = writer.send(fulmar_proto::Bytes::from_static(b"hi")).await;
+          let _ = writer.send(fulmar_proto::Bytes::from(b"hi".to_vec())).await;
           let _keep = writer;
           pending::<()>().await;
         }
@@ -2168,8 +2169,8 @@ async fn the_same_limits_over_both() {
     );
 
     // 3. Server body timeout -> 408.
-    let (tx, body) = Body::channel(1024);
-    let _ = tx.send(fulmar_proto::Bytes::from_static(b"a")).await;
+    let (mut tx, body) = Body::channel(1024);
+    let _ = tx.send(fulmar_proto::Bytes::from(b"a".to_vec())).await;
     let resp = client
       .send_request(Request::post("http://h/slow-up").unwrap().with_body(body))
       .await

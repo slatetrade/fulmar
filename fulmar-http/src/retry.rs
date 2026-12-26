@@ -2,6 +2,18 @@
 
 use fulmar_proto::{Error, ErrorKind, RequestOptions, RetryClass, Version, pool::Want};
 
+/// Inputs describing one failed exchange attempt for [`again`].
+pub(crate) struct Attempt<'a> {
+  pub(crate) error: &'a Error,
+  pub(crate) version: Version,
+  pub(crate) versions: &'a [Version],
+  pub(crate) reused: bool,
+  pub(crate) options: &'a RequestOptions,
+  pub(crate) came_back: bool,
+  pub(crate) attempt: u32,
+  pub(crate) time_left: bool,
+}
+
 /// Decides whether a failed exchange may be repeated once, and with which pool [`Want`].
 ///
 /// Returns `None` if automatic retries are disabled on the request, the request did not come back,
@@ -10,45 +22,36 @@ use fulmar_proto::{Error, ErrorKind, RequestOptions, RetryClass, Version, pool::
 ///
 /// Only connection-level exchange failures can be retried: pool, DNS, connect, TLS, proxy, and
 /// timeout errors are reported as they are.
-pub(crate) fn again(
-  error: &Error,
-  version: Version,
-  versions: &[Version],
-  reused: bool,
-  options: &RequestOptions,
-  came_back: bool,
-  attempt: u32,
-  time_left: bool,
-) -> Option<Want> {
-  if !options.retries() || !came_back || attempt > 0 || !time_left {
+pub(crate) fn again(ctx: Attempt<'_>) -> Option<Want> {
+  if !ctx.options.retries() || !ctx.came_back || ctx.attempt > 0 || !ctx.time_left {
     return None;
   }
 
-  let base = Want::new().with_lane(options.lane());
-  let kind = error.kind();
-  let class = error.retry_class();
+  let base = Want::new().with_lane(ctx.options.lane());
+  let kind = ctx.error.kind();
+  let class = ctx.error.retry_class();
 
   // Peer explicitly refused this stream or left it unprocessed in a GOAWAY.
   if matches!(kind, ErrorKind::Closed | ErrorKind::Reset)
     && class == RetryClass::Unprocessed
-    && error.code().is_some()
+    && ctx.error.code().is_some()
   {
     return Some(base);
   }
 
   // Reused connection failed before processing, or died while idle for an idempotent request.
-  if reused && matches!(kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset) {
+  if ctx.reused && matches!(kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset) {
     match class {
       RetryClass::Unprocessed => return Some(base.with_fresh(true)),
-      RetryClass::IdleClosed if options.is_idempotent() => return Some(base.with_fresh(true)),
+      RetryClass::IdleClosed if ctx.options.is_idempotent() => return Some(base.with_fresh(true)),
       RetryClass::IdleClosed | RetryClass::Unknown => return None,
     }
   }
 
   // Peer requested a lower HTTP version.
   if kind == ErrorKind::OtherVersion {
-    let lower = lower_version(version, versions)?;
-    if class == RetryClass::Unprocessed || options.is_idempotent() {
+    let lower = lower_version(ctx.version, ctx.versions)?;
+    if class == RetryClass::Unprocessed || ctx.options.is_idempotent() {
       return Some(base.with_at_most(lower));
     }
   }

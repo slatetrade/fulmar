@@ -2828,17 +2828,19 @@ async fn send_request_until_enforces_absolute_deadline_and_ignores_request_timeo
   assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
 
   // 3. Explicit `total` bounds a hanging response even when `request` sets a much longer timeout.
-  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(250);
-  let req_hang = Request::get("http://sim.test/hang")
-    .unwrap()
-    .with_total_timeout(Duration::from_secs(600));
-  let mut fut = std::pin::pin!(conn.send_request_until(req_hang, Some(deadline)));
-  tokio::select! {
-    res = &mut fut => panic!("expected hang before deadline, got {res:?}"),
-    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+  {
+    let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(250);
+    let req_hang = Request::get("http://sim.test/hang")
+      .unwrap()
+      .with_total_timeout(Duration::from_secs(600));
+    let mut fut = std::pin::pin!(conn.send_request_until(req_hang, Some(deadline)));
+    tokio::select! {
+      res = &mut fut => panic!("expected hang before deadline, got {res:?}"),
+      () = tokio::time::sleep(Duration::from_millis(200)) => {}
+    }
+    let (err, _) = fut.await.unwrap_err().into_parts();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
   }
-  let (err, _) = fut.await.unwrap_err().into_parts();
-  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
 
   conn.shutdown();
   drop(conn);

@@ -378,16 +378,16 @@ fn decide_retry<P: Wire>(
   let options = returned
     .as_deref()
     .map_or(&default_options, Request::options);
-  let next_want = retry::again(
-    &err,
+  let next_want = retry::again(retry::Attempt {
+    error: &err,
     version,
     versions,
     reused,
     options,
-    returned.is_some(),
-    0,
+    came_back: returned.is_some(),
+    attempt: 0,
     time_left,
-  );
+  });
   if let Some(retry_want) = next_want
     && let Some(mut retry_req) = returned.take()
   {

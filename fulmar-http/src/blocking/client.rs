@@ -209,16 +209,16 @@ impl<P: BlockingWire> BlockingClientCore<P> {
           Err((err, mut returned)) => {
             let time_left = total.is_none_or(|deadline| Instant::now() < deadline);
             let options = returned.as_deref().map_or(&saved_options, Request::options);
-            let next_want = retry::again(
-              &err,
-              Version::Http11,
-              &[Version::Http11],
+            let next_want = retry::again(retry::Attempt {
+              error: &err,
+              version: Version::Http11,
+              versions: &[Version::Http11],
               reused,
               options,
-              returned.is_some(),
+              came_back: returned.is_some(),
               attempt,
               time_left,
-            );
+            });
             if let Some(retry_want) = next_want
               && let Some(mut retry_req) = returned.take()
             {

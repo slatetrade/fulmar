@@ -370,7 +370,7 @@ mod shared {
         "known-trailers",
         Request::post(&format!("{base}/k/tr"))
           .unwrap()
-          .with_body(Body::full_with_trailers(Bytes::from_static(b"data-tr"), tr)),
+          .with_body(Body::full_with_trailers(b"data-tr".to_vec(), tr)),
       ));
     }
 
@@ -386,10 +386,10 @@ mod shared {
       ));
     }
     {
-      let (tx, body) = Body::channel(1024);
+      let (mut tx, body) = Body::channel(1024);
       spawn_detached(Box::pin(async move {
-        let _ = tx.send(Bytes::from_static(b"part-1-")).await;
-        let _ = tx.send(Bytes::from_static(b"part-2")).await;
+        let _ = tx.send(Bytes::from(b"part-1-".to_vec())).await;
+        let _ = tx.send(Bytes::from(b"part-2".to_vec())).await;
         tx.finish(None);
       }));
       out.push((
@@ -400,9 +400,9 @@ mod shared {
       ));
     }
     {
-      let (tx, body) = Body::channel(1024);
+      let (mut tx, body) = Body::channel(1024);
       spawn_detached(Box::pin(async move {
-        let _ = tx.send(Bytes::from_static(b"ch-body")).await;
+        let _ = tx.send(Bytes::from(b"ch-body".to_vec())).await;
         let mut tr = Fields::new();
         tr.append("x-end", "ch-done").unwrap();
         tx.finish(Some(tr));
@@ -415,7 +415,7 @@ mod shared {
       ));
     }
     {
-      let (tx, body) = Body::channel(16 * 1024);
+      let (mut tx, body) = Body::channel(16 * 1024);
       spawn_detached(Box::pin(async move {
         for i in 0..8u8 {
           let _ = tx.send(Bytes::from(vec![i; 2048])).await;
@@ -433,7 +433,10 @@ mod shared {
     // 33..=35: `BodySource` (exact length, unknown length, with trailers).
     {
       let src = VecSource {
-        chunks: VecDeque::from([Bytes::from_static(b"src-"), Bytes::from_static(b"exact")]),
+        chunks: VecDeque::from([
+          Bytes::from(b"src-".to_vec()),
+          Bytes::from(b"exact".to_vec()),
+        ]),
         length: BodyLength::Exact(9),
         trailers: None,
         fail_after: None,
@@ -447,7 +450,10 @@ mod shared {
     }
     {
       let src = VecSource {
-        chunks: VecDeque::from([Bytes::from_static(b"src-unk-1"), Bytes::from_static(b"-2")]),
+        chunks: VecDeque::from([
+          Bytes::from(b"src-unk-1".to_vec()),
+          Bytes::from(b"-2".to_vec()),
+        ]),
         length: BodyLength::Unknown,
         trailers: None,
         fail_after: None,
@@ -463,7 +469,7 @@ mod shared {
       let mut tr = Fields::new();
       tr.append("x-src-tail", "ok").unwrap();
       let src = VecSource {
-        chunks: VecDeque::from([Bytes::from_static(b"src-with-tr")]),
+        chunks: VecDeque::from([Bytes::from(b"src-with-tr".to_vec())]),
         length: BodyLength::Unknown,
         trailers: Some(tr),
         fail_after: None,
@@ -485,9 +491,9 @@ mod shared {
         .with_body("after-100"),
     ));
     {
-      let (tx, body) = Body::channel(1024);
+      let (mut tx, body) = Body::channel(1024);
       spawn_detached(Box::pin(async move {
-        let _ = tx.send(Bytes::from_static(b"after-100-ch")).await;
+        let _ = tx.send(Bytes::from(b"after-100-ch".to_vec())).await;
         tx.finish(None);
       }));
       out.push((
@@ -731,8 +737,8 @@ mod shared {
               .unwrap()
               .map_body(|_| ());
             let mut w = resp.start(head, BodyLength::Unknown).await.unwrap();
-            w.send(Bytes::from_static(b"chunk-a-")).await.unwrap();
-            w.send(Bytes::from_static(b"chunk-b")).await.unwrap();
+            w.send(Bytes::from(b"chunk-a-".to_vec())).await.unwrap();
+            w.send(Bytes::from(b"chunk-b".to_vec())).await.unwrap();
             let mut tr = Fields::new();
             tr.append("x-tail", "stream-end").unwrap();
             w.finish(Some(&tr)).await.unwrap();
@@ -790,7 +796,7 @@ mod shared {
           }
           "/fail-resp-source" => {
             let src = VecSource {
-              chunks: VecDeque::from([Bytes::from_static(b"before-fail")]),
+              chunks: VecDeque::from([Bytes::from(b"before-fail".to_vec())]),
               length: BodyLength::Unknown,
               trailers: None,
               fail_after: Some(Error::new(ErrorKind::BodySource, RetryClass::Unknown)),
@@ -881,7 +887,7 @@ mod shared {
     }
 
     // 1. Known, streamed+trailers, HEAD, 204, 304, 1 MB.
-    let cases: Vec<(Method, &str)> = vec![
+    let cases = [
       (Method::GET, "/known"),
       (Method::GET, "/stream"),
       (Method::HEAD, "/head"),
@@ -910,8 +916,8 @@ mod shared {
 
     // 2. Early answer before upload ends.
     for (label, client) in [("h1", &c1), ("h2", &c2)] {
-      let (tx, body) = Body::channel(16 * 1024);
-      let _ = tx.send(Bytes::from_static(b"first-piece")).await;
+      let (mut tx, body) = Body::channel(16 * 1024);
+      let _ = tx.send(Bytes::from(b"first-piece".to_vec())).await;
       let resp = client
         .send_request(
           Request::post(&format!("{base}/early"))
@@ -932,7 +938,7 @@ mod shared {
     // 3. Failing request `BodySource` -> `ErrorKind::BodySource` on both.
     for (label, client) in [("h1", &c1), ("h2", &c2)] {
       let src = VecSource {
-        chunks: VecDeque::from([Bytes::from_static(b"part")]),
+        chunks: VecDeque::from([Bytes::from(b"part".to_vec())]),
         length: BodyLength::Unknown,
         trailers: None,
         fail_after: Some(Error::new(ErrorKind::BodySource, RetryClass::Unknown)),
@@ -1949,7 +1955,7 @@ async fn a_channel_moves_by_itself() {
   ));
 
   let client = ClientHandle::new(ClientOptions::new().with_h2_prior_knowledge(true)).unwrap();
-  let (tx, body) = Body::channel(16 * 1024);
+  let (mut tx, body) = Body::channel(16 * 1024);
   let url = format!("http://127.0.0.1:{}/duplex", addr.port());
 
   // `send_request` resolves as soon as the 200 OK head arrives, while `tx` is still open.
@@ -1961,9 +1967,9 @@ async fn a_channel_moves_by_itself() {
 
   // Hold `response` WITHOUT polling its body while sending more pieces on `tx`: over HTTP/2, the
   // background driver pumps the channel by itself!
-  tx.send(Bytes::from_static(b"first-")).await.unwrap();
-  tx.send(Bytes::from_static(b"second-")).await.unwrap();
-  tx.send(Bytes::from_static(b"third")).await.unwrap();
+  tx.send(Bytes::from(b"first-".to_vec())).await.unwrap();
+  tx.send(Bytes::from(b"second-".to_vec())).await.unwrap();
+  tx.send(Bytes::from(b"third".to_vec())).await.unwrap();
   tx.finish(None);
 
   let echoed = response.into_body().collect(64 * 1024).await.unwrap();
