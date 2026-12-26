@@ -168,7 +168,8 @@ fn connection_ids(provider: &CryptoProvider) {
 }
 
 /// The token of an ID that came again would be known to whoever had it first. Of 300,000
-/// random nonces with 4 octets some ten are not the first of their kind.
+/// random nonces with 4 octets some ten are not the first of their kind. With 8 octets that
+/// happens in one run of 400 million.
 fn no_id_comes_again(provider: &CryptoProvider) {
   let key = CidKey::new(&secret(), hkdf(provider));
   let mut octets = vec![0; 300_000 * 8];

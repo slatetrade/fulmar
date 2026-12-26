@@ -42,6 +42,7 @@ for_each_provider! {
   a_message_of_64_kib_and_one_byte
   contract_s1
   the_error_of_tls_is_kept
+  an_attempt_is_for_one_session
   a_client_that_is_refused
   contract_s2
   contract_s3
@@ -835,6 +836,27 @@ fn the_error_of_tls_is_kept(provider: &CryptoProvider) {
   assert!(!endpoints.client.is_connected() && !endpoints.server.is_connected());
   assert_eq!(endpoints.server.take_failure(), no_protocol);
   assert_eq!(attempt.take_failure(), None);
+}
+
+/// The error of one connection must not be read as that of another.
+fn an_attempt_is_for_one_session(provider: &CryptoProvider) {
+  let configs = Configs::new(provider);
+  let (client, server) = tls(&configs);
+  let params = parameters(PARAMETERS);
+  let (one, two) = (client.attempt(), server.attempt());
+  // There is no session for such a name.
+  assert!(one.session(1, "no name", &params).is_err());
+  let mut client = Driver::new(one.session(1, NAME, &params).unwrap());
+  let mut server = Driver::new(two.session(1, &params));
+
+  let second = one.session(1, NAME, &params).err();
+  assert_eq!(second, Some(ConnectError::EndpointStopping));
+  let mut second = two.session(1, &params);
+  assert_ended(&mut second, TransportErrorCode::INTERNAL_ERROR);
+  // The first ones go on, and nothing was left in their name.
+  shake(&mut client, &mut server).unwrap();
+  assert_same_keys(&mut client, &mut server);
+  assert_eq!([one.take_failure(), two.take_failure()], [None, None]);
 }
 
 /// In TLS 1.3 a client is done before the server has looked at its certificate.

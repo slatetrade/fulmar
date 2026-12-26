@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use core::{
   any::Any,
   fmt,
-  sync::atomic::{AtomicUsize, Ordering},
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
   time::Duration,
 };
 use fulmar_tls::rustls::{
@@ -101,6 +101,7 @@ impl ClientTls {
     Arc::new(ClientAttempt {
       tls: self.clone(),
       failure: Failure::default(),
+      is_used: AtomicBool::new(false),
     })
   }
 
@@ -121,10 +122,12 @@ impl fmt::Debug for ClientTls {
   }
 }
 
-/// One connect: `quinn_proto::crypto::ClientConfig`.
+/// One connect: `quinn_proto::crypto::ClientConfig`. A second one is refused, or its error
+/// would be read as that of the first.
 pub(crate) struct ClientAttempt {
   tls: Arc<ClientTls>,
   failure: Failure,
+  is_used: AtomicBool,
 }
 
 impl ClientAttempt {
@@ -148,6 +151,10 @@ impl ClientAttempt {
     let name = ServerName::try_from(server_name)
       .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
       .to_owned();
+    if self.is_used.swap(true, Ordering::Relaxed) {
+      fulmar_trace::error!("an attempt was used for a second connect");
+      return Err(ConnectError::EndpointStopping);
+    }
     let conn = self
       .tls
       .config
@@ -208,6 +215,7 @@ impl ServerTls {
     Arc::new(ServerAttempt {
       tls: self.clone(),
       failure: Failure::default(),
+      is_used: AtomicBool::new(false),
     })
   }
 
@@ -259,10 +267,12 @@ impl fmt::Debug for ServerTls {
   }
 }
 
-/// One connection that comes in: `quinn_proto::crypto::ServerConfig`.
+/// One connection that comes in: `quinn_proto::crypto::ServerConfig`. The session of a
+/// second one has failed already, or its error would be read as that of the first.
 pub(crate) struct ServerAttempt {
   tls: Arc<ServerTls>,
   failure: Failure,
+  is_used: AtomicBool,
 }
 
 impl ServerAttempt {
@@ -276,6 +286,11 @@ impl ServerAttempt {
   /// quinn-proto lets no error out of here. `ServerTls::new` has asked `check_quic`, and
   /// rustls can still refuse: then the session is one that has failed already.
   fn session(&self, version: u32, params: &TransportParameters) -> Session {
+    let initial = self.tls.initial.clone();
+    if self.is_used.swap(true, Ordering::Relaxed) {
+      fulmar_trace::error!("an attempt was used for a second connection");
+      return Session::new(None, Side::Server, initial, Failure::default());
+    }
     let conn = match check_version(version) {
       Ok(()) => Connection::new_quic(self.tls.config.clone(), Version::V1, encoded(params)),
       Err(UnsupportedVersion) => Err(rustls::Error::Unreachable(
@@ -290,7 +305,6 @@ impl ServerAttempt {
         None
       }
     };
-    let initial = self.tls.initial.clone();
     Session::new(conn, Side::Server, initial, self.failure.clone())
   }
 }

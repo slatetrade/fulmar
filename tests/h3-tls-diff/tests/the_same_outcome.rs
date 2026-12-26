@@ -442,7 +442,7 @@ fn run(case: &Case, setup: &Setup, [client, server]: [Tls; 2]) -> Vec<Outcome> {
   let config = setup.client_config(client);
   let [first, without] = setup.server_configs(server);
   let connect = |server_config: &Arc<dyn ServerConfig>| {
-    let (one, two) = ((client, config.clone()), (server, server_config.clone()));
+    let (one, two) = ((client, config()), (server, server_config.clone()));
     connect(setup.name, case.retries, one, two)
   };
   let mut outcomes = vec![connect(&first)];
