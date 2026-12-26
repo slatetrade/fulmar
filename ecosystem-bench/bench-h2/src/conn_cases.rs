@@ -23,7 +23,7 @@ use h2_proto::{
 };
 use libnghttp2_sys as ng;
 
-use crate::c_ffi::{nghttp2_mem_table, to_nghttp2_nvs};
+use crate::c_ffi::{Ng2Headers, nghttp2_mem_table, to_nghttp2_nvs};
 
 const CONCURRENT_STREAMS: usize = 100;
 const MAX_CONCURRENT_SETTING: u32 = 256;
@@ -968,14 +968,14 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
     let req_c = req.clone();
     let resp_c = resp.clone();
     let body_c = body.clone();
-    let req_r = req.clone();
-    let resp_r = resp.clone();
+    let req_r = Ng2Headers::from_oracle(&req);
+    let resp_r = Ng2Headers::from_oracle(&resp);
     let body_r = body.clone();
     let mut pair = NgPair::new(track_c_allocs);
     // Warm HPACK tables on both sessions.
     {
-      let rq = to_nghttp2_nvs(&req_r);
-      let rs = to_nghttp2_nvs(&resp_r);
+      let rq = req_r.as_slice();
+      let rs = resp_r.as_slice();
       for _ in 0..4 {
         pair.srv_state.reset(false);
         pair.cli_state.reset(false);
@@ -1072,8 +1072,8 @@ fn build_6g_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = to_nghttp2_nvs(&req_r);
-        let rs = to_nghttp2_nvs(&resp_r);
+        let rq = black_box(req_r.as_slice());
+        let rs = black_box(resp_r.as_slice());
         pair.srv_state.reset(false);
         pair.cli_state.reset(false);
         let sid = unsafe {
@@ -1477,16 +1477,16 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
     let req_c = req.clone();
     let resp_c = resp.clone();
     let body_c = body.clone();
-    let req_r = req.clone();
-    let resp_r = resp.clone();
+    let req_r = Ng2Headers::from_oracle(&req);
+    let resp_r = Ng2Headers::from_oracle(&resp);
     let body_r = body.clone();
     let mut pair = NgPair::new(track_c_allocs);
     let mut sids = Vec::with_capacity(CONCURRENT_STREAMS);
     let mut cursors: Vec<NgDataCursor> = Vec::with_capacity(CONCURRENT_STREAMS);
     // Warm up.
     {
-      let rq = to_nghttp2_nvs(&req_r);
-      let rs = to_nghttp2_nvs(&resp_r);
+      let rq = req_r.as_slice();
+      let rs = resp_r.as_slice();
       for _ in 0..2 {
         sids.clear();
         cursors.clear();
@@ -1600,8 +1600,8 @@ fn build_6h_cases(track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = to_nghttp2_nvs(&req_r);
-        let rs = to_nghttp2_nvs(&resp_r);
+        let rq = black_box(req_r.as_slice());
+        let rs = black_box(resp_r.as_slice());
         pair.srv_state.reset(false);
         pair.cli_state.reset(false);
         sids.clear();
@@ -1995,8 +1995,8 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
     let req_c = req.clone();
     let resp_c = resp.clone();
     let body_c = body.clone();
-    let req_r = req.clone();
-    let resp_r = resp.clone();
+    let req_r = Ng2Headers::from_oracle(&req);
+    let resp_r = Ng2Headers::from_oracle(&resp);
     let body_r = body.clone();
     let mut pair = NgPair::new(track_c_allocs);
     out.push(BenchCase {
@@ -2077,8 +2077,8 @@ fn build_6i_dir_cases(dir: BulkDir, track_c_allocs: bool) -> Vec<BenchCase> {
         Ok(())
       }),
       run: Box::new(move || {
-        let rq = to_nghttp2_nvs(&req_r);
-        let rs = to_nghttp2_nvs(&resp_r);
+        let rq = black_box(req_r.as_slice());
+        let rs = black_box(resp_r.as_slice());
         pair.srv_state.reset(false);
         pair.cli_state.reset(false);
         let mut cursor = NgDataCursor {

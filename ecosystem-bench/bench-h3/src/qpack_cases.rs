@@ -470,14 +470,14 @@ fn build_7b_for(
       check: Box::new(move || {
         let hdrs = Ng3Headers::from_oracle(&orc_chk);
         let mut e = Ng3QpackEncoder::new(0, 0, false);
-        e.encode(0, &hdrs.nvs);
+        e.encode(0, hdrs.as_slice());
         let mut wire = Vec::new();
         wire.extend_from_slice(e.prefix_slice());
         wire.extend_from_slice(e.block_slice());
         decode_h3_proto_verify(&wire, &orc_chk)
       }),
       run: Box::new(move || {
-        enc.encode(0, black_box(&hdrs_run.nvs));
+        enc.encode(0, black_box(hdrs_run.as_slice()));
         let p = black_box(enc.prefix_slice());
         let r = black_box(enc.block_slice());
         (p.len() + r.len()) as u64
@@ -507,11 +507,11 @@ fn build_7b_for(
       check: Box::new(move || {
         let hdrs = LsqHeaders::from_oracle(&orc_chk);
         let mut e = LsqEncoder::new(0, 0, 0);
-        let (hlen, _) = e.encode_block(0, 0, &hdrs.hdrs);
+        let (hlen, _) = e.encode_block(0, 0, hdrs.as_slice());
         decode_h3_proto_verify(&e.out_block[..hlen], &orc_chk)
       }),
       run: Box::new(move || {
-        let (hlen, _) = enc.encode_block(0, 0, black_box(&hdrs_run.hdrs));
+        let (hlen, _) = enc.encode_block(0, 0, black_box(hdrs_run.as_slice()));
         black_box(&enc.out_block[..hlen]);
         hlen as u64
       }),
@@ -1044,7 +1044,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
     let resp_nv = Ng3Headers::from_oracle(&resp0);
     let mut pair = Ng3ConnPair::new(4096, 8, track_alloc);
     for _ in 0..9 {
-      pair.exchange(&req_nv.nvs, &resp_nv.nvs, None, false);
+      pair.exchange(req_nv.as_slice(), resp_nv.as_slice(), None, false);
     }
     out.push(BenchCase {
       meta: CaseMeta {
@@ -1065,13 +1065,18 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let rs_nv = Ng3Headers::from_oracle(&resp_chk);
         let mut p = Ng3ConnPair::new(4096, 8, false);
         for _ in 0..10 {
-          p.exchange(&rq_nv.nvs, &rs_nv.nvs, None, true);
+          p.exchange(rq_nv.as_slice(), rs_nv.as_slice(), None, true);
         }
         verify_recorded(&p.server_state.recorded_headers, &req_chk)?;
         verify_recorded(&p.client_state.recorded_headers, &resp_chk)
       }),
       run: Box::new(move || {
-        pair.exchange(black_box(&req_nv.nvs), black_box(&resp_nv.nvs), None, false)
+        pair.exchange(
+          black_box(req_nv.as_slice()),
+          black_box(resp_nv.as_slice()),
+          None,
+          false,
+        )
       }),
     });
   }
@@ -1167,7 +1172,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let mut p = Ng3ConnPair::new(4096, 8, false);
         for orc in &changing_chk {
           let rq_nv = Ng3Headers::from_oracle(orc);
-          p.exchange(&rq_nv.nvs, &rs_nv.nvs, None, true);
+          p.exchange(rq_nv.as_slice(), rs_nv.as_slice(), None, true);
           verify_recorded(&p.server_state.recorded_headers, orc)?;
           verify_recorded(&p.client_state.recorded_headers, &resp_chk)?;
         }
@@ -1177,8 +1182,8 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let mut acc = 0u64;
         for rq in black_box(&changing_nvs) {
           acc = acc.wrapping_add(pair.exchange(
-            &rq.nvs,
-            black_box(&resp_nv.nvs),
+            rq.as_slice(),
+            black_box(resp_nv.as_slice()),
             None,
             false,
           ));
@@ -1220,8 +1225,14 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
       acc
     };
     for _ in 0..9 {
-      step(&mut enc, &mut dec, &req_nv.nvs, &mut block, &mut dbuf);
-      step(&mut enc, &mut dec, &resp_nv.nvs, &mut block, &mut dbuf);
+      step(&mut enc, &mut dec, req_nv.as_slice(), &mut block, &mut dbuf);
+      step(
+        &mut enc,
+        &mut dec,
+        resp_nv.as_slice(),
+        &mut block,
+        &mut dbuf,
+      );
     }
     out.push(BenchCase {
       meta: CaseMeta {
@@ -1246,7 +1257,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let mut db = [0u8; 256];
         let mut got = Vec::new();
         for _ in 0..10 {
-          for (nvs, orc) in [(&rq_nv.nvs, &req_chk), (&rs_nv.nvs, &resp_chk)] {
+          for (nvs, orc) in [(rq_nv.as_slice(), &req_chk), (rs_nv.as_slice(), &resp_chk)] {
             e.encode(0, nvs);
             d.read_encoder(e.enc_stream_slice());
             blk.clear();
@@ -1265,14 +1276,14 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let a = step(
           &mut enc,
           &mut dec,
-          black_box(&req_nv.nvs),
+          black_box(req_nv.as_slice()),
           &mut block,
           &mut dbuf,
         );
         let b = step(
           &mut enc,
           &mut dec,
-          black_box(&resp_nv.nvs),
+          black_box(resp_nv.as_slice()),
           &mut block,
           &mut dbuf,
         );
@@ -1315,8 +1326,14 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
       acc
     };
     for _ in 0..9 {
-      step(&mut enc, &mut dec, &mut sid, &req_h.hdrs, &mut ici_buf);
-      step(&mut enc, &mut dec, &mut sid, &resp_h.hdrs, &mut ici_buf);
+      step(&mut enc, &mut dec, &mut sid, req_h.as_slice(), &mut ici_buf);
+      step(
+        &mut enc,
+        &mut dec,
+        &mut sid,
+        resp_h.as_slice(),
+        &mut ici_buf,
+      );
     }
     out.push(BenchCase {
       meta: CaseMeta {
@@ -1341,7 +1358,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let mut s = 0u64;
         let mut ici = [0u8; 16];
         for _ in 0..10 {
-          for (hdrs, orc) in [(&rq_h.hdrs, &req_chk), (&rs_h.hdrs, &resp_chk)] {
+          for (hdrs, orc) in [(rq_h.as_slice(), &req_chk), (rs_h.as_slice(), &resp_chk)] {
             let cur_sid = s;
             s += 4;
             let (hlen, elen) = e.encode_block(cur_sid, 0, hdrs);
@@ -1366,14 +1383,14 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
           &mut enc,
           &mut dec,
           &mut sid,
-          black_box(&req_h.hdrs),
+          black_box(req_h.as_slice()),
           &mut ici_buf,
         );
         let b = step(
           &mut enc,
           &mut dec,
           &mut sid,
-          black_box(&resp_h.hdrs),
+          black_box(resp_h.as_slice()),
           &mut ici_buf,
         );
         a.wrapping_add(b)
@@ -1587,7 +1604,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         let mut got = Vec::new();
         for orc in &changing_chk {
           let nv = Ng3Headers::from_oracle(orc);
-          e.encode(0, &nv.nvs);
+          e.encode(0, nv.as_slice());
           d.read_encoder(e.enc_stream_slice());
           blk.clear();
           blk.extend_from_slice(e.prefix_slice());
@@ -1603,7 +1620,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
       run: Box::new(move || {
         let mut acc = 0u64;
         for nv in black_box(&changing_nvs) {
-          enc.encode(0, &nv.nvs);
+          enc.encode(0, nv.as_slice());
           dec.read_encoder(enc.enc_stream_slice());
           block.clear();
           block.extend_from_slice(enc.prefix_slice());
@@ -1652,7 +1669,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
           let h = LsqHeaders::from_oracle(orc);
           let cur_sid = s;
           s += 4;
-          let (hlen, elen) = e.encode_block(cur_sid, 0, &h.hdrs);
+          let (hlen, elen) = e.encode_block(cur_sid, 0, h.as_slice());
           if elen > 0 {
             d.feed_encoder(&e.enc_buf[..elen]);
           }
@@ -1673,7 +1690,7 @@ fn build_7c_cases(track_alloc: bool) -> Vec<BenchCase> {
         for h in black_box(&changing_hdrs) {
           let cur_sid = sid;
           sid += 4;
-          let (hlen, elen) = enc.encode_block(cur_sid, 0, &h.hdrs);
+          let (hlen, elen) = enc.encode_block(cur_sid, 0, h.as_slice());
           if elen > 0 {
             dec.feed_encoder(&enc.enc_buf[..elen]);
           }

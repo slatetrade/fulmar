@@ -673,7 +673,7 @@ pub fn build_conn_cases(track_alloc: bool) -> Vec<BenchCase> {
         let rq_nv = Ng3Headers::from_oracle(&req_chk);
         let rs_nv = Ng3Headers::from_oracle(&resp_chk);
         let mut p = Ng3ConnPair::new(0, 0, false);
-        p.exchange(&rq_nv.nvs, &rs_nv.nvs, Some(&body_chk), true);
+        p.exchange(rq_nv.as_slice(), rs_nv.as_slice(), Some(&body_chk), true);
         verify_recorded(&p.server_state.recorded_headers, &req_chk)?;
         verify_recorded(&p.client_state.recorded_headers, &resp_chk)?;
         if p.client_state.recorded_body != body_chk {
@@ -687,8 +687,8 @@ pub fn build_conn_cases(track_alloc: bool) -> Vec<BenchCase> {
       }),
       run: Box::new(move || {
         pair.exchange(
-          black_box(&req_nv.nvs),
-          black_box(&resp_nv.nvs),
+          black_box(req_nv.as_slice()),
+          black_box(resp_nv.as_slice()),
           Some(black_box(body_run.as_slice())),
           false,
         )

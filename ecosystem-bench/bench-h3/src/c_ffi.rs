@@ -120,9 +120,11 @@ pub fn ng3_mem(track_alloc: bool) -> *const ng3::nghttp3_mem {
 }
 
 /// Owned `nghttp3_nv` array with pinned backing storage.
+/// `nvs` is kept private so Rust 2021+ closures cannot disjointly capture it
+/// and drop `_storage` prematurely.
 pub struct Ng3Headers {
   _storage: Vec<(Vec<u8>, Vec<u8>)>,
-  pub nvs: Vec<ng3::nghttp3_nv>,
+  nvs: Vec<ng3::nghttp3_nv>,
 }
 
 impl Ng3Headers {
@@ -146,6 +148,11 @@ impl Ng3Headers {
       _storage: storage,
       nvs,
     }
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[ng3::nghttp3_nv] {
+    &self.nvs
   }
 }
 
@@ -552,9 +559,11 @@ impl Drop for LsqDecoder {
 }
 
 /// Pre-packed `lsxpack_header` input block backed by a single contiguous byte buffer.
+/// `hdrs` is kept private so Rust 2021+ closures cannot disjointly capture it
+/// and drop `_buf` prematurely.
 pub struct LsqHeaders {
   _buf: Vec<u8>,
-  pub hdrs: Vec<lsq::lsxpack_header>,
+  hdrs: Vec<lsq::lsxpack_header>,
 }
 
 impl LsqHeaders {
@@ -581,6 +590,11 @@ impl LsqHeaders {
       h.buf = base;
     }
     Self { _buf: buf, hdrs }
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[lsq::lsxpack_header] {
+    &self.hdrs
   }
 }
 

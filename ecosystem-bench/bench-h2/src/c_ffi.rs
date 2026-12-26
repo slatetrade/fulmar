@@ -126,6 +126,44 @@ pub fn to_nghttp2_nvs(oracle: &FieldListOracle) -> Vec<ng::nghttp2_nv> {
     .collect()
 }
 
+/// Owned `nghttp2_nv` array with stable backing storage so timed loops avoid
+/// per-iteration Rust descriptor allocation. `nvs` stays private so closures
+/// cannot disjointly drop `_storage`.
+pub struct Ng2Headers {
+  _storage: Vec<(Vec<u8>, Vec<u8>)>,
+  nvs: Vec<ng::nghttp2_nv>,
+}
+
+impl Ng2Headers {
+  pub fn from_oracle(oracle: &FieldListOracle) -> Self {
+    let flags = (ng::NGHTTP2_NV_FLAG_NO_COPY_NAME | ng::NGHTTP2_NV_FLAG_NO_COPY_VALUE) as u8;
+    let storage: Vec<(Vec<u8>, Vec<u8>)> = oracle
+      .fields
+      .iter()
+      .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+      .collect();
+    let nvs = storage
+      .iter()
+      .map(|(n, v)| ng::nghttp2_nv {
+        name: n.as_ptr() as *mut u8,
+        value: v.as_ptr() as *mut u8,
+        namelen: n.len(),
+        valuelen: v.len(),
+        flags,
+      })
+      .collect();
+    Self {
+      _storage: storage,
+      nvs,
+    }
+  }
+
+  #[inline]
+  pub fn as_slice(&self) -> &[ng::nghttp2_nv] {
+    &self.nvs
+  }
+}
+
 /// Owned wrapper around `nghttp2_hd_inflater`.
 pub struct NgInflater {
   raw: *mut ng::nghttp2_hd_inflater,

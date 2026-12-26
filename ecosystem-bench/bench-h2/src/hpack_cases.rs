@@ -17,7 +17,7 @@ use h2_proto::hpack::{
 
 #[cfg(has_ls_hpack)]
 use crate::c_ffi::ls_hpack::{LsHpackBlockInput, LsHpackDecoder, LsHpackEncoder};
-use crate::c_ffi::{NgDeflater, NgInflater, to_nghttp2_nvs};
+use crate::c_ffi::{Ng2Headers, NgDeflater, NgInflater, to_nghttp2_nvs};
 
 const TABLE_SIZE: u32 = 4_096;
 /// RFC 7541 §4.2 dynamic-table reset prefix: size update to 0 (`0x20`),
@@ -1408,16 +1408,16 @@ fn hpack_encode_single_cases(
   // 2. nghttp2 (C)
   {
     let o_chk = oracle.clone();
-    let o_run = oracle.clone();
+    let nvs_run = Ng2Headers::from_oracle(oracle);
     let mut def = NgDeflater::new(TABLE_SIZE as usize, track_c_allocs);
     let mut dst = vec![0u8; 4_096];
-    let nvs_warm = to_nghttp2_nvs(&o_run);
     if mode == EncodeMode::RepeatWarm {
       for _ in 0..9 {
-        def.deflate_block(&nvs_warm, &mut dst).expect("ng warmup");
+        def
+          .deflate_block(nvs_run.as_slice(), &mut dst)
+          .expect("ng warmup");
       }
     }
-    drop(nvs_warm);
     out.push(BenchCase {
       meta: CaseMeta {
         suite_id: "suite6",
@@ -1452,8 +1452,9 @@ fn hpack_encode_single_cases(
         if mode == EncodeMode::First {
           def.reset_table(TABLE_SIZE as usize);
         }
-        let nvs = to_nghttp2_nvs(black_box(&o_run));
-        let n = def.deflate_block(&nvs, &mut dst).expect("nghttp2 deflate");
+        let n = def
+          .deflate_block(black_box(nvs_run.as_slice()), &mut dst)
+          .expect("nghttp2 deflate");
         black_box(&dst[..n]);
         n as u64
       }),
@@ -2025,7 +2026,7 @@ fn hpack_encode_changing_cases(
   // 2. nghttp2
   {
     let o_chk = oracles.clone();
-    let o_run = oracles.clone();
+    let nvs_run: Vec<Ng2Headers> = oracles.iter().map(Ng2Headers::from_oracle).collect();
     let mut def = NgDeflater::new(TABLE_SIZE as usize, track_c_allocs);
     let mut dst = vec![0u8; 4_096];
     out.push(BenchCase {
@@ -2056,9 +2057,10 @@ fn hpack_encode_changing_cases(
       run: Box::new(move || {
         def.reset_table(TABLE_SIZE as usize);
         let mut total = 0u64;
-        for oracle in &o_run {
-          let nvs = to_nghttp2_nvs(black_box(oracle));
-          let n = def.deflate_block(&nvs, &mut dst).expect("nghttp2 6d-c");
+        for hdrs in black_box(&nvs_run) {
+          let n = def
+            .deflate_block(hdrs.as_slice(), &mut dst)
+            .expect("nghttp2 6d-c");
           black_box(&dst[..n]);
           total += n as u64;
         }
