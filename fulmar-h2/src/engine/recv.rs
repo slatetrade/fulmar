@@ -667,6 +667,12 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
   }
 
+  /// Fails every unencoded queued request with `ShutDown` / `Unprocessed` and its intact head.
+  #[cfg(feature = "net")]
+  pub(crate) fn fail_queued_shutdown<F: FnMut(Inbound<'_, A>)>(&mut self, mut on: F) {
+    self.fail_queued_with_on(ErrorKind::ShutDown, None, &mut on);
+  }
+
   /// Fails one stream immediately and delivers `Inbound::Failed` to `on` if not released.
   pub(crate) fn fail_stream_with_on<F: FnMut(Inbound<'_, A>)>(
     &mut self,
