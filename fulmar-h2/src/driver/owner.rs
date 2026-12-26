@@ -728,13 +728,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               return Poll::Ready(self.abrupt_end());
             }
             Poll::Ready(Err(err)) => {
-              if Ro::has_unfinished(&self.ports, &self.engine) {
-                self.record_error(err);
-              } else if Ro::IS_CLIENT
+              if Ro::IS_CLIENT
                 && self.is_shutting_down()
                 && let Some(write_err) = self.write_error.clone()
               {
                 self.record_error(write_err);
+              }
+              if Ro::has_unfinished(&self.ports, &self.engine) {
+                self.record_error(err);
               }
               let info = &self.hub.info;
               let ports = &mut self.ports;

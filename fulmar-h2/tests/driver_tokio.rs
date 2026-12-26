@@ -5361,7 +5361,7 @@ async fn canceling_active_before_queued_never_sends_queued_headers() {
 
   // Verify the connection remains healthy and assigns stream 3 to the next real request.
   let mut req_c =
-    Box::pin(conn.send_request(Request::get("http://sim.test/after-cancel").unwrap()));
+    std::pin::pin!(conn.send_request(Request::get("http://sim.test/after-cancel").unwrap()));
   assert!(req_c.as_mut().poll(&mut cx).is_pending());
   assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
   step_h2_server(&mut server, |peer, ev| {
@@ -5561,7 +5561,7 @@ async fn shutdown_goaway_write_error_reported_after_early_response() {
 
     // Open a POST whose 64-byte upload stalls behind the 16-byte stream window so the
     // send half remains open even after the server sends a complete early 413 response.
-    let mut req = Box::pin(
+    let mut req = std::pin::pin!(
       conn.send_request(
         Request::post("http://sim.test/early-shutdown")
           .unwrap()
