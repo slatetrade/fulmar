@@ -34,6 +34,12 @@ fn options_are_checked() {
     .unwrap_err();
   assert_eq!(err.option(), "connect");
 
+  let err = DialOptions::new()
+    .with_timeouts(Timeouts::client().with_proxy(Some(Duration::ZERO)))
+    .validate()
+    .unwrap_err();
+  assert_eq!(err.option(), "proxy");
+
   assert!(
     DialOptions::new()
       .with_timeouts(Timeouts::client().with_resolve(None).with_connect(None))
@@ -126,4 +132,38 @@ fn options_are_checked() {
       "keepalive"
     );
   }
+}
+
+#[test]
+fn tcp_override_reports_only_explicit_settings() {
+  assert!(DialOptions::new().tcp_override().is_none());
+  assert!(DialOptions::new().tcp().nodelay());
+  assert_eq!(
+    DialOptions::new()
+      .with_tcp(TcpOptions::new())
+      .tcp_override(),
+    Some(&TcpOptions::new())
+  );
+  let custom = TcpOptions::new()
+    .with_nodelay(false)
+    .with_notsent_lowat(Some(65_536));
+  assert_eq!(
+    DialOptions::new().with_tcp(custom).tcp_override(),
+    Some(&custom)
+  );
+  assert_eq!(DialOptions::new().with_tcp(custom).tcp(), &custom);
+
+  assert!(AcceptorOptions::new().tcp_override().is_none());
+  assert!(AcceptorOptions::new().tcp().nodelay());
+  assert_eq!(
+    AcceptorOptions::new()
+      .with_tcp(TcpOptions::new())
+      .tcp_override(),
+    Some(&TcpOptions::new())
+  );
+  assert_eq!(
+    AcceptorOptions::new().with_tcp(custom).tcp_override(),
+    Some(&custom)
+  );
+  assert_eq!(AcceptorOptions::new().with_tcp(custom).tcp(), &custom);
 }
