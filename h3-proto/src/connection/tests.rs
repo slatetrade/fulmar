@@ -15925,10 +15925,77 @@ fn priority_update_burst_does_not_starve_lifecycle_events() {
   );
 }
 
+/// An HTTP datagram as a driver sends it: the header that the connection gives, and the
+/// payload behind it.
+fn datagram<Ro: Role, Mo: Mode>(
+  conn: &Connection<Ro, Mo>,
+  id: StreamId,
+  payload: &[u8],
+) -> Result<Vec<u8>, Error> {
+  let mut wire = conn.start_datagram(id, payload.len())?.header().to_vec();
+  wire.extend_from_slice(payload);
+  Ok(wire)
+}
+
+/// The header has the length that the stream's ID asks for, and with the payload behind it
+/// the datagram is what the codec writes.
+#[test]
+fn a_datagram_is_its_header_and_the_payload() {
+  let mut h = Harness::<General>::new();
+  h.client.enable_h3_datagram(1200).unwrap();
+  h.server.enable_h3_datagram(1200).unwrap();
+  h.client.set_peer_max_datagram_size(Some(1200));
+  h.exchange_settings();
+  let get: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/"),
+    (":authority", "x"),
+  ];
+  for (quarter, header) in [
+    (0, 1),
+    (63, 1),
+    (64, 2),
+    (16_383, 2),
+    (16_384, 4),
+    ((1 << 30) - 1, 4),
+    (1 << 30, 8),
+    ((1 << 60) - 1, 8),
+  ] {
+    let id = StreamId::new(quarter * 4);
+    let mut out = Vec::new();
+    h.client.open_request_into(id, get, &mut out).unwrap();
+    assert_eq!(
+      h.client.start_datagram(id, 0),
+      Err(Error::DatagramUnsupported)
+    );
+    h.client.enable_stream_datagrams(id).unwrap();
+    let most = h.client.max_datagram_payload_size(id).unwrap();
+    assert_eq!(most, 1199 - header);
+    let payload = vec![0xa5; most + 1];
+    for len in [0, 1, 100, most] {
+      let start = h.client.start_datagram(id, len).unwrap();
+      assert_eq!(start.header().len(), header);
+      let mut wire = [0u8; 1200];
+      let n = crate::datagram::encode_http_datagram(id, &payload[..len], &mut wire).unwrap();
+      assert_eq!(
+        datagram(&h.client, id, &payload[..len]).unwrap(),
+        &wire[..n]
+      );
+    }
+    assert_eq!(
+      h.client.start_datagram(id, most + 1),
+      Err(Error::DatagramTooLarge)
+    );
+    assert_eq!(
+      h.client.start_datagram(id, usize::MAX),
+      Err(Error::DatagramTooLarge)
+    );
+  }
+}
+
 #[test]
 fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
-  use core::ops::Deref;
-
   let mut h = Harness::<General>::new();
   assert!(!h.client.can_receive_datagrams());
   assert!(!h.client.can_send_datagrams());
@@ -15983,19 +16050,17 @@ fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
   // Server cannot send datagrams before sending its final response (SendState::Idle).
   assert_eq!(h.server.max_datagram_payload_size(s0), None);
   assert_eq!(
-    h.server.send_datagram(s0, b"\x00early"),
+    datagram(&h.server, s0, b"\x00early"),
     Err(Error::Protocol(H3Error::FrameUnexpected))
   );
 
   // Client CAN send optimistic datagrams immediately after open_request.
   let mut udp_buf = [0u8; 32];
   let ulen = crate::connect_udp::encode_udp_payload(b"client-hello", &mut udp_buf).unwrap();
-  h.client.send_datagram(s0, &udp_buf[..ulen]).unwrap();
-  let wire = h.client.poll_datagram().expect("queued client datagram");
-  assert!(h.client.poll_datagram().is_none());
+  let wire = datagram(&h.client, s0, &udp_buf[..ulen]).unwrap();
   let rx = h
     .server
-    .handle_datagram(wire.deref())
+    .handle_datagram(&wire)
     .unwrap()
     .expect("live stream datagram");
   assert_eq!(rx.stream_id(), s0);
@@ -16010,36 +16075,19 @@ fn h3_datagram_negotiation_and_roundtrip_client_and_server() {
   h.pump();
 
   let slen = crate::connect_udp::encode_udp_payload(b"server-pong", &mut udp_buf).unwrap();
-  h.server.send_datagram(s0, &udp_buf[..slen]).unwrap();
-  let swire = h.server.poll_datagram().expect("queued server datagram");
+  let swire = datagram(&h.server, s0, &udp_buf[..slen]).unwrap();
   let crx = h
     .client
-    .handle_datagram(swire.deref())
+    .handle_datagram(&swire)
     .unwrap()
     .expect("client rx datagram");
   assert_eq!(crx.stream_id(), s0);
   let cinner = crate::connect_udp::decode_udp_payload(crx.payload()).unwrap();
   assert_eq!(cinner.payload(), b"server-pong");
-
-  // Zero-alloc encode_datagram works on the exact same stream.
-  let mut exact = [0u8; 6];
-  let n = h
-    .client
-    .encode_datagram(s0, b"\x00abcd", &mut exact)
-    .unwrap();
-  assert_eq!(n, 6);
-  assert_eq!(&exact[..n], b"\x00\x00abcd");
-  let mut too_small = [0u8; 5];
-  assert_eq!(
-    h.client.encode_datagram(s0, b"\x00abcd", &mut too_small),
-    Err(Error::DatagramTooLarge)
-  );
 }
 
 #[test]
-fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
-  use core::ops::Deref;
-
+fn h3_datagram_error_paths_limits_and_stream_reset() {
   // Unsolicited datagram when disabled fails connection with H3_DATAGRAM_ERROR.
   let mut c_disabled = Connection::<Client, General>::new(Limits::new());
   c_disabled.start().unwrap();
@@ -16084,7 +16132,7 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   h_no_dgram.client.set_peer_max_datagram_size(Some(1200));
   h_no_dgram.client.start().unwrap();
   assert_eq!(
-    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    datagram(&h_no_dgram.client, StreamId::new(0), b"x"),
     Err(Error::WouldBlock)
   );
   h_no_dgram.exchange_settings(); // server did NOT enable H3_DATAGRAM
@@ -16099,7 +16147,7 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
     .open_request(StreamId::new(0), get)
     .unwrap();
   assert_eq!(
-    h_no_dgram.client.send_datagram(StreamId::new(0), b"x"),
+    datagram(&h_no_dgram.client, StreamId::new(0), b"x"),
     Err(Error::DatagramUnsupported)
   );
   // RFC 9297 §2.1.1: server that did NOT send SETTINGS_H3_DATAGRAM=1 locally
@@ -16107,11 +16155,11 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   h_no_dgram.server.set_peer_max_datagram_size(Some(1200));
   assert!(!h_no_dgram.server.can_send_datagrams());
   assert_eq!(
-    h_no_dgram.server.send_datagram(StreamId::new(0), b"x"),
+    datagram(&h_no_dgram.server, StreamId::new(0), b"x"),
     Err(Error::DatagramUnsupported)
   );
 
-  // Full negotiation: queue cap, size limit, unknown stream drop, reset purge, fail clear.
+  // Full negotiation: size limit, unknown stream drop, and what a reset and a failure end.
   let mut h = Harness::<General>::new();
   h.client.enable_h3_datagram(16).unwrap();
   h.server.enable_h3_datagram(16).unwrap();
@@ -16140,41 +16188,27 @@ fn h3_datagram_error_paths_limits_and_stream_reset_purge() {
   // Size limit: 1-byte QUIC frame type + 1-byte qsid + 14-byte payload = 16 fits;
   // 15-byte payload = 17 fails.
   assert_eq!(
-    h.client.send_datagram(s0, &[0u8; 15]),
+    datagram(&h.client, s0, &[0u8; 15]),
     Err(Error::DatagramTooLarge)
   );
+  assert_eq!(datagram(&h.client, s0, &[0u8; 14]).unwrap().len(), 15);
 
-  // Queue cap at MAX_QUEUED_DATAGRAMS (64), split across s0 and s4.
-  for i in 0..MAX_QUEUED_DATAGRAMS {
-    let target = if i % 2 == 0 { s0 } else { s4 };
-    h.client.send_datagram(target, &[i as u8]).unwrap();
-  }
-  assert_eq!(h.client.send_datagram(s0, b"full"), Err(Error::WouldBlock));
-
-  // Resetting s0 purges all 32 datagrams for s0 while preserving all 32 for s4.
+  // Resetting s0 ends its datagrams, and those of s4 go on.
   h.client.reset_stream(s0, H3Error::RequestCancelled.code());
-  let mut kept = 0usize;
-  while let Some(d) = h.client.poll_datagram() {
-    let dec = crate::datagram::decode_http_datagram(d.deref()).unwrap();
-    assert_eq!(dec.stream_id(), s4);
-    kept += 1;
-  }
-  assert_eq!(kept, MAX_QUEUED_DATAGRAMS / 2);
+  assert_eq!(datagram(&h.client, s0, b"late"), Err(Error::Closed));
+  assert_eq!(datagram(&h.client, s4, b"on").unwrap(), b"\x01on");
 
   // Receiving a datagram on reset stream s0 is dropped cleanly.
   assert_eq!(h.client.handle_datagram(b"\x00late"), Ok(None));
   assert!(!h.client.is_failed());
 
-  // Failing the connection clears queued datagrams and returns None from poll_datagram.
-  h.client.send_datagram(s4, b"queued").unwrap();
+  // A connection that has failed sends none.
   assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));
-  assert!(h.client.poll_datagram().is_none());
+  assert_eq!(datagram(&h.client, s4, b"late"), Err(Error::Closed));
 }
 
 #[test]
 fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
-  use core::ops::Deref;
-
   // 1. Local SETTINGS must finish transmitting before datagrams can be sent (RFC 9297 §2.1.1).
   let mut client = Connection::<Client, General>::new(Limits::new());
   client.enable_h3_datagram(1200).unwrap();
@@ -16204,32 +16238,23 @@ fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
   let s0 = StreamId::new(0);
   client.open_request(s0, udp_req).unwrap();
   assert!(!client.can_send_datagrams());
-  assert_eq!(client.send_datagram(s0, b"\x00a"), Err(Error::WouldBlock));
+  assert_eq!(datagram(&client, s0, b"\x00a"), Err(Error::WouldBlock));
   // Complete writing local ControlOut SETTINGS via consume_transmit(ctrl_len).
   let _ = client.poll_transmit().expect("ControlOut retry");
   client.consume_transmit(ctrl_len);
   assert!(client.can_send_datagrams());
-  client.send_datagram(s0, b"\x00a").unwrap();
+  assert_eq!(datagram(&client, s0, b"\x00a").unwrap(), b"\x00\x00a");
 
   // 2. Peer max_datagram_frame_size == 1 leaves 0 usable bytes (RFC 9221 §3);
   //    == 2 allows 1-byte QSID + empty payload.
   client.set_peer_max_datagram_size(Some(1));
   assert!(!client.can_send_datagrams());
   assert_eq!(client.max_datagram_payload_size(s0), None);
-  let mut small_out = [0u8; 8];
-  assert_eq!(
-    client.encode_datagram(s0, b"", &mut small_out),
-    Err(Error::DatagramTooLarge)
-  );
-  // Previously queued datagram is dropped on poll_datagram when budget shrinks.
-  assert!(client.poll_datagram().is_none());
+  assert_eq!(datagram(&client, s0, b""), Err(Error::DatagramTooLarge));
   client.set_peer_max_datagram_size(None);
   assert_eq!(client.peer_max_datagram_size(), None);
   assert!(!client.can_send_datagrams());
-  assert_eq!(
-    client.encode_datagram(s0, b"", &mut small_out),
-    Err(Error::DatagramUnsupported)
-  );
+  assert_eq!(datagram(&client, s0, b""), Err(Error::DatagramUnsupported));
   client.set_peer_max_datagram_size(Some(usize::MAX));
   assert!(
     client
@@ -16238,11 +16263,11 @@ fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
   );
   client.set_peer_max_datagram_size(Some(2));
   assert_eq!(client.max_datagram_payload_size(s0), Some(0));
-  assert_eq!(client.encode_datagram(s0, b"", &mut small_out), Ok(1));
+  assert_eq!(datagram(&client, s0, b"").unwrap(), b"\x00");
 
   // 3. Ordinary GET streams cannot send or receive datagrams (RFC 9297 §2);
   //    pre-header server streams silently drop; observed GET aborts with 0x33;
-  //    peer FIN causes silent discard; finish() purges queued datagrams;
+  //    peer FIN causes silent discard; finish() ends our own;
   //    RESET_STREAM(H3_DATAGRAM_ERROR) cancels observed server stream.
   let mut h = Harness::<General>::new();
   h.client.enable_h3_datagram(1200).unwrap();
@@ -16263,7 +16288,7 @@ fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
   h.client.open_request(s_get, get).unwrap();
   // Client cannot send datagrams on ordinary GET.
   assert_eq!(
-    h.client.send_datagram(s_get, b"\x00nope"),
+    datagram(&h.client, s_get, b"\x00nope"),
     Err(Error::DatagramUnsupported)
   );
   // Server pre-header stream drops early datagram without failing.
@@ -16282,7 +16307,7 @@ fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
     })
   );
 
-  // Eligible connect-udp stream: peer FIN -> silent discard; local finish -> purge.
+  // Eligible connect-udp stream: peer FIN -> silent discard; local finish -> no more.
   let s_udp = StreamId::new(4);
   h.client.open_request(s_udp, udp_req).unwrap();
   h.pump();
@@ -16292,30 +16317,35 @@ fn h3_datagram_settings_gate_eligibility_closure_and_frame_budget() {
   // Peer FIN on s_udp -> subsequent inbound datagram silently discarded.
   let _ = h.client.handle_stream_fin(s_udp);
   assert_eq!(h.client.handle_datagram(b"\x01after-fin"), Ok(None));
-  // Queued outbound datagrams purged when local send half closes via finish().
-  h.client.send_datagram(s_udp, b"\x00before-fin").unwrap();
+  // Our own go on until our half closes with finish().
+  datagram(&h.client, s_udp, b"\x00before-fin").unwrap();
   h.client.finish(s_udp).unwrap();
-  assert!(h.client.poll_datagram().is_none());
+  assert_eq!(
+    datagram(&h.client, s_udp, b"\x00after-fin"),
+    Err(Error::Closed)
+  );
 
-  // Server receiving RESET_STREAM(H3_DATAGRAM_ERROR) cancels observed stream & purges.
+  // Server receiving RESET_STREAM(H3_DATAGRAM_ERROR) cancels the observed stream.
   let s_abort = StreamId::new(8);
   h.client.open_request(s_abort, udp_req).unwrap();
   h.pump();
   h.server.send_response(s_abort, resp_200, true).unwrap();
-  h.server.send_datagram(s_abort, b"\x00queued").unwrap();
+  datagram(&h.server, s_abort, b"\x00before-reset").unwrap();
   h.server
     .handle_stream_reset(s_abort, H3Error::DatagramError.code());
-  assert!(h.server.poll_datagram().is_none());
+  assert_eq!(
+    datagram(&h.server, s_abort, b"\x00after-reset"),
+    Err(Error::Closed)
+  );
   assert!(h.server.stream_is_gone(s_abort));
 
   // Explicit opt-in enables datagrams on a custom request stream.
   let s_custom = StreamId::new(12);
   h.client.open_request(s_custom, get).unwrap();
   h.client.enable_stream_datagrams(s_custom).unwrap();
-  h.client.send_datagram(s_custom, b"custom").unwrap();
-  let d = h.client.poll_datagram().expect("custom datagram");
+  let wire = datagram(&h.client, s_custom, b"custom").unwrap();
   assert_eq!(
-    crate::datagram::decode_http_datagram(d.deref())
+    crate::datagram::decode_http_datagram(&wire)
       .unwrap()
       .payload(),
     b"custom"
@@ -16347,7 +16377,7 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   h.client.open_request(s_ws, ws_req).unwrap();
   assert_eq!(h.client.max_datagram_payload_size(s_ws), None);
   assert_eq!(
-    h.client.send_datagram(s_ws, b"nope"),
+    datagram(&h.client, s_ws, b"nope"),
     Err(Error::DatagramUnsupported)
   );
   h.pump();
@@ -16397,10 +16427,9 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   assert_eq!(ts.handle_datagram(b"\x00bad"), Err(H3Error::DatagramError));
   assert!(ts.is_failed());
 
-  // 2. Rejected CONNECT-UDP (403): terminal on BOTH server and client; queued
-  //    optimistic client datagrams are purged immediately; enable_stream_datagrams
-  //    cannot reopen a rejected stream; server discards late optimistic datagrams
-  //    without delivering them or clobbering the 403 response.
+  // 2. Rejected CONNECT-UDP (403): terminal on BOTH server and client;
+  //    enable_stream_datagrams cannot reopen a rejected stream; server discards late
+  //    optimistic datagrams without delivering them or clobbering the 403 response.
   let udp_req: &[(&str, &str)] = &[
     (":method", "CONNECT"),
     (":protocol", "connect-udp"),
@@ -16412,7 +16441,7 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   let s_rej = StreamId::new(4);
   h.client.open_request(s_rej, udp_req).unwrap();
   assert_eq!(h.client.max_datagram_payload_size(s_rej), Some(1198));
-  h.client.send_datagram(s_rej, b"\x00optimistic").unwrap();
+  datagram(&h.client, s_rej, b"\x00optimistic").unwrap();
   h.pump();
 
   let resp_403: &[(&str, &str)] = &[(":status", "403")];
@@ -16421,7 +16450,7 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   // and late optimistic client datagram is discarded (never delivered, 403 intact).
   assert_eq!(h.server.max_datagram_payload_size(s_rej), None);
   assert_eq!(
-    h.server.send_datagram(s_rej, b"\x00nope"),
+    datagram(&h.server, s_rej, b"\x00nope"),
     Err(Error::DatagramUnsupported)
   );
   assert_eq!(
@@ -16430,17 +16459,16 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   );
   assert_eq!(h.server.handle_datagram(b"\x01late"), Ok(None));
 
-  // Pump 403 to client: queued optimistic datagram purged immediately, cannot
-  // reopen via enable_stream_datagrams, and server datagram aborts stream.
+  // Pump 403 to client: it cannot reopen via enable_stream_datagrams, and a
+  // server datagram aborts the stream.
   h.pump();
-  assert!(h.client.poll_datagram().is_none());
   assert_eq!(h.client.max_datagram_payload_size(s_rej), None);
   assert_eq!(
     h.client.enable_stream_datagrams(s_rej),
     Err(Error::DatagramUnsupported)
   );
   assert_eq!(
-    h.client.send_datagram(s_rej, b"\x00after-403"),
+    datagram(&h.client, s_rej, b"\x00after-403"),
     Err(Error::DatagramUnsupported)
   );
   assert_eq!(
@@ -16494,12 +16522,9 @@ fn h3_datagram_protocol_eligibility_rejection_negotiation_and_budget() {
   let s_close = StreamId::new(12);
   h.client.open_request(s_close, udp_req).unwrap();
   assert_eq!(h.client.max_datagram_payload_size(s_close), Some(1198));
-  // encode_datagram works through a shared `&Connection` reference.
-  let shared_ref: &Connection<Client, General> = &h.client;
-  let mut enc_out = [0u8; 16];
   assert_eq!(
-    shared_ref.encode_datagram(s_close, b"\x00ok", &mut enc_out),
-    Ok(4)
+    datagram(&h.client, s_close, b"\x00ok").unwrap(),
+    b"\x03\x00ok"
   );
   // Terminal connection failure drops can_send_datagrams and payload budget.
   assert_eq!(h.client.handle_datagram(b""), Err(H3Error::DatagramError));

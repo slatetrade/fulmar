@@ -1,5 +1,25 @@
 # UNRELEASED
 
+## `h3-proto` — a shutdown in two steps, priorities that come early, and the header of a datagram
+
+### Added
+
+- **`Connection::announce_goaway`:** the first of the two GOAWAYs of RFC 9114 §5.2, with the largest identifier there
+  is. The peer opens nothing new, and what was on its way is still accepted, until `goaway` says where the line is.
+- **`Connection::start_datagram`** checks an HTTP datagram and gives its header (`DatagramStart`), 1 to 8 octets. The
+  driver sends the payload behind it, so a datagram goes out without a copy.
+
+### Changed
+
+- **`Connection::stream_priority` knows a request that is not here yet.** A `General` server keeps the last priority for
+  each of 32 such requests, and the oldest gives up its place. An update that overtook its request was an event alone.
+
+### Removed
+
+- **Breaking: `Connection::encode_datagram`, `send_datagram` and `poll_datagram`, and
+  `connection::MAX_QUEUED_DATAGRAMS`.** `start_datagram` takes their place. The connection has no queue for datagrams
+  any more: the driver and its QUIC stack have one.
+
 ## `h3-proto` — a head before the peer's SETTINGS
 
 ### Added

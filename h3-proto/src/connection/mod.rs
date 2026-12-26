@@ -46,7 +46,7 @@ mod queue;
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
-use queue::{EventQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
+use queue::{EarlyPriorities, EventQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
 use std::{boxed::Box, vec::Vec};
 
 use crate::{
@@ -175,41 +175,12 @@ const fn is_client_request_abort_code(code: u64) -> bool {
   )
 }
 
-/// FIFO queue of outbound framed RFC 9297 HTTP Datagrams.
-struct DatagramTxQueue(std::collections::VecDeque<(StreamId, crate::backend::DataBuf)>);
-
-impl DatagramTxQueue {
-  fn new() -> Self {
-    Self(std::collections::VecDeque::new())
-  }
-
-  fn len(&self) -> usize {
-    self.0.len()
-  }
-
-  fn clear(&mut self) {
-    self.0.clear();
-  }
-
-  fn retain(&mut self, f: impl FnMut(&(StreamId, crate::backend::DataBuf)) -> bool) {
-    self.0.retain(f);
-  }
-
-  fn push_back(&mut self, item: (StreamId, crate::backend::DataBuf)) {
-    self.0.push_back(item);
-  }
-
-  fn pop_front(&mut self) -> Option<(StreamId, crate::backend::DataBuf)> {
-    self.0.pop_front()
-  }
-}
-
-/// Lazily allocated state of the optional HTTP/3 extensions (outbound HTTP/3
-/// Datagram FIFO queue, RFC 9114 Server Push tracker, and RFC 9204 QPACK dynamic
+/// Lazily allocated state of the optional HTTP/3 extensions (RFC 9218 priorities that
+/// come before their request, RFC 9114 Server Push tracker, and RFC 9204 QPACK dynamic
 /// table pair), grouped behind one `Option<Box<HeapExtras>>` so `Connection` pays
 /// only 8 inline bytes and no heap allocation unless an extension is used.
 struct HeapExtras {
-  dgram_tx: DatagramTxQueue,
+  early_priorities: EarlyPriorities,
   push: Option<Box<crate::push::PushTracker>>,
   /// Optional RFC 9204 QPACK dynamic table encoder/decoder bundle.
   qpack: Option<Box<qpack::DynamicQpack>>,
@@ -218,7 +189,7 @@ struct HeapExtras {
 impl HeapExtras {
   fn new() -> Self {
     Self {
-      dgram_tx: DatagramTxQueue::new(),
+      early_priorities: EarlyPriorities::new(),
       push: None,
       qpack: None,
     }
@@ -257,10 +228,6 @@ const CTRL_CAP: usize = 1024;
 
 /// Bytes available to one queued transmit.
 pub const TX_SLOT_CAP: usize = TX_CAP;
-
-/// Maximum number of outbound RFC 9297 HTTP Datagrams queued before
-/// [`Connection::send_datagram`] returns [`Error::WouldBlock`].
-pub const MAX_QUEUED_DATAGRAMS: usize = 64;
 
 /// The largest a frame header (type varint + length varint) can be: two 8-byte
 /// QUIC varints. Mirrors the request FSM's bound.
@@ -996,10 +963,6 @@ struct RequestFrames<'a, Ro: Role> {
   /// recognized datagram Extended CONNECT requests and terminally rejected on
   /// non-2xx client final responses).
   datagrams: &'a mut DatagramState,
-  /// Disjoint borrow of the outbound datagram queue so a non-2xx
-  /// final response immediately purges queued optimistic client datagrams for
-  /// `self.id`.
-  dgram_tx: Option<&'a mut DatagramTxQueue>,
   /// Whether this carrier drives an inbound RFC 9114 unidirectional push stream
   /// (`0x01`), where `PUSH_PROMISE` is `H3_FRAME_UNEXPECTED` and stream-scoped
   /// client aborts emit `STOP_SENDING` only (never `RESET_STREAM`).
@@ -1839,13 +1802,8 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
           *self.datagrams = self.datagrams.finalize_2xx();
         } else {
           // A non-2xx final response permanently terminates HTTP Datagram
-          // eligibility on this request stream (RFC 9297 §2) and immediately
-          // purges any queued optimistic client datagrams.
+          // eligibility on this request stream (RFC 9297 §2).
           *self.datagrams = self.datagrams.reject();
-          if let Some(q) = self.dgram_tx.as_mut() {
-            let sid = self.id;
-            q.retain(|(s, _)| *s != sid);
-          }
         }
         // The leading message is complete on the FINAL (non-interim) response: signal the
         // recv FSM so the NEXT HEADERS section is classified as the trailing section even
@@ -3569,7 +3527,8 @@ enum LastTransmit {
 /// GOAWAY is not a phase: it changes none (it does not by itself close the
 /// connection, RFC 9114 §7.2.6). It only stops new requests: the client opens none
 /// ([`Error::GoingAway`]), and a server that sent one rejects each new request stream
-/// at or above its identifier.
+/// at or above its identifier. The first of two GOAWAYs, which
+/// [`announce_goaway`](Self::announce_goaway) sends, stops the peer alone.
 ///
 /// ## Transitions (the only places the phase changes)
 ///
@@ -3601,6 +3560,7 @@ enum LastTransmit {
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
 /// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (waits for our control stream and its leading SETTINGS; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
+/// | [`announce_goaway`](Self::announce_goaway) | `Err(Closed)` | as `goaway`, with the largest identifier; no-op `Ok` after either of the two | as `Handshaking` | as `goaway` |
 ///
 /// The `Created` terminal guard on the send paths enforces setup-before-traffic:
 /// the control stream's SETTINGS must reach the wire before any request / response
@@ -3818,13 +3778,18 @@ pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   /// `poll_transmit` or fully consumed via `consume_transmit`), gating outbound
   /// RFC 9297 §2.1.1 HTTP Datagrams so they never precede local `SETTINGS`.
   local_settings_sent: bool,
-  /// The identifier of the GOAWAY this endpoint began with [`goaway`](Self::goaway)
-  /// (RFC 9114 §5.2), or `None` before that. Fixed by the first call. A client then
-  /// opens no new request; a server rejects every new request stream at or above it
-  /// (see [`rejected_by_goaway`](Self::rejected_by_goaway)).
+  /// The identifier of this endpoint's latest GOAWAY (RFC 9114 §5.2), or `None` before the
+  /// first: the largest there is after [`announce_goaway`](Self::announce_goaway), and the
+  /// real one, which nothing changes any more, after [`goaway`](Self::goaway). A server
+  /// rejects every new request stream at or above it (see
+  /// [`rejected_by_goaway`](Self::rejected_by_goaway)), and a client every push.
   local_goaway: OptGoAwayId,
-  /// Dedicated transmit slot for this endpoint's own GOAWAY frame, armed by
-  /// [`goaway`](Self::goaway) and scheduled independently of the byte [`TxRing`] so
+  /// Set by [`goaway`](Self::goaway), and not by the announcement: `local_goaway` is the
+  /// real identifier. A client then opens no new request.
+  goaway_begun: bool,
+  /// Dedicated transmit slot for this endpoint's own GOAWAY frames, armed by
+  /// [`announce_goaway`](Self::announce_goaway) and [`goaway`](Self::goaway), and
+  /// scheduled independently of the byte [`TxRing`] so
   /// a flow-controlled request/response stream cannot delay GOAWAY indefinitely.
   /// Waits until the driver provides our control stream's id and the leading
   /// `OpenUni(ControlOut)` SETTINGS transmit has drained.
@@ -3892,8 +3857,8 @@ pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   /// saturated at `u32::MAX` — 4 bytes inline), reported by the QUIC driver via
   /// [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size).
   peer_max_datagram_size: u32,
-  /// Lazily allocated optional extension state (outbound HTTP/3 Datagram FIFO
-  /// queue, RFC 9114 Server Push tracker, and the QPACK dynamic tables). Boxed
+  /// Lazily allocated optional extension state (RFC 9218 priorities that come early,
+  /// RFC 9114 Server Push tracker, and the QPACK dynamic tables). Boxed
   /// behind `Option` so idle and [`Tunnel`] connections carry only an 8-byte null
   /// pointer inline.
   extras: Option<Box<HeapExtras>>,
@@ -3977,6 +3942,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       setup_queued: false,
       local_settings_sent: false,
       local_goaway: OptGoAwayId::NONE,
+      goaway_begun: false,
       goaway_tx: GoAwayTx::new(),
       last_tx: LastTransmit::None,
       reset_signal_streak: 0,
@@ -4385,13 +4351,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     self.can_receive_datagrams() && self.can_send_datagrams()
   }
 
-  /// Clears any queued outbound HTTP Datagrams.
-  fn clear_datagrams(&mut self) {
-    if let Some(ex) = self.extras.as_deref_mut() {
-      ex.dgram_tx.clear();
-    }
-  }
-
   /// Returns a shared reference to the optional QPACK dynamic pair.
   fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
     self.extras.as_deref().and_then(HeapExtras::qpack_ref)
@@ -4463,19 +4422,12 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       .flatten()
   }
 
-  /// Drops any queued outbound HTTP Datagrams associated with `id`.
-  fn purge_datagrams(&mut self, id: StreamId) {
-    if let Some(ex) = self.extras.as_deref_mut() {
-      ex.dgram_tx.retain(|(sid, _)| *sid != id);
-    }
-  }
-
   /// Whether this connection takes no new requests because it is shutting down
   /// (RFC 9114 §5.2): the peer's GOAWAY arrived, or this endpoint began its own with
-  /// [`goaway`](Self::goaway). The client's request-opening paths refuse with
-  /// [`Error::GoingAway`] from then on.
+  /// [`goaway`](Self::goaway). An announcement is not enough. The client's
+  /// request-opening paths refuse with [`Error::GoingAway`] from then on.
   const fn going_away(&self) -> bool {
-    self.ctrl.goaway.is_some() || self.local_goaway.is_some()
+    self.ctrl.goaway.is_some() || self.goaway_begun
   }
 
   /// Our outbound control stream's id once the driver has provided it.
@@ -4518,13 +4470,21 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
 }
 
 impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
-  /// Returns the latest RFC 9218 [`Priority`] received for tracked request
-  /// stream `id` via a `PRIORITY_UPDATE` frame, or `None` if no priority update
-  /// has been recorded for that live stream.
+  /// The [`Priority`] that the client last gave to request stream `id` in a
+  /// `PRIORITY_UPDATE` frame (RFC 9218 §7), or `None` if it gave none.
   ///
   /// It is the latest also while the [`Event::PriorityUpdate`] still waits to be polled.
+  ///
+  /// An update can overtake the request that it speaks of, since the two come on different
+  /// streams. A [`General`] server keeps the last one for each of 32 requests that are not
+  /// here yet, and gives up the oldest for one more. So a driver that asks when a request
+  /// arrives needs no event for it. An update that comes for a request that is gone looks
+  /// like an early one, and is kept like it.
   pub fn stream_priority(&self, id: StreamId) -> Option<Priority> {
-    self.streams.get(id).and_then(|entry| entry.priority)
+    match self.streams.get(id) {
+      Some(entry) => entry.priority,
+      None => self.extras.as_deref()?.early_priorities.get(id),
+    }
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
@@ -4685,7 +4645,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// [`close`](Self::close) deferred its FIN under a full ring and a fatal error
   /// then arrives before the FIN flushed.
   fn fail(&mut self, error: H3Error) {
-    self.clear_datagrams();
     self.clear_push_queues();
     self.clear_qpack_outbound();
     Phase::fail_into(
@@ -4965,6 +4924,13 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       SendState::Idle
     };
     let mut entry = StreamEntry::new(send, Mo::IS_TUNNEL);
+    // A priority that overtook its request (RFC 9218 §7).
+    if !Mo::IS_TUNNEL
+      && !Ro::IS_CLIENT
+      && let Some(ex) = self.extras.as_deref_mut()
+    {
+      entry.priority = ex.early_priorities.take(id);
+    }
     if Mo::IS_TUNNEL && Ro::IS_CLIENT {
       if self.tunnel_request_datagrams {
         entry.datagrams = DatagramState::EnabledProtocol;
@@ -5194,10 +5160,11 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// leaves the connection and every OTHER stream live. This
   /// is the stream-scoped counterpart to the connection-fatal `fail` transition: the
   /// connection `phase` is unchanged (it stays `Open` / `Handshaking` / `Closing`) and
-  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It holds
-  /// four required aborts that [`poll_transmit`](Self::poll_transmit) has not yet sent
-  /// (a best-effort GOAWAY rejection gives up its place to one), and recording a fifth
-  /// fails the connection with [`H3Error::ExcessiveLoad`] rather than drop the abort.
+  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It has
+  /// [`Limits::with_max_aborts`] places for required aborts that
+  /// [`poll_transmit`](Self::poll_transmit) has not yet sent (a best-effort GOAWAY rejection
+  /// gives up its place to one), and one more fails the connection with
+  /// [`H3Error::ExcessiveLoad`] rather than drop the abort.
   ///
   /// Used for stream-scoped errors on a GENERAL (non-tunnel) request stream — a
   /// malformed message / validator violation / premature DATA (RFC 9114 §4.1.2) — and
@@ -5340,8 +5307,8 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// nothing for the stream, and what waited for it is dropped: no octet of it, no FIN and
   /// no [`StreamKind::ResetStream`] comes any more.
   ///
-  /// - **A request stream:** its head, DATA and FIN go as far as they are not sent, and so
-  ///   do its outgoing datagrams. Every later send on it answers as after
+  /// - **A request stream:** its head, DATA and FIN go as far as they are not sent. Every
+  ///   later send on it, a datagram too, answers as after
   ///   [`finish`](Connection::finish). What the peer sends on it, its FIN and its reset
   ///   are taken as before. If the peer's half was over, the connection forgets the
   ///   stream.
@@ -5386,7 +5353,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     // Also for an id without an entry: `finish` removes the entry of a stream whose peer
     // had ended, while its DATA and FIN may still wait in the ring.
     self.purge_stream_tx(id);
-    self.purge_datagrams(id);
     let Some(entry) = self.streams.get_mut(id) else {
       return;
     };
@@ -5574,7 +5540,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       return queue::PurgeSummary::default();
     }
     let summary = self.purge_stream_tx_summary(id);
-    self.purge_datagrams(id);
     if !self.pending_resets.record_reconciled(id, code, stop) {
       self.fail(H3Error::ExcessiveLoad);
     }
@@ -5623,7 +5588,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       self.tunnel_id = None;
     }
     let _ = self.purge_stream_tx(id);
-    self.purge_datagrams(id);
     if Ro::IS_CLIENT
       && matches!(removed, Some(ref r) if r.is_push && r.peer_open)
       && let Some(push) = self
@@ -5787,10 +5751,15 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
           Ok(())
         }
         CtrlAction::PriorityUpdate(update) => {
-          if let PriorityTarget::Request(sid) = update.target()
-            && let Some(entry) = streams.get_mut(sid)
-          {
-            entry.priority = Some(update.priority());
+          if let PriorityTarget::Request(sid) = update.target() {
+            if let Some(entry) = streams.get_mut(sid) {
+              entry.priority = Some(update.priority());
+            } else if !Mo::IS_TUNNEL {
+              extras
+                .get_or_insert_with(|| Box::new(HeapExtras::new()))
+                .early_priorities
+                .keep(sid, update.priority());
+            }
           }
           Ok(())
         }
@@ -5992,13 +5961,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       extras,
       ..
     } = self;
-    let (dgram_tx, push, qpack) = match extras.as_deref_mut() {
-      Some(ex) => (
-        Some(&mut ex.dgram_tx),
-        ex.push.as_deref_mut(),
-        ex.qpack.as_deref_mut(),
-      ),
-      None => (None, None, None),
+    let (push, qpack) = match extras.as_deref_mut() {
+      Some(ex) => (ex.push.as_deref_mut(), ex.qpack.as_deref_mut()),
+      None => (None, None),
     };
     let local_goaway = *local_goaway;
     let entry = streams.get_mut(id)?;
@@ -6041,7 +6006,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       connect_open,
       recv_body,
       datagrams,
-      dgram_tx,
       is_push,
       local_goaway,
       push,
@@ -6692,7 +6656,6 @@ impl<Ro: Role> Connection<Ro, Tunnel> {
     // stream (deferred via `close_pending` if the ring is full / the stream is not
     // yet bound). Arming only on a real transition keeps the FIN exactly-once.
     if self.begin_close() {
-      self.clear_datagrams();
       self.close_pending = true;
       self.try_send_fin();
     }
@@ -6854,7 +6817,6 @@ impl<Ro: Role> Connection<Ro, General> {
       })?;
     // The FIN is queued: close the local send half so nothing follows it on the wire.
     // Only reached on success, so a backpressure retry does not double-close.
-    self.purge_datagrams(id);
     if let Some(entry) = self.streams.get_mut(id)
       && entry.end_send_half()
     {
@@ -6911,12 +6873,8 @@ impl<Ro: Role> Connection<Ro, General> {
       body.check_complete().map_err(Error::Protocol)?;
     }
     entry.send_body = body;
-    if end_stream {
-      let over = entry.end_send_half();
-      self.purge_datagrams(id);
-      if over {
-        self.remove_stream(id);
-      }
+    if end_stream && entry.end_send_half() {
+      self.remove_stream(id);
     }
     Ok(start)
   }
@@ -7424,7 +7382,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       if is_push && !Ro::IS_CLIENT {
         self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
       }
-      self.purge_datagrams(id);
       if decoding {
         self.qpack_cancel_inbound_stream(id);
       }
@@ -7461,7 +7418,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       // `Closing` via the phase-only transition. No deferred FIN is armed: the peer
       // already reset the request stream, so FINing it would be spurious.
       if !self.is_terminal() {
-        self.clear_datagrams();
         self.events.push_lifecycle(Event::Reset(code));
         let _ = self.begin_close();
       }
@@ -8063,13 +8019,13 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     };
     match pick {
       Some(TxPick::GoAway) => {
-        if let Some(control) = control {
+        if let (Some(control), Some(id)) = (control, self.local_goaway.get()) {
           self.reset_signal_streak = 0;
           if let Some(q) = self.qpack_mut() {
             q.stall_rr = 1;
           }
           self.last_tx = LastTransmit::GoAway;
-          return self.goaway_tx.poll(control);
+          return self.goaway_tx.poll(control, id);
         }
       }
       Some(TxPick::CancelPush) => {
@@ -8154,9 +8110,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     None
   }
 
-  /// Read-only send-eligibility predicate for stream `id`, shared across
-  /// [`max_datagram_payload_size`](Self::max_datagram_payload_size),
-  /// `guard_send_datagram`, and `poll_datagram`.
+  /// Whether stream `id` can send datagrams now: for
+  /// [`max_datagram_payload_size`](Self::max_datagram_payload_size), which has no reason to
+  /// give where `guard_send_datagram` has one.
   fn stream_can_send_datagrams(&self, id: StreamId) -> bool {
     if !self.can_send_datagrams() || self.pending_resets.resets(id) {
       return false;
@@ -8307,10 +8263,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     }
   }
 
-  /// Read-only validation of outbound HTTP/3 Datagram preconditions for `id`
-  /// and `payload_len`, returning the exact wire byte length
-  /// `[Quarter Stream ID][payload]`.
-  fn guard_send_datagram(&self, id: StreamId, payload_len: usize) -> Result<usize, Error> {
+  /// The preconditions for [`start_datagram`](Self::start_datagram) on stream `id` with
+  /// `payload_len` octets of payload.
+  fn guard_send_datagram(&self, id: StreamId, payload_len: usize) -> Result<(), Error> {
     if !self.setup_queued || self.is_terminal() {
       return Err(Error::Closed);
     }
@@ -8351,115 +8306,26 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     if wire_len > Self::usable_datagram_data(self.peer_max_datagram_size) {
       return Err(Error::DatagramTooLarge);
     }
-    Ok(wire_len)
-  }
-
-  /// Encodes an outbound RFC 9297 HTTP Datagram for request stream `id`
-  /// directly into caller-provided `out`, returning the bytes written.
-  ///
-  /// Takes no memory. Enforces negotiation (`SETTINGS_H3_DATAGRAM` sent and
-  /// received, plus peer QUIC `max_datagram_frame_size`), datagram-eligible
-  /// live stream state, and RFC 9221 size bounds before writing.
-  pub fn encode_datagram(
-    &self,
-    id: StreamId,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, Error> {
-    let wire_len = self.guard_send_datagram(id, payload.len())?;
-    if out.len() < wire_len {
-      return Err(Error::DatagramTooLarge);
-    }
-    crate::datagram::encode_http_datagram(id, payload, out).map_err(|_| Error::DatagramTooLarge)
-  }
-
-  /// Enqueues an outbound RFC 9297 HTTP Datagram for request stream `id` into
-  /// the connection's bounded datagram queue for retrieval via
-  /// [`poll_datagram`](Self::poll_datagram).
-  ///
-  /// Returns [`Error::WouldBlock`] if local `SETTINGS` have not finished
-  /// transmitting, peer `SETTINGS` have not arrived yet, or
-  /// [`MAX_QUEUED_DATAGRAMS`] datagrams are already queued;
-  /// [`Error::DatagramUnsupported`] if HTTP Datagrams are not negotiated or the
-  /// request stream does not support datagrams; [`Error::DatagramTooLarge`] if
-  /// the framed datagram exceeds the usable RFC 9221 transport budget; and
-  /// [`Error::Closed`] if the connection or stream is closed.
-  pub fn send_datagram(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error> {
-    self.reconcile_pending_resets();
-    let wire_len = self.guard_send_datagram(id, payload.len())?;
-    if self
-      .extras
-      .as_deref()
-      .is_some_and(|ex| ex.dgram_tx.len() >= MAX_QUEUED_DATAGRAMS)
-    {
-      return Err(Error::WouldBlock);
-    }
-    let mut buf = Vec::new();
-    buf
-      .try_reserve_exact(wire_len)
-      .map_err(|_| Error::DatagramTooLarge)?;
-    buf.resize(wire_len, 0);
-    let n = crate::datagram::encode_http_datagram(id, payload, &mut buf)
-      .map_err(|_| Error::DatagramTooLarge)?;
-    buf.truncate(n);
-    let queue = &mut self
-      .extras
-      .get_or_insert_with(|| Box::new(HeapExtras::new()))
-      .dgram_tx;
-    queue.push_back((id, crate::backend::from_vec(buf)));
     Ok(())
   }
 
-  /// Pops the next outbound QUIC `DATAGRAM` frame payload (already prefixed
-  /// with its RFC 9297 Quarter Stream ID) queued by
-  /// [`send_datagram`](Self::send_datagram).
+  /// Begins an HTTP datagram (RFC 9297 §2.1) with `len` octets of payload on request stream
+  /// `id`, and gives the header that goes in front of them. The caller sends the two as one
+  /// QUIC DATAGRAM frame: the payload never comes here, and nothing is kept.
   ///
-  /// Clears stale queued datagrams when the connection is `Closing` or `Failed`,
-  /// waits while local `SETTINGS` have not yet finished transmitting, and
-  /// revalidates each queued packet against current stream send-side
-  /// eligibility and the current RFC 9221 transport size ceiling (discarding
-  /// stale or now-oversized packets while preserving FIFO order among eligible
-  /// ones).
-  pub fn poll_datagram(&mut self) -> Option<crate::backend::DataBuf> {
-    if self.is_terminal() {
-      self.clear_datagrams();
-      return None;
-    }
-    if !self.local_settings_sent {
-      return None;
-    }
-    let peer_ok = self.can_receive_datagrams()
-      && self
-        .settings_peer
-        .as_ref()
-        .is_some_and(Settings::enable_h3_datagram);
-    let budget = if peer_ok {
-      Self::usable_datagram_data(self.peer_max_datagram_size)
-    } else {
-      0
-    };
-    let Self {
-      streams,
-      pending_resets,
-      extras,
-      ..
-    } = self;
-    let queue = &mut extras.as_deref_mut()?.dgram_tx;
-    while let Some((sid, data)) = queue.pop_front() {
-      if pending_resets.resets(sid) || data.len() > budget {
-        continue;
-      }
-      let eligible = streams.get(sid).is_some_and(|entry| {
-        !entry.is_cancel_pending()
-          && !entry.abandoned
-          && entry.datagrams.is_enabled()
-          && entry.send.can_send_body()
-      });
-      if eligible {
-        return Some(data);
-      }
-    }
-    None
+  /// - [`Error::WouldBlock`]: our SETTINGS have not gone out, or those of the peer are not
+  ///   here (RFC 9297 §2.1.1).
+  /// - [`Error::DatagramUnsupported`]: one side does not take datagrams, or the request
+  ///   does not. Those with a `:protocol` of `connect-udp` or `connect-ip` do, and others
+  ///   after [`enable_stream_datagrams`](Self::enable_stream_datagrams).
+  /// - [`Error::DatagramTooLarge`]: header and payload do not fit into a DATAGRAM frame
+  ///   of the peer, see [`max_datagram_payload_size`](Self::max_datagram_payload_size).
+  /// - [`Error::Closed`]: the connection or our half of the stream is over.
+  /// - [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)`: a server has not sent its
+  ///   final response.
+  pub fn start_datagram(&self, id: StreamId, len: usize) -> Result<DatagramStart, Error> {
+    self.guard_send_datagram(id, len)?;
+    DatagramStart::new(id)
   }
 
   /// Enqueues the control + QPACK setup streams: the control stream's type byte
@@ -8491,12 +8357,43 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     self.start_handshake()
   }
 
+  /// Announces a graceful shutdown: the first of the two GOAWAYs of RFC 9114 §5.2, with the
+  /// largest identifier there is, 2^62-4 from a server and 2^62-1 from a client. The peer
+  /// opens nothing new once it has the frame, and what was on its way still counts. After a
+  /// time for that to arrive, a round trip at least, [`goaway`](Self::goaway) sends the
+  /// second one, which says where the line is.
+  ///
+  /// Nothing else changes here. A server registers every request that comes, but for one on
+  /// the stream ID 2^62-4 itself, which the frame turns down. A client goes on to open
+  /// requests, since its GOAWAY speaks of pushes.
+  ///
+  /// The frame goes the way of the other one: behind our SETTINGS, in a place of its own. A
+  /// second call does nothing, and neither does one after `goaway`. Nor does one after the
+  /// peer has used that largest identifier, when `goaway` has nothing to send either. The
+  /// errors are those of `goaway`.
+  pub fn announce_goaway(&mut self) -> Result<(), Error> {
+    self.guard_goaway()?;
+    if self.local_goaway.is_some() || self.goaway_bound().is_none() {
+      return Ok(());
+    }
+    self.send_goaway(if Ro::IS_CLIENT {
+      varint::MAX
+    } else {
+      MAX_REQUEST_STREAM_ID
+    });
+    Ok(())
+  }
+
   /// Begins a graceful shutdown (RFC 9114 §5.2): sends a GOAWAY frame on our control
   /// stream and returns `Ok(Some(id))` with the identifier it carries, or `Ok(None)`
   /// when a server needs none (see below). GOAWAY by itself does not close the
   /// connection, so no phase changes: requests already accepted complete, and the
   /// driver closes the connection once they have (RFC 9114 §5.2 suggests
   /// `H3_NO_ERROR`).
+  ///
+  /// A request that is on its way when the frame goes out is turned down, although the
+  /// client could not know. A server that wants to lose none calls
+  /// [`announce_goaway`](Self::announce_goaway) first, and this some time later.
   ///
   /// The identifier is the one the RFC asks of each role. RFC 9114 §5.2: "The server
   /// sends a client-initiated bidirectional stream ID; the client sends a push ID."
@@ -8541,43 +8438,57 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// rejections, the refused requests — takes effect at once.
   ///
   /// Sent once: the identifier is fixed by the first call, which already sits above
-  /// every request accepted, and a repeat returns it again and sends nothing. So
-  /// this endpoint never sends a larger identifier than before, which RFC 9114 §5.2
-  /// forbids. Allowed while `Closing` once [`start`](Self::start) has queued the setup
-  /// (the control stream outlives a closed tunnel).
+  /// every request accepted, and a repeat returns it again and sends nothing. That of an
+  /// announcement is the largest there is. So this endpoint never sends a larger
+  /// identifier than before, which RFC 9114 §5.2 forbids. An announcement that is still
+  /// waiting is not sent at all: this frame takes its place. Allowed while `Closing` once
+  /// [`start`](Self::start) has queued the setup (the control stream outlives a closed
+  /// tunnel).
   ///
   /// Returns [`Error::Closed`] before `start` (no SETTINGS have gone out to precede
   /// it), while `Closing` after a `close()` that came before `start` (no control stream
   /// will ever carry it), and once the connection has `Failed`.
   pub fn goaway(&mut self) -> Result<Option<u64>, Error> {
-    match self.phase {
-      Phase::Created | Phase::Failed => return Err(Error::Closed),
-      Phase::Closing if !self.setup_queued => return Err(Error::Closed),
-      Phase::Handshaking | Phase::Open | Phase::Closing => {}
+    self.guard_goaway()?;
+    if self.goaway_begun {
+      return Ok(self.local_goaway.get());
     }
-    if let Some(id) = self.local_goaway.get() {
-      return Ok(Some(id));
-    }
-    let id = if Ro::IS_CLIENT {
-      match self.push_ref() {
-        Some(p) => match p.client_goaway_id() {
-          Some(pid) => pid,
-          None => return Ok(None),
-        },
-        None => 0,
-      }
-    } else if self.request_ids_spent {
-      return Ok(None);
-    } else {
-      self.accept_bound
-    };
-    let Some(encoded) = OptGoAwayId::some(id) else {
+    let Some(id) = self.goaway_bound() else {
       return Ok(None);
     };
-    self.local_goaway = encoded;
-    self.goaway_tx.arm(id);
+    self.send_goaway(id);
+    self.goaway_begun = true;
     self.withdraw_unstarted_open_requests();
     Ok(Some(id))
+  }
+
+  /// Puts a GOAWAY frame that carries `id`, an integer that QUIC can encode, on the way.
+  fn send_goaway(&mut self, id: u64) {
+    if let Some(encoded) = OptGoAwayId::some(id) {
+      self.local_goaway = encoded;
+      self.goaway_tx.arm();
+    }
+  }
+
+  /// Whether a GOAWAY can go out: there is, or will be, a control stream that carries it.
+  fn guard_goaway(&self) -> Result<(), Error> {
+    match self.phase {
+      Phase::Created | Phase::Failed => Err(Error::Closed),
+      Phase::Closing if !self.setup_queued => Err(Error::Closed),
+      Phase::Handshaking | Phase::Open | Phase::Closing => Ok(()),
+    }
+  }
+
+  /// The smallest identifier above everything that this endpoint has accepted: of requests
+  /// on a server, and of pushes on a client. `None` if there is no larger one.
+  fn goaway_bound(&self) -> Option<u64> {
+    if Ro::IS_CLIENT {
+      self
+        .push_ref()
+        .map_or(Some(0), |push| push.client_goaway_id())
+    } else {
+      (!self.request_ids_spent).then_some(self.accept_bound)
+    }
   }
 
   /// The next connection event, or `None` if there is none.
@@ -9519,9 +9430,6 @@ impl Connection<Server, General> {
       // would be premature DATA (RFC 9114 §4.1).
       entry.send = SendState::FinalSent;
     }
-    if !interim && !is_2xx {
-      self.purge_datagrams(id);
-    }
     Ok(())
   }
 
@@ -10144,6 +10052,46 @@ impl DataStart {
   #[inline]
   pub const fn end_stream(&self) -> bool {
     self.end_stream
+  }
+}
+
+/// The header of an HTTP datagram that [`Connection::start_datagram`] has begun, and whose
+/// payload the caller sends itself.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DatagramStart {
+  header: [u8; DATAGRAM_HDR_CAP],
+  header_len: u8,
+}
+
+/// The longest header of an HTTP datagram: a quarter of the stream's ID, as an integer.
+const DATAGRAM_HDR_CAP: usize = 8;
+
+impl core::fmt::Debug for DatagramStart {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("DatagramStart")
+      .field("header", &self.header())
+      .finish()
+  }
+}
+
+impl DatagramStart {
+  fn new(id: StreamId) -> Result<Self, Error> {
+    let mut header = [0u8; DATAGRAM_HDR_CAP];
+    let header_len = crate::datagram::encode_http_datagram(id, &[], &mut header)
+      .map_err(|_| Error::DatagramTooLarge)?;
+    Ok(Self {
+      header,
+      header_len: u8::try_from(header_len).map_err(|_| Error::DatagramTooLarge)?,
+    })
+  }
+
+  /// The octets in front of the payload: 1 to 8.
+  #[inline]
+  pub fn header(&self) -> &[u8] {
+    self
+      .header
+      .get(..usize::from(self.header_len))
+      .unwrap_or(&self.header)
   }
 }
 
