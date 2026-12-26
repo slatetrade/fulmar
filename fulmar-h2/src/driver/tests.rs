@@ -3163,3 +3163,171 @@ async fn send_request_until_enforces_absolute_deadline_and_ignores_request_timeo
   let _ = drv.await;
   srv.abort();
 }
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn idle_peer_fin_runs_poll_shutdown_before_drop() {
+  use crate::Options;
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use futures_util::io::{AsyncRead, AsyncWrite};
+  use http_sim::{Plan, h2::H2Server, link};
+  use std::{
+    future::Future as _,
+    io,
+    pin::Pin,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+  };
+
+  struct SpyCloseEnd {
+    inner: http_sim::End,
+    closed: Arc<AtomicBool>,
+  }
+
+  impl AsyncRead for SpyCloseEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for SpyCloseEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      self.closed.store(true, Ordering::SeqCst);
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(250, Plan::new());
+  let closed = Arc::new(AtomicBool::new(false));
+  let stream = NetStream::<TokioTcp>::boxed(
+    SpyCloseEnd {
+      inner: c_end,
+      closed: Arc::clone(&closed),
+    },
+    ConnectInfo::new(None),
+  );
+  let (_conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+  let mut server = H2Server::new(s_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Complete handshake on an idle connection, then let peer send FIN without GOAWAY.
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  {
+    let mut srv = std::pin::pin!(server.run_script(|_, _| http_sim::h2::ScriptControl::Continue));
+    let _ = srv.as_mut().poll(&mut cx);
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+  server.close().await.unwrap();
+
+  let res = driver.await;
+  assert!(res.is_ok(), "idle peer FIN must resolve Ok: {res:?}");
+  assert!(
+    closed.load(Ordering::SeqCst),
+    "plain drop behind idle peer FIN must call poll_shutdown (for TLS close_notify) before drop"
+  );
+}
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
+#[tokio::test(start_paused = true)]
+async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
+  use crate::{Options, ServerConnection};
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, ErrorKind, Timeouts};
+  use futures_util::io::{AsyncRead, AsyncWrite};
+  use http_sim::{Plan, link};
+  use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+  };
+
+  struct StallWritesEnd {
+    inner: http_sim::End,
+    stall_writes: bool,
+  }
+
+  impl AsyncRead for StallWritesEnd {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for StallWritesEnd {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.stall_writes {
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.stall_writes {
+        return Poll::Pending;
+      }
+      Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.inner).poll_close(cx)
+    }
+  }
+
+  let (c_end, s_end) = link(251, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(
+    StallWritesEnd {
+      inner: s_end,
+      stall_writes: true,
+    },
+    ConnectInfo::new(None),
+  );
+  let opts = Options::server().with_timeouts(
+    Timeouts::server()
+      .with_write(Some(Duration::from_secs(2)))
+      .with_linger(Some(Duration::from_secs(1))),
+  );
+  let mut server = ServerConnection::new::<TokioNet>(stream, &opts).unwrap();
+
+  // Send a malformed HTTP/2 client preface so the server engine records a fatal Protocol fault
+  // and enters `Closing` while writes stay stalled.
+  use futures_util::io::AsyncWriteExt as _;
+  let mut c_end = c_end;
+  c_end.write_all(b"NOT A VALID H2 PREFACE!!").await.unwrap();
+  c_end.flush().await.unwrap();
+
+  let err = server
+    .next_request()
+    .await
+    .expect_err("bad preface must yield Protocol fault once write clock expires");
+  assert_eq!(err.kind(), ErrorKind::Protocol);
+}

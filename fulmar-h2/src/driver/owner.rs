@@ -355,7 +355,6 @@ enum DeadlineStep {
   Idle,
   Continued,
   Closed,
-  Finished(Result<(), Error>),
 }
 
 /// Single-task owner driving one HTTP/2 [`Engine`], [`NetStream`], [`LazyTimer`], and [`Hub`].
@@ -654,7 +653,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           DeadlineStep::Idle => {}
           DeadlineStep::Continued => did_work = true,
           DeadlineStep::Closed => return self.on_stage_closed(cx, now),
-          DeadlineStep::Finished(res) => return Poll::Ready(res),
         }
       }
 
@@ -722,7 +720,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 .engine
                 .receive_end(now, false, |item| Ro::on_item(ports, item, info));
               if plain_drop {
-                drop(self.io.take());
                 return Poll::Ready(self.finish());
               }
               return Poll::Ready(self.abrupt_end());
@@ -781,7 +778,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         DeadlineStep::Idle => {}
         DeadlineStep::Continued => did_work = true,
         DeadlineStep::Closed => return self.on_stage_closed(cx, now),
-        DeadlineStep::Finished(res) => return Poll::Ready(res),
       }
 
       // 4. the end?
@@ -1074,14 +1070,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
       if !did_work {
         self.hub.stats.store(self.engine.stats());
-        let deadline = if !Ro::IS_CLIENT
-          && self.engine.stage() == Stage::Closing
-          && self.engine.fatal_fault.is_some()
-        {
-          self.engine.conn_write.end()
-        } else {
-          self.engine.deadline()
-        };
+        let deadline = self.engine.deadline();
         let timer_ready = self.timer.poll(cx, now, deadline).is_ready();
         let inbox_ready = if timer_ready {
           false
@@ -1152,17 +1141,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
 
   /// Runs the engine's deadline step when its next deadline has arrived.
   fn step_deadline(&mut self, now: Instant) -> DeadlineStep {
-    if !Ro::IS_CLIENT && self.engine.stage() == Stage::Closing && self.engine.fatal_fault.is_some()
-    {
-      if self.engine.conn_write.has_ended(now) {
-        self.record_error(Error::new(
-          ErrorKind::Timeout(Phase::Write),
-          RetryClass::Unknown,
-        ));
-        return DeadlineStep::Finished(self.abrupt_end());
-      }
-      return DeadlineStep::Idle;
-    }
     if !self
       .engine
       .deadline()
@@ -1377,19 +1355,23 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       return Some(0);
     };
     let p = io.progress();
+    let exposed = p.exposed().saturating_sub(self.base.taken());
+    let wire = p.wire().saturating_sub(self.base.wire());
     let taken_since_base = p.taken().saturating_sub(self.base.taken());
     let delta_u64 = taken_since_base.saturating_sub(self.told);
     let Ok(delta) = usize::try_from(delta_u64) else {
+      self.write_failed = true;
+      self.engine.written(now, exposed, wire);
       self.record_error(Error::new(ErrorKind::Internal, RetryClass::Unknown));
       return None;
     };
     if self.engine.taken(delta).is_err() {
+      self.write_failed = true;
+      self.engine.written(now, exposed, wire);
       self.record_error(Error::new(ErrorKind::Internal, RetryClass::Unknown));
       return None;
     }
     self.told = self.told.saturating_add(delta as u64);
-    let exposed = p.exposed().saturating_sub(self.base.taken());
-    let wire = p.wire().saturating_sub(self.base.wire());
     self.engine.written(now, exposed, wire);
     Some(delta)
   }
@@ -1527,5 +1509,103 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Drop for Owner<Ro, N, S> {
     if !self.finished {
       let _ = self.finish();
     }
+  }
+}
+
+#[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+mod overrun_tests {
+  use super::*;
+  use crate::{
+    Options,
+    driver::ports::Ports,
+    engine::{Client, RequestSettings},
+  };
+  use agnostic_net::tokio::{Net as TokioNet, TcpStream as TokioTcp};
+  use fulmar_proto::{BodyLength, ConnectInfo, Request};
+  use http_sim::{Plan, h2::H2Server, link};
+  use std::{future::Future as _, sync::Arc};
+
+  #[tokio::test(start_paused = true)]
+  async fn account_write_overrun_updates_exposed_and_marks_write_failed() {
+    let (c_end, s_end) = link(249, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let clock = || fulmar_net::LazyTimer::<<TokioNet as agnostic_net::Net>::Runtime>::now();
+    let now = clock();
+    let opts = Options::client();
+    let engine = Engine::<Client, Bytes>::new(&opts, now).expect("engine");
+    let hub = Arc::new(Hub::<Client, Threads>::new(
+      Arc::new(ConnectInfo::new(None)),
+      clock,
+      engine.free_streams(),
+      engine.queued(),
+      engine.is_open(),
+    ));
+    let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
+    let published = Published {
+      open: engine.is_open(),
+      free: engine.free_streams(),
+      queued: engine.queued(),
+    };
+    let mut owner =
+      Owner::<Client, TokioNet, Threads>::new(engine, stream, now, hub, ports, published);
+    let mut server = H2Server::new(s_end);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Complete handshake so client can open a request immediately.
+    let _ = owner.poll(&mut cx);
+    {
+      let mut srv = std::pin::pin!(server.run_script(|_, _| http_sim::h2::ScriptControl::Continue));
+      let _ = srv.as_mut().poll(&mut cx);
+    }
+    let _ = owner.poll(&mut cx);
+
+    let req = Request::post("http://sim.test/overrun")
+      .unwrap()
+      .into_parts()
+      .0;
+    let key = owner
+      .engine
+      .request(
+        now,
+        req,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("open");
+    owner.engine.fill(now);
+    assert!(!owner.engine.outbound().is_empty());
+
+    // Write the request bytes to the transport so `io.progress().exposed()` advances past the
+    // request's header block, then artificially roll `owner.told` back so `account` hits
+    // `WriteOverrun`.
+    {
+      let mut slices = [IoSlice::new(&[]); MAX_WRITE_SLICES];
+      let n = owner.engine.outbound().slices(&mut slices);
+      let io = owner.io.as_mut().expect("io");
+      let _ = io.poll_write(&mut cx, &slices[..n]);
+      let _ = io.poll_flush(&mut cx);
+    }
+    owner.told = 0;
+
+    assert!(owner.account(now).is_none(), "overrun must return None");
+    assert!(
+      owner.write_failed,
+      "WriteOverrun must set write_failed so finish writes nothing more"
+    );
+
+    let mut class = None;
+    owner.engine.abort(|item| {
+      if let Inbound::Failed(f) = item
+        && f.key() == key
+      {
+        class = Some(f.fault().retry_class());
+      }
+    });
+    assert_eq!(
+      class,
+      Some(RetryClass::Unknown),
+      "WriteOverrun must still advance engine.exposed via written() so K3 is Unknown"
+    );
   }
 }
