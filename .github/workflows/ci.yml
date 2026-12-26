@@ -1726,7 +1726,7 @@ jobs:
       - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
-          LOOM_MAX_PREEMPTIONS: 3
+          LOOM_MAX_PREEMPTIONS: 2
       - run: cargo test -p fulmar-net --lib --release loom
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom

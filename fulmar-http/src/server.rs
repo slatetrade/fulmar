@@ -16,5 +16,5 @@ mod tests;
 pub use connection::{BodyWriter, Exchange, Responder, ServerConnection, UpgradeError, Upgraded};
 pub use options::{ServeOptions, ServerOptions};
 pub use serve::serve;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "tokio", feature = "h2"))]
 pub(crate) use serve::{AcceptSource, Incoming, serve_with};
