@@ -5864,11 +5864,15 @@ async fn queued_cancel_between_reads_never_sends_queued_headers() {
     assert_eq!(server.streams().len(), 1);
     assert_eq!(conn.queued(), 1);
 
-    // Server sends early complete 413 response; read 1 delivers 413 (stream 1 still open in core
-    // because upload half is open), read 2 drops `req_b` and returns Pending, then `hand_over`
-    // releases stream 1. B must already be canceled before `hand_over` releases stream 1.
+    // Server sends early complete 413 response and opens stream 1's send window so the upload
+    // finishes during the write phase: read 1 delivers 413 + WINDOW_UPDATE (stream 1 stays open
+    // in core because its remaining upload DATA has not been framed yet), read 2 drops `req_b`
+    // and returns Pending, then `fill` finishes stream 1 and `settle` must NOT promote B.
     server
       .send_response(StreamId::new(1).unwrap(), 413, &[], Vec::new(), None)
+      .unwrap();
+    server
+      .grant_stream_window(StreamId::new(1).unwrap(), 64)
       .unwrap();
     server.flush().await.unwrap();
     *drop_slot.lock().unwrap() = Some(req_b);
@@ -5884,7 +5888,7 @@ async fn queued_cancel_between_reads_never_sends_queued_headers() {
     assert_eq!(
       server.streams().len(),
       1,
-      "queued POST B dropped before hand_over release must never appear on the wire"
+      "queued POST B dropped before stream 1 retires must never appear on the wire"
     );
     assert!(server.stream(StreamId::new(3).unwrap()).is_none());
     assert_eq!(conn.queued(), 0);

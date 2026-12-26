@@ -232,16 +232,13 @@ fn cancel_open_gate(slot: &mut Option<Arc<AtomicU8>>) {
     return;
   };
   let mut cur = gate.load(Ordering::Acquire);
-  loop {
-    match cur {
-      GATE_QUEUED | GATE_CLAIMING => {
-        match gate.compare_exchange_weak(cur, GATE_CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
-          Ok(_) => break,
-          Err(next) => cur = next,
-        }
-      }
-      _ => break,
-    }
+  while matches!(cur, GATE_QUEUED | GATE_CLAIMING) {
+    let Err(next) =
+      gate.compare_exchange_weak(cur, GATE_CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+    else {
+      break;
+    };
+    cur = next;
   }
 }
 
