@@ -794,6 +794,7 @@ impl<N: Net, H> Conn<N, H> {
         HandleOutcome::Data { prefix, data_len } => {
           io.consume(prefix);
           *lent = data_len;
+          skip_outbound_for_input = true;
           continue;
         }
         HandleOutcome::Trailer { consumed, err } => {
@@ -802,10 +803,14 @@ impl<N: Net, H> Conn<N, H> {
             result = Some(PumpExit::Err(Error::new(kind, engine.retry_class())));
             break;
           }
+          skip_outbound_for_input = true;
           continue;
         }
         HandleOutcome::Interim { consumed } => {
           io.consume(consumed);
+          if !io.filled().is_empty() {
+            skip_outbound_for_input = true;
+          }
           continue;
         }
         HandleOutcome::End { consumed } => {

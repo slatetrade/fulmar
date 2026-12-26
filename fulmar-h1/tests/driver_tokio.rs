@@ -4251,3 +4251,84 @@ async fn collect_unbounded_refuses_huge_content_length_before_allocating() {
   drop(conn);
   server.abort();
 }
+
+/// A single socket read containing `103 Early Hints` followed immediately by
+/// `413` with `Connection: close` must keep draining the buffered `413` before
+/// polling a dropped channel upload again, delivering `413` rather than
+/// `ErrorKind::BodySource`.
+#[tokio::test(start_paused = true)]
+async fn buffered_103_then_413_beats_dropped_channel_upload() {
+  struct Early103And413Stream {
+    wrote_once: bool,
+    delivered: bool,
+    response: Vec<u8>,
+    tx_to_drop: Option<fulmar_proto::BodySender>,
+  }
+
+  impl AsyncRead for Early103And413Stream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.wrote_once {
+        return Poll::Pending;
+      }
+      if !this.delivered {
+        this.delivered = true;
+        drop(this.tx_to_drop.take());
+        let n = this.response.len().min(buf.len());
+        buf[..n].copy_from_slice(&this.response[..n]);
+        return Poll::Ready(Ok(n));
+      }
+      Poll::Ready(Ok(0))
+    }
+  }
+
+  impl AsyncWrite for Early103And413Stream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      self.get_mut().wrote_once = true;
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  let (mut tx, body) = Body::channel(4096);
+  tx.send(Bytes::copy_from_slice(b"first-piece"))
+    .await
+    .unwrap();
+  let response = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+                   HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    .to_vec();
+  let stream = NetStream::boxed(
+    Early103And413Stream {
+      wrote_once: false,
+      delivered: false,
+      response,
+      tx_to_drop: Some(tx),
+    },
+    ConnectInfo::new(None),
+  );
+  let mut conn = ClientConnection::<TokioNet>::new(stream, &ClientOptions::new());
+  let req = Request::post("http://example.com/early-103-413")
+    .unwrap()
+    .with_body(body);
+  let resp = conn
+    .send_request(req)
+    .await
+    .expect("buffered 103+413 must deliver 413 instead of BodySource error");
+  assert_eq!(resp.status().code(), 413);
+  assert!(resp.into_body().collect(64).await.unwrap().is_empty());
+}
