@@ -193,6 +193,44 @@ mod shared {
     }
   }
 
+  /// Streaming `BodySource` that yields one chunk, waits briefly so the server flushes the
+  /// response head and first chunk, and then fails with `ErrorKind::BodySource`.
+  struct DelayedFailSource<N: Net> {
+    first: Option<Bytes>,
+    sleep: Option<BoxFuture>,
+    error: Option<Error>,
+    _net: std::marker::PhantomData<fn() -> N>,
+  }
+
+  impl<N: Net> BodySource for DelayedFailSource<N> {
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      if let Some(chunk) = self.first.take() {
+        return Poll::Ready(Some(Ok(chunk)));
+      }
+      if self.error.is_some() {
+        let sleep = self.sleep.get_or_insert_with(|| {
+          Box::pin(async {
+            let _ = N::Runtime::sleep(Duration::from_millis(25)).await;
+          })
+        });
+        if sleep.as_mut().poll(cx).is_pending() {
+          return Poll::Pending;
+        }
+        self.sleep = None;
+        return Poll::Ready(self.error.take().map(Err));
+      }
+      Poll::Ready(None)
+    }
+
+    fn length(&self) -> BodyLength {
+      BodyLength::Unknown
+    }
+
+    fn trailers(&mut self) -> Option<Fields> {
+      None
+    }
+  }
+
   /// Simple streaming `BodySource` emitting chunks and optional trailers.
   struct VecSource {
     chunks: VecDeque<Bytes>,
@@ -795,11 +833,11 @@ mod shared {
               .await;
           }
           "/fail-resp-source" => {
-            let src = VecSource {
-              chunks: VecDeque::from([Bytes::from(b"before-fail".to_vec())]),
-              length: BodyLength::Unknown,
-              trailers: None,
-              fail_after: Some(Error::new(ErrorKind::BodySource, RetryClass::Unknown)),
+            let src = DelayedFailSource::<N> {
+              first: Some(Bytes::from(b"before-fail".to_vec())),
+              sleep: None,
+              error: Some(Error::new(ErrorKind::BodySource, RetryClass::Unknown)),
+              _net: std::marker::PhantomData,
             };
             let _ = resp
               .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
@@ -1241,14 +1279,14 @@ mod shared {
     assert_eq!(res, Ok(Some(Version::H2)));
     assert_eq!(socks, 1);
 
-    // 5. Server no ALPN + client `[H2, Http11]` -> falls back to Http11 (`info.version() == None`), 1 socket.
+    // 5. Server no ALPN + client `[H2, Http11]` -> falls back to Http11 (`info.version() == Some(Http11)`), 1 socket.
     let (res, socks) = run_case::<N, _>(
       None,
       &[Version::H2, Version::Http11],
       spawn_detached.clone(),
     )
     .await;
-    assert_eq!(res, Ok(None));
+    assert_eq!(res, Ok(Some(Version::Http11)));
     assert_eq!(socks, 1);
 
     // 6. Server no ALPN + client `[H2]` alone -> closes and reports `OtherVersion`, 1 socket!

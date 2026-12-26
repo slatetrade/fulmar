@@ -860,7 +860,7 @@ mod tls_tests {
   async fn alpn_chooses() {
     // 1. Server offers `http/1.1`; client offers `http/1.1` -> succeeds with `Version::Http11`.
     // 2. Server offers `http/1.1`; client offers no ALPN -> succeeds with `Version::Http11`.
-    // 3. Server offers `http/1.1`; client offers `h2` alone -> refused by TLS (`ErrorKind::Tls`).
+    // 3. Server offers `http/1.1`; client offers `h2` alone -> refused by TLS (`ErrorKind::OtherVersion`).
     {
       let (tls_client, tls_server) = build_configs(default_test_provider(), &[Version::Http11]);
       let options = ServerOptions::new(AcceptorOptions::new().with_tls(tls_server)).unwrap();
@@ -921,7 +921,7 @@ mod tls_tests {
       let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let err = ServerConnection::accept(tcp, &opts).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Tls);
+        assert_eq!(err.kind(), ErrorKind::OtherVersion);
       });
 
       let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)

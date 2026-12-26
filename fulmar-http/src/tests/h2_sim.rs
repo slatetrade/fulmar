@@ -241,6 +241,15 @@ async fn settle() {
   }
 }
 
+async fn recv_opt(rx: &mut Option<oneshot::Receiver<()>>) {
+  match rx.as_mut() {
+    Some(r) => {
+      let _ = r.await;
+    }
+    None => pending::<()>().await,
+  }
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_dial_for_an_origin_that_nobody_knows() {
   // 1. HTTP/2 origin: 100 concurrent requests -> exactly 1 handshake, all 100 served on it.
@@ -1045,34 +1054,48 @@ async fn http_1_1_required() {
   //    HTTP/1.1 and succeed.
   {
     let seed = Arc::new(AtomicUsize::new(6100));
+    let goaway_slot: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+    let goaway_c = Arc::clone(&goaway_slot);
     let connector = SimConnector::new(move |_origin, alpn| {
       let s = seed.fetch_add(1, Ordering::SeqCst) as u64;
+      let goaway = Arc::clone(&goaway_c);
       Box::pin(async move {
         let (c, srv) = link(s, Plan::new());
         if alpn.contains(&Version::H2) {
+          let (tx, rx) = oneshot::channel::<()>();
+          *goaway.lock().unwrap() = Some(tx);
           tokio::spawn(async move {
-            // Announce 2 concurrent streams so stream 1 (accepted) + stream 3 (left out) open
-            // while a 3rd request waits queued inside the H2 connection.
+            // Announce 2 concurrent streams so after a warm-up exchange (stream 1), stream 3
+            // (accepted) + stream 5 (left out) fill the connection while a 3rd request waits
+            // queued inside the H2 connection.
             let mut server =
               H2Server::with_limits(srv, H2Limits::for_server().with_max_concurrent_streams(2));
-            let mut sent_goaway = false;
-            server
-              .run_script(|peer, ev| {
-                if let PeerEvent::StreamEnded(sid) = ev
-                  && sid.get() == 3
-                  && !sent_goaway
-                {
-                  sent_goaway = true;
-                  peer.send_raw(&raw_goaway(
-                    StreamId::new(1).unwrap(),
+            let mut goaway_rx = Some(rx);
+            loop {
+              tokio::select! {
+                () = recv_opt(&mut goaway_rx) => {
+                  goaway_rx = None;
+                  server.send_raw(&raw_goaway(
+                    StreamId::new(3).unwrap(),
                     H2Error::Http11Required,
                   ));
                   let _ =
-                    peer.send_response(StreamId::new(1).unwrap(), 200, &[], b"/s1".to_vec(), None);
+                    server.send_response(StreamId::new(3).unwrap(), 200, &[], b"/s1".to_vec(), None);
+                  let _ = server.flush().await;
                 }
-                ScriptControl::Continue
-              })
-              .await;
+                events = server.next_events() => {
+                  if events.is_empty() { break; }
+                  for ev in events {
+                    if let PeerEvent::StreamEnded(sid) = ev
+                      && sid.get() == 1
+                    {
+                      let _ = server.send_response(sid, 200, &[], b"/warm".to_vec(), None);
+                    }
+                  }
+                  let _ = server.flush().await;
+                }
+              }
+            }
           });
           Ok(boxed_with_version(c, Some(Version::H2)))
         } else {
@@ -1081,8 +1104,17 @@ async fn http_1_1_required() {
         }
       })
     });
-    let (client, _dials) = make_client(connector, plain_options());
+    let opts = plain_options().with_pool(PoolLimits::default().with_max_shared_per_origin(1));
+    let (client, dials) = make_client(connector, opts);
     let client = Arc::new(client);
+
+    // Warm up stream 1 so the client receives server SETTINGS(max_concurrent_streams = 2).
+    let warm = client
+      .send_request(Request::get("https://h/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(warm.into_body().collect(64).await.unwrap(), b"/warm");
+    settle().await;
 
     let c1 = Arc::clone(&client);
     let t1 = tokio::spawn(async move {
@@ -1092,6 +1124,8 @@ async fn http_1_1_required() {
         .unwrap();
       r.into_body().collect(64).await.unwrap()
     });
+    settle().await;
+
     let c2 = Arc::clone(&client);
     let t2 = tokio::spawn(async move {
       let r = c2
@@ -1100,6 +1134,8 @@ async fn http_1_1_required() {
         .unwrap();
       r.into_body().collect(64).await.unwrap()
     });
+    settle().await;
+
     let c3 = Arc::clone(&client);
     let t3 = tokio::spawn(async move {
       let r = c3
@@ -1108,6 +1144,15 @@ async fn http_1_1_required() {
         .unwrap();
       r.into_body().collect(64).await.unwrap()
     });
+    settle().await;
+    assert_eq!(
+      dials.load(Ordering::SeqCst),
+      1,
+      "3rd request must queue inside the open H2 connection instead of opening a second dial"
+    );
+
+    let tx = goaway_slot.lock().unwrap().take().unwrap();
+    let _ = tx.send(());
 
     assert_eq!(t1.await.unwrap(), b"/s1");
     assert_eq!(t2.await.unwrap(), b"/leftout");
@@ -1168,16 +1213,19 @@ async fn a_repeat_teaches_nothing() {
       let (c, srv) = link(s, Plan::new());
       if alpn.contains(&Version::H2) {
         let idx = h2_d.fetch_add(1, Ordering::SeqCst);
-        let (tx, mut rx) = oneshot::channel::<()>();
-        if idx == 0 {
+        let mut rx = if idx == 0 {
+          let (tx, rx) = oneshot::channel::<()>();
           *end_slot.lock().unwrap() = Some(tx);
-        }
+          Some(rx)
+        } else {
+          None
+        };
         tokio::spawn(async move {
           let mut server =
             H2Server::with_limits(srv, H2Limits::for_server().with_max_concurrent_streams(256));
           loop {
             tokio::select! {
-              _ = &mut rx => {
+              () = recv_opt(&mut rx) => {
                 let _ = server.send_goaway(H2Error::NoError, b"done");
                 let _ = server.close().await;
                 break;
@@ -1228,7 +1276,13 @@ async fn a_repeat_teaches_nothing() {
   // 2. End the first H2 connection, then send 100 concurrent GETs -> ONE single H2 handshake!
   let tx = first_h2_end.lock().unwrap().take().unwrap();
   let _ = tx.send(());
-  settle().await;
+  for _ in 0..32 {
+    settle().await;
+    if client.stats().shared() == 0 {
+      break;
+    }
+  }
+  assert_eq!(client.stats().shared(), 0);
 
   let mut tasks = Vec::with_capacity(100);
   for i in 0..100usize {
@@ -1270,40 +1324,47 @@ async fn a_repeat_teaches_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_burst_on_a_dead_connection() {
-  // Part A: idle H2 dies (server closes with a 5 ms propagation delay so all 10 GETs enter the
-  // dying idle H2 handle together) -> all 10 GETs succeed after ONE fresh dial (`dials == 2`).
+  // Part A: idle H2 dies quietly after 10 concurrent GETs enter it -> all 10 GETs fail with
+  // `IdleClosed` and succeed after ONE fresh dial (`dials == 2`).
   {
     let dial_idx = Arc::new(AtomicUsize::new(0));
     let dial_c = Arc::clone(&dial_idx);
     let kill_first: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
     let kill_c = Arc::clone(&kill_first);
+    let seen_reqs = Arc::new(AtomicUsize::new(0));
+    let seen_c = Arc::clone(&seen_reqs);
 
     let connector = SimConnector::new(move |_origin, _alpn| {
       let idx = dial_c.fetch_add(1, Ordering::SeqCst);
       let kill = Arc::clone(&kill_c);
+      let seen = Arc::clone(&seen_c);
       Box::pin(async move {
         if idx == 0 {
-          let (c, srv) = link(
-            8000,
-            Plan::new().with_delays(Duration::from_millis(5)..Duration::from_millis(6)),
-          );
+          let (c, srv) = link(8000, Plan::new());
           let (tx, mut rx) = oneshot::channel::<()>();
           *kill.lock().unwrap() = Some(tx);
           tokio::spawn(async move {
             let mut server = H2Server::new(srv);
+            server.set_auto_release(false);
             loop {
               tokio::select! {
                 _ = &mut rx => break,
                 events = server.next_events() => {
                   if events.is_empty() { break; }
+                  let mut answered = false;
                   for ev in events {
-                    if let PeerEvent::StreamEnded(sid) = ev
-                      && sid.get() == 1
-                    {
-                      let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
+                    if let PeerEvent::StreamEnded(sid) = ev {
+                      if sid.get() == 1 {
+                        let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
+                        answered = true;
+                      } else {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                      }
                     }
                   }
-                  let _ = server.flush().await;
+                  if answered {
+                    let _ = server.flush().await;
+                  }
                 }
               }
             }
@@ -1327,11 +1388,7 @@ async fn a_burst_on_a_dead_connection() {
       .await
       .unwrap();
     assert_eq!(warm.into_body().collect(64).await.unwrap(), b"warm");
-
-    // Kill the idle server right as 10 concurrent GETs go out (5 ms link delay keeps the client
-    // from seeing EOF until all 10 have checked out the dead shared H2 connection).
-    let tx = kill_first.lock().unwrap().take().unwrap();
-    let _ = tx.send(());
+    settle().await;
 
     let mut tasks = Vec::with_capacity(10);
     for i in 0..10usize {
@@ -1345,6 +1402,18 @@ async fn a_burst_on_a_dead_connection() {
         assert_eq!(resp.into_body().collect(64).await.unwrap(), path.as_bytes());
       }));
     }
+    for _ in 0..32 {
+      settle().await;
+      if seen_reqs.load(Ordering::SeqCst) == 10 {
+        break;
+      }
+    }
+    assert_eq!(seen_reqs.load(Ordering::SeqCst), 10);
+
+    // Close the silent idle server now that all 10 GETs have written their heads onto it.
+    let tx = kill_first.lock().unwrap().take().unwrap();
+    let _ = tx.send(());
+
     for task in tasks {
       task.await.unwrap();
     }
@@ -1358,33 +1427,46 @@ async fn a_burst_on_a_dead_connection() {
   // Part B: same dying idle H2 connection with 10 unmarked POSTs -> all 10 report `IdleClosed`,
   // zero retry dials (`dials == 1`).
   {
+    let dial_idx = Arc::new(AtomicUsize::new(0));
+    let dial_c = Arc::clone(&dial_idx);
     let kill_first: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
     let kill_c = Arc::clone(&kill_first);
+    let seen_reqs = Arc::new(AtomicUsize::new(0));
+    let seen_c = Arc::clone(&seen_reqs);
 
     let connector = SimConnector::new(move |_origin, _alpn| {
+      let idx = dial_c.fetch_add(1, Ordering::SeqCst);
       let kill = Arc::clone(&kill_c);
+      let seen = Arc::clone(&seen_c);
       Box::pin(async move {
-        let (c, srv) = link(
-          8100,
-          Plan::new().with_delays(Duration::from_millis(5)..Duration::from_millis(6)),
-        );
+        if idx > 0 {
+          return Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+        }
+        let (c, srv) = link(8100, Plan::new());
         let (tx, mut rx) = oneshot::channel::<()>();
         *kill.lock().unwrap() = Some(tx);
         tokio::spawn(async move {
           let mut server = H2Server::new(srv);
+          server.set_auto_release(false);
           loop {
             tokio::select! {
               _ = &mut rx => break,
               events = server.next_events() => {
                 if events.is_empty() { break; }
+                let mut answered = false;
                 for ev in events {
-                  if let PeerEvent::StreamEnded(sid) = ev
-                    && sid.get() == 1
-                  {
-                    let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
+                  if let PeerEvent::StreamEnded(sid) = ev {
+                    if sid.get() == 1 {
+                      let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
+                      answered = true;
+                    } else {
+                      seen.fetch_add(1, Ordering::SeqCst);
+                    }
                   }
                 }
-                let _ = server.flush().await;
+                if answered {
+                  let _ = server.flush().await;
+                }
               }
             }
           }
@@ -1401,9 +1483,7 @@ async fn a_burst_on_a_dead_connection() {
       .await
       .unwrap();
     assert_eq!(warm.into_body().collect(64).await.unwrap(), b"warm");
-
-    let tx = kill_first.lock().unwrap().take().unwrap();
-    let _ = tx.send(());
+    settle().await;
 
     let mut tasks = Vec::with_capacity(10);
     for i in 0..10usize {
@@ -1425,6 +1505,17 @@ async fn a_burst_on_a_dead_connection() {
         );
       }));
     }
+    for _ in 0..32 {
+      settle().await;
+      if seen_reqs.load(Ordering::SeqCst) == 10 {
+        break;
+      }
+    }
+    assert_eq!(seen_reqs.load(Ordering::SeqCst), 10);
+
+    let tx = kill_first.lock().unwrap().take().unwrap();
+    let _ = tx.send(());
+
     for task in tasks {
       task.await.unwrap();
     }
@@ -2524,6 +2615,7 @@ async fn http2_through_a_proxy() {
     struct CutAfterTls {
       inner: End,
       budget: Arc<Mutex<Option<usize>>>,
+      eof_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     }
 
     impl AsyncRead for CutAfterTls {
@@ -2547,16 +2639,27 @@ async fn http2_through_a_proxy() {
           match *guard {
             None => buf.len(),
             Some(0) => {
-              return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+              drop(guard);
+              if let Some(tx) = self.eof_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
+              return Poll::Pending;
             }
             Some(rem) => buf.len().min(rem),
           }
         };
         match Pin::new(&mut self.inner).poll_write(cx, &buf[..allowed]) {
           Poll::Ready(Ok(n)) => {
-            let mut guard = self.budget.lock().unwrap();
-            if let Some(rem) = guard.as_mut() {
-              *rem = rem.saturating_sub(n);
+            let mut hit_zero = false;
+            {
+              let mut guard = self.budget.lock().unwrap();
+              if let Some(rem) = guard.as_mut() {
+                *rem = rem.saturating_sub(n);
+                hit_zero = *rem == 0;
+              }
+            }
+            if hit_zero && let Some(tx) = self.eof_tx.lock().unwrap().take() {
+              let _ = tx.send(());
             }
             Poll::Ready(Ok(n))
           }
@@ -2575,9 +2678,11 @@ async fn http2_through_a_proxy() {
 
     let (c_end, mut s_end) = link(14_000, Plan::new());
     let budget = Arc::new(Mutex::new(None::<usize>));
+    let (eof_tx, mut eof_rx) = oneshot::channel::<()>();
     let gated = CutAfterTls {
       inner: c_end,
       budget: Arc::clone(&budget),
+      eof_tx: Arc::new(Mutex::new(Some(eof_tx))),
     };
 
     // Simulated proxy + TLS server on the right side of the link.
@@ -2605,7 +2710,15 @@ async fn http2_through_a_proxy() {
         .await
         .unwrap();
       let mut plain = Vec::new();
-      let _ = tls.read_to_end(&mut plain).await;
+      loop {
+        tokio::select! {
+          _ = &mut eof_rx => break,
+          res = tls.read(&mut tmp) => match res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => plain.extend_from_slice(&tmp[..n]),
+          },
+        }
+      }
       plain
     });
 
