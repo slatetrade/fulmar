@@ -1132,10 +1132,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       let Some(slot) = self.streams.get_mut(stream) else {
         return;
       };
-      if slot.is_dead() || matches!(slot.recv_state, RecvState::Discard | RecvState::Ended) {
+      if slot.is_dead() || slot.recv_state == RecvState::Discard {
         return;
       }
-      slot.recv_state = RecvState::Discard;
+      let was_ended = slot.recv_state == RecvState::Ended;
+      if !was_ended {
+        slot.recv_state = RecvState::Discard;
+      }
       slot.body.stop();
       let unread = slot.unread;
       let pending = u64::from(slot.pending_credit);
@@ -1143,7 +1146,8 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       slot.pending_credit = 0;
       self.stats.unread = self.stats.unread.saturating_sub(unread);
       total = unread.saturating_add(pending);
-      if !Ro::IS_CLIENT
+      if !was_ended
+        && !Ro::IS_CLIENT
         && slot.send_state == SendState::Ended
         && !slot.is_terminated()
         && slot.pending_reset.is_none()

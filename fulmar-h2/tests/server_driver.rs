@@ -56,6 +56,10 @@ impl FlagWaker {
     let flag = Arc::new(Self(AtomicBool::new(false)));
     (Waker::from(Arc::clone(&flag)), flag)
   }
+
+  fn take(&self) -> bool {
+    self.0.swap(false, Ordering::SeqCst)
+  }
 }
 
 impl Wake for FlagWaker {
@@ -3824,6 +3828,314 @@ async fn responder_inform_and_reset() {
   let st2 = client.stream(sid2).unwrap();
   assert_eq!(st2.reset_code, Some(H2Error::RefusedStream));
 
+  assert_eq!(server.stats().open(), 0);
+  assert_eq!(server.stats().unread(), 0);
+}
+
+// =========================================================================
+// Backpressured response sender drop (`BodySource` & `Body::channel`)
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn dropped_response_sender_under_backpressure_resets_without_write_timeout() {
+  struct BurstSource {
+    remaining: usize,
+    chunk_size: usize,
+    abandoned: Arc<AtomicBool>,
+  }
+
+  impl BodySource for BurstSource {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      if self.remaining == 0 {
+        return Poll::Ready(None);
+      }
+      let take = self.remaining.min(self.chunk_size);
+      self.remaining -= take;
+      Poll::Ready(Some(Ok(Bytes::from(vec![b'z'; take]))))
+    }
+
+    fn abandon(self: Box<Self>) {
+      self.abandoned.store(true, Ordering::SeqCst);
+    }
+  }
+
+  // Case (a): `Responder::respond` with a 1 MiB `BodySource` to a peer whose stream window stays
+  // shut and with `Wait::Write` off; dropping the `respond` future must wake the owner, reset with
+  // `INTERNAL_ERROR`, and bring `stats().open()` to 0 while the peer does nothing.
+  {
+    let (c_end, s_end) = link(24_001, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+    let opts = Options::server().with_timeouts(Timeouts::server().with_write(None));
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let mut client = H2Client::new(c_end);
+    client.set_auto_release(false);
+
+    let (owner_waker, owner_woken) = FlagWaker::new();
+    let mut owner_cx = Context::from_waker(&owner_waker);
+
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+
+    let sid = client
+      .send_request(
+        "GET",
+        "http",
+        "sim.test",
+        "/bp-source",
+        &[],
+        Vec::new(),
+        None,
+      )
+      .unwrap();
+    step_h2_client(&mut client);
+    let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut owner_cx) else {
+      panic!("expected /bp-source request");
+    };
+    let (_req, responder) = ex.into_parts();
+
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let src = BurstSource {
+      remaining: 1024 * 1024,
+      chunk_size: 16 * 1024,
+      abandoned: Arc::clone(&abandoned),
+    };
+    let resp = Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src)));
+
+    {
+      let mut resp_fut = pin!(responder.respond(resp));
+      let mut noop_cx = Context::from_waker(Waker::noop());
+      // Pump until client's 64 KiB stream window is shut, engine has >= 32 KiB queued
+      // (`wants == false`), and the channel is full so `respond` parks.
+      for _ in 0..8 {
+        let _ = resp_fut.as_mut().poll(&mut noop_cx);
+        assert!(server.poll_next_request(&mut owner_cx).is_pending());
+        step_h2_client(&mut client);
+      }
+      assert!(
+        resp_fut.as_mut().poll(&mut noop_cx).is_pending(),
+        "respond future must stay parked while peer stream window is shut"
+      );
+      assert!(server.poll_next_request(&mut owner_cx).is_pending());
+      assert_eq!(server.stats().open(), 1);
+      let _ = owner_woken.take();
+      // Drop the parked `respond` future while client does nothing.
+    }
+
+    assert!(abandoned.load(Ordering::SeqCst), "source must be abandoned");
+    assert!(
+      owner_woken.take(),
+      "dropping parked respond future under backpressure must wake owner"
+    );
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+    assert_eq!(
+      server.stats().open(),
+      0,
+      "stats().open() must fall to 0 immediately without client action"
+    );
+
+    step_h2_client(&mut client);
+    assert_eq!(
+      client.stream(sid).and_then(|st| st.reset_code),
+      Some(H2Error::InternalError)
+    );
+  }
+
+  // Case (b): `Body::channel` where the handler drops `BodySender` without `finish` while the
+  // peer's stream window stays shut and `Wait::Write` is off.
+  {
+    let (c_end, s_end) = link(24_002, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+    let opts = Options::server().with_timeouts(Timeouts::server().with_write(None));
+    let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+    let mut client = H2Client::new(c_end);
+    client.set_auto_release(false);
+
+    let (owner_waker, owner_woken) = FlagWaker::new();
+    let mut owner_cx = Context::from_waker(&owner_waker);
+
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+    step_h2_client(&mut client);
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+
+    let sid = client
+      .send_request("GET", "http", "sim.test", "/bp-chan", &[], Vec::new(), None)
+      .unwrap();
+    step_h2_client(&mut client);
+    let Poll::Ready(Ok(Some(ex))) = server.poll_next_request(&mut owner_cx) else {
+      panic!("expected /bp-chan request");
+    };
+    let (_req, responder) = ex.into_parts();
+    let (mut tx, body) = Body::channel(32 * 1024);
+    responder
+      .respond(Response::new(StatusCode::OK).with_body(body))
+      .await
+      .unwrap();
+
+    // Fill the peer's 64 KiB stream window and leave >= 32 KiB queued in the engine (`wants == false`)
+    // plus one chunk still sitting inside the channel.
+    tx.send(Bytes::from(vec![b'c'; 128 * 1024])).await.unwrap();
+    for _ in 0..4 {
+      assert!(server.poll_next_request(&mut owner_cx).is_pending());
+      step_h2_client(&mut client);
+    }
+    tx.send(Bytes::from(vec![b'd'; 32 * 1024])).await.unwrap();
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+    assert_eq!(server.stats().open(), 1);
+
+    let _ = owner_woken.take();
+    drop(tx);
+    assert!(
+      owner_woken.take(),
+      "dropping BodySender under backpressure must wake owner"
+    );
+    assert!(server.poll_next_request(&mut owner_cx).is_pending());
+    assert_eq!(
+      server.stats().open(),
+      0,
+      "stats().open() must fall to 0 immediately without client action"
+    );
+
+    step_h2_client(&mut client);
+    assert_eq!(
+      client.stream(sid).and_then(|st| st.reset_code),
+      Some(H2Error::InternalError)
+    );
+  }
+}
+
+// =========================================================================
+// Dropped unread completed request bodies return connection credit at once
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn dropped_unread_completed_bodies_return_connection_window_credit() {
+  let (c_end, s_end) = link(24_003, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+  // Default connection receive window is 2 MiB; 32 * 64 KiB == 2 MiB fills it completely.
+  let opts = Options::server()
+    .with_stream_window(64 * 1024)
+    .with_max_stream_window(64 * 1024)
+    .with_connection_window(2 * 1024 * 1024);
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
+  let mut client = H2Client::new(c_end);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  step_h2_client(&mut client);
+  assert!(server.poll_next_request(&mut cx).is_pending());
+  step_h2_client(&mut client);
+  assert!(server.poll_next_request(&mut cx).is_pending());
+
+  let pull_req = |srv: &mut ServerConnection<TokioNet>, cli: &mut H2Client| {
+    let mut lcx = Context::from_waker(Waker::noop());
+    step_h2_client(cli);
+    loop {
+      match srv.poll_next_request(&mut lcx) {
+        Poll::Ready(Ok(Some(ex))) => return ex,
+        Poll::Pending => step_h2_client(cli),
+        other => panic!("expected request, got {other:?}"),
+      }
+    }
+  };
+
+  // 32 handlers each receive a complete 64 KiB request body (total = 2 MiB = whole conn window),
+  // drop the request body unread while keeping their responder alive.
+  let mut held_responders = Vec::with_capacity(32);
+  let body_64k = vec![b'u'; 64 * 1024];
+  for i in 0..32usize {
+    let _sid = client
+      .send_request(
+        "POST",
+        "http",
+        "sim.test",
+        &format!("/drop-unread/{i}"),
+        &[],
+        body_64k.clone(),
+        None,
+      )
+      .unwrap();
+    let ex = pull_req(&mut server, &mut client);
+    // Let the entire 64 KiB body + END_STREAM reach the server before dropping the body unread.
+    for _ in 0..8 {
+      step_h2_client(&mut client);
+      assert!(server.poll_next_request(&mut cx).is_pending());
+    }
+    let (req, responder) = ex.into_parts();
+    drop(req);
+    held_responders.push(responder);
+    // Drive the server so `Released(Cut)` runs and emits the connection WINDOW_UPDATE.
+    for _ in 0..4 {
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_h2_client(&mut client);
+    }
+  }
+
+  assert_eq!(
+    server.stats().unread(),
+    0,
+    "dropping completed unread bodies must release unread credit immediately"
+  );
+
+  // While all 32 responders remain unanswered, a fresh 1 MiB upload must arrive whole.
+  let upload = common::pattern(24_003, 1024 * 1024);
+  let big_sid = client
+    .send_request(
+      "POST",
+      "http",
+      "sim.test",
+      "/big-upload",
+      &[],
+      upload.clone(),
+      None,
+    )
+    .unwrap();
+  let mut big_ex = pull_req(&mut server, &mut client);
+  big_ex.set_max_body(None);
+  let (big_req, big_resp) = big_ex.into_parts();
+  let mut big_body = big_req.into_body();
+  let mut got = Vec::with_capacity(upload.len());
+  let mut read_done = false;
+  for _ in 0..2048 {
+    loop {
+      let mut data_fut = pin!(big_body.data());
+      match data_fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Some(Ok(chunk))) => {
+          got.extend_from_slice(&chunk);
+        }
+        Poll::Ready(Some(Err(err))) => panic!("unexpected upload error: {err:?}"),
+        Poll::Ready(None) => {
+          read_done = true;
+          break;
+        }
+        Poll::Pending => break,
+      }
+    }
+    if read_done {
+      break;
+    }
+    let _ = server.poll_next_request(&mut cx);
+    step_h2_client(&mut client);
+  }
+  assert!(read_done, "1 MiB upload must finish without stalling");
+  assert_eq!(got, upload);
+
+  big_resp
+    .respond(Response::new(StatusCode::OK).with_body("uploaded"))
+    .await
+    .unwrap();
+  for responder in held_responders {
+    responder
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+  }
+  for _ in 0..16 {
+    let _ = server.poll_next_request(&mut cx);
+    step_h2_client(&mut client);
+  }
+  assert_eq!(client.stream(big_sid).unwrap().data, b"uploaded");
   assert_eq!(server.stats().open(), 0);
   assert_eq!(server.stats().unread(), 0);
 }
