@@ -90,70 +90,81 @@ impl Drop for SourceGuard {
   }
 }
 
+/// Pumps chunks from `source` into `sender` until the source ends, fails, or the receiver closes.
+///
+/// Used by server `Responder::respond` when the application hands over a `BodySource`, so the
+/// source is polled strictly on the handler's task and never on the connection owner.
+pub(crate) async fn pump_source_to_sender(
+  source: Box<dyn BodySource>,
+  mut sender: BodySender,
+) -> Result<(), Error> {
+  let mut source = SourceGuard::new(source);
+  let mut empty_in_a_row: usize = 0;
+  loop {
+    let next = {
+      let mut closed = pin!(sender.closed());
+      poll_fn(|cx| match source.poll_data(cx) {
+        Poll::Ready(item) => Poll::Ready(Some(item)),
+        Poll::Pending => {
+          if closed.as_mut().poll(cx).is_ready() {
+            Poll::Ready(None)
+          } else {
+            Poll::Pending
+          }
+        }
+      })
+      .await
+    };
+    let Some(item) = next else {
+      source.abandon_now();
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    };
+    match item {
+      Some(Ok(chunk)) if chunk.is_empty() => {
+        empty_in_a_row = empty_in_a_row.saturating_add(1);
+        if empty_in_a_row >= MAX_EMPTY_CHUNKS {
+          empty_in_a_row = 0;
+          let mut yielded = false;
+          poll_fn(|cx| {
+            if yielded {
+              Poll::Ready(())
+            } else {
+              yielded = true;
+              cx.waker().wake_by_ref();
+              Poll::Pending
+            }
+          })
+          .await;
+        }
+      }
+      Some(Ok(chunk)) => {
+        empty_in_a_row = 0;
+        if sender.send(chunk).await.is_err() {
+          source.abandon_now();
+          return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+        }
+      }
+      Some(Err(err)) => {
+        source.abandon_now();
+        sender.fail(err.clone());
+        return Err(err);
+      }
+      None => {
+        let trailers = source.finish_complete();
+        sender.finish(trailers);
+        return Ok(());
+      }
+    }
+  }
+}
+
 /// Creates a caller-polled pump forwarding chunks from `source` into `sender`.
 ///
 /// The owner never polls application code; the caller's request future and then the response
 /// body poll this future until it finishes or is dropped.
-pub(crate) fn make_pump(source: Box<dyn BodySource>, mut sender: BodySender) -> Pump {
+pub(crate) fn make_pump(source: Box<dyn BodySource>, sender: BodySender) -> Pump {
   Box::pin(async move {
-    let mut source = SourceGuard::new(source);
-    let mut empty_in_a_row: usize = 0;
-    loop {
-      let next = {
-        let mut closed = pin!(sender.closed());
-        poll_fn(|cx| match source.poll_data(cx) {
-          Poll::Ready(item) => Poll::Ready(Some(item)),
-          Poll::Pending => {
-            if closed.as_mut().poll(cx).is_ready() {
-              Poll::Ready(None)
-            } else {
-              Poll::Pending
-            }
-          }
-        })
-        .await
-      };
-      let Some(item) = next else {
-        source.abandon_now();
-        return;
-      };
-      match item {
-        Some(Ok(chunk)) if chunk.is_empty() => {
-          empty_in_a_row = empty_in_a_row.saturating_add(1);
-          if empty_in_a_row >= MAX_EMPTY_CHUNKS {
-            empty_in_a_row = 0;
-            let mut yielded = false;
-            poll_fn(|cx| {
-              if yielded {
-                Poll::Ready(())
-              } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-              }
-            })
-            .await;
-          }
-        }
-        Some(Ok(chunk)) => {
-          empty_in_a_row = 0;
-          if sender.send(chunk).await.is_err() {
-            source.abandon_now();
-            return;
-          }
-        }
-        Some(Err(err)) => {
-          source.abandon_now();
-          sender.fail(err);
-          return;
-        }
-        None => {
-          let trailers = source.finish_complete();
-          sender.finish(trailers);
-          return;
-        }
-      }
-    }
+    let _ = pump_source_to_sender(source, sender).await;
   })
 }
 
@@ -206,6 +217,7 @@ pub(crate) struct Received<Ro: DriverRole<S>, S: Sharing> {
   end: Option<Result<(), Error>>,
   pump: Option<Pump>,
   collecting: Option<CollectState<S>>,
+  needs_begin: bool,
   released: bool,
 }
 
@@ -218,6 +230,28 @@ impl<Ro: DriverRole<S>, S: Sharing> Received<Ro, S> {
     tell_at: usize,
     length: BodyLength,
   ) -> Self {
+    Self::with_begin(hub, key, cell, tell_at, length, false)
+  }
+
+  /// Creates a server request body reader that pushes `Begin(key)` on its first poll.
+  pub(crate) fn new_server(
+    hub: S::Ref<Hub<Ro, S>>,
+    key: StreamKey,
+    cell: S::Ref<InboundCell<S>>,
+    tell_at: usize,
+    length: BodyLength,
+  ) -> Self {
+    Self::with_begin(hub, key, cell, tell_at, length, true)
+  }
+
+  fn with_begin(
+    hub: S::Ref<Hub<Ro, S>>,
+    key: StreamKey,
+    cell: S::Ref<InboundCell<S>>,
+    tell_at: usize,
+    length: BodyLength,
+    needs_begin: bool,
+  ) -> Self {
     Self {
       hub,
       key,
@@ -229,7 +263,17 @@ impl<Ro: DriverRole<S>, S: Sharing> Received<Ro, S> {
       end: None,
       pump: None,
       collecting: None,
+      needs_begin,
       released: false,
+    }
+  }
+
+  fn send_begin(&mut self) {
+    if self.needs_begin {
+      self.needs_begin = false;
+      if let Some(cmd) = Ro::begin_cmd(self.key) {
+        let _ = self.hub.inbox.push(cmd, None);
+      }
     }
   }
 
@@ -329,6 +373,7 @@ where
   Self: Send,
 {
   fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    self.send_begin();
     self.poll_pump(cx);
 
     if let Some(chunk) = self.taken.pop_front() {
@@ -402,6 +447,7 @@ where
     cx: &mut Context<'_>,
     limit: usize,
   ) -> Option<Poll<Result<Vec<u8>, Error>>> {
+    self.send_begin();
     self.poll_pump(cx);
 
     if let Some(state) = self.collecting.as_ref() {

@@ -749,3 +749,52 @@ fn a_body_prints_no_byte_of_itself() {
     );
   }
 }
+
+#[test]
+fn receiver_poll_failed_wakes_only_on_failure() {
+  let (bell, waker) = task();
+  let mut cx = Context::from_waker(&waker);
+
+  // Chunks and clean finish do not wake `poll_failed`.
+  let (mut sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("expected channel");
+  };
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  run(sender.send(fixed(b"hello"))).unwrap();
+  assert!(!bell.has_rung());
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  sender.finish(None);
+  assert!(!bell.has_rung());
+  assert!(rx.poll_failed(&mut cx).is_pending());
+
+  // Dropping sender without finish wakes `poll_failed` and returns `BodySource`.
+  let (mut sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("expected channel");
+  };
+  run(sender.send(fixed(b"queued"))).unwrap();
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  assert!(!bell.has_rung());
+  drop(sender);
+  assert!(bell.has_rung());
+  let Poll::Ready(err) = rx.poll_failed(&mut cx) else {
+    panic!("expected Ready(Error) after sender drop");
+  };
+  assert_eq!(err.kind(), ErrorKind::BodySource);
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+
+  // Explicit `fail(err)` wakes `poll_failed` and returns that error.
+  let (sender, body) = Body::channel(16);
+  let BodyParts::Channel(mut rx) = body.into_parts() else {
+    panic!("expected channel");
+  };
+  assert!(rx.poll_failed(&mut cx).is_pending());
+  sender.fail(failure());
+  assert!(bell.has_rung());
+  let Poll::Ready(err) = rx.poll_failed(&mut cx) else {
+    panic!("expected Ready(Error) after sender fail");
+  };
+  assert_eq!(err.kind(), ErrorKind::Reset);
+  assert_eq!(err.code(), Some(8));
+}

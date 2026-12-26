@@ -39,6 +39,8 @@ pub struct DecodedField {
 /// Complete inbound record for one HTTP/2 stream observed by [`H2Peer`].
 #[derive(Clone, Debug, Default)]
 pub struct ReceivedStream {
+  /// Decoded informational `1xx` header blocks received before the final response headers.
+  pub interims: Vec<Vec<DecodedField>>,
   /// Decoded initial header block (pseudo-headers and regular headers).
   pub headers: Vec<DecodedField>,
   /// Whether the initial header block arrived completely.
@@ -520,6 +522,7 @@ impl<Ro: Role> H2Peer<Ro> {
     &mut self,
     mut on_event: impl FnMut(&mut Self, PeerEvent) -> ScriptControl,
   ) {
+    self.stopped = false;
     poll_fn(|cx| self.poll_drive(cx, &mut on_event)).await;
   }
 
@@ -527,19 +530,23 @@ impl<Ro: Role> H2Peer<Ro> {
   pub async fn next_events(&mut self) -> Vec<PeerEvent> {
     let mut out = Vec::new();
     poll_fn(|cx| {
-      if !self.pending_events.is_empty() {
-        out.extend(self.pending_events.drain(..));
-        return Poll::Ready(());
+      loop {
+        if !self.pending_events.is_empty() {
+          out.extend(self.pending_events.drain(..));
+          return Poll::Ready(());
+        }
+        let progressed = self.poll_io_step(cx);
+        if !self.pending_events.is_empty() {
+          out.extend(self.pending_events.drain(..));
+          return Poll::Ready(());
+        }
+        if self.stopped || (self.read_done && (self.write_done || self.tx_buf.is_empty())) {
+          return Poll::Ready(());
+        }
+        if !progressed {
+          return Poll::Pending;
+        }
       }
-      let _ = self.poll_io_step(cx);
-      if !self.pending_events.is_empty() {
-        out.extend(self.pending_events.drain(..));
-        return Poll::Ready(());
-      }
-      if self.stopped || (self.read_done && (self.write_done || self.tx_buf.is_empty())) {
-        return Poll::Ready(());
-      }
-      Poll::Pending
     })
     .await;
     out
@@ -761,10 +768,17 @@ impl<Ro: Role> H2Peer<Ro> {
           let st = self.streams.entry(sid).or_default();
           let is_trailers = hc.is_trailers();
           let end_stream = hc.end_stream() || is_trailers;
+          let is_interim = Ro::IS_CLIENT
+            && !is_trailers
+            && fields
+              .iter()
+              .any(|f| f.name == b":status" && f.value.len() == 3 && f.value[0] == b'1');
           if is_trailers {
             st.trailers = fields;
             st.trailers_complete = true;
             st.end_stream = true;
+          } else if is_interim {
+            st.interims.push(fields);
           } else {
             st.headers = fields;
             st.headers_complete = true;
@@ -1102,6 +1116,28 @@ impl H2Peer<Server> {
 }
 
 impl H2Peer<Client> {
+  /// Sends a request head without queueing any body yet, returning the new stream ID.
+  pub fn send_request_head(
+    &mut self,
+    method: &str,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    end_stream: bool,
+  ) -> Result<StreamId, h2_proto::Error> {
+    let mut hdrs = Vec::with_capacity(4 + headers.len());
+    hdrs.push((b":method".to_vec(), method.as_bytes().to_vec()));
+    hdrs.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
+    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
+    hdrs.push((b":path".to_vec(), path.as_bytes().to_vec()));
+    for (k, v) in headers {
+      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+    }
+    let owned = OwnedHeaders(hdrs);
+    self.retry_on_would_block(|conn| conn.send_request(&owned, end_stream))
+  }
+
   /// Sends a request head, body (framed via `start_data`), and optional trailers, returning the new stream ID.
   #[allow(clippy::too_many_arguments)]
   pub fn send_request(
@@ -1114,17 +1150,8 @@ impl H2Peer<Client> {
     body: Vec<u8>,
     trailers: Option<Vec<(String, String)>>,
   ) -> Result<StreamId, h2_proto::Error> {
-    let mut hdrs = Vec::with_capacity(4 + headers.len());
-    hdrs.push((b":method".to_vec(), method.as_bytes().to_vec()));
-    hdrs.push((b":scheme".to_vec(), scheme.as_bytes().to_vec()));
-    hdrs.push((b":authority".to_vec(), authority.as_bytes().to_vec()));
-    hdrs.push((b":path".to_vec(), path.as_bytes().to_vec()));
-    for (k, v) in headers {
-      hdrs.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
-    }
     let end_head = body.is_empty() && trailers.is_none();
-    let owned = OwnedHeaders(hdrs);
-    let sid = self.retry_on_would_block(|conn| conn.send_request(&owned, end_head))?;
+    let sid = self.send_request_head(method, scheme, authority, path, headers, end_head)?;
     if !end_head {
       let encoded_trailers = trailers.map(|t| {
         t.into_iter()

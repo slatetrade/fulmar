@@ -1,10 +1,21 @@
 #![cfg(feature = "smol")]
 
-//! Smol runtime integration tests for the `fulmar-h2` client driver over loopback.
+//! Smol runtime integration tests for the `fulmar-h2` client and server drivers over loopback.
 
 mod common;
 
+use std::future::Future;
+
 type SmolNet = agnostic_net::smol::Net;
+
+#[derive(Clone)]
+struct SmolSpawner;
+
+impl common::TaskSpawner for SmolSpawner {
+  fn spawn_bg<F: Future<Output = ()> + Send + 'static>(&self, fut: F) {
+    smol::spawn(fut).detach();
+  }
+}
 
 #[test]
 fn a_thousand_requests() {
@@ -22,5 +33,39 @@ fn against_hyper() {
 fn both_ways_at_once() {
   smol::block_on(common::run_both_ways_at_once_loopback::<SmolNet, _, _>(
     smol::spawn,
+  ));
+}
+
+#[test]
+fn server_a_thousand_exchanges_plain() {
+  smol::block_on(common::run_server_thousand_loopback::<SmolNet, _>(
+    SmolSpawner,
+    false,
+  ));
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[test]
+fn server_a_thousand_exchanges_tls() {
+  smol::block_on(common::run_server_thousand_loopback::<SmolNet, _>(
+    SmolSpawner,
+    true,
+  ));
+}
+
+#[test]
+fn server_against_hypers_client_plain() {
+  smol::block_on(common::run_server_against_hyper_client::<SmolNet, _>(
+    SmolSpawner,
+    false,
+  ));
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[test]
+fn server_against_hypers_client_tls() {
+  smol::block_on(common::run_server_against_hyper_client::<SmolNet, _>(
+    SmolSpawner,
+    true,
   ));
 }

@@ -1,8 +1,10 @@
-//! Request head validation, repeatable `h2-proto::Headers` adapters for requests and trailers,
-//! and inbound field feeding into `HeadBuilder`.
+//! Request head validation, repeatable `h2-proto::Headers` adapters for requests, responses,
+//! interims, engine-generated answers, and trailers, and inbound field feeding into `HeadBuilder`.
 
-use crate::engine::types::InvalidHead;
-use fulmar_proto::{BodyLength, Fields, HeadBuilder, Method, RequestHead};
+use crate::engine::types::{BodyRule, InvalidHead};
+use fulmar_proto::{
+  BodyLength, Fields, HeadBuilder, Method, RequestHead, ResponseHead, StatusCode,
+};
 use h2_proto::{Error as H2ProtoError, HeaderField, Headers};
 use http_semantics::{
   forwarding::{MessageSide, is_connection_specific},
@@ -162,6 +164,171 @@ impl<A: Allocator> Headers for RequestHeaders<'_, A> {
   }
 }
 
+/// Zero-allocation [`Headers`] view over a server final response head and its framing metadata.
+///
+/// Wire order: `:status`; `date` (when configured and absent from the application's fields);
+/// `content-length` from an exact length (including `0`) when `rule == BodyRule::Send`; then the
+/// application's fields with `content-length` omitted except for `HEAD` and `304` (never `204`)
+/// and connection-specific fields stripped.
+pub(crate) struct ResponseHeaders<'a, A: Allocator> {
+  head: &'a ResponseHead<A>,
+  date: Option<[u8; 29]>,
+  length: BodyLength,
+  rule: BodyRule,
+  req_method_head: bool,
+}
+
+impl<'a, A: Allocator> ResponseHeaders<'a, A> {
+  #[inline]
+  pub(crate) const fn new(
+    head: &'a ResponseHead<A>,
+    date: Option<[u8; 29]>,
+    length: BodyLength,
+    rule: BodyRule,
+    req_method_head: bool,
+  ) -> Self {
+    Self {
+      head,
+      date,
+      length,
+      rule,
+      req_method_head,
+    }
+  }
+}
+
+impl<A: Allocator> Headers for ResponseHeaders<'_, A> {
+  fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), H2ProtoError> {
+    let status = self.head.status();
+    let fields = self.head.fields();
+
+    // 1. :status.
+    let status_buf = format_status(status.code());
+    f(HeaderField::new(b":status", &status_buf));
+
+    // 2. date, unless the application supplied one.
+    if let Some(ref date) = self.date
+      && !fields.contains("date")
+    {
+      f(HeaderField::new(b"date", date));
+    }
+
+    // 3. content-length from exact length (including 0) when rule is Send.
+    if self.rule == BodyRule::Send
+      && let BodyLength::Exact(n) = self.length
+    {
+      let mut buf = [0u8; 20];
+      let slice = format_u64(n, &mut buf);
+      f(HeaderField::new(b"content-length", slice));
+    }
+
+    // 4. Application's fields, filtering `content-length` (except HEAD and 304, never 204) and
+    //    connection-specific lines.
+    let keep_cl = (self.req_method_head || status == StatusCode::NOT_MODIFIED)
+      && status != StatusCode::NO_CONTENT;
+    for field in fields.iter() {
+      let name = field.name();
+      if name.eq_ignore_ascii_case("content-length") && !keep_cl {
+        continue;
+      }
+      if is_connection_specific(
+        MessageSide::Response,
+        name,
+        field.value(),
+        fields.get_all("connection"),
+      ) {
+        continue;
+      }
+      let hf = if field.is_sensitive() {
+        HeaderField::never_indexed(name.as_bytes(), field.value())
+      } else {
+        HeaderField::new(name.as_bytes(), field.value())
+      };
+      f(hf);
+    }
+
+    Ok(())
+  }
+}
+
+/// Zero-allocation [`Headers`] view over an interim (`1xx`) response head.
+pub(crate) struct InterimHeaders<'a, A: Allocator> {
+  head: &'a ResponseHead<A>,
+}
+
+impl<'a, A: Allocator> InterimHeaders<'a, A> {
+  #[inline]
+  pub(crate) const fn new(head: &'a ResponseHead<A>) -> Self {
+    Self { head }
+  }
+}
+
+impl<A: Allocator> Headers for InterimHeaders<'_, A> {
+  fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), H2ProtoError> {
+    let status_buf = format_status(self.head.status().code());
+    f(HeaderField::new(b":status", &status_buf));
+
+    let fields = self.head.fields();
+    for field in fields.iter() {
+      let name = field.name();
+      if name.eq_ignore_ascii_case("content-length") {
+        continue;
+      }
+      if is_connection_specific(
+        MessageSide::Response,
+        name,
+        field.value(),
+        fields.get_all("connection"),
+      ) {
+        continue;
+      }
+      let hf = if field.is_sensitive() {
+        HeaderField::never_indexed(name.as_bytes(), field.value())
+      } else {
+        HeaderField::new(name.as_bytes(), field.value())
+      };
+      f(hf);
+    }
+    Ok(())
+  }
+}
+
+/// Zero-allocation [`Headers`] adapter for a deferred `100 Continue` response.
+pub(crate) struct Continue100Headers;
+
+impl Headers for Continue100Headers {
+  fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), H2ProtoError> {
+    f(HeaderField::new(b":status", b"100"));
+    Ok(())
+  }
+}
+
+/// Zero-allocation [`Headers`] view for an engine-generated answer (`431`, `501`, or `400`):
+/// `:status`, `date` (when configured), and `content-length: 0`.
+pub(crate) struct AutoResponseHeaders {
+  status: StatusCode,
+  date: Option<[u8; 29]>,
+}
+
+impl AutoResponseHeaders {
+  #[inline]
+  pub(crate) const fn new(status: StatusCode, date: Option<[u8; 29]>) -> Self {
+    Self { status, date }
+  }
+}
+
+impl Headers for AutoResponseHeaders {
+  fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), H2ProtoError> {
+    let status_buf = format_status(self.status.code());
+    f(HeaderField::new(b":status", &status_buf));
+    if let Some(ref date) = self.date {
+      f(HeaderField::new(b"date", date));
+    }
+    f(HeaderField::new(b"content-length", b"0"));
+    Ok(())
+  }
+}
+
 /// Zero-allocation [`Headers`] view over outbound trailers, stripping connection-specific fields.
 pub(crate) struct TrailerHeaders<'a, A: Allocator> {
   fields: &'a Fields<A>,
@@ -200,21 +367,57 @@ impl<A: Allocator> Headers for TrailerHeaders<'_, A> {
 }
 
 /// Feeds one decoded HPACK [`HeaderField`] into `builder`.
+///
+/// When `is_server_request` is `true`, tracks `:scheme` and `:authority` presence and falls back
+/// to `host` as the authority when `:authority` was omitted, while keeping `host` in the fields.
 pub(crate) fn feed_header_field<A: Allocator>(
   builder: &mut HeadBuilder<A>,
   field: HeaderField<'_>,
+  is_server_request: bool,
+  saw_authority: &mut bool,
+  saw_scheme: &mut bool,
 ) {
   let name = field.name();
   let value = field.value();
   match name {
     b":status" => builder.status(value),
     b":method" => builder.method(value),
-    b":scheme" => builder.scheme(value),
-    b":authority" => builder.authority(value),
+    b":scheme" => {
+      *saw_scheme = true;
+      builder.scheme(value);
+    }
+    b":authority" => {
+      *saw_authority = true;
+      builder.authority(value);
+    }
     b":path" => builder.path(value),
     b":protocol" => builder.protocol(value),
-    _ => builder.field(name, value, field.never_index()),
+    _ => {
+      if is_server_request && !*saw_authority && name.eq_ignore_ascii_case(b"host") {
+        *saw_authority = true;
+        builder.authority(value);
+      }
+      builder.field(name, value, field.never_index());
+    }
   }
+}
+
+/// Formats a 3-digit HTTP status code as ASCII decimal digits without checked-arithmetic panics.
+fn format_status(code: u16) -> [u8; 3] {
+  let d0 = (code
+    .checked_div(100)
+    .unwrap_or(0)
+    .checked_rem(10)
+    .unwrap_or(0) as u8)
+    .wrapping_add(b'0');
+  let d1 = (code
+    .checked_div(10)
+    .unwrap_or(0)
+    .checked_rem(10)
+    .unwrap_or(0) as u8)
+    .wrapping_add(b'0');
+  let d2 = (code.checked_rem(10).unwrap_or(0) as u8).wrapping_add(b'0');
+  [d0, d1, d2]
 }
 
 /// Formats `n` in ASCII decimal into the tail of `buf` without allocation or checked division.

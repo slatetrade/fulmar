@@ -2,10 +2,10 @@
 //!
 //! Code that implements [`RxBuf`], or moves such a window, decides which bytes a
 //! connection takes for authenticated plaintext. This module plays recorded TLS
-//! servers to a client whose window is the one under test. It cuts what the
-//! server sent at every byte, and moves the window and consumes the plaintext at
-//! arbitrary moments. The plaintext, and what the client sends, must not depend
-//! on any of that.
+//! peers, servers and clients, to a `RecordIo` of the other side, whose window is
+//! the one under test. It cuts what the peer sent at every byte, and moves the
+//! window and consumes the plaintext at arbitrary moments. The plaintext, and what
+//! `RecordIo` sends, must not depend on any of that.
 //!
 //! ```text
 //! impl Manager for MyWindow { ... }
@@ -25,7 +25,7 @@ use crate::{
 use core::{fmt, mem};
 use peer::pump;
 use rustls::{
-  ClientConfig, Connection, Error, ServerSide, SupportedCipherSuite, Tcp,
+  ClientConfig, Connection, Error, ServerConfig, ServerSide, SideData, SupportedCipherSuite, Tcp,
   crypto::{CipherSuite, CryptoProvider, cipher::OutboundPlain},
 };
 use std::{format, string::String, sync::Arc, vec::Vec};
@@ -153,16 +153,16 @@ impl Script for Random {
   }
 }
 
-/// One recorded conversation: what a server sent, and what that comes to.
+/// One recorded conversation: what a peer sent, and what that comes to.
 ///
 /// The recording is made by a client and a server of plain rustls, so what is
 /// expected of `RecordIo` does not come from `RecordIo`.
 pub struct Session {
   name: String,
-  /// The ciphers of the recorded server, which nobody uses any more. Some of them
+  /// The ciphers of the recorded peer, which nobody uses any more. Some of them
   /// live for ever, and a leak checker reports what nobody points to.
   _ciphers: CryptoProvider,
-  config: Arc<ClientConfig>,
+  part: Part,
   wire: Vec<u8>,
   plaintext: Vec<u8>,
   out: Vec<u8>,
@@ -174,7 +174,7 @@ pub struct Session {
 pub struct Outcome {
   /// The plaintext, in the order in which it was consumed.
   pub plaintext: Vec<u8>,
-  /// All that the client wrote, its ClientHello first.
+  /// All that `RecordIo` wrote.
   pub out: Vec<u8>,
   /// How it ended.
   pub end: End,
@@ -211,11 +211,17 @@ impl fmt::Debug for Failure {
 
 impl core::error::Error for Failure {}
 
-/// What the server of a recording does after the handshake.
+/// The part that `RecordIo` has in a session, with its configuration.
+enum Part {
+  Client(Arc<ClientConfig>),
+  Server(Arc<ServerConfig>),
+}
+
+/// What the peer of a recording does after the handshake.
 enum Act {
   /// Seals this many bytes in one call.
   Data(usize),
-  /// Renews its keys, and asks the client to do the same. Nothing under TLS 1.2.
+  /// Renews its keys, and asks for the same in return. Nothing under TLS 1.2.
   KeyUpdate,
   /// Sends a close_notify.
   Close,
@@ -224,11 +230,13 @@ enum Act {
 /// What a recording is made of.
 struct Shape {
   name: &'static str,
-  /// The lengths of the server's certificates.
+  /// The lengths of the peer's certificates.
   chain: &'static [usize],
-  /// The server's largest record.
+  /// Whether a peer that is a client has to show them. A server always does.
+  asked: bool,
+  /// The peer's largest record.
   record: Option<usize>,
-  /// Whether the server sends empty records and padding.
+  /// Whether the peer sends empty records and padding.
   chatty: bool,
   acts: &'static [Act],
   end: Eof,
@@ -239,6 +247,7 @@ const SHAPES: &[Shape] = &[
   Shape {
     name: "messages",
     chain: &[64],
+    asked: false,
     record: None,
     chatty: true,
     acts: &[
@@ -259,6 +268,7 @@ const SHAPES: &[Shape] = &[
   Shape {
     name: "small records",
     chain: &[500, 90],
+    asked: true,
     record: Some(64),
     chatty: false,
     acts: &[Act::Data(150), Act::KeyUpdate, Act::Data(30), Act::Close],
@@ -267,6 +277,7 @@ const SHAPES: &[Shape] = &[
   Shape {
     name: "truncated",
     chain: &[64],
+    asked: false,
     record: None,
     chatty: false,
     acts: &[Act::Data(50), Act::Data(9)],
@@ -275,6 +286,7 @@ const SHAPES: &[Shape] = &[
   Shape {
     name: "bulk",
     chain: &[40_000, 3_000],
+    asked: true,
     record: None,
     chatty: true,
     acts: &[
@@ -305,10 +317,11 @@ const CUT_EVERYWHERE: usize = 8_192;
 const RANDOM_SCRIPTS: u64 = 98;
 
 impl Session {
-  /// Records every session, with the ciphers of `provider`.
+  /// Records every session, with the ciphers of `provider`: each once with a
+  /// server as the peer, and once with a client.
   ///
   /// The key exchange and the random source are replaced by fixed ones, because
-  /// a recorded server can only be played to a client that says the same as the
+  /// a recorded peer can only be played to a side that says the same as the
   /// recorded one.
   ///
   /// # Errors
@@ -330,84 +343,82 @@ impl Session {
     for suite in tls13.chain(tls12) {
       if SUITES.contains(&suite.suite()) {
         for shape in SHAPES {
-          sessions.push(Self::record(shape, provider, suite)?);
+          sessions.push(Self::with_server(shape, provider, suite)?);
+          sessions.push(Self::with_client(shape, provider, suite)?);
         }
       }
     }
     Ok(sessions)
   }
 
-  fn record(
+  /// Records a server. `RecordIo` is the client.
+  fn with_server(
     shape: &Shape,
     provider: &CryptoProvider,
     suite: SupportedCipherSuite,
   ) -> Result<Self, Error> {
     let provider = peer::frozen(provider, suite);
     let config = Arc::new(peer::client_config(provider.clone())?);
-    let ciphers = if shape.chatty {
-      peer::chatty(&provider)
-    } else {
-      provider
-    };
+    let ciphers = shape.ciphers(provider);
     let mut server = peer::server_config(ciphers.clone(), shape.chain)?;
     server.max_fragment_size = shape.record;
 
-    let mut out = Vec::new();
-    let mut client = config.connect(peer::server_name()).build(&mut out)?;
-    let mut server = Connection::<ServerSide, Tcp>::new(Arc::new(server))?;
+    let mut talk = Talk::default();
+    let client = config.connect(peer::server_name()).build(&mut talk.out)?;
+    let server = Connection::<ServerSide, Tcp>::new(Arc::new(server))?;
+    let talk = talk.record(shape, suite, server, client)?;
+    let name = format!("{} of a server under {:?}", shape.name, suite.suite());
+    Ok(Self::new(
+      name,
+      ciphers,
+      Part::Client(config),
+      talk,
+      shape.end,
+    ))
+  }
 
-    let mut wire = Vec::new();
-    let mut plaintext = Vec::new();
-    let mut to_server = out.clone();
-    let mut to_client = Vec::new();
+  /// Records a client. `RecordIo` is the server.
+  fn with_client(
+    shape: &Shape,
+    provider: &CryptoProvider,
+    suite: SupportedCipherSuite,
+  ) -> Result<Self, Error> {
+    let provider = peer::frozen(provider, suite);
+    let config = Arc::new(if shape.asked {
+      peer::asking_server_config(provider.clone(), &[64])?
+    } else {
+      peer::server_config(provider.clone(), &[64])?
+    });
+    let ciphers = shape.ciphers(provider);
+    let mut client = peer::client_config_with(ciphers.clone(), shape.chain)?;
+    client.max_fragment_size = shape.record;
 
-    // A full handshake takes two turns.
-    for _ in 0..2 {
-      let sent = pump(&mut server, &mut to_server, &mut Vec::new())?;
-      wire.extend_from_slice(&sent);
-      to_client.extend_from_slice(&sent);
-      let answer = pump(&mut client, &mut to_client, &mut plaintext)?;
-      out.extend_from_slice(&answer);
-      to_server.extend_from_slice(&answer);
-    }
-    if client.is_handshaking() || server.is_handshaking() {
-      return Err(Error::HandshakeNotComplete);
-    }
+    let mut talk = Talk::default();
+    let client = Arc::new(client)
+      .connect(peer::server_name())
+      .build(&mut talk.wire)?;
+    let server = Connection::<ServerSide, Tcp>::new(config.clone())?;
+    let talk = talk.record(shape, suite, client, server)?;
+    let name = format!("{} of a client under {:?}", shape.name, suite.suite());
+    Ok(Self::new(
+      name,
+      ciphers,
+      Part::Server(config),
+      talk,
+      shape.end,
+    ))
+  }
 
-    let mut source = Random::new(1);
-    let mut written = Vec::new();
-    for act in shape.acts {
-      let mut sent = Vec::new();
-      match act {
-        Act::Data(len) => {
-          let data: Vec<u8> = (0..*len).map(|_| source.next() as u8).collect();
-          server.write(OutboundPlain::from(&data), &mut sent)?;
-          written.extend_from_slice(&data);
-        }
-        Act::KeyUpdate if matches!(suite, SupportedCipherSuite::Tls13(_)) => {
-          server.refresh_traffic_keys(&mut sent)?;
-        }
-        Act::KeyUpdate => {}
-        Act::Close => server.send_close_notify(&mut sent)?,
-      }
-      wire.extend_from_slice(&sent);
-      to_client.extend_from_slice(&sent);
-      let answer = pump(&mut client, &mut to_client, &mut plaintext)?;
-      out.extend_from_slice(&answer);
-    }
-    if plaintext != written {
-      return Err(Error::Unreachable("rustls lost application data"));
-    }
-
-    Ok(Self {
-      name: format!("{} under {:?}", shape.name, suite.suite()),
+  fn new(name: String, ciphers: CryptoProvider, part: Part, talk: Talk, end: Eof) -> Self {
+    Self {
+      name,
       _ciphers: ciphers,
-      config,
-      wire,
-      plaintext,
-      out,
-      end: shape.end,
-    })
+      part,
+      wire: talk.wire,
+      plaintext: talk.plaintext,
+      out: talk.out,
+      end,
+    }
   }
 
   /// What the session is, for a message.
@@ -415,21 +426,22 @@ impl Session {
     &self.name
   }
 
-  /// All that the server sent.
+  /// All that the peer sent.
   pub fn wire(&self) -> &[u8] {
     &self.wire
   }
 
-  /// All the application data that the server sent.
+  /// All the application data that the peer sent.
   pub fn plaintext(&self) -> &[u8] {
     &self.plaintext
   }
 
-  /// Plays `wire` to a fresh client whose window is `window`, as `script` says.
+  /// Plays `wire` to a fresh `RecordIo` whose window is `window`, as `script`
+  /// says.
   ///
   /// `wire` need not be the recorded one. Whatever a changed one comes to, its
   /// plaintext must be the beginning of the recorded plaintext: nobody without
-  /// the keys can make a client accept anything else.
+  /// the keys can make `RecordIo` accept anything else.
   pub fn play<M, S>(&self, wire: &[u8], window: &mut M, script: &mut S) -> Outcome
   where
     M: Manager + ?Sized,
@@ -460,10 +472,13 @@ impl Session {
     M: Manager + ?Sized,
     S: Script + ?Sized,
   {
-    let mut client = RecordIo::client(&self.config, peer::server_name(), None, out)?;
+    let mut io = match &self.part {
+      Part::Client(config) => RecordIo::client(config, peer::server_name(), None, out)?,
+      Part::Server(config) => RecordIo::server(config)?,
+    };
     // Each turn takes in a byte or a record, except a few at both ends.
     for _ in 0..wire.len().saturating_mul(2).saturating_add(64) {
-      let event = client.process(window, out)?;
+      let event = io.process(window, out)?;
       if !wire::is_whole(out) {
         return Ok(End::Broken("`out` does not end with a whole record"));
       }
@@ -476,17 +491,17 @@ impl Session {
       };
       let ended = matches!(event, RxEvent::Eof(_));
 
-      let available = client.plaintext_len();
+      let available = io.plaintext_len();
       let taken = if ended {
         available
       } else {
         script.consume(available).min(available)
       };
-      let Some(consumed) = client.plaintext_mut(window).get(..taken) else {
+      let Some(consumed) = io.plaintext_mut(window).get(..taken) else {
         return Ok(End::Broken("the window is shorter than its plaintext"));
       };
       plaintext.extend_from_slice(consumed);
-      client.consume(window, taken)?;
+      io.consume(window, taken)?;
 
       if let RxEvent::Eof(end) = event {
         return Ok(End::Eof(end));
@@ -512,7 +527,7 @@ impl Session {
     Ok(End::Broken("no progress"))
   }
 
-  /// Plays the recorded server, and compares what that comes to with the
+  /// Plays the recorded peer, and compares what that comes to with the
   /// recording.
   ///
   /// # Errors
@@ -552,6 +567,83 @@ impl Session {
       "session `{}`, script {description}: {wrong}",
       self.name
     )))
+  }
+}
+
+impl Shape {
+  /// The ciphers of the peer, which are those of `provider`.
+  fn ciphers(&self, provider: CryptoProvider) -> CryptoProvider {
+    if self.chatty {
+      peer::chatty(&provider)
+    } else {
+      provider
+    }
+  }
+}
+
+/// What two connections of plain rustls have said to each other.
+#[derive(Default)]
+struct Talk {
+  /// All that the peer sent.
+  wire: Vec<u8>,
+  /// The application data in it.
+  plaintext: Vec<u8>,
+  /// All that the other side sent, whose part `RecordIo` takes later.
+  out: Vec<u8>,
+}
+
+impl Talk {
+  /// Lets `peer` do to `local` what `shape` says. The ClientHello has been
+  /// written already, to the one side of the talk or to the other.
+  fn record<P: SideData, L: SideData>(
+    mut self,
+    shape: &Shape,
+    suite: SupportedCipherSuite,
+    mut peer: Connection<P, Tcp>,
+    mut local: Connection<L, Tcp>,
+  ) -> Result<Self, Error> {
+    let mut to_local = self.wire.clone();
+    let mut to_peer = self.out.clone();
+
+    // A full handshake takes three turns when the peer is the client. When it
+    // is the server, nothing is left to say in the third.
+    for _ in 0..3 {
+      let sent = pump(&mut peer, &mut to_peer, &mut Vec::new())?;
+      self.wire.extend_from_slice(&sent);
+      to_local.extend_from_slice(&sent);
+      let answer = pump(&mut local, &mut to_local, &mut self.plaintext)?;
+      self.out.extend_from_slice(&answer);
+      to_peer.extend_from_slice(&answer);
+    }
+    if peer.is_handshaking() || local.is_handshaking() {
+      return Err(Error::HandshakeNotComplete);
+    }
+
+    let mut source = Random::new(1);
+    let mut written = Vec::new();
+    for act in shape.acts {
+      let mut sent = Vec::new();
+      match act {
+        Act::Data(len) => {
+          let data: Vec<u8> = (0..*len).map(|_| source.next() as u8).collect();
+          peer.write(OutboundPlain::from(&data), &mut sent)?;
+          written.extend_from_slice(&data);
+        }
+        Act::KeyUpdate if matches!(suite, SupportedCipherSuite::Tls13(_)) => {
+          peer.refresh_traffic_keys(&mut sent)?;
+        }
+        Act::KeyUpdate => {}
+        Act::Close => peer.send_close_notify(&mut sent)?,
+      }
+      self.wire.extend_from_slice(&sent);
+      to_local.extend_from_slice(&sent);
+      let answer = pump(&mut local, &mut to_local, &mut self.plaintext)?;
+      self.out.extend_from_slice(&answer);
+    }
+    if self.plaintext != written {
+      return Err(Error::Unreachable("rustls lost application data"));
+    }
+    Ok(self)
   }
 }
 

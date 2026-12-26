@@ -11,11 +11,14 @@ mod client;
 mod flow;
 mod head;
 mod recv;
+mod server;
 mod slot;
 mod time;
 mod types;
 mod walk;
 
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,8 +26,8 @@ pub use h2_proto::{Client, Role, Server};
 pub use key::StreamKey;
 pub use out::{Outbound, WriteOverrun};
 pub use types::{
-  Fault, Inbound, InboundData, InboundResponse, InboundTrailers, InvalidHead, OpenRefused,
-  RequestSettings, SendRefused, Stage, Stats, StreamFailure,
+  BodyRule, Fault, Inbound, InboundData, InboundRequest, InboundResponse, InboundTrailers,
+  InvalidHead, OpenRefused, RequestSettings, SendRefused, Stage, Stats, StreamFailure,
 };
 
 use crate::{
@@ -33,12 +36,15 @@ use crate::{
     clocks::{Clock, Clocks},
     memory::Belt,
     sched::Scheduler,
-    slot::{QueueEntry, Slot},
+    slot::{
+      FLAG_BODY_TOO_LONG, FLAG_END_WITH_NO_ERROR, FLAG_IN_PENDING_FAILURES,
+      FLAG_PENDING_BODY_TOO_LONG, QueueEntry, RecvState, SendState, Slot,
+    },
     streams::Streams,
     walk::Walk,
   },
 };
-use fulmar_proto::{Bytes, Fields, HeadBuilder, Wait};
+use fulmar_proto::{Bytes, Fields, HeadBuilder, Scheme, Wait};
 use h2_proto::{Connection, StreamId};
 use http_semantics::priority::Priority;
 use std::{
@@ -56,10 +62,37 @@ pub(crate) enum KeepAliveState {
   Waiting { started: Instant },
 }
 
-/// Role hook for sending an RFC 9218 priority update.
+/// Deferred connection-level `GOAWAY` or graceful-shutdown operation owed to the core.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OwedGoAway {
+  /// Immediate `core.go_away(code, &[])` (client shutdown or fatal connection error).
+  Immediate(Reason),
+  /// Server phase-1 graceful shutdown (`GOAWAY(MAX_STREAM_ID, NO_ERROR)` + `PING(opaque)`).
+  BeginGraceful([u8; 8]),
+  /// Server phase-2 graceful shutdown (`GOAWAY(last_peer_stream_id, NO_ERROR)` on `drain` expiry).
+  FinishGraceful,
+}
+
+/// Result of attempting to flush one deferred server head inside `settle`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum HeadStep {
+  /// Slot had no pending head to send.
+  None,
+  /// Head was sent, failed, or cleared; `settle` made progress.
+  Progress,
+  /// Core returned `WouldBlock`; head remains in the slot and `settle` pauses.
+  Blocked,
+  /// Fatal connection error ended the connection.
+  Fatal,
+}
+
+/// Role-dispatched hook to send a `PRIORITY_UPDATE` frame on the client engine.
 pub(crate) type SendPriorityFn<Ro, B, A> =
   fn(&mut Engine<Ro, B, A>, StreamId, h2_proto::Priority) -> Result<(), h2_proto::Error>;
 
+/// Role-dispatched hook to flush a deferred server response head inside `settle`.
+pub(crate) type SendHeadFn<Ro, B, A> =
+  fn(&mut Engine<Ro, B, A>, StreamKey, StreamId, Option<Instant>) -> HeadStep;
 /// One HTTP/2 connection without I/O.
 ///
 /// `B`: a chunk of an outbound body. It need not be `Clone`. `A`: where the engine's own memory
@@ -76,24 +109,31 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) head_fields: usize,
   pub(crate) head_bytes: usize,
   pub(crate) head_over_limit: bool,
+  pub(crate) head_saw_authority: bool,
+  pub(crate) head_saw_scheme: bool,
   pub(crate) queue: Belt<QueueEntry, A>,
   pub(crate) owing: Belt<StreamKey, A>,
   pub(crate) hungry: Belt<StreamKey, A>,
   pub(crate) ended: Belt<StreamKey, A>,
   pub(crate) round_discards: Belt<StreamKey, A>,
+  pub(crate) round_attaches: Belt<StreamKey, A>,
   pub(crate) pending_failures: Belt<StreamKey, A>,
+  pub(crate) early_priorities: Belt<(StreamId, Priority), A>,
   pub(crate) clocks: Clocks,
   pub(crate) handshake: Clock,
   pub(crate) conn_write: Clock,
   pub(crate) conn_window_clock: Clock,
   pub(crate) idle: Clock,
   pub(crate) drain: Clock,
+  pub(crate) request_head: Clock,
+  pub(crate) request_head_stream: Option<StreamId>,
+  pub(crate) max_age: Clock,
   pub(crate) ka_state: KeepAliveState,
   pub(crate) last_recv: Instant,
   pub(crate) last_now: Instant,
   pub(crate) ping_in_flight: Option<([u8; 8], Instant)>,
   pub(crate) owes_ping: Option<[u8; 8]>,
-  pub(crate) owes_goaway: Option<Reason>,
+  pub(crate) owes_goaway: Option<OwedGoAway>,
   pub(crate) next_ping_seq: u64,
   pub(crate) next_queue_seq: u64,
   pub(crate) exposed: u64,
@@ -103,21 +143,28 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) record_size: Option<NonZeroUsize>,
   pub(crate) max_slot_index: u32,
   pub(crate) streams_with_octets: usize,
+  pub(crate) counted_streams: usize,
+  pub(crate) date: Option<[u8; 29]>,
+  pub(crate) server_scheme: Scheme,
   pub(crate) stage: Stage,
   pub(crate) settings_acked: bool,
   pub(crate) local_shutdown: bool,
   pub(crate) carried: bool,
   pub(crate) is_quiet: bool,
+  pub(crate) prio_signaled: bool,
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
   pub(crate) fatal_fault_due: bool,
   pub(crate) stats: Stats,
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
   pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
+  pub(crate) send_head: SendHeadFn<Ro, B, A>,
   #[cfg(test)]
   pub(crate) bite: Option<usize>,
   #[cfg(test)]
   pub(crate) busy: Option<(usize, h2_proto::Error)>,
+  #[cfg(test)]
+  pub(crate) settings_walks: usize,
 }
 
 impl<Ro: Role, B, A: Allocator> fmt::Debug for Engine<Ro, B, A> {
@@ -292,11 +339,66 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   }
 
   /// Overrides the maximum inbound body length in octets for `stream`.
+  ///
+  /// On a server, octets already received count against the new limit: if they already exceed it,
+  /// [`Inbound::BodyTooLong`] follows from [`handle_deadline`](Self::handle_deadline), which
+  /// becomes due at once.
   pub fn set_max_body(&mut self, stream: StreamKey, octets: Option<u64>) {
+    let id = self.streams.id(stream);
+    let mut discard_total = 0u64;
+    let mut need_owing = false;
+    let mut queue_pending = false;
+
     if let Some(slot) = self.streams.get_mut(stream)
       && !slot.is_dead()
     {
       slot.max_body = octets;
+      if !Ro::IS_CLIENT
+        && let Some(limit) = octets
+        && slot.recv_bytes > limit
+        && !slot.flag(FLAG_BODY_TOO_LONG)
+      {
+        slot.set_flag(FLAG_BODY_TOO_LONG, true);
+        slot.set_flag(FLAG_PENDING_BODY_TOO_LONG, true);
+        if !slot.flag(FLAG_IN_PENDING_FAILURES) {
+          slot.set_flag(FLAG_IN_PENDING_FAILURES, true);
+          queue_pending = true;
+        }
+        let unread = slot.unread;
+        let pending = u64::from(slot.pending_credit);
+        slot.unread = 0;
+        slot.pending_credit = 0;
+        self.stats.unread = self.stats.unread.saturating_sub(unread);
+        discard_total = unread.saturating_add(pending);
+        if slot.recv_state == RecvState::Body {
+          slot.recv_state = RecvState::Discard;
+          slot.body.stop();
+          if slot.send_state == SendState::Ended
+            && !slot.is_terminated()
+            && slot.pending_reset.is_none()
+          {
+            slot.pending_reset = Some(Reason::NoError);
+            slot.set_flag(FLAG_END_WITH_NO_ERROR, true);
+            need_owing = true;
+          }
+        }
+      }
+    }
+
+    if discard_total > 0
+      && let Some(id) = id
+    {
+      flow::discard_data_u64(&mut self.core, id, discard_total);
+    }
+    if need_owing {
+      self.push_owing(stream);
+    }
+    if queue_pending {
+      let _ = self.pending_failures.push(stream);
+    }
+    if discard_total > 0 || need_owing {
+      self.settle(None);
+      self.update_conn_write_clock(self.last_now);
     }
   }
 

@@ -1,4 +1,5 @@
-//! A client against a server of plain rustls, in memory.
+//! Both sides of `RecordIo` against plain rustls, in memory. What only a server
+//! has to answer for is in `server.rs`.
 #![cfg(all(
   feature = "test-harness",
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
@@ -6,12 +7,15 @@
 
 mod common;
 
-use common::{Client, Server, connect, connected, connected_over, data, is_tls13};
+use common::{
+  Client, Local, Peer, Server, connect, connected, connected_over, data, is_tls13,
+  one_byte_records, serving_over,
+};
 use fulmar_tls::{
   Eof, MAX_TLS_PENDING_CLIENT, RecordIo, RecordIoError, RxEvent, VecRx,
   harness::peer::{client_config, frozen, server_config, server_name},
   rustls::{
-    Error, HandshakeKind,
+    Error, HandshakeKind, SideData, SupportedCipherSuite,
     client::Resumption,
     enums::{ApplicationProtocol, ProtocolVersion},
     error::{AlertDescription, ApiMisuse, InvalidMessage},
@@ -27,59 +31,67 @@ fn wants_input(events: &[RxEvent]) -> bool {
 #[test]
 fn every_suite_both_ways() {
   for (suite, provider) in common::suites() {
-    let mut client = Client::new(client_config(provider.clone()).unwrap());
-    let mut server = Server::new(server_config(provider, &[64]).unwrap());
-    assert!(client.io.is_handshaking());
-    assert_eq!(client.io.record_plaintext_limit(), None);
-
-    let events = connect(&mut client, &mut server);
-    let established = events
-      .iter()
-      .filter(|event| **event == RxEvent::Established)
-      .count();
-    assert_eq!(established, 1, "{suite:?}");
-    assert!(wants_input(&events));
-
-    let outputs = client.io.as_tls().unwrap().outputs();
-    let version = if is_tls13(suite) {
-      ProtocolVersion::TLSv1_3
-    } else {
-      ProtocolVersion::TLSv1_2
-    };
-    assert_eq!(outputs.protocol_version(), Some(version));
-    assert_eq!(outputs.negotiated_cipher_suite(), Some(suite));
-    assert!(outputs.peer_identity().is_some());
-
-    // To the server, gathered out of several slices.
-    let request = data(40_000);
-    let (head, body) = request.split_at(700);
-    let sealed = client.seal_and_send(&[head, &[], body]);
-    server.read(&sealed).unwrap();
-    assert_eq!(server.plaintext, request, "{suite:?}");
-
-    // And back, in several records.
-    let response = data(70_000);
-    let sealed = server.seal(&response);
-    let events = client.read(&sealed).unwrap();
-    assert!(events.contains(&RxEvent::Plaintext));
-    assert!(wants_input(&events));
-    assert_eq!(client.plaintext, response, "{suite:?}");
-    assert_eq!(client.window_len(), 0);
-
-    // Our close, and then the server's.
-    client.io.send_close_notify(&mut client.out).unwrap();
-    let close = client.send();
-    assert!(!close.is_empty());
-    server.read(&close).unwrap();
-    let last = server.seal(b"the server may go on");
-    client.read(&last).unwrap();
-    assert!(client.plaintext.ends_with(b"the server may go on"));
-    assert!(!client.io.peer_closed());
-    assert_eq!(client.read(&server.close()).unwrap(), [RxEvent::PeerClosed]);
-    assert!(client.io.peer_closed());
-    client.rx.set_eof();
-    assert_eq!(client.read(&[]).unwrap(), [RxEvent::Eof(Eof::CloseNotify)]);
+    let client = client_config(provider.clone()).unwrap();
+    let server = server_config(provider, &[64]).unwrap();
+    both_ways(
+      suite,
+      Local::new(client.clone()),
+      Server::new(server.clone()),
+    );
+    both_ways(suite, Local::server(server), Peer::client(client));
   }
+}
+
+fn both_ways<S: SideData>(suite: SupportedCipherSuite, mut local: Local, mut peer: Peer<S>) {
+  assert!(local.io.is_handshaking());
+  assert_eq!(local.io.record_plaintext_limit(), None);
+
+  let events = connect(&mut local, &mut peer);
+  let established = events
+    .iter()
+    .filter(|event| **event == RxEvent::Established)
+    .count();
+  assert_eq!(established, 1, "{suite:?}");
+  assert!(wants_input(&events));
+
+  let outputs = local.io.as_tls().unwrap().outputs();
+  let version = if is_tls13(suite) {
+    ProtocolVersion::TLSv1_3
+  } else {
+    ProtocolVersion::TLSv1_2
+  };
+  assert_eq!(outputs.protocol_version(), Some(version));
+  assert_eq!(outputs.negotiated_cipher_suite(), Some(suite));
+
+  // To the peer, gathered out of several slices.
+  let request = data(40_000);
+  let (head, body) = request.split_at(700);
+  let sealed = local.seal_and_send(&[head, &[], body]);
+  peer.read(&sealed).unwrap();
+  assert_eq!(peer.plaintext, request, "{suite:?}");
+
+  // And back, in several records.
+  let response = data(70_000);
+  let sealed = peer.seal(&response);
+  let events = local.read(&sealed).unwrap();
+  assert!(events.contains(&RxEvent::Plaintext));
+  assert!(wants_input(&events));
+  assert_eq!(local.plaintext, response, "{suite:?}");
+  assert_eq!(local.window_len(), 0);
+
+  // Our close, and then the peer's.
+  local.io.send_close_notify(&mut local.out).unwrap();
+  let close = local.send();
+  assert!(!close.is_empty());
+  peer.read(&close).unwrap();
+  let last = peer.seal(b"the peer may go on");
+  local.read(&last).unwrap();
+  assert!(local.plaintext.ends_with(b"the peer may go on"));
+  assert!(!local.io.peer_closed());
+  assert_eq!(local.read(&peer.close()).unwrap(), [RxEvent::PeerClosed]);
+  assert!(local.io.peer_closed());
+  local.rx.set_eof();
+  assert_eq!(local.read(&[]).unwrap(), [RxEvent::Eof(Eof::CloseNotify)]);
 }
 
 #[test]
@@ -271,33 +283,43 @@ fn plaintext_that_comes_with_the_end_of_the_handshake() {
 #[test]
 fn the_three_ways_a_stream_ends() {
   for (suite, provider) in common::suites() {
-    // Before the handshake is complete.
-    let mut client = Client::new(client_config(provider.clone()).unwrap());
-    client.rx.set_eof();
-    let end = [RxEvent::Eof(Eof::MidHandshake)];
-    assert_eq!(client.read(&[]).unwrap(), end, "{suite:?}");
-    assert_eq!(client.read(&[]).unwrap(), end, "{suite:?}");
-
-    // Without a close_notify, and in the middle of a record. What came before
-    // it is still delivered first.
-    let (mut client, mut server) = connected_over(&provider);
-    let mut sealed = server.seal(b"complete");
-    let cut = server.seal(b"cut off");
-    sealed.extend_from_slice(&cut[..cut.len() - 1]);
-    client.rx.set_eof();
-    let events = client.read(&sealed).unwrap();
-    assert_eq!(events, [RxEvent::Plaintext, RxEvent::Eof(Eof::Truncated)]);
-    assert_eq!(client.plaintext, b"complete");
-
-    // With one, and the end of the stream reported at the same time.
-    let (mut client, mut server) = connected_over(&provider);
-    let mut sealed = server.seal(b"last words");
-    sealed.extend(server.close());
-    client.rx.set_eof();
-    let events = client.read(&sealed).unwrap();
-    assert_eq!(events, [RxEvent::Plaintext, RxEvent::PeerClosed]);
-    assert_eq!(client.read(&[]).unwrap(), [RxEvent::Eof(Eof::CloseNotify)]);
+    let client = client_config(provider.clone()).unwrap();
+    let server = server_config(provider.clone(), &[64]).unwrap();
+    ends(suite, Local::new(client), || connected_over(&provider));
+    ends(suite, Local::server(server), || serving_over(&provider));
   }
+}
+
+fn ends<S: SideData>(
+  suite: SupportedCipherSuite,
+  mut fresh: Local,
+  connected: impl Fn() -> (Local, Peer<S>),
+) {
+  // Before the handshake is complete.
+  fresh.rx.set_eof();
+  let end = [RxEvent::Eof(Eof::MidHandshake)];
+  assert_eq!(fresh.read(&[]).unwrap(), end, "{suite:?}");
+  assert_eq!(fresh.read(&[]).unwrap(), end, "{suite:?}");
+
+  // Without a close_notify, and in the middle of a record. What came before it is
+  // still delivered first.
+  let (mut local, mut peer) = connected();
+  let mut sealed = peer.seal(b"complete");
+  let cut = peer.seal(b"cut off");
+  sealed.extend_from_slice(&cut[..cut.len() - 1]);
+  local.rx.set_eof();
+  let events = local.read(&sealed).unwrap();
+  assert_eq!(events, [RxEvent::Plaintext, RxEvent::Eof(Eof::Truncated)]);
+  assert_eq!(local.plaintext, b"complete");
+
+  // With one, and the end of the stream reported at the same time.
+  let (mut local, mut peer) = connected();
+  let mut sealed = peer.seal(b"last words");
+  sealed.extend(peer.close());
+  local.rx.set_eof();
+  let events = local.read(&sealed).unwrap();
+  assert_eq!(events, [RxEvent::Plaintext, RxEvent::PeerClosed]);
+  assert_eq!(local.read(&[]).unwrap(), [RxEvent::Eof(Eof::CloseNotify)]);
 }
 
 #[test]
@@ -336,33 +358,35 @@ fn what_follows_a_close_is_ignored() {
 #[test]
 fn keys_are_renewed_from_both_sides() {
   for (suite, provider) in common::suites() {
-    if !is_tls13(suite) {
-      continue;
+    if is_tls13(suite) {
+      renewed(connected_over(&provider));
+      renewed(serving_over(&provider));
     }
-    let (mut client, mut server) = connected_over(&provider);
-
-    // The server asks. The answer waits for the next record that we send.
-    let mut sealed = server.refresh_keys();
-    sealed.extend(server.seal(b"under new keys"));
-    client.read(&sealed).unwrap();
-    assert_eq!(client.plaintext, b"under new keys");
-    assert!(client.out.is_empty());
-    let sealed = client.seal_and_send(&[b"and back"]);
-    server.read(&sealed).unwrap();
-    assert_eq!(server.plaintext, b"and back");
-    client.read(&server.seal(b"still here")).unwrap();
-
-    // We ask.
-    client.io.refresh_keys(&mut client.out).unwrap();
-    let update = client.send();
-    assert!(!update.is_empty());
-    server.read(&update).unwrap();
-    let sealed = client.seal_and_send(&[b", under new keys"]);
-    server.read(&sealed).unwrap();
-    assert_eq!(server.plaintext, b"and back, under new keys");
-    client.read(&server.seal(b" as well")).unwrap();
-    assert!(client.plaintext.ends_with(b"still here as well"));
   }
+}
+
+fn renewed<S: SideData>((mut local, mut peer): (Local, Peer<S>)) {
+  // The peer asks. The answer waits for the next record that we send.
+  let mut sealed = peer.refresh_keys();
+  sealed.extend(peer.seal(b"under new keys"));
+  local.read(&sealed).unwrap();
+  assert_eq!(local.plaintext, b"under new keys");
+  assert!(local.out.is_empty());
+  let sealed = local.seal_and_send(&[b"and back"]);
+  peer.read(&sealed).unwrap();
+  assert_eq!(peer.plaintext, b"and back");
+  local.read(&peer.seal(b"still here")).unwrap();
+
+  // We ask.
+  local.io.refresh_keys(&mut local.out).unwrap();
+  let update = local.send();
+  assert!(!update.is_empty());
+  peer.read(&update).unwrap();
+  let sealed = local.seal_and_send(&[b", under new keys"]);
+  peer.read(&sealed).unwrap();
+  assert_eq!(peer.plaintext, b"and back, under new keys");
+  local.read(&peer.seal(b" as well")).unwrap();
+  assert!(local.plaintext.ends_with(b"still here as well"));
 }
 
 #[test]
@@ -526,19 +550,6 @@ fn a_message_in_tiny_records_meets_the_cap() {
   }
 }
 
-/// The records of `wire`, each payload byte in a record of its own.
-fn one_byte_records(mut wire: &[u8]) -> Vec<u8> {
-  let mut out = Vec::new();
-  while let [kind, major, minor, high, low, rest @ ..] = wire {
-    let (payload, rest) = rest.split_at(usize::from(u16::from_be_bytes([*high, *low])));
-    for byte in payload {
-      out.extend_from_slice(&[*kind, *major, *minor, 0, 1, *byte]);
-    }
-    wire = rest;
-  }
-  out
-}
-
 #[test]
 fn an_error_of_the_peer_ends_the_receive_side_only() {
   for (suite, provider) in common::suites() {
@@ -613,34 +624,54 @@ fn a_refused_seal_does_not_end_the_sending_side() {
 #[test]
 fn dropping_writes_nothing() {
   for (suite, provider) in common::suites() {
-    // Every client says the same to this server, so each can be brought to
-    // another step of one handshake.
+    // Every connection of a kind says the same to this peer, so each can be
+    // brought to another step of one handshake.
     let provider = frozen(&provider, suite);
-    let config = client_config(provider.clone()).unwrap();
-    let mut server = Server::new(server_config(provider, &[300]).unwrap());
-    let mut client = Client::new(config.clone());
-    let mut wire = server.read(&client.send()).unwrap();
-    client.read(&wire).unwrap();
-    wire.extend(server.read(&client.send()).unwrap());
-    wire.extend(server.seal(b"response"));
-
-    let mut answers = 0;
-    for len in 0..=wire.len() {
-      let mut client = Client::new(config.clone());
-      let hello = client.out.len();
-      client.read(&wire[..len]).unwrap();
-      answers += usize::from(client.out.len() > hello);
-      if !client.io.is_handshaking() {
-        client.seal(&[b"request"]);
-      }
-      let written = client.out.clone();
-      let Client { io, out, .. } = client;
-      drop(io);
-      assert_eq!(out, written, "{suite:?} after {len} bytes");
-    }
-    // Some were dropped before their second flight, and some after it.
-    assert!((1..wire.len()).contains(&answers), "{suite:?}");
+    let client = client_config(provider.clone()).unwrap();
+    let server = server_config(provider, &[300]).unwrap();
+    dropped_at_every_step(
+      suite,
+      || Local::new(client.clone()),
+      Server::new(server.clone()),
+    );
+    dropped_at_every_step(
+      suite,
+      || Local::server(server.clone()),
+      Peer::client(client.clone()),
+    );
   }
+}
+
+fn dropped_at_every_step<S: SideData>(
+  suite: SupportedCipherSuite,
+  start: impl Fn() -> Local,
+  mut peer: Peer<S>,
+) {
+  let mut local = start();
+  let mut wire = Vec::new();
+  for _ in 0..3 {
+    let answer = peer.read(&local.send()).unwrap();
+    local.read(&answer).unwrap();
+    wire.extend(answer);
+  }
+  wire.extend(peer.seal(b"response"));
+
+  let mut answers = 0;
+  for len in 0..=wire.len() {
+    let mut local = start();
+    let first = local.out.len();
+    local.read(&wire[..len]).unwrap();
+    answers += usize::from(local.out.len() > first);
+    if !local.io.is_handshaking() {
+      local.seal(&[b"request"]);
+    }
+    let written = local.out.clone();
+    let Local { io, out, .. } = local;
+    drop(io);
+    assert_eq!(out, written, "{suite:?} after {len} bytes");
+  }
+  // Some were dropped before they had answered, and some after it.
+  assert!((1..wire.len()).contains(&answers), "{suite:?}");
 }
 
 /// What the peer still sends after our close can be thrown away unopened, and the
@@ -648,15 +679,19 @@ fn dropping_writes_nothing() {
 #[test]
 fn a_connection_dropped_after_its_close() {
   for (_, provider) in common::suites() {
-    let (mut client, mut server) = connected_over(&provider);
-    client.seal(&[b"the last answer"]);
-    client.io.send_close_notify(&mut client.out).unwrap();
-    let Client { io, out, .. } = client;
-    drop(io);
-    server.read(&out).unwrap();
-    assert_eq!(server.plaintext, b"the last answer");
-    assert!(!server.seal(b"still talking").is_empty());
+    closed_and_dropped(connected_over(&provider));
+    closed_and_dropped(serving_over(&provider));
   }
+}
+
+fn closed_and_dropped<S: SideData>((mut local, mut peer): (Local, Peer<S>)) {
+  local.seal(&[b"the last answer"]);
+  local.io.send_close_notify(&mut local.out).unwrap();
+  let Local { io, out, .. } = local;
+  drop(io);
+  peer.read(&out).unwrap();
+  assert_eq!(peer.plaintext, b"the last answer");
+  assert!(!peer.seal(b"still talking").is_empty());
 }
 
 #[test]

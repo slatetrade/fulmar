@@ -138,12 +138,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     "miri-test" => {
       let mut borrows = None;
       let mut canary = None;
+      let mut skip = None;
       let mut positional = Vec::new();
       while let Some(arg) = args.next() {
         if arg == "--borrows" {
           borrows = Some(args.next().ok_or("--borrows needs `stacked` or `tree`")?);
         } else if arg == "--canary" {
           canary = Some(args.next().ok_or("--canary needs a `canary-…` feature")?);
+        } else if arg == "--skip" {
+          if skip.is_some() {
+            return Err("duplicate --skip argument".into());
+          }
+          let pattern = args.next().ok_or("--skip needs a test-name filter")?;
+          if pattern.is_empty() || pattern.starts_with('-') {
+            return Err(format!("--skip needs a test-name filter, not `{pattern}`").into());
+          }
+          skip = Some(pattern);
         } else if arg.starts_with("--") {
           return Err(format!("unexpected miri-test argument: {arg}").into());
         } else {
@@ -161,11 +171,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       let Some(crate_name) = positional.next() else {
         return Err("miri-test needs a crate name".into());
       };
-      let filter = positional.next();
+      let only = positional.next();
       if positional.next().is_some() {
         return Err("too many miri-test arguments".into());
       }
-      miri_test::run(&crate_name, filter.as_deref(), gate.as_ref())?;
+      let filter = match (only.as_deref(), skip.as_deref()) {
+        (Some(_), Some(_)) => {
+          return Err("miri-test takes a filter or --skip, not both".into());
+        }
+        (Some(pattern), None) => Some(miri_test::TestFilter::Only(pattern)),
+        (None, Some(pattern)) => Some(miri_test::TestFilter::Skip(pattern)),
+        (None, None) => None,
+      };
+      miri_test::run(&crate_name, filter, gate.as_ref())?;
     }
     "unsafe-check" => {
       if args.next().is_some() {
@@ -204,8 +222,8 @@ Usage:
   cargo run -p xtask -- quote-check [--fetch] [--include-ignored] [<spec-dir>]
   cargo run -p xtask -- doc-check [--require-all] [--bless]
   cargo run -p xtask -- shim-check
-  cargo run -p xtask -- miri-test <crate> [test-name-filter]
-  cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [test-name-filter]
+  cargo run -p xtask -- miri-test <crate> [<test-name-filter> | --skip <test-name-filter>]
+  cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [<test-name-filter> | --skip <test-name-filter>]
   cargo run -p xtask -- unsafe-check
   cargo run -p xtask -- gate-crates [--miri]
 

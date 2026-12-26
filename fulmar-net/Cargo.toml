@@ -10,12 +10,22 @@ documentation = "https://docs.rs/fulmar-net"
 readme = "README.md"
 keywords = ["http", "async", "tls", "proxy", "pool"]
 categories = ["network-programming", "asynchronous", "web-programming"]
+# Its TLS stands on fulmar-tls, and so on a pre-release of rustls 0.24: this crate
+# is released only after rustls 0.24.0 is stable.
+publish = false
 
 [features]
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
-tracing = ["fulmar-trace/tracing"]
+tracing = ["fulmar-trace/tracing", "fulmar-tls?/tracing"]
+# TLS, with the crypto provider aws-lc-rs or ring. With both on, the
+# configurations that this crate makes by itself use aws-lc-rs.
+tls = ["tls-aws-lc-rs"]
+tls-aws-lc-rs = ["dep:fulmar-tls", "fulmar-tls/tls-aws-lc-rs"]
+tls-ring = ["dep:fulmar-tls", "fulmar-tls/tls-ring"]
+# `TlsClient::platform_roots`, where there is TLS.
+platform-roots = ["fulmar-tls?/platform-roots"]
 
 [dependencies]
 fulmar-proto.workspace = true
@@ -24,9 +34,15 @@ agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
 socket2 = { version = "0.6", features = ["all"] }
+fulmar-tls = { version = "0.0.0", path = "../fulmar-tls", default-features = false, features = [
+  "std",
+], optional = true }
 
 [dev-dependencies]
 proptest = "1"
+rcgen.workspace = true
+# The peers of the tests, whichever provider is on.
+fulmar-tls = { path = "../fulmar-tls", features = ["test-harness"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 smol = "2"
 

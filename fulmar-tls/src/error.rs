@@ -35,6 +35,12 @@ pub enum RecordIoError {
   ForeignPayload,
   /// The ALPN list cannot be offered.
   InvalidAlpn(InvalidAlpn),
+  /// A server's configuration allows early data, which rustls would drop without
+  /// a word.
+  EarlyDataEnabled,
+  /// There is no trust anchor that can be read, neither in the system's store nor
+  /// where the environment says.
+  NoRoots,
 }
 
 impl fmt::Display for RecordIoError {
@@ -67,6 +73,8 @@ impl fmt::Display for RecordIoError {
         "ALPN id {} of {} bytes cannot be offered",
         alpn.index, alpn.len
       ),
+      Self::EarlyDataEnabled => f.write_str("the server's configuration allows early data"),
+      Self::NoRoots => f.write_str("there is no trust anchor that can be read"),
     }
   }
 }
@@ -83,6 +91,8 @@ impl fmt::Debug for RecordIoError {
       Self::TlsPendingTooLarge(pending) => pending.fmt(f),
       Self::ForeignPayload => f.write_str("ForeignPayload"),
       Self::InvalidAlpn(alpn) => alpn.fmt(f),
+      Self::EarlyDataEnabled => f.write_str("EarlyDataEnabled"),
+      Self::NoRoots => f.write_str("NoRoots"),
     }
   }
 }

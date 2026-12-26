@@ -1,7 +1,7 @@
 //! Unit, hook, OOM, redaction, size, and property tests for `fulmar_h2::engine`.
 
 #[path = "../../tests/peer/mod.rs"]
-mod peer;
+pub(super) mod peer;
 
 use crate::{
   KeepAlive, Options, Reason, Scheduling,

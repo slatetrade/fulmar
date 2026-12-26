@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 /// Recorded once in each process.
 pub static SESSIONS: LazyLock<Vec<Session>> =
-  LazyLock::new(|| Session::record_all(&DEFAULT_PROVIDER).expect("the servers can be recorded"));
+  LazyLock::new(|| Session::record_all(&DEFAULT_PROVIDER).expect("the peers can be recorded"));
 
 /// Decides as the input says, and in the simplest way once that has ended.
 #[derive(Debug)]
