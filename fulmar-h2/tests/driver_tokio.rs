@@ -2778,51 +2778,71 @@ async fn canceling_active_before_queued_never_sends_queued_headers() {
 
   // Case 2: `[Open(C), Cancel(A), Cancel(B)]` in a single inbox batch — `Open(C)` runs before
   // `Cancel(A)` releases active A and settles; canceled queued B must be skipped via its gate
-  // so only C opens on the next stream ID (stream 7), never B.
-  let mut req_a2 = Box::pin(conn.send_request(Request::get("http://sim.test/active-a2").unwrap()));
-  assert!(req_a2.as_mut().poll(&mut cx).is_pending());
-  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
-  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
-  assert_eq!(server.streams().len(), 3); // streams 1, 3, 5
+  // so only C opens on the next stream ID (stream 3), never B. Use a local client cap of 1
+  // with server limit 2 so back-to-back `RST_STREAM(1)` + `HEADERS(3)` in one TCP write are
+  // accepted by the server in a single `handle_bytes` call.
+  {
+    let (c_end, s_end) = link(255, Plan::new());
+    let opts = Options::client().with_max_concurrent_streams(1);
+    let limits = CoreLimits::for_server().with_max_concurrent_streams(2);
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, mut driver) = ClientConnection::new::<TokioNet>(stream, &opts).unwrap();
+    let mut server = H2Server::with_limits(s_end, limits);
 
-  let mut req_b2 = Box::pin(conn.send_request(Request::post("http://sim.test/queued-b2").unwrap()));
-  assert!(req_b2.as_mut().poll(&mut cx).is_pending());
-  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
-  step_h2_server(&mut server, |_, _| ScriptControl::Continue);
-  assert_eq!(conn.queued(), 1);
+    // Handshake.
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(conn.free_streams(), 1);
 
-  // Push Open(C), then Cancel(A2), then Cancel(B2) before polling the driver.
-  let mut req_c2 =
-    std::pin::pin!(conn.send_request(Request::get("http://sim.test/batch-c2").unwrap()));
-  assert!(req_c2.as_mut().poll(&mut cx).is_pending());
-  drop(req_a2);
-  drop(req_b2);
+    let mut req_a2 =
+      Box::pin(conn.send_request(Request::get("http://sim.test/active-a2").unwrap()));
+    assert!(req_a2.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(server.streams().len(), 1);
 
-  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
-  step_h2_server(&mut server, |peer, ev| {
-    if let PeerEvent::StreamEnded(sid) = ev
-      && sid == StreamId::new(7).unwrap()
-    {
-      peer
-        .send_response(sid, 200, &[], b"ok-c2".to_vec(), None)
-        .unwrap();
-    }
-    ScriptControl::Continue
-  });
-  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
-  let Poll::Ready(Ok(resp_c2)) = req_c2.as_mut().poll(&mut cx) else {
-    panic!("req_c2 must succeed");
-  };
-  assert_eq!(resp_c2.status(), StatusCode::OK);
-  assert_eq!(
-    server
-      .stream(StreamId::new(7).unwrap())
-      .expect("stream 7")
-      .path(),
-    Some("/batch-c2"),
-    "canceled queued B2 must be skipped in favor of live C2"
-  );
-  assert!(server.stream(StreamId::new(9).unwrap()).is_none());
+    let mut req_b2 =
+      Box::pin(conn.send_request(Request::post("http://sim.test/queued-b2").unwrap()));
+    assert!(req_b2.as_mut().poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |_, _| ScriptControl::Continue);
+    assert_eq!(conn.queued(), 1);
+
+    // Push Open(C2), then Cancel(A2), then Cancel(B2) before polling the driver.
+    let mut req_c2 =
+      std::pin::pin!(conn.send_request(Request::get("http://sim.test/batch-c2").unwrap()));
+    assert!(req_c2.as_mut().poll(&mut cx).is_pending());
+    drop(req_a2);
+    drop(req_b2);
+
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    step_h2_server(&mut server, |peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev
+        && sid == StreamId::new(3).unwrap()
+      {
+        peer
+          .send_response(sid, 200, &[], b"ok-c2".to_vec(), None)
+          .unwrap();
+      }
+      ScriptControl::Continue
+    });
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+    let Poll::Ready(Ok(resp_c2)) = req_c2.as_mut().poll(&mut cx) else {
+      panic!("req_c2 must succeed");
+    };
+    assert_eq!(resp_c2.status(), StatusCode::OK);
+    assert_eq!(
+      server
+        .stream(StreamId::new(3).unwrap())
+        .expect("stream 3")
+        .path(),
+      Some("/batch-c2"),
+      "canceled queued B2 must be skipped in favor of live C2"
+    );
+    assert!(server.stream(StreamId::new(5).unwrap()).is_none());
+  }
 }
 
 #[tokio::test(start_paused = true)]
