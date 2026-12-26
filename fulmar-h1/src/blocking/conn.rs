@@ -2155,10 +2155,7 @@ mod tests {
     srv.join().unwrap();
   }
 
-  #[cfg(all(
-    feature = "tokio",
-    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
-  ))]
+  #[cfg(feature = "tokio")]
   #[test]
   fn cancelled_tls_upload_does_not_flush_sealed_bytes_during_response_body_read() {
     use fulmar_net::{

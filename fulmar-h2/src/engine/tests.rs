@@ -3195,12 +3195,18 @@ fn released_tunnel_batched_end_stream_and_reset_or_stream_error_retry_turns() {
     let mut exposed = 0u64;
     handshake(&mut engine, &mut peer, t0, &mut exposed);
 
-    // Stream A has window-blocked outbound DATA and is released after headers arrive; stream B
-    // stays active so `active_local_streams` never drops to 0.
+    // Stream A is a CONNECT tunnel with window-blocked outbound DATA released after `finish`;
+    // stream B stays active so `active_local_streams` never drops to 0.
+    let mut connect_builder = HeadBuilder::new(Version::H2);
+    connect_builder.method(b"CONNECT");
+    connect_builder.scheme(b"https");
+    connect_builder.authority(b"a.example:443");
+    let connect_head = connect_builder.take_request().expect("connect head");
+
     let k_a = engine
       .request(
         t0,
-        post_head("https://a.example/a"),
+        connect_head,
         BodyLength::Unknown,
         false,
         RequestSettings::default(),
@@ -3215,18 +3221,25 @@ fn released_tunnel_batched_end_stream_and_reset_or_stream_error_retry_turns() {
         RequestSettings::default(),
       )
       .expect("k_b");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid_a = engine.streams.id(k_a).expect("sid_a");
+
+    peer.send_response_head(sid_a, "200", &[]);
+    let head_wire = peer.take_tx();
+    engine.receive(t0, &head_wire, |_| {}).expect("recv head");
+
     let _ = engine
       .send(t0, k_a, Bytes::from(vec![b'a'; 65_535 + 4_096]))
       .expect("send a");
     engine.finish(t0, k_a, None).expect("finish a");
     flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
-    let sid_a = engine.streams.id(k_a).expect("sid_a");
     assert_eq!(engine.core.conn_send_window_available(), 0);
 
-    peer.send_response_head(sid_a, "200", &[]);
-    let head_wire = peer.take_tx();
-    engine.receive(t0, &head_wire, |_| {}).expect("recv head");
     engine.release(t0, k_a);
+    assert!(
+      engine.streams.id(k_a).is_some(),
+      "released tunnel with queued DATA must stay open until drained or reset"
+    );
 
     // Queue two refusal retries behind the full concurrency limit.
     let k_r1 = engine
