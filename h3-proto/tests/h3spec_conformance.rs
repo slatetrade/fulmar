@@ -37,10 +37,7 @@ fn encode_headers_frame(fields: &[(&str, &str)]) -> Vec<u8> {
   frame
 }
 
-fn start_server(
-  qpack_cap: usize,
-  qpack_blocked: u64,
-) -> Connection<'static, 'static, 'static, 'static, 'static, Server, General> {
+fn start_server(qpack_cap: usize, qpack_blocked: u64) -> Connection<Server, General> {
   let mut conn = Connection::<Server, General>::new();
   if qpack_cap > 0 || qpack_blocked > 0 {
     conn
@@ -60,10 +57,7 @@ fn start_server(
   conn
 }
 
-fn server_with_peer_settings(
-  qpack_cap: usize,
-  qpack_blocked: u64,
-) -> Connection<'static, 'static, 'static, 'static, 'static, Server, General> {
+fn server_with_peer_settings(qpack_cap: usize, qpack_blocked: u64) -> Connection<Server, General> {
   let mut conn = start_server(qpack_cap, qpack_blocked);
   let mut ctrl = vec![0x00]; // control stream type
   let mut settings_payload = Vec::new();
@@ -88,7 +82,7 @@ fn server_with_peer_settings(
 }
 
 fn feed_and_expect_conn_error(
-  conn: &mut Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
+  conn: &mut Connection<Server, General>,
   stream_id: StreamId,
   bytes: &[u8],
   expected: H3Error,
@@ -133,7 +127,7 @@ fn feed_and_expect_conn_error(
 }
 
 fn feed_and_expect_stream_message_error(
-  conn: &mut Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
+  conn: &mut Connection<Server, General>,
   stream_id: StreamId,
   bytes: &[u8],
 ) {

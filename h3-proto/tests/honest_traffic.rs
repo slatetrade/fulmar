@@ -18,7 +18,7 @@ use h3_proto::{
   Client, Connection, Error, Event, Frame, General, Role, Server, StreamId, StreamKind, StreamRole,
 };
 
-type Conn<Ro> = Connection<'static, 'static, 'static, 'static, 'static, Ro, General>;
+type Conn<Ro> = Connection<Ro, General>;
 type Fields = Vec<(String, String)>;
 
 const CLIENT: usize = 0;
