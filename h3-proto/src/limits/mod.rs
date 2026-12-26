@@ -42,7 +42,9 @@ impl Limits {
   /// counts them, the name, the value and 32 for each line, from 1,024 to 1,048,576; and
   /// `lines`, from 16 to 4,096.
   ///
-  /// `bytes` is announced as `SETTINGS_MAX_FIELD_SECTION_SIZE`, and it is what is enforced.
+  /// `bytes` is announced as `SETTINGS_MAX_FIELD_SECTION_SIZE`, and it is what is enforced: on
+  /// the section once it is decoded, and on the length that its frame announces, before any of
+  /// it is held.
   #[inline]
   pub const fn with_max_field_section(mut self, bytes: usize, lines: usize) -> Self {
     self.section = SectionLimits {
