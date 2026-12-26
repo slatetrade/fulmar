@@ -1,0 +1,22 @@
+[package]
+name = "http-semantics-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+http-semantics = { path = ".." }
+
+[[bin]]
+name = "huffman"
+path = "fuzz_targets/huffman.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]

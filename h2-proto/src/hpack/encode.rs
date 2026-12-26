@@ -249,7 +249,7 @@ cfg_heap! {
       }
       let had_pending = self.pending_min_update.is_some() || self.pending_final_update.is_some();
       let plan = self.plan_field(table, name, value, policy);
-      let needed = self.planned_wire_len(name, value, plan)?;
+      let needed = self.most_wire_len(name, value, plan)?;
       let start = out.len();
       // One octet to spare: without a place in the table, the index of the name can
       // be that much longer.
@@ -490,6 +490,13 @@ impl<'a> Encoder<'a> {
   }
 }
 
+/// Returns how long a string of `len` octets is with its length in front.
+#[inline]
+fn literal_len(len: usize) -> Result<usize, HpackError> {
+  let prefix = int::encoded_len(len as u64, 7)?;
+  prefix.checked_add(len).ok_or(HpackError::BadInteger)
+}
+
 impl EncoderState {
   /// The state before the first block. RFC 9113 §6.5.2: the peer's table has
   /// `4_096` octets until its SETTINGS say otherwise, so a smaller one has to be
@@ -612,12 +619,17 @@ impl EncoderState {
       return Err(HpackError::EncoderInvalidated);
     }
     let plan = self.plan_field(table, name, value, policy);
-    let needed = self.planned_wire_len(name, value, plan)?;
+    // Counting a string in Huffman code costs as much as writing it. So it is only
+    // counted when the room may be too short.
+    let mut needed = self.most_wire_len(name, value, plan)?;
     if out.len() < needed {
-      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
+      needed = self.planned_wire_len(name, value, plan)?;
+      if out.len() < needed {
+        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
+          needed,
+          out.len(),
+        )));
+      }
     }
     self
       .write_field(table, name, value, plan, needed, out)
@@ -661,54 +673,70 @@ impl EncoderState {
     Ok(at)
   }
 
-  fn choose_huffman(&self, bytes: &[u8]) -> Result<(bool, usize), HpackError> {
-    match self.huffman {
-      HuffmanMode::Never => Ok((false, bytes.len())),
-      HuffmanMode::Always => {
-        let huff_len = huffman::checked_encoded_len(bytes).ok_or(HpackError::BadInteger)?;
-        Ok((true, huff_len))
-      }
-      HuffmanMode::Auto => match huffman::checked_encoded_len(bytes) {
-        Some(huff_len) if huff_len < bytes.len() => Ok((true, huff_len)),
-        _ => Ok((false, bytes.len())),
-      },
-    }
-  }
-
-  fn string_wire_len(&self, bytes: &[u8]) -> Result<usize, HpackError> {
-    let (_, payload_len) = self.choose_huffman(bytes)?;
-    let len_u64 = u64::try_from(payload_len).map_err(|_| HpackError::BadInteger)?;
-    let prefix_len = int::encoded_len(len_u64, 7)?;
-    prefix_len
-      .checked_add(payload_len)
-      .ok_or(HpackError::BadInteger)
-  }
-
-  fn write_string(&self, bytes: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
-    let have = out.len();
-    let (use_huff, payload_len) = self.choose_huffman(bytes)?;
-    let len_u64 = u64::try_from(payload_len).map_err(|_| HpackError::BadInteger)?;
-    let h_flag = if use_huff { 0x80 } else { 0x00 };
-    let int_len = int::encode(len_u64, 7, h_flag, out)?;
-    let Some(tail) = out.get_mut(int_len..) else {
-      return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-        int_len.saturating_add(payload_len),
-        have,
-      )));
+  /// Returns how long a string is on the wire, with its length in front.
+  fn string_wire_len(&self, string: &[u8]) -> Result<usize, HpackError> {
+    let len = match self.huffman {
+      HuffmanMode::Never => string.len(),
+      HuffmanMode::Always => huffman::encoded_len(string),
+      HuffmanMode::Auto => huffman::encoded_len(string).min(string.len()),
     };
-    if use_huff {
-      let written = huffman::encode(bytes, tail)?;
-      Ok(int_len.saturating_add(written))
-    } else {
-      let Some((dst, _)) = tail.split_at_mut_checked(bytes.len()) else {
-        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-          int_len.saturating_add(bytes.len()),
-          have,
-        )));
-      };
-      dst.copy_from_slice(bytes);
-      Ok(int_len.saturating_add(bytes.len()))
+    literal_len(len)
+  }
+
+  /// Writes a string with its length in front (RFC 7541 §5.2).
+  #[inline]
+  fn write_string(&self, string: &[u8], out: &mut [u8]) -> Result<usize, HpackError> {
+    if self.huffman != HuffmanMode::Never
+      && let Some(written) = self.write_huffman(string, out)?
+    {
+      return Ok(written);
     }
+    let have = out.len();
+    let len = string.len();
+    let prefix = int::encode(len as u64, 7, 0x00, out)?;
+    let too_small = || {
+      let needed = prefix.saturating_add(len);
+      HpackError::Buffer(BufferTooSmallDetail::new(needed, have))
+    };
+    let room = out.get_mut(prefix..).ok_or_else(too_small)?;
+    let room = room.get_mut(..len).ok_or_else(too_small)?;
+    room.copy_from_slice(string);
+    Ok(prefix.saturating_add(len))
+  }
+
+  /// Writes a string in Huffman code, or answers `None` if it gets no shorter by that.
+  /// `out` may have changed then.
+  #[inline]
+  fn write_huffman(&self, string: &[u8], out: &mut [u8]) -> Result<Option<usize>, HpackError> {
+    let is_auto = self.huffman == HuffmanMode::Auto;
+    // The length stands in front, and is known at the end. How many octets it takes is
+    // known before, but for a few strings: no octet has less than five bits, and only a
+    // string that gets shorter counts.
+    let most = int::encoded_len(string.len() as u64, 7)?;
+    let least = int::encoded_len(string.len().wrapping_shr(3).wrapping_mul(5) as u64, 7)?;
+    let prefix = if is_auto && least == most {
+      most
+    } else {
+      let len = huffman::encoded_len(string);
+      if is_auto && len >= string.len() {
+        return Ok(None);
+      }
+      int::encoded_len(len as u64, 7)?
+    };
+    let Some(room) = out.get_mut(prefix..) else {
+      return Ok(None);
+    };
+    let len = match huffman::encode(string, room) {
+      Ok(len) => len,
+      // Then the string itself is the shorter one, or finds no room either.
+      Err(_) if is_auto => return Ok(None),
+      Err(err) => return Err(err),
+    };
+    if is_auto && len >= string.len() {
+      return Ok(None);
+    }
+    int::encode(len as u64, 7, 0x80, out)?;
+    Ok(Some(prefix.saturating_add(len)))
   }
 
   fn plan_field<M: Memory>(
@@ -781,11 +809,39 @@ impl EncoderState {
     }
   }
 
+  /// Returns how many octets [`write_field`](Self::write_field) writes at most.
+  #[inline]
+  fn most_wire_len(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    plan: EncodedFieldPlan,
+  ) -> Result<usize, HpackError> {
+    self.wire_len(name, value, plan, |string| match self.huffman {
+      // Octets with long codes make the string longer.
+      HuffmanMode::Always => self.string_wire_len(string),
+      HuffmanMode::Auto | HuffmanMode::Never => literal_len(string.len()),
+    })
+  }
+
+  /// Returns how many octets [`write_field`](Self::write_field) writes.
+  #[inline]
   fn planned_wire_len(
     &self,
     name: &[u8],
     value: &[u8],
     plan: EncodedFieldPlan,
+  ) -> Result<usize, HpackError> {
+    self.wire_len(name, value, plan, |string| self.string_wire_len(string))
+  }
+
+  #[inline(always)]
+  fn wire_len(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    plan: EncodedFieldPlan,
+    string_wire_len: impl Fn(&[u8]) -> Result<usize, HpackError>,
   ) -> Result<usize, HpackError> {
     let upd_len = self.pending_updates_len()?;
     let field_len = match plan {
@@ -801,10 +857,10 @@ impl EncoderState {
         let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
         let mut len = int::encoded_len(idx_u64, prefix_bits)?;
         if name_index == 0 {
-          let name_wire = self.string_wire_len(name)?;
+          let name_wire = string_wire_len(name)?;
           len = len.checked_add(name_wire).ok_or(HpackError::BadInteger)?;
         }
-        let val_wire = self.string_wire_len(value)?;
+        let val_wire = string_wire_len(value)?;
         len.checked_add(val_wire).ok_or(HpackError::BadInteger)?
       }
     };

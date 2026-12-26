@@ -1,5 +1,19 @@
 # UNRELEASED
 
+## `http-semantics` and `h2-proto` — one Huffman code
+
+### Added
+
+- **`http_semantics::huffman`,** the code of RFC 7541 for HPACK and QPACK: `decode`, `decoded_len`, `encode`,
+  `encoded_len`. The decoder looks up 12 bits at a time for one octet or two, and the encoder takes four octets with
+  one store. Their tables have 16 KiB and 2 KiB.
+
+### Changed
+
+- `h2_proto::hpack` codes with it. `Encoder` writes a string in Huffman code once, and no longer counts it twice before.
+- What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
+  neither is what they leave after an error.
+
 ## `fulmar-net` — TLS in the stream
 
 An `https` origin gives the same `NetStream` as an `http` one, and so does a client that is accepted with TLS. The crate stands on `fulmar-tls` and rustls 0.24 for this. **So `fulmar-net` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**

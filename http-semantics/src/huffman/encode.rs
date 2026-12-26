@@ -1,0 +1,147 @@
+//! Encoding, four octets at a time.
+
+use super::{HuffmanError, codes::CODES, put};
+
+/// The code of each octet from the highest bit on, and in the lowest eight bits how long
+/// it is.
+///
+/// No code has more than 30 bits. So the lengths of a few entries can be added up
+/// without running into the codes, and a shift by an entry is a shift by its length:
+/// only the lowest six bits of a distance count.
+static ENTRIES: [u64; 256] = entries();
+
+/// The bits of an entry that are not its length.
+const CODE: u64 = !0xff;
+
+/// The compiler runs this, so an overflow or a wrong index does not compile.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn entries() -> [u64; 256] {
+  let mut entries = [0; 256];
+  let mut octet = 0;
+  while octet < CODES.len() {
+    let (code, len) = CODES[octet];
+    entries[octet] = (code as u64) << (64 - len as u32) | len as u64;
+    octet += 1;
+  }
+  entries
+}
+
+#[inline(always)]
+fn entry(octet: u8) -> u64 {
+  ENTRIES.get(usize::from(octet)).copied().unwrap_or(0)
+}
+
+/// Returns how many octets [`encode`] makes of `input`, or `usize::MAX` if the number
+/// does not fit.
+pub fn encoded_len(input: &[u8]) -> usize {
+  let bits = input
+    .iter()
+    .fold(0u64, |bits, &octet| bits.wrapping_add(entry(octet) & !CODE));
+  usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
+}
+
+/// Encodes `input` into `out`, and returns how many octets that are. Those behind them
+/// in `out` may have changed, and all of them if there is too little room.
+///
+/// Eight octets of room behind the last one make it faster.
+pub fn encode(input: &[u8], out: &mut [u8]) -> Result<usize, HuffmanError> {
+  run(input, out).ok_or_else(|| without_room(input))
+}
+
+#[cold]
+#[inline(never)]
+fn without_room(input: &[u8]) -> HuffmanError {
+  HuffmanError::BufferTooSmall(encoded_len(input))
+}
+
+#[inline(always)]
+fn run(input: &[u8], out: &mut [u8]) -> Option<usize> {
+  let mut writer = Writer {
+    bits: 0,
+    pending: 0,
+    written: 0,
+  };
+  let (groups, rest) = input.as_chunks::<4>();
+  for group in groups {
+    if !writer.group(*group, out) {
+      for &octet in group {
+        writer.one(octet, out)?;
+      }
+    }
+  }
+  for &octet in rest {
+    writer.one(octet, out)?;
+  }
+  writer.end(out)
+}
+
+struct Writer {
+  /// What does not fill an octet yet, from the highest bit on, and zeros behind it.
+  bits: u64,
+  /// How many bits that are, up to seven.
+  pending: u32,
+  written: usize,
+}
+
+impl Writer {
+  /// Encodes four octets with one store. `false` means that their codes are too long for
+  /// that or the room is too short, and that nothing has changed.
+  #[inline(always)]
+  fn group(&mut self, octets: [u8; 4], out: &mut [u8]) -> bool {
+    let [a, b, c, d] = octets.map(entry);
+    let ab = a.wrapping_add(b);
+    let len = (ab.wrapping_add(c).wrapping_add(d) & !CODE) as u32;
+    // With seven that wait, 63 bits.
+    if len > 56 {
+      return false;
+    }
+    let Some(room) = out.get_mut(self.written..) else {
+      return false;
+    };
+    let Some(room) = room.first_chunk_mut::<8>() else {
+      return false;
+    };
+    // Two pairs, and the second behind the first. The lengths move down only, so they
+    // stay in the lowest eight bits.
+    let front = a | b.wrapping_shr(a as u32);
+    let back = c | d.wrapping_shr(c as u32);
+    let codes = (front | back.wrapping_shr(ab as u32)) & CODE;
+    self.bits |= codes.wrapping_shr(self.pending);
+    *room = self.bits.to_be_bytes();
+    self.take(len);
+    true
+  }
+
+  #[inline(always)]
+  fn one(&mut self, octet: u8, out: &mut [u8]) -> Option<()> {
+    let entry = entry(octet);
+    let len = (entry & !CODE) as u32;
+    self.bits |= (entry & CODE).wrapping_shr(self.pending);
+    let whole = self.pending.wrapping_add(len).wrapping_shr(3) as usize;
+    if !put(out, self.written, self.bits.to_be_bytes(), whole) {
+      return None;
+    }
+    self.take(len);
+    Some(())
+  }
+
+  /// Counts `len` more bits, and lets go of the octets that are full, which are written.
+  #[inline(always)]
+  fn take(&mut self, len: u32) {
+    let pending = self.pending.wrapping_add(len);
+    self.written = self.written.wrapping_add(pending.wrapping_shr(3) as usize);
+    self.bits = self.bits.wrapping_shl(pending & !7);
+    self.pending = pending & 7;
+  }
+
+  /// Fills the last octet with ones, the first bits of the EOS symbol.
+  #[inline(always)]
+  fn end(self, out: &mut [u8]) -> Option<usize> {
+    if self.pending == 0 {
+      return Some(self.written);
+    }
+    let [octet, ..] = self.bits.to_be_bytes();
+    *out.get_mut(self.written)? = octet | 0xffu8.wrapping_shr(self.pending);
+    Some(self.written.wrapping_add(1))
+  }
+}

@@ -1222,6 +1222,7 @@ jobs:
           workspaces: |
             .
             h1-proto/fuzz
+            http-semantics/fuzz
             websocket-proto/fuzz
             h3-proto/fuzz
             jsonrpc-proto/fuzz
@@ -1234,6 +1235,12 @@ jobs:
           tool: cargo-fuzz
       - name: Fuzz all targets — h1-proto (bounded smoke)
         working-directory: h1-proto
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+          done
+      - name: Fuzz all targets — http-semantics (bounded smoke)
+        working-directory: http-semantics
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
