@@ -7,6 +7,8 @@ exclude = [
   "ecosystem-bench/bench-httparse-scalar",
   "ecosystem-bench/bench-semantics",
   "ecosystem-bench/bench-qpack",
+  "ecosystem-bench/bench-h2",
+  "ecosystem-bench/bench-h3",
 ]
 resolver = "3"
 

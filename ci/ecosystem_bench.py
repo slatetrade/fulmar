@@ -3,7 +3,8 @@
 
 Run by `.github/workflows/ecosystem-bench.yml` after the isolated benchmark
 binaries (`bench-h1`, `bench-h1-swar`, `bench-httparse-scalar`,
-`bench-semantics`, `bench-qpack`) emit timing and allocation JSON files.
+`bench-semantics`, `bench-qpack`, `bench-h2`, `bench-h3`) emit timing and
+allocation JSON files.
 Python 3.10+ stdlib only.
 """
 
@@ -30,7 +31,15 @@ SUITE_TITLES: dict[str, str] = {
     "suite3": "Suite 3 — HTTP/1.1 Outbound Head Encoding",
     "suite4": "Suite 4 — HTTP Semantics (`http-semantics` vs Ecosystem)",
     "suite5": "Suite 5 — HTTP/3 QPACK Static-Table Decoding",
+    "suite6": "Suite 6 — HTTP/2 Core (`h2-proto` vs Ecosystem)",
+    "suite7": "Suite 7 — HTTP/3 & QPACK Core (`h3-proto` vs Ecosystem)",
 }
+
+# Suites whose headline groups enforce a strict zero-allocation contract on all
+# ranked contenders. Suites 6 and 7 include stateful HPACK/QPACK dynamic tables
+# and full HTTP/2 & HTTP/3 connection state machines that allocate on heap tiers;
+# their allocation counts are always reported alongside timing rather than gating rank.
+ZERO_ALLOC_SUITES = frozenset({"suite1", "suite2", "suite3", "suite4", "suite5"})
 
 GROUP_DISPLAY_SUFFIX: dict[str, str] = {
     "head_parse_walk": "",
@@ -61,6 +70,26 @@ GROUP_DISPLAY_SUFFIX: dict[str, str] = {
     "field_value_validate": "",
     "qpack_decode_borrowed": "zero-copy borrowed streaming",
     "qpack_decode_owned": "Bytes -> owned Vec",
+    "hpack_decode": "",
+    "hpack_encode": "",
+    "huffman_decode": "",
+    "huffman_encode": "",
+    "h2_frame_header": "9-byte frame header",
+    "h2_frame_full": "full frame decode",
+    "h2_exchange_sans_io": "sans-I/O",
+    "h2_exchange_async": "async runtime (ref)",
+    "h2_hundred_sans_io": "sans-I/O",
+    "h2_hundred_async": "async runtime (ref)",
+    "h2_body_sans_io": "sans-I/O",
+    "h2_body_async": "async runtime (ref)",
+    "qpack_decode_static": "",
+    "qpack_encode_static": "",
+    "qpack_dyn_via_conn": "via Connection",
+    "qpack_dyn_codec": "standalone codec (ref)",
+    "h3_stream_frames": "sans-I/O",
+    "h3_stream_frames_async": "async RecvStream (ref)",
+    "h3_exchange_sans_io": "sans-I/O",
+    "h3_exchange_async": "async runtime (ref)",
 }
 
 GROUP_SORT_ORDER: dict[str, int] = {
@@ -92,6 +121,26 @@ GROUP_SORT_ORDER: dict[str, int] = {
     "field_value_validate": 0,
     "qpack_decode_borrowed": 0,
     "qpack_decode_owned": 1,
+    "hpack_decode": 0,
+    "hpack_encode": 0,
+    "huffman_decode": 0,
+    "huffman_encode": 1,
+    "h2_frame_header": 0,
+    "h2_frame_full": 1,
+    "h2_exchange_sans_io": 0,
+    "h2_exchange_async": 1,
+    "h2_hundred_sans_io": 0,
+    "h2_hundred_async": 1,
+    "h2_body_sans_io": 0,
+    "h2_body_async": 1,
+    "qpack_decode_static": 0,
+    "qpack_encode_static": 0,
+    "qpack_dyn_via_conn": 0,
+    "qpack_dyn_codec": 1,
+    "h3_stream_frames": 0,
+    "h3_stream_frames_async": 1,
+    "h3_exchange_sans_io": 0,
+    "h3_exchange_async": 1,
 }
 
 # Secondary reference groups shown in Section 4 (ranked only within themselves)
@@ -112,6 +161,12 @@ HEADLINE_EXCLUDED_GROUPS = frozenset(
         "http_date_owned",
         "multipart_parsed",
         "qpack_decode_owned",
+        "h2_exchange_async",
+        "h2_hundred_async",
+        "h2_body_async",
+        "qpack_dyn_codec",
+        "h3_stream_frames_async",
+        "h3_exchange_async",
     }
 )
 
@@ -390,6 +445,8 @@ def short_cpu_label(arch: str, os_name: str, cpu_model: str, best_isa: str) -> s
 def short_comp_name(impl: str) -> str:
     for prefix, short in (
         ("verilith-http", "verilith"),
+        ("verilith_hpack::", "verilith-hpack"),
+        ("verilith_qpack::", "verilith-qpack"),
         ("thhp", "thhp"),
         ("simoom-http1", "simoom"),
         ("picohttpparser-sys", "pico"),
@@ -404,7 +461,22 @@ def short_comp_name(impl: str) -> str:
         ("mediatype::", "mediatype"),
         ("httpdate", "httpdate"),
         ("multer::", "multer"),
-        ("h3::qpack", "h3"),
+        ("nghttp2", "nghttp2"),
+        ("lshpack", "ls-hpack"),
+        ("ntex_h2::", "ntex-h2"),
+        ("hpack::", "hpack"),
+        ("fluke_hpack::", "fluke-hpack"),
+        ("httlib_hpack::", "httlib-hpack"),
+        ("httlib_huffman::", "httlib-huffman"),
+        ("turnloop_http::", "turnloop"),
+        ("octets::", "octets"),
+        ("fluke_h2_parse::", "fluke-h2"),
+        ("loona_h2::", "loona-h2"),
+        ("h2::", "h2"),
+        ("nghttp3", "nghttp3"),
+        ("lsqpack", "ls-qpack"),
+        ("quiche::", "quiche"),
+        ("h3::", "h3"),
         ("qpack::", "qpack"),
     ):
         if impl.startswith(prefix):
@@ -430,6 +502,14 @@ def short_fulmar_tag(row: dict[str, Any]) -> str:
         "memspan_conn_walk": "memspan",
         "memspan_conn_walk_into": "memspan-slots",
         "swar_conn_walk": "SWAR",
+        "decode": "decode",
+        "decode_into": "decode_into",
+        "encode_field": "encode_field",
+        "from_buffers": "from_buffers",
+        "header": "header",
+        "full": "full",
+        "conn": "conn",
+        "from": "from",
     }.get(str(row.get("fulmar_variant", "")), "fulmar")
 
 
@@ -505,7 +585,7 @@ def merge_slots(
         for r in s["rows"]:
             if not r["target_met"]:
                 low_dur.append({"slot": sid, "workload_id": r["workload_id"], "implementation": r["implementation"], "min_round_ms": r["min_round_ms"]})
-            if r["is_fulmar"]:
+            if r["is_fulmar"] and r["suite_id"] in ZERO_ALLOC_SUITES:
                 fulmar_obs += 1
                 a, b, p = float(r["allocs_per_op"]), float(r["bytes_per_op"]), int(r["peak_bytes"])
                 fulmar_max_allocs = max(fulmar_max_allocs, a)
@@ -649,7 +729,11 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     non_floor = [r for r in rows if not r["is_reference_floor"]]
     has_fulmar = any(r["is_fulmar"] for r in non_floor)
     timing_ok = all(bool(r.get("target_met", False)) for r in non_floor)
-    is_zero_alloc = bool(rows) and (rows[0]["operation_group"] not in HEADLINE_EXCLUDED_GROUPS)
+    is_zero_alloc = (
+        bool(rows)
+        and (rows[0]["suite_id"] in ZERO_ALLOC_SUITES)
+        and (rows[0]["operation_group"] not in HEADLINE_EXCLUDED_GROUPS)
+    )
     alloc_ok = not is_zero_alloc or all(
         float(r.get("allocs_per_op", 0.0)) == 0.0 and float(r.get("bytes_per_op", 0.0)) == 0.0 and int(r.get("peak_bytes", 0)) == 0
         for r in non_floor
@@ -716,16 +800,28 @@ def evaluate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
 CONNECTION_ENTRY = "Connection::handle"
 SLOTS_ENTRY = "Connection::handle_into"
 BYTES_ENTRY = "Strict, bytes"
+H3_CONN_STREAM_ENTRY = "Connection::handle_stream"
+QPACK_FROM_ENTRY = "encode_field_section_from"
+HPACK_DECODE_INTO_ENTRY = "Decoder::decode_into"
+HPACK_FROM_BUFFERS_ENTRY = "Encoder::from_buffers"
 
 
 def fulmar_entry(row: dict[str, Any]) -> str:
-    """The `fulmar` call a row times: one of the two of a `Connection`, or else the stateless readers.
+    """The `fulmar` call a row times: one of the driver/API variants, or else the primary entry.
 
     The time of a caller that takes the request line as bytes must not stand for one that takes it as `&str`, which
-    most competitors give. So it has a name of its own.
+    most competitors give. Similarly, a driver's `Connection` path stands beside a stateless stream/codec entry.
     """
-    # The longer name first, because it begins with the other.
-    entries = (SLOTS_ENTRY, CONNECTION_ENTRY, BYTES_ENTRY)
+    # Longer names first when one is a prefix of another.
+    entries = (
+        SLOTS_ENTRY,
+        H3_CONN_STREAM_ENTRY,
+        CONNECTION_ENTRY,
+        BYTES_ENTRY,
+        QPACK_FROM_ENTRY,
+        HPACK_DECODE_INTO_ENTRY,
+        HPACK_FROM_BUFFERS_ENTRY,
+    )
     return next((e for e in entries if e in row["implementation"]), "")
 
 
@@ -763,15 +859,15 @@ def render_markdown(merged: dict[str, Any]) -> str:
     ])
     obs_count = int(alloc_summary["observation_count"])
     if obs_count == 0:
-        lines.append("- **Fulmar heap allocations:** unavailable (0 Fulmar observations).")
+        lines.append("- **Fulmar zero-alloc suites (1–5):** no observations in this filtered run; see Section 4 for per-row allocations.")
     elif alloc_summary["all_zero"]:
         lines.append(
-            f"- **Fulmar heap allocations ({obs_count} observations):** "
+            f"- **Fulmar zero-alloc suites (1–5, {obs_count} observations):** "
             "**`0.00 allocs/op` (`0.00 B/op`, `0 B` peak)** across every slot and workload."
         )
     else:
         lines.append(
-            f"- **WARNING — Non-zero Fulmar allocation observed:** max `{alloc_summary['max_allocs_per_op']:.2f} allocs/op`, "
+            f"- **WARNING — Non-zero Fulmar allocation in suites 1–5:** max `{alloc_summary['max_allocs_per_op']:.2f} allocs/op`, "
             f"`{alloc_summary['max_bytes_per_op']:,.2f} B/op`, `{alloc_summary['max_peak_bytes']:,} B` peak."
         )
     if low_dur:
@@ -1065,6 +1161,17 @@ def _selftest() -> int:
         assert lines == [("", 2), (CONNECTION_ENTRY, 2), (SLOTS_ENTRY, 2)]
         names = ("h1-proto HeaderSlots Strict (memspan)", "h1-proto HeaderSlots Strict, bytes (memspan)")
         assert [fulmar_entry({"implementation": n}) for n in names] == ["", BYTES_ENTRY]
+
+        # Suite 6/7 headline groups rank even when rivals or stateful connections allocate,
+        # whereas Suites 1-5 still reject allocating rows from headline ranking.
+        alloc_s4 = [dict(rows[0], allocs_per_op=1.0, bytes_per_op=64.0, peak_bytes=64), rows[1]]
+        assert evaluate_group(alloc_s4)["ranking_complete"] is False
+        alloc_s6 = [
+            dict(rows[0], suite_id="suite6", operation_group="h2_exchange_sans_io", allocs_per_op=2.0, bytes_per_op=128.0, peak_bytes=128),
+            dict(rows[1], suite_id="suite6", operation_group="h2_exchange_sans_io", allocs_per_op=4.0, bytes_per_op=256.0, peak_bytes=256),
+        ]
+        ev_s6 = evaluate_group(alloc_s6)
+        assert ev_s6["ranking_complete"] is True and ev_s6["fulmar_wins"] is True
 
     print("selftest: ok")
     return 0

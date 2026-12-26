@@ -12,6 +12,8 @@ outside the root workspace, so no competitor enters `fulmar`'s lockfile or its C
 | `bench-httparse-scalar` | `httparse` without SIMD |
 | `bench-semantics` | `http-semantics`: media types, `Accept`, dates, multipart |
 | `bench-qpack` | `h3-proto`'s QPACK static-table decoding |
+| `bench-h2` | `h2-proto` HPACK, Huffman, frame parsing, and sans-I/O connection exchanges |
+| `bench-h3` | `h3-proto` QPACK static/dynamic, stream framing, and sans-I/O connection exchanges |
 | `bench-common` | the harness, the fixtures and the varied heads |
 
 Each row reports the median time of an operation over several rounds, and its allocations,
@@ -63,8 +65,14 @@ operation, where a ratio under `1.00x` means `fulmar` is faster. Then come `mems
 SWAR, and every row for every CPU.
 
 Compare rows within one group only. Groups that do different work ("parse only", owned
-results, an async transport) stay out of the headline. A round under 20 ms is flagged and its
-group is not ranked; neither is a group where a ranked row allocated.
+results, an async transport, standalone dynamic QPACK codecs vs connection-level dynamic QPACK)
+stay out of the headline. A round under 20 ms is flagged and its group is not ranked; for Suites
+1–5 a headline group is also left unranked if a ranked row allocates, while Suites 6–7 rank on
+timing and report allocations on every row.
+
+`bench-h2` optionally compiles `ls-hpack` (`v2.4.0`) when `LSHPACK_DIR` points at a checkout of
+`litespeedtech/ls-hpack`. `bench-h3` builds `nghttp3` and `ls-qpack` from source via `cmake`
+and `bindgen` (`cmake` and `libclang` are required).
 
 ## What the numbers cannot say
 

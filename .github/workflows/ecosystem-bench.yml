@@ -21,7 +21,17 @@ on:
         default: '7'
         type: string
       suites:
-        description: 'Optional comma-separated suite/workload filter (e.g. suite1,suite3 or 1a,1b)'
+        description: 'Optional comma-separated suite/workload filter (e.g. suite6,suite7 or 6a,7e)'
+        required: false
+        default: ''
+        type: string
+      check_only:
+        description: 'Run only ecosystem-bench-check without multi-runner measurement'
+        required: false
+        default: false
+        type: boolean
+      callgrind_rows:
+        description: 'Optional comma-separated callgrind targets (pkg|selector[|iters], e.g. bench-h2|6a_hpack_static_req|2000)'
         required: false
         default: ''
         type: string
@@ -40,10 +50,13 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  LSHPACK_TAG: v2.4.0
+  LSHPACK_SHA: e3d2b4e2cb2f3f99360f8e55260cf52e572b63fc
 
 jobs:
   ecosystem-bench-check:
     name: ecosystem-bench-check (${{ matrix.os }})
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.callgrind_rows == '')
     strategy:
       fail-fast: false
       matrix:
@@ -52,24 +65,73 @@ jobs:
           - ubuntu-24.04-arm
           - macos-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Install native C build tools and fetch ls-hpack
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake libclang-dev
+          else
+            command -v cmake >/dev/null || brew install cmake
+          fi
+          rm -rf "$RUNNER_TEMP/ls-hpack"
+          git clone --depth 1 --branch "$LSHPACK_TAG" https://github.com/litespeedtech/ls-hpack.git "$RUNNER_TEMP/ls-hpack"
+          actual_sha="$(git -C "$RUNNER_TEMP/ls-hpack" rev-parse HEAD)"
+          if [ "$actual_sha" != "$LSHPACK_SHA" ]; then
+            echo "::error::ls-hpack SHA mismatch: expected $LSHPACK_SHA, got $actual_sha"
+            exit 1
+          fi
+          echo "LSHPACK_DIR=$RUNNER_TEMP/ls-hpack" >> "$GITHUB_ENV"
       - name: Check rustfmt on ecosystem-bench crates
         run: |
           set -euo pipefail
-          for pkg in bench-common bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
+          for pkg in bench-common bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3; do
             cargo fmt --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" -- --check
           done
       - name: Selftest ecosystem-bench report generator
         run: python3 ci/ecosystem_bench.py --selftest
       - name: Build every binary and run each row once
+        env:
+          BENCH_SUITES: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack; do
+          if [ -z "${BENCH_SUITES}" ] || [ "${BENCH_SUITES}" = "all" ]; then
+            pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3)
+          else
+            pkgs=()
+            IFS=',' read -ra toks <<< "${BENCH_SUITES}"
+            for pkg in bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3; do
+              matched=0
+              for raw in "${toks[@]}"; do
+                t="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+                case "$pkg" in
+                  bench-h1|bench-h1-swar|bench-httparse-scalar)
+                    case "$t" in suite1|suite2|suite3|1*|2*|3*) matched=1 ;; esac ;;
+                  bench-semantics)
+                    case "$t" in suite4|4*) matched=1 ;; esac ;;
+                  bench-qpack)
+                    case "$t" in suite5|5*) matched=1 ;; esac ;;
+                  bench-h2)
+                    case "$t" in suite6|6*) matched=1 ;; esac ;;
+                  bench-h3)
+                    case "$t" in suite7|7*) matched=1 ;; esac ;;
+                esac
+              done
+              if [ "$matched" -eq 1 ]; then
+                pkgs+=("$pkg")
+              fi
+            done
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+              pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3)
+            fi
+          fi
+          for pkg in "${pkgs[@]}"; do
             bin="${pkg//-/_}_time"
             echo "::group::check ${pkg}"
             cargo build --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bins
@@ -78,31 +140,35 @@ jobs:
             echo "::endgroup::"
           done
       - name: Verify that each contender is built as its row says
+        env:
+          BENCH_SUITES: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          swar_tree="$(cargo tree --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
-          if grep -q 'memspan' <<< "$swar_tree"; then
-            echo "::error::memspan leaked into bench-h1-swar dependency graph"
-            exit 1
-          fi
-          scalar_tree="$(cargo tree --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
-          if grep -q 'httparse feature' <<< "$scalar_tree"; then
-            echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
-            exit 1
-          fi
-          if [ "${{ runner.os }}-${{ runner.arch }}" = Linux-X64 ]; then
-            pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
-            test -n "$pico_lib"
-            pico_disasm="$(objdump -d "$pico_lib")"
-            if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
-              echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
+          if [ -z "${BENCH_SUITES}" ] || [ "${BENCH_SUITES}" = "all" ]; then
+            swar_tree="$(cargo tree --color never --manifest-path ecosystem-bench/bench-h1-swar/Cargo.toml)"
+            if grep -q 'memspan' <<< "$swar_tree"; then
+              echo "::error::memspan leaked into bench-h1-swar dependency graph"
               exit 1
+            fi
+            scalar_tree="$(cargo tree --color never -e features --manifest-path ecosystem-bench/bench-httparse-scalar/Cargo.toml)"
+            if grep -q 'httparse feature' <<< "$scalar_tree"; then
+              echo "::error::std/default feature leaked into bench-httparse-scalar dependency graph"
+              exit 1
+            fi
+            if [ "${{ runner.os }}-${{ runner.arch }}" = Linux-X64 ]; then
+              pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
+              test -n "$pico_lib"
+              pico_disasm="$(objdump -d "$pico_lib")"
+              if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+                echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
+                exit 1
+              fi
             fi
           fi
 
   measure-x86_64:
     name: measure-x86_64 (${{ matrix.slot }})
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +178,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install native C build tools and fetch ls-hpack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake libclang-dev
+          rm -rf "$RUNNER_TEMP/ls-hpack"
+          git clone --depth 1 --branch "$LSHPACK_TAG" https://github.com/litespeedtech/ls-hpack.git "$RUNNER_TEMP/ls-hpack"
+          actual_sha="$(git -C "$RUNNER_TEMP/ls-hpack" rev-parse HEAD)"
+          if [ "$actual_sha" != "$LSHPACK_SHA" ]; then
+            echo "::error::ls-hpack SHA mismatch: expected $LSHPACK_SHA, got $actual_sha"
+            exit 1
+          fi
+          echo "LSHPACK_DIR=$RUNNER_TEMP/ls-hpack" >> "$GITHUB_ENV"
       - name: Print CPU and toolchain info
         run: |
           set -euo pipefail
@@ -131,7 +210,37 @@ jobs:
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
-          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          all_pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3)
+          if [ "$suites_filter" = "all" ]; then
+            pkgs=("${all_pkgs[@]}")
+          else
+            pkgs=()
+            IFS=',' read -ra toks <<< "$suites_filter"
+            for pkg in "${all_pkgs[@]}"; do
+              matched=0
+              for raw in "${toks[@]}"; do
+                t="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+                case "$pkg" in
+                  bench-h1|bench-h1-swar|bench-httparse-scalar)
+                    case "$t" in suite1|suite2|suite3|1*|2*|3*) matched=1 ;; esac ;;
+                  bench-semantics)
+                    case "$t" in suite4|4*) matched=1 ;; esac ;;
+                  bench-qpack)
+                    case "$t" in suite5|5*) matched=1 ;; esac ;;
+                  bench-h2)
+                    case "$t" in suite6|6*) matched=1 ;; esac ;;
+                  bench-h3)
+                    case "$t" in suite7|7*) matched=1 ;; esac ;;
+                esac
+              done
+              if [ "$matched" -eq 1 ]; then
+                pkgs+=("$pkg")
+              fi
+            done
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+              pkgs=("${all_pkgs[@]}")
+            fi
+          fi
           pkg_count="${#pkgs[@]}"
 
           for pkg in "${pkgs[@]}"; do
@@ -140,12 +249,14 @@ jobs:
             echo "::endgroup::"
           done
 
-          pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
-          test -n "$pico_lib"
-          pico_disasm="$(objdump -d "$pico_lib")"
-          if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
-            echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
-            exit 1
+          if [[ " ${pkgs[*]} " == *" bench-h1 "* ]]; then
+            pico_lib="$(find ecosystem-bench/bench-h1/target/release/build -name 'libpicohttpparser.a' -print -quit)"
+            test -n "$pico_lib"
+            pico_disasm="$(objdump -d "$pico_lib")"
+            if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
+              echo "::error::picohttpparser was built without its SSE4.2 path: ${pico_lib}"
+              exit 1
+            fi
           fi
 
           time_files=()
@@ -207,7 +318,7 @@ jobs:
 
   measure-aarch64:
     name: measure-aarch64 (${{ matrix.label }})
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
     strategy:
       fail-fast: false
       matrix:
@@ -221,6 +332,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install native C build tools and fetch ls-hpack
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake libclang-dev
+          else
+            command -v cmake >/dev/null || brew install cmake
+          fi
+          rm -rf "$RUNNER_TEMP/ls-hpack"
+          git clone --depth 1 --branch "$LSHPACK_TAG" https://github.com/litespeedtech/ls-hpack.git "$RUNNER_TEMP/ls-hpack"
+          actual_sha="$(git -C "$RUNNER_TEMP/ls-hpack" rev-parse HEAD)"
+          if [ "$actual_sha" != "$LSHPACK_SHA" ]; then
+            echo "::error::ls-hpack SHA mismatch: expected $LSHPACK_SHA, got $actual_sha"
+            exit 1
+          fi
+          echo "LSHPACK_DIR=$RUNNER_TEMP/ls-hpack" >> "$GITHUB_ENV"
       - name: Print CPU and toolchain info
         run: |
           set -euo pipefail
@@ -244,7 +372,37 @@ jobs:
           mkdir -p raw-json out-json
           rustc_ver="$(rustc --version)"
           suites_filter="${BENCH_SUITES:-all}"
-          pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack)
+          all_pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3)
+          if [ "$suites_filter" = "all" ]; then
+            pkgs=("${all_pkgs[@]}")
+          else
+            pkgs=()
+            IFS=',' read -ra toks <<< "$suites_filter"
+            for pkg in "${all_pkgs[@]}"; do
+              matched=0
+              for raw in "${toks[@]}"; do
+                t="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+                case "$pkg" in
+                  bench-h1|bench-h1-swar|bench-httparse-scalar)
+                    case "$t" in suite1|suite2|suite3|1*|2*|3*) matched=1 ;; esac ;;
+                  bench-semantics)
+                    case "$t" in suite4|4*) matched=1 ;; esac ;;
+                  bench-qpack)
+                    case "$t" in suite5|5*) matched=1 ;; esac ;;
+                  bench-h2)
+                    case "$t" in suite6|6*) matched=1 ;; esac ;;
+                  bench-h3)
+                    case "$t" in suite7|7*) matched=1 ;; esac ;;
+                esac
+              done
+              if [ "$matched" -eq 1 ]; then
+                pkgs+=("$pkg")
+              fi
+            done
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+              pkgs=("${all_pkgs[@]}")
+            fi
+          fi
           pkg_count="${#pkgs[@]}"
 
           for pkg in "${pkgs[@]}"; do
@@ -317,7 +475,7 @@ jobs:
 
   merge:
     name: ecosystem-bench merge
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
     needs: [ecosystem-bench-check, measure-x86_64, measure-aarch64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -332,6 +490,7 @@ jobs:
       - name: Render cross-CPU headline matrix and full tables
         env:
           BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
+          BENCH_SUITES: ${{ inputs.suites }}
         run: |
           set -euo pipefail
           case "$BENCH_ROUNDS" in ''|*[!0-9]*|0*) echo "::error::rounds must be a positive integer"; exit 1 ;; esac
@@ -342,9 +501,41 @@ jobs:
             echo "::error::no ecosystem-bench JSON files found"
             exit 1
           fi
+          suites_filter="${BENCH_SUITES:-all}"
+          all_pkgs=(bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack bench-h2 bench-h3)
+          if [ "$suites_filter" = "all" ]; then
+            pkgs=("${all_pkgs[@]}")
+          else
+            pkgs=()
+            IFS=',' read -ra toks <<< "$suites_filter"
+            for pkg in "${all_pkgs[@]}"; do
+              matched=0
+              for raw in "${toks[@]}"; do
+                t="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+                case "$pkg" in
+                  bench-h1|bench-h1-swar|bench-httparse-scalar)
+                    case "$t" in suite1|suite2|suite3|1*|2*|3*) matched=1 ;; esac ;;
+                  bench-semantics)
+                    case "$t" in suite4|4*) matched=1 ;; esac ;;
+                  bench-qpack)
+                    case "$t" in suite5|5*) matched=1 ;; esac ;;
+                  bench-h2)
+                    case "$t" in suite6|6*) matched=1 ;; esac ;;
+                  bench-h3)
+                    case "$t" in suite7|7*) matched=1 ;; esac ;;
+                esac
+              done
+              if [ "$matched" -eq 1 ]; then
+                pkgs+=("$pkg")
+              fi
+            done
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+              pkgs=("${all_pkgs[@]}")
+            fi
+          fi
           python3 ci/ecosystem_bench.py \
             --expected-rounds "$BENCH_ROUNDS" \
-            --expected-binaries bench-h1 bench-h1-swar bench-httparse-scalar bench-semantics bench-qpack \
+            --expected-binaries "${pkgs[@]}" \
             --expected-slots \
               x86_64-1=linux/x86_64 \
               x86_64-2=linux/x86_64 \
@@ -365,5 +556,90 @@ jobs:
         with:
           name: ecosystem-bench-report
           path: report/
+          if-no-files-found: error
+          retention-days: 30
+
+  callgrind:
+    name: ecosystem-bench callgrind
+    if: github.event_name == 'workflow_dispatch' && inputs.callgrind_rows != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install valgrind, C build tools, and fetch ls-hpack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind cmake libclang-dev
+          rm -rf "$RUNNER_TEMP/ls-hpack"
+          git clone --depth 1 --branch "$LSHPACK_TAG" https://github.com/litespeedtech/ls-hpack.git "$RUNNER_TEMP/ls-hpack"
+          actual_sha="$(git -C "$RUNNER_TEMP/ls-hpack" rev-parse HEAD)"
+          if [ "$actual_sha" != "$LSHPACK_SHA" ]; then
+            echo "::error::ls-hpack SHA mismatch: expected $LSHPACK_SHA, got $actual_sha"
+            exit 1
+          fi
+          echo "LSHPACK_DIR=$RUNNER_TEMP/ls-hpack" >> "$GITHUB_ENV"
+      - name: Run callgrind on requested rows
+        env:
+          CALLGRIND_ROWS: ${{ inputs.callgrind_rows }}
+          CARGO_PROFILE_RELEASE_DEBUG: 1
+        run: |
+          set -euo pipefail
+          mkdir -p callgrind-out
+          IFS=',' read -ra entries <<< "$CALLGRIND_ROWS"
+          declare -A built_pkgs=()
+          idx=0
+          for raw in "${entries[@]}"; do
+            entry="$(echo "$raw" | xargs)"
+            [ -n "$entry" ] || continue
+            # Format: pkg|selector|iters  (or pkg|selector, default 2000 iters)
+            IFS='|' read -ra parts <<< "$entry"
+            pkg="${parts[0]}"
+            selector="${parts[1]}"
+            iters="${parts[2]:-2000}"
+            base="${pkg//-/_}"
+            if [ -z "${built_pkgs[$pkg]:-}" ]; then
+              echo "::group::build ${pkg} (release + debuginfo)"
+              cargo build --release --manifest-path "ecosystem-bench/${pkg}/Cargo.toml" --bin "${base}_time"
+              echo "::endgroup::"
+              built_pkgs[$pkg]=1
+            fi
+            idx=$((idx + 1))
+            safe_name="$(printf '%02d_%s' "$idx" "$(echo "${selector}" | tr -c 'A-Za-z0-9._-' '_')")"
+            cg_file="callgrind-out/${safe_name}.cg"
+            txt_self="callgrind-out/${safe_name}_self.txt"
+            txt_incl="callgrind-out/${safe_name}_incl.txt"
+            echo "::group::callgrind ${pkg} ${selector} (iters=${iters})"
+            valgrind --tool=callgrind \
+              --dump-instr=no \
+              --collect-jumps=no \
+              --toggle-collect='*profile_region*' \
+              --callgrind-out-file="$cg_file" \
+              "ecosystem-bench/${pkg}/target/release/${base}_time" \
+              --profile-row "$selector" \
+              --profile-iters "$iters"
+            callgrind_annotate --inclusive=no --auto=no "$cg_file" > "$txt_self"
+            callgrind_annotate --inclusive=yes --auto=no "$cg_file" > "$txt_incl"
+            {
+              echo "### Callgrind: \`${pkg}\` — \`${selector}\` (iters=${iters})"
+              echo ""
+              echo "**Self (exclusive):**"
+              echo '```'
+              head -n 35 "$txt_self"
+              echo '```'
+              echo "**Inclusive:**"
+              echo '```'
+              head -n 35 "$txt_incl"
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+      - name: Upload callgrind annotations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-bench-callgrind
+          path: callgrind-out/
           if-no-files-found: error
           retention-days: 30
