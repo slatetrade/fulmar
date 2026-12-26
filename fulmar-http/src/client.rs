@@ -132,11 +132,15 @@ impl<P: Wire> Client<P> {
     let (version, reused) = lease_meta(&lease);
     let outcome = P::exchange(lease, request, total).await;
 
-    let (retry_req, retry_want) = match outcome {
+    let (retry_req, retry_want, first_class) = match outcome {
       Ok(response) => {
         if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
           drop(response);
-          (retry_req, Want::new().with_lane(lane))
+          (
+            retry_req,
+            Want::new().with_lane(lane),
+            RetryClass::Unprocessed,
+          )
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
@@ -149,10 +153,13 @@ impl<P: Wire> Client<P> {
           return Ok(response);
         }
       }
-      Err(send_err) => match decide_retry::<P>(send_err, version, reused, total) {
-        Ok(next) => next,
-        Err(send_err) => return Err(send_err),
-      },
+      Err(send_err) => {
+        let first_class = send_err.error().retry_class();
+        match decide_retry::<P>(send_err, version, reused, total) {
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Err(send_err) => return Err(send_err),
+        }
+      }
     };
 
     self
@@ -163,6 +170,7 @@ impl<P: Wire> Client<P> {
         total,
         retry_want,
         retry_req,
+        first_class,
       )
       .await
   }
@@ -177,13 +185,25 @@ impl<P: Wire> Client<P> {
     total: Option<Instant>,
     want: Want,
     request: Box<Request>,
+    first_class: RetryClass,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
       let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
         Ok(lease) => lease,
-        Err(err) => return Err(SendError::new(err, Some(request))),
+        Err(err) => {
+          return Err(SendError::new(
+            err.with_worse_class(first_class),
+            Some(request),
+          ));
+        }
       };
-      let response = P::exchange(lease, *request, total).await?;
+      let response = match P::exchange(lease, *request, total).await {
+        Ok(response) => response,
+        Err(send_err) => {
+          let (err, returned) = send_err.into_parts();
+          return Err(SendError::new(err.with_worse_class(first_class), returned));
+        }
+      };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)

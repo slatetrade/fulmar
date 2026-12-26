@@ -1911,3 +1911,45 @@ async fn what_goes_out_is_what_was_given() {
     assert_eq!(String::from_utf8(trace2.sent()).unwrap(), req_wire);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_retry_keeps_worse_retry_class() {
+  let opts = plain_options();
+  let (c1, s1) = http_sim::link(130, Plan::new());
+  let srv1 = tokio::spawn(
+    Script::new(s1)
+      .answer(ok_response("w"))
+      .answer(Vec::new())
+      .then_close()
+      .run(),
+  );
+
+  // Only one server connection is queued; the retry dial fails with Connect / Unprocessed.
+  let wire = SimWire::new(true);
+  wire.push_h1(c1, h1_opts(&opts));
+  let (client, dials) = make_sim_client(wire, opts);
+
+  let r1 = client
+    .send_request(Request::get("http://h/w").unwrap())
+    .await
+    .unwrap();
+  assert_eq!(r1.into_body().collect(64).await.unwrap(), b"w");
+  assert_eq!(client.stats().idle(), 1);
+
+  let req = Request::post("http://h/order")
+    .unwrap()
+    .with_body("payload")
+    .with_idempotent(true);
+  let send_err = client.send_request(req).await.unwrap_err();
+  assert_eq!(dials.load(Ordering::SeqCst), 2);
+  assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+  assert_eq!(
+    send_err.error().retry_class(),
+    RetryClass::IdleClosed,
+    "failed retry must keep the worse retry class from the first attempt"
+  );
+  assert!(send_err.into_parts().1.is_some());
+
+  let received = srv1.await.unwrap();
+  assert_eq!(received.len(), 2);
+}
