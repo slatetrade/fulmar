@@ -480,7 +480,8 @@ fn a_handshake_cut_anywhere(provider: &CryptoProvider) {
           return to.packet(at, &[flight]);
         }
         len = flight.len();
-        let (one, two) = flight.split_at(cut.min(len));
+        // A signature is not always of the same length.
+        let (one, two) = flight.split_at(cut.min(len - 1));
         to.packet(at, &[one]).and_then(|()| to.packet(at, &[two]))
       };
       shake_with(&mut client, &mut server, deliver).unwrap();

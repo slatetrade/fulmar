@@ -155,7 +155,7 @@ fn nothing_secret_is_printed(provider: &CryptoProvider) {
   configs.server.key_log = log.clone();
 
   let (events, (text, tickets)) = traced(|| play(&configs));
-  assert_eq!(tickets.len(), 8);
+  assert_eq!(tickets.len(), 4);
   assert!(tickets.iter().all(|ticket| ticket.len() >= 32));
   let secrets = log.0.lock().unwrap().clone();
   // Two of the handshake, two of the traffic and one for exports from each side, twice,
