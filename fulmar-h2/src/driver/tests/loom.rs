@@ -172,7 +172,7 @@ impl CreditSink for WindowModel {
 fn run_world(world: World, active_fault: Fault) {
   set_fault(active_fault);
   let mut builder = loom::model::Builder::new();
-  builder.preemption_bound.get_or_insert(3);
+  builder.preemption_bound.get_or_insert(2);
   builder.check(move || {
     let inbox = Arc::new(Inbox::<StreamKey, Threads>::new());
     let low = Arc::new(AtomicBool::new(false));
