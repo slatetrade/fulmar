@@ -479,12 +479,6 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  /// Returns `true` when at least one port still awaits a retried hand-over pass.
-  #[inline]
-  pub(crate) fn has_pending_news(&self) -> bool {
-    !self.news_keys.is_empty()
-  }
-
   /// Removes and returns the port whose pending head reply matches `reply` by pointer identity.
   pub(crate) fn remove_by_reply(&mut self, reply: &S::Ref<Reply<Answer<S>, S>>) -> Option<Port<S>> {
     let target: *const Reply<Answer<S>, S> = &**reply;

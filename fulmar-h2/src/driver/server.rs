@@ -408,11 +408,6 @@ impl<S: Sharing> ServerPorts<S> {
   }
 
   #[inline]
-  pub(crate) fn has_pending_news(&self) -> bool {
-    !self.news_keys.is_empty()
-  }
-
-  #[inline]
   pub(crate) fn has_open_receivers(&self) -> bool {
     self.open_receivers > 0 || !self.omit_sinks.is_empty()
   }
@@ -2335,10 +2330,6 @@ impl<S: Sharing> DriverRole<S> for Server {
 
   fn ports_len(ports: &Self::Ports) -> usize {
     ports.len()
-  }
-
-  fn has_pending_news(ports: &Self::Ports) -> bool {
-    ports.has_pending_news()
   }
 
   fn finish_remaining(

@@ -558,10 +558,6 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
-  fn has_pending_news(ports: &Self::Ports) -> bool {
-    ports.has_pending_news()
-  }
-
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,
@@ -1317,8 +1313,8 @@ impl SharedConnection for ClientConnection {
 ///
 /// # Errors
 ///
-/// It resolves to the fault that ended the connection: the peer broke the protocol, or a timeout
-/// of the connection itself ran out. Otherwise it resolves to the error of the transport, if that
+/// It resolves to the fault that ended the connection, such as a peer that broke the protocol, or a
+/// timeout of the connection itself. Otherwise it resolves to the error of the transport, if that
 /// ended while a stream was open, a request was queued, or an octet of a request body was not
 /// flushed. In all other cases it is `Ok(())`: after [`ClientConnection::shutdown`], the `idle`
 /// timeout or the last handle's drop, and when the transport ends with nothing open. What fails

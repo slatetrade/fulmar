@@ -10,8 +10,8 @@
 //! Six rules, the same for a client and a server:
 //!
 //! 1. **The engine says when it is over.** [`Stage::Closing`] becomes [`Stage::Closed`] when the
-//!    transport has taken and flushed everything, or at once when the engine falls silent: a clock
-//!    of the connection has run out, or there is no memory.
+//!    transport has taken and flushed everything. The engine can also fall silent, and is over at
+//!    once: when the `write` or the keep-alive clock runs out, or when there is no memory.
 //! 2. **One clock bounds what comes before that.** The connection's `write` clock runs while octets
 //!    wait for the transport, or were taken by it and are not flushed.
 //! 3. **In order,** if no write has failed and, on a client, the connection has no fault. The inbox
@@ -342,9 +342,6 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
-  /// Returns `true` when at least one port still awaits a retried hand-over pass.
-  fn has_pending_news(ports: &Self::Ports) -> bool;
-
   /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`]
   /// or when an end in order begins. `refused` is the reason for requests that never reached the
   /// engine, if a `shutdown()` waited with them.
@@ -649,7 +646,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         let ports = &mut self.ports;
         self
           .engine
-          .flush_pending_failures(|item| Ro::on_item(ports, item, info));
+          .drain_pending_failures(&mut |item: Inbound<'_>| Ro::on_item(ports, item, info));
         self.hub.pulls.take(&mut self.pulled);
         let mut finish_now = false;
         for key in self.pulled.drain(..) {
@@ -1047,20 +1044,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       self.record_error(Error::from(fault));
     }
     Ro::apply_notes(&mut self.ports, now, &mut self.engine);
-    loop {
-      let _ = Ro::hand_over(
-        &mut self.ports,
-        now,
-        &mut self.engine,
-        &self.hub,
-        &mut self.was_low,
-        &mut self.wake,
-      );
-      if !Ro::has_pending_news(&self.ports) {
-        break;
-      }
-      std::thread::yield_now();
-    }
+    let _ = Ro::hand_over(
+      &mut self.ports,
+      now,
+      &mut self.engine,
+      &self.hub,
+      &mut self.was_low,
+      &mut self.wake,
+    );
     Ro::finish_remaining(
       &mut self.ports,
       &mut self.commands,
