@@ -12,7 +12,7 @@ use crate::{
 use agnostic_net::Net;
 use fulmar_net::{Change, LazyTimer, NetStream, Progress};
 use fulmar_proto::{
-  Bytes, ConnectInfo, Error, ErrorKind, Phase, RetryClass,
+  Bytes, ConnectInfo, Error, ErrorKind, RetryClass,
   mux::{Flag, Inbox, Lock, Sharing, Threads},
 };
 use std::{
@@ -365,6 +365,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, N: Net, S: Sharing> {
   told: u64,
   unflushed: bool,
   write_failed: bool,
+  write_lost_stream: bool,
   write_error: Option<Error>,
   driver_error: Option<Error>,
   handles_gone: bool,
@@ -436,6 +437,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       told: 0,
       unflushed: false,
       write_failed: false,
+      write_lost_stream: false,
       write_error: None,
       driver_error: None,
       handles_gone: false,
@@ -679,9 +681,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           match poll {
             Poll::Pending => {
               if self.write_failed {
-                if Ro::has_unfinished(&self.ports, &self.engine)
-                  || (Ro::IS_CLIENT && self.is_shutting_down())
-                {
+                if self.has_open_or_queued_stream() || (Ro::IS_CLIENT && self.write_lost_stream) {
                   let err = self
                     .write_error
                     .clone()
@@ -706,7 +706,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                   .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
                 self.record_error(err);
               } else if Ro::IS_CLIENT
-                && self.is_shutting_down()
+                && (self.has_open_or_queued_stream() || self.write_lost_stream)
                 && let Some(err) = self.write_error.clone()
               {
                 self.record_error(err);
@@ -726,7 +726,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
             }
             Poll::Ready(Err(err)) => {
               if Ro::IS_CLIENT
-                && self.is_shutting_down()
+                && (self.has_open_or_queued_stream() || self.write_lost_stream)
                 && let Some(write_err) = self.write_error.clone()
               {
                 self.record_error(write_err);
@@ -940,6 +940,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -978,6 +979,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
               }
               Poll::Ready(Err(err)) => {
                 self.write_failed = true;
+                self.write_lost_stream |= self.has_open_or_queued_stream();
                 self.write_error.get_or_insert(err);
                 did_work = true;
                 if self.engine.stage() == Stage::Closed {
@@ -1103,14 +1105,14 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     Poll::Pending
   }
 
-  /// Returns `true` once local shutdown or graceful draining/closing has begun.
+  /// Returns `true` when any stream is still open or has outbound payload octets queued in the
+  /// engine or write batch.
   #[inline]
-  fn is_shutting_down(&self) -> bool {
-    self.engine.local_shutdown
-      || matches!(
-        self.engine.stage(),
-        Stage::Draining | Stage::Closing | Stage::Closed
-      )
+  fn has_open_or_queued_stream(&self) -> bool {
+    Ro::has_unfinished(&self.ports, &self.engine)
+      || self.engine.stats().open() > 0
+      || self.engine.streams_with_octets > 0
+      || self.engine.data_end > self.engine.exposed
   }
 
   /// Returns `true` when closing may enter the staged orderly shutdown (`poll_shutdown` +
@@ -1125,12 +1127,13 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   /// Completes a connection that reached `Stage::Closed` outside the write flush loop:
   /// orderly closes (no write failure, driver error, or fatal fault) enter `poll_shutdown` +
   /// `poll_discard` so unread peer frames do not trigger a TCP RST; faulted closes abort
-  /// immediately while preserving any saved client write error.
+  /// immediately while preserving any saved client write error if a stream was open or queued.
   fn on_stage_closed(&mut self, cx: &mut Context<'_>, now: Instant) -> Poll<Result<(), Error>> {
     if !self.write_failed && self.driver_error.is_none() && self.engine.fatal_fault.is_none() {
       self.enter_server_shutdown(cx, now)
     } else {
       if Ro::IS_CLIENT
+        && (self.has_open_or_queued_stream() || self.write_lost_stream)
         && let Some(err) = self.write_error.clone()
       {
         self.record_error(err);
@@ -1234,9 +1237,12 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.poll_server_end(cx)
   }
 
-  /// Propagates any saved write error before finishing a faulted `Closing` or `Closed` exit.
+  /// Propagates any saved write error (when a stream was still open or had octets queued) before
+  /// finishing a faulted `Closing` or `Closed` exit.
   fn finish_faulted(&mut self) -> Result<(), Error> {
-    if let Some(err) = self.write_error.clone() {
+    if (self.has_open_or_queued_stream() || self.write_lost_stream)
+      && let Some(err) = self.write_error.clone()
+    {
       self.record_error(err);
     }
     self.finish()
@@ -1265,20 +1271,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
                 discarded: 0,
               };
             }
-            Poll::Ready(Err(err)) => {
-              if Ro::IS_CLIENT {
-                self.record_error(err);
-              }
+            Poll::Ready(Err(_)) => {
               return Poll::Ready(self.abort_stream_and_finish());
             }
             Poll::Pending => {
               if self.timer.poll(cx, now, deadline).is_ready() {
-                if Ro::IS_CLIENT {
-                  self.record_error(Error::new(
-                    ErrorKind::Timeout(Phase::Write),
-                    RetryClass::Unknown,
-                  ));
-                }
                 return Poll::Ready(self.abort_stream_and_finish());
               }
               if let Some(io) = self.io.as_mut() {

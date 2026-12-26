@@ -5168,7 +5168,7 @@ async fn request_during_orderly_shutdown_fails_immediately_with_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
+async fn orderly_shutdown_with_nothing_open_resolves_ok_on_close_fault_or_linger() {
   struct FailingCloseEnd {
     inner: End,
     fail_close: bool,
@@ -5220,7 +5220,7 @@ async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
     }
   }
 
-  // (a) `poll_close` returns `Err(BrokenPipe)` during orderly shutdown -> driver resolves Err.
+  // (a) `poll_close` returns `Err(BrokenPipe)` during orderly shutdown with nothing open -> Ok.
   {
     let (c_end, s_end) = link(242, Plan::new());
     let wrapped = FailingCloseEnd {
@@ -5239,17 +5239,14 @@ async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
     });
     conn.shutdown();
     drop(conn);
-    let err = driver
-      .await
-      .expect_err("poll_close BrokenPipe must fail driver future");
     assert!(
-      matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
-      "expected Closed or Io, got {err:?}"
+      driver.await.is_ok(),
+      "poll_close BrokenPipe with nothing open must resolve Ok"
     );
     srv.abort();
   }
 
-  // (b) `poll_close` stalls past `linger` -> driver resolves Err(Timeout(Write)).
+  // (b) `poll_close` stalls past `linger` with nothing open -> Ok.
   {
     let (c_end, s_end) = link(243, Plan::new());
     let wrapped = FailingCloseEnd {
@@ -5268,14 +5265,14 @@ async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
     });
     conn.shutdown();
     drop(conn);
-    let err = driver
-      .await
-      .expect_err("stalled poll_close past linger must fail driver future");
-    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Write));
+    assert!(
+      driver.await.is_ok(),
+      "stalled poll_close past linger with nothing open must resolve Ok"
+    );
     srv.abort();
   }
 
-  // (c) `poll_write` fails while writing final `GOAWAY` in `Closing` -> driver resolves Err.
+  // (c) `poll_write` fails while writing final `GOAWAY` in `Closing` with nothing open -> Ok.
   {
     let (c_end, s_end) = link(244, Plan::new());
     let arm_fail = Arc::new(AtomicBool::new(false));
@@ -5290,15 +5287,12 @@ async fn failed_or_stalled_orderly_shutdown_returns_driver_error() {
     step_h2_server(&mut server, |_, _| ScriptControl::Continue);
     let _ = Pin::new(&mut driver).poll(&mut cx);
 
-    // Arm write failure right before sending final GOAWAY during shutdown.
+    // Arm write failure right before sending final GOAWAY during shutdown with no open stream.
     arm_fail.store(true, Ordering::SeqCst);
     conn.shutdown();
-    let err = poll_fn(|cx| Pin::new(&mut driver).poll(cx))
-      .await
-      .expect_err("failed final GOAWAY write in Closing must fail driver future");
     assert!(
-      matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
-      "expected Closed or Io, got {err:?}"
+      poll_fn(|cx| Pin::new(&mut driver).poll(cx)).await.is_ok(),
+      "failed final GOAWAY write with nothing open must resolve Ok"
     );
   }
 }
