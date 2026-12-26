@@ -1518,4 +1518,65 @@ fn both_clients_do_the_same() {
     drop(core);
     join_all(&handles);
   }
+
+  // 11. Failure after a GET-rewriting redirect reports RetryClass::Unknown, while 307 keeps
+  //     RetryClass::Unprocessed, and a failed retry preserves a worse attempt-0 class.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(303, b"http://b/done", b""))],
+    );
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    drop(core);
+    join_all(&handles);
+  }
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn(
+      "http://a",
+      vec![ans(redir_reply(307, b"http://b/order", b""))],
+    );
+    let core = make_core(wire, opts);
+    let err = core
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    drop(core);
+    join_all(&handles);
+  }
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = ScriptBlockingWire::new(&opts);
+    let handles = wire.handles();
+    wire.add_conn("http://a", vec![ans(ok_reply("w")), Step::DropOnRead]);
+    let core = make_core(wire, opts);
+    let wb = core
+      .send_request(Request::get("http://a/warm").unwrap())
+      .unwrap();
+    assert_eq!(wb.into_body().collect(64).unwrap(), b"w");
+
+    let err = core
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    drop(core);
+    join_all(&handles);
+  }
 }

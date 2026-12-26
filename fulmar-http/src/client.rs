@@ -143,11 +143,15 @@ impl<P: Wire> Client<P> {
     let (version, reused) = lease_meta(&lease);
     let outcome = P::exchange(lease, request, total).await;
 
-    let (retry_req, retry_want) = match outcome {
+    let (retry_req, retry_want, first_class) = match outcome {
       Ok(response) => {
         if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
           drop(response);
-          (retry_req, Want::new().with_lane(lane))
+          (
+            retry_req,
+            Want::new().with_lane(lane),
+            RetryClass::Unprocessed,
+          )
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
@@ -160,10 +164,13 @@ impl<P: Wire> Client<P> {
           return Ok(response);
         }
       }
-      Err(send_err) => match decide_retry::<P>(send_err, version, reused, total) {
-        Ok(next) => next,
-        Err(send_err) => return Err(send_err),
-      },
+      Err(send_err) => {
+        let first_class = send_err.error().retry_class();
+        match decide_retry::<P>(send_err, version, reused, total) {
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Err(send_err) => return Err(send_err),
+        }
+      }
     };
 
     self
@@ -174,6 +181,7 @@ impl<P: Wire> Client<P> {
         total,
         retry_want,
         retry_req,
+        first_class,
       )
       .await
   }
@@ -194,6 +202,7 @@ impl<P: Wire> Client<P> {
       } = prepared;
       let mut followed: u32 = 0;
       let mut last_uri: Option<String> = None;
+      let mut rewrote_to_get = false;
 
       loop {
         #[cfg(feature = "decompress")]
@@ -213,11 +222,16 @@ impl<P: Wire> Client<P> {
 
         let mut want = Want::new().with_lane(lane);
         let mut attempt: u32 = 0;
+        let mut first_class = RetryClass::Unprocessed;
 
         let response = loop {
           let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
             Ok(lease) => lease,
             Err(err) => {
+              let mut err = err.with_worse_class(first_class);
+              if rewrote_to_get {
+                err = err.with_worse_class(RetryClass::Unknown);
+              }
               let returned = (followed == 0).then(|| Box::new(request));
               return Err(SendError::new(err, returned));
             }
@@ -241,8 +255,10 @@ impl<P: Wire> Client<P> {
             }
             Err(send_err) => {
               let send_err = if attempt == 0 {
+                let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(send_err, version, reused, total) {
                   Ok((retry_req, retry_want)) => {
+                    first_class = err_class;
                     request = *retry_req;
                     want = retry_want;
                     attempt = 1;
@@ -254,6 +270,10 @@ impl<P: Wire> Client<P> {
                 send_err
               };
               let (err, returned) = send_err.into_parts();
+              let mut err = err.with_worse_class(first_class);
+              if rewrote_to_get {
+                err = err.with_worse_class(RetryClass::Unknown);
+              }
               let returned = if followed == 0 { returned } else { None };
               return Err(SendError::new(err, returned));
             }
@@ -267,10 +287,18 @@ impl<P: Wire> Client<P> {
               request = next.request;
               origin = next.origin;
               last_uri = Some(next.uri);
+              rewrote_to_get |= next.rewrote_to_get;
               followed = followed.saturating_add(1);
               continue;
             }
-            RedirectDecision::Fail(err) => return Err(SendError::new(err, None)),
+            RedirectDecision::Fail(err) => {
+              let err = if rewrote_to_get {
+                err.with_worse_class(RetryClass::Unknown)
+              } else {
+                err
+              };
+              return Err(SendError::new(err, None));
+            }
           };
 
         #[cfg(feature = "decompress")]
@@ -300,13 +328,25 @@ impl<P: Wire> Client<P> {
     total: Option<Instant>,
     want: Want,
     request: Box<Request>,
+    first_class: RetryClass,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
       let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
         Ok(lease) => lease,
-        Err(err) => return Err(SendError::new(err, Some(request))),
+        Err(err) => {
+          return Err(SendError::new(
+            err.with_worse_class(first_class),
+            Some(request),
+          ));
+        }
       };
-      let response = P::exchange(lease, *request, total).await?;
+      let response = match P::exchange(lease, *request, total).await {
+        Ok(response) => response,
+        Err(send_err) => {
+          let (err, returned) = send_err.into_parts();
+          return Err(SendError::new(err.with_worse_class(first_class), returned));
+        }
+      };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(response, method_kind.as_str(), &self.config.limits)

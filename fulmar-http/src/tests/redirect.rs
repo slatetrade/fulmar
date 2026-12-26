@@ -1557,3 +1557,98 @@ async fn redirected_to_says_where() {
     );
   }
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn failure_after_redirect_worsens_class_when_rewritten_to_get() {
+  use http_sim::Plan;
+  use sim_redirect::*;
+
+  // POST -> 303 (NextMethod::Get) -> unreachable target must report RetryClass::Unknown, never
+  // Unprocessed, because the first server may already have acted on the POST.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a",
+      1301,
+      Plan::new(),
+      vec![redirect_response(303, b"http://b/done", b"")],
+    );
+    let client = make_client(wire, opts);
+
+    let send_err = client
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    assert!(returned.is_none());
+    drop(client);
+    assert_eq!(srv_a.await.unwrap().len(), 1);
+  }
+
+  // POST -> 307 (NextMethod::Same) -> unreachable target keeps RetryClass::Unprocessed because
+  // the server declared it did not act on the request.
+  {
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let srv_a = wire.add_script(
+      "http://a",
+      1302,
+      Plan::new(),
+      vec![redirect_response(307, b"http://b/order", b"")],
+    );
+    let client = make_client(wire, opts);
+
+    let send_err = client
+      .send_request(Request::post("http://a/order").unwrap().with_body("buy"))
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert!(returned.is_none());
+    drop(client);
+    assert_eq!(srv_a.await.unwrap().len(), 1);
+  }
+
+  // Inside `send_with_redirects`, an IdleClosed failure on attempt 0 followed by a Connect
+  // (Unprocessed) failure on attempt 1 must preserve RetryClass::IdleClosed.
+  {
+    use http_sim::Side;
+
+    let opts = plain_options().with_redirects(1);
+    let wire = OriginWire::new(&opts);
+    let warm = b"GET /warm HTTP/1.1\r\nhost: a\r\n\r\n";
+    let post = b"POST /item HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nbuy";
+    let _stale = wire.add_script(
+      "http://a",
+      1303,
+      Plan::new().with_close(Side::Left, (warm.len() + post.len()) as u64),
+      vec![ok_response("w")],
+    );
+    let client = make_client(wire, opts);
+
+    let r1 = client
+      .send_request(Request::get("http://a/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r1.into_body().collect(64).await.unwrap(), b"w");
+
+    let send_err = client
+      .send_request(
+        Request::post("http://a/item")
+          .unwrap()
+          .with_idempotent(true)
+          .with_body("buy"),
+      )
+      .await
+      .unwrap_err();
+    let (err, returned) = send_err.into_parts();
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::IdleClosed);
+    assert!(returned.is_some());
+  }
+}

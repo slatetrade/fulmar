@@ -31,6 +31,7 @@ pub(crate) struct FollowRequest<B> {
   pub(crate) request: Request<B>,
   pub(crate) origin: Origin,
   pub(crate) uri: String,
+  pub(crate) rewrote_to_get: bool,
 }
 
 /// Outcome of inspecting a response against the redirect rules.
@@ -254,5 +255,6 @@ pub(crate) fn decide<B: Default, RB>(
     request,
     origin: next_origin,
     uri,
+    rewrote_to_get: next_kind == NextMethod::Get,
   }))
 }
