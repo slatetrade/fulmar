@@ -557,6 +557,7 @@ async fn serve_runs_handlers_side_by_side() {
       .unwrap();
     expected.insert(sid, path);
   }
+  h2.flush().await.unwrap();
 
   let mut finished = 0usize;
   while finished < 50 {
@@ -698,6 +699,7 @@ async fn a_panic_ends_one_stream() {
       .unwrap();
     sids.push((i, sid, path));
   }
+  h2.flush().await.unwrap();
 
   let mut done = 0usize;
   while done < 50 {
@@ -724,6 +726,7 @@ async fn a_panic_ends_one_stream() {
   let sid_after = h2
     .send_request("GET", "http", "localhost", "/after", &[], Vec::new(), None)
     .unwrap();
+  h2.flush().await.unwrap();
   loop {
     let events = h2.next_events().await;
     assert!(!events.is_empty(), "unexpected EOF waiting for /after");

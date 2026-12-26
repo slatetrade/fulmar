@@ -1,8 +1,8 @@
 //! Paused-clock HTTP/2 + HTTP/1.1 client, pool, retry, limits, and proxy tests over `http-sim`.
 
 use crate::{
-  AcceptorOptions, Body, ClientOptions, ConnectInfo, DialOptions, Error, ErrorKind, Exchange,
-  Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, ServeOptions,
+  AcceptorOptions, Body, BodyLength, ClientOptions, ConnectInfo, DialOptions, Error, ErrorKind,
+  Exchange, Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, ServeOptions,
   ServerOptions, StatusCode, Timeouts, Version,
   client::Client,
   http1::{Connector, Http},
@@ -431,9 +431,7 @@ async fn a_version_that_changes() {
                       let _ = server.send_response(sid, 200, &[], path, None);
                     }
                   }
-                  if sent_goaway {
-                    let _ = server.flush().await;
-                  }
+                  let _ = server.flush().await;
                 }
               }
             }
@@ -631,6 +629,7 @@ async fn a_version_that_changes() {
                       let _ = server.send_response(sid, 200, &[], path.into_bytes(), None);
                     }
                   }
+                  let _ = server.flush().await;
                 }
               }
             }
@@ -812,7 +811,6 @@ async fn backends_that_differ() {
                 if handled >= 20 && !went_away {
                   went_away = true;
                   let _ = peer.send_goaway(H2Error::NoError, b"rotate");
-                  return ScriptControl::FlushAndClose;
                 }
               }
               ScriptControl::Continue
@@ -915,7 +913,6 @@ async fn a_goaway_under_load() {
                   for (ok_sid, ok_path) in accepted.drain(..) {
                     let _ = peer.send_response(ok_sid, 200, &[], ok_path.into_bytes(), None);
                   }
-                  return ScriptControl::FlushAndClose;
                 }
               }
               ScriptControl::Continue
@@ -1079,7 +1076,6 @@ async fn http_1_1_required() {
                   ));
                   let _ =
                     peer.send_response(StreamId::new(1).unwrap(), 200, &[], b"/s1".to_vec(), None);
-                  return ScriptControl::FlushAndClose;
                 }
                 ScriptControl::Continue
               })
@@ -1138,7 +1134,6 @@ async fn http_1_1_required() {
             .run_script(|peer, ev| {
               if let PeerEvent::StreamEnded(_sid) = ev {
                 peer.send_raw(&raw_goaway(StreamId::ZERO, H2Error::Http11Required));
-                return ScriptControl::FlushAndClose;
               }
               ScriptControl::Continue
             })
@@ -1210,6 +1205,7 @@ async fn a_repeat_teaches_nothing() {
                     }
                   }
                 }
+                let _ = server.flush().await;
               }
             }
           }
@@ -1314,6 +1310,7 @@ async fn a_burst_on_a_dead_connection() {
                       let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
                     }
                   }
+                  let _ = server.flush().await;
                 }
               }
             }
@@ -1394,6 +1391,7 @@ async fn a_burst_on_a_dead_connection() {
                     let _ = server.send_response(sid, 200, &[], b"warm".to_vec(), None);
                   }
                 }
+                let _ = server.flush().await;
               }
             }
           }
@@ -1496,6 +1494,7 @@ async fn a_refused_stream_waits() {
                     }
                   }
                 }
+                let _ = server.flush().await;
               }
             }
           }
@@ -2072,12 +2071,17 @@ async fn the_same_limits_over_both() {
           )
           .await;
       } else if path == "/slow-resp-body" {
-        let (tx, body) = Body::channel(1024);
-        let _ = tx.send(fulmar_proto::Bytes::from_static(b"hi")).await;
-        let _keep = tx;
-        let _ = resp
-          .respond(Response::new(StatusCode::OK).with_body(body))
-          .await;
+        if let Ok(mut writer) = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+        {
+          let _ = writer.send(fulmar_proto::Bytes::from_static(b"hi")).await;
+          let _keep = writer;
+          pending::<()>().await;
+        }
       } else if path == "/hang" {
         let _keep = resp;
         pending::<()>().await;
@@ -2231,9 +2235,7 @@ async fn http2_through_a_proxy() {
       pki_types::{CertificateDer, PrivateKeyDer},
     },
   };
-  use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
   use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
-  use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
   #[cfg(feature = "tls-aws-lc-rs")]
   let provider: CryptoProvider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
@@ -2288,6 +2290,7 @@ async fn http2_through_a_proxy() {
       let bytes = Arc::clone(&bytes_p);
       let refuse = Arc::clone(&refuse_p);
       tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let head_end = loop {
@@ -2514,6 +2517,8 @@ async fn http2_through_a_proxy() {
   // 4. Link ends inside the FIRST TLS application-data record of a request AFTER a CONNECT
   //    exchange already went out on the underlying stream -> `RetryClass::Unprocessed`!
   {
+    use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
     struct CutAfterTls {
       inner: End,
       budget: Arc<Mutex<Option<usize>>>,
