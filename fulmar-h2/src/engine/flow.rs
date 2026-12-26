@@ -4,7 +4,7 @@
 use crate::{
   Reason,
   engine::{
-    Engine, HeadStep, OwedGoAway,
+    Engine, HeadStep, KeepAliveState, OwedGoAway,
     head::TrailerHeaders,
     key::StreamKey,
     out::WriteOverrun,
