@@ -827,10 +827,7 @@ async fn sleep_for<R: RuntimeLite>(duration: Duration) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    task::{Context, Wake, Waker},
-  };
+  use std::sync::atomic::AtomicUsize;
 
   struct CountingWaker(AtomicUsize);
 

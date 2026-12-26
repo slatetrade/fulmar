@@ -3181,7 +3181,7 @@ async fn idle_peer_fin_runs_poll_shutdown_before_drop() {
       Arc,
       atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
   };
 
   struct SpyCloseEnd {
@@ -3260,7 +3260,7 @@ async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
   use std::{
     io,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
   };
 
@@ -3316,7 +3316,7 @@ async fn server_closing_with_fatal_fault_uses_engine_write_clock() {
       .with_write(Some(Duration::from_secs(2)))
       .with_linger(Some(Duration::from_secs(1))),
   );
-  let mut server = ServerConnection::new::<TokioNet>(stream, &opts).unwrap();
+  let mut server = ServerConnection::<TokioNet>::new(stream, &opts).unwrap();
 
   // Send a malformed HTTP/2 client preface so the server engine records a fatal Protocol fault
   // and enters `Closing` while writes stay stalled.

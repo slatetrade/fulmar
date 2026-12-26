@@ -1601,19 +1601,20 @@ mod overrun_tests {
     let now = clock();
     let opts = Options::client();
     let engine = Engine::<Client, Bytes>::new(&opts, now).expect("engine");
-    let hub = Arc::new(Hub::<Client, Threads>::new(
-      Arc::new(ConnectInfo::new(None)),
-      clock,
-      engine.free_streams(),
-      engine.queued(),
-      engine.is_open(),
-    ));
-    let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
     let published = Published {
       open: engine.is_open(),
       free: engine.free_streams(),
       queued: engine.queued(),
     };
+    let hub = Arc::new(Hub::<Client, Threads>::new(
+      published,
+      opts.max_queued(),
+      opts.limits().send_high_water(),
+      engine.stats(),
+      Arc::new(ConnectInfo::new(None)),
+      clock,
+    ));
+    let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
     let mut owner =
       Owner::<Client, TokioNet, Threads>::new(engine, stream, now, hub, ports, published);
     let mut server = H2Server::new(s_end);

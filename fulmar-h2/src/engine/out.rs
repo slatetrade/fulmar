@@ -604,6 +604,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
   }
 
   /// Releases backing memory if both the batch and all queues are empty.
+  #[cfg(test)]
   pub(crate) fn shrink(&mut self) {
     if self.batch_len == 0 && self.live_chunks == 0 {
       self.small.shrink();
