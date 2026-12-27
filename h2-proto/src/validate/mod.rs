@@ -1410,15 +1410,6 @@ fn is_valid_non_http_path(bytes: &[u8]) -> bool {
   true
 }
 
-/// Returns `true` for the remaining outbound trailer fields forbidden by
-/// RFC 9110 §6.5.1 beyond `connection`, `transfer-encoding`, `upgrade`, `te`,
-/// `content-length`, and `host` (matching `h1-proto`'s 8-field forbidden
-/// trailer set).
-#[inline]
-fn is_prohibited_outbound_trailer(name: &[u8]) -> bool {
-  matches!(name, b"expect" | b"trailer")
-}
-
 fn classify_path(value: &[u8]) -> PathKind {
   if value.is_empty() {
     return PathKind::Empty;

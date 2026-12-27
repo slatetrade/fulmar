@@ -9,8 +9,8 @@ use std::alloc::{Allocator, Global};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::table::{Blocks, memory};
 use super::{
-  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, Tag, huffman,
-  int, static_table,
+  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HeaderField, HpackError, HuffmanMode, IndexingPolicy,
+  Tag, huffman, int, static_table,
   table::{AnyTable, DynamicLookup, Memory, Table, on_table, validate_buffers},
 };
 use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
@@ -256,7 +256,7 @@ cfg_heap! {
       // be that much longer.
       extend_zeroed(out, needed.saturating_add(1))?;
       let dst = out.get_mut(start..).unwrap_or(&mut []);
-      match self.write_field(table, name, value, Tag::NONE, plan, needed, dst) {
+      match self.write_field(table, HeaderField::new(name, value), Tag::NONE, plan, needed, dst) {
         Ok((written, did_insert)) => {
           out.truncate(start.saturating_add(written));
           Ok((written, did_insert || had_pending))
@@ -672,7 +672,7 @@ impl EncoderState {
       }
     }
     self
-      .write_field(table, name, value, tag, plan, needed, out)
+      .write_field(table, HeaderField::new(name, value), tag, plan, needed, out)
       .map(|(written, _)| written)
   }
 
@@ -914,13 +914,13 @@ impl EncoderState {
   fn write_field<M: Memory>(
     &mut self,
     table: &mut Table<M>,
-    name: &[u8],
-    value: &[u8],
+    field: HeaderField<'_>,
     tag: Tag,
     mut plan: EncodedFieldPlan,
     mut needed: usize,
     out: &mut [u8],
   ) -> Result<(usize, bool), HpackError> {
+    let (name, value) = (field.name(), field.value());
     // `plan` has all indices already, as they were before the insertion.
     if plan.inserts() && table.insert(name, value, tag).is_err() {
       // No memory. The slice may be an octet too short now, and then nothing has

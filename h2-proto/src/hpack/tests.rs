@@ -1681,6 +1681,7 @@ fn an_encoder_without_memory_sends_without_indexing() {
         value.as_bytes(),
         IndexingPolicy::Index,
         &mut wire,
+        |tag| tag,
       )
       .expect("no memory is no error");
     match wire[0] {
