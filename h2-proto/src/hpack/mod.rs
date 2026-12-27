@@ -36,6 +36,31 @@ cfg_heap! {
   pub(crate) use encode::{OwnedEncoder, encoder_memory};
 }
 
+/// What whoever checks fields has noted about the octets of one. A table keeps it with the
+/// entry and hands it out with the field, and never looks into it.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub(crate) struct Tag(u16);
+
+impl Tag {
+  /// Nothing is known.
+  pub(crate) const NONE: Self = Self(0);
+
+  #[inline]
+  pub(crate) const fn new(note: u16) -> Self {
+    Self(note)
+  }
+
+  #[inline]
+  pub(crate) const fn get(self) -> u16 {
+    self.0
+  }
+
+  #[inline]
+  pub(crate) const fn is_none(self) -> bool {
+    self.0 == 0
+  }
+}
+
 /// Per-entry overhead in octets defined by RFC 7541 §4.1 and RFC 9113 §6.5.2.
 pub const ENTRY_OVERHEAD: usize = 32;
 

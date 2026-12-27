@@ -39,9 +39,9 @@ use http_semantics::{
   uri::{Authority, validate as uri_validate},
 };
 
-use crate::error::H2Error;
 #[cfg(test)]
 use crate::{error::Error, headers::Headers};
+use crate::{error::H2Error, hpack::Tag};
 
 #[cfg(test)]
 mod tests;
@@ -423,7 +423,9 @@ pub fn validate_headers<H: Headers + ?Sized>(
 ) -> Result<ValidatedMeta, Error> {
   let mut validator =
     HeaderValidator::new(kind, config.with_direction(ValidationDirection::Outbound));
-  headers.for_each(&mut |field| validator.observe(field.name(), field.value()))?;
+  headers.for_each(&mut |field| {
+    let _ = validator.observe(field.name(), field.value(), Tag::NONE);
+  })?;
   validator.finish().map_err(Error::InvalidHeaders)
 }
 
@@ -437,7 +439,7 @@ pub fn validate_slice(
 ) -> Result<ValidatedMeta, ValidationError> {
   let mut validator = HeaderValidator::new(kind, config);
   for &(name, value) in fields {
-    validator.observe(name, value);
+    let _ = validator.observe(name, value, Tag::NONE);
   }
   validator.finish()
 }
@@ -468,6 +470,21 @@ enum PathKind {
   Invalid,
 }
 
+impl PathKind {
+  /// The kind with this number.
+  const fn of(number: u16) -> Self {
+    match number {
+      0 => Self::Empty,
+      1 => Self::Asterisk,
+      2 => Self::AbsoluteSingleSlash,
+      3 => Self::AbsoluteDoubleSlash,
+      4 => Self::QueryOnly,
+      5 => Self::Relative,
+      _ => Self::Invalid,
+    }
+  }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum PortSnap {
   Empty,
@@ -494,11 +511,36 @@ impl PortSnap {
   }
 }
 
+/// What the rules ask about an `:authority`, one bit for each.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct AuthorityKind {
-  has_userinfo: bool,
-  empty_host: bool,
-  port: PortSnap,
+struct AuthorityKind(u16);
+
+impl AuthorityKind {
+  const USERINFO: u16 = 1;
+  const EMPTY_HOST: u16 = 1 << 1;
+  /// A port from 1 to 65,535.
+  const PORT: u16 = 1 << 2;
+  const PORT_TOO_LARGE: u16 = 1 << 3;
+
+  fn of(authority: Authority<'_>) -> Self {
+    let mut bits = match PortSnap::from_authority(authority) {
+      PortSnap::Num(1..) => Self::PORT,
+      PortSnap::TooLarge => Self::PORT_TOO_LARGE,
+      PortSnap::Num(0) | PortSnap::Empty => 0,
+    };
+    if authority.userinfo().is_some() {
+      bits |= Self::USERINFO;
+    }
+    if authority.host_str().is_empty() {
+      bits |= Self::EMPTY_HOST;
+    }
+    Self(bits)
+  }
+
+  #[inline]
+  const fn has(self, bits: u16) -> bool {
+    self.0 & bits != 0
+  }
 }
 
 /// Zero-allocation streaming iterator normalizing a registered host name per
@@ -561,102 +603,288 @@ impl Iterator for NormalizedHostBytes<'_> {
   }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct HostSnap {
-  inline: [u8; INLINE_HOST_CAP],
-  norm_len: usize,
+/// The `:authority` of a request, for a `host` that may follow. It is only read then.
+#[derive(Copy, Clone)]
+struct HeldAuthority {
+  octets: [u8; INLINE_HOST_CAP],
+  len: usize,
+  /// The port, if `octets` has the normalized host alone: that of an authority that is
+  /// longer than the room.
+  port: Option<PortSnap>,
+  /// Not even the normalized host has found room.
   overflowed: bool,
 }
 
-impl fmt::Debug for HostSnap {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("HostSnap")
-      .field("norm_len", &self.norm_len)
-      .field("overflowed", &self.overflowed)
-      .finish_non_exhaustive()
-  }
-}
-
-impl HostSnap {
-  fn from_bytes(host: &[u8]) -> Self {
-    let mut inline = [0u8; INLINE_HOST_CAP];
-    let mut norm_len = 0usize;
-    let mut overflowed = false;
-    for nb in NormalizedHostBytes::new(host) {
-      if let Some(slot) = inline.get_mut(norm_len) {
-        *slot = nb;
-        norm_len = norm_len.saturating_add(1);
-      } else {
-        overflowed = true;
-        break;
-      }
-    }
-    Self {
-      inline,
-      norm_len,
-      overflowed,
-    }
-  }
+impl HeldAuthority {
+  const NONE: Self = Self {
+    octets: [0; INLINE_HOST_CAP],
+    len: 0,
+    port: None,
+    overflowed: false,
+  };
 
   #[inline]
-  const fn is_empty(&self) -> bool {
-    !self.overflowed && self.norm_len == 0
+  fn hold(&mut self, value: &[u8]) {
+    if let Some(room) = self.octets.get_mut(..value.len()) {
+      room.copy_from_slice(value);
+      self.len = value.len();
+    } else {
+      self.hold_long(value);
+    }
   }
 
-  fn eq_host(&self, other: &[u8]) -> bool {
-    if self.overflowed {
-      return false;
-    }
-    let Some(stored) = self.inline.get(..self.norm_len) else {
-      return false;
+  #[cold]
+  fn hold_long(&mut self, value: &[u8]) {
+    let Some(authority) = parse_authority(value) else {
+      self.overflowed = true;
+      return;
     };
-    let mut iter = NormalizedHostBytes::new(other);
-    for &expected in stored {
-      if iter.next() != Some(expected) {
-        return false;
-      }
-    }
-    iter.next().is_none()
-  }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct AuthoritySnap {
-  host: HostSnap,
-  port: PortSnap,
-}
-
-impl AuthoritySnap {
-  #[inline]
-  fn from_authority(auth: Authority<'_>) -> Self {
-    Self {
-      host: HostSnap::from_bytes(auth.host_str().as_bytes()),
-      port: PortSnap::from_authority(auth),
+    self.port = Some(PortSnap::from_authority(authority));
+    for octet in NormalizedHostBytes::new(authority.host_str().as_bytes()) {
+      let Some(room) = self.octets.get_mut(self.len) else {
+        self.overflowed = true;
+        return;
+      };
+      *room = octet;
+      self.len = self.len.saturating_add(1);
     }
   }
 
-  #[inline]
-  const fn is_empty(&self) -> bool {
-    self.host.is_empty() && matches!(self.port, PortSnap::Empty)
+  /// The host and the port, or `None` if they are too long to be compared.
+  fn parts(&self) -> Option<(&[u8], PortSnap)> {
+    let octets = self.octets.get(..self.len)?;
+    if self.overflowed {
+      return None;
+    }
+    if let Some(port) = self.port {
+      return Some((octets, port));
+    }
+    let authority = parse_authority(octets)?;
+    let port = PortSnap::from_authority(authority);
+    Some((authority.host_str().as_bytes(), port))
   }
 
+  fn is_empty(&self) -> bool {
+    matches!(self.parts(), Some((b"", PortSnap::Empty)))
+  }
+
+  /// Whether this and `host` name the same origin server (RFC 9110 §7.2), with
+  /// `default_port` as that of the scheme.
   fn matches_host(
     &self,
     default_port: Option<u16>,
     plain_connect: bool,
-    host_auth: Authority<'_>,
+    host: Authority<'_>,
   ) -> bool {
-    let other_port = PortSnap::from_authority(host_auth);
-    if matches!(self.port, PortSnap::TooLarge) || matches!(other_port, PortSnap::TooLarge) {
+    let Some((ours, port)) = self.parts() else {
+      return false;
+    };
+    let other_port = PortSnap::from_authority(host);
+    if matches!(port, PortSnap::TooLarge) || matches!(other_port, PortSnap::TooLarge) {
       return false;
     }
     let ports_match = if plain_connect && matches!(other_port, PortSnap::Empty) {
       true
     } else {
-      self.port.normalized(default_port) == other_port.normalized(default_port)
+      port.normalized(default_port) == other_port.normalized(default_port)
     };
-    ports_match && self.host.eq_host(host_auth.host_str().as_bytes())
+    let theirs = host.host_str().as_bytes();
+    // What is normalized already stays as it is.
+    ports_match && NormalizedHostBytes::new(ours).eq(NormalizedHostBytes::new(theirs))
   }
+}
+
+/// The names that a rule knows. A tag has one of them in its lowest four bits, and above
+/// them what else the octets of the field say, by the name:
+///
+/// - `Method`, `Path`: the number of the [`MethodKind`] or [`PathKind`],
+/// - `Scheme`: the place in [`SCHEMES`], or `0`,
+/// - `Authority`: the bits of an [`AuthorityKind`],
+/// - `Status`: the code,
+/// - `Te`: a [`TeKind`].
+///
+/// So a field that comes by its index gives the verdict of the same field written out:
+/// both go through [`HeaderValidator::apply`] with the same tag.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[repr(u16)]
+enum Name {
+  Other = 1,
+  Method,
+  Scheme,
+  Path,
+  Authority,
+  Status,
+  Protocol,
+  Te,
+  Host,
+  ContentLength,
+  /// `expect` and `trailer`.
+  NotInTrailers,
+}
+
+impl Name {
+  const BITS: u32 = 4;
+
+  const fn of(tag: Tag) -> Self {
+    match tag.get() & 0xf {
+      2 => Self::Method,
+      3 => Self::Scheme,
+      4 => Self::Path,
+      5 => Self::Authority,
+      6 => Self::Status,
+      7 => Self::Protocol,
+      8 => Self::Te,
+      9 => Self::Host,
+      10 => Self::ContentLength,
+      11 => Self::NotInTrailers,
+      _ => Self::Other,
+    }
+  }
+
+  const fn tag(self, detail: u16) -> Tag {
+    Tag::new(detail.wrapping_shl(Self::BITS) | self as u16)
+  }
+}
+
+/// The schemes with a port that we know.
+const SCHEMES: [(&[u8], SchemeKind, u16); 5] = [
+  (b"http", SchemeKind::Http, 80),
+  (b"https", SchemeKind::Https, 443),
+  (b"ws", SchemeKind::Other, 80),
+  (b"wss", SchemeKind::Other, 443),
+  (b"ftp", SchemeKind::Other, 21),
+];
+
+/// What the value of a `te` says.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[repr(u16)]
+enum TeKind {
+  /// `trailers`, and nothing else.
+  Trailers,
+  /// A list of nothing else, in any case and with empty members.
+  List,
+  /// Empty members alone.
+  Empty,
+  /// Anything else.
+  Other,
+}
+
+/// The tags of the static table, by its indices. They have no tag for what HTTP/2 does
+/// not allow.
+pub(crate) static STATIC_TAGS: [Tag; 62] = static_tags();
+
+/// The compiler runs this, so a wrong index does not compile.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn static_tags() -> [Tag; 62] {
+  let mut tags = [Name::Other.tag(0); 62];
+  tags[0] = Tag::NONE;
+  tags[1] = Name::Authority.tag(AuthorityKind::EMPTY_HOST);
+  tags[2] = Name::Method.tag(MethodKind::Other as u16);
+  tags[3] = tags[2];
+  tags[4] = Name::Path.tag(PathKind::AbsoluteSingleSlash as u16);
+  tags[5] = tags[4];
+  tags[6] = Name::Scheme.tag(1);
+  tags[7] = Name::Scheme.tag(2);
+  let codes = [200, 204, 206, 304, 400, 404, 500];
+  let mut i = 0;
+  while i < codes.len() {
+    tags[8 + i] = Name::Status.tag(codes[i]);
+    i += 1;
+  }
+  tags[28] = Name::ContentLength.tag(0);
+  tags[35] = Name::NotInTrailers.tag(0);
+  tags[38] = Name::Host.tag(0);
+  // transfer-encoding
+  tags[57] = Tag::NONE;
+  tags
+}
+
+/// Says what a field is by its octets alone, or what is wrong with them. Which message it
+/// stands in and what stands in front of it is for [`HeaderValidator::apply`].
+fn classify(name: &[u8], value: &[u8]) -> Result<Tag, ValidationError> {
+  if let Some(pseudo) = name.strip_prefix(b":") {
+    check_field_value(value)?;
+    return classify_pseudo(pseudo, value);
+  }
+  check_regular_field_name(name)?;
+  check_field_value(value)?;
+  Ok(match name {
+    // RFC 9113 §8.2.2: connection-specific header fields are prohibited.
+    b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => {
+      return Err(ValidationError::ConnectionSpecificHeader);
+    }
+    b"te" => Name::Te.tag(te_kind(value) as u16),
+    b"host" => Name::Host.tag(0),
+    b"content-length" => Name::ContentLength.tag(0),
+    b"expect" | b"trailer" => Name::NotInTrailers.tag(0),
+    _ => Name::Other.tag(0),
+  })
+}
+
+/// The tag of a field, or none if no message may have it.
+#[cfg(test)]
+pub(crate) fn tag_of(name: &[u8], value: &[u8]) -> Tag {
+  classify(name, value).unwrap_or(Tag::NONE)
+}
+
+fn classify_pseudo(pseudo: &[u8], value: &[u8]) -> Result<Tag, ValidationError> {
+  match pseudo {
+    b"method" => {
+      if !grammar::is_token(value) {
+        return Err(ValidationError::InvalidMethod);
+      }
+      let kind = match value {
+        b"CONNECT" => MethodKind::Connect,
+        b"OPTIONS" => MethodKind::Options,
+        b"HEAD" => MethodKind::Head,
+        _ => MethodKind::Other,
+      };
+      Ok(Name::Method.tag(kind as u16))
+    }
+    b"scheme" => {
+      if !is_valid_scheme(value) {
+        return Err(ValidationError::InvalidScheme);
+      }
+      let mut schemes = SCHEMES.iter();
+      let place = schemes.position(|(scheme, ..)| value.eq_ignore_ascii_case(scheme));
+      let place = place.map_or(0, |place| place.saturating_add(1));
+      Ok(Name::Scheme.tag(place as u16))
+    }
+    b"path" => Ok(Name::Path.tag(classify_path(value) as u16)),
+    b"authority" => {
+      let authority = parse_authority(value).ok_or(ValidationError::InvalidAuthority)?;
+      Ok(Name::Authority.tag(AuthorityKind::of(authority).0))
+    }
+    b"status" => {
+      let code = parse_status(value).ok_or(ValidationError::InvalidStatus)?;
+      Ok(Name::Status.tag(code))
+    }
+    b"protocol" => {
+      if !is_valid_protocol(value) {
+        return Err(ValidationError::InvalidProtocol);
+      }
+      Ok(Name::Protocol.tag(0))
+    }
+    _ => Err(ValidationError::UnknownPseudoHeader),
+  }
+}
+
+fn te_kind(value: &[u8]) -> TeKind {
+  if value == b"trailers" {
+    return TeKind::Trailers;
+  }
+  let mut kind = TeKind::Empty;
+  for part in value.split(|&b| b == b',') {
+    let item = grammar::trim_ows(part);
+    if item.is_empty() {
+      continue;
+    }
+    if !item.eq_ignore_ascii_case(b"trailers") {
+      return TeKind::Other;
+    }
+    kind = TeKind::List;
+  }
+  kind
 }
 
 /// Borrow-free, zero-allocation streaming HTTP/2 field-section validator.
@@ -676,7 +904,7 @@ pub struct HeaderValidator {
   scheme_default_port: Option<u16>,
   path: Option<PathKind>,
   authority_kind: Option<AuthorityKind>,
-  authority_snap: Option<AuthoritySnap>,
+  authority: HeldAuthority,
   status: Option<u16>,
   protocol: bool,
   saw_host: bool,
@@ -712,7 +940,7 @@ impl HeaderValidator {
       scheme_default_port: None,
       path: None,
       authority_kind: None,
-      authority_snap: None,
+      authority: HeldAuthority::NONE,
       status: None,
       protocol: false,
       saw_host: false,
@@ -730,246 +958,208 @@ impl HeaderValidator {
     Self::new(kind, ValidationConfig::inbound())
   }
 
-  /// Observes one `(name, value)` pair in wire order.
+  /// Observes one `(name, value)` pair in wire order, and returns its tag. `tag` is what a
+  /// table has kept with the field, and then its octets are not looked at again.
   ///
   /// Infallible so it can run directly inside HPACK's push callback without
   /// aborting dynamic-table updates; the first violation is latched and
-  /// returned by [`HeaderValidator::finish`].
-  pub fn observe(&mut self, name: &[u8], value: &[u8]) {
+  /// returned by [`HeaderValidator::finish`]. A field that no message may have gets no
+  /// tag, and neither does one behind a violation.
+  #[inline]
+  pub(crate) fn observe(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Tag {
     if self.first_err.is_some() {
-      return;
+      return Tag::NONE;
     }
-    if let Err(err) = self.observe_inner(name, value) {
+    let tag = if tag.is_none() {
+      match classify(name, value) {
+        Ok(tag) => tag,
+        Err(err) => {
+          let is_misplaced = self.saw_regular && name.starts_with(b":");
+          self.first_err = Some(if is_misplaced {
+            ValidationError::PseudoAfterRegular
+          } else {
+            err
+          });
+          return Tag::NONE;
+        }
+      }
+    } else {
+      tag
+    };
+    if let Err(err) = self.apply(tag, value) {
       self.first_err = Some(err);
     }
+    tag
   }
 
-  fn observe_inner(&mut self, name: &[u8], value: &[u8]) -> Result<(), ValidationError> {
-    if let Some(pseudo) = name.strip_prefix(b":") {
+  /// Holds a field that is right in itself against the message and what came before.
+  fn apply(&mut self, tag: Tag, value: &[u8]) -> Result<(), ValidationError> {
+    let detail = tag.get().wrapping_shr(Name::BITS);
+    let name = Name::of(tag);
+    if matches!(
+      name,
+      Name::Method | Name::Scheme | Name::Path | Name::Authority | Name::Status | Name::Protocol
+    ) {
       if self.saw_regular {
         return Err(ValidationError::PseudoAfterRegular);
       }
       self.any_pseudo = true;
-      check_field_value(value)?;
-      self.record_pseudo(pseudo, value)
+      return self.apply_pseudo(name, detail, value);
+    }
+    self.saw_regular = true;
+    match name {
+      Name::Te => self.apply_te(detail),
+      Name::Host => self.apply_host(value),
+      Name::ContentLength => self.apply_content_length(value),
+      // RFC 9110 §6.5.1: outbound trailer field eligibility checks.
+      Name::NotInTrailers if self.is_outbound_trailers() => {
+        Err(ValidationError::ProhibitedTrailerField)
+      }
+      _ => Ok(()),
+    }
+  }
+
+  #[inline]
+  fn is_outbound_trailers(&self) -> bool {
+    self.kind == MessageKind::Trailers && self.config.direction.is_outbound()
+  }
+
+  fn apply_pseudo(&mut self, name: Name, detail: u16, value: &[u8]) -> Result<(), ValidationError> {
+    let is_double = match name {
+      Name::Method => {
+        let kind = match detail {
+          0 => MethodKind::Connect,
+          1 => MethodKind::Options,
+          2 => MethodKind::Head,
+          _ => MethodKind::Other,
+        };
+        self.method.replace(kind).is_some()
+      }
+      Name::Scheme => {
+        let known = usize::from(detail).checked_sub(1);
+        let known = known.and_then(|place| SCHEMES.get(place));
+        let (kind, port) = known.map_or(
+          (SchemeKind::Other, self.config.default_scheme_port),
+          |&(_, kind, port)| (kind, Some(port)),
+        );
+        self.scheme_default_port = port;
+        self.scheme.replace(kind).is_some()
+      }
+      Name::Path => self.path.replace(PathKind::of(detail)).is_some(),
+      Name::Authority => {
+        self.authority.hold(value);
+        self.authority_kind.replace(AuthorityKind(detail)).is_some()
+      }
+      Name::Status => self.status.replace(detail).is_some(),
+      _ => core::mem::replace(&mut self.protocol, true),
+    };
+    if is_double {
+      Err(ValidationError::DuplicatePseudoHeader)
     } else {
-      check_regular_field_name(name)?;
-      check_field_value(value)?;
-      self.saw_regular = true;
-      self.check_regular_field(name, value)
+      Ok(())
     }
   }
 
-  fn record_pseudo(&mut self, pseudo: &[u8], value: &[u8]) -> Result<(), ValidationError> {
-    match pseudo {
-      b"method" => {
-        if self.method.is_some() {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        if !grammar::is_token(value) {
-          return Err(ValidationError::InvalidMethod);
-        }
-        let kind = if value == b"CONNECT" {
-          MethodKind::Connect
-        } else if value == b"OPTIONS" {
-          MethodKind::Options
-        } else if value == b"HEAD" {
-          MethodKind::Head
-        } else {
-          MethodKind::Other
-        };
-        self.method = Some(kind);
-        Ok(())
-      }
-      b"scheme" => {
-        if self.scheme.is_some() {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        if !is_valid_scheme(value) {
-          return Err(ValidationError::InvalidScheme);
-        }
-        let (kind, default_port) = if value.eq_ignore_ascii_case(b"http") {
-          (SchemeKind::Http, Some(80))
-        } else if value.eq_ignore_ascii_case(b"https") {
-          (SchemeKind::Https, Some(443))
-        } else if value.eq_ignore_ascii_case(b"ws") {
-          (SchemeKind::Other, Some(80))
-        } else if value.eq_ignore_ascii_case(b"wss") {
-          (SchemeKind::Other, Some(443))
-        } else if value.eq_ignore_ascii_case(b"ftp") {
-          (SchemeKind::Other, Some(21))
-        } else {
-          (SchemeKind::Other, self.config.default_scheme_port)
-        };
-        self.scheme = Some(kind);
-        self.scheme_default_port = default_port;
-        Ok(())
-      }
-      b"path" => {
-        if self.path.is_some() {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        self.path = Some(classify_path(value));
-        Ok(())
-      }
-      b"authority" => {
-        if self.authority_kind.is_some() {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        let (kind, snap) = parse_authority(value)?;
-        self.authority_kind = Some(kind);
-        self.authority_snap = Some(snap);
-        Ok(())
-      }
-      b"status" => {
-        if self.status.is_some() {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        let code = parse_status(value).ok_or(ValidationError::InvalidStatus)?;
-        self.status = Some(code);
-        Ok(())
-      }
-      b"protocol" => {
-        if self.protocol {
-          return Err(ValidationError::DuplicatePseudoHeader);
-        }
-        if !is_valid_protocol(value) {
-          return Err(ValidationError::InvalidProtocol);
-        }
-        self.protocol = true;
-        Ok(())
-      }
-      _ => Err(ValidationError::UnknownPseudoHeader),
+  /// RFC 9113 §8.2.2 / RFC 9110 §5.2 / §5.3 / §5.6.1.2 / §10.1.4: `TE` is
+  /// allowed ONLY in requests. Outbound requests emit at most one `te` line
+  /// equal to `"trailers"`; inbound requests accept any comma-separated list
+  /// whose substantive members are ASCII case-insensitively `"trailers"`.
+  fn apply_te(&mut self, detail: u16) -> Result<(), ValidationError> {
+    let is_one = detail == TeKind::Trailers as u16;
+    let is_refused = if self.config.direction.is_outbound() {
+      self.saw_te || !is_one
+    } else {
+      detail == TeKind::Other as u16
+    };
+    if self.kind != MessageKind::Request || is_refused {
+      return Err(ValidationError::InvalidTeHeader);
     }
-  }
-
-  fn check_regular_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), ValidationError> {
-    // RFC 9113 §8.2.2: connection-specific header fields are prohibited.
-    if matches!(
-      name,
-      b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
-    ) {
-      return Err(ValidationError::ConnectionSpecificHeader);
-    }
-    // RFC 9113 §8.2.2 / RFC 9110 §5.2 / §5.3 / §5.6.1.2 / §10.1.4: `TE` is
-    // allowed ONLY in requests. Outbound requests emit at most one `te` line
-    // equal to `"trailers"`; inbound requests accept any comma-separated list
-    // whose substantive members are ASCII case-insensitively `"trailers"`.
-    if name == b"te" {
-      if self.kind != MessageKind::Request {
-        return Err(ValidationError::InvalidTeHeader);
-      }
-      if self.config.direction.is_outbound() {
-        if self.saw_te || value != b"trailers" {
-          return Err(ValidationError::InvalidTeHeader);
-        }
-        self.saw_te = true;
-        self.saw_te_member = true;
-        return Ok(());
-      }
-      self.saw_te = true;
-      for part in value.split(|&b| b == b',') {
-        let item = grammar::trim_ows(part);
-        if item.is_empty() {
-          continue;
-        }
-        if !item.eq_ignore_ascii_case(b"trailers") {
-          return Err(ValidationError::InvalidTeHeader);
-        }
-        self.saw_te_member = true;
-      }
-      return Ok(());
-    }
-    // RFC 9110 §6.5.1: outbound trailer field eligibility checks.
-    if self.kind == MessageKind::Trailers && self.config.direction.is_outbound() {
-      if name == b"content-length" {
-        return Err(ValidationError::InvalidContentLength);
-      }
-      if name == b"host" {
-        return Err(ValidationError::InvalidHost);
-      }
-      if is_prohibited_outbound_trailer(name) {
-        return Err(ValidationError::ProhibitedTrailerField);
-      }
-      return Ok(());
-    }
-    // RFC 9110 §7.2 / RFC 9113 §8.3.1: validate `host` syntax and `:authority`
-    // consistency on requests.
-    if name == b"host" {
-      if self.kind != MessageKind::Request {
-        return Ok(());
-      }
-      if self.saw_host {
-        return Err(ValidationError::InvalidHost);
-      }
-      self.saw_host = true;
-      if value.is_empty() {
-        if let Some(ref snap) = self.authority_snap
-          && !snap.is_empty()
-        {
-          return Err(ValidationError::AuthorityHostMismatch);
-        }
-        return Ok(());
-      }
-      let host_str = core::str::from_utf8(value).map_err(|_| ValidationError::InvalidHost)?;
-      if uri_validate::host_port(host_str).is_err() {
-        return Err(ValidationError::InvalidHost);
-      }
-      let host_auth = Authority::parse(host_str).map_err(|_| ValidationError::InvalidHost)?;
-      if matches!(self.scheme, Some(SchemeKind::Http | SchemeKind::Https))
-        && host_auth.port().is_err()
-      {
-        return Err(ValidationError::InvalidHost);
-      }
-      self.saw_nonempty_host = true;
-      let plain_connect = self.method == Some(MethodKind::Connect) && !self.protocol;
-      if let Some(ref snap) = self.authority_snap {
-        if !snap.matches_host(self.scheme_default_port, plain_connect, host_auth) {
-          return Err(ValidationError::AuthorityHostMismatch);
-        }
-      } else if self.config.direction.is_outbound() {
-        // RFC 9113 §8.3.1: directly generated HTTP/2 requests convey authority
-        // in `:authority` rather than `host` alone, except asterisk-form
-        // `OPTIONS *` whose request target never includes authority.
-        if !(self.method == Some(MethodKind::Options) && self.path == Some(PathKind::Asterisk)) {
-          return Err(ValidationError::AuthorityHostMismatch);
-        }
-      }
-      return Ok(());
-    }
-    // RFC 9110 §5.3 / §6.5.1 / §8.6 / §9.3.6 & RFC 9113 §8.1.1: `content-length`.
-    if name == b"content-length" {
-      if self.kind == MessageKind::Trailers {
-        if self.config.direction.is_outbound() {
-          return Err(ValidationError::InvalidContentLength);
-        }
-        return Ok(());
-      }
-      // RFC 9110 §9.3.6: a client MUST ignore any Content-Length received in a
-      // successful (2xx) response to CONNECT (after generic RFC 9113 §8.2.1
-      // field validity has already been enforced above).
-      let is_response = match self.kind {
-        MessageKind::ResponseAny => true,
-        #[cfg(any(test, feature = "test-no-panic"))]
-        MessageKind::Response | MessageKind::Interim => true,
-        MessageKind::Request | MessageKind::Trailers => false,
-      };
-      if self.config.direction.is_inbound()
-        && self.config.response_to_connect
-        && is_response
-        && matches!(self.status, Some(200..=299))
-      {
-        return Ok(());
-      }
-      let parsed = parse_content_length(value).ok_or(ValidationError::InvalidContentLength)?;
-      if let Some(prev) = self.content_length
-        && (self.config.direction.is_outbound() || prev != parsed)
-      {
-        return Err(ValidationError::InvalidContentLength);
-      }
-      self.content_length = Some(parsed);
-    }
+    self.saw_te = true;
+    self.saw_te_member |= detail != TeKind::Empty as u16;
     Ok(())
+  }
+
+  /// RFC 9110 §7.2 / RFC 9113 §8.3.1: validates `host` syntax and `:authority`
+  /// consistency on requests.
+  fn apply_host(&mut self, value: &[u8]) -> Result<(), ValidationError> {
+    if self.is_outbound_trailers() {
+      return Err(ValidationError::InvalidHost);
+    }
+    if self.kind != MessageKind::Request {
+      return Ok(());
+    }
+    if self.saw_host {
+      return Err(ValidationError::InvalidHost);
+    }
+    self.saw_host = true;
+    let has_authority = self.authority_kind.is_some();
+    if value.is_empty() {
+      if has_authority && !self.authority.is_empty() {
+        return Err(ValidationError::AuthorityHostMismatch);
+      }
+      return Ok(());
+    }
+    let host_str = core::str::from_utf8(value).map_err(|_| ValidationError::InvalidHost)?;
+    if uri_validate::host_port(host_str).is_err() {
+      return Err(ValidationError::InvalidHost);
+    }
+    let host = Authority::parse(host_str).map_err(|_| ValidationError::InvalidHost)?;
+    if matches!(self.scheme, Some(SchemeKind::Http | SchemeKind::Https)) && host.port().is_err() {
+      return Err(ValidationError::InvalidHost);
+    }
+    self.saw_nonempty_host = true;
+    let is_right = if has_authority {
+      let plain_connect = self.method == Some(MethodKind::Connect) && !self.protocol;
+      let default_port = self.scheme_default_port;
+      self
+        .authority
+        .matches_host(default_port, plain_connect, host)
+    } else {
+      // RFC 9113 §8.3.1: directly generated HTTP/2 requests convey authority
+      // in `:authority` rather than `host` alone, except asterisk-form
+      // `OPTIONS *` whose request target never includes authority.
+      self.config.direction.is_inbound()
+        || (self.method == Some(MethodKind::Options) && self.path == Some(PathKind::Asterisk))
+    };
+    if is_right {
+      Ok(())
+    } else {
+      Err(ValidationError::AuthorityHostMismatch)
+    }
+  }
+
+  /// RFC 9110 §5.3 / §6.5.1 / §8.6 / §9.3.6 & RFC 9113 §8.1.1.
+  fn apply_content_length(&mut self, value: &[u8]) -> Result<(), ValidationError> {
+    if self.kind == MessageKind::Trailers {
+      return if self.config.direction.is_outbound() {
+        Err(ValidationError::InvalidContentLength)
+      } else {
+        Ok(())
+      };
+    }
+    // RFC 9110 §9.3.6: a client MUST ignore any Content-Length received in a
+    // successful (2xx) response to CONNECT.
+    if self.config.direction.is_inbound()
+      && self.config.response_to_connect
+      && self.kind != MessageKind::Request
+      && matches!(self.status, Some(200..=299))
+    {
+      return Ok(());
+    }
+    let parsed = parse_content_length(value).ok_or(ValidationError::InvalidContentLength)?;
+    if let Some(prev) = self.content_length
+      && (self.config.direction.is_outbound() || prev != parsed)
+    {
+      return Err(ValidationError::InvalidContentLength);
+    }
+    self.content_length = Some(parsed);
+    Ok(())
+  }
+
+  /// Returns `true` if a field has broken a rule.
+  #[inline]
+  pub const fn has_failed(&self) -> bool {
+    self.first_err.is_some()
   }
 
   /// Finalizes validation after all fields in the section have been observed,
@@ -1033,12 +1223,10 @@ impl HeaderValidator {
       let auth = self
         .authority_kind
         .ok_or(ValidationError::MissingPseudoHeader)?;
-      if auth.has_userinfo || auth.empty_host {
+      if auth.has(AuthorityKind::USERINFO | AuthorityKind::EMPTY_HOST)
+        || !auth.has(AuthorityKind::PORT)
+      {
         return Err(ValidationError::InvalidAuthority);
-      }
-      match auth.port {
-        PortSnap::Num(p) if p > 0 => {}
-        _ => return Err(ValidationError::InvalidAuthority),
       }
       return Ok(ValidatedMeta {
         method_head: false,
@@ -1222,15 +1410,6 @@ fn is_valid_non_http_path(bytes: &[u8]) -> bool {
   true
 }
 
-/// Returns `true` for the remaining outbound trailer fields forbidden by
-/// RFC 9110 §6.5.1 beyond `connection`, `transfer-encoding`, `upgrade`, `te`,
-/// `content-length`, and `host` (matching `h1-proto`'s 8-field forbidden
-/// trailer set).
-#[inline]
-fn is_prohibited_outbound_trailer(name: &[u8]) -> bool {
-  matches!(name, b"expect" | b"trailer")
-}
-
 fn classify_path(value: &[u8]) -> PathKind {
   if value.is_empty() {
     return PathKind::Empty;
@@ -1312,24 +1491,16 @@ fn check_scheme_path(
 
 fn check_scheme_authority(scheme: SchemeKind, auth: AuthorityKind) -> Result<(), ValidationError> {
   if matches!(scheme, SchemeKind::Http | SchemeKind::Https)
-    && (auth.has_userinfo || auth.empty_host || matches!(auth.port, PortSnap::TooLarge))
+    && auth.has(AuthorityKind::USERINFO | AuthorityKind::EMPTY_HOST | AuthorityKind::PORT_TOO_LARGE)
   {
     return Err(ValidationError::InvalidAuthority);
   }
   Ok(())
 }
 
-fn parse_authority(value: &[u8]) -> Result<(AuthorityKind, AuthoritySnap), ValidationError> {
-  let s = core::str::from_utf8(value).map_err(|_| ValidationError::InvalidAuthority)?;
-  let parsed = Authority::parse(s).map_err(|_| ValidationError::InvalidAuthority)?;
-  let port = PortSnap::from_authority(parsed);
-  let kind = AuthorityKind {
-    has_userinfo: parsed.userinfo().is_some(),
-    empty_host: parsed.host_str().is_empty(),
-    port,
-  };
-  let snap = AuthoritySnap::from_authority(parsed);
-  Ok((kind, snap))
+#[inline]
+fn parse_authority(value: &[u8]) -> Option<Authority<'_>> {
+  Authority::parse(core::str::from_utf8(value).ok()?).ok()
 }
 
 #[inline]

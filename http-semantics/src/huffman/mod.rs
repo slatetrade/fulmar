@@ -29,16 +29,18 @@ pub enum HuffmanError {
   #[error("Huffman-coded string has the EOS symbol")]
   Eos,
   /// The input ends inside a code, or with padding that is longer than 7 bits or not
-  /// all ones (RFC 7541 §5.2).
+  /// all ones (RFC 7541 §5.2). Up to seven ones are the beginning of the EOS symbol, and
+  /// good padding.
   #[error("Huffman-coded string ends with invalid padding")]
   Padding,
-  /// The output needs this many octets.
+  /// The output needs this many octets, or more if the number is `usize::MAX`, which only
+  /// a target with 32 bits can reach.
   #[error("output buffer too small: needed {0} octets")]
   BufferTooSmall(usize),
 }
 
-/// Writes the first `len` octets of `word` at `at`, and may write all of them, which
-/// takes one store. `false` means that `out` has no room for the `len` octets.
+/// Writes the first `len` octets of `word` at `at`, eight at most, and may write all of
+/// them, which takes one store. `false` means that `out` has no room for the `len` octets.
 #[inline(always)]
 fn put(out: &mut [u8], at: usize, word: [u8; 8], len: usize) -> bool {
   let Some(room) = out.get_mut(at..) else {

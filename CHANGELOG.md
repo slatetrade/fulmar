@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `h2-proto` — each field is looked at once
+
+### Changed
+
+- **A head that goes out is checked and encoded in one walk.** `Headers::for_each` is called once for each head. It was
+  called twice, and an implementation had to say the same both times.
+- **A head that fails leaves everything as it was:** a wrong field, a list that is too long for the peer, and a queue
+  without room. The connection stays open in every case.
+- **What the tables of HPACK know is not checked again.** An entry says what its octets are, and only the place of the
+  field in its message is looked at. The verdicts are the same.
+- The largest header block that can go out is `Limits::max_outbound_octets` as it is on the wire, and no longer as it
+  would be without compression.
+
 ## `http-semantics` and `h2-proto` — one Huffman code
 
 ### Added
