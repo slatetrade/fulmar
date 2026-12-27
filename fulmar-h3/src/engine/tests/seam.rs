@@ -5,7 +5,8 @@
 //! `H3_SEAM_SEEDS=1000 cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture`
 
 use super::{
-  Ed25519Certs, addr, client_addr, default_test_limits, fast_provider, make_raw_req, make_req,
+  Ed25519Certs, addr, client_addr, default_test_limits, deliver_arrival, fast_provider,
+  flush_engine, make_raw_req, make_req,
   peer::{
     BarePeer, assert_clean_engine, connect_client_to_peer, connect_peer_to_server, drive_with_peer,
     encode_data, encode_get_headers, encode_headers_frame, encode_post_headers,
