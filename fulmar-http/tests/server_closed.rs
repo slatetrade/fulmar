@@ -31,6 +31,7 @@ enum Version {
 #[derive(Clone, Copy)]
 enum End {
   Disconnect,
+  #[cfg(feature = "h2")]
   DropConnection,
   #[cfg(feature = "h2")]
   Reset,
@@ -58,7 +59,7 @@ fn h2_request(method: &str) -> Vec<u8> {
   wire
 }
 
-async fn read_head(client: &mut TcpStream, version: Version, omitted: bool) {
+async fn read_head(client: &mut TcpStream, version: Version, status: StatusCode, omitted: bool) {
   match version {
     Version::Http11 => {
       let _ = omitted;
@@ -69,7 +70,8 @@ async fn read_head(client: &mut TcpStream, version: Version, omitted: bool) {
         head.push(byte[0]);
         assert!(head.len() <= 16 * 1024);
       }
-      assert!(head.starts_with(b"HTTP/1.1 "));
+      let expected = format!("HTTP/1.1 {} ", status.code());
+      assert!(head.starts_with(expected.as_bytes()));
     }
     #[cfg(feature = "h2")]
     Version::H2 => loop {
@@ -99,6 +101,7 @@ async fn start(
   version: Version,
   method: &str,
   status: StatusCode,
+  length: BodyLength,
 ) -> (
   TcpStream,
   BodyWriter<TokioNet>,
@@ -126,7 +129,7 @@ async fn start(
   let exchange = connection.next_request().await.unwrap().unwrap();
   let (_, responder) = exchange.into_parts();
   let writer = responder
-    .start(Response::new(status).map_body(|_| ()), BodyLength::Unknown)
+    .start(Response::new(status).map_body(|_| ()), length)
     .await
     .unwrap();
   let (drop_tx, drop_rx) = oneshot::channel();
@@ -142,7 +145,7 @@ async fn start(
     method == "HEAD" || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED;
   timeout(
     Duration::from_secs(3),
-    read_head(&mut client, version, omitted),
+    read_head(&mut client, version, status, omitted),
   )
   .await
   .expect("response head");
@@ -150,13 +153,18 @@ async fn start(
 }
 
 async fn hears(version: Version, method: &str, status: StatusCode, end: End) {
-  let (client, mut writer, drop_connection, driver) =
-    timeout(Duration::from_secs(3), start(version, method, status))
-      .await
-      .expect("connection and response head");
+  let (client, mut writer, drop_connection, driver) = timeout(
+    Duration::from_secs(3),
+    start(version, method, status, BodyLength::Unknown),
+  )
+  .await
+  .expect("connection and response head");
   #[cfg(feature = "h2")]
   let mut client = client;
+  #[cfg(feature = "h2")]
   let mut drop_connection = Some(drop_connection);
+  #[cfg(not(feature = "h2"))]
+  let drop_connection = Some(drop_connection);
 
   {
     let first = writer.closed();
@@ -180,6 +188,7 @@ async fn hears(version: Version, method: &str, status: StatusCode, end: End) {
     );
     match end {
       End::Disconnect => drop(client),
+      #[cfg(feature = "h2")]
       End::DropConnection => {
         drop_connection.take().unwrap().send(()).unwrap();
       }
@@ -214,14 +223,90 @@ async fn hears(version: Version, method: &str, status: StatusCode, end: End) {
 #[tokio::test]
 async fn closed_is_heard() {
   hears(Version::Http11, "GET", StatusCode::OK, End::Disconnect).await;
-  hears(Version::Http11, "GET", StatusCode::OK, End::DropConnection).await;
+}
+
+#[tokio::test]
+async fn http1_writer_outlives_the_connection_handle() {
   for (method, status) in [
+    ("GET", StatusCode::OK),
     ("HEAD", StatusCode::OK),
     ("GET", StatusCode::NO_CONTENT),
     ("GET", StatusCode::NOT_MODIFIED),
   ] {
-    hears(Version::Http11, method, status, End::DropConnection).await;
+    let (mut client, mut writer, drop_connection, driver) = timeout(
+      Duration::from_secs(3),
+      start(Version::Http11, method, status, BodyLength::Exact(5)),
+    )
+    .await
+    .expect("connection and response head");
+    drop_connection.send(()).unwrap();
+    timeout(Duration::from_secs(3), driver)
+      .await
+      .expect("connection handle must drop")
+      .unwrap();
+
+    for _ in 0..2 {
+      assert!(
+        timeout(Duration::from_millis(30), writer.closed())
+          .await
+          .is_err(),
+        "a live client must not be reported closed when the connection handle is dropped"
+      );
+    }
+    timeout(
+      Duration::from_secs(3),
+      writer.send(Vec::from(&b"hello"[..])),
+    )
+    .await
+    .expect("writer must remain usable")
+    .unwrap();
+    timeout(Duration::from_secs(3), writer.finish(None))
+      .await
+      .expect("response must finish")
+      .unwrap();
+
+    let mut body = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut body))
+      .await
+      .expect("the response must end")
+      .unwrap();
+    if method == "GET" && status == StatusCode::OK {
+      assert_eq!(body, b"hello");
+    } else {
+      assert!(body.is_empty());
+    }
   }
+}
+
+#[tokio::test]
+async fn http1_client_write_close_is_heard_after_handle_drop() {
+  let (mut client, mut writer, drop_connection, driver) = timeout(
+    Duration::from_secs(3),
+    start(Version::Http11, "GET", StatusCode::OK, BodyLength::Exact(5)),
+  )
+  .await
+  .expect("connection and response head");
+  drop_connection.send(()).unwrap();
+  timeout(Duration::from_secs(3), driver)
+    .await
+    .expect("connection handle must drop")
+    .unwrap();
+
+  {
+    let mut closed = pin!(writer.closed());
+    assert!(
+      timeout(Duration::from_millis(30), closed.as_mut())
+        .await
+        .is_err()
+    );
+    client.shutdown().await.unwrap();
+    timeout(Duration::from_secs(3), closed.as_mut())
+      .await
+      .expect("closing the client sending side must wake the writer");
+  }
+  let mut closed = pin!(writer.closed());
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(closed.as_mut().poll(&mut cx).is_ready());
 }
 
 #[tokio::test]
@@ -289,10 +374,12 @@ async fn closed_is_heard_http2() {
 }
 
 async fn omitted_writer_ends(version: Version, method: &str, status: StatusCode, finish: bool) {
-  let (mut client, mut writer, drop_connection, driver) =
-    timeout(Duration::from_secs(3), start(version, method, status))
-      .await
-      .expect("connection and response head");
+  let (mut client, mut writer, drop_connection, driver) = timeout(
+    Duration::from_secs(3),
+    start(version, method, status, BodyLength::Unknown),
+  )
+  .await
+  .expect("connection and response head");
   for _ in 0..2 {
     timeout(Duration::from_secs(3), writer.send(vec![b'x'; 65_536]))
       .await
