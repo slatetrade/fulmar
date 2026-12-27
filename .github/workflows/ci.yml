@@ -1777,6 +1777,10 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-h3 --lib --release loom -- --nocapture
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 3
       - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
@@ -1814,6 +1818,21 @@ jobs:
           workspaces: tests/h3-tls-diff
       - run: cargo test --release
         working-directory: tests/h3-tls-diff
+
+  # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
+  # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
+  h3-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tests/h3-oracle
+      - run: cargo test --release
+        working-directory: tests/h3-oracle
 
   uri-corpus:
     runs-on: ubuntu-latest

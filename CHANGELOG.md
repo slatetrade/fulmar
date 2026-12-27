@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-h3` — client requests and streamed bodies
+
+### Added
+
+- **`ClientConnection::send_request` and `send_request_until`:** concurrent HTTP/3 requests over a shared connection from any task, with inline fast path for complete responses up to 16 KiB, `InboundCell`-backed streamed response bodies (`data`, `read`, `collect`), outbound `Body::channel` and caller-pumped `BodySource` uploads, backpressure, cancellation on future drop, and five-step owner shutdown draining every waiter.
+- **`Limits::with_body_buffer` and `Limits::body_buffer`:** per-stream inbound body buffer limit (256 KiB default on clients, 64 KiB on servers).
+- **Concurrency and interop verification:** `loom` models for inbound fill/collect/finish and `tests/h3-oracle` interoperability tests against `h3` + `quinn`.
+
 ## `fulmar-h3` — UDP driver and owner loop
 
 ### Added
