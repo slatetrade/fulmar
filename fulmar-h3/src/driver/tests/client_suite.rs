@@ -1825,7 +1825,7 @@ async fn a_small_exchange_counts() {
           }
           let m = metas[0];
           let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
-          srv_eng.handle_datagrams(now, &meta, &rx_buf[..m.len]);
+          srv_eng.handle_datagrams(now, &meta, &slices[0][..m.len]);
         }
         while let Some(ev) = srv_eng.poll_event() {
           handler.on_event(srv_eng, &ev, now);
