@@ -457,6 +457,9 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h3 --all-features
         if: ${{ !cancelled() }}
+      - name: HTTP/3 driver without UDP offload
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: FULMAR_H3_NO_OFFLOAD=1 cargo test -p fulmar-h3 --all-features --lib driver
       - name: The seam between QUIC and HTTP/3
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         env:

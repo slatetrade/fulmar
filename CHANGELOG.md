@@ -1,5 +1,12 @@
 # UNRELEASED
 
+## `fulmar-h3` — UDP driver and owner loop
+
+### Added
+
+- **Async UDP driver on `tokio` (`tokio` feature, enabled by default):** `Udp` (sealed runtime trait), `tokio::TokioUdp`, `Connecting`, `ClientDriver`, `ClientConnection` (`info`, `shutdown`, `stats`), and `ClientOptions::with_local_address` / `local_address`.
+- **Single-task socket owner loop:** thread-local receive/send scratch buffers (65,535 B with GRO, 2,048 B without), OS-appropriate client socket binding/connection, atomic `Stats` publishing on park, `quinn-udp` error handling (including GSO fallback and 16-in-a-row receive abort), and synchronous close-packet flush on early drop.
+
 ## `fulmar-h3` — failure classification
 
 ### Added
