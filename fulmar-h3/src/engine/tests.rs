@@ -719,13 +719,14 @@ fn every_end_has_its_reason() {
     let (cid, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
     server.abort(net.now(), sid, Code::REQUEST_REJECTED);
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let deadline = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
       &mut client,
       ca,
       &mut server,
       sa,
-      net.now() + Duration::from_secs(10),
+      deadline,
       &mut ce,
       &mut se,
       |c, s, _, _| c.is_empty() && s.is_empty(),
@@ -778,13 +779,14 @@ fn every_end_has_its_reason() {
     // Drop everything so idle timeout fires on both sides.
     net.set_plan(Plan::new().with_down(true));
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let deadline = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
       &mut client,
       ca,
       &mut server,
       sa,
-      net.now() + Duration::from_secs(5),
+      deadline,
       &mut ce,
       &mut se,
       |c, s, _, _| c.is_empty() && s.is_empty(),
@@ -841,13 +843,14 @@ fn every_end_has_its_reason() {
     assert!(aborted);
 
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let deadline = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
       &mut client,
       ca,
       &mut server,
       sa,
-      net.now() + Duration::from_secs(10),
+      deadline,
       &mut ce,
       &mut se,
       |c, s, _, _| c.is_empty() && s.is_empty(),
@@ -1006,15 +1009,13 @@ fn every_attempt_is_answered() {
           // Feed refusal to client -> client closes with Connect/Unprocessed promptly.
           client.handle_datagrams(start, &RecvMeta::new(sa), &resp);
           let mut closed_err = None;
-          let mut t = start;
           for _ in 0..10 {
             if let Some(Event::Closed(_, err)) = client.poll_event() {
               closed_err = Some(err);
               break;
             }
             if let Some(next) = client.poll_timeout() {
-              t = next;
-              client.handle_timeout(t);
+              client.handle_timeout(next);
             }
           }
           let err = closed_err.expect("refused client should close");
@@ -1501,13 +1502,14 @@ fn three_panics_in_the_endpoint() {
   // Meanwhile the existing open connection continues echoing normally.
   open_client.test_send_bidi(open_cid, b"still-alive");
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let deadline = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     &mut open_client,
     open_addr,
     &mut server,
     sa,
-    net.now() + Duration::from_secs(2),
+    deadline,
     &mut ce,
     &mut se,
     |c, _, _, _| {
@@ -1626,7 +1628,7 @@ fn a_header_of_any_length() {
       *b = (i & 0xff) as u8;
     }
     let got_short = destination(&short);
-    if len >= 1 + CidKey::LEN {
+    if len > CidKey::LEN {
       assert_eq!(got_short, Some(&short[1..1 + CidKey::LEN]));
     } else {
       assert_eq!(got_short, None);
@@ -1730,15 +1732,13 @@ fn the_next_process_knows_the_ids() {
 
   client.handle_datagrams(net.now(), &RecvMeta::new(sa), &out);
   let mut closed = None;
-  let mut t = net.now();
   for _ in 0..10 {
     if let Some(Event::Closed(_, err)) = client.poll_event() {
       closed = Some(err);
       break;
     }
     if let Some(next) = client.poll_timeout() {
-      t = next;
-      client.handle_timeout(t);
+      client.handle_timeout(next);
     }
   }
   let err = closed.expect("client must accept stateless reset and close");
@@ -2510,13 +2510,14 @@ fn early_data_is_off() {
   // Exchange one message so NewSessionTicket arrives on client1.
   client1.test_send_bidi(cid1, b"ticket");
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let deadline = net.now() + Duration::from_secs(1);
   drive_pair(
     &mut net,
     &mut client1,
     ca1,
     &mut server,
     sa,
-    net.now() + Duration::from_secs(1),
+    deadline,
     &mut ce,
     &mut se,
     |c, _, _, _| {
@@ -2750,12 +2751,13 @@ impl SupportedKxGroup for DeterministicKx {
 #[test]
 fn the_same_seed_the_same_run() {
   static DET_KX: DeterministicKx = DeterministicKx;
+  static DET_KX_SLICE: &[&dyn SupportedKxGroup] = &[&DET_KX];
   static DET_RNG: std::sync::LazyLock<DeterministicRandom> =
     std::sync::LazyLock::new(|| DeterministicRandom(Mutex::new(Prng::from_seed([0xab; 32]))));
 
   let start = epoch();
   let mut provider = base_provider().clone();
-  provider.kx_groups = std::borrow::Cow::Borrowed(&[&DET_KX]);
+  provider.kx_groups = std::borrow::Cow::Borrowed(DET_KX_SLICE);
   provider.secure_random = &*DET_RNG;
   let provider = Arc::new(provider);
 
@@ -2791,13 +2793,14 @@ fn the_same_seed_the_same_run() {
     let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
     client.test_send_bidi(cid, b"deterministic-payload");
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let deadline = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
       &mut client,
       ca,
       &mut server,
       sa,
-      net.now() + Duration::from_secs(5),
+      deadline,
       &mut ce,
       &mut se,
       |c, _, _, _| {

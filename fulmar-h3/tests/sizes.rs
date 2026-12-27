@@ -213,7 +213,6 @@ fn sizes() {
     .map(|_| Engine::<Client>::new(c_cfg.clone(), false, start).unwrap())
     .collect();
 
-  let before_server = live_bytes();
   let mut net = SimNet::new(2, start);
   let mut buf = Vec::with_capacity(16_384);
 
@@ -287,7 +286,6 @@ fn sizes() {
 
   let client_per_conn = client_total / N;
   let server_per_conn = server_total / N;
-  let _ = before_server;
 
   eprintln!(
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"

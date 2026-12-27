@@ -99,7 +99,7 @@ impl TlsAttempt {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PanicAt {
   Poll,
   PollTransmit,
@@ -1125,7 +1125,7 @@ impl<Ro: Role> Engine<Ro> {
   fn on_event(&mut self, id: ConnId, event: QuicEvent) {
     match event {
       QuicEvent::Connected => {
-        let Some(conn) = self.get_mut(id) else {
+        let Some(conn) = conn_mut(&mut self.conns, id) else {
           return;
         };
         if conn.stage != Stage::Handshake {
@@ -1138,7 +1138,7 @@ impl<Ro: Role> Engine<Ro> {
         self.events.push_back(Event::Connected(id));
       }
       QuicEvent::ConnectionLost { reason } => {
-        let Some(conn) = self.get_mut(id) else {
+        let Some(conn) = conn_mut(&mut self.conns, id) else {
           return;
         };
         if conn.stage == Stage::Handshake {
@@ -1233,7 +1233,7 @@ impl<Ro: Role> Engine<Ro> {
   fn shut(&mut self, id: ConnId, why: Error, code: Code) {
     let isolate = self.state.isolate_panics();
     let now = self.now;
-    let Some(conn) = self.get_mut(id) else {
+    let Some(conn) = conn_mut(&mut self.conns, id) else {
       return;
     };
     if conn.stage == Stage::Closing {
@@ -1260,7 +1260,7 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   fn rearm(&mut self, id: ConnId) {
-    if let Some(conn) = self.get_mut(id) {
+    if let Some(conn) = conn_mut(&mut self.conns, id) {
       let next_due = due(conn);
       if let Some(d) = next_due
         && conn.armed.is_none_or(|armed| d < armed)
@@ -1293,7 +1293,7 @@ impl<Ro: Role> Engine<Ro> {
 
   fn peek_timeout(&mut self) -> Option<Instant> {
     while let Some(&Reverse((at, id))) = self.timers.peek() {
-      let Some(conn) = self.get_mut(id) else {
+      let Some(conn) = conn_mut(&mut self.conns, id) else {
         let _ = self.timers.pop();
         continue;
       };
@@ -1310,6 +1310,13 @@ impl<Ro: Role> Engine<Ro> {
     }
     None
   }
+}
+
+fn conn_mut<Ro>(conns: &mut [(u64, Option<Box<Conn<Ro>>>)], id: ConnId) -> Option<&mut Conn<Ro>> {
+  conns
+    .get_mut(id.index)
+    .filter(|(generation, _)| *generation == id.generation)
+    .and_then(|(_, slot)| slot.as_deref_mut())
 }
 
 fn due<Ro>(conn: &mut Conn<Ro>) -> Option<Instant> {
@@ -1468,7 +1475,6 @@ fn tls_error_kind(error: &rustls::Error) -> &'static str {
     rustls::Error::InappropriateMessage { .. } => "inappropriate_message",
     rustls::Error::InappropriateHandshakeMessage { .. } => "inappropriate_handshake_message",
     rustls::Error::InvalidMessage(_) => "invalid_message",
-    rustls::Error::NoCertificatesPresented => "no_certificates_presented",
     rustls::Error::UnsupportedNameType => "unsupported_name_type",
     rustls::Error::DecryptError => "decrypt_error",
     rustls::Error::EncryptError => "encrypt_error",

@@ -8,7 +8,7 @@ use crate::{
   engine::keys::CidKey,
   quic::{ConnectionId, ConnectionIdGenerator, InvalidCid},
 };
-use core::time::Duration;
+use core::{fmt, time::Duration};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -18,6 +18,12 @@ pub(crate) struct Prng {
   counter: u64,
   block: [u8; 64],
   offset: usize,
+}
+
+impl fmt::Debug for Prng {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("Prng(..)")
+  }
 }
 
 impl Prng {
