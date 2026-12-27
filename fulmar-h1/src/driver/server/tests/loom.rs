@@ -1437,3 +1437,99 @@ fn each_rule_is_needed() {
   let failures = failures.into_inner().unwrap();
   assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+/// One-off: an echo on two tasks. The answer is a stream, and the client sends its second piece only
+/// when it has the echo of the first one.
+#[test]
+fn probe_echo() {
+  // `HTTP/1.1 200 OK\r\ndate: <29>\r\ntransfer-encoding: chunked\r\n\r\n` = 84, and `2\r\nab\r\n` = 7.
+  run_model(|| {
+    let (mut conn, peer) = make_server(REQ1_POST4, 60, 128, 40, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let (mut sender, echo) = Body::channel(0);
+
+    let t_reader = thread::spawn(move || {
+      block_on(async move {
+        while let Some(piece) = body1.data().await {
+          sender.send(piece.unwrap()).await.unwrap();
+        }
+        sender.finish(None);
+      });
+    });
+
+    let t_writer = thread::spawn(move || {
+      block_on(resp1.respond(Response::new(StatusCode::OK).with_body(echo))).unwrap();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer.push(b"ab");
+      peer.grant_room(256);
+      block_on(peer.wait_out(84 + 7));
+      peer.push(b"cd");
+      peer.send_eof();
+    });
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_writer.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+/// One-off: the loop and the writer are one task, and the reader is another.
+#[test]
+fn probe_driven() {
+  run_model(|| {
+    let (mut conn, peer) = make_server(REQ1_POST2, 40, 128, 40, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+
+    let t_reader = thread::spawn(move || match block_on(req1.into_body().collect(64)) {
+      Ok(body) => assert_eq!(body, b"ab"),
+      Err(err) => assert_eq!(err.kind(), ErrorKind::Closed),
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer.push(b"ab");
+      peer.grant_room(256);
+      peer.send_eof();
+    });
+
+    let answer = Response::new(StatusCode::OK).with_body("ok");
+    block_on(conn.drive_with(resp1.respond(answer))).unwrap();
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+/// One-off: the first read of a body that waits for a `100 Continue`, in any step of the answer. The
+/// client sends the body if it has the 100, and closes in any case.
+#[test]
+fn probe_expect() {
+  run_model(|| {
+    let req = b"POST /1 HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n";
+    let (mut conn, peer) = make_server(req, 256, 128, 40, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+
+    let t_reader = thread::spawn(move || match block_on(req1.into_body().collect(64)) {
+      Ok(body) => assert_eq!(body, b"ab"),
+      Err(err) => assert_eq!(err.kind(), ErrorKind::Closed),
+    });
+
+    let t_peer = thread::spawn(move || {
+      block_on(peer.wait_out(25));
+      if peer.output().starts_with(b"HTTP/1.1 100 Continue\r\n\r\n") {
+        peer.push(b"ab");
+      }
+      peer.send_eof();
+    });
+
+    block_on(resp1.respond(Response::new(StatusCode::OK).with_body("ok"))).unwrap();
+    let _ = block_on(conn.next_request());
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
