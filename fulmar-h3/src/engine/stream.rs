@@ -1166,8 +1166,7 @@ pub(crate) struct PlantedMistakes {
   pub(crate) early_end_keeps_rx: bool,
   /// 12. Treat every QUIC FIN as `RxState::End` even when core refuses it.
   pub(crate) fin_blind: bool,
-  /// 13. On a client, `STOP_SENDING` kills both halves, `release` cancels nothing,
-  /// `release` keeps `Ending` behind `Over`, or `release` cancels `Ending` behind `End`.
+  /// 13. On a client, `STOP_SENDING` kills both halves, or `release` mishandles `Ending`.
   pub(crate) client_stop_kills_both: bool,
   pub(crate) client_release_noop: bool,
   pub(crate) client_release_keeps_over_ending: bool,
