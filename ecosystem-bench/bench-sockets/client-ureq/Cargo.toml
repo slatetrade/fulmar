@@ -1,0 +1,21 @@
+[package]
+name = "client-ureq"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+count = ["dep:stats_alloc", "sockets-client-common/count"]
+
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+sockets-client-common = { path = "../client-common" }
+stats_alloc = { version = "=0.1.10", optional = true }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls-no-provider"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1
