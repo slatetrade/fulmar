@@ -457,6 +457,11 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h3 --all-features
         if: ${{ !cancelled() }}
+      - name: The seam between QUIC and HTTP/3
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          H3_SEAM_SEEDS: ${{ github.event_name == 'schedule' && '20000' || '1000' }}
+        run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - run: cargo test -p quic-sim
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features

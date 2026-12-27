@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-h3` — HTTP/3 streams over the QUIC endpoint
+
+### Added
+
+- **HTTP/3 exchanges on `Engine<Client>` and `Engine<Server>`:** `StreamKey`, `BodyRead`, `BodyRule`, `SendRefused`, `InvalidHead`, `RequestSettings`, `OpenRefused`, `StreamFailure`, `InboundRequest`, `InboundResponse`, `Priority` re-export at crate root, and stream events (`Event::Head`, `Readable`, `Writable`, `Sent`, `Stopped`, `Failed`).
+- **Stream flow control, framing, and scheduling:** exact-credit `read_body` / `read_body_into` with single-copy body chunking, QPACK dynamic-table blocking and unblocking with `rest` preservation, buffered body survival across connection loss until final key release, deferred server resets while requests are held, fair 16 KiB per-urgency scheduling across ring and sequence lists with RFC 9218 priorities, 100-Continue body holding, and client stream-ID pre-opening with `after_refusal` queueing.
+- **Configuration limits and counters:** `Limits::max_queued`, `Limits::with_qpack`, QPACK/field-section config validations, and stream counters (`streams`, `opened`, `failed`, `queued`, `body_in`, `body_out`, `surprises`) on `Stats`.
+
 ## `fulmar-h3` — sans-I/O QUIC endpoint engine
 
 ### Added
