@@ -1,5 +1,12 @@
 # UNRELEASED
 
+## `fulmar-h3` — limits, clocks, and graceful shutdown
+
+### Added
+
+- **Per-exchange limits, clocks, and graceful shutdown on `Engine`:** `Engine::wait_longer`, `Engine::set_limit_for`, `Engine::set_max_body`, `Engine::shutdown`, `Event::BodyLate`, `ClientOptions::with_keep_alive` / `keep_alive` (15 s default; active only while an exchange has an open half), and `RequestSettings::with_limit_for` / `with_max_body` (forwarded from `&RequestOptions`).
+- **Bounded waits and connection teardown:** per-stream `pool_wait`, `total`, `request_head`, `continue_wait`, `response_head`, `body`, and connection-aware `write` clocks; critical-stream 64 KiB and `write` bounds closing with `H3_EXCESSIVE_LOAD`; two-step server `GOAWAY` shutdown with `last_call` intervals and QUIC acknowledgement draining; client peer `GOAWAY` handling and `drain` timeout; and internal failure facts collection.
+
 ## `fulmar-h3` — HTTP/3 streams over the QUIC endpoint
 
 ### Added

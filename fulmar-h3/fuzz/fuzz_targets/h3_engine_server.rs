@@ -7,7 +7,7 @@ use fulmar_h3::{
   Limits, Priority, ServerOptions,
   engine::{Code, ConnId, Engine, Event, RecvMeta, Server, ServerConfig, ShardId, StreamKey},
 };
-use fulmar_proto::{BodyLength, Bytes, Fields, ResponseHead, StatusCode};
+use fulmar_proto::{BodyLength, Bytes, Fields, ResponseHead, StatusCode, Wait};
 use fulmar_tls::{
   rustls::{
     ServerConfig as RustlsServerConfig,
@@ -85,7 +85,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       break;
     }
     now += Duration::from_millis(u.int_in_range(0..=5_000)?);
-    match u.int_in_range(0..=13)? {
+    match u.int_in_range(0..=16)? {
       0 => {
         let len = u.int_in_range(0..=1_500)?;
         let bytes = u.bytes(len.min(u.len()))?;
@@ -175,6 +175,38 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       12 if !conns.is_empty() => {
         let id = conns[u.int_in_range(0..=conns.len() - 1)?];
         server.abort(now, id, Code::new(u.arbitrary()?));
+      }
+      13 if !conns.is_empty() => {
+        let id = conns[u.int_in_range(0..=conns.len() - 1)?];
+        server.shutdown(now, id);
+      }
+      14 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let back = Duration::from_millis(u.int_in_range(0..=60_000)?);
+        server.wait_longer(k, now.checked_sub(back).unwrap_or(now));
+      }
+      15 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let wait = match u.int_in_range(0..=2)? {
+          0 => Wait::ResponseHead,
+          1 => Wait::Body,
+          _ => Wait::Write,
+        };
+        let lim = if u.arbitrary()? {
+          Some(Duration::from_millis(u.int_in_range(1..=60_000)?))
+        } else {
+          None
+        };
+        server.set_limit_for(now, k, wait, lim);
+      }
+      16 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let bytes = if u.arbitrary()? {
+          Some(u.int_in_range(0..=4_096)?)
+        } else {
+          None
+        };
+        server.set_max_body(now, k, bytes);
       }
       _ => {
         let _ = server.poll_foreign();
