@@ -876,15 +876,16 @@ impl<Ro: Role> Engine<Ro> {
       self
         .endpoint
         .accept(incoming, now, &mut self.buf, Some(server_cfg))
+        .map_err(|error| error.response)
     });
     match accepted {
       Ok(Ok((handle, quic))) => {
         let _ = self.insert(handle, quic, TlsAttempt::Server(attempt));
         self.stats.accepted = self.stats.accepted.saturating_add(1);
       }
-      Ok(Err(error)) => {
+      Ok(Err(response)) => {
         self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
-        if let Some(t) = error.response {
+        if let Some(t) = response {
           self.answer(t);
         }
         if let Some(tls_err) = attempt.take_failure() {

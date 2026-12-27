@@ -1341,13 +1341,14 @@ fn a_panic_stays_in_its_connection() {
     server.test_arm_panic(victim_sid, site);
 
     // Trigger the panic at the exact named site on connection 0.
+    let victim_cid = clients[0].1;
     match site {
       PanicAt::Poll => {
         // Send a bidi stream message from client 0 so server's turn runs `poll()`.
-        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+        clients[0].0.test_send_bidi(victim_cid, b"trigger");
       }
       PanicAt::PollTransmit => {
-        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+        clients[0].0.test_send_bidi(victim_cid, b"trigger");
       }
       PanicAt::HandleTimeout => {
         // Set victim's `next` deadline to fire immediately so `handle_timeout` serves victim.
@@ -1358,7 +1359,7 @@ fn a_panic_stays_in_its_connection() {
       }
       PanicAt::HandleEvent => {
         // Deliver a packet from client 0 to server so `one()` runs `conn.quic.handle_event`.
-        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+        clients[0].0.test_send_bidi(victim_cid, b"trigger");
       }
       PanicAt::Drop => {
         // Abort victim so QUIC closes & drains it, triggering `gone(victim)` -> `drop(conn)`.
