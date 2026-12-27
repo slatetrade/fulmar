@@ -10,7 +10,7 @@ use crate::{
     body::Received,
     client::Handle,
     owner::{Command, Owner, OwnerDone, PollMode},
-    udp::TokioUdp,
+    udp::{TokioUdp, sealed::UdpIo},
   },
   engine::{BodyRead, Client, ClientConfig, Code, Engine, Event, Server, ShardId, StreamKey},
 };
@@ -137,11 +137,15 @@ impl ScriptedServer {
     )
   }
 
-  fn finish_stream_record(&self, st: &ServerStream) {
-    self.received_bodies.lock().unwrap().insert(
+  fn record_stream(received_bodies: &ReceivedMap, st: &ServerStream) {
+    received_bodies.lock().unwrap().insert(
       st.path.clone(),
       (st.rx_buf.clone(), st.rx_trailers.clone(), st.rx_clean),
     );
+  }
+
+  fn finish_stream_record(&self, st: &ServerStream) {
+    Self::record_stream(&self.received_bodies, st);
   }
 
   fn pump_tx(&mut self, engine: &mut Engine<Server>, key: StreamKey, now: Instant) {
@@ -194,7 +198,7 @@ impl ScriptedServer {
               st.rx_trailers = engine.take_trailers(key);
               st.rx_done = true;
               st.rx_clean = true;
-              self.finish_stream_record(st);
+              Self::record_stream(&self.received_bodies, st);
               if st.echo_body {
                 let len = st.rx_buf.len();
                 let head = ResponseHead::new(StatusCode::OK);
@@ -222,7 +226,7 @@ impl ScriptedServer {
         Err(_) => {
           st.rx_done = true;
           st.rx_clean = false;
-          self.finish_stream_record(st);
+          Self::record_stream(&self.received_bodies, st);
           break;
         }
       }
@@ -893,7 +897,8 @@ async fn a_drop_at_every_pending() {
   for drop_after in [1usize, 2] {
     // Known body send_request dropped
     {
-      let bg = run_ten_bg(&pair.conn, &format!("known-{drop_after}"));
+      let bg_tag = format!("known-{drop_after}");
+      let bg = run_ten_bg(&pair.conn, &bg_tag);
       let mut fut = Box::pin(
         pair.conn.send_request(
           Request::post("https://localhost/echo/drop-known")
@@ -916,7 +921,8 @@ async fn a_drop_at_every_pending() {
     // Channel body send_request dropped: verify BodySender::closed() resolves!
     {
       let (mut tx, body) = Body::channel(8 * 1024);
-      let bg = run_ten_bg(&pair.conn, &format!("ch-{drop_after}"));
+      let bg_tag = format!("ch-{drop_after}");
+      let bg = run_ten_bg(&pair.conn, &bg_tag);
       let mut fut = Box::pin(
         pair.conn.send_request(
           Request::post("https://localhost/echo/drop-ch")
@@ -945,7 +951,8 @@ async fn a_drop_at_every_pending() {
         false,
       )
       .with_yield_between();
-      let bg = run_ten_bg(&pair.conn, &format!("src-{drop_after}"));
+      let bg_tag = format!("src-{drop_after}");
+      let bg = run_ten_bg(&pair.conn, &bg_tag);
       let mut fut = Box::pin(
         pair.conn.send_request(
           Request::post("https://localhost/echo/drop-src")
@@ -1122,12 +1129,12 @@ async fn everybody_is_answered() {
   async fn run_row(mode: EndMode, seed: u64) {
     let drain_time = Duration::from_millis(200);
     let c_timeouts = Timeouts::client()
-      .with_drain(drain_time)
+      .with_drain(Some(drain_time))
       .with_response_head(None)
       .with_body(None)
       .with_write(None);
     let s_timeouts = Timeouts::server()
-      .with_drain(Duration::from_secs(30))
+      .with_drain(Some(Duration::from_secs(30)))
       .with_response_head(None)
       .with_body(None)
       .with_write(None);
@@ -1172,7 +1179,7 @@ async fn everybody_is_answered() {
         return ServerAction::HeadThenHold {
           head: ResponseHead::new(StatusCode::OK),
           length: BodyLength::Unknown,
-          initial: vec![Bytes::from_static(b"part1")],
+          initial: vec![Bytes::copy_from_slice(b"part1")],
         };
       }
       ServerAction::Hold { read_body: false }
@@ -2141,6 +2148,7 @@ async fn collect_wakes_twice() {
     }
     ::tokio::time::sleep(Duration::from_millis(5)).await;
   };
+  drop(send_fut);
   let wakes_after_head = wakes.load(Ordering::Acquire);
   assert_eq!(wakes_after_head, 1, "head must wake caller once");
 
@@ -2559,7 +2567,7 @@ async fn the_answer_comes_first() {
       Timeouts::server(),
       false,
       move |_eng, _key, _req, _now| ServerAction::AnswerEarly {
-        body: Bytes::from_static(b"early-final-answer"),
+        body: Bytes::copy_from_slice(b"early-final-answer"),
         stop_reading: with_stop_sending,
         read_body: !with_stop_sending,
       },
@@ -2622,9 +2630,9 @@ async fn the_request_comes_back() {
       .unwrap()
       .with_idempotent(true)
       .with_retry(false)
-      .with_lane(Lane::High)
+      .with_lane(Lane::Urgent)
       .with_expect_continue(true)
-      .with_priority(Priority::new(2, true))
+      .with_priority(Priority::new(2, true).unwrap())
       .with_limit_for(Wait::Body, Some(Duration::from_secs(7)))
       .with_max_body(Some(4096))
       .with_body(body);
@@ -2656,9 +2664,12 @@ async fn the_request_comes_back() {
     );
     assert!(req.options().is_idempotent());
     assert!(!req.options().retries());
-    assert_eq!(req.options().lane(), Lane::High);
+    assert_eq!(req.options().lane(), Lane::Urgent);
     assert!(req.options().expects_continue());
-    assert_eq!(req.options().priority(), Some(Priority::new(2, true)));
+    assert_eq!(
+      req.options().priority(),
+      Some(Priority::new(2, true).unwrap())
+    );
     assert_eq!(
       req.options().limit_for(Wait::Body),
       Some(Some(Duration::from_secs(7)))
@@ -2701,9 +2712,12 @@ async fn the_request_comes_back() {
   {
     let mut tr = Fields::new();
     tr.append("x-tr", "k1").unwrap();
-    let req = build_rich_request(Body::full_with_trailers(b"hello".as_slice(), tr))
-      .with_upgrade("websocket")
-      .unwrap();
+    let req = build_rich_request(Body::full_with_trailers(
+      Bytes::copy_from_slice(b"hello"),
+      tr,
+    ))
+    .with_upgrade("websocket")
+    .unwrap();
     let (e, back) = bounded(pair.conn.send_request(req))
       .await
       .expect_err("upgrade refused")
@@ -2717,7 +2731,10 @@ async fn the_request_comes_back() {
   {
     let mut tr = Fields::new();
     tr.append("x-tr", "k2").unwrap();
-    let req = build_rich_request(Body::full_with_trailers(b"world".as_slice(), tr));
+    let req = build_rich_request(Body::full_with_trailers(
+      Bytes::copy_from_slice(b"world"),
+      tr,
+    ));
     let past = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() - Duration::from_secs(1);
     let (e, back) = bounded(pair.conn.send_request_until(req, Some(past)))
       .await
@@ -2729,7 +2746,7 @@ async fn the_request_comes_back() {
   }
   {
     let (mut tx, body) = Body::channel(4096);
-    tx.send(Bytes::from_static(b"ch-data")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"ch-data")).await.unwrap();
     tx.finish(None);
     let req = build_rich_request(body);
     let past = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() - Duration::from_secs(1);
@@ -2766,7 +2783,9 @@ async fn the_request_comes_back() {
   {
     // Channel with a chunk already taken -> after reset, request does NOT come back (`None`).
     let (mut tx, body) = Body::channel(4096);
-    tx.send(Bytes::from_static(b"already-sent")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"already-sent"))
+      .await
+      .unwrap();
     let req = Request::post("https://localhost/reject")
       .unwrap()
       .with_body(body);
@@ -2786,7 +2805,7 @@ async fn the_request_comes_back() {
   pair.conn.shutdown();
   let _ = bounded(pair.driver_task).await;
   {
-    let src = VecBodySource::from_chunks(vec![Bytes::from_static(b"src-ok")], None, true);
+    let src = VecBodySource::from_chunks(vec![Bytes::copy_from_slice(b"src-ok")], None, true);
     let req = build_rich_request(Body::from_source(Box::new(src)));
     let (e, back) = bounded(pair.conn.send_request(req))
       .await
@@ -3029,7 +3048,7 @@ async fn a_held_cell() {
       ServerAction::HeadThenHold {
         head: ResponseHead::new(StatusCode::OK),
         length: BodyLength::Unknown,
-        initial: vec![Bytes::from_static(b"first")],
+        initial: vec![Bytes::copy_from_slice(b"first")],
       }
     } else {
       ServerAction::Respond {
@@ -3048,7 +3067,7 @@ async fn a_held_cell() {
       if send_held_rest_srv.swap(false, Ordering::AcqRel)
         && let Some(k) = *held_key_slot.lock().unwrap()
       {
-        let _ = eng.send(now, k, Bytes::from_static(b"-second"));
+        let _ = eng.send(now, k, Bytes::copy_from_slice(b"-second"));
         let _ = eng.finish(now, k, None);
       }
     });
@@ -3233,7 +3252,7 @@ async fn late_bodies() {
     |_eng, _key, _req, _now| ServerAction::HeadThenHold {
       head: ResponseHead::new(StatusCode::OK),
       length: BodyLength::Unknown,
-      initial: vec![Bytes::from_static(b"head-chunk")],
+      initial: vec![Bytes::copy_from_slice(b"head-chunk")],
     },
   )
   .await;
@@ -3438,7 +3457,7 @@ async fn the_last_handle_goes() {
     let c_cfg = make_client_config(
       &certs,
       Limits::client(),
-      Timeouts::client().with_drain(Duration::from_millis(100)),
+      Timeouts::client().with_drain(Some(Duration::from_millis(100))),
       None,
     );
     let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
@@ -3478,10 +3497,9 @@ async fn the_last_handle_goes() {
     let driver_task = ::tokio::spawn(driver);
 
     // Add 300 ms one-way latency (> 100 ms drain!) after handshake.
-    world
-      .lock()
-      .unwrap()
-      .set_plan(quic_sim::Plan::new().with_latency(Duration::from_millis(300)));
+    world.lock().unwrap().set_plan(
+      quic_sim::Plan::new().with_delay(Duration::from_millis(300)..Duration::from_millis(300)),
+    );
 
     let resp = bounded(conn.send_request(Request::get("https://localhost/slow-drain").unwrap()))
       .await
