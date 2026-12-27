@@ -394,6 +394,13 @@ pub struct BodyWriter<N: Net> {
 }
 
 impl<N: Net> BodyWriter<N> {
+  /// Waits until the client has given up this response, or its connection has ended.
+  ///
+  /// Once ready, subsequent calls are ready immediately. Safe to cancel.
+  pub async fn closed(&mut self) {
+    self.inner.closed().await;
+  }
+
   /// Queues `data` once buffered output is below `send_high_water` and writes
   /// once without waiting for the kernel.
   ///

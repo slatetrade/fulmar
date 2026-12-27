@@ -659,6 +659,17 @@ pub struct BodyWriter<N: Net> {
 }
 
 impl<N: Net> BodyWriter<N> {
+  /// Waits until the client has given up this response, or its connection has ended.
+  ///
+  /// Once ready, subsequent calls are ready immediately. Safe to cancel.
+  pub async fn closed(&mut self) {
+    match &mut self.inner {
+      BodyWriterInner::Http11(writer) => writer.closed().await,
+      #[cfg(feature = "h2")]
+      BodyWriterInner::H2(writer) => writer.closed().await,
+    }
+  }
+
   fn from_h1(inner: fulmar_h1::BodyWriter<N>) -> Self {
     Self {
       inner: BodyWriterInner::Http11(inner),

@@ -236,3 +236,88 @@ async fn closed_is_heard_http2() {
     hears(Version::H2, method, status, End::DropConnection).await;
   }
 }
+
+async fn omitted_writer_ends(version: Version, method: &str, status: StatusCode, finish: bool) {
+  let (mut client, mut writer, drop_connection, driver) =
+    timeout(Duration::from_secs(3), start(version, method, status))
+      .await
+      .expect("connection and response head");
+  for _ in 0..2 {
+    timeout(Duration::from_secs(3), writer.send(vec![b'x'; 65_536]))
+      .await
+      .expect("omitted write must not stall")
+      .expect("omitted write must succeed");
+  }
+  if finish {
+    timeout(Duration::from_secs(3), writer.finish(None))
+      .await
+      .expect("omitted finish must not stall")
+      .expect("omitted finish must succeed");
+  } else {
+    drop(writer);
+  }
+
+  match version {
+    Version::Http11 => {
+      let mut byte = [0];
+      assert!(
+        timeout(Duration::from_millis(30), client.read(&mut byte))
+          .await
+          .is_err(),
+        "an omitted body must not produce more bytes"
+      );
+    }
+    #[cfg(feature = "h2")]
+    Version::H2 => {
+      let no_body = async {
+        loop {
+          let mut header = [0u8; 9];
+          client.read_exact(&mut header).await.unwrap();
+          let len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+          assert!(len <= 16 * 1024);
+          let mut payload = vec![0; len];
+          client.read_exact(&mut payload).await.unwrap();
+          let stream =
+            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+          assert!(
+            stream != 1 || !matches!(header[3], 0 | 3),
+            "an omitted body must not send DATA or reset"
+          );
+        }
+      };
+      assert!(timeout(Duration::from_millis(30), no_body).await.is_err());
+    }
+  }
+  drop(drop_connection);
+  timeout(Duration::from_secs(3), driver)
+    .await
+    .expect("connection driver must end")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn omitted_writers_finish_http1() {
+  for (method, status) in [
+    ("HEAD", StatusCode::OK),
+    ("GET", StatusCode::NO_CONTENT),
+    ("GET", StatusCode::NOT_MODIFIED),
+  ] {
+    for finish in [false, true] {
+      omitted_writer_ends(Version::Http11, method, status, finish).await;
+    }
+  }
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test]
+async fn omitted_writers_finish_http2() {
+  for (method, status) in [
+    ("HEAD", StatusCode::OK),
+    ("GET", StatusCode::NO_CONTENT),
+    ("GET", StatusCode::NOT_MODIFIED),
+  ] {
+    for finish in [false, true] {
+      omitted_writer_ends(Version::H2, method, status, finish).await;
+    }
+  }
+}
