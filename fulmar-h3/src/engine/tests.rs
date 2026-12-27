@@ -205,13 +205,10 @@ fn deliver_arrival<Ro: Role>(engine: &mut Engine<Ro>, now: Instant, arrival: &qu
 /// Drives one client and one server over `SimNet` until `stop` returns true or `deadline` passes.
 fn drive_pair(
   net: &mut SimNet,
-  client: &mut Engine<Client>,
-  c_addr: SocketAddr,
-  server: &mut Engine<Server>,
-  s_addr: SocketAddr,
+  (client, c_addr): (&mut Engine<Client>, SocketAddr),
+  (server, s_addr): (&mut Engine<Server>, SocketAddr),
   deadline: Instant,
-  client_events: &mut Vec<Event>,
-  server_events: &mut Vec<Event>,
+  (client_events, server_events): (&mut Vec<Event>, &mut Vec<Event>),
   mut stop: impl FnMut(&mut Engine<Client>, &mut Engine<Server>, &[Event], &[Event]) -> bool,
 ) {
   let mut buf = Vec::with_capacity(16_384);
@@ -299,13 +296,10 @@ fn connect_pair(
   let mut s_ev = Vec::new();
   drive_pair(
     net,
-    client,
-    c_addr,
-    server,
-    s_addr,
+    (client, c_addr),
+    (server, s_addr),
     start + Duration::from_secs(10),
-    &mut c_ev,
-    &mut s_ev,
+    (&mut c_ev, &mut s_ev),
     |_, _, ce, se| {
       ce.iter().any(|e| matches!(e, Event::Connected(_)))
         && se.iter().any(|e| matches!(e, Event::Connected(_)))
@@ -624,13 +618,10 @@ fn every_end_has_its_reason() {
     let (mut ce, mut se) = (Vec::new(), Vec::new());
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       start + Duration::from_secs(10),
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     assert_eq!(ce.len(), 1, "expected exactly one Closed on client: {ce:?}");
@@ -678,13 +669,10 @@ fn every_end_has_its_reason() {
     let (mut ce, mut se) = (Vec::new(), Vec::new());
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       start + Duration::from_secs(10),
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     // Client reached Connected before server rejected its certificate with a TLS alert.
@@ -722,13 +710,10 @@ fn every_end_has_its_reason() {
     let deadline = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       deadline,
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     assert_eq!(ce.len(), 1);
@@ -782,13 +767,10 @@ fn every_end_has_its_reason() {
     let deadline = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       deadline,
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     let Event::Closed(_, cerr) = ce.last().unwrap() else {
@@ -846,13 +828,10 @@ fn every_end_has_its_reason() {
     let deadline = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       deadline,
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     assert!(
@@ -897,13 +876,10 @@ fn every_end_has_its_reason() {
     let (mut ce, mut se) = (Vec::new(), Vec::new());
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       start + Duration::from_secs(2),
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     assert!(
@@ -1506,13 +1482,10 @@ fn three_panics_in_the_endpoint() {
   let deadline = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
-    &mut open_client,
-    open_addr,
-    &mut server,
-    sa,
+    (&mut open_client, open_addr),
+    (&mut server, sa),
     deadline,
-    &mut ce,
-    &mut se,
+    (&mut ce, &mut se),
     |c, _, _, _| {
       c.get(open_cid)
         .is_some_and(|conn| conn.echo.received == b"still-alive")
@@ -1554,10 +1527,10 @@ fn shards_pass_on_what_is_not_theirs() {
   // Connect one client to each shard and capture a real 1-RTT short-header datagram for each shard.
   let mut net = SimNet::new(700, start);
   let mut sample_dgrams: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
-  for s in 0..4usize {
+  for (s, shard) in shards.iter_mut().enumerate() {
     let mut client = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
     let ca = client_addr(s);
-    let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut shards[s], sa);
+    let (cid, _) = connect_pair(&mut net, &mut client, ca, shard, sa);
     client.test_send_bidi(cid, b"shard-ping");
     let mut pkt = Vec::new();
     let tx = client.poll_transmit(net.now(), 1, &mut pkt).unwrap();
@@ -1567,34 +1540,34 @@ fn shards_pass_on_what_is_not_theirs() {
   }
 
   // Send each shard's datagram to every other shard -> forwarded to the exact owner shard.
-  for owner in 0..4usize {
-    let (ca, ref pkt) = sample_dgrams[owner];
-    for other in 0..4usize {
+  for (owner, (ca, pkt)) in sample_dgrams.iter().enumerate() {
+    let ca = *ca;
+    for (other, shard) in shards.iter_mut().enumerate() {
       if other == owner {
         continue;
       }
-      shards[other].handle_datagrams(net.now(), &RecvMeta::new(ca), pkt);
-      let (target, meta, data) = shards[other]
+      shard.handle_datagrams(net.now(), &RecvMeta::new(ca), pkt);
+      let (target, meta, data) = shard
         .poll_foreign()
         .expect("wrong shard must queue foreign datagram");
       assert_eq!(target, ShardId::new(owner as u8));
       assert_eq!(meta.remote(), ca);
       assert_eq!(&data, pkt);
-      assert!(shards[other].poll_foreign().is_none());
+      assert!(shard.poll_foreign().is_none());
 
       // Forwarding with `with_forwarded(true)` to another wrong shard must not forward again.
-      shards[other].handle_datagrams(net.now(), &meta.with_forwarded(true), &data);
+      shard.handle_datagrams(net.now(), &meta.with_forwarded(true), &data);
       assert!(
-        shards[other].poll_foreign().is_none(),
+        shard.poll_foreign().is_none(),
         "already-forwarded datagram must not loop"
       );
 
       // Flipping a bit in the CID tag breaks authentication -> NOT forwarded.
       let mut tampered = pkt.clone();
       tampered[12] ^= 0x01;
-      shards[other].handle_datagrams(net.now(), &RecvMeta::new(ca), &tampered);
+      shard.handle_datagrams(net.now(), &RecvMeta::new(ca), &tampered);
       assert!(
-        shards[other].poll_foreign().is_none(),
+        shard.poll_foreign().is_none(),
         "tampered CID tag must stay on receiving shard"
       );
     }
@@ -2514,13 +2487,10 @@ fn early_data_is_off() {
   let deadline = net.now() + Duration::from_secs(1);
   drive_pair(
     &mut net,
-    &mut client1,
-    ca1,
-    &mut server,
-    sa,
+    (&mut client1, ca1),
+    (&mut server, sa),
     deadline,
-    &mut ce,
-    &mut se,
+    (&mut ce, &mut se),
     |c, _, _, _| {
       c.get(cid1)
         .is_some_and(|conn| conn.echo.received == b"ticket")
@@ -2797,13 +2767,10 @@ fn the_same_seed_the_same_run() {
     let deadline = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
-      &mut client,
-      ca,
-      &mut server,
-      sa,
+      (&mut client, ca),
+      (&mut server, sa),
       deadline,
-      &mut ce,
-      &mut se,
+      (&mut ce, &mut se),
       |c, _, _, _| {
         c.get(cid)
           .is_some_and(|conn| conn.echo.received == b"deterministic-payload")
