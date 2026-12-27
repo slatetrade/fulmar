@@ -1168,14 +1168,23 @@ async fn everybody_is_answered() {
     let c_addr = sim_addr(21, 21_000 + (seed as u16 % 1000));
     let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
 
-    let peer_close_flag = Arc::new(AtomicBool::new(false));
-    let peer_close_flag_srv = peer_close_flag.clone();
+    let (srv_cmd_tx, mut srv_cmd_rx) = ::tokio::sync::mpsc::unbounded_channel::<
+      Box<dyn FnOnce(&mut Engine<Server>, Instant) + Send>,
+    >();
+    let srv_conn_id: Arc<Mutex<Option<crate::engine::ConnId>>> = Arc::new(Mutex::new(None));
+    let srv_conn_id_c = srv_conn_id.clone();
+    let srv_data_keys: Arc<Mutex<Vec<StreamKey>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_data_keys_c = srv_data_keys.clone();
     let srv_io = SimSocket::bind(world.clone(), s_addr);
-    let srv_engine =
+    let mut srv_engine =
       Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
-    let (mut handler, _, _) = ScriptedServer::new(move |_eng, _key, req, _now| {
+    let (mut handler, _, _) = ScriptedServer::new(move |_eng, key, req, _now| {
+      *srv_conn_id_c.lock().unwrap() = Some(key.conn());
       let path = req.head().path_and_query();
       if path.starts_with("/stream/") {
+        if path.starts_with("/stream/d") {
+          srv_data_keys_c.lock().unwrap().push(key);
+        }
         return ServerAction::HeadThenHold {
           head: ResponseHead::new(StatusCode::OK),
           length: BodyLength::Unknown,
@@ -1185,18 +1194,48 @@ async fn everybody_is_answered() {
       }
       ServerAction::Hold { read_body: false }
     });
-    let srv_owner =
-      Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |eng, ev, now| {
-        if peer_close_flag_srv.swap(false, Ordering::AcqRel)
-          && let Event::Head(k) | Event::Readable(k) = ev
-        {
-          eng.abort(now, k.conn(), Code::NO_ERROR);
-          return;
-        }
-        handler.on_event(eng, ev, now);
-      });
     let srv_stop = Arc::new(AtomicBool::new(false));
-    let srv_task = ::tokio::spawn(ServerTask::new(srv_owner, srv_stop.clone()));
+    let srv_stop_c = srv_stop.clone();
+    let srv_task = ::tokio::spawn(async move {
+      let mut rx_buf = vec![0u8; 65_535];
+      let mut tx_buf = Vec::with_capacity(4096);
+      while !srv_stop_c.load(Ordering::Acquire) {
+        {
+          let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+          while let Ok(f) = srv_cmd_rx.try_recv() {
+            f(&mut srv_engine, now);
+          }
+          let mut metas = [quinn_udp::RecvMeta::default()];
+          let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+          let mut ncx = Context::from_waker(Waker::noop());
+          while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
+            if n == 0 {
+              break;
+            }
+            let m = metas[0];
+            let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
+            srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
+          }
+          if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
+            srv_engine.handle_timeout(now);
+          }
+          while let Some(ev) = srv_engine.poll_event() {
+            handler.on_event(&mut srv_engine, &ev, now);
+          }
+          while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
+            let utx = quinn_udp::Transmit {
+              destination: tx.destination(),
+              ecn: None,
+              contents: &tx_buf,
+              segment_size: tx.segment_size(),
+              src_ip: tx.source_ip(),
+            };
+            let _ = srv_io.try_send(&utx);
+          }
+        }
+        ::tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+    });
 
     let cli_io = SimSocket::bind(world.clone(), c_addr);
     let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
@@ -1369,15 +1408,12 @@ async fn everybody_is_answered() {
         std::thread::spawn(move || drop(drv)).join().unwrap();
       }
       EndMode::PeerCloseNoError => {
-        // Trigger peer abort(H3_NO_ERROR) by sending a trigger request (or directly closing via world).
-        peer_close_flag.store(true, Ordering::Release);
-        // Also queue 100 inbox requests right after the connection closes.
-        let trigger = conn.clone();
-        drop(::tokio::spawn(async move {
-          let _ = trigger
-            .send_request(Request::get("https://localhost/trigger-close").unwrap())
-            .await;
-        }));
+        let cid = srv_conn_id.lock().unwrap().expect("server has conn id");
+        srv_cmd_tx
+          .send(Box::new(move |eng, now| {
+            eng.abort(now, cid, Code::NO_ERROR);
+          }))
+          .unwrap();
         // Wait for driver to observe PeerClosed(0x0100) and finish.
         let _ = bounded(driver_task).await;
         for i in 0..N {
@@ -1413,10 +1449,20 @@ async fn everybody_is_answered() {
             .push_back(SendFault::Error(std::io::Error::other("s2")));
           slot.scripted_send_faults.push_back(SendFault::Panic);
         }
-        // Trigger 3 transmissions by forcing timeout / shutdown / ping.
-        conn.with_engine(|eng, cid, now| {
-          eng.shutdown(now, cid);
-        });
+        // Trigger 3+ client QUIC ACK transmissions by sending small chunks on held data streams.
+        let keys: Vec<StreamKey> = srv_data_keys
+          .lock()
+          .unwrap()
+          .iter()
+          .copied()
+          .take(6)
+          .collect();
+        for k in keys {
+          let _ = srv_cmd_tx.send(Box::new(move |eng, now| {
+            let _ = eng.send(now, k, Bytes::copy_from_slice(b"ping"));
+          }));
+          ::tokio::time::sleep(Duration::from_millis(30)).await;
+        }
         let join_res = bounded(driver_task).await;
         assert!(join_res.is_err(), "driver task must have panicked");
         for i in 0..N {
@@ -1428,10 +1474,17 @@ async fn everybody_is_answered() {
         }
       }
       EndMode::WallServePanic => {
-        // Arm H3a's panic switch inside the connection wall (`PanicAt::Poll`).
+        // Arm H3a's panic switch inside the connection wall (`PanicAt::Poll`) and trigger a
+        // server packet so `handle_datagrams` -> `turn()` hits the wall immediately while Open.
         conn.with_engine(|eng, cid, _now| {
           eng.test_arm_panic(cid, crate::engine::PanicAt::Poll);
         });
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some(&k) = srv_data_keys.lock().unwrap().first() {
+          let _ = srv_cmd_tx.send(Box::new(move |eng, now| {
+            let _ = eng.send(now, k, Bytes::copy_from_slice(b"wake"));
+          }));
+        }
         let drv_res = bounded(driver_task).await.unwrap();
         assert!(drv_res.is_err());
         for i in 0..N {
