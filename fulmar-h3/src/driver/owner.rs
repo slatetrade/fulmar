@@ -426,6 +426,8 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) handles: AtomicUsize,
   pub(crate) clock: fn() -> Instant,
   pub(crate) config: Ro::Config,
+  #[cfg(test)]
+  pub(crate) room_commands: AtomicUsize,
 }
 
 impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
@@ -437,6 +439,8 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       handles: AtomicUsize::new(0),
       clock,
       config,
+      #[cfg(test)]
+      room_commands: AtomicUsize::new(0),
     }
   }
 
@@ -1132,6 +1136,8 @@ impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
         }
       }
       Command::Room(key) => {
+        #[cfg(test)]
+        self.hub.room_commands.fetch_add(1, Ordering::AcqRel);
         if let Some(ports) = self.ports.as_mut() {
           if let Some(port) = ports.get_mut(key) {
             port.is_stopped = false;

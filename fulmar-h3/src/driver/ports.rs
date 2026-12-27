@@ -540,6 +540,10 @@ pub(crate) fn carry_collect<S: Sharing>(
     reply,
   } = col;
   let Some(port) = ports.get_mut(key) else {
+    #[cfg(fulmar_loom)]
+    if loom_fault() == LoomFault::Order {
+      return None;
+    }
     if let Some(w) = reply.put(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown))) {
       wake.push(w);
     }

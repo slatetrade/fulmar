@@ -603,6 +603,11 @@ impl ClientConnection {
   }
 
   #[cfg(test)]
+  pub(crate) fn test_room_commands(&self) -> usize {
+    self.inner.hub.room_commands.load(Ordering::Acquire)
+  }
+
+  #[cfg(test)]
   pub(crate) fn set_observer(
     &self,
     f: impl FnMut(&mut Engine<Client>, &engine::Event, Instant) + Send + 'static,
