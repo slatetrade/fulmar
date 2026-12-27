@@ -129,6 +129,47 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for PeerClosedGuard<'_, T, C> {
   }
 }
 
+async fn wait_peer_closed<T: agnostic_net::TcpStream, C: Clock>(
+  link: &Arc<Link<T, C>>,
+  exchange_no: u64,
+) {
+  let mut guard = PeerClosedGuard {
+    link,
+    exchange_no,
+    active: false,
+  };
+  #[cfg(fulmar_loom)]
+  let faults = link.faults;
+
+  poll_fn(|cx| {
+    guard.active = true;
+    link.poll_party(Party::Writer, cx, |core, waker| {
+      if core.exchange_no != exchange_no {
+        guard.active = false;
+        return (Some(()), None, false);
+      }
+      core.peer_closed_waiter = true;
+      let (out, drop_io, wake_self) = core.pump(
+        Party::Writer,
+        waker,
+        PumpGoal::PeerClosed,
+        #[cfg(fulmar_loom)]
+        faults,
+      );
+      let ready = match out {
+        PumpOutcome::Pending => None,
+        _ => {
+          core.peer_closed_waiter = false;
+          guard.active = false;
+          Some(())
+        }
+      };
+      (ready, drop_io, wake_self)
+    })
+  })
+  .await;
+}
+
 /// Drop disposition for a consuming writer future once the responder has been
 /// disarmed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,41 +508,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
   }
 
   pub(super) async fn peer_closed(&mut self) {
-    let mut guard = PeerClosedGuard {
-      link: &self.link,
-      exchange_no: self.exchange_no,
-      active: false,
-    };
-    #[cfg(fulmar_loom)]
-    let faults = self.link.faults;
-
-    poll_fn(|cx| {
-      guard.active = true;
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
-        if core.exchange_no != self.exchange_no {
-          guard.active = false;
-          return (Some(()), None, false);
-        }
-        core.peer_closed_waiter = true;
-        let (out, drop_io, wake_self) = core.pump(
-          Party::Writer,
-          waker,
-          PumpGoal::PeerClosed,
-          #[cfg(fulmar_loom)]
-          faults,
-        );
-        let ready = match out {
-          PumpOutcome::Pending => None,
-          _ => {
-            core.peer_closed_waiter = false;
-            guard.active = false;
-            Some(())
-          }
-        };
-        (ready, drop_io, wake_self)
-      })
-    })
-    .await;
+    wait_peer_closed(&self.link, self.exchange_no).await;
   }
 
   pub(super) async fn respond(self, response: Response) -> Result<(), Error> {
@@ -1610,6 +1617,10 @@ pub(super) struct BodyWriterInner<T: agnostic_net::TcpStream, C: Clock> {
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
+  pub(super) async fn closed(&mut self) {
+    wait_peer_closed(&self.link, self.exchange_no).await;
+  }
+
   pub(super) async fn send(&mut self, data: Bytes) -> Result<(), Error> {
     if data.is_empty() {
       return Ok(());

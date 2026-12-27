@@ -3603,3 +3603,6 @@ impl fmt::Debug for BodyWriter {
     f.debug_struct("BodyWriter").finish_non_exhaustive()
   }
 }
+
+#[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+mod tests;
