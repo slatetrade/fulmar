@@ -1183,7 +1183,7 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       let mut server = Engine::<Server>::new(
         ServerConfig::new(
           ServerOptions::new(Arc::new(certs.server.clone()))
-            .with_limits(default_test_limits(true))
+            .with_limits(default_test_limits(true).with_max_request_streams(1))
             .isolate_panics(false),
         )
         .unwrap(),
@@ -1195,7 +1195,7 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       server.test_set_faults(faults);
       let mut net = SimNet::new(12_000 + seed, start);
       let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
-      let (mut peer, _sid) = connect_peer_to_server(
+      let (mut peer, sid) = connect_peer_to_server(
         &mut net,
         certs,
         BarePeer::transport_from_limits(Limits::client()),
@@ -1233,13 +1233,16 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         &mut peer,
         drive_until,
         &mut evs,
-        |_, p, _| p.streams.get(&b).is_some_and(|st| st.reset_code.is_some()),
+        |_, _, _| false,
       );
-      if peer
-        .streams
-        .get(&b)
-        .is_some_and(|st| st.reset_code.is_some())
-      {
+      // Healthy server keeps TxState::Held so peer cannot open a 2nd stream until `release`;
+      // resetting immediately transitions to TxState::Done and grants MAX_STREAMS(2).
+      let reset_early = server
+        .get(sid)
+        .and_then(|c| c.streams.get(key.index))
+        .is_some_and(|s| s.tx == TxState::Done)
+        || peer.open_bi().is_some();
+      if reset_early {
         found += 1;
       }
       server.release(net.now(), key);
@@ -1421,7 +1424,17 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         |_, p, _| !p.opened_bi.is_empty(),
       );
       let b = peer.opened_bi.pop_front().unwrap();
+      // Deliver STOP_SENDING first while the client is still waiting for the response head.
       peer.stop(b, Code::NO_ERROR.get());
+      let stop_until = net.now() + Duration::from_millis(80);
+      drive_with_peer(
+        &mut net,
+        (&mut client, ca),
+        &mut peer,
+        stop_until,
+        &mut evs,
+        |_, _, _| false,
+      );
       let mut resp = encode_response_headers(b"200", Some(8));
       resp.extend_from_slice(&encode_data(b"response"));
       peer.write(b, &resp).unwrap();
@@ -1998,6 +2011,7 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           &mut evs,
           |_, _, _| false,
         );
+        let _ = net.advance(dl + Duration::from_millis(10));
         let b0 = peer.opened_bi.pop_front().unwrap();
         peer.opened_bi.clear();
         peer
