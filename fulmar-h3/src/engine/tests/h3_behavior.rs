@@ -3105,10 +3105,11 @@ fn requests_wait_for_a_stream() {
         }
         for (i, &k) in keys[..15].iter().enumerate() {
           if !drained_15[i] {
+            let now = c.now;
             let _ = c.take_response(k);
             let mut b = Vec::new();
-            if matches!(c.read_body_into(start, k, 64, &mut b), Ok(BodyRead::End)) {
-              c.release(start, k);
+            if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+              c.release(now, k);
               drained_15[i] = true;
             }
           }
@@ -3148,15 +3149,30 @@ fn requests_wait_for_a_stream() {
     assert_clean_engine(&mut client, &[cid]);
   }
 
-  // Part B: hostile server allowing 2^60 streams -> client caps pre-opened IDs at 128!
+  // Part B: peer advertising 2^60 streams -> client caps pre-opened IDs at 128!
   {
     let start = epoch();
     let mut client = make_client(&certs, default_test_limits(false), start);
     let mut net = SimNet::new(16_001, start);
     let (sa, ca) = (addr("192.0.2.2:443"), client_addr(1));
-    let mut tr = BarePeer::transport_from_limits(Limits::server());
-    tr.max_concurrent_bidi_streams(crate::quic::VarInt::from_u64(1 << 60).unwrap());
-    let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, tr, &mut client, ca, sa);
+    let tr = BarePeer::transport_from_limits(Limits::server());
+    let mut peer = BarePeer::server_with_advertised_bidi(&certs, sa, tr, 1 << 60);
+    let cid = client.connect(net.now(), sa, SERVER_NAME).unwrap();
+    let mut evs = Vec::new();
+    let deadline = net.now() + Duration::from_secs(10);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      deadline,
+      &mut evs,
+      |_, p, e| {
+        p.connected
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Connected(id) if *id == cid))
+      },
+    );
     let _ = peer.open_h3_critical(&[]);
     assert_eq!(client.free_streams(cid), 128);
     assert_clean_engine(&mut client, &[cid]);
@@ -3798,10 +3814,11 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       |c, p, _| {
         p.drain_stream(b0);
         if !released_k0 {
+          let now = c.now;
           let _ = c.take_response(k0);
           let mut tmp = Vec::new();
-          if matches!(c.read_body_into(start, k0, 64, &mut tmp), Ok(BodyRead::End)) {
-            c.release(start, k0);
+          if matches!(c.read_body_into(now, k0, 64, &mut tmp), Ok(BodyRead::End)) {
+            c.release(now, k0);
             released_k0 = true;
           }
         }

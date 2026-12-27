@@ -270,6 +270,26 @@ impl BarePeer {
     let tls = ServerTls::new(Arc::new(certs.server.clone())).unwrap();
     let mut scfg = QuicServerConfig::with_crypto(tls);
     scfg.transport_config(Arc::new(transport));
+    Self::from_server_config(local, scfg)
+  }
+
+  /// Builds a bare server peer that advertises `advertised_bidi` in its QUIC
+  /// `initial_max_streams_bidi` transport parameter while keeping local transport allocations
+  /// bounded by `transport`.
+  pub(super) fn server_with_advertised_bidi(
+    certs: &Ed25519Certs,
+    local: SocketAddr,
+    transport: TransportConfig,
+    advertised_bidi: u64,
+  ) -> Self {
+    let tls = ServerTls::new(Arc::new(certs.server.clone())).unwrap();
+    let wrapped = crate::quic::OverrideMaxBidiStreamsServerTls::new(tls, advertised_bidi);
+    let mut scfg = QuicServerConfig::with_crypto(wrapped);
+    scfg.transport_config(Arc::new(transport));
+    Self::from_server_config(local, scfg)
+  }
+
+  fn from_server_config(local: SocketAddr, scfg: QuicServerConfig) -> Self {
     let ep_cfg = EndpointConfig::default();
     let endpoint = Endpoint::new(Arc::new(ep_cfg), Some(Arc::new(scfg)), true, None);
     Self {

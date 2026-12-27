@@ -1007,12 +1007,11 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
   let runs = 16u64;
 
   // 1. Server seam runs catch: drop_rest, rest_last, read_on_blocked, stop_sending_resets_immediately,
-  //    early_end_keeps_rx, fin_blind.
+  //    fin_blind.
   if faults.drop_rest
     || faults.rest_last
     || faults.read_on_blocked
     || faults.stop_sending_resets_immediately
-    || faults.early_end_keeps_rx
     || faults.fin_blind
   {
     for seed in 0..runs {
@@ -1022,10 +1021,122 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
     }
   }
 
-  // 2. Client seam runs catch: client_stop_kills_both, client_release_noop.
-  if faults.client_stop_kills_both || faults.client_release_noop {
+  // 1b. Early end before request head is taken keeps receiving half (row 11).
+  if faults.early_end_keeps_rx {
+    for seed in 0..runs {
+      let start = epoch();
+      let mut server = Engine::<Server>::new(
+        ServerConfig::new(
+          ServerOptions::new(Arc::new(certs.server.clone()))
+            .with_limits(default_test_limits(true))
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        ShardId::new(0),
+        false,
+        start,
+      )
+      .unwrap();
+      server.test_set_faults(faults);
+      let mut net = SimNet::new(15_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, sid) = connect_peer_to_server(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::client()),
+        &mut server,
+        sa,
+        ca,
+      );
+      let _ = peer.open_h3_critical(&[]);
+      let b = peer.open_bi().unwrap();
+      // Send an incomplete HEADERS frame (no FIN) + STOP_SENDING: must free the stream slot!
+      peer.write(b, &[0x01, 0x20, 0x00, 0x00]).unwrap();
+      peer.stop(b, Code::REQUEST_CANCELLED.get());
+      let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(120);
+      drive_with_peer(
+        &mut net,
+        (&mut server, sa),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, _, _| false,
+      );
+      if server.get(sid).is_some_and(|c| !c.streams.is_empty()) {
+        found += 1;
+      }
+    }
+  }
+
+  // 2. Client seam runs catch: client_stop_kills_both.
+  if faults.client_stop_kills_both {
     for seed in 0..runs {
       if run_client_seam_seed(certs, 20_000 + seed, faults).is_err() {
+        found += 1;
+      }
+    }
+  }
+
+  // 2b. Client release must cancel an open exchange (row 13b).
+  if faults.client_release_noop {
+    for seed in 0..runs {
+      let start = epoch();
+      let mut client = Engine::<Client>::new(
+        ClientConfig::new(
+          ClientOptions::new(Arc::new(certs.client.clone()))
+            .with_limits(default_test_limits(false))
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        false,
+        start,
+      )
+      .unwrap();
+      client.test_set_faults(faults);
+      let mut net = SimNet::new(25_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, cid) = connect_client_to_peer(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::server()),
+        &mut client,
+        ca,
+        sa,
+      );
+      let _ = peer.open_h3_critical(&[]);
+      let k = client
+        .request(
+          net.now(),
+          cid,
+          make_req(Method::GET, "https://localhost/drop"),
+          BodyLength::Exact(0),
+          true,
+          RequestSettings::default(),
+        )
+        .unwrap();
+      let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(120);
+      drive_with_peer(
+        &mut net,
+        (&mut client, ca),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, p, _| !p.opened_bi.is_empty(),
+      );
+      // Release before peer responds: healthy code cancels & frees slot; noop leaks it!
+      client.release(net.now(), k);
+      let drive_until = net.now() + Duration::from_millis(120);
+      drive_with_peer(
+        &mut net,
+        (&mut client, ca),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, _, _| false,
+      );
+      if client.get(cid).is_some_and(|c| !c.streams.is_empty()) {
         found += 1;
       }
     }
@@ -1500,20 +1611,46 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
             RequestSettings::default().with_deadline(dl),
           )
           .unwrap();
-        // Advance clock past `dl` BEFORE finishing stream 0 so the ID frees AFTER expiry.
-        let _ = net.advance(dl + Duration::from_millis(10));
-        let b0 = peer.opened_bi.pop_front().unwrap();
-        peer
-          .write(b0, &encode_response_headers(b"200", Some(0)))
-          .unwrap();
-        peer.finish(b0);
+        // Advance simulation cleanly past `dl` BEFORE finishing stream 0 so the ID frees AFTER
+        // expiry.
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          dl + Duration::from_millis(150),
+          dl + Duration::from_millis(10),
           &mut evs,
-          |_, p, _| !p.opened_bi.is_empty(),
+          |_, _, _| false,
+        );
+        let b0 = peer.opened_bi.pop_front().unwrap();
+        peer.opened_bi.clear();
+        peer
+          .write(b0, &encode_response_headers(b"200", Some(0)))
+          .unwrap();
+        peer.finish(b0);
+        peer.drain_stream(b0);
+        let mut released_0 = false;
+        drive_with_peer(
+          &mut net,
+          (&mut client, ca),
+          &mut peer,
+          dl + Duration::from_millis(300),
+          &mut evs,
+          |c, p, _| {
+            p.drain_stream(b0);
+            if !released_0 {
+              let now = c.now;
+              let _ = c.take_response(open_keys[0]);
+              let mut tmp = Vec::new();
+              if matches!(
+                c.read_body_into(now, open_keys[0], 64, &mut tmp),
+                Ok(BodyRead::End)
+              ) {
+                c.release(now, open_keys[0]);
+                released_0 = true;
+              }
+            }
+            !p.opened_bi.is_empty()
+          },
         );
         if !peer.opened_bi.is_empty() {
           found += 1;

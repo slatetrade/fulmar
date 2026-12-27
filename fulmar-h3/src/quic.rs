@@ -17,6 +17,8 @@ pub(crate) use quinn_proto::{
   ServerConfig as QuicServerConfig, StreamEvent, StreamId, Transmit as QuicTransmit,
   TransportConfig, VarInt, WriteError, Written,
 };
+#[cfg(test)]
+pub(crate) use test_override::OverrideMaxBidiStreamsServerTls;
 
 /// Wraps a [`fulmar_proto::Bytes`] chunk into a [`QuicBytes`] without copying payload octets.
 #[inline]
@@ -135,6 +137,107 @@ mod seeded {
         return Err(CryptoError);
       }
       Ok(body)
+    }
+  }
+}
+
+#[cfg(test)]
+mod test_override {
+  use super::tls::ServerTls;
+  use core::fmt;
+  use quinn_proto::{
+    ConnectionId, Side,
+    crypto::{self, ServerConfig as _, UnsupportedVersion},
+    transport_parameters::TransportParameters,
+  };
+  use std::sync::Arc;
+
+  /// Wraps [`ServerTls`] for tests to advertise an arbitrary `initial_max_streams_bidi` transport
+  /// parameter (such as `2^60`) without making `quinn-proto`'s server preallocate that many local
+  /// stream entries.
+  pub(crate) struct OverrideMaxBidiStreamsServerTls {
+    inner: Arc<ServerTls>,
+    max_streams_bidi: u64,
+  }
+
+  impl OverrideMaxBidiStreamsServerTls {
+    pub(crate) fn new(inner: Arc<ServerTls>, max_streams_bidi: u64) -> Arc<Self> {
+      Arc::new(Self {
+        inner,
+        max_streams_bidi,
+      })
+    }
+  }
+
+  impl fmt::Debug for OverrideMaxBidiStreamsServerTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("OverrideMaxBidiStreamsServerTls")
+        .field("max_streams_bidi", &self.max_streams_bidi)
+        .finish_non_exhaustive()
+    }
+  }
+
+  fn decode_varint(input: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *input.get(*pos)?;
+    let len = 1usize << (first >> 6);
+    if *pos + len > input.len() {
+      return None;
+    }
+    let mut val = u64::from(first & 0x3f);
+    for &b in &input[*pos + 1..*pos + len] {
+      val = (val << 8) | u64::from(b);
+    }
+    *pos += len;
+    Some(val)
+  }
+
+  fn encode_varint(out: &mut Vec<u8>, value: u64) {
+    let mut tmp = [0u8; 8];
+    let n = h3_proto::varint::encode(value, &mut tmp).expect("varint fits 62 bits");
+    out.extend_from_slice(&tmp[..n]);
+  }
+
+  impl crypto::ServerConfig for OverrideMaxBidiStreamsServerTls {
+    fn initial_keys(
+      &self,
+      version: u32,
+      dst_cid: &ConnectionId,
+    ) -> Result<crypto::Keys, UnsupportedVersion> {
+      self.inner.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+      self.inner.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+      self: Arc<Self>,
+      version: u32,
+      params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+      let mut raw = Vec::new();
+      params.write(&mut raw);
+      let mut patched_bytes = Vec::with_capacity(raw.len() + 16);
+      let mut pos = 0usize;
+      while pos < raw.len() {
+        let start = pos;
+        let id = decode_varint(&raw, &mut pos).expect("valid tp id");
+        let len = decode_varint(&raw, &mut pos).expect("valid tp len") as usize;
+        pos += len;
+        if id != 0x08 {
+          patched_bytes.extend_from_slice(&raw[start..pos]);
+        }
+      }
+      let mut val_buf = Vec::new();
+      encode_varint(&mut val_buf, self.max_streams_bidi);
+      encode_varint(&mut patched_bytes, 0x08);
+      encode_varint(&mut patched_bytes, val_buf.len() as u64);
+      patched_bytes.extend_from_slice(&val_buf);
+
+      let mut slice = patched_bytes.as_slice();
+      let patched =
+        TransportParameters::read(Side::Client, &mut slice).expect("patched transport params");
+      self.inner.clone().start_session(version, &patched)
     }
   }
 }
