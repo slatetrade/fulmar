@@ -335,7 +335,7 @@ fn row_x1() {
   let mut t = BarePeer::transport_from_limits(Limits::server());
   t.max_concurrent_bidi_streams(VarInt::from_u32(1));
   let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
-  let _ = peer.open_h3_critical(&[(0x06, 64)]);
+  let _ = peer.open_h3_critical(&[(0x06, 256)]);
   let mut evs = Vec::new();
   let dl = net.now() + Duration::from_millis(200);
   drive_with_peer(

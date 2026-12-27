@@ -597,7 +597,7 @@ impl<Ro: Role> Conn<Ro> {
             self
               .core
               .reset_stream(h3_stream_id(id), Code::REQUEST_CANCELLED.get());
-            self.flush(sc);
+            self.flush_with_stream_error(sc, Some((slot, end, None)));
           }
           self.end_out(slot, Code::REQUEST_CANCELLED, sc);
         }
@@ -606,7 +606,7 @@ impl<Ro: Role> Conn<Ro> {
           self
             .core
             .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
-          self.flush(sc);
+          self.flush_with_stream_error(sc, Some((slot, end, None)));
           self.stop_in_with_end(slot, Code::NO_ERROR, end, false, sc);
         }
       } else {
@@ -1813,7 +1813,7 @@ impl<Ro: Role> Conn<Ro> {
           self
             .core
             .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
-          self.flush(sc);
+          self.flush_with_stream_error(sc, Some((slot, end, None)));
           self.stop_in_with_end(slot, Code::NO_ERROR, end, false, sc);
         }
       } else {
@@ -2952,19 +2952,14 @@ impl<Ro: Role> Conn<Ro> {
         let keep_rx = false;
 
         if !keep_rx {
+          let end = End::OwnClose(ErrorKind::Closed);
           if let Some(id) = id {
             self
               .core
               .stop_receiving(h3_stream_id(id), Code::REQUEST_REJECTED.get());
-            self.flush(sc);
+            self.flush_with_stream_error(sc, Some((slot, end, None)));
           }
-          self.stop_in_with_end(
-            slot,
-            Code::REQUEST_REJECTED,
-            End::OwnClose(ErrorKind::Closed),
-            false,
-            sc,
-          );
+          self.stop_in_with_end(slot, Code::REQUEST_REJECTED, end, false, sc);
         }
         if let Some(s) = self.streams.get_mut(slot) {
           s.events = 0;
@@ -3020,7 +3015,7 @@ impl<Ro: Role> Conn<Ro> {
 
     if let Some(id) = id {
       self.core.reset_stream(h3_stream_id(id), code.get());
-      self.flush(sc);
+      self.flush_with_stream_error(sc, Some((slot, end, None)));
     }
     self.end_out(slot, code, sc);
     self.stop_in_with_end(slot, code, end, false, sc);
@@ -3202,11 +3197,11 @@ impl<Ro: Role> Conn<Ro> {
         .is_some_and(|s| matches!(s.rx, RxState::Head | RxState::Body))
         && let Some(id) = id
       {
+        self.stop_in_with_end(slot, Code::NO_ERROR, End::OwnReset, true, sc);
         self
           .core
           .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
         self.flush(sc);
-        self.stop_in_with_end(slot, Code::NO_ERROR, End::OwnReset, true, sc);
       }
     } else {
       #[cfg(test)]
