@@ -9,8 +9,8 @@ cd "$(dirname "$0")/.."
 
 # The first word is the group.
 groups="\
-exchange whole talk cut clock fail handover
-parties reading answering window first_read pause unread drops in_place_echo last_byte_wake
+exchange whole talk cut clock fail handover in_place_echo
+parties reading answering window first_read pause unread sends_first drops last_byte_wake
 next next_writer next_reader late_reader drop_responder_wake
 rules each_rule_is_needed"
 

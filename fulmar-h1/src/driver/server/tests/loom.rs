@@ -11,7 +11,7 @@ use crate::driver::server::{
 };
 use fulmar_net::NetStream;
 use fulmar_proto::{
-  Body, BodyLength, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
+  Body, BodyLength, Bytes, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
 };
 use futures_util::{AsyncRead, AsyncWrite};
 use loom::{
@@ -156,6 +156,7 @@ struct LoomSocketState {
   inb_eof: bool,
   eof_pending: bool,
   read_waker: Option<Waker>,
+  in_waiter: Option<Waker>,
   out: Vec<u8>,
   write_room: usize,
   write_waker: Option<Waker>,
@@ -178,6 +179,7 @@ fn loom_pair(initial_in: &[u8], initial_room: usize) -> (LoomSocket, LoomPeer) {
     inb_eof: false,
     eof_pending: false,
     read_waker: None,
+    in_waiter: None,
     out: Vec::new(),
     write_room: initial_room,
     write_waker: None,
@@ -271,6 +273,20 @@ impl LoomPeer {
     .await;
   }
 
+  /// Waits until the server has taken everything that was pushed.
+  async fn wait_taken(&self) {
+    poll_fn(|cx| {
+      let mut st = self.state.lock().unwrap();
+      if st.inb.is_empty() {
+        Poll::Ready(())
+      } else {
+        st.in_waiter = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
   /// Fails the socket in both directions and wakes both slots.
   fn fail(&self) {
     let (rw, ww, ow) = {
@@ -315,6 +331,11 @@ impl AsyncRead for LoomSocket {
       let n = buf.len().min(st.inb.len());
       for slot in &mut buf[..n] {
         *slot = st.inb.pop_front().unwrap();
+      }
+      let taken = st.inb.is_empty().then(|| st.in_waiter.take()).flatten();
+      drop(st);
+      if let Some(w) = taken {
+        w.wake();
       }
       return Poll::Ready(Ok(n));
     }
@@ -529,6 +550,7 @@ fn begin_body(body: &mut Body) {
 const REQ1_GET: &[u8] = b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n";
 const REQ1_POST4: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n";
 const REQ1_POST2: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n";
+const REQ1_CHUNKED: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
 const REQ2_GET: &[u8] = b"GET /2 HTTP/1.1\r\nHost: h\r\n\r\n";
 const REQ2_POST2: &[u8] = b"POST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n";
 
@@ -1009,6 +1031,51 @@ fn unread() {
   run_unread(FaultSwitches::default());
 }
 
+/// Shared `sends_first` world: a client that reads nothing until all that it sends was taken, and a
+/// chunked body that its reader drops while the answer is on its way. The engine drains such a body
+/// only behind the answer, so the drain begins with the drop or with `finish`, whichever is last.
+/// If nobody drained, each side would wait for the other.
+fn run_sends_first(faults: FaultSwitches) {
+  // `HTTP/1.1 200 OK\r\ndate: <29 bytes>\r\ncontent-length: 2\r\n\r\n` is 75 bytes. The head goes
+  // out while the body is read, and leaves no room for the two bytes behind it.
+  const HEAD_LEN: usize = 75;
+  run_model(move || {
+    let (mut conn, peer) = make_server(REQ1_CHUNKED, HEAD_LEN, 128, 256, faults);
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let head = Response::new(StatusCode::OK).map_body(|_| ());
+    let mut w = block_on(resp1.start(head, BodyLength::Exact(2))).unwrap();
+    assert_eq!(peer.output().len(), HEAD_LEN);
+
+    let t_reader = thread::spawn(move || {
+      drop(body1);
+    });
+
+    let t_writer = thread::spawn(move || {
+      block_on(w.send(Bytes::copy_from_slice(b"ok"))).unwrap();
+      block_on(w.finish(None)).unwrap();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer.push(b"2\r\nab\r\n0\r\n\r\n");
+      block_on(peer.wait_taken());
+      peer.grant_room(256);
+      peer.send_eof();
+    });
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_writer.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+#[test]
+fn sends_first() {
+  run_sends_first(FaultSwitches::default());
+}
+
 /// Shared `drops` world: dropping body, responder, or both in `whole`.
 fn run_drops(faults: FaultSwitches, drop_body: bool, drop_resp: bool) {
   run_model(move || {
@@ -1301,7 +1368,7 @@ const WRONG_PARTY: &str = "event reached wrong party";
 const TOO_EARLY: &str = "Request taken while previous response output still waits";
 
 #[rustfmt::skip]
-const FAULTS: [Fault; 14] = [
+const FAULTS: [Fault; 15] = [
   ("late_waker in reading", |f| f.late_waker = true, run_reading, HANG),
   ("late_waker in answering", |f| f.late_waker = true, run_answering, HANG),
   ("own_waker in whole", |f| f.own_waker = true, run_whole, HANG),
@@ -1311,6 +1378,7 @@ const FAULTS: [Fault; 14] = [
   ("no_window_wake in window", |f| f.no_window_wake = true, run_window, HANG),
   ("no_ahead_wake in pause", |f| f.no_ahead_wake = true, run_pause, HANG),
   ("drain_unsaid in unread", |f| f.drain_unsaid = true, run_unread, HANG),
+  ("drain_unsaid in sends_first", |f| f.drain_unsaid = true, run_sends_first, HANG),
   ("no_drop_wake in drop_responder_wake", |f| f.no_drop_wake = true, run_drop_responder_wake, HANG),
   ("no_last_byte_wake in last_byte_wake", |f| f.no_last_byte_wake = true, run_last_byte_wake, HANG),
   ("late_take in next_writer", |f| f.late_take = true, run_next_writer, HANG),
