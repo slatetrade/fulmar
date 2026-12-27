@@ -6637,7 +6637,7 @@ fn setup_released_end_ending(
   let sa = addr("192.0.2.2:443");
   let ca = client_addr((seed % 200) as usize);
   let mut s_transport =
-    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(max_bidi as usize));
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(max_bidi));
   s_transport.stream_receive_window(VarInt::from_u32(1_024));
   s_transport.max_concurrent_bidi_streams(VarInt::from_u32(max_bidi));
   s_transport.max_idle_timeout(None);
@@ -6889,7 +6889,7 @@ fn released_ending_stop_sending_and_connection_lost() {
         c.stats().streams() == 0
           && e
             .iter()
-            .any(|ev| matches!(ev, Event::Closed(id) if *id == cid))
+            .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
       },
     );
     assert_eq!(client.stats().streams(), 0);
@@ -6898,7 +6898,7 @@ fn released_ending_stop_sending_and_connection_lost() {
     assert!(
       evs
         .iter()
-        .any(|ev| matches!(ev, Event::Closed(id) if *id == cid))
+        .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
     );
     assert!(
       !evs.iter().any(|e| event_key(e) == Some(key)),

@@ -2717,7 +2717,7 @@ async fn last_handle_drops_behind_finish_with_trailers() {
         req_recorded = true;
         order_srv.lock().unwrap().push("request_complete");
       }
-      if matches!(ev, Event::Closed(_)) {
+      if matches!(ev, Event::Closed(..)) {
         order_srv.lock().unwrap().push("conn_closed");
       }
     });
