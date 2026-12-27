@@ -34,7 +34,7 @@ fn encode_oracle_with(enc: &mut FulmarEncoder<'_>, oracle: &FieldListOracle) -> 
     let policy = if is_sensitive(n) {
       IndexingPolicy::NeverIndex
     } else {
-      IndexingPolicy::Index
+      IndexingPolicy::Auto
     };
     enc
       .encode_field_vec(n.as_bytes(), v.as_bytes(), policy, &mut out)
@@ -1263,7 +1263,7 @@ fn hpack_encode_single_cases(
           let pol = if is_sensitive(n) {
             IndexingPolicy::NeverIndex
           } else {
-            IndexingPolicy::Index
+            IndexingPolicy::Auto
           };
           at += enc
             .encode_field(n.as_bytes(), v.as_bytes(), pol, &mut dst[at..])
@@ -1300,7 +1300,7 @@ fn hpack_encode_single_cases(
             let pol = if is_sensitive(n) {
               IndexingPolicy::NeverIndex
             } else {
-              IndexingPolicy::Index
+              IndexingPolicy::Auto
             };
             at += e
               .encode_field(n.as_bytes(), v.as_bytes(), pol, &mut buf[at..])
@@ -1320,7 +1320,7 @@ fn hpack_encode_single_cases(
           let pol = if is_sensitive(n) {
             IndexingPolicy::NeverIndex
           } else {
-            IndexingPolicy::Index
+            IndexingPolicy::Auto
           };
           at += enc
             .encode_field(
@@ -1370,7 +1370,7 @@ fn hpack_encode_single_cases(
           let pol = if is_sensitive(n) {
             IndexingPolicy::NeverIndex
           } else {
-            IndexingPolicy::Index
+            IndexingPolicy::Auto
           };
           at += e
             .encode_field(n.as_bytes(), v.as_bytes(), pol, &mut buf[at..])
@@ -1388,7 +1388,7 @@ fn hpack_encode_single_cases(
           let pol = if is_sensitive(n) {
             IndexingPolicy::NeverIndex
           } else {
-            IndexingPolicy::Index
+            IndexingPolicy::Auto
           };
           at += enc
             .encode_field(
@@ -1984,7 +1984,7 @@ fn hpack_encode_changing_cases(
             let pol = if is_sensitive(n) {
               IndexingPolicy::NeverIndex
             } else {
-              IndexingPolicy::Index
+              IndexingPolicy::Auto
             };
             at += e
               .encode_field(n.as_bytes(), v.as_bytes(), pol, &mut buf[at..])
@@ -2004,7 +2004,7 @@ fn hpack_encode_changing_cases(
             let pol = if is_sensitive(n) {
               IndexingPolicy::NeverIndex
             } else {
-              IndexingPolicy::Index
+              IndexingPolicy::Auto
             };
             at += enc
               .encode_field(
