@@ -16,6 +16,7 @@ use quic_sim::SimNet;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ED25519};
 use std::{
   alloc::{GlobalAlloc, Layout, System},
+  io::Write as _,
   net::SocketAddr,
   sync::{
     Arc,
@@ -287,7 +288,8 @@ fn sizes() {
   let client_per_conn = client_total / N;
   let server_per_conn = server_total / N;
 
-  eprintln!(
+  let _ = writeln!(
+    std::io::stderr(),
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"
   );
 

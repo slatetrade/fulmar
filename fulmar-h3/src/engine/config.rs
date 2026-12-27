@@ -1,5 +1,7 @@
 //! Validated endpoint configurations shared across connections and server shards.
 
+#[cfg(any(test, feature = "test-harness"))]
+use crate::quic::{FixedTimeSource, SeededTokenKey};
 use crate::{
   Admission, ClientOptions, Limits, ServerOptions,
   engine::keys::{CidKey, ResetKey, Secret},
@@ -114,6 +116,17 @@ impl ServerConfig {
     let cid_key = Arc::new(CidKey::new(&secret, tls.hkdf()));
     let reset_key = Arc::new(ResetKey::new(&secret, tls.hkdf()));
 
+    #[cfg(any(test, feature = "test-harness"))]
+    let mut quic = match options.rng_seed {
+      Some(seed) => {
+        let token_key = Arc::new(SeededTokenKey::new(seed, tls.hkdf()));
+        let mut cfg = QuicServerConfig::new(tls.clone(), token_key);
+        cfg.time_source(Arc::new(FixedTimeSource));
+        cfg
+      }
+      None => QuicServerConfig::with_crypto(tls.clone()),
+    };
+    #[cfg(not(any(test, feature = "test-harness")))]
     let mut quic = QuicServerConfig::with_crypto(tls.clone());
     quic.transport_config(transport);
     #[cfg(test)]

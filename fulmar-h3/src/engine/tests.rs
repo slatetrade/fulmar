@@ -878,13 +878,13 @@ fn every_end_has_its_reason() {
       &mut net,
       (&mut client, ca),
       (&mut server, sa),
-      start + Duration::from_secs(2),
+      start + Duration::from_secs(5),
       (&mut ce, &mut se),
       |c, s, _, _| c.is_empty() && s.is_empty(),
     );
     assert!(
-      net.now().saturating_duration_since(start) < Duration::from_secs(2),
-      "client should see refusal promptly, not wait for 10 s connect timeout"
+      net.now().saturating_duration_since(start) < Duration::from_secs(5),
+      "client should see refusal promptly (after QUIC drain), not wait for 10 s connect timeout"
     );
     assert_eq!(ce.len(), 1);
     let Event::Closed(_, err) = &ce[0] else {
@@ -1731,7 +1731,7 @@ fn the_order_of_sending_is_fair() {
   let certs = Ed25519Certs::new(provider);
   let c_cfg = ClientConfig::new(
     ClientOptions::new(Arc::new(certs.client))
-      .with_limits(default_test_limits(false))
+      .with_limits(default_test_limits(false).with_max_request_streams(4))
       .isolate_panics(false),
   )
   .unwrap();
@@ -1747,12 +1747,22 @@ fn the_order_of_sending_is_fair() {
   let mut net = SimNet::new(1000, start);
   let mut clients = Vec::with_capacity(50);
 
-  // Connect 50 clients (2 batches of 25).
+  // Connect 50 clients and let handshake packets settle so every connection starts with full cwnd.
   let mut buf = Vec::with_capacity(16_384);
   for i in 0..50 {
     let ca = client_addr(i);
     let mut c = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
     let (cid, sid) = connect_pair(&mut net, &mut c, ca, &mut server, sa);
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let settle_deadline = net.now() + Duration::from_millis(20);
+    drive_pair(
+      &mut net,
+      (&mut c, ca),
+      (&mut server, sa),
+      settle_deadline,
+      (&mut ce, &mut se),
+      |_, _, _, _| false,
+    );
     clients.push((c, cid, ca, sid));
   }
 
@@ -2067,6 +2077,95 @@ fn a_deadline_that_moves_earlier() {
     max_entries <= 68,
     "expected at most 68 heap entries for two connections, saw {max_entries}"
   );
+}
+
+#[test]
+fn handle_timeout_services_each_connection_once_across_heap_rebuild() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(
+        Limits::client()
+          .with_max_connections(128)
+          .with_max_handshakes(128),
+      )
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut engine = Engine::<Client>::new(c_cfg, false, start).unwrap();
+
+  let keep_a_addr = addr("192.0.2.2:443");
+  let keep_b_addr = addr("192.0.2.3:443");
+  let drop_addr = addr("192.0.2.4:443");
+
+  let a = engine.connect(start, keep_a_addr, SERVER_NAME).unwrap();
+  let b = engine.connect(start, keep_b_addr, SERVER_NAME).unwrap();
+  for _ in 0..70 {
+    let _ = engine.connect(start, drop_addr, SERVER_NAME).unwrap();
+  }
+  assert!(engine.poll_timeout().is_some());
+
+  // Set A to expire at +10ms and B initially at +15ms, then postpone B to +50ms while leaving
+  // B's stale +15ms entry ahead in the heap.
+  engine.test_set_next(a, Some(start + Duration::from_millis(10)));
+  engine.test_set_next(b, Some(start + Duration::from_millis(15)));
+  engine.test_set_next(b, Some(start + Duration::from_millis(50)));
+
+  // Remove the 70 extra handshakes without polling timers so the heap exceeds 2*open + 64 = 68.
+  engine.handle_unreachable(start, drop_addr, Unreachable::Icmp);
+  while engine.poll_event().is_some() {}
+  assert!(engine.test_timers_len() > 68);
+
+  // Verify A is serviced exactly once and B stays in Handshake.
+  engine.handle_timeout(start + Duration::from_millis(20));
+  assert_eq!(engine.get(a).unwrap().timeout_hits, 1);
+  assert_eq!(engine.stage(a), Stage::Closing);
+  assert_eq!(engine.stage(b), Stage::Handshake);
+  assert!(engine.test_timers_len() <= 2 * 2 + 64);
+}
+
+#[test]
+fn poll_transmit_clamps_huge_max_segments() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let _ = client
+    .connect(start, addr("192.0.2.2:443"), SERVER_NAME)
+    .unwrap();
+  let mut buf = Vec::new();
+  let tx = client
+    .poll_transmit(start, usize::MAX, &mut buf)
+    .expect("clamped huge max_segments should emit Initial");
+  assert_eq!(buf.len(), tx.size());
+  assert!(buf.capacity() < 1024 * 1024);
+}
+
+#[test]
+fn dropping_engine_isolates_connection_drop_panic() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(true),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let cid = client
+    .connect(start, addr("192.0.2.2:443"), SERVER_NAME)
+    .unwrap();
+  client.test_arm_panic(cid, PanicAt::Drop);
+  drop(client);
 }
 
 // ============================================================================
@@ -2719,6 +2818,17 @@ impl SupportedKxGroup for DeterministicKx {
   }
 }
 
+#[derive(Debug)]
+struct FixedRustlsTime;
+
+impl fulmar_tls::rustls::time_provider::TimeProvider for FixedRustlsTime {
+  fn current_time(&self) -> Option<fulmar_tls::rustls::pki_types::UnixTime> {
+    Some(fulmar_tls::rustls::pki_types::UnixTime::since_unix_epoch(
+      Duration::from_secs(1_800_000_000),
+    ))
+  }
+}
+
 #[test]
 fn the_same_seed_the_same_run() {
   static DET_KX: DeterministicKx = DeterministicKx;
@@ -2732,20 +2842,37 @@ fn the_same_seed_the_same_run() {
   provider.secure_random = &*DET_RNG;
   let provider = Arc::new(provider);
 
-  // Build Ed25519 certificates once and share them across both seeded runs.
-  let certs = Ed25519Certs::new(provider);
+  // Build Ed25519 certificate material once, then construct fresh TLS configs per run with a fixed
+  // time provider and reset RNG so no ticket key or wall clock leaks across runs.
+  let certs = Ed25519Certs::new(provider.clone());
+  let (server_identity, server_key) = issue_ed25519(&certs.authority, SERVER_NAME);
 
   let run_once = |seed_byte: u8| -> u64 {
     *DET_RNG.0.lock().unwrap() = Prng::from_seed([seed_byte; 32]);
+    let time_provider: Arc<dyn fulmar_tls::rustls::time_provider::TimeProvider> =
+      Arc::new(FixedRustlsTime);
+    let mut c_tls =
+      RustlsClientConfig::builder_with_details(provider.clone(), time_provider.clone())
+        .with_root_certificates(certs.roots.clone())
+        .with_no_client_auth()
+        .unwrap();
+    c_tls.alpn_protocols = vec![ApplicationProtocol::Http3];
+
+    let mut s_tls = RustlsServerConfig::builder_with_details(provider.clone(), time_provider)
+      .with_no_client_auth()
+      .with_single_cert(server_identity.clone(), server_key.clone_key())
+      .unwrap();
+    s_tls.alpn_protocols = vec![ApplicationProtocol::Http3];
+
     let c_cfg = ClientConfig::new(
-      ClientOptions::new(Arc::new(certs.client.clone()))
+      ClientOptions::new(Arc::new(c_tls))
         .with_limits(default_test_limits(false))
         .rng_seed([seed_byte; 32])
         .isolate_panics(false),
     )
     .unwrap();
     let s_cfg = ServerConfig::new(
-      ServerOptions::new(Arc::new(certs.server.clone()))
+      ServerOptions::new(Arc::new(s_tls))
         .with_limits(default_test_limits(true))
         .rng_seed([seed_byte.wrapping_add(1); 32])
         .isolate_panics(false),

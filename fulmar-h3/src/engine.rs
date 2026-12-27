@@ -44,6 +44,12 @@ use std::{
 /// Maximum queued datagrams awaiting forwarding to another server shard.
 const MAX_FOREIGN: usize = 256;
 
+/// Upper bound on datagrams requested from `quinn-proto` in one transmit batch.
+///
+/// `quinn-proto` reserves `max_datagrams * segment_size` upfront, so clamping prevents excessive
+/// allocations or capacity overflow when callers pass very large limits.
+const MAX_TRANSMIT_SEGMENTS: usize = 64;
+
 /// Maximum queued endpoint-level response datagrams (Retry, Refuse, Version Negotiation, Reset).
 const MAX_ANSWERS: usize = 64;
 
@@ -149,6 +155,8 @@ struct Conn<Ro> {
   drop_bomb: DropBomb,
   #[cfg(test)]
   echo: TestEcho,
+  #[cfg(test)]
+  timeout_hits: usize,
 }
 
 #[cfg(test)]
@@ -222,6 +230,20 @@ pub struct Engine<Ro: Role> {
   role: PhantomData<fn() -> Ro>,
   #[cfg(test)]
   endpoint_panic_next: bool,
+}
+
+impl<Ro: Role> Drop for Engine<Ro> {
+  fn drop(&mut self) {
+    let isolate = self.state.isolate_panics();
+    for (_, slot) in &mut self.conns {
+      if let Some(conn) = slot.take()
+        && wall(isolate, || drop(conn)).is_err()
+      {
+        fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
+        self.stats.panics = self.stats.panics.saturating_add(1);
+      }
+    }
+  }
 }
 
 impl<Ro: Role> fmt::Debug for Engine<Ro> {
@@ -520,7 +542,7 @@ impl<Ro: Role> Engine<Ro> {
       return Some(transmit);
     }
 
-    let max_segments = max_segments.max(1);
+    let max_segments = max_segments.clamp(1, MAX_TRANSMIT_SEGMENTS);
     let isolate = self.state.isolate_panics();
     let count = self.send.len();
     for _ in 0..count {
@@ -572,16 +594,17 @@ impl<Ro: Role> Engine<Ro> {
   /// Earliest deadline at which [`handle_timeout`](Self::handle_timeout) must be called.
   pub fn poll_timeout(&mut self) -> Option<Instant> {
     self.run();
-    self.peek_timeout()
+    self.peek_timeout(true)
   }
 
   /// Advances connection timers to `now`.
   pub fn handle_timeout(&mut self, now: Instant) {
     self.now = now;
     self.run();
+    self.rebuild_timers_if_bloated();
 
     let mut list = Vec::new();
-    while let Some(at) = self.peek_timeout() {
+    while let Some(at) = self.peek_timeout(false) {
       if at > now {
         break;
       }
@@ -610,6 +633,10 @@ impl<Ro: Role> Engine<Ro> {
         let Some(conn) = self.get_mut(id) else {
           continue;
         };
+        #[cfg(test)]
+        {
+          conn.timeout_hits = conn.timeout_hits.saturating_add(1);
+        }
         wall(isolate, || {
           #[cfg(test)]
           conn.maybe_panic(PanicAt::HandleTimeout);
@@ -624,6 +651,7 @@ impl<Ro: Role> Engine<Ro> {
     }
 
     self.run();
+    self.rebuild_timers_if_bloated();
   }
 
   /// Returns the next lifecycle [`Event`], if any.
@@ -926,6 +954,8 @@ impl<Ro: Role> Engine<Ro> {
       drop_bomb: DropBomb(false),
       #[cfg(test)]
       echo: TestEcho::default(),
+      #[cfg(test)]
+      timeout_hits: 0,
     });
 
     let generation = if let Some((gen_ref, slot)) = self.conns.get_mut(idx) {
@@ -1260,7 +1290,7 @@ impl<Ro: Role> Engine<Ro> {
     self.touch(id);
   }
 
-  fn rearm(&mut self, id: ConnId) {
+  fn rearm_one(&mut self, id: ConnId) {
     if let Some(conn) = conn_mut(&mut self.conns, id) {
       let next_due = due(conn);
       if let Some(d) = next_due
@@ -1270,7 +1300,9 @@ impl<Ro: Role> Engine<Ro> {
         self.timers.push(Reverse((d, id)));
       }
     }
+  }
 
+  fn rebuild_timers_if_bloated(&mut self) {
     let limit = self.open.saturating_mul(2).saturating_add(64);
     if self.timers.len() > limit {
       self.timers.clear();
@@ -1292,7 +1324,12 @@ impl<Ro: Role> Engine<Ro> {
     }
   }
 
-  fn peek_timeout(&mut self) -> Option<Instant> {
+  fn rearm(&mut self, id: ConnId) {
+    self.rearm_one(id);
+    self.rebuild_timers_if_bloated();
+  }
+
+  fn peek_timeout(&mut self, allow_rebuild: bool) -> Option<Instant> {
     while let Some(&Reverse((at, id))) = self.timers.peek() {
       let Some(conn) = conn_mut(&mut self.conns, id) else {
         let _ = self.timers.pop();
@@ -1307,7 +1344,10 @@ impl<Ro: Role> Engine<Ro> {
       }
       let _ = self.timers.pop();
       conn.armed = None;
-      self.rearm(id);
+      self.rearm_one(id);
+      if allow_rebuild {
+        self.rebuild_timers_if_bloated();
+      }
     }
     None
   }
