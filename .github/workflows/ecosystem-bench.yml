@@ -30,6 +30,16 @@ on:
         required: false
         default: false
         type: boolean
+      sockets_mode:
+        description: 'Suite 8: build, smoke, or measure'
+        required: false
+        default: 'measure'
+        type: string
+      sockets_cases:
+        description: 'Optional comma-separated suite 8 rows, groups, or case patterns'
+        required: false
+        default: 'suite8'
+        type: string
       callgrind_rows:
         description: 'Optional comma-separated callgrind targets (pkg|selector[|iters], e.g. bench-h2|6a_hpack_static_req|2000)'
         required: false
@@ -722,5 +732,75 @@ jobs:
         with:
           name: sockets-pilot-results
           path: socket-results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sockets-build:
+    name: socket build (${{ matrix.os }}, ${{ matrix.program }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        program: [server-fulmar, server-hyper, server-actix, server-ntex, server-monoio, client-fulmar, client-hyper, client-reqwest, client-curl, client-fulmar-blocking, client-ureq, client-curl-blocking]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ecosystem-bench/bench-sockets/${{ matrix.program }} -> target
+            ecosystem-bench/bench-sockets/${{ matrix.program }} -> target-count
+          key: sockets-${{ matrix.os }}-${{ matrix.program }}
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config libssl-dev libcurl4-openssl-dev libnghttp2-dev clang
+      - name: Build release and counting executables
+        id: build
+        continue-on-error: true
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: bash ecosystem-bench/bench-sockets/build-rust.sh "$PROGRAM" "socket-artifact/$PROGRAM"
+      - name: Upload executable, build logs, and provenance
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-${{ matrix.os }}-${{ matrix.program }}
+          path: socket-artifact/${{ matrix.program }}/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require baseline programs
+        if: steps.build.outcome == 'failure' && contains(fromJSON('["server-fulmar","server-hyper","client-fulmar","client-hyper"]'), matrix.program)
+        run: exit 1
+
+  sockets-native-build:
+    name: socket native build (${{ matrix.os }}, ${{ matrix.program }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'build'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        program: [nginx, nghttp2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential g++-14 pkg-config libssl-dev zlib1g-dev libev-dev libc-ares-dev libpcre2-dev
+      - name: Build native programs
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: bash ecosystem-bench/bench-sockets/build-native.sh "$PROGRAM" "socket-artifact/$PROGRAM"
+      - name: Upload executable and provenance
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-${{ matrix.os }}-${{ matrix.program }}
+          path: socket-artifact/${{ matrix.program }}/
           if-no-files-found: warn
           retention-days: 30
