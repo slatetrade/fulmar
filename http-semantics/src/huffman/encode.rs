@@ -63,17 +63,39 @@ fn run(input: &[u8], out: &mut [u8]) -> Option<usize> {
   };
   let (eights, rest) = input.as_chunks::<8>();
   for eight in eights {
-    if !writer.eight(eight, out) {
+    if !writer.eight(eight.map(entry), out) {
       writer = by_fours(writer, eight, out)?;
     }
   }
-  writer.fours(rest, out)?;
+  if !rest.is_empty() && !writer.eight(last_entries(input, rest), out) {
+    writer = by_fours(writer, rest, out)?;
+  }
   writer.end(out)
+}
+
+/// The entries of `rest`, the up to seven octets that `input` ends with, and zeros for
+/// those that are missing to eight. A zero is an entry without bits.
+#[inline(always)]
+fn last_entries(input: &[u8], rest: &[u8]) -> [u64; 8] {
+  if let Some(last) = input.last_chunk::<8>() {
+    // The first ones of these are encoded already.
+    let mut to_skip = 8usize.saturating_sub(rest.len());
+    return last.map(|octet| {
+      let is_encoded = to_skip > 0;
+      to_skip = to_skip.saturating_sub(1);
+      if is_encoded { 0 } else { entry(octet) }
+    });
+  }
+  let mut entries = [0; 8];
+  for (slot, &octet) in entries.iter_mut().zip(rest) {
+    *slot = entry(octet);
+  }
+  entries
 }
 
 /// Apart, and with the writer by its value, so that it stays in registers around this.
 #[inline(never)]
-fn by_fours(mut writer: Writer, octets: &[u8; 8], out: &mut [u8]) -> Option<Writer> {
+fn by_fours(mut writer: Writer, octets: &[u8], out: &mut [u8]) -> Option<Writer> {
   writer.fours(octets, out)?;
   Some(writer)
 }
@@ -103,8 +125,8 @@ impl Writer {
   /// that or the room is too short, and that nothing has changed. Eight octets of a head
   /// have about 50 bits.
   #[inline(always)]
-  fn eight(&mut self, octets: &[u8; 8], out: &mut [u8]) -> bool {
-    let [a, b, c, d, e, f, g, h] = octets.map(entry);
+  fn eight(&mut self, entries: [u64; 8], out: &mut [u8]) -> bool {
+    let [a, b, c, d, e, f, g, h] = entries;
     let (front, front_len) = join([a, b, c, d]);
     let (back, back_len) = join([e, f, g, h]);
     let codes = front | back.wrapping_shr(front_len);
