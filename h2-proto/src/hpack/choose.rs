@@ -6,6 +6,8 @@
 //! times, whatever their field is called. It gives itself away by the value before
 //! it, which went in and was never used.
 
+use super::static_table;
+
 /// What is done with a field when the encoder may choose.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) enum Choice {
@@ -37,6 +39,14 @@ impl Choice {
       21 | 34 | 40 | 41 | 44 | 46 | 55 => Self::Never,
       _ => Self::ByUse,
     }
+  }
+
+  /// Whether the choice for a field with this name is [`Secret`](Self::Secret).
+  #[inline]
+  pub(super) fn is_secret(name: &[u8]) -> bool {
+    // Both names have a length that few others have.
+    matches!(name.len(), 13 | 19)
+      && static_table::find_name(name).is_some_and(|index| Self::by_name(index) == Self::Secret)
   }
 }
 

@@ -18,8 +18,9 @@ use std::alloc::Allocator;
 use super::{
   HpackError, Tag,
   choose::Seen,
+  octets::ends,
   static_table,
-  table::{Memory, Table, max_entries_for_size},
+  table::{EntryMeta, Memory, Table, max_entries_for_size},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
@@ -100,7 +101,12 @@ cfg_heap! {
   }
 }
 
-const FACTORS: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db];
+/// Any numbers with as many ones as zeros.
+const FACTORS: [u64; 3] = [
+  0x9e37_79b9_7f4a_7c15,
+  0xe703_7ed1_a0b4_28db,
+  0x8ebc_6af0_9c88_c6e3,
+];
 
 /// The product of both, folded in half.
 #[inline]
@@ -109,29 +115,22 @@ const fn fold(a: u64, b: u64) -> u64 {
   (product as u64) ^ (product.wrapping_shr(64) as u64)
 }
 
-/// A hash of `octets` that begins with `seed`.
+/// A hash of `octets`. No product waits for another one, so a long string takes hardly
+/// longer than a short one.
 #[inline]
-fn hash(seed: u64, octets: &[u8]) -> u64 {
-  let [first, second] = FACTORS;
-  let mut state = fold(seed ^ octets.len() as u64, first);
+fn hash(octets: &[u8]) -> u64 {
+  let [mut first, second, step] = FACTORS;
+  let mut sum = (octets.len() as u64).wrapping_mul(step);
   let (blocks, rest) = octets.as_chunks::<16>();
   for block in blocks {
     let block = u128::from_le_bytes(*block);
-    state = fold(state ^ block as u64, second ^ block.wrapping_shr(64) as u64);
+    let (low, high) = (block as u64, block.wrapping_shr(64) as u64);
+    sum = sum.wrapping_add(fold(low ^ first, high ^ second));
+    // Blocks that change places give another sum.
+    first = first.wrapping_add(step);
   }
-  // The length is in the hash already, so octets may be read twice.
-  let (a, b) = if let (Some(a), Some(b)) = (rest.first_chunk(), rest.last_chunk()) {
-    (u64::from_le_bytes(*a), u64::from_le_bytes(*b))
-  } else if let (Some(a), Some(b)) = (rest.first_chunk(), rest.last_chunk()) {
-    (
-      u64::from(u32::from_le_bytes(*a)),
-      u64::from(u32::from_le_bytes(*b)),
-    )
-  } else {
-    let few = |all: u64, &octet: &u8| all.wrapping_shl(8) | u64::from(octet);
-    (rest.iter().fold(0, few), 0)
-  };
-  fold(state ^ a, second ^ b)
+  let (low, high) = ends(rest);
+  sum.wrapping_add(fold(low ^ first, high ^ second))
 }
 
 /// The hashes of a field.
@@ -145,15 +144,15 @@ impl Key {
   /// `known` is the index of the name in the static table, or `0`.
   #[inline]
   pub(super) fn new(known: usize, name: &[u8], value: &[u8]) -> Self {
-    let [first, second] = FACTORS;
+    let [first, second, _] = FACTORS;
     let name = if known == 0 {
-      hash(first, name)
+      hash(name)
     } else {
-      fold(known as u64 ^ first, second)
+      (known as u64).wrapping_mul(first)
     };
     Self {
       name,
-      field: hash(name, value),
+      field: fold(hash(value) ^ name.rotate_left(32), second),
     }
   }
 
@@ -206,37 +205,54 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   /// Finds the newest entry that `is_it` agrees to, among those that `hash` leads to.
   /// Without places that is any entry.
   #[inline]
-  fn find<T>(
-    &self,
+  fn find<'a>(
+    &'a self,
     hash: u64,
-    is_it: impl Fn(&Table<M>, usize) -> Option<T>,
-  ) -> Option<(usize, T)> {
+    is_it: impl Fn(&'a Table<M>, usize) -> Option<&'a EntryMeta>,
+  ) -> Option<(usize, &'a EntryMeta)> {
+    let table: &Table<M> = self.table;
     let places = self.places.all();
     if places.is_empty() {
-      return (0..self.table.len()).find_map(|at| Some((at, is_it(self.table, at)?)));
+      return (0..table.len()).find_map(|at| Some((at, is_it(table, at)?)));
     }
-    let newest = self.table.number();
     let mut numbers = *places.get(place_of(hash, places.len()))?;
     while numbers != 0 {
-      let at = usize::from(newest.wrapping_sub(numbers as u16));
-      if let Some(found) = is_it(self.table, at) {
-        return Some((at, found));
+      let at = self.at(numbers as u16);
+      if let Some(entry) = is_it(table, at) {
+        return Some((at, entry));
       }
       numbers = numbers.wrapping_shr(16);
     }
     None
   }
 
-  /// Finds the entry with this name and value, and what is noted about it.
+  /// Where the entry with this number is, if it is alive.
   #[inline]
-  pub(super) fn find_field(&self, key: Key, name: &[u8], value: &[u8]) -> Option<(usize, Tag)> {
-    self.find(key.field, |table, at| table.has_field(at, name, value))
+  pub(super) const fn at(&self, number: u16) -> usize {
+    self.table.number().wrapping_sub(number) as usize
   }
 
-  /// Finds the newest entry with this name, and what became of it.
+  /// The number of the entry at `at`.
   #[inline]
-  pub(super) fn find_name(&self, key: Key, name: &[u8]) -> Option<(usize, Seen)> {
-    self.find(key.name, |table, at| table.has_name(at, name))
+  pub(super) const fn number_at(&self, at: usize) -> u16 {
+    self.table.number().wrapping_sub(at as u16)
+  }
+
+  /// Finds the entry with this name and value.
+  #[inline]
+  pub(super) fn find_field(
+    &self,
+    key: Key,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<(usize, &EntryMeta)> {
+    self.find(key.field, |table, at| table.with_field(at, name, value))
+  }
+
+  /// Finds the newest entry with this name.
+  #[inline]
+  pub(super) fn find_name(&self, key: Key, name: &[u8]) -> Option<(usize, &EntryMeta)> {
+    self.find(key.name, |table, at| table.with_name(at, name))
   }
 
   #[inline]

@@ -121,10 +121,9 @@ fn every_octet_counts() {
 #[test]
 fn fields_with_the_same_hash_are_told_apart() {
   // The hash multiplies the first eight octets with the last ones, after it has mixed
-  // in what it knew before. So a value that begins with just that makes it nothing.
+  // each with a factor. So a value that begins with that factor makes nothing of them.
   let name = b"x-id";
-  let [first, _] = FACTORS;
-  let before = fold(key_of(name, b"").name ^ 15, first).to_le_bytes();
+  let before = FACTORS[0].to_le_bytes();
   let values: Vec<Vec<u8>> = (0..6)
     .map(|i| [&before[..], format!("value-{i}").as_bytes()].concat())
     .collect();

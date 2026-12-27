@@ -27,103 +27,42 @@ use crate::{
   error::NoMemory,
 };
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum EncodedFieldPlan {
-  Indexed(usize),
-  Literal {
-    prefix_bits: u32,
-    prefix_flags: u8,
-    name_index: usize,
-    insert: bool,
-  },
-}
+/// What a field takes beside the octets of its name and its value, at most, if no update
+/// of the table's size waits: an index and two lengths.
+const MOST_BESIDE_STRINGS: usize = 32;
 
-impl EncodedFieldPlan {
-  #[inline]
-  const fn inserts(self) -> bool {
-    matches!(self, Self::Literal { insert: true, .. })
-  }
-
-  /// A literal of the same field that does not go into the table.
-  #[inline]
-  const fn without_indexing(self) -> Self {
-    match self {
-      Self::Literal { name_index, .. } => Self::Literal {
-        prefix_bits: 4,
-        prefix_flags: 0x00,
-        name_index,
-        insert: false,
-      },
-      Self::Indexed(_) => self,
-    }
-  }
-}
-
-/// How a field goes out, and what the table has to do with it.
-#[derive(Copy, Clone)]
-struct Plan {
-  wire: EncodedFieldPlan,
-  /// What is known about the field.
-  tag: Tag,
+/// How a field goes out for which there is no entry.
+struct Literal {
+  /// The bits of the representation (RFC 7541, section 6.2).
+  flags: u8,
+  /// The index of an entry with the same name, or 0.
+  name_index: usize,
+  /// Set if the field goes into the table.
+  key: Option<Key>,
   /// What an entry of the table is to remember, and which one.
   seen: Option<(usize, Seen)>,
-  /// Set if the field goes into the table.
-  key: Key,
 }
 
-impl Plan {
-  /// A field that the static table has at `index`.
+impl Literal {
+  const INDEXED: u8 = 0x40;
+  const PLAIN: u8 = 0x00;
+  const NEVER_INDEXED: u8 = 0x10;
+
+  /// One that no table gets.
   #[inline]
-  fn of_static(index: usize) -> Self {
+  const fn new(flags: u8, name_index: usize) -> Self {
     Self {
-      wire: EncodedFieldPlan::Indexed(index),
-      tag: static_table::tag(index),
+      flags,
+      name_index,
+      key: None,
       seen: None,
-      key: Key::default(),
     }
   }
 
-  /// A field that entry `at` of the dynamic table has.
+  /// How many bits of the first octet the index has.
   #[inline]
-  fn of_entry(at: usize, tag: Tag) -> Self {
-    Self {
-      wire: EncodedFieldPlan::Indexed(hpack_index(at)),
-      tag,
-      seen: Some((at, Seen::USED)),
-      key: Key::default(),
-    }
-  }
-
-  /// A literal that no table gets. `is_secret` forbids that to everyone.
-  #[inline]
-  fn literal(name_index: usize, is_secret: bool) -> Self {
-    Self {
-      wire: EncodedFieldPlan::Literal {
-        prefix_bits: 4,
-        prefix_flags: if is_secret { 0x10 } else { 0x00 },
-        name_index,
-        insert: false,
-      },
-      tag: Tag::NONE,
-      seen: None,
-      key: Key::default(),
-    }
-  }
-
-  /// A literal that goes into the table.
-  #[inline]
-  fn inserted(name_index: usize, key: Key) -> Self {
-    Self {
-      wire: EncodedFieldPlan::Literal {
-        prefix_bits: 6,
-        prefix_flags: 0x40,
-        name_index,
-        insert: true,
-      },
-      tag: Tag::NONE,
-      seen: None,
-      key,
-    }
+  const fn prefix_bits(&self) -> u32 {
+    if self.flags == Self::INDEXED { 6 } else { 4 }
   }
 }
 
@@ -189,8 +128,12 @@ struct EncoderState {
   desired_table_size: u32,
   target_table_size: u32,
   pending_min_update: Option<u32>,
+  /// Set only if the other one is.
   pending_final_update: Option<u32>,
   invalidated: bool,
+  /// The number of the entry that the next field probably has. Heads name their fields in
+  /// the same order, so it is the one behind the last that was used.
+  expected: u16,
 }
 
 impl fmt::Debug for Encoder<'_> {
@@ -358,25 +301,16 @@ cfg_heap! {
       if self.invalidated {
         return Err(HpackError::EncoderInvalidated);
       }
-      let had_pending = self.pending_min_update.is_some() || self.pending_final_update.is_some();
-      let mut plan = self.plan_field(table, name, value, policy);
-      plan.tag = Tag::NONE;
-      let needed = self.most_wire_len(name, value, plan.wire)?;
+      let had_updates = self.has_updates();
+      let newest = table.table().number();
+      let most = self.most_wire_len(name, value)?;
       let start = out.len();
-      // One octet to spare: without a place in the table, the index of the name can
-      // be that much longer.
-      extend_zeroed(out, needed.saturating_add(1))?;
+      extend_zeroed(out, most)?;
       let dst = out.get_mut(start..).unwrap_or(&mut []);
-      match self.write_field(table, HeaderField::new(name, value), plan, needed, dst) {
-        Ok((written, did_insert)) => {
-          out.truncate(start.saturating_add(written));
-          Ok((written, did_insert || had_pending))
-        }
-        Err(err) => {
-          out.truncate(start);
-          Err(err)
-        }
-      }
+      let written = self.encode_field(table, name, value, policy, dst, |_| Tag::NONE);
+      out.truncate(start.saturating_add(*written.as_ref().unwrap_or(&0)));
+      let has_changed = had_updates || table.table().number() != newest;
+      written.map(|written| (written, has_changed))
     }
   }
 
@@ -650,6 +584,22 @@ impl<'a> Encoder<'a> {
   }
 }
 
+/// Returns `out` if it has the `needed` octets.
+#[inline]
+fn with_room(out: &mut [u8], needed: usize) -> Result<&mut [u8], HpackError> {
+  if out.len() < needed {
+    let detail = BufferTooSmallDetail::new(needed, out.len());
+    return Err(HpackError::Buffer(detail));
+  }
+  Ok(out)
+}
+
+/// What is left of `out` behind the first `at` octets.
+#[inline]
+fn rest_of(out: &mut [u8], at: usize) -> &mut [u8] {
+  out.get_mut(at..).unwrap_or(&mut [])
+}
+
 /// Returns how long a string of `len` octets is with its length in front.
 #[inline]
 fn literal_len(len: usize) -> Result<usize, HpackError> {
@@ -675,6 +625,7 @@ impl EncoderState {
       pending_min_update: if is_small { Some(max_table_size) } else { None },
       pending_final_update: None,
       invalidated: false,
+      expected: 0,
     }
   }
 
@@ -781,33 +732,269 @@ impl EncoderState {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
-    let mut plan = self.plan_field(table, name, value, policy);
-    plan.tag = check(plan.tag);
-    if let EncodedFieldPlan::Indexed(index) = plan.wire
-      && self.pending_min_update.is_none()
-      && self.pending_final_update.is_none()
+    let at = table.at(self.expected);
+    if policy != IndexingPolicy::NeverIndex
+      && let Some(&entry) = table.table().with_field(at, name, value)
+      && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
     {
-      let written = int::encode(index as u64, 7, 0x80, out)?;
-      if let Some((at, seen)) = plan.seen {
-        table.remember(at, seen);
-      }
-      return Ok(written);
+      check(entry.tag());
+      let next = self.expected.wrapping_add(1);
+      return self.write_entry(table, (at, entry), next, out);
     }
+
+    let known = static_table::find_name(name);
+    let choice = match policy {
+      IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
+      IndexingPolicy::Index => Choice::Always,
+      IndexingPolicy::WithoutIndexing => Choice::Never,
+      IndexingPolicy::NeverIndex => Choice::Secret,
+    };
+    if let Some(first) = known
+      && choice != Choice::Secret
+      && let Some(index) = static_table::with_value(first, value)
+    {
+      check(static_table::tag(index));
+      return self.write_index(index, out);
+    }
+
+    // The value of this field has changed, or it is not where it was expected.
+    let has_changed = table.table().with_name(at, name).is_some();
+    let next = if has_changed {
+      self.expected.wrapping_add(1)
+    } else {
+      self.expected
+    };
+    let literal = match self.look_for(table, known, name, value, policy, choice) {
+      Ok((at, entry)) => {
+        check(entry.tag());
+        let next = if has_changed {
+          next
+        } else {
+          table.number_at(at).wrapping_add(1)
+        };
+        return self.write_entry(table, (at, entry), next, out);
+      }
+      Err(literal) => literal,
+    };
+    let tag = check(Tag::NONE);
+    let written = self.write_literal(table, HeaderField::new(name, value), tag, literal, out)?;
+    self.expected = next;
+    Ok(written)
+  }
+
+  /// Looks for the entry with this name and value, or decides on a literal. Nothing
+  /// changes by that. The static table has the name at `known`, and not the value.
+  #[inline]
+  fn look_for<M: Memory, P: Places>(
+    &self,
+    table: &Indexed<'_, M, P>,
+    known: Option<usize>,
+    name: &[u8],
+    value: &[u8],
+    policy: IndexingPolicy,
+    choice: Choice,
+  ) -> Result<(usize, EntryMeta), Literal> {
+    let index_of = |(at, _): (usize, &EntryMeta)| hpack_index(at);
+    if choice == Choice::Secret {
+      let name_index = known.or_else(|| {
+        let key = Key::new(0, name, &[]);
+        table.find_name(key, name).map(index_of)
+      });
+      let name_index = name_index.unwrap_or(0);
+      return Err(Literal::new(Literal::NEVER_INDEXED, name_index));
+    }
+    if let Some(first) = known
+      && choice == Choice::Never
+      && policy == IndexingPolicy::Auto
+    {
+      return Err(Literal::new(Literal::PLAIN, first));
+    }
+
+    // An entry larger than the table would empty it (RFC 7541, section 4.4).
+    let max = table.table().max_size() as usize;
+    let most = match choice {
+      Choice::Always => max,
+      Choice::ByUse => max.saturating_sub(max.div_ceil(4)),
+      Choice::Never | Choice::Secret => 0,
+    };
+    let size = HeaderField::new(name, value).encoded_size();
+    let fits = size.is_some_and(|size| size <= most);
+    if !fits && table.table().len() == 0 {
+      return Err(Literal::new(Literal::PLAIN, known.unwrap_or(0)));
+    }
+
+    let key = Key::new(known.unwrap_or(0), name, value);
+    if let Some((at, &entry)) = table.find_field(key, name, value) {
+      return Ok((at, entry));
+    }
+    let last = if known.is_none() || choice == Choice::ByUse {
+      table.find_name(key, name)
+    } else {
+      None
+    };
+    let name_index = known.or_else(|| last.map(index_of)).unwrap_or(0);
+    let mut literal = Literal::new(Literal::PLAIN, name_index);
+    if !fits {
+      return Err(literal);
+    }
+    if choice == Choice::ByUse
+      && let Some((at, last)) = last
+      && let Err(seen) = last.seen().admits(key.field())
+    {
+      literal.seen = Some((at, seen));
+      return Err(literal);
+    }
+    literal.flags = Literal::INDEXED;
+    literal.key = Some(key);
+    Err(literal)
+  }
+
+  /// Whether an update of the table's size waits for the next block.
+  #[inline]
+  const fn has_updates(&self) -> bool {
+    self.pending_min_update.is_some()
+  }
+
+  /// Writes the index of entry `at` of the dynamic table. The field after it is expected
+  /// to be entry number `next`.
+  #[inline]
+  fn write_entry<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    (at, entry): (usize, EntryMeta),
+    next: u16,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let written = self.write_index(hpack_index(at), out)?;
+    if entry.seen() != Seen::USED {
+      table.remember(at, Seen::USED);
+    }
+    self.expected = next;
+    Ok(written)
+  }
+
+  /// Writes a field that a table has (RFC 7541, section 6.1).
+  #[inline]
+  fn write_index(&mut self, index: usize, out: &mut [u8]) -> Result<usize, HpackError> {
+    if self.has_updates() {
+      return self.write_index_after_updates(index, out);
+    }
+    int::encode(index as u64, 7, 0x80, out)
+  }
+
+  #[cold]
+  fn write_index_after_updates(
+    &mut self,
+    index: usize,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let len = int::encoded_len(index as u64, 7)?;
+    let needed = self.pending_updates_len()?.saturating_add(len);
+    let out = with_room(out, needed)?;
+    let updates = self.flush_table_size_updates(out)?;
+    let written = int::encode(index as u64, 7, 0x80, rest_of(out, updates))?;
+    Ok(updates.saturating_add(written))
+  }
+
+  /// Writes a field with its value (RFC 7541, section 6.2), and puts it into the table if
+  /// `literal` says so.
+  #[inline]
+  fn write_literal<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    field: HeaderField<'_>,
+    tag: Tag,
+    mut literal: Literal,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let (name, value) = (field.name(), field.value());
     // Counting a string in Huffman code costs as much as writing it. So it is only
     // counted when the room may be too short.
-    let mut needed = self.most_wire_len(name, value, plan.wire)?;
-    if out.len() < needed {
-      needed = self.planned_wire_len(name, value, plan.wire)?;
-      if out.len() < needed {
-        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-          needed,
-          out.len(),
-        )));
+    let is_ample = !self.has_updates()
+      && self.huffman != HuffmanMode::Always
+      && out.len().saturating_sub(MOST_BESIDE_STRINGS) >= name.len().saturating_add(value.len());
+    if !is_ample {
+      with_room(out, self.literal_wire_len(name, value, &literal)?)?;
+    }
+    if let Some((at, seen)) = literal.seen {
+      table.remember(at, seen);
+    }
+    // `literal` has the index already, as it was before the insertion.
+    if let Some(key) = literal.key
+      && table.insert(name, value, tag, key).is_err()
+    {
+      // There is no memory. The slice may be an octet too short now, and then nothing has
+      // changed.
+      literal = Literal::new(Literal::PLAIN, literal.name_index);
+      if !is_ample {
+        with_room(out, self.literal_wire_len(name, value, &literal)?)?;
       }
     }
-    self
-      .write_field(table, HeaderField::new(name, value), plan, needed, out)
-      .map(|(written, _)| written)
+    let written = self.write_parts(name, value, &literal, out);
+    if written.is_err() && literal.key.is_some() {
+      self.invalidated = true;
+    }
+    written
+  }
+
+  /// Writes everything behind each other. There is room for it.
+  #[inline]
+  fn write_parts(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    literal: &Literal,
+    out: &mut [u8],
+  ) -> Result<usize, HpackError> {
+    let mut at = 0;
+    if self.has_updates() {
+      at = self.flush_table_size_updates(out)?;
+    }
+    let index = literal.name_index as u64;
+    let written = int::encode(
+      index,
+      literal.prefix_bits(),
+      literal.flags,
+      rest_of(out, at),
+    )?;
+    at = at.saturating_add(written);
+    if index == 0 {
+      at = at.saturating_add(self.write_string(name, rest_of(out, at))?);
+    }
+    Ok(at.saturating_add(self.write_string(value, rest_of(out, at))?))
+  }
+
+  /// Returns how many octets a literal takes, with the updates in front of it.
+  #[cold]
+  fn literal_wire_len(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    literal: &Literal,
+  ) -> Result<usize, HpackError> {
+    let mut len = self.pending_updates_len()?;
+    let index = int::encoded_len(literal.name_index as u64, literal.prefix_bits())?;
+    len = len.saturating_add(index);
+    if literal.name_index == 0 {
+      len = len.saturating_add(self.string_wire_len(name)?);
+    }
+    Ok(len.saturating_add(self.string_wire_len(value)?))
+  }
+
+  /// Returns how many octets a field takes at most, however it goes out.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  fn most_wire_len(&self, name: &[u8], value: &[u8]) -> Result<usize, HpackError> {
+    let mut most = self
+      .pending_updates_len()?
+      .saturating_add(MOST_BESIDE_STRINGS);
+    for string in [name, value] {
+      most = most.saturating_add(match self.huffman {
+        // Octets with long codes make the string longer.
+        HuffmanMode::Always => huffman::encoded_len(string),
+        HuffmanMode::Auto | HuffmanMode::Never => string.len(),
+      });
+    }
+    Ok(most)
   }
 
   fn pending_updates_len(&self) -> Result<usize, HpackError> {
@@ -884,12 +1071,9 @@ impl EncoderState {
   fn write_huffman(&self, string: &[u8], out: &mut [u8]) -> Result<Option<usize>, HpackError> {
     let is_auto = self.huffman == HuffmanMode::Auto;
     // The length stands in front, and is known at the end. How many octets it takes is
-    // known before, but for a few strings: no octet has less than five bits, and only a
-    // string that gets shorter counts.
-    let most = int::encoded_len(string.len() as u64, 7)?;
-    let least = int::encoded_len(string.len().wrapping_shr(3).wrapping_mul(5) as u64, 7)?;
-    let prefix = if is_auto && least == most {
-      most
+    // known before if the string is short, because only one that gets shorter counts.
+    let prefix = if is_auto && string.len() < 127 {
+      1
     } else {
       let len = huffman::encoded_len(string);
       if is_auto && len >= string.len() {
@@ -911,225 +1095,5 @@ impl EncoderState {
     }
     int::encode(len as u64, 7, 0x80, out)?;
     Ok(Some(prefix.saturating_add(len)))
-  }
-
-  /// Decides how a field goes out. Nothing changes by that.
-  #[inline]
-  fn plan_field<M: Memory, P: Places>(
-    &self,
-    table: &Indexed<'_, M, P>,
-    name: &[u8],
-    value: &[u8],
-    policy: IndexingPolicy,
-  ) -> Plan {
-    let known = static_table::find_name(name);
-    let choice = match policy {
-      IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
-      IndexingPolicy::Index => Choice::Always,
-      IndexingPolicy::WithoutIndexing => Choice::Never,
-      IndexingPolicy::NeverIndex => Choice::Secret,
-    };
-    if choice == Choice::Secret {
-      let name_index = known.or_else(|| {
-        let (at, _) = table.find_name(Key::new(0, name, &[]), name)?;
-        Some(hpack_index(at))
-      });
-      return Plan::literal(name_index.unwrap_or(0), true);
-    }
-    if let Some(first) = known {
-      if let Some(index) = static_table::with_value(first, value) {
-        return Plan::of_static(index);
-      }
-      if choice == Choice::Never && policy == IndexingPolicy::Auto {
-        return Plan::literal(first, false);
-      }
-    }
-
-    // An entry larger than the table would empty it (RFC 7541, section 4.4).
-    let max = usize::try_from(table.table().max_size()).unwrap_or(usize::MAX);
-    let most = match choice {
-      Choice::Always => max,
-      Choice::ByUse => max.saturating_sub(max.div_ceil(4)),
-      Choice::Never | Choice::Secret => 0,
-    };
-    let size = HeaderField::new(name, value).encoded_size();
-    let fits = size.is_some_and(|size| size <= most);
-    if !fits && table.table().len() == 0 {
-      return Plan::literal(known.unwrap_or(0), false);
-    }
-
-    let key = Key::new(known.unwrap_or(0), name, value);
-    if let Some((at, tag)) = table.find_field(key, name, value) {
-      return Plan::of_entry(at, tag);
-    }
-    let last = match known {
-      Some(_) if choice != Choice::ByUse => None,
-      _ => table.find_name(key, name),
-    };
-    let name_index = match (known, last) {
-      (Some(index), _) => index,
-      (None, Some((at, _))) => hpack_index(at),
-      (None, None) => 0,
-    };
-    if !fits {
-      return Plan::literal(name_index, false);
-    }
-    if choice == Choice::ByUse
-      && let Some((at, seen)) = last
-      && let Err(seen) = seen.admits(key.field())
-    {
-      let mut plan = Plan::literal(name_index, false);
-      plan.seen = Some((at, seen));
-      return plan;
-    }
-    Plan::inserted(name_index, key)
-  }
-
-  /// Returns how many octets [`write_field`](Self::write_field) writes at most.
-  #[inline]
-  fn most_wire_len(
-    &self,
-    name: &[u8],
-    value: &[u8],
-    plan: EncodedFieldPlan,
-  ) -> Result<usize, HpackError> {
-    self.wire_len(name, value, plan, |string| match self.huffman {
-      // Octets with long codes make the string longer.
-      HuffmanMode::Always => self.string_wire_len(string),
-      HuffmanMode::Auto | HuffmanMode::Never => literal_len(string.len()),
-    })
-  }
-
-  /// Returns how many octets [`write_field`](Self::write_field) writes.
-  #[inline]
-  fn planned_wire_len(
-    &self,
-    name: &[u8],
-    value: &[u8],
-    plan: EncodedFieldPlan,
-  ) -> Result<usize, HpackError> {
-    self.wire_len(name, value, plan, |string| self.string_wire_len(string))
-  }
-
-  #[inline(always)]
-  fn wire_len(
-    &self,
-    name: &[u8],
-    value: &[u8],
-    plan: EncodedFieldPlan,
-    string_wire_len: impl Fn(&[u8]) -> Result<usize, HpackError>,
-  ) -> Result<usize, HpackError> {
-    let upd_len = self.pending_updates_len()?;
-    let field_len = match plan {
-      EncodedFieldPlan::Indexed(idx) => {
-        let idx_u64 = u64::try_from(idx).map_err(|_| HpackError::InvalidIndex)?;
-        int::encoded_len(idx_u64, 7)?
-      }
-      EncodedFieldPlan::Literal {
-        prefix_bits,
-        name_index,
-        ..
-      } => {
-        let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
-        let mut len = int::encoded_len(idx_u64, prefix_bits)?;
-        if name_index == 0 {
-          let name_wire = string_wire_len(name)?;
-          len = len.checked_add(name_wire).ok_or(HpackError::BadInteger)?;
-        }
-        let val_wire = string_wire_len(value)?;
-        len.checked_add(val_wire).ok_or(HpackError::BadInteger)?
-      }
-    };
-    upd_len.checked_add(field_len).ok_or(HpackError::BadInteger)
-  }
-
-  /// Puts the field into the table if `plan` says so, and writes it to `out`, which
-  /// has the `needed` octets. Returns how many were written, and whether the table
-  /// has the field now.
-  #[inline(always)]
-  fn write_field<M: Memory, P: Places>(
-    &mut self,
-    table: &mut Indexed<'_, M, P>,
-    field: HeaderField<'_>,
-    planned: Plan,
-    mut needed: usize,
-    out: &mut [u8],
-  ) -> Result<(usize, bool), HpackError> {
-    let (name, value) = (field.name(), field.value());
-    let mut plan = planned.wire;
-    if let Some((at, seen)) = planned.seen {
-      table.remember(at, seen);
-    }
-    // `plan` has all indices already, as they were before the insertion.
-    if plan.inserts() && table.insert(name, value, planned.tag, planned.key).is_err() {
-      // No memory. The slice may be an octet too short now, and then nothing has
-      // changed.
-      plan = plan.without_indexing();
-      needed = self.planned_wire_len(name, value, plan)?;
-      if out.len() < needed {
-        return Err(HpackError::Buffer(BufferTooSmallDetail::new(
-          needed,
-          out.len(),
-        )));
-      }
-    }
-    let written = self.write_planned_wire(name, value, plan, needed, out);
-    if written.is_ok() {
-      self.pending_min_update = None;
-      self.pending_final_update = None;
-    } else if plan.inserts() {
-      self.invalidated = true;
-    }
-    Ok((written?, plan.inserts()))
-  }
-
-  fn write_planned_wire(
-    &self,
-    name: &[u8],
-    value: &[u8],
-    plan: EncodedFieldPlan,
-    needed: usize,
-    out: &mut [u8],
-  ) -> Result<usize, HpackError> {
-    let have = out.len();
-    let mut at = self.write_pending_updates(out)?;
-    match plan {
-      EncodedFieldPlan::Indexed(idx) => {
-        let idx_u64 = u64::try_from(idx).map_err(|_| HpackError::InvalidIndex)?;
-        let Some(rest) = out.get_mut(at..) else {
-          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-        };
-        let n = int::encode(idx_u64, 7, 0x80, rest)?;
-        at = at.saturating_add(n);
-      }
-      EncodedFieldPlan::Literal {
-        prefix_bits,
-        prefix_flags,
-        name_index,
-        ..
-      } => {
-        let idx_u64 = u64::try_from(name_index).map_err(|_| HpackError::InvalidIndex)?;
-        let Some(rest) = out.get_mut(at..) else {
-          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-        };
-        let n = int::encode(idx_u64, prefix_bits, prefix_flags, rest)?;
-        at = at.saturating_add(n);
-
-        if name_index == 0 {
-          let Some(rest) = out.get_mut(at..) else {
-            return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-          };
-          let n = self.write_string(name, rest)?;
-          at = at.saturating_add(n);
-        }
-
-        let Some(rest) = out.get_mut(at..) else {
-          return Err(HpackError::Buffer(BufferTooSmallDetail::new(needed, have)));
-        };
-        let n = self.write_string(value, rest)?;
-        at = at.saturating_add(n);
-      }
-    }
-    Ok(at)
   }
 }

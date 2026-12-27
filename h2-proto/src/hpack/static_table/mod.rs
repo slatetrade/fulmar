@@ -2,11 +2,73 @@
 
 mod generated;
 
-use super::Tag;
+use super::{Tag, octets::same};
 use crate::validate::STATIC_TAGS;
 
 /// Number of entries in the RFC 7541 Appendix A static table (`61`).
 pub const STATIC_TABLE_LEN: usize = generated::STATIC_TABLE_LEN;
+
+/// The entries by their index. None is at 0.
+static ENTRIES: [(&[u8], &[u8]); STATIC_TABLE_LEN + 1] = entries();
+
+/// The first index of each name at the place that [`place_of`] gives it, and 0 where no
+/// name is.
+static BY_NAME: [u8; 256] = by_name();
+
+/// The compiler runs this.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn entries() -> [(&'static [u8], &'static [u8]); STATIC_TABLE_LEN + 1] {
+  let none: &[u8] = &[];
+  let mut entries = [(none, none); STATIC_TABLE_LEN + 1];
+  let mut index = 1;
+  while index < entries.len() {
+    if let Some(entry) = generated::entry(index) {
+      entries[index] = entry;
+    }
+    index += 1;
+  }
+  entries
+}
+
+/// The compiler runs this, so two names with the same place do not compile.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn by_name() -> [u8; 256] {
+  let entries = entries();
+  let mut places = [0; 256];
+  let mut index = entries.len() - 1;
+  // From the last to the first, so that the first with a name stays.
+  while index > 0 {
+    let (name, _) = entries[index];
+    let place = place_of(name) as usize;
+    let other = places[place] as usize;
+    assert!(other == 0 || is_same(entries[other].0, name));
+    places[place] = index as u8;
+    index -= 1;
+  }
+  places
+}
+
+/// `==`, for the compiler.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+const fn is_same(a: &[u8], b: &[u8]) -> bool {
+  let mut at = 0;
+  while at < a.len() && at < b.len() && a[at] == b[at] {
+    at += 1;
+  }
+  at == a.len() && at == b.len()
+}
+
+/// A place for a name, by its length, its second octet and its last. No two names of the
+/// table have the same.
+#[inline]
+const fn place_of(name: &[u8]) -> u8 {
+  let [_, second, .., last] = name else {
+    return 0;
+  };
+  (name.len() as u8)
+    .wrapping_add(second.wrapping_mul(18))
+    .wrapping_add(last.wrapping_mul(15))
+}
 
 /// Returns the tag of the entry at the 1-based `index`.
 #[inline]
@@ -25,7 +87,8 @@ pub(super) fn with_value(first: usize, value: &[u8]) -> Option<usize> {
     8 => 7,
     _ => 1,
   };
-  (first..first.saturating_add(entries)).find(|&index| entry(index).is_some_and(|e| e.1 == value))
+  let end = first.saturating_add(entries);
+  (first..end).find(|&index| ENTRIES.get(index).is_some_and(|entry| same(entry.1, value)))
 }
 
 /// Returns the `(name, value)` pair at 1-based static index `index` (`1..=61`),
@@ -46,5 +109,7 @@ pub fn find_name_value(name: &[u8], value: &[u8]) -> Option<usize> {
 /// matches, if any.
 #[inline]
 pub fn find_name(name: &[u8]) -> Option<usize> {
-  generated::find_name(name)
+  let index = usize::from(*BY_NAME.get(usize::from(place_of(name)))?);
+  let (its_name, _) = ENTRIES.get(index)?;
+  (index > 0 && same(its_name, name)).then_some(index)
 }

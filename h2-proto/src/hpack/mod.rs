@@ -20,6 +20,7 @@ mod encode;
 pub mod huffman;
 mod index;
 pub mod int;
+mod octets;
 pub mod static_table;
 mod table;
 
