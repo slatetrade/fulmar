@@ -97,47 +97,22 @@ jobs:
             *) echo "$CRATE has no model" ;;
           esac
 
-  # For the time of the work on the models alone.
-  models:
+  # For the time of the work on the models alone: `loom-h1` of ci.yml.
+  loom-h1:
     if: ${{ inputs.test == 'fulmar-h1' }}
-    name: models at ${{ matrix.preemptions }}
     strategy:
       fail-fast: false
       matrix:
-        preemptions: [2, 3]
+        group: [exchange, parties, next, rules]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RUSTFLAGS: --cfg fulmar_loom
-      LOOM_MAX_PREEMPTIONS: ${{ matrix.preemptions }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build
-        run: |
-          set -euo pipefail
-          cargo test -p fulmar-h1 --features tokio --lib --release --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' > binary
-          cat binary
-      - name: Each model in a process of its own
-        run: |
-          set -uo pipefail
-          BIN="$(cat binary)"
-          run_one() {
-            started=$(date +%s)
-            how=ok
-            timeout 50m "$BIN" --exact "driver::server::tests::loom::$1" --nocapture > "log-$1" 2>&1 || how="FAILED ($?)"
-            {
-              echo "=== $1: $how after $(( $(date +%s) - started )) s"
-              grep -h -A1 -E 'orders in|panicked at|NOT CAUGHT|caught in' "log-$1" | cut -c1-420 | head -80
-            } > "sum-$1"
-            cat "sum-$1"
-          }
-          export -f run_one
-          export BIN
-          "$BIN" loom:: --list | sed -n 's/^driver::server::tests::loom::\(.*\): test$/\1/p' > there
-          xargs -P4 -I{} bash -c 'run_one {}' < there
-          ! grep -h -E '^=== .*FAILED' sum-*
+      - run: ci/loom_h1.sh ${{ matrix.group }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
