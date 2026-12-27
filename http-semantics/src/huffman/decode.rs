@@ -1,8 +1,9 @@
 //! Decoding, up to two octets at a time.
 //!
 //! The next 12 bits of the input are an index into [`LOOKUP`], which says what they
-//! begin with. 84 of the 256 octets have codes that short, and all that a head is made
-//! of is among them. The others go through [`long_codes`].
+//! begin with. 84 of the 256 octets have codes that short, and nearly all that a head is
+//! made of is among them. The others, of which `~`, `$`, `@` and `{` are the most
+//! frequent, go through [`long_codes`].
 //!
 //! **The bits are inverted.** The padding is ones, so inverted it is zeros, and zeros
 //! are what a shift brings in behind the last bit. So the end of the input needs no
@@ -57,8 +58,8 @@ const fn lookup() -> [u32; LOOKUPS] {
   table
 }
 
-/// Puts `entry` at every index that begins with the bits of `start` in front of the
-/// last `left`.
+/// Puts `entry` at the place of every index that begins with the bits of `start` in front
+/// of the last `left`. That place is the index with all its bits inverted.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 const fn fill(table: &mut [u32; LOOKUPS], start: u32, left: u32, entry: u32) {
   let mut rest = 0;
@@ -269,7 +270,8 @@ fn run(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
 }
 
 /// Decodes the codes of more than 12 bits that follow one another at `at`, and returns
-/// where they end. More than seven bits are left there.
+/// where they end. More than seven bits have to be left at `at`, and any number may be
+/// left at the end.
 #[cold]
 #[inline(never)]
 fn long_codes(
