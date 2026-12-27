@@ -18,8 +18,8 @@ use crate::{
     },
     stream::{
       COALESCE_LIMIT, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT, EV_STOPPED, EV_WRITABLE,
-      MAX_PREOPENED_IDS, Piece, RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedPlace, Stream,
-      TxState,
+      MAX_PREOPENED_IDS, Piece, RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember,
+      SchedPlace, Stream, TxState,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -178,6 +178,7 @@ struct Late {
 enum Offer {
   More { wrote: bool },
   Refused { wrote: bool },
+  Held { wrote: bool },
   Empty { wrote: bool },
   Gone { wrote: bool },
 }
@@ -814,6 +815,9 @@ impl<Ro: Role> Conn<Ro> {
 
     if got_final_head || got_interim_event {
       self.mark_stream(slot, EV_HEAD);
+    }
+    if Ro::IS_CLIENT && kept_sum > 0 {
+      self.mark_stream(slot, EV_READABLE);
     }
 
     self.flush(sc);
@@ -1483,6 +1487,7 @@ impl<Ro: Role> Conn<Ro> {
         self.sync_stream_rank(next_head, old_u);
       }
       self.ensure_listed(slot);
+      self.fresh = true;
     }
   }
 
@@ -1543,28 +1548,16 @@ impl<Ro: Role> Conn<Ro> {
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
 
     // 2. Request streams by strict urgency 0..=7; within each urgency, ring streams and the head
-    // of `seq[u]` share round-robin in 16 KiB turns.
+    // of `seq[u]` share persistent round-robin order in 16 KiB turns.
     for u in 0u8..8 {
-      // Snapshot active ring members and whether `seq[u]` participates in this urgency pass.
-      let mut round_members: VecDeque<Option<u32>> = VecDeque::new();
-      if let Some(ring) = self.sched.ring.get(u as usize) {
-        for &slot in ring {
-          round_members.push_back(Some(slot));
-        }
-      }
-      if self
-        .sched
-        .seq
-        .get(u as usize)
-        .is_some_and(|q| !q.is_empty())
-      {
-        round_members.push_back(None); // `None` stands for `seq[u]`'s lowest stream.
-      }
+      let Some(mut round_members) = self.sched.ring.get(u as usize).cloned() else {
+        continue;
+      };
 
       while let Some(member) = round_members.pop_front() {
         let slot = match member {
-          Some(s) => s,
-          None => match self
+          SchedMember::Stream(s) => s,
+          SchedMember::Seq => match self
             .sched
             .seq
             .get(u as usize)
@@ -1583,29 +1576,26 @@ impl<Ro: Role> Conn<Ro> {
           .get(slot)
           .map(|s| (s.tx, s.queue.front().is_some_and(Piece::is_head), s.sched))
         else {
-          if let Some(ring) = self.sched.ring.get_mut(u as usize)
-            && let Some(pos) = ring.iter().position(|&x| x == slot)
-          {
-            let _ = ring.remove(pos);
-          }
-          if let Some(seq) = self.sched.seq.get_mut(u as usize)
-            && let Some(pos) = seq.iter().position(|&x| x == slot)
-          {
-            let _ = seq.remove(pos);
-          }
+          self.sched.remove(
+            slot,
+            match member {
+              SchedMember::Stream(_) => SchedPlace::Ring(u),
+              SchedMember::Seq => SchedPlace::Seq(u),
+            },
+          );
           continue;
         };
 
         if matches!(tx, TxState::Done | TxState::Held(_) | TxState::Sent) {
           self.remove_from_sched(slot, place);
-          if member.is_none()
+          if member == SchedMember::Seq
             && self
               .sched
               .seq
               .get(u as usize)
               .is_some_and(|q| !q.is_empty())
           {
-            round_members.push_back(None);
+            round_members.push_back(SchedMember::Seq);
           }
           continue;
         }
@@ -1627,32 +1617,33 @@ impl<Ro: Role> Conn<Ro> {
           panic!("injected serve panic");
         }
 
-        let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, sc);
+        let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, hold, sc);
         match outcome {
           Offer::More { wrote } => {
             moved |= wrote;
-            if member.is_some() {
-              self.rotate_ring_to_back(u, slot);
-            }
+            self.sched.rotate_member_to_back(u, member);
             round_members.push_back(member);
           }
-          Offer::Refused { wrote } => {
+          Offer::Refused { wrote } | Offer::Held { wrote } => {
             moved |= wrote;
-            if wrote && member.is_some() {
-              self.rotate_ring_to_back(u, slot);
+            if wrote {
+              self.sched.rotate_member_to_back(u, member);
             }
           }
           Offer::Empty { wrote } | Offer::Gone { wrote } => {
             moved |= wrote;
             self.remove_from_sched(slot, place);
-            if member.is_none()
+            if member == SchedMember::Seq
               && self
                 .sched
                 .seq
                 .get(u as usize)
                 .is_some_and(|q| !q.is_empty())
             {
-              round_members.push_back(None);
+              if wrote {
+                self.sched.rotate_member_to_back(u, SchedMember::Seq);
+              }
+              round_members.push_back(SchedMember::Seq);
             }
           }
         }
@@ -1684,31 +1675,26 @@ impl<Ro: Role> Conn<Ro> {
       && let Some(&next_head) = self.sched.seq.get(u as usize).and_then(|q| q.front())
     {
       self.sync_stream_rank(next_head, u);
-    }
-  }
-
-  fn rotate_ring_to_back(&mut self, u: u8, slot: u32) {
-    if let Some(ring) = self.sched.ring.get_mut(u as usize)
-      && let Some(pos) = ring.iter().position(|&x| x == slot)
-    {
-      let _ = ring.remove(pos);
-      ring.push_back(slot);
+      self.fresh = true;
     }
   }
 
   /// Writes up to `most` bytes from stream `slot`'s piece queue to QUIC.
-  fn offer(&mut self, slot: u32, most: usize, sc: &mut Scratch<'_>) -> Offer {
+  fn offer(&mut self, slot: u32, most: usize, hold: bool, sc: &mut Scratch<'_>) -> Offer {
     let Some(id) = self.streams.get(slot).and_then(|s| s.id) else {
       return Offer::Gone { wrote: false };
     };
     let mut left = most;
     let mut wrote_any = false;
 
-    while let Some(front_len) = self
+    while let Some((front_len, front_is_head)) = self
       .streams
       .get(slot)
-      .and_then(|s| s.queue.front().map(Piece::len))
+      .and_then(|s| s.queue.front().map(|p| (p.len(), p.is_head())))
     {
+      if hold && front_is_head {
+        return Offer::Held { wrote: wrote_any };
+      }
       if left == 0 {
         return Offer::More { wrote: wrote_any };
       }
@@ -1943,6 +1929,7 @@ impl<Ro: Role> Conn<Ro> {
   /// Fails all streams on local close.
   pub(crate) fn fail_all(&mut self, error: Error, sc: &mut Scratch<'_>) {
     self.ended_local = true;
+    self.ids.clear();
     for crit in &mut self.critical {
       crit.clear();
     }
@@ -1997,6 +1984,7 @@ impl<Ro: Role> Conn<Ro> {
     self.lost = Some(error.clone());
     self.stage = Stage::Closing;
     self.next = None;
+    self.ids.clear();
     for crit in &mut self.critical {
       crit.clear();
     }
@@ -2318,16 +2306,25 @@ impl<Ro: Role> Conn<Ro> {
         Ok(()) => {
           self.wait_queue.remove_slot(slot);
           self.streams.bind_id(slot, id);
-          let waits_100 = if let Some(s) = self.streams.get_mut(slot) {
+          let (waits_100, pending_prio) = if let Some(s) = self.streams.get_mut(slot) {
             s.id = Some(id);
             s.tx = TxState::Open;
             s.in_wait_queue = false;
-            s.req_settings.expects_continue() && !s.req_end
+            (
+              s.req_settings.expects_continue() && !s.req_end,
+              s.pending_priority_update.take(),
+            )
           } else {
-            false
+            (false, None)
           };
           let bytes = mem::take(sc.out_buf);
           self.queue_piece(slot, Piece::from_owned(bytes, true));
+          if let Some(prio) = pending_prio {
+            let _ = self
+              .core
+              .send_priority_update(PriorityTarget::Request(h3_id), prio);
+            self.flush(sc);
+          }
           if waits_100 {
             if let Some(s) = self.streams.get_mut(slot) {
               s.held_back = true;
@@ -2734,19 +2731,21 @@ impl<Ro: Role> Conn<Ro> {
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
       return;
     }
-    let mut in_wait = false;
-    let mut stream_id = None;
-    if let Some(s) = self.streams.get_mut(slot) {
-      if Ro::IS_CLIENT {
+    let (in_wait, stream_id) = if let Some(s) = self.streams.get_mut(slot) {
+      let in_wait = if Ro::IS_CLIENT {
         s.req_settings = s.req_settings.clone().with_priority(Some(priority));
-        in_wait = s.in_wait_queue;
+        if s.id.is_none() {
+          s.pending_priority_update = Some(priority);
+        }
+        s.in_wait_queue
       } else {
         s.local_priority = Some(priority);
-      }
-      stream_id = s.id;
+        false
+      };
+      (in_wait, s.id)
     } else {
       return;
-    }
+    };
     if in_wait {
       self.wait_queue.update_urgency(slot, priority.urgency());
     }

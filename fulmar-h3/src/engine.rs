@@ -526,7 +526,33 @@ impl Engine<Client> {
 
   /// Returns a lower bound on how many requests could open immediately on `conn`.
   pub fn free_streams(&self, conn: ConnId) -> usize {
-    self.get(conn).map_or(0, |c| c.ids.len())
+    let Some(c) = self.get(conn) else {
+      return 0;
+    };
+    if c.stage != Stage::Open || c.lost.is_some() || c.ended_local {
+      return 0;
+    }
+    let queue_room = self
+      .state
+      .limits()
+      .max_queued()
+      .saturating_sub(c.wait_queue.len());
+    let currently_open = c.streams.live().saturating_sub(c.wait_queue.len());
+    let demand = c
+      .wait_queue
+      .entries()
+      .iter()
+      .filter(|entry| {
+        if entry.after_refusal && currently_open > 0 {
+          return false;
+        }
+        !c.streams
+          .get(entry.slot)
+          .and_then(|s| s.head.as_ref())
+          .is_some_and(|h| h.protocol().is_some())
+      })
+      .count();
+    c.ids.len().saturating_sub(demand).min(queue_room)
   }
 
   /// Returns how many requests are currently waiting in `conn`'s queue.
@@ -1297,6 +1323,7 @@ impl<Ro: Role> Engine<Ro> {
           }
         } else {
           if let Some(conn) = conn_mut(&mut self.conns, id)
+            && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
             && conn.has_told_events()
             && !conn.on_told_conn
           {
@@ -1877,6 +1904,7 @@ impl<Ro: Role> Engine<Ro> {
     }
 
     if let Some(conn) = conn_mut(&mut self.conns, id)
+      && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
       && conn.has_told_events()
       && !conn.on_told_conn
     {

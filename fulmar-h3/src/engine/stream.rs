@@ -451,6 +451,8 @@ pub(crate) struct Stream {
   pub(crate) resp_priority: Option<PriorityOverride>,
   /// Explicit priority set locally through `Engine::set_priority`.
   pub(crate) local_priority: Option<Priority>,
+  /// Client: pending `PRIORITY_UPDATE` set while queued before a stream ID was bound.
+  pub(crate) pending_priority_update: Option<Priority>,
   /// Highest QUIC rank given so far at the current urgency (raised once, never lowered unless
   /// urgency changes).
   pub(crate) quic_rank: Option<(u8, i32)>,
@@ -513,6 +515,7 @@ impl Stream {
       frame_priority: None,
       resp_priority: None,
       local_priority: None,
+      pending_priority_update: None,
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
@@ -587,6 +590,7 @@ impl Stream {
       frame_priority: None,
       resp_priority: None,
       local_priority: None,
+      pending_priority_update: None,
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
@@ -714,6 +718,7 @@ impl StreamSlab {
       .get(slot_index as usize)
       .filter(|(g, _)| *g == generation)
       .and_then(|(_, s)| s.as_deref())
+      .filter(|s| !s.released)
   }
 
   pub(crate) fn get_checked_mut(
@@ -726,6 +731,7 @@ impl StreamSlab {
       .get_mut(slot_index as usize)
       .filter(|(g, _)| *g == generation)
       .and_then(|(_, s)| s.as_deref_mut())
+      .filter(|s| !s.released)
   }
 
   pub(crate) fn remove(&mut self, slot_index: u32) -> Option<Box<Stream>> {
@@ -760,9 +766,18 @@ impl StreamSlab {
   }
 }
 
+/// Participant in one urgency level's persistent round-robin schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedMember {
+  /// One incremental (or unprioritized) stream.
+  Stream(u32),
+  /// Aggregate participant representing the lowest-ID stream of `seq[u]`.
+  Seq,
+}
+
 /// Outbound per-urgency scheduling lists (`ring` and `seq`) for one connection.
 pub(crate) struct SchedLists {
-  pub(crate) ring: [VecDeque<u32>; 8],
+  pub(crate) ring: [VecDeque<SchedMember>; 8],
   pub(crate) seq: [VecDeque<u32>; 8],
 }
 
@@ -779,16 +794,24 @@ impl SchedLists {
       SchedPlace::None => {}
       SchedPlace::Ring(u) => {
         if let Some(list) = self.ring.get_mut(u as usize)
-          && let Some(pos) = list.iter().position(|&x| x == slot)
+          && let Some(pos) = list.iter().position(|&x| x == SchedMember::Stream(slot))
         {
           let _ = list.remove(pos);
         }
       }
       SchedPlace::Seq(u) => {
-        if let Some(list) = self.seq.get_mut(u as usize)
-          && let Some(pos) = list.iter().position(|&x| x == slot)
+        let mut seq_now_empty = false;
+        if let Some(list) = self.seq.get_mut(u as usize) {
+          if let Some(pos) = list.iter().position(|&x| x == slot) {
+            let _ = list.remove(pos);
+          }
+          seq_now_empty = list.is_empty();
+        }
+        if seq_now_empty
+          && let Some(ring) = self.ring.get_mut(u as usize)
+          && let Some(pos) = ring.iter().position(|&x| x == SchedMember::Seq)
         {
-          let _ = list.remove(pos);
+          let _ = ring.remove(pos);
         }
       }
     }
@@ -796,7 +819,7 @@ impl SchedLists {
 
   pub(crate) fn add_ring(&mut self, u: u8, slot: u32) {
     if let Some(list) = self.ring.get_mut(u as usize) {
-      list.push_back(slot);
+      list.push_back(SchedMember::Stream(slot));
     }
   }
 
@@ -813,6 +836,20 @@ impl SchedLists {
         })
         .unwrap_or(list.len());
       list.insert(pos, slot);
+    }
+    if let Some(ring) = self.ring.get_mut(u as usize)
+      && !ring.contains(&SchedMember::Seq)
+    {
+      ring.push_back(SchedMember::Seq);
+    }
+  }
+
+  pub(crate) fn rotate_member_to_back(&mut self, u: u8, member: SchedMember) {
+    if let Some(ring) = self.ring.get_mut(u as usize)
+      && let Some(pos) = ring.iter().position(|&x| x == member)
+    {
+      let _ = ring.remove(pos);
+      ring.push_back(member);
     }
   }
 }
