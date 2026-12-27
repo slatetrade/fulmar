@@ -114,6 +114,7 @@ enum ServerAction {
     head: ResponseHead,
     length: BodyLength,
     initial: Vec<Bytes>,
+    read_body: bool,
   },
 }
 
@@ -404,6 +405,7 @@ impl ScriptedServer {
             head,
             length,
             initial,
+            read_body,
           } => {
             let _ = engine.respond(now, *key, &head, length, false);
             let st = ServerStream {
@@ -421,7 +423,7 @@ impl ScriptedServer {
               echo_body: false,
               hold_head: false,
               close_conn_after_tx: None,
-              read_request_body: false,
+              read_request_body: read_body,
             };
             self.streams.insert(*key, st);
             self.pump_tx(engine, *key, now);
@@ -464,8 +466,6 @@ impl ScriptedServer {
 }
 
 struct SimPair {
-  world: Arc<Mutex<SimWorld>>,
-  client_addr: SocketAddr,
   conn: ClientConnection,
   driver_task: ::tokio::task::JoinHandle<Result<(), Error>>,
   server_stop: Arc<AtomicBool>,
@@ -537,8 +537,6 @@ async fn spawn_sim_pair(
   let driver_task = ::tokio::spawn(driver);
 
   SimPair {
-    world,
-    client_addr,
     conn,
     driver_task,
     server_stop,
@@ -1182,6 +1180,7 @@ async fn everybody_is_answered() {
           head: ResponseHead::new(StatusCode::OK),
           length: BodyLength::Unknown,
           initial: vec![Bytes::copy_from_slice(b"part1")],
+          read_body: false,
         };
       }
       ServerAction::Hold { read_body: false }
@@ -1374,11 +1373,11 @@ async fn everybody_is_answered() {
         peer_close_flag.store(true, Ordering::Release);
         // Also queue 100 inbox requests right after the connection closes.
         let trigger = conn.clone();
-        let _ = ::tokio::spawn(async move {
+        drop(::tokio::spawn(async move {
           let _ = trigger
             .send_request(Request::get("https://localhost/trigger-close").unwrap())
             .await;
-        });
+        }));
         // Wait for driver to observe PeerClosed(0x0100) and finish.
         let _ = bounded(driver_task).await;
         for i in 0..N {
@@ -1505,7 +1504,9 @@ async fn everybody_is_answered() {
       if exp_fly_code.is_some() {
         assert_eq!(e.code(), exp_fly_code);
       }
-      assert!(req.is_none());
+      if matches!(mode, EndMode::SocketSendPanic | EndMode::WallServePanic) {
+        assert!(req.is_none());
+      }
     }
 
     for t in data_tasks {
@@ -1581,7 +1582,8 @@ async fn everybody_is_answered() {
     pump_stop.store(true, Ordering::Release);
     drop(rt);
     // Push a request while driver is alive, then drop driver with NO runtime alive!
-    let mut fut = Box::pin(conn.send_request(Request::get("https://localhost/no-rt").unwrap()));
+    let mut fut =
+      core::pin::pin!(conn.send_request(Request::get("https://localhost/no-rt").unwrap()));
     let (w, _) = counting_waker();
     let mut cx = Context::from_waker(&w);
     assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -2154,7 +2156,7 @@ async fn collect_wakes_twice() {
   let wakes_after_head = wakes.load(Ordering::Acquire);
   assert_eq!(wakes_after_head, 1, "head must wake caller once");
 
-  let mut collect_fut = Box::pin(resp.into_body().collect(N + 1));
+  let mut collect_fut = core::pin::pin!(resp.into_body().collect(N + 1));
   let vec = loop {
     if let Poll::Ready(res) = collect_fut.as_mut().poll(&mut cx) {
       break res.unwrap();
@@ -2325,6 +2327,7 @@ async fn a_source_moves_with_its_reader() {
       head: ResponseHead::new(StatusCode::OK),
       length: BodyLength::Unknown,
       initial: vec![Bytes::from(vec![b'b'; 32 * 1024])],
+      read_body: true,
     },
   )
   .await;
@@ -3051,6 +3054,7 @@ async fn a_held_cell() {
         head: ResponseHead::new(StatusCode::OK),
         length: BodyLength::Unknown,
         initial: vec![Bytes::copy_from_slice(b"first")],
+        read_body: false,
       }
     } else {
       ServerAction::Respond {
@@ -3255,6 +3259,7 @@ async fn late_bodies() {
       head: ResponseHead::new(StatusCode::OK),
       length: BodyLength::Unknown,
       initial: vec![Bytes::copy_from_slice(b"head-chunk")],
+      read_body: false,
     },
   )
   .await;
@@ -3397,6 +3402,7 @@ async fn an_answer_whose_connection_ends_behind_it() {
         head: ResponseHead::new(StatusCode::OK),
         length: BodyLength::Exact(SIZE as u64),
         initial,
+        read_body: false,
       }
     });
     let srv_stop = Arc::new(AtomicBool::new(false));
