@@ -530,6 +530,16 @@ fn every_end_has_its_reason() {
     ),
     (
       ConnectionError::ConnectionClosed(ConnectionClose {
+        error_code: TransportErrorCode::NO_ERROR,
+        frame_type: None,
+        reason: QuicBytes::new(),
+      }),
+      ErrorKind::Connect,
+      ErrorKind::Closed,
+      None,
+    ),
+    (
+      ConnectionError::ConnectionClosed(ConnectionClose {
         error_code: TransportErrorCode::CONNECTION_REFUSED,
         frame_type: None,
         reason: QuicBytes::new(),
@@ -1802,6 +1812,160 @@ fn the_order_of_sending_is_fair() {
   assert!(
     checked_rounds >= 1,
     "expected at least one full round of 50 fair transmits"
+  );
+}
+
+#[test]
+fn answers_and_connections_take_turns() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false).with_max_request_streams(4))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let ca = addr("192.0.2.1:50099");
+  let mut client = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(1001, start);
+  let (_, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  // Stop accepting new clients so each incoming Initial enqueues a Refuse answer.
+  server.stop_accepting();
+  let payload = vec![0x3cu8; 512 * 1024];
+  assert!(server.test_send_bidi(sid, &payload).is_some());
+
+  let mut next_probe = 0usize;
+  let mut make_refusal_initial = |now: Instant| -> (SocketAddr, Vec<u8>) {
+    let probe_addr = client_addr(next_probe);
+    next_probe += 1;
+    let mut probe = Engine::<Client>::new(c_cfg.clone(), false, now).unwrap();
+    let _ = probe.connect(now, sa, SERVER_NAME).unwrap();
+    let mut pkt = Vec::new();
+    let _ = probe.poll_transmit(now, 1, &mut pkt).unwrap();
+    (probe_addr, pkt)
+  };
+
+  let mut now = net.now();
+  for _ in 0..64 {
+    let (from, pkt) = make_refusal_initial(now);
+    server.handle_datagrams(now, &RecvMeta::new(from), &pkt);
+  }
+  assert_eq!(server.stats().refused(), 64);
+  assert_eq!(server.stats().answers_dropped(), 0);
+
+  let mut out = Vec::with_capacity(16_384);
+  let mut c_out = Vec::with_capacity(16_384);
+  let mut conn_datagrams = 0usize;
+  let mut answer_datagrams = 0usize;
+
+  for _ in 0..128 {
+    now += Duration::from_millis(1);
+    if server.poll_timeout().is_some_and(|t| t <= now) {
+      server.handle_timeout(now);
+    }
+    let tx = server
+      .poll_transmit(now, 1, &mut out)
+      .expect("either an answer or the live connection must transmit");
+    if tx.destination() == ca {
+      conn_datagrams += 1;
+      client.handle_datagrams(now, &RecvMeta::new(sa), &out);
+      while client.poll_event().is_some() {}
+      while let Some(ack_tx) = client.poll_transmit(now, 1, &mut c_out) {
+        assert_eq!(ack_tx.destination(), sa);
+        server.handle_datagrams(now, &RecvMeta::new(ca), &c_out);
+      }
+    } else {
+      answer_datagrams += 1;
+      let (from, pkt) = make_refusal_initial(now);
+      server.handle_datagrams(now, &RecvMeta::new(from), &pkt);
+    }
+  }
+
+  assert_eq!(conn_datagrams, 64);
+  assert_eq!(answer_datagrams, 64);
+  assert_eq!(server.stats().answers_dropped(), 0);
+}
+
+#[test]
+fn unreachable_after_handshake_packet_preserves_connected() {
+  let start = epoch();
+  let provider = fast_provider();
+  let (_, mut client, mut server) = make_pair(provider, start);
+  let mut net = SimNet::new(1002, start);
+  let (ca, sa) = (addr("192.0.2.1:50100"), addr("192.0.2.2:443"));
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+  let mut buf = Vec::with_capacity(16_384);
+
+  let mut completed_on_wire = false;
+  while let Some(at) = {
+    flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+    flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+    net.next()
+  } {
+    let arrivals = net.advance(at);
+    for arrival in &arrivals {
+      if arrival.to() == sa {
+        deliver_arrival(&mut server, at, arrival);
+      } else if arrival.to() == ca {
+        deliver_arrival(&mut client, at, arrival);
+      }
+    }
+    if client
+      .get(cid)
+      .is_some_and(|conn| !conn.quic.is_handshaking())
+    {
+      // Deliver unreachable BEFORE polling events; handshake is already done so it must survive.
+      client.handle_unreachable(at, sa, Unreachable::Icmp);
+      completed_on_wire = true;
+      break;
+    }
+  }
+  assert!(completed_on_wire);
+  assert_eq!(client.stage(cid), Stage::Open);
+  assert!(matches!(client.poll_event(), Some(Event::Connected(id)) if id == cid));
+}
+
+#[test]
+fn closed_connections_do_not_grow_send_queue_without_bound() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(
+        Limits::client()
+          .with_max_connections(1)
+          .with_max_handshakes(1),
+      )
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let sa = addr("192.0.2.2:443");
+
+  for _ in 0..300 {
+    let _ = client.connect(start, sa, SERVER_NAME).unwrap();
+    let _ = client.poll_timeout();
+    client.handle_unreachable(start, sa, Unreachable::Icmp);
+    while client.poll_event().is_some() {}
+  }
+
+  assert!(client.is_empty());
+  assert!(
+    client.test_send_len() <= 64,
+    "expected send queue compaction, len={}",
+    client.test_send_len()
   );
 }
 

@@ -222,6 +222,7 @@ pub struct Engine<Ro: Role> {
   timers: BinaryHeap<Reverse<(Instant, ConnId)>>,
   events: VecDeque<Event>,
   answers: VecDeque<(Transmit, Vec<u8>)>,
+  answered: bool,
   buf: Vec<u8>,
   stopping: bool,
   now: Instant,
@@ -316,6 +317,7 @@ impl Engine<Client> {
       timers: BinaryHeap::new(),
       events: VecDeque::new(),
       answers: VecDeque::new(),
+      answered: false,
       buf: Vec::new(),
       stopping: false,
       now,
@@ -453,6 +455,7 @@ impl Engine<Server> {
       timers: BinaryHeap::new(),
       events: VecDeque::new(),
       answers: VecDeque::new(),
+      answered: false,
       buf: Vec::new(),
       stopping: false,
       now,
@@ -506,6 +509,7 @@ impl<Ro: Role> Engine<Ro> {
     if !Ro::IS_CLIENT {
       return;
     }
+    self.run();
     let mut matching = Vec::new();
     for (index, (generation, slot)) in self.conns.iter().enumerate() {
       if let Some(conn) = slot.as_ref()
@@ -535,13 +539,36 @@ impl<Ro: Role> Engine<Ro> {
     out.clear();
     self.run();
 
-    if let Some((transmit, bytes)) = self.answers.pop_front() {
-      out.extend_from_slice(&bytes);
-      self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(1);
-      self.stats.bytes_out = self.stats.bytes_out.saturating_add(bytes.len() as u64);
-      return Some(transmit);
+    if !self.answered
+      && let Some(tx) = self.poll_answer(out)
+    {
+      return Some(tx);
     }
+    if let Some(tx) = self.poll_send(now, max_segments, out) {
+      return Some(tx);
+    }
+    if let Some(tx) = self.poll_answer(out) {
+      return Some(tx);
+    }
+    out.clear();
+    None
+  }
 
+  fn poll_answer(&mut self, out: &mut Vec<u8>) -> Option<Transmit> {
+    let (transmit, bytes) = self.answers.pop_front()?;
+    out.extend_from_slice(&bytes);
+    self.answered = true;
+    self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(1);
+    self.stats.bytes_out = self.stats.bytes_out.saturating_add(bytes.len() as u64);
+    Some(transmit)
+  }
+
+  fn poll_send(
+    &mut self,
+    now: Instant,
+    max_segments: usize,
+    out: &mut Vec<u8>,
+  ) -> Option<Transmit> {
     let max_segments = max_segments.clamp(1, MAX_TRANSMIT_SEGMENTS);
     let isolate = self.state.isolate_panics();
     let count = self.send.len();
@@ -567,6 +594,7 @@ impl<Ro: Role> Engine<Ro> {
         Ok(Some(qt)) => {
           self.send.push_back(id);
           self.rearm(id);
+          self.answered = false;
           let datagrams = match qt.segment_size.and_then(|s| NonZeroU64::new(s as u64)) {
             Some(seg) => (qt.size as u64).div_ceil(seg.get()),
             None => 1,
@@ -1199,6 +1227,23 @@ impl<Ro: Role> Engine<Ro> {
     let conn = slot.take()?;
     *generation = generation.wrapping_add(1);
     self.open = self.open.saturating_sub(1);
+    let limit = self.open.saturating_mul(2).saturating_add(64);
+    if self.send.len() > limit {
+      self.send.retain(|queued| {
+        self
+          .conns
+          .get(queued.index)
+          .is_some_and(|(gen_num, entry)| *gen_num == queued.generation && entry.is_some())
+      });
+    }
+    if self.work.len() > limit {
+      self.work.retain(|queued| {
+        self
+          .conns
+          .get(queued.index)
+          .is_some_and(|(gen_num, entry)| *gen_num == queued.generation && entry.is_some())
+      });
+    }
     Some(conn)
   }
 
@@ -1305,13 +1350,13 @@ impl<Ro: Role> Engine<Ro> {
   fn rebuild_timers_if_bloated(&mut self) {
     let limit = self.open.saturating_mul(2).saturating_add(64);
     if self.timers.len() > limit {
-      self.timers.clear();
+      let mut rebuilt = BinaryHeap::with_capacity(self.open);
       for (index, (generation, slot)) in self.conns.iter_mut().enumerate() {
         if let Some(conn) = slot.as_deref_mut() {
           let next_due = due(conn);
           conn.armed = next_due;
           if let Some(at) = next_due {
-            self.timers.push(Reverse((
+            rebuilt.push(Reverse((
               at,
               ConnId {
                 index,
@@ -1321,6 +1366,7 @@ impl<Ro: Role> Engine<Ro> {
           }
         }
       }
+      self.timers = rebuilt;
     }
   }
 
@@ -1456,6 +1502,8 @@ fn classify_lost(
       let code = u64::from(close.error_code);
       if (0x0100..=0x01ff).contains(&code) {
         (ErrorKind::Tls, None)
+      } else if code == 0 && was_connected {
+        (ErrorKind::Closed, None)
       } else if was_connected {
         (ErrorKind::Protocol, None)
       } else {
@@ -1588,6 +1636,10 @@ impl<Ro: Role> Engine<Ro> {
 
   pub(crate) fn test_timers_len(&self) -> usize {
     self.timers.len()
+  }
+
+  pub(crate) fn test_send_len(&self) -> usize {
+    self.send.len()
   }
 
   pub(crate) fn test_set_next(&mut self, id: ConnId, at: Option<Instant>) {

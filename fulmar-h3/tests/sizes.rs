@@ -138,15 +138,11 @@ fn sizes() {
   let (c_tls, s_tls) = make_tls(provider());
 
   let c_cfg = ClientConfig::new(
-    ClientOptions::new(c_tls)
-      .with_limits(Limits::client().with_max_handshakes(256))
-      .isolate_panics(false),
+    ClientOptions::new(c_tls).with_limits(Limits::client().with_max_handshakes(256)),
   )
   .unwrap();
   let s_cfg = ServerConfig::new(
-    ServerOptions::new(s_tls)
-      .with_limits(Limits::server().with_max_handshakes(256))
-      .isolate_panics(false),
+    ServerOptions::new(s_tls).with_limits(Limits::server().with_max_handshakes(256)),
   )
   .unwrap();
 
