@@ -5,7 +5,7 @@
 ### Added
 
 - **`http_semantics::huffman`,** the code of RFC 7541 for HPACK and QPACK: `decode`, `decoded_len`, `encode`,
-  `encoded_len`. The decoder looks up 12 bits at a time for one octet or two, and the encoder takes eight octets with
+  `encoded_len`. The decoder looks up 14 bits at a time for one octet or two, and the encoder takes eight octets with
   one store. Their tables have 16 KiB and 2 KiB.
 
 ### Changed
