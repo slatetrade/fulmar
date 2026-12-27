@@ -192,7 +192,13 @@ fn run_server_seam_seed(
       .collect();
     let mode = rng.range(6);
     let use_dyn = use_qpack && rng.chance(1, 2);
+    let cl_for_head = if mode == 1 {
+      Some((body.len() + 1) as u64)
+    } else {
+      Some(body.len() as u64)
+    };
     let hdr = if use_dyn {
+      let cl_s = cl_for_head.unwrap().to_string();
       encode_headers_frame(&encode_qpack_blocked_section(
         4_096,
         1,
@@ -201,14 +207,12 @@ fn run_server_seam_seed(
           (b":scheme", b"https"),
           (b":authority", b"localhost"),
           (b":path", path.as_bytes()),
+          (b"content-length", cl_s.as_bytes()),
         ],
         &[0],
       ))
-    } else if mode == 1 {
-      // Wrong Content-Length (1 byte short) -> cut message!
-      encode_post_headers(path.as_bytes(), Some((body.len() + 1) as u64))
     } else {
-      encode_post_headers(path.as_bytes(), Some(body.len() as u64))
+      encode_post_headers(path.as_bytes(), cl_for_head)
     };
 
     let mut wire = hdr;
@@ -601,23 +605,21 @@ fn run_client_seam_seed(
       wire.extend_from_slice(&encode_response_headers(b"100", None));
     }
     let use_dyn = use_qpack && rng.chance(1, 2);
+    let cl_for_resp = if mode == 1 {
+      Some((resp_body.len() + 1) as u64)
+    } else {
+      Some(resp_body.len() as u64)
+    };
     if use_dyn {
+      let cl_s = cl_for_resp.unwrap().to_string();
       wire.extend_from_slice(&encode_headers_frame(&encode_qpack_blocked_section(
         4_096,
         1,
-        &[(b":status", b"200")],
+        &[(b":status", b"200"), (b"content-length", cl_s.as_bytes())],
         &[0],
       )));
-    } else if mode == 1 {
-      wire.extend_from_slice(&encode_response_headers(
-        b"200",
-        Some((resp_body.len() + 1) as u64),
-      ));
     } else {
-      wire.extend_from_slice(&encode_response_headers(
-        b"200",
-        Some(resp_body.len() as u64),
-      ));
+      wire.extend_from_slice(&encode_response_headers(b"200", cl_for_resp));
     }
     if !resp_body.is_empty() {
       wire.extend_from_slice(&encode_data(&resp_body));
@@ -663,9 +665,18 @@ fn run_client_seam_seed(
       let _ = peer.write(enc, &chunk);
     }
 
-    // Bind any newly opened bidi streams on peer to our request scripts in opening order.
+    // Bind any newly opened bidi streams on peer by exact client-assigned StreamId.
     while let Some(bid) = peer.opened_bi.pop_front() {
-      if next_unmatched < reqs.len() {
+      let sid_u64 = u64::from(bid);
+      if let Some(r) = reqs.iter_mut().find(|r| {
+        client
+          .get(cid)
+          .and_then(|c| c.streams.get(r.key.index))
+          .and_then(|s| s.id)
+          .is_some_and(|id| u64::from(id) == sid_u64)
+      }) {
+        r.peer_id = Some(bid);
+      } else if next_unmatched < reqs.len() {
         reqs[next_unmatched].peer_id = Some(bid);
         next_unmatched += 1;
       }
@@ -928,7 +939,10 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
   {
     for seed in 0..runs {
       let start = epoch();
-      let limits = default_test_limits(false).with_qpack(4_096, 4);
+      let limits = default_test_limits(false)
+        .with_qpack(4_096, 4)
+        .with_stream_window(512 * 1024)
+        .with_connection_window(4 * 1024 * 1024);
       let mut client = Engine::<Client>::new(
         ClientConfig::new(
           ClientOptions::new(Arc::new(certs.client.clone()))
@@ -1102,7 +1116,10 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
   if faults.drop_held_head_from_list {
     for seed in 0..runs {
       let start = epoch();
-      let s_limits = default_test_limits(true).with_qpack(4_096, 4);
+      let s_limits = default_test_limits(true)
+        .with_qpack(4_096, 4)
+        .with_stream_window(64 * 1024)
+        .with_connection_window(512 * 1024);
       let mut server = Engine::<Server>::new(
         ServerConfig::new(
           ServerOptions::new(Arc::new(certs.server.clone()))

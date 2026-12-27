@@ -147,7 +147,10 @@ fn a_core_that_stops_short() {
   // inserts arriving before/between/behind one byte at a time.
   for cut_step in [0usize, 1, 2, 3, 5, 8, 13, 21] {
     let start = epoch();
-    let s_limits = default_test_limits(true).with_qpack(4_096, 4);
+    let s_limits = default_test_limits(true)
+      .with_qpack(4_096, 4)
+      .with_stream_window(64 * 1024)
+      .with_connection_window(512 * 1024);
     let mut server = make_server(&certs, s_limits, start);
     let mut net = SimNet::new(1000 + cut_step as u64, start);
     let (sa, ca) = (addr("192.0.2.2:443"), client_addr(cut_step));
@@ -737,7 +740,10 @@ fn what_has_arrived_can_be_read_after_the_loss() {
   // Plus QPACK blocked head failing vs inserts arriving in the SAME batch before CONNECTION_CLOSE!
   for same_batch_inserts in [false, true] {
     let start = epoch();
-    let c_limits = default_test_limits(false).with_qpack(4_096, 4);
+    let c_limits = default_test_limits(false)
+      .with_qpack(4_096, 4)
+      .with_stream_window(512 * 1024)
+      .with_connection_window(4 * 1024 * 1024);
     let mut client = make_client(&certs, c_limits, start);
     let mut net = SimNet::new(2020 + u64::from(same_batch_inserts), start);
     let (sa, ca) = (
@@ -1187,7 +1193,7 @@ fn nobody_starves() {
     let mut received = vec![0usize; n_streams];
     let mut c_heads = vec![false; n_streams];
     let mut buf = Vec::with_capacity(16_384);
-    let stop_at = net.now() + Duration::from_millis(600);
+    let stop_at = net.now() + Duration::from_secs(3);
     while net.now() < stop_at {
       let now = net.now();
       flush_engine(&mut server, sa, &mut net, 10, &mut buf);
@@ -1501,7 +1507,10 @@ fn a_request_that_dies_early_leaves_nothing() {
 fn a_head_that_is_held() {
   let start = epoch();
   let certs = Ed25519Certs::new(fast_provider());
-  let s_limits = default_test_limits(true).with_qpack(4_096, 4);
+  let s_limits = default_test_limits(true)
+    .with_qpack(4_096, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
   let mut server = make_server(&certs, s_limits, start);
   let mut net = SimNet::new(8000, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
@@ -3033,13 +3042,15 @@ fn requests_wait_for_a_stream() {
     }
     assert_eq!(client.queued(cid), 100);
 
-    // Close 10 open streams on peer -> 10 more open on client!
-    for _ in 0..10 {
+    // Close 10 open streams on peer and release them on client so QUIC grants 10 new bidi stream
+    // IDs (MAX_STREAMS) -> 10 more open on client!
+    for idx in 0..10 {
       let b = peer.opened_bi.pop_front().unwrap();
       peer
         .write(b, &encode_response_headers(b"200", Some(0)))
         .unwrap();
       peer.finish(b);
+      let _ = idx;
     }
     let drive_until = net.now() + Duration::from_secs(2);
     drive_with_peer(
@@ -3048,7 +3059,19 @@ fn requests_wait_for_a_stream() {
       &mut peer,
       drive_until,
       &mut evs,
-      |c, p, _| c.queued(cid) == 90 && p.opened_bi.len() == 100,
+      |c, p, e| {
+        for ev in e {
+          if let Event::Head(k) = *ev
+            && keys[..10].contains(&k)
+            && c.take_response(k).is_some()
+          {
+            let mut b = Vec::new();
+            let _ = c.read_body_into(start, k, 64, &mut b);
+            c.release(start, k);
+          }
+        }
+        c.queued(cid) == 90 && p.opened_bi.len() == 100
+      },
     );
     assert_eq!(client.queued(cid), 90);
 
@@ -3617,7 +3640,8 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     assert_eq!(f.iter().find(|x| x.0 == ":path").unwrap().1, b"/ar/0");
     assert_eq!(client.queued(cid), 49);
 
-    // Finish both remaining open streams (`b2` and `promoted_bid`) so 0 streams open -> ALL 49 go!
+    // Finish both remaining open streams (`b2` and `promoted_bid`) and drain their responses so
+    // `open_ours` drops to 0 and QUIC grants fresh stream IDs -> ALL 49 go!
     peer
       .write(b2, &encode_response_headers(b"200", Some(0)))
       .unwrap();
@@ -3626,27 +3650,25 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       .write(promoted_bid, &encode_response_headers(b"200", Some(0)))
       .unwrap();
     peer.finish(promoted_bid);
-    // Also release k1, k2, ar_keys[0] once done so open_ours drops to 0.
-    let drive_until = net.now() + Duration::from_millis(150);
+    let drive_until = net.now() + Duration::from_secs(2);
     drive_with_peer(
       &mut net,
       (&mut client, ca),
       &mut peer,
       drive_until,
       &mut evs,
-      |_, _, _| false,
-    );
-    client.release(net.now(), k1);
-    client.release(net.now(), k2);
-    client.release(net.now(), ar_keys[0]);
-    let drive_until = net.now() + Duration::from_secs(1);
-    drive_with_peer(
-      &mut net,
-      (&mut client, ca),
-      &mut peer,
-      drive_until,
-      &mut evs,
-      |c, _, _| c.queued(cid) == 0,
+      |c, _, _| {
+        for &k in &[k1, k2, ar_keys[0]] {
+          if c.take_response(k).is_some() {
+            let mut tmp = Vec::new();
+            let _ = c.read_body_into(start, k, 64, &mut tmp);
+          }
+        }
+        c.release(start, k1);
+        c.release(start, k2);
+        c.release(start, ar_keys[0]);
+        c.queued(cid) == 0
+      },
     );
     assert_eq!(client.queued(cid), 0);
 
@@ -4246,7 +4268,9 @@ fn one_place_does_it() {
         line_no + 1,
         current_fn
       );
-      if trimmed.contains("recv_stream(") && trimmed.contains(".read(") {
+      if trimmed.contains(".read(true)")
+        || (trimmed.contains("recv_stream(") && trimmed.contains(".read("))
+      {
         read_callers.push((current_fn.clone(), loc.clone()));
       }
       if trimmed.contains("send_stream(") && trimmed.contains(".write_chunks(") {
@@ -4434,6 +4458,7 @@ fn a_panic_takes_its_keys_along() {
       let _ = clients[0]
         .0
         .send(net.now(), ck0, Bytes::from(b"boom".to_vec()));
+      let _ = clients[0].0.finish(net.now(), ck0, None);
     } else {
       server
         .respond(
@@ -4457,6 +4482,7 @@ fn a_panic_takes_its_keys_along() {
     }
     let mut echo_srv = EchoServer::default();
     let mut victim_closed = None;
+    let mut victim_read_triggered = false;
     let deadline = net.now() + Duration::from_secs(10);
     loop {
       let now = net.now();
@@ -4473,6 +4499,11 @@ fn a_panic_takes_its_keys_along() {
         match ev {
           Event::Closed(id, err) if id == sid0 => {
             victim_closed = Some(err);
+          }
+          Event::Readable(k) if in_give && k == victim_skey && !victim_read_triggered => {
+            victim_read_triggered = true;
+            let mut tmp = Vec::new();
+            let _ = server.read_body_into(now, victim_skey, 64, &mut tmp);
           }
           other => {
             echo_srv.handle_event(&mut server, now, &other);

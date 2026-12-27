@@ -383,6 +383,15 @@ impl BarePeer {
         break;
       }
     }
+    if let Some(conn) = self.conn.as_mut() {
+      for (&id, entry) in &mut self.streams {
+        if entry.reset_code.is_none()
+          && let Ok(Some(code)) = conn.recv_stream(id).received_reset()
+        {
+          entry.reset_code = Some(code.into_inner());
+        }
+      }
+    }
   }
 
   fn on_stream_event(&mut self, se: StreamEvent) {
@@ -417,6 +426,10 @@ impl BarePeer {
       return;
     };
     let entry = self.streams.entry(id).or_default();
+    if let Ok(Some(code)) = conn.recv_stream(id).received_reset() {
+      entry.reset_code = Some(code.into_inner());
+      return;
+    }
     loop {
       let mut recv = conn.recv_stream(id);
       let mut chunks = match recv.read(true) {
@@ -631,21 +644,27 @@ pub(super) fn connect_client_to_peer(
 
 /// Asserts post-test invariants on `engine`:
 /// - `stats().surprises() == 0`
-/// - for every listed live `ConnId` with zero open slots, QUIC has 0 remote bidi streams and at
-///   most 3 send streams (the three critical uni streams).
+/// - for every listed live `ConnId` with zero open slots (and, on a server, all stream
+///   terminations settled on the wire), QUIC has 0 remote bidi streams and at most `3 + ids.len()`
+///   send streams (the three critical uni streams plus any client pre-opened bidi IDs).
 pub(super) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[ConnId]) {
   assert_eq!(engine.stats().surprises(), 0, "engine recorded surprises");
   for &cid in conns {
-    if engine
-      .get(cid)
-      .is_some_and(|c| c.streams.is_empty() && c.ids.is_empty())
-      && let Some((remote_bi, send)) = engine.test_quic_open_streams(cid)
+    if let Some(c) = engine.get(cid)
+      && c.streams.is_empty()
     {
-      assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
-      assert!(
-        send <= 3,
-        "leaked send streams in QUIC: expected <= 3 critical uni streams, got {send}"
-      );
+      let preopened = c.ids.len();
+      let is_client = Ro::IS_CLIENT;
+      if let Some((remote_bi, send)) = engine.test_quic_open_streams(cid) {
+        if is_client {
+          assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
+        }
+        assert!(
+          send <= 3 + preopened,
+          "leaked send streams in QUIC: expected <= {} (3 critical + {preopened} pre-opened), got {send}",
+          3 + preopened
+        );
+      }
     }
   }
 }

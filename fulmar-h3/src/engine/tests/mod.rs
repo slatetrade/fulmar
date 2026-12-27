@@ -1927,7 +1927,7 @@ fn the_next_process_knows_the_ids() {
 
   // Client sends a 1-RTT packet belonging to the old server1 connection.
   let mut ec = EchoClient::default();
-  let _ = ec.start_post(
+  let req_key = ec.start_post(
     &mut client,
     net.now(),
     cid,
@@ -1980,15 +1980,28 @@ fn the_next_process_knows_the_ids() {
 
   client.handle_datagrams(net.now(), &RecvMeta::new(sa), &out);
   let mut closed = None;
-  for _ in 0..10 {
-    if let Some(Event::Closed(_, err)) = client.poll_event() {
-      closed = Some(err);
+  let mut failed_req = false;
+  for _ in 0..16 {
+    while let Some(ev) = client.poll_event() {
+      match ev {
+        Event::Failed(k) if k == req_key => {
+          failed_req = true;
+          client.release(net.now(), k);
+        }
+        Event::Closed(_, err) => {
+          closed = Some(err);
+        }
+        _ => {}
+      }
+    }
+    if closed.is_some() {
       break;
     }
     if let Some(next) = client.poll_timeout() {
       client.handle_timeout(next);
     }
   }
+  assert!(failed_req, "in-flight request must fail on stateless reset");
   let err = closed.expect("client must accept stateless reset and close");
   assert_eq!(err.kind(), ErrorKind::Closed);
   assert_eq!(err.retry_class(), RetryClass::Unknown);

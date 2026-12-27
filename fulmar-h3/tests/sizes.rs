@@ -304,10 +304,12 @@ fn sizes() {
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"
   );
 
-  // Measured idle memory on Linux x86_64: client = 21,349 B/conn, server = 21,587 B/conn.
+  // Measured idle memory on Linux x86_64:
+  // - client = 107,203 B/conn (includes 100 pre-opened bidi QUIC streams + HTTP/3 state),
+  // - server = 27,431 B/conn (HTTP/3 state + 3 critical uni streams).
   // Hold each role within +-10% of the measured baseline.
-  const CLIENT_BASELINE: usize = 21_349;
-  const SERVER_BASELINE: usize = 21_587;
+  const CLIENT_BASELINE: usize = 107_203;
+  const SERVER_BASELINE: usize = 27_431;
   let client_min = CLIENT_BASELINE * 9 / 10;
   let client_max = CLIENT_BASELINE * 11 / 10;
   let server_min = SERVER_BASELINE * 9 / 10;

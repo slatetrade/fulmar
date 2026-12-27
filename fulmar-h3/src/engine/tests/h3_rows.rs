@@ -235,7 +235,10 @@ fn row_i2() {
 fn row_i3() {
   let start = epoch();
   let certs = Ed25519Certs::new(fast_provider());
-  let limits = default_test_limits(true).with_qpack(4_096, 4);
+  let limits = default_test_limits(true)
+    .with_qpack(4_096, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
   let mut server = make_server_with_limits(&certs, limits, start);
   let mut net = SimNet::new(103, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
@@ -293,7 +296,10 @@ fn row_i3() {
 fn row_i4() {
   let start = epoch();
   let certs = Ed25519Certs::new(fast_provider());
-  let limits = default_test_limits(true).with_qpack(4_096, 4);
+  let limits = default_test_limits(true)
+    .with_qpack(4_096, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
   let mut server = make_server_with_limits(&certs, limits, start);
   let mut net = SimNet::new(104, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
@@ -2212,6 +2218,8 @@ fn every_answer_of_quinn() {
   //    normal stream -> Piece, Waits(0), Blocked, End, stop(), write_chunks(Ok & Blocked & Stopped), finish(Ok).
   let s_limits = default_test_limits(true)
     .with_qpack(4_096, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024)
     .with_send_window(32 * 1024);
   let mut server = make_server_with_limits(&certs, s_limits, start);
   let mut net = SimNet::new(400, start);
