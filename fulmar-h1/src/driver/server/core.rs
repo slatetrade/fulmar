@@ -563,6 +563,8 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) req_is_head: bool,
   pub(super) peer_closed_waiter: bool,
   pub(super) peer_eof: bool,
+  /// The driving handle was dropped, independently of graceful shutdown.
+  pub(super) driver_dropped: bool,
   pub(super) closed: bool,
   pub(super) io_failed: bool,
   pub(super) staged_shut: bool,
@@ -614,6 +616,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       req_is_head: false,
       peer_closed_waiter: false,
       peer_eof: false,
+      driver_dropped: false,
       closed: false,
       io_failed: false,
       staged_shut: false,
@@ -1741,7 +1744,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         }
       }
       PumpGoal::PeerClosed => {
-        if self.peer_eof || self.closed || self.io_failed || self.turn == Turn::Gone {
+        if self.peer_eof
+          || self.driver_dropped
+          || self.closed
+          || self.io_failed
+          || self.turn == Turn::Gone
+        {
           Some(PumpOutcome::PeerClosed)
         } else {
           None

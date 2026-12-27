@@ -214,6 +214,7 @@ async fn hears(version: Version, method: &str, status: StatusCode, end: End) {
 #[tokio::test]
 async fn closed_is_heard() {
   hears(Version::Http11, "GET", StatusCode::OK, End::Disconnect).await;
+  hears(Version::Http11, "GET", StatusCode::OK, End::DropConnection).await;
   for (method, status) in [
     ("HEAD", StatusCode::OK),
     ("GET", StatusCode::NO_CONTENT),
@@ -221,6 +222,56 @@ async fn closed_is_heard() {
   ] {
     hears(Version::Http11, method, status, End::DropConnection).await;
   }
+}
+
+#[tokio::test]
+async fn graceful_shutdown_keeps_the_writer_open() {
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    .await
+    .unwrap();
+  client
+    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    .await
+    .unwrap();
+  let (tcp, _) = listener.accept().await.unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  let mut connection = ServerConnection::accept(tcp, &options).await.unwrap();
+  let exchange = connection.next_request().await.unwrap().unwrap();
+  let (_, responder) = exchange.into_parts();
+  let mut writer = responder
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Unknown,
+    )
+    .await
+    .unwrap();
+
+  {
+    let mut closed = pin!(writer.closed());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(closed.as_mut().poll(&mut cx).is_pending());
+    connection.shutdown();
+    assert!(
+      closed.as_mut().poll(&mut cx).is_pending(),
+      "graceful shutdown must not report a dropped connection"
+    );
+  }
+
+  timeout(
+    Duration::from_secs(3),
+    writer.send(Vec::from(&b"hello"[..])),
+  )
+  .await
+  .expect("writer must remain usable")
+  .unwrap();
+  timeout(Duration::from_secs(3), writer.finish(None))
+    .await
+    .expect("response must finish")
+    .unwrap();
 }
 
 #[cfg(feature = "h2")]
