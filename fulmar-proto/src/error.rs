@@ -58,6 +58,24 @@ impl Error {
     self.with_shared_source(Arc::new(source))
   }
 
+  /// Makes [`retry_class`](Self::retry_class) at least as cautious as `class`, never better:
+  /// `Unprocessed` < `IdleClosed` < `Unknown`.
+  ///
+  /// For drivers combining failures across retries or redirects, so a later failure that never
+  /// reached a server cannot hide an earlier attempt the server may have acted on.
+  #[must_use]
+  pub fn with_worse_class(mut self, class: RetryClass) -> Self {
+    let rank = |c: RetryClass| match c {
+      RetryClass::Unprocessed => 0u8,
+      RetryClass::IdleClosed => 1u8,
+      RetryClass::Unknown => 2u8,
+    };
+    if rank(class) > rank(self.0.class) {
+      self.0.class = class;
+    }
+    self
+  }
+
   pub(crate) fn with_shared_source(mut self, source: Arc<dyn StdError + Send + Sync>) -> Self {
     self.0.source = Some(source);
     self
@@ -78,7 +96,9 @@ impl Error {
     self.0.code
   }
 
-  /// The head of the answer with which a proxy refused.
+  /// The head of the answer that the failure came with, if there was one: the refusal of a proxy,
+  /// but also an ordinary answer whose body was over the limit, or the redirect that was one too
+  /// many. [`kind`](Self::kind) tells them apart.
   pub fn head(&self) -> Option<&ResponseHead> {
     self.0.head.as_ref()
   }
@@ -162,7 +182,8 @@ pub enum ErrorKind {
   Protocol,
   /// The peer gave up on this exchange, and not on the connection.
   Reset,
-  /// The peer wants this request over an older version of HTTP.
+  /// The peer wants another version of HTTP, or refused the offered protocol in the TLS
+  /// handshake (ALPN).
   OtherVersion,
   /// A fault of this library. One connection has paid for it.
   Internal,

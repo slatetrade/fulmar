@@ -13,23 +13,20 @@ mod debug_probe;
 mod duplex;
 mod error;
 mod handshake;
-mod maybe_tls;
 mod options;
-mod runtime;
-#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-mod tls;
 mod url;
 
 use std::marker::PhantomData;
 
 use agnostic_lite::RuntimeLite;
-use agnostic_net::{Net, TcpStream as _};
+use agnostic_net::Net;
+use fulmar_net::Dialer;
+use fulmar_proto::{Error as ProtoError, ErrorKind, Origin, RetryClass, Scheme};
 
 pub use conn::{ClientRole, ReadHalf, ServerRole, WebSocket, WriteHalf};
 pub use error::{AcceptError, ConnectError, Error};
-pub use maybe_tls::MaybeTls;
+pub use fulmar_net::{self as net, DialOptions, Duplex, NetStream};
 pub use options::{AcceptOptions, ClientOptions};
-pub use runtime::Duplex;
 pub use uri_proto::{EndpointError, EndpointErrorKind, UriErrorKind};
 use websocket_proto::handshake::h1::ServerHandshake;
 pub use websocket_proto::{
@@ -44,42 +41,43 @@ pub use websocket_proto::{
 /// handshake, dialing and timing over the runtime `N`. Prefer the
 /// runtime-specific `tokio::connect` / `smol::connect` wrappers.
 ///
-/// The dialed socket gets `TCP_NODELAY` as [`ClientOptions::with_nodelay`]
-/// says: on by default.
+/// Dialing runs through [`fulmar_net::Dialer`] configured by
+/// [`ClientOptions::with_dial`] (default: [`DialOptions::new`]), which gives
+/// Happy Eyeballs, `TCP_NODELAY` on by default, and per-step timeouts (5 s to
+/// resolve, 10 s to connect, 10 s for TLS). The WebSocket opening handshake
+/// itself still has no timeout: wrap `connect` in your runtime's `timeout` to
+/// bound it. Under Tokio, `connect` requires the runtime's time driver
+/// (`enable_time` / `enable_all`) for `DialOptions` step deadlines and Happy
+/// Eyeballs spacing; callers on an I/O-only runtime can open a transport
+/// directly and pass it to [`client`].
 ///
 /// `wss://` needs a TLS feature, and the feature names rustls's crypto
 /// provider: `tls-aws-lc-rs`, `tls` (an alias of `tls-aws-lc-rs`), or
-/// `tls-ring` for builds that cannot compile aws-lc.
-/// The default trust anchors are the webpki (Mozilla) roots — the platform
-/// certificate store is **not** consulted, so corporate or custom CAs need a
-/// caller-built connector via `ClientOptions::with_tls_connector`.
+/// `tls-ring` for builds that cannot compile aws-lc. With both provider
+/// features on, aws-lc-rs is chosen — rustls 0.24 has no process default
+/// provider, so a process default installed on rustls 0.23 is not consulted.
+/// A FIPS or custom provider must be supplied in a rustls 0.24 `ClientConfig`
+/// via `DialOptions::with_tls` (`net::TlsClient::from_config`).
 ///
-/// Without a caller-built connector, the crypto provider is the first of:
+/// The default trust anchors are the webpki (Mozilla) roots; the platform
+/// certificate store is **not** consulted unless `net::TlsClient::platform_roots`
+/// (feature `platform-roots`) is passed through `DialOptions::with_tls`. The
+/// default configuration is cached once per process inside `fulmar-tls` and
+/// shared across connections so TLS 1.3 sessions resume across reconnects.
+/// No ALPN protocol is offered during TLS handshakes.
 ///
-/// 1. the process default, when the application installed one with rustls's
-///    `CryptoProvider::install_default` (a FIPS provider, say); this crate
-///    never installs one itself;
-/// 2. aws-lc-rs, when `tls-aws-lc-rs` is on, so both provider features
-///    together choose aws-lc-rs;
-/// 3. ring.
-///
-/// That default configuration is built by the first `wss://` connection that
-/// uses it and shared by every later one in the process, so TLS 1.3 sessions
-/// resume across reconnects. The cache belongs to this crate: a process that
-/// uses both `fulmar-reactor` and `fulmar-compio` holds two configs and two
-/// TLS session stores. It follows that a process default installed after
-/// that first connection is not picked up, and that a caller wanting isolated
-/// sessions or another provider passes its own connector.
-///
-/// `ClientOptions::with_tls_connector`, `tokio::connect` and `smol::connect`
-/// are named in plain code rather than linked: each exists only under its own
-/// features, and an intra-doc link to a gated item is a rustdoc error in every
-/// build without it.
+/// `tokio::connect`, `smol::connect`, `DialOptions::with_tls`, and
+/// `net::TlsClient` are named in plain code rather than linked: each exists
+/// only under its own features, and an intra-doc link to a gated item is a
+/// rustdoc error in every build without it.
 ///
 /// # Errors
 ///
 /// Returns [`ConnectError`] if the URL is invalid or uses an unsupported
-/// scheme, if TCP dialing or TLS setup fails, or if the opening handshake
+/// scheme, if the dial options contradict each other
+/// ([`ConnectError::InvalidOptions`]), if name lookup, TCP connect, or TLS
+/// fails or times out ([`ConnectError::Dial`]), if transport I/O fails during
+/// the WebSocket handshake ([`ConnectError::Io`]), or if the opening handshake
 /// fails or is rejected. If the rendered request target alone already exceeds
 /// [`MAX_HEAD_BYTES`](websocket_proto::h1_proto::MAX_HEAD_BYTES) (16 KiB),
 /// `connect` rejects before dialing with [`ConnectError::Handshake`] wrapping
@@ -89,10 +87,10 @@ pub use websocket_proto::{
 /// length.
 pub async fn connect<N: Net>(
   url: &str,
-  options: ClientOptions,
+  mut options: ClientOptions,
 ) -> Result<
   (
-    WebSocket<N::Runtime, ClientRole, MaybeTls<N::TcpStream>>,
+    WebSocket<N::Runtime, ClientRole, NetStream<N::TcpStream>>,
     ConnectResponse,
   ),
   ConnectError,
@@ -115,48 +113,47 @@ pub async fn connect<N: Net>(
       .into(),
     );
   }
-  fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
-  let tcp = N::TcpStream::connect((endpoint.host_for_dial(), endpoint.port())).await?;
-  // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
-  if let Err(error) = tcp.set_nodelay(options.nodelay) {
-    fulmar_trace::warn!(
-      error = %error,
-      nodelay = options.nodelay,
-      "could not set TCP_NODELAY; the socket keeps the system default"
-    );
-  }
-  let stream = if endpoint.is_tls() {
-    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-    {
-      let connector = match options.tls.clone() {
-        Some(connector) => connector,
-        None => tls::default_tls_connector()?,
-      };
-      let domain = rustls::pki_types::ServerName::try_from(endpoint.host_for_dial().to_string())
-        .map_err(|_| ConnectError::InvalidServerName)?;
-      MaybeTls::Tls(Box::new(connector.connect(domain, tcp).await?))
-    }
-    #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
-    unreachable!("wss:// is rejected above without a TLS feature")
+  let scheme = if endpoint.is_tls() {
+    Scheme::Https
   } else {
-    MaybeTls::Plain(tcp)
+    Scheme::Http
   };
+  let origin = Origin::new(scheme, endpoint.host_for_dial(), endpoint.port()).map_err(|err| {
+    ConnectError::Dial(
+      ProtoError::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed).with_source(err),
+    )
+  })?;
+  let dial = std::mem::take(&mut options.dial);
+  let dialer = Dialer::<N>::new(dial).map_err(ConnectError::InvalidOptions)?;
+  fulmar_trace::debug!(endpoint = ?endpoint, "connecting");
+  let stream = dialer
+    .dial(&origin, &[])
+    .await
+    .map_err(ConnectError::Dial)?;
   let target = request_target.to_cow();
-  client::<N::Runtime, _>(
+  let (ws, resp) = client::<N::Runtime, _>(
     stream,
     endpoint.host_header(uri_proto::DefaultPort::Keep),
     &target,
     options,
   )
-  .await
+  .await?;
+  // `drive_client` returns after a ready read without polling `NetStream` to
+  // `Pending`, so settle the stream to release an empty 68 KiB thread-lent TLS
+  // receive window (and compact any unread bytes without losing them).
+  let ws = ws.map_stream(|mut stream| {
+    stream.settle();
+    stream
+  });
+  Ok((ws, resp))
 }
 
 /// Completes the client handshake over a caller-provided stream (custom
 /// dialers, proxies, pre-wrapped TLS); `R` supplies the timers.
 ///
-/// The stream is used as given: its socket options, `TCP_NODELAY` among them,
-/// are the caller's to set. [`ClientOptions::with_nodelay`] applies only to
-/// the socket [`connect`] dials.
+/// The stream is used as given: its socket options and TLS setup are the
+/// caller's to configure. [`ClientOptions::with_dial`] applies only to
+/// [`connect`].
 pub async fn client<R: RuntimeLite, S: Duplex>(
   stream: S,
   host: &str,
@@ -337,7 +334,7 @@ pub mod tokio {
   type Tcp = <agnostic_net::tokio::Net as Net>::TcpStream;
 
   /// The connection type [`connect`] returns.
-  pub type ClientWebSocket = WebSocket<Rt, ClientRole, MaybeTls<Tcp>>;
+  pub type ClientWebSocket = WebSocket<Rt, ClientRole, NetStream<Tcp>>;
 
   /// See [`crate::connect`].
   pub async fn connect(
@@ -381,7 +378,7 @@ pub mod smol {
   type Tcp = <agnostic_net::smol::Net as Net>::TcpStream;
 
   /// The connection type [`connect`] returns.
-  pub type ClientWebSocket = WebSocket<Rt, ClientRole, MaybeTls<Tcp>>;
+  pub type ClientWebSocket = WebSocket<Rt, ClientRole, NetStream<Tcp>>;
 
   /// See [`crate::connect`].
   pub async fn connect(
