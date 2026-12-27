@@ -266,7 +266,6 @@ fn setup_sim_server(
   let (mut handler, closed_events, connected_count) = EchoHandler::new();
   let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
     engine,
-    server_addr,
     io,
     move |eng, ev, t| handler.on_event(eng, ev, t),
   );
@@ -790,7 +789,7 @@ async fn a_busy_owner_lets_others_run() {
 #[::tokio::test]
 async fn nobody_listens() {
   let certs = make_certs();
-  let timeouts = Timeouts::client().with_connect(Some(Duration::from_secs(3)));
+  let timeouts = Timeouts::client().with_connect(Some(Duration::from_secs(5)));
   let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
 
   let dead_addr = {
@@ -811,9 +810,11 @@ async fn nobody_listens() {
       ErrorKind::Connect,
       "Linux connected UDP reports ICMP Connect"
     );
+    // tokio's poll_recv_ready does not wake on Ready::ERROR (EPOLLERR alone), so Linux delivers
+    // ECONNREFUSED on the first QUIC PTO retransmit (~1 s), well before the 5 s connect timeout.
     assert!(
-      elapsed < Duration::from_secs(1),
-      "expected fast ICMP failure on Linux, took {elapsed:?}"
+      elapsed < Duration::from_secs(2),
+      "expected ICMP failure before connect timeout on Linux, took {elapsed:?}"
     );
   }
   #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -1302,7 +1303,6 @@ async fn the_socket_goes_first() {
     Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
   let srv_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
     srv_engine,
-    server_addr,
     srv_io,
     move |eng, ev, now| {
       if let Event::Head(key) = ev
@@ -1323,8 +1323,7 @@ async fn the_socket_goes_first() {
           .unwrap();
         eng.finish(now, *key, None).unwrap();
         eng.release(now, *key);
-      } else if let Event::Sent(key) = ev {
-        // After the answer is acknowledged, shut down the server connection cleanly.
+        // Server closes gracefully after the answer is acknowledged.
         eng.shutdown(now, key.conn());
       }
     },

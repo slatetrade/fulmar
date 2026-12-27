@@ -1,5 +1,7 @@
 //! Role-agnostic HTTP/3 socket owner loop, atomic stats publishing, and shared hub.
 
+#[cfg(test)]
+use crate::engine::Server;
 use crate::{
   driver::{
     socket::{
@@ -8,11 +10,13 @@ use crate::{
     },
     udp::sealed::{Udp, UdpIo},
   },
-  engine::{Code, ConnId, Ecn, Engine, Event, RecvMeta, Role, Stage, Stats, Transmit, Unreachable},
+  engine::{
+    Client, Code, ConnId, Ecn, Engine, Event, RecvMeta, Role, Stage, Stats, Transmit, Unreachable,
+  },
 };
 use core::{
   fmt,
-  sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+  sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
   task::{Context, Poll},
 };
 use fulmar_net::LazyTimer;
@@ -42,9 +46,6 @@ const MAX_CONSECUTIVE_RECV_ERRORS: u8 = 16;
 /// Maximum `CONNECTION_CLOSE` packets attempted synchronously when an owner is dropped early.
 const MAX_DROP_CLOSE_PACKETS: usize = 2;
 
-/// Retained command-queue capacity floor when shrinking after bursts.
-const MIN_TABLE_SHRINK: usize = 8;
-
 /// Commands delivered from connection handles to the owner through [`Hub::inbox`].
 pub(crate) enum Command<Ro: Role> {
   /// Graceful connection shutdown requested by a handle.
@@ -62,8 +63,160 @@ pub(crate) enum Command<Ro: Role> {
   _Role(core::marker::PhantomData<fn() -> Ro>),
 }
 
-/// Atomically published [`Stats`] snapshot updated by the owner only for changed counters.
-pub(crate) struct HubStats {
+/// Atomic [`Stats`] storage backed by role-sized counters.
+pub(crate) trait HubStatsOps: Send + Sync {
+  fn new(stats: Stats) -> Self;
+  fn publish(&self, next: &Stats);
+  fn load(&self) -> Stats;
+}
+
+/// Role-specific driver state and atomic statistics storage.
+pub(crate) trait DriverRole: Role + 'static {
+  type HubStats: HubStatsOps;
+  type ConnSlot: Copy + Send + Sync;
+
+  fn conn_id(slot: Self::ConnSlot) -> Option<ConnId>;
+}
+
+impl DriverRole for Client {
+  type HubStats = ClientHubStats;
+  type ConnSlot = ConnId;
+
+  fn conn_id(slot: ConnId) -> Option<ConnId> {
+    Some(slot)
+  }
+}
+
+#[cfg(test)]
+impl DriverRole for Server {
+  type HubStats = ServerHubStats;
+  type ConnSlot = ();
+
+  fn conn_id(_: ()) -> Option<ConnId> {
+    None
+  }
+}
+
+/// Compact atomically published [`Stats`] for a single-connection client hub.
+pub(crate) struct ClientHubStats {
+  datagrams_in: AtomicU64,
+  datagrams_out: AtomicU64,
+  bytes_in: AtomicU64,
+  bytes_out: AtomicU64,
+  opened: AtomicU64,
+  failed: AtomicU64,
+  body_in: AtomicU64,
+  body_out: AtomicU64,
+  unreachable: AtomicU32,
+  streams: AtomicU32,
+  queued: AtomicU32,
+  surprises: AtomicU32,
+  answers_dropped: AtomicU32,
+  connections: AtomicU8,
+  handshakes_failed: AtomicU8,
+  panics: AtomicU8,
+  endpoint_panics: AtomicU8,
+}
+
+impl HubStatsOps for ClientHubStats {
+  fn new(stats: Stats) -> Self {
+    Self {
+      datagrams_in: AtomicU64::new(stats.datagrams_in),
+      datagrams_out: AtomicU64::new(stats.datagrams_out),
+      bytes_in: AtomicU64::new(stats.bytes_in),
+      bytes_out: AtomicU64::new(stats.bytes_out),
+      opened: AtomicU64::new(stats.opened),
+      failed: AtomicU64::new(stats.failed),
+      body_in: AtomicU64::new(stats.body_in),
+      body_out: AtomicU64::new(stats.body_out),
+      unreachable: AtomicU32::new(u32::try_from(stats.unreachable).unwrap_or(u32::MAX)),
+      streams: AtomicU32::new(u32::try_from(stats.streams).unwrap_or(u32::MAX)),
+      queued: AtomicU32::new(u32::try_from(stats.queued).unwrap_or(u32::MAX)),
+      surprises: AtomicU32::new(u32::try_from(stats.surprises).unwrap_or(u32::MAX)),
+      answers_dropped: AtomicU32::new(u32::try_from(stats.answers_dropped).unwrap_or(u32::MAX)),
+      connections: AtomicU8::new(u8::try_from(stats.connections).unwrap_or(u8::MAX)),
+      handshakes_failed: AtomicU8::new(u8::try_from(stats.handshakes_failed).unwrap_or(u8::MAX)),
+      panics: AtomicU8::new(u8::try_from(stats.panics).unwrap_or(u8::MAX)),
+      endpoint_panics: AtomicU8::new(u8::try_from(stats.endpoint_panics).unwrap_or(u8::MAX)),
+    }
+  }
+
+  fn publish(&self, next: &Stats) {
+    macro_rules! update_u64 {
+      ($field:ident) => {
+        if self.$field.load(Ordering::Relaxed) != next.$field {
+          self.$field.store(next.$field, Ordering::Relaxed);
+        }
+      };
+    }
+    macro_rules! update_u32 {
+      ($field:ident) => {
+        let v = u32::try_from(next.$field).unwrap_or(u32::MAX);
+        if self.$field.load(Ordering::Relaxed) != v {
+          self.$field.store(v, Ordering::Relaxed);
+        }
+      };
+    }
+    macro_rules! update_u8 {
+      ($field:ident) => {
+        let v = u8::try_from(next.$field).unwrap_or(u8::MAX);
+        if self.$field.load(Ordering::Relaxed) != v {
+          self.$field.store(v, Ordering::Relaxed);
+        }
+      };
+    }
+    update_u64!(datagrams_in);
+    update_u64!(datagrams_out);
+    update_u64!(bytes_in);
+    update_u64!(bytes_out);
+    update_u64!(opened);
+    update_u64!(failed);
+    update_u64!(body_in);
+    update_u64!(body_out);
+    update_u32!(unreachable);
+    update_u32!(streams);
+    update_u32!(queued);
+    update_u32!(surprises);
+    update_u32!(answers_dropped);
+    update_u8!(connections);
+    update_u8!(handshakes_failed);
+    update_u8!(panics);
+    update_u8!(endpoint_panics);
+  }
+
+  fn load(&self) -> Stats {
+    Stats {
+      datagrams_in: self.datagrams_in.load(Ordering::Relaxed),
+      datagrams_out: self.datagrams_out.load(Ordering::Relaxed),
+      bytes_in: self.bytes_in.load(Ordering::Relaxed),
+      bytes_out: self.bytes_out.load(Ordering::Relaxed),
+      connections: u64::from(self.connections.load(Ordering::Relaxed)),
+      accepted: 0,
+      retried: 0,
+      refused: 0,
+      ignored: 0,
+      handshakes_failed: u64::from(self.handshakes_failed.load(Ordering::Relaxed)),
+      foreign: 0,
+      foreign_dropped: 0,
+      answers_dropped: u64::from(self.answers_dropped.load(Ordering::Relaxed)),
+      panics: u64::from(self.panics.load(Ordering::Relaxed)),
+      endpoint_panics: u64::from(self.endpoint_panics.load(Ordering::Relaxed)),
+      unreachable: u64::from(self.unreachable.load(Ordering::Relaxed)),
+      resets_withheld: 0,
+      streams: u64::from(self.streams.load(Ordering::Relaxed)),
+      opened: self.opened.load(Ordering::Relaxed),
+      failed: self.failed.load(Ordering::Relaxed),
+      queued: u64::from(self.queued.load(Ordering::Relaxed)),
+      body_in: self.body_in.load(Ordering::Relaxed),
+      body_out: self.body_out.load(Ordering::Relaxed),
+      surprises: u64::from(self.surprises.load(Ordering::Relaxed)),
+    }
+  }
+}
+
+/// Full atomically published [`Stats`] snapshot for a multi-connection server hub.
+#[cfg(test)]
+pub(crate) struct ServerHubStats {
   datagrams_in: AtomicU64,
   datagrams_out: AtomicU64,
   bytes_in: AtomicU64,
@@ -90,8 +243,9 @@ pub(crate) struct HubStats {
   surprises: AtomicU64,
 }
 
-impl HubStats {
-  pub(crate) fn new(stats: Stats) -> Self {
+#[cfg(test)]
+impl HubStatsOps for ServerHubStats {
+  fn new(stats: Stats) -> Self {
     Self {
       datagrams_in: AtomicU64::new(stats.datagrams_in),
       datagrams_out: AtomicU64::new(stats.datagrams_out),
@@ -120,11 +274,7 @@ impl HubStats {
     }
   }
 
-  /// Stores only fields whose values differ from the currently published atomic value.
-  ///
-  /// Only the owner task writes to [`HubStats`], so relaxed loads see the owner's last published
-  /// values without keeping a duplicate copy on [`Owner`].
-  pub(crate) fn publish(&self, next: &Stats) {
+  fn publish(&self, next: &Stats) {
     macro_rules! update {
       ($field:ident) => {
         if self.$field.load(Ordering::Relaxed) != next.$field {
@@ -158,7 +308,7 @@ impl HubStats {
     update!(surprises);
   }
 
-  pub(crate) fn load(&self) -> Stats {
+  fn load(&self) -> Stats {
     Stats {
       datagrams_in: self.datagrams_in.load(Ordering::Relaxed),
       datagrams_out: self.datagrams_out.load(Ordering::Relaxed),
@@ -189,19 +339,23 @@ impl HubStats {
 }
 
 /// Shared state between an [`Owner`] and its connection handles.
-pub(crate) struct Hub<Ro: Role + 'static, S: Sharing> {
+pub(crate) struct Hub<Ro: DriverRole, S: Sharing> {
   pub(crate) inbox: Inbox<Command<Ro>, S>,
-  pub(crate) stats: HubStats,
+  pub(crate) stats: Ro::HubStats,
   pub(crate) handles: AtomicUsize,
 }
 
-impl<Ro: Role + 'static, S: Sharing> Hub<Ro, S> {
+impl<Ro: DriverRole, S: Sharing> Hub<Ro, S> {
   pub(crate) fn new(stats: Stats) -> Self {
     Self {
       inbox: Inbox::new(),
-      stats: HubStats::new(stats),
+      stats: Ro::HubStats::new(stats),
       handles: AtomicUsize::new(0),
     }
+  }
+
+  pub(crate) fn load_stats(&self) -> Stats {
+    self.stats.load()
   }
 }
 
@@ -223,7 +377,10 @@ impl StagedPacket {
 /// Whether `Owner::poll` is driving a client handshake attempt or a live driver.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PollMode {
-  Connecting,
+  Connecting {
+    local_addr: SocketAddr,
+    peer: SocketAddr,
+  },
   Running,
 }
 
@@ -236,33 +393,31 @@ pub(crate) enum OwnerDone {
 }
 
 /// Single-task owner driving an [`Engine`], its UDP socket, timer, and handle [`Inbox`].
-pub(crate) struct Owner<Ro: Role + 'static, U: Udp, S: Sharing> {
+pub(crate) struct Owner<Ro: DriverRole, U: Udp, S: Sharing> {
   engine: Engine<Ro>,
-  conn: Option<ConnId>,
-  peer: Option<SocketAddr>,
-  local_addr: SocketAddr,
+  conn: Ro::ConnSlot,
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: Vec<Command<Ro>>,
+  commands: Option<Box<Vec<Command<Ro>>>>,
   staged: Option<Box<StagedPacket>>,
-  connected_info: Option<Arc<ConnectInfo>>,
   closed: Option<Error>,
-  io_abort_err: Option<Error>,
+  #[cfg(test)]
   recv_errors: u32,
+  #[cfg(test)]
   send_errors: u32,
   consecutive_recv_errors: u8,
   was_connected: bool,
   had_open_at_end: bool,
+  io_aborted: bool,
   finished: bool,
   #[cfg(test)]
   on_event: Option<Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send>>,
 }
 
-impl<Ro: Role + 'static, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
+impl<Ro: DriverRole, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Owner")
-      .field("local_addr", &self.local_addr)
       .field("has_socket", &self.io.is_some())
       .field("was_connected", &self.was_connected)
       .field("closed", &self.closed.is_some())
@@ -270,70 +425,74 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
   }
 }
 
-impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
-  pub(crate) fn new_client(
-    engine: Engine<Ro>,
-    conn: ConnId,
-    peer: SocketAddr,
-    local_addr: SocketAddr,
-    io: U::Socket,
-  ) -> Self {
+impl<U: Udp, S: Sharing> Owner<Client, U, S> {
+  pub(crate) fn new_client(engine: Engine<Client>, conn: ConnId, io: U::Socket) -> Self {
     let initial = engine.stats();
     let hub = S::Ref::from(Hub::new(initial));
     Self {
       engine,
-      conn: Some(conn),
-      peer: Some(peer),
-      local_addr,
+      conn,
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: Vec::new(),
+      commands: None,
       staged: None,
-      connected_info: None,
       closed: None,
-      io_abort_err: None,
+      #[cfg(test)]
       recv_errors: 0,
+      #[cfg(test)]
       send_errors: 0,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
+      io_aborted: false,
       finished: false,
       #[cfg(test)]
       on_event: None,
     }
   }
+}
 
-  #[cfg(test)]
+#[cfg(test)]
+impl<U: Udp, S: Sharing> Owner<Server, U, S> {
   pub(crate) fn new_server(
-    engine: Engine<Ro>,
-    local_addr: SocketAddr,
+    engine: Engine<Server>,
     io: U::Socket,
-    on_event: impl FnMut(&mut Engine<Ro>, &Event, Instant) + Send + 'static,
+    on_event: impl FnMut(&mut Engine<Server>, &Event, Instant) + Send + 'static,
   ) -> Self {
     let initial = engine.stats();
     let hub = S::Ref::from(Hub::new(initial));
     Self {
       engine,
-      conn: None,
-      peer: None,
-      local_addr,
+      conn: (),
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: Vec::new(),
+      commands: None,
       staged: None,
-      connected_info: None,
       closed: None,
-      io_abort_err: None,
       recv_errors: 0,
       send_errors: 0,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
+      io_aborted: false,
       finished: false,
       on_event: Some(Box::new(on_event)),
     }
+  }
+}
+
+impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
+  fn conn_id(&self) -> Option<ConnId> {
+    Ro::conn_id(self.conn)
+  }
+
+  fn peer_addr(&self) -> Option<SocketAddr> {
+    self
+      .conn_id()
+      .and_then(|id| self.engine.info(id))
+      .map(|view| view.remote())
   }
 
   pub(crate) fn hub(&self) -> &S::Ref<Hub<Ro, S>> {
@@ -358,10 +517,11 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
   /// Drives the owner for one poll: at most 4 inner rounds, yielding if work remains, or parking
   /// on timer, socket writability (if staged), and inbox (last).
   pub(crate) fn poll(&mut self, cx: &mut Context<'_>, mode: PollMode) -> Poll<OwnerDone> {
+    let mut connected_info = None;
     if self.finished {
       return Poll::Ready(OwnerDone::Closed(Ok(())));
     }
-    if let Some(done) = self.take_ready(mode) {
+    if let Some(done) = self.take_ready(mode, &mut connected_info) {
       return Poll::Ready(done);
     }
 
@@ -382,8 +542,8 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     loop {
       let mut ran_all_rounds = true;
       for _ in 0..MAX_ROUNDS {
-        let did = self.round(cx, &mut lease, batch);
-        if let Some(done) = self.take_ready(mode) {
+        let did = self.round(cx, &mut lease, batch, mode, &mut connected_info);
+        if let Some(done) = self.take_ready(mode, &mut connected_info) {
           self.publish();
           return Poll::Ready(done);
         }
@@ -400,7 +560,7 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
       }
 
       // rest:
-      if let Some(done) = self.take_ready(mode) {
+      if let Some(done) = self.take_ready(mode, &mut connected_info) {
         self.publish();
         return Poll::Ready(done);
       }
@@ -427,10 +587,13 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
           Poll::Ready(Ok(())) => continue,
           Poll::Ready(Err(err)) => {
             self.staged = None;
-            self.send_errors = self.send_errors.saturating_add(1);
+            #[cfg(test)]
+            {
+              self.send_errors = self.send_errors.saturating_add(1);
+            }
             let now = LazyTimer::<U::Runtime>::now();
             if err.kind() == io::ErrorKind::ConnectionRefused
-              && let Some(peer) = self.peer
+              && let Some(peer) = self.peer_addr()
             {
               self.engine.handle_unreachable(now, peer, Unreachable::Icmp);
             }
@@ -450,25 +613,34 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
   }
 
   /// One inner round of the owner. Returns `true` if any work was performed.
-  fn round(&mut self, cx: &mut Context<'_>, lease: &mut ScratchLease, batch: usize) -> bool {
+  fn round(
+    &mut self,
+    cx: &mut Context<'_>,
+    lease: &mut ScratchLease,
+    batch: usize,
+    mode: PollMode,
+    connected_info: &mut Option<Arc<ConnectInfo>>,
+  ) -> bool {
     let now = LazyTimer::<U::Runtime>::now();
     let mut did = false;
 
     // 1. Inbox: take all waiting commands, execute at most 256; remainder stays with the owner.
-    self.hub.inbox.take(&mut self.commands);
-    if !self.commands.is_empty() {
-      let take = self.commands.len().min(MAX_COMMANDS_PER_ROUND);
-      let mut rest = self.commands.split_off(take);
-      core::mem::swap(&mut self.commands, &mut rest);
-      // `rest` holds the batch to execute; `self.commands` retains any overflow across panics.
-      for cmd in rest {
+    let mut batch_cmds = match self.commands.take() {
+      Some(boxed) => *boxed,
+      None => Vec::new(),
+    };
+    self.hub.inbox.take(&mut batch_cmds);
+    if !batch_cmds.is_empty() {
+      let take = batch_cmds.len().min(MAX_COMMANDS_PER_ROUND);
+      let rest = batch_cmds.split_off(take);
+      if !rest.is_empty() {
+        self.commands = Some(Box::new(rest));
+      }
+      for cmd in batch_cmds {
         did = true;
         self.handle_command(cmd, now);
       }
-      if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
-        self.commands.shrink_to(MIN_TABLE_SHRINK);
-      }
-      if !self.commands.is_empty() {
+      if self.commands.is_some() {
         did = true;
       }
     }
@@ -494,7 +666,7 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     // 4. Events: drain all engine events.
     while let Some(event) = self.engine.poll_event() {
       did = true;
-      self.handle_event(event, now);
+      self.handle_event(event, now, mode, connected_info);
     }
     self.observe_stage_and_socket();
 
@@ -516,9 +688,9 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     // (such as an isolated panic in poll_transmit).
     if !did && let Some(event) = self.engine.poll_event() {
       did = true;
-      self.handle_event(event, now);
+      self.handle_event(event, now, mode, connected_info);
       while let Some(more) = self.engine.poll_event() {
-        self.handle_event(more, now);
+        self.handle_event(more, now, mode, connected_info);
       }
       self.observe_stage_and_socket();
       if let Some(scratch) = lease.get_mut() {
@@ -580,12 +752,15 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
         }
         if err.kind() == io::ErrorKind::ConnectionRefused {
           self.consecutive_recv_errors = 0;
-          if let Some(peer) = self.peer {
+          if let Some(peer) = self.peer_addr() {
             self.engine.handle_unreachable(now, peer, Unreachable::Icmp);
           }
           return true;
         }
-        self.recv_errors = self.recv_errors.saturating_add(1);
+        #[cfg(test)]
+        {
+          self.recv_errors = self.recv_errors.saturating_add(1);
+        }
         self.consecutive_recv_errors = self.consecutive_recv_errors.saturating_add(1);
         if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
           let class = if self.was_connected {
@@ -593,8 +768,9 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
           } else {
             RetryClass::Unprocessed
           };
-          self.io_abort_err = Some(Error::new(ErrorKind::Io, class).with_source(err));
-          if let Some(conn) = self.conn {
+          self.closed = Some(Error::new(ErrorKind::Io, class).with_source(err));
+          self.io_aborted = true;
+          if let Some(conn) = self.conn_id() {
             self.engine.abort(now, conn, Code::INTERNAL_ERROR);
             self.flush_drop_packets(now);
           }
@@ -724,13 +900,20 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
                 segment_size: None,
                 src_ip: meta.source_ip(),
               };
-              if io.try_send(&single).is_err() {
+              let res = io.try_send(&single);
+              #[cfg(test)]
+              if res.is_err() {
                 self.send_errors = self.send_errors.saturating_add(1);
               }
+              #[cfg(not(test))]
+              let _ = res;
             }
           }
         } else {
-          self.send_errors = self.send_errors.saturating_add(1);
+          #[cfg(test)]
+          {
+            self.send_errors = self.send_errors.saturating_add(1);
+          }
         }
         SendStep::Sent
       }
@@ -740,13 +923,13 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
   fn handle_command(&mut self, cmd: Command<Ro>, now: Instant) {
     match cmd {
       Command::Shutdown | Command::HandlesGone => {
-        if let Some(conn) = self.conn {
+        if let Some(conn) = self.conn_id() {
           self.engine.shutdown(now, conn);
         }
       }
       #[cfg(test)]
       Command::With(f) => {
-        if let Some(conn) = self.conn {
+        if let Some(conn) = self.conn_id() {
           f(&mut self.engine, conn, now);
         }
       }
@@ -759,25 +942,34 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
-  fn handle_event(&mut self, event: Event, now: Instant) {
+  fn handle_event(
+    &mut self,
+    event: Event,
+    now: Instant,
+    mode: PollMode,
+    connected_info: &mut Option<Arc<ConnectInfo>>,
+  ) {
     if Ro::IS_CLIENT {
       match &event {
         Event::Connected(id) => {
           self.was_connected = true;
-          let info = self.build_connect_info(*id);
-          self.connected_info = Some(info);
+          if let PollMode::Connecting { local_addr, peer } = mode {
+            *connected_info = Some(self.build_connect_info(*id, local_addr, peer));
+          }
         }
         Event::Closed(_id, err) => {
           let stats = self.engine.stats();
           if stats.streams() > 0 || stats.queued() > 0 {
             self.had_open_at_end = true;
           }
-          self.closed = Some(err.clone());
+          if !self.io_aborted {
+            self.closed = Some(err.clone());
+          }
           self.io = None;
           self.staged = None;
         }
         Event::Failed(_) => {
-          if let Some(conn) = self.conn
+          if let Some(conn) = self.conn_id()
             && matches!(self.engine.stage(conn), Stage::Closing | Stage::Closed)
           {
             self.had_open_at_end = true;
@@ -810,9 +1002,14 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
-  fn build_connect_info(&self, id: ConnId) -> Arc<ConnectInfo> {
-    let mut local = self.local_addr;
-    let mut info = ConnectInfo::new(self.peer).with_version(Some(Version::H3));
+  fn build_connect_info(
+    &self,
+    id: ConnId,
+    local_addr: SocketAddr,
+    peer: SocketAddr,
+  ) -> Arc<ConnectInfo> {
+    let mut local = local_addr;
+    let mut info = ConnectInfo::new(Some(peer)).with_version(Some(Version::H3));
     if let Some(view) = self.engine.info(id) {
       if local.ip().is_unspecified()
         && let Some(ip) = view.local_ip()
@@ -832,7 +1029,7 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     if !Ro::IS_CLIENT {
       return;
     }
-    let Some(conn) = self.conn else {
+    let Some(conn) = self.conn_id() else {
       return;
     };
     let stage = self.engine.stage(conn);
@@ -848,20 +1045,23 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
-  fn take_ready(&mut self, mode: PollMode) -> Option<OwnerDone> {
+  fn take_ready(
+    &mut self,
+    mode: PollMode,
+    connected_info: &mut Option<Arc<ConnectInfo>>,
+  ) -> Option<OwnerDone> {
     if !Ro::IS_CLIENT {
       return None;
     }
     match mode {
-      PollMode::Connecting => {
-        if let Some(info) = self.connected_info.take() {
+      PollMode::Connecting { .. } => {
+        if let Some(info) = connected_info.take() {
           return Some(OwnerDone::Connected(info));
         }
         if let Some(err) = self.closed.take() {
           self.finished = true;
           let _ = self.hub.inbox.close();
-          let out = self.io_abort_err.take().unwrap_or(err);
-          return Some(OwnerDone::Closed(Err(out)));
+          return Some(OwnerDone::Closed(Err(err)));
         }
         None
       }
@@ -869,8 +1069,8 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
         let err = self.closed.take()?;
         self.finished = true;
         let _ = self.hub.inbox.close();
-        if let Some(io_err) = self.io_abort_err.take() {
-          return Some(OwnerDone::Closed(Err(io_err)));
+        if self.io_aborted {
+          return Some(OwnerDone::Closed(Err(err)));
         }
         if self.is_clean_client_close(&err) {
           Some(OwnerDone::Closed(Ok(())))
@@ -926,7 +1126,7 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
       return;
     }
     if self.closed.is_none()
-      && let Some(conn) = self.conn
+      && let Some(conn) = self.conn_id()
       && self.engine.stage(conn) != Stage::Closed
     {
       let now = LazyTimer::<U::Runtime>::now();
@@ -939,26 +1139,25 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
 }
 
 #[cfg(test)]
-impl<U: Udp, S: Sharing> Owner<crate::engine::Client, U, S> {
+impl<U: Udp, S: Sharing> Owner<Client, U, S> {
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {
-    if let Some(conn) = self.conn {
-      let now = LazyTimer::<U::Runtime>::now();
-      let req = fulmar_proto::Request::new(fulmar_proto::Method::GET, "https://localhost/panic")
-        .unwrap()
-        .into_parts()
-        .0;
-      let _ = self.engine.request(
-        now,
-        conn,
-        req,
-        fulmar_proto::BodyLength::Exact(0),
-        true,
-        crate::engine::RequestSettings::default(),
-      );
-      self
-        .engine
-        .test_arm_panic(conn, crate::engine::PanicAt::PollTransmit);
-    }
+    let conn = self.conn;
+    let now = LazyTimer::<U::Runtime>::now();
+    let req = fulmar_proto::Request::new(fulmar_proto::Method::GET, "https://localhost/panic")
+      .unwrap()
+      .into_parts()
+      .0;
+    let _ = self.engine.request(
+      now,
+      conn,
+      req,
+      fulmar_proto::BodyLength::Exact(0),
+      true,
+      crate::engine::RequestSettings::default(),
+    );
+    self
+      .engine
+      .test_arm_panic(conn, crate::engine::PanicAt::PollTransmit);
   }
 }
 

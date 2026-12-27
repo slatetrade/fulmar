@@ -508,12 +508,10 @@ where
   let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
   let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
   let (mut handler, closed_events, _connected) = EchoHandler::new();
-  let owner = Owner::<Server, U, fulmar_proto::mux::Threads>::new_server(
-    engine,
-    addr,
-    io,
-    move |eng, ev, t| handler.on_event(eng, ev, t),
-  );
+  let owner =
+    Owner::<Server, U, fulmar_proto::mux::Threads>::new_server(engine, io, move |eng, ev, t| {
+      handler.on_event(eng, ev, t)
+    });
   let stop = Arc::new(AtomicBool::new(false));
   let task = ::tokio::spawn(ServerTask::new(owner, stop.clone()));
   (addr, closed_events, stop, task)

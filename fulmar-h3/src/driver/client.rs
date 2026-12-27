@@ -39,7 +39,11 @@ enum ConnectingState<U: Udp> {
     #[cfg(test)]
     socket: Option<U::Socket>,
   },
-  Running(Owner<Client, U, Threads>),
+  Running {
+    owner: Owner<Client, U, Threads>,
+    local_addr: SocketAddr,
+    peer: SocketAddr,
+  },
   Done,
 }
 
@@ -47,7 +51,7 @@ impl<U: Udp> fmt::Debug for Connecting<U> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let stage = match &self.state {
       ConnectingState::Init { .. } => "init",
-      ConnectingState::Running(_) => "running",
+      ConnectingState::Running { .. } => "running",
       ConnectingState::Done => "done",
     };
     f.debug_struct("Connecting")
@@ -129,7 +133,11 @@ impl<U: Udp> Connecting<U> {
     let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
     let mut engine = Engine::<Client>::new(config, io.may_fragment(), now)?;
     let conn = engine.connect(now, to, &server_name)?;
-    self.state = ConnectingState::Running(Owner::new_client(engine, conn, to, local_addr, io));
+    self.state = ConnectingState::Running {
+      owner: Owner::new_client(engine, conn, io),
+      local_addr,
+      peer: to,
+    };
     Ok(())
   }
 }
@@ -146,14 +154,23 @@ impl<U: Udp> Future for Connecting<U> {
       return Poll::Ready(Err(err));
     }
 
-    let ConnectingState::Running(owner) = &mut this.state else {
+    let ConnectingState::Running {
+      owner,
+      local_addr,
+      peer,
+    } = &mut this.state
+    else {
       return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
     };
 
-    match owner.poll(cx, PollMode::Connecting) {
+    let mode = PollMode::Connecting {
+      local_addr: *local_addr,
+      peer: *peer,
+    };
+    match owner.poll(cx, mode) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(OwnerDone::Connected(info)) => {
-        let ConnectingState::Running(owner) =
+        let ConnectingState::Running { owner, .. } =
           core::mem::replace(&mut this.state, ConnectingState::Done)
         else {
           return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)));
@@ -178,7 +195,7 @@ impl<U: Udp> Future for Connecting<U> {
 
 impl<U: Udp> Drop for Connecting<U> {
   fn drop(&mut self) {
-    if let ConnectingState::Running(owner) = &mut self.state {
+    if let ConnectingState::Running { owner, .. } = &mut self.state {
       owner.abort_on_drop(false);
     }
   }
@@ -260,7 +277,7 @@ impl ClientConnection {
 
   /// Returns connection statistics as last published by the owner before parking.
   pub fn stats(&self) -> engine::Stats {
-    self.hub.stats.load()
+    self.hub.load_stats()
   }
 
   #[cfg(test)]
