@@ -23,7 +23,10 @@ pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
 #[cfg(any(test, feature = "test-harness"))]
 mod seeded {
   use core::time::Duration;
-  use fulmar_tls::rustls::crypto::tls13::{Hkdf, OkmBlock};
+  use fulmar_tls::rustls::crypto::{
+    hmac::Tag,
+    tls13::{Hkdf, OkmBlock},
+  };
   use quinn_proto::{
     TimeSource,
     crypto::{AeadKey, CryptoError, HandshakeTokenKey},
@@ -75,7 +78,7 @@ mod seeded {
   }
 
   impl SeededTokenAead {
-    fn compute_tag(&self, aad: &[u8], body: &[u8]) -> OkmBlock {
+    fn compute_tag(&self, aad: &[u8], body: &[u8]) -> Tag {
       let capacity = 8usize.saturating_add(aad.len()).saturating_add(body.len());
       let mut msg = Vec::with_capacity(capacity);
       msg.extend_from_slice(&(aad.len() as u64).to_be_bytes());
