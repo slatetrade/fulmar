@@ -2221,6 +2221,7 @@ async fn a_length_is_only_a_word() {
       head: ResponseHead::new(StatusCode::OK),
       length: BodyLength::Exact(ONE_GIB),
       initial: Vec::new(),
+      read_body: false,
     },
   )
   .await;
