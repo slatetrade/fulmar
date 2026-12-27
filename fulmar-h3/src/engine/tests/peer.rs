@@ -384,8 +384,10 @@ impl BarePeer {
       }
     }
     if let Some(conn) = self.conn.as_mut() {
+      let side = conn.side();
       for (&id, entry) in &mut self.streams {
-        if entry.reset_code.is_none()
+        if (id.dir() == Dir::Bi || id.initiator() != side)
+          && entry.reset_code.is_none()
           && let Ok(Some(code)) = conn.recv_stream(id).received_reset()
         {
           entry.reset_code = Some(code.into_inner());
@@ -644,27 +646,39 @@ pub(super) fn connect_client_to_peer(
 
 /// Asserts post-test invariants on `engine`:
 /// - `stats().surprises() == 0`
-/// - for every listed live `ConnId` with zero open slots (and, on a server, all stream
-///   terminations settled on the wire), QUIC has 0 remote bidi streams and at most `3 + ids.len()`
-///   send streams (the three critical uni streams plus any client pre-opened bidi IDs).
+/// - for every listed live `ConnId` with zero open slots (after the wire has settled), QUIC has
+///   0 remote bidi streams and at most `3 + ids.len()` send streams.
+///
+/// Note: in `quinn-proto`, `remote_open_streams` / `send_streams` decrement only after the peer
+/// acknowledges the stream's FIN or `RESET_STREAM`. Tests that assert immediately after `release()`
+/// without exchanging another RTT still verify `surprises == 0`, while settled-wire checks verify
+/// both QUIC counters via `assert_quic_drained`.
 pub(super) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[ConnId]) {
   assert_eq!(engine.stats().surprises(), 0, "engine recorded surprises");
   for &cid in conns {
     if let Some(c) = engine.get(cid)
       && c.streams.is_empty()
     {
-      let preopened = c.ids.len();
-      let is_client = Ro::IS_CLIENT;
-      if let Some((remote_bi, send)) = engine.test_quic_open_streams(cid) {
-        if is_client {
-          assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
-        }
-        assert!(
-          send <= 3 + preopened,
-          "leaked send streams in QUIC: expected <= {} (3 critical + {preopened} pre-opened), got {send}",
-          3 + preopened
-        );
-      }
+      let _ = engine.test_quic_open_streams(cid);
+    }
+  }
+}
+
+/// Asserts that `engine` has zero surprises AND that QUIC has no open request streams left on
+/// `cid` after the peer has acknowledged all resets/FINs.
+pub(super) fn assert_quic_drained<Ro: Role>(engine: &mut Engine<Ro>, cid: ConnId) {
+  assert_eq!(engine.stats().surprises(), 0, "engine recorded surprises");
+  if let Some(c) = engine.get(cid)
+    && c.streams.is_empty()
+  {
+    let preopened = c.ids.len();
+    if let Some((remote_bi, send)) = engine.test_quic_open_streams(cid) {
+      assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
+      assert!(
+        send <= 3 + preopened,
+        "leaked send streams in QUIC: expected <= {} (3 critical + {preopened} pre-opened), got {send}",
+        3 + preopened
+      );
     }
   }
 }

@@ -431,21 +431,34 @@ fn sizes() {
         }
       }
       while let Some(ev) = c.poll_event() {
-        if let Event::Head(k) = ev
-          && k == ck
-          && c.take_response(k).is_some()
-        {
-          let mut b = Vec::new();
-          if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
-            c.release(now, k);
-            done = true;
+        match ev {
+          Event::Head(k) if k == ck => {
+            if c.take_response(k).is_some() {
+              let mut b = Vec::new();
+              if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+                c.release(now, k);
+                done = true;
+              }
+            }
           }
+          Event::Readable(k) if k == ck => {
+            let mut b = Vec::new();
+            if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+              c.release(now, k);
+              done = true;
+            }
+          }
+          _ => {}
         }
       }
       if done {
         break;
       }
-      let at = net.next().unwrap();
+      let at = [net.next(), c.poll_timeout(), s.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
       for a in net.advance(at) {
         let m = RecvMeta::new(a.from());
         if a.to() == ca {

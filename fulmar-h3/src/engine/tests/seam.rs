@@ -7,10 +7,10 @@
 use super::{
   Ed25519Certs, addr, client_addr, default_test_limits, fast_provider, make_raw_req, make_req,
   peer::{
-    BarePeer, assert_clean_engine, connect_client_to_peer, connect_peer_to_server, drive_with_peer,
-    encode_data, encode_get_headers, encode_headers_frame, encode_post_headers,
-    encode_priority_update, encode_qpack_blocked_section, encode_qpack_insert_literal,
-    encode_qpack_set_capacity, encode_response_headers,
+    BarePeer, assert_clean_engine, assert_quic_drained, connect_client_to_peer,
+    connect_peer_to_server, drive_with_peer, encode_data, encode_get_headers, encode_headers_frame,
+    encode_post_headers, encode_priority_update, encode_qpack_blocked_section,
+    encode_qpack_insert_literal, encode_qpack_set_capacity, encode_response_headers,
   },
 };
 use crate::{
@@ -456,7 +456,12 @@ fn run_server_seam_seed(
     &mut peer,
     drive_until,
     &mut final_evs,
-    |s, _, _| s.get(sid).is_some_and(|c| c.streams.is_empty()),
+    |s, _, _| {
+      s.get(sid).is_some_and(|c| c.streams.is_empty())
+        && s
+          .test_quic_open_streams(sid)
+          .is_some_and(|(remote_bi, send)| remote_bi == 0 && send <= 3)
+    },
   );
 
   // Check end-of-run invariants:
@@ -488,6 +493,7 @@ fn run_server_seam_seed(
   if server.stats().surprises() != 0 {
     return Err(SeamFinding("surprises != 0 at end".into()));
   }
+  assert_quic_drained(&mut server, sid);
   Ok(())
 }
 

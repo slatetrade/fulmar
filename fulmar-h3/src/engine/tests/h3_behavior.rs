@@ -1281,6 +1281,8 @@ fn nobody_starves() {
       )
       .unwrap();
     let mut u0_sk = None;
+    // Drain one RTT so the server's `send_window` has free headroom (and all N endless streams
+    // still hold pending pieces in their queues), then verify urgency-0 enters QUIC in ONE serve!
     let mut ce2 = Vec::new();
     let mut se2 = Vec::new();
     let drive_until = net.now() + Duration::from_secs(2);
@@ -1290,7 +1292,11 @@ fn nobody_starves() {
       (&mut server, sa),
       drive_until,
       (&mut ce2, &mut se2),
-      |_, srv, _, s_ev| {
+      |c, srv, _, s_ev| {
+        for &ck in &c_keys {
+          let mut tmp = Vec::new();
+          let _ = c.read_body_into(start, ck, 64 * 1024, &mut tmp);
+        }
         for ev in s_ev {
           if let Event::Head(k) = *ev
             && !s_keys.contains(&k)
@@ -1317,6 +1323,10 @@ fn nobody_starves() {
       .send(net.now(), u0_sk, Bytes::from(vec![b'u'; 100]))
       .unwrap();
     server.finish(net.now(), u0_sk, None).unwrap();
+    // Keep all N urgency-3 streams backlogged, advance one RTT so send_window opens, then ONE serve!
+    for &sk in &s_keys {
+      let _ = server.send(net.now(), sk, chunk.clone());
+    }
     let mut out = Vec::new();
     let _ = server.poll_transmit(net.now(), 10, &mut out);
     let u0_tx = server
