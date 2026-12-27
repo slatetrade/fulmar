@@ -1,9 +1,19 @@
 //! Role-agnostic HTTP/3 socket owner loop, atomic stats publishing, and shared hub.
 
+#[cfg(fulmar_loom)]
+use crate::driver::body::{LoomFault, loom_fault};
 #[cfg(test)]
 use crate::engine::Server;
 use crate::{
   driver::{
+    body::{
+      BodyReader, Collect, HowRead, Received, SMALL_BODY_LIMIT, make_pull_waker,
+      parse_content_length, yield_now,
+    },
+    ports::{
+      FillOutcome, Open, OpenBody, OwnerAnswer, Port, PortBody, Ports, carry_collect, cut_port,
+      fill_port, finish_ports_with, settle_port,
+    },
     socket::{
       CLIENT_RECV_BATCH, IoScratch, MAX_RECV_BATCH, RECV_BUF_GRO, RECV_BUF_PLAIN,
       SERVER_RECV_BATCH, ScratchLease,
@@ -11,20 +21,23 @@ use crate::{
     udp::sealed::{Udp, UdpIo},
   },
   engine::{
-    Client, Code, ConnId, Ecn, Engine, Event, RecvMeta, Role, Stage, Stats, Transmit, Unreachable,
+    BodyRead, Client, ClientConfig, Code, ConnId, Ecn, Engine, Event, RecvMeta, RequestSettings,
+    Role, SendRefused, Stage, Stats, StreamKey, Transmit, Unreachable,
   },
 };
 use core::{
   fmt,
   sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
-  ConnectInfo, Error, ErrorKind, Phase, RetryClass, Version,
-  mux::{Inbox, Sharing},
+  BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
+  SendError, Version, Wait,
+  mux::{InboundCell, Inbox, Lock, Reply, Sharing},
 };
 use std::{
+  collections::VecDeque,
   io::{self, IoSliceMut},
   net::SocketAddr,
   sync::Arc,
@@ -50,18 +63,29 @@ const MAX_DROP_CLOSE_PACKETS: usize = 2;
 const MIN_TABLE_SHRINK: usize = 8;
 
 #[cfg(test)]
-type EngineHook<Ro> = Box<dyn FnOnce(&mut Engine<Ro>, ConnId, Instant) + Send + 'static>;
+pub(crate) type EngineHook<Ro> = Box<dyn FnOnce(&mut Engine<Ro>, ConnId, Instant) + Send + 'static>;
 
 #[cfg(test)]
-type EventObserver<Ro> = Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send + 'static>;
+pub(crate) type EventObserver<Ro> =
+  Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send + 'static>;
 
-/// Commands delivered from connection handles to the owner through [`Hub::inbox`].
-pub(crate) enum Command<Ro: Role> {
+/// Commands delivered from connection handles and body readers to the owner through [`Hub::inbox`].
+pub(crate) enum Command<Ro: Role, S: Sharing> {
+  /// Open a client request on the connection.
+  Open(Box<Open<S>>),
+  /// Cancel a waiting `send_request` future that was dropped before receiving an answer.
+  Cancel(S::Ref<Reply<OwnerAnswer<S>, S>>),
+  /// Reader drained a previously full [`InboundCell`]; resume filling it from QUIC.
+  Room(StreamKey),
+  /// Reader asked the owner to collect the rest of a response body into one vector.
+  Collect(Box<Collect<S>>),
+  /// Response body reader finished (`Whole`) or abandoned/dropped (`Cut`) its stream.
+  Released(StreamKey, HowRead),
   /// Graceful connection shutdown requested by a handle.
   Shutdown,
-  /// The last handle dropped; initiate graceful shutdown.
+  /// The last handle dropped; initiate graceful shutdown once no exchange remains open.
   HandlesGone,
-  /// Test-only escape hatch to inspect or drive the engine directly before request APIs exist.
+  /// Test-only escape hatch to inspect or drive the engine directly.
   #[cfg(test)]
   With(EngineHook<Ro>),
   /// Test-only observer invoked on every engine event.
@@ -79,30 +103,75 @@ pub(crate) trait HubStatsOps: Send + Sync {
   fn load(&self) -> Stats;
 }
 
-/// Role-specific driver state and atomic statistics storage.
-pub(crate) trait DriverRole: Role + 'static {
+/// Role-specific driver state, commands, and atomic statistics storage.
+pub(crate) trait DriverRole<S: Sharing>: Role + 'static {
   type HubStats: HubStatsOps;
   type ConnSlot: Copy + Send + Sync;
+  type Config: Send + Sync;
 
   fn conn_id(slot: Self::ConnSlot) -> Option<ConnId>;
+  fn room_cmd(key: StreamKey) -> Command<Self, S>;
+  fn collect_cmd(collect: Box<Collect<S>>) -> Command<Self, S>;
+  fn into_collect(cmd: Command<Self, S>) -> Option<Box<Collect<S>>>;
+  fn released_cmd(key: StreamKey, how: HowRead) -> Command<Self, S>;
 }
 
-impl DriverRole for Client {
+impl<S: Sharing> DriverRole<S> for Client {
   type HubStats = ClientHubStats;
   type ConnSlot = ConnId;
+  type Config = Arc<ClientConfig>;
 
   fn conn_id(slot: ConnId) -> Option<ConnId> {
     Some(slot)
   }
+
+  fn room_cmd(key: StreamKey) -> Command<Self, S> {
+    Command::Room(key)
+  }
+
+  fn collect_cmd(collect: Box<Collect<S>>) -> Command<Self, S> {
+    Command::Collect(collect)
+  }
+
+  fn into_collect(cmd: Command<Self, S>) -> Option<Box<Collect<S>>> {
+    match cmd {
+      Command::Collect(collect) => Some(collect),
+      _ => None,
+    }
+  }
+
+  fn released_cmd(key: StreamKey, how: HowRead) -> Command<Self, S> {
+    Command::Released(key, how)
+  }
 }
 
 #[cfg(test)]
-impl DriverRole for Server {
+impl<S: Sharing> DriverRole<S> for Server {
   type HubStats = ServerHubStats;
   type ConnSlot = ();
+  type Config = ();
 
   fn conn_id(_: ()) -> Option<ConnId> {
     None
+  }
+
+  fn room_cmd(key: StreamKey) -> Command<Self, S> {
+    Command::Room(key)
+  }
+
+  fn collect_cmd(collect: Box<Collect<S>>) -> Command<Self, S> {
+    Command::Collect(collect)
+  }
+
+  fn into_collect(cmd: Command<Self, S>) -> Option<Box<Collect<S>>> {
+    match cmd {
+      Command::Collect(collect) => Some(collect),
+      _ => None,
+    }
+  }
+
+  fn released_cmd(key: StreamKey, how: HowRead) -> Command<Self, S> {
+    Command::Released(key, how)
   }
 }
 
@@ -112,10 +181,10 @@ pub(crate) struct ClientHubStats {
   datagrams_out: AtomicU64,
   bytes_in: AtomicU64,
   bytes_out: AtomicU64,
-  opened: AtomicU64,
-  failed: AtomicU64,
   body_in: AtomicU64,
   body_out: AtomicU64,
+  opened: AtomicU32,
+  failed: AtomicU32,
   unreachable: AtomicU32,
   streams: AtomicU32,
   queued: AtomicU32,
@@ -134,10 +203,10 @@ impl HubStatsOps for ClientHubStats {
       datagrams_out: AtomicU64::new(stats.datagrams_out),
       bytes_in: AtomicU64::new(stats.bytes_in),
       bytes_out: AtomicU64::new(stats.bytes_out),
-      opened: AtomicU64::new(stats.opened),
-      failed: AtomicU64::new(stats.failed),
       body_in: AtomicU64::new(stats.body_in),
       body_out: AtomicU64::new(stats.body_out),
+      opened: AtomicU32::new(u32::try_from(stats.opened).unwrap_or(u32::MAX)),
+      failed: AtomicU32::new(u32::try_from(stats.failed).unwrap_or(u32::MAX)),
       unreachable: AtomicU32::new(u32::try_from(stats.unreachable).unwrap_or(u32::MAX)),
       streams: AtomicU32::new(u32::try_from(stats.streams).unwrap_or(u32::MAX)),
       queued: AtomicU32::new(u32::try_from(stats.queued).unwrap_or(u32::MAX)),
@@ -178,10 +247,10 @@ impl HubStatsOps for ClientHubStats {
     update_u64!(datagrams_out);
     update_u64!(bytes_in);
     update_u64!(bytes_out);
-    update_u64!(opened);
-    update_u64!(failed);
     update_u64!(body_in);
     update_u64!(body_out);
+    update_u32!(opened);
+    update_u32!(failed);
     update_u32!(unreachable);
     update_u32!(streams);
     update_u32!(queued);
@@ -213,8 +282,8 @@ impl HubStatsOps for ClientHubStats {
       unreachable: u64::from(self.unreachable.load(Ordering::Relaxed)),
       resets_withheld: 0,
       streams: u64::from(self.streams.load(Ordering::Relaxed)),
-      opened: self.opened.load(Ordering::Relaxed),
-      failed: self.failed.load(Ordering::Relaxed),
+      opened: u64::from(self.opened.load(Ordering::Relaxed)),
+      failed: u64::from(self.failed.load(Ordering::Relaxed)),
       queued: u64::from(self.queued.load(Ordering::Relaxed)),
       body_in: self.body_in.load(Ordering::Relaxed),
       body_out: self.body_out.load(Ordering::Relaxed),
@@ -347,24 +416,49 @@ impl HubStatsOps for ServerHubStats {
   }
 }
 
-/// Shared state between an [`Owner`] and its connection handles.
-pub(crate) struct Hub<Ro: DriverRole, S: Sharing> {
-  pub(crate) inbox: Inbox<Command<Ro>, S>,
+/// Shared state between an [`Owner`] and its handles.
+pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
+  pub(crate) inbox: Inbox<Command<Ro, S>, S>,
   pub(crate) stats: Ro::HubStats,
+  /// Error returned to requests that arrive after the connection stopped accepting new requests.
+  /// Stored once; the first refusal stays.
+  pub(crate) refusal: S::Lock<Option<Error>>,
   pub(crate) handles: AtomicUsize,
+  pub(crate) clock: fn() -> Instant,
+  pub(crate) config: Ro::Config,
 }
 
-impl<Ro: DriverRole, S: Sharing> Hub<Ro, S> {
-  pub(crate) fn new(stats: Stats) -> Self {
+impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
+  pub(crate) fn new(stats: Stats, clock: fn() -> Instant, config: Ro::Config) -> Self {
     Self {
       inbox: Inbox::new(),
       stats: Ro::HubStats::new(stats),
+      refusal: Lock::new(None),
       handles: AtomicUsize::new(0),
+      clock,
+      config,
     }
   }
 
   pub(crate) fn load_stats(&self) -> Stats {
     self.stats.load()
+  }
+
+  /// Records the first refusal error; subsequent calls do not overwrite it.
+  pub(crate) fn store_refusal_once(&self, err: Error) {
+    self.refusal.with(|slot| {
+      if slot.is_none() {
+        *slot = Some(err);
+      }
+    });
+  }
+
+  /// Returns the stored refusal error, or `Closed (Unprocessed)` if none was stored.
+  pub(crate) fn load_refusal_or_closed(&self) -> Error {
+    self
+      .refusal
+      .with(Clone::clone)
+      .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unprocessed))
   }
 }
 
@@ -401,26 +495,65 @@ pub(crate) enum OwnerDone {
   Closed(Result<(), Error>),
 }
 
-/// Single-task owner driving an [`Engine`], its UDP socket, timer, and handle [`Inbox`].
-pub(crate) struct Owner<Ro: DriverRole, U: Udp, S: Sharing> {
+/// Adapter letting `fill_port`, `settle_port`, `cut_port`, and `finish_ports_with` read from a
+/// live [`Engine`].
+struct EngineBodyReader<'a, Ro: Role> {
+  engine: &'a mut Engine<Ro>,
+  now: Instant,
+}
+
+impl<Ro: Role> BodyReader for EngineBodyReader<'_, Ro> {
+  fn read_body(
+    &mut self,
+    key: StreamKey,
+    room: usize,
+    out: &mut VecDeque<Bytes>,
+  ) -> Result<BodyRead, Error> {
+    self.engine.read_body(self.now, key, room, out)
+  }
+
+  fn read_body_into(
+    &mut self,
+    key: StreamKey,
+    room: usize,
+    out: &mut Vec<u8>,
+  ) -> Result<BodyRead, Error> {
+    self.engine.read_body_into(self.now, key, room, out)
+  }
+
+  fn take_trailers(&mut self, key: StreamKey) -> Option<Fields> {
+    self.engine.take_trailers(key)
+  }
+
+  fn release(&mut self, key: StreamKey) {
+    self.engine.release(self.now, key);
+  }
+}
+
+/// Single-task owner driving an [`Engine`], its UDP socket, timer, ports, and handle [`Inbox`].
+pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   engine: Engine<Ro>,
   conn: Ro::ConnSlot,
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: Vec<Command<Ro>>,
+  commands: Vec<Command<Ro, S>>,
   staged: Option<Box<StagedPacket>>,
   closed: Option<Error>,
+  ports: Option<Box<Ports<S>>>,
   consecutive_recv_errors: u8,
   was_connected: bool,
   had_open_at_end: bool,
   io_aborted: bool,
+  refusal_stored: bool,
+  handles_gone: bool,
+  shutdown_sent_for_handles: bool,
   finished: bool,
   #[cfg(test)]
   on_event: Option<EventObserver<Ro>>,
 }
 
-impl<Ro: DriverRole, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
+impl<Ro: DriverRole<S>, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Owner")
       .field("has_socket", &self.io.is_some())
@@ -431,9 +564,14 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
 }
 
 impl<U: Udp, S: Sharing> Owner<Client, U, S> {
-  pub(crate) fn new_client(engine: Engine<Client>, conn: ConnId, io: U::Socket) -> Self {
+  pub(crate) fn new_client(
+    engine: Engine<Client>,
+    conn: ConnId,
+    io: U::Socket,
+    config: Arc<ClientConfig>,
+  ) -> Self {
     let initial = engine.stats();
-    let hub = S::Ref::from(Hub::new(initial));
+    let hub = S::Ref::from(Hub::new(initial, LazyTimer::<U::Runtime>::now, config));
     Self {
       engine,
       conn,
@@ -443,10 +581,14 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       commands: Vec::new(),
       staged: None,
       closed: None,
+      ports: None,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
       io_aborted: false,
+      refusal_stored: false,
+      handles_gone: false,
+      shutdown_sent_for_handles: false,
       finished: false,
       #[cfg(test)]
       on_event: None,
@@ -462,7 +604,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
     on_event: impl FnMut(&mut Engine<Server>, &Event, Instant) + Send + 'static,
   ) -> Self {
     let initial = engine.stats();
-    let hub = S::Ref::from(Hub::new(initial));
+    let hub = S::Ref::from(Hub::new(initial, LazyTimer::<U::Runtime>::now, ()));
     Self {
       engine,
       conn: (),
@@ -472,17 +614,21 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       commands: Vec::new(),
       staged: None,
       closed: None,
+      ports: None,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
       io_aborted: false,
+      refusal_stored: false,
+      handles_gone: false,
+      shutdown_sent_for_handles: false,
       finished: false,
       on_event: Some(Box::new(on_event)),
     }
   }
 }
 
-impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
+impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
   fn conn_id(&self) -> Option<ConnId> {
     Ro::conn_id(self.conn)
   }
@@ -499,7 +645,8 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
   }
 
   /// Drives the owner for one poll: at most 4 inner rounds, yielding if work remains, or parking
-  /// on timer, socket writability (if staged), and inbox (last).
+  /// on timer, socket writability (if staged), outbound channel pulls (only while a receiver is
+  /// open), and inbox (last).
   pub(crate) fn poll(&mut self, cx: &mut Context<'_>, mode: PollMode) -> Poll<OwnerDone> {
     let mut connected_info = None;
     if self.finished {
@@ -583,7 +730,16 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         }
       }
 
-      // 3. Inbox: parked LAST so commands arriving during steps 1-2 wake immediately.
+      // 3. Outbound channel pulls: parked before the inbox, ONLY while a receiver is open.
+      if let Some(ports) = self.ports.as_ref()
+        && ports.open_receivers() > 0
+        && let Some(pulls) = ports.pulls_ref()
+        && pulls.poll_park(cx).is_ready()
+      {
+        continue;
+      }
+
+      // 4. Inbox: parked LAST so commands arriving during steps 1-3 wake immediately.
       if self.hub.inbox.poll_park(cx).is_ready() {
         continue;
       }
@@ -613,7 +769,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       // `rest` holds the batch to execute; `self.commands` retains any overflow across panics.
       for cmd in rest {
         did = true;
-        self.handle_command(cmd, now);
+        self.handle_command(cmd, now, lease);
       }
       if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
         self.commands.shrink_to(MIN_TABLE_SHRINK);
@@ -621,6 +777,9 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       if !self.commands.is_empty() {
         did = true;
       }
+    }
+    if let Some(ports) = self.ports.as_mut() {
+      ports.poll_take_pulls();
     }
     self.observe_stage_and_socket();
 
@@ -644,7 +803,13 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     // 4. Events: drain all engine events.
     while let Some(event) = self.engine.poll_event() {
       did = true;
-      self.handle_event(event, now, mode, connected_info);
+      self.handle_event(event, now, mode, connected_info, lease);
+    }
+    self.observe_stage_and_socket();
+
+    // Behind step 4: fill ports that have `news`, and feed keys woken via `pulls`.
+    if self.run_fills_and_pulls(now, lease) {
+      did = true;
     }
     self.observe_stage_and_socket();
 
@@ -666,14 +831,85 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     // (such as an isolated panic in poll_transmit).
     if !did && let Some(event) = self.engine.poll_event() {
       did = true;
-      self.handle_event(event, now, mode, connected_info);
+      self.handle_event(event, now, mode, connected_info, lease);
       while let Some(more) = self.engine.poll_event() {
-        self.handle_event(more, now, mode, connected_info);
+        self.handle_event(more, now, mode, connected_info, lease);
       }
+      let _ = self.run_fills_and_pulls(now, lease);
       self.observe_stage_and_socket();
       if let Some(scratch) = lease.get_mut() {
         flush_wakers(scratch);
       }
+    }
+
+    did
+  }
+
+  fn run_fills_and_pulls(&mut self, now: Instant, lease: &mut ScratchLease) -> bool {
+    if !Ro::IS_CLIENT || self.ports.is_none() {
+      return false;
+    }
+    let mut did = false;
+
+    let mut news_keys = Vec::new();
+    if let Some(ports) = self.ports.as_mut() {
+      ports.take_news(&mut news_keys);
+    }
+    for &key in &news_keys {
+      let outcome = {
+        let Some(ports) = self.ports.as_mut() else {
+          break;
+        };
+        let Some(port) = ports.get_mut(key) else {
+          continue;
+        };
+        port.news = false;
+        let mut reader = EngineBodyReader {
+          engine: &mut self.engine,
+          now,
+        };
+        if let Some(scratch) = lease.get_mut() {
+          fill_port(key, port, &mut reader, &mut scratch.wake)
+        } else {
+          let mut local_wake = Vec::new();
+          let out = fill_port(key, port, &mut reader, &mut local_wake);
+          for w in local_wake {
+            w.wake();
+          }
+          out
+        }
+      };
+      match outcome {
+        FillOutcome::Done => {
+          self.settle_client_port(key, now);
+        }
+        FillOutcome::Retry => {
+          did = true;
+          if let Some(ports) = self.ports.as_mut() {
+            ports.mark_news(key);
+          }
+        }
+        FillOutcome::Cut => {
+          did = true;
+          self.cut_client_port(key, now);
+        }
+      }
+    }
+    if let Some(ports) = self.ports.as_mut() {
+      ports.recycle_news_buf(news_keys);
+    }
+
+    let pull_keys = self
+      .ports
+      .as_mut()
+      .map_or_else(Vec::new, Ports::take_pulls_buf);
+    for &key in &pull_keys {
+      if self.feed_client_port(key, now, lease) {
+        did = true;
+      }
+    }
+    if let Some(ports) = self.ports.as_mut() {
+      ports.recycle_pulls_buf(pull_keys);
     }
 
     did
@@ -784,10 +1020,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           sent = sent.saturating_add(1);
           did = true;
         }
-        SendStep::WouldBlock => {
-          break;
-        }
-        SendStep::NoSocket => {
+        SendStep::WouldBlock | SendStep::NoSocket => {
           break;
         }
       }
@@ -796,8 +1029,6 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     did
   }
 
-  /// Sends either the staged packet (when `fresh_meta` is `None`) or the freshly polled packet in
-  /// `scratch_bytes`.
   fn send_one(
     &mut self,
     now: Instant,
@@ -883,12 +1114,67 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
-  fn handle_command(&mut self, cmd: Command<Ro>, now: Instant) {
+  fn handle_command(&mut self, cmd: Command<Ro, S>, now: Instant, lease: &mut ScratchLease) {
     match cmd {
-      Command::Shutdown | Command::HandlesGone => {
+      Command::Open(open) => {
+        self.handle_open(*open, now, lease);
+      }
+      Command::Cancel(reply) => {
+        if let Some(key) = self
+          .ports
+          .as_ref()
+          .and_then(|ports| ports.find_by_reply(&reply))
+        {
+          if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+            port.reply = None;
+          }
+          self.cut_client_port(key, now);
+        }
+      }
+      Command::Room(key) => {
+        if let Some(ports) = self.ports.as_mut() {
+          if let Some(port) = ports.get_mut(key) {
+            port.is_stopped = false;
+          }
+          ports.mark_news(key);
+        }
+      }
+      Command::Collect(col) => {
+        let stream_window = self.client_stream_window();
+        let ports = self.ports.get_or_insert_with(|| Box::new(Ports::new()));
+        let cut_key = if let Some(scratch) = lease.get_mut() {
+          carry_collect(ports, *col, stream_window, now, &mut scratch.wake)
+        } else {
+          let mut local_wake = Vec::new();
+          let out = carry_collect(ports, *col, stream_window, now, &mut local_wake);
+          for w in local_wake {
+            w.wake();
+          }
+          out
+        };
+        if let Some(key) = cut_key {
+          self.cut_client_port(key, now);
+        }
+      }
+      Command::Released(key, how) => match how {
+        HowRead::Whole => {
+          if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+            port.reads = false;
+          }
+          self.settle_client_port(key, now);
+        }
+        HowRead::Cut => {
+          self.cut_client_port(key, now);
+        }
+      },
+      Command::Shutdown => {
         if let Some(conn) = self.conn_id() {
           self.engine.shutdown(now, conn);
         }
+      }
+      Command::HandlesGone => {
+        self.handles_gone = true;
+        self.maybe_shutdown_on_handles_gone(now);
       }
       #[cfg(test)]
       Command::With(f) => {
@@ -905,12 +1191,21 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
+  fn handle_open(&mut self, open: Open<S>, now: Instant, lease: &mut ScratchLease) {
+    // Only `Client` handles send `Open`.
+    if !Ro::IS_CLIENT {
+      return;
+    }
+    self.handle_client_open(open, now, lease);
+  }
+
   fn handle_event(
     &mut self,
     event: Event,
     now: Instant,
     mode: PollMode,
     connected_info: &mut Option<Arc<ConnectInfo>>,
+    lease: &mut ScratchLease,
   ) {
     if Ro::IS_CLIENT {
       match &event {
@@ -925,25 +1220,51 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           if stats.streams() > 0 || stats.queued() > 0 {
             self.had_open_at_end = true;
           }
+          if !self.refusal_stored {
+            self.record_refusal_from_closed(err);
+          }
           if !self.io_aborted {
             self.closed = Some(err.clone());
           }
           self.io = None;
           self.staged = None;
         }
-        Event::Failed(_) => {
+        Event::Head(key) => {
+          self.handle_client_head(*key, now, lease);
+        }
+        Event::Readable(key) => {
+          if let Some(ports) = self.ports.as_mut()
+            && ports
+              .get(*key)
+              .is_some_and(|p| p.collecting.is_some() || (!p.is_stopped && !p.cell_ended))
+          {
+            ports.mark_news(*key);
+          }
+        }
+        Event::Writable(key) => {
+          if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(*key)) {
+            port.wants = true;
+          }
+          let _ = self.feed_client_port(*key, now, lease);
+        }
+        Event::BodyLate(key) => {
+          self.handle_client_body_late(*key, now, lease);
+        }
+        Event::Stopped(key) => {
+          if let Some(ports) = self.ports.as_mut() {
+            ports.drop_receiver(*key);
+          }
+          self.settle_client_port(*key, now);
+        }
+        Event::Failed(key) => {
           if let Some(conn) = self.conn_id()
             && matches!(self.engine.stage(conn), Stage::Closing | Stage::Closed)
           {
             self.had_open_at_end = true;
           }
+          self.handle_client_failed(*key, now, lease);
         }
-        Event::Head(_)
-        | Event::Readable(_)
-        | Event::Writable(_)
-        | Event::Sent(_)
-        | Event::Stopped(_)
-        | Event::BodyLate(_) => {}
+        Event::Sent(_) => {}
       }
       #[cfg(test)]
       if let Some(mut cb) = self.on_event.take() {
@@ -986,8 +1307,6 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     Arc::new(info.with_local(Some(local)))
   }
 
-  /// Observes connection stage transitions: drops the UDP socket as soon as QUIC is done with the
-  /// connection, and notes whether any exchange remained open when closing began.
   fn observe_stage_and_socket(&mut self) {
     if !Ro::IS_CLIENT {
       return;
@@ -1021,17 +1340,15 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         if let Some(info) = connected_info.take() {
           return Some(OwnerDone::Connected(info));
         }
-        if let Some(err) = self.closed.take() {
-          self.finished = true;
-          let _ = self.hub.inbox.close();
+        if let Some(err) = self.closed.clone() {
+          self.finish(false);
           return Some(OwnerDone::Closed(Err(err)));
         }
         None
       }
       PollMode::Running => {
-        let err = self.closed.take()?;
-        self.finished = true;
-        let _ = self.hub.inbox.close();
+        let err = self.closed.clone()?;
+        self.finish(false);
         if self.io_aborted {
           return Some(OwnerDone::Closed(Err(err)));
         }
@@ -1058,6 +1375,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
   fn publish(&mut self) {
     let current = self.engine.stats();
     self.hub.stats.publish(&current);
+    self.maybe_publish_refusal();
   }
 
   fn flush_drop_packets(&mut self, now: Instant) {
@@ -1074,30 +1392,839 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
-  /// Aborts the connection synchronously on early drop and emits up to two close packets.
-  pub(crate) fn abort_on_drop(&mut self, close_inbox: bool) {
+  fn maybe_shutdown_on_handles_gone(&mut self, now: Instant) {
+    if self.handles_gone
+      && !self.shutdown_sent_for_handles
+      && self.ports.as_ref().is_none_or(|p| p.is_empty())
+      && let Some(conn) = self.conn_id()
+    {
+      self.shutdown_sent_for_handles = true;
+      self.engine.shutdown(now, conn);
+    }
+  }
+
+  fn settle_client_port(&mut self, key: StreamKey, now: Instant) {
+    let removed = if let Some(ports) = self.ports.as_mut() {
+      let mut reader = EngineBodyReader {
+        engine: &mut self.engine,
+        now,
+      };
+      settle_port(ports, key, &mut reader)
+    } else {
+      false
+    };
+    if removed {
+      self.maybe_shutdown_on_handles_gone(now);
+    }
+  }
+
+  fn cut_client_port(&mut self, key: StreamKey, now: Instant) {
+    let removed = if let Some(ports) = self.ports.as_mut() {
+      let mut reader = EngineBodyReader {
+        engine: &mut self.engine,
+        now,
+      };
+      cut_port(ports, key, &mut reader)
+    } else {
+      false
+    };
+    if removed {
+      self.maybe_shutdown_on_handles_gone(now);
+    }
+  }
+
+  /// Aborts the connection synchronously on early drop and answers every waiting handle.
+  pub(crate) fn abort_on_drop(&mut self, _close_inbox: bool) {
+    self.finish(std::thread::panicking());
+  }
+
+  /// Finalizes the owner in the strict five-step order:
+  /// 1. Store refusal, abort connection + send up to two close packets, drop socket.
+  /// 2. Close the inbox and append its remaining items behind `self.commands`.
+  /// 3. Drain `self.commands` (refusing `Open`, carrying out `Collect`, `Cancel`, `Released`).
+  /// 4. Drain every remaining port (reply, collector, cell with yield-retry, drop receiver, release).
+  /// 5. Call all collected wakers outside any lock.
+  pub(crate) fn finish(&mut self, panicking: bool) {
     if self.finished {
       return;
     }
     self.finished = true;
-    if close_inbox {
-      let _ = self.hub.inbox.close();
-    }
-    if std::thread::panicking() {
-      self.io = None;
-      self.staged = None;
-      return;
-    }
-    if self.closed.is_none()
-      && let Some(conn) = self.conn_id()
-      && self.engine.stage(conn) != Stage::Closed
-    {
-      let now = LazyTimer::<U::Runtime>::now();
-      self.engine.abort(now, conn, Code::NO_ERROR);
-      self.flush_drop_packets(now);
+
+    let now = LazyTimer::<U::Runtime>::now();
+
+    // Step 1: store refusal, abort (when not panicking), flush at most 2 packets, drop socket.
+    if !panicking {
+      self.maybe_publish_refusal();
+      if !self.refusal_stored {
+        if let Some(closed) = self.closed.clone() {
+          self.record_refusal_from_closed(&closed);
+        } else {
+          self.refusal_stored = true;
+          self
+            .hub
+            .store_refusal_once(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
+        }
+      }
+      if self.closed.is_none()
+        && let Some(conn) = self.conn_id()
+        && self.engine.stage(conn) != Stage::Closed
+      {
+        self.engine.abort(now, conn, Code::NO_ERROR);
+        self.flush_drop_packets(now);
+      }
+    } else if !self.refusal_stored {
+      self.refusal_stored = true;
+      self
+        .hub
+        .store_refusal_once(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
     }
     self.io = None;
     self.staged = None;
+
+    let mut wake = Vec::new();
+
+    #[cfg(fulmar_loom)]
+    if loom_fault() == LoomFault::Order {
+      self.finish_step4_ports(panicking, now, &mut wake);
+    }
+
+    // Step 2: close inbox after the socket is gone; anything left goes behind `self.commands`.
+    let rest = self.hub.inbox.close();
+    self.commands.extend(rest);
+
+    // Step 3: drain `self.commands`.
+    #[cfg(fulmar_loom)]
+    let skip_box = loom_fault() == LoomFault::FinBox;
+    #[cfg(not(fulmar_loom))]
+    let skip_box = false;
+
+    if skip_box {
+      self.commands.clear();
+    } else {
+      let refusal_err = self.hub.load_refusal_or_closed();
+      let stream_window = self.client_stream_window();
+      let drained: Vec<Command<Ro, S>> = self.commands.drain(..).collect();
+      for cmd in drained {
+        match cmd {
+          Command::Open(open) => {
+            let reply = open.reply.clone();
+            let req = open.into_request();
+            let err = SendError::new(refusal_err.clone(), req.map(Box::new));
+            if let Some(w) = reply.put(OwnerAnswer::Err(err)) {
+              wake.push(w);
+            }
+          }
+          Command::Collect(col) => {
+            if let Some(ports) = self.ports.as_mut() {
+              if let Some(key) = carry_collect(ports, *col, stream_window, now, &mut wake)
+                && !panicking
+              {
+                let mut reader = EngineBodyReader {
+                  engine: &mut self.engine,
+                  now,
+                };
+                cut_port(ports, key, &mut reader);
+              } else if panicking {
+                // On panic, any remaining port will be answered with Internal in step 4.
+              }
+            } else if let Some(w) = col
+              .reply
+              .put(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)))
+            {
+              wake.push(w);
+            }
+          }
+          Command::Cancel(reply) => {
+            if let Some(ports) = self.ports.as_mut()
+              && let Some(key) = ports.find_by_reply(&reply)
+            {
+              if let Some(port) = ports.get_mut(key) {
+                port.reply = None;
+              }
+              if panicking {
+                let _ = ports.remove(key);
+              } else {
+                let mut reader = EngineBodyReader {
+                  engine: &mut self.engine,
+                  now,
+                };
+                cut_port(ports, key, &mut reader);
+              }
+            }
+          }
+          Command::Released(key, how) => {
+            if let Some(ports) = self.ports.as_mut() {
+              if let Some(port) = ports.get_mut(key) {
+                port.reads = false;
+              }
+              if !panicking {
+                let mut reader = EngineBodyReader {
+                  engine: &mut self.engine,
+                  now,
+                };
+                match how {
+                  HowRead::Whole => {
+                    let _ = settle_port(ports, key, &mut reader);
+                  }
+                  HowRead::Cut => {
+                    let _ = cut_port(ports, key, &mut reader);
+                  }
+                }
+              } else if matches!(how, HowRead::Cut) {
+                let _ = ports.remove(key);
+              }
+            }
+          }
+          Command::Room(_) | Command::Shutdown | Command::HandlesGone => {}
+          #[cfg(test)]
+          Command::With(_) | Command::SetObserver(_) => {}
+          #[cfg(not(test))]
+          Command::_Role(_) => {}
+        }
+      }
+    }
+
+    // Step 4: drain every remaining port.
+    #[cfg(fulmar_loom)]
+    let ran_step4 = loom_fault() == LoomFault::Order;
+    #[cfg(not(fulmar_loom))]
+    let ran_step4 = false;
+
+    if !ran_step4 {
+      self.finish_step4_ports(panicking, now, &mut wake);
+    }
+
+    // Step 5: wake everyone outside any lock.
+    for w in wake {
+      w.wake();
+    }
+  }
+
+  fn finish_step4_ports(&mut self, panicking: bool, now: Instant, wake: &mut Vec<Waker>) {
+    let Some(mut ports) = self.ports.take() else {
+      return;
+    };
+    let fallback = if panicking {
+      Error::new(ErrorKind::Internal, RetryClass::Unknown)
+    } else if let Some(closed) = self.closed.as_ref() {
+      // If a connection fell behind the wall and took its keys along (`let_go`), the error is
+      // `Internal` with the class of `Event::Closed` (and without the request).
+      if closed.kind() == ErrorKind::Internal {
+        Error::new(ErrorKind::Internal, closed.retry_class())
+      } else {
+        let mut e = Error::new(closed.kind(), RetryClass::Unknown);
+        if let Some(code) = closed.code() {
+          e = e.with_code(code);
+        }
+        e
+      }
+    } else {
+      Error::new(ErrorKind::Closed, RetryClass::Unknown)
+    };
+
+    if panicking {
+      finish_ports_with::<S, EngineBodyReader<'_, Ro>>(
+        &mut ports,
+        None,
+        |_| (fallback.clone(), None),
+        wake,
+      );
+    } else {
+      let mut reader = EngineBodyReader {
+        engine: &mut self.engine,
+        now,
+      };
+      // `finish_ports_with` needs both `reader` and `failure(key)`; query failure via `reader`.
+      finish_ports_with_engine(&mut ports, &mut reader, &fallback, wake);
+    }
+  }
+
+  fn record_refusal_from_closed(&mut self, err: &Error) {
+    self.refusal_stored = true;
+    let refusal = if err.code() == Some(Code::VERSION_FALLBACK.get())
+      || err.kind() == ErrorKind::OtherVersion
+    {
+      Error::new(ErrorKind::OtherVersion, RetryClass::Unprocessed)
+        .with_code(Code::VERSION_FALLBACK.get())
+    } else if err.kind() == ErrorKind::ShutDown {
+      Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed)
+    } else {
+      let mut r = Error::new(ErrorKind::Closed, RetryClass::Unprocessed);
+      if let Some(code) = err.code() {
+        r = r.with_code(code);
+      }
+      r
+    };
+    self.hub.store_refusal_once(refusal);
+  }
+
+  fn feed_client_port(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) -> bool {
+    if !Ro::IS_CLIENT {
+      return false;
+    }
+    let mut did = false;
+    loop {
+      let poll = {
+        let Some(ports) = self.ports.as_mut() else {
+          break;
+        };
+        let pulls = ports.pulls_or_init();
+        let Some(port) = ports.get_mut(key) else {
+          break;
+        };
+        let Some(receiver) = port.receiver.as_mut() else {
+          break;
+        };
+        let waker = port
+          .waker
+          .get_or_insert_with(|| make_pull_waker(key, &pulls));
+        let mut cx = Context::from_waker(waker);
+        if !port.wants {
+          match receiver.poll_failed(&mut cx) {
+            Poll::Ready(err) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => Poll::Pending,
+          }
+        } else {
+          receiver.poll_data(&mut cx)
+        }
+      };
+
+      match poll {
+        Poll::Pending => break,
+        Poll::Ready(Some(Ok(chunk))) => {
+          if chunk.is_empty() {
+            continue;
+          }
+          did = true;
+          if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+            port.chunk_taken = true;
+          }
+          match self.engine.send(now, key, chunk) {
+            Ok(more) => {
+              if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+                port.wants = more;
+              }
+            }
+            Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
+              if let Some(ports) = self.ports.as_mut() {
+                ports.drop_receiver(key);
+              }
+              self.settle_client_port(key, now);
+              break;
+            }
+          }
+        }
+        Poll::Ready(Some(Err(src_err))) => {
+          did = true;
+          if let Some(ports) = self.ports.as_mut() {
+            ports.drop_receiver(key);
+          }
+          self.engine.reset(now, key, Code::REQUEST_CANCELLED);
+          let body_err = if src_err.kind() == ErrorKind::BodySource {
+            src_err
+          } else {
+            Error::new(ErrorKind::BodySource, RetryClass::Unknown).with_source(src_err)
+          };
+          self.fail_port_body_source(key, body_err, now, lease);
+          break;
+        }
+        Poll::Ready(None) => {
+          did = true;
+          let trailers = self
+            .ports
+            .as_mut()
+            .and_then(|p| p.get_mut(key))
+            .and_then(|port| port.receiver.as_mut())
+            .and_then(|rx| rx.trailers());
+          if let Some(ports) = self.ports.as_mut() {
+            ports.drop_receiver(key);
+          }
+          if let Err(SendRefused::Invalid) = self.engine.finish(now, key, trailers) {
+            self.engine.reset(now, key, Code::REQUEST_CANCELLED);
+            let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+            self.fail_port_body_source(key, err, now, lease);
+            break;
+          }
+          self.settle_client_port(key, now);
+          break;
+        }
+      }
+    }
+    did
+  }
+
+  fn fail_port_body_source(
+    &mut self,
+    key: StreamKey,
+    err: Error,
+    now: Instant,
+    lease: &mut ScratchLease,
+  ) {
+    let mut waker = None;
+    let mut should_settle = false;
+    let mut should_cut = false;
+    if let Some(ports) = self.ports.as_mut()
+      && let Some(port) = ports.get_mut(key)
+    {
+      if let Some(reply) = port.reply.take() {
+        waker = reply.put(OwnerAnswer::Err(SendError::new(err, None)));
+        should_settle = true;
+      } else if let Some(col) = port.collecting.take() {
+        waker = col.reply.put(Err(err));
+        should_cut = true;
+      } else if !port.cell_ended && port.end.is_none() {
+        port.end = Some(Err(err));
+        port.is_stopped = false;
+        ports.mark_news(key);
+      }
+    }
+    push_or_wake(lease, waker);
+    if should_cut {
+      self.cut_client_port(key, now);
+    } else if should_settle {
+      self.settle_client_port(key, now);
+    }
+  }
+
+  fn handle_client_body_late(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) {
+    let decision = {
+      let Some(port) = self.ports.as_ref().and_then(|p| p.get(key)) else {
+        return;
+      };
+      let Some(limit) = port.body_limit else {
+        self.engine.wait_longer(key, now);
+        return;
+      };
+      if let Some(col) = port.collecting.as_ref() {
+        if now.saturating_duration_since(col.since) < limit {
+          BodyLateAction::WaitLonger(col.since)
+        } else {
+          BodyLateAction::FailCollector
+        }
+      } else if let Some(cell) = port.cell.as_ref() {
+        match cell.waiting_since() {
+          None => BodyLateAction::WaitLonger(now),
+          Some(since) if now.saturating_duration_since(since) < limit => {
+            BodyLateAction::WaitLonger(since)
+          }
+          Some(_) => BodyLateAction::FailCell,
+        }
+      } else {
+        BodyLateAction::WaitLonger(now)
+      }
+    };
+
+    match decision {
+      BodyLateAction::WaitLonger(from) => {
+        self.engine.wait_longer(key, from);
+      }
+      BodyLateAction::FailCollector => {
+        let err = Error::new(ErrorKind::Timeout(Phase::Body), RetryClass::Unknown);
+        let waker = self
+          .ports
+          .as_mut()
+          .and_then(|p| p.get_mut(key))
+          .and_then(|port| port.collecting.take())
+          .and_then(|col| col.reply.put(Err(err)));
+        push_or_wake(lease, waker);
+        self.cut_client_port(key, now);
+      }
+      BodyLateAction::FailCell => {
+        let err = Error::new(ErrorKind::Timeout(Phase::Body), RetryClass::Unknown);
+        if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key))
+          && let Some(cell) = port.cell.take()
+        {
+          while !port.arrived.is_empty() {
+            match cell.push(&mut port.arrived, 0) {
+              Some(pushed) => push_or_wake(lease, pushed.into_waker()),
+              None => yield_now(),
+            }
+          }
+          let end = port.end.take().unwrap_or(Err(err));
+          port.cell_ended = true;
+          push_or_wake(lease, cell.end(end));
+        }
+        self.cut_client_port(key, now);
+      }
+    }
+  }
+
+  fn handle_client_failed(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) {
+    let Some(mut failure) = self.engine.failure(key) else {
+      return;
+    };
+    let err = failure.error().clone();
+    let returned_head = failure.take_head();
+
+    let Some(ports) = self.ports.as_mut() else {
+      self.engine.release(now, key);
+      return;
+    };
+    if ports.get(key).is_none() {
+      // Port was already settled or cut (e.g. local BodySource reset).
+      self.engine.release(now, key);
+      return;
+    }
+
+    // If a reply is still waiting, answer it now (returning the request if the head came back
+    // and no chunk was taken) and remove the port.
+    let waiting_reply = ports.get(key).is_some_and(|p| p.reply.is_some());
+    if waiting_reply {
+      if let Some(mut port) = ports.remove(key)
+        && let Some(reply) = port.reply.take()
+      {
+        let req = returned_head.and_then(|h| port.into_request(h));
+        let send_err = SendError::new(err, req.map(Box::new));
+        push_or_wake(lease, reply.put(OwnerAnswer::Err(send_err)));
+      }
+      self.engine.release(now, key);
+      self.maybe_shutdown_on_handles_gone(now);
+      return;
+    }
+
+    // Drop the request receiver so `BodySender::closed` resolves.
+    ports.drop_receiver(key);
+
+    if let Some(port) = ports.get_mut(key) {
+      if let Some(col) = port.collecting.take() {
+        let res = match port.end.take() {
+          Some(Ok(trailers)) => Ok((col.buf, trailers)),
+          Some(Err(prev)) => Err(prev),
+          None => Err(err),
+        };
+        push_or_wake(lease, col.reply.put(res));
+      } else if !port.cell_ended && port.end.is_none() {
+        port.end = Some(Err(err));
+        port.is_stopped = false;
+        ports.mark_news(key);
+      }
+    }
+    self.settle_client_port(key, now);
+  }
+}
+
+/// Client-only operations needing `Engine<Client>` methods (`request`, `take_response`, `refusal`)
+/// and `ClientConfig` limits.
+trait ClientOwnerOps<S: Sharing> {
+  fn handle_client_open(&mut self, open: Open<S>, now: Instant, lease: &mut ScratchLease);
+  fn handle_client_head(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease);
+  fn maybe_publish_refusal(&mut self);
+  fn client_stream_window(&self) -> usize;
+}
+
+impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
+  fn handle_client_open(&mut self, open: Open<S>, now: Instant, lease: &mut ScratchLease) {
+    let Open {
+      head,
+      length,
+      body,
+      options,
+      total,
+      reply,
+    } = open;
+
+    let (req_length, end) = match &body {
+      OpenBody::Known { data, trailers } => (
+        BodyLength::Exact(data.len() as u64),
+        data.is_empty() && trailers.is_none(),
+      ),
+      OpenBody::Channel(_) | OpenBody::Pumped(_) => (length, false),
+    };
+
+    let mut settings = RequestSettings::from(&options);
+    if let Some(deadline) = total {
+      settings = settings.with_deadline(deadline);
+    }
+
+    match self
+      .engine
+      .request(now, self.conn, head, req_length, end, settings)
+    {
+      Ok(key) => {
+        let body_limit = options
+          .limit_for(Wait::Body)
+          .unwrap_or(self.hub.config.timeouts().body());
+        match body {
+          OpenBody::Known { data, trailers } => {
+            let data_for_engine = data.clone();
+            let trailers_for_engine = trailers.clone();
+            let port = Port::new(
+              reply,
+              PortBody::Known { data, trailers },
+              None,
+              options,
+              body_limit,
+            );
+            self
+              .ports
+              .get_or_insert_with(|| Box::new(Ports::new()))
+              .insert(key, port);
+            if !end {
+              if !data_for_engine.is_empty() {
+                let _ = self.engine.send(now, key, data_for_engine);
+              }
+              if let Err(SendRefused::Invalid) = self.engine.finish(now, key, trailers_for_engine) {
+                self.engine.reset(now, key, Code::REQUEST_CANCELLED);
+                let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+                self.fail_port_body_source(key, err, now, lease);
+              }
+            }
+          }
+          OpenBody::Channel(rx) => {
+            let port = Port::new(reply, PortBody::Channel, Some(rx), options, body_limit);
+            self
+              .ports
+              .get_or_insert_with(|| Box::new(Ports::new()))
+              .insert(key, port);
+            let _ = self.feed_client_port(key, now, lease);
+          }
+          OpenBody::Pumped(rx) => {
+            let port = Port::new(reply, PortBody::Pumped, Some(rx), options, body_limit);
+            self
+              .ports
+              .get_or_insert_with(|| Box::new(Ports::new()))
+              .insert(key, port);
+            let _ = self.feed_client_port(key, now, lease);
+          }
+        }
+      }
+      Err(refused) => {
+        let (err, head) = refused.into_parts();
+        let recovered = Open {
+          head,
+          length,
+          body,
+          options,
+          total,
+          reply: reply.clone(),
+        }
+        .into_request();
+        let send_err = SendError::new(err, recovered.map(Box::new));
+        push_or_wake(lease, reply.put(OwnerAnswer::Err(send_err)));
+      }
+    }
+  }
+
+  fn handle_client_head(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) {
+    while let Some(resp) = self.engine.take_response(key) {
+      if resp.is_interim() {
+        fulmar_trace::debug!(
+          status = resp.head().status().as_u16(),
+          "received interim HTTP/3 response"
+        );
+        continue;
+      }
+      let head = resp.into_head();
+      let Some(reply) = self
+        .ports
+        .as_mut()
+        .and_then(|p| p.get_mut(key))
+        .and_then(|port| port.reply.take())
+      else {
+        continue;
+      };
+
+      let mut first = Vec::new();
+      let read_res = self
+        .engine
+        .read_body_into(now, key, SMALL_BODY_LIMIT, &mut first);
+      match read_res {
+        Ok(BodyRead::End) if first.len() <= SMALL_BODY_LIMIT => {
+          let trailers = self.engine.take_trailers(key).map(Box::new);
+          let data = Bytes::from(first);
+          push_or_wake(lease, reply.put(OwnerAnswer::Full(head, data, trailers)));
+          self.settle_client_port(key, now);
+        }
+        other => {
+          let body_buffer = self.hub.config.limits().body_buffer();
+          let cell = InboundCell::<S>::new(body_buffer, self.hub.clock);
+          let content_length = parse_content_length(head.fields().get("content-length"));
+          let length = match content_length {
+            Some(cl) => BodyLength::Exact(cl),
+            None => BodyLength::Unknown,
+          };
+          let mut arrived = VecDeque::new();
+          if !first.is_empty() {
+            arrived.push_back(Bytes::from(first));
+          }
+          let initial_end = match other {
+            Ok(BodyRead::End) => Some(Ok(self.engine.take_trailers(key))),
+            Ok(BodyRead::More | BodyRead::Wait) => None,
+            Err(err) => Some(Err(err)),
+          };
+
+          let mut is_stopped = false;
+          let mut cell_ended = false;
+          if let Some(pushed) = cell.push(&mut arrived, 0) {
+            push_or_wake(lease, pushed.into_waker());
+            if let Some(end) = initial_end {
+              push_or_wake(lease, cell.end(end));
+              cell_ended = true;
+            } else if pushed.room() == 0 {
+              is_stopped = true;
+            }
+          }
+
+          let received = Box::new(Received::new(self.hub.clone(), key, cell.clone(), length));
+          if let Some(ports) = self.ports.as_mut() {
+            if let Some(port) = ports.get_mut(key) {
+              port.cell = Some(cell);
+              port.arrived = arrived;
+              port.content_length = content_length;
+              port.reads = true;
+              port.is_stopped = is_stopped;
+              port.cell_ended = cell_ended;
+            }
+            if !is_stopped && !cell_ended {
+              ports.mark_news(key);
+            }
+          }
+          // If the waiter already gave up, `put` drops `OwnerAnswer::Streamed` outside the lock;
+          // `Received::drop` pushes `Released(key, Cut)` which the owner processes next round.
+          push_or_wake(lease, reply.put(OwnerAnswer::Streamed(head, received)));
+        }
+      }
+    }
+  }
+
+  fn maybe_publish_refusal(&mut self) {
+    if !self.refusal_stored
+      && let Some(err) = self.engine.refusal(self.conn)
+    {
+      self.refusal_stored = true;
+      self.hub.store_refusal_once(err);
+    }
+  }
+
+  fn client_stream_window(&self) -> usize {
+    usize::try_from(self.hub.config.limits().stream_window()).unwrap_or(usize::MAX)
+  }
+}
+
+#[cfg(test)]
+impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Server, U, S> {
+  fn handle_client_open(&mut self, _open: Open<S>, _now: Instant, _lease: &mut ScratchLease) {}
+  fn handle_client_head(&mut self, _key: StreamKey, _now: Instant, _lease: &mut ScratchLease) {}
+  fn maybe_publish_refusal(&mut self) {}
+  fn client_stream_window(&self) -> usize {
+    0
+  }
+}
+
+/// Drains ports against a live [`Engine`] while querying `engine.failure(key)` for each port.
+fn finish_ports_with_engine<Ro: Role, S: Sharing>(
+  ports: &mut Ports<S>,
+  reader: &mut EngineBodyReader<'_, Ro>,
+  fallback: &Error,
+  wake: &mut Vec<Waker>,
+) {
+  let drained = ports.drain_all();
+  for (key, mut port) in drained {
+    if port.reply.is_none()
+      && (port.collecting.is_some()
+        || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none()))
+    {
+      loop {
+        match reader.read_body(
+          key,
+          crate::driver::body::COLLECT_READ_CHUNK,
+          &mut port.arrived,
+        ) {
+          Ok(BodyRead::More) => {}
+          Ok(BodyRead::End) => {
+            port.end = Some(Ok(reader.take_trailers(key)));
+            break;
+          }
+          Ok(BodyRead::Wait) | Err(_) => break,
+        }
+      }
+    }
+
+    let needs_err = port.reply.is_some()
+      || (port.collecting.is_some() && port.end.is_none())
+      || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none());
+    let failure = if needs_err {
+      if let Some(mut f) = reader.engine.failure(key) {
+        Some((f.error().clone(), f.take_head()))
+      } else {
+        Some((fallback.clone(), None))
+      }
+    } else {
+      None
+    };
+
+    if let Some(reply) = port.reply.take() {
+      let (err, head) = failure.unwrap_or_else(|| (fallback.clone(), None));
+      let returned_req = head.and_then(|h| port.into_request(h));
+      let send_err = SendError::new(err, returned_req.map(Box::new));
+      if let Some(w) = reply.put(OwnerAnswer::Err(send_err)) {
+        wake.push(w);
+      }
+      reader.release(key);
+      continue;
+    }
+
+    if let Some(mut col) = port.collecting.take() {
+      let mut exceeded = false;
+      for chunk in port.arrived.drain(..) {
+        if col
+          .buf
+          .len()
+          .checked_add(chunk.len())
+          .is_none_or(|n| n > col.limit)
+          || col.buf.try_reserve(chunk.len()).is_err()
+        {
+          exceeded = true;
+          break;
+        }
+        col.buf.extend_from_slice(&chunk);
+      }
+      let res = if exceeded {
+        Err(crate::driver::body::refused_collect())
+      } else if let Some(end) = port.end.take() {
+        match end {
+          Ok(trailers) => Ok((col.buf, trailers)),
+          Err(err) => Err(err),
+        }
+      } else {
+        let err = failure
+          .as_ref()
+          .map(|(e, _)| e.clone())
+          .unwrap_or_else(|| fallback.clone());
+        Err(err)
+      };
+      if let Some(w) = col.reply.put(res) {
+        wake.push(w);
+      }
+    } else if let Some(cell) = port.cell.take()
+      && port.reads
+      && !port.cell_ended
+    {
+      while !port.arrived.is_empty() {
+        match cell.push(&mut port.arrived, 0) {
+          Some(pushed) => {
+            if let Some(w) = pushed.into_waker() {
+              wake.push(w);
+            }
+          }
+          None => yield_now(),
+        }
+      }
+      let final_end = port.end.take().unwrap_or_else(|| {
+        let err = failure
+          .as_ref()
+          .map(|(e, _)| e.clone())
+          .unwrap_or_else(|| fallback.clone());
+        Err(err)
+      });
+      if let Some(w) = cell.end(final_end) {
+        wake.push(w);
+      }
+    }
+
+    let _ = port.receiver.take();
+    port.waker = None;
+    reader.release(key);
   }
 }
 
@@ -1116,7 +2243,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       req,
       fulmar_proto::BodyLength::Exact(0),
       true,
-      crate::engine::RequestSettings::default(),
+      RequestSettings::default(),
     );
     self
       .engine
@@ -1124,10 +2251,27 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
   }
 }
 
+fn push_or_wake(lease: &mut ScratchLease, waker: Option<Waker>) {
+  let Some(waker) = waker else {
+    return;
+  };
+  if let Some(scratch) = lease.get_mut() {
+    scratch.wake.push(waker);
+  } else {
+    waker.wake();
+  }
+}
+
 fn flush_wakers(scratch: &mut IoScratch) {
   for waker in scratch.wake.drain(..) {
     waker.wake();
   }
+}
+
+enum BodyLateAction {
+  WaitLonger(Instant),
+  FailCollector,
+  FailCell,
 }
 
 enum SendStep {

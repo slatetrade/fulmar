@@ -2,6 +2,7 @@
 members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-http", "fulmar-net", "fulmar-proto", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
 exclude = [
   "tests/h3-tls-diff",
+  "tests/h3-oracle",
   "ecosystem-bench/bench-common",
   "ecosystem-bench/bench-h1",
   "ecosystem-bench/bench-h1-swar",

@@ -50,6 +50,9 @@ rcgen.workspace = true
 tracing = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 
+[target.'cfg(fulmar_loom)'.dev-dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
