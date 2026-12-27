@@ -1,6 +1,6 @@
 # ecosystem-bench
 
-`fulmar`'s codecs against the Rust and C libraries that do the same work. The crates here are
+`fulmar`'s codecs and socket drivers against libraries that do the same work. The crates here are
 outside the root workspace, so no competitor enters `fulmar`'s lockfile or its CI.
 
 ## What is measured
@@ -76,8 +76,8 @@ and `bindgen` (`cmake` and `libclang` are required).
 
 ## What the numbers cannot say
 
-- **Nothing about a server.** There are no sockets, system calls, TLS or scheduler here, and
-  parsing is a small part of a request.
+- **The codec rows say nothing about a server.** They have no sockets, system calls, TLS or
+  scheduler, and parsing is a small part of a request.
 - **The rows do not do equal work.** A faster parser may only check less: read the Notes.
 - **Absolute times move** between runs and machines, above all on shared CI runners. Compare
   the rows of one run, and take a few percent for noise: see the spread (min..max, CV).
@@ -85,3 +85,52 @@ and `bindgen` (`cmake` and `libclang` are required).
   not reproduce any server's traffic.
 - **Default builds only.** Every competitor is at the version pinned in its manifest, built as
   it comes (picohttpparser with SSE4.2 on x86-64). Nobody is given `target-cpu=native`.
+
+## Socket clients and servers: suite 8
+
+Suite 8 measures whole HTTP/1.1 and HTTP/2 clients and servers over loopback on Linux. Its rows
+cover 400-byte replies, idle connections, a small response beside four large HTTP/2 streams,
+500,000-byte bodies, client requests, and client pool scaling. All contenders receive the same
+request and response body; the response status, content type, length and bytes are checked before
+measurement. The retained response headers show fields added by each server. Native nginx and
+nghttp2 use the runner's OpenSSL. Rust contenders use their pinned libraries; each build artifact
+contains its resolved lockfile, dependency tree and toolchain details.
+
+A server and the load run on separate physical cores, keeping sibling threads together. Each case
+uses at least five rotated rounds at saturation and at a fixed rate near one third of the slowest
+contender. Fixed-rate p50 and p99 come from individual `h2load` request logs; saturated latencies
+are not ranked. `h2load --rps` schedules requests in 10 ms batches. CPU is the server process tree's
+user and system time, or the client's measured user and system time, per completed exchange.
+Samples below 20 ms and CPU totals below two clock ticks are excluded. Syscalls, allocations and
+Callgrind run separately so their instrumentation does not affect timing. Callgrind is collected
+unless Fulmar leads the fastest comparable rival by at least 5%. Missing tools, failed contenders
+and unsupported combinations are recorded in the result rather than treated as numbers.
+
+The idle row records the summed process-tree PSS change for 1,000 established idle connections
+while 20 others are busy. PSS does not include all kernel socket memory. The mixed row verifies four
+active long streams and a whole small response on the same HTTP/2 connection, then caps loopback at
+100 Mbit/s and measures small responses while the long streams remain unfinished. Its result retains
+the preflight, traffic counts, queue configuration and the per-request log. Client async and blocking
+families are ranked separately. Within a worker-scaling series every worker count runs on the same
+runner.
+
+Start the build, smoke check, profiler trial, or measurements from the existing workflow:
+
+```sh
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=build
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=smoke -f sockets_build_run=<build-run-id>
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=diagnostics -f sockets_build_run=<build-run-id>
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=measure -f sockets_build_run=<build-run-id> -f rounds=5
+```
+
+A reusable build run must have succeeded on the same branch, and its source fingerprint, architecture,
+Rust toolchain and binary hashes must match. Omit `sockets_build_run` to build first in the same run.
+The `sockets_cases` input accepts comma-separated rows, groups or exact cases, for example
+`8a-h2-tls-c32-m100,8d-h1-plain-post`; use shell-style patterns where useful. The default `suite8`
+selects everything. `check_only=true` runs the short HTTP/1.1 pilot instead. Normal measurement
+uses four x86-64 and two arm64 Linux runner slots per case group; no job runs longer than 30 minutes.
+
+The compact results and report are separate artifacts from compressed request logs and profiler
+output. TLS uses an ephemeral local CA and leaf certificate, TLS 1.3 and `TLS_AES_128_GCM_SHA256`.
+Session resumption is disabled; private keys stay in the runner's temporary directory and are not
+uploaded. Do not compare raw CPU times from different runners: ranks are made within each machine.

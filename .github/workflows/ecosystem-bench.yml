@@ -31,9 +31,14 @@ on:
         default: false
         type: boolean
       sockets_mode:
-        description: 'Suite 8: build, smoke, or measure'
+        description: 'Suite 8: build, smoke, diagnostics, or measure'
         required: false
         default: 'measure'
+        type: string
+      sockets_build_run:
+        description: 'Optional successful same-branch suite 8 build workflow run ID to reuse'
+        required: false
+        default: ''
         type: string
       sockets_cases:
         description: 'Optional comma-separated suite 8 rows, groups, or case patterns'
@@ -48,6 +53,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -737,7 +743,7 @@ jobs:
 
   sockets-build:
     name: socket build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -752,12 +758,15 @@ jobs:
         with:
           workspaces: |
             ecosystem-bench/bench-sockets/${{ matrix.program }} -> target
-            ecosystem-bench/bench-sockets/${{ matrix.program }} -> target-count
           key: sockets-${{ matrix.os }}-${{ matrix.program }}
       - name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config libssl-dev libcurl4-openssl-dev libnghttp2-dev clang
+      - name: Record build identity
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: python3 ecosystem-bench/bench-sockets/provenance.py --program "$PROGRAM" --write "socket-artifact/$PROGRAM/provenance"
       - name: Build release and counting executables
         id: build
         continue-on-error: true
@@ -778,7 +787,7 @@ jobs:
 
   sockets-native-build:
     name: socket native build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -792,6 +801,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential g++-14 pkg-config libssl-dev zlib1g-dev libev-dev libc-ares-dev libpcre2-dev
+      - name: Record build identity
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: python3 ecosystem-bench/bench-sockets/provenance.py --program "$PROGRAM" --write "socket-artifact/$PROGRAM/provenance"
       - name: Build native programs
         id: build
         continue-on-error: true
@@ -810,14 +823,38 @@ jobs:
         if: steps.build.outcome == 'failure' && matrix.program == 'nginx'
         run: exit 1
 
+  sockets-build-check:
+    name: verify prior socket build run
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check successful same-branch build run
+        uses: actions/github-script@v7
+        env:
+          BUILD_RUN: ${{ inputs.sockets_build_run }}
+        with:
+          script: |
+            if (!/^[0-9]+$/.test(process.env.BUILD_RUN)) throw new Error('invalid build run ID');
+            const { data } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: Number(process.env.BUILD_RUN) });
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            if (data.status !== 'completed' || data.conclusion !== 'success' || data.head_branch !== branch ||
+                data.path !== '.github/workflows/ecosystem-bench.yml' || data.event !== 'workflow_dispatch') {
+              throw new Error('build run must be a successful dispatch of this workflow on the same branch');
+            }
+
   sockets-smoke:
     name: socket contender smoke check
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'smoke'
-    needs: [sockets-build, sockets-native-build]
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'smoke' &&
+      ((inputs.sockets_build_run == '' && needs.sockets-build.result == 'success' && needs.sockets-native-build.result == 'success') ||
+       (inputs.sockets_build_run != '' && needs.sockets-build-check.result == 'success'))
+    needs: [sockets-build, sockets-native-build, sockets-build-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install runtime tools
         run: |
           sudo apt-get update
@@ -826,6 +863,10 @@ jobs:
         with:
           pattern: sockets-ubuntu-24.04--*
           path: socket-builds
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_build_run || github.run_id }}
+      - name: Verify build identity and binary hashes
+        run: python3 ecosystem-bench/bench-sockets/provenance.py --verify socket-builds --os ubuntu-24.04
       - name: Collect executables without merging provenance
         run: |
           set -euo pipefail
@@ -849,5 +890,178 @@ jobs:
         with:
           name: sockets-smoke
           path: socket-smoke/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sockets-plan:
+    name: socket case plan
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'measure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        env:
+          SELECT: ${{ inputs.sockets_cases }}
+        run: |
+          set -euo pipefail
+          matrix="$(python3 ecosystem-bench/bench-sockets/cases.py --select "${SELECT:-suite8}")"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  sockets-measure:
+    name: sockets (${{ matrix.os }}, ${{ matrix.slot }}, ${{ matrix.group }})
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'measure' && needs.sockets-plan.result == 'success' &&
+      ((inputs.sockets_build_run == '' && needs.sockets-build.result == 'success' && needs.sockets-native-build.result == 'success') ||
+       (inputs.sockets_build_run != '' && needs.sockets-build-check.result == 'success'))
+    needs: [sockets-build, sockets-native-build, sockets-build-check, sockets-plan]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sockets-plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl nghttp2-client libssl-dev libcurl4-openssl-dev libev-dev libc-ares-dev python3-h2 strace valgrind rustfilt iproute2
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sockets-${{ matrix.os }}--*
+          path: socket-builds
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_build_run || github.run_id }}
+      - name: Verify build identity and binary hashes
+        env:
+          BENCH_OS: ${{ matrix.os }}
+        run: python3 ecosystem-bench/bench-sockets/provenance.py --verify socket-builds --os "$BENCH_OS"
+      - name: Collect executables without merging provenance
+        env:
+          BENCH_OS: ${{ matrix.os }}
+          BENCH_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p socket-binaries socket-compact
+          for dir in socket-builds/sockets-${BENCH_OS}--*/bin; do
+            [ -d "$dir" ] || continue
+            for binary in "$dir"/*; do
+              [ -f "$binary" ] || continue
+              cp "$binary" socket-binaries/
+            done
+          done
+          chmod +x socket-binaries/*
+          for binary in socket-binaries/*; do
+            kind="$(file -b "$binary")"
+            printf '%s %s\n' "$binary" "$kind" >> socket-compact/binary-architecture.txt
+            case "$BENCH_ARCH:$kind" in
+              x86_64:*x86-64*|aarch64:*aarch64*) ;;
+              *) echo "wrong binary architecture: $binary: $kind" >&2; exit 1 ;;
+            esac
+          done
+      - name: Run case group
+        env:
+          BENCH_GROUP: ${{ matrix.group }}
+          BENCH_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
+          BENCH_CASES: ${{ inputs.sockets_cases }}
+          BENCH_ROUNDS: ${{ inputs.rounds || '7' }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 ecosystem-bench/bench-sockets/full.py --binaries socket-binaries --builds socket-builds \
+            --out socket-compact --raw socket-raw --group "$BENCH_GROUP" --slot "$BENCH_SLOT" \
+            --select "${BENCH_CASES:-suite8}" --rounds "$BENCH_ROUNDS"
+      - name: Upload compact results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-result-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.group }}
+          path: socket-compact/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload compressed samples and profiles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-raw-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.group }}
+          path: socket-raw/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sockets-report:
+    name: socket benchmark report
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'measure'
+    needs: [sockets-measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sockets-result-*
+          path: slots
+      - name: Render comparisons and failures
+        run: |
+          set -euo pipefail
+          python3 ecosystem-bench/bench-sockets/report.py --input slots --output report
+          python3 -c 'from pathlib import Path; s=Path("report/summary.md").read_text().split("## Per-runner measurements and diagnostics",1)[0]; print(s[:450000]); print("Full measurements and diagnostics: download the sockets-report artifact.")' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-report
+          path: report/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sockets-diagnostic-trial:
+    name: socket profiler control trial
+    if: >-
+      always() && github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'diagnostics' &&
+      ((inputs.sockets_build_run == '' && needs.sockets-build.result == 'success' && needs.sockets-native-build.result == 'success') ||
+       (inputs.sockets_build_run != '' && needs.sockets-build-check.result == 'success'))
+    needs: [sockets-build, sockets-native-build, sockets-build-check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl nghttp2-client libssl-dev libcurl4-openssl-dev libev-dev libc-ares-dev python3-h2 strace valgrind rustfilt iproute2
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sockets-ubuntu-24.04--*
+          path: socket-builds
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_build_run || github.run_id }}
+      - name: Verify build identity and binary hashes
+        run: python3 ecosystem-bench/bench-sockets/provenance.py --verify socket-builds --os ubuntu-24.04
+      - name: Collect executables
+        run: |
+          set -euo pipefail
+          mkdir -p socket-binaries
+          for dir in socket-builds/sockets-ubuntu-24.04--*/bin; do
+            [ -d "$dir" ] || continue
+            for binary in "$dir"/*; do
+              [ -f "$binary" ] || continue
+              cp "$binary" socket-binaries/
+            done
+          done
+          chmod +x socket-binaries/*
+          for binary in socket-binaries/*; do
+            file -b "$binary" | grep -q 'x86-64' || { echo "wrong architecture: $binary" >&2; exit 1; }
+          done
+      - name: Check profiler control paths
+        run: /usr/bin/python3 ecosystem-bench/bench-sockets/diagnostic-trial.py --binaries socket-binaries --out socket-diagnostics
+      - name: Upload trial diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-diagnostic-trial
+          path: socket-diagnostics/
           if-no-files-found: warn
           retention-days: 30

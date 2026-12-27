@@ -13,9 +13,9 @@ fi
 
 cargo build --release --manifest-path "$manifest" > "$out/provenance/build.log" 2>&1
 cp "${base}/target/release/${program}" "$out/bin/${program}"
-if CARGO_TARGET_DIR="${PWD}/${base}/target-count" cargo build --release --locked \
-  --features count --manifest-path "$manifest" > "$out/provenance/build-count.log" 2>&1; then
-  cp "${base}/target-count/release/${program}" "$out/bin/${program}-count"
+if cargo build --release --locked --features count --manifest-path "$manifest" \
+  > "$out/provenance/build-count.log" 2>&1; then
+  cp "${base}/target/release/${program}" "$out/bin/${program}-count"
 else
   printf 'counting build failed; see build-count.log\n' > "$out/provenance/count-omission.txt"
 fi
