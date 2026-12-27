@@ -1006,22 +1006,247 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
   let mut found = 0usize;
   let runs = 16u64;
 
-  // 1. Server seam runs catch: drop_rest, rest_last, read_on_blocked, stop_sending_resets_immediately,
-  //    fin_blind.
-  if faults.drop_rest
-    || faults.rest_last
-    || faults.read_on_blocked
-    || faults.stop_sending_resets_immediately
-    || faults.fin_blind
-  {
+  // 1a. Blocked-head rest / flow-control mistakes (rows 1, 2, 3).
+  if faults.drop_rest || faults.rest_last || faults.read_on_blocked {
     for seed in 0..runs {
-      if run_server_seam_seed(certs, 10_000 + seed, faults).is_err() {
-        found += 1;
+      let start = epoch();
+      let s_limits = default_test_limits(true)
+        .with_qpack(4_096, 4)
+        .with_stream_window(64 * 1024)
+        .with_connection_window(512 * 1024);
+      let mut server = Engine::<Server>::new(
+        ServerConfig::new(
+          ServerOptions::new(Arc::new(certs.server.clone()))
+            .with_limits(s_limits)
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        ShardId::new(0),
+        false,
+        start,
+      )
+      .unwrap();
+      server.test_set_faults(faults);
+      let mut net = SimNet::new(10_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, _sid) = connect_peer_to_server(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::client()),
+        &mut server,
+        sa,
+        ca,
+      );
+      let (_ctrl, enc, _dec) = peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)]);
+      let b = peer.open_bi().unwrap();
+      let mut evs = Vec::new();
+
+      if faults.read_on_blocked {
+        // Blocked QPACK head + 128 KiB DATA (> 64 KiB server stream window) with no encoder insert:
+        // a healthy server stops reading while blocked so peer cannot write past the 64 KiB window.
+        let hdr = encode_headers_frame(&encode_qpack_blocked_section(
+          4_096,
+          1,
+          &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", b"/blk"),
+          ],
+          &[0],
+        ));
+        let mut wire = hdr.clone();
+        wire.extend_from_slice(&encode_data(&vec![b'x'; 128 * 1024]));
+        let mut written = 0usize;
+        let drive_until = net.now() + Duration::from_millis(250);
+        drive_with_peer(
+          &mut net,
+          (&mut server, sa),
+          &mut peer,
+          drive_until,
+          &mut evs,
+          |_, p, _| {
+            if written < wire.len()
+              && let Ok(n) = p.write(b, &wire[written..])
+            {
+              written += n;
+            }
+            false
+          },
+        );
+        if written > 64 * 1024 + hdr.len() + 1024 {
+          found += 1;
+        }
+      } else {
+        // `drop_rest` or `rest_last`: send blocked HEADERS + first DATA in one write before
+        // encoder insert arrives.
+        let hdr = encode_headers_frame(&encode_qpack_blocked_section(
+          4_096,
+          1,
+          &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", b"/rest"),
+            (b"content-length", b"16"),
+          ],
+          &[0],
+        ));
+        let mut first = hdr;
+        if faults.drop_rest {
+          first.extend_from_slice(&encode_data(b"0123456789abcdef"));
+          peer.write(b, &first).unwrap();
+          peer.finish(b);
+        } else {
+          first.extend_from_slice(&encode_data(b"AAAAAAAA"));
+          peer.write(b, &first).unwrap();
+        }
+        let drive_until = net.now() + Duration::from_millis(80);
+        drive_with_peer(
+          &mut net,
+          (&mut server, sa),
+          &mut peer,
+          drive_until,
+          &mut evs,
+          |_, _, _| false,
+        );
+        if faults.rest_last {
+          peer.write(b, &encode_data(b"BBBBBBBB")).unwrap();
+          peer.finish(b);
+          let drive_until = net.now() + Duration::from_millis(80);
+          drive_with_peer(
+            &mut net,
+            (&mut server, sa),
+            &mut peer,
+            drive_until,
+            &mut evs,
+            |_, _, _| false,
+          );
+        }
+        // Now unblock with QPACK dynamic table entry 0.
+        let mut ins = encode_qpack_set_capacity(4_096);
+        ins.extend_from_slice(&encode_qpack_insert_literal(b"x-seam", b"ok"));
+        peer.write(enc, &ins).unwrap();
+        let drive_until = net.now() + Duration::from_millis(200);
+        drive_with_peer(
+          &mut net,
+          (&mut server, sa),
+          &mut peer,
+          drive_until,
+          &mut evs,
+          |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+        );
+        let expected: &[u8] = if faults.drop_rest {
+          b"0123456789abcdef"
+        } else {
+          b"AAAAAAAABBBBBBBB"
+        };
+        let mut got = Vec::new();
+        let mut ended_ok = false;
+        if let Some(key) = evs.iter().find_map(|e| match *e {
+          Event::Head(k) => Some(k),
+          _ => None,
+        }) {
+          let _ = server.take_request(key);
+          let read_until = net.now() + Duration::from_millis(200);
+          drive_with_peer(
+            &mut net,
+            (&mut server, sa),
+            &mut peer,
+            read_until,
+            &mut evs,
+            |s, _, _| {
+              let now = s.now;
+              match s.read_body_into(now, key, 1024, &mut got) {
+                Ok(BodyRead::End) => {
+                  ended_ok = true;
+                  true
+                }
+                Err(_) => true,
+                _ => false,
+              }
+            },
+          );
+          server.release(net.now(), key);
+        }
+        if !ended_ok || got.as_slice() != expected {
+          found += 1;
+        }
       }
     }
   }
 
-  // 1b. Early end before request head is taken keeps receiving half (row 11).
+  // 1b. Server STOP_SENDING must hold reset until release (row 9).
+  if faults.stop_sending_resets_immediately {
+    for seed in 0..runs {
+      let start = epoch();
+      let mut server = Engine::<Server>::new(
+        ServerConfig::new(
+          ServerOptions::new(Arc::new(certs.server.clone()))
+            .with_limits(default_test_limits(true))
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        ShardId::new(0),
+        false,
+        start,
+      )
+      .unwrap();
+      server.test_set_faults(faults);
+      let mut net = SimNet::new(12_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, _sid) = connect_peer_to_server(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::client()),
+        &mut server,
+        sa,
+        ca,
+      );
+      let _ = peer.open_h3_critical(&[]);
+      let b = peer.open_bi().unwrap();
+      peer.write(b, &encode_get_headers(b"/hold-reset")).unwrap();
+      peer.finish(b);
+      let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(200);
+      drive_with_peer(
+        &mut net,
+        (&mut server, sa),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+      );
+      let key = evs
+        .iter()
+        .find_map(|e| match *e {
+          Event::Head(k) => Some(k),
+          _ => None,
+        })
+        .unwrap();
+      let _ = server.take_request(key);
+      peer.stop(b, Code::REQUEST_CANCELLED.get());
+      let drive_until = net.now() + Duration::from_millis(120);
+      drive_with_peer(
+        &mut net,
+        (&mut server, sa),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, p, _| p.streams.get(&b).is_some_and(|st| st.reset_code.is_some()),
+      );
+      if peer
+        .streams
+        .get(&b)
+        .is_some_and(|st| st.reset_code.is_some())
+      {
+        found += 1;
+      }
+      server.release(net.now(), key);
+    }
+  }
+
+  // 1c. Early end before request head is taken keeps receiving half (row 11).
   if faults.early_end_keeps_rx {
     for seed in 0..runs {
       let start = epoch();
@@ -1069,12 +1294,164 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
     }
   }
 
-  // 2. Client seam runs catch: client_stop_kills_both.
-  if faults.client_stop_kills_both {
+  // 1d. FIN that violates Content-Length must never return BodyRead::End (row 12).
+  if faults.fin_blind {
     for seed in 0..runs {
-      if run_client_seam_seed(certs, 20_000 + seed, faults).is_err() {
+      let start = epoch();
+      let mut server = Engine::<Server>::new(
+        ServerConfig::new(
+          ServerOptions::new(Arc::new(certs.server.clone()))
+            .with_limits(default_test_limits(true))
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        ShardId::new(0),
+        false,
+        start,
+      )
+      .unwrap();
+      server.test_set_faults(faults);
+      let mut net = SimNet::new(17_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, _sid) = connect_peer_to_server(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::client()),
+        &mut server,
+        sa,
+        ca,
+      );
+      let _ = peer.open_h3_critical(&[]);
+      let b = peer.open_bi().unwrap();
+      let mut wire = encode_post_headers(b"/short", Some(100));
+      wire.extend_from_slice(&encode_data(b"short"));
+      peer.write(b, &wire).unwrap();
+      peer.finish(b);
+      let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(200);
+      drive_with_peer(
+        &mut net,
+        (&mut server, sa),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+      );
+      let key = evs
+        .iter()
+        .find_map(|e| match *e {
+          Event::Head(k) => Some(k),
+          _ => None,
+        })
+        .unwrap();
+      let _ = server.take_request(key);
+      let mut got = Vec::new();
+      let mut ended_ok = false;
+      let read_until = net.now() + Duration::from_millis(200);
+      drive_with_peer(
+        &mut net,
+        (&mut server, sa),
+        &mut peer,
+        read_until,
+        &mut evs,
+        |s, _, _| {
+          let now = s.now;
+          match s.read_body_into(now, key, 1024, &mut got) {
+            Ok(BodyRead::End) => {
+              ended_ok = true;
+              true
+            }
+            Err(_) => true,
+            _ => false,
+          }
+        },
+      );
+      if ended_ok {
         found += 1;
       }
+      server.release(net.now(), key);
+    }
+  }
+
+  // 2a. Client STOP_SENDING must end only send half, preserving response (row 13a).
+  if faults.client_stop_kills_both {
+    for seed in 0..runs {
+      let start = epoch();
+      let mut client = Engine::<Client>::new(
+        ClientConfig::new(
+          ClientOptions::new(Arc::new(certs.client.clone()))
+            .with_limits(default_test_limits(false))
+            .isolate_panics(false),
+        )
+        .unwrap(),
+        false,
+        start,
+      )
+      .unwrap();
+      client.test_set_faults(faults);
+      let mut net = SimNet::new(20_000 + seed, start);
+      let (sa, ca) = (addr("192.0.2.2:443"), client_addr(seed as usize));
+      let (mut peer, cid) = connect_client_to_peer(
+        &mut net,
+        certs,
+        BarePeer::transport_from_limits(Limits::server()),
+        &mut client,
+        ca,
+        sa,
+      );
+      let _ = peer.open_h3_critical(&[]);
+      let k = client
+        .request(
+          net.now(),
+          cid,
+          make_req(Method::POST, "https://localhost/stop"),
+          BodyLength::Unknown,
+          false,
+          RequestSettings::default(),
+        )
+        .unwrap();
+      let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(120);
+      drive_with_peer(
+        &mut net,
+        (&mut client, ca),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |_, p, _| !p.opened_bi.is_empty(),
+      );
+      let b = peer.opened_bi.pop_front().unwrap();
+      peer.stop(b, Code::NO_ERROR.get());
+      let mut resp = encode_response_headers(b"200", Some(8));
+      resp.extend_from_slice(&encode_data(b"response"));
+      peer.write(b, &resp).unwrap();
+      peer.finish(b);
+      let mut got = Vec::new();
+      let mut ended_ok = false;
+      let drive_until = net.now() + Duration::from_millis(250);
+      drive_with_peer(
+        &mut net,
+        (&mut client, ca),
+        &mut peer,
+        drive_until,
+        &mut evs,
+        |c, _, _| {
+          let now = c.now;
+          let _ = c.take_response(k);
+          match c.read_body_into(now, k, 1024, &mut got) {
+            Ok(BodyRead::End) => {
+              ended_ok = true;
+              true
+            }
+            Err(_) => true,
+            _ => false,
+          }
+        },
+      );
+      if !ended_ok || got.as_slice() != b"response" {
+        found += 1;
+      }
+      client.release(net.now(), k);
     }
   }
 
