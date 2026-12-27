@@ -7,15 +7,42 @@ pub(crate) use bytes::{Bytes as QuicBytes, BytesMut as QuicBuffer};
 pub(crate) use quinn_proto::crypto;
 #[cfg(test)]
 pub(crate) use quinn_proto::{
-  ApplicationClose, ConnectionClose, Dir, StreamEvent, StreamId, TransportError, TransportErrorCode,
+  ApplicationClose, ConnectionClose, TransportError, TransportErrorCode,
 };
 pub(crate) use quinn_proto::{
-  ClientConfig as QuicClientConfig, ConnectError, Connection, ConnectionError, ConnectionHandle,
-  ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, Endpoint, EndpointConfig,
-  EndpointEvent, Event as QuicEvent, IdleTimeout, Incoming, InvalidCid,
-  RandomConnectionIdGenerator, ServerConfig as QuicServerConfig, Transmit as QuicTransmit,
-  TransportConfig, VarInt,
+  ClientConfig as QuicClientConfig, ClosedStream, ConnectError, Connection, ConnectionError,
+  ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, Dir, EcnCodepoint,
+  Endpoint, EndpointConfig, EndpointEvent, Event as QuicEvent, FinishError, IdleTimeout, Incoming,
+  InvalidCid, RandomConnectionIdGenerator, ReadError, ReadableError,
+  ServerConfig as QuicServerConfig, StreamEvent, StreamId, Transmit as QuicTransmit,
+  TransportConfig, VarInt, WriteError, Written,
 };
+
+/// Wraps a [`fulmar_proto::Bytes`] chunk into a [`QuicBytes`] without copying payload octets.
+#[inline]
+pub(crate) fn bytes_to_quic(chunk: fulmar_proto::Bytes) -> QuicBytes {
+  QuicBytes::from_owner(chunk)
+}
+
+/// Converts a QUIC [`StreamId`] into an [`h3_proto::StreamId`].
+#[inline]
+pub(crate) fn h3_stream_id(id: StreamId) -> h3_proto::StreamId {
+  h3_proto::StreamId::new(u64::from(id))
+}
+
+/// Returns whether the local endpoint has a sending half on `id` (RFC 9000 §2.1).
+#[inline]
+pub(crate) const fn may_send(is_client: bool, id: h3_proto::StreamId) -> bool {
+  let raw = id.get();
+  (raw & 2) == 0 || ((raw & 1) == 0) == is_client
+}
+
+/// Returns whether the local endpoint has a receiving half on `id` (RFC 9000 §2.1).
+#[inline]
+pub(crate) const fn may_recv(is_client: bool, id: h3_proto::StreamId) -> bool {
+  let raw = id.get();
+  (raw & 2) == 0 || ((raw & 1) == 0) != is_client
+}
 
 #[cfg(any(test, feature = "test-harness"))]
 pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
