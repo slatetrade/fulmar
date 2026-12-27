@@ -737,7 +737,7 @@ jobs:
 
   sockets-build:
     name: socket build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'build'
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -768,7 +768,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sockets-${{ matrix.os }}-${{ matrix.program }}
+          name: sockets-${{ matrix.os }}--${{ matrix.program }}
           path: socket-artifact/${{ matrix.program }}/
           if-no-files-found: error
           retention-days: 30
@@ -778,7 +778,7 @@ jobs:
 
   sockets-native-build:
     name: socket native build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'build'
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -793,6 +793,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential g++-14 pkg-config libssl-dev zlib1g-dev libev-dev libc-ares-dev libpcre2-dev
       - name: Build native programs
+        id: build
+        continue-on-error: true
         env:
           PROGRAM: ${{ matrix.program }}
         run: bash ecosystem-bench/bench-sockets/build-native.sh "$PROGRAM" "socket-artifact/$PROGRAM"
@@ -800,7 +802,52 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sockets-${{ matrix.os }}-${{ matrix.program }}
+          name: sockets-${{ matrix.os }}--${{ matrix.program }}
           path: socket-artifact/${{ matrix.program }}/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Require nginx
+        if: steps.build.outcome == 'failure' && matrix.program == 'nginx'
+        run: exit 1
+
+  sockets-smoke:
+    name: socket contender smoke check
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'smoke'
+    needs: [sockets-build, sockets-native-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl nghttp2-client libssl-dev libev-dev libc-ares-dev python3-h2
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sockets-ubuntu-24.04--*
+          path: socket-builds
+      - name: Collect executables without merging provenance
+        run: |
+          set -euo pipefail
+          mkdir -p socket-binaries
+          for dir in socket-builds/sockets-ubuntu-24.04--*/bin; do
+            [ -d "$dir" ] || continue
+            cp "$dir"/* socket-binaries/
+          done
+          chmod +x socket-binaries/*
+      - name: Validate servers and clients
+        run: python3 ecosystem-bench/bench-sockets/smoke.py --binaries socket-binaries --out socket-smoke
+      - name: Summarize results
+        if: always()
+        run: |
+          if [ -f socket-smoke/smoke.json ]; then
+            python3 -c 'import json; d=json.load(open("socket-smoke/smoke.json")); print("Socket smoke: %d servers, %d clients, %d failures, %d omissions" % (len(d["servers"]), len(d["clients"]), len(d["failures"]), len(d["omissions"])))' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload validation and failure logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-smoke
+          path: socket-smoke/
           if-no-files-found: warn
           retention-days: 30

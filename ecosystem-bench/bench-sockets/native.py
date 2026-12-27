@@ -1,0 +1,137 @@
+"""Fixtures and command lines for native socket benchmark servers."""
+
+from pathlib import Path
+import os
+import subprocess
+
+
+def prepare(root):
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    www = root / "www"
+    www.mkdir(exist_ok=True)
+    for name, size in (("small", 400), ("small.bin", 400), ("response.bin", 400),
+                       ("up", 400), ("up.bin", 400), ("down", 500000), ("down.bin", 500000)):
+        (www / name).write_bytes(b"a" * size)
+    for name in ("long", "long.bin"):
+        with (www / name).open("wb") as output:
+            output.truncate(268435456)
+    (root / "mime.types").write_text("application/octet-stream bin\n")
+    (root / "upload-500k").write_bytes(b"a" * 500000)
+    (root / "upload-200").write_bytes(b"a" * 200)
+    (root / "logs").mkdir(exist_ok=True)
+    (root / "client-body").mkdir(exist_ok=True)
+    cert = root / "cert.pem"
+    key = root / "key.pem"
+    ca = root / "ca.pem"
+    ca_key = root / "ca-key.pem"
+    csr = root / "server.csr"
+    extensions = root / "server.ext"
+    extensions.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+    quiet = {"check": True, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key),
+                    "-out", str(ca), "-days", "1", "-subj", "/CN=socket benchmark CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign"], **quiet)
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                    "-out", str(csr), "-subj", "/CN=localhost"], **quiet)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+                    "-CAcreateserial", "-days", "1", "-extfile", str(extensions), "-out", str(cert)], **quiet)
+    conf = root / "openssl.cnf"
+    conf.write_text("""openssl_conf = init
+[init]
+ssl_conf = ssl_config
+[ssl_config]
+system_default = tls_defaults
+[tls_defaults]
+MinProtocol = TLSv1.3
+MaxProtocol = TLSv1.3
+Ciphersuites = TLS_AES_128_GCM_SHA256
+""")
+    return {"root": root, "www": www, "cert": cert, "key": key, "ca": ca, "openssl_conf": conf}
+
+
+def nginx_config(fixture, port, protocol, tls, output):
+    root = str(fixture["root"])
+    ssl = " ssl" if tls else ""
+    http2 = "http2 on;" if protocol == "h2" else ""
+    tls_options = ""
+    if tls:
+        tls_options = f"""
+        ssl_certificate {fixture['cert']};
+        ssl_certificate_key {fixture['key']};
+        ssl_protocols TLSv1.3;
+        ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+        ssl_session_cache off;
+        ssl_session_tickets off;
+        """
+    config = f"""daemon off;
+worker_processes 2;
+pid {root}/nginx.pid;
+error_log {root}/nginx-error.log warn;
+events {{ worker_connections 4096; }}
+http {{
+    access_log off;
+    default_type application/octet-stream;
+    sendfile on;
+    keepalive_timeout 120s;
+    keepalive_requests 10000000;
+    client_max_body_size 1m;
+    client_body_buffer_size 1m;
+    recursive_error_pages on;
+    client_body_temp_path {root}/client-body;
+    server {{
+        listen 127.0.0.1:{port}{ssl};
+        {http2}
+        {tls_options}
+        root {fixture['www']};
+        location = /_sink {{ internal; return 204; }}
+        location = /up {{
+            mirror /_sink;
+            mirror_request_body on;
+            error_page 405 =200 /response.bin;
+        }}
+        location = /small {{
+            error_page 418 = @small_post;
+            if ($request_method = POST) {{ return 418; }}
+        }}
+        location @small_post {{
+            mirror /_sink;
+            mirror_request_body on;
+            error_page 405 =200 /response.bin;
+        }}
+    }}
+}}
+"""
+    output.write_text(config)
+    return output
+
+
+def server_command(name, binary, port, case, fixture):
+    protocol = case["protocol"]
+    tls = case["tls"]
+    if name == "nginx":
+        config = nginx_config(fixture, port, protocol, tls, fixture["root"] / "nginx.conf")
+        return [str(binary), "-e", "stderr", "-c", str(config), "-p", str(fixture["root"]) + "/"]
+    if name == "nghttpd":
+        command = [str(binary), "-a127.0.0.1", "-n2", "-m1000", "-d", str(fixture["www"]),
+                   "--mime-types-file", str(fixture["root"] / "mime.types")]
+        if not tls:
+            command.append("--no-tls")
+        command.append(str(port))
+        if tls:
+            command.extend([str(fixture["key"]), str(fixture["cert"])])
+        return command
+    cert = str(fixture["cert"]) if tls else "-"
+    key = str(fixture["key"]) if tls else "-"
+    return [str(binary), str(port), protocol, cert, key]
+
+
+def path_for(name, path):
+    return path + ".bin" if name == "nghttpd" else path
+
+
+def environment(fixture):
+    env = os.environ.copy()
+    env["OPENSSL_CONF"] = str(fixture["openssl_conf"])
+    return env
