@@ -46,7 +46,7 @@ fn response(body: &'static [u8]) -> Response {
   Response::new(StatusCode::OK)
     .with_field("content-type", "application/octet-stream")
     .expect("valid content type")
-    .with_body(Bytes::from_static(body))
+    .with_body(body)
 }
 
 async fn handle(exchange: Exchange) {
@@ -73,8 +73,10 @@ async fn respond(exchange: Exchange) -> std::result::Result<(), fulmar_http::Err
     let mut writer = responder
       .start(head, BodyLength::Exact(LONG_LEN as u64))
       .await?;
+    let zeros =
+      Bytes::try_from_static(&ZERO_CHUNK).unwrap_or_else(|| Bytes::copy_from_slice(&ZERO_CHUNK));
     for _ in 0..(LONG_LEN / ZERO_CHUNK.len()) {
-      writer.send(Bytes::from_static(&ZERO_CHUNK)).await?;
+      writer.send(zeros.clone()).await?;
     }
     return writer.finish(None).await;
   }
