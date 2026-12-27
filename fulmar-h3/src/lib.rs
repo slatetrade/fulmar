@@ -25,10 +25,17 @@
 pub use h3_proto as proto;
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-#[allow(dead_code)] // the engine uses it
-mod engine;
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
+pub mod engine;
+
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-#[allow(dead_code)] // the engine uses it
+mod options;
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
+pub use options::{Admission, Admit, Attempt, ClientOptions, Limits, ServerOptions};
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 mod quic;
 
 #[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
@@ -45,10 +52,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 ))]
 #[doc(hidden)]
 pub mod harness {
-  use crate::quic::tls::{self, ClientTls, ServerTls};
+  use crate::quic::{
+    crypto,
+    tls::{self, ClientTls, ServerTls},
+  };
   use core::any::Any;
   use fulmar_tls::rustls::{self, pki_types::CertificateDer};
-  use quinn_proto::crypto;
   use std::sync::Arc;
 
   /// For one connect.
