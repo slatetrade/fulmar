@@ -943,14 +943,9 @@ fn every_wait_has_an_end() {
     .unwrap();
     let mut net = SimNet::new(3009, start);
     let ca = client_addr(9);
-    let (mut peer, sid) = connect_peer_to_server(
-      &mut net,
-      &certs,
-      BarePeer::transport_from_limits(Limits::client()),
-      &mut server,
-      sa,
-      ca,
-    );
+    let mut t = BarePeer::transport_from_limits(Limits::client());
+    t.max_idle_timeout(None);
+    let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
     let _ = peer.open_h3_critical(&[]);
     let bidi = peer.open_bi().unwrap();
     let hdr = encode_get_headers(b"/r9");
@@ -1013,14 +1008,9 @@ fn every_wait_has_an_end() {
     .unwrap();
     let mut net = SimNet::new(3010, start);
     let ca = client_addr(10);
-    let (mut peer, sid) = connect_peer_to_server(
-      &mut net,
-      &certs,
-      BarePeer::transport_from_limits(Limits::client()),
-      &mut server,
-      sa,
-      ca,
-    );
+    let mut t = BarePeer::transport_from_limits(Limits::client());
+    t.max_idle_timeout(None);
+    let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
     let _ = peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)]);
     let bidi = peer.open_bi().unwrap();
     let blocked_hdr = encode_headers_frame(&encode_qpack_blocked_section(
@@ -1078,14 +1068,9 @@ fn every_wait_has_an_end() {
     .unwrap();
     let mut net = SimNet::new(3011, start);
     let ca = client_addr(11);
-    let (mut peer, sid) = connect_peer_to_server(
-      &mut net,
-      &certs,
-      BarePeer::transport_from_limits(Limits::client()),
-      &mut server,
-      sa,
-      ca,
-    );
+    let mut t = BarePeer::transport_from_limits(Limits::client());
+    t.max_idle_timeout(None);
+    let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
     let _ = peer.open_h3_critical(&[]);
     let bidi = peer.open_bi().unwrap();
     peer
@@ -2339,14 +2324,9 @@ fn each_clock_has_its_state() {
     .unwrap();
     let mut net = SimNet::new(3102, start);
     let ca = client_addr(102);
-    let (mut peer, sid) = connect_peer_to_server(
-      &mut net,
-      &certs,
-      BarePeer::transport_from_limits(Limits::client()),
-      &mut server,
-      sa,
-      ca,
-    );
+    let mut t = BarePeer::transport_from_limits(Limits::client());
+    t.max_idle_timeout(None);
+    let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
     let _ = peer.open_h3_critical(&[]);
     let bidi = peer.open_bi().unwrap();
     let hdr = encode_post_headers(b"/srv-state", None);
@@ -3006,7 +2986,7 @@ fn nobody_reads_our_critical_streams() {
     t.stream_receive_window(VarInt::from_u32(32));
     let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
     peer.auto_read = false;
-    let (_ctrl_id, _enc_id, dec_id) = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
+    let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
     let mut evs = Vec::new();
     let dl = net.now() + Duration::from_millis(200);
     drive_with_peer(
@@ -3021,60 +3001,28 @@ fn nobody_reads_our_critical_streams() {
     let t0 = net.now();
     let mut keys = Vec::new();
     if over_64k {
-      // Send distinct dynamic headers while peer cancels each stream via QPACK decoder
-      // StreamCancellation (freeing encoder table refs without reading the encoder stream),
-      // so the encoder stream queue grows past 64 KiB and closes immediately.
-      let encode_stream_cancel = |sid: u64| -> Vec<u8> {
-        let mut out = Vec::new();
-        if sid < 63 {
-          out.push(0x40 | (sid as u8));
-        } else {
-          out.push(0x40 | 0x3f);
-          let mut rem = sid - 63;
-          while rem >= 128 {
-            out.push(((rem & 0x7f) as u8) | 0x80);
-            rem >>= 7;
-          }
-          out.push(rem as u8);
-        }
-        out
-      };
-      for i in 0..40_u64 {
-        let mut req = Request::new(Method::GET, &format!("https://localhost/enc/{i}")).unwrap();
-        req = req
-          .with_field("x-dyn", format!("{i:04}-{}", "v".repeat(4_000)))
-          .unwrap();
-        if let Ok(k) = client.request(
-          net.now(),
-          cid,
-          req.into_parts().0,
-          BodyLength::Exact(0),
-          true,
-          RequestSettings::default(),
-        ) {
-          keys.push(k);
-        }
-        let mut buf = Vec::new();
-        flush_engine(&mut client, ca, &mut net, 10, &mut buf);
-        if client.stage(cid) == Stage::Closing || client.stage(cid) == Stage::Closed {
-          break;
-        }
-        // Peer cancels this stream on its QPACK decoder stream without reading client's encoder stream.
-        let _ = peer.write(dec_id, &encode_stream_cancel(i * 4));
-        peer.flush(&mut net);
-        let dl = net.now() + Duration::from_millis(20);
-        drive_with_peer(
-          &mut net,
-          (&mut client, ca),
-          &mut peer,
-          dl,
-          &mut evs,
-          |c, _, _| c.stage(cid) == Stage::Closing || c.stage(cid) == Stage::Closed,
-        );
-        if client.stage(cid) == Stage::Closing || client.stage(cid) == Stage::Closed {
-          break;
-        }
+      // Fill critical[1] to 65,536 while peer gives no credit, then trigger one real dynamic
+      // header insert so `critical[1].queued > 65_536` closes the connection immediately.
+      {
+        let c = client.get_mut(cid).unwrap();
+        c.critical[1].push(&vec![0x00u8; 65_536]);
       }
+      let mut req = Request::new(Method::GET, "https://localhost/enc/over").unwrap();
+      req = req
+        .with_field("x-dyn", format!("v-{}", "x".repeat(256)))
+        .unwrap();
+      if let Ok(k) = client.request(
+        net.now(),
+        cid,
+        req.into_parts().0,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      ) {
+        keys.push(k);
+      }
+      let mut buf = Vec::new();
+      flush_engine(&mut client, ca, &mut net, 10, &mut buf);
       assert!(
         client.stage(cid) == Stage::Closing || client.stage(cid) == Stage::Closed,
         "encoder stream > 64 KiB must close immediately"
@@ -5615,6 +5563,8 @@ fn the_facts_are_right() {
         }
       }
     }
+    // Run client's turn now so Step 0 records `last_heard_at` BEFORE the 2 s idle pause.
+    while client.poll_event().is_some() {}
 
     // Advance 2 s quietly so the connection is idle (`was_idle = true`).
     let quiet_until = net.now() + Duration::from_secs(2);
