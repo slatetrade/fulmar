@@ -2082,6 +2082,12 @@ fn the_order_of_sending_is_fair() {
           deliver_arrival(&mut server, next_at, &a);
         }
       }
+      if c.poll_timeout().is_some_and(|t| t <= next_at) {
+        c.handle_timeout(next_at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= next_at) {
+        server.handle_timeout(next_at);
+      }
     }
     server_keys.push(skey.unwrap());
   }

@@ -159,6 +159,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) told: VecDeque<u32>,
   pub(crate) to_free: Vec<u32>,
   pub(crate) has_priority_signal: bool,
+  pub(crate) peer_settings_received: bool,
   pub(crate) fresh: bool,
   pub(crate) on_told_conn: bool,
   attempt: TlsAttempt,
@@ -546,10 +547,16 @@ impl Engine<Client> {
         if entry.after_refusal && currently_open > 0 {
           return false;
         }
-        !c.streams
-          .get(entry.slot)
-          .and_then(|s| s.head.as_ref())
-          .is_some_and(|h| h.protocol().is_some())
+        if !c.peer_settings_received
+          && c
+            .streams
+            .get(entry.slot)
+            .and_then(|s| s.head.as_ref())
+            .is_some_and(|h| h.protocol().is_some())
+        {
+          return false;
+        }
+        true
       })
       .count();
     c.ids.len().saturating_sub(demand).min(queue_room)
@@ -1626,6 +1633,7 @@ impl<Ro: Role> Engine<Ro> {
       told: VecDeque::new(),
       to_free: Vec::new(),
       has_priority_signal: false,
+      peer_settings_received: false,
       fresh: false,
       on_told_conn: false,
       attempt,

@@ -277,6 +277,7 @@ fn a_core_that_stops_short() {
       );
     }
 
+    let mut spins = 0usize;
     loop {
       match server
         .read_body_into(net.now(), key, 16_384, &mut got)
@@ -285,6 +286,11 @@ fn a_core_that_stops_short() {
         BodyRead::End => break,
         BodyRead::More => continue,
         BodyRead::Wait => {
+          spins += 1;
+          assert!(
+            spins < 200,
+            "a_core_that_stops_short stalled waiting for End"
+          );
           let drive_until = net.now() + Duration::from_millis(100);
           drive_with_peer(
             &mut net,
@@ -1236,6 +1242,12 @@ fn nobody_starves() {
           deliver_arrival(&mut server, at, &a);
         }
       }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
     }
 
     let total: usize = received.iter().sum();
@@ -1811,12 +1823,19 @@ fn blocked_streams() {
             .flatten()
             .min()
             .unwrap();
+          assert!(at <= deadline, "blocked_streams stalled waiting for End");
           for a in net.advance(at) {
             if a.to() == sa {
               deliver_arrival(&mut server, at, &a);
             } else {
               peer.handle_datagram(at, a.from(), a.data());
             }
+          }
+          if server.poll_timeout().is_some_and(|t| t <= at) {
+            server.handle_timeout(at);
+          }
+          if peer.poll_timeout().is_some_and(|t| t <= at) {
+            peer.handle_timeout(at);
           }
         }
       }
@@ -4358,6 +4377,14 @@ fn a_panic_takes_its_keys_along() {
             deliver_arrival(c, at, &a);
           }
         }
+        if server.poll_timeout().is_some_and(|t| t <= at) {
+          server.handle_timeout(at);
+        }
+        for (c, _, _, _) in &mut clients[base..] {
+          if c.poll_timeout().is_some_and(|t| t <= at) {
+            c.handle_timeout(at);
+          }
+        }
       }
     }
 
@@ -4473,6 +4500,14 @@ fn a_panic_takes_its_keys_along() {
           deliver_arrival(&mut server, at, &a);
         } else if let Some((c, _, _, _)) = clients.iter_mut().find(|(_, _, ca, _)| *ca == a.to()) {
           deliver_arrival(c, at, &a);
+        }
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+      for (c, _, _, _) in &mut clients {
+        if c.poll_timeout().is_some_and(|t| t <= at) {
+          c.handle_timeout(at);
         }
       }
     }

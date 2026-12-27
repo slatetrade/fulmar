@@ -344,12 +344,16 @@ impl<Ro: Role> Conn<Ro> {
         Dir::Bi => {
           while let Some(id) = self.quic.streams().accept(Dir::Bi) {
             if Ro::IS_CLIENT {
-              // Clients advertise 0 server-initiated bidi streams; reject defensively.
-              let _ = self
-                .quic
-                .recv_stream(id)
-                .stop(VarInt::from_u32(Code::STREAM_CREATION_ERROR.get() as u32));
-              continue;
+              // RFC 9114 §6.1: server-initiated bidirectional streams are a connection error.
+              let class = if self.stage == Stage::Handshake {
+                RetryClass::Unprocessed
+              } else {
+                RetryClass::Unknown
+              };
+              let err =
+                Error::new(ErrorKind::Protocol, class).with_code(Code::STREAM_CREATION_ERROR.get());
+              self.close_conn_error(err, Code::STREAM_CREATION_ERROR, sc);
+              return;
             }
             let (slot, gen_num) = self.streams.alloc_index();
             let stream = Stream::new_server(id, slot, gen_num);
@@ -1268,12 +1272,14 @@ impl<Ro: Role> Conn<Ro> {
             }
           }
         }
+        H3Event::Established => {
+          self.peer_settings_received = true;
+        }
         H3Event::GoAway(_)
         | H3Event::Origin(_)
         | H3Event::MaxPushId(_)
         | H3Event::CancelPush(_)
         | H3Event::PushStream(_)
-        | H3Event::Established
         | H3Event::PeerClosed
         | H3Event::Reset(_)
         | _ => {}
@@ -1465,12 +1471,14 @@ impl<Ro: Role> Conn<Ro> {
     self.apply_stream_priority(slot, effective);
   }
 
-  /// Updates priority on stream `slot`, relocating between `ring` and `seq` if currently listed.
+  /// Updates priority on stream `slot`, relocating between `ring` and `seq` if currently listed
+  /// and refreshing its QUIC rank on urgency changes while its send half remains live.
   pub(crate) fn apply_stream_priority(&mut self, slot: u32, priority: Priority) {
-    let old_place = match self.streams.get_mut(slot) {
+    let (old_place, live_id, prev_rank) = match self.streams.get_mut(slot) {
       Some(s) => {
         s.priority = priority;
-        s.sched
+        let live = !matches!(s.tx, TxState::Done | TxState::Held(_) | TxState::Waiting);
+        (s.sched, if live { s.id } else { None }, s.quic_rank)
       }
       None => return,
     };
@@ -1488,6 +1496,25 @@ impl<Ro: Role> Conn<Ro> {
       }
       self.ensure_listed(slot);
       self.fresh = true;
+    } else if let Some(id) = live_id
+      && let Some((prev_u, _)) = prev_rank
+    {
+      let new_u = priority.urgency().min(7);
+      if new_u != prev_u {
+        let high = Ro::IS_CLIENT
+          || priority.incremental()
+          || !self.has_priority_signal
+          || self
+            .sched
+            .seq
+            .get(new_u as usize)
+            .is_none_or(VecDeque::is_empty);
+        let new_rank = Stream::rank_for(new_u, high);
+        if let Some(s) = self.streams.get_mut(slot) {
+          s.quic_rank = Some((new_u, new_rank));
+        }
+        let _ = self.quic.send_stream(id).set_priority(new_rank);
+      }
     }
   }
 
