@@ -23,7 +23,7 @@ use crate::{
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
-      RequestSettings, SendRefused, Stage, Stats, StreamFailure, StreamKey,
+      RequestSettings, SendRefused, Stage, Stats, StreamKey,
     },
   },
   quic::{
@@ -84,11 +84,9 @@ impl BodySink<'_> {
     if chunk.is_empty() {
       return;
     }
+    self.flush_pending();
     match self {
-      Self::Chunks { out, .. } => {
-        self.flush_pending();
-        out.push_back(chunk);
-      }
+      Self::Chunks { out, .. } => out.push_back(chunk),
       Self::Buffer { out } => out.extend_from_slice(&chunk),
     }
   }
@@ -198,7 +196,8 @@ fn critical_index(role: StreamRole) -> Option<usize> {
 ///
 /// Calls `finalize()` on every exit so QUIC flow-control credit is returned here and nowhere else.
 fn read_one(quic: &mut Connection, id: StreamId, most: usize) -> Read {
-  let mut chunks = match quic.recv_stream(id).read(true) {
+  let mut recv = quic.recv_stream(id);
+  let mut chunks = match recv.read(true) {
     Ok(chunks) => chunks,
     Err(ReadableError::ClosedStream | ReadableError::IllegalOrderedRead) => return Read::Gone,
   };
@@ -593,7 +592,11 @@ impl<Ro: Role> Conn<Ro> {
     let mut held_so_far = held_back;
 
     {
-      let scratch_slice = sc.ensure_scratch();
+      if sc.scratch.len() < sc.scratch_len {
+        sc.scratch.resize(sc.scratch_len, 0);
+      }
+      let scratch_slice = sc.scratch.as_mut_slice();
+      let head_builder = &mut *sc.head_builder;
       match self.core.handle_stream(h3_id, &piece, scratch_slice) {
         Err(h3_proto::Error::Blocked) => {
           stream_blocked_err = true;
@@ -610,7 +613,7 @@ impl<Ro: Role> Conn<Ro> {
                 break;
               }
               Ok(Some(Frame::Request(lines))) => {
-                match decode_request_head(sc.head_builder, lines, max_fields, max_head_bytes) {
+                match decode_request_head(head_builder, lines, max_fields, max_head_bytes) {
                   Ok(res) => {
                     decoded_req = Some(res);
                     got_final_head = true;
@@ -620,7 +623,7 @@ impl<Ro: Role> Conn<Ro> {
                 }
               }
               Ok(Some(Frame::Response { interim, headers })) => {
-                match decode_response_head(sc.head_builder, headers, max_fields, max_head_bytes) {
+                match decode_response_head(head_builder, headers, max_fields, max_head_bytes) {
                   Ok(head) => {
                     if interim {
                       interim_so_far = interim_so_far.saturating_add(1);
@@ -669,7 +672,7 @@ impl<Ro: Role> Conn<Ro> {
                 }
               }
               Ok(Some(Frame::Trailers(lines))) => {
-                match decode_trailers(sc.head_builder, lines, max_fields, max_head_bytes) {
+                match decode_trailers(head_builder, lines, max_fields, max_head_bytes) {
                   Ok(fields) => decoded_trailers = Some(fields),
                   Err(DecodeHeadError::TooLarge) => late.trailers_too_large = true,
                   Err(DecodeHeadError::BadHead(_)) => late.bad_trailers = true,

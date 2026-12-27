@@ -10,7 +10,7 @@ use fulmar_h3::{
     Unreachable,
   },
 };
-use fulmar_proto::{BodyLength, Bytes, Fields, Lane, Method, Request};
+use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, pool::Lane};
 use fulmar_tls::{
   rustls::{ClientConfig as RustlsClientConfig, RootCertStore, enums::ApplicationProtocol},
   rustls_ring::DEFAULT_PROVIDER,

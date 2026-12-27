@@ -232,7 +232,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
             BodyLength::Unknown,
             u.arbitrary()?,
           );
-          let _ = server.send(now, k, Bytes::from_static(b"ok"));
+          let _ = server.send(now, k, Bytes::from(b"ok".to_vec()));
           if u.arbitrary()? {
             let _ = server.finish(now, k, None);
           }

@@ -221,16 +221,11 @@ pub(super) struct BarePeer {
 }
 
 impl BarePeer {
-  /// Builds a bare client peer using `certs.client` and custom `transport`.
-  pub(super) fn client(
-    certs: &Ed25519Certs,
-    local: SocketAddr,
-    transport: TransportConfig,
-  ) -> Self {
+  /// Builds a bare client peer using `certs.client`.
+  pub(super) fn client(certs: &Ed25519Certs, local: SocketAddr) -> Self {
     let ep_cfg = EndpointConfig::default();
     let endpoint = Endpoint::new(Arc::new(ep_cfg), None, true, None);
     let _ = certs;
-    let _ = transport;
     Self {
       endpoint,
       handle: None,
@@ -337,8 +332,8 @@ impl BarePeer {
     self.poll_all();
   }
 
-  pub(super) fn poll_timeout(&self) -> Option<Instant> {
-    self.conn.as_ref().and_then(Connection::poll_timeout)
+  pub(super) fn poll_timeout(&mut self) -> Option<Instant> {
+    self.conn.as_mut().and_then(Connection::poll_timeout)
   }
 
   pub(super) fn flush(&mut self, net: &mut SimNet) {
@@ -423,7 +418,8 @@ impl BarePeer {
     };
     let entry = self.streams.entry(id).or_default();
     loop {
-      let mut chunks = match conn.recv_stream(id).read(true) {
+      let mut recv = conn.recv_stream(id);
+      let mut chunks = match recv.read(true) {
         Ok(c) => c,
         Err(ReadableError::ClosedStream | ReadableError::IllegalOrderedRead) => break,
       };
@@ -582,7 +578,7 @@ pub(super) fn connect_peer_to_server(
   sa: SocketAddr,
   ca: SocketAddr,
 ) -> (BarePeer, ConnId) {
-  let mut peer = BarePeer::client(certs, ca, transport.clone());
+  let mut peer = BarePeer::client(certs, ca);
   peer.start_connect(net.now(), certs, transport, sa);
   let mut evs = Vec::new();
   let deadline = net.now() + Duration::from_secs(10);

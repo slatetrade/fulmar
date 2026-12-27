@@ -1,10 +1,10 @@
 //! Per-stream state, outbound scheduling lists, critical stream queues, and client request queue.
 
 use crate::{
-  engine::types::{BodyRule, Code, InboundRequest, InboundResponse, RequestSettings},
+  engine::types::{Code, InboundRequest, InboundResponse, RequestSettings},
   quic::{QuicBytes, StreamId},
 };
-use fulmar_proto::{BodyLength, Bytes, Error, Fields, Lane, RequestHead};
+use fulmar_proto::{BodyLength, Bytes, Error, Fields, RequestHead, pool::Lane};
 use h3_proto::{
   Client, Connection as H3Connection, DataStart, Error as H3ProtoError, Event as H3Event, Frame,
   Frames, General, H3Error, Headers, Limits as H3Limits, PriorityTarget, Provided, Server,

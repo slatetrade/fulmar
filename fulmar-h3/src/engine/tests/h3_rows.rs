@@ -22,7 +22,7 @@ use crate::{
 };
 use core::time::Duration;
 use fulmar_proto::{
-  BodyLength, Bytes, ErrorKind, Fields, Method, RequestHead, ResponseHead, RetryClass, StatusCode,
+  BodyLength, Bytes, ErrorKind, Fields, Method, ResponseHead, RetryClass, StatusCode,
 };
 use quic_sim::SimNet;
 use std::{collections::VecDeque, sync::Arc};
@@ -113,11 +113,12 @@ fn row_i1() {
   let hdr = encode_post_headers(b"/i1", Some(4));
   peer.write(bidi, &hdr[..hdr.len() - 1]).unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(50);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(50),
+    drive_until,
     &mut evs,
     |s, _, _| s.get(sid).is_some_and(|c| c.streams.live() == 1),
   );
@@ -125,11 +126,12 @@ fn row_i1() {
 
   // Complete the final head -> transitions `Head` -> `Body` and emits `Event::Head`.
   peer.write(bidi, &hdr[hdr.len() - 1..]).unwrap();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -177,11 +179,12 @@ fn row_i2() {
     )
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| !p.opened_bi.is_empty(),
   );
@@ -190,11 +193,12 @@ fn row_i2() {
   // Send 103 Early Hints (interim): stays in `Head`, emits `Event::Head`.
   let h103 = encode_response_headers(b"103", None);
   peer.write(bidi, &h103).unwrap();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
   );
@@ -208,11 +212,12 @@ fn row_i2() {
     peer.write(bidi, &h103).unwrap();
   }
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -261,11 +266,12 @@ fn row_i3() {
   peer.write(bidi, &wire).unwrap();
 
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(80);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(80),
+    drive_until,
     &mut evs,
     |s, _, _| {
       s.get(sid)
@@ -317,11 +323,12 @@ fn row_i4() {
   peer.finish(bidi);
 
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(80);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(80),
+    drive_until,
     &mut evs,
     |s, _, _| {
       s.get(sid)
@@ -336,11 +343,12 @@ fn row_i4() {
   let mut ins = encode_qpack_set_capacity(4_096);
   ins.extend_from_slice(&encode_qpack_insert_literal(b"x-dyn", b"val"));
   peer.write(enc, &ins).unwrap();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -387,11 +395,12 @@ fn row_i5() {
     .write(bidi, &encode_post_headers(b"/i5", None))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -406,11 +415,12 @@ fn row_i5() {
 
   peer.write(bidi, &encode_data(b"body-chunk")).unwrap();
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -450,11 +460,12 @@ fn row_i6() {
     .write(bidi, &encode_post_headers(b"/i6", None))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -471,11 +482,12 @@ fn row_i6() {
   // `read_body(room=0)` returns `BodyRead::More` without draining the bytes!
   peer.write(bidi, &encode_data(b"waits-in-quic")).unwrap();
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -514,11 +526,12 @@ fn row_i7() {
     .write(bidi, &encode_post_headers(b"/i7", Some(4)))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -534,11 +547,12 @@ fn row_i7() {
   peer.write(bidi, &encode_data(b"done")).unwrap();
   peer.finish(bidi);
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -580,11 +594,12 @@ fn row_i8() {
     .write(bidi, &encode_post_headers(b"/i8", Some(10)))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -600,11 +615,12 @@ fn row_i8() {
   peer.write(bidi, &encode_data(b"1234")).unwrap();
   peer.finish(bidi);
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -642,11 +658,12 @@ fn row_i9() {
     .write(bidi, &encode_post_headers(b"/i9", None))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -661,11 +678,12 @@ fn row_i9() {
 
   peer.reset(bidi, Code::REQUEST_CANCELLED.get());
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -704,11 +722,12 @@ fn row_i10() {
     .write(bidi, &encode_post_headers(b"/i10", None))
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -723,11 +742,12 @@ fn row_i10() {
 
   server.stop_reading(net.now(), key);
   assert_eq!(stream_rx(&server, key), Some(RxState::Over));
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| p.streams.get(&bidi).and_then(|s| s.stopped_code).is_some(),
   );
@@ -775,11 +795,12 @@ fn row_i11() {
     )
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| !p.opened_bi.is_empty(),
   );
@@ -793,11 +814,12 @@ fn row_i11() {
   ]));
   let _ = peer.write(bidi, &bad);
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -842,7 +864,11 @@ fn row_o0() {
     .unwrap();
   assert_eq!(stream_tx(&client, key), Some(TxState::Waiting));
   assert_eq!(client.queued(cid), 1);
-  assert!(client.send(start, key, Bytes::from_static(b"abc")).unwrap());
+  assert!(
+    client
+      .send(start, key, Bytes::from(b"abc".to_vec()))
+      .unwrap()
+  );
   client.finish(start, key, None).unwrap();
 
   // Handshake finishes -> `open_queued` moves stream from `Waiting` -> `Ending` -> `Sent` -> server sees HEAD + body!
@@ -936,11 +962,12 @@ fn row_o0b() {
     )
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| !p.opened_bi.is_empty(),
   );
@@ -951,15 +978,16 @@ fn row_o0b() {
   // Send and finish while `held_back`: chunks and FIN stay in raw buffer, never sent yet.
   assert!(
     client
-      .send(net.now(), key, Bytes::from_static(b"hello"))
+      .send(net.now(), key, Bytes::from(b"hello".to_vec()))
       .unwrap()
   );
   client.finish(net.now(), key, None).unwrap();
+  let drive_until = net.now() + Duration::from_millis(80);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_millis(80),
+    drive_until,
     &mut evs,
     |_, _, _| false,
   );
@@ -999,16 +1027,17 @@ fn row_o0c() {
     )
     .unwrap();
   let _ = client
-    .send(net.now(), key, Bytes::from_static(b"go100"))
+    .send(net.now(), key, Bytes::from(b"go100".to_vec()))
     .unwrap();
   client.finish(net.now(), key, None).unwrap();
 
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| !p.opened_bi.is_empty(),
   );
@@ -1020,11 +1049,12 @@ fn row_o0c() {
     .write(bidi, &encode_response_headers(b"100", None))
     .unwrap();
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| p.streams.get(&bidi).is_some_and(|s| s.fin),
   );
@@ -1064,15 +1094,16 @@ fn row_o0d() {
     )
     .unwrap();
   let _ = client
-    .send(net.now(), key, Bytes::from_static(b"never"))
+    .send(net.now(), key, Bytes::from(b"never".to_vec()))
     .unwrap();
 
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| !p.opened_bi.is_empty(),
   );
@@ -1084,11 +1115,12 @@ fn row_o0d() {
     .unwrap();
   peer.finish(bidi);
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -1097,16 +1129,17 @@ fn row_o0d() {
   );
   assert!(!peer.streams[&bidi].recv.windows(5).any(|w| w == b"never"));
   assert_eq!(
-    client.send(net.now(), key, Bytes::from_static(b"x")),
+    client.send(net.now(), key, Bytes::from(b"x".to_vec())),
     Err(SendRefused::Gone)
   );
   assert_eq!(client.finish(net.now(), key, None), Err(SendRefused::Gone));
   client.release(net.now(), key);
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| p.streams[&bidi].reset_code.is_some(),
   );
@@ -1139,11 +1172,12 @@ fn row_o1() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1197,11 +1231,12 @@ fn row_o2() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1263,11 +1298,12 @@ fn row_o3() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1281,7 +1317,7 @@ fn row_o3() {
   let _ = server.take_request(skey).unwrap();
   // Before `respond`: `send` returns `NotNow`.
   assert_eq!(
-    server.send(net.now(), skey, Bytes::from_static(b"a")),
+    server.send(net.now(), skey, Bytes::from(b"a".to_vec())),
     Err(SendRefused::NotNow)
   );
   server
@@ -1338,11 +1374,12 @@ fn row_o4() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1370,11 +1407,12 @@ fn row_o4() {
       .unwrap()
   );
   se.clear();
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| {
       s.iter()
@@ -1412,11 +1450,12 @@ fn row_o5() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1444,25 +1483,28 @@ fn row_o5() {
 
   // Client receives head, BodyRead::End, and trailers.
   ce.clear();
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, c, _| c.iter().any(|e| matches!(e, Event::Head(k) if *k == ckey)),
   );
   let _ = client.take_response(ckey).unwrap();
   let mut body = Vec::new();
+  let base_now = net.now();
+  let until = base_now + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    until,
     (&mut ce, &mut se),
     |c, _, _, _| {
       matches!(
-        c.read_body_into(net.now(), ckey, 1024, &mut body),
+        c.read_body_into(base_now, ckey, 1024, &mut body),
         Ok(BodyRead::End)
       )
     },
@@ -1496,11 +1538,12 @@ fn row_o6() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1522,7 +1565,7 @@ fn row_o6() {
     )
     .unwrap();
   let _ = server
-    .send(net.now(), skey, Bytes::from_static(b"hello"))
+    .send(net.now(), skey, Bytes::from(b"hello".to_vec()))
     .unwrap();
   server.finish(net.now(), skey, None).unwrap();
   assert_eq!(stream_tx(&server, skey), Some(TxState::Ending));
@@ -1557,11 +1600,12 @@ fn row_o7() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -1583,11 +1627,12 @@ fn row_o7() {
     )
     .unwrap();
   se.clear();
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Sent(k) if *k == skey)),
   );
@@ -1617,11 +1662,12 @@ fn row_o8() {
   peer.write(bidi, &encode_get_headers(b"/o8")).unwrap();
   peer.finish(bidi);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -1638,11 +1684,12 @@ fn row_o8() {
   // NO RESET_STREAM sent yet!
   peer.stop(bidi, Code::REQUEST_CANCELLED.get());
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -1678,11 +1725,12 @@ fn row_o9() {
   peer.write(bidi, &encode_get_headers(b"/o9")).unwrap();
   peer.finish(bidi);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -1702,11 +1750,12 @@ fn row_o9() {
     Some(TxState::Held(Code::INTERNAL_ERROR))
   );
   server.release(net.now(), key);
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| p.streams[&bidi].reset_code.is_some(),
   );
@@ -1737,11 +1786,12 @@ fn row_o11() {
   peer.write(bidi, &encode_get_headers(b"/o11")).unwrap();
   peer.finish(bidi);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -1754,11 +1804,12 @@ fn row_o11() {
     .unwrap();
   let _ = server.take_request(key).unwrap();
   peer.stop(bidi, Code::REQUEST_REJECTED.get());
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |s, _, _| stream_tx(s, key) == Some(TxState::Held(Code::REQUEST_REJECTED)),
   );
@@ -1767,11 +1818,12 @@ fn row_o11() {
   // `release` on `Held(code)` sends RESET_STREAM with that exact `code` and frees slot.
   server.release(net.now(), key);
   assert_eq!(stream_tx(&server, key), None);
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, p, _| p.streams[&bidi].reset_code.is_some(),
   );
@@ -1792,7 +1844,6 @@ fn row_k0() {
   let certs = Ed25519Certs::new(fast_provider());
   let mut server = make_server_with_limits(&certs, default_test_limits(true), start);
   let mut client = make_client_with_limits(&certs, default_test_limits(false), start);
-  let mut net = SimNet::new(300, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
 
   let _ = client.connect(start, sa, SERVER_NAME).unwrap();
@@ -1891,7 +1942,7 @@ fn row_k5() {
   let mut transport = BarePeer::transport_from_limits(Limits::server());
   transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(2));
   let mut peer = BarePeer::server(&certs, sa, transport);
-  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+  let _ = client.connect(start, sa, SERVER_NAME).unwrap();
 
   let mut evs = Vec::new();
   drive_with_peer(
@@ -1932,21 +1983,23 @@ fn row_k9() {
   );
   let (ctrl, _enc, _dec) = peer.open_h3_critical(&[]);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(200);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(200),
+    drive_until,
     &mut evs,
     |_, p, _| p.opened_uni.len() == 3,
   );
   // Closing the peer's control stream causes `Event::ConnError(H3_CLOSED_CRITICAL_STREAM)` -> K9 Closing!
   peer.finish(ctrl);
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |s, p, _| s.stage(sid) == Stage::Closing || p.lost.is_some(),
   );
@@ -1977,11 +2030,12 @@ fn row_k10() {
   peer.write(bidi, &encode_data(b"alive")).unwrap();
   peer.finish(bidi);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -1997,11 +2051,12 @@ fn row_k10() {
   // Peer closes connection before server reads body: buffered body is still readable to End!
   peer.close_app(net.now(), Code::NO_ERROR.get());
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(5);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(5),
+    drive_until,
     &mut evs,
     |s, _, _| s.leaving.contains_key(&sid) || s.stage(sid) == Stage::Closing,
   );
@@ -2039,11 +2094,12 @@ fn row_k11() {
     )
     .unwrap();
   let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let drive_until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    drive_until,
     (&mut ce, &mut se),
     |_, _, _, s| s.iter().any(|e| matches!(e, Event::Head(_))),
   );
@@ -2086,11 +2142,12 @@ fn row_k12() {
   peer.write(bidi, &encode_get_headers(b"/k12")).unwrap();
   peer.finish(bidi);
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -2107,11 +2164,12 @@ fn row_k12() {
   // `Event::Closed` is deferred until `release(key)`!
   peer.close_app(net.now(), Code::NO_ERROR.get());
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(10);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(10),
+    drive_until,
     &mut evs,
     |s, _, _| s.leaving.contains_key(&sid),
   );
@@ -2183,11 +2241,12 @@ fn every_answer_of_quinn() {
     )
     .unwrap();
   let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(80);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(80),
+    drive_until,
     &mut evs,
     |s, _, _| {
       s.get(sid)
@@ -2198,21 +2257,23 @@ fn every_answer_of_quinn() {
   );
   // Extra data while blocked triggers another Readable -> `received_reset()` returns Ok(None).
   peer.write(s_a, &encode_data(b"x")).unwrap();
+  let drive_until = net.now() + Duration::from_millis(80);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(80),
+    drive_until,
     &mut evs,
     |_, _, _| false,
   );
   // Now reset `s_a` while blocked -> `received_reset()` returns Ok(Some(code))!
   peer.reset(s_a, Code::REQUEST_CANCELLED.get());
+  let drive_until = net.now() + Duration::from_millis(200);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(200),
+    drive_until,
     &mut evs,
     |s, _, _| {
       s.get(sid)
@@ -2227,11 +2288,12 @@ fn every_answer_of_quinn() {
   peer.write(s_b, &encode_get_headers(b"/b")).unwrap();
   peer.finish(s_b);
   evs.clear();
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
   );
@@ -2259,11 +2321,12 @@ fn every_answer_of_quinn() {
   flush_engine(&mut server, sa, &mut net, 10, &mut buf);
   // Now peer sends STOP_SENDING on s_b.
   peer.stop(s_b, Code::REQUEST_CANCELLED.get());
+  let drive_until = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_secs(1),
+    drive_until,
     &mut evs,
     |_, _, e| {
       e.iter()
@@ -2303,11 +2366,12 @@ fn every_answer_of_quinn() {
     )
     .unwrap();
   let mut ce = Vec::new();
+  let drive_until = net2.now() + Duration::from_millis(200);
   drive_with_peer(
     &mut net2,
     (&mut client, ca),
     &mut s_peer,
-    net2.now() + Duration::from_millis(200),
+    drive_until,
     &mut ce,
     |_, p, _| !p.opened_bi.is_empty(),
   );

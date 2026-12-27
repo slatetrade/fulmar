@@ -12,7 +12,7 @@ use crate::{
   testing::epoch,
 };
 use core::time::Duration;
-use fulmar_proto::{BodyLength, Bytes, Fields, Method, RequestHead, ResponseHead, StatusCode};
+use fulmar_proto::{BodyLength, Bytes, Method, RequestHead, ResponseHead, StatusCode};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
   client::Resumption,
@@ -669,6 +669,7 @@ fn two_thousand_handshakes_at_20_percent_loss() {
             }
             slot.closed = true;
           }
+          _ => {}
         }
       }
     }
@@ -678,6 +679,7 @@ fn two_thousand_handshakes_at_20_percent_loss() {
       match ev {
         Event::Connected(_) => server_connected += 1,
         Event::Closed(_, _) => server_closed += 1,
+        _ => {}
       }
     }
 
@@ -1629,12 +1631,13 @@ fn a_panic_stays_in_its_connection() {
       }
       flush_engine(&mut server, sa, &mut net, 10, &mut buf);
       while let Some(ev) = server.poll_event() {
-        if let Event::Closed(sid, err) = ev
-          && sid == victim_sid
-        {
-          victim_closed = Some(err);
-        } else {
-          echo_server.handle_event(&mut server, now, &ev);
+        match ev {
+          Event::Closed(sid, err) if sid == victim_sid => {
+            victim_closed = Some(err);
+          }
+          other => {
+            echo_server.handle_event(&mut server, now, &other);
+          }
         }
       }
       let all_echoed = survivor_clients
@@ -2176,11 +2179,12 @@ fn answers_and_connections_take_turns() {
   let mut skey = None;
   let mut ce = Vec::new();
   let mut se = Vec::new();
+  let until = net.now() + Duration::from_secs(2);
   drive_pair(
     &mut net,
     (&mut client, ca),
     (&mut server, sa),
-    net.now() + Duration::from_secs(2),
+    until,
     (&mut ce, &mut se),
     |_, srv, _, se_ev| {
       for ev in se_ev {

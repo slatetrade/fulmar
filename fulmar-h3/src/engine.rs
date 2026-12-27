@@ -2365,7 +2365,7 @@ impl<Ro: Role> Engine<Ro> {
     self.scratch.capacity()
   }
 
-  pub(crate) fn test_quic_open_streams(&mut self, id: ConnId) -> Option<(usize, usize)> {
+  pub(crate) fn test_quic_open_streams(&mut self, id: ConnId) -> Option<(u64, usize)> {
     let conn = self.get_mut(id)?;
     let remote_bi = conn
       .quic

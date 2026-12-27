@@ -23,12 +23,9 @@ use crate::{
   testing::epoch,
 };
 use core::time::Duration;
-use fulmar_proto::{BodyLength, Bytes, ErrorKind, Method, RequestHead, ResponseHead, StatusCode};
+use fulmar_proto::{BodyLength, Bytes, ErrorKind, Method, ResponseHead, StatusCode};
 use quic_sim::SimNet;
-use std::{
-  collections::{BTreeMap, VecDeque},
-  sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 struct SplitMix64(u64);
 
@@ -287,7 +284,6 @@ fn run_server_seam_seed(
   let mut buf = Vec::with_capacity(16_384);
 
   for step in 0..400 {
-    let now = net.now();
     // 1. Occasionally drip QPACK inserts (even overtaking/lagging request streams).
     if !qpack_inserted && (!next_ins_bytes.is_empty()) && (rng.chance(1, 3) || step > 40) {
       let take = (1 + rng.range(8)).min(next_ins_bytes.len());
@@ -449,11 +445,12 @@ fn run_server_seam_seed(
     server.release(net.now(), key);
   }
   let mut final_evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(500);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
     &mut peer,
-    net.now() + Duration::from_millis(500),
+    drive_until,
     &mut final_evs,
     |s, _, _| s.get(sid).is_some_and(|c| c.streams.is_empty()),
   );
@@ -800,11 +797,12 @@ fn run_client_seam_seed(
   }
 
   let mut final_evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(500);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
     &mut peer,
-    net.now() + Duration::from_millis(500),
+    drive_until,
     &mut final_evs,
     |c, _, _| c.get(cid).is_some_and(|conn| conn.streams.is_empty()),
   );
@@ -880,7 +878,7 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         ServerConfig::new(
           ServerOptions::new(Arc::new(certs.server.clone()))
             .with_limits(default_test_limits(true))
-            .with_max_core_events(1)
+            .test_max_core_events(1)
             .isolate_panics(false),
         )
         .unwrap(),
@@ -907,11 +905,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       }
       peer.write(ctrl, &batch).unwrap();
       let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_millis(200);
       drive_with_peer(
         &mut net,
         (&mut server, sa),
         &mut peer,
-        net.now() + Duration::from_millis(200),
+        drive_until,
         &mut evs,
         |s, _, _| s.stats().surprises() > 0 || s.stage(sid) == crate::engine::Stage::Closing,
       );
@@ -964,11 +963,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         )
         .unwrap();
       let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_secs(1);
       drive_with_peer(
         &mut net,
         (&mut client, ca),
         &mut peer,
-        net.now() + Duration::from_secs(1),
+        drive_until,
         &mut evs,
         |_, p, _| !p.opened_bi.is_empty(),
       );
@@ -988,11 +988,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           )
           .unwrap();
         peer.finish(bidi);
+        let drive_until = net.now() + Duration::from_millis(80);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(80),
+          drive_until,
           &mut evs,
           |c, _, _| {
             c.get(cid)
@@ -1003,11 +1004,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         ins.extend_from_slice(&encode_qpack_insert_literal(b"x-last", b"ok"));
         peer.write(enc, &ins).unwrap();
         peer.close_app(net.now(), Code::NO_ERROR.get());
+        let drive_until = net.now() + Duration::from_secs(1);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_secs(1),
+          drive_until,
           &mut evs,
           |_, _, e| {
             e.iter()
@@ -1023,21 +1025,23 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           .write(bidi, &encode_response_headers(b"200", Some(20)))
           .unwrap();
         peer.write(bidi, &encode_data(b"short")).unwrap();
+        let drive_until = net.now() + Duration::from_millis(80);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(80),
+          drive_until,
           &mut evs,
           |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
         );
         let _ = client.take_response(key);
         peer.close_app(net.now(), Code::NO_ERROR.get());
+        let drive_until = net.now() + Duration::from_millis(200);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(200),
+          drive_until,
           &mut evs,
           |c, _, _| {
             c.get(cid).is_some_and(|conn| conn.lost.is_some()) || c.leaving.contains_key(&cid)
@@ -1057,21 +1061,23 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           .unwrap();
         peer.write(bidi, &encode_data(b"whole")).unwrap();
         peer.finish(bidi);
+        let drive_until = net.now() + Duration::from_millis(80);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(80),
+          drive_until,
           &mut evs,
           |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
         );
         let _ = client.take_response(key);
         peer.close_app(net.now(), Code::NO_ERROR.get());
+        let drive_until = net.now() + Duration::from_secs(6);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_secs(6),
+          drive_until,
           &mut evs,
           |c, _, e| {
             c.leaving.contains_key(&cid)
@@ -1125,11 +1131,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       peer.write(bidi, &encode_get_headers(b"/held")).unwrap();
       peer.finish(bidi);
       let mut evs = Vec::new();
+      let drive_until = net.now() + Duration::from_secs(1);
       drive_with_peer(
         &mut net,
         (&mut server, sa),
         &mut peer,
-        net.now() + Duration::from_secs(1),
+        drive_until,
         &mut evs,
         |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
       );
@@ -1245,11 +1252,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           open_keys.push(k);
         }
         let mut evs = Vec::new();
+        let drive_until = net.now() + Duration::from_millis(100);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(100),
+          drive_until,
           &mut evs,
           |_, p, _| p.opened_bi.len() == 4,
         );
@@ -1300,11 +1308,12 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           )
           .unwrap();
         let mut evs = Vec::new();
+        let drive_until = net.now() + Duration::from_millis(100);
         drive_with_peer(
           &mut net,
           (&mut client, ca),
           &mut peer,
-          net.now() + Duration::from_millis(100),
+          drive_until,
           &mut evs,
           |_, p, _| !p.opened_bi.is_empty(),
         );
@@ -1330,21 +1339,23 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
               RequestSettings::default(),
             )
             .unwrap();
+          let drive_until = net.now() + Duration::from_millis(100);
           drive_with_peer(
             &mut net,
             (&mut client, ca),
             &mut peer,
-            net.now() + Duration::from_millis(100),
+            drive_until,
             &mut evs,
             |_, p, _| !p.opened_bi.is_empty(),
           );
           // Refuse b1 with H3_REQUEST_REJECTED -> must NOT promote k2!
           peer.reset(b1, Code::REQUEST_REJECTED.get());
+          let drive_until = net.now() + Duration::from_millis(120);
           drive_with_peer(
             &mut net,
             (&mut client, ca),
             &mut peer,
-            net.now() + Duration::from_millis(120),
+            drive_until,
             &mut evs,
             |c, _, _| c.queued(cid) == 0,
           );

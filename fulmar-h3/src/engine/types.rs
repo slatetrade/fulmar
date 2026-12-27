@@ -6,8 +6,8 @@ use crate::quic::{
 };
 use core::{fmt, time::Duration};
 use fulmar_proto::{
-  Bytes, Error, ErrorKind, Lane, RequestHead, RequestOptions, ResponseHead, RetryClass, TlsInfo,
-  TlsVersion,
+  Bytes, Error, ErrorKind, RequestHead, RequestOptions, ResponseHead, RetryClass, TlsInfo,
+  TlsVersion, pool::Lane,
 };
 use http_semantics::priority::Priority;
 use std::{
