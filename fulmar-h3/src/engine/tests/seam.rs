@@ -440,7 +440,142 @@ fn run_server_seam_seed(
     }
   }
 
-  // Drain any remaining active streams once all peer data has arrived.
+  // Deterministic finish-up phase: send any remaining peer script bytes and drain every open
+  // server stream unless the connection itself closed (e.g. a sibling stream truncated a frame).
+  for _ in 0..400 {
+    let conn_closed = server
+      .get(sid)
+      .is_none_or(|c| c.stage == crate::engine::Stage::Closing || c.lost.is_some());
+    if conn_closed {
+      break;
+    }
+    if !qpack_inserted && !next_ins_bytes.is_empty() {
+      if let Ok(n) = peer.write(enc, &next_ins_bytes) {
+        next_ins_bytes.drain(..n);
+      }
+      if next_ins_bytes.is_empty() {
+        qpack_inserted = true;
+      }
+    }
+    for sc in &mut scripts {
+      if !sc.finished && !sc.reset_sent {
+        if let Some(at) = sc.stop_at
+          && !sc.stop_sent
+          && sc.pos >= at
+        {
+          sc.stop_sent = true;
+          peer.stop(sc.id, Code::REQUEST_CANCELLED.get());
+        }
+        if let Some(at) = sc.reset_at
+          && !sc.reset_sent
+          && sc.pos >= at
+        {
+          sc.reset_sent = true;
+          peer.reset(sc.id, Code::REQUEST_CANCELLED.get());
+        } else if sc.pos < sc.wire.len() {
+          if let Ok(n) = peer.write(sc.id, &sc.wire[sc.pos..]) {
+            sc.pos += n;
+          }
+        } else if sc.send_fin && !sc.finished {
+          peer.finish(sc.id);
+          sc.finished = true;
+        }
+      }
+    }
+
+    super::flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+    peer.flush(&mut net);
+    if let Some(at) = [net.next(), server.poll_timeout(), peer.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    {
+      let arrivals = net.advance(at);
+      for a in &arrivals {
+        if a.to() == sa {
+          super::deliver_arrival(&mut server, at, a);
+        } else if a.to() == peer.local {
+          peer.handle_datagram(at, a.from(), a.data());
+        }
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+      if peer.poll_timeout().is_some_and(|t| t <= at) {
+        peer.handle_timeout(at);
+      }
+    }
+
+    while let Some(ev) = server.poll_event() {
+      match ev {
+        Event::Head(key) => {
+          if let Some(req) = server.take_request(key) {
+            let sidx = by_path[req.head().path()];
+            active.insert(key, (scripts[sidx].id, sidx));
+            bodies.insert(key, Vec::new());
+          }
+        }
+        Event::Failed(key) => {
+          if let Some((_, sidx)) = active.remove(&key) {
+            failed_or_dropped.insert(sidx, true);
+          }
+          bodies.remove(&key);
+          server.release(net.now(), key);
+        }
+        _ => {}
+      }
+    }
+
+    let keys: Vec<StreamKey> = active.keys().copied().collect();
+    for key in keys {
+      let body = bodies.entry(key).or_default();
+      match server.read_body_into(net.now(), key, 16_384, body) {
+        Ok(BodyRead::End) => {
+          let (_, sidx) = active.remove(&key).unwrap();
+          let got = bodies.remove(&key).unwrap_or_default();
+          if scripts[sidx].cut {
+            return Err(SeamFinding(format!(
+              "cut request {sidx} returned BodyRead::End (len {})",
+              got.len()
+            )));
+          }
+          ended_ok.insert(sidx, got);
+          let _ = server.respond(
+            net.now(),
+            key,
+            &ResponseHead::new(StatusCode::OK),
+            BodyLength::Exact(0),
+            true,
+          );
+          server.release(net.now(), key);
+        }
+        Ok(BodyRead::More | BodyRead::Wait) => {}
+        Err(_) => {
+          if let Some((_, sidx)) = active.remove(&key) {
+            failed_or_dropped.insert(sidx, true);
+          }
+          bodies.remove(&key);
+          server.release(net.now(), key);
+        }
+      }
+    }
+
+    check_server_invariants(&server, sid, max_req as usize, &peer, &active)?;
+
+    let all_scripts_done = qpack_inserted && scripts.iter().all(|s| s.finished || s.reset_sent);
+    if all_scripts_done
+      && active.is_empty()
+      && server.get(sid).is_some_and(|c| c.streams.is_empty())
+    {
+      break;
+    }
+  }
+
+  let conn_closed = server
+    .get(sid)
+    .is_none_or(|c| c.stage == crate::engine::Stage::Closing || c.lost.is_some());
+
+  // Release any remaining active streams (e.g. if connection closed mid-flight).
   let remaining: Vec<StreamKey> = active.keys().copied().collect();
   for key in remaining {
     let (_, sidx) = active.remove(&key).unwrap();
@@ -463,10 +598,16 @@ fn run_server_seam_seed(
           .is_some_and(|(remote_bi, send)| remote_bi == 0 && send <= 3)
     },
   );
+  for ev in &final_evs {
+    if let Event::Head(k) = *ev {
+      let _ = server.take_request(k);
+      server.release(net.now(), k);
+    }
+  }
 
   // Check end-of-run invariants:
   for (i, sc) in scripts.iter().enumerate() {
-    if sc.whole && sc.stop_at.is_none() && !failed_or_dropped.contains_key(&i) {
+    if sc.whole && sc.stop_at.is_none() && !failed_or_dropped.contains_key(&i) && !conn_closed {
       match ended_ok.get(&i) {
         Some(got) if *got == sc.expected_body => {}
         Some(got) => {
@@ -1204,7 +1345,11 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       let (mut peer, sid) = connect_peer_to_server(
         &mut net,
         certs,
-        BarePeer::transport_from_limits(Limits::client()),
+        BarePeer::transport_from_limits(
+          Limits::client()
+            .with_stream_window(16 * 1024)
+            .with_connection_window(512 * 1024),
+        ),
         &mut server,
         sa,
         ca,
@@ -1231,10 +1376,10 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         })
         .unwrap();
       let _ = server.take_request(key);
-      // Force encoder stream queued > 0 by pushing dummy encoder bytes while stream is blocked or before flush:
+      // Queue more bytes on our QPACK encoder stream than the peer's 16 KiB stream window so
+      // `serve` hits `WriteError::Blocked` on `critical[1]` and sets `hold = true`.
       if let Some(conn) = server.get_mut(sid) {
-        conn.critical[1].push(&[0u8; 64 * 1024]);
-        conn.critical[1].id = None; // hold encoder bytes so `hold = true` during first serve
+        conn.critical[1].push(&[0u8; 48 * 1024]);
       }
       server
         .respond(

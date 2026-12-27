@@ -2244,21 +2244,35 @@ impl<Ro: Role> Conn<Ro> {
     moved
   }
 
+  /// Returns whether at least one client request stream is currently open on QUIC (its response
+  /// half has not yet reached `End` or `Over`).
+  pub(crate) fn has_open_client_stream(&self) -> bool {
+    if self.streams.live() <= self.wait_queue.len() {
+      return false;
+    }
+    self
+      .streams
+      .iter()
+      .any(|s| s.id.is_some() && matches!(s.rx, RxState::Head | RxState::Body))
+  }
+
   /// Opens queued client requests onto pre-opened stream IDs.
   pub(crate) fn open_queued(&mut self, sc: &mut Scratch<'_>) -> bool {
     if !Ro::IS_CLIENT || self.wait_queue.is_empty() || self.ids.is_empty() {
       return false;
     }
-    let open_ours = self.streams.live().saturating_sub(self.wait_queue.len());
     #[cfg(test)]
     let ignore_after_refusal = sc.faults.ignore_after_refusal;
     #[cfg(not(test))]
     let ignore_after_refusal = false;
 
-    if !ignore_after_refusal
-      && open_ours > 0
-      && self.wait_queue.after_refusal_count() == self.wait_queue.len()
-    {
+    let has_open_ours = if !ignore_after_refusal && self.wait_queue.after_refusal_count() > 0 {
+      self.has_open_client_stream()
+    } else {
+      false
+    };
+
+    if has_open_ours && self.wait_queue.after_refusal_count() == self.wait_queue.len() {
       return false;
     }
 
@@ -2298,8 +2312,7 @@ impl<Ro: Role> Conn<Ro> {
         continue;
       }
 
-      let currently_open = self.streams.live().saturating_sub(self.wait_queue.len());
-      if !ignore_after_refusal && after_refusal && currently_open > 0 {
+      if !ignore_after_refusal && after_refusal && has_open_ours {
         continue;
       }
 

@@ -3386,20 +3386,33 @@ proptest! {
       prop_assert!(server.handshakes <= s_limits.max_handshakes());
     }
 
-    // Afterwards each engine has an event, a packet, a deadline, or is empty.
+    // Afterwards each engine has an event, a packet, a deadline, unreleased leaving streams,
+    // or is empty.
     for has_work_or_empty in [
       client.poll_timeout().is_some()
         || client.poll_transmit(now, 1, &mut out).is_some()
         || client.poll_event().is_some()
+        || !client.leaving.is_empty()
         || client.is_empty(),
       server.poll_timeout().is_some()
         || server.poll_transmit(now, 1, &mut out).is_some()
         || server.poll_event().is_some()
         || server.poll_foreign().is_some()
+        || !server.leaving.is_empty()
         || server.is_empty(),
     ] {
       prop_assert!(has_work_or_empty);
     }
+
+    // Releasing every key held by the caller must clear any leaving connection waiting on keys.
+    for k in c_keys {
+      client.release(now, k);
+    }
+    for k in s_keys {
+      server.release(now, k);
+    }
+    prop_assert!(client.leaving.is_empty());
+    prop_assert!(server.leaving.is_empty());
   }
 }
 

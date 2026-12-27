@@ -538,13 +538,13 @@ impl Engine<Client> {
       .limits()
       .max_queued()
       .saturating_sub(c.wait_queue.len());
-    let currently_open = c.streams.live().saturating_sub(c.wait_queue.len());
+    let has_open_ours = c.wait_queue.after_refusal_count() > 0 && c.has_open_client_stream();
     let demand = c
       .wait_queue
       .entries()
       .iter()
       .filter(|entry| {
-        if entry.after_refusal && currently_open > 0 {
+        if entry.after_refusal && has_open_ours {
           return false;
         }
         if !c.peer_settings_received

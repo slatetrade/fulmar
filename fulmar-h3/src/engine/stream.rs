@@ -764,6 +764,10 @@ impl StreamSlab {
     }
     out
   }
+
+  pub(crate) fn iter(&self) -> impl Iterator<Item = &Stream> {
+    self.slots.iter().filter_map(|(_, entry)| entry.as_deref())
+  }
 }
 
 /// Participant in one urgency level's persistent round-robin schedule.

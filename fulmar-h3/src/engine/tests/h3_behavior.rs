@@ -3079,10 +3079,10 @@ fn requests_wait_for_a_stream() {
     }
     assert_eq!(client.queued(cid), 100);
 
-    // Close 10 open streams on peer, drain client reads & release them, and let the peer process
-    // the client's stream closures so QUIC emits MAX_STREAMS (+10) -> 10 more open on client!
-    let mut closing_ids = Vec::with_capacity(10);
-    for _ in 0..10 {
+    // Close 15 open streams on peer (> 100/8 so QUIC emits MAX_STREAMS), drain client reads &
+    // release them -> 15 more open on client in exact (lane, urgency, age) order!
+    let mut closing_ids = Vec::with_capacity(15);
+    for _ in 0..15 {
       let b = peer.opened_bi.pop_front().unwrap();
       peer
         .write(b, &encode_response_headers(b"200", Some(0)))
@@ -3091,7 +3091,7 @@ fn requests_wait_for_a_stream() {
       peer.drain_stream(b);
       closing_ids.push(b);
     }
-    let mut drained_10 = [false; 10];
+    let mut drained_15 = [false; 15];
     let drive_until = net.now() + Duration::from_secs(2);
     drive_with_peer(
       &mut net,
@@ -3103,23 +3103,24 @@ fn requests_wait_for_a_stream() {
         for &b in &closing_ids {
           p.drain_stream(b);
         }
-        for (i, &k) in keys[..10].iter().enumerate() {
-          if !drained_10[i] {
+        for (i, &k) in keys[..15].iter().enumerate() {
+          if !drained_15[i] {
             let _ = c.take_response(k);
             let mut b = Vec::new();
             if matches!(c.read_body_into(start, k, 64, &mut b), Ok(BodyRead::End)) {
               c.release(start, k);
-              drained_10[i] = true;
+              drained_15[i] = true;
             }
           }
         }
-        c.queued(cid) == 90 && p.opened_bi.len() == 100
+        c.queued(cid) == 85 && p.opened_bi.len() == 100
       },
     );
-    assert_eq!(client.queued(cid), 90);
+    assert_eq!(client.queued(cid), 85);
 
-    // Verify first 3 newly opened streams were: /q/50 (Urgent u=0), /q/60 (Urgent u=6), /q/70 (Normal u=1)!
-    let newly_opened: Vec<_> = peer.opened_bi.iter().skip(90).take(3).copied().collect();
+    // Verify first 5 newly opened streams were:
+    // /q/50 (Urgent u=0), /q/60 (Urgent u=6), /q/70 (Normal u=1), /q/0 & /q/1 (Normal u=5 by age)!
+    let newly_opened: Vec<_> = peer.opened_bi.iter().skip(85).take(5).copied().collect();
     let drive_until = net.now() + Duration::from_millis(120);
     drive_with_peer(
       &mut net,
@@ -3136,7 +3137,7 @@ fn requests_wait_for_a_stream() {
         String::from_utf8(f.iter().find(|x| x.0 == ":path").unwrap().1.clone()).unwrap()
       })
       .collect();
-    assert_eq!(paths, vec!["/q/50", "/q/60", "/q/70"]);
+    assert_eq!(paths, vec!["/q/50", "/q/60", "/q/70", "/q/0", "/q/1"]);
 
     for k in keys {
       client.release(net.now(), k);
@@ -3683,16 +3684,10 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
     assert_eq!(f.iter().find(|x| x.0 == ":path").unwrap().1, b"/ar/0");
     assert_eq!(client.queued(cid), 49);
 
-    // Finish both remaining open streams (`b2` and `promoted_bid`) and drain their responses so
-    // `open_ours` drops to 0 and QUIC grants fresh stream IDs -> ALL 49 go!
-    peer
-      .write(b2, &encode_response_headers(b"200", Some(0)))
-      .unwrap();
-    peer.finish(b2);
-    peer
-      .write(promoted_bid, &encode_response_headers(b"200", Some(0)))
-      .unwrap();
-    peer.finish(promoted_bid);
+    // End both remaining open streams (`b2` and `promoted_bid`) with REQUEST_REJECTED so neither
+    // promotes individually and open client streams drop to 0 -> ALL 49 waiting requests go!
+    peer.reset(b2, Code::REQUEST_REJECTED.get());
+    peer.reset(promoted_bid, Code::REQUEST_REJECTED.get());
     let drive_until = net.now() + Duration::from_secs(2);
     drive_with_peer(
       &mut net,
@@ -3700,28 +3695,139 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
       &mut peer,
       drive_until,
       &mut evs,
-      |c, _, _| {
-        for &k in &[k1, k2, ar_keys[0]] {
-          if c.take_response(k).is_some() {
-            let mut tmp = Vec::new();
-            if matches!(c.read_body_into(start, k, 64, &mut tmp), Ok(BodyRead::End)) {
-              c.release(start, k);
-            }
-          } else {
-            let mut tmp = Vec::new();
-            if matches!(c.read_body_into(start, k, 64, &mut tmp), Ok(BodyRead::End)) {
-              c.release(start, k);
-            }
-          }
-        }
-        c.queued(cid) == 0
-      },
+      |c, _, _| c.queued(cid) == 0,
     );
     assert_eq!(client.queued(cid), 0);
 
-    for k in ar_keys.into_iter().skip(1) {
+    client.release(net.now(), k1);
+    client.release(net.now(), k2);
+    for k in ar_keys {
       client.release(net.now(), k);
     }
+    assert_clean_engine(&mut client, &[cid]);
+  }
+
+  // Scenario C: promoted `after_refusal` request goes strictly IN FRONT OF an unrefused request
+  // queued on the same connection when one stream ends and one new stream ID arrives.
+  {
+    let mut client = make_client(&certs, default_test_limits(false), start);
+    let mut net = SimNet::new(18_002, start);
+    let (sa, ca) = (addr("192.0.2.2:443"), client_addr(2));
+    let (mut peer, cid) = connect_client_to_peer(
+      &mut net,
+      &certs,
+      BarePeer::transport_from_limits(Limits::server().with_max_request_streams(2)),
+      &mut client,
+      ca,
+      sa,
+    );
+    let _ = peer.open_h3_critical(&[]);
+    let k0 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/hold0"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let k1 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/hold1"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let drive_until = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      drive_until,
+      &mut evs,
+      |_, p, _| p.opened_bi.len() == 2,
+    );
+    let b0 = peer.opened_bi.pop_front().unwrap();
+    let _b1 = peer.opened_bi.pop_front().unwrap();
+    assert_eq!(client.free_streams(cid), 0);
+
+    // Queue an unrefused Urgent request FIRST, and an after_refusal Normal request SECOND.
+    let k_fresh = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/fresh"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default()
+          .with_lane(Lane::Urgent)
+          .with_priority(Some(Priority::new(0, false).unwrap())),
+      )
+      .unwrap();
+    let k_ar = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/promoted_ar"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_after_refusal(true),
+      )
+      .unwrap();
+
+    // Finish b0 -> `one_may_go()` promotes `k_ar` to front, and QUIC grants 1 new stream ID ->
+    // `promoted_ar` opens BEFORE `fresh`!
+    peer
+      .write(b0, &encode_response_headers(b"200", Some(0)))
+      .unwrap();
+    peer.finish(b0);
+    peer.drain_stream(b0);
+    let mut released_k0 = false;
+    let drive_until = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      drive_until,
+      &mut evs,
+      |c, p, _| {
+        p.drain_stream(b0);
+        if !released_k0 {
+          let _ = c.take_response(k0);
+          let mut tmp = Vec::new();
+          if matches!(c.read_body_into(start, k0, 64, &mut tmp), Ok(BodyRead::End)) {
+            c.release(start, k0);
+            released_k0 = true;
+          }
+        }
+        p.opened_bi.len() == 1
+      },
+    );
+    let next_bid = peer.opened_bi.pop_front().unwrap();
+    let drive_until = net.now() + Duration::from_millis(120);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      drive_until,
+      &mut evs,
+      |_, p, _| !p.streams[&next_bid].recv.is_empty(),
+    );
+    let f = decode_wire_request_fields(&peer.streams[&next_bid].recv, false);
+    assert_eq!(
+      f.iter().find(|x| x.0 == ":path").unwrap().1,
+      b"/promoted_ar"
+    );
+    assert_eq!(client.queued(cid), 1);
+
+    client.release(net.now(), k1);
+    client.release(net.now(), k_fresh);
+    client.release(net.now(), k_ar);
     assert_clean_engine(&mut client, &[cid]);
   }
 }
