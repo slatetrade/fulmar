@@ -718,20 +718,42 @@ impl EncoderState {
     out: &mut [u8],
     check: impl FnOnce(Tag) -> Tag,
   ) -> Result<usize, HpackError> {
-    if self.invalidated {
-      return Err(HpackError::EncoderInvalidated);
-    }
+    // Most fields are where the last head had them, and then they take one octet.
     let at = table.at(self.expected);
     if policy != IndexingPolicy::NeverIndex
+      && !self.has_updates()
+      && !self.invalidated
       && let Some(entry) = table.table().with_field(at, name, value)
+      && let index @ ..127 = hpack_index(at)
+      && let Some(first) = out.first_mut()
       && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
     {
       let seen = entry.seen();
       check(entry.tag());
-      let next = self.expected.wrapping_add(1);
-      return self.write_entry(table, (at, seen), next, out);
+      *first = 0x80 | index as u8;
+      if seen != Seen::USED {
+        table.remember(at, Seen::USED);
+      }
+      self.expected = self.expected.wrapping_add(1);
+      return Ok(1);
     }
+    self.encode_another(table, name, value, policy, out, check)
+  }
 
+  /// As [`encode_field`](Self::encode_field), for a field that is not the expected entry.
+  #[inline(never)]
+  fn encode_another<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    name: &[u8],
+    value: &[u8],
+    policy: IndexingPolicy,
+    out: &mut [u8],
+    check: impl FnOnce(Tag) -> Tag,
+  ) -> Result<usize, HpackError> {
+    if self.invalidated {
+      return Err(HpackError::EncoderInvalidated);
+    }
     let known = static_table::find_name(name);
     let choice = match policy {
       IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
@@ -748,7 +770,8 @@ impl EncoderState {
     }
 
     // The value of this field has changed, or it is not where it was expected.
-    let has_changed = table.table().with_name(at, name).is_some();
+    let expected = table.at(self.expected);
+    let has_changed = table.table().with_name(expected, name).is_some();
     let next = self.expected.wrapping_add(u16::from(has_changed));
 
     // An entry larger than the table would empty it (RFC 7541, section 4.4).
@@ -847,13 +870,6 @@ impl EncoderState {
     if self.has_updates() {
       return self.write_index_after_updates(index, out);
     }
-    // The first one with another octet is 127.
-    if index < 127
-      && let Some(first) = out.first_mut()
-    {
-      *first = 0x80 | index as u8;
-      return Ok(1);
-    }
     int::encode(index as u64, 7, 0x80, out)
   }
 
@@ -873,7 +889,7 @@ impl EncoderState {
 
   /// Writes a field with its value (RFC 7541, section 6.2), and puts it into the table if
   /// there is a key for that.
-  #[inline]
+  #[inline(always)]
   fn write_literal<M: Memory, P: Places>(
     &mut self,
     table: &mut Indexed<'_, M, P>,
@@ -910,7 +926,7 @@ impl EncoderState {
   }
 
   /// Writes everything behind each other. There is room for it.
-  #[inline]
+  #[inline(always)]
   fn write_parts(
     &mut self,
     name: &[u8],
