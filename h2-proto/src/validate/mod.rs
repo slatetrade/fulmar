@@ -423,7 +423,9 @@ pub fn validate_headers<H: Headers + ?Sized>(
 ) -> Result<ValidatedMeta, Error> {
   let mut validator =
     HeaderValidator::new(kind, config.with_direction(ValidationDirection::Outbound));
-  headers.for_each(&mut |field| validator.observe(field.name(), field.value()))?;
+  headers.for_each(&mut |field| {
+    let _ = validator.observe(field.name(), field.value(), Tag::NONE);
+  })?;
   validator.finish().map_err(Error::InvalidHeaders)
 }
 
@@ -437,7 +439,7 @@ pub fn validate_slice(
 ) -> Result<ValidatedMeta, ValidationError> {
   let mut validator = HeaderValidator::new(kind, config);
   for &(name, value) in fields {
-    validator.observe(name, value);
+    let _ = validator.observe(name, value, Tag::NONE);
   }
   validator.finish()
 }

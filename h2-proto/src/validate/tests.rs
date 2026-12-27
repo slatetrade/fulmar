@@ -1564,7 +1564,7 @@ mod known {
     fn a_known_field_gives_the_verdict_of_one_written_out(
       start in 0usize..=4,
       lines in prop::collection::vec(0..LINES.len(), 0..=6),
-      kind in 0..5,
+      kind in 0usize..5,
       is_outbound in any::<bool>(),
       takes_connect in any::<bool>(),
       answers_connect in any::<bool>(),
