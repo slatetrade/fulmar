@@ -421,7 +421,7 @@ impl ScriptedServer {
               echo_body: false,
               hold_head: false,
               close_conn_after_tx: None,
-              read_request_body: true,
+              read_request_body: false,
             };
             self.streams.insert(*key, st);
             self.pump_tx(engine, *key, now);
@@ -1147,7 +1147,9 @@ async fn everybody_is_answered() {
     //   Total active open streams = 200 (fills max_request_streams = 200!)
     // - 100 waiting for a stream (wait_queue!)
     // - 100 in the inbox (pushed right before / during finish!)
-    let s_limits = Limits::server().with_max_request_streams(200);
+    let s_limits = Limits::server()
+      .with_max_request_streams(200)
+      .with_stream_window(16 * 1024);
     let c_limits = Limits::client().with_max_queued(512).with_body_buffer(4096);
 
     let certs = make_certs();
@@ -2405,7 +2407,7 @@ async fn a_source_that_fails() {
     let s_limits = if shut_window {
       Limits::server()
         .with_stream_window(16 * 1024)
-        .with_connection_window(32 * 1024)
+        .with_connection_window(128 * 1024)
     } else {
       Limits::server()
     };
@@ -2493,7 +2495,7 @@ async fn a_sender_that_is_dropped() {
     let s_limits = if shut_window {
       Limits::server()
         .with_stream_window(16 * 1024)
-        .with_connection_window(32 * 1024)
+        .with_connection_window(128 * 1024)
     } else {
       Limits::server()
     };
@@ -3356,57 +3358,134 @@ async fn late_bodies() {
 #[::tokio::test(start_paused = true)]
 async fn an_answer_whose_connection_ends_behind_it() {
   const SIZE: usize = 100 * 1024;
+  const FIRST_PART: usize = 84 * 1024;
   let payload: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
 
   for use_collect in [false, true] {
-    let srv_payload = payload.clone();
-    let pair = spawn_sim_pair(
-      1701 + u64::from(use_collect),
+    let certs = make_certs();
+    let c_cfg = make_client_config(
+      &certs,
       Limits::client().with_body_buffer(16 * 1024),
       Timeouts::client(),
-      Limits::server(),
-      Timeouts::server(),
-      false,
-      move |_eng, _key, _req, _now| {
-        let chunks: Vec<Bytes> = srv_payload
-          .chunks(16 * 1024)
-          .map(Bytes::copy_from_slice)
-          .collect();
-        ServerAction::Respond {
-          status: StatusCode::OK,
-          content_length: BodyLength::Exact(SIZE as u64),
-          chunks,
-          trailers: None,
-          stop_reading: false,
-          close_conn_after: Some(Code::NO_ERROR),
-        }
-      },
-    )
-    .await;
-
-    // Hold client RX so server's 100 KB + FIN + CONNECTION_CLOSE queue up in one batch!
-    let mut send_fut = Box::pin(
-      pair
-        .conn
-        .send_request(Request::get("https://localhost/100kb-close").unwrap()),
+      None,
     );
-    let (w, _) = counting_waker();
-    let mut cx = Context::from_waker(&w);
-    assert!(send_fut.as_mut().poll(&mut cx).is_pending());
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(1701 + u64::from(use_collect), start);
+    let s_addr = sim_addr(58, 443);
+    let c_addr = sim_addr(59, 20701 + u16::from(use_collect));
+    let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
 
-    // Let client send GET, then hold client RX while server sends 100 KB + FIN + CONNECTION_CLOSE.
-    ::tokio::time::sleep(Duration::from_millis(5)).await;
+    let (cmd_tx, mut cmd_rx) = ::tokio::sync::mpsc::unbounded_channel::<
+      Box<dyn FnOnce(&mut Engine<Server>, Instant) + Send>,
+    >();
+    let stream_key: Arc<Mutex<Option<StreamKey>>> = Arc::new(Mutex::new(None));
+    let stream_key_srv = stream_key.clone();
+    let first_part = payload[..FIRST_PART].to_vec();
+    let tail_part = payload[FIRST_PART..].to_vec();
+
+    let srv_io = SimSocket::bind(world.clone(), s_addr);
+    let mut srv_engine =
+      Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
+    let (mut handler, _, _) = ScriptedServer::new(move |_eng, key, _req, _now| {
+      *stream_key_srv.lock().unwrap() = Some(key);
+      let initial: Vec<Bytes> = first_part
+        .chunks(16 * 1024)
+        .map(Bytes::copy_from_slice)
+        .collect();
+      ServerAction::HeadThenHold {
+        head: ResponseHead::new(StatusCode::OK),
+        length: BodyLength::Exact(SIZE as u64),
+        initial,
+      }
+    });
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_c = srv_stop.clone();
+    let srv_task = ::tokio::spawn(async move {
+      let mut rx_buf = vec![0u8; 65_535];
+      let mut tx_buf = Vec::with_capacity(4096);
+      while !srv_stop_c.load(Ordering::Acquire) {
+        let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+        while let Ok(f) = cmd_rx.try_recv() {
+          f(&mut srv_engine, now);
+        }
+        let mut metas = [quinn_udp::RecvMeta::default()];
+        let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+        let mut ncx = Context::from_waker(Waker::noop());
+        while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
+          if n == 0 {
+            break;
+          }
+          let m = metas[0];
+          let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
+          srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
+        }
+        if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
+          srv_engine.handle_timeout(now);
+        }
+        while let Some(ev) = srv_engine.poll_event() {
+          handler.on_event(&mut srv_engine, &ev, now);
+        }
+        while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
+          let utx = quinn_udp::Transmit {
+            destination: tx.destination(),
+            ecn: None,
+            contents: &tx_buf,
+            segment_size: tx.segment_size(),
+            src_ip: tx.source_ip(),
+          };
+          let _ = srv_io.try_send(&utx);
+        }
+        ::tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+    });
+
+    let cli_io = SimSocket::bind(world.clone(), c_addr);
+    let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+      s_addr,
+      SERVER_NAME,
+      c_cfg,
+      cli_io,
+    ))
+    .await
+    .unwrap();
+    let driver_task = ::tokio::spawn(driver);
+
+    // 1. Send GET and receive final head; slow reader does NOT read the body yet.
+    //    First 16 KiB fills the cell (`is_stopped = true`); remaining 68 KiB buffers in QUIC.
+    let resp = bounded(conn.send_request(Request::get("https://localhost/100kb-close").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Hold client RX so final 16 KiB + FIN + CONNECTION_CLOSE arrive in ONE batch!
     {
-      let mut w = pair.world.lock().unwrap();
-      if let Some(slot) = w.endpoints.get_mut(&pair.client_addr) {
+      let mut w = world.lock().unwrap();
+      if let Some(slot) = w.endpoints.get_mut(&c_addr) {
         slot.hold_rx = true;
       }
     }
-    ::tokio::time::sleep(Duration::from_millis(200)).await;
-    // Release the entire batch at once!
+    let key = stream_key.lock().unwrap().expect("server accepted stream");
+    let tail_bytes = Bytes::from(tail_part);
+    cmd_tx
+      .send(Box::new(move |eng, now| {
+        let _ = eng.send(now, key, tail_bytes);
+        let _ = eng.finish(now, key, None);
+      }))
+      .unwrap();
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    cmd_tx
+      .send(Box::new(move |eng, now| {
+        eng.abort(now, key.conn(), Code::NO_ERROR);
+      }))
+      .unwrap();
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Release the entire batch (tail + FIN + CONNECTION_CLOSE) at once!
     let wake_cli = {
-      let mut w = pair.world.lock().unwrap();
-      if let Some(slot) = w.endpoints.get_mut(&pair.client_addr) {
+      let mut w = world.lock().unwrap();
+      if let Some(slot) = w.endpoints.get_mut(&c_addr) {
         slot.hold_rx = false;
         slot.recv_waker.take()
       } else {
@@ -3416,12 +3495,20 @@ async fn an_answer_whose_connection_ends_behind_it() {
     if let Some(wk) = wake_cli {
       wk.wake();
     }
+    ::tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Driver may end right behind the batch before the slow reader reads!
-    let _ = bounded(pair.driver_task).await;
+    // Connection has already ended behind the answer: a new request is refused `Unprocessed`.
+    let (after_err, back) =
+      bounded(conn.send_request(Request::get("https://localhost/after-close").unwrap()))
+        .await
+        .expect_err("connection already ended behind the answer")
+        .into_parts();
+    assert_eq!(after_err.kind(), ErrorKind::Closed);
+    assert_eq!(after_err.code(), Some(Code::NO_ERROR.get()));
+    assert_eq!(after_err.retry_class(), RetryClass::Unprocessed);
+    assert!(back.is_some());
 
-    let resp = bounded(send_fut).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // Now the slow reader reads the entire 100 KB whole!
     let got = if use_collect {
       bounded(resp.into_body().collect(SIZE + 1024))
         .await
@@ -3437,10 +3524,12 @@ async fn an_answer_whose_connection_ends_behind_it() {
     assert_eq!(got.len(), SIZE);
     assert_eq!(got, payload);
 
-    pair.server_stop.store(true, Ordering::Release);
-    pair.pump_stop.store(true, Ordering::Release);
-    pair.server_task.abort();
-    pair.pump_task.abort();
+    drop(conn);
+    let _ = bounded(driver_task).await;
+    srv_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
   }
 }
 

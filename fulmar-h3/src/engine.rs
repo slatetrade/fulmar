@@ -609,7 +609,14 @@ impl Engine<Client> {
       .get(conn)
       .or_else(|| self.leaving.get(&conn).map(Box::as_ref))
     else {
-      return Some(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
+      let verdict = class::judge(&facts::Facts {
+        end: End::OwnClose(ErrorKind::Closed),
+        to_quic: false,
+        answered: false,
+        was_idle: false,
+        heard: false,
+      });
+      return Some(Error::new(verdict.kind, verdict.class));
     };
     if matches!(c.stage, Stage::Draining | Stage::Closing | Stage::Closed)
       || c.peer_goaway_id.is_some()
