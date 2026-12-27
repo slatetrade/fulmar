@@ -2511,6 +2511,182 @@ fn huffman_cases() -> Vec<BenchCase> {
     });
   }
 
+  // 1. h2-proto::hpack::huffman::decode
+  {
+    let enc_chk = encoded.clone();
+    let enc_run = encoded.clone();
+    let mut dst = vec![0u8; plain.len() + 16];
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite6",
+        workload_id: dec_wid,
+        workload_label: dec_label,
+        operation_group: "huffman_decode",
+        contender_id: "fulmar-twelve",
+        input_bytes: dec_in_bytes,
+        implementation: "h2-proto::hpack::huffman::decode (twelve)",
+        is_fulmar: false,
+        fulmar_variant: "",
+        is_reference_floor: false,
+        scope_note: "4-bit nibble DFA into caller `&mut [u8]`; checks EOS and RFC 7541 padding",
+      },
+      check: Box::new(move || {
+        let mut buf = vec![0u8; plain.len() + 16];
+        let n = h2_proto::semantics::huffman::decode_twelve(&enc_chk, &mut buf)
+          .map_err(|e| format!("h2-proto huffman decode: {e:?}"))?;
+        if n != plain.len() || fnv1a_slice(&buf[..n]) != plain_hash {
+          return Err(String::from("h2-proto huffman decode mismatch"));
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let n = h2_proto::semantics::huffman::decode_twelve(black_box(&enc_run), &mut dst)
+          .expect("fulmar huff dec");
+        black_box(&dst[..n]);
+        n as u64
+      }),
+    });
+  }
+
+  // 1. h2-proto::hpack::huffman::decode
+  {
+    let enc_chk = encoded.clone();
+    let enc_run = encoded.clone();
+    let mut dst = vec![0u8; plain.len() + 16];
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite6",
+        workload_id: dec_wid,
+        workload_label: dec_label,
+        operation_group: "huffman_decode",
+        contender_id: "fulmar-thirteen",
+        input_bytes: dec_in_bytes,
+        implementation: "h2-proto::hpack::huffman::decode (thirteen)",
+        is_fulmar: false,
+        fulmar_variant: "",
+        is_reference_floor: false,
+        scope_note: "4-bit nibble DFA into caller `&mut [u8]`; checks EOS and RFC 7541 padding",
+      },
+      check: Box::new(move || {
+        let mut buf = vec![0u8; plain.len() + 16];
+        let n = h2_proto::semantics::huffman::decode_thirteen(&enc_chk, &mut buf)
+          .map_err(|e| format!("h2-proto huffman decode: {e:?}"))?;
+        if n != plain.len() || fnv1a_slice(&buf[..n]) != plain_hash {
+          return Err(String::from("h2-proto huffman decode mismatch"));
+        }
+        Ok(())
+      }),
+      run: Box::new(move || {
+        let n = h2_proto::semantics::huffman::decode_thirteen(black_box(&enc_run), &mut dst)
+          .expect("fulmar huff dec");
+        black_box(&dst[..n]);
+        n as u64
+      }),
+    });
+  }
+
+  // The strings of a request one by one.
+  {
+    let strings: Vec<Vec<u8>> = include_str!("../../../perf/fixtures/qpack/request.txt")
+      .lines()
+      .flat_map(|line| {
+        line
+          .split('\t')
+          .skip(1)
+          .map(str::as_bytes)
+          .collect::<Vec<_>>()
+      })
+      .map(|plain| {
+        let mut coded = vec![0u8; fulmar_huffman::encoded_len(plain)];
+        let n = fulmar_huffman::encode(plain, &mut coded).expect("encode");
+        coded.truncate(n);
+        coded
+      })
+      .collect();
+    let len: usize = strings.iter().map(Vec::len).sum();
+    type Decode = fn(&[u8], &mut [u8]) -> usize;
+    let all: [(&'static str, &'static str, Decode); 3] = [
+      ("fulmar", "h2-proto::hpack::huffman::decode", |i, o| {
+        fulmar_huffman::decode(i, o).expect("decode")
+      }),
+      (
+        "fulmar-twelve",
+        "h2-proto::hpack::huffman::decode (twelve)",
+        |i, o| h2_proto::semantics::huffman::decode_twelve(i, o).expect("decode"),
+      ),
+      (
+        "fulmar-thirteen",
+        "h2-proto::hpack::huffman::decode (thirteen)",
+        |i, o| h2_proto::semantics::huffman::decode_thirteen(i, o).expect("decode"),
+      ),
+    ];
+    for (contender_id, implementation, decode) in all {
+      let strings = strings.clone();
+      let mut dst = vec![0u8; 1024];
+      out.push(BenchCase {
+        meta: CaseMeta {
+          suite_id: "suite6",
+          workload_id: "6e_huffman_heads",
+          workload_label: "6e. Huffman Decode (strings of a request)",
+          operation_group: "huffman_heads",
+          contender_id,
+          input_bytes: len,
+          implementation,
+          is_fulmar: contender_id == "fulmar",
+          fulmar_variant: if contender_id == "fulmar" {
+            "default"
+          } else {
+            ""
+          },
+          is_reference_floor: false,
+          scope_note: "each string by itself",
+        },
+        check: Box::new(|| Ok(())),
+        run: Box::new(move || {
+          let mut n = 0;
+          for string in &strings {
+            n += decode(black_box(string), &mut dst);
+            black_box(&dst[..n.min(64)]);
+          }
+          n as u64
+        }),
+      });
+    }
+    let strings = strings.clone();
+    let dtab = verilith_hpack::huffman::dtab().expect("verilith dtab");
+    let mut dst = Vec::with_capacity(1024);
+    out.push(BenchCase {
+      meta: CaseMeta {
+        suite_id: "suite6",
+        workload_id: "6e_huffman_heads",
+        workload_label: "6e. Huffman Decode (strings of a request)",
+        operation_group: "huffman_heads",
+        contender_id: "verilith-hpack",
+        input_bytes: len,
+        implementation: "verilith-hpack::huffman::decode",
+        is_fulmar: false,
+        fulmar_variant: "",
+        is_reference_floor: false,
+        scope_note: "each string by itself",
+      },
+      check: Box::new(|| Ok(())),
+      run: Box::new(move || {
+        let mut n = 0;
+        for string in &strings {
+          dst.clear();
+          assert!(verilith_hpack::huffman::decode(
+            black_box(string),
+            &mut dst,
+            dtab
+          ));
+          n += dst.len();
+          black_box(&dst);
+        }
+        n as u64
+      }),
+    });
+  }
+
   // 2. verilith-hpack::huffman::decode
   {
     let enc_chk = encoded.clone();

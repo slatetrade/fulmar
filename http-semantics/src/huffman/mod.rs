@@ -11,9 +11,13 @@
 
 mod codes;
 mod decode;
+mod decode12;
+mod decode13;
 mod encode;
 
 pub use decode::{decode, decoded_len};
+pub use decode12::decode as decode_twelve;
+pub use decode13::decode as decode_thirteen;
 pub use encode::{encode, encoded_len};
 
 /// Why a string was not decoded, or not encoded.
