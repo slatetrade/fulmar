@@ -26,7 +26,7 @@ use core::{
 };
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
-  BodyLength, Bytes, Error, ErrorKind, Method, Phase, Request, Timeouts, Version,
+  BodyLength, Bytes, Error, ErrorKind, Method, Request, ResponseHead, Timeouts, Version,
 };
 use quic_sim::Plan;
 use std::{
@@ -821,7 +821,7 @@ async fn nobody_listens() {
     assert!(
       matches!(
         err.kind(),
-        ErrorKind::Timeout(Phase::Connect) | ErrorKind::Connect
+        ErrorKind::Timeout(fulmar_proto::Phase::Connect) | ErrorKind::Connect
       ),
       "expected Connect or Timeout(Connect), got {err:?} in {elapsed:?}"
     );

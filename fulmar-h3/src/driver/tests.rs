@@ -8,7 +8,7 @@ use crate::{
   driver::{
     owner::{Owner, PollMode},
     udp::{
-      TokioSocket, TokioUdp, Udp,
+      TokioSocket, Udp,
       sealed::{Udp as SealedUdp, UdpIo},
     },
   },
@@ -84,12 +84,11 @@ impl UdpIo for NoOffloadSocket {
       ready!(self.io.poll_recv_ready(cx))?;
       let res = self.io.try_io(::tokio::io::Interest::READABLE, || {
         let (n, addr) = self.io.try_recv_from(&mut bufs[0])?;
-        meta[0] = quinn_udp::RecvMeta {
-          addr,
-          len: n,
-          stride: n,
-          ..Default::default()
-        };
+        let mut m = quinn_udp::RecvMeta::default();
+        m.addr = addr;
+        m.len = n;
+        m.stride = n;
+        meta[0] = m;
         Ok(1)
       });
       match res {

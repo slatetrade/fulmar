@@ -788,8 +788,7 @@ impl<Ro: Role + 'static, U: Udp, S: Sharing> Owner<Ro, U, S> {
         | Event::Writable(_)
         | Event::Sent(_)
         | Event::Stopped(_)
-        | Event::BodyLate(_)
-        | _ => {}
+        | Event::BodyLate(_) => {}
       }
       #[cfg(test)]
       if let Some(mut cb) = self.on_event.take() {

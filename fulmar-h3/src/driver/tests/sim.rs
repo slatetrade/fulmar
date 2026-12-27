@@ -281,14 +281,13 @@ impl UdpIo for SimSocket {
       let copy_len = data.len().min(bufs[count].len());
       bufs[count][..copy_len].copy_from_slice(&data[..copy_len]);
       let stride = arrival.stride().unwrap_or(copy_len);
-      meta[count] = quinn_udp::RecvMeta {
-        addr: arrival.from(),
-        len: copy_len,
-        stride,
-        ecn: bits_to_ecn(arrival.ecn()),
-        dst_ip: Some(self.addr.ip()),
-        ..Default::default()
-      };
+      let mut m = quinn_udp::RecvMeta::default();
+      m.addr = arrival.from();
+      m.len = copy_len;
+      m.stride = stride;
+      m.ecn = bits_to_ecn(arrival.ecn());
+      m.dst_ip = Some(self.addr.ip());
+      meta[count] = m;
       count += 1;
     }
 
