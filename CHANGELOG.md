@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-h1`, `fulmar-h2`, `fulmar-http` — server response lifetimes
+
+- HTTP/2 requests keep their concurrency place while a response writer or source is active, even
+  after a reset or a response without a body. Excess requests are refused until a place is free.
+- Responses to `HEAD`, `204`, and `304` do not poll body sources. Streaming writers for these
+  responses discard their output without resetting the stream.
+- Server `BodyWriter::closed` waits for the client to abandon the response or the connection to end.
+
 ## `fulmar-tls` — `tracing` leaves the trace of rustls off
 
 ### Security
