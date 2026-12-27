@@ -2002,16 +2002,8 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
             RequestSettings::default().with_deadline(dl),
           )
           .unwrap();
-        // Advance simulation cleanly past `dl` BEFORE finishing stream 0 so the ID frees AFTER
-        // expiry.
-        drive_with_peer(
-          &mut net,
-          (&mut client, ca),
-          &mut peer,
-          dl + Duration::from_millis(10),
-          &mut evs,
-          |_, _, _| false,
-        );
+        // Advance simulation past `dl` WITHOUT firing `client.handle_timeout`, so that `open_queued`
+        // (and not `walk_clocks`) faces the expired waiting request when `MAX_STREAMS` arrives.
         let _ = net.advance(dl + Duration::from_millis(10));
         let b0 = peer.opened_bi.pop_front().unwrap();
         peer.opened_bi.clear();
@@ -2021,29 +2013,49 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         peer.finish(b0);
         peer.drain_stream(b0);
         let mut released_0 = false;
-        drive_with_peer(
-          &mut net,
-          (&mut client, ca),
-          &mut peer,
-          dl + Duration::from_millis(300),
-          &mut evs,
-          |c, p, _| {
-            p.drain_stream(b0);
-            if !released_0 {
-              let now = c.now;
-              let _ = c.take_response(open_keys[0]);
-              let mut tmp = Vec::new();
-              if matches!(
-                c.read_body_into(now, open_keys[0], 64, &mut tmp),
-                Ok(BodyRead::End)
-              ) {
-                c.release(now, open_keys[0]);
-                released_0 = true;
-              }
+        let mut buf = Vec::with_capacity(4_096);
+        let end_at = dl + Duration::from_millis(300);
+        while net.now() < end_at && peer.opened_bi.is_empty() {
+          flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+          peer.flush(&mut net);
+          peer.drain_stream(b0);
+          if !released_0 {
+            let now = net.now();
+            let _ = client.take_response(open_keys[0]);
+            let mut tmp = Vec::new();
+            if matches!(
+              client.read_body_into(now, open_keys[0], 64, &mut tmp),
+              Ok(BodyRead::End)
+            ) {
+              client.release(now, open_keys[0]);
+              released_0 = true;
             }
-            !p.opened_bi.is_empty()
-          },
-        );
+          }
+          if !peer.opened_bi.is_empty() {
+            break;
+          }
+          let next_at = [net.next(), peer.poll_timeout()]
+            .into_iter()
+            .flatten()
+            .min();
+          let Some(at) = next_at else {
+            break;
+          };
+          if at > end_at {
+            break;
+          }
+          let arrivals = net.advance(at);
+          for a in &arrivals {
+            if a.to() == ca {
+              deliver_arrival(&mut client, at, a);
+            } else if a.to() == peer.local {
+              peer.handle_datagram(at, a.from(), a.data());
+            }
+          }
+          if peer.poll_timeout().is_some_and(|t| t <= at) {
+            peer.handle_timeout(at);
+          }
+        }
         if !peer.opened_bi.is_empty() {
           found += 1;
         }

@@ -755,7 +755,15 @@ fn every_wait_has_an_end() {
     let bidi = peer.opened_bi.pop_front().unwrap();
     let mut wire = encode_response_headers(b"200", None);
     wire.extend_from_slice(&encode_data(b"abc"));
+    // Trailers blocked on QPACK dynamic entry 0, plus FIN, right behind the last body octet.
+    wire.extend_from_slice(&encode_headers_frame(&encode_qpack_blocked_section(
+      4_096,
+      1,
+      &[],
+      &[0],
+    )));
     peer.write(bidi, &wire).unwrap();
+    peer.finish(bidi);
     let dl = net.now() + Duration::from_secs(1);
     drive_with_peer(
       &mut net,
@@ -774,20 +782,14 @@ fn every_wait_has_an_end() {
       BodyRead::Wait
     );
     assert_eq!(body, b"abc");
-    let last_octet_at = net.now();
-
-    // At +5 s: peer sends trailers blocked on QPACK dynamic entry 0, plus FIN.
-    drive_to_time_with_peer(
-      &mut net,
-      (&mut client, ca),
-      &mut peer,
-      last_octet_at + Duration::from_secs(5),
-      &mut evs,
-      |_, _, _| false,
+    assert!(
+      client
+        .get(cid)
+        .and_then(|c| c.streams.get_checked(key.index, key.generation))
+        .is_some_and(|s| s.blocked),
+      "trailers must be blocked on the QPACK dynamic table"
     );
-    let trailers = encode_headers_frame(&encode_qpack_blocked_section(4_096, 1, &[], &[0]));
-    peer.write(bidi, &trailers).unwrap();
-    peer.finish(bidi);
+    let last_octet_at = net.now();
     evs.clear();
 
     // Still quiet at +29 s after last octet.
@@ -805,7 +807,7 @@ fn every_wait_has_an_end() {
         .any(|e| matches!(e, Event::BodyLate(k) if *k == key))
     );
 
-    // BodyLate fires at +30 s after last octet (not delayed by trailers arriving at +5 s).
+    // BodyLate fires at +30 s after last octet while trailers wait for the QPACK table.
     drive_to_time_with_peer(
       &mut net,
       (&mut client, ca),
@@ -3004,7 +3006,7 @@ fn nobody_reads_our_critical_streams() {
     t.stream_receive_window(VarInt::from_u32(32));
     let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
     peer.auto_read = false;
-    let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 4)]);
+    let (_ctrl_id, _enc_id, dec_id) = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
     let mut evs = Vec::new();
     let dl = net.now() + Duration::from_millis(200);
     drive_with_peer(
@@ -3019,11 +3021,28 @@ fn nobody_reads_our_critical_streams() {
     let t0 = net.now();
     let mut keys = Vec::new();
     if over_64k {
-      // Send distinct dynamic headers until encoder stream queue exceeds 64 KiB.
-      for i in 0..80 {
+      // Send distinct dynamic headers while peer cancels each stream via QPACK decoder
+      // StreamCancellation (freeing encoder table refs without reading the encoder stream),
+      // so the encoder stream queue grows past 64 KiB and closes immediately.
+      let encode_stream_cancel = |sid: u64| -> Vec<u8> {
+        let mut out = Vec::new();
+        if sid < 63 {
+          out.push(0x40 | (sid as u8));
+        } else {
+          out.push(0x40 | 0x3f);
+          let mut rem = sid - 63;
+          while rem >= 128 {
+            out.push(((rem & 0x7f) as u8) | 0x80);
+            rem >>= 7;
+          }
+          out.push(rem as u8);
+        }
+        out
+      };
+      for i in 0..40_u64 {
         let mut req = Request::new(Method::GET, &format!("https://localhost/enc/{i}")).unwrap();
         req = req
-          .with_field("x-dyn", format!("{i:04}-{}", "v".repeat(1_000)))
+          .with_field("x-dyn", format!("{i:04}-{}", "v".repeat(4_000)))
           .unwrap();
         if let Ok(k) = client.request(
           net.now(),
@@ -3037,6 +3056,21 @@ fn nobody_reads_our_critical_streams() {
         }
         let mut buf = Vec::new();
         flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+        if client.stage(cid) == Stage::Closing || client.stage(cid) == Stage::Closed {
+          break;
+        }
+        // Peer cancels this stream on its QPACK decoder stream without reading client's encoder stream.
+        let _ = peer.write(dec_id, &encode_stream_cancel(i * 4));
+        peer.flush(&mut net);
+        let dl = net.now() + Duration::from_millis(20);
+        drive_with_peer(
+          &mut net,
+          (&mut client, ca),
+          &mut peer,
+          dl,
+          &mut evs,
+          |c, _, _| c.stage(cid) == Stage::Closing || c.stage(cid) == Stage::Closed,
+        );
         if client.stage(cid) == Stage::Closing || client.stage(cid) == Stage::Closed {
           break;
         }
@@ -3499,7 +3533,22 @@ fn ping_only_while_a_request_is_open() {
     let connected_at = net.now();
     let (mut ce, mut se) = (Vec::new(), Vec::new());
 
-    // Drive up to +19 s: verify 0 PING frames sent by idle client.
+    // Let initial QUIC PMTUD probes finish in the first second, then verify the idle client
+    // has no keep_alive clock armed and sends zero additional PINGs across the 15 s mark.
+    drive_to_time_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      connected_at + Duration::from_secs(1),
+      (&mut ce, &mut se),
+      |_, _, _, _| false,
+    );
+    let pings_after_pmtud = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+    assert!(
+      client.get(cid).unwrap().clk_keep_alive.is_none(),
+      "idle client must not arm keep_alive clock"
+    );
+
     drive_to_time_pair(
       &mut net,
       (&mut client, ca),
@@ -3510,8 +3559,8 @@ fn ping_only_while_a_request_is_open() {
     );
     assert_eq!(
       client.get(cid).unwrap().quic.stats().frame_tx.ping,
-      0,
-      "idle client must send no PING"
+      pings_after_pmtud,
+      "idle client must send no keep-alive PING"
     );
 
     // By +25 s: idle timeout closes the connection.
@@ -4154,11 +4203,12 @@ fn limits_are_exact() {
       |_, _, _| false,
     );
 
-    // Fill critical[1]'s stream window (16 bytes) first, then queue exact 65,535 -> 65,536 -> 65,537.
+    // Fill critical[1]'s remaining stream window (16 bytes total minus 1-byte stream type = 15)
+    // first, then queue exact 65,535 -> 65,536 -> 65,537.
     let mut buf = Vec::new();
     {
       let c = client.get_mut(cid).unwrap();
-      c.critical[1].push(&[0x00; 16]);
+      c.critical[1].push(&[0x00; 15]);
       c.fresh = true;
     }
     client.touch(cid);
@@ -5450,7 +5500,49 @@ fn the_facts_are_right() {
   }
 
   // Part B: `heard` MUST NOT count a peer packet carrying CONNECTION_CLOSE alone!
+  // We complete the TLS handshake while stripping coalesced client 1-RTT packets so the peer
+  // has received zero 1-RTT packets (`pending_acks` empty in Data space), ensuring `quinn-proto`
+  // emits a bare `CONNECTION_CLOSE` with zero bundled `ACK` frames.
   {
+    fn strip_short_header(dgram: &[u8]) -> &[u8] {
+      fn read_varint(buf: &[u8], pos: &mut usize) -> Option<usize> {
+        let first = *buf.get(*pos)?;
+        let len = 1usize << (first >> 6);
+        let slice = buf.get(*pos..*pos + len)?;
+        let mut val = u64::from(first & 0x3f);
+        for &b in &slice[1..] {
+          val = (val << 8) | u64::from(b);
+        }
+        *pos += len;
+        usize::try_from(val).ok()
+      }
+      let mut pos = 0usize;
+      while pos < dgram.len() {
+        let first = dgram[pos];
+        if first & 0x80 == 0 {
+          // Short Header (1-RTT) starts here — stop before it.
+          break;
+        }
+        let pkt_type = (first >> 4) & 0x03;
+        pos += 5; // first byte + 4-byte version
+        let dcid_len = *dgram.get(pos).unwrap_or(&0) as usize;
+        pos += 1 + dcid_len;
+        let scid_len = *dgram.get(pos).unwrap_or(&0) as usize;
+        pos += 1 + scid_len;
+        if pkt_type == 0 {
+          let Some(tok_len) = read_varint(dgram, &mut pos) else {
+            break;
+          };
+          pos += tok_len;
+        }
+        let Some(payload_len) = read_varint(dgram, &mut pos) else {
+          break;
+        };
+        pos = (pos + payload_len).min(dgram.len());
+      }
+      &dgram[..pos]
+    }
+
     let start = epoch();
     let mut client = Engine::<Client>::new(
       make_client_cfg(
@@ -5465,39 +5557,71 @@ fn the_facts_are_right() {
     .unwrap();
     let mut net = SimNet::new(4350, start);
     let ca = client_addr(350);
-    let (mut peer, cid) = connect_client_to_peer(
-      &mut net,
+    let mut peer = BarePeer::server(
       &certs,
-      BarePeer::transport_from_limits(Limits::server()),
-      &mut client,
-      ca,
       sa,
+      BarePeer::transport_from_limits(Limits::server()),
     );
-    let _ = peer.open_h3_critical(&[]);
-    let mut evs = Vec::new();
-    let dl = net.now() + Duration::from_millis(100);
-    drive_with_peer(
-      &mut net,
-      (&mut client, ca),
-      &mut peer,
-      dl,
-      &mut evs,
-      |_, _, _| false,
-    );
+    let cid = client.connect(net.now(), sa, SERVER_NAME).unwrap();
+    let mut buf = Vec::with_capacity(16_384);
+    let mut client_connected = false;
+    let dl = net.now() + Duration::from_secs(5);
+    while net.now() < dl && !(client_connected && peer.connected) {
+      flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+      peer.flush(&mut net);
+      while let Some(ev) = client.poll_event() {
+        if matches!(ev, Event::Connected(id) if id == cid) {
+          client_connected = true;
+        }
+      }
+      if client_connected && peer.connected {
+        break;
+      }
+      let next_at = [net.next(), client.poll_timeout(), peer.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
+      let arrivals = net.advance(next_at);
+      for a in &arrivals {
+        if a.to() == ca {
+          deliver_arrival(&mut client, next_at, a);
+        } else if a.to() == peer.local {
+          let long_only = strip_short_header(a.data());
+          if !long_only.is_empty() {
+            peer.handle_datagram(next_at, a.from(), long_only);
+          }
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= next_at) {
+        client.handle_timeout(next_at);
+      }
+      if peer.poll_timeout().is_some_and(|t| t <= next_at) {
+        peer.handle_timeout(next_at);
+      }
+    }
+    assert!(client_connected && peer.connected);
+    // Deliver peer's HANDSHAKE_DONE (1-RTT) to client without giving peer any 1-RTT packet.
+    peer.flush(&mut net);
+    let hd_dl = net.now() + Duration::from_millis(100);
+    while let Some(at) = net.next() {
+      if at > hd_dl {
+        break;
+      }
+      let arrivals = net.advance(at);
+      for a in &arrivals {
+        if a.to() == ca {
+          deliver_arrival(&mut client, at, a);
+        }
+      }
+    }
 
-    // Wait 2 s so connection is idle.
+    // Advance 2 s quietly so the connection is idle (`was_idle = true`).
     let quiet_until = net.now() + Duration::from_secs(2);
-    drive_to_time_with_peer(
-      &mut net,
-      (&mut client, ca),
-      &mut peer,
-      quiet_until,
-      &mut evs,
-      |_, _, _| false,
-    );
+    let _ = net.advance(quiet_until);
 
-    // Client sends request (written to QUIC in poll_transmit), BUT peer has NOT received it yet;
-    // peer sends CONNECTION_CLOSE(0x0100) right now (so peer's packet carries CONNECTION_CLOSE, no ACK of request!).
+    // Client sends request (written to QUIC in poll_transmit), BUT peer has NOT received it;
+    // peer sends a bare CONNECTION_CLOSE(0x0100) with zero ACK frames!
     let key = client
       .request(
         net.now(),
@@ -5510,12 +5634,21 @@ fn the_facts_are_right() {
       .unwrap();
     let mut c_pkt = Vec::new();
     assert!(client.poll_transmit(net.now(), 10, &mut c_pkt).is_some());
-    // Do NOT deliver c_pkt to peer; instead peer sends CONNECTION_CLOSE directly to client!
     peer.close_app(net.now(), Code::NO_ERROR.get());
     let mut p_pkt = Vec::new();
     let p_conn = peer.conn.as_mut().unwrap();
     assert!(p_conn.poll_transmit(net.now(), 1, &mut p_pkt).is_some());
+    let rx_before = client.get(cid).unwrap().quic.stats().frame_rx;
     client.handle_datagrams(net.now(), &crate::engine::RecvMeta::new(sa), &p_pkt);
+    let rx_after = client.get(cid).unwrap().quic.stats().frame_rx;
+    assert!(
+      rx_after.connection_close > rx_before.connection_close,
+      "peer must have delivered CONNECTION_CLOSE"
+    );
+    assert_eq!(
+      rx_after.acks, rx_before.acks,
+      "bare CONNECTION_CLOSE test requires no bundled ACK"
+    );
 
     let mut failed = false;
     while let Some(ev) = client.poll_event() {
