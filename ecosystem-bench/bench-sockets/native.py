@@ -52,12 +52,20 @@ Ciphersuites = TLS_AES_128_GCM_SHA256
     return {"root": root, "www": www, "cert": cert, "key": key, "ca": ca, "openssl_conf": conf}
 
 
-def nginx_fixture_id(case, mode="literal"):
-    if mode not in ("file", "literal"):
-        raise ValueError("invalid nginx small-response mode")
-    if (case.get("protocol") == "h2" and not case.get("tls")
-            and case.get("method", "GET") == "GET" and case.get("path", "/small") == "/small"):
+def nginx_fixture_id(case, mode="literal", body_mode="buffered"):
+    if mode not in ("file", "literal") or body_mode not in ("file", "buffered"):
+        raise ValueError("invalid nginx fixture mode")
+    if case.get("protocol") != "h2" or case.get("tls"):
+        return None
+    method = case.get("method", "GET")
+    path = case.get("path", "/small")
+    if method == "GET" and path == "/small":
         return f"nginx-h2c-small-{mode}-v1"
+    if method == "GET" and path == "/down":
+        return f"nginx-h2c-down-{body_mode}-v1"
+    if method == "POST" and path in ("/up", "/small"):
+        response_mode = "literal" if body_mode == "buffered" else "file"
+        return f"nginx-h2c-{path[1:]}-post-{response_mode}-v1"
     return None
 
 
@@ -66,10 +74,15 @@ def nginx_config(fixture, port, protocol, tls, output):
     ssl = " ssl" if tls else ""
     http2 = "http2 on;" if protocol == "h2" else ""
     mode = fixture.get("nginx_small_mode", "literal")
-    identity = nginx_fixture_id({"protocol": protocol, "tls": tls}, mode)
+    body_mode = fixture.get("nginx_body_mode", "buffered")
+    identity = nginx_fixture_id({"protocol": protocol, "tls": tls}, mode, body_mode)
     small_get = ''
     if identity == "nginx-h2c-small-literal-v1":
         small_get = '            if ($request_method = GET) { return 200 "' + "a" * 400 + '"; }\n'
+    body_locations = ""
+    if protocol == "h2" and not tls and body_mode == "buffered":
+        body_locations = ('        location = /down { sendfile off; }\n'
+                          '        location = /response.bin { internal; return 200 "' + "a" * 400 + '"; }\n')
     tls_options = ""
     if tls:
         tls_options = f"""
@@ -101,7 +114,7 @@ http {{
         {tls_options}
         root {fixture['www']};
         location = /_sink {{ internal; return 204; }}
-        location = /up {{
+{body_locations}        location = /up {{
             mirror /_sink;
             mirror_request_body on;
             error_page 405 =200 /response.bin;

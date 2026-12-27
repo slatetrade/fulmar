@@ -14,6 +14,39 @@ import nginx_ab
 import run
 
 
+def nginx_upload_checks(nginx, fixture, cpus, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / "upload-checks.json"
+    checks = []
+    for path, length in (("/up", 500000), ("/small", 200)):
+        label = path[1:]
+        case = {"protocol": "h2", "tls": False, "method": "POST", "path": path}
+        entry = {"path": path, "declared_bytes": length, "status": "failed",
+                 "nginx_fixture_id": native.nginx_fixture_id(case),
+                 "server_log": str(directory / f"{label}.server.log"),
+                 "raw": str(directory / f"{label}.command.json")}
+        try:
+            with full.server("nginx", nginx, case, fixture, cpus["server"],
+                             directory / f"{label}.server.log") as (_, port, server_command):
+                entry["server_command"] = server_command
+                argv = ["/usr/bin/python3", str(Path(__file__).with_name("verify-upload.py").resolve()),
+                        "--port", str(port), "--path", path, "--bytes", str(length)]
+                result = full.command(argv, out=directory / f"{label}.command.json",
+                                      cpus=cpus["load"], timeout=45)
+                proof = json.loads(result.stdout)
+                (directory / f"{label}.proof.json").write_text(json.dumps(proof, indent=2) + "\n")
+                entry["proof"] = proof
+                entry["status"] = "ok"
+        except Exception as exc:
+            entry["error"] = repr(exc)
+        checks.append(entry)
+        output.write_text(json.dumps({"ranked": False, "checks": checks}, indent=2) + "\n")
+    result = {"ranked": False, "checks": checks,
+              "status": "ok" if all(item["status"] == "ok" for item in checks) else "failed"}
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
 def mixed_timing_checks(server, h2load, case, fixture, cpus, directory, shaping):
     directory.mkdir(parents=True, exist_ok=True)
     out = directory / "mixed-timing.json"
@@ -66,10 +99,12 @@ def main():
     h2client = table["8e-h2-tls-get-c1"]
     results = []
     ab = {"status": "failed"}
+    upload = {"status": "failed"}
     mixed_checks = []
     try:
         with tempfile.TemporaryDirectory(prefix="socket-diagnostics-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
             fixture = native.prepare(tmp)
+            upload = nginx_upload_checks(nginx, fixture, cpus, args.out / "nginx-upload")
             ab = nginx_ab.run_control(nginx, h2load, fixture, cpus, args.out / "nginx-ab")
             for metric, family, binary, case in (
                 ("strace", "server", server, h1),
@@ -100,7 +135,7 @@ def main():
     finally:
         (args.out / "diagnostic-trial.json").write_text(json.dumps(results, indent=2) + "\n")
     if (len(results) != 6 or any(item.get("status") != "ok" for item in results)
-            or ab.get("status") != "ok" or len(mixed_checks) != 2
+            or ab.get("status") != "ok" or upload.get("status") != "ok" or len(mixed_checks) != 2
             or any(item.get("status") != "ok" for item in mixed_checks)):
         raise SystemExit(1)
 

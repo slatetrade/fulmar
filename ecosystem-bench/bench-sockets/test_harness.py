@@ -283,6 +283,152 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
         self.assertEqual(proof["small_content_length"], 400)
         self.assertEqual(proof["small_additional_fields"], [["server", "nginx"]])
 
+    def test_h2_upload_waits_for_end_stream_and_checks_reply(self):
+        event_module = ModuleType("h2.events")
+        class ResponseReceived:
+            stream_id = 1
+            headers = [(":status", "200"), ("content-type", "application/octet-stream"),
+                       ("content-length", "400"), ("server", "nginx")]
+        class InformationalResponseReceived:
+            stream_id = 1
+        class DataReceived:
+            stream_id, data, flow_controlled_length = 1, b"a" * 400, 400
+        class StreamEnded:
+            stream_id = 1
+        class StreamReset: pass
+        class ConnectionTerminated: pass
+        for cls in (ResponseReceived, InformationalResponseReceived, DataReceived, StreamEnded,
+                    StreamReset, ConnectionTerminated):
+            setattr(event_module, cls.__name__, cls)
+        observed = {"chunks": [], "headers": []}
+        class Connection:
+            max_outbound_frame_size = 16384
+            def __init__(self, config): self.credit = 65535
+            def initiate_connection(self): pass
+            def send_headers(self, sid, headers, end_stream):
+                observed["headers"].append((sid, headers, end_stream))
+            def data_to_send(self): return b"out"
+            def local_flow_control_window(self, sid): return self.credit
+            def send_data(self, sid, data, end_stream):
+                self.credit -= len(data)
+                observed["chunks"].append((bytes(data), end_stream))
+            def acknowledge_received_data(self, n, sid): pass
+            def receive_data(self, data):
+                if data == b"credit":
+                    self.credit += 65535
+                    return []
+                return [ResponseReceived(), DataReceived(), StreamEnded()]
+        class Socket:
+            def __init__(self, length, early=False):
+                self.length, self.early, self.first_hold, self.second_hold = length, early, False, False
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def settimeout(self, timeout): pass
+            def sendall(self, data): pass
+            def recv(self, n):
+                if self.early: return b"reply"
+                if not self.first_hold:
+                    self.first_hold = True
+                    raise TimeoutError()
+                if sum(len(chunk) for chunk, _ in observed["chunks"]) < self.length - 1:
+                    return b"credit"
+                if not self.second_hold:
+                    self.second_hold = True
+                    raise TimeoutError()
+                return b"reply"
+        h2 = ModuleType("h2")
+        h2.__path__ = []
+        h2.config = ModuleType("h2.config")
+        h2.config.H2Configuration = lambda **kwargs: object()
+        h2.connection = ModuleType("h2.connection")
+        h2.connection.H2Connection = Connection
+        h2.events = event_module
+        modules = {"h2": h2, "h2.config": h2.config, "h2.connection": h2.connection, "h2.events": h2.events}
+        with patch.dict("sys.modules", modules):
+            spec = importlib.util.spec_from_file_location("upload_probe", Path(__file__).with_name("verify-upload.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            for path, length in (("/up", 500000), ("/small", 200)):
+                observed["chunks"].clear()
+                with patch.object(module.socket, "create_connection", return_value=Socket(length)), \
+                     patch.object(module.select, "select", return_value=([], [], [])):
+                    proof = module.verify(12345, path, length)
+                self.assertEqual(proof["sent_bytes"], length)
+                self.assertEqual(proof["hold_intervals"], 2)
+                self.assertFalse(proof["early_response"])
+                self.assertTrue(proof["body_verified"])
+                self.assertEqual(proof["additional_fields"], [("server", "nginx")])
+                self.assertEqual(sum(len(chunk) for chunk, _ in observed["chunks"]), length)
+                self.assertTrue(all(chunk == b"a" * len(chunk) for chunk, _ in observed["chunks"]))
+                self.assertTrue(observed["chunks"][-1][1])
+                self.assertTrue(all(not end for _, end in observed["chunks"][:-1]))
+            observed["chunks"].clear()
+            with patch.object(module.socket, "create_connection", return_value=Socket(500000, early=True)), \
+                 patch.object(module.select, "select", return_value=([], [], [])):
+                with self.assertRaisesRegex(RuntimeError, "before upload END_STREAM"):
+                    module.verify(12345, "/up", 500000)
+            self.assertFalse(any(end for _, end in observed["chunks"]))
+
+    def test_h2c_nginx_body_routes_are_scoped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = {key: root / key for key in ("www", "cert", "key", "ca", "openssl_conf")}
+            fixture["root"] = root
+            old = native.nginx_config({**fixture, "nginx_body_mode": "file"}, 12345, "h2", False,
+                                      root / "old.conf").read_text()
+            new = native.nginx_config(fixture, 12345, "h2", False, root / "new.conf").read_text()
+            down = "        location = /down { sendfile off; }\n"
+            response = '        location = /response.bin { internal; return 200 "' + "a" * 400 + '"; }\n'
+            self.assertIn(down, new)
+            self.assertIn(response, new)
+            self.assertEqual(new.replace(down, "").replace(response, ""), old)
+            self.assertIn("mirror_request_body on;", new.split("location = /up {", 1)[1].split("}", 1)[0])
+            self.assertIn("mirror_request_body on;", new.split("location @small_post {", 1)[1].split("}", 1)[0])
+            for protocol, tls in (("h1", False), ("h1", True), ("h2", True)):
+                other = native.nginx_config(fixture, 12345, protocol, tls, root / "other.conf").read_text()
+                self.assertNotIn(down, other)
+                self.assertNotIn(response, other)
+
+    def test_h2c_body_fixture_identity_and_saturated_bound(self):
+        by_id = {case["id"]: case for case in cases.cases()}
+        for method in ("get", "post"):
+            case = by_id[f"8d-h2-plain-{method}"]
+            new = full.case_evidence(case)
+            old_id = native.nginx_fixture_id(case, body_mode="file")
+            self.assertNotEqual(new["nginx_fixture_id"], old_id)
+            self.assertNotEqual(report.case_identity(new), report.case_identity(case))
+            self.assertEqual(full.saturated_count(case, 40, 1000.1, 24.36), 487)
+            self.assertEqual(full.saturated_count(case, 40, 100, 24), 100)
+            self.assertEqual(full.saturated_count(case, 40, 20, 1), 40)
+        self.assertEqual(full.saturated_count(by_id["8d-h2-tls-get"], 40, 1000.1, 24.36), 1001)
+        self.assertEqual(full.saturated_count(by_id["8d-h1-plain-post"], 40, 1000.1, 24.36), 1001)
+        small_post = by_id["8e-h2-plain-post-c20"]
+        self.assertEqual(full.case_evidence(small_post)["nginx_fixture_id"], "nginx-h2c-small-post-literal-v1")
+
+    def test_h2c_body_count_is_fixed_across_rounds(self):
+        case = next(c for c in cases.cases() if c["id"] == "8d-h2-plain-post")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(out=root / "out", raw=root / "raw", binaries=root, rounds=5)
+            active = [("fulmar", "server", root / "server-fulmar"), ("hyper", "server", root / "server-hyper")]
+            def sample(name, binary, case, fixture, cpus, out, requests, rate, h2load):
+                rps = 1000.1 if name == "fulmar" else 24.36
+                value = {"rps": rps, "errors": 0, "elapsed_ns": 1_000_000_000,
+                         "user_ns": 100_000_000, "sys_ns": 100_000_000,
+                         "cpu_ns_per_exchange": 1.0, "requested": requests, "completed": requests,
+                         "rate_per_connection": rate, "idle_evidence": None}
+                return {"status": 200}, value
+            with patch.object(full, "contenders_for", return_value=(["fulmar", "hyper"], active, [])), \
+                 patch.object(full, "server_sample", side_effect=sample), patch.object(full, "diagnose"):
+                result = full.case_run(case, args, {}, {}, {}, root / "h2load", None)
+            saturated = [entry for entry in result["rounds"] if entry["mode"] == "saturated"]
+            fixed = [entry for entry in result["rounds"] if entry["mode"] == "fixed"]
+            self.assertEqual(len(saturated), 10)
+            self.assertEqual({entry["requested"] for entry in saturated}, {487})
+            self.assertEqual(len(fixed), 10)
+            self.assertEqual({entry["requested"] for entry in fixed}, {200})
+            self.assertTrue(all(entry["valid"] for entry in result["rounds"]))
+
     def test_h2c_nginx_fixture_identity_and_rerun_groups(self):
         selected = cases.select(cases.cases(), "8a-h2-plain,8b-h2,8c,8e-h2-plain,8f-h2-plain")
         self.assertEqual(len(selected), 17)
@@ -293,7 +439,7 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
                 self.assertEqual(evidence["nginx_fixture_id"], "nginx-h2c-small-literal-v1")
                 self.assertNotEqual(report.case_identity(evidence), report.case_identity(case))
             else:
-                self.assertNotIn("nginx_fixture_id", evidence)
+                self.assertEqual(evidence["nginx_fixture_id"], "nginx-h2c-small-post-literal-v1")
         old_id = native.nginx_fixture_id({"protocol": "h2", "tls": False}, "file")
         new_id = native.nginx_fixture_id({"protocol": "h2", "tls": False}, "literal")
         self.assertNotEqual(old_id, new_id)
@@ -324,11 +470,15 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
             cpus = {"server": [0], "load": [1]}
             @contextlib.contextmanager
             def fake_server(name, binary, case, variant, cpus, log):
-                yield None, (11 if variant["nginx_small_mode"] == "file" else 12), ["nginx"]
+                mode = variant.get("nginx_small_mode", variant.get("nginx_body_mode"))
+                yield None, (11 if mode == "file" else 12), ["nginx"]
             def fake_validate(name, case, port, variant, out, cpus, keep_body=False):
                 self.assertTrue(keep_body)
-                return {"nginx_fixture_id": native.nginx_fixture_id(case, variant["nginx_small_mode"])}
+                return {"nginx_fixture_id": native.nginx_fixture_id(case, variant.get("nginx_small_mode", "literal"),
+                                                                      variant.get("nginx_body_mode", "buffered"))}
+            commands = []
             def fake_command(argv, **kwargs):
+                commands.append(argv)
                 duration = "1s" if ":11/" in argv[-1] else "20ms"
                 return SimpleNamespace(stdout=f"Application protocol: h2c\nfinished in {duration}, 1 req/s\n")
             with patch.object(full, "server", side_effect=fake_server), \
@@ -337,11 +487,42 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
                  patch.object(run, "parse_load", side_effect=lambda text, n: n):
                 result = nginx_ab.run_control(root / "nginx", root / "h2load", fixture, cpus, root / "out")
             self.assertFalse(result["ranked"])
-            self.assertEqual([(x["connections"], x["requested"], x["mode"]) for x in result["samples"]],
-                             [(1,64,"file"), (1,64,"literal"), (32,2000,"file"), (32,2000,"literal")])
-            self.assertEqual([x["status"] for x in result["samples"]], ["ok", "ok", "ok", "ok"])
+            self.assertEqual([(x["row"], x["method"], x["connections"], x["requested"], x["mode"]) for x in result["samples"]],
+                             [("8a","GET",1,64,"file"), ("8a","GET",1,64,"literal"),
+                              ("8a","GET",32,2000,"file"), ("8a","GET",32,2000,"literal"),
+                              ("8d","GET",1,40,"file"), ("8d","GET",1,40,"buffered"),
+                              ("8d","POST",1,40,"file"), ("8d","POST",1,40,"buffered")])
+            self.assertEqual([x["status"] for x in result["samples"]], ["ok"] * 8)
             self.assertEqual([x["h2load_elapsed_ns"] for x in result["samples"]],
-                             [1_000_000_000, 20_000_000, 1_000_000_000, 20_000_000])
+                             [1_000_000_000, 20_000_000] * 4)
+            self.assertEqual(["-d" in argv for argv in commands], [False] * 6 + [True] * 2)
+            self.assertTrue(all("-n40" in argv for argv in commands[4:]))
+            self.assertEqual([(x["request_bytes"], x["response_bytes"]) for x in result["samples"][4:]],
+                             [(0, 500000), (0, 500000), (500000, 400), (500000, 400)])
+
+    def test_diagnostic_checks_both_nginx_upload_paths(self):
+        spec = importlib.util.spec_from_file_location("diagnostic_upload", Path(__file__).with_name("diagnostic-trial.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        seen = []
+        @contextlib.contextmanager
+        def fake_server(name, binary, case, fixture, cpus, log):
+            yield None, 12345, ["nginx"]
+        def fake_command(argv, **kwargs):
+            path = argv[argv.index("--path") + 1]
+            length = int(argv[argv.index("--bytes") + 1])
+            seen.append((path, length))
+            kwargs["out"].write_text("{}\n")
+            return SimpleNamespace(stdout=json.dumps({"path": path, "sent_bytes": length,
+                                                       "early_response": False, "status": 200}))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(full, "server", side_effect=fake_server), \
+             patch.object(full, "command", side_effect=fake_command):
+            result = module.nginx_upload_checks(Path("nginx"), {}, {"server": [0], "load": [1]}, Path(tmp))
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(seen, [("/up", 500000), ("/small", 200)])
+            self.assertEqual([entry["proof"]["sent_bytes"] for entry in result["checks"]], [500000, 200])
+            self.assertTrue((Path(tmp) / "up.proof.json").is_file())
+            self.assertTrue((Path(tmp) / "small.proof.json").is_file())
 
     def test_diagnostic_mixed_runs_saturated_and_fixed(self):
         spec = importlib.util.spec_from_file_location("diagnostic_trial", Path(__file__).with_name("diagnostic-trial.py"))

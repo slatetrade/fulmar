@@ -138,13 +138,20 @@ output. TLS uses an ephemeral local CA and leaf certificate, TLS 1.3 and `TLS_AE
 Session resumption is disabled; private keys stay in the runner's temporary directory and are not
 uploaded. Do not compare raw CPU times from different runners: ranks are made within each machine.
 
-For cleartext HTTP/2 GET `/small`, nginx returns the same 400-byte body as a literal response. Its
-POST route still consumes the upload, and the other protocol, TLS and body routes retain their file
-responses. Affected case and validation records carry `nginx_fixture_id`, so they stay distinct from
-earlier file-backed results. The diagnostics run saves an unranked file-versus-literal control at
-one connection/64 requests and 32 connections/2,000 requests, including response headers, bodies,
-commands, outputs and observed durations. It also checks both saturated and fixed-rate mixed loads
-with the server-port traffic shaper before profiling that case.
+For cleartext HTTP/2 GET `/small`, nginx returns the same 400-byte body as a literal response. GET
+`/down` uses the same file with `sendfile` off; after a fully consumed POST to `/up` or `/small`,
+the internal response uses the same 400-byte literal. Other protocol and TLS configurations retain
+their file responses. Affected case and validation records carry `nginx_fixture_id`, so they stay
+distinct from earlier file-backed results. Diagnostics check that neither H2 upload gets a response
+before the full request body and `END_STREAM`, then verify the complete response. They also save
+unranked file-versus-new controls at one connection/64 small requests, 32 connections/2,000 small
+requests and 40 requests in each body direction, including headers, bodies, commands, outputs and
+durations. Saturated and fixed-rate mixed loads use the server-port traffic shaper before profiling.
+
+For cleartext HTTP/2 8d alone, all saturated rounds use the same count:
+`max(40, min(ceil(fastest_rps), floor(20 * slowest_rps)))`. Fixed-rate rounds still use at least
+200 requests, and the same wall-time and CPU-resolution validity checks apply. The exact body-case
+selectors are `8d-h2-plain-get` and `8d-h2-plain-post`.
 
 To repeat the groups affected by the nginx response on all six slots:
 

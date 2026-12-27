@@ -172,7 +172,8 @@ def validate(name, case, port, fixture, out, cpus, keep_body=False):
     if keep_body:
         verified["body_file"] = str(body_path)
     if name == "nginx":
-        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"),
+                                           fixture.get("nginx_body_mode", "buffered"))
         if identity is not None:
             verified["nginx_fixture_id"] = identity
     return verified
@@ -498,7 +499,8 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             verified = {"status": 200, "http_version": "2", "content_type": "application/octet-stream",
                         "body_verified": True, "body_bytes": 400, "preflight": str(preflight)}
             if name == "nginx":
-                identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+                identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"),
+                                                   fixture.get("nginx_body_mode", "buffered"))
                 if identity is not None:
                     verified["nginx_fixture_id"] = identity
             return verified, sample, evidence
@@ -624,6 +626,14 @@ def valid_sample(sample):
     return True, None
 
 
+def saturated_count(case, calibration_requests, fastest, slowest):
+    if case["row"] == "8c":
+        return 0
+    if case["row"] == "8d" and case["protocol"] == "h2" and not case["tls"]:
+        return max(40, min(math.ceil(fastest), math.floor(20 * slowest)))
+    return max(calibration_requests, math.ceil(fastest * 1.0))
+
+
 def case_evidence(case):
     evidence = {**case, "group": cases.group(case)}
     identity = native.nginx_fixture_id(case)
@@ -677,9 +687,7 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
         save(result_path, record)
         return record
     fastest, slowest = max(speeds), min(speeds)
-    saturated_requests = max(calibration_requests, math.ceil(fastest * 1.0))
-    if case["row"] == "8c":
-        saturated_requests = 0
+    saturated_requests = saturated_count(case, calibration_requests, fastest, slowest)
     if case["row"] in ("8a", "8b", "8d"):
         rate = max(1, int(slowest / 3 / case["connections"]))
         fixed_requests = max(200, rate * case["connections"])

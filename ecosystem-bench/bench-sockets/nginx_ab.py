@@ -1,4 +1,4 @@
-"""Keep a short, unranked comparison of the two nginx small-response fixtures."""
+"""Keep short, unranked comparisons of nginx response fixtures."""
 
 import json
 from pathlib import Path
@@ -22,17 +22,27 @@ def h2load_duration_ns(text):
 def run_control(nginx, h2load, fixture, cpus, out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    results = {"ranked": False, "protocol": "h2c", "method": "GET", "path": "/small", "samples": []}
+    results = {"ranked": False, "protocol": "h2c", "samples": []}
     output = out / "nginx-ab.json"
-    for connections, requests in ((1, 64), (32, 2000)):
-        for mode in ("file", "literal"):
-            label = f"h2c-c{connections}-m1-{mode}"
-            case = {"row": "8a", "protocol": "h2", "tls": False, "method": "GET",
-                    "path": "/small", "connections": connections, "streams": 1,
-                    "request_bytes": 0, "response_bytes": 400}
-            variant = {**fixture, "nginx_small_mode": mode}
-            entry = {"mode": mode, "connections": connections, "streams": 1, "requested": requests,
-                     "nginx_fixture_id": native.nginx_fixture_id(case, mode), "status": "failed",
+    workloads = [
+        ("8a", "GET", "/small", 1, 64, 0, 400, "nginx_small_mode", ("file", "literal")),
+        ("8a", "GET", "/small", 32, 2000, 0, 400, "nginx_small_mode", ("file", "literal")),
+        ("8d", "GET", "/down", 1, 40, 0, 500000, "nginx_body_mode", ("file", "buffered")),
+        ("8d", "POST", "/up", 1, 40, 500000, 400, "nginx_body_mode", ("file", "buffered")),
+    ]
+    for row, method, path, connections, requests, request_bytes, response_bytes, mode_key, modes in workloads:
+        for mode in modes:
+            label = f"{row}-h2c-{method.lower()}-c{connections}-m1-{mode}"
+            case = {"row": row, "protocol": "h2", "tls": False, "method": method,
+                    "path": path, "connections": connections, "streams": 1,
+                    "request_bytes": request_bytes, "response_bytes": response_bytes}
+            variant = {**fixture, mode_key: mode}
+            identity = native.nginx_fixture_id(case, variant.get("nginx_small_mode", "literal"),
+                                                variant.get("nginx_body_mode", "buffered"))
+            entry = {"row": row, "method": method, "path": path, "mode": mode,
+                     "request_bytes": request_bytes, "response_bytes": response_bytes,
+                     "connections": connections, "streams": 1, "requested": requests,
+                     "nginx_fixture_id": identity, "status": "failed",
                      "server_log": str(out / f"{label}.server.log"), "raw": str(out / f"{label}.load.json")}
             try:
                 with full.server("nginx", nginx, case, variant, cpus["server"],
@@ -49,7 +59,6 @@ def run_control(nginx, h2load, fixture, cpus, out):
                     entry["application_protocol"] = full.verify_protocol(result.stdout, case)
                     entry["completed"] = run.parse_load(result.stdout, requests)
                     entry["h2load_elapsed_ns"] = h2load_duration_ns(result.stdout)
-                    entry["raw"] = str(out / f"{label}.load.json")
                     entry["status"] = "ok"
             except Exception as exc:
                 entry["error"] = repr(exc)

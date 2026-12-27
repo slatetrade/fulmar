@@ -72,7 +72,8 @@ def validate_server(name, port, case, fixture, out):
                 "additional_fields": [list(item) for item in headers if item[0] not in ("content-type", "content-length")],
                 "headers_file": str(header_path)}
     if name == "nginx":
-        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"),
+                                           fixture.get("nginx_body_mode", "buffered"))
         if identity is not None:
             verified["nginx_fixture_id"] = identity
     return verified
