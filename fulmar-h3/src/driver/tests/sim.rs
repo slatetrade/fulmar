@@ -25,7 +25,6 @@ use std::{
 };
 
 pub(super) enum SendFault {
-  WouldBlock,
   Error(io::Error),
   GsoDisable(io::Error),
 }
@@ -323,10 +322,6 @@ impl UdpIo for SimSocket {
 
       if let Some(fault) = slot.scripted_send_faults.pop_front() {
         let out = match fault {
-          SendFault::WouldBlock => {
-            slot.writable = false;
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-          }
           SendFault::Error(err) => Err(err),
           SendFault::GsoDisable(err) => {
             slot.max_send_segments = 1;

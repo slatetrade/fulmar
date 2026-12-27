@@ -40,7 +40,7 @@ enum ConnectingState<U: Udp> {
     socket: Option<U::Socket>,
   },
   Running {
-    owner: Owner<Client, U, Threads>,
+    owner: Box<Owner<Client, U, Threads>>,
     local_addr: SocketAddr,
     peer: SocketAddr,
   },
@@ -134,7 +134,7 @@ impl<U: Udp> Connecting<U> {
     let mut engine = Engine::<Client>::new(config, io.may_fragment(), now)?;
     let conn = engine.connect(now, to, &server_name)?;
     self.state = ConnectingState::Running {
-      owner: Owner::new_client(engine, conn, io),
+      owner: Box::new(Owner::new_client(engine, conn, io)),
       local_addr,
       peer: to,
     };
@@ -178,7 +178,7 @@ impl<U: Udp> Future for Connecting<U> {
         let hub = Arc::clone(owner.hub());
         hub.handles.store(1, Ordering::Release);
         let handle = ClientConnection { hub, info };
-        let driver = ClientDriver { owner };
+        let driver = ClientDriver { owner: *owner };
         Poll::Ready(Ok((handle, driver)))
       }
       Poll::Ready(OwnerDone::Closed(res)) => {
@@ -215,23 +215,8 @@ impl<U: Udp> fmt::Debug for ClientDriver<U> {
   }
 }
 
+#[cfg(test)]
 impl<U: Udp> ClientDriver<U> {
-  #[cfg(test)]
-  pub(crate) fn has_socket(&self) -> bool {
-    self.owner.has_socket()
-  }
-
-  #[cfg(test)]
-  pub(crate) fn send_errors(&self) -> u64 {
-    self.owner.send_errors()
-  }
-
-  #[cfg(test)]
-  pub(crate) fn recv_errors(&self) -> u64 {
-    self.owner.recv_errors()
-  }
-
-  #[cfg(test)]
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {
     self.owner.test_prepare_last_fetch_panic();
   }

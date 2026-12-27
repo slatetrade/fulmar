@@ -255,7 +255,7 @@ fn setup_sim_server(
   server_addr: SocketAddr,
   s_cfg: Arc<crate::engine::ServerConfig>,
 ) -> (
-  Arc<Mutex<Vec<Error>>>,
+  super::ClosedLog,
   Arc<AtomicUsize>,
   Arc<AtomicBool>,
   ::tokio::task::JoinHandle<()>,

@@ -46,6 +46,15 @@ const MAX_CONSECUTIVE_RECV_ERRORS: u8 = 16;
 /// Maximum `CONNECTION_CLOSE` packets attempted synchronously when an owner is dropped early.
 const MAX_DROP_CLOSE_PACKETS: usize = 2;
 
+/// Retained command-queue capacity floor when shrinking after bursts.
+const MIN_TABLE_SHRINK: usize = 8;
+
+#[cfg(test)]
+type EngineHook<Ro> = Box<dyn FnOnce(&mut Engine<Ro>, ConnId, Instant) + Send + 'static>;
+
+#[cfg(test)]
+type EventObserver<Ro> = Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send + 'static>;
+
 /// Commands delivered from connection handles to the owner through [`Hub::inbox`].
 pub(crate) enum Command<Ro: Role> {
   /// Graceful connection shutdown requested by a handle.
@@ -54,10 +63,10 @@ pub(crate) enum Command<Ro: Role> {
   HandlesGone,
   /// Test-only escape hatch to inspect or drive the engine directly before request APIs exist.
   #[cfg(test)]
-  With(Box<dyn FnOnce(&mut Engine<Ro>, ConnId, Instant) + Send + 'static>),
+  With(EngineHook<Ro>),
   /// Test-only observer invoked on every engine event.
   #[cfg(test)]
-  SetObserver(Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send + 'static>),
+  SetObserver(EventObserver<Ro>),
   #[cfg(not(test))]
   #[doc(hidden)]
   _Role(core::marker::PhantomData<fn() -> Ro>),
@@ -399,20 +408,16 @@ pub(crate) struct Owner<Ro: DriverRole, U: Udp, S: Sharing> {
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: Option<Box<Vec<Command<Ro>>>>,
+  commands: Vec<Command<Ro>>,
   staged: Option<Box<StagedPacket>>,
   closed: Option<Error>,
-  #[cfg(test)]
-  recv_errors: u32,
-  #[cfg(test)]
-  send_errors: u32,
   consecutive_recv_errors: u8,
   was_connected: bool,
   had_open_at_end: bool,
   io_aborted: bool,
   finished: bool,
   #[cfg(test)]
-  on_event: Option<Box<dyn FnMut(&mut Engine<Ro>, &Event, Instant) + Send>>,
+  on_event: Option<EventObserver<Ro>>,
 }
 
 impl<Ro: DriverRole, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
@@ -435,13 +440,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: None,
+      commands: Vec::new(),
       staged: None,
       closed: None,
-      #[cfg(test)]
-      recv_errors: 0,
-      #[cfg(test)]
-      send_errors: 0,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
@@ -468,11 +469,9 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: None,
+      commands: Vec::new(),
       staged: None,
       closed: None,
-      recv_errors: 0,
-      send_errors: 0,
       consecutive_recv_errors: 0,
       was_connected: false,
       had_open_at_end: false,
@@ -497,21 +496,6 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
 
   pub(crate) fn hub(&self) -> &S::Ref<Hub<Ro, S>> {
     &self.hub
-  }
-
-  #[cfg(test)]
-  pub(crate) fn has_socket(&self) -> bool {
-    self.io.is_some()
-  }
-
-  #[cfg(test)]
-  pub(crate) fn send_errors(&self) -> u64 {
-    u64::from(self.send_errors)
-  }
-
-  #[cfg(test)]
-  pub(crate) fn recv_errors(&self) -> u64 {
-    u64::from(self.recv_errors)
   }
 
   /// Drives the owner for one poll: at most 4 inner rounds, yielding if work remains, or parking
@@ -587,10 +571,6 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           Poll::Ready(Ok(())) => continue,
           Poll::Ready(Err(err)) => {
             self.staged = None;
-            #[cfg(test)]
-            {
-              self.send_errors = self.send_errors.saturating_add(1);
-            }
             let now = LazyTimer::<U::Runtime>::now();
             if err.kind() == io::ErrorKind::ConnectionRefused
               && let Some(peer) = self.peer_addr()
@@ -625,22 +605,20 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     let mut did = false;
 
     // 1. Inbox: take all waiting commands, execute at most 256; remainder stays with the owner.
-    let mut batch_cmds = match self.commands.take() {
-      Some(boxed) => *boxed,
-      None => Vec::new(),
-    };
-    self.hub.inbox.take(&mut batch_cmds);
-    if !batch_cmds.is_empty() {
-      let take = batch_cmds.len().min(MAX_COMMANDS_PER_ROUND);
-      let rest = batch_cmds.split_off(take);
-      if !rest.is_empty() {
-        self.commands = Some(Box::new(rest));
-      }
-      for cmd in batch_cmds {
+    self.hub.inbox.take(&mut self.commands);
+    if !self.commands.is_empty() {
+      let take = self.commands.len().min(MAX_COMMANDS_PER_ROUND);
+      let mut rest = self.commands.split_off(take);
+      core::mem::swap(&mut self.commands, &mut rest);
+      // `rest` holds the batch to execute; `self.commands` retains any overflow across panics.
+      for cmd in rest {
         did = true;
         self.handle_command(cmd, now);
       }
-      if self.commands.is_some() {
+      if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
+        self.commands.shrink_to(MIN_TABLE_SHRINK);
+      }
+      if !self.commands.is_empty() {
         did = true;
       }
     }
@@ -756,10 +734,6 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
             self.engine.handle_unreachable(now, peer, Unreachable::Icmp);
           }
           return true;
-        }
-        #[cfg(test)]
-        {
-          self.recv_errors = self.recv_errors.saturating_add(1);
         }
         self.consecutive_recv_errors = self.consecutive_recv_errors.saturating_add(1);
         if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
@@ -900,19 +874,8 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
                 segment_size: None,
                 src_ip: meta.source_ip(),
               };
-              let res = io.try_send(&single);
-              #[cfg(test)]
-              if res.is_err() {
-                self.send_errors = self.send_errors.saturating_add(1);
-              }
-              #[cfg(not(test))]
-              let _ = res;
+              let _ = io.try_send(&single);
             }
-          }
-        } else {
-          #[cfg(test)]
-          {
-            self.send_errors = self.send_errors.saturating_add(1);
           }
         }
         SendStep::Sent

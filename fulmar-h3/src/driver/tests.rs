@@ -489,19 +489,18 @@ impl<U: Udp> Future for ServerTask<U> {
   }
 }
 
+pub(super) type ClosedLog = Arc<std::sync::Mutex<Vec<Error>>>;
+
 /// Spawns a real-socket loopback echo server driven by `Owner<Server, U, Threads>`.
 pub(super) fn spawn_loopback_server<U: Udp>(
   bind_addr: SocketAddr,
   cfg: Arc<ServerConfig>,
 ) -> (
   SocketAddr,
-  Arc<std::sync::Mutex<Vec<Error>>>,
+  ClosedLog,
   Arc<AtomicBool>,
   ::tokio::task::JoinHandle<()>,
-)
-where
-  U: Udp,
-{
+) {
   let std_sock = std::net::UdpSocket::bind(bind_addr).unwrap();
   let io = U::Socket::from_std(std_sock).unwrap();
   let addr = io.local_addr().unwrap();
