@@ -249,20 +249,19 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(fulmar_loom)]
     let last_byte = last_byte && !self.faults.no_last_byte_wake;
 
-    let drain_started = !before.is_drain && after.is_drain;
+    let body_gone = before.body_gone != after.body_gone;
     #[cfg(fulmar_loom)]
-    let drain_started = drain_started && !self.faults.drain_unsaid;
+    let body_gone = body_gone && !self.faults.drain_unsaid;
 
     let rare_changed = before.turn != after.turn
       || before.writer_done != after.writer_done
       || before.peer_eof != after.peer_eof
-      || before.body_failed != after.body_failed
       || before.over != after.over
       || before.rare != after.rare
       || before.closing_state != after.closing_state
       || before.owes_output != after.owes_output
       || last_byte
-      || drain_started;
+      || body_gone;
 
     if rare_changed {
       for other in [Party::Loop, Party::Reader, Party::Writer] {
@@ -470,9 +469,10 @@ pub(super) struct Levels {
   below_mark: bool,
   output_empty: bool,
   ahead_can_read: bool,
-  is_drain: bool,
   peer_eof: bool,
-  body_failed: bool,
+  /// The body has failed, or was dropped or detached. Its rest, if it is to be drained, is for
+  /// whoever pumps next.
+  body_gone: bool,
   body_comes: bool,
   over: bool,
   came: u64,
@@ -674,9 +674,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         && !self.peer_eof
         && !self.closed
         && window_len < self.max_head_bytes,
-      is_drain: self.engine.input_for() == InputFor::Drain,
       peer_eof: self.peer_eof,
-      body_failed: matches!(
+      body_gone: matches!(
         self.body_state,
         BodyState::Failed | BodyState::Detached | BodyState::Abandoned
       ),
