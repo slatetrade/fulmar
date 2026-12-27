@@ -1842,11 +1842,12 @@ impl<Ro: Role> Engine<Ro> {
       }
     }
 
-    if let Some(conn) = conn_mut(&mut self.conns, id) {
-      if conn.has_told_events() && !conn.on_told_conn {
-        conn.on_told_conn = true;
-        self.told_conns.push_back(id);
-      }
+    if let Some(conn) = conn_mut(&mut self.conns, id)
+      && conn.has_told_events()
+      && !conn.on_told_conn
+    {
+      conn.on_told_conn = true;
+      self.told_conns.push_back(id);
     }
 
     if more {

@@ -811,15 +811,6 @@ impl SchedLists {
       list.insert(pos, slot);
     }
   }
-
-  pub(crate) fn clear(&mut self) {
-    for list in &mut self.ring {
-      list.clear();
-    }
-    for list in &mut self.seq {
-      list.clear();
-    }
-  }
 }
 
 /// Entry in a client connection's queued requests waiting for a bidirectional stream ID.

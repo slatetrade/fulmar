@@ -83,7 +83,7 @@ fn format_status(status: StatusCode) -> [u8; 3] {
   ]
 }
 
-fn collect_connection_values<'a>(fields: &'a Fields) -> Vec<&'a [u8]> {
+fn collect_connection_values(fields: &Fields) -> Vec<&[u8]> {
   let mut out = Vec::new();
   for field in fields.iter() {
     if field.name().eq_ignore_ascii_case("connection") {

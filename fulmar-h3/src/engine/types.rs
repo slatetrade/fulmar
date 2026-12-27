@@ -247,23 +247,24 @@ impl From<&RequestOptions> for RequestSettings {
 /// the unsent [`RequestHead`].
 #[derive(Debug)]
 pub struct OpenRefused {
-  error: Error,
-  head: RequestHead,
+  inner: Box<(Error, RequestHead)>,
 }
 
 impl OpenRefused {
-  pub(crate) const fn new(error: Error, head: RequestHead) -> Self {
-    Self { error, head }
+  pub(crate) fn new(error: Error, head: RequestHead) -> Self {
+    Self {
+      inner: Box::new((error, head)),
+    }
   }
 
   /// Returns the error describing why the request was refused.
-  pub const fn error(&self) -> &Error {
-    &self.error
+  pub fn error(&self) -> &Error {
+    &self.inner.0
   }
 
   /// Consumes the refusal and returns `(error, head)`.
   pub fn into_parts(self) -> (Error, RequestHead) {
-    (self.error, self.head)
+    *self.inner
   }
 }
 

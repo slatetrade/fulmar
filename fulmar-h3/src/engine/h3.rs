@@ -359,13 +359,13 @@ impl<Ro: Role> Conn<Ro> {
               .core
               .provide_stream(StreamRole::Request, h3_stream_id(id));
             self.flush(sc);
-            if matches!(provided, Provided::Registered) {
-              if let Some(prio) = self.core.stream_priority(h3_stream_id(id)) {
-                self.has_priority_signal = true;
-                if let Some(s) = self.streams.get_mut(slot) {
-                  s.frame_priority = Some(prio);
-                  s.priority = prio;
-                }
+            if matches!(provided, Provided::Registered)
+              && let Some(prio) = self.core.stream_priority(h3_stream_id(id))
+            {
+              self.has_priority_signal = true;
+              if let Some(s) = self.streams.get_mut(slot) {
+                s.frame_priority = Some(prio);
+                s.priority = prio;
               }
             }
             self.pump_in(slot, None, sc);
@@ -1993,9 +1993,7 @@ impl<Ro: Role> Conn<Ro> {
           s.events = 0;
           s.inbound_req = None;
         }
-      } else if fail_at_once && matches!(rx, RxState::Head | RxState::Body) {
-        self.over(slot, error.clone(), false, sc);
-      } else if rx == RxState::Head || (rx == RxState::Body && blocked) {
+      } else if rx == RxState::Head || (rx == RxState::Body && (fail_at_once || blocked)) {
         self.over(slot, error.clone(), false, sc);
       } else if rx == RxState::Body {
         self.pump_in(slot, None, sc);
@@ -2548,7 +2546,7 @@ impl<Ro: Role> Conn<Ro> {
 
     let status = head.status().code();
     let max_interim = sc.limits.common().max_interim();
-    if status == 101 || status >= 200 || status < 100 || interim_sent >= max_interim {
+    if status == 101 || !(100..200).contains(&status) || interim_sent >= max_interim {
       return Err(SendRefused::Invalid);
     }
 

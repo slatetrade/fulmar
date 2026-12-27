@@ -4367,12 +4367,10 @@ fn a_panic_takes_its_keys_along() {
     }
 
     // Open a request on connection 0 so the server holds a real StreamKey before the panic!
-    let (c0, cid0, ca0, sid0) = (
-      &mut clients[0].0,
-      clients[0].1,
-      clients[0].2,
-      clients[0].3.unwrap(),
-    );
+    let cid0 = clients[0].1;
+    let ca0 = clients[0].2;
+    let sid0 = clients[0].3.unwrap();
+    let c0 = &mut clients[0].0;
     let ck0 = c0
       .request(
         net.now(),
@@ -4450,12 +4448,13 @@ fn a_panic_takes_its_keys_along() {
       }
       flush_engine(&mut server, sa, &mut net, 10, &mut buf);
       while let Some(ev) = server.poll_event() {
-        if let Event::Closed(id, err) = ev
-          && id == sid0
-        {
-          victim_closed = Some(err);
-        } else {
-          echo_srv.handle_event(&mut server, now, &ev);
+        match ev {
+          Event::Closed(id, err) if id == sid0 => {
+            victim_closed = Some(err);
+          }
+          other => {
+            echo_srv.handle_event(&mut server, now, &other);
+          }
         }
       }
       let all_ok = survivors
