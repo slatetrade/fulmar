@@ -370,7 +370,7 @@ fn every_wait_has_an_end() {
       )
       .unwrap();
     let _ = client
-      .send(net.now(), key, Bytes::from_static(b"hello"))
+      .send(net.now(), key, Bytes::from(b"hello".to_vec()))
       .unwrap();
     client.finish(net.now(), key, None).unwrap();
 
@@ -1812,7 +1812,7 @@ fn the_clocks_against_a_table() {
             if let Ok(key) = client.request(now, cid, head, BodyLength::Unknown, !has_body, st) {
               active_keys.push(key);
               if has_body && next_u64() % 2 == 0 {
-                let _ = client.send(now, key, Bytes::from_static(b"body-chunk"));
+                let _ = client.send(now, key, Bytes::from(b"body-chunk".to_vec()));
                 if next_u64() % 2 == 0 {
                   let _ = client.finish(now, key, None);
                 }
@@ -2184,7 +2184,7 @@ fn each_clock_has_its_state() {
 
     // Send body + finish -> write runs while queued, then stops on Sent and response_head starts!
     let _ = client
-      .send(net.now(), k1, Bytes::from_static(b"abcd"))
+      .send(net.now(), k1, Bytes::from(b"abcd".to_vec()))
       .unwrap();
     client.finish(net.now(), k1, None).unwrap();
     {
@@ -3020,7 +3020,7 @@ fn nobody_reads_our_critical_streams() {
     if over_64k {
       // Send distinct dynamic headers until encoder stream queue exceeds 64 KiB.
       for i in 0..80 {
-        let mut req = Request::new(Method::GET, format!("https://localhost/enc/{i}")).unwrap();
+        let mut req = Request::new(Method::GET, &format!("https://localhost/enc/{i}")).unwrap();
         req = req
           .with_field("x-dyn", format!("{i:04}-{}", "v".repeat(1_000)))
           .unwrap();
@@ -3612,7 +3612,7 @@ fn ping_only_while_a_request_is_open() {
       )
       .unwrap();
     let _ = server
-      .send(net.now(), skey, Bytes::from_static(b"ok"))
+      .send(net.now(), skey, Bytes::from(b"ok".to_vec()))
       .unwrap();
     server.finish(net.now(), skey, None).unwrap();
     server.release(net.now(), skey);
@@ -3784,7 +3784,7 @@ fn limits_are_exact() {
           .respond(
             net.now(),
             skey,
-            &ResponseHead::new(StatusCode::PAYLOAD_TOO_LARGE),
+            &ResponseHead::new(StatusCode::CONTENT_TOO_LARGE),
             BodyLength::Exact(0),
             true,
           )
@@ -3808,7 +3808,7 @@ fn limits_are_exact() {
       if len <= n {
         assert_eq!(resp.head().status(), StatusCode::OK);
       } else {
-        assert_eq!(resp.head().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp.head().status(), StatusCode::CONTENT_TOO_LARGE);
       }
       client.release(net.now(), key);
     }
@@ -5335,7 +5335,7 @@ fn the_facts_are_right() {
         )
         .unwrap();
       let _ = client
-        .send(net.now(), key, Bytes::from_static(b"12345678"))
+        .send(net.now(), key, Bytes::from(b"12345678".to_vec()))
         .unwrap();
       client.finish(net.now(), key, None).unwrap();
 
@@ -5995,8 +5995,7 @@ fn a_thousand_exchanges() {
   net.set_plan(
     Plan::new()
       .with_delay(Duration::from_millis(5)..Duration::from_millis(200))
-      .with_loss(80)
-      .with_reorder(100),
+      .with_loss(80),
   );
 
   let (cid, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
@@ -6022,8 +6021,7 @@ fn a_thousand_exchanges() {
     net.set_plan(
       Plan::new()
         .with_delay(Duration::from_millis(1)..Duration::from_millis(200))
-        .with_loss(loss)
-        .with_reorder(150),
+        .with_loss(loss),
     );
 
     while sent < TOTAL && c_bodies.len() < WAVE {

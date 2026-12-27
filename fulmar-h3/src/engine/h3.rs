@@ -93,19 +93,16 @@ pub(crate) fn error_from_end(
     }
     End::GoAway => Error::new(ErrorKind::Closed, class).with_code(Code::NO_ERROR.get()),
     End::StreamReset(code) => Error::new(ErrorKind::Reset, class).with_code(code),
-    End::Attempt(kind) => {
-      if let Some(orig) = orig
-        && orig.kind() == kind
-        && orig.retry_class() == class
-      {
-        return orig;
+    End::Attempt(kind) => match orig {
+      Some(o) if o.kind() == kind && o.retry_class() == class => o,
+      other => {
+        let mut err = Error::new(kind, class);
+        if let Some(code) = other.as_ref().and_then(Error::code) {
+          err = err.with_code(code);
+        }
+        err
       }
-      let mut err = Error::new(kind, class);
-      if let Some(code) = orig.as_ref().and_then(Error::code) {
-        err = err.with_code(code);
-      }
-      err
-    }
+    },
     End::PeerClosed(code) => {
       if let Some(orig) = orig
         && orig.kind() == ErrorKind::Closed
@@ -148,19 +145,16 @@ pub(crate) fn error_from_end(
       }
       Error::new(ErrorKind::Closed, class)
     }
-    End::OwnClose(kind) => {
-      if let Some(orig) = orig
-        && orig.kind() == kind
-        && orig.retry_class() == class
-      {
-        return orig;
+    End::OwnClose(kind) => match orig {
+      Some(o) if o.kind() == kind && o.retry_class() == class => o,
+      other => {
+        let mut err = Error::new(kind, class);
+        if let Some(code) = other.as_ref().and_then(Error::code) {
+          err = err.with_code(code);
+        }
+        err
       }
-      let mut err = Error::new(kind, class);
-      if let Some(code) = orig.as_ref().and_then(Error::code) {
-        err = err.with_code(code);
-      }
-      err
-    }
+    },
   }
 }
 

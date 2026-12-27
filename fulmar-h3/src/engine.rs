@@ -1865,17 +1865,19 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   fn turn(&mut self, id: ConnId) {
-    let Some(conn) = self.get_mut(id) else {
-      return;
-    };
-    conn.on_work = false;
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
     let timeouts = self.state.timeouts();
     let keep_alive = self.state.keep_alive();
+    let now = self.now;
     let scratch_len = scratch_bytes(limits);
     let mut drained = false;
     let mut more = false;
+
+    let Some(conn) = conn_mut(&mut self.conns, id) else {
+      return;
+    };
+    conn.on_work = false;
 
     // Step 0 (client): check whether any QUIC frame other than CONNECTION_CLOSE arrived since
     // the previous turn, BEFORE polling QUIC events.
@@ -1883,9 +1885,9 @@ impl<Ro: Role> Engine<Ro> {
       let heard_sum = frame_rx_heard(&conn.quic);
       if heard_sum > conn.last_heard_sum {
         conn.last_heard_sum = heard_sum;
-        conn.last_heard_at = Some(self.now);
+        conn.last_heard_at = Some(now);
         if conn.clk_keep_alive.is_some() {
-          conn.clk_keep_alive = Some(self.now);
+          conn.clk_keep_alive = Some(now);
         }
       }
     }
