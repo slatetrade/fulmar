@@ -1329,7 +1329,6 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       let mut wire = encode_post_headers(b"/short", Some(100));
       wire.extend_from_slice(&encode_data(b"short"));
       peer.write(b, &wire).unwrap();
-      peer.finish(b);
       let mut evs = Vec::new();
       let drive_until = net.now() + Duration::from_millis(200);
       drive_with_peer(
@@ -1348,6 +1347,8 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         })
         .unwrap();
       let _ = server.take_request(key);
+      // Send premature FIN only after the request is handed out so the reader observes the FIN.
+      peer.finish(b);
       let mut got = Vec::new();
       let mut ended_ok = false;
       let read_until = net.now() + Duration::from_millis(200);
