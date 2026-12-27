@@ -467,6 +467,12 @@ fn sizes() {
           s.handle_datagrams(at, &m, a.data());
         }
       }
+      if c.poll_timeout().is_some_and(|t| t <= at) {
+        c.handle_timeout(at);
+      }
+      if s.poll_timeout().is_some_and(|t| t <= at) {
+        s.handle_timeout(at);
+      }
     }
   }
   let scratch_allocs = LARGE_ALLOCS.load(Ordering::Relaxed) - before_large;

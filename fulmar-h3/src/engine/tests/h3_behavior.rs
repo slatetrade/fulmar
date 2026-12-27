@@ -4048,6 +4048,12 @@ fn ranks() {
           deliver_arrival(&mut server, at, &a);
         }
       }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
     }
     assert_eq!(
       seq_finish_order,
