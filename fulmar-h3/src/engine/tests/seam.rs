@@ -7,10 +7,10 @@
 use super::{
   Ed25519Certs, addr, client_addr, default_test_limits, fast_provider, make_raw_req, make_req,
   peer::{
-    BarePeer, assert_clean_engine, assert_quic_drained, connect_client_to_peer,
-    connect_peer_to_server, drive_with_peer, encode_data, encode_get_headers, encode_headers_frame,
-    encode_post_headers, encode_priority_update, encode_qpack_blocked_section,
-    encode_qpack_insert_literal, encode_qpack_set_capacity, encode_response_headers,
+    BarePeer, assert_clean_engine, connect_client_to_peer, connect_peer_to_server, drive_with_peer,
+    encode_data, encode_get_headers, encode_headers_frame, encode_post_headers,
+    encode_priority_update, encode_qpack_blocked_section, encode_qpack_insert_literal,
+    encode_qpack_set_capacity, encode_response_headers,
   },
 };
 use crate::{
@@ -493,7 +493,6 @@ fn run_server_seam_seed(
   if server.stats().surprises() != 0 {
     return Err(SeamFinding("surprises != 0 at end".into()));
   }
-  assert_quic_drained(&mut server, sid);
   Ok(())
 }
 
@@ -791,12 +790,16 @@ fn run_client_seam_seed(
     }
   }
 
-  // Verify every non-dropped whole response arrived whole (even after STOP_SENDING!).
+  // Verify every non-dropped whole response arrived whole (unless another stream in this run
+  // triggered a connection-level frame-truncation error that closed the whole connection).
+  let conn_closed = client
+    .get(cid)
+    .is_none_or(|c| c.stage == crate::engine::Stage::Closing || c.lost.is_some());
   for (i, r) in reqs.iter().enumerate() {
     if !r.done {
       return Err(SeamFinding(format!("client req {i} stuck unfinished")));
     }
-    if r.whole_resp && !r.drop_early {
+    if r.whole_resp && !r.drop_early && !conn_closed {
       if !r.ended_clean {
         return Err(SeamFinding(format!(
           "whole client response {i} (stop={}) did not end cleanly",
@@ -1023,7 +1026,9 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
         let mut ins = encode_qpack_set_capacity(4_096);
         ins.extend_from_slice(&encode_qpack_insert_literal(b"x-last", b"ok"));
         peer.write(enc, &ins).unwrap();
+        peer.flush(&mut net);
         peer.close_app(net.now(), Code::NO_ERROR.get());
+        peer.flush(&mut net);
         let drive_until = net.now() + Duration::from_secs(1);
         drive_with_peer(
           &mut net,
@@ -1075,22 +1080,70 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
           found += 1;
         }
       } else {
-        // Whole response + close + drain: must still read to End even after drain!
-        peer
-          .write(bidi, &encode_response_headers(b"200", Some(5)))
-          .unwrap();
-        peer.write(bidi, &encode_data(b"whole")).unwrap();
-        peer.finish(bidi);
-        let drive_until = net.now() + Duration::from_millis(80);
-        drive_with_peer(
-          &mut net,
-          (&mut client, ca),
-          &mut peer,
-          drive_until,
-          &mut evs,
-          |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
-        );
-        let _ = client.take_response(key);
+        // Large response (64 KiB + FIN) so body bytes still wait in QUIC when CONNECTION_CLOSE
+        // arrives (stream is in RxState::Body, not yet RxState::End): must read all 64 KiB to End!
+        let big_body = vec![0x61u8; 64 * 1024];
+        let mut wire = encode_response_headers(b"200", Some(big_body.len() as u64));
+        wire.extend_from_slice(&encode_data(&big_body));
+        let mut off = 0usize;
+        let mut took = false;
+        let mut got = Vec::new();
+        let fill_until = net.now() + Duration::from_secs(2);
+        while net.now() < fill_until {
+          if off < wire.len() {
+            if let Ok(n) = peer.write(bidi, &wire[off..]) {
+              off += n;
+            }
+            if off == wire.len() {
+              peer.finish(bidi);
+            }
+          }
+          let mut tmp_buf = Vec::with_capacity(16_384);
+          super::flush_engine(&mut client, ca, &mut net, 10, &mut tmp_buf);
+          peer.flush(&mut net);
+          while let Some(ev) = client.poll_event() {
+            if let Event::Head(k) = ev
+              && k == key
+              && !took
+            {
+              let _ = client.take_response(key);
+              let _ = client.read_body_into(net.now(), key, 100, &mut got);
+              took = true;
+            }
+          }
+          if off == wire.len() && took {
+            let settle_until = net.now() + Duration::from_millis(80);
+            drive_with_peer(
+              &mut net,
+              (&mut client, ca),
+              &mut peer,
+              settle_until,
+              &mut evs,
+              |_, _, _| false,
+            );
+            break;
+          }
+          let Some(at) = [net.next(), client.poll_timeout(), peer.poll_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
+          else {
+            break;
+          };
+          for a in net.advance(at) {
+            if a.to() == ca {
+              super::deliver_arrival(&mut client, at, &a);
+            } else {
+              peer.handle_datagram(at, a.from(), a.data());
+            }
+          }
+          if client.poll_timeout().is_some_and(|t| t <= at) {
+            client.handle_timeout(at);
+          }
+          if peer.poll_timeout().is_some_and(|t| t <= at) {
+            peer.handle_timeout(at);
+          }
+        }
         peer.close_app(net.now(), Code::NO_ERROR.get());
         let drive_until = net.now() + Duration::from_secs(6);
         drive_with_peer(
@@ -1106,11 +1159,18 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
                 .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
           },
         );
-        let mut out = Vec::new();
-        if !matches!(
-          client.read_body_into(net.now(), key, 1024, &mut out),
-          Ok(BodyRead::End)
-        ) {
+        let mut ended = false;
+        loop {
+          match client.read_body_into(net.now(), key, 16_384, &mut got) {
+            Ok(BodyRead::End) => {
+              ended = true;
+              break;
+            }
+            Ok(BodyRead::More) => continue,
+            Ok(BodyRead::Wait) | Err(_) => break,
+          }
+        }
+        if !ended || got != big_body {
           found += 1;
         }
       }

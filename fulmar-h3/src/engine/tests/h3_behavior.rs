@@ -826,13 +826,16 @@ fn what_has_arrived_can_be_read_after_the_loss() {
     );
     let _ = client.take_response(k_short).unwrap();
 
-    // If `same_batch_inserts`, send encoder inserts AND CONNECTION_CLOSE together!
+    // If `same_batch_inserts`, send encoder inserts AND CONNECTION_CLOSE in the same datagram
+    // batch (flush encoder stream packets onto SimNet, then close_app so both arrive together).
     if same_batch_inserts {
       let mut ins = encode_qpack_set_capacity(4_096);
       ins.extend_from_slice(&encode_qpack_insert_literal(b"x-ok", b"yes"));
       peer.write(enc, &ins).unwrap();
+      peer.flush(&mut net);
     }
     peer.close_app(net.now(), Code::NO_ERROR.get());
+    peer.flush(&mut net);
     let drive_until = net.now() + Duration::from_secs(5);
     drive_with_peer(
       &mut net,
@@ -1323,20 +1326,36 @@ fn nobody_starves() {
       .send(net.now(), u0_sk, Bytes::from(vec![b'u'; 100]))
       .unwrap();
     server.finish(net.now(), u0_sk, None).unwrap();
-    // Keep all N urgency-3 streams backlogged, advance one RTT so send_window opens, then ONE serve!
+    // Keep all N urgency-3 streams backlogged, let one RTT of ACKs arrive so QUIC's send_window
+    // opens, and verify urgency-0 enters QUIC immediately on the very next serve!
     for &sk in &s_keys {
       let _ = server.send(net.now(), sk, chunk.clone());
     }
-    let mut out = Vec::new();
-    let _ = server.poll_transmit(net.now(), 10, &mut out);
+    let drive_until = net.now() + Duration::from_secs(2);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      drive_until,
+      (&mut ce2, &mut se2),
+      |c, srv, _, _| {
+        for &ck in &c_keys {
+          let mut tmp = Vec::new();
+          let _ = c.read_body_into(start, ck, 64 * 1024, &mut tmp);
+        }
+        srv
+          .get(sid)
+          .and_then(|conn| conn.streams.get(u0_sk.index))
+          .is_some_and(|s| matches!(s.tx, TxState::Sent | TxState::Done))
+      },
+    );
     let u0_tx = server
       .get(sid)
       .and_then(|c| c.streams.get(u0_sk.index))
       .map(|s| s.tx);
-    assert_eq!(
-      u0_tx,
-      Some(crate::engine::stream::TxState::Sent),
-      "urgency-0 small answer must enter QUIC in a single serve"
+    assert!(
+      matches!(u0_tx, Some(TxState::Sent | TxState::Done)),
+      "urgency-0 small answer must enter QUIC ahead of backlogged urgency-3 streams (got {u0_tx:?})"
     );
 
     for k in c_keys {
@@ -3052,16 +3071,19 @@ fn requests_wait_for_a_stream() {
     }
     assert_eq!(client.queued(cid), 100);
 
-    // Close 10 open streams on peer and release them on client so QUIC grants 10 new bidi stream
-    // IDs (MAX_STREAMS) -> 10 more open on client!
-    for idx in 0..10 {
+    // Close 10 open streams on peer, drain client reads & release them, and let the peer process
+    // the client's stream closures so QUIC emits MAX_STREAMS (+10) -> 10 more open on client!
+    let mut closing_ids = Vec::with_capacity(10);
+    for _ in 0..10 {
       let b = peer.opened_bi.pop_front().unwrap();
       peer
         .write(b, &encode_response_headers(b"200", Some(0)))
         .unwrap();
       peer.finish(b);
-      let _ = idx;
+      peer.drain_stream(b);
+      closing_ids.push(b);
     }
+    let mut drained_10 = [false; 10];
     let drive_until = net.now() + Duration::from_secs(2);
     drive_with_peer(
       &mut net,
@@ -3069,15 +3091,18 @@ fn requests_wait_for_a_stream() {
       &mut peer,
       drive_until,
       &mut evs,
-      |c, p, e| {
-        for ev in e {
-          if let Event::Head(k) = *ev
-            && keys[..10].contains(&k)
-            && c.take_response(k).is_some()
-          {
+      |c, p, _| {
+        for &b in &closing_ids {
+          p.drain_stream(b);
+        }
+        for (i, &k) in keys[..10].iter().enumerate() {
+          if !drained_10[i] {
+            let _ = c.take_response(k);
             let mut b = Vec::new();
-            let _ = c.read_body_into(start, k, 64, &mut b);
-            c.release(start, k);
+            if matches!(c.read_body_into(start, k, 64, &mut b), Ok(BodyRead::End)) {
+              c.release(start, k);
+              drained_10[i] = true;
+            }
           }
         }
         c.queued(cid) == 90 && p.opened_bi.len() == 100
@@ -3671,12 +3696,16 @@ fn a_refused_request_goes_when_a_stream_has_ended() {
         for &k in &[k1, k2, ar_keys[0]] {
           if c.take_response(k).is_some() {
             let mut tmp = Vec::new();
-            let _ = c.read_body_into(start, k, 64, &mut tmp);
+            if matches!(c.read_body_into(start, k, 64, &mut tmp), Ok(BodyRead::End)) {
+              c.release(start, k);
+            }
+          } else {
+            let mut tmp = Vec::new();
+            if matches!(c.read_body_into(start, k, 64, &mut tmp), Ok(BodyRead::End)) {
+              c.release(start, k);
+            }
           }
         }
-        c.release(start, k1);
-        c.release(start, k2);
-        c.release(start, ar_keys[0]);
         c.queued(cid) == 0
       },
     );

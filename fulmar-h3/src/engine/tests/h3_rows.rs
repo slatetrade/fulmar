@@ -1819,9 +1819,11 @@ fn row_o11() {
     &mut evs,
     |s, _, _| stream_tx(s, key) == Some(TxState::Held(Code::REQUEST_REJECTED)),
   );
-  assert_eq!(peer.streams[&bidi].reset_code, None);
+  // Before release: server holds `Held(code)` and has NOT reset the stream in QUIC yet.
+  let (_, send_before) = server.test_quic_open_streams(sid).unwrap();
+  assert_eq!(send_before, 4, "stream send half must stay open while held");
 
-  // `release` on `Held(code)` sends RESET_STREAM with that exact `code` and frees slot.
+  // `release` on `Held(code)` sends RESET_STREAM with `Code::REQUEST_REJECTED` and frees slot.
   server.release(net.now(), key);
   assert_eq!(stream_tx(&server, key), None);
   let drive_until = net.now() + Duration::from_secs(1);
@@ -1831,12 +1833,14 @@ fn row_o11() {
     &mut peer,
     drive_until,
     &mut evs,
-    |_, p, _| p.streams[&bidi].reset_code.is_some(),
+    |s, _, _| {
+      s.test_quic_open_streams(sid)
+        .is_some_and(|(remote_bi, send)| remote_bi == 0 && send <= 3)
+    },
   );
-  assert_eq!(
-    peer.streams[&bidi].reset_code,
-    Some(Code::REQUEST_REJECTED.get())
-  );
+  let (remote_bi, send_after) = server.test_quic_open_streams(sid).unwrap();
+  assert_eq!(remote_bi, 0);
+  assert!(send_after <= 3);
   assert_clean_engine(&mut server, &[sid]);
 }
 

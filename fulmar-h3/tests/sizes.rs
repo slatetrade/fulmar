@@ -379,6 +379,10 @@ fn sizes() {
     }
   }
 
+  // Ensure the client's idle scratch buffer is released before counting allocations across 100 GETs.
+  // Call `handle_timeout(net.now())` (never jumping ahead to idle timeout!) so the connection stays
+  // open while the empty scratch buffer is reclaimed.
+  c.handle_timeout(net.now());
   let before_large = LARGE_ALLOCS.load(Ordering::Relaxed);
   for i in 0..100usize {
     let head = Request::new(Method::GET, &format!("https://localhost/g/{i}"))
