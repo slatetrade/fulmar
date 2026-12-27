@@ -21,8 +21,8 @@ const LOOKUPS: usize = 1 << LOOKUP_BITS;
 /// - bits 16 to 31: the octets, the first one lowest.
 ///
 /// Tables of 13 and 14 bits need no more room if the octets are looked up apart. They take
-/// up to a fifth less time for a value of a kilobyte, and up to a fifth more for the
-/// strings of a head, where they save few look-ups and each one costs more.
+/// a sixth to a third less time for a value of a kilobyte, and up to a quarter more for
+/// the strings of a head, where they save few look-ups and each one costs more.
 ///
 /// The low two fields of a few entries can be added up without one running into the
 /// other. And a shift by an entry is a shift by its first field: only the lowest six
