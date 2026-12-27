@@ -31,6 +31,47 @@ pub use http_semantics::priority::Priority;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
 pub mod engine;
 
+#[cfg(all(
+  feature = "tokio",
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+mod driver;
+
+#[cfg(all(
+  feature = "tokio",
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "tokio",
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+  )))
+)]
+pub use driver::{ClientConnection, ClientDriver, Connecting, Udp};
+
+/// HTTP/3 driver bindings for the `tokio` runtime.
+#[cfg(all(
+  feature = "tokio",
+  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(
+    feature = "tokio",
+    any(feature = "tls-ring", feature = "tls-aws-lc-rs")
+  )))
+)]
+pub mod tokio {
+  pub use crate::driver::udp::TokioUdp;
+
+  /// A connection attempt driven on [`TokioUdp`].
+  pub type Connecting = crate::Connecting<TokioUdp>;
+
+  /// A client connection owner driven on [`TokioUdp`].
+  pub type ClientDriver = crate::ClientDriver<TokioUdp>;
+}
+
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 mod options;
 

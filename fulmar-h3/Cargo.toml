@@ -14,7 +14,9 @@ categories = ["network-programming", "asynchronous", "web-programming"]
 publish = false
 
 [features]
-default = ["tls-aws-lc-rs"]
+default = ["tls-aws-lc-rs", "tokio"]
+# The driver on tokio.
+tokio = ["dep:tokio", "dep:quinn-udp", "dep:agnostic-lite", "dep:fulmar-net", "agnostic-lite/tokio", "fulmar-net/tokio"]
 # A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins, but not
 # inside of quinn-proto: it seals the tokens that prove a client's address with ring.
 tls-ring = ["fulmar-tls/tls-ring", "quinn-proto/ring"]
@@ -33,6 +35,10 @@ fulmar-proto = { workspace = true }
 fulmar-trace.workspace = true
 fulmar-tls = { workspace = true, features = ["std", "rustls"] }
 quinn-proto.workspace = true
+quinn-udp = { workspace = true, optional = true }
+fulmar-net = { workspace = true, optional = true }
+agnostic-lite = { workspace = true, features = ["std", "time"], optional = true }
+tokio = { version = "1", default-features = false, features = ["net"], optional = true }
 bytes.workspace = true
 zeroize = { version = "1.8", default-features = false }
 
@@ -42,6 +48,7 @@ quic-sim = { path = "../tests/quic-sim" }
 rcgen.workspace = true
 # Listens to the trace, for the test that it holds no secret.
 tracing = { workspace = true, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 
 [package.metadata.docs.rs]
 all-features = true
