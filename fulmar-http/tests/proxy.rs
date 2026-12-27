@@ -607,6 +607,10 @@ async fn the_password_stays_with_the_proxy() {
 
 #[tokio::test]
 async fn forwarded_connections_are_pooled() {
+  // Either test can register the shared dial callsite first. Enable it on both threads
+  // while keeping the recordings independent.
+  let _trace_guard = tracing::subscriber::set_default(RecordingSubscriber::new());
+
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let proxy_addr = listener.local_addr().unwrap();
 
