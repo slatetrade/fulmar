@@ -258,3 +258,36 @@ async fn a_head_leaves_the_source_alone() {
     }
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn pending_sources_keep_their_places_after_reset() {
+  let (mut server, mut client) = setup(71_007);
+  let polls = Arc::new(AtomicUsize::new(0));
+  let abandoned = Arc::new(AtomicUsize::new(0));
+  let mut responses = Vec::new();
+  let mut cx = Context::from_waker(Waker::noop());
+  for _ in 0..100 {
+    let sid = request(&mut client, "GET");
+    let (_, responder) = pull(&mut server, &mut client).into_parts();
+    let source = PendingSource {
+      polls: Arc::clone(&polls),
+      abandoned: Arc::clone(&abandoned),
+    };
+    let mut response = Box::pin(
+      responder
+        .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(source)))),
+    );
+    assert!(response.as_mut().poll(&mut cx).is_pending());
+    pump(&mut server, &mut client);
+    assert_eq!(client.stream(sid).and_then(|s| s.status()), Some("200"));
+    client.reset_stream(sid, H2Error::Cancel).unwrap();
+    step_client(&mut client);
+    pump(&mut server, &mut client);
+    responses.push(response);
+  }
+  assert_eq!(polls.load(Ordering::SeqCst), 100);
+  refused(&mut server, &mut client, "GET");
+  drop(responses);
+  assert_eq!(abandoned.load(Ordering::SeqCst), 100);
+  reused(&mut server, &mut client);
+}

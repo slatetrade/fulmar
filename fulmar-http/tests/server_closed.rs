@@ -1,0 +1,238 @@
+#![cfg(feature = "tokio")]
+
+use agnostic_net::TcpListener as _;
+use fulmar_http::{
+  AcceptorOptions, BodyLength, BodyWriter, Response, ServerConnection, ServerOptions, StatusCode,
+};
+use std::{
+  future::Future,
+  net::SocketAddr,
+  pin::pin,
+  task::{Context, Waker},
+  time::Duration,
+};
+use tokio::{
+  io::{AsyncReadExt as _, AsyncWriteExt as _},
+  net::TcpStream,
+  sync::oneshot,
+  task::JoinHandle,
+  time::timeout,
+};
+
+type TokioNet = agnostic_net::tokio::Net;
+
+#[derive(Clone, Copy)]
+enum Version {
+  Http11,
+  #[cfg(feature = "h2")]
+  H2,
+}
+
+#[derive(Clone, Copy)]
+enum End {
+  Disconnect,
+  DropConnection,
+  #[cfg(feature = "h2")]
+  Reset,
+}
+
+#[cfg(feature = "h2")]
+fn h2_request(method: &str) -> Vec<u8> {
+  use fulmar_h2::proto::{Client, Connection, Limits};
+
+  let mut connection = Connection::<Client>::new(Limits::for_client());
+  connection.start().unwrap();
+  let headers = [
+    (":method", method),
+    (":scheme", "http"),
+    (":authority", "localhost"),
+    (":path", "/"),
+  ];
+  connection.send_request(&headers, true).unwrap();
+  let mut wire = Vec::new();
+  while let Some(transmit) = connection.poll_transmit() {
+    let len = transmit.bytes().len();
+    wire.extend_from_slice(transmit.bytes());
+    connection.consume_transmit(len).unwrap();
+  }
+  wire
+}
+
+async fn read_head(client: &mut TcpStream, version: Version, omitted: bool) {
+  match version {
+    Version::Http11 => {
+      let _ = omitted;
+      let mut head = Vec::new();
+      while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        client.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+        assert!(head.len() <= 16 * 1024);
+      }
+      assert!(head.starts_with(b"HTTP/1.1 "));
+    }
+    #[cfg(feature = "h2")]
+    Version::H2 => loop {
+      let mut header = [0u8; 9];
+      client.read_exact(&mut header).await.unwrap();
+      let len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+      assert!(len <= 16 * 1024);
+      let mut payload = vec![0; len];
+      client.read_exact(&mut payload).await.unwrap();
+      let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+      if header[3] == 4 && header[4] & 1 == 0 {
+        client
+          .write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])
+          .await
+          .unwrap();
+      }
+      if header[3] == 1 && stream == 1 {
+        assert_eq!(header[4] & 1 != 0, omitted);
+        break;
+      }
+      assert_ne!(header[3], 7, "unexpected GOAWAY");
+    },
+  }
+}
+
+async fn start(
+  version: Version,
+  method: &str,
+  status: StatusCode,
+) -> (
+  TcpStream,
+  BodyWriter<TokioNet>,
+  oneshot::Sender<()>,
+  JoinHandle<()>,
+) {
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let mut client = TcpStream::connect(listener.local_addr().unwrap())
+    .await
+    .unwrap();
+  match version {
+    Version::Http11 => {
+      let request = format!("{method} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      client.write_all(request.as_bytes()).await.unwrap();
+    }
+    #[cfg(feature = "h2")]
+    Version::H2 => client.write_all(&h2_request(method)).await.unwrap(),
+  }
+  let (tcp, _) = listener.accept().await.unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  let mut connection = ServerConnection::accept(tcp, &options).await.unwrap();
+  let exchange = connection.next_request().await.unwrap().unwrap();
+  let (_, responder) = exchange.into_parts();
+  let writer = responder
+    .start(Response::new(status).map_body(|_| ()), BodyLength::Unknown)
+    .await
+    .unwrap();
+  let (drop_tx, drop_rx) = oneshot::channel();
+  let driver = tokio::spawn(async move {
+    tokio::select! {
+      _ = drop_rx => {},
+      result = connection.next_request() => {
+        assert!(!matches!(result, Ok(Some(_))), "unexpected request");
+      },
+    }
+  });
+  let omitted =
+    method == "HEAD" || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED;
+  timeout(
+    Duration::from_secs(3),
+    read_head(&mut client, version, omitted),
+  )
+  .await
+  .expect("response head");
+  (client, writer, drop_tx, driver)
+}
+
+async fn hears(version: Version, method: &str, status: StatusCode, end: End) {
+  let (client, mut writer, drop_connection, driver) =
+    timeout(Duration::from_secs(3), start(version, method, status))
+      .await
+      .expect("connection and response head");
+  #[cfg(feature = "h2")]
+  let mut client = client;
+  let mut drop_connection = Some(drop_connection);
+
+  {
+    let first = writer.closed();
+    tokio::pin!(first);
+    assert!(
+      timeout(Duration::from_millis(30), first.as_mut())
+        .await
+        .is_err(),
+      "a connected client must not be reported closed"
+    );
+  }
+
+  {
+    let again = writer.closed();
+    tokio::pin!(again);
+    assert!(
+      timeout(Duration::from_millis(30), again.as_mut())
+        .await
+        .is_err(),
+      "a cancelled wait must be safe to start again"
+    );
+    match end {
+      End::Disconnect => drop(client),
+      End::DropConnection => {
+        drop_connection.take().unwrap().send(()).unwrap();
+      }
+      #[cfg(feature = "h2")]
+      End::Reset => {
+        client
+          .write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8])
+          .await
+          .unwrap();
+      }
+    }
+    timeout(Duration::from_secs(3), again.as_mut())
+      .await
+      .expect("the closed wait must wake");
+  }
+  {
+    let mut ready = pin!(writer.closed());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+      ready.as_mut().poll(&mut cx).is_ready(),
+      "closed must stay ready"
+    );
+  }
+  drop(writer);
+  drop(drop_connection);
+  timeout(Duration::from_secs(3), driver)
+    .await
+    .expect("connection driver must end")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closed_is_heard() {
+  hears(Version::Http11, "GET", StatusCode::OK, End::Disconnect).await;
+  for (method, status) in [
+    ("HEAD", StatusCode::OK),
+    ("GET", StatusCode::NO_CONTENT),
+    ("GET", StatusCode::NOT_MODIFIED),
+  ] {
+    hears(Version::Http11, method, status, End::DropConnection).await;
+  }
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test]
+async fn closed_is_heard_http2() {
+  hears(Version::H2, "GET", StatusCode::OK, End::Reset).await;
+  hears(Version::H2, "GET", StatusCode::OK, End::Disconnect).await;
+  for (method, status) in [
+    ("HEAD", StatusCode::OK),
+    ("GET", StatusCode::NO_CONTENT),
+    ("GET", StatusCode::NOT_MODIFIED),
+  ] {
+    hears(Version::H2, method, status, End::DropConnection).await;
+  }
+}
