@@ -738,6 +738,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
   }
 
   /// Detaches an unread request body once the response is complete.
+  ///
+  /// Call it in the critical section in which the engine has completed the response: from then on
+  /// the engine drains a body that nobody has begun to read, and a first read would wait for it.
   pub(super) fn detach_unread_body(&mut self, now: Instant) {
     if self.body_state == BodyState::Comes && !self.body_begun {
       self.consume_lent();
