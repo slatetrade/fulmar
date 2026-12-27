@@ -442,6 +442,7 @@ pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
       }
       return FillOutcome::Retry;
     };
+    let room = pushed.room();
     if let Some(w) = pushed.into_waker() {
       wake.push(w);
     }
@@ -452,7 +453,6 @@ pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
       port.cell_ended = true;
       return FillOutcome::Done;
     }
-    let room = pushed.room();
     if room == 0 {
       port.is_stopped = true;
       return FillOutcome::Done;

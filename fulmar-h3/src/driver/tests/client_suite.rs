@@ -17,7 +17,7 @@ use crate::{
 use core::{
   future::Future,
   pin::Pin,
-  task::{Context, Poll, Wake, Waker},
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 use fulmar_net::LazyTimer;
@@ -35,6 +35,7 @@ use std::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
+  task::Wake,
   time::Instant,
 };
 

@@ -32,8 +32,8 @@ use core::{
 };
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
-  BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
-  SendError, Version, Wait,
+  BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RetryClass, SendError, Version,
+  Wait,
   mux::{InboundCell, Inbox, Lock, Reply, Sharing},
 };
 use std::{
@@ -104,7 +104,7 @@ pub(crate) trait HubStatsOps: Send + Sync {
 }
 
 /// Role-specific driver state, commands, and atomic statistics storage.
-pub(crate) trait DriverRole<S: Sharing>: Role + 'static {
+pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   type HubStats: HubStatsOps;
   type ConnSlot: Copy + Send + Sync;
   type Config: Send + Sync;
@@ -461,7 +461,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   pub(crate) fn load_refusal_or_closed(&self) -> Error {
     self
       .refusal
-      .with(Clone::clone)
+      .with(|slot| slot.clone())
       .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unprocessed))
   }
 }
@@ -632,7 +632,10 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
   }
 }
 
-impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
+impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S>
+where
+  Self: ClientOwnerOps<S>,
+{
   fn conn_id(&self) -> Option<ConnId> {
     Ro::conn_id(self.conn)
   }
@@ -906,7 +909,7 @@ impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
     let pull_keys = self
       .ports
       .as_mut()
-      .map_or_else(Vec::new, Ports::take_pulls_buf);
+      .map_or_else(Vec::new, |ports| ports.take_pulls_buf());
     for &key in &pull_keys {
       if self.feed_client_port(key, now, lease) {
         did = true;
@@ -1911,7 +1914,7 @@ impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
 
 /// Client-only operations needing `Engine<Client>` methods (`request`, `take_response`, `refusal`)
 /// and `ClientConfig` limits.
-trait ClientOwnerOps<S: Sharing> {
+pub(crate) trait ClientOwnerOps<S: Sharing> {
   fn handle_client_open(&mut self, open: Open<S>, now: Instant, lease: &mut ScratchLease);
   fn handle_client_head(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease);
   fn maybe_publish_refusal(&mut self);
@@ -1996,7 +1999,7 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
       }
       Err(refused) => {
         let (err, head) = refused.into_parts();
-        let recovered = Open {
+        let recovered = Open::<S> {
           head,
           length,
           body,
@@ -2015,7 +2018,7 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
     while let Some(resp) = self.engine.take_response(key) {
       if resp.is_interim() {
         fulmar_trace::debug!(
-          status = resp.head().status().as_u16(),
+          status = resp.head().status().code(),
           "received interim HTTP/3 response"
         );
         continue;
@@ -2062,11 +2065,12 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
           let mut is_stopped = false;
           let mut cell_ended = false;
           if let Some(pushed) = cell.push(&mut arrived, 0) {
+            let room = pushed.room();
             push_or_wake(lease, pushed.into_waker());
             if let Some(end) = initial_end {
               push_or_wake(lease, cell.end(end));
               cell_ended = true;
-            } else if pushed.room() == 0 {
+            } else if room == 0 {
               is_stopped = true;
             }
           }
