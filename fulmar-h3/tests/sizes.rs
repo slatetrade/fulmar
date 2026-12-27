@@ -293,14 +293,20 @@ fn sizes() {
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"
   );
 
-  // Sanity guard: datagram_receive_buffer_size(None) avoids 1.25 MB/conn; idle connections must
-  // stay well under 100 KiB each (exact baseline pinned after first CI measurement).
+  // Measured idle memory on Linux x86_64: client = 21,349 B/conn, server = 21,587 B/conn.
+  // Hold each role within +-10% of the measured baseline.
+  const CLIENT_BASELINE: usize = 21_349;
+  const SERVER_BASELINE: usize = 21_587;
+  let client_min = CLIENT_BASELINE * 9 / 10;
+  let client_max = CLIENT_BASELINE * 11 / 10;
+  let server_min = SERVER_BASELINE * 9 / 10;
+  let server_max = SERVER_BASELINE * 11 / 10;
   assert!(
-    client_per_conn > 1_024 && client_per_conn < 100 * 1024,
-    "unexpected idle client connection size: {client_per_conn} B"
+    (client_min..=client_max).contains(&client_per_conn),
+    "idle client connection size {client_per_conn} B outside +-10% of {CLIENT_BASELINE} B ({client_min}..={client_max})"
   );
   assert!(
-    server_per_conn > 1_024 && server_per_conn < 100 * 1024,
-    "unexpected idle server connection size: {server_per_conn} B"
+    (server_min..=server_max).contains(&server_per_conn),
+    "idle server connection size {server_per_conn} B outside +-10% of {SERVER_BASELINE} B ({server_min}..={server_max})"
   );
 }
