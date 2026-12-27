@@ -639,14 +639,13 @@ pub(super) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[Co
     if engine
       .get(cid)
       .is_some_and(|c| c.streams.is_empty() && c.ids.is_empty())
+      && let Some((remote_bi, send)) = engine.test_quic_open_streams(cid)
     {
-      if let Some((remote_bi, send)) = engine.test_quic_open_streams(cid) {
-        assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
-        assert!(
-          send <= 3,
-          "leaked send streams in QUIC: expected <= 3 critical uni streams, got {send}"
-        );
-      }
+      assert_eq!(remote_bi, 0, "leaked remote bidi streams in QUIC");
+      assert!(
+        send <= 3,
+        "leaked send streams in QUIC: expected <= 3 critical uni streams, got {send}"
+      );
     }
   }
 }

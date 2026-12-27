@@ -259,15 +259,10 @@ fn a_core_that_stops_short() {
 
     // Read body before insert 1 arrives -> trailers block until insert 1 arrives!
     let mut got = Vec::new();
-    loop {
-      match server
-        .read_body_into(net.now(), key, 4096, &mut got)
-        .unwrap()
-      {
-        BodyRead::More => continue,
-        BodyRead::Wait | BodyRead::End => break,
-      }
-    }
+    while let BodyRead::More = server
+      .read_body_into(net.now(), key, 4096, &mut got)
+      .unwrap()
+    {}
 
     for b in &ins1 {
       peer.write(enc, &[*b]).unwrap();

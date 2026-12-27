@@ -88,13 +88,6 @@ impl ClientOptions {
     self.isolate_panics = isolate;
     self
   }
-
-  #[cfg(test)]
-  #[must_use]
-  pub(crate) fn test_max_core_events(mut self, places: usize) -> Self {
-    self.max_core_events = Some(places);
-    self
-  }
 }
 
 impl fmt::Debug for ClientOptions {

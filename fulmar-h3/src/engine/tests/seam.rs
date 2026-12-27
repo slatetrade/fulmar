@@ -812,7 +812,7 @@ fn run_client_seam_seed(
       client.get(cid).unwrap().streams.live()
     )));
   }
-  let _ = reqs.iter().map(|r| r.send_100).count();
+  let _ = reqs.iter().any(|r| r.send_100);
   Ok(())
 }
 

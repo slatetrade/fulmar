@@ -392,11 +392,10 @@ impl EchoServer {
     if server
       .respond(now, key, &head, BodyLength::Exact(len as u64), len == 0)
       .is_ok()
+      && len > 0
     {
-      if len > 0 {
-        let _ = server.send(now, key, Bytes::from(body));
-        let _ = server.finish(now, key, None);
-      }
+      let _ = server.send(now, key, Bytes::from(body));
+      let _ = server.finish(now, key, None);
     }
     server.release(now, key);
   }

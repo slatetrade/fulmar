@@ -744,7 +744,42 @@ impl<Ro: Role> Engine<Ro> {
       }
     }
     for id in matching {
-      self.let_go(id, Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      let why = Error::new(ErrorKind::Connect, RetryClass::Unprocessed);
+      let isolate = self.state.isolate_panics();
+      let limits = self.state.limits();
+      let scratch_len = scratch_bytes(limits);
+      let Some(conn) = conn_mut(&mut self.conns, id) else {
+        continue;
+      };
+      if conn.why.is_none() {
+        conn.why = Some(why.clone());
+      }
+      conn.stage = Stage::Closing;
+      conn.next = None;
+      let handle = conn.handle;
+      let mut sc = Scratch {
+        head_builder: &mut self.head_builder,
+        scratch: &mut self.scratch,
+        scratch_len,
+        out_buf: &mut self.out_buf,
+        date: self.date,
+        limits,
+        now,
+        stats: &mut self.stats,
+        events: &mut self.events,
+        #[cfg(test)]
+        faults: self.faults,
+      };
+      conn.fail_all(why, &mut sc);
+      conn.drained_from_quic = true;
+      if wall(isolate, || {
+        self.endpoint.handle_event(handle, EndpointEvent::drained())
+      })
+      .is_err()
+      {
+        self.endpoint_fell("endpoint.drained");
+      }
+      self.gone(id);
     }
   }
 
@@ -1778,12 +1813,11 @@ impl<Ro: Role> Engine<Ro> {
           })
         };
         if final_poll.is_err() {
-          fulmar_trace::error!(place = "poll", "QUIC connection panicked");
-          self.stats.panics = self.stats.panics.saturating_add(1);
-          let class = self.retry_class(id);
           if let Some(conn) = self.get_mut(id) {
-            conn.why = Some(Error::new(ErrorKind::Internal, class));
+            conn.drained_from_quic = true;
           }
+          self.fell(id, "poll");
+          return;
         }
         self.gone(id);
         return;
@@ -1934,7 +1968,12 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   fn let_go(&mut self, id: ConnId, why: Error) {
-    let Some(mut conn) = self.take_conn(id) else {
+    let mut conn = if let Some(conn) = self.take_conn(id) {
+      conn
+    } else if let Some(conn) = self.leaving.remove(&id) {
+      self.open = self.open.saturating_sub(1);
+      conn
+    } else {
       return;
     };
     if conn.in_handshakes {
@@ -1942,14 +1981,16 @@ impl<Ro: Role> Engine<Ro> {
       self.handshakes = self.handshakes.saturating_sub(1);
       self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
     }
-    let handle = conn.handle;
     let isolate = self.state.isolate_panics();
-    if wall(isolate, || {
-      self.endpoint.handle_event(handle, EndpointEvent::drained())
-    })
-    .is_err()
-    {
-      self.endpoint_fell("endpoint.drained");
+    if !conn.drained_from_quic {
+      let handle = conn.handle;
+      if wall(isolate, || {
+        self.endpoint.handle_event(handle, EndpointEvent::drained())
+      })
+      .is_err()
+      {
+        self.endpoint_fell("endpoint.drained");
+      }
     }
     if wall(isolate, || drop(conn)).is_err() {
       fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
@@ -2360,10 +2401,6 @@ impl<Ro: Role> Engine<Ro> {
 
   pub(crate) fn test_accepted_0rtt(&self, id: ConnId) -> bool {
     self.get(id).is_some_and(|conn| conn.quic.accepted_0rtt())
-  }
-
-  pub(crate) fn test_scratch_cap(&self) -> usize {
-    self.scratch.capacity()
   }
 
   pub(crate) fn test_quic_open_streams(&mut self, id: ConnId) -> Option<(u64, usize)> {

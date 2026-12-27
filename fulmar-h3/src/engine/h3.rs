@@ -444,6 +444,16 @@ impl<Ro: Role> Conn<Ro> {
       let read_on_blocked = false;
 
       if blocked && !read_on_blocked {
+        #[cfg(test)]
+        let skip_lost = sc.faults.lost_pump_waits;
+        #[cfg(not(test))]
+        let skip_lost = false;
+        if !skip_lost && let Some(err) = self.lost.clone() {
+          let stream_err = self.stream_conn_error(slot, err);
+          self.over(slot, stream_err, false, sc);
+          self.free(slot, sc);
+          return;
+        }
         match self.quic.recv_stream(id).received_reset() {
           Ok(Some(code)) => self.peer_reset(slot, Code::new(code.into_inner()), sc),
           Ok(None) => {}
@@ -528,7 +538,9 @@ impl<Ro: Role> Conn<Ro> {
           #[cfg(not(test))]
           let skip_lost = false;
           if !skip_lost && let Some(err) = self.lost.clone() {
-            self.over(slot, err, false, sc);
+            let stream_err = self.stream_conn_error(slot, err);
+            self.over(slot, stream_err, false, sc);
+            self.free(slot, sc);
           }
           return;
         }
@@ -618,8 +630,14 @@ impl<Ro: Role> Conn<Ro> {
                     decoded_req = Some(res);
                     got_final_head = true;
                   }
-                  Err(DecodeHeadError::TooLarge) => late.head_too_large = true,
-                  Err(DecodeHeadError::BadHead(kind)) => late.bad_head = Some(kind),
+                  Err(DecodeHeadError::TooLarge) => {
+                    late.head_too_large = true;
+                    break;
+                  }
+                  Err(DecodeHeadError::BadHead(kind)) => {
+                    late.bad_head = Some(kind);
+                    break;
+                  }
                 }
               }
               Ok(Some(Frame::Response { interim, headers })) => {
@@ -629,6 +647,9 @@ impl<Ro: Role> Conn<Ro> {
                       interim_so_far = interim_so_far.saturating_add(1);
                       if interim_so_far > max_interim {
                         late.too_many_interim = true;
+                        late.let_go = false;
+                        late.never_send = false;
+                        break;
                       } else if head.status() == StatusCode::CONTINUE {
                         if held_so_far {
                           held_so_far = false;
@@ -647,12 +668,25 @@ impl<Ro: Role> Conn<Ro> {
                       }
                     }
                   }
-                  Err(DecodeHeadError::TooLarge) => late.head_too_large = true,
-                  Err(DecodeHeadError::BadHead(kind)) => late.bad_head = Some(kind),
+                  Err(DecodeHeadError::TooLarge) => {
+                    late.head_too_large = true;
+                    late.let_go = false;
+                    late.never_send = false;
+                    break;
+                  }
+                  Err(DecodeHeadError::BadHead(kind)) => {
+                    late.bad_head = Some(kind);
+                    late.let_go = false;
+                    late.never_send = false;
+                    break;
+                  }
                 }
               }
               Ok(Some(Frame::HeadersTooLarge)) => {
                 late.head_too_large = true;
+                late.let_go = false;
+                late.never_send = false;
+                break;
               }
               Ok(Some(Frame::Data(item))) => {
                 let len = item.payload().len();
@@ -674,8 +708,14 @@ impl<Ro: Role> Conn<Ro> {
               Ok(Some(Frame::Trailers(lines))) => {
                 match decode_trailers(head_builder, lines, max_fields, max_head_bytes) {
                   Ok(fields) => decoded_trailers = Some(fields),
-                  Err(DecodeHeadError::TooLarge) => late.trailers_too_large = true,
-                  Err(DecodeHeadError::BadHead(_)) => late.bad_trailers = true,
+                  Err(DecodeHeadError::TooLarge) => {
+                    late.trailers_too_large = true;
+                    break;
+                  }
+                  Err(DecodeHeadError::BadHead(_)) => {
+                    late.bad_trailers = true;
+                    break;
+                  }
                 }
               }
               Ok(Some(Frame::PushPromise(_))) => {}
@@ -731,10 +771,15 @@ impl<Ro: Role> Conn<Ro> {
           self.has_priority_signal = true;
           s.frame_priority = Some(cp);
         }
-        let mut effective = s.frame_priority.unwrap_or(s.req_priority);
-        if let Some(resp_over) = s.resp_priority {
-          effective = apply_override(effective, resp_over);
-        }
+        let effective = if let Some(local) = s.local_priority {
+          local
+        } else {
+          let base = s.frame_priority.unwrap_or(s.req_priority);
+          match s.resp_priority {
+            Some(resp_over) => apply_override(base, resp_over),
+            None => base,
+          }
+        };
         s.priority = effective;
         s.inbound_req = Some(InboundRequest::new(req_head, expects_continue, false));
       }
@@ -1082,9 +1127,9 @@ impl<Ro: Role> Conn<Ro> {
     } else {
       Code::NO_ERROR
     };
+    self.stop_in_inner(slot, code, true, sc);
     self.core.stop_receiving(h3_stream_id(id), code.get());
     self.flush(sc);
-    self.stop_in_inner(slot, code, true, sc);
   }
 
   /// Records an unexpected protocol/QUIC answer.
@@ -1402,6 +1447,9 @@ impl<Ro: Role> Conn<Ro> {
   /// `PRIORITY_UPDATE` frame -> response line) and relocates its scheduling list if needed.
   fn recompute_server_priority(&mut self, slot: u32) {
     let Some(effective) = self.streams.get(slot).map(|s| {
+      if let Some(local) = s.local_priority {
+        return local;
+      }
       let base = s.frame_priority.unwrap_or(s.req_priority);
       match s.resp_priority {
         Some(over) => apply_override(base, over),
@@ -1900,7 +1948,8 @@ impl<Ro: Role> Conn<Ro> {
     }
     let waiting = self.wait_queue.drain_all();
     for slot in waiting {
-      self.fail_waiting(slot, error.clone(), sc);
+      let stream_err = self.stream_conn_error(slot, error.clone());
+      self.fail_waiting(slot, stream_err, sc);
     }
 
     let indices = self.streams.all_indices();
@@ -1908,15 +1957,16 @@ impl<Ro: Role> Conn<Ro> {
       let Some((rx, tx, place)) = self.streams.get(slot).map(|s| (s.rx, s.tx, s.sched)) else {
         continue;
       };
+      let stream_err = self.stream_conn_error(slot, error.clone());
       if matches!(rx, RxState::Head | RxState::Body) {
-        self.over(slot, error.clone(), false, sc);
+        self.over(slot, stream_err.clone(), false, sc);
       }
       if tx != TxState::Done {
         if let Some(s) = self.streams.get_mut(slot) {
           s.clear_queue();
           s.tx = TxState::Done;
           if !Ro::IS_CLIENT && s.failure.is_none() {
-            s.failure = Some(error.clone());
+            s.failure = Some(stream_err);
           }
         }
         self.remove_from_sched(slot, place);
@@ -1953,7 +2003,8 @@ impl<Ro: Role> Conn<Ro> {
 
     let waiting = self.wait_queue.drain_all();
     for slot in waiting {
-      self.fail_waiting(slot, error.clone(), sc);
+      let stream_err = self.stream_conn_error(slot, error.clone());
+      self.fail_waiting(slot, stream_err, sc);
     }
 
     #[cfg(test)]
@@ -1970,13 +2021,14 @@ impl<Ro: Role> Conn<Ro> {
       else {
         continue;
       };
+      let stream_err = self.stream_conn_error(slot, error.clone());
 
       if tx != TxState::Done {
         if let Some(s) = self.streams.get_mut(slot) {
           s.clear_queue();
           s.tx = TxState::Done;
           if !Ro::IS_CLIENT && s.failure.is_none() {
-            s.failure = Some(error.clone());
+            s.failure = Some(stream_err.clone());
           }
         }
         self.remove_from_sched(slot, place);
@@ -1988,13 +2040,13 @@ impl<Ro: Role> Conn<Ro> {
       }
 
       if !Ro::IS_CLIENT && !handed {
-        self.over(slot, error.clone(), false, sc);
+        self.over(slot, stream_err, false, sc);
         if let Some(s) = self.streams.get_mut(slot) {
           s.events = 0;
           s.inbound_req = None;
         }
       } else if rx == RxState::Head || (rx == RxState::Body && (fail_at_once || blocked)) {
-        self.over(slot, error.clone(), false, sc);
+        self.over(slot, stream_err, false, sc);
       } else if rx == RxState::Body {
         self.pump_in(slot, None, sc);
       }
@@ -2388,10 +2440,17 @@ impl<Ro: Role> Conn<Ro> {
     chunk: Bytes,
     sc: &mut Scratch<'_>,
   ) -> Result<bool, SendRefused> {
-    let Some((id, tx, omit_body, held_back, never_send)) = self
-      .streams
-      .get(slot)
-      .map(|s| (s.id, s.tx, s.omit_body, s.held_back, s.never_send))
+    let Some((id, tx, omit_body, held_back, never_send, raw_end)) =
+      self.streams.get(slot).map(|s| {
+        (
+          s.id,
+          s.tx,
+          s.omit_body,
+          s.held_back,
+          s.never_send,
+          s.raw.end,
+        )
+      })
     else {
       return Err(SendRefused::Gone);
     };
@@ -2401,7 +2460,7 @@ impl<Ro: Role> Conn<Ro> {
     if omit_body {
       return Ok(true);
     }
-    if never_send || !matches!(tx, TxState::Waiting | TxState::Open) {
+    if never_send || raw_end || !matches!(tx, TxState::Waiting | TxState::Open) {
       return Err(SendRefused::Gone);
     }
 
@@ -2456,17 +2515,24 @@ impl<Ro: Role> Conn<Ro> {
     trailers: Option<Fields>,
     sc: &mut Scratch<'_>,
   ) -> Result<(), SendRefused> {
-    let Some((id, tx, omit_body, held_back, never_send)) = self
-      .streams
-      .get(slot)
-      .map(|s| (s.id, s.tx, s.omit_body, s.held_back, s.never_send))
+    let Some((id, tx, omit_body, held_back, never_send, raw_end)) =
+      self.streams.get(slot).map(|s| {
+        (
+          s.id,
+          s.tx,
+          s.omit_body,
+          s.held_back,
+          s.never_send,
+          s.raw.end,
+        )
+      })
     else {
       return Err(SendRefused::Gone);
     };
     if tx == TxState::Idle {
       return Err(SendRefused::NotNow);
     }
-    if never_send || !matches!(tx, TxState::Waiting | TxState::Open) {
+    if never_send || raw_end || !matches!(tx, TxState::Waiting | TxState::Open) {
       return Err(SendRefused::Gone);
     }
 
@@ -2668,15 +2734,46 @@ impl<Ro: Role> Conn<Ro> {
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
       return;
     }
+    let mut in_wait = false;
+    let mut stream_id = None;
+    if let Some(s) = self.streams.get_mut(slot) {
+      if Ro::IS_CLIENT {
+        s.req_settings = s.req_settings.clone().with_priority(Some(priority));
+        in_wait = s.in_wait_queue;
+      } else {
+        s.local_priority = Some(priority);
+      }
+      stream_id = s.id;
+    } else {
+      return;
+    }
+    if in_wait {
+      self.wait_queue.update_urgency(slot, priority.urgency());
+    }
     self.apply_stream_priority(slot, priority);
     if Ro::IS_CLIENT
-      && let Some(id) = self.streams.get(slot).and_then(|s| s.id)
+      && let Some(id) = stream_id
     {
       let _ = self
         .core
         .send_priority_update(PriorityTarget::Request(h3_stream_id(id)), priority);
       self.flush(sc);
     }
+  }
+
+  /// Preserves `RetryClass::Unprocessed` for client exchanges that have not written to QUIC.
+  fn stream_conn_error(&self, slot: u32, conn_err: Error) -> Error {
+    if !Ro::IS_CLIENT || conn_err.retry_class() == RetryClass::Unprocessed {
+      return conn_err;
+    }
+    if self.stream_retry_class(slot) == RetryClass::Unprocessed {
+      let mut err = Error::new(conn_err.kind(), RetryClass::Unprocessed);
+      if let Some(code) = conn_err.code() {
+        err = err.with_code(code);
+      }
+      return err;
+    }
+    conn_err
   }
 
   /// Returns `Unprocessed` for a client request of which no octet has gone to QUIC, else `Unknown`

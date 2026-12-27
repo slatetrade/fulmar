@@ -449,6 +449,8 @@ pub(crate) struct Stream {
   pub(crate) frame_priority: Option<Priority>,
   /// Priority override from the server's response `priority` header line.
   pub(crate) resp_priority: Option<PriorityOverride>,
+  /// Explicit priority set locally through `Engine::set_priority`.
+  pub(crate) local_priority: Option<Priority>,
   /// Highest QUIC rank given so far at the current urgency (raised once, never lowered unless
   /// urgency changes).
   pub(crate) quic_rank: Option<(u8, i32)>,
@@ -510,6 +512,7 @@ impl Stream {
       req_priority: Priority::DEFAULT,
       frame_priority: None,
       resp_priority: None,
+      local_priority: None,
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
@@ -583,6 +586,7 @@ impl Stream {
       req_priority: priority,
       frame_priority: None,
       resp_priority: None,
+      local_priority: None,
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
@@ -942,6 +946,21 @@ impl WaitQueue {
       .unwrap_or(self.entries.len());
     self.entries.insert(pos, entry);
     true
+  }
+
+  pub(crate) fn update_urgency(&mut self, slot: u32, urgency: u8) {
+    let Some(pos) = self.entries.iter().position(|entry| entry.slot == slot) else {
+      return;
+    };
+    let mut entry = self.entries.remove(pos);
+    entry.urgency = urgency;
+    let key = entry.sort_key();
+    let new_pos = self
+      .entries
+      .iter()
+      .position(|existing| existing.sort_key() > key)
+      .unwrap_or(self.entries.len());
+    self.entries.insert(new_pos, entry);
   }
 
   pub(crate) fn entries(&self) -> &[WaitEntry] {
