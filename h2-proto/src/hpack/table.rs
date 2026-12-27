@@ -532,16 +532,13 @@ impl<M: Memory> Table<M> {
   #[inline]
   fn octets_of(&self, entry: &EntryMeta) -> Option<(&[u8], &[u8])> {
     let (octets, _) = self.memory.parts();
-    let start = usize::try_from(entry.name_offset).ok()?;
-    let name_len = usize::try_from(entry.name_len).ok()?;
-    let val_len = usize::try_from(entry.value_len).ok()?;
-    let mid = start.checked_add(name_len)?;
-    let end = mid.checked_add(val_len)?;
-    Some((octets.get(start..mid)?, octets.get(mid..end)?))
+    let octets = octets.get(entry.name_offset as usize..)?;
+    let (name, octets) = octets.split_at_checked(entry.name_len as usize)?;
+    Some((name, octets.get(..entry.value_len as usize)?))
   }
 
   /// The entry at `rel_index`, if there is one with this name and value.
-  #[inline]
+  #[inline(always)]
   pub(super) fn with_field(
     &self,
     rel_index: usize,
