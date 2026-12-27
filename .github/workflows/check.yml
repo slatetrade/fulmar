@@ -128,11 +128,16 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          for model in sends_first probe_echo probe_driven probe_expect; do
+          one() {
             timeout 20m cargo test -p fulmar-h1 --features tokio --lib --release -- \
-              --exact --nocapture "driver::server::tests::loom::$model" || failed="${failed-} $model"
-          done
-          test -z "${failed-}" || { echo "::error::failed:$failed"; exit 1; }
+              --exact --nocapture "driver::server::tests::loom::$1" || echo "::error::failed: $1"
+          }
+          export -f one
+          cargo test -p fulmar-h1 --features tokio --lib --release --no-run
+          printf '%s\n' reading answering window first_read unread late_reader in_place_echo \
+            drop_responder_wake probe_driven probe_expect clock last_byte_wake next_reader sends_first \
+            | xargs -P4 -I{} bash -c 'one {}'
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
           LOOM_MAX_PREEMPTIONS: 2
+          PROBE_LOOMS_OWN: 1

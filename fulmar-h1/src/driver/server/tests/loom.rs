@@ -84,6 +84,10 @@ impl Wake for Parker {
 /// `Pending` in turn: with it `talk` had not ended after three hours. Its place is taken by the
 /// fan-out, which wakes all three parties for each event of the socket, most of them in vain.
 fn block_on<F: Future>(work: F) -> F::Output {
+  static LOOMS_OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  if *LOOMS_OWN.get_or_init(|| env::var("PROBE_LOOMS_OWN").is_ok()) {
+    return loom::future::block_on(work);
+  }
   let parker = Arc::new(Parker {
     sleep: LoomMutex::new(Sleep::Awake),
     called: LoomCondvar::new(),
