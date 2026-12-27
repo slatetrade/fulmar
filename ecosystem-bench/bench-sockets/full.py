@@ -23,6 +23,7 @@ import cases
 import diagnostics
 import native
 import run
+import traffic
 
 SERVER_NAMES = ("fulmar", "hyper", "actix", "ntex", "nginx", "monoio", "nghttpd")
 ASYNC_CLIENTS = ("fulmar", "hyper", "reqwest", "curl")
@@ -126,7 +127,7 @@ def url(case, port, name):
     return f"{scheme}://127.0.0.1:{port}{native.path_for(name, case['path'])}"
 
 
-def validate(name, case, port, fixture, out, cpus):
+def validate(name, case, port, fixture, out, cpus, keep_body=False):
     body_path, head_path = out.with_suffix(".body"), out.with_suffix(".headers")
     argv = ["/usr/bin/curl", "--silent", "--show-error", "--max-time", "15",
             "--output", str(body_path), "--dump-header", str(head_path),
@@ -161,12 +162,20 @@ def validate(name, case, port, fixture, out, cpus):
         raise ValueError("content length differs or is absent")
     if len(body) != case["response_bytes"] or body != b"a" * case["response_bytes"]:
         raise ValueError(f"response body differs: {len(body)} bytes")
-    body_path.unlink()
-    return {"status": 200, "http_version": expected_version,
-            "content_type": "application/octet-stream", "body_bytes": len(body),
-            "body_verified": True, "headers": headers,
-            "additional_fields": [list(item) for item in headers if item[0] not in ("content-type", "content-length")],
-            "headers_file": str(head_path), "raw": str(out)}
+    if not keep_body:
+        body_path.unlink()
+    verified = {"status": 200, "http_version": expected_version,
+                "content_type": "application/octet-stream", "body_bytes": len(body),
+                "body_verified": True, "headers": headers,
+                "additional_fields": [list(item) for item in headers if item[0] not in ("content-type", "content-length")],
+                "headers_file": str(head_path), "raw": str(out)}
+    if keep_body:
+        verified["body_file"] = str(body_path)
+    if name == "nginx":
+        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+        if identity is not None:
+            verified["nginx_fixture_id"] = identity
+    return verified
 
 
 def expected_protocol(case):
@@ -389,121 +398,133 @@ def client_allocations(name, binary, nginx, case, fixture, cpus, out, requests):
 
 @contextlib.contextmanager
 def shaped_loopback(out):
-    before = command(["tc", "qdisc", "show", "dev", "lo"]).stdout
-    if before.strip() and "noqueue" not in before:
-        raise RuntimeError(f"loopback already has a qdisc: {before.strip()}")
-    argv = ["sudo", "-n", "tc", "qdisc", "add", "dev", "lo", "root", "tbf", "rate", "100mbit",
-            "burst", "64kb", "latency", "100ms"]
-    command(argv)
-    try:
-        current = command(["tc", "-s", "qdisc", "show", "dev", "lo"]).stdout
-        out.write_text(json.dumps({"before": before, "after": current, "command": argv}, indent=2) + "\n")
-        if "tbf" not in current or "100Mbit" not in current:
-            raise RuntimeError(f"could not verify loopback rate: {current}")
-        yield {"rate_mbit": 100, "kind": "tbf", "raw": str(out)}
-    finally:
-        command(["sudo", "-n", "tc", "qdisc", "del", "dev", "lo", "root"])
+    with traffic.Shaper(out) as shaper:
+        yield shaper
 
 
 def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, counting=False):
     with server(name, binary, case, fixture, cpus["server"], out.with_suffix(".server.log"), counting) as (proc, port, _):
-        startup_total = read_count(proc) if counting else None
-        probe = ["/usr/bin/python3", str(Path(__file__).with_name("verify-mixed.py")),
-                 "--port", str(port)]
-        if name == "nghttpd":
-            probe += ["--suffix", ".bin"]
-        checked = command(probe, out=out.with_suffix(".preflight-command.json"), cpus=cpus["load"], timeout=30)
-        proof = json.loads(checked.stdout)
-        preflight = out.with_suffix(".preflight.json")
-        preflight.write_text(json.dumps(proof, indent=2) + "\n")
-        long_url = url({**case, "path": "/long"}, port, name)
-        small_url = url({**case, "path": "/small"}, port, name)
-        uris = fixture["root"] / f"mixed-{name}.txt"
-        with uris.open("w") as stream:
-            stream.write((long_url + "\n") * 4)
-            stream.write((small_url + "\n") * 300000)
-        log = out.with_suffix(".tsv")
-        log.unlink(missing_ok=True)
-        argv = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s", "--no-tls-proto=h2c", "-i", str(uris),
-                f"--log-file={log}"]
-        if rate is not None:
-            argv.append(f"--rps={rate}")
-        count_before = read_count(proc) if counting else None
-        before = cpu_snapshot(proc.pid)
-        start = time.monotonic_ns()
-        result = command(argv, out=out, env=native.environment(fixture), cpus=cpus["load"], timeout=20)
-        elapsed = time.monotonic_ns() - start
-        after = cpu_snapshot(proc.pid)
-        count_after = read_count(proc) if counting else None
-        protocol = verify_protocol(result.stdout, case)
-        match = run.REQUESTS.search(result.stdout)
-        if not match:
-            raise ValueError("could not parse mixed request counts")
-        total, started, done, succeeded, failed = map(int, match.groups())
-        rows = [line.split() for line in log.read_text().splitlines() if line.strip()]
-        successful = [row for row in rows if len(row) >= 3 and row[1] == "200"]
-        if len(successful) < 20 or any(len(row) < 3 or row[1] not in ("200", "-1") for row in rows):
-            raise ValueError("mixed request log has insufficient small responses or invalid statuses")
-        if succeeded != len(successful):
-            raise ValueError("mixed success count differs from completed 200 responses")
-        traffic = re.search(r"traffic:\s+\S+\s+\((\d+)\) total,.*?,\s+\S+\s+\((\d+)\) data", result.stdout)
-        if not traffic:
-            raise ValueError("mixed traffic byte totals are missing")
-        data_bytes = int(traffic.group(2))
-        outstanding = started - done
-        if outstanding not in (4, 5):
-            raise ValueError(f"unexpected streams in flight: started={started}, done={done}")
-        long_bytes = data_bytes - (len(successful) + outstanding - 4) * 400
-        if long_bytes <= 0 or data_bytes >= 268435456:
-            raise ValueError("mixed DATA bytes do not demonstrate active unfinished long streams")
-        p50 = run.quantile([int(row[2]) for row in successful], .50)
-        p99 = run.quantile([int(row[2]) for row in successful], .99)
-        compressed = log.with_suffix(".tsv.gz")
-        with log.open("rb") as source, gzip.open(compressed, "wb") as target:
-            while chunk := source.read(1024 * 1024):
-                target.write(chunk)
-        log.unlink()
-        user_ns, sys_ns = cpu_delta(before, after)
-        completed = len(successful)
-        sample = {"requested": total, "started": started, "done": done, "completed": completed,
-                  "errors": max(0, failed), "intentional_incomplete_streams": 4,
-                  "cutoff_small_streams": outstanding - 4, "traffic_data_bytes": data_bytes,
-                  "long_data_bytes_at_least": long_bytes,
-                  "elapsed_ns": elapsed, "user_ns": user_ns, "sys_ns": sys_ns,
-                  "rps": completed * 1e9 / elapsed, "cpu_ns_per_exchange": (user_ns + sys_ns) / completed,
-                  "response_bytes": 400, "application_protocol": protocol,
-                  "p50_us": p50 if rate is not None else None,
-                  "p99_us": p99 if rate is not None else None, "rate_per_connection": rate,
-                  "raw": str(out), "request_log": str(compressed), "cpu_before": before, "cpu_after": after}
-        if counting:
-            sample["allocation_evidence"] = {"contender": name, "family": "server", "status": "ok",
-                "completed": completed, "allocations": count_after - count_before,
-                "allocations_per_exchange": (count_after - count_before) / completed,
-                "startup_total": startup_total, "warm_total": count_before,
-                "start_total": count_before, "end_total": count_after, "raw": str(out)}
-        evidence = {"family": "server", "status": "ok", "preflight": proof, "shaping": shaping,
-                    "interval_seconds": 5, "started": started, "done": done,
-                    "intentional_incomplete_streams": 4, "cutoff_small_streams": outstanding - 4,
-                    "traffic_data_bytes": data_bytes, "long_data_bytes_at_least": long_bytes,
-                    "raw": str(preflight)}
-        return {"status": 200, "http_version": "2", "content_type": "application/octet-stream",
-                "body_verified": True, "body_bytes": 400, "preflight": str(preflight)}, sample, evidence
+        with shaping.port(port) as shaping_info:
+            startup_total = read_count(proc) if counting else None
+            probe = ["/usr/bin/python3", str(Path(__file__).with_name("verify-mixed.py")),
+                     "--port", str(port)]
+            if name == "nghttpd":
+                probe += ["--suffix", ".bin"]
+            checked = command(probe, out=out.with_suffix(".preflight-command.json"), cpus=cpus["load"], timeout=30)
+            proof = json.loads(checked.stdout)
+            preflight = out.with_suffix(".preflight.json")
+            preflight.write_text(json.dumps(proof, indent=2) + "\n")
+            long_url = url({**case, "path": "/long"}, port, name)
+            small_url = url({**case, "path": "/small"}, port, name)
+            uris = fixture["root"] / f"mixed-{name}.txt"
+            with uris.open("w") as stream:
+                stream.write((long_url + "\n") * 4)
+                stream.write((small_url + "\n") * 300000)
+            log = out.with_suffix(".tsv")
+            log.unlink(missing_ok=True)
+            stats_path = out.with_suffix(".tc.json").resolve()
+            argv = ["/usr/bin/python3", str(Path(__file__).with_name("tc-load.py").resolve()),
+                    "--stats", str(stats_path), "--port", str(port), "--", str(h2load),
+                    "-c1", "-m5", "-t1", "-D5s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
+                    "-i", str(uris), f"--log-file={log}"]
+            if rate is not None:
+                argv.append(f"--rps={rate}")
+            count_before = read_count(proc) if counting else None
+            before = cpu_snapshot(proc.pid)
+            start = time.monotonic_ns()
+            result = command(argv, out=out, env=native.environment(fixture), cpus=cpus["load"], timeout=20)
+            elapsed = time.monotonic_ns() - start
+            after = cpu_snapshot(proc.pid)
+            count_after = read_count(proc) if counting else None
+            protocol = verify_protocol(result.stdout, case)
+            tc_evidence = json.loads(stats_path.read_text())
+            if tc_evidence.get("drops_delta") != 0:
+                raise ValueError("shaping queue dropped packets")
+            elapsed = tc_evidence["elapsed_ns"]
+            match = run.REQUESTS.search(result.stdout)
+            if not match:
+                raise ValueError("could not parse mixed request counts")
+            total, started, done, succeeded, failed = map(int, match.groups())
+            rows = [line.split() for line in log.read_text().splitlines() if line.strip()]
+            successful = [row for row in rows if len(row) >= 3 and row[1] == "200"]
+            if len(successful) < 20 or any(len(row) < 3 or row[1] not in ("200", "-1") for row in rows):
+                raise ValueError("mixed request log has insufficient small responses or invalid statuses")
+            if succeeded != len(successful):
+                raise ValueError("mixed success count differs from completed 200 responses")
+            traffic = re.search(r"traffic:\s+\S+\s+\((\d+)\) total,.*?,\s+\S+\s+\((\d+)\) data", result.stdout)
+            if not traffic:
+                raise ValueError("mixed traffic byte totals are missing")
+            data_bytes = int(traffic.group(2))
+            if tc_evidence.get("data_bytes") != data_bytes:
+                raise ValueError("traffic-control DATA byte record differs from h2load")
+            outstanding = started - done
+            if outstanding not in (4, 5):
+                raise ValueError(f"unexpected streams in flight: started={started}, done={done}")
+            long_bytes = data_bytes - (len(successful) + outstanding - 4) * 400
+            if long_bytes <= 0 or data_bytes >= 268435456:
+                raise ValueError("mixed DATA bytes do not demonstrate active unfinished long streams")
+            p50 = run.quantile([int(row[2]) for row in successful], .50)
+            p99 = run.quantile([int(row[2]) for row in successful], .99)
+            compressed = log.with_suffix(".tsv.gz")
+            with log.open("rb") as source, gzip.open(compressed, "wb") as target:
+                while chunk := source.read(1024 * 1024):
+                    target.write(chunk)
+            log.unlink()
+            user_ns, sys_ns = cpu_delta(before, after)
+            completed = len(successful)
+            sample = {"requested": total, "started": started, "done": done, "completed": completed,
+                      "errors": max(0, failed), "intentional_incomplete_streams": 4,
+                      "cutoff_small_streams": outstanding - 4, "traffic_data_bytes": data_bytes,
+                      "long_data_bytes_at_least": long_bytes,
+                      "elapsed_ns": elapsed, "user_ns": user_ns, "sys_ns": sys_ns,
+                      "rps": completed * 1e9 / elapsed, "cpu_ns_per_exchange": (user_ns + sys_ns) / completed,
+                      "response_bytes": 400, "application_protocol": protocol,
+                      "p50_us": p50 if rate is not None else None,
+                      "p99_us": p99 if rate is not None else None, "rate_per_connection": rate,
+                      "raw": str(out), "request_log": str(compressed), "cpu_before": before, "cpu_after": after}
+            if counting:
+                sample["allocation_evidence"] = {"contender": name, "family": "server", "status": "ok",
+                    "completed": completed, "allocations": count_after - count_before,
+                    "allocations_per_exchange": (count_after - count_before) / completed,
+                    "startup_total": startup_total, "warm_total": count_before,
+                    "start_total": count_before, "end_total": count_after, "raw": str(out)}
+            evidence = {"family": "server", "status": "ok", "preflight": proof,
+                        "flow_control": {"stream_window_bytes": 65535, "connection_window_bytes": 1048575},
+                        "shaping": {**shaping_info, "raw": str(out.with_suffix(".tc.json")), "drops_delta": tc_evidence["drops_delta"]},
+                        "interval_seconds": 5, "started": started, "done": done,
+                        "intentional_incomplete_streams": 4, "cutoff_small_streams": outstanding - 4,
+                        "traffic_data_bytes": data_bytes, "long_data_bytes_at_least": long_bytes,
+                        "raw": str(preflight)}
+            verified = {"status": 200, "http_version": "2", "content_type": "application/octet-stream",
+                        "body_verified": True, "body_bytes": 400, "preflight": str(preflight)}
+            if name == "nginx":
+                identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+                if identity is not None:
+                    verified["nginx_fixture_id"] = identity
+            return verified, sample, evidence
 
 
-def run_profile(metric, contender, case, fixture, cpus, raw, h2load, nginx):
+def run_profile(metric, contender, case, fixture, cpus, raw, h2load, nginx, shaping=None):
     name, family, binary = contender
     if family == "server":
-        return diagnostics.invoke(metric, name, family, binary, case, fixture, cpus, h2load,
-                                  run.free_port(), raw)
+        port = run.free_port()
+        if case["row"] == "8c":
+            if shaping is None:
+                raise ValueError("mixed profile requires a shaped link")
+            with shaping.port(port) as shaping_info:
+                result = diagnostics.invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
+                result["shaping"] = shaping_info
+                return result
+        return diagnostics.invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
     with server("nginx", nginx, case, fixture, cpus["server"], raw / f"profile-{metric}-{name}-origin.log") as (_, port, _):
         return diagnostics.invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
 
 
-def diagnose(record, active, case, args, fixture, cpus, raw, h2load, nginx):
+def diagnose(record, active, case, args, fixture, cpus, raw, h2load, nginx, shaping):
     def safe_profile(metric, contender):
         name, family, _ = contender
         try:
-            return run_profile(metric, contender, case, fixture, cpus, raw, h2load, nginx)
+            return run_profile(metric, contender, case, fixture, cpus, raw, h2load, nginx, shaping)
         except Exception as exc:
             return {"contender": name, "family": family, "status": "failed", "reason": repr(exc)}
 
@@ -603,6 +624,14 @@ def valid_sample(sample):
     return True, None
 
 
+def case_evidence(case):
+    evidence = {**case, "group": cases.group(case)}
+    identity = native.nginx_fixture_id(case)
+    if identity is not None:
+        evidence["nginx_fixture_id"] = identity
+    return evidence
+
+
 def case_run(case, args, fixture, cpus, machine, h2load, shaping):
     compact = args.out / case["id"]
     raw = args.raw / case["id"]
@@ -610,7 +639,7 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
     raw.mkdir(parents=True, exist_ok=True)
     result_path = compact / "result.json"
     universe, available, omissions = contenders_for(case, args.binaries)
-    record = {"schema_version": 1, "run": machine, "case": {**case, "group": cases.group(case)},
+    record = {"schema_version": 1, "run": machine, "case": case_evidence(case),
               "contenders": universe, "validation": {}, "rounds": [], "calibration": [],
               "allocations": [], "strace": [], "callgrind": [], "idle": [], "mixed": [],
               "failures": [], "omissions": omissions}
@@ -706,7 +735,7 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
             except Exception as exc:
                 record["allocations"].append({"contender": name, "family": family, "status": "failed", "reason": repr(exc)})
         save(result_path, record)
-    diagnose(record, active, case, args, fixture, cpus, raw, h2load, nginx)
+    diagnose(record, active, case, args, fixture, cpus, raw, h2load, nginx, shaping)
     return record
 
 
@@ -776,7 +805,7 @@ def main():
                     result = json.loads(path.read_text())
                 else:
                     universe, _, omissions = contenders_for(case, args.binaries)
-                    result = {"schema_version": 1, "run": machine, "case": case,
+                    result = {"schema_version": 1, "run": machine, "case": case_evidence(case),
                               "contenders": universe, "validation": {}, "rounds": [],
                               "allocations": [], "strace": [], "callgrind": [], "idle": [], "mixed": [],
                               "failures": [], "omissions": omissions}

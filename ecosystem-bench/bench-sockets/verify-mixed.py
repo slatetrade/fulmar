@@ -19,6 +19,7 @@ def main():
     conn = h2.connection.H2Connection(config=h2.config.H2Configuration(
         client_side=True, header_encoding="utf-8"))
     conn.initiate_connection()
+    conn.increment_flow_control_window((1 << 20) - 1 - 65535)
     long_ids = (1, 3, 5, 7)
     for stream_id in (*long_ids, 9):
         path = ("/long" if stream_id in long_ids else "/small") + args.suffix
@@ -37,13 +38,16 @@ def main():
                 raise RuntimeError("connection ended during mixed preflight")
             for event in conn.receive_data(data):
                 if isinstance(event, h2.events.ResponseReceived):
-                    headers[event.stream_id] = dict(event.headers)
+                    headers[event.stream_id] = list(event.headers)
                 elif isinstance(event, h2.events.DataReceived):
                     if event.stream_id in received:
+                        if any(event.data):
+                            raise RuntimeError(f"nonzero download byte on stream {event.stream_id}")
                         received[event.stream_id] += len(event.data)
                     elif event.stream_id == 9:
                         small.extend(event.data)
-                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    if event.stream_id == 9:
+                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
                     ended.add(event.stream_id)
             outgoing = conn.data_to_send()
@@ -52,11 +56,19 @@ def main():
     if 9 not in ended or small != b"a" * 400 or set(long_ids) & ended or not all(received.values()):
         raise RuntimeError(f"invalid mixed streams: long={received}, ended={sorted(ended)}, small={len(small)}")
     for stream_id in (*long_ids, 9):
-        values = headers.get(stream_id, {})
-        if values.get(":status") != "200" or values.get("content-type") != "application/octet-stream":
+        values = dict(headers.get(stream_id, []))
+        expected_length = 400 if stream_id == 9 else 268435456
+        if (values.get(":status") != "200" or values.get("content-type") != "application/octet-stream"
+                or values.get("content-length") != str(expected_length)):
             raise RuntimeError(f"invalid mixed response headers on {stream_id}: {values}")
-    print(json.dumps({"long_stream_bytes": received, "long_ended": False,
-                      "small_status": 200, "small_body_bytes": len(small)}))
+    small_headers = headers[9]
+    print(json.dumps({"http_version": "2", "long_stream_bytes": received, "long_ended": False,
+                      "small_status": 200, "small_body_bytes": len(small),
+                      "small_content_type": "application/octet-stream", "small_content_length": 400,
+                      "small_headers": small_headers,
+                      "small_additional_fields": [(k, v) for k, v in small_headers
+                                                  if k not in (":status", "content-type", "content-length")],
+                      "stream_window_bytes": 65535, "connection_window_bytes": (1 << 20) - 1}))
 
 
 if __name__ == "__main__":

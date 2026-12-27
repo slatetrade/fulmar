@@ -42,7 +42,7 @@ def mixed_uris(name, case, port, fixture):
     return path
 
 
-def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
+def config(metric, name, family, binary, case, fixture, cpus, h2load, port, tc_stats=None):
     count = max(200, case["concurrency"], 2 * case["connections"] * case["streams"])
     value = {"metric": metric, "role": "server" if family == "server" else "client",
              "contender": name, "family": family, "port": port if family == "server" else None,
@@ -59,6 +59,8 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
         warm = {**case, "path": "/small", "method": "GET", "request_bytes": 0,
                 "response_bytes": 400, "connections": 1, "streams": 1}
         value["warmup_command"] = load_args(h2load, name, warm, fixture, port, 200)
+        if case["row"] == "8c":
+            value["warmup_command"][1:1] = ["-w16", "-W20"]
         if case["row"] == "8b":
             value["setup_command"] = ["/usr/bin/python3", str(Path(__file__).with_name("idle.py").resolve()),
                                       "--port", str(port), "--protocol", case["protocol"], "--count", "1000"]
@@ -66,7 +68,11 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
         if case["row"] == "8c":
             log = fixture["root"] / f"profile-mixed-{name}-{metric}-{port}.tsv"
             uris = mixed_uris(name, case, port, fixture)
-            value["load_command"] = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s", "--no-tls-proto=h2c",
+            if tc_stats is None:
+                raise ValueError("mixed profiling requires a traffic-control output path")
+            value["load_command"] = ["/usr/bin/python3", str(Path(__file__).with_name("tc-load.py").resolve()),
+                                     "--stats", str(tc_stats), "--port", str(port), "--", str(h2load),
+                                     "-c1", "-m5", "-t1", "-D5s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
                                      "-i", str(uris), f"--log-file={log}"]
             value["expected_completed"] = None
             proof = fixture["root"] / f"profile-proof-{name}-{metric}-{port}.json"
@@ -84,13 +90,39 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
     return value
 
 
+def retain_artifacts(output, parsed):
+    retained = []
+    renamed = {}
+    for name in parsed.get("raw", []):
+        if name in renamed:
+            retained.append(renamed[name])
+            continue
+        path = output / name
+        kept = name
+        if path.is_file() and (path.suffix == ".tsv" or path.stat().st_size > 1_000_000):
+            compressed = path.with_name(path.name + ".gz")
+            with path.open("rb") as source, gzip.open(compressed, "wb") as target:
+                while chunk := source.read(1024 * 1024):
+                    target.write(chunk)
+            path.unlink()
+            kept = compressed.name
+        renamed[name] = kept
+        retained.append(kept)
+    for source in parsed.get("callgrind_sources", []):
+        if isinstance(source, dict) and source.get("path") in renamed:
+            source["path"] = renamed[source["path"]]
+    parsed["raw"] = retained
+    return retained
+
+
 def invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw):
     output = (raw / f"profile-{metric}-{name}").resolve()
     config_path = (raw / f"profile-{metric}-{name}-config.json").resolve()
     script = Path(__file__).with_name("profile.py").resolve()
     if not script.is_file():
         return {"contender": name, "family": family, "status": "unavailable", "reason": "profiler unavailable"}
-    value = config(metric, name, family, binary, case, fixture, cpus, h2load, port)
+    tc_stats = output / "tc-load.json" if case["row"] == "8c" and family == "server" else None
+    value = config(metric, name, family, binary, case, fixture, cpus, h2load, port, tc_stats)
     config_path.write_text(json.dumps(value, indent=2) + "\n")
     try:
         proc = subprocess.Popen(["/usr/bin/python3", str(script), "--config", str(config_path),
@@ -113,20 +145,12 @@ def invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
         if not result_file.is_file():
             return {"contender": name, "family": family, "status": "failed", "reason": "profiler emitted no result"}
         parsed = json.loads(result_file.read_text())
+        if tc_stats is not None and tc_stats.is_file():
+            parsed["traffic_control"] = json.loads(tc_stats.read_text())
+            parsed.setdefault("raw", []).append(tc_stats.name)
         if timed_out:
             parsed.update(status="failed", reason="profiler exceeded its time limit")
-        retained = []
-        for name in parsed.get("raw", []):
-            path = output / name
-            if path.is_file() and (path.suffix == ".tsv" or path.stat().st_size > 1_000_000):
-                compressed = path.with_name(path.name + ".gz")
-                with path.open("rb") as source, gzip.open(compressed, "wb") as target:
-                    while chunk := source.read(1024 * 1024):
-                        target.write(chunk)
-                path.unlink()
-                name = compressed.name
-            retained.append(name)
-        parsed["raw"] = retained
+        retained = retain_artifacts(output, parsed)
         result_file.write_text(json.dumps(parsed, indent=2) + "\n")
         artifact_dir = raw / output.name
         parsed["raw"] = [str(artifact_dir / name) for name in retained]

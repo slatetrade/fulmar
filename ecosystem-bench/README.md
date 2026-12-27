@@ -108,9 +108,11 @@ and unsupported combinations are recorded in the result rather than treated as n
 
 The idle row records the summed process-tree PSS change for 1,000 established idle connections
 while 20 others are busy. PSS does not include all kernel socket memory. The mixed row verifies four
-active long streams and a whole small response on the same HTTP/2 connection, then caps loopback at
-100 Mbit/s and measures small responses while the long streams remain unfinished. Its result retains
-the preflight, traffic counts, queue configuration and the per-request log. Client async and blocking
+active long streams and a whole small response on the same HTTP/2 connection, then caps only the
+server-to-client IPv4 TCP traffic at 100 Mbit/s. Client acknowledgments and flow-control updates are
+unshaped. Each stream has 65,535 bytes of credit and the connection has 1,048,575; the traffic shaper
+has a 256 KiB burst and a 1 MiB queue. Its result retains the preflight, DATA bytes and elapsed time,
+queue and filter counters before and after each load, and the per-request log. Client async and blocking
 families are ranked separately. Within a worker-scaling series every worker count runs on the same
 runner.
 
@@ -121,6 +123,7 @@ gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_m
 gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=smoke -f sockets_build_run=<build-run-id>
 gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=diagnostics -f sockets_build_run=<build-run-id>
 gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=measure -f sockets_build_run=<build-run-id> -f rounds=5
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=recover -f sockets_recover_run=<original-run-id> -f sockets_recover_sha=<original-full-sha>
 ```
 
 A reusable build run must have succeeded on the same branch, and its source fingerprint, architecture,
@@ -134,3 +137,25 @@ The compact results and report are separate artifacts from compressed request lo
 output. TLS uses an ephemeral local CA and leaf certificate, TLS 1.3 and `TLS_AES_128_GCM_SHA256`.
 Session resumption is disabled; private keys stay in the runner's temporary directory and are not
 uploaded. Do not compare raw CPU times from different runners: ranks are made within each machine.
+
+For cleartext HTTP/2 GET `/small`, nginx returns the same 400-byte body as a literal response. Its
+POST route still consumes the upload, and the other protocol, TLS and body routes retain their file
+responses. Affected case and validation records carry `nginx_fixture_id`, so they stay distinct from
+earlier file-backed results. The diagnostics run saves an unranked file-versus-literal control at
+one connection/64 requests and 32 connections/2,000 requests, including response headers, bodies,
+commands, outputs and observed durations. It also checks both saturated and fixed-rate mixed loads
+with the server-port traffic shaper before profiling that case.
+
+To repeat the groups affected by the nginx response on all six slots:
+
+```sh
+gh workflow run ecosystem-bench.yml --ref <branch> -f suites=suite8 -f sockets_mode=measure -f sockets_build_run=<build-run-id> -f sockets_cases='8a-h2-plain,8b-h2,8c,8e-h2-plain,8f-h2-plain' -f rounds=5
+```
+
+Recovery is read-only postprocessing of an earlier completed dispatch on the same branch and workflow.
+It verifies the original run ID and full SHA, then reads the matching arm64 compact and raw artifacts
+using the checked-out recovery script and system demanglers. It never runs the archived programs or
+repeats a measurement. Each recovered group artifact contains a sidecar compact directory and a ledger;
+the original artifacts are untouched. The original 8c measurements are excluded because that case is
+being measured again with corrected flow control and egress shaping. `sockets_recover_group` may select
+one exact case group.

@@ -52,10 +52,24 @@ Ciphersuites = TLS_AES_128_GCM_SHA256
     return {"root": root, "www": www, "cert": cert, "key": key, "ca": ca, "openssl_conf": conf}
 
 
+def nginx_fixture_id(case, mode="literal"):
+    if mode not in ("file", "literal"):
+        raise ValueError("invalid nginx small-response mode")
+    if (case.get("protocol") == "h2" and not case.get("tls")
+            and case.get("method", "GET") == "GET" and case.get("path", "/small") == "/small"):
+        return f"nginx-h2c-small-{mode}-v1"
+    return None
+
+
 def nginx_config(fixture, port, protocol, tls, output):
     root = str(fixture["root"])
     ssl = " ssl" if tls else ""
     http2 = "http2 on;" if protocol == "h2" else ""
+    mode = fixture.get("nginx_small_mode", "literal")
+    identity = nginx_fixture_id({"protocol": protocol, "tls": tls}, mode)
+    small_get = ''
+    if identity == "nginx-h2c-small-literal-v1":
+        small_get = '            if ($request_method = GET) { return 200 "' + "a" * 400 + '"; }\n'
     tls_options = ""
     if tls:
         tls_options = f"""
@@ -95,7 +109,7 @@ http {{
         location = /small {{
             error_page 418 = @small_post;
             if ($request_method = POST) {{ return 418; }}
-        }}
+{small_get}        }}
         location @small_post {{
             mirror /_sink;
             mirror_request_body on;

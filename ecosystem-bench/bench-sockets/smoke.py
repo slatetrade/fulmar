@@ -56,11 +56,26 @@ def validate_server(name, port, case, fixture, out):
     if result.returncode or result.stdout.strip() != f"{expected} 200":
         raise ValueError(f"response protocol/status failed: {result.stdout!r}; see {out}")
     body = body_path.read_bytes()
-    headers = header_path.read_text().lower()
-    if "content-type: application/octet-stream" not in headers or body != b"a" * 400:
+    last_head = header_path.read_text().strip().split("\n\n")[-1]
+    headers = []
+    for line in last_head.splitlines()[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers.append((key.lower(), value.strip()))
+    values = dict(headers)
+    if (values.get("content-type", "").lower() != "application/octet-stream"
+            or values.get("content-length") != "400" or body != b"a" * 400):
         raise ValueError(f"response headers/body differ; see {out}")
-    return {"http_version": expected, "status": 200, "body_bytes": len(body),
-            "headers_file": str(header_path)}
+    verified = {"http_version": expected, "status": 200, "body_bytes": len(body),
+                "content_type": "application/octet-stream", "body_verified": True,
+                "headers": headers,
+                "additional_fields": [list(item) for item in headers if item[0] not in ("content-type", "content-length")],
+                "headers_file": str(header_path)}
+    if name == "nginx":
+        identity = native.nginx_fixture_id(case, fixture.get("nginx_small_mode", "literal"))
+        if identity is not None:
+            verified["nginx_fixture_id"] = identity
+    return verified
 
 
 def check_partial_upload(port):

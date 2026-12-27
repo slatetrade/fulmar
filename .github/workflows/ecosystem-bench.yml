@@ -31,12 +31,27 @@ on:
         default: false
         type: boolean
       sockets_mode:
-        description: 'Suite 8: build, smoke, diagnostics, or measure'
+        description: 'Suite 8: build, smoke, diagnostics, measure, or recover'
         required: false
         default: 'measure'
         type: string
       sockets_build_run:
         description: 'Optional successful same-branch suite 8 build workflow run ID to reuse'
+        required: false
+        default: ''
+        type: string
+      sockets_recover_run:
+        description: 'Original completed suite 8 dispatch run ID for read-only recovery'
+        required: false
+        default: ''
+        type: string
+      sockets_recover_sha:
+        description: 'Full original measurement commit SHA for recovery'
+        required: false
+        default: ''
+        type: string
+      sockets_recover_group:
+        description: 'Optional exact arm64 case group for recovery'
         required: false
         default: ''
         type: string
@@ -585,7 +600,7 @@ jobs:
 
   callgrind:
     name: ecosystem-bench callgrind
-    if: github.event_name == 'workflow_dispatch' && inputs.callgrind_rows != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.callgrind_rows != '' && inputs.sockets_mode != 'recover'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -743,7 +758,7 @@ jobs:
 
   sockets-build:
     name: socket build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode != 'recover' && inputs.sockets_build_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -787,7 +802,7 @@ jobs:
 
   sockets-native-build:
     name: socket native build (${{ matrix.os }}, ${{ matrix.program }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode != 'recover' && inputs.sockets_build_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -825,7 +840,7 @@ jobs:
 
   sockets-build-check:
     name: verify prior socket build run
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_build_run != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode != 'recover' && inputs.sockets_build_run != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1094,5 +1109,98 @@ jobs:
         with:
           name: sockets-diagnostic-trial
           path: socket-diagnostics/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sockets-recovery-plan:
+    name: verify original socket measurements
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'recover'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.original.outputs.matrix }}
+    steps:
+      - id: original
+        uses: actions/github-script@v7
+        env:
+          ORIGINAL_RUN: ${{ inputs.sockets_recover_run }}
+          ORIGINAL_SHA: ${{ inputs.sockets_recover_sha }}
+          GROUP: ${{ inputs.sockets_recover_group }}
+        with:
+          script: |
+            const id = process.env.ORIGINAL_RUN;
+            const sha = process.env.ORIGINAL_SHA;
+            const filter = process.env.GROUP;
+            const runId = Number(id);
+            if (!/^[0-9]+$/.test(id) || !Number.isSafeInteger(runId) || runId < 1 || String(runId) !== id ||
+                !/^[0-9a-fA-F]{40}$/.test(sha)) {
+              throw new Error('recovery requires a numeric run ID and a full original SHA');
+            }
+            if (filter && !/^8[a-f]-[a-z0-9-]+$/.test(filter)) throw new Error('invalid recovery group');
+            const request = { ...context.repo, run_id: runId };
+            const { data } = await github.rest.actions.getWorkflowRun(request);
+            const branch = context.ref.replace(/^refs\/heads\//, '');
+            if (data.id !== runId || data.status !== 'completed' || !['success', 'failure'].includes(data.conclusion) ||
+                data.head_branch !== branch || data.head_sha.toLowerCase() !== sha.toLowerCase() ||
+                data.path !== '.github/workflows/ecosystem-bench.yml' || data.event !== 'workflow_dispatch') {
+              throw new Error('original run must be the requested completed dispatch on this branch and SHA');
+            }
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { ...request, per_page: 100 });
+            const names = new Set(artifacts.map(item => item.name));
+            const groups = new Set();
+            for (const name of names) {
+              const match = /^sockets-result-aarch64-([12])-(8[a-f]-[a-z0-9-]+)$/.exec(name);
+              if (match && !match[2].startsWith('8c-') && (!filter || match[2] === filter)) groups.add(match[2]);
+            }
+            if (groups.size === 0) throw new Error('no matching arm64 compact artifacts in the original run');
+            if (groups.size > 256) throw new Error('too many recovery groups for one matrix');
+            core.setOutput('matrix', JSON.stringify({ include: [...groups].sort().map(group => ({ group })) }));
+
+  sockets-recovery:
+    name: recover original arm64 profiles (${{ matrix.group }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'recover'
+    needs: [sockets-recovery-plan]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sockets-recovery-plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system demanglers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils rustfilt
+      - name: Download original compact artifacts
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          pattern: sockets-result-aarch64-*-${{ matrix.group }}
+          path: original-artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_recover_run }}
+      - name: Download matching original raw artifacts
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          pattern: sockets-raw-aarch64-*-${{ matrix.group }}
+          path: original-artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_recover_run }}
+      - name: Recover diagnostics without rerunning workloads
+        env:
+          ORIGINAL_RUN: ${{ inputs.sockets_recover_run }}
+          ORIGINAL_SHA: ${{ inputs.sockets_recover_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p original-artifacts
+          /usr/bin/python3 ecosystem-bench/bench-sockets/recover.py --input original-artifacts --output recovered \
+            --run-id "$ORIGINAL_RUN" --sha "$ORIGINAL_SHA"
+      - name: Upload recovered compact data and ledger
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-recovery-${{ inputs.sockets_recover_run }}-${{ matrix.group }}
+          path: recovered/
           if-no-files-found: warn
           retention-days: 30
