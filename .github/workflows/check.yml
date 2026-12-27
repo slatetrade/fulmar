@@ -100,16 +100,16 @@ jobs:
   # For the time of the work on the models alone.
   models:
     if: ${{ inputs.test == 'fulmar-h1' }}
-    name: models ${{ matrix.part }}
+    name: models at ${{ matrix.preemptions }}
     strategy:
       fail-fast: false
       matrix:
-        part: [talk, each_rule_is_needed, others]
+        preemptions: [2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       RUSTFLAGS: --cfg fulmar_loom
-      LOOM_MAX_PREEMPTIONS: 2
+      LOOM_MAX_PREEMPTIONS: ${{ matrix.preemptions }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -123,8 +123,6 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' > binary
           cat binary
       - name: Each model in a process of its own
-        env:
-          PART: ${{ matrix.part }}
         run: |
           set -uo pipefail
           BIN="$(cat binary)"
@@ -141,10 +139,5 @@ jobs:
           export -f run_one
           export BIN
           "$BIN" loom:: --list | sed -n 's/^driver::server::tests::loom::\(.*\): test$/\1/p' > there
-          if [ "$PART" = others ]; then
-            grep -v -x -e talk -e each_rule_is_needed there > mine
-          else
-            echo "$PART" > mine
-          fi
-          xargs -P4 -I{} bash -c 'run_one {}' < mine
+          xargs -P4 -I{} bash -c 'run_one {}' < there
           ! grep -h -E '^=== .*FAILED' sum-*
