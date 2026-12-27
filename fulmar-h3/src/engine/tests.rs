@@ -977,10 +977,13 @@ fn every_attempt_is_answered() {
       let (mut client, _cid, ca, pkt) = make_initial(start, i);
       server.handle_datagrams(start, &RecvMeta::new(ca), &pkt);
       let mut answered = None;
-      if let Some(tx) = server.poll_transmit(start, 1, &mut out) {
+      while let Some(tx) = server.poll_transmit(start, 1, &mut out) {
         assert_eq!(out.len(), tx.size());
-        answer_lens.push(out.len());
-        answered = Some(out.clone());
+        if tx.destination() == ca {
+          answer_lens.push(out.len());
+          answered = Some(out.clone());
+          break;
+        }
       }
       match case {
         "refuse" | "stopping" => {
