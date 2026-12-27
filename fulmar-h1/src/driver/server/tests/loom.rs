@@ -470,13 +470,9 @@ async fn peer_closed_until<C: Clock>(resp: &mut ResponderInner<LoomTcp, C>, work
 /// Polls `peer_closed()` once, as `select!` does beside work that is done at once, and drops it.
 async fn peer_closed_beside<C: Clock>(resp: &mut ResponderInner<LoomTcp, C>) {
   let mut pc = pin!(resp.peer_closed());
-  let mut polled = false;
   poll_fn(|cx| {
-    if polled {
-      return Poll::Ready(());
-    }
-    polled = true;
-    pc.as_mut().poll(cx)
+    let _ = pc.as_mut().poll(cx);
+    Poll::Ready(())
   })
   .await;
 }
