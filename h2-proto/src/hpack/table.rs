@@ -12,7 +12,7 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-use super::{ENTRY_OVERHEAD, HpackError, Tag, static_table::STATIC_TABLE_LEN};
+use super::{ENTRY_OVERHEAD, HpackError, Tag, choose::Seen, static_table::STATIC_TABLE_LEN};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::{
   block::{Block, Reserved},
@@ -29,6 +29,7 @@ pub struct EntryMeta {
   name_len: u32,
   value_len: u32,
   tag: Tag,
+  seen: Seen,
 }
 
 /// Returns the maximum number of entries a [`DynamicTable`] of `max_size`
@@ -48,17 +49,6 @@ const fn ring_slot(head: usize, offset: usize, cap: usize) -> usize {
   } else {
     head.saturating_add(offset)
   }
-}
-
-/// Result of scanning the dynamic table for an outbound `(name, value)` pair.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum DynamicLookup {
-  /// Neither the name nor the value is in the dynamic table.
-  None,
-  /// First (newest) dynamic entry matching `name` only (1-based HPACK index `>= 62`).
-  NameOnly(usize),
-  /// First (newest) dynamic entry matching both `name` and `value` (1-based HPACK index `>= 62`).
-  Exact(usize),
 }
 
 /// Post-eviction occupancy computed read-only during insertion preflight.
@@ -415,6 +405,7 @@ impl TableState {
       name_len: name_len_u32,
       value_len: val_len_u32,
       tag,
+      seen: Seen::default(),
     };
 
     self.write_pos = start.saturating_add(raw_len);
@@ -460,24 +451,85 @@ impl<M: Memory> Table<M> {
   /// As [`get`](Self::get), with the tag of the entry.
   #[inline]
   pub(super) fn get_tagged(&self, rel_index: usize) -> Option<(&[u8], &[u8], Tag)> {
+    let entry = self.entry(rel_index)?;
+    let (name, value) = self.octets_of(entry)?;
+    Some((name, value, entry.tag))
+  }
+
+  #[inline]
+  fn entry(&self, rel_index: usize) -> Option<&EntryMeta> {
+    let (_, entries) = self.memory.parts();
+    entries.get(self.slot(rel_index, entries.len())?)
+  }
+
+  /// Where the entry lies in the ring, which has `cap` places.
+  #[inline]
+  fn slot(&self, rel_index: usize, cap: usize) -> Option<usize> {
     if rel_index >= self.state.count {
       return None;
     }
-    let (bytes, meta) = self.memory.parts();
-    if meta.is_empty() {
-      return None;
-    }
     let offset_from_head = self.state.count.saturating_sub(1).saturating_sub(rel_index);
-    let slot = ring_slot(self.state.head, offset_from_head, meta.len());
-    let entry = *meta.get(slot)?;
+    Some(ring_slot(self.state.head, offset_from_head, cap))
+  }
+
+  /// The name and the value of `entry`.
+  #[inline]
+  fn octets_of(&self, entry: &EntryMeta) -> Option<(&[u8], &[u8])> {
+    let (octets, _) = self.memory.parts();
     let start = usize::try_from(entry.name_offset).ok()?;
     let name_len = usize::try_from(entry.name_len).ok()?;
     let val_len = usize::try_from(entry.value_len).ok()?;
     let mid = start.checked_add(name_len)?;
     let end = mid.checked_add(val_len)?;
-    let name = bytes.get(start..mid)?;
-    let value = bytes.get(mid..end)?;
-    Some((name, value, entry.tag))
+    Some((octets.get(start..mid)?, octets.get(mid..end)?))
+  }
+
+  /// The tag of the entry at `rel_index`, if there is one with this name and value.
+  #[inline]
+  pub(super) fn has_field(&self, rel_index: usize, name: &[u8], value: &[u8]) -> Option<Tag> {
+    let entry = self.entry(rel_index)?;
+    // The lengths lie beside each other, and nearly always settle it.
+    if entry.value_len as usize != value.len() || entry.name_len as usize != name.len() {
+      return None;
+    }
+    let (its_name, its_value) = self.octets_of(entry)?;
+    (its_value == value && its_name == name).then_some(entry.tag)
+  }
+
+  /// What the entry at `rel_index` remembers, if there is one with this name.
+  #[inline]
+  pub(super) fn has_name(&self, rel_index: usize, name: &[u8]) -> Option<Seen> {
+    let entry = self.entry(rel_index)?;
+    if entry.name_len as usize != name.len() {
+      return None;
+    }
+    let (its_name, _) = self.octets_of(entry)?;
+    (its_name == name).then_some(entry.seen)
+  }
+
+  /// Notes `seen` with the entry at `rel_index`.
+  #[inline]
+  pub(super) fn remember(&mut self, rel_index: usize, seen: Seen) {
+    let cap = self.memory.parts().1.len();
+    if let Some(slot) = self.slot(rel_index, cap)
+      && let Some(entry) = self.memory.parts_mut().1.get_mut(slot)
+    {
+      entry.seen = seen;
+    }
+  }
+
+  /// The number of the newest entry, as far as 16 bits go. Each one that goes in gets
+  /// the next, and one that is taken back leaves its number to another.
+  #[inline]
+  pub(super) const fn number(&self) -> u16 {
+    self.state.inserted as u16
+  }
+
+  /// Counts from `inserted`. The table is empty.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  pub(super) fn start_at(&mut self, inserted: usize) {
+    assert_eq!(self.state.count, 0);
+    self.state.inserted = inserted;
   }
 
   /// Makes sure that there is memory for an entry of these lengths, and says how it
@@ -543,13 +595,13 @@ impl<M: Memory> Table<M> {
   }
 
   #[inline]
-  pub(super) fn max_size(&self) -> u32 {
+  pub(super) const fn max_size(&self) -> u32 {
     self.state.max_size
   }
 
   /// How many entries there are.
-  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
-  pub(super) fn len(&self) -> usize {
+  #[inline]
+  pub(super) const fn len(&self) -> usize {
     self.state.count
   }
 
@@ -569,33 +621,6 @@ impl<M: Memory> Table<M> {
   #[inline]
   pub(super) fn get_hpack_tagged(&self, hpack_index: usize) -> Option<(&[u8], &[u8], Tag)> {
     self.get_tagged(hpack_index.checked_sub(STATIC_TABLE_LEN.saturating_add(1))?)
-  }
-
-  /// Scans live entries from newest to oldest, returning the first exact
-  /// `(name, value)` match or else the first `name`-only match as a 1-based
-  /// HPACK index (`>= 62`).
-  #[inline]
-  pub(super) fn find(&self, name: &[u8], value: &[u8]) -> DynamicLookup {
-    let mut name_only: Option<usize> = None;
-    let base = STATIC_TABLE_LEN.saturating_add(1);
-    for rel in 0..self.state.count {
-      let Some((entry_name, entry_val)) = self.get(rel) else {
-        break;
-      };
-      if entry_name == name {
-        let hpack_idx = base.saturating_add(rel);
-        if entry_val == value {
-          return DynamicLookup::Exact(hpack_idx);
-        }
-        if name_only.is_none() {
-          name_only = Some(hpack_idx);
-        }
-      }
-    }
-    match name_only {
-      Some(idx) => DynamicLookup::NameOnly(idx),
-      None => DynamicLookup::None,
-    }
   }
 
   #[inline]

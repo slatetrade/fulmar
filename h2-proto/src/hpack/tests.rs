@@ -233,6 +233,22 @@ fn static_table_matches_rfc7541_appendix_a() {
 }
 
 #[test]
+fn an_entry_of_the_static_table_is_found_by_its_name_and_then_its_value() {
+  for index in 1..=static_table::STATIC_TABLE_LEN {
+    let (name, _) = static_table::entry(index).unwrap();
+    let first = static_table::find_name(name).unwrap();
+    for other in 1..=static_table::STATIC_TABLE_LEN {
+      let (_, value) = static_table::entry(other).unwrap();
+      assert_eq!(
+        static_table::with_value(first, value),
+        static_table::find_name_value(name, value)
+      );
+    }
+    assert_eq!(static_table::with_value(first, b"another"), None);
+  }
+}
+
+#[test]
 fn bare_dynamic_table_fifo_eviction_wrap_and_capacity_checks() {
   // Insufficient backing slices rejected at construction.
   let mut small_bytes = [0u8; 63];

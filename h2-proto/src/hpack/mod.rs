@@ -14,9 +14,11 @@
 //!   indexing policies, Huffman auto-selection, and dynamic size update
 //!   emission.
 
+mod choose;
 mod decode;
 mod encode;
 pub mod huffman;
+mod index;
 pub mod int;
 pub mod static_table;
 mod table;
@@ -227,9 +229,23 @@ impl<'a> HeaderField<'a> {
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash, IsVariant)]
 #[non_exhaustive]
 pub enum IndexingPolicy {
+  /// The encoder chooses, by the name of the field and by what it has seen before.
+  ///
+  /// - `authorization` and `proxy-authorization` go out as with
+  ///   [`NeverIndex`](Self::NeverIndex).
+  /// - What seldom comes twice stays out of the dynamic table: `age`, `etag`,
+  ///   `if-modified-since`, `if-none-match`, `last-modified`, `location` and
+  ///   `set-cookie`, and a field that would take more than three quarters of the table.
+  /// - A value that changes with each message stays out as well, whatever its name is:
+  ///   if the last value of that name went in and was never used, the next one only goes
+  ///   in when it comes back.
+  /// - Everything else goes in.
+  ///
+  /// Which fields these are may change from one version to the next.
+  #[default]
+  Auto,
   /// Use incremental indexing (`0x40`) when the field is not already indexed
   /// and fits within the dynamic table.
-  #[default]
   Index,
   /// Do not insert this field into the dynamic table (`0x00`), while still
   /// allowing exact indexed matches already present in the static or dynamic

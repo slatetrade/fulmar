@@ -1,5 +1,19 @@
 # UNRELEASED
 
+## `h2-proto` — what goes into the table of HPACK, and how it is found
+
+### Added
+
+- **`IndexingPolicy::Auto`, the new default: the encoder chooses.** A value that changes with each message stays out of
+  the dynamic table, whatever its field is called, until it comes back. `authorization` and `proxy-authorization` are
+  marked as never indexed. `age`, `etag`, `if-modified-since`, `if-none-match`, `last-modified`, `location`, `set-cookie`
+  and what takes more than three quarters of the table stay out. A connection sends its heads with it.
+
+### Changed
+
+- **The encoder finds a field by its hash,** and no longer looks at every entry. For a table of 4,096 octets this takes
+  512 octets more, which `Limits::max_memory` counts. `Encoder::from_buffers` still looks at every entry.
+
 ## `h2-proto` — each field is looked at once
 
 ### Changed
@@ -9,7 +23,10 @@
 - **A head that fails leaves everything as it was:** a wrong field, a list that is too long for the peer, and a queue
   without room. The connection stays open in every case.
 - **What the tables of HPACK know is not checked again.** An entry says what its octets are, and only the place of the
-  field in its message is looked at. The verdicts are the same.
+  field in its message is looked at. The verdicts are the same, but for a field with two faults: the other one of them
+  may be reported.
+- `EntryMeta` has 16 octets instead of 12. So the slices for `DynamicTable::from_buffers` are larger, and so is
+  `Limits::max_memory`.
 - The largest header block that can go out is `Limits::max_outbound_octets` as it is on the wire, and no longer as it
   would be without compression.
 
