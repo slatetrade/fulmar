@@ -3405,36 +3405,38 @@ async fn an_answer_whose_connection_ends_behind_it() {
       let mut rx_buf = vec![0u8; 65_535];
       let mut tx_buf = Vec::with_capacity(4096);
       while !srv_stop_c.load(Ordering::Acquire) {
-        let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
-        while let Ok(f) = cmd_rx.try_recv() {
-          f(&mut srv_engine, now);
-        }
-        let mut metas = [quinn_udp::RecvMeta::default()];
-        let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
-        let mut ncx = Context::from_waker(Waker::noop());
-        while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
-          if n == 0 {
-            break;
+        {
+          let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+          while let Ok(f) = cmd_rx.try_recv() {
+            f(&mut srv_engine, now);
           }
-          let m = metas[0];
-          let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
-          srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
-        }
-        if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
-          srv_engine.handle_timeout(now);
-        }
-        while let Some(ev) = srv_engine.poll_event() {
-          handler.on_event(&mut srv_engine, &ev, now);
-        }
-        while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
-          let utx = quinn_udp::Transmit {
-            destination: tx.destination(),
-            ecn: None,
-            contents: &tx_buf,
-            segment_size: tx.segment_size(),
-            src_ip: tx.source_ip(),
-          };
-          let _ = srv_io.try_send(&utx);
+          let mut metas = [quinn_udp::RecvMeta::default()];
+          let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+          let mut ncx = Context::from_waker(Waker::noop());
+          while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
+            if n == 0 {
+              break;
+            }
+            let m = metas[0];
+            let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
+            srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
+          }
+          if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
+            srv_engine.handle_timeout(now);
+          }
+          while let Some(ev) = srv_engine.poll_event() {
+            handler.on_event(&mut srv_engine, &ev, now);
+          }
+          while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
+            let utx = quinn_udp::Transmit {
+              destination: tx.destination(),
+              ecn: None,
+              contents: &tx_buf,
+              segment_size: tx.segment_size(),
+              src_ip: tx.source_ip(),
+            };
+            let _ = srv_io.try_send(&utx);
+          }
         }
         ::tokio::time::sleep(Duration::from_millis(1)).await;
       }

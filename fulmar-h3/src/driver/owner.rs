@@ -1512,7 +1512,7 @@ where
     } else {
       let refusal_err = self.hub.load_refusal_or_closed();
       let stream_window = self.client_stream_window();
-      let drained: Vec<Command<Ro, S>> = self.commands.drain(..).collect();
+      let drained = core::mem::take(&mut self.commands);
       for cmd in drained {
         match cmd {
           Command::Open(open) => {

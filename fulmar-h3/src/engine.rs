@@ -604,6 +604,7 @@ impl Engine<Client> {
 
   /// Returns the error with which [`request`](Self::request) would refuse a new request on `conn`,
   /// or `None` while `conn` still accepts requests.
+  #[cfg(feature = "tokio")]
   pub(crate) fn refusal(&self, conn: ConnId) -> Option<Error> {
     let Some(c) = self
       .get(conn)

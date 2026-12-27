@@ -233,7 +233,7 @@ fn run_finish_loom(
   if fault == LoomFault::FinBox {
     commands.clear();
   } else {
-    let drained: Vec<_> = commands.drain(..).collect();
+    let drained = core::mem::take(commands);
     for cmd in drained {
       match cmd {
         Command::Open(open) => {
@@ -358,7 +358,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
     loop {
       let mut did = false;
       hub.inbox.take(&mut commands);
-      let drained: Vec<_> = commands.drain(..).collect();
+      let drained = core::mem::take(&mut commands);
       for cmd in drained {
         did = true;
         match cmd {
@@ -532,7 +532,7 @@ fn run_owner_goes_case(kind: OwnerGoKind, stop_after_step: usize, bound: usize) 
 
     for step in 0..stop_after_step {
       hub.inbox.take(&mut commands);
-      let drained: Vec<_> = commands.drain(..).collect();
+      let drained = core::mem::take(&mut commands);
       for cmd in drained {
         match cmd {
           Command::Open(open) => {
