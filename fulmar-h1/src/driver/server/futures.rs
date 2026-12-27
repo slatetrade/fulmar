@@ -381,7 +381,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
 impl<T: agnostic_net::TcpStream, C: Clock> Drop for ServerConnInner<T, C> {
   fn drop(&mut self) {
     self.link.drop_party(Party::Loop, |core| {
-      core.driver_dropped = true;
       let now = core.now_monotonic();
       core.engine.begin_shutdown(now);
       core.rare = core.rare.wrapping_add(1);

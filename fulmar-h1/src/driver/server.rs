@@ -397,6 +397,8 @@ impl<N: Net> BodyWriter<N> {
   /// Waits until the client has given up this response, or its connection has ended.
   ///
   /// Once ready, subsequent calls are ready immediately. Safe to cancel.
+  /// Over HTTP/1.1, a client that closes its sending side counts as gone, as for
+  /// [`Responder::peer_closed`].
   pub async fn closed(&mut self) {
     self.inner.closed().await;
   }
