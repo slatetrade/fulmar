@@ -1346,7 +1346,12 @@ fn nobody_starves() {
         srv
           .get(sid)
           .and_then(|conn| conn.streams.get(u0_sk.index))
-          .is_some_and(|s| matches!(s.tx, TxState::Sent | TxState::Done))
+          .is_some_and(|s| {
+            matches!(
+              s.tx,
+              crate::engine::stream::TxState::Sent | crate::engine::stream::TxState::Done
+            )
+          })
       },
     );
     let u0_tx = server
@@ -1354,7 +1359,10 @@ fn nobody_starves() {
       .and_then(|c| c.streams.get(u0_sk.index))
       .map(|s| s.tx);
     assert!(
-      matches!(u0_tx, Some(TxState::Sent | TxState::Done)),
+      matches!(
+        u0_tx,
+        Some(crate::engine::stream::TxState::Sent | crate::engine::stream::TxState::Done)
+      ),
       "urgency-0 small answer must enter QUIC ahead of backlogged urgency-3 streams (got {u0_tx:?})"
     );
 
