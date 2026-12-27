@@ -5469,3 +5469,111 @@ mod in_step {
     }
   }
 }
+
+mod known_fields {
+  use proptest::prelude::*;
+
+  use super::*;
+  use crate::{hpack::IndexingPolicy, validate::tag_of};
+
+  /// Right and wrong ones, and one that is right behind an `:authority` alone.
+  const LINES: [(&str, &str); 14] = [
+    ("accept", "*/*"),
+    ("host", "a.example"),
+    ("content-length", "0"),
+    ("content-length", "none"),
+    ("te", "trailers"),
+    ("te", "gzip"),
+    ("x-token", "0123456789"),
+    ("X-Upper", "x"),
+    ("connection", "close"),
+    ("x-space", " x"),
+    (":path", "/again"),
+    (":unknown", "x"),
+    ("", "x"),
+    ("cookie", "a=b"),
+  ];
+
+  const LIST: usize = 420;
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 2 } else { 256 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// A field may come written out, with indexing or without, and by its index, and the
+    /// table may shrink and grow. The verdict is always that of the octets.
+    #[test]
+    fn the_way_of_a_field_does_not_matter(
+      heads in prop::collection::vec(
+        (
+          prop::collection::vec((0..LINES.len(), 0..6), 0..=5),
+          prop_oneof![5 => Just(None), 1 => (0u32..=300).prop_map(Some)],
+        ),
+        1..=20,
+      ),
+    ) {
+      let limits = Limits::for_server()
+        .with_header_table_size(300)
+        .with_max_header_list_size(LIST as u32);
+      let (_client, mut server) = handshake_pair(Limits::for_client(), limits, 4096);
+      let mut encoder = HpackEncoder::new(300);
+      let mut ids = (1u32..).step_by(2);
+      for (lines, table) in heads {
+        if let Some(size) = table {
+          encoder.set_max_table_size(size).expect("size");
+        }
+        let mut head: Vec<(&str, &str, IndexingPolicy)> = GET_REQ
+          .map(|(name, value)| (name, value, IndexingPolicy::Index))
+          .to_vec();
+        head.extend(lines.iter().map(|&(line, policy)| {
+          let (name, value) = LINES[line];
+          let policy = match policy {
+            0 => IndexingPolicy::WithoutIndexing,
+            1 => IndexingPolicy::NeverIndex,
+            _ => IndexingPolicy::Index,
+          };
+          (name, value, policy)
+        }));
+        let mut block = Vec::new();
+        let mut judge = HeaderValidator::new(MessageKind::Request, ValidationConfig::inbound());
+        let mut listed = 0;
+        for &(name, value, policy) in &head {
+          let (name, value) = (name.as_bytes(), value.as_bytes());
+          encoder.encode_field_vec(name, value, policy, &mut block).expect("encode");
+          let _ = judge.observe(name, value, Tag::NONE);
+          listed += name.len() + value.len() + ENTRY_OVERHEAD;
+        }
+        let sid = StreamId::new(ids.next().expect("id")).expect("id");
+        let mut frame = vec![0; FRAME_HEADER_LEN + block.len()];
+        encode_headers(sid, &block, true, true, None, &mut frame).expect("HEADERS");
+        let mut cap = Captured::default();
+        let taken = server.handle_bytes(&frame, |item| cap.push_item(item));
+        prop_assert_eq!(taken, Ok(frame.len()));
+
+        let came = (cap.headers.len(), cap.rejected.len(), cap.too_large.len());
+        let right = match judge.finish() {
+          _ if listed > LIST => (0, 0, 1),
+          Ok(_) => (1, 0, 0),
+          Err(_) => (0, 1, 0),
+        };
+        prop_assert_eq!(came, right, "{:?}", head);
+        let decoder = &server.core.hpack_decoder;
+        for index in 0.. {
+          let Some((name, value)) = decoder.table_entry(index) else {
+            break;
+          };
+          let tag = decoder.table_tag(index).expect("tag");
+          prop_assert!(tag.is_none() || tag == tag_of(name, value));
+        }
+        if came.1 == 0 {
+          server.reset_stream(sid, H2Error::Cancel).expect("reset");
+        }
+        let _ = drain_tx(&mut server, usize::MAX);
+        while server.poll_event().is_some() {}
+      }
+    }
+  }
+}

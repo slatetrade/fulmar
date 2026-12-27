@@ -12,7 +12,7 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-use super::{ENTRY_OVERHEAD, HpackError, static_table::STATIC_TABLE_LEN};
+use super::{ENTRY_OVERHEAD, HpackError, Tag, static_table::STATIC_TABLE_LEN};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::{
   block::{Block, Reserved},
@@ -28,6 +28,7 @@ pub struct EntryMeta {
   name_offset: u32,
   name_len: u32,
   value_len: u32,
+  tag: Tag,
 }
 
 /// Returns the maximum number of entries a [`DynamicTable`] of `max_size`
@@ -381,6 +382,7 @@ impl TableState {
     name: &[u8],
     value: &[u8],
     entry_size: usize,
+    tag: Tag,
   ) -> Result<(), HpackError> {
     let raw_len = name
       .len()
@@ -412,6 +414,7 @@ impl TableState {
       name_offset: start_u32,
       name_len: name_len_u32,
       value_len: val_len_u32,
+      tag,
     };
 
     self.write_pos = start.saturating_add(raw_len);
@@ -450,6 +453,13 @@ impl<M: Memory> Table<M> {
   /// The entry with 0-based index `rel_index`, `0` being the newest.
   #[inline]
   pub(super) fn get(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
+    let (name, value, _) = self.get_tagged(rel_index)?;
+    Some((name, value))
+  }
+
+  /// As [`get`](Self::get), with the tag of the entry.
+  #[inline]
+  pub(super) fn get_tagged(&self, rel_index: usize) -> Option<(&[u8], &[u8], Tag)> {
     if rel_index >= self.state.count {
       return None;
     }
@@ -467,7 +477,7 @@ impl<M: Memory> Table<M> {
     let end = mid.checked_add(val_len)?;
     let name = bytes.get(start..mid)?;
     let value = bytes.get(mid..end)?;
-    Some((name, value))
+    Some((name, value, entry.tag))
   }
 
   /// Makes sure that there is memory for an entry of these lengths, and says how it
@@ -553,6 +563,12 @@ impl<M: Memory> Table<M> {
   #[inline]
   pub(super) fn get_hpack(&self, hpack_index: usize) -> Option<(&[u8], &[u8])> {
     self.get(hpack_index.checked_sub(STATIC_TABLE_LEN.saturating_add(1))?)
+  }
+
+  /// As [`get_hpack`](Self::get_hpack), with the tag of the entry.
+  #[inline]
+  pub(super) fn get_hpack_tagged(&self, hpack_index: usize) -> Option<(&[u8], &[u8], Tag)> {
+    self.get_tagged(hpack_index.checked_sub(STATIC_TABLE_LEN.saturating_add(1))?)
   }
 
   /// Scans live entries from newest to oldest, returning the first exact
@@ -644,7 +660,7 @@ impl<M: Memory> Table<M> {
   /// Puts `(name, value)` in front, and evicts what has no place behind it
   /// (RFC 7541 §4.4). An error changes nothing.
   #[inline]
-  pub(super) fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), HpackError> {
+  pub(super) fn insert(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
     let Some(place) = self.make_room(name.len(), value.len())? else {
       // RFC 7541 §4.4: an entry larger than the table empties it.
       self.state.clear();
@@ -657,7 +673,7 @@ impl<M: Memory> Table<M> {
     }
     self
       .state
-      .write_entry(octets, entries, name, value, place.entry_size)
+      .write_entry(octets, entries, name, value, place.entry_size, tag)
   }
 }
 
@@ -906,6 +922,6 @@ impl<'a> DynamicTable<'a> {
   /// On allocation or capacity failure, leaves all existing entries unchanged.
   #[inline(always)]
   pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), HpackError> {
-    on_table!(&mut self.0, table => table.insert(name, value))
+    on_table!(&mut self.0, table => table.insert(name, value, Tag::NONE))
   }
 }

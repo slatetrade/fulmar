@@ -9,8 +9,8 @@ use std::alloc::{Allocator, Global};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::table::{Blocks, memory};
 use super::{
-  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, huffman, int,
-  static_table,
+  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HpackError, HuffmanMode, IndexingPolicy, Tag, huffman,
+  int, static_table,
   table::{AnyTable, DynamicLookup, Memory, Table, on_table, validate_buffers},
 };
 use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
@@ -256,7 +256,7 @@ cfg_heap! {
       // be that much longer.
       extend_zeroed(out, needed.saturating_add(1))?;
       let dst = out.get_mut(start..).unwrap_or(&mut []);
-      match self.write_field(table, name, value, plan, needed, dst) {
+      match self.write_field(table, name, value, Tag::NONE, plan, needed, dst) {
         Ok((written, did_insert)) => {
           out.truncate(start.saturating_add(written));
           Ok((written, did_insert || had_pending))
@@ -356,10 +356,11 @@ cfg_heap! {
       value: &[u8],
       policy: IndexingPolicy,
       out: &mut [u8],
+      check: impl FnOnce(Tag) -> Tag,
     ) -> Result<usize, HpackError> {
       self
         .state
-        .encode_field(&mut self.table, name, value, policy, out)
+        .encode_field(&mut self.table, name, value, policy, out, check)
     }
 
     /// How many entries the table has.
@@ -509,7 +510,9 @@ impl<'a> Encoder<'a> {
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
     on_table!(&mut self.table.0, table => {
-      self.state.encode_field(table, name, value, policy, out)
+      self
+        .state
+        .encode_field(table, name, value, policy, out, |_| Tag::NONE)
     })
   }
 }
@@ -630,6 +633,8 @@ impl EncoderState {
     Ok(written)
   }
 
+  /// `check` hears what is known about the field, and says what is to be known with the
+  /// entry that it may become. It is called once, before anything changes.
   #[inline]
   fn encode_field<M: Memory>(
     &mut self,
@@ -638,11 +643,22 @@ impl EncoderState {
     value: &[u8],
     policy: IndexingPolicy,
     out: &mut [u8],
+    check: impl FnOnce(Tag) -> Tag,
   ) -> Result<usize, HpackError> {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
     let plan = self.plan_field(table, name, value, policy);
+    let tag = check(match plan {
+      EncodedFieldPlan::Indexed(index) if index <= static_table::STATIC_TABLE_LEN => {
+        static_table::tag(index)
+      }
+      EncodedFieldPlan::Indexed(index) => {
+        let entry = table.get_hpack_tagged(index);
+        entry.map_or(Tag::NONE, |(_, _, tag)| tag)
+      }
+      EncodedFieldPlan::Literal { .. } => Tag::NONE,
+    });
     // Counting a string in Huffman code costs as much as writing it. So it is only
     // counted when the room may be too short.
     let mut needed = self.most_wire_len(name, value, plan)?;
@@ -656,7 +672,7 @@ impl EncoderState {
       }
     }
     self
-      .write_field(table, name, value, plan, needed, out)
+      .write_field(table, name, value, tag, plan, needed, out)
       .map(|(written, _)| written)
   }
 
@@ -900,12 +916,13 @@ impl EncoderState {
     table: &mut Table<M>,
     name: &[u8],
     value: &[u8],
+    tag: Tag,
     mut plan: EncodedFieldPlan,
     mut needed: usize,
     out: &mut [u8],
   ) -> Result<(usize, bool), HpackError> {
     // `plan` has all indices already, as they were before the insertion.
-    if plan.inserts() && table.insert(name, value).is_err() {
+    if plan.inserts() && table.insert(name, value, tag).is_err() {
       // No memory. The slice may be an octet too short now, and then nothing has
       // changed.
       plan = plan.without_indexing();

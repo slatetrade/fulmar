@@ -98,7 +98,7 @@ use crate::{
   headers::Headers,
   hpack::{
     DecodeStatus, ENTRY_OVERHEAD, HeaderField, HpackError, IndexingPolicy, OwnedDecoder,
-    OwnedEncoder, decoder_memory, encoder_memory,
+    OwnedEncoder, Tag, decoder_memory, encoder_memory,
   },
   limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
@@ -3711,19 +3711,20 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     let mut at = 0usize;
     headers.for_each(&mut |field| {
       let (name, value) = (field.name(), field.value());
-      validator.observe(name, value);
       listed = listed
         .saturating_add(name.len() as u64)
         .saturating_add(value.len() as u64)
         .saturating_add(ENTRY_OVERHEAD as u64);
-      // Behind a fault the rest is only looked at.
-      if listed > most_listed || validator.has_failed() {
-        return;
-      }
-      if let Ok(room_of_head) = &mut room {
-        match encode_next(tx, encoder, room_of_head, at, field) {
-          Ok(written) => at = at.saturating_add(written),
-          Err(err) => room = Err(err),
+      match &mut room {
+        Ok(room_of_head) if listed <= most_listed && !validator.has_failed() => {
+          match encode_next(tx, encoder, &mut validator, room_of_head, at, field) {
+            Ok(written) => at = at.saturating_add(written),
+            Err(err) => room = Err(err),
+          }
+        }
+        // Behind a fault the rest is only looked at.
+        _ => {
+          let _ = validator.observe(name, value, Tag::NONE);
         }
       }
     })?;
@@ -4137,7 +4138,7 @@ where
 {
   match plan {
     HeaderPlan::Discard | HeaderPlan::RefusePush(_) | HeaderPlan::DecodeThenResetStream { .. } => {
-      let res = decoder.decode(block, |_| {});
+      let res = decoder.decode(block, |_, _| Tag::NONE);
       match res {
         Ok(DecodeStatus::Complete | DecodeStatus::HeaderListTooLarge(_)) => {
           HeaderDecodeOutcome::Discarded
@@ -4148,9 +4149,10 @@ where
     HeaderPlan::NewPeerRequest { enable_connect } => {
       let cfg = ValidationConfig::inbound().with_enable_connect_protocol(enable_connect);
       let mut validator = HeaderValidator::new(MessageKind::Request, cfg);
-      let res = decoder.decode(block, |field| {
-        validator.observe(field.name(), field.value());
+      let res = decoder.decode(block, |field, tag| {
+        let tag = validator.observe(field.name(), field.value(), tag);
         on_item(InboundItem::HeaderField(HeaderFieldItem::new(sid, field)));
+        tag
       });
       match res {
         Ok(DecodeStatus::Complete) => {}
@@ -4172,11 +4174,12 @@ where
     } => {
       let cfg = ValidationConfig::inbound().with_response_to_connect(response_to_connect);
       let mut validator = HeaderValidator::new(msg_kind, cfg);
-      let res = decoder.decode(block, |field| {
-        validator.observe(field.name(), field.value());
+      let res = decoder.decode(block, |field, tag| {
+        let tag = validator.observe(field.name(), field.value(), tag);
         on_item(InboundItem::HeaderField(
           HeaderFieldItem::new(sid, field).with_attached(attached),
         ));
+        tag
       });
       match res {
         Ok(DecodeStatus::Complete) => {}
@@ -4214,12 +4217,13 @@ fn effective_window_threshold(win: &RecvWindow, configured: u32, force_all: bool
 /// updates of the table's size, an index, and two lengths.
 const MOST_BESIDE_A_FIELD: usize = 40;
 
-/// Encodes one field behind the first `at` octets of a header block, and returns how many
-/// octets that takes.
+/// Checks one field and encodes it behind the first `at` octets of a header block, and
+/// returns how many octets that takes. What the table knows is not checked again.
 #[inline]
 fn encode_next<A: Allocator>(
   tx: &mut TxEngine<A>,
   encoder: &mut OwnedEncoder<A>,
+  validator: &mut HeaderValidator,
   room: &mut HeadRoom,
   at: usize,
   field: HeaderField<'_>,
@@ -4229,8 +4233,16 @@ fn encode_next<A: Allocator>(
     .len()
     .saturating_add(value.len())
     .saturating_add(MOST_BESIDE_A_FIELD);
-  let out = tx.header_block_room(room, at, most)?;
-  match encoder.encode_field(name, value, outbound_indexing_policy(field), out) {
+  let out = match tx.header_block_room(room, at, most) {
+    Ok(out) => out,
+    Err(err) => {
+      let _ = validator.observe(name, value, Tag::NONE);
+      return Err(err);
+    }
+  };
+  let policy = outbound_indexing_policy(field);
+  let check = |tag| validator.observe(name, value, tag);
+  match encoder.encode_field(name, value, policy, out, check) {
     Err(HpackError::Buffer(detail)) => {
       Err(tx.no_header_block_room(room, at.saturating_add(detail.needed())))
     }
