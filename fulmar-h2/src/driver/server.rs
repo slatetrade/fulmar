@@ -68,6 +68,7 @@ pub(crate) enum RespondBody {
     trailers: Option<Fields>,
   },
   Channel(BodyReceiver),
+  Omitted,
 }
 
 /// Boxed payload for [`ServerCommand::Respond`].
@@ -76,6 +77,7 @@ pub(crate) struct RespondCmd {
   head: ResponseHead,
   length: BodyLength,
   body: RespondBody,
+  writer_held: bool,
 }
 
 /// Boxed payload for [`ServerCommand::Inform`].
@@ -110,7 +112,7 @@ pub(crate) enum ServerCommand<S: Sharing> {
   Upgrade(Box<UpgradeCmd<S>>),
   Inform(Box<InformCmd>),
   Reset(StreamKey, Reason),
-  CutBody(StreamKey),
+  WriterReleased(StreamKey, ReleaseKind),
   SetLimit(Box<SetLimitCmd>),
   SetMaxBody(Box<SetMaxBodyCmd>),
   Begin(StreamKey),
@@ -140,6 +142,7 @@ enum ServerOutgoing<S: Sharing> {
     receiver: BodyReceiver,
     waker: Waker,
     wants: bool,
+    omit: bool,
   },
   Tunnel {
     cell: S::Ref<OutboundCell<S>>,
@@ -159,6 +162,7 @@ impl<S: Sharing> ServerOutgoing<S> {
         receiver,
         waker,
         wants,
+        ..
       } => Some((receiver, waker, wants)),
       Self::None | Self::Tunnel { .. } => None,
     }
@@ -333,27 +337,20 @@ impl<S: Sharing> ServerPort<S> {
   }
 }
 
-/// Drained outbound channel for a `BodyRule::Omit` response (`HEAD`, `204`, `304`): chunks are
-/// taken and discarded, and dropping the writer without `finish` resets nothing.
-struct OmitSink {
-  key: StreamKey,
-  receiver: BodyReceiver,
-  waker: Waker,
-}
-
 /// Slot-indexed collection of live server ports beside the engine.
 pub(crate) struct ServerPorts<S: Sharing> {
   slots: Vec<Option<ServerPort<S>>>,
   live: usize,
   open_receivers: usize,
-  omit_sinks: Vec<OmitSink>,
   ready: VecDeque<StreamKey>,
+  max_concurrent: usize,
   stream_window: usize,
   tell_at: usize,
   default_body_limit: Option<Duration>,
   default_max_body: Option<u64>,
   max_interim: u32,
   news_keys: Vec<StreamKey>,
+  refused_keys: Vec<StreamKey>,
   consumed_keys: Vec<StreamKey>,
   late_keys: Vec<StreamKey>,
   stop_reading_keys: Vec<StreamKey>,
@@ -365,6 +362,7 @@ impl<S: Sharing> ServerPorts<S> {
     default_body_limit: Option<Duration>,
     default_max_body: Option<u64>,
     max_interim: u32,
+    max_concurrent: u32,
   ) -> Self {
     let win = stream_window as usize;
     let tell_at = win.checked_div(4).unwrap_or(1).max(1);
@@ -372,14 +370,15 @@ impl<S: Sharing> ServerPorts<S> {
       slots: Vec::new(),
       live: 0,
       open_receivers: 0,
-      omit_sinks: Vec::new(),
       ready: VecDeque::new(),
+      max_concurrent: max_concurrent as usize,
       stream_window: win,
       tell_at,
       default_body_limit,
       default_max_body,
       max_interim,
       news_keys: Vec::new(),
+      refused_keys: Vec::new(),
       consumed_keys: Vec::new(),
       late_keys: Vec::new(),
       stop_reading_keys: Vec::new(),
@@ -409,7 +408,7 @@ impl<S: Sharing> ServerPorts<S> {
 
   #[inline]
   pub(crate) fn has_open_receivers(&self) -> bool {
-    self.open_receivers > 0 || !self.omit_sinks.is_empty()
+    self.open_receivers > 0
   }
 
   fn insert(&mut self, key: StreamKey, port: ServerPort<S>) {
@@ -560,7 +559,6 @@ impl<S: Sharing> ServerPorts<S> {
     wake: &mut Vec<Waker>,
   ) {
     let mut should_stop_reading = false;
-    let mut should_retire = false;
     if let Some(port) = Self::slot_mut(&mut self.slots, key) {
       port.send_ended = true;
       if !port.begun && port.cell.is_some() {
@@ -577,15 +575,11 @@ impl<S: Sharing> ServerPorts<S> {
         port.reads = false;
         should_stop_reading = true;
       }
-      should_retire = port.can_retire();
     }
     if should_stop_reading {
       engine.stop_reading(now, key);
     }
-    if should_retire {
-      let _ = self.remove(key);
-      engine.release(now, key);
-    }
+    self.try_retire(key, now, engine);
   }
 
   /// Pops the oldest ready request and builds its [`ServerExchange`], choosing inline delivery
@@ -608,8 +602,7 @@ impl<S: Sharing> ServerPorts<S> {
       };
       port.in_ready = false;
       if port.peer_failed {
-        let _ = self.remove(key);
-        engine.release(now, key);
+        self.try_retire(key, now, engine);
         continue;
       }
       let Some(head) = port.head.take() else {
@@ -674,58 +667,21 @@ impl<S: Sharing> ServerPorts<S> {
       };
 
       port.responder_held = true;
+      let is_head = head.method() == &Method::HEAD;
       let request = Request::from_parts(head, body, RequestOptions::default());
-      let responder = ServerResponder::new(hub.clone(), key, max_interim);
+      let responder = ServerResponder::new(hub.clone(), key, max_interim, is_head);
       return Some(ServerExchange { request, responder });
     }
     None
   }
 
-  fn attach_omit_receiver(
+  fn attach_outgoing_channel(
     &mut self,
     key: StreamKey,
     receiver: BodyReceiver,
-    pulls: &Arc<fulmar_proto::mux::Inbox<StreamKey, Threads>>,
+    waker: Waker,
+    omit: bool,
   ) {
-    let waker = make_pull_waker(key, pulls);
-    self.omit_sinks.push(OmitSink {
-      key,
-      receiver,
-      waker,
-    });
-    let _ = self.drain_omit_sink(key);
-  }
-
-  fn drain_omit_sink(&mut self, key: StreamKey) -> bool {
-    let Some(pos) = self.omit_sinks.iter().position(|s| s.key == key) else {
-      return false;
-    };
-    let mut did_work = false;
-    let mut done = false;
-    if let Some(sink) = self.omit_sinks.get_mut(pos) {
-      let mut cx = Context::from_waker(&sink.waker);
-      loop {
-        match sink.receiver.poll_data(&mut cx) {
-          Poll::Pending => break,
-          Poll::Ready(Some(Ok(_))) => {
-            did_work = true;
-          }
-          // `BodyRule::Omit`: the answer is whole, so dropping or failing the writer means nothing.
-          Poll::Ready(Some(Err(_)) | None) => {
-            did_work = true;
-            done = true;
-            break;
-          }
-        }
-      }
-    }
-    if done {
-      let _ = self.omit_sinks.swap_remove(pos);
-    }
-    did_work
-  }
-
-  fn attach_outgoing_channel(&mut self, key: StreamKey, receiver: BodyReceiver, waker: Waker) {
     if let Some(port) = Self::slot_mut(&mut self.slots, key) {
       if !port.outgoing.has_receiver() {
         self.open_receivers = self.open_receivers.saturating_add(1);
@@ -734,6 +690,7 @@ impl<S: Sharing> ServerPorts<S> {
         receiver,
         waker,
         wants: true,
+        omit,
       };
       port.writes = true;
     }
@@ -754,12 +711,15 @@ impl<S: Sharing> ServerPorts<S> {
       head,
       length,
       body,
+      writer_held,
     } = cmd;
 
     let (peer_failed, is_connect) = match Self::slot_mut(&mut self.slots, key) {
       Some(port) => {
-        port.responder_held = false;
-        port.watch = None;
+        port.responder_held = writer_held;
+        if !writer_held {
+          port.watch = None;
+        }
         if port.responded {
           drop(body);
           self.try_retire(key, now, engine);
@@ -787,7 +747,7 @@ impl<S: Sharing> ServerPorts<S> {
 
     if peer_failed {
       drop(body);
-      self.try_retire(key, now, engine);
+      self.on_answer_whole(key, now, engine, wake);
       return;
     }
 
@@ -810,14 +770,17 @@ impl<S: Sharing> ServerPorts<S> {
         data.is_empty() && trailers.is_none(),
       ),
       RespondBody::Channel(_) => (length, false),
+      RespondBody::Omitted => (length, true),
     };
 
     match engine.respond(now, key, head, resp_len, end) {
       Ok(BodyRule::Omit) => {
         if let RespondBody::Channel(receiver) = body {
-          self.attach_omit_receiver(key, receiver, &hub.pulls);
+          let waker = make_pull_waker(key, &hub.pulls);
+          self.attach_outgoing_channel(key, receiver, waker, true);
         }
         self.on_answer_whole(key, now, engine, wake);
+        let _ = self.feed(key, now, engine, wake);
       }
       Ok(BodyRule::Send) => match body {
         RespondBody::Known { data, trailers } => {
@@ -831,13 +794,14 @@ impl<S: Sharing> ServerPorts<S> {
         }
         RespondBody::Channel(receiver) => {
           let waker = make_pull_waker(key, &hub.pulls);
-          self.attach_outgoing_channel(key, receiver, waker);
+          self.attach_outgoing_channel(key, receiver, waker, false);
           let _ = self.feed(key, now, engine, wake);
         }
+        RespondBody::Omitted => self.on_answer_whole(key, now, engine, wake),
       },
       Err(SendRefused::Gone) => {
         drop(body);
-        self.try_retire(key, now, engine);
+        self.on_answer_whole(key, now, engine, wake);
       }
       Err(SendRefused::Invalid | SendRefused::NotNow) => {
         fulmar_trace::warn!(
@@ -865,7 +829,11 @@ impl<S: Sharing> ServerPorts<S> {
       Some(port) => {
         port.responder_held = false;
         port.watch = None;
-        if port.responded || port.peer_failed {
+        if port.peer_failed {
+          self.on_answer_whole(key, now, engine, wake);
+          return;
+        }
+        if port.responded {
           self.try_retire(key, now, engine);
           return;
         }
@@ -984,8 +952,41 @@ impl<S: Sharing> ServerPorts<S> {
     engine: &mut Engine<Server, Bytes>,
     wake: &mut Vec<Waker>,
   ) -> bool {
-    if self.omit_sinks.iter().any(|s| s.key == key) {
-      return self.drain_omit_sink(key);
+    let omit = Self::slot_mut(&mut self.slots, key)
+      .is_some_and(|port| matches!(port.outgoing, ServerOutgoing::Channel { omit: true, .. }));
+    if omit {
+      let mut did_work = false;
+      loop {
+        let poll = {
+          let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+            break;
+          };
+          let Some((receiver, waker, _)) = port.outgoing.receiver_mut() else {
+            break;
+          };
+          receiver.poll_data(&mut Context::from_waker(waker))
+        };
+        match poll {
+          Poll::Pending => break,
+          Poll::Ready(Some(Ok(_))) => did_work = true,
+          Poll::Ready(Some(Err(_))) => {
+            did_work = true;
+            self.drop_port_outgoing(key);
+            self.try_retire(key, now, engine);
+            break;
+          }
+          Poll::Ready(None) => {
+            did_work = true;
+            if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+              port.responder_held = false;
+            }
+            self.drop_port_outgoing(key);
+            self.try_retire(key, now, engine);
+            break;
+          }
+        }
+      }
+      return did_work;
     }
 
     let is_tunnel = Self::slot_mut(&mut self.slots, key)
@@ -1071,7 +1072,7 @@ impl<S: Sharing> ServerPorts<S> {
             }
             Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
               self.drop_port_outgoing(key);
-              self.try_retire(key, now, engine);
+              self.on_answer_whole(key, now, engine, wake);
               break;
             }
           }
@@ -1081,11 +1082,14 @@ impl<S: Sharing> ServerPorts<S> {
           self.drop_port_outgoing(key);
           engine.reset(now, key, Reason::InternalError);
           self.fail_inbound_locally(key, wake);
-          self.try_retire(key, now, engine);
+          self.on_answer_whole(key, now, engine, wake);
           break;
         }
         Poll::Ready(None) => {
           did_work = true;
+          if let Some(port) = Self::slot_mut(&mut self.slots, key) {
+            port.responder_held = false;
+          }
           let trailers = self.take_outgoing_trailers_and_drop(key);
           let _ = engine.finish(now, key, trailers);
           self.on_answer_whole(key, now, engine, wake);
@@ -1327,7 +1331,7 @@ impl<S: Sharing> ServerPorts<S> {
     wake: &mut Vec<Waker>,
   ) {
     enum ReleaseAction {
-      Body { stop: bool, retire: bool },
+      Body { stop: bool },
       TunnelClosed,
       TunnelCut,
     }
@@ -1359,28 +1363,23 @@ impl<S: Sharing> ServerPorts<S> {
         } else {
           false
         };
-        ReleaseAction::Body {
-          stop,
-          retire: port.can_retire(),
-        }
+        ReleaseAction::Body { stop }
       }
     };
 
     match action {
-      ReleaseAction::Body { stop, retire } => {
+      ReleaseAction::Body { stop } => {
         if stop {
           engine.stop_reading(now, key);
         }
-        if retire {
-          let _ = self.remove(key);
-          engine.release(now, key);
-        }
+        self.try_retire(key, now, engine);
       }
       ReleaseAction::TunnelClosed => {
-        if let Some(mut port) = self.remove(key)
-          && let ServerOutgoing::Tunnel { cell, .. } =
-            mem::replace(&mut port.outgoing, ServerOutgoing::None)
-        {
+        let outgoing = Self::slot_mut(&mut self.slots, key).map(|port| {
+          port.writes = false;
+          mem::replace(&mut port.outgoing, ServerOutgoing::None)
+        });
+        if let Some(ServerOutgoing::Tunnel { cell, .. }) = outgoing {
           let taken = cell.drain_for_close();
           if let Some(waker) = taken.waker {
             wake.push(waker);
@@ -1390,13 +1389,12 @@ impl<S: Sharing> ServerPorts<S> {
           }
           let _ = engine.finish(now, key, None);
         }
-        engine.release(now, key);
+        self.try_retire(key, now, engine);
       }
       ReleaseAction::TunnelCut => {
         self.fail_tunnel_outgoing(key, wake);
-        let _ = self.remove(key);
         engine.reset(now, key, Reason::Cancel);
-        engine.release(now, key);
+        self.try_retire(key, now, engine);
       }
     }
   }
@@ -1406,6 +1404,10 @@ impl<S: Sharing> ServerPorts<S> {
     match item {
       Inbound::Request(mut req) => {
         let key = req.key();
+        if self.live >= self.max_concurrent {
+          self.refused_keys.push(key);
+          return;
+        }
         let is_end = req.is_end();
         let expects_continue = req.expects_continue();
         let Some(head) = req.take_head() else {
@@ -1670,10 +1672,26 @@ impl<S: Sharing> ServerPorts<S> {
     wake: &mut Vec<Waker>,
   ) -> bool {
     let mut did_work = false;
+    for key in self.refused_keys.drain(..) {
+      engine.stats.refused = engine.stats.refused.saturating_add(1);
+      engine.reset(now, key, Reason::RefusedStream);
+      engine.release(now, key);
+      did_work = true;
+    }
+    if self.live == 0 && self.refused_keys.capacity() > RETAIN_PORTS {
+      self.refused_keys.shrink_to_fit();
+    }
+
     let mut keys = mem::take(&mut self.news_keys);
     let mut retry_keys = Vec::new();
 
     for key in keys.drain(..) {
+      let detach_unread = Self::slot_mut(&mut self.slots, key).is_some_and(|port| {
+        port.peer_failed && port.responded && !port.begun && port.cell.is_some()
+      });
+      if detach_unread {
+        self.on_answer_whole(key, now, engine, wake);
+      }
       enum StepAction {
         None,
         Retry,
@@ -1833,13 +1851,11 @@ impl<S: Sharing> ServerPorts<S> {
         }
         StepAction::DropUntaken => {
           self.remove_from_ready(key);
-          let _ = self.remove(key);
-          engine.release(now, key);
+          self.try_retire(key, now, engine);
           did_work = true;
         }
         StepAction::Retire => {
-          let _ = self.remove(key);
-          engine.release(now, key);
+          self.try_retire(key, now, engine);
           did_work = true;
         }
       }
@@ -1994,8 +2010,7 @@ impl<S: Sharing> ServerPorts<S> {
 
     self.ready.clear();
     self.ready.shrink_to_fit();
-    self.omit_sinks.clear();
-    self.omit_sinks.shrink_to_fit();
+    empty(&mut self.refused_keys);
 
     for slot in &mut self.slots {
       let Some(mut port) = slot.take() else {
@@ -2072,6 +2087,9 @@ impl<S: Sharing> ServerPorts<S> {
   fn maybe_shrink(&mut self) {
     empty(&mut self.slots);
     empty(&mut self.news_keys);
+    if self.refused_keys.is_empty() {
+      empty(&mut self.refused_keys);
+    }
     empty(&mut self.consumed_keys);
     empty(&mut self.late_keys);
     empty(&mut self.stop_reading_keys);
@@ -2162,30 +2180,32 @@ impl<S: Sharing> DriverRole<S> for Server {
             port.cell = None;
             port.reads = false;
           }
-          let _ = ports.remove(key);
-          engine.release(now, key);
+          ports.try_retire(key, now, engine);
         } else {
           ports.drop_port_outgoing(key);
           engine.reset(now, key, reason);
           ports.fail_inbound_locally(key, wake);
-          ports.try_retire(key, now, engine);
+          ports.on_answer_whole(key, now, engine, wake);
         }
         true
       }
-      ServerCommand::CutBody(key) => {
-        let active = ServerPorts::slot_mut(&mut ports.slots, key)
-          .is_some_and(|port| port.writes && !port.send_ended);
-        if active {
-          if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
-            port.responder_held = false;
-            port.responded = true;
-            port.watch = None;
-          }
+      ServerCommand::WriterReleased(key, kind) => {
+        let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) else {
+          return true;
+        };
+        port.responder_held = false;
+        port.watch = None;
+        if port.send_ended {
+          ports.drop_port_outgoing(key);
+        } else if kind == ReleaseKind::Cut && !port.peer_failed {
           ports.drop_port_outgoing(key);
           engine.reset(now, key, Reason::InternalError);
           ports.fail_inbound_locally(key, wake);
-          ports.try_retire(key, now, engine);
+          ports.on_answer_whole(key, now, engine, wake);
+        } else {
+          let _ = ports.feed(key, now, engine, wake);
         }
+        ports.try_retire(key, now, engine);
         true
       }
       ServerCommand::SetLimit(set) => {
@@ -2361,7 +2381,7 @@ impl<S: Sharing> DriverRole<S> for Server {
         }
         ServerCommand::Inform(_)
         | ServerCommand::Reset(_, _)
-        | ServerCommand::CutBody(_)
+        | ServerCommand::WriterReleased(_, _)
         | ServerCommand::SetLimit(_)
         | ServerCommand::SetMaxBody(_)
         | ServerCommand::Begin(_)
@@ -2451,6 +2471,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       default_body_limit,
       default_max_body,
       max_interim,
+      options.max_concurrent_streams(),
     );
     let owner = Owner::new(engine, stream, now, hub, ports, published).with_linger(linger);
     Ok(Self {
@@ -2587,7 +2608,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       BodyParts::Known { data, trailers } => RespondBody::Known { data, trailers },
       BodyParts::Channel(receiver) => RespondBody::Channel(receiver),
       other => {
-        drop(other.into_source());
+        other.into_source().abandon();
         responder.answered = true;
         if let Some(reply) = responder.watch.take() {
           let _ = reply.give_up();
@@ -2624,6 +2645,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
         head,
         length,
         body: respond_body,
+        writer_held: false,
       },
       now,
       engine,
@@ -2704,6 +2726,46 @@ impl<S: Sharing> ServerExchange<S> {
   }
 }
 
+async fn wait_peer_closed<S: Sharing>(
+  hub: &S::Ref<Hub<Server, S>>,
+  key: StreamKey,
+  watch: &mut Option<S::Ref<Reply<(), S>>>,
+  peer_gone: &mut bool,
+) {
+  if *peer_gone {
+    return;
+  }
+  poll_fn(|cx| {
+    if *peer_gone {
+      return Poll::Ready(());
+    }
+    let reply = if let Some(reply) = watch.as_ref() {
+      reply
+    } else {
+      let reply = Reply::<(), S>::waiting(cx.waker());
+      if hub
+        .inbox
+        .push(ServerCommand::Watch(key, reply.clone()), None)
+        .is_err()
+      {
+        *peer_gone = true;
+        return Poll::Ready(());
+      }
+      *watch = Some(reply);
+      return Poll::Pending;
+    };
+    match reply.poll_take(cx) {
+      Poll::Ready(()) => {
+        *peer_gone = true;
+        *watch = None;
+        Poll::Ready(())
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  })
+  .await;
+}
+
 /// Generic internal responder for one server exchange.
 pub(crate) struct ServerResponder<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
@@ -2714,6 +2776,9 @@ pub(crate) struct ServerResponder<S: Sharing> {
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
   is_connect: bool,
+  is_head: bool,
+  writer_held: bool,
+  writer_clean: bool,
   tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
   tell_at: usize,
   #[cfg(feature = "websocket")]
@@ -2721,7 +2786,7 @@ pub(crate) struct ServerResponder<S: Sharing> {
 }
 
 impl<S: Sharing> ServerResponder<S> {
-  fn new(hub: S::Ref<Hub<Server, S>>, key: StreamKey, max_interim: u32) -> Self {
+  fn new(hub: S::Ref<Hub<Server, S>>, key: StreamKey, max_interim: u32, is_head: bool) -> Self {
     Self {
       hub,
       key,
@@ -2731,6 +2796,9 @@ impl<S: Sharing> ServerResponder<S> {
       watch: None,
       peer_gone: false,
       is_connect: false,
+      is_head,
+      writer_held: false,
+      writer_clean: false,
       tunnel_inbound: None,
       tell_at: 1,
       #[cfg(feature = "websocket")]
@@ -2755,6 +2823,9 @@ impl<S: Sharing> ServerResponder<S> {
       watch: None,
       peer_gone: false,
       is_connect: true,
+      is_head: false,
+      writer_held: false,
+      writer_clean: false,
       tunnel_inbound: Some(inbound),
       tell_at,
       #[cfg(feature = "websocket")]
@@ -2783,9 +2854,16 @@ impl<S: Sharing> ServerResponder<S> {
 
     let length = response.body().length();
     let (head, body, _info) = response.into_parts();
+    let omit = self.is_head
+      || head.status() == StatusCode::NO_CONTENT
+      || head.status() == StatusCode::NOT_MODIFIED;
     let (respond_body, pump_parts) = match body.into_parts() {
       BodyParts::Known { data, trailers } => (RespondBody::Known { data, trailers }, None),
       BodyParts::Channel(receiver) => (RespondBody::Channel(receiver), None),
+      other if omit => {
+        other.into_source().abandon();
+        (RespondBody::Omitted, None)
+      }
       other => {
         let source = other.into_source();
         let (sender, ch_body) = Body::channel(self.hub.send_high_water);
@@ -2806,6 +2884,7 @@ impl<S: Sharing> ServerResponder<S> {
       head,
       length,
       body: respond_body,
+      writer_held: pump_parts.is_some(),
     }));
     if self.hub.inbox.push(cmd, None).is_err() {
       if let Some((source, _sender)) = pump_parts {
@@ -2815,7 +2894,10 @@ impl<S: Sharing> ServerResponder<S> {
     }
 
     if let Some((source, sender)) = pump_parts {
-      pump_source_to_sender(source, sender).await?;
+      self.writer_held = true;
+      let result = pump_source_to_sender(source, sender).await;
+      self.writer_clean = result.is_ok();
+      result?;
     }
     Ok(())
   }
@@ -2843,22 +2925,28 @@ impl<S: Sharing> ServerResponder<S> {
     };
 
     self.answered = true;
-    if let Some(reply) = self.watch.take() {
-      let _ = reply.give_up();
-    }
+    let watch = self.watch.take();
+    let peer_gone = self.peer_gone;
     let cmd = ServerCommand::Respond(Box::new(RespondCmd {
       key: self.key,
       head,
       length,
       body: RespondBody::Channel(receiver),
+      writer_held: true,
     }));
     if self.hub.inbox.push(cmd, None).is_err() {
+      if let Some(reply) = watch {
+        let _ = reply.give_up();
+      }
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     }
     Ok(ServerBodyWriter {
       hub: self.hub.clone(),
       key: self.key,
       sender: Some(sender),
+      clean: false,
+      watch,
+      peer_gone,
     })
   }
 
@@ -2931,39 +3019,7 @@ impl<S: Sharing> ServerResponder<S> {
   }
 
   pub(crate) async fn peer_closed(&mut self) {
-    if self.peer_gone {
-      return;
-    }
-    poll_fn(|cx| {
-      if self.peer_gone {
-        return Poll::Ready(());
-      }
-      let reply = if let Some(reply) = &self.watch {
-        reply
-      } else {
-        let reply = Reply::<(), S>::waiting(cx.waker());
-        if self
-          .hub
-          .inbox
-          .push(ServerCommand::Watch(self.key, reply.clone()), None)
-          .is_err()
-        {
-          self.peer_gone = true;
-          return Poll::Ready(());
-        }
-        self.watch = Some(reply);
-        return Poll::Pending;
-      };
-      match reply.poll_take(cx) {
-        Poll::Ready(()) => {
-          self.peer_gone = true;
-          self.watch = None;
-          Poll::Ready(())
-        }
-        Poll::Pending => Poll::Pending,
-      }
-    })
-    .await;
+    wait_peer_closed::<S>(&self.hub, self.key, &mut self.watch, &mut self.peer_gone).await;
   }
 
   pub(crate) fn reset(mut self, reason: Reason) {
@@ -2989,6 +3045,16 @@ impl<S: Sharing> Drop for ServerResponder<S> {
         .hub
         .inbox
         .push(ServerCommand::Unanswered(self.key), None);
+    } else if self.writer_held {
+      let kind = if self.writer_clean {
+        ReleaseKind::Whole
+      } else {
+        ReleaseKind::Cut
+      };
+      let _ = self
+        .hub
+        .inbox
+        .push(ServerCommand::WriterReleased(self.key, kind), None);
     }
   }
 }
@@ -3009,9 +3075,16 @@ pub(crate) struct ServerBodyWriter<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
   sender: Option<BodySender>,
+  clean: bool,
+  watch: Option<S::Ref<Reply<(), S>>>,
+  peer_gone: bool,
 }
 
 impl<S: Sharing> ServerBodyWriter<S> {
+  pub(crate) async fn closed(&mut self) {
+    wait_peer_closed::<S>(&self.hub, self.key, &mut self.watch, &mut self.peer_gone).await;
+  }
+
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     let Some(sender) = self.sender.as_mut() else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
@@ -3033,16 +3106,26 @@ impl<S: Sharing> ServerBodyWriter<S> {
     if let Some(sender) = self.sender.take() {
       sender.finish(trailers.cloned());
     }
+    self.clean = true;
     Ok(())
   }
 }
 
 impl<S: Sharing> Drop for ServerBodyWriter<S> {
   fn drop(&mut self) {
-    if let Some(sender) = self.sender.take() {
-      drop(sender);
-      let _ = self.hub.inbox.push(ServerCommand::CutBody(self.key), None);
+    if let Some(reply) = self.watch.take() {
+      let _ = reply.give_up();
     }
+    drop(self.sender.take());
+    let kind = if self.clean {
+      ReleaseKind::Whole
+    } else {
+      ReleaseKind::Cut
+    };
+    let _ = self
+      .hub
+      .inbox
+      .push(ServerCommand::WriterReleased(self.key, kind), None);
   }
 }
 
@@ -3485,6 +3568,15 @@ pub struct BodyWriter {
 }
 
 impl BodyWriter {
+  /// Waits until the client has given up this response, or its connection has ended.
+  ///
+  /// Once ready, subsequent calls are ready immediately. Safe to cancel.
+  /// Over HTTP/1.1, a client that closes its sending side counts as gone, as for
+  /// [`Responder::peer_closed`].
+  pub async fn closed(&mut self) {
+    self.inner.closed().await;
+  }
+
   /// Queues `data`, waiting while buffered output is at or above `send_high_water`.
   ///
   /// The whole chunk is queued, or nothing is queued if cancelled while waiting.

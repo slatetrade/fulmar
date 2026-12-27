@@ -26,10 +26,10 @@ const MAX_EMPTY_CHUNKS: usize = 32;
 /// Answer delivered through a collector's [`Reply`].
 pub(crate) type CollectAnswer = Result<(Vec<u8>, Option<Fields>), Error>;
 
-/// How a reader or tunnel finished with its stream.
+/// How a body reader, response writer, or tunnel finished with its stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseKind {
-  /// Read cleanly to its end.
+  /// Completed cleanly.
   Whole,
   /// Abandoned, failed, or dropped before its end.
   Cut,
