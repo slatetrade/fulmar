@@ -436,7 +436,8 @@ impl<A: Allocator> TxEngine<A> {
     at: usize,
     more: usize,
   ) -> Result<&mut [u8], Error> {
-    if at.saturating_add(more) > room.ready {
+    // Also at zero, since the header of the first frame needs its room.
+    if at.saturating_add(more) >= room.ready {
       self.grow_header_block(room, at, more)?;
     }
     let from = self.end.saturating_add(FRAME_HEADER_LEN);
