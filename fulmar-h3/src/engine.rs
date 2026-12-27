@@ -1972,9 +1972,9 @@ impl<Ro: Role> Engine<Ro> {
                 if drained {
                   fulmar_trace::error!(place = "handle_event", "QUIC connection panicked");
                   self.stats.panics = self.stats.panics.saturating_add(1);
-                  let class = self.retry_class(id);
+                  let was_connected = self.get(id).is_some_and(|c| c.was_connected);
                   if let Some(conn) = self.get_mut(id) {
-                    conn.why = Some(Error::new(ErrorKind::Internal, class));
+                    conn.why = Some(closed_error(ErrorKind::Internal, was_connected));
                   }
                   self.gone(id);
                 } else {
@@ -1989,9 +1989,9 @@ impl<Ro: Role> Engine<Ro> {
             if drained {
               fulmar_trace::error!(place = "poll_endpoint_events", "QUIC connection panicked");
               self.stats.panics = self.stats.panics.saturating_add(1);
-              let class = self.retry_class(id);
+              let was_connected = self.get(id).is_some_and(|c| c.was_connected);
               if let Some(conn) = self.get_mut(id) {
-                conn.why = Some(Error::new(ErrorKind::Internal, class));
+                conn.why = Some(closed_error(ErrorKind::Internal, was_connected));
               }
               self.gone(id);
             } else {
@@ -2264,8 +2264,8 @@ impl<Ro: Role> Engine<Ro> {
   fn fell(&mut self, id: ConnId, place: &'static str) {
     fulmar_trace::error!(place, "QUIC connection panicked");
     self.stats.panics = self.stats.panics.saturating_add(1);
-    let class = self.retry_class(id);
-    self.let_go(id, Error::new(ErrorKind::Internal, class));
+    let was_connected = self.get(id).is_some_and(|c| c.was_connected);
+    self.let_go(id, closed_error(ErrorKind::Internal, was_connected));
   }
 
   fn endpoint_fell(&mut self, place: &'static str) {
