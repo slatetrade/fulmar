@@ -96,3 +96,55 @@ jobs:
             fulmar-h2) LOOM_MAX_PREEMPTIONS=2 cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture ;;
             *) echo "$CRATE has no model" ;;
           esac
+
+  # For the time of the work on the models alone.
+  models:
+    if: ${{ inputs.test == 'fulmar-h1' }}
+    name: models ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [talk, each_rule_is_needed, others]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: --cfg fulmar_loom
+      LOOM_MAX_PREEMPTIONS: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo test -p fulmar-h1 --features tokio --lib --release --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' > binary
+          cat binary
+      - name: Each model in a process of its own
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -uo pipefail
+          BIN="$(cat binary)"
+          run_one() {
+            started=$(date +%s)
+            how=ok
+            timeout 50m "$BIN" --exact "driver::server::tests::loom::$1" --nocapture > "log-$1" 2>&1 || how="FAILED ($?)"
+            {
+              echo "=== $1: $how after $(( $(date +%s) - started )) s"
+              grep -h -A1 -E 'orders in|panicked at|NOT CAUGHT|caught in' "log-$1" | cut -c1-420 | head -80
+            } > "sum-$1"
+            cat "sum-$1"
+          }
+          export -f run_one
+          export BIN
+          "$BIN" loom:: --list | sed -n 's/^driver::server::tests::loom::\(.*\): test$/\1/p' > there
+          if [ "$PART" = others ]; then
+            grep -v -x -e talk -e each_rule_is_needed there > mine
+          else
+            echo "$PART" > mine
+          fi
+          xargs -P4 -I{} bash -c 'run_one {}' < mine
+          ! grep -h -E '^=== .*FAILED' sum-*
