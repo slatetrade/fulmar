@@ -724,11 +724,12 @@ fn handover() {
 fn run_pause(faults: FaultSwitches) {
   run_model(move || {
     let req = b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 120\r\n\r\n";
-    let initial = [req.as_slice(), &[b'x'; 60]].concat();
-    let (mut conn, peer) = make_server(&initial, 256, 60, 64, faults);
+    let (mut conn, peer) = make_server(req, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
+    // Piece 1 lies in the socket before any thread starts.
+    peer.push(&[b'x'; 60]);
     let pc_done = Signal::new();
     let pc_done_r = pc_done.clone();
     let peer_t = peer.clone();
