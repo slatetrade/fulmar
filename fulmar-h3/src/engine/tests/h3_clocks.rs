@@ -3123,11 +3123,20 @@ fn nobody_reads_our_critical_streams() {
 
     let t0 = net.now();
     if over_64k {
-      // Fill critical[2] to 65,536 via blocked decoder stream, then trigger 1 more Section Ack
-      // (> 64 KiB) via a real dynamic request!
+      // Exhaust peer's 20-byte decoder stream window first, fill critical[2] to exactly 65,536,
+      // then trigger 1 more Section Ack (> 64 KiB) via a real dynamic request.
+      let mut buf = Vec::new();
       {
         let c = server.get_mut(sid).unwrap();
-        c.critical[2].push(&vec![0x80u8; 65_536]);
+        c.critical[2].push(&[0x80u8; 20]);
+        c.fresh = true;
+      }
+      server.touch(sid);
+      flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+      let rem = 65_536_usize.saturating_sub(server.get(sid).unwrap().critical[2].queued);
+      {
+        let c = server.get_mut(sid).unwrap();
+        c.critical[2].push(&vec![0x80u8; rem]);
       }
       let bidi = peer.open_bi().unwrap();
       peer.write(bidi, &dyn_req).unwrap();
