@@ -73,7 +73,7 @@ mod tests;
 use core::{fmt, marker::PhantomData};
 use std::alloc::{Allocator, Global};
 
-use tx::{Kind, TxEngine, build_data_header};
+use tx::{HeadRoom, Kind, TxEngine, build_data_header};
 
 use crate::{
   CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
@@ -98,7 +98,7 @@ use crate::{
   headers::Headers,
   hpack::{
     DecodeStatus, ENTRY_OVERHEAD, HeaderField, HpackError, IndexingPolicy, OwnedDecoder,
-    OwnedEncoder, decoder_memory, encoder_memory, int as hpack_int,
+    OwnedEncoder, decoder_memory, encoder_memory,
   },
   limits::{DEFAULT_CONNECTION_WINDOW_SIZE, Limits},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
@@ -2542,9 +2542,6 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
   fn send_trailers<H: Headers>(&mut self, stream_id: StreamId, trailers: &H) -> Result<(), Error> {
     self.ensure_writable()?;
     let cfg = ValidationConfig::outbound();
-    let scan = scan_outbound_headers(trailers, MessageKind::Trailers, cfg)?;
-    self.check_peer_header_list_limit(scan.list_size)?;
-
     let Some(existing) = self.streams.get(stream_id).copied() else {
       return Err(
         self.missing_stream_error(stream_id, "cannot send trailers on unknown or idle stream"),
@@ -2554,18 +2551,12 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     let initiated_by_peer = existing.initiated_by_peer();
     let unread = existing.recv_window().unconsumed();
     let mut updated = existing;
-    let after = updated
-      .on_send_headers(Ro::IS_CLIENT, scan.meta, true)
-      .map_err(|_| Error::InvalidState("cannot send trailers in current stream phase"))?;
-
-    self.encode_and_queue_header_block(
-      stream_id,
-      trailers,
-      false,
-      true,
-      scan.encoded_upper,
-      scan.digest,
-    )?;
+    let validator = HeaderValidator::new(MessageKind::Trailers, cfg);
+    let after = self.queue_head(stream_id, trailers, validator, false, true, |meta| {
+      updated
+        .on_send_headers(Ro::IS_CLIENT, meta, true)
+        .map_err(|_| Error::InvalidState("cannot send trailers in current stream phase"))
+    })?;
 
     if let Some(slot) = self.streams.get_mut(stream_id) {
       *slot = updated;
@@ -3673,86 +3664,82 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     Ok(())
   }
 
-  fn check_peer_header_list_limit(&self, list_size: usize) -> Result<(), Error> {
-    if let Some(max) = self.peer_settings.max_header_list_size()
-      && list_size > (max as usize)
-    {
-      return Err(Error::HeaderListTooLarge);
-    }
-    Ok(())
-  }
-
-  fn encode_and_queue_header_block<H: Headers>(
+  /// Checks a head and encodes it in one walk, and queues it. `then` has the last word:
+  /// it hears what the head says, and answers for the state of the stream.
+  ///
+  /// An error leaves everything as it was, but for entries that the encoder's table may
+  /// have lost ([`OwnedEncoder::undo`]).
+  fn queue_head<H: Headers, T>(
     &mut self,
     stream_id: StreamId,
     headers: &H,
+    validator: HeaderValidator,
     opens_stream: bool,
     end_stream: bool,
-    encoded_upper: usize,
-    expected_digest: FieldDigest,
-  ) -> Result<(), Error> {
-    let peer_max_frame = self.peer_settings.max_frame_size();
-    let max_frag = usize::try_from(peer_max_frame).unwrap_or(16_384).max(1);
-    // All that the block needs is there BEFORE `hpack_encoder` changes, so nothing can
-    // fail for want of it after the dynamic table has moved.
-    let out = self.tx.begin_header_block(encoded_upper, max_frag)?;
+    then: impl FnOnce(ValidatedMeta) -> Result<T, Error>,
+  ) -> Result<T, Error> {
+    let max_frag = usize::try_from(self.peer_settings.max_frame_size()).unwrap_or(16_384);
+    let mark = self.hpack_encoder.mark();
+    let queued = self
+      .encode_head(headers, validator, max_frag)
+      .and_then(|(len, meta)| {
+        let answer = then(meta)?;
+        self
+          .tx
+          .end_header_block(stream_id, len, max_frag, opens_stream, end_stream)?;
+        Ok(answer)
+      });
+    if queued.is_err() {
+      self.hpack_encoder.undo(mark);
+    }
+    queued
+  }
+
+  /// Encodes a head where it will wait, and returns how many octets that are and what the
+  /// head says. A fault of a field comes before a want of room.
+  fn encode_head<H: Headers>(
+    &mut self,
+    headers: &H,
+    mut validator: HeaderValidator,
+    max_frag: usize,
+  ) -> Result<(usize, ValidatedMeta), Error> {
+    let (tx, encoder) = (&mut self.tx, &mut self.hpack_encoder);
+    let mut room = tx.begin_header_block(max_frag);
+    let most_listed = self.peer_settings.max_header_list_size();
+    let most_listed = most_listed.map_or(u64::MAX, u64::from);
+    let mut listed = 0u64;
     let mut at = 0usize;
-    let mut enc_err: Option<HpackError> = None;
-    let mut seen_digest = FieldDigest::new();
-    let mut count_exceeded = false;
-    let iter_res = headers.for_each(&mut |field| {
-      if enc_err.is_some() || count_exceeded {
+    headers.for_each(&mut |field| {
+      let (name, value) = (field.name(), field.value());
+      validator.observe(name, value);
+      listed = listed
+        .saturating_add(name.len() as u64)
+        .saturating_add(value.len() as u64)
+        .saturating_add(ENTRY_OVERHEAD as u64);
+      // Behind a fault the rest is only looked at.
+      if listed > most_listed || validator.has_failed() {
         return;
       }
-      seen_digest.observe(field);
-      if seen_digest.count > expected_digest.count {
-        count_exceeded = true;
-        return;
+      if let Ok(room_of_head) = &mut room {
+        match encode_next(tx, encoder, room_of_head, at, field) {
+          Ok(written) => at = at.saturating_add(written),
+          Err(err) => room = Err(err),
+        }
       }
-      let policy = outbound_indexing_policy(field);
-      let rest = out.get_mut(at..).unwrap_or(&mut []);
-      match self
-        .hpack_encoder
-        .encode_field(field.name(), field.value(), policy, rest)
-      {
-        Ok(written) => at = at.saturating_add(written),
-        Err(e) => enc_err = Some(e),
-      }
-    });
-    if iter_res.is_err() || enc_err.is_some() {
-      if at > 0 || self.hpack_encoder.is_invalidated() {
-        self.hpack_encoder.invalidate();
-        return self.fail_connection(H2Error::InternalError);
-      }
-      iter_res?;
-      return enc_err.map_or(Ok(()), |e| Err(hpack_encode_err(e)));
+    })?;
+    let meta = validator.finish().map_err(Error::InvalidHeaders)?;
+    if listed > most_listed {
+      return Err(Error::HeaderListTooLarge);
     }
-    if count_exceeded || seen_digest != expected_digest {
-      if at > 0 || self.hpack_encoder.is_invalidated() {
-        self.hpack_encoder.invalidate();
-        return self.fail_connection(H2Error::InternalError);
-      }
-      return Err(Error::InvalidState(
-        "Headers::for_each yielded different fields between passes",
-      ));
-    }
+    let mut room = room?;
     if at == 0 {
-      at = self
-        .hpack_encoder
+      // A block without a field still says what the size of the table is.
+      let out = tx.header_block_room(&mut room, 0, MOST_BESIDE_A_FIELD)?;
+      at = encoder
         .flush_table_size_updates(out)
         .map_err(hpack_encode_err)?;
     }
-    let queued = self
-      .tx
-      .end_header_block(stream_id, at, max_frag, opens_stream, end_stream);
-    if let Err(err) = queued {
-      if at > 0 {
-        self.hpack_encoder.invalidate();
-        return self.fail_connection(H2Error::InternalError);
-      }
-      return Err(err);
-    }
-    Ok(())
+    Ok((at, meta))
   }
 
   fn handle_stream_error(&mut self, sid: StreamId, err: StreamError) -> Result<(), Error> {
@@ -3962,17 +3949,9 @@ impl<A: Allocator> Core<Client, A> {
       };
 
     let cfg = ValidationConfig::outbound().with_enable_connect_protocol(true);
-    let scan = scan_outbound_headers(headers, MessageKind::Request, cfg)?;
-    if scan.meta.is_extended_connect() {
-      if !self.peer_settings_received {
-        return Err(Error::WouldBlock);
-      }
-      if !self.peer_settings.enable_connect_protocol() {
-        return Err(Error::ExtendedConnectUnsupported);
-      }
-    }
-    self.check_peer_header_list_limit(scan.list_size)?;
-
+    let validator = HeaderValidator::new(MessageKind::Request, cfg);
+    let is_settled = self.peer_settings_received;
+    let takes_connect = self.peer_settings.enable_connect_protocol();
     let mut entry = StreamEntry::new_idle(
       false,
       self.peer_settings.initial_window_size(),
@@ -3980,23 +3959,24 @@ impl<A: Allocator> Core<Client, A> {
     )
     .map_err(|_| Error::InvalidState("invalid initial window size"))?;
     let before = entry.state();
-    let after = entry
-      .on_send_headers(true, scan.meta, end_stream)
-      .map_err(|_| Error::InvalidState("outbound request violates message framing"))?;
 
-    // The slot is taken before the head is encoded: the table of the encoder must
-    // not move for a stream that does not come to be.
+    // The slot is asked for first: what follows ends with a head in the queue.
     if !self.streams.has_place() {
       return Err(Error::NoMemory);
     }
-    self.encode_and_queue_header_block(
-      target_id,
-      headers,
-      true,
-      end_stream,
-      scan.encoded_upper,
-      scan.digest,
-    )?;
+    let after = self.queue_head(target_id, headers, validator, true, end_stream, |meta| {
+      if meta.is_extended_connect() {
+        if !is_settled {
+          return Err(Error::WouldBlock);
+        }
+        if !takes_connect {
+          return Err(Error::ExtendedConnectUnsupported);
+        }
+      }
+      entry
+        .on_send_headers(true, meta, end_stream)
+        .map_err(|_| Error::InvalidState("outbound request violates message framing"))
+    })?;
 
     self
       .id_tracker
@@ -4097,22 +4077,13 @@ impl<A: Allocator> Core<Server, A> {
     let initiated_by_peer = existing.initiated_by_peer();
     let unread = existing.recv_window().unconsumed();
     let cfg = ValidationConfig::outbound().with_response_to_connect(existing.req_any_connect());
-    let scan = scan_outbound_headers(headers, MessageKind::ResponseAny, cfg)?;
-    self.check_peer_header_list_limit(scan.list_size)?;
-
+    let validator = HeaderValidator::new(MessageKind::ResponseAny, cfg);
     let mut updated = existing;
-    let after = updated
-      .on_send_headers(false, scan.meta, end_stream)
-      .map_err(|_| Error::InvalidState("cannot send response headers in current stream phase"))?;
-
-    self.encode_and_queue_header_block(
-      stream_id,
-      headers,
-      false,
-      end_stream,
-      scan.encoded_upper,
-      scan.digest,
-    )?;
+    let after = self.queue_head(stream_id, headers, validator, false, end_stream, |meta| {
+      updated
+        .on_send_headers(false, meta, end_stream)
+        .map_err(|_| Error::InvalidState("cannot send response headers in current stream phase"))
+    })?;
 
     if let Some(slot) = self.streams.get_mut(stream_id) {
       *slot = updated;
@@ -4239,120 +4210,32 @@ fn effective_window_threshold(win: &RecvWindow, configured: u32, force_all: bool
   configured.min(half_cap).max(1)
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct FieldDigest {
-  count: usize,
-  h1: u64,
-  h2: u64,
-}
+/// What a field takes in a header block beside its name and its value, at most: two
+/// updates of the table's size, an index, and two lengths.
+const MOST_BESIDE_A_FIELD: usize = 40;
 
-impl FieldDigest {
-  #[inline]
-  const fn new() -> Self {
-    Self {
-      count: 0,
-      h1: 0xcbf2_9ce4_8422_2325,
-      h2: 0x8422_2325_cbf2_9ce4,
+/// Encodes one field behind the first `at` octets of a header block, and returns how many
+/// octets that takes.
+#[inline]
+fn encode_next<A: Allocator>(
+  tx: &mut TxEngine<A>,
+  encoder: &mut OwnedEncoder<A>,
+  room: &mut HeadRoom,
+  at: usize,
+  field: HeaderField<'_>,
+) -> Result<usize, Error> {
+  let (name, value) = (field.name(), field.value());
+  let most = name
+    .len()
+    .saturating_add(value.len())
+    .saturating_add(MOST_BESIDE_A_FIELD);
+  let out = tx.header_block_room(room, at, most)?;
+  match encoder.encode_field(name, value, outbound_indexing_policy(field), out) {
+    Err(HpackError::Buffer(detail)) => {
+      Err(tx.no_header_block_room(room, at.saturating_add(detail.needed())))
     }
+    other => other.map_err(hpack_encode_err),
   }
-
-  #[inline]
-  fn mix_byte(&mut self, b: u8) {
-    self.h1 ^= u64::from(b);
-    self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
-    self.h2 = self.h2.rotate_left(7) ^ u64::from(b);
-    self.h2 = self.h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-  }
-
-  #[inline]
-  fn mix_u64(&mut self, v: u64) {
-    for b in v.to_le_bytes() {
-      self.mix_byte(b);
-    }
-  }
-
-  #[inline]
-  fn observe(&mut self, field: HeaderField<'_>) {
-    self.count = self.count.saturating_add(1);
-    self.mix_byte(u8::from(field.never_index()));
-    self.mix_u64(field.name().len() as u64);
-    for &b in field.name() {
-      self.mix_byte(b);
-    }
-    self.mix_u64(field.value().len() as u64);
-    for &b in field.value() {
-      self.mix_byte(b);
-    }
-  }
-}
-
-#[derive(Debug, Copy, Clone)]
-struct OutboundHeaderScan {
-  meta: ValidatedMeta,
-  list_size: usize,
-  encoded_upper: usize,
-  digest: FieldDigest,
-}
-
-/// Outbound header validator, size estimator, and repeatability digest (computes
-/// the RFC 9113 §6.5.2 `SETTINGS_MAX_HEADER_LIST_SIZE` byte total, a tight sound
-/// upper bound on HPACK wire encoding length, and a count+digest over the first
-/// walk so the encoding pass can verify identical repeatability).
-fn scan_outbound_headers<H: Headers>(
-  headers: &H,
-  kind: MessageKind,
-  cfg: ValidationConfig,
-) -> Result<OutboundHeaderScan, Error> {
-  let mut validator = HeaderValidator::new(kind, cfg);
-  let mut list_size = 0usize;
-  let mut encoded_upper = 12usize;
-  let mut overflow = false;
-  let mut digest = FieldDigest::new();
-
-  headers.for_each(&mut |field| {
-    let name = field.name();
-    let value = field.value();
-    digest.observe(field);
-    validator.observe(name, value);
-    match name
-      .len()
-      .checked_add(value.len())
-      .and_then(|s| s.checked_add(ENTRY_OVERHEAD))
-      .and_then(|entry| list_size.checked_add(entry))
-    {
-      Some(next) => list_size = next,
-      None => overflow = true,
-    }
-    let name_int = hpack_int::encoded_len(name.len() as u64, 7).unwrap_or(10);
-    let val_int = hpack_int::encoded_len(value.len() as u64, 7).unwrap_or(10);
-    let raw_bound = 1usize
-      .checked_add(name_int)
-      .and_then(|s| s.checked_add(name.len()))
-      .and_then(|s| s.checked_add(val_int))
-      .and_then(|s| s.checked_add(value.len()));
-    let idx_bound = 6usize
-      .checked_add(val_int)
-      .and_then(|s| s.checked_add(value.len()));
-    let field_bound = match (raw_bound, idx_bound) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      _ => None,
-    };
-    match field_bound.and_then(|f| encoded_upper.checked_add(f)) {
-      Some(next) => encoded_upper = next,
-      None => overflow = true,
-    }
-  })?;
-
-  if overflow {
-    return Err(Error::HeaderListTooLarge);
-  }
-  let meta = validator.finish().map_err(Error::InvalidHeaders)?;
-  Ok(OutboundHeaderScan {
-    meta,
-    list_size,
-    encoded_upper,
-    digest,
-  })
 }
 
 #[inline]

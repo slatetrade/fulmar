@@ -972,6 +972,12 @@ impl HeaderValidator {
     Ok(())
   }
 
+  /// Returns `true` if a field has broken a rule.
+  #[inline]
+  pub const fn has_failed(&self) -> bool {
+    self.first_err.is_some()
+  }
+
   /// Finalizes validation after all fields in the section have been observed,
   /// returning [`ValidatedMeta`] or the first [`ValidationError`].
   pub fn finish(&self) -> Result<ValidatedMeta, ValidationError> {

@@ -77,6 +77,7 @@ pub struct Encoder<'a> {
 }
 
 /// What an encoder knows apart from its table.
+#[derive(Copy, Clone)]
 struct EncoderState {
   huffman: HuffmanMode,
   peer_max_table_size: u32,
@@ -268,6 +269,12 @@ cfg_heap! {
     }
   }
 
+  /// A state of an [`OwnedEncoder`] to go back to.
+  pub(crate) struct Mark {
+    state: EncoderState,
+    inserted: usize,
+  }
+
   /// The encoder of a connection. Its table comes from one allocator.
   pub(crate) struct OwnedEncoder<A: Allocator = Global> {
     state: EncoderState,
@@ -307,16 +314,28 @@ cfg_heap! {
       self.table.take_all()
     }
 
-    /// As [`Encoder::is_invalidated`].
+    /// What the encoder is now, for [`undo`](Self::undo).
     #[inline]
-    pub(crate) const fn is_invalidated(&self) -> bool {
-      self.state.invalidated
+    pub(crate) fn mark(&self) -> Mark {
+      Mark {
+        state: self.state,
+        inserted: self.table.mark(),
+      }
     }
 
-    /// As [`Encoder::invalidate`].
-    #[inline]
-    pub(crate) fn invalidate(&mut self) {
-      self.state.invalidated = true;
+    /// Goes back to `mark`, as if nothing had been encoded since. The octets since then
+    /// may not go to the peer. The table may have fewer entries than it had, which costs
+    /// some compression and nothing else.
+    #[cold]
+    pub(crate) fn undo(&mut self, mark: Mark) {
+      self.state = mark.state;
+      self.table.undo(mark.inserted);
+    }
+
+    /// As [`Encoder::is_invalidated`].
+    #[cfg(test)]
+    pub(crate) const fn is_invalidated(&self) -> bool {
+      self.state.invalidated
     }
 
     /// As [`Encoder::set_peer_max_table_size`].
@@ -344,6 +363,11 @@ cfg_heap! {
     }
 
     /// How many entries the table has.
+    #[cfg(test)]
+    pub(crate) fn table_entry(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
+      self.table.get(rel_index)
+    }
+
     #[cfg(test)]
     pub(crate) fn table_len(&self) -> usize {
       self.table.len()

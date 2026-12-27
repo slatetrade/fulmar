@@ -191,6 +191,8 @@ struct Placement {
 #[derive(Copy, Clone)]
 struct TableState {
   max_size: u32,
+  /// How many entries have gone in since the start, as far as the number goes.
+  inserted: usize,
   size: usize,
   head: usize,
   count: usize,
@@ -203,6 +205,7 @@ impl TableState {
   const fn new(max_size: u32) -> Self {
     Self {
       max_size,
+      inserted: 0,
       size: 0,
       head: 0,
       count: 0,
@@ -412,6 +415,7 @@ impl TableState {
     };
 
     self.write_pos = start.saturating_add(raw_len);
+    self.inserted = self.inserted.wrapping_add(1);
     self.count = count.saturating_add(1);
     self.size = self.size.saturating_add(entry_size);
     Ok(())
@@ -597,6 +601,44 @@ impl<M: Memory> Table<M> {
       self.memory.release();
     }
     Ok(())
+  }
+
+  /// Where [`undo`](Self::undo) goes back to.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[inline]
+  pub(super) fn mark(&self) -> usize {
+    self.state.inserted
+  }
+
+  /// Takes out what has gone in since `mark`. What was evicted for it stays out.
+  ///
+  /// A peer that never saw these entries still has the evicted ones. That does no
+  /// harm: an index counts from the newest entry, and an entry lives as long as all in
+  /// front of it leave room for it. So both sides agree on every entry that this table
+  /// still has, now and after whatever goes in next.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  pub(super) fn undo(&mut self, mark: usize) {
+    let since = self.state.inserted.wrapping_sub(mark);
+    let (_, entries) = self.memory.parts();
+    for _ in 0..since {
+      let Some(newest) = self.state.count.checked_sub(1) else {
+        break;
+      };
+      let slot = ring_slot(self.state.head, newest, entries.len());
+      let Some(entry) = entries.get(slot) else {
+        break;
+      };
+      let size = (entry.name_len as usize)
+        .saturating_add(entry.value_len as usize)
+        .saturating_add(ENTRY_OVERHEAD);
+      self.state.size = self.state.size.saturating_sub(size);
+      self.state.write_pos = entry.name_offset as usize;
+      self.state.count = newest;
+    }
+    self.state.inserted = mark;
+    if self.state.count == 0 {
+      self.state.clear();
+    }
   }
 
   /// Puts `(name, value)` in front, and evicts what has no place behind it
