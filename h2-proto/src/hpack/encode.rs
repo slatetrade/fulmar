@@ -32,36 +32,25 @@ use crate::{
 const MOST_BESIDE_STRINGS: usize = 32;
 
 /// How a field goes out for which there is no entry.
+#[derive(Copy, Clone)]
 struct Literal {
   /// The bits of the representation (RFC 7541, section 6.2).
   flags: u8,
   /// The index of an entry with the same name, or 0.
   name_index: usize,
-  /// Set if the field goes into the table.
-  key: Option<Key>,
-  /// What an entry of the table is to remember, and which one.
-  seen: Option<(usize, Seen)>,
 }
 
 impl Literal {
+  /// The peer puts it into its table, and we do.
   const INDEXED: u8 = 0x40;
+  /// It goes into no table.
   const PLAIN: u8 = 0x00;
+  /// Nobody on the way may put it into a table either.
   const NEVER_INDEXED: u8 = 0x10;
-
-  /// One that no table gets.
-  #[inline]
-  const fn new(flags: u8, name_index: usize) -> Self {
-    Self {
-      flags,
-      name_index,
-      key: None,
-      seen: None,
-    }
-  }
 
   /// How many bits of the first octet the index has.
   #[inline]
-  const fn prefix_bits(&self) -> u32 {
+  const fn prefix_bits(self) -> u32 {
     if self.flags == Self::INDEXED { 6 } else { 4 }
   }
 }
@@ -734,12 +723,13 @@ impl EncoderState {
     }
     let at = table.at(self.expected);
     if policy != IndexingPolicy::NeverIndex
-      && let Some(&entry) = table.table().with_field(at, name, value)
+      && let Some(entry) = table.table().with_field(at, name, value)
       && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
     {
+      let seen = entry.seen();
       check(entry.tag());
       let next = self.expected.wrapping_add(1);
-      return self.write_entry(table, (at, entry), next, out);
+      return self.write_entry(table, (at, seen), next, out);
     }
 
     let known = static_table::find_name(name);
@@ -759,56 +749,7 @@ impl EncoderState {
 
     // The value of this field has changed, or it is not where it was expected.
     let has_changed = table.table().with_name(at, name).is_some();
-    let next = if has_changed {
-      self.expected.wrapping_add(1)
-    } else {
-      self.expected
-    };
-    let literal = match self.look_for(table, known, name, value, policy, choice) {
-      Ok((at, entry)) => {
-        check(entry.tag());
-        let next = if has_changed {
-          next
-        } else {
-          table.number_at(at).wrapping_add(1)
-        };
-        return self.write_entry(table, (at, entry), next, out);
-      }
-      Err(literal) => literal,
-    };
-    let tag = check(Tag::NONE);
-    let written = self.write_literal(table, HeaderField::new(name, value), tag, literal, out)?;
-    self.expected = next;
-    Ok(written)
-  }
-
-  /// Looks for the entry with this name and value, or decides on a literal. Nothing
-  /// changes by that. The static table has the name at `known`, and not the value.
-  #[inline]
-  fn look_for<M: Memory, P: Places>(
-    &self,
-    table: &Indexed<'_, M, P>,
-    known: Option<usize>,
-    name: &[u8],
-    value: &[u8],
-    policy: IndexingPolicy,
-    choice: Choice,
-  ) -> Result<(usize, EntryMeta), Literal> {
-    let index_of = |(at, _): (usize, &EntryMeta)| hpack_index(at);
-    if choice == Choice::Secret {
-      let name_index = known.or_else(|| {
-        let key = Key::new(0, name, &[]);
-        table.find_name(key, name).map(index_of)
-      });
-      let name_index = name_index.unwrap_or(0);
-      return Err(Literal::new(Literal::NEVER_INDEXED, name_index));
-    }
-    if let Some(first) = known
-      && choice == Choice::Never
-      && policy == IndexingPolicy::Auto
-    {
-      return Err(Literal::new(Literal::PLAIN, first));
-    }
+    let next = self.expected.wrapping_add(u16::from(has_changed));
 
     // An entry larger than the table would empty it (RFC 7541, section 4.4).
     let max = table.table().max_size() as usize;
@@ -817,36 +758,63 @@ impl EncoderState {
       Choice::ByUse => max.saturating_sub(max.div_ceil(4)),
       Choice::Never | Choice::Secret => 0,
     };
-    let size = HeaderField::new(name, value).encoded_size();
-    let fits = size.is_some_and(|size| size <= most);
-    if !fits && table.table().len() == 0 {
-      return Err(Literal::new(Literal::PLAIN, known.unwrap_or(0)));
+    let field = HeaderField::new(name, value);
+    let fits = field.encoded_size().is_some_and(|size| size <= most);
+
+    let mut literal = Literal {
+      flags: Literal::PLAIN,
+      name_index: known.unwrap_or(0),
+    };
+    let mut new_key = None;
+    let mut refused = None;
+    if choice == Choice::Secret {
+      literal.flags = Literal::NEVER_INDEXED;
+      if known.is_none() {
+        let key = Key::new(0, name, &[]);
+        let last = table.find_name(key, name);
+        literal.name_index = last.map_or(0, |(at, _)| hpack_index(at));
+      }
+    } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
+      // Nothing with this name goes in, so nobody asks.
+    } else if fits || table.table().len() > 0 {
+      let key = Key::new(known.unwrap_or(0), name, value);
+      if let Some((at, entry)) = table.find_field(key, name, value) {
+        let seen = entry.seen();
+        check(entry.tag());
+        let next = if has_changed {
+          next
+        } else {
+          table.number_at(at).wrapping_add(1)
+        };
+        return self.write_entry(table, (at, seen), next, out);
+      }
+      let mut last = None;
+      if known.is_none() || choice == Choice::ByUse {
+        last = table.find_name(key, name);
+      }
+      if known.is_none()
+        && let Some((at, _)) = last
+      {
+        literal.name_index = hpack_index(at);
+      }
+      if choice == Choice::ByUse
+        && let Some((at, entry)) = last
+        && let Err(seen) = entry.seen().admits(key.field())
+      {
+        refused = Some((at, seen));
+      } else if fits {
+        literal.flags = Literal::INDEXED;
+        new_key = Some(key);
+      }
     }
 
-    let key = Key::new(known.unwrap_or(0), name, value);
-    if let Some((at, &entry)) = table.find_field(key, name, value) {
-      return Ok((at, entry));
+    let tag = check(Tag::NONE);
+    let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
+    if let Some((at, seen)) = refused {
+      table.remember(at, seen);
     }
-    let last = if known.is_none() || choice == Choice::ByUse {
-      table.find_name(key, name)
-    } else {
-      None
-    };
-    let name_index = known.or_else(|| last.map(index_of)).unwrap_or(0);
-    let mut literal = Literal::new(Literal::PLAIN, name_index);
-    if !fits {
-      return Err(literal);
-    }
-    if choice == Choice::ByUse
-      && let Some((at, last)) = last
-      && let Err(seen) = last.seen().admits(key.field())
-    {
-      literal.seen = Some((at, seen));
-      return Err(literal);
-    }
-    literal.flags = Literal::INDEXED;
-    literal.key = Some(key);
-    Err(literal)
+    self.expected = next;
+    Ok(written)
   }
 
   /// Whether an update of the table's size waits for the next block.
@@ -855,18 +823,18 @@ impl EncoderState {
     self.pending_min_update.is_some()
   }
 
-  /// Writes the index of entry `at` of the dynamic table. The field after it is expected
-  /// to be entry number `next`.
+  /// Writes the index of entry `at` of the dynamic table, which was `seen` so far. The
+  /// field after it is expected to be entry number `next`.
   #[inline]
   fn write_entry<M: Memory, P: Places>(
     &mut self,
     table: &mut Indexed<'_, M, P>,
-    (at, entry): (usize, EntryMeta),
+    (at, seen): (usize, Seen),
     next: u16,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
     let written = self.write_index(hpack_index(at), out)?;
-    if entry.seen() != Seen::USED {
+    if seen != Seen::USED {
       table.remember(at, Seen::USED);
     }
     self.expected = next;
@@ -878,6 +846,13 @@ impl EncoderState {
   fn write_index(&mut self, index: usize, out: &mut [u8]) -> Result<usize, HpackError> {
     if self.has_updates() {
       return self.write_index_after_updates(index, out);
+    }
+    // The first one with another octet is 127.
+    if index < 127
+      && let Some(first) = out.first_mut()
+    {
+      *first = 0x80 | index as u8;
+      return Ok(1);
     }
     int::encode(index as u64, 7, 0x80, out)
   }
@@ -897,14 +872,14 @@ impl EncoderState {
   }
 
   /// Writes a field with its value (RFC 7541, section 6.2), and puts it into the table if
-  /// `literal` says so.
+  /// there is a key for that.
   #[inline]
   fn write_literal<M: Memory, P: Places>(
     &mut self,
     table: &mut Indexed<'_, M, P>,
     field: HeaderField<'_>,
-    tag: Tag,
     mut literal: Literal,
+    (key, tag): (Option<Key>, Tag),
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
     let (name, value) = (field.name(), field.value());
@@ -914,24 +889,21 @@ impl EncoderState {
       && self.huffman != HuffmanMode::Always
       && out.len().saturating_sub(MOST_BESIDE_STRINGS) >= name.len().saturating_add(value.len());
     if !is_ample {
-      with_room(out, self.literal_wire_len(name, value, &literal)?)?;
-    }
-    if let Some((at, seen)) = literal.seen {
-      table.remember(at, seen);
+      with_room(out, self.literal_wire_len(name, value, literal)?)?;
     }
     // `literal` has the index already, as it was before the insertion.
-    if let Some(key) = literal.key
+    if let Some(key) = key
       && table.insert(name, value, tag, key).is_err()
     {
       // There is no memory. The slice may be an octet too short now, and then nothing has
       // changed.
-      literal = Literal::new(Literal::PLAIN, literal.name_index);
+      literal.flags = Literal::PLAIN;
       if !is_ample {
-        with_room(out, self.literal_wire_len(name, value, &literal)?)?;
+        with_room(out, self.literal_wire_len(name, value, literal)?)?;
       }
     }
-    let written = self.write_parts(name, value, &literal, out);
-    if written.is_err() && literal.key.is_some() {
+    let written = self.write_parts(name, value, literal, out);
+    if written.is_err() && literal.flags == Literal::INDEXED {
       self.invalidated = true;
     }
     written
@@ -943,7 +915,7 @@ impl EncoderState {
     &mut self,
     name: &[u8],
     value: &[u8],
-    literal: &Literal,
+    literal: Literal,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
     let mut at = 0;
@@ -970,7 +942,7 @@ impl EncoderState {
     &self,
     name: &[u8],
     value: &[u8],
-    literal: &Literal,
+    literal: Literal,
   ) -> Result<usize, HpackError> {
     let mut len = self.pending_updates_len()?;
     let index = int::encoded_len(literal.name_index as u64, literal.prefix_bits())?;
