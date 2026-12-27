@@ -43,6 +43,11 @@ pub(crate) fn hex(text: &str) -> Vec<u8> {
     .collect()
 }
 
+/// A starting instant for tests that advance a simulated clock.
+pub(crate) fn epoch() -> std::time::Instant {
+  std::time::Instant::now()
+}
+
 /// That of the suite for Initial packets.
 pub(crate) fn hkdf(provider: &CryptoProvider) -> &'static dyn Hkdf {
   let suite = provider

@@ -1,5 +1,12 @@
 # UNRELEASED
 
+## `fulmar-h3` — sans-I/O QUIC endpoint engine
+
+### Added
+
+- **Root configuration options and admission control:** `ClientOptions`, `ServerOptions`, `Limits`, `Admission`, `Attempt`, and `Admit` for validating QUIC flow-control windows, idle timeouts, TLS configurations (with early data disabled), shared secrets, and stateless-reset opt-in.
+- **`fulmar_h3::engine`:** `Engine<Client>` and `Engine<Server>`, validated `ClientConfig` and `ServerConfig`, `ConnId`, `ShardId`, `RecvMeta`, `Transmit`, `Ecn`, `Unreachable`, `Stage`, `ConnView`, `Stats`, `Code`, and `Event`. Provides shard routing over signed 12-byte connection IDs, admission and Retry throttling, fair round-robin transmit scheduling, lazy timer-heap management, and per-connection panic isolation without I/O, locks, or async tasks.
+
 ## `fulmar-h3` — TLS for QUIC
 
 What HTTP/3 needs of cryptography: the `crypto` traits of quinn-proto over rustls 0.24, and the keys that sign connection IDs and make stateless reset tokens. No client and no server use it yet, and there is no new public API. It stands on `fulmar-tls` and rustls 0.24. **So `fulmar-h3` is not published until rustls 0.24.0 is stable, and neither is `fulmar`, which depends on it.**

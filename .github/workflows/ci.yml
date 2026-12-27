@@ -457,6 +457,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-h3 --all-features
         if: ${{ !cancelled() }}
+      - run: cargo test -p quic-sim
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
         if: ${{ !cancelled() }}
       # The rules of the pool in a small world, at random: 20,000 runs, and a
@@ -1311,10 +1313,13 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
-      # The TLS sessions of a QUIC connection. No `unsafe` here either.
-      - name: Fuzz the target — fulmar-h3 (bounded smoke)
+      # The TLS sessions and QUIC endpoint of fulmar-h3. No `unsafe` here either.
+      - name: Fuzz all targets — fulmar-h3 (bounded smoke)
         working-directory: fulmar-h3
-        run: cargo fuzz run quic_tls_session --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
       # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
       # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
       # under AddressSanitizer; the canary is the allowlist's first entry, and

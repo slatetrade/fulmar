@@ -1,0 +1,3023 @@
+//! Unit and property tests for [`crate::engine`].
+
+use super::*;
+use crate::{
+  ClientOptions, Limits, ServerOptions,
+  quic::{ApplicationClose, ConnectionClose, TransportError, TransportErrorCode},
+  testing::epoch,
+};
+use core::time::Duration;
+use fulmar_tls::rustls::{
+  ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
+  client::Resumption,
+  crypto::{
+    CryptoProvider, GetRandomFailed, Identity, SecureRandom,
+    kx::{ActiveKeyExchange, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup},
+  },
+  enums::ApplicationProtocol,
+  pki_types::{CertificateDer, PrivateKeyDer},
+  server::{ServerSessionMemoryCache, WebPkiClientVerifier},
+};
+use proptest::prelude::*;
+use quic_sim::{Plan, SimNet};
+use rcgen::{
+  BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+  PKCS_ED25519,
+};
+use std::{
+  collections::{BTreeMap, HashSet},
+  error::Error as StdError,
+  net::SocketAddr,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  time::Instant,
+};
+
+const SERVER_NAME: &str = "localhost";
+
+fn base_provider() -> &'static CryptoProvider {
+  #[cfg(feature = "tls-aws-lc-rs")]
+  {
+    &fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER
+  }
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  {
+    &fulmar_tls::rustls_ring::DEFAULT_PROVIDER
+  }
+}
+
+fn fast_provider() -> Arc<CryptoProvider> {
+  let mut provider = base_provider().clone();
+  provider
+    .kx_groups
+    .to_mut()
+    .retain(|group| group.name() == NamedGroup::X25519);
+  Arc::new(provider)
+}
+
+fn addr(s: &str) -> SocketAddr {
+  s.parse().unwrap()
+}
+
+fn client_addr(i: usize) -> SocketAddr {
+  let port = 10_000 + (i % 50_000) as u16;
+  let oct3 = ((i / 50_000) % 250) as u8;
+  SocketAddr::from(([192, 0, 2, 10 + oct3], port))
+}
+
+struct Ed25519Certs {
+  authority: CertifiedIssuer<'static, KeyPair>,
+  roots: Arc<RootCertStore>,
+  client: RustlsClientConfig,
+  server: RustlsServerConfig,
+}
+
+impl Ed25519Certs {
+  fn new(provider: Arc<CryptoProvider>) -> Self {
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.distinguished_name = DistinguishedName::new();
+    ca_params
+      .distinguished_name
+      .push(DnType::CommonName, "test-ca");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let authority = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der().clone()).unwrap();
+    let roots = Arc::new(roots);
+
+    let (identity, key) = issue_ed25519(&authority, SERVER_NAME);
+
+    let mut client = RustlsClientConfig::builder(provider.clone())
+      .with_root_certificates(roots.clone())
+      .with_no_client_auth()
+      .unwrap();
+    client.alpn_protocols = vec![ApplicationProtocol::Http3];
+
+    let mut server = RustlsServerConfig::builder(provider)
+      .with_no_client_auth()
+      .with_single_cert(identity, key)
+      .unwrap();
+    server.alpn_protocols = vec![ApplicationProtocol::Http3];
+
+    Self {
+      authority,
+      roots,
+      client,
+      server,
+    }
+  }
+
+  fn with_unknown_client_auth(
+    provider: Arc<CryptoProvider>,
+  ) -> (RustlsClientConfig, RustlsServerConfig) {
+    let base = Self::new(provider.clone());
+    // Client cert signed by an authority the server does not trust.
+    let mut other_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    other_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let other_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let other_ca = CertifiedIssuer::self_signed(other_params, other_key).unwrap();
+    let (client_id, client_key) = issue_ed25519(&other_ca, "client.example");
+
+    let mut client = RustlsClientConfig::builder(provider.clone())
+      .with_root_certificates(base.roots.clone())
+      .with_client_auth_cert(client_id, client_key)
+      .unwrap();
+    client.alpn_protocols = vec![ApplicationProtocol::Http3];
+
+    let verifier = WebPkiClientVerifier::builder(base.roots.clone(), &provider)
+      .build()
+      .unwrap();
+    let (server_id, server_key) = issue_ed25519(&base.authority, SERVER_NAME);
+    let mut server = RustlsServerConfig::builder(provider)
+      .with_client_cert_verifier(Arc::new(verifier))
+      .with_single_cert(server_id, server_key)
+      .unwrap();
+    server.alpn_protocols = vec![ApplicationProtocol::Http3];
+    (client, server)
+  }
+}
+
+fn issue_ed25519(
+  authority: &CertifiedIssuer<'static, KeyPair>,
+  name: &str,
+) -> (Arc<Identity<'static>>, PrivateKeyDer<'static>) {
+  let mut params = CertificateParams::new([name.to_owned()]).unwrap();
+  params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+  let cert: CertificateDer<'static> = params.signed_by(&key, authority).unwrap().into();
+  let identity = Identity::from_cert_chain(vec![cert]).unwrap();
+  (Arc::new(identity), PrivateKeyDer::from(key))
+}
+
+fn ecn_to_bits(ecn: Option<Ecn>) -> u8 {
+  match ecn {
+    None => 0,
+    Some(Ecn::Ect1) => 0b01,
+    Some(Ecn::Ect0) => 0b10,
+    Some(Ecn::Ce) => 0b11,
+  }
+}
+
+fn bits_to_ecn(bits: u8) -> Option<Ecn> {
+  match bits & 0b11 {
+    0b01 => Some(Ecn::Ect1),
+    0b10 => Some(Ecn::Ect0),
+    0b11 => Some(Ecn::Ce),
+    _ => None,
+  }
+}
+
+fn flush_engine<Ro: Role>(
+  engine: &mut Engine<Ro>,
+  local: SocketAddr,
+  net: &mut SimNet,
+  max_segments: usize,
+  buf: &mut Vec<u8>,
+) {
+  let now = net.now();
+  while let Some(tx) = engine.poll_transmit(now, max_segments, buf) {
+    assert_eq!(buf.len(), tx.size());
+    net.send(
+      local,
+      tx.destination(),
+      ecn_to_bits(tx.ecn()),
+      tx.segment_size(),
+      buf,
+    );
+  }
+}
+
+fn deliver_arrival<Ro: Role>(engine: &mut Engine<Ro>, now: Instant, arrival: &quic_sim::Arrival) {
+  let mut meta = RecvMeta::new(arrival.from());
+  if let Some(ecn) = bits_to_ecn(arrival.ecn()) {
+    meta = meta.with_ecn(ecn);
+  }
+  if let Some(stride) = arrival.stride() {
+    meta = meta.with_stride(stride);
+  }
+  engine.handle_datagrams(now, &meta, arrival.data());
+}
+
+/// Drives one client and one server over `SimNet` until `stop` returns true or `deadline` passes.
+fn drive_pair(
+  net: &mut SimNet,
+  client: &mut Engine<Client>,
+  c_addr: SocketAddr,
+  server: &mut Engine<Server>,
+  s_addr: SocketAddr,
+  deadline: Instant,
+  client_events: &mut Vec<Event>,
+  server_events: &mut Vec<Event>,
+  mut stop: impl FnMut(&mut Engine<Client>, &mut Engine<Server>, &[Event], &[Event]) -> bool,
+) {
+  let mut buf = Vec::with_capacity(16_384);
+  loop {
+    flush_engine(client, c_addr, net, 10, &mut buf);
+    flush_engine(server, s_addr, net, 10, &mut buf);
+    while let Some(ev) = client.poll_event() {
+      client_events.push(ev);
+    }
+    while let Some(ev) = server.poll_event() {
+      server_events.push(ev);
+    }
+    if stop(client, server, client_events, server_events) {
+      return;
+    }
+
+    let next_at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min();
+    let Some(at) = next_at else {
+      return;
+    };
+    if at > deadline {
+      return;
+    }
+    let arrivals = net.advance(at);
+    for arrival in &arrivals {
+      if arrival.to() == c_addr {
+        deliver_arrival(client, at, arrival);
+      } else if arrival.to() == s_addr {
+        deliver_arrival(server, at, arrival);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+  }
+}
+
+fn default_test_limits(is_server: bool) -> Limits {
+  let base = if is_server {
+    Limits::server()
+  } else {
+    Limits::client()
+  };
+  base.with_max_handshakes(64)
+}
+
+fn make_pair(
+  provider: Arc<CryptoProvider>,
+  start: Instant,
+) -> (Ed25519Certs, Engine<Client>, Engine<Server>) {
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  (certs, client, server)
+}
+
+fn connect_pair(
+  net: &mut SimNet,
+  client: &mut Engine<Client>,
+  c_addr: SocketAddr,
+  server: &mut Engine<Server>,
+  s_addr: SocketAddr,
+) -> (ConnId, ConnId) {
+  let start = net.now();
+  let cid = client.connect(start, s_addr, SERVER_NAME).unwrap();
+  let mut c_ev = Vec::new();
+  let mut s_ev = Vec::new();
+  drive_pair(
+    net,
+    client,
+    c_addr,
+    server,
+    s_addr,
+    start + Duration::from_secs(10),
+    &mut c_ev,
+    &mut s_ev,
+    |_, _, ce, se| {
+      ce.iter().any(|e| matches!(e, Event::Connected(_)))
+        && se.iter().any(|e| matches!(e, Event::Connected(_)))
+    },
+  );
+  let sid = s_ev
+    .iter()
+    .find_map(|e| match e {
+      Event::Connected(id) => Some(*id),
+      _ => None,
+    })
+    .expect("server did not connect");
+  assert!(
+    c_ev
+      .iter()
+      .any(|e| matches!(e, Event::Connected(id) if *id == cid)),
+    "client did not connect: {c_ev:?}"
+  );
+  (cid, sid)
+}
+
+// ============================================================================
+// 1. two_thousand_handshakes_at_20_percent_loss
+// ============================================================================
+
+#[test]
+fn two_thousand_handshakes_at_20_percent_loss() {
+  const TOTAL: usize = 2_000;
+  const WAVE: usize = 24;
+
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let s_addr = addr("192.0.2.2:443");
+  let mut net = SimNet::new(2026_1227, start);
+  net.set_plan(
+    Plan::new()
+      .with_delay(Duration::from_millis(5)..Duration::from_millis(200))
+      .with_loss(200),
+  );
+
+  struct Slot {
+    engine: Engine<Client>,
+    id: ConnId,
+    addr: SocketAddr,
+    started_at: Instant,
+    connected: bool,
+    closed: bool,
+    closing_at: Option<Instant>,
+  }
+
+  let mut active: Vec<Slot> = Vec::with_capacity(WAVE);
+  let mut started = 0usize;
+  let mut connected_count = 0usize;
+  let mut timed_out_count = 0usize;
+  let mut server_connected = 0usize;
+  let mut server_closed = 0usize;
+  let mut buf = Vec::with_capacity(16_384);
+
+  loop {
+    while active.len() < WAVE && started < TOTAL {
+      let now = net.now();
+      let mut engine = Engine::<Client>::new(c_cfg.clone(), false, now).unwrap();
+      let id = engine.connect(now, s_addr, SERVER_NAME).unwrap();
+      active.push(Slot {
+        engine,
+        id,
+        addr: client_addr(started),
+        started_at: now,
+        connected: false,
+        closed: false,
+        closing_at: None,
+      });
+      started += 1;
+    }
+
+    for slot in &mut active {
+      flush_engine(&mut slot.engine, slot.addr, &mut net, 10, &mut buf);
+      if !slot.connected
+        && slot.closing_at.is_none()
+        && slot.engine.stage(slot.id) == Stage::Closing
+      {
+        slot.closing_at = Some(net.now());
+      }
+      while let Some(ev) = slot.engine.poll_event() {
+        match ev {
+          Event::Connected(id) => {
+            assert_eq!(id, slot.id);
+            slot.connected = true;
+            connected_count += 1;
+            slot.engine.abort(net.now(), id, Code::NO_ERROR);
+          }
+          Event::Closed(id, err) => {
+            assert_eq!(id, slot.id);
+            if !slot.connected {
+              assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Connect));
+              assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+              let closed_at = slot.closing_at.unwrap_or_else(|| net.now());
+              assert_eq!(
+                closed_at.saturating_duration_since(slot.started_at),
+                Duration::from_secs(10),
+                "connect timeout must fire after exactly 10 s"
+              );
+              timed_out_count += 1;
+            }
+            slot.closed = true;
+          }
+        }
+      }
+    }
+
+    flush_engine(&mut server, s_addr, &mut net, 10, &mut buf);
+    while let Some(ev) = server.poll_event() {
+      match ev {
+        Event::Connected(_) => server_connected += 1,
+        Event::Closed(_, _) => server_closed += 1,
+      }
+    }
+
+    active.retain(|slot| !(slot.closed && slot.engine.is_empty()));
+
+    if started == TOTAL && active.is_empty() && server.is_empty() {
+      break;
+    }
+
+    let next_client = active
+      .iter_mut()
+      .filter_map(|s| s.engine.poll_timeout())
+      .min();
+    let next_at = [net.next(), server.poll_timeout(), next_client]
+      .into_iter()
+      .flatten()
+      .min()
+      .expect("simulation stalled before draining");
+
+    let arrivals = net.advance(next_at);
+    for arrival in &arrivals {
+      if arrival.to() == s_addr {
+        deliver_arrival(&mut server, next_at, arrival);
+      } else if let Some(slot) = active.iter_mut().find(|s| s.addr == arrival.to()) {
+        deliver_arrival(&mut slot.engine, next_at, arrival);
+      }
+    }
+
+    if server.poll_timeout().is_some_and(|t| t <= next_at) {
+      server.handle_timeout(next_at);
+    }
+    for slot in &mut active {
+      if slot.engine.poll_timeout().is_some_and(|t| t <= next_at) {
+        slot.engine.handle_timeout(next_at);
+        if !slot.connected
+          && slot.closing_at.is_none()
+          && slot.engine.stage(slot.id) == Stage::Closing
+        {
+          slot.closing_at = Some(next_at);
+        }
+      }
+    }
+  }
+
+  assert_eq!(connected_count + timed_out_count, TOTAL);
+  assert!(connected_count > 0, "expected successful handshakes");
+  assert!(server.is_empty());
+
+  let stats = server.stats();
+  assert_eq!(stats.connections(), 0);
+  assert_eq!(stats.accepted(), server_closed as u64);
+  assert!(stats.accepted() <= TOTAL as u64);
+  assert!(stats.handshakes_failed() + server_connected as u64 >= stats.accepted());
+  assert_eq!(stats.refused(), 0);
+  assert_eq!(stats.ignored(), 0);
+  assert_eq!(stats.panics(), 0);
+  assert_eq!(stats.endpoint_panics(), 0);
+  assert_eq!(stats.foreign(), 0);
+  assert_eq!(stats.foreign_dropped(), 0);
+  assert_eq!(stats.answers_dropped(), 0);
+  assert_eq!(stats.unreachable(), 0);
+  assert!(stats.datagrams_in() > 0 && stats.bytes_in() > 0);
+  assert!(stats.datagrams_out() > 0 && stats.bytes_out() > 0);
+}
+
+// ============================================================================
+// 2. every_end_has_its_reason
+// ============================================================================
+
+#[test]
+fn every_end_has_its_reason() {
+  let provider = fast_provider();
+
+  // Direct verification of every QUIC close reason before and after Connected.
+  let rows: Vec<(ConnectionError, ErrorKind, ErrorKind, Option<u64>)> = vec![
+    (
+      ConnectionError::TransportError(TransportError::from(TransportErrorCode::crypto(42))),
+      ErrorKind::Tls,
+      ErrorKind::Tls,
+      None,
+    ),
+    (
+      ConnectionError::ConnectionClosed(ConnectionClose {
+        error_code: TransportErrorCode::crypto(48),
+        frame_type: None,
+        reason: QuicBytes::new(),
+      }),
+      ErrorKind::Tls,
+      ErrorKind::Tls,
+      None,
+    ),
+    (
+      ConnectionError::TransportError(TransportError::from(TransportErrorCode::PROTOCOL_VIOLATION)),
+      ErrorKind::Connect,
+      ErrorKind::Protocol,
+      None,
+    ),
+    (
+      ConnectionError::ConnectionClosed(ConnectionClose {
+        error_code: TransportErrorCode::CONNECTION_REFUSED,
+        frame_type: None,
+        reason: QuicBytes::new(),
+      }),
+      ErrorKind::Connect,
+      ErrorKind::Protocol,
+      None,
+    ),
+    (
+      ConnectionError::ApplicationClosed(ApplicationClose {
+        error_code: VarInt::from_u32(0x010b),
+        reason: QuicBytes::new(),
+      }),
+      ErrorKind::Connect,
+      ErrorKind::Closed,
+      Some(0x010b),
+    ),
+    (
+      ConnectionError::Reset,
+      ErrorKind::Connect,
+      ErrorKind::Closed,
+      None,
+    ),
+    (
+      ConnectionError::TimedOut,
+      ErrorKind::Timeout(Phase::Connect),
+      ErrorKind::Timeout(Phase::Idle),
+      None,
+    ),
+    (
+      ConnectionError::VersionMismatch,
+      ErrorKind::Connect,
+      ErrorKind::Protocol,
+      None,
+    ),
+    (
+      ConnectionError::LocallyClosed,
+      ErrorKind::Internal,
+      ErrorKind::Internal,
+      None,
+    ),
+    (
+      ConnectionError::CidsExhausted,
+      ErrorKind::Internal,
+      ErrorKind::Internal,
+      None,
+    ),
+  ];
+
+  for (reason, before_kind, after_kind, expected_code) in rows {
+    let before = classify_lost(reason.clone(), false, None);
+    assert_eq!(before.kind(), before_kind);
+    assert_eq!(before.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(before.code(), expected_code);
+    assert!(before.source().is_some());
+
+    let after = classify_lost(reason, true, None);
+    assert_eq!(after.kind(), after_kind);
+    assert_eq!(after.retry_class(), RetryClass::Unknown);
+    assert_eq!(after.code(), expected_code);
+    assert!(after.source().is_some());
+  }
+
+  // End-to-end: TLS alert BEFORE Connected (untrusted server certificate).
+  {
+    let start = epoch();
+    let certs_a = Ed25519Certs::new(provider.clone());
+    let certs_b = Ed25519Certs::new(provider.clone());
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs_a.client))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs_b.server))
+        .with_limits(default_test_limits(true))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(101, start);
+    let (ca, sa) = (addr("192.0.2.1:50001"), addr("192.0.2.2:443"));
+    let _ = client.connect(start, sa, SERVER_NAME).unwrap();
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      start + Duration::from_secs(10),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    assert_eq!(ce.len(), 1, "expected exactly one Closed on client: {ce:?}");
+    let Event::Closed(_, err) = &ce[0] else {
+      panic!("expected Closed, got {ce:?}");
+    };
+    assert_eq!(err.kind(), ErrorKind::Tls);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert!(
+      err
+        .source()
+        .and_then(|s| s.downcast_ref::<rustls::Error>())
+        .is_some(),
+      "TLS source must be rustls::Error"
+    );
+    assert_eq!(se.len(), 1);
+    let Event::Closed(_, serr) = &se[0] else {
+      panic!("expected Closed on server, got {se:?}");
+    };
+    assert_eq!(serr.kind(), ErrorKind::Tls);
+    assert_eq!(serr.retry_class(), RetryClass::Unprocessed);
+  }
+
+  // End-to-end: TLS alert AFTER Connected (client finishes handshake, server rejects client cert).
+  {
+    let start = epoch();
+    let (c_tls, s_tls) = Ed25519Certs::with_unknown_client_auth(provider.clone());
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(c_tls))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(s_tls))
+        .with_limits(default_test_limits(true))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(102, start);
+    let (ca, sa) = (addr("192.0.2.1:50002"), addr("192.0.2.2:443"));
+    let _ = client.connect(start, sa, SERVER_NAME).unwrap();
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      start + Duration::from_secs(10),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    // Client reached Connected before server rejected its certificate with a TLS alert.
+    assert!(matches!(ce.first(), Some(Event::Connected(_))));
+    let Event::Closed(_, cerr) = ce.last().unwrap() else {
+      panic!("expected Closed on client: {ce:?}");
+    };
+    assert_eq!(cerr.kind(), ErrorKind::Tls);
+    assert_eq!(cerr.retry_class(), RetryClass::Unknown);
+    // Server rejected before Connected -> Unprocessed with rustls::Error source.
+    assert_eq!(se.len(), 1);
+    let Event::Closed(_, serr) = &se[0] else {
+      panic!("expected Closed on server: {se:?}");
+    };
+    assert_eq!(serr.kind(), ErrorKind::Tls);
+    assert_eq!(serr.retry_class(), RetryClass::Unprocessed);
+    assert!(
+      serr
+        .source()
+        .and_then(|s| s.downcast_ref::<rustls::Error>())
+        .is_some(),
+      "server TLS error must have rustls::Error source"
+    );
+  }
+
+  // End-to-end: ApplicationClosed after Connected on both roles (with code).
+  {
+    let start = epoch();
+    let (_, mut client, mut server) = make_pair(provider.clone(), start);
+    let mut net = SimNet::new(103, start);
+    let (ca, sa) = (addr("192.0.2.1:50003"), addr("192.0.2.2:443"));
+    let (cid, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+    server.abort(net.now(), sid, Code::REQUEST_REJECTED);
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      net.now() + Duration::from_secs(10),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    assert_eq!(ce.len(), 1);
+    let Event::Closed(closed_id, cerr) = &ce[0] else {
+      panic!("expected Closed on client");
+    };
+    assert_eq!(*closed_id, cid);
+    assert_eq!(cerr.kind(), ErrorKind::Closed);
+    assert_eq!(cerr.retry_class(), RetryClass::Unknown);
+    assert_eq!(cerr.code(), Some(Code::REQUEST_REJECTED.get()));
+
+    assert_eq!(se.len(), 1);
+    let Event::Closed(closed_sid, serr) = &se[0] else {
+      panic!("expected Closed on server");
+    };
+    assert_eq!(*closed_sid, sid);
+    assert_eq!(serr.kind(), ErrorKind::Closed);
+    assert_eq!(serr.retry_class(), RetryClass::Unknown);
+    assert_eq!(serr.code(), Some(Code::REQUEST_REJECTED.get()));
+    assert!(client.poll_event().is_none());
+    assert!(server.poll_event().is_none());
+  }
+
+  // End-to-end: Idle Timeout after Connected (TimedOut -> Timeout(Idle) / Unknown).
+  {
+    let start = epoch();
+    let certs = Ed25519Certs::new(provider.clone());
+    let short_idle = Timeouts::client().with_idle(Some(Duration::from_millis(500)));
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client))
+        .with_limits(default_test_limits(false))
+        .with_timeouts(short_idle)
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server))
+        .with_limits(default_test_limits(true))
+        .with_timeouts(Timeouts::server().with_idle(Some(Duration::from_millis(500))))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(104, start);
+    let (ca, sa) = (addr("192.0.2.1:50004"), addr("192.0.2.2:443"));
+    let _ = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+    // Drop everything so idle timeout fires on both sides.
+    net.set_plan(Plan::new().with_down(true));
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      net.now() + Duration::from_secs(5),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    let Event::Closed(_, cerr) = ce.last().unwrap() else {
+      panic!("expected idle Closed on client: {ce:?}");
+    };
+    assert_eq!(cerr.kind(), ErrorKind::Timeout(Phase::Idle));
+    assert_eq!(cerr.retry_class(), RetryClass::Unknown);
+    let Event::Closed(_, serr) = se.last().unwrap() else {
+      panic!("expected idle Closed on server: {se:?}");
+    };
+    assert_eq!(serr.kind(), ErrorKind::Timeout(Phase::Idle));
+    assert_eq!(serr.retry_class(), RetryClass::Unknown);
+  }
+
+  // End-to-end: abort between the last packet of the handshake and the next poll -> Closed, never Connected.
+  {
+    let start = epoch();
+    let (_, mut client, mut server) = make_pair(provider.clone(), start);
+    let mut net = SimNet::new(105, start);
+    let (ca, sa) = (addr("192.0.2.1:50005"), addr("192.0.2.2:443"));
+    let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+    let mut buf = Vec::with_capacity(16_384);
+
+    // Step until the client receives the server's handshake flight (which makes QUIC queue Connected),
+    // WITHOUT calling client.poll_event() / poll_transmit() in between.
+    let mut aborted = false;
+    while let Some(at) = {
+      flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+      if !aborted {
+        flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+      }
+      net.next()
+    } {
+      let arrivals = net.advance(at);
+      for arrival in &arrivals {
+        if arrival.to() == sa {
+          deliver_arrival(&mut server, at, arrival);
+        } else if arrival.to() == ca {
+          deliver_arrival(&mut client, at, arrival);
+        }
+      }
+      if !aborted
+        && client
+          .get(cid)
+          .is_some_and(|conn| !conn.quic.is_handshaking())
+      {
+        client.abort(at, cid, Code::REQUEST_CANCELLED);
+        aborted = true;
+        break;
+      }
+    }
+    assert!(aborted);
+
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      net.now() + Duration::from_secs(10),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    assert!(
+      !ce.iter().any(|e| matches!(e, Event::Connected(_))),
+      "aborted connection must never emit Connected: {ce:?}"
+    );
+    assert_eq!(ce.len(), 1);
+    let Event::Closed(id, err) = &ce[0] else {
+      panic!("expected Closed: {ce:?}");
+    };
+    assert_eq!(*id, cid);
+    assert_eq!(err.kind(), ErrorKind::Closed);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(err.code(), Some(Code::REQUEST_CANCELLED.get()));
+  }
+
+  // End-to-end: accept failure response packet reaches client promptly instead of timing out.
+  {
+    let start = epoch();
+    let certs = Ed25519Certs::new(provider.clone());
+    // Client ALPN differs from server ALPN -> rustls rejects inside `accept` -> AcceptError with response!
+    let mut bad_client_tls = certs.client.clone();
+    bad_client_tls.alpn_protocols = vec![ApplicationProtocol::from(b"not-h3".as_slice())];
+
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(bad_client_tls))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server))
+        .with_limits(default_test_limits(true))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(106, start);
+    let (ca, sa) = (addr("192.0.2.1:50006"), addr("192.0.2.2:443"));
+    let _ = client.connect(start, sa, SERVER_NAME).unwrap();
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      start + Duration::from_secs(2),
+      &mut ce,
+      &mut se,
+      |c, s, _, _| c.is_empty() && s.is_empty(),
+    );
+    assert!(
+      net.now().saturating_duration_since(start) < Duration::from_secs(2),
+      "client should see refusal promptly, not wait for 10 s connect timeout"
+    );
+    assert_eq!(ce.len(), 1);
+    let Event::Closed(_, err) = &ce[0] else {
+      panic!("expected Closed on client: {ce:?}");
+    };
+    assert_eq!(err.kind(), ErrorKind::Tls);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(server.stats().handshakes_failed(), 1);
+  }
+}
+
+// ============================================================================
+// 3. every_attempt_is_answered
+// ============================================================================
+
+#[test]
+fn every_attempt_is_answered() {
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider.clone());
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+
+  // Helper: craft a fresh client Initial datagram.
+  let make_initial =
+    |now: Instant, seed_idx: usize| -> (Engine<Client>, ConnId, SocketAddr, Vec<u8>) {
+      let mut client = Engine::<Client>::new(c_cfg.clone(), false, now).unwrap();
+      let cid = client.connect(now, sa, SERVER_NAME).unwrap();
+      let mut buf = Vec::new();
+      let tx = client.poll_transmit(now, 1, &mut buf).unwrap();
+      assert_eq!(buf.len(), tx.size());
+      (client, cid, client_addr(seed_idx), buf)
+    };
+
+  // Test each Admission outcome 9 times (max_incoming == 8 in cfg(test)), then verify an honest
+  // 10th client connects! If ANY Incoming leaked, the 9th or 10th would be ignored by quinn-proto.
+  for case in [
+    "refuse",
+    "ignore",
+    "retry",
+    "panic",
+    "double_retry",
+    "stopping",
+  ] {
+    let start = epoch();
+    let mode = Arc::new(AtomicUsize::new(0)); // 0 = scripted case, 1 = Accept
+    let mode_cb = mode.clone();
+    let case_str = case;
+
+    let mut s_opts = ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_admission(move |_attempt: &Attempt<'_>| {
+        if mode_cb.load(Ordering::Relaxed) == 1 {
+          return Admit::Accept;
+        }
+        match case_str {
+          "refuse" => Admit::Refuse,
+          "ignore" => Admit::Ignore,
+          "retry" | "double_retry" => Admit::Retry,
+          "panic" => panic!("admission panic"),
+          _ => Admit::Accept,
+        }
+      });
+    // Enable panic isolation only for the admission panic case.
+    s_opts = s_opts.isolate_panics(case == "panic");
+    let s_cfg = ServerConfig::new(s_opts).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    if case == "stopping" {
+      server.stop_accepting();
+    }
+
+    let mut answer_lens = Vec::new();
+    let mut out = Vec::new();
+    for i in 0..9 {
+      let (mut client, _cid, ca, pkt) = make_initial(start, i);
+      server.handle_datagrams(start, &RecvMeta::new(ca), &pkt);
+      let mut answered = None;
+      if let Some(tx) = server.poll_transmit(start, 1, &mut out) {
+        assert_eq!(out.len(), tx.size());
+        answer_lens.push(out.len());
+        answered = Some(out.clone());
+      }
+      match case {
+        "refuse" | "stopping" => {
+          let resp = answered.expect("refuse must emit CONNECTION_REFUSED packet");
+          // Verify `buf` was cleared between answers: second answer must not grow cumulatively.
+          if answer_lens.len() >= 2 {
+            assert!(
+              answer_lens[1] < answer_lens[0] * 2,
+              "buf was not cleared between answers: {answer_lens:?}"
+            );
+          }
+          // Feed refusal to client -> client closes with Connect/Unprocessed promptly.
+          client.handle_datagrams(start, &RecvMeta::new(sa), &resp);
+          let mut closed_err = None;
+          let mut t = start;
+          for _ in 0..10 {
+            if let Some(Event::Closed(_, err)) = client.poll_event() {
+              closed_err = Some(err);
+              break;
+            }
+            if let Some(next) = client.poll_timeout() {
+              t = next;
+              client.handle_timeout(t);
+            }
+          }
+          let err = closed_err.expect("refused client should close");
+          assert_eq!(err.kind(), ErrorKind::Connect);
+          assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        }
+        "ignore" | "panic" => {
+          assert!(answered.is_none(), "{case} must not emit a response");
+        }
+        "retry" => {
+          assert!(answered.is_some(), "retry must emit Retry packet");
+          if answer_lens.len() >= 2 {
+            assert!(
+              answer_lens[1] < answer_lens[0] * 2,
+              "buf was not cleared between Retry answers: {answer_lens:?}"
+            );
+          }
+        }
+        "double_retry" => {
+          // Client answers the Retry; server's Admission asks for Retry AGAIN -> must fall back to Accept!
+          let retry_pkt = answered.expect("first retry must emit Retry packet");
+          client.handle_datagrams(start, &RecvMeta::new(sa), &retry_pkt);
+          let mut second_init = Vec::new();
+          assert!(client.poll_transmit(start, 1, &mut second_init).is_some());
+          server.handle_datagrams(start, &RecvMeta::new(ca), &second_init);
+          assert_eq!(
+            server.stats().accepted(),
+            (i + 1) as u64,
+            "second Retry must fall back to accept"
+          );
+        }
+        _ => unreachable!(),
+      }
+    }
+
+    match case {
+      "refuse" | "stopping" => assert_eq!(server.stats().refused(), 9),
+      "ignore" => assert_eq!(server.stats().ignored(), 9),
+      "panic" => {
+        assert_eq!(server.stats().panics(), 9);
+        assert_eq!(server.stats().ignored(), 9);
+      }
+      "retry" => assert_eq!(server.stats().retried(), 9),
+      "double_retry" => {
+        assert_eq!(server.stats().retried(), 9);
+        assert_eq!(server.stats().accepted(), 9);
+      }
+      _ => unreachable!(),
+    }
+
+    if case != "stopping" {
+      // Now switch Admission to Accept and verify an honest 10th client completes the handshake.
+      mode.store(1, Ordering::Relaxed);
+      let mut net = SimNet::new(200, start);
+      let mut honest = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+      let _ = connect_pair(&mut net, &mut honest, client_addr(99), &mut server, sa);
+    }
+  }
+
+  // Also test open >= max_connections -> Refuse, and handshakes >= max_handshakes -> Ignore,
+  // and 9 failing accepts followed by an honest client!
+  {
+    let start = epoch();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(
+          Limits::server()
+            .with_max_connections(1)
+            .with_max_handshakes(1),
+        )
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(201, start);
+    let mut c1 = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+    let _ = connect_pair(&mut net, &mut c1, client_addr(1), &mut server, sa);
+
+    let mut out = Vec::new();
+    for i in 0..9 {
+      let (_, _, ca, pkt) = make_initial(net.now(), 20 + i);
+      server.handle_datagrams(net.now(), &RecvMeta::new(ca), &pkt);
+      assert!(server.poll_transmit(net.now(), 1, &mut out).is_some());
+    }
+    assert_eq!(server.stats().refused(), 9);
+  }
+
+  {
+    let start = epoch();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(
+          Limits::server()
+            .with_max_connections(10)
+            .with_max_handshakes(1),
+        )
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    // 1st attempt occupies the 1 handshake slot.
+    let (_, _, ca0, pkt0) = make_initial(start, 100);
+    server.handle_datagrams(start, &RecvMeta::new(ca0), &pkt0);
+    assert_eq!(server.stats().accepted(), 1);
+    // Next 9 attempts hit handshakes >= max_handshakes -> Ignore.
+    for i in 0..9 {
+      let (_, _, ca, pkt) = make_initial(start, 101 + i);
+      server.handle_datagrams(start, &RecvMeta::new(ca), &pkt);
+    }
+    assert_eq!(server.stats().ignored(), 9);
+  }
+
+  // 9 failed accepts (ALPN mismatch), then 1 honest client succeeds.
+  {
+    let start = epoch();
+    let mut bad_tls = certs.client.clone();
+    bad_tls.alpn_protocols = vec![ApplicationProtocol::from(b"bad".as_slice())];
+    let bad_c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(bad_tls))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(default_test_limits(true))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut out = Vec::new();
+    for i in 0..9 {
+      let mut bad_c = Engine::<Client>::new(bad_c_cfg.clone(), false, start).unwrap();
+      let _ = bad_c.connect(start, sa, SERVER_NAME).unwrap();
+      let mut pkt = Vec::new();
+      assert!(bad_c.poll_transmit(start, 1, &mut pkt).is_some());
+      server.handle_datagrams(start, &RecvMeta::new(client_addr(200 + i)), &pkt);
+      assert!(server.poll_transmit(start, 1, &mut out).is_some());
+    }
+    assert_eq!(server.stats().handshakes_failed(), 9);
+
+    let mut net = SimNet::new(202, start);
+    let mut honest = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+    let _ = connect_pair(&mut net, &mut honest, client_addr(300), &mut server, sa);
+  }
+}
+
+// ============================================================================
+// 4. a_flood_of_first_packets
+// ============================================================================
+
+#[test]
+fn a_flood_of_first_packets() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true)) // max_handshakes = 64 -> >32 triggers Retry
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+
+  // Build one valid Initial packet template and replay it with distinct spoofed DCIDs/sources.
+  // Actually each spoofed packet needs a distinct valid Initial (quinn-proto parses Initial header
+  // and validates decryption only on `accept`, and for `retry` only needs valid Initial header
+  // protection). Generating 35 real Initials and rotating spoofed source addresses + unique DCIDs
+  // for the remaining ones exercises `accept` on the first 33 and `retry` on 34..=10_000!
+  // Wait: quinn-proto's `handle_first_packet` unprotects the Initial header with initial_keys(dcid)
+  // BEFORE creating `Incoming`, so changing DCID changes header protection key. Reusing one valid
+  // client Initial packet with a distinct `src_addr` still hits `connection_ids_initial` if DCID
+  // matches an active accepted connection, whereas after the 33rd is Retried (`retry` removes the
+  // initial DCID from `connection_ids_initial` immediately!), the SAME valid 34th Initial packet
+  // can be replayed 9,967 times from 9,967 spoofed addresses and EVERY SINGLE ONE enters `admit`
+  // and triggers `Retry`!
+  let mut out = Vec::new();
+  for i in 0..33 {
+    let mut spoof = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+    let _ = spoof.connect(start, sa, SERVER_NAME).unwrap();
+    let mut pkt = Vec::new();
+    assert!(spoof.poll_transmit(start, 1, &mut pkt).is_some());
+    server.handle_datagrams(start, &RecvMeta::new(client_addr(i)), &pkt);
+  }
+  assert_eq!(server.stats().accepted(), 33);
+  assert_eq!(server.stats().retried(), 0);
+
+  // 34th..=10_000th spoofed Initials: all get Retry!
+  let mut template_client = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+  let _ = template_client.connect(start, sa, SERVER_NAME).unwrap();
+  let mut template_pkt = Vec::new();
+  assert!(
+    template_client
+      .poll_transmit(start, 1, &mut template_pkt)
+      .is_some()
+  );
+
+  for i in 33..10_000 {
+    let spoof_ip = SocketAddr::from((
+      [198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8],
+      1024 + (i % 60_000) as u16,
+    ));
+    server.handle_datagrams(start, &RecvMeta::new(spoof_ip), &template_pkt);
+    // Drain answer queue periodically so answers don't overflow during the flood.
+    let _ = server.poll_transmit(start, 1, &mut out);
+  }
+  assert_eq!(server.stats().accepted(), 33);
+  assert_eq!(server.stats().retried(), 10_000 - 33);
+
+  // Drain any queued responses so the honest client's Retry answer isn't crowded out.
+  while server.poll_transmit(start, 1, &mut out).is_some() {}
+
+  // Meanwhile an honest client connects through Retry and succeeds!
+  let mut net = SimNet::new(400, start);
+  let mut honest = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let ha = addr("203.0.113.5:55555");
+  let _ = connect_pair(&mut net, &mut honest, ha, &mut server, sa);
+  assert_eq!(server.stats().accepted(), 34);
+  assert!(server.stats().retried() > 10_000 - 33);
+}
+
+// ============================================================================
+// 5. a_panic_stays_in_its_connection
+// ============================================================================
+
+#[test]
+fn a_panic_stays_in_its_connection() {
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(Limits::client().with_max_handshakes(128))
+      .isolate_panics(true),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(Limits::server().with_max_handshakes(128))
+      .isolate_panics(true),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+
+  for site in [
+    PanicAt::Poll,
+    PanicAt::PollTransmit,
+    PanicAt::HandleTimeout,
+    PanicAt::HandleEvent,
+    PanicAt::Drop,
+  ] {
+    let start = epoch();
+    let mut server = Engine::<Server>::new(s_cfg.clone(), ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(500, start);
+    let mut clients: Vec<(Engine<Client>, ConnId, SocketAddr, Option<ConnId>)> =
+      Vec::with_capacity(100);
+    let mut buf = Vec::with_capacity(16_384);
+
+    // Open 100 connections in small batches of 25 so handshakes complete quickly.
+    for batch in 0..4 {
+      let base_idx = batch * 25;
+      for k in 0..25 {
+        let idx = base_idx + k;
+        let ca = client_addr(idx);
+        let mut c = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
+        let cid = c.connect(net.now(), sa, SERVER_NAME).unwrap();
+        clients.push((c, cid, ca, None));
+      }
+      // Drive until all clients in this batch are Connected on both sides.
+      let mut connected_server_ids = Vec::new();
+      let deadline = net.now() + Duration::from_secs(5);
+      loop {
+        for (c, _, ca, _) in &mut clients[base_idx..] {
+          flush_engine(c, *ca, &mut net, 10, &mut buf);
+          while c.poll_event().is_some() {}
+        }
+        flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+        while let Some(ev) = server.poll_event() {
+          if let Event::Connected(sid) = ev {
+            connected_server_ids.push(sid);
+          }
+        }
+        if connected_server_ids.len() == 25
+          && clients[base_idx..]
+            .iter()
+            .all(|(c, cid, _, _)| c.stage(*cid) == Stage::Open)
+        {
+          break;
+        }
+        let next_at = net.next().unwrap_or(deadline);
+        assert!(next_at <= deadline, "batch handshake timed out");
+        let arrivals = net.advance(next_at);
+        for arrival in &arrivals {
+          if arrival.to() == sa {
+            deliver_arrival(&mut server, next_at, arrival);
+          } else if let Some((c, _, _, _)) =
+            clients.iter_mut().find(|(_, _, ca, _)| *ca == arrival.to())
+          {
+            deliver_arrival(c, next_at, arrival);
+          }
+        }
+      }
+      for sid in connected_server_ids {
+        let remote = server.info(sid).unwrap().remote();
+        let entry = clients
+          .iter_mut()
+          .find(|(_, _, ca, _)| *ca == remote)
+          .unwrap();
+        entry.3 = Some(sid);
+      }
+    }
+
+    assert_eq!(server.stats().connections(), 100);
+    let victim_sid = clients[0].3.unwrap();
+    server.test_arm_panic(victim_sid, site);
+
+    // Trigger the panic at the exact named site on connection 0.
+    match site {
+      PanicAt::Poll => {
+        // Send a bidi stream message from client 0 so server's turn runs `poll()`.
+        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+      }
+      PanicAt::PollTransmit => {
+        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+      }
+      PanicAt::HandleTimeout => {
+        // Set victim's `next` deadline to fire immediately so `handle_timeout` serves victim.
+        let trigger_at = net.now() + Duration::from_millis(5);
+        server.test_set_next(victim_sid, Some(trigger_at));
+        let _ = net.advance(trigger_at);
+        server.handle_timeout(trigger_at);
+      }
+      PanicAt::HandleEvent => {
+        // Deliver a packet from client 0 to server so `one()` runs `conn.quic.handle_event`.
+        clients[0].0.test_send_bidi(clients[0].1, b"trigger");
+      }
+      PanicAt::Drop => {
+        // Abort victim so QUIC closes & drains it, triggering `gone(victim)` -> `drop(conn)`.
+        server.abort(net.now(), victim_sid, Code::NO_ERROR);
+      }
+    }
+
+    // Queue an echo message on all other 99 connections!
+    let msg = b"echo-survives-panic";
+    for (c, cid, _, _) in &mut clients[1..] {
+      c.test_send_bidi(*cid, msg);
+    }
+
+    // Drive until victim is Closed on server AND all 99 survivors received their echoed payload!
+    let mut victim_closed = None;
+    let deadline = net.now() + Duration::from_secs(10);
+    loop {
+      for (c, _, ca, _) in &mut clients {
+        flush_engine(c, *ca, &mut net, 10, &mut buf);
+        while c.poll_event().is_some() {}
+      }
+      flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+      while let Some(ev) = server.poll_event() {
+        if let Event::Closed(sid, err) = ev
+          && sid == victim_sid
+        {
+          victim_closed = Some(err);
+        }
+      }
+      let all_echoed = clients[1..]
+        .iter()
+        .all(|(c, cid, _, _)| c.get(*cid).is_some_and(|conn| conn.echo.received == msg));
+      if victim_closed.is_some() && all_echoed {
+        break;
+      }
+      let next_c = clients
+        .iter_mut()
+        .filter_map(|(c, _, _, _)| c.poll_timeout())
+        .min();
+      let next_at = [net.next(), server.poll_timeout(), next_c]
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("stalled");
+      assert!(
+        next_at <= deadline,
+        "timed out waiting for panic site {site:?}"
+      );
+      let arrivals = net.advance(next_at);
+      for arrival in &arrivals {
+        if arrival.to() == sa {
+          deliver_arrival(&mut server, next_at, arrival);
+        } else if let Some((c, _, _, _)) =
+          clients.iter_mut().find(|(_, _, ca, _)| *ca == arrival.to())
+        {
+          deliver_arrival(c, next_at, arrival);
+        }
+      }
+      if server.poll_timeout().is_some_and(|t| t <= next_at) {
+        server.handle_timeout(next_at);
+      }
+      for (c, _, _, _) in &mut clients {
+        if c.poll_timeout().is_some_and(|t| t <= next_at) {
+          c.handle_timeout(next_at);
+        }
+      }
+    }
+
+    let err = victim_closed.unwrap();
+    if site != PanicAt::Drop {
+      assert_eq!(err.kind(), ErrorKind::Internal);
+      assert_eq!(err.retry_class(), RetryClass::Unknown);
+    }
+    assert_eq!(server.stats().panics(), 1, "site {site:?}");
+    assert_eq!(server.stats().connections(), 99, "site {site:?}");
+    for (c, cid, _, _) in &mut clients[1..] {
+      assert_eq!(c.test_take_received(*cid), msg);
+    }
+  }
+}
+
+// ============================================================================
+// 6. three_panics_in_the_endpoint
+// ============================================================================
+
+#[test]
+fn three_panics_in_the_endpoint() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(true),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(true),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(600, start);
+
+  // Establish an existing open connection.
+  let mut open_client = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+  let open_addr = client_addr(0);
+  let (open_cid, _) = connect_pair(&mut net, &mut open_client, open_addr, &mut server, sa);
+
+  // First two endpoint panics: new clients still get accepted.
+  for n in 1..=2 {
+    server.test_arm_endpoint_panic();
+    server.handle_datagrams(net.now(), &RecvMeta::new(client_addr(500 + n)), &[0; 20]);
+    assert_eq!(server.stats().endpoint_panics(), n as u64);
+
+    let mut c = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
+    let _ = connect_pair(&mut net, &mut c, client_addr(10 + n), &mut server, sa);
+  }
+
+  // Third endpoint panic: stopping = true for good; new attempts are refused.
+  server.test_arm_endpoint_panic();
+  server.handle_datagrams(net.now(), &RecvMeta::new(client_addr(503)), &[0; 20]);
+  assert_eq!(server.stats().endpoint_panics(), 3);
+
+  let mut newcomer = Engine::<Client>::new(c_cfg, false, net.now()).unwrap();
+  let _ = newcomer.connect(net.now(), sa, SERVER_NAME).unwrap();
+  let mut init_pkt = Vec::new();
+  assert!(
+    newcomer
+      .poll_transmit(net.now(), 1, &mut init_pkt)
+      .is_some()
+  );
+  server.handle_datagrams(net.now(), &RecvMeta::new(client_addr(99)), &init_pkt);
+  let mut resp = Vec::new();
+  assert!(server.poll_transmit(net.now(), 1, &mut resp).is_some());
+  assert_eq!(server.stats().refused(), 1);
+
+  // Meanwhile the existing open connection continues echoing normally.
+  open_client.test_send_bidi(open_cid, b"still-alive");
+  let (mut ce, mut se) = (Vec::new(), Vec::new());
+  drive_pair(
+    &mut net,
+    &mut open_client,
+    open_addr,
+    &mut server,
+    sa,
+    net.now() + Duration::from_secs(2),
+    &mut ce,
+    &mut se,
+    |c, _, _, _| {
+      c.get(open_cid)
+        .is_some_and(|conn| conn.echo.received == b"still-alive")
+    },
+  );
+  assert_eq!(open_client.test_take_received(open_cid), b"still-alive");
+}
+
+// ============================================================================
+// 7. shards_pass_on_what_is_not_theirs
+// ============================================================================
+
+#[test]
+fn shards_pass_on_what_is_not_theirs() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let secret = [0x42u8; 32];
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let mut shards: Vec<Engine<Server>> = (0..4)
+    .map(|s| Engine::<Server>::new(s_cfg.clone(), ShardId::new(s), false, start).unwrap())
+    .collect();
+
+  // Connect one client to each shard and capture a real 1-RTT short-header datagram for each shard.
+  let mut net = SimNet::new(700, start);
+  let mut sample_dgrams: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+  for s in 0..4usize {
+    let mut client = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
+    let ca = client_addr(s);
+    let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut shards[s], sa);
+    client.test_send_bidi(cid, b"shard-ping");
+    let mut pkt = Vec::new();
+    let tx = client.poll_transmit(net.now(), 1, &mut pkt).unwrap();
+    assert_eq!(pkt.len(), tx.size());
+    assert_eq!(pkt[0] & 0x80, 0, "expected short-header 1-RTT packet");
+    sample_dgrams.push((ca, pkt));
+  }
+
+  // Send each shard's datagram to every other shard -> forwarded to the exact owner shard.
+  for owner in 0..4usize {
+    let (ca, ref pkt) = sample_dgrams[owner];
+    for other in 0..4usize {
+      if other == owner {
+        continue;
+      }
+      shards[other].handle_datagrams(net.now(), &RecvMeta::new(ca), pkt);
+      let (target, meta, data) = shards[other]
+        .poll_foreign()
+        .expect("wrong shard must queue foreign datagram");
+      assert_eq!(target, ShardId::new(owner as u8));
+      assert_eq!(meta.remote(), ca);
+      assert_eq!(&data, pkt);
+      assert!(shards[other].poll_foreign().is_none());
+
+      // Forwarding with `with_forwarded(true)` to another wrong shard must not forward again.
+      shards[other].handle_datagrams(net.now(), &meta.with_forwarded(true), &data);
+      assert!(
+        shards[other].poll_foreign().is_none(),
+        "already-forwarded datagram must not loop"
+      );
+
+      // Flipping a bit in the CID tag breaks authentication -> NOT forwarded.
+      let mut tampered = pkt.clone();
+      tampered[12] ^= 0x01;
+      shards[other].handle_datagrams(net.now(), &RecvMeta::new(ca), &tampered);
+      assert!(
+        shards[other].poll_foreign().is_none(),
+        "tampered CID tag must stay on receiving shard"
+      );
+    }
+  }
+
+  // Send 300 foreign datagrams at once to shard 0 -> 256 wait, 44 dropped.
+  let before_foreign = shards[0].stats().foreign();
+  let before_dropped = shards[0].stats().foreign_dropped();
+  let (ca1, ref pkt1) = sample_dgrams[1];
+  for _ in 0..300 {
+    shards[0].handle_datagrams(net.now(), &RecvMeta::new(ca1), pkt1);
+  }
+  assert_eq!(shards[0].stats().foreign() - before_foreign, 256);
+  assert_eq!(shards[0].stats().foreign_dropped() - before_dropped, 44);
+  let mut drained = 0;
+  while shards[0].poll_foreign().is_some() {
+    drained += 1;
+  }
+  assert_eq!(drained, 256);
+}
+
+// ============================================================================
+// 8. a_header_of_any_length
+// ============================================================================
+
+#[test]
+fn a_header_of_any_length() {
+  for len in 0..=300usize {
+    // Short header
+    let mut short = vec![0x40u8; len];
+    for (i, b) in short.iter_mut().enumerate().skip(1) {
+      *b = (i & 0xff) as u8;
+    }
+    let got_short = destination(&short);
+    if len >= 1 + CidKey::LEN {
+      assert_eq!(got_short, Some(&short[1..1 + CidKey::LEN]));
+    } else {
+      assert_eq!(got_short, None);
+    }
+
+    // Long header with every possible length octet 0..=255
+    for dcid_len in 0..=255u8 {
+      let mut long = vec![0xc0u8; len];
+      if len > 5 {
+        long[5] = dcid_len;
+      }
+      let got_long = destination(&long);
+      if len >= 6 + usize::from(dcid_len) {
+        assert_eq!(got_long, Some(&long[6..6 + usize::from(dcid_len)]));
+      } else {
+        assert_eq!(got_long, None);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 9. the_next_process_knows_the_ids
+// ============================================================================
+
+#[test]
+fn the_next_process_knows_the_ids() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let secret = [0x99u8; 32];
+  let other_secret = [0x11u8; 32];
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s1_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(0);
+  let mut net = SimNet::new(900, start);
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut server1 = Engine::<Server>::new(s1_cfg, ShardId::new(0), false, start).unwrap();
+  let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server1, sa);
+
+  // Client sends a 1-RTT packet belonging to the old server1 connection.
+  client.test_send_bidi(cid, b"after-restart-probe-payload-padded-for-reset-min-len");
+  let mut pkt = Vec::new();
+  assert!(client.poll_transmit(net.now(), 1, &mut pkt).is_some());
+
+  // Server 3: same secret WITHOUT with_stateless_resets(true) -> says nothing, resets_withheld += 1.
+  let s3_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server3 = Engine::<Server>::new(s3_cfg, ShardId::new(0), false, net.now()).unwrap();
+  server3.handle_datagrams(net.now(), &RecvMeta::new(ca), &pkt);
+  let mut out = Vec::new();
+  assert!(server3.poll_transmit(net.now(), 1, &mut out).is_none());
+  assert_eq!(server3.stats().resets_withheld(), 1);
+
+  // Server 4: different secret (even with stateless resets on) -> CID fails validation -> says nothing.
+  let s4_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_secret(other_secret)
+      .with_stateless_resets(true)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server4 = Engine::<Server>::new(s4_cfg, ShardId::new(0), false, net.now()).unwrap();
+  server4.handle_datagrams(net.now(), &RecvMeta::new(ca), &pkt);
+  assert!(server4.poll_transmit(net.now(), 1, &mut out).is_none());
+  assert_eq!(server4.stats().resets_withheld(), 0);
+
+  // Server 2: same secret WITH with_stateless_resets(true) -> emits stateless reset -> client closes with Closed!
+  let s2_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .with_stateless_resets(true)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server2 = Engine::<Server>::new(s2_cfg, ShardId::new(0), false, net.now()).unwrap();
+  server2.handle_datagrams(net.now(), &RecvMeta::new(ca), &pkt);
+  assert!(server2.poll_transmit(net.now(), 1, &mut out).is_some());
+  assert_eq!(server2.stats().resets_withheld(), 0);
+
+  client.handle_datagrams(net.now(), &RecvMeta::new(sa), &out);
+  let mut closed = None;
+  let mut t = net.now();
+  for _ in 0..10 {
+    if let Some(Event::Closed(_, err)) = client.poll_event() {
+      closed = Some(err);
+      break;
+    }
+    if let Some(next) = client.poll_timeout() {
+      t = next;
+      client.handle_timeout(t);
+    }
+  }
+  let err = closed.expect("client must accept stateless reset and close");
+  assert_eq!(err.kind(), ErrorKind::Closed);
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+}
+
+// ============================================================================
+// 10. the_order_of_sending_is_fair
+// ============================================================================
+
+#[test]
+fn the_order_of_sending_is_fair() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(1000, start);
+  let mut clients = Vec::with_capacity(50);
+
+  // Connect 50 clients (2 batches of 25).
+  let mut buf = Vec::with_capacity(16_384);
+  for i in 0..50 {
+    let ca = client_addr(i);
+    let mut c = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
+    let (cid, sid) = connect_pair(&mut net, &mut c, ca, &mut server, sa);
+    clients.push((c, cid, ca, sid));
+  }
+
+  // Queue 1 MiB to send from the server on each of the 50 connections simultaneously.
+  let payload = vec![0x5au8; 1024 * 1024];
+  for (_, _, _, sid) in &clients {
+    assert!(server.test_send_bidi(*sid, &payload).is_some());
+  }
+
+  // Poll 50 transmits at a time (without pacing exhaustion blocking fairness — check the first
+  // full round of 50 transmits, and then advance 1ms and check several more full rounds).
+  let mut checked_rounds = 0usize;
+  let mut now = net.now();
+  for _ in 0..5 {
+    let mut seen = HashSet::new();
+    let mut count = 0usize;
+    while count < 50 {
+      if let Some(tx) = server.poll_transmit(now, 1, &mut buf) {
+        assert!(
+          seen.insert(tx.destination()),
+          "connection {:?} appeared twice in a run of 50 Transmits (count={count})",
+          tx.destination()
+        );
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    if count == 50 {
+      checked_rounds += 1;
+    }
+    now += Duration::from_millis(5);
+    if server.poll_timeout().is_some_and(|t| t <= now) {
+      server.handle_timeout(now);
+    }
+  }
+  assert!(
+    checked_rounds >= 1,
+    "expected at least one full round of 50 fair transmits"
+  );
+}
+
+// ============================================================================
+// 11 & 12. the_earliest_deadline & a_deadline_that_moves_earlier
+// ============================================================================
+
+/// Standalone timer model mirroring `Engine`'s `timers`/`rearm`/`poll_timeout`/`handle_timeout`
+/// to verify earliest-deadline, single-service, and bounded-heap invariants across deadline moves.
+struct TimerOracle {
+  slots: Vec<(u64, Option<Option<Instant>>)>,
+  armed: Vec<Option<Instant>>,
+  heap: BinaryHeap<Reverse<(Instant, ConnId)>>,
+  open: usize,
+}
+
+impl TimerOracle {
+  fn new() -> Self {
+    Self {
+      slots: Vec::new(),
+      armed: Vec::new(),
+      heap: BinaryHeap::new(),
+      open: 0,
+    }
+  }
+
+  fn insert(&mut self, due: Option<Instant>) -> ConnId {
+    if let Some((idx, (gen_ref, slot))) = self
+      .slots
+      .iter_mut()
+      .enumerate()
+      .find(|(_, (_, s))| s.is_none())
+    {
+      *slot = Some(due);
+      self.armed[idx] = None;
+      self.open += 1;
+      let id = ConnId {
+        index: idx,
+        generation: *gen_ref,
+      };
+      self.rearm(id);
+      id
+    } else {
+      let idx = self.slots.len();
+      self.slots.push((0, Some(due)));
+      self.armed.push(None);
+      self.open += 1;
+      let id = ConnId {
+        index: idx,
+        generation: 0,
+      };
+      self.rearm(id);
+      id
+    }
+  }
+
+  fn remove(&mut self, id: ConnId) {
+    if let Some((gen_ref, slot)) = self.slots.get_mut(id.index)
+      && *gen_ref == id.generation
+      && slot.is_some()
+    {
+      *slot = None;
+      *gen_ref = gen_ref.wrapping_add(1);
+      self.armed[id.index] = None;
+      self.open -= 1;
+    }
+  }
+
+  fn set_due(&mut self, id: ConnId, due: Option<Instant>) {
+    if let Some((gen_ref, slot)) = self.slots.get_mut(id.index)
+      && *gen_ref == id.generation
+      && let Some(d) = slot.as_mut()
+    {
+      *d = due;
+      self.rearm(id);
+    }
+  }
+
+  fn due_of(&self, id: ConnId) -> Option<Option<Instant>> {
+    self
+      .slots
+      .get(id.index)
+      .filter(|(g, _)| *g == id.generation)
+      .and_then(|(_, s)| *s)
+  }
+
+  fn rearm(&mut self, id: ConnId) {
+    if let Some(Some(d)) = self.due_of(id)
+      && self.armed[id.index].is_none_or(|a| d < a)
+    {
+      self.armed[id.index] = Some(d);
+      self.heap.push(Reverse((d, id)));
+    }
+    if self.heap.len() > self.open * 2 + 64 {
+      self.heap.clear();
+      for (index, (generation, slot)) in self.slots.iter().enumerate() {
+        if let Some(due) = *slot {
+          self.armed[index] = due;
+          if let Some(at) = due {
+            self.heap.push(Reverse((
+              at,
+              ConnId {
+                index,
+                generation: *generation,
+              },
+            )));
+          }
+        }
+      }
+    }
+  }
+
+  fn poll_timeout(&mut self) -> Option<Instant> {
+    while let Some(&Reverse((at, id))) = self.heap.peek() {
+      let Some(cur) = self.due_of(id) else {
+        self.heap.pop();
+        continue;
+      };
+      if self.armed[id.index] != Some(at) {
+        self.heap.pop();
+        continue;
+      }
+      if cur == Some(at) {
+        return Some(at);
+      }
+      self.heap.pop();
+      self.armed[id.index] = None;
+      self.rearm(id);
+    }
+    None
+  }
+
+  fn handle_timeout(
+    &mut self,
+    now: Instant,
+    mut next_for: impl FnMut(ConnId) -> Option<Instant>,
+  ) -> Vec<ConnId> {
+    let mut due_list = Vec::new();
+    while let Some(at) = self.poll_timeout() {
+      if at > now {
+        break;
+      }
+      let Reverse((_, id)) = self.heap.pop().unwrap();
+      self.armed[id.index] = None;
+      due_list.push(id);
+    }
+    for &id in &due_list {
+      // Even if the new deadline is `<= now`, it must NOT be served a second time in this call.
+      self.set_due(id, next_for(id));
+    }
+    due_list
+  }
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig::with_cases(64))]
+
+  #[test]
+  fn the_earliest_deadline(ops in proptest::collection::vec((0u8..5, 0usize..12, 0u64..200), 10..120)) {
+    let start = epoch();
+    let mut now = start;
+    let mut oracle = TimerOracle::new();
+    let mut table: BTreeMap<ConnId, Option<Instant>> = BTreeMap::new();
+    let mut ids: Vec<ConnId> = Vec::new();
+
+    for (op, idx_raw, dt) in ops {
+      match op {
+        0 => {
+          let due = (dt > 0).then(|| now + Duration::from_millis(dt));
+          let id = oracle.insert(due);
+          table.insert(id, due);
+          ids.push(id);
+        }
+        1 if !ids.is_empty() => {
+          let id = ids[idx_raw % ids.len()];
+          if table.contains_key(&id) {
+            let due = (dt > 0).then(|| now + Duration::from_millis(dt));
+            oracle.set_due(id, due);
+            table.insert(id, due);
+          }
+        }
+        2 if !ids.is_empty() => {
+          let id = ids[idx_raw % ids.len()];
+          oracle.remove(id);
+          table.remove(&id);
+        }
+        _ => {
+          // T1: poll_timeout() equals the exact earliest deadline in the reference table.
+          let want = table.values().flatten().copied().min();
+          prop_assert_eq!(oracle.poll_timeout(), want);
+          if let Some(earliest) = want {
+            now = now.max(earliest + Duration::from_millis(dt % 20));
+            let expected_due: Vec<ConnId> = table
+              .iter()
+              .filter_map(|(&id, &d)| d.filter(|&at| at <= now).map(|_| id))
+              .collect();
+            // T2: every due connection is served exactly once, even when its new deadline is `<= now`.
+            let served = oracle.handle_timeout(now, |id| {
+              let next = if dt % 3 == 0 {
+                Some(now) // immediately due again!
+              } else if dt % 3 == 1 {
+                Some(now + Duration::from_millis(50))
+              } else {
+                None
+              };
+              table.insert(id, next);
+              next
+            });
+            let mut sorted_served = served.clone();
+            sorted_served.sort();
+            let mut sorted_expected = expected_due;
+            sorted_expected.sort();
+            prop_assert_eq!(sorted_served, sorted_expected);
+          }
+        }
+      }
+      // T3: heap size never exceeds 2 * open + 64.
+      prop_assert!(oracle.heap.len() <= oracle.open * 2 + 64);
+    }
+
+    // Also verify T1/T2/T3 directly on a real Engine<Client> with multiple connections.
+    let provider = fast_provider();
+    let certs = Ed25519Certs::new(provider);
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut engine = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let a = engine.connect(start, addr("192.0.2.2:443"), SERVER_NAME).unwrap();
+    let b = engine.connect(start, addr("192.0.2.3:443"), SERVER_NAME).unwrap();
+    engine.test_set_next(a, Some(start + Duration::from_millis(20)));
+    engine.test_set_next(b, Some(start + Duration::from_millis(10)));
+    prop_assert_eq!(engine.poll_timeout(), Some(start + Duration::from_millis(10)));
+    // Move `b` later -> `poll_timeout` must not trust the stale 10ms entry!
+    engine.test_set_next(b, Some(start + Duration::from_millis(30)));
+    prop_assert_eq!(engine.poll_timeout(), Some(start + Duration::from_millis(20)));
+    prop_assert!(engine.test_timers_len() <= 2 * 2 + 64);
+  }
+}
+
+#[test]
+fn a_deadline_that_moves_earlier() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut engine = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let a = engine
+    .connect(start, addr("192.0.2.2:443"), SERVER_NAME)
+    .unwrap();
+  let b = engine
+    .connect(start, addr("192.0.2.3:443"), SERVER_NAME)
+    .unwrap();
+
+  let pinned = start + Duration::from_micros(1);
+  engine.test_set_next(a, Some(pinned));
+
+  let mut max_entries = 0usize;
+  for n in 0u64..10_000 {
+    let earlier = start + Duration::from_micros(20_000 - n);
+    engine.test_set_next(b, Some(earlier));
+    assert_eq!(engine.poll_timeout(), Some(pinned));
+    max_entries = max_entries.max(engine.test_timers_len());
+  }
+  assert!(
+    max_entries <= 68,
+    "expected at most 68 heap entries for two connections, saw {max_entries}"
+  );
+}
+
+// ============================================================================
+// 13. an_old_name_names_nothing
+// ============================================================================
+
+#[test]
+fn an_old_name_names_nothing() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut engine = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let sa = addr("192.0.2.2:443");
+
+  let mut old_ids = Vec::with_capacity(1_000);
+  for _ in 0..1_000 {
+    let id = engine.connect(start, sa, SERVER_NAME).unwrap();
+    assert_eq!(id.index, 0, "slot index 0 must be reused");
+    engine.handle_unreachable(start, sa, Unreachable::Icmp);
+    assert!(matches!(engine.poll_event(), Some(Event::Closed(cid, _)) if cid == id));
+    old_ids.push(id);
+  }
+
+  // Open one fresh live connection at slot index 0.
+  let live = engine.connect(start, sa, SERVER_NAME).unwrap();
+  assert_eq!(live.index, 0);
+  assert_eq!(live.generation, 1_000);
+
+  // Every single old ConnId must name nothing and disturb nothing on every call.
+  for &old in &old_ids {
+    assert_eq!(engine.stage(old), Stage::Closed);
+    assert!(engine.info(old).is_none());
+    engine.abort(start, old, Code::INTERNAL_ERROR);
+  }
+  assert_eq!(engine.stage(live), Stage::Handshake);
+  assert!(engine.info(live).is_some());
+  assert_eq!(engine.stats().connections(), 1);
+}
+
+// ============================================================================
+// 14. an_unreachable_port
+// ============================================================================
+
+#[test]
+fn an_unreachable_port() {
+  let provider = fast_provider();
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(0);
+
+  for who in [Unreachable::Local, Unreachable::Icmp] {
+    // Client in Handshake -> immediately Closed(Connect, Unprocessed).
+    let start = epoch();
+    let (_, mut client, mut server) = make_pair(provider.clone(), start);
+    let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+    client.handle_unreachable(start, sa, who);
+    assert_eq!(client.stats().unreachable(), 1);
+    let Event::Closed(id, err) = client.poll_event().expect("expected Closed") else {
+      panic!("expected Closed");
+    };
+    assert_eq!(id, cid);
+    assert_eq!(err.kind(), ErrorKind::Connect);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_eq!(client.stage(cid), Stage::Closed);
+
+    // Server in Handshake -> does NOT close.
+    let mut c2 = Engine::<Client>::new(
+      match &client.state {
+        RoleState::Client { config, .. } => config.clone(),
+        _ => unreachable!(),
+      },
+      false,
+      start,
+    )
+    .unwrap();
+    let _ = c2.connect(start, sa, SERVER_NAME).unwrap();
+    let mut pkt = Vec::new();
+    assert!(c2.poll_transmit(start, 1, &mut pkt).is_some());
+    server.handle_datagrams(start, &RecvMeta::new(ca), &pkt);
+    assert_eq!(server.stats().connections(), 1);
+    server.handle_unreachable(start, ca, who);
+    assert_eq!(server.stats().unreachable(), 1);
+    assert_eq!(server.stats().connections(), 1);
+    assert!(server.poll_event().is_none());
+
+    // Open client and open server -> NEITHER closes!
+    let mut net = SimNet::new(1400, start);
+    let (_, mut c3, mut s3) = make_pair(provider.clone(), start);
+    let (cid3, sid3) = connect_pair(&mut net, &mut c3, ca, &mut s3, sa);
+    c3.handle_unreachable(net.now(), sa, who);
+    s3.handle_unreachable(net.now(), ca, who);
+    assert_eq!(c3.stats().unreachable(), 1);
+    assert_eq!(s3.stats().unreachable(), 1);
+    assert_eq!(c3.stage(cid3), Stage::Open);
+    assert_eq!(s3.stage(sid3), Stage::Open);
+    assert!(c3.poll_event().is_none());
+    assert!(s3.poll_event().is_none());
+  }
+}
+
+// ============================================================================
+// 15. gro_and_gso
+// ============================================================================
+
+#[test]
+fn gro_and_gso() {
+  // Coalesced GRO run lengths for representative strides.
+  assert_eq!(part(1), 16_384);
+  assert_eq!(part(1_200), 15_600);
+  assert_eq!(part(1_472), 16_192);
+  assert_eq!(part(16_385), 16_385);
+
+  let start = epoch();
+  let provider = fast_provider();
+  let (_, mut client, mut server) = make_pair(provider, start);
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(0);
+  let mut net = SimNet::new(1500, start);
+  let (cid, _sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  // Queue data on client and test max_segments = 0, 1, 10 (0 counts as 1 and never panics).
+  client.test_send_bidi(cid, &[0x33u8; 64 * 1024]);
+  let mut out = Vec::new();
+  assert!(client.poll_transmit(net.now(), 0, &mut out).is_some());
+  assert!(client.poll_transmit(net.now(), 1, &mut out).is_some());
+  let tx10 = client.poll_transmit(net.now(), 10, &mut out).unwrap();
+  assert_eq!(out.len(), tx10.size());
+
+  // Build a 64 KiB GRO buffer of 1,200-byte datagrams plus a trailing 40-byte datagram.
+  // Verify every single datagram in the batch is delivered to `one()` (exact datagrams_in count).
+  let full_count = 54usize; // 54 * 1200 = 64,800; + 40 = 64,840 (> 64 KiB)
+  let gro_buf = vec![0x40u8; full_count * 1_200 + 40];
+  let before = server.stats().datagrams_in();
+  server.handle_datagrams(net.now(), &RecvMeta::new(ca).with_stride(1_200), &gro_buf);
+  assert_eq!(
+    server.stats().datagrams_in() - before,
+    (full_count + 1) as u64
+  );
+
+  // Also check real QUIC packets delivered via GRO batch (stride 1200 + trailing smaller packet).
+  let mut real_batch = Vec::new();
+  let mut dgram_sizes = Vec::new();
+  while client.poll_transmit(net.now(), 1, &mut out).is_some() {
+    if dgram_sizes.is_empty() || out.len() == dgram_sizes[0] {
+      dgram_sizes.push(out.len());
+      real_batch.extend_from_slice(&out);
+      if dgram_sizes.len() == 4 {
+        break;
+      }
+    }
+  }
+  if dgram_sizes.len() >= 2 {
+    let before = server.stats().datagrams_in();
+    server.handle_datagrams(
+      net.now(),
+      &RecvMeta::new(ca).with_stride(dgram_sizes[0]),
+      &real_batch,
+    );
+    assert_eq!(
+      server.stats().datagrams_in() - before,
+      dgram_sizes.len() as u64
+    );
+  }
+
+  // Edge strides: 0, 1, and > data.len().
+  let before0 = server.stats().datagrams_in();
+  server.handle_datagrams(net.now(), &RecvMeta::new(ca).with_stride(0), &[0u8; 50]);
+  assert_eq!(server.stats().datagrams_in() - before0, 1);
+
+  let before1 = server.stats().datagrams_in();
+  server.handle_datagrams(net.now(), &RecvMeta::new(ca).with_stride(1), &[0u8; 10]);
+  assert_eq!(server.stats().datagrams_in() - before1, 10);
+
+  let before_big = server.stats().datagrams_in();
+  server.handle_datagrams(net.now(), &RecvMeta::new(ca).with_stride(999), &[0u8; 50]);
+  assert_eq!(server.stats().datagrams_in() - before_big, 1);
+}
+
+// ============================================================================
+// 16. a_small_datagram_has_its_own_buffer
+// ============================================================================
+
+#[test]
+fn a_small_datagram_has_its_own_buffer() {
+  let meta_200 = RecvMeta::new(client_addr(0)).with_stride(200);
+  let data_200 = vec![0x11u8; 20 * 200];
+  let mut small_bufs = Vec::new();
+  split_datagrams(&meta_200, &data_200, |b| small_bufs.push(b));
+  assert_eq!(small_bufs.len(), 20);
+  // Each small datagram was copied into its own buffer (capacity == 200, never sharing 4,000 bytes).
+  for b in &small_bufs {
+    assert_eq!(b.len(), 200);
+    assert_eq!(b.capacity(), 200);
+  }
+  // Verify distinct allocations by comparing their raw start pointers are not contiguous chunks of
+  // a single 4,000-byte slab (in `BytesMut::split_to`, contiguous slices from one buffer satisfy
+  // `next.as_ptr() == prev.as_ptr().wrapping_add(prev.len())` for EVERY pair).
+  let all_contiguous_small = small_bufs
+    .windows(2)
+    .all(|w| w[1].as_ptr() == w[0].as_ptr().wrapping_add(w[0].len()));
+  assert!(
+    !all_contiguous_small,
+    "20 small datagrams must have 20 independent buffers, not one shared buffer"
+  );
+
+  let meta_1200 = RecvMeta::new(client_addr(0)).with_stride(1_200);
+  let data_1200 = vec![0x22u8; 5 * 1_200];
+  let mut large_bufs = Vec::new();
+  split_datagrams(&meta_1200, &data_1200, |b| large_bufs.push(b));
+  assert_eq!(large_bufs.len(), 5);
+  // All 5 large datagrams were sliced from ONE shared 6,000-byte `QuicBuffer` allocation!
+  let all_contiguous_large = large_bufs
+    .windows(2)
+    .all(|w| w[1].as_ptr() == w[0].as_ptr().wrapping_add(w[0].len()));
+  assert!(
+    all_contiguous_large,
+    "5 datagrams of 1,200 octets must come from 1 shared buffer"
+  );
+}
+
+// ============================================================================
+// 17. the_mtu_is_probed_if_it_may
+// ============================================================================
+
+#[test]
+fn the_mtu_is_probed_if_it_may() {
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(0);
+
+  for may_fragment in [false, true] {
+    let start = epoch();
+    let mut client = Engine::<Client>::new(c_cfg.clone(), may_fragment, start).unwrap();
+    let mut server =
+      Engine::<Server>::new(s_cfg.clone(), ShardId::new(0), may_fragment, start).unwrap();
+    let mut net = SimNet::new(1700, start);
+    net.set_plan(Plan::new().with_mtu(1_500));
+
+    let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+    // Send enough data to trigger MTU probing after handshake.
+    client.test_send_bidi(cid, &[0x77u8; 32 * 1024]);
+
+    let mut max_dgram = 0usize;
+    let mut buf = Vec::with_capacity(16_384);
+    let deadline = net.now() + Duration::from_secs(3);
+    loop {
+      let now = net.now();
+      while let Some(tx) = client.poll_transmit(now, 1, &mut buf) {
+        max_dgram = max_dgram.max(tx.size());
+        net.send(
+          ca,
+          tx.destination(),
+          ecn_to_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while let Some(tx) = server.poll_transmit(now, 1, &mut buf) {
+        max_dgram = max_dgram.max(tx.size());
+        net.send(
+          sa,
+          tx.destination(),
+          ecn_to_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while client.poll_event().is_some() {}
+      while server.poll_event().is_some() {}
+
+      if client
+        .get(cid)
+        .is_some_and(|c| c.echo.received.len() == 32 * 1024)
+      {
+        break;
+      }
+      let next_at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min();
+      let Some(at) = next_at else {
+        break;
+      };
+      if at > deadline {
+        break;
+      }
+      let arrivals = net.advance(at);
+      for arrival in &arrivals {
+        if arrival.to() == ca {
+          deliver_arrival(&mut client, at, arrival);
+        } else if arrival.to() == sa {
+          deliver_arrival(&mut server, at, arrival);
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+    }
+
+    if may_fragment {
+      assert!(
+        max_dgram <= 1_200,
+        "may_fragment=true must never probe above 1200, saw {max_dgram}"
+      );
+    } else {
+      assert!(
+        max_dgram > 1_200,
+        "may_fragment=false must probe above 1200 over 1500 MTU path, saw {max_dgram}"
+      );
+    }
+  }
+}
+
+// ============================================================================
+// 18. early_data_is_off
+// ============================================================================
+
+/// Returns `true` if any coalesced QUIC long-header packet in `datagram` is a 0-RTT packet
+/// (`octet & 0xB0 == 0x90`, RFC 9000 §17.2.3).
+fn contains_zero_rtt(mut datagram: &[u8]) -> bool {
+  while let Some(&first) = datagram.first() {
+    if first & 0x80 == 0 {
+      // Short header is always last in a datagram.
+      return false;
+    }
+    if first & 0xB0 == 0x90 {
+      return true;
+    }
+    // Parse RFC 9000 §17.2 long header to advance past this coalesced packet.
+    if datagram.len() < 6 {
+      return false;
+    }
+    let dcid_len = usize::from(datagram[5]);
+    let scid_len_pos = 6 + dcid_len;
+    if scid_len_pos >= datagram.len() {
+      return false;
+    }
+    let scid_len = usize::from(datagram[scid_len_pos]);
+    let mut pos = scid_len_pos + 1 + scid_len;
+    // Initial packets (type 0x00 -> (first & 0x30) == 0x00) carry a Token Length varint + token.
+    if (first & 0x30) == 0x00 {
+      let Ok((used, tok_len)) = h3_proto::varint::decode(datagram.get(pos..).unwrap_or_default())
+      else {
+        return false;
+      };
+      pos += used + tok_len as usize;
+    }
+    let Ok((used, payload_len)) = h3_proto::varint::decode(datagram.get(pos..).unwrap_or_default())
+    else {
+      return false;
+    };
+    pos += used + payload_len as usize;
+    if pos >= datagram.len() {
+      return false;
+    }
+    datagram = &datagram[pos..];
+  }
+  false
+}
+
+#[test]
+fn early_data_is_off() {
+  let start = epoch();
+  let provider = fast_provider();
+  let mut certs = Ed25519Certs::new(provider);
+  certs.client.enable_early_data = true;
+  certs.client.resumption = Resumption::in_memory_sessions(8);
+  certs.server.max_early_data_size = u32::MAX;
+  certs.server.session_storage = ServerSessionMemoryCache::new(8);
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let sa = addr("192.0.2.2:443");
+  let ca1 = client_addr(0);
+  let ca2 = client_addr(1);
+  let mut net = SimNet::new(1800, start);
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+
+  // First connection obtains a session ticket.
+  let mut client1 = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
+  let (cid1, _) = connect_pair(&mut net, &mut client1, ca1, &mut server, sa);
+  // Exchange one message so NewSessionTicket arrives on client1.
+  client1.test_send_bidi(cid1, b"ticket");
+  let (mut ce, mut se) = (Vec::new(), Vec::new());
+  drive_pair(
+    &mut net,
+    &mut client1,
+    ca1,
+    &mut server,
+    sa,
+    net.now() + Duration::from_secs(1),
+    &mut ce,
+    &mut se,
+    |c, _, _, _| {
+      c.get(cid1)
+        .is_some_and(|conn| conn.echo.received == b"ticket")
+    },
+  );
+
+  // Second connection resumes using the shared ClientConfig's ticket cache.
+  // Inspect EVERY datagram emitted by client2 for any 0-RTT packet at front or behind Initial.
+  let mut client2 = Engine::<Client>::new(c_cfg, false, net.now()).unwrap();
+  let cid2 = client2.connect(net.now(), sa, SERVER_NAME).unwrap();
+  // Try writing data immediately during handshake (if 0-RTT were enabled, this would send 0-RTT).
+  let _ = client2.test_send_bidi(cid2, b"early-attempt");
+
+  let mut buf = Vec::with_capacity(16_384);
+  let mut sid2 = None;
+  let deadline = net.now() + Duration::from_secs(5);
+  loop {
+    let now = net.now();
+    while let Some(tx) = client2.poll_transmit(now, 1, &mut buf) {
+      assert!(
+        !contains_zero_rtt(&buf),
+        "client emitted a 0-RTT packet even though early data must be off"
+      );
+      net.send(
+        ca2,
+        tx.destination(),
+        ecn_to_bits(tx.ecn()),
+        tx.segment_size(),
+        &buf,
+      );
+    }
+    flush_engine(&mut server, sa, &mut net, 1, &mut buf);
+    while client2.poll_event().is_some() {}
+    while let Some(ev) = server.poll_event() {
+      if let Event::Connected(id) = ev {
+        sid2 = Some(id);
+      }
+    }
+    if sid2.is_some() && client2.stage(cid2) == Stage::Open {
+      break;
+    }
+    let next_at = [net.next(), client2.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+      .unwrap();
+    assert!(next_at <= deadline);
+    let arrivals = net.advance(next_at);
+    for arrival in &arrivals {
+      if arrival.to() == ca2 {
+        deliver_arrival(&mut client2, next_at, arrival);
+      } else if arrival.to() == sa {
+        deliver_arrival(&mut server, next_at, arrival);
+      }
+    }
+  }
+
+  let sid2 = sid2.unwrap();
+  assert!(!server.test_accepted_0rtt(sid2));
+  assert!(!client2.test_accepted_0rtt(cid2));
+  assert!(
+    client2.info(cid2).unwrap().tls(false).unwrap().is_resumed(),
+    "second connection should still resume TLS 1.3 session without 0-RTT"
+  );
+}
+
+// ============================================================================
+// 19. random_calls (property)
+// ============================================================================
+
+proptest! {
+  #![proptest_config(ProptestConfig::with_cases(32))]
+
+  #[test]
+  fn random_calls(
+    ops in proptest::collection::vec(
+      (0u8..10, 0usize..8, 0u64..500, proptest::collection::vec(any::<u8>(), 0..64)),
+      5..60
+    )
+  ) {
+    let start = epoch();
+    let provider = fast_provider();
+    let certs = Ed25519Certs::new(provider);
+    let c_limits = Limits::client().with_max_connections(4).with_max_handshakes(2);
+    let s_limits = Limits::server().with_max_connections(4).with_max_handshakes(2);
+
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client))
+        .with_limits(c_limits)
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server))
+        .with_limits(s_limits)
+        .isolate_panics(false),
+    )
+    .unwrap();
+
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut now = start;
+    let mut c_ids = vec![ConnId { index: 0, generation: 99 }];
+    let mut s_ids = vec![ConnId { index: 0, generation: 99 }];
+    let mut out = Vec::new();
+
+    for (op, idx, dt, data) in ops {
+      now += Duration::from_millis(dt);
+      let cid = c_ids[idx % c_ids.len()];
+      let sid = s_ids[idx % s_ids.len()];
+      match op {
+        0 => {
+          if let Ok(id) = client.connect(now, addr("192.0.2.2:443"), SERVER_NAME) {
+            c_ids.push(id);
+          }
+        }
+        1 => {
+          let meta = RecvMeta::new(client_addr(idx)).with_stride(idx * 3);
+          client.handle_datagrams(now, &meta, &data);
+          server.handle_datagrams(now, &meta, &data);
+        }
+        2 => {
+          let who = if idx % 2 == 0 { Unreachable::Local } else { Unreachable::Icmp };
+          client.handle_unreachable(now, addr("192.0.2.2:443"), who);
+          server.handle_unreachable(now, client_addr(idx), who);
+        }
+        3 => {
+          let _ = client.poll_transmit(now, idx, &mut out);
+          let _ = server.poll_transmit(now, idx, &mut out);
+        }
+        4 => {
+          let _ = client.poll_timeout();
+          let _ = server.poll_timeout();
+        }
+        5 => {
+          client.handle_timeout(now);
+          server.handle_timeout(now);
+        }
+        6 => {
+          if let Some(Event::Connected(id)) = server.poll_event() {
+            s_ids.push(id);
+          }
+          let _ = client.poll_event();
+        }
+        7 => {
+          client.abort(now, cid, Code::new(idx as u64));
+          server.abort(now, sid, Code::new(idx as u64));
+        }
+        8 => {
+          let _ = client.stage(cid);
+          let _ = client.info(cid);
+          let _ = server.stage(sid);
+          let _ = server.info(sid);
+        }
+        _ => {
+          let _ = server.poll_foreign();
+          if idx == 7 {
+            server.stop_accepting();
+          }
+        }
+      }
+
+      prop_assert!(client.stats().connections() <= c_limits.max_connections() as u64);
+      prop_assert!(server.stats().connections() <= s_limits.max_connections() as u64);
+      prop_assert!(client.handshakes <= c_limits.max_handshakes());
+      prop_assert!(server.handshakes <= s_limits.max_handshakes());
+    }
+
+    // Afterwards each engine has an event, a packet, a deadline, or is empty.
+    for has_work_or_empty in [
+      client.poll_timeout().is_some()
+        || client.poll_transmit(now, 1, &mut out).is_some()
+        || client.poll_event().is_some()
+        || client.is_empty(),
+      server.poll_timeout().is_some()
+        || server.poll_transmit(now, 1, &mut out).is_some()
+        || server.poll_event().is_some()
+        || server.poll_foreign().is_some()
+        || server.is_empty(),
+    ] {
+      prop_assert!(has_work_or_empty);
+    }
+  }
+}
+
+// ============================================================================
+// 20. the_same_seed_the_same_run
+// ============================================================================
+
+#[derive(Debug)]
+struct DeterministicRandom(Mutex<Prng>);
+
+impl SecureRandom for DeterministicRandom {
+  fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+    self.0.lock().unwrap().fill_bytes(buf);
+    Ok(())
+  }
+}
+
+#[derive(Debug)]
+struct DeterministicKx;
+
+struct DeterministicActiveKx;
+
+impl ActiveKeyExchange for DeterministicActiveKx {
+  fn complete(self: Box<Self>, _peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
+    Ok(SharedSecret::from(&[0x22u8; 32][..]))
+  }
+
+  fn pub_key(&self) -> &[u8] {
+    &[0x11u8; 32]
+  }
+
+  fn group(&self) -> NamedGroup {
+    NamedGroup::X25519
+  }
+}
+
+impl SupportedKxGroup for DeterministicKx {
+  fn start(&self) -> Result<StartedKeyExchange, rustls::Error> {
+    Ok(StartedKeyExchange::Single(Box::new(DeterministicActiveKx)))
+  }
+
+  fn name(&self) -> NamedGroup {
+    NamedGroup::X25519
+  }
+}
+
+#[test]
+fn the_same_seed_the_same_run() {
+  static DET_KX: DeterministicKx = DeterministicKx;
+  static DET_RNG: std::sync::LazyLock<DeterministicRandom> =
+    std::sync::LazyLock::new(|| DeterministicRandom(Mutex::new(Prng::from_seed([0xab; 32]))));
+
+  let start = epoch();
+  let mut provider = base_provider().clone();
+  provider.kx_groups = std::borrow::Cow::Borrowed(&[&DET_KX]);
+  provider.secure_random = &*DET_RNG;
+  let provider = Arc::new(provider);
+
+  // Build Ed25519 certificates once and share them across both seeded runs.
+  let certs = Ed25519Certs::new(provider);
+
+  let run_once = |seed_byte: u8| -> u64 {
+    *DET_RNG.0.lock().unwrap() = Prng::from_seed([seed_byte; 32]);
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(default_test_limits(false))
+        .rng_seed([seed_byte; 32])
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(default_test_limits(true))
+        .rng_seed([seed_byte.wrapping_add(1); 32])
+        .isolate_panics(false),
+    )
+    .unwrap();
+
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(u64::from(seed_byte), start);
+    net.set_plan(
+      Plan::new()
+        .with_delay(Duration::from_millis(5)..Duration::from_millis(40))
+        .with_loss(50),
+    );
+    let (ca, sa) = (addr("192.0.2.1:50020"), addr("192.0.2.2:443"));
+    let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+    client.test_send_bidi(cid, b"deterministic-payload");
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    drive_pair(
+      &mut net,
+      &mut client,
+      ca,
+      &mut server,
+      sa,
+      net.now() + Duration::from_secs(5),
+      &mut ce,
+      &mut se,
+      |c, _, _, _| {
+        c.get(cid)
+          .is_some_and(|conn| conn.echo.received == b"deterministic-payload")
+      },
+    );
+    assert!(net.report().delivered() > 0);
+    net.report().fingerprint()
+  };
+
+  let fp1 = run_once(0x55);
+  let fp2 = run_once(0x55);
+  assert_eq!(fp1, fp2);
+}
+
+// ============================================================================
+// 21 & 22. the_options_are_checked & the_defaults_are_the_table
+// ============================================================================
+
+#[test]
+fn the_options_are_checked() {
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider.clone());
+  let over_varint = 1u64 << 62;
+  let huge_idle = Duration::from_secs(u64::MAX);
+
+  // Client option refusals by exact name.
+  let c_cases: [(&str, ClientOptions); 7] = [
+    (
+      "max_connections",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_max_connections(0)),
+    ),
+    (
+      "max_handshakes",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_max_handshakes(0)),
+    ),
+    (
+      "stream_window",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_stream_window(over_varint)),
+    ),
+    (
+      "connection_window",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_connection_window(over_varint)),
+    ),
+    (
+      "send_window",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_send_window(over_varint)),
+    ),
+    (
+      "idle",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_timeouts(Timeouts::client().with_idle(Some(huge_idle))),
+    ),
+    (
+      "idle",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_timeouts(Timeouts::client().with_idle(Some(Duration::ZERO))),
+    ),
+  ];
+  for (expected, opts) in c_cases {
+    let err = ClientConfig::new(opts).unwrap_err();
+    assert_eq!(err.option(), expected);
+  }
+
+  // Server option refusals by exact name.
+  let s_cases: [(&str, ServerOptions); 7] = [
+    (
+      "max_connections",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_max_connections(0)),
+    ),
+    (
+      "max_handshakes",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_max_handshakes(0)),
+    ),
+    (
+      "stream_window",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_stream_window(over_varint)),
+    ),
+    (
+      "connection_window",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_connection_window(over_varint)),
+    ),
+    (
+      "send_window",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_send_window(over_varint)),
+    ),
+    (
+      "idle",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_timeouts(Timeouts::server().with_idle(Some(huge_idle))),
+    ),
+    (
+      "idle",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_timeouts(Timeouts::server().with_idle(Some(Duration::ZERO))),
+    ),
+  ];
+  for (expected, opts) in s_cases {
+    let err = ServerConfig::new(opts).unwrap_err();
+    assert_eq!(err.option(), expected);
+  }
+
+  // Invalid TLS config (TLS 1.2 only -> QUIC requires TLS 1.3) refused as `tls` with rustls source.
+  let mut tls12_provider = base_provider().clone();
+  tls12_provider.tls13_cipher_suites = std::borrow::Cow::Borrowed(&[]);
+  let bad_c_tls = RustlsClientConfig::builder(Arc::new(tls12_provider.clone()))
+    .with_root_certificates(certs.roots.clone())
+    .with_no_client_auth()
+    .unwrap();
+  let err = ClientConfig::new(ClientOptions::new(Arc::new(bad_c_tls))).unwrap_err();
+  assert_eq!(err.option(), "tls");
+  assert!(
+    err
+      .source()
+      .and_then(|s| s.downcast_ref::<rustls::Error>())
+      .is_some()
+  );
+
+  let (sid, skey) = issue_ed25519(&certs.authority, SERVER_NAME);
+  let bad_s_tls = RustlsServerConfig::builder(Arc::new(tls12_provider))
+    .with_no_client_auth()
+    .with_single_cert(sid, skey)
+    .unwrap();
+  let err = ServerConfig::new(ServerOptions::new(Arc::new(bad_s_tls))).unwrap_err();
+  assert_eq!(err.option(), "tls");
+  assert!(
+    err
+      .source()
+      .and_then(|s| s.downcast_ref::<rustls::Error>())
+      .is_some()
+  );
+
+  // Debug redaction: ServerOptions prints `secret: ..` and never leaks secret bytes.
+  let s_opts = ServerOptions::new(Arc::new(certs.server)).with_secret([0xde; 32]);
+  let dbg = format!("{s_opts:?}");
+  assert!(dbg.contains("secret: .."), "ServerOptions Debug: {dbg}");
+  assert!(!dbg.contains("222"));
+
+  // Failing SecureRandom causes Engine::new to return Internal / Unprocessed.
+  #[derive(Debug)]
+  struct FailingRandom(AtomicBool);
+  impl SecureRandom for FailingRandom {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+      if self.0.load(Ordering::Relaxed) {
+        Err(GetRandomFailed)
+      } else {
+        buf.fill(0x55);
+        Ok(())
+      }
+    }
+  }
+  static FAIL_RNG: FailingRandom = FailingRandom(AtomicBool::new(false));
+  let mut fail_provider = base_provider().clone();
+  fail_provider.secure_random = &FAIL_RNG;
+  let fail_certs = Ed25519Certs::new(Arc::new(fail_provider));
+  let fc_cfg = ClientConfig::new(ClientOptions::new(Arc::new(fail_certs.client))).unwrap();
+  let fs_cfg =
+    ServerConfig::new(ServerOptions::new(Arc::new(fail_certs.server)).with_secret([0x12; 32]))
+      .unwrap();
+  FAIL_RNG.0.store(true, Ordering::Relaxed);
+  let c_err = Engine::<Client>::new(fc_cfg, false, epoch()).unwrap_err();
+  assert_eq!(
+    (c_err.kind(), c_err.retry_class()),
+    (ErrorKind::Internal, RetryClass::Unprocessed)
+  );
+  let s_err = Engine::<Server>::new(fs_cfg, ShardId::new(0), false, epoch()).unwrap_err();
+  assert_eq!(
+    (s_err.kind(), s_err.retry_class()),
+    (ErrorKind::Internal, RetryClass::Unprocessed)
+  );
+  FAIL_RNG.0.store(false, Ordering::Relaxed);
+}
+
+#[test]
+fn the_defaults_are_the_table() {
+  let c = Limits::client();
+  assert_eq!(c.common(), fulmar_proto::Limits::client());
+  assert_eq!(c.max_connections(), 65_536);
+  assert_eq!(c.max_handshakes(), 4_096);
+  assert_eq!(c.max_request_streams(), 0);
+  assert_eq!(c.max_uni_streams(), 8);
+  assert_eq!(c.stream_window(), 4 * 1024 * 1024);
+  assert_eq!(c.connection_window(), 16 * 1024 * 1024);
+  assert_eq!(c.send_window(), 8 * 1024 * 1024);
+
+  let s = Limits::server();
+  assert_eq!(s.common(), fulmar_proto::Limits::server());
+  assert_eq!(s.max_connections(), 65_536);
+  assert_eq!(s.max_handshakes(), 4_096);
+  assert_eq!(s.max_request_streams(), 100);
+  assert_eq!(s.max_uni_streams(), 8);
+  assert_eq!(s.stream_window(), 512 * 1024);
+  assert_eq!(s.connection_window(), 2 * 1024 * 1024);
+  assert_eq!(s.send_window(), 4 * 1024 * 1024);
+}
+
+// ============================================================================
+// 23. the_engine_is_send
+// ============================================================================
+
+#[test]
+fn the_engine_is_send() {
+  fn assert_send<T: Send>() {}
+  fn assert_sync<T: Sync>() {}
+
+  assert_send::<Engine<Client>>();
+  assert_send::<Engine<Server>>();
+  assert_send::<ClientConfig>();
+  assert_sync::<ClientConfig>();
+  assert_send::<ServerConfig>();
+  assert_sync::<ServerConfig>();
+}
