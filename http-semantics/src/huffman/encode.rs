@@ -64,11 +64,18 @@ fn run(input: &[u8], out: &mut [u8]) -> Option<usize> {
   let (eights, rest) = input.as_chunks::<8>();
   for eight in eights {
     if !writer.eight(eight, out) {
-      writer.fours(eight, out)?;
+      writer = by_fours(writer, eight, out)?;
     }
   }
   writer.fours(rest, out)?;
   writer.end(out)
+}
+
+/// Apart, and with the writer by its value, so that it stays in registers around this.
+#[inline(never)]
+fn by_fours(mut writer: Writer, octets: &[u8; 8], out: &mut [u8]) -> Option<Writer> {
+  writer.fours(octets, out)?;
+  Some(writer)
 }
 
 /// The codes of four entries one behind the other, and how many bits they have. They are
@@ -106,6 +113,7 @@ impl Writer {
 
   /// Encodes octets by fours, as [`eight`](Self::eight) does, and what is left or has
   /// long codes one by one. `None` means that there is no room.
+  #[inline(always)]
   fn fours(&mut self, octets: &[u8], out: &mut [u8]) -> Option<()> {
     let (fours, rest) = octets.as_chunks::<4>();
     for four in fours {

@@ -13,7 +13,7 @@ mod codes;
 mod decode;
 mod encode;
 
-pub use decode::{decode, decode_four, decoded_len};
+pub use decode::{decode, decoded_len};
 pub use encode::{encode, encoded_len};
 
 /// Why a string was not decoded, or not encoded.
