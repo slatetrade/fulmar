@@ -2,6 +2,7 @@
 //! `fulmar` cross-machine HTTP ecosystem benchmarks.
 
 pub mod fixtures;
+pub mod h2_h3;
 pub mod notes;
 pub mod varied;
 
@@ -75,6 +76,44 @@ fn record_shrink(bytes: usize) {
       Err(observed) => cur = observed,
     }
   }
+}
+
+/// Records an allocation made through a C library's custom allocator hook
+/// while [`measure_allocs`] is armed.
+#[inline]
+pub fn record_external_alloc(bytes: usize) {
+  record_grow(bytes, true);
+}
+
+/// Records a reallocation made through a C library's custom allocator hook
+/// while [`measure_allocs`] is armed.
+#[inline]
+pub fn record_external_realloc(old_bytes: usize, new_bytes: usize) {
+  if !ARMED.load(Ordering::Relaxed) {
+    return;
+  }
+  ALLOCS.fetch_add(1, Ordering::Relaxed);
+  BYTES.fetch_add(new_bytes, Ordering::Relaxed);
+  if new_bytes >= old_bytes {
+    let delta = new_bytes - old_bytes;
+    let now = LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
+    let mut peak = PEAK.load(Ordering::Relaxed);
+    while now > peak {
+      match PEAK.compare_exchange_weak(peak, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => break,
+        Err(observed) => peak = observed,
+      }
+    }
+  } else {
+    record_shrink(old_bytes - new_bytes);
+  }
+}
+
+/// Records a deallocation made through a C library's custom allocator hook
+/// while [`measure_allocs`] is armed.
+#[inline]
+pub fn record_external_free(bytes: usize) {
+  record_shrink(bytes);
 }
 
 // SAFETY: Every method forwards directly to `std::alloc::System` with the
@@ -586,9 +625,21 @@ fn compute_stats(samples: &[f64]) -> (f64, f64, f64, f64, f64) {
   (median, min, max, mean, cv_pct)
 }
 
+/// Stable, non-inlined entry point toggled by Valgrind Callgrind via
+/// `--toggle-collect='*profile_region*'` to isolate hot-loop instruction counts.
+#[inline(never)]
+pub fn profile_region(f: &mut dyn FnMut() -> u64, iters: u64) -> u64 {
+  let mut acc = 0u64;
+  for _ in 0..iters {
+    acc = acc.wrapping_add(black_box(f()));
+  }
+  black_box(acc)
+}
+
 enum CliMode {
   List,
   Check,
+  Profile { selector: String, iters: u64 },
   Run { json_path: String },
 }
 
@@ -608,6 +659,8 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let mut list = false;
   let mut check = false;
+  let mut profile_row: Option<String> = None;
+  let mut profile_iters = 1_000u64;
   let mut json: Option<String> = None;
   let mut rounds = DEFAULT_ROUNDS;
   let mut round_seed = 0usize;
@@ -623,6 +676,24 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
     match args[i].as_str() {
       "--list" => list = true,
       "--check" => check = true,
+      "--profile-row" => {
+        i += 1;
+        let v = args.get(i).ok_or("--profile-row requires a value")?;
+        if v.trim().is_empty() {
+          return Err(String::from("--profile-row must not be empty"));
+        }
+        profile_row = Some(v.clone());
+      }
+      "--profile-iters" => {
+        i += 1;
+        let v = args.get(i).ok_or("--profile-iters requires a value")?;
+        profile_iters = v
+          .parse()
+          .map_err(|e| format!("invalid --profile-iters `{v}`: {e}"))?;
+        if profile_iters == 0 {
+          return Err(String::from("--profile-iters must be >= 1"));
+        }
+      }
       "--rounds" => {
         i += 1;
         let v = args.get(i).ok_or("--rounds requires a value")?;
@@ -716,6 +787,11 @@ fn parse_cli(is_alloc: bool) -> Result<CliArgs, String> {
     CliMode::List
   } else if check {
     CliMode::Check
+  } else if let Some(selector) = profile_row {
+    CliMode::Profile {
+      selector,
+      iters: profile_iters,
+    }
   } else if let Some(json_path) = json {
     CliMode::Run { json_path }
   } else if is_alloc {
@@ -837,6 +913,45 @@ pub fn run_time_cli(
         std::process::exit(1);
       }
       println!("[{binary}] checked {} rows ok", cases.len());
+    }
+    CliMode::Profile { selector, iters } => {
+      let mut matched: Vec<&mut BenchCase> = cases
+        .iter_mut()
+        .filter(|c| {
+          let full = format!("{}/{}", c.meta.workload_id, c.meta.implementation);
+          full == selector || c.meta.workload_id == selector && c.meta.is_fulmar
+        })
+        .collect();
+      if matched.len() != 1 {
+        eprintln!(
+          "[{binary}] --profile-row `{selector}` matched {} row(s), expected 1",
+          matched.len()
+        );
+        for c in &cases {
+          if c.meta.is_fulmar {
+            eprintln!(
+              "  candidate: {}/{}",
+              c.meta.workload_id, c.meta.implementation
+            );
+          }
+        }
+        std::process::exit(2);
+      }
+      let case = &mut matched[0];
+      if let Err(err) = (case.check)() {
+        eprintln!(
+          "PROFILE CHECK FAILED {}/{}: {err}",
+          case.meta.workload_id, case.meta.implementation
+        );
+        std::process::exit(1);
+      }
+      // Warm up before toggling callgrind instrumentation on `profile_region`.
+      black_box((case.run)());
+      let acc = profile_region(case.run.as_mut(), iters);
+      println!(
+        "[{binary}] profiled {}/{} x{} (acc={acc})",
+        case.meta.workload_id, case.meta.implementation, iters
+      );
     }
     CliMode::Run { json_path } => {
       println!(
@@ -1043,6 +1158,10 @@ pub fn run_alloc_cli(
         std::process::exit(1);
       }
       println!("[{binary}] checked {} alloc rows ok", cases.len());
+    }
+    CliMode::Profile { .. } => {
+      eprintln!("--profile-row is supported on timing binaries only");
+      std::process::exit(2);
     }
     CliMode::Run { json_path } => {
       for c in &mut cases {
