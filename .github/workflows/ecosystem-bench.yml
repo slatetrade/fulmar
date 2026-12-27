@@ -56,7 +56,7 @@ env:
 jobs:
   ecosystem-bench-check:
     name: ecosystem-bench-check (${{ matrix.os }})
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.callgrind_rows == '')
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.callgrind_rows == '' && inputs.suites != 'suite8')
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +176,7 @@ jobs:
 
   measure-x86_64:
     name: measure-x86_64 (${{ matrix.slot }})
-    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == '' && inputs.suites != 'suite8'
     strategy:
       fail-fast: false
       matrix:
@@ -326,7 +326,7 @@ jobs:
 
   measure-aarch64:
     name: measure-aarch64 (${{ matrix.label }})
-    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == '' && inputs.suites != 'suite8'
     strategy:
       fail-fast: false
       matrix:
@@ -483,7 +483,7 @@ jobs:
 
   merge:
     name: ecosystem-bench merge
-    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only != true && inputs.callgrind_rows == '' && inputs.suites != 'suite8'
     needs: [ecosystem-bench-check, measure-x86_64, measure-aarch64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -650,4 +650,77 @@ jobs:
           name: ecosystem-bench-callgrind
           path: callgrind-out/
           if-no-files-found: error
+          retention-days: 30
+
+  sockets-pilot-build:
+    name: socket pilot build (${{ matrix.program }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only == true
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [server-fulmar, server-hyper]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ecosystem-bench/bench-sockets/${{ matrix.program }}
+          key: sockets-pilot-${{ matrix.program }}
+      - name: Build and record dependencies
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: |
+          set -euo pipefail
+          manifest="ecosystem-bench/bench-sockets/${PROGRAM}/Cargo.toml"
+          cargo build --release --manifest-path "$manifest"
+          mkdir -p "socket-build/${PROGRAM}"
+          cp "ecosystem-bench/bench-sockets/${PROGRAM}/target/release/${PROGRAM}" "socket-build/${PROGRAM}/"
+          cp "ecosystem-bench/bench-sockets/${PROGRAM}/Cargo.lock" "socket-build/${PROGRAM}/"
+          cargo tree --manifest-path "$manifest" --locked > "socket-build/${PROGRAM}/dependencies.txt"
+          rustc -vV > "socket-build/${PROGRAM}/rustc.txt"
+          cargo --version > "socket-build/${PROGRAM}/cargo.txt"
+          sha256sum "socket-build/${PROGRAM}/${PROGRAM}" > "socket-build/${PROGRAM}/sha256.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-pilot-${{ matrix.program }}
+          path: socket-build/${{ matrix.program }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  sockets-pilot:
+    name: socket pilot (8a h1 clear c1)
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only == true
+    needs: [sockets-pilot-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install load generator
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nghttp2-client
+          h2load --version
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sockets-pilot-server-*
+          path: socket-builds
+      - name: Run the pilot
+        run: |
+          set -euo pipefail
+          mkdir -p socket-binaries
+          for program in server-fulmar server-hyper; do
+            cp "socket-builds/sockets-pilot-${program}/${program}" socket-binaries/
+            chmod +x "socket-binaries/${program}"
+          done
+          python3 ecosystem-bench/bench-sockets/run.py --binaries socket-binaries --out socket-results
+      - name: Upload raw samples and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sockets-pilot-results
+          path: socket-results/
+          if-no-files-found: warn
           retention-days: 30
