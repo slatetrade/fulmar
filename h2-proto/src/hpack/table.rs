@@ -486,9 +486,9 @@ impl TableState {
   }
 }
 
-/// How many places and octets a table asks for first.
-const FIRST_ENTRIES: usize = 8;
-const FIRST_OCTETS: usize = 512;
+/// How many places and octets a table asks for first. A head has about as many.
+const FIRST_ENTRIES: usize = 16;
+const FIRST_OCTETS: usize = 1_024;
 
 /// A dynamic table over memory of one kind.
 pub(super) struct Table<M> {
