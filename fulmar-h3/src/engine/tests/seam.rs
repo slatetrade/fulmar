@@ -1438,7 +1438,7 @@ fn probe_mistake(certs: &Ed25519Certs, name: &str, faults: PlantedMistakes) -> u
       );
       let mut resp = encode_response_headers(b"200", Some(8));
       resp.extend_from_slice(&encode_data(b"response"));
-      peer.write(b, &resp).unwrap();
+      let _ = peer.write(b, &resp);
       peer.finish(b);
       let mut got = Vec::new();
       let mut ended_ok = false;
