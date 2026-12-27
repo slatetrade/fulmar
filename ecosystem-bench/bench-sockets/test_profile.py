@@ -1,6 +1,7 @@
 """Synthetic checks for profiler data parsing and validation."""
 
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -32,7 +33,7 @@ class Parsers(unittest.TestCase):
         text = """# callgrind format
 positions: instr line
 events: Dr Ir Dw
-summary: 10 1000 20
+summary: 10 275 20
 ob=(1) ./server
 fn=(1) alpha
 0x10 1 0 20 0
@@ -47,14 +48,54 @@ calls=1 0x10 1
 * * 0 50 0
 fn=(1)
 0x11 2 0 75 0
+totals: 10 275 20
 """
-        total, costs = profile.parse_callgrind(text)
-        self.assertEqual(total, 1000)
+        total, costs, counters = profile.parse_callgrind(text)
+        self.assertEqual(total, 275)
         self.assertEqual(costs, {"alpha": 125, "beta": 150})
+        self.assertEqual(counters["summary_ir"], 275)
+        self.assertEqual(counters["totals_ir"], 275)
         with self.assertRaises(profile.Invalid):
             profile.parse_callgrind(text.replace("fn=(2)\n", "fn=(3)\n"))
         with self.assertRaises(profile.Invalid):
-            profile.parse_callgrind(text.replace("summary: 10 1000 20", "summary: 10 100 20"))
+            profile.parse_callgrind(text.replace("summary: 10 275 20", "summary: 10 100 20"))
+
+    def test_callgrind_summary_and_final_total(self):
+        text = "events: Ir Dr\nsummary: 96 2\nfn=alpha\n1 100 2\ntotals: 100 2\n"
+        total, costs, counters = profile.parse_callgrind(text)
+        self.assertEqual((total, costs), (100, {"alpha": 100}))
+        self.assertEqual((counters["summary"], counters["totals"]), ([96, 2], [100, 2]))
+        negative = text.replace("summary: 96 2", "summary: 104 2")
+        self.assertEqual(profile.parse_callgrind(negative)[0], 100)
+        for invalid in (
+            text.replace("totals: 100 2\n", ""),
+            text.replace("totals: 100 2", "totals: 99 2"),
+            text.replace("summary: 96 2", "summary: 35 2"),
+            text.replace("summary: 96 2", "summary: 96 67"),
+            text + "totals: 100 2\n",
+            text + "fn=after-total\n",
+            text.replace("events: Ir Dr", "events: Ir Dr\nevents: Ir Dr"),
+            text.replace("summary: 96 2", "summary: 96 2\nsummary: 96 2"),
+            text.replace("summary: 96 2", "summary: 0 2"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(profile.Invalid):
+                profile.parse_callgrind(invalid)
+
+    def test_callgrind_collection_retains_raw_counter_fields_and_hash(self):
+        content = b"events: Ir\nsummary: 96\nfn=alpha\n1 100\ntotals: 100\n"
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
+            out = Path(temp)
+            path = out / "callgrind.42.1"
+            path.write_bytes(content)
+            with patch.object(profile, "require_tool", return_value="annotate"), patch.object(
+                profile.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+            ), patch.object(profile, "demangle", side_effect=lambda names: {name: name for name in names}):
+                total, functions, sources = profile.collect_callgrind([path], out, [], {})
+        self.assertEqual(total, 100)
+        self.assertEqual(functions[0]["fraction"], 1)
+        self.assertEqual(sources[0]["summary_raw"], "96")
+        self.assertEqual(sources[0]["totals_raw"], "100")
+        self.assertEqual(sources[0]["sha256"], hashlib.sha256(content).hexdigest())
 
     def test_legacy_and_v0_demangling(self):
         legacy = "_ZN3foo3bar17h0123456789abcdefE"

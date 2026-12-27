@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 import math
 import os
@@ -164,13 +165,18 @@ def parse_callgrind(text):
     events = None
     positions = ["line"]
     summary = None
+    totals = None
     symbols = {}
     current = None
     skip_call = False
     costs = defaultdict(int)
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        if totals is not None:
+            raise Invalid("Callgrind totals are not the final line")
+        if line.startswith("#"):
             continue
         if line.startswith("positions:"):
             positions = line.partition(":")[2].split()
@@ -185,7 +191,11 @@ def parse_callgrind(text):
         elif line.startswith("summary:"):
             if summary is not None:
                 raise Invalid("duplicate Callgrind summary")
-            summary = line.partition(":")[2].split()
+            summary_raw = line.partition(":")[2].strip()
+            summary = summary_raw.split()
+        elif line.startswith("totals:"):
+            totals_raw = line.partition(":")[2].strip()
+            totals = totals_raw.split()
         elif line.startswith("fn="):
             current = _symbol(line[3:], symbols)
             if not current:
@@ -212,15 +222,24 @@ def parse_callgrind(text):
                 raise Invalid("Callgrind cost has no function")
             index = events.index("Ir")
             costs[current] += counters[index] if index < len(counters) else 0
-    if skip_call or events is None or summary is None:
+    if skip_call or events is None or summary is None or totals is None:
         raise Invalid("incomplete Callgrind data")
-    if len(summary) > len(events):
-        raise Invalid("invalid Callgrind summary")
+    if len(summary) > len(events) or len(totals) > len(events):
+        raise Invalid("invalid Callgrind counter fields")
+    summary = [_number(token) for token in summary]
+    totals = [_number(token) for token in totals]
+    summary_fields = summary + [0] * (len(events) - len(summary))
+    total_fields = totals + [0] * (len(events) - len(totals))
+    if any(abs(left - right) > 64 for left, right in zip(summary_fields, total_fields)):
+        raise Invalid("Callgrind summary and totals differ by more than 64")
     index = events.index("Ir")
-    total = _number(summary[index]) if index < len(summary) else 0
-    if total <= 0 or not costs or sum(costs.values()) > total:
-        raise Invalid("Callgrind self costs do not fit its Ir summary")
-    return total, dict(costs)
+    total = total_fields[index]
+    if summary_fields[index] <= 0 or total <= 0 or not costs or sum(costs.values()) != total:
+        raise Invalid("Callgrind self costs do not equal its Ir total")
+    counters = {"events": events, "summary": summary, "totals": totals,
+                "summary_raw": summary_raw, "totals_raw": totals_raw,
+                "summary_ir": summary_fields[index], "totals_ir": total}
+    return total, dict(costs), counters
 
 
 def parse_h2load(text, expected=None, protocol=None):
@@ -674,12 +693,24 @@ def callgrind_outputs(out, raw, pids, *, dumped):
     return paths
 
 
+def top_callgrind_functions(total, merged):
+    selected = sorted(merged.items(), key=lambda item: (-item[1], item[0]))[:10]
+    if not selected or total <= 0:
+        raise Invalid("Callgrind has no instruction counts")
+    names = demangle(name for name, _ in selected)
+    return [{"name": names[name], "raw_name": name, "self_ir": count,
+             "fraction": count / total} for name, count in selected]
+
+
 def collect_callgrind(paths, out, raw, env):
     annotate = require_tool("callgrind_annotate")
     totals = 0
     merged = defaultdict(int)
+    sources = []
     for index, path in enumerate(paths):
-        total, functions = parse_callgrind(path.read_text(errors="replace"))
+        content = path.read_bytes()
+        total, functions, counters = parse_callgrind(content.decode("utf-8", errors="replace"))
+        sources.append({"path": path.name, "sha256": hashlib.sha256(content).hexdigest(), **counters})
         totals += total
         for name, count in functions.items():
             merged[name] += count
@@ -693,12 +724,7 @@ def collect_callgrind(paths, out, raw, env):
             raise Unavailable("Callgrind annotation failed") from error
         if result.returncode != 0:
             raise Unavailable("Callgrind annotation failed; see its output")
-    selected = sorted(merged.items(), key=lambda item: (-item[1], item[0]))[:10]
-    if not selected or totals <= 0:
-        raise Invalid("Callgrind has no instruction counts")
-    names = demangle(name for name, _ in selected)
-    return totals, [{"name": names[name], "raw_name": name, "self_ir": count,
-                     "fraction": count / totals} for name, count in selected]
+    return totals, top_callgrind_functions(totals, merged), sources
 
 
 def setup_count(command):
@@ -950,7 +976,7 @@ def profile(config, out, result, raw, scratch):
                 callgrind_control(control, prefix, pids, "--dump=workload", env, out, raw)
                 callgrind_control(control, prefix, pids, "--instr=off", env, out, raw)
             paths = callgrind_outputs(out, raw, pids, dumped=config["role"] == "server")
-            result["total_ir"], result["functions"] = collect_callgrind(paths, out, raw, env)
+            result["total_ir"], result["functions"], result["callgrind_sources"] = collect_callgrind(paths, out, raw, env)
 
         if setup is not None:
             finish_setup(setup, setup_stdout, setup_status, timeout)
