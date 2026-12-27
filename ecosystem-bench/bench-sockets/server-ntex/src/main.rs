@@ -69,7 +69,7 @@ impl MessageBody for ResponseBody {
 }
 
 fn response(status: StatusCode, chunk: &'static [u8], length: usize) -> HttpResponse {
-  let mut builder = HttpResponse::build(status);
+  let mut builder = HttpResponse::builder(status);
   builder.header(CONTENT_TYPE, "application/octet-stream");
   if length == chunk.len() {
     builder.body(Bytes::from_static(chunk))

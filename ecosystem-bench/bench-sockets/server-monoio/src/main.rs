@@ -9,7 +9,7 @@ use monoio::{
 use monoio_http::{
   common::{body::Body as _, request::Request},
   h1::{
-    codec::{decoder::FillPayload as _, server::ServerCodec},
+    codec::{ServerCodec, decoder::FillPayload as _},
     payload::{FixedPayload, Payload},
   },
 };
