@@ -147,7 +147,7 @@ mod test_override {
   use core::fmt;
   use quinn_proto::{
     ConnectionId, Side,
-    crypto::{self, ServerConfig as _, UnsupportedVersion},
+    crypto::{self, UnsupportedVersion},
     transport_parameters::TransportParameters,
   };
   use std::sync::Arc;
