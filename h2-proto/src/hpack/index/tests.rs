@@ -203,7 +203,7 @@ fn a_number_that_comes_round_again_leads_to_the_right_entry() {
 }
 
 #[cfg(feature = "std")]
-mod prop {
+mod prop_tests {
   use proptest::prelude::*;
 
   use super::*;
@@ -228,10 +228,10 @@ mod prop {
 
   fn step() -> impl Strategy<Value = Step> {
     let head = prop::collection::vec((0usize..12, 0usize..6, policy()), 1..=14);
-    let sizes = [0u32, 40, 200, 256, 1_000, 4_096];
+    let sizes = vec![0u32, 40, 200, 256, 1_000, 4_096];
     prop_oneof![
       8 => (head, prop::bool::weighted(0.75)).prop_map(|(head, sent)| Step::Head(head, sent)),
-      1 => prop::sample::select(&sizes[..]).prop_map(Step::Resize),
+      1 => prop::sample::select(sizes).prop_map(Step::Resize),
     ]
   }
 
@@ -265,7 +265,7 @@ mod prop {
     // was meant.
     #[test]
     fn the_peer_reads_the_head_that_was_meant(
-      start in prop::sample::select(&[0usize, 65_500, usize::MAX - 30][..]),
+      start in prop::sample::select(vec![0usize, 65_500, usize::MAX - 30]),
       steps in prop::collection::vec(step(), 1..=40),
     ) {
       let fields = fields();
