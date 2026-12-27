@@ -3,6 +3,7 @@
 //! [`Engine`] drives one client connection or all connections of one server UDP socket without a
 //! socket, clock, lock, or task.
 
+mod class;
 mod config;
 mod facts;
 mod h3;
@@ -507,7 +508,12 @@ impl Engine<Client> {
     let timeouts = self.state.timeouts();
     let keep_alive = self.state.keep_alive();
     let scratch_len = scratch_bytes(limits);
-    let Some(c) = conn_mut(&mut self.conns, conn) else {
+    let in_conns = conn_mut(&mut self.conns, conn).is_some();
+    let Some(c) = (if in_conns {
+      conn_mut(&mut self.conns, conn)
+    } else {
+      self.leaving.get_mut(&conn).map(Box::as_mut)
+    }) else {
       return Err(OpenRefused::new(
         Error::new(ErrorKind::Closed, RetryClass::Unprocessed),
         head,
@@ -809,7 +815,7 @@ impl<Ro: Role> Engine<Ro> {
       }
     }
     for id in matching {
-      let why = Error::new(ErrorKind::Connect, RetryClass::Unprocessed);
+      let why = closed_error(ErrorKind::Connect, false);
       let isolate = self.state.isolate_panics();
       let limits = self.state.limits();
       let timeouts = self.state.timeouts();
@@ -1317,7 +1323,7 @@ impl<Ro: Role> Engine<Ro> {
       Stage::Handshake => {
         self.shut_with_end(
           conn,
-          Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed),
+          closed_error(ErrorKind::ShutDown, false),
           End::Attempt(ErrorKind::ShutDown),
           Code::NO_ERROR,
         );
@@ -1345,7 +1351,6 @@ impl<Ro: Role> Engine<Ro> {
   /// Immediately closes `conn` with application error `code`.
   pub fn abort(&mut self, now: Instant, conn: ConnId, code: Code) {
     self.now = now;
-    let class = self.retry_class(conn);
     let was_connected = self.get(conn).is_some_and(|c| c.was_connected);
     let end = if was_connected {
       End::OwnClose(ErrorKind::Closed)
@@ -1354,7 +1359,7 @@ impl<Ro: Role> Engine<Ro> {
     };
     self.shut_with_end(
       conn,
-      Error::new(ErrorKind::Closed, class).with_code(code.get()),
+      closed_error(ErrorKind::Closed, was_connected).with_code(code.get()),
       end,
       code,
     );
@@ -1546,13 +1551,6 @@ impl<Ro: Role> Engine<Ro> {
         generation: *generation,
       })
     })
-  }
-
-  fn retry_class(&self, id: ConnId) -> RetryClass {
-    match self.get(id) {
-      Some(conn) if conn.was_connected => RetryClass::Unknown,
-      _ => RetryClass::Unprocessed,
-    }
   }
 
   fn one(&mut self, meta: RecvMeta, datagram: QuicBuffer) {
@@ -2535,17 +2533,22 @@ fn classify_lost_end(reason: &ConnectionError, was_connected: bool, kind: ErrorK
   }
 }
 
+/// Builds the connection-level [`Error`] delivered with [`Event::Closed`].
+pub(crate) fn closed_error(kind: ErrorKind, was_connected: bool) -> Error {
+  let class = if was_connected {
+    RetryClass::Unknown
+  } else {
+    RetryClass::Unprocessed
+  };
+  Error::new(kind, class)
+}
+
 /// Maps a QUIC `ConnectionError` to a `fulmar_proto::Error`.
 fn classify_lost(
   reason: ConnectionError,
   was_connected: bool,
   tls_failure: Option<rustls::Error>,
 ) -> Error {
-  let class = if was_connected {
-    RetryClass::Unknown
-  } else {
-    RetryClass::Unprocessed
-  };
   let text = reason.to_string();
   let (kind, app_code) = match &reason {
     ConnectionError::TransportError(err) => {
@@ -2605,7 +2608,7 @@ fn classify_lost(
     ConnectionError::LocallyClosed | ConnectionError::CidsExhausted => (ErrorKind::Internal, None),
   };
 
-  let mut error = Error::new(kind, class);
+  let mut error = closed_error(kind, was_connected);
   if let Some(code) = app_code {
     error = error.with_code(code);
   }
