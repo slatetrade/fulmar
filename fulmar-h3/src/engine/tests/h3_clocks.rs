@@ -2247,11 +2247,12 @@ fn each_clock_has_its_state() {
     };
 
     // Advance 5 s, send a body octet -> body clock restarts!
+    let target = net.now() + Duration::from_secs(5);
     drive_to_time_with_peer(
       &mut net,
       (&mut client, ca),
       &mut peer,
-      net.now() + Duration::from_secs(5),
+      target,
       &mut evs,
       |_, _, _| false,
     );
