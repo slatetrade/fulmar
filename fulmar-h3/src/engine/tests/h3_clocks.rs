@@ -6590,3 +6590,468 @@ fn one_hour_mixed_readers_leaves_nothing_open() {
   assert!(client.is_empty());
   assert!(server.is_empty());
 }
+
+fn event_key(ev: &Event) -> Option<StreamKey> {
+  match *ev {
+    Event::Head(k)
+    | Event::Readable(k)
+    | Event::Writable(k)
+    | Event::Sent(k)
+    | Event::Stopped(k)
+    | Event::BodyLate(k)
+    | Event::Failed(k) => Some(k),
+    _ => None,
+  }
+}
+
+struct ReleasedEndingSetup {
+  net: SimNet,
+  client: Engine<Client>,
+  peer: BarePeer,
+  ca: SocketAddr,
+  cid: ConnId,
+  key: StreamKey,
+  bidi: StreamId,
+  send_at: Instant,
+}
+
+/// Connects a client engine to a `BarePeer` whose receive window stalls the upload in
+/// `TxState::Ending`, delivers a complete `200 OK` response (`RxState::End`), and calls
+/// `client.release(now, key)`.
+fn setup_released_end_ending(
+  certs: &Ed25519Certs,
+  seed: u64,
+  max_bidi: u32,
+  faults: crate::engine::stream::PlantedMistakes,
+) -> ReleasedEndingSetup {
+  let start = epoch();
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(certs, default_test_limits(false), Timeouts::client(), None),
+    false,
+    start,
+  )
+  .unwrap();
+  client.test_set_faults(faults);
+
+  let mut net = SimNet::new(seed, start);
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr((seed % 200) as usize);
+  let mut s_transport =
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(max_bidi as usize));
+  s_transport.stream_receive_window(VarInt::from_u32(1_024));
+  s_transport.max_concurrent_bidi_streams(VarInt::from_u32(max_bidi));
+  s_transport.max_idle_timeout(None);
+
+  let (mut peer, cid) = connect_client_to_peer(&mut net, certs, s_transport, &mut client, ca, sa);
+  peer.auto_read = false;
+  let _ = peer.open_h3_critical(&[]);
+
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/released-ending"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let _ = client
+    .send(net.now(), key, Bytes::from(vec![0xaa; 8_192]))
+    .unwrap();
+  client.finish(net.now(), key, None).unwrap();
+  let send_at = net.now();
+
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let bidi = peer.opened_bi.pop_front().unwrap();
+
+  // Peer sends a complete answer while giving no further receive window for the upload.
+  peer
+    .write(bidi, &encode_response_headers(b"200", Some(0)))
+    .unwrap();
+  peer.finish(bidi);
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
+  );
+  let resp = client.take_response(key).unwrap();
+  assert!(resp.is_end());
+  let mut out = Vec::new();
+  assert_eq!(
+    client.read_body_into(net.now(), key, 64, &mut out).unwrap(),
+    BodyRead::End
+  );
+
+  let st = client
+    .get(cid)
+    .unwrap()
+    .streams
+    .get_checked(key.index, key.generation)
+    .unwrap();
+  assert_eq!(st.rx, RxState::End);
+  assert_eq!(st.tx, TxState::Ending);
+
+  client.release(net.now(), key);
+  while client.poll_event().is_some() {}
+  ReleasedEndingSetup {
+    net,
+    client,
+    peer,
+    ca,
+    cid,
+    key,
+    bidi,
+    send_at,
+  }
+}
+
+#[test]
+fn released_ending_write_clock_frees_slot_and_place() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let ReleasedEndingSetup {
+    mut net,
+    mut client,
+    mut peer,
+    ca,
+    cid,
+    key,
+    bidi,
+    send_at,
+  } = setup_released_end_ending(
+    &certs,
+    9101,
+    1,
+    crate::engine::stream::PlantedMistakes::default(),
+  );
+  let release_at = net.now();
+
+  assert_eq!(client.stats().streams(), 1);
+  assert_eq!(client.free_streams(cid), 0);
+  assert_eq!(peer.streams.get(&bidi).and_then(|ps| ps.reset_code), None);
+
+  let mut evs = Vec::new();
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    send_at + Duration::from_secs(29),
+    &mut evs,
+    |_, _, _| false,
+  );
+  assert_eq!(client.stats().streams(), 1);
+  assert_eq!(peer.streams.get(&bidi).and_then(|ps| ps.reset_code), None);
+  assert!(!evs.iter().any(|e| event_key(e) == Some(key)));
+
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    release_at + Duration::from_secs(31),
+    &mut evs,
+    |c, p, _| {
+      c.stats().streams() == 0 && p.streams.get(&bidi).and_then(|ps| ps.reset_code).is_some()
+    },
+  );
+  assert_eq!(
+    peer.streams.get(&bidi).and_then(|ps| ps.reset_code),
+    Some(Code::REQUEST_CANCELLED.get())
+  );
+  assert_eq!(client.stats().streams(), 0);
+  let conn = client.get(cid).unwrap();
+  assert!(conn.streams.is_empty());
+  assert!(conn.sched.ring.iter().all(|q| q.is_empty()));
+  assert!(conn.sched.seq.iter().all(|q| q.is_empty()));
+  assert!(
+    !evs.iter().any(|e| event_key(e) == Some(key)),
+    "released stream must emit no events on write timeout"
+  );
+
+  // Once the peer observes the reset, the concurrent stream place returns and a new request opens.
+  peer.drain_stream(bidi);
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, _, _| c.free_streams(cid) == 1,
+  );
+  assert_eq!(client.free_streams(cid), 1);
+
+  let key2 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/reused-place"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  assert_eq!(client.queued(cid), 0);
+  client.release(net.now(), key2);
+  assert_clean_engine(&mut client, &[cid]);
+}
+
+#[test]
+fn released_ending_stop_sending_and_connection_lost() {
+  let certs = Ed25519Certs::new(fast_provider());
+
+  // Row 1: peer sends STOP_SENDING after client released the stream in (End, Ending).
+  {
+    let ReleasedEndingSetup {
+      mut net,
+      mut client,
+      mut peer,
+      ca,
+      cid,
+      key,
+      bidi,
+      ..
+    } = setup_released_end_ending(
+      &certs,
+      9102,
+      4,
+      crate::engine::stream::PlantedMistakes::default(),
+    );
+    assert_eq!(client.stats().streams(), 1);
+    peer.stop(bidi, Code::NO_ERROR.get());
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| c.stats().streams() == 0,
+    );
+    assert_eq!(client.stats().streams(), 0);
+    assert!(client.get(cid).unwrap().streams.is_empty());
+    assert!(
+      !evs.iter().any(|e| event_key(e) == Some(key)),
+      "released stream must emit no event on STOP_SENDING"
+    );
+    assert_clean_engine(&mut client, &[cid]);
+  }
+
+  // Row 2: connection is lost after client released the stream in (End, Ending).
+  {
+    let ReleasedEndingSetup {
+      mut net,
+      mut client,
+      mut peer,
+      ca,
+      cid,
+      key,
+      ..
+    } = setup_released_end_ending(
+      &certs,
+      9103,
+      4,
+      crate::engine::stream::PlantedMistakes::default(),
+    );
+    assert_eq!(client.stats().streams(), 1);
+    peer.close_app(net.now(), Code::NO_ERROR.get());
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, e| {
+        c.stats().streams() == 0
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Closed(id) if *id == cid))
+      },
+    );
+    assert_eq!(client.stats().streams(), 0);
+    assert!(client.is_empty());
+    assert!(client.leaving.is_empty());
+    assert!(
+      evs
+        .iter()
+        .any(|ev| matches!(ev, Event::Closed(id) if *id == cid))
+    );
+    assert!(
+      !evs.iter().any(|e| event_key(e) == Some(key)),
+      "released stream must emit no event when connection is lost"
+    );
+    assert_eq!(client.stats().surprises(), 0);
+  }
+}
+
+/// Drives a client stream into `(RxState::Over, TxState::Ending)`, calls `client.release`, and
+/// returns the reset code observed by the peer (if any).
+fn run_over_ending_release(
+  certs: &Ed25519Certs,
+  seed: u64,
+  faults: crate::engine::stream::PlantedMistakes,
+) -> Option<u64> {
+  let start = epoch();
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(certs, default_test_limits(false), Timeouts::client(), None),
+    false,
+    start,
+  )
+  .unwrap();
+  client.test_set_faults(faults);
+
+  let mut net = SimNet::new(seed, start);
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr((seed % 200) as usize);
+  let mut s_transport = BarePeer::transport_from_limits(Limits::server());
+  s_transport.stream_receive_window(VarInt::from_u32(1_024));
+  s_transport.max_idle_timeout(None);
+
+  let (mut peer, cid) = connect_client_to_peer(&mut net, certs, s_transport, &mut client, ca, sa);
+  peer.auto_read = false;
+  let _ = peer.open_h3_critical(&[]);
+
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/over-ending"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let _ = client
+    .send(net.now(), key, Bytes::from(vec![0xbb; 8_192]))
+    .unwrap();
+  client.finish(net.now(), key, None).unwrap();
+
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let bidi = peer.opened_bi.pop_front().unwrap();
+
+  // Peer resets its response half while the client upload is still queued in Ending.
+  peer.reset(bidi, Code::REQUEST_REJECTED.get());
+  let dl = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == key))
+    },
+  );
+  let st = client
+    .get(cid)
+    .unwrap()
+    .streams
+    .get_checked(key.index, key.generation)
+    .unwrap();
+  assert_eq!(st.rx, RxState::Over);
+  assert_eq!(st.tx, TxState::Ending);
+
+  client.release(net.now(), key);
+  let dl = net.now() + Duration::from_millis(300);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.streams.get(&bidi).and_then(|ps| ps.reset_code).is_some(),
+  );
+  let code = peer.streams.get(&bidi).and_then(|ps| ps.reset_code);
+  if !faults.client_release_keeps_over_ending {
+    assert_eq!(client.stats().streams(), 0);
+    assert_clean_engine(&mut client, &[cid]);
+  }
+  code
+}
+
+#[test]
+fn released_over_with_ending_is_cancelled() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let code = run_over_ending_release(
+    &certs,
+    9104,
+    crate::engine::stream::PlantedMistakes::default(),
+  );
+  assert_eq!(code, Some(Code::REQUEST_CANCELLED.get()));
+}
+
+#[test]
+fn released_ending_planted_faults() {
+  let certs = Ed25519Certs::new(fast_provider());
+
+  // Letting Ending continue behind Over misses the required H3_REQUEST_CANCELLED reset.
+  let over_fault = crate::engine::stream::PlantedMistakes {
+    client_release_keeps_over_ending: true,
+    ..Default::default()
+  };
+  assert_eq!(run_over_ending_release(&certs, 9105, over_fault), None);
+
+  // Cancelling Ending behind End cuts off the queued upload instead of letting it finish.
+  let end_fault = crate::engine::stream::PlantedMistakes {
+    client_release_cancels_end_ending: true,
+    ..Default::default()
+  };
+  let ReleasedEndingSetup {
+    mut net,
+    mut client,
+    mut peer,
+    ca,
+    cid,
+    bidi,
+    ..
+  } = setup_released_end_ending(&certs, 9106, 4, end_fault);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(300);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.streams.get(&bidi).and_then(|ps| ps.reset_code).is_some(),
+  );
+  assert_eq!(
+    peer.streams.get(&bidi).and_then(|ps| ps.reset_code),
+    Some(Code::REQUEST_CANCELLED.get())
+  );
+  assert_clean_engine(&mut client, &[cid]);
+}

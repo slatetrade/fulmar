@@ -3205,17 +3205,23 @@ impl<Ro: Role> Conn<Ro> {
       }
     } else {
       #[cfg(test)]
-      let noop = sc.faults.client_release_noop;
-      #[cfg(not(test))]
-      let noop = false;
-
-      if !noop {
-        if matches!(rx, RxState::End | RxState::Over) && matches!(tx, TxState::Sent | TxState::Done)
-        {
-          // Both halves are already complete or acknowledged.
+      let cancel = !sc.faults.client_release_noop
+        && !if sc.faults.client_release_keeps_over_ending {
+          matches!(rx, RxState::End | RxState::Over)
+            && matches!(tx, TxState::Ending | TxState::Sent | TxState::Done)
+        } else if sc.faults.client_release_cancels_end_ending {
+          matches!(rx, RxState::End | RxState::Over) && matches!(tx, TxState::Sent | TxState::Done)
         } else {
-          self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::OwnReset, sc);
-        }
+          (rx == RxState::End && matches!(tx, TxState::Ending | TxState::Sent | TxState::Done))
+            || (rx == RxState::Over && matches!(tx, TxState::Sent | TxState::Done))
+        };
+      #[cfg(not(test))]
+      let cancel = !((rx == RxState::End
+        && matches!(tx, TxState::Ending | TxState::Sent | TxState::Done))
+        || (rx == RxState::Over && matches!(tx, TxState::Sent | TxState::Done)));
+
+      if cancel {
+        self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::OwnReset, sc);
       }
     }
 

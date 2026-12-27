@@ -169,7 +169,13 @@ fn small_exchange_allocations() {
   };
   assert_eq!(data.len(), 400);
   assert!(trailers.is_none());
-  eprintln!("small_exchange_allocations (GET + 400 B): {allocs} heap allocations on client thread");
+  {
+    use std::io::Write as _;
+    let _ = writeln!(
+      std::io::stderr(),
+      "small_exchange_allocations (GET + 400 B): {allocs} heap allocations on client thread"
+    );
+  }
   // Bound catches accidental per-exchange scratch/cell/buffer allocation regressions.
   assert!(
     allocs <= 64,

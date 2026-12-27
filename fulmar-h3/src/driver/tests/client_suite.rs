@@ -2674,6 +2674,128 @@ async fn the_answer_comes_first() {
   }
 }
 
+#[::tokio::test(start_paused = true)]
+async fn last_handle_drops_behind_finish_with_trailers() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(
+    &certs,
+    Limits::server()
+      .with_stream_window(16 * 1024)
+      .with_connection_window(128 * 1024),
+    Timeouts::server(),
+  );
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(1203, start);
+  let server_addr = sim_addr(12, 443);
+  let client_addr = sim_addr(13, 21_203);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let srv_io = SimSocket::bind(world.clone(), server_addr);
+  let srv_engine =
+    Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
+  let (mut handler, _active_streams, received_bodies) =
+    ScriptedServer::new(|_eng, _key, _req, _now| ServerAction::AnswerEarly {
+      body: Bytes::copy_from_slice(b"early-final"),
+      stop_reading: false,
+      read_body: true,
+    });
+  let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+  let order_srv = order.clone();
+  let recv_srv = received_bodies.clone();
+  let mut req_recorded = false;
+  let srv_owner =
+    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |eng, ev, now| {
+      handler.on_event(eng, ev, now);
+      if !req_recorded
+        && recv_srv
+          .lock()
+          .unwrap()
+          .get("/early-drop")
+          .is_some_and(|(_, _, clean)| *clean)
+      {
+        req_recorded = true;
+        order_srv.lock().unwrap().push("request_complete");
+      }
+      if matches!(ev, Event::Closed(_)) {
+        order_srv.lock().unwrap().push("conn_closed");
+      }
+    });
+  let server_stop = Arc::new(AtomicBool::new(false));
+  let server_task = ::tokio::spawn(ServerTask::new(srv_owner, server_stop.clone()));
+
+  let cli_io = SimSocket::bind(world.clone(), client_addr);
+  let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+    server_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ))
+  .await
+  .expect("handshake succeeds");
+  let driver_task = ::tokio::spawn(driver);
+
+  let (mut tx, body) = Body::channel(64 * 1024);
+  let req = Request::post("https://localhost/early-drop")
+    .unwrap()
+    .with_body(body);
+  let resp = bounded(conn.send_request(req)).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  let ans = bounded(resp.into_body().collect(1024)).await.unwrap();
+  assert_eq!(ans, b"early-final");
+
+  let mut expected = Vec::with_capacity(4 * 8_192);
+  for i in 0..4usize {
+    let chunk = vec![(i as u8).wrapping_add(b'a'); 8_192];
+    expected.extend_from_slice(&chunk);
+    bounded(tx.send(Bytes::from(chunk))).await.unwrap();
+  }
+  let mut trailers = Fields::new();
+  trailers.append("x-checksum", "sha-ok").unwrap();
+  tx.finish(Some(trailers));
+  // Drop the last ClientConnection handle directly behind finish.
+  drop(conn);
+
+  bounded(driver_task)
+    .await
+    .unwrap()
+    .expect("connection closes cleanly once released upload finishes");
+
+  // Wait for the peer to observe the connection close behind the completed upload.
+  bounded(async {
+    loop {
+      if order.lock().unwrap().contains(&"conn_closed") {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await;
+
+  let guard = received_bodies.lock().unwrap();
+  let (got_body, got_trailers, got_clean) = guard
+    .get("/early-drop")
+    .expect("server must receive request stream");
+  assert_eq!(got_body, &expected);
+  assert_eq!(
+    got_trailers.as_ref().and_then(|f| f.get("x-checksum")),
+    Some(b"sha-ok".as_slice())
+  );
+  assert!(*got_clean, "server must observe clean FIN");
+  drop(guard);
+
+  assert_eq!(
+    order.lock().unwrap().as_slice(),
+    &["request_complete", "conn_closed"],
+    "connection must close only after the server received every octet, trailers, and FIN"
+  );
+
+  server_stop.store(true, Ordering::Release);
+  pump_stop.store(true, Ordering::Release);
+  server_task.abort();
+  pump_task.abort();
+}
+
 // ============================================================================
 // 15. the_request_comes_back
 // ============================================================================
