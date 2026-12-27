@@ -1,10 +1,15 @@
 //! Per-stream state, outbound scheduling lists, critical stream queues, and client request queue.
 
 use crate::{
-  engine::types::{Code, InboundRequest, InboundResponse, RequestSettings},
+  Limits,
+  engine::{
+    facts::{End, Facts},
+    types::{Code, InboundRequest, InboundResponse, RequestSettings},
+  },
   quic::{QuicBytes, StreamId},
 };
-use fulmar_proto::{BodyLength, Bytes, Error, Fields, RequestHead, pool::Lane};
+use core::time::Duration;
+use fulmar_proto::{BodyLength, Bytes, Error, Fields, RequestHead, Timeouts, Wait, pool::Lane};
 use h3_proto::{
   Client, Connection as H3Connection, DataStart, Error as H3ProtoError, Event as H3Event, Frame,
   Frames, General, H3Error, Headers, Limits as H3Limits, PriorityTarget, Provided, Server,
@@ -212,6 +217,20 @@ impl H3Core {
       Self::Server(c) => c.poll_event(),
     }
   }
+
+  pub(crate) fn announce_goaway(&mut self) -> Result<(), H3ProtoError> {
+    match self {
+      Self::Client(c) => c.announce_goaway(),
+      Self::Server(c) => c.announce_goaway(),
+    }
+  }
+
+  pub(crate) fn goaway(&mut self) -> Result<Option<u64>, H3ProtoError> {
+    match self {
+      Self::Client(c) => c.goaway(),
+      Self::Server(c) => c.goaway(),
+    }
+  }
 }
 
 /// Maximum body chunk size returned or coalesced in one step (16 KiB).
@@ -222,15 +241,35 @@ pub(crate) const COALESCE_LIMIT: usize = 1_024;
 pub(crate) const SEND_HIGH_WATER: usize = 32 * 1024;
 /// Maximum pre-opened bidirectional QUIC stream IDs held by a client connection.
 pub(crate) const MAX_PREOPENED_IDS: usize = 128;
+/// Maximum queued outbound octets allowed on any one critical unidirectional stream (64 KiB).
+pub(crate) const CRITICAL_LIMIT: usize = 64 * 1024;
+/// Octets QUIC must take before a stream or connection `write` clock restarts (1 KiB).
+pub(crate) const WRITE_PROGRESS_THRESHOLD: usize = 1_024;
+/// Silence duration before a connection counts as idle for failure facts (1 s).
+pub(crate) const IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 
 // Stream event bitmask in exact `Event` enum order:
-// Head -> Readable -> Writable -> Sent -> Stopped -> Failed.
+// Head -> Readable -> Writable -> Sent -> Stopped -> BodyLate -> Failed.
 pub(crate) const EV_HEAD: u8 = 1 << 0;
 pub(crate) const EV_READABLE: u8 = 1 << 1;
 pub(crate) const EV_WRITABLE: u8 = 1 << 2;
 pub(crate) const EV_SENT: u8 = 1 << 3;
 pub(crate) const EV_STOPPED: u8 = 1 << 4;
-pub(crate) const EV_FAILED: u8 = 1 << 5;
+pub(crate) const EV_BODY_LATE: u8 = 1 << 5;
+pub(crate) const EV_FAILED: u8 = 1 << 6;
+
+/// Two-step server GOAWAY shutdown progression (RFC 9114 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoAwayStep {
+  /// No local GOAWAY shutdown has started.
+  None,
+  /// Announcement GOAWAY (`2^62 - 4`) sent; waiting one `last_call`.
+  Announced,
+  /// Final GOAWAY sent; waiting one `last_call` before the connection may close.
+  Final,
+  /// Second `last_call` elapsed; connection may close once exchanges and QUIC acks finish.
+  ReadyToClose,
+}
 
 /// Receiving-half state of an HTTP/3 request stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,8 +451,22 @@ pub(crate) struct Stream {
   /// Tail of the one read piece that `h3-proto` did not consume while blocked (at most 16 KiB).
   pub(crate) rest: QuicBytes,
   pub(crate) body_received: u64,
-  #[allow(dead_code)] // for per-stream body limits
   pub(crate) max_body: Option<u64>,
+  /// Per-exchange timeout limits (initialized from `Timeouts` + `RequestSettings`).
+  pub(crate) limit_response_head: Option<Duration>,
+  pub(crate) limit_body: Option<Duration>,
+  pub(crate) limit_write: Option<Duration>,
+  /// Per-exchange clocks (start instants, except `total_deadline` which is an end instant).
+  pub(crate) total_deadline: Option<Instant>,
+  pub(crate) clk_pool_wait: Option<Instant>,
+  pub(crate) clk_request_head: Option<Instant>,
+  pub(crate) clk_continue_wait: Option<Instant>,
+  pub(crate) clk_response_head: Option<Instant>,
+  pub(crate) clk_body: Option<Instant>,
+  pub(crate) clk_write: Option<Instant>,
+  pub(crate) write_progress_bytes: usize,
+  pub(crate) write_own: bool,
+  pub(crate) body_late_sent: bool,
   pub(crate) rx_error: Option<Error>,
   pub(crate) trailers: Option<Fields>,
   /// Decoded inbound request awaiting `take_request` (server).
@@ -462,10 +515,20 @@ pub(crate) struct Stream {
   pub(crate) in_wait_queue: bool,
   /// Pending failure awaiting `Engine::failure(key)`.
   pub(crate) failure: Option<Error>,
+  /// Failure facts recorded when a client exchange fails.
+  pub(crate) facts: Option<Facts>,
+  /// First recorded failure end reason for this exchange.
+  pub(crate) end_reason: Option<End>,
   /// Whether `Event::Failed` was already queued for this stream.
   pub(crate) failed_marked: bool,
-  /// Whether at least one octet of this stream has been written to QUIC.
-  pub(crate) sent_any_byte: bool,
+  /// Whether QUIC has taken at least one octet of this stream (`offer` only).
+  pub(crate) to_quic: bool,
+  /// Client: whether a response header section (including interim/refused/blocked) arrived.
+  pub(crate) answered: bool,
+  /// Client: whether no other request was open and nothing was heard for 1 s at first octet.
+  pub(crate) was_idle: bool,
+  /// Client: `frame_rx` sum (excluding `connection_close`) when QUIC took the first octet.
+  pub(crate) heard_at_first_octet: u64,
   #[cfg(test)]
   pub(crate) panic_at_give: bool,
   #[cfg(test)]
@@ -473,7 +536,13 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-  pub(crate) fn new_server(id: StreamId, slot_index: u32, generation: u32) -> Self {
+  pub(crate) fn new_server(
+    id: StreamId,
+    slot_index: u32,
+    generation: u32,
+    limits: Limits,
+    timeouts: Timeouts,
+  ) -> Self {
     Self {
       id: Some(id),
       slot_index,
@@ -490,7 +559,20 @@ impl Stream {
       kept_bytes: 0,
       rest: QuicBytes::new(),
       body_received: 0,
-      max_body: None,
+      max_body: limits.common().max_body_bytes(),
+      limit_response_head: None,
+      limit_body: timeouts.body(),
+      limit_write: timeouts.write(),
+      total_deadline: None,
+      clk_pool_wait: None,
+      clk_request_head: None,
+      clk_continue_wait: None,
+      clk_response_head: None,
+      clk_body: None,
+      clk_write: None,
+      write_progress_bytes: 0,
+      write_own: false,
+      body_late_sent: false,
       rx_error: None,
       trailers: None,
       inbound_req: None,
@@ -520,8 +602,13 @@ impl Stream {
       server_rejected: false,
       in_wait_queue: false,
       failure: None,
+      facts: None,
+      end_reason: None,
       failed_marked: false,
-      sent_any_byte: false,
+      to_quic: false,
+      answered: false,
+      was_idle: false,
+      heard_at_first_octet: 0,
       #[cfg(test)]
       panic_at_give: false,
       #[cfg(test)]
@@ -530,13 +617,15 @@ impl Stream {
   }
 
   pub(crate) fn new_client(
-    slot_index: u32,
-    generation: u32,
+    slot: (u32, u32),
     head: RequestHead,
     length: BodyLength,
     end: bool,
     settings: RequestSettings,
+    limits: Limits,
+    timeouts: Timeouts,
   ) -> Self {
+    let (slot_index, generation) = slot;
     let default_urgency = if settings.lane() == Lane::Urgent {
       1
     } else {
@@ -545,6 +634,19 @@ impl Stream {
     let priority = settings
       .priority()
       .unwrap_or_else(|| Priority::new(default_urgency, false).unwrap_or(Priority::DEFAULT));
+    let max_body = settings
+      .max_body()
+      .unwrap_or_else(|| limits.common().max_body_bytes());
+    let limit_response_head = settings
+      .limit_for(Wait::ResponseHead)
+      .unwrap_or_else(|| timeouts.response_head());
+    let limit_body = settings
+      .limit_for(Wait::Body)
+      .unwrap_or_else(|| timeouts.body());
+    let limit_write = settings
+      .limit_for(Wait::Write)
+      .unwrap_or_else(|| timeouts.write());
+    let total_deadline = settings.deadline();
     Self {
       id: None,
       slot_index,
@@ -561,7 +663,20 @@ impl Stream {
       kept_bytes: 0,
       rest: QuicBytes::new(),
       body_received: 0,
-      max_body: None,
+      max_body,
+      limit_response_head,
+      limit_body,
+      limit_write,
+      total_deadline,
+      clk_pool_wait: None,
+      clk_request_head: None,
+      clk_continue_wait: None,
+      clk_response_head: None,
+      clk_body: None,
+      clk_write: None,
+      write_progress_bytes: 0,
+      write_own: false,
+      body_late_sent: false,
       rx_error: None,
       trailers: None,
       inbound_req: None,
@@ -595,8 +710,13 @@ impl Stream {
       server_rejected: false,
       in_wait_queue: false,
       failure: None,
+      facts: None,
+      end_reason: None,
       failed_marked: false,
-      sent_any_byte: false,
+      to_quic: false,
+      answered: false,
+      was_idle: false,
+      heard_at_first_octet: 0,
       #[cfg(test)]
       panic_at_give: false,
       #[cfg(test)]

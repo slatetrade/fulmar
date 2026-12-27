@@ -4,6 +4,7 @@
 //! socket, clock, lock, or task.
 
 mod config;
+mod facts;
 mod h3;
 mod headers;
 pub(crate) mod keys;
@@ -23,22 +24,25 @@ use crate::{
   Admit, Attempt, Limits,
   engine::{
     config::scratch_bytes,
+    facts::End,
     h3::{BodySink, Scratch},
     keys::{CidKey, ResetKey, Secret},
     prng::{Prng, SeededClientCidGen, ServerCidGen, derive_seed},
-    stream::{CriticalOut, EV_HEAD, H3Core, RxState, SchedLists, StreamSlab, WaitQueue},
+    stream::{
+      CriticalOut, EV_HEAD, GoAwayStep, H3Core, RxState, SchedLists, StreamSlab, WaitQueue,
+    },
   },
   quic::{
     ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
     EndpointConfig, EndpointEvent, Incoming, QuicBuffer, QuicBytes, QuicClientConfig, QuicEvent,
-    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt,
+    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt, frame_rx_heard,
     tls::{ClientAttempt, ServerAttempt},
   },
 };
-use core::{cmp::Reverse, fmt, marker::PhantomData, mem, num::NonZeroU64};
+use core::{cmp::Reverse, fmt, marker::PhantomData, mem, num::NonZeroU64, time::Duration};
 use fulmar_proto::{
   BodyLength, Bytes, Error, ErrorKind, Fields, HeadBuilder, Phase, RequestHead, ResponseHead,
-  RetryClass, Timeouts, Version,
+  RetryClass, Timeouts, Version, Wait,
 };
 use fulmar_tls::rustls;
 use h3_proto::StreamRole;
@@ -147,7 +151,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) in_handshakes: bool,
   pub(crate) setup: bool,
   pub(crate) was_connected: bool,
-  pub(crate) lost: Option<Error>,
+  pub(crate) lost: Option<(Error, End)>,
   pub(crate) ended_local: bool,
   pub(crate) drained_from_quic: bool,
   pub(crate) critical: [CriticalOut; 3],
@@ -162,8 +166,22 @@ pub(crate) struct Conn<Ro> {
   pub(crate) peer_settings_received: bool,
   pub(crate) fresh: bool,
   pub(crate) on_told_conn: bool,
+  pub(crate) clk_connect: Option<Instant>,
+  pub(crate) clk_critical: Option<Instant>,
+  pub(crate) clk_drain: Option<Instant>,
+  pub(crate) clk_last_call: Option<Instant>,
+  pub(crate) clk_keep_alive: Option<Instant>,
+  pub(crate) goaway_step: GoAwayStep,
+  pub(crate) local_shutdown: bool,
+  pub(crate) peer_goaway_id: Option<u64>,
+  pub(crate) closed_end: Option<End>,
+  pub(crate) last_heard_sum: u64,
+  pub(crate) last_heard_at: Option<Instant>,
+  pub(crate) given: u64,
+  pub(crate) conn_write_progress_at: Instant,
+  pub(crate) conn_write_progress_bytes: usize,
   attempt: TlsAttempt,
-  next: Option<Instant>,
+  pub(crate) next: Option<Instant>,
   armed: Option<Instant>,
   pub(crate) why: Option<Error>,
   on_work: bool,
@@ -211,6 +229,13 @@ impl RoleState {
     match self {
       Self::Client { config, .. } => config.timeouts,
       Self::Server { config, .. } => config.timeouts,
+    }
+  }
+
+  fn keep_alive(&self) -> Option<Duration> {
+    match self {
+      Self::Client { config, .. } => config.keep_alive,
+      Self::Server { .. } => None,
     }
   }
 
@@ -479,6 +504,8 @@ impl Engine<Client> {
       return Err(OpenRefused::new(err, head));
     }
     let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
     let scratch_len = scratch_bytes(limits);
     let Some(c) = conn_mut(&mut self.conns, conn) else {
       return Err(OpenRefused::new(
@@ -493,6 +520,8 @@ impl Engine<Client> {
       out_buf: &mut self.out_buf,
       date: self.date,
       limits,
+      timeouts,
+      keep_alive,
       now: self.now,
       stats: &mut self.stats,
       events: &mut self.events,
@@ -667,17 +696,20 @@ impl Engine<Server> {
   /// Ask [`read_body`](Self::read_body) once afterwards (even with `room == 0`) to observe any
   /// body octets or FIN that arrived in the same batch as the head.
   pub fn take_request(&mut self, key: StreamKey) -> Option<InboundRequest> {
+    let now = self.now;
+    let timeouts = self.state.timeouts();
     let conn = self.conn_any_mut(key.conn)?;
-    let s = conn.streams.get_checked_mut(key.index, key.generation)?;
-    let req = s.inbound_req.take()?;
-    s.handed = true;
-    let expects_continue = req.expects_continue();
-    let is_end = s.rx == RxState::End && s.kept.is_empty();
-    Some(InboundRequest::new(
-      req.into_head(),
-      expects_continue,
-      is_end,
-    ))
+    let (head, expects_continue, is_end) = {
+      let s = conn.streams.get_checked_mut(key.index, key.generation)?;
+      let req = s.inbound_req.take()?;
+      s.handed = true;
+      let expects_continue = req.expects_continue();
+      let is_end = s.rx == RxState::End && s.kept.is_empty();
+      (req.into_head(), expects_continue, is_end)
+    };
+    conn.look(key.index, now, timeouts);
+    self.rearm(key.conn);
+    Some(InboundRequest::new(head, expects_continue, is_end))
   }
 
   /// Sends a `1xx` interim response head on `key` (at most `max_interim` times).
@@ -780,6 +812,8 @@ impl<Ro: Role> Engine<Ro> {
       let why = Error::new(ErrorKind::Connect, RetryClass::Unprocessed);
       let isolate = self.state.isolate_panics();
       let limits = self.state.limits();
+      let timeouts = self.state.timeouts();
+      let keep_alive = self.state.keep_alive();
       let scratch_len = scratch_bytes(limits);
       let Some(conn) = conn_mut(&mut self.conns, id) else {
         continue;
@@ -788,7 +822,7 @@ impl<Ro: Role> Engine<Ro> {
         conn.why = Some(why.clone());
       }
       conn.stage = Stage::Closing;
-      conn.next = None;
+      conn.clear_clocks();
       let handle = conn.handle;
       let mut sc = Scratch {
         head_builder: &mut self.head_builder,
@@ -797,13 +831,15 @@ impl<Ro: Role> Engine<Ro> {
         out_buf: &mut self.out_buf,
         date: self.date,
         limits,
+        timeouts,
+        keep_alive,
         now,
         stats: &mut self.stats,
         events: &mut self.events,
         #[cfg(test)]
         faults: self.faults,
       };
-      conn.fail_all(why, &mut sc);
+      conn.fail_all_with_end(why, End::Attempt(ErrorKind::Connect), &mut sc);
       conn.drained_from_quic = true;
       if wall(isolate, || {
         self.endpoint.handle_event(handle, EndpointEvent::drained())
@@ -934,17 +970,51 @@ impl<Ro: Role> Engine<Ro> {
     }
 
     let isolate = self.state.isolate_panics();
+    let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
+    let scratch_len = scratch_bytes(limits);
     for id in list {
-      let connect_expired = self
+      let clocks_due = self
         .get(id)
         .is_some_and(|conn| conn.next.is_some_and(|at| at <= now));
-      if connect_expired {
-        let class = self.retry_class(id);
-        self.shut(
-          id,
-          Error::new(ErrorKind::Timeout(Phase::Connect), class),
-          Code::NO_ERROR,
-        );
+      if clocks_due {
+        let handshakes = &mut self.handshakes;
+        let walked = {
+          let Some(conn) = conn_mut(&mut self.conns, id) else {
+            continue;
+          };
+          let mut sc = Scratch {
+            head_builder: &mut self.head_builder,
+            scratch: &mut self.scratch,
+            scratch_len,
+            out_buf: &mut self.out_buf,
+            date: self.date,
+            limits,
+            timeouts,
+            keep_alive,
+            now,
+            stats: &mut self.stats,
+            events: &mut self.events,
+            #[cfg(test)]
+            faults: self.faults,
+          };
+          wall(isolate, || {
+            conn.walk_clocks(handshakes, &mut sc);
+          })
+        };
+        if walked.is_err() {
+          self.fell(id, "handle_timeout");
+          continue;
+        }
+        if let Some(conn) = conn_mut(&mut self.conns, id)
+          && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
+          && conn.has_told_events()
+          && !conn.on_told_conn
+        {
+          conn.on_told_conn = true;
+          self.told_conns.push_back(id);
+        }
       }
       let handled = {
         let Some(conn) = self.get_mut(id) else {
@@ -1189,22 +1259,103 @@ impl<Ro: Role> Engine<Ro> {
     });
   }
 
+  /// The answer to [`Event::BodyLate`] when the application has not waited that long. `from`:
+  /// when it began to wait, or now.
+  pub fn wait_longer(&mut self, key: StreamKey, from: Instant) {
+    let _ = self.with_conn_wall(key.conn, "wait_longer", false, |conn, _sc| {
+      if conn
+        .streams
+        .get_checked(key.index, key.generation)
+        .is_some()
+      {
+        conn.wait_longer(key.index, from);
+      }
+    });
+    self.rearm(key.conn);
+  }
+
+  /// For this exchange only. A clock that runs keeps its start. `None`: no limit.
+  pub fn set_limit_for(
+    &mut self,
+    now: Instant,
+    key: StreamKey,
+    wait: Wait,
+    limit: Option<Duration>,
+  ) {
+    self.now = now;
+    let _ = self.with_conn_wall(key.conn, "set_limit_for", false, |conn, _sc| {
+      if conn
+        .streams
+        .get_checked(key.index, key.generation)
+        .is_some()
+      {
+        conn.set_limit_for(key.index, wait, limit);
+      }
+    });
+    self.rearm(key.conn);
+  }
+
+  /// For this exchange only. What has come already counts.
+  pub fn set_max_body(&mut self, now: Instant, key: StreamKey, bytes: Option<u64>) {
+    self.now = now;
+    let _ = self.with_conn_wall(key.conn, "set_max_body", true, |conn, sc| {
+      if conn
+        .streams
+        .get_checked(key.index, key.generation)
+        .is_some()
+      {
+        conn.set_max_body(key.index, bytes, sc);
+      }
+    });
+    self.rearm(key.conn);
+  }
+
+  /// No new request. What is open goes on, for `drain` at most. Then the connection closes.
+  pub fn shutdown(&mut self, now: Instant, conn: ConnId) {
+    self.now = now;
+    match self.stage(conn) {
+      Stage::Handshake => {
+        self.shut_with_end(
+          conn,
+          Error::new(ErrorKind::ShutDown, RetryClass::Unprocessed),
+          End::Attempt(ErrorKind::ShutDown),
+          Code::NO_ERROR,
+        );
+      }
+      Stage::Open | Stage::Draining => {
+        let _ = self.with_conn_wall(conn, "shutdown", true, |c, sc| {
+          c.shutdown(sc);
+        });
+        self.rearm(conn);
+      }
+      Stage::Closing | Stage::Closed => {}
+    }
+  }
+
   /// Takes the [`StreamFailure`] recorded for `key` after [`Event::Failed`].
   pub fn failure(&mut self, key: StreamKey) -> Option<StreamFailure> {
     let conn = self.conn_any_mut(key.conn)?;
     let s = conn.streams.get_checked_mut(key.index, key.generation)?;
     let error = s.failure.take().or_else(|| s.rx_error.clone())?;
     let head = s.head.take();
-    Some(StreamFailure::new(error, head))
+    let facts = s.facts.take();
+    Some(StreamFailure::new(error, head, facts))
   }
 
   /// Immediately closes `conn` with application error `code`.
   pub fn abort(&mut self, now: Instant, conn: ConnId, code: Code) {
     self.now = now;
     let class = self.retry_class(conn);
-    self.shut(
+    let was_connected = self.get(conn).is_some_and(|c| c.was_connected);
+    let end = if was_connected {
+      End::OwnClose(ErrorKind::Closed)
+    } else {
+      End::Attempt(ErrorKind::Closed)
+    };
+    self.shut_with_end(
       conn,
       Error::new(ErrorKind::Closed, class).with_code(code.get()),
+      end,
       code,
     );
   }
@@ -1276,6 +1427,8 @@ impl<Ro: Role> Engine<Ro> {
   ) -> Option<T> {
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
     let scratch_len = scratch_bytes(limits);
     let in_leaving = conn_mut(&mut self.conns, id).is_none();
     if in_leaving && !self.leaving.contains_key(&id) {
@@ -1295,6 +1448,8 @@ impl<Ro: Role> Engine<Ro> {
         out_buf: &mut self.out_buf,
         date: self.date,
         limits,
+        timeouts,
+        keep_alive,
         now: self.now,
         stats: &mut self.stats,
         events: &mut self.events,
@@ -1636,6 +1791,20 @@ impl<Ro: Role> Engine<Ro> {
       peer_settings_received: false,
       fresh: false,
       on_told_conn: false,
+      clk_connect: next,
+      clk_critical: None,
+      clk_drain: None,
+      clk_last_call: None,
+      clk_keep_alive: None,
+      goaway_step: GoAwayStep::None,
+      local_shutdown: false,
+      peer_goaway_id: None,
+      closed_end: None,
+      last_heard_sum: 0,
+      last_heard_at: None,
+      given: 0,
+      conn_write_progress_at: self.now,
+      conn_write_progress_bytes: 0,
       attempt,
       next,
       armed: None,
@@ -1702,9 +1871,24 @@ impl<Ro: Role> Engine<Ro> {
     conn.on_work = false;
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
     let scratch_len = scratch_bytes(limits);
     let mut drained = false;
     let mut more = false;
+
+    // Step 0 (client): check whether any QUIC frame other than CONNECTION_CLOSE arrived since
+    // the previous turn, BEFORE polling QUIC events.
+    if Ro::IS_CLIENT {
+      let heard_sum = frame_rx_heard(&conn.quic);
+      if heard_sum > conn.last_heard_sum {
+        conn.last_heard_sum = heard_sum;
+        conn.last_heard_at = Some(self.now);
+        if conn.clk_keep_alive.is_some() {
+          conn.clk_keep_alive = Some(self.now);
+        }
+      }
+    }
 
     for _ in 0..8 {
       let mut moved = false;
@@ -1722,6 +1906,8 @@ impl<Ro: Role> Engine<Ro> {
           out_buf: &mut self.out_buf,
           date: self.date,
           limits,
+          timeouts,
+          keep_alive,
           now: self.now,
           stats: &mut self.stats,
           events: &mut self.events,
@@ -1829,6 +2015,8 @@ impl<Ro: Role> Engine<Ro> {
             out_buf: &mut self.out_buf,
             date: self.date,
             limits,
+            timeouts,
+            keep_alive,
             now: self.now,
             stats: &mut self.stats,
             events: &mut self.events,
@@ -1870,6 +2058,8 @@ impl<Ro: Role> Engine<Ro> {
           out_buf: &mut self.out_buf,
           date: self.date,
           limits,
+          timeouts,
+          keep_alive,
           now: self.now,
           stats: &mut self.stats,
           events: &mut self.events,
@@ -1911,13 +2101,49 @@ impl<Ro: Role> Engine<Ro> {
       }
     }
 
-    if let Some(conn) = conn_mut(&mut self.conns, id)
-      && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
-      && conn.has_told_events()
-      && !conn.on_told_conn
-    {
-      conn.on_told_conn = true;
-      self.told_conns.push_back(id);
+    // End of turn: keep-alive synchronization and graceful-close check (`end_if_done`).
+    let turn_end = {
+      let Some(conn) = conn_mut(&mut self.conns, id) else {
+        return;
+      };
+      let mut sc = Scratch {
+        head_builder: &mut self.head_builder,
+        scratch: &mut self.scratch,
+        scratch_len,
+        out_buf: &mut self.out_buf,
+        date: self.date,
+        limits,
+        timeouts,
+        keep_alive,
+        now: self.now,
+        stats: &mut self.stats,
+        events: &mut self.events,
+        #[cfg(test)]
+        faults: self.faults,
+      };
+      wall(isolate, || {
+        conn.sync_keep_alive(sc.now, sc.keep_alive);
+        conn.end_if_done(&mut sc);
+      })
+    };
+    if turn_end.is_err() {
+      self.fell(id, "turn");
+      return;
+    }
+
+    if let Some(conn) = conn_mut(&mut self.conns, id) {
+      if conn.stage == Stage::Closing && conn.in_handshakes {
+        conn.in_handshakes = false;
+        self.handshakes = self.handshakes.saturating_sub(1);
+        self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
+      }
+      if (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
+        && conn.has_told_events()
+        && !conn.on_told_conn
+      {
+        conn.on_told_conn = true;
+        self.told_conns.push_back(id);
+      }
     }
 
     if more {
@@ -1981,7 +2207,7 @@ impl<Ro: Role> Engine<Ro> {
       self.open = self.open.saturating_add(1);
       conn.drained_from_quic = true;
       conn.stage = Stage::Closed;
-      conn.next = None;
+      conn.clear_clocks();
       conn.armed = None;
       if conn.has_told_events() && !conn.on_told_conn {
         conn.on_told_conn = true;
@@ -2050,9 +2276,11 @@ impl<Ro: Role> Engine<Ro> {
     }
   }
 
-  fn shut(&mut self, id: ConnId, why: Error, code: Code) {
+  fn shut_with_end(&mut self, id: ConnId, why: Error, end: End, code: Code) {
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
     let scratch_len = scratch_bytes(limits);
     let now = self.now;
     let Some(conn) = conn_mut(&mut self.conns, id) else {
@@ -2070,7 +2298,7 @@ impl<Ro: Role> Engine<Ro> {
       conn.why = Some(why.clone());
     }
     conn.stage = Stage::Closing;
-    conn.next = None;
+    conn.clear_clocks();
     let quic_code = VarInt::from_u64(code.get()).unwrap_or(VarInt::MAX);
     let mut sc = Scratch {
       head_builder: &mut self.head_builder,
@@ -2079,6 +2307,8 @@ impl<Ro: Role> Engine<Ro> {
       out_buf: &mut self.out_buf,
       date: self.date,
       limits,
+      timeouts,
+      keep_alive,
       now,
       stats: &mut self.stats,
       events: &mut self.events,
@@ -2087,7 +2317,7 @@ impl<Ro: Role> Engine<Ro> {
     };
     let closed = wall(isolate, || {
       conn.quic.close(now, quic_code, QuicBytes::new());
-      conn.fail_all(why, &mut sc);
+      conn.fail_all_with_end(why, end, &mut sc);
     });
     if closed.is_err() {
       self.fell(id, "close");
@@ -2192,15 +2422,20 @@ fn on_event_inner<Ro: Role>(
         *handshakes = handshakes.saturating_sub(1);
         sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
       }
+      let tls_failure = conn.attempt.take_failure();
+      let classified = classify_lost(reason.clone(), conn.was_connected, tls_failure);
       if conn.why.is_none() {
-        let tls_failure = conn.attempt.take_failure();
-        conn.why = Some(classify_lost(reason, conn.was_connected, tls_failure));
+        conn.why = Some(classified.clone());
       }
-      let why = conn
-        .why
-        .clone()
-        .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
-      conn.lost(why, sc);
+      let why = conn.why.clone().unwrap_or(classified);
+      let end = if conn.ended_local {
+        conn
+          .closed_end
+          .unwrap_or_else(|| classify_lost_end(&reason, conn.was_connected, why.kind()))
+      } else {
+        classify_lost_end(&reason, conn.was_connected, why.kind())
+      };
+      conn.lost(why, end, sc);
     }
     QuicEvent::Stream(stream_event) => {
       conn.handle_stream_event(stream_event, sc);
@@ -2282,6 +2517,19 @@ fn destination(datagram: &[u8]) -> Option<&[u8]> {
     datagram.get(6..end)
   } else {
     datagram.get(1..SHORT_HEADER_CID_END)
+  }
+}
+
+/// Maps a QUIC `ConnectionError` to a failure [`End`].
+fn classify_lost_end(reason: &ConnectionError, was_connected: bool, kind: ErrorKind) -> End {
+  if !was_connected {
+    return End::Attempt(kind);
+  }
+  match reason {
+    ConnectionError::ApplicationClosed(close) => End::PeerClosed(close.error_code.into_inner()),
+    ConnectionError::TimedOut => End::IdleTimeout,
+    ConnectionError::Reset => End::StatelessReset,
+    _ => End::Transport,
   }
 }
 
@@ -2431,6 +2679,9 @@ impl<Ro: Role> Engine<Ro> {
   pub(crate) fn test_set_next(&mut self, id: ConnId, at: Option<Instant>) {
     if let Some(conn) = self.get_mut(id) {
       conn.next = at;
+      if conn.stage == Stage::Handshake {
+        conn.clk_connect = at;
+      }
     }
     self.rearm(id);
   }
