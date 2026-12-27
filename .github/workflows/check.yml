@@ -94,6 +94,25 @@ jobs:
             fulmar-proto) cargo test -p fulmar-proto --release --test loom_mux ;;
             fulmar-net) cargo test -p fulmar-net --lib --release loom ;;
             fulmar-h2) LOOM_MAX_PREEMPTIONS=2 cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture ;;
-            fulmar-h1) RUST_BACKTRACE=1 LOOM_MAX_PREEMPTIONS=2 cargo test -p fulmar-h1 --features tokio --lib --release loom::pause -- --nocapture ;;
             *) echo "$CRATE has no model" ;;
           esac
+
+  loom-h1-alone:
+    if: ${{ inputs.test == 'fulmar-h1' }}
+    name: ${{ matrix.model }}
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [pause, talk, each_rule_is_needed, whole]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p fulmar-h1 --features tokio --lib --release "loom::${{ matrix.model }}" -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
+          RUSTFLAGS: --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
