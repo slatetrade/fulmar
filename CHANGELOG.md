@@ -1,5 +1,11 @@
 # UNRELEASED
 
+## `fulmar-h3` — failure classification
+
+### Added
+
+- **Single-point retry classification (`engine::class::judge`):** maps every failed client request's recorded `Facts` to its `ErrorKind`, peer error code, and `RetryClass` (`Unprocessed`, `IdleClosed`, or `Unknown`), distinguishing `H3_VERSION_FALLBACK` on a stream vs connection, `GOAWAY` / `H3_REQUEST_REJECTED` before vs after partial answers, idle-connection silent ends (`IdleTimeout` / `StatelessReset`), and queued-request refusals (including `OwnClose(Protocol)` mapped to `Closed` with the connection error as source).
+
 ## `fulmar-h3` — limits, clocks, and graceful shutdown
 
 ### Added
