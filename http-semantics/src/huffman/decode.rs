@@ -1,10 +1,8 @@
 //! Decoding, up to two octets at a time.
 //!
-//! The next 14 bits of the input are an index into [`LENS`], which says how many bits
-//! the first octet takes, or the first two. That is all that the next look-up waits for.
-//! Which octets these are says the small table [`OCTETS`], and nothing waits for that.
-//! 84 of the 256 octets have codes of up to 12 bits, and all that a head is made of is
-//! among them. The others go through [`long_codes`].
+//! The next 12 bits of the input are an index into [`LOOKUP`], which says what they
+//! begin with. 84 of the 256 octets have codes that short, and all that a head is made
+//! of is among them. The others go through [`long_codes`].
 //!
 //! **The bits are inverted.** The padding is ones, so inverted it is zeros, and zeros
 //! are what a shift brings in behind the last bit. So the end of the input needs no
@@ -12,45 +10,44 @@
 
 use super::{HuffmanError, codes::CODES, put};
 
-/// How many bits make an index of [`LENS`]: two of the most frequent codes have 5 to 7
-/// each.
-const INDEX_BITS: u32 = 14;
-const INDICES: usize = 1 << INDEX_BITS;
-/// The longest code that the tables know.
-const SHORT: u32 = 12;
+/// How many bits make an index.
+const LOOKUP_BITS: u32 = 12;
+const LOOKUPS: usize = 1 << LOOKUP_BITS;
 
-/// What the next 14 bits begin with, at the place of these bits inverted:
+/// What the next 12 bits begin with, at the place of these bits inverted:
 ///
-/// - bits 0 to 5: how many bits that takes, and `0` for a longer code or the padding,
-/// - bits 6 and 7: the number of octets, one or two.
+/// - bits 0 to 7: how many bits that takes, and `0` for a longer code or the padding,
+/// - bits 8 to 15: eight times the number of octets, one or two,
+/// - bits 16 to 31: the octets, the first one lowest.
 ///
-/// Entries can be added up, up to four of them, without the first field running into the
-/// second. And a shift by an entry is a shift by its first field: only the lowest six
+/// Tables of 13 and 14 bits need no more room if the octets are looked up apart. They take
+/// up to a fifth less time for a value of a kilobyte, and up to a fifth more for the
+/// strings of a head, where they save few look-ups and each one costs more.
+///
+/// The low two fields of a few entries can be added up without one running into the
+/// other. And a shift by an entry is a shift by its first field: only the lowest six
 /// bits of a distance count.
-static LENS: [u8; INDICES] = lens();
+static LOOKUP: [u32; LOOKUPS] = lookup();
 
 /// The compiler runs this, so an overflow or a wrong index does not compile.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-const fn lens() -> [u8; INDICES] {
-  let mut table = [0; INDICES];
+const fn lookup() -> [u32; LOOKUPS] {
+  let mut table = [0; LOOKUPS];
   let mut first = 0;
   while first < CODES.len() {
     let (code, len) = CODES[first];
-    if len as u32 <= SHORT {
-      let left = INDEX_BITS - len as u32;
+    if len as u32 <= LOOKUP_BITS {
+      let left = LOOKUP_BITS - len as u32;
       let start = code << left;
-      fill(&mut table, start, left, 1 << 6 | len);
+      let entry = (first as u32) << 16 | 8 << 8 | len as u32;
+      fill(&mut table, start, left, entry);
       let mut second = 0;
       while second < CODES.len() {
-        let (code, second_len) = CODES[second];
-        if second_len as u32 <= left {
-          let left = left - second_len as u32;
-          fill(
-            &mut table,
-            start | code << left,
-            left,
-            2 << 6 | (len + second_len),
-          );
+        let (code, len) = CODES[second];
+        if len as u32 <= left {
+          let left = left - len as u32;
+          let entry = entry + ((second as u32) << 24 | 8 << 8 | len as u32);
+          fill(&mut table, start | code << left, left, entry);
         }
         second += 1;
       }
@@ -63,41 +60,12 @@ const fn lens() -> [u8; INDICES] {
 /// Puts `entry` at every index that begins with the bits of `start` in front of the
 /// last `left`.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-const fn fill(table: &mut [u8; INDICES], start: u32, left: u32, entry: u8) {
+const fn fill(table: &mut [u32; LOOKUPS], start: u32, left: u32, entry: u32) {
   let mut rest = 0;
   while rest < 1 << left {
-    table[INDICES - 1 - (start | rest) as usize] = entry;
+    table[LOOKUPS - 1 - (start | rest) as usize] = entry;
     rest += 1;
   }
-}
-
-/// The octet of each code of up to 12 bits, and from bit 8 on how long the code is.
-///
-/// A code of up to eight bits stands at the next eight bits, inverted. The longer ones
-/// begin with seven ones, and stand behind these by the five bits that follow.
-static OCTETS: [u16; 256 + 32] = octets();
-
-/// As for [`lens`], the compiler runs this.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-const fn octets() -> [u16; 256 + 32] {
-  let mut table = [0; 256 + 32];
-  let mut octet = 0;
-  while octet < CODES.len() {
-    let (code, len) = CODES[octet];
-    if len as u32 <= SHORT {
-      // The last index of the part that the code stands in, and how many bits it has.
-      let (last, bits) = if len <= 8 { (255, 8) } else { (256 + 31, 12) };
-      let left = bits - len as u32;
-      let mut rest = 0;
-      while rest < 1 << left {
-        let place = (code << left | rest) & (if len <= 8 { 0xff } else { 0x1f });
-        table[last - place as usize] = (len as u16) << 8 | octet as u16;
-        rest += 1;
-      }
-    }
-    octet += 1;
-  }
-  table
 }
 
 /// The codes of more than 12 bits. RFC 7541 has them in order: a longer code is a
@@ -118,7 +86,7 @@ const LONG_LENS: usize = 14;
 const LONG_CODES: usize = 172;
 static LONG: Long = long();
 
-/// As for [`lens`], the compiler runs this.
+/// As for [`lookup`], the compiler runs this.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 const fn long() -> Long {
   let mut long = Long {
@@ -128,7 +96,7 @@ const fn long() -> Long {
     octets: [0; LONG_CODES],
   };
   let (mut lens, mut codes) = (0, 0);
-  let mut len = SHORT + 1;
+  let mut len = LOOKUP_BITS + 1;
   while len <= 30 {
     let before = codes;
     let mut octet = 0;
@@ -219,41 +187,24 @@ pub fn decoded_len(input: &[u8]) -> Result<usize, HuffmanError> {
 
 #[inline(always)]
 fn look_up(bits: u64) -> u32 {
-  // 14 bits are always an index.
-  let index = bits.wrapping_shr(u64::BITS.wrapping_sub(INDEX_BITS));
-  u32::from(LENS.get(index as usize).copied().unwrap_or(0))
+  // 12 bits are always an index.
+  let index = bits.wrapping_shr(u64::BITS.wrapping_sub(LOOKUP_BITS));
+  LOOKUP.get(index as usize).copied().unwrap_or(0)
+}
+
+/// The octets of three entries, one behind the other.
+#[inline(always)]
+fn join(a: u32, b: u32, c: u32) -> u64 {
+  let ab = a.wrapping_add(b);
+  let [a_word, b_word, c_word] = [a, b, c].map(|entry| u64::from(entry.wrapping_shr(16)));
+  a_word | b_word.wrapping_shl(a.wrapping_shr(8)) | c_word.wrapping_shl(ab.wrapping_shr(8))
 }
 
 /// How many bits a sum of entries takes, and how many octets it has.
 #[inline(always)]
 fn totals(sum: u32) -> (u64, usize) {
-  (u64::from(sum & 0x3f), sum.wrapping_shr(6) as usize)
-}
-
-/// The one or two octets that `entry` has found at the front of `bits`. Behind a single
-/// one are zeros. An entry that has found none has something here all the same.
-#[inline(always)]
-fn octets_of(entry: u32, bits: u64) -> u64 {
-  let next = bits.wrapping_shr(56) as usize;
-  let behind_ones = 256 | (bits.wrapping_shr(52) as usize & 31);
-  let first = OCTETS.get(if next < 2 { behind_ones } else { next });
-  let first = u32::from(first.copied().unwrap_or(0));
-  let next = bits.wrapping_shl(first.wrapping_shr(8)).wrapping_shr(56);
-  let second = u32::from(OCTETS.get(next as usize).copied().unwrap_or(0));
-  // All ones for two octets, and zero for one.
-  let is_two = 0u32.wrapping_sub(entry.wrapping_shr(7));
-  u64::from(first & 0xff | second.wrapping_shl(8) & is_two & 0xff00)
-}
-
-/// The octets of three entries, one behind the other. Each comes with its bits. An entry
-/// that has found none is the last one that counts.
-#[inline(always)]
-fn join([a, b, c]: [(u32, u64); 3]) -> u64 {
-  let behind_a = a.0.wrapping_shr(6).wrapping_mul(8);
-  let behind_b = a.0.wrapping_add(b.0).wrapping_shr(6).wrapping_mul(8);
-  octets_of(a.0, a.1)
-    | octets_of(b.0, b.1).wrapping_shl(behind_a)
-    | octets_of(c.0, c.1).wrapping_shl(behind_b)
+  let [bits, octets, ..] = sum.to_le_bytes();
+  (u64::from(bits), usize::from(octets.wrapping_shr(3)))
 }
 
 const NO_ROOM: HuffmanError = HuffmanError::BufferTooSmall(0);
@@ -265,50 +216,50 @@ fn run(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
   let mut at = 0u64;
   loop {
     // As long as there are eight octets from there on. A load has 57 bits at least that
-    // count. Three entries take up to 42 of them, and the fourth needs 14. It is the
+    // count. Three entries take up to 36 of them, and the fourth needs 12. It is the
     // first one of the next round, and looked up before that has its load: the two run
     // side by side.
     let mut next = look_up(window(input, at));
     while let Some(octets) = rest_at(input, at).first_chunk::<8>() {
-      let a_bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
+      let bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
       let a = next;
-      let b_bits = a_bits.wrapping_shl(a);
-      let b = look_up(b_bits);
-      let c_bits = b_bits.wrapping_shl(b);
-      let c = look_up(c_bits);
-      next = look_up(c_bits.wrapping_shl(c));
+      let bits = bits.wrapping_shl(a);
+      let b = look_up(bits);
+      let bits = bits.wrapping_shl(b);
+      let c = look_up(bits);
+      next = look_up(bits.wrapping_shl(c));
       let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
-      if !sink.put(join([(a, a_bits), (b, b_bits), (c, c_bits)]), len) {
+      if !sink.put(join(a, b, c), len) {
         return Err(NO_ROOM);
       }
       at = at.wrapping_add(taken);
       if c == 0 {
-        // 29 bits are left at least, so this is not the padding.
+        // 21 bits are left at least, so this is not the padding.
         at = long_codes(input, at, end, sink)?;
         next = look_up(window(input, at));
       }
     }
     // The rest is all in one load.
-    let mut a_bits = window(input, at);
+    let mut bits = window(input, at);
     loop {
-      let a = look_up(a_bits);
-      let b_bits = a_bits.wrapping_shl(a);
-      let b = look_up(b_bits);
-      let c_bits = b_bits.wrapping_shl(b);
-      let c = look_up(c_bits);
+      let a = look_up(bits);
+      bits = bits.wrapping_shl(a);
+      let b = look_up(bits);
+      bits = bits.wrapping_shl(b);
+      let c = look_up(bits);
+      bits = bits.wrapping_shl(c);
       let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
-      if !sink.put(join([(a, a_bits), (b, b_bits), (c, c_bits)]), len) {
+      if !sink.put(join(a, b, c), len) {
         return Err(NO_ROOM);
       }
       at = at.wrapping_add(taken);
-      a_bits = c_bits.wrapping_shl(c);
       if c == 0 {
         break;
       }
     }
     match end.checked_sub(at) {
-      // The table has stopped at ten ones or more, those behind the end among them. So
-      // what is left are ones.
+      // The table has stopped at nine ones or more, those behind the end among them.
+      // So what is left are ones.
       Some(0..=7) => return Ok(()),
       Some(_) => at = long_codes(input, at, end, sink)?,
       // A code has begun with the last bits of the input, and ended behind them.
