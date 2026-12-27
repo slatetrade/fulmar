@@ -30,6 +30,7 @@ REQUESTS = re.compile(
     r"(\d+) succeeded,\s*(\d+) failed"
 )
 STATUSES = re.compile(r"status codes:\s*(\d+) 2xx,\s*(\d+) 3xx,\s*(\d+) 4xx,\s*(\d+) 5xx")
+PROTOCOL = re.compile(r"^Application protocol:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
 SYMBOL = re.compile(r"^\((\d+)\)(?:\s+(.*))?$")
 POSITION = re.compile(r"^(?:\*|[+-]?(?:\d+|0x[0-9a-fA-F]+))$")
 READY = re.compile(r"^READY (\d+)$", re.MULTILINE)
@@ -72,6 +73,9 @@ def validate_config(data):
         raise Invalid("command must not be empty")
     if data["role"] == "server" and (not data["warmup_command"] or not data["load_command"]):
         raise Invalid("server profiling requires warmup and load commands")
+    protocol = data.get("expected_protocol")
+    if (data["role"] == "server" or protocol is not None) and protocol not in ("http/1.1", "h2c", "h2"):
+        raise Invalid("expected_protocol must be http/1.1, h2c, or h2")
     for key in ("target_cpus", "load_cpus"):
         value = data.get(key)
         if not isinstance(value, list) or not value or any(not _uint(cpu) for cpu in value):
@@ -219,7 +223,11 @@ def parse_callgrind(text):
     return total, dict(costs)
 
 
-def parse_h2load(text, expected=None):
+def parse_h2load(text, expected=None, protocol=None):
+    if protocol is not None:
+        reported = PROTOCOL.findall(text)
+        if len(reported) != 1 or reported[0] != protocol:
+            raise Invalid(f"h2load application protocol differs from expected {protocol}")
     counts = REQUESTS.search(text)
     statuses = STATUSES.search(text)
     if not counts or not statuses:
@@ -431,6 +439,32 @@ def launch(command, cpus, env, stdout, stderr, *, stdin=False):
         raise Invalid(f"could not start {Path(command[0]).name}: {type(error).__name__}") from error
 
 
+def signal_process_group(proc, signum):
+    if getattr(proc, "privileged_tracer", False):
+        sudo = shutil.which("sudo")
+        kill = shutil.which("kill")
+        if not sudo or not kill:
+            raise Unavailable("cannot stop elevated tracer")
+        try:
+            if os.getsid(proc.pid) != proc.pid:
+                raise Unavailable("tracer process no longer owns its session")
+            result = subprocess.run([sudo, "-n", kill, f"-{int(signum)}", "--", f"-{proc.pid}"],
+                                    capture_output=True, timeout=10, check=False)
+        except ProcessLookupError:
+            return
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            raise Unavailable("cannot stop elevated tracer") from failure
+        if result.returncode != 0 and proc.poll() is None:
+            raise Unavailable("cannot stop elevated tracer")
+        return
+    try:
+        os.killpg(proc.pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        raise Unavailable("cannot stop owned process group") from error
+
+
 def stop_process(proc, signum=signal.SIGTERM, members=()):
     if proc is None:
         return
@@ -443,18 +477,12 @@ def stop_process(proc, signum=signal.SIGTERM, members=()):
             except ProcessLookupError:
                 continue
     if running or owned_member:
-        try:
-            os.killpg(proc.pid, signum)
-        except ProcessLookupError:
-            pass
+        signal_process_group(proc, signum)
     if running:
         try:
             proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            signal_process_group(proc, signal.SIGKILL)
             proc.wait(timeout=8)
 
 
@@ -463,10 +491,12 @@ def run_command(command, cpus, env, out, raw, stem, timeout):
     stderr = artifact(out, raw, f"{stem}.stderr")
     proc = launch(command, cpus, env, stdout, stderr)
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise Invalid(f"{stem} timed out") from error
+    finally:
         stop_process(proc)
-        raise Invalid(f"{stem} timed out") from error
     if proc.returncode != 0:
         raise Invalid(f"{stem} exited with status {proc.returncode}; see {stem}.stderr")
     return stdout.read_text(errors="replace")
@@ -562,19 +592,25 @@ def start_strace(target, pids, cpus, env, out, raw):
         for pid in pids:
             argv.extend(["-p", str(pid)])
         tracer = launch(argv, cpus, env, out / "strace.stdout", diag)
+        tracer.privileged_tracer = elevated
         deadline = time.monotonic() + 15
         permission = False
         attached = set()
-        while time.monotonic() < deadline:
-            text = diag.read_text(errors="replace")
-            attached = {int(value) for value in re.findall(r"Process\s+(\d+)\s+attached", text)}
-            permission = "operation not permitted" in text.lower() or "permission denied" in text.lower()
-            if permission or tracer.poll() is not None:
-                break
-            if set(pids) <= attached:
-                return tracer, summary
-            time.sleep(.02)
-        stop_process(tracer, signal.SIGINT)
+        ready = False
+        try:
+            while time.monotonic() < deadline:
+                text = diag.read_text(errors="replace")
+                attached = {int(value) for value in re.findall(r"Process\s+(\d+)\s+attached", text)}
+                permission = "operation not permitted" in text.lower() or "permission denied" in text.lower()
+                if permission or tracer.poll() is not None:
+                    break
+                if set(pids) <= attached:
+                    ready = True
+                    return tracer, summary
+                time.sleep(.02)
+        finally:
+            if not ready:
+                stop_process(tracer, signal.SIGINT)
         if not permission:
             raise Unavailable("strace did not attach to every benchmark process; see its log")
         if elevated:
@@ -741,7 +777,7 @@ def run_server_load(config, env, out, raw, timeout):
         preflight = artifact(out, raw, "mixed-preflight.json")
         preflight.write_text(json.dumps(evidence, indent=2) + "\n")
     output = run_command(command, config["load_cpus"], env, out, raw, "load", timeout)
-    counts = parse_h2load(output, config.get("expected_completed"))
+    counts = parse_h2load(output, config.get("expected_completed"), config["expected_protocol"])
     if mixed is None:
         return counts["done"], None
     outstanding = counts["started"] - counts["done"]
@@ -854,7 +890,7 @@ def profile(config, out, result, raw, scratch):
             setup, setup_stdout, setup_status = start_setup(config, env, out, raw, startup)
             warmup = run_command(config["warmup_command"], config["load_cpus"], env,
                                  out, raw, "warmup", timeout)
-            warm = parse_h2load(warmup)
+            warm = parse_h2load(warmup, protocol=config["expected_protocol"])
             if (warm["done"] == 0 or warm["failed"] != 0 or warm["done"] != warm["succeeded"]
                     or warm["statuses"] != (warm["done"], 0, 0, 0)):
                 raise Invalid("warmup did not complete successfully")
@@ -921,17 +957,29 @@ def profile(config, out, result, raw, scratch):
             setup = None
         result["status"] = "ok"
     finally:
-        stop_process(tracer, signal.SIGINT)
-        stop_process(setup)
-        stop_process(target, members=pids)
-        if metric == "callgrind":
-            for pid in pids or ([target.pid] if target is not None else []):
-                name = f"valgrind.{pid}.log"
-                if (out / name).is_file():
-                    artifact(out, raw, name)
-                for path in out.glob(f"callgrind.{pid}*"):
-                    if path.is_file() and re.fullmatch(rf"callgrind\.{pid}(?:\.\d+)?", path.name):
-                        artifact(out, raw, path.name)
+        try:
+            stop_process(tracer, signal.SIGINT)
+        finally:
+            try:
+                stop_process(setup)
+            finally:
+                try:
+                    stop_process(target, members=pids)
+                finally:
+                    if metric == "callgrind":
+                        for pid in pids or ([target.pid] if target is not None else []):
+                            name = f"valgrind.{pid}.log"
+                            if (out / name).is_file():
+                                artifact(out, raw, name)
+                            for path in out.glob(f"callgrind.{pid}*"):
+                                if path.is_file() and re.fullmatch(rf"callgrind\.{pid}(?:\.\d+)?", path.name):
+                                    artifact(out, raw, path.name)
+
+
+def interrupted(signum, _frame):
+    if signum == signal.SIGALRM:
+        raise Invalid("profiling exceeded its aggregate timeout")
+    raise Invalid(f"profiling interrupted by signal {signum}")
 
 
 def main():
@@ -958,8 +1006,16 @@ def main():
             (out / name).exists() for name in ("benchmark.stdout", "benchmark.stderr", "strace.txt")
         ):
             raise Invalid("output directory contains previous profiler artifacts")
-        with tempfile.TemporaryDirectory(prefix="socket-profile-", dir="/tmp") as scratch:
-            profile(config, out, result, raw, Path(scratch))
+        previous_term = signal.signal(signal.SIGTERM, interrupted)
+        previous_alarm = signal.signal(signal.SIGALRM, interrupted)
+        signal.setitimer(signal.ITIMER_REAL, config.get("timeout_seconds", 240))
+        try:
+            with tempfile.TemporaryDirectory(prefix="socket-profile-", dir="/tmp") as scratch:
+                profile(config, out, result, raw, Path(scratch))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_alarm)
+            signal.signal(signal.SIGTERM, previous_term)
         code = 0
     except Unavailable as error:
         result.update(status="unavailable", reason=str(error))

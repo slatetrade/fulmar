@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import os
+import signal
 import subprocess
 
 
@@ -135,3 +136,19 @@ def environment(fixture):
     env = os.environ.copy()
     env["OPENSSL_CONF"] = str(fixture["openssl_conf"])
     return env
+
+
+def stop_server(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()

@@ -144,6 +144,11 @@ def sample_error(sample, mode, case):
     if sample.get("valid") is not True:
         reason = sample.get("invalid_reason")
         return f"runner marked sample invalid: {reason}" if reason else "sample validity is missing or false"
+    observed_protocol = sample.get("application_protocol")
+    if observed_protocol is not None:
+        expected_protocol = "http/1.1" if case.get("protocol") == "h1" else ("h2" if case.get("tls") else "h2c")
+        if observed_protocol != expected_protocol:
+            return "observed application protocol differs from the case"
     if not integer(sample.get("round"), positive=True):
         return "round is not a positive integer"
     if case.get("row") == "8c":
@@ -153,7 +158,12 @@ def sample_error(sample, mode, case):
                 or sample["started"] - sample["done"] not in (4, 5)
                 or sample.get("intentional_incomplete_streams") != 4
                 or not integer(sample.get("cutoff_small_streams"))
-                or sample["cutoff_small_streams"] != sample["started"] - sample["done"] - 4):
+                or sample["cutoff_small_streams"] != sample["started"] - sample["done"] - 4
+                or not integer(sample.get("traffic_data_bytes"), positive=True)
+                or not integer(sample.get("long_data_bytes_at_least"), positive=True)
+                or sample["traffic_data_bytes"] >= 268435456
+                or sample["long_data_bytes_at_least"] != sample["traffic_data_bytes"] -
+                   (sample["completed"] + sample["cutoff_small_streams"]) * 400):
             return "invalid fixed-duration mixed request counts"
     else:
         if not integer(sample.get("requested"), positive=True):
@@ -337,7 +347,9 @@ def scenario_verified(case, diagnostics, sample):
                     and entry.get("done") == sample.get("done")
                     and entry.get("intentional_incomplete_streams") == 4
                     and integer(entry.get("cutoff_small_streams"))
-                    and entry["cutoff_small_streams"] == sample["cutoff_small_streams"]):
+                    and entry["cutoff_small_streams"] == sample["cutoff_small_streams"]
+                    and entry.get("traffic_data_bytes") == sample.get("traffic_data_bytes")
+                    and entry.get("long_data_bytes_at_least") == sample.get("long_data_bytes_at_least")):
                 return True
         return False
     return False
@@ -757,6 +769,29 @@ def main(argv=None):
             errors.extend({"source": str(path.relative_to(root)), "error": issue} for issue in invalid)
         except (OSError, UnicodeError, ValueError, TypeError) as exc:
             errors.append({"source": str(path.relative_to(root)), "error": str(exc)})
+    for path in sorted(root.rglob("infrastructure.json")):
+        source = str(path.relative_to(root))
+        try:
+            marker = json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"invalid JSON constant {value}")))
+            if not isinstance(marker, dict):
+                raise ValueError("infrastructure marker is not an object")
+            missing = marker.get("missing_cases")
+            if not isinstance(missing, list) or any(not isinstance(case, str) or not case for case in missing):
+                raise ValueError("infrastructure marker has invalid missing_cases")
+            if not isinstance(marker.get("slot"), str) or not isinstance(marker.get("group"), str):
+                raise ValueError("infrastructure marker has invalid slot or group")
+            description = (f'infrastructure failure: slot {marker["slot"]}, group {marker["group"]}, '
+                           f'missing cases: {", ".join(missing) or "none specified"}; '
+                           f'{marker.get("error") or "runner did not produce results"}')
+            if marker.get("run_id"):
+                description += f'; run: {marker["run_id"]}'
+            if marker.get("stage"):
+                description += f'; stage: {marker["stage"]}'
+            errors.append({"source": source, "kind": "infrastructure", "error": description,
+                           "slot": marker["slot"], "group": marker["group"], "run_id": marker.get("run_id"),
+                           "missing_cases": missing, "stage": marker.get("stage")})
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            errors.append({"source": source, "kind": "infrastructure", "error": str(exc)})
     if not observations and not errors:
         errors.append({"source": ".", "error": "no result.json files found"})
     markdown = render(observations, errors)

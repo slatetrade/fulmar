@@ -876,6 +876,11 @@ jobs:
             cp "$dir"/* socket-binaries/
           done
           chmod +x socket-binaries/*
+      - name: Check socket harness logic
+        run: |
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_harness.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_profile.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_report.py
       - name: Validate servers and clients
         run: python3 ecosystem-bench/bench-sockets/smoke.py --binaries socket-binaries --out socket-smoke
       - name: Summarize results
@@ -902,6 +907,11 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
+      - name: Check socket harness logic
+        run: |
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_harness.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_profile.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_report.py
       - id: plan
         env:
           SELECT: ${{ inputs.sockets_cases }}
@@ -957,12 +967,14 @@ jobs:
           for binary in socket-binaries/*; do
             kind="$(file -b "$binary")"
             printf '%s %s\n' "$binary" "$kind" >> socket-compact/binary-architecture.txt
+            ldd "$binary" >> socket-compact/binary-architecture.txt 2>&1 || true
             case "$BENCH_ARCH:$kind" in
               x86_64:*x86-64*|aarch64:*aarch64*) ;;
               *) echo "wrong binary architecture: $binary: $kind" >&2; exit 1 ;;
             esac
           done
       - name: Run case group
+        timeout-minutes: 24
         env:
           BENCH_GROUP: ${{ matrix.group }}
           BENCH_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
@@ -973,6 +985,16 @@ jobs:
           /usr/bin/python3 ecosystem-bench/bench-sockets/full.py --binaries socket-binaries --builds socket-builds \
             --out socket-compact --raw socket-raw --group "$BENCH_GROUP" --slot "$BENCH_SLOT" \
             --select "${BENCH_CASES:-suite8}" --rounds "$BENCH_ROUNDS"
+      - name: Record cases interrupted before output
+        if: always()
+        env:
+          BENCH_GROUP: ${{ matrix.group }}
+          BENCH_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
+          BENCH_CASES: ${{ inputs.sockets_cases }}
+        run: >-
+          /usr/bin/python3 ecosystem-bench/bench-sockets/verify-cases.py
+          --group "$BENCH_GROUP" --slot "$BENCH_SLOT" --select "${BENCH_CASES:-suite8}"
+          --out socket-compact
       - name: Upload compact results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -999,14 +1021,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
+        continue-on-error: true
         with:
           pattern: sockets-result-*
           path: slots
       - name: Render comparisons and failures
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          mkdir -p slots
           python3 ecosystem-bench/bench-sockets/report.py --input slots --output report
-          python3 -c 'from pathlib import Path; s=Path("report/summary.md").read_text().split("## Per-runner measurements and diagnostics",1)[0]; print(s[:450000]); print("Full measurements and diagnostics: download the sockets-report artifact.")' >> "$GITHUB_STEP_SUMMARY"
+          status=$?
+          python3 -c 'from pathlib import Path; s=Path("report/summary.md").read_text().split("## Per-runner measurements and diagnostics",1)[0]; print(s.encode("utf-8")[:450000].decode("utf-8", "ignore")); print("Full measurements and diagnostics: download the sockets-report artifact.")' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1055,6 +1081,11 @@ jobs:
           for binary in socket-binaries/*; do
             file -b "$binary" | grep -q 'x86-64' || { echo "wrong architecture: $binary" >&2; exit 1; }
           done
+      - name: Check socket harness logic
+        run: |
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_harness.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_profile.py
+          /usr/bin/python3 ecosystem-bench/bench-sockets/test_report.py
       - name: Check profiler control paths
         run: /usr/bin/python3 ecosystem-bench/bench-sockets/diagnostic-trial.py --binaries socket-binaries --out socket-diagnostics
       - name: Upload trial diagnostics

@@ -99,16 +99,33 @@ fn=(1)
             with self.assertRaises(profile.Invalid):
                 profile.validate_mixed(settings, ["h2load", "-D30"])
 
+    def test_h2load_requires_the_expected_protocol(self):
+        summary = ("requests: 5 total, 5 started, 5 done, 5 succeeded, 0 failed\n"
+                   "status codes: 5 2xx, 0 3xx, 0 4xx, 0 5xx\n")
+        for protocol in ("http/1.1", "h2c", "h2"):
+            output = f"Application protocol: {protocol}\n" + summary
+            self.assertEqual(profile.parse_h2load(output, 5, protocol)["done"], 5)
+            with self.assertRaisesRegex(profile.Invalid, "application protocol"):
+                profile.parse_h2load(output, 5, "wrong")
+        with self.assertRaisesRegex(profile.Invalid, "application protocol"):
+            profile.parse_h2load(summary, 5, "h2")
+        with self.assertRaisesRegex(profile.Invalid, "application protocol"):
+            profile.parse_h2load("Application protocol: h2\nApplication protocol: h2\n" + summary, 5, "h2")
+
     def test_config_rejects_secrets_and_overlapping_cpus(self):
         config = {"metric": "strace", "role": "server", "contender": "hyper", "family": "8a",
                   "command": ["server"], "warmup_command": ["h2load"], "load_command": ["h2load"],
                   "port": 8000, "target_cpus": [1], "load_cpus": [2], "env": {},
-                  "expected_completed": 5}
+                  "expected_completed": 5, "expected_protocol": "h2c"}
         self.assertIs(profile.validate_config(config), config)
         with self.assertRaises(profile.Invalid):
             profile.validate_config({**config, "env": {"GH_TOKEN": "not-saved"}})
         with self.assertRaises(profile.Invalid):
             profile.validate_config({**config, "load_cpus": [1]})
+        with self.assertRaises(profile.Invalid):
+            profile.validate_config({**config, "expected_protocol": "http/1.0"})
+        with self.assertRaises(profile.Invalid):
+            profile.validate_config({key: value for key, value in config.items() if key != "expected_protocol"})
 
     def test_mixed_counts_allow_one_cutoff_small_but_no_failures(self):
         with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
@@ -122,9 +139,11 @@ fn=(1)
             request_log.write_text("".join(f"{i} 200 20\n" for i in range(5)))
             config = {"load_command": ["h2load", "-D5", f"--log-file={request_log}"],
                       "load_cpus": [2], "expected_completed": None,
+                      "expected_protocol": "h2c",
                       "mixed": {"link_mbit": 100, "duration_seconds": 5,
                                 "preflight_path": str(preflight)}}
-            summary = ("requests: 5 total, 10 started, 5 done, 5 succeeded, 0 failed\n"
+            summary = ("Application protocol: h2c\n"
+                       "requests: 5 total, 10 started, 5 done, 5 succeeded, 0 failed\n"
                        "status codes: 10 2xx, 0 3xx, 0 4xx, 0 5xx")
             with patch.object(profile, "run_command", return_value=summary):
                 completed, mixed = profile.run_server_load(config, {}, out, [], 1)
@@ -134,6 +153,9 @@ fn=(1)
             with patch.object(profile, "run_command", return_value=summary.replace("0 failed", "1 failed")):
                 with self.assertRaises(profile.Invalid):
                     profile.run_server_load(config, {}, out, [], 1)
+            with patch.object(profile, "run_command", return_value=summary.replace("h2c", "http/1.1")):
+                with self.assertRaisesRegex(profile.Invalid, "application protocol"):
+                    profile.run_server_load(config, {}, out, [], 1)
             with self.assertRaises(profile.Invalid):
                 profile.parse_request_log("123 -1 50\n")
 
@@ -141,12 +163,13 @@ fn=(1)
         config = {"metric": "strace", "role": "server", "contender": "hyper", "family": "8a",
                   "command": ["server"], "warmup_command": ["h2load"], "load_command": ["h2load"],
                   "port": 8000, "target_cpus": [1], "load_cpus": [2], "env": {},
-                  "expected_completed": 5}
+                  "expected_completed": 5, "expected_protocol": "h2c"}
         events = []
         target = SimpleNamespace(pid=42, returncode=None, poll=lambda: None)
         tracer = SimpleNamespace(pid=43, returncode=0, poll=lambda: 0)
         summary = "100.00 0.000100 6 15 2 read\n100.00 0.000100 6 15 2 total\n"
-        warmup = "requests: 5 total, 5 started, 5 done, 5 succeeded, 0 failed\nstatus codes: 5 2xx, 0 3xx, 0 4xx, 0 5xx"
+        warmup = ("Application protocol: h2c\nrequests: 5 total, 5 started, 5 done, 5 succeeded, 0 failed\n"
+                  "status codes: 5 2xx, 0 3xx, 0 4xx, 0 5xx")
         with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
             out = Path(temp)
 
@@ -171,7 +194,10 @@ fn=(1)
             ):
                 result, raw = {}, []
                 profile.profile(config, out, result, raw, out)
-        self.assertEqual(events, ["start", "ready", "warmup", "attach", "load", "detach"])
+                with patch.object(profile, "run_command", return_value=warmup.replace("h2c", "http/1.1")):
+                    with self.assertRaisesRegex(profile.Invalid, "application protocol"):
+                        profile.profile(config, out, {}, [], out)
+        self.assertEqual(events, ["start", "ready", "warmup", "attach", "load", "detach", "start", "ready"])
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["completed"], 5)
         self.assertEqual(result["calls_per_exchange"], {"read": 3})
@@ -226,6 +252,68 @@ fn=(1)
         self.assertEqual(events, ["start", "attach", "release", "complete", "detach"])
         self.assertEqual(target.stdin.value, b"\n")
         self.assertEqual(result["completed"], 5)
+
+    def test_aggregate_alarm_records_failure_and_is_cleared(self):
+        config = {"metric": "strace", "role": "client", "contender": "hyper", "family": "8e",
+                  "command": ["client"], "warmup_command": [], "load_command": [], "port": None,
+                  "target_cpus": [1], "load_cpus": [2], "env": {}, "expected_completed": 5,
+                  "timeout_seconds": 12}
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
+            root = Path(temp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(config))
+            out = root / "output"
+            with patch.object(profile.sys, "argv", ["profile.py", "--config", str(config_path), "--out", str(out)]), patch.object(
+                profile.signal, "signal", return_value=profile.signal.SIG_DFL
+            ), patch.object(profile.signal, "setitimer") as timer, patch.object(
+                profile, "profile", side_effect=lambda *_args: profile.interrupted(profile.signal.SIGALRM, None)
+            ):
+                self.assertEqual(profile.main(), 1)
+            result = json.loads((out / "result.json").read_text())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "profiling exceeded its aggregate timeout")
+        self.assertEqual([call.args[1] for call in timer.call_args_list], [12, 0])
+
+    def test_sigterm_stops_started_target(self):
+        config = {"metric": "strace", "role": "server", "contender": "hyper", "family": "8a",
+                  "command": ["server"], "warmup_command": ["h2load"], "load_command": ["h2load"],
+                  "port": 8000, "target_cpus": [1], "load_cpus": [2], "env": {},
+                  "expected_completed": 5}
+        target = SimpleNamespace(pid=42, poll=lambda: None)
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
+            out = Path(temp)
+            with patch.object(profile, "require_tool", return_value="tool"), patch.object(
+                profile.os, "sched_setaffinity", create=True
+            ), patch.object(profile.os, "sched_getaffinity", return_value={1, 2}, create=True), patch.object(
+                profile, "launch", return_value=target
+            ), patch.object(
+                profile, "await_port", side_effect=lambda *_args: profile.interrupted(profile.signal.SIGTERM, None)
+            ), patch.object(profile, "stop_process") as stop:
+                with self.assertRaisesRegex(profile.Invalid, "interrupted by signal"):
+                    profile.profile(config, out, {}, [], out)
+            stop.assert_any_call(target, members=[])
+
+    def test_interruption_stops_load_process(self):
+        proc = SimpleNamespace(wait=lambda **_kw: profile.interrupted(profile.signal.SIGALRM, None))
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
+            with patch.object(profile, "launch", return_value=proc), patch.object(profile, "stop_process") as stop:
+                with self.assertRaisesRegex(profile.Invalid, "aggregate timeout"):
+                    profile.run_command(["load"], [2], {}, Path(temp), [], "load", 12)
+            stop.assert_called_once_with(proc)
+
+    def test_elevated_tracer_shutdown_is_scoped_to_its_session(self):
+        proc = SimpleNamespace(pid=42, privileged_tracer=True, poll=lambda: None)
+        with patch.object(profile.shutil, "which", side_effect=["/usr/bin/sudo", "/usr/bin/kill"]), patch.object(
+            profile.os, "getsid", return_value=42
+        ), patch.object(profile.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            profile.signal_process_group(proc, profile.signal.SIGINT)
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "-n", "/usr/bin/kill", "-2", "--", "-42"])
+        with patch.object(profile.shutil, "which", side_effect=["/usr/bin/sudo", "/usr/bin/kill"]), patch.object(
+            profile.os, "getsid", return_value=99
+        ), patch.object(profile.subprocess, "run") as run:
+            with self.assertRaisesRegex(profile.Unavailable, "owns its session"):
+                profile.signal_process_group(proc, profile.signal.SIGINT)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

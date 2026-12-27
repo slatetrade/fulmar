@@ -19,6 +19,10 @@ def load_args(h2load, name, case, fixture, port, count):
             "-t1", f"-n{count}", "-N10s"]
     if case["protocol"] == "h1":
         argv.append("--h1")
+    elif case["tls"]:
+        argv.append("--alpn-list=h2")
+    else:
+        argv.append("--no-tls-proto=h2c")
     if case["tls"]:
         argv.append("--tls13-ciphers=TLS_AES_128_GCM_SHA256")
     if case["method"] == "POST":
@@ -45,7 +49,10 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
              "target_cpus": cpus["server"] if family == "server" else cpus["load"],
              "load_cpus": cpus["load"] if family == "server" else cpus["server"],
              "env": {"OPENSSL_CONF": str(fixture["openssl_conf"]), "SSL_CERT_FILE": str(fixture["ca"])},
-             "expected_completed": count, "timeout_seconds": 240,
+             "expected_protocol": ("http/1.1" if case["protocol"] == "h1" else
+                                   ("h2" if case["tls"] else "h2c")),
+             "expected_completed": count,
+             "timeout_seconds": 120 if case["row"] == "8b" else 90 if case["row"] in ("8c", "8d") else 60,
              "warmup_command": [], "load_command": []}
     if family == "server":
         value["command"] = native.server_command(name, binary, port, case, fixture)
@@ -59,7 +66,7 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port):
         if case["row"] == "8c":
             log = fixture["root"] / f"profile-mixed-{name}-{metric}-{port}.tsv"
             uris = mixed_uris(name, case, port, fixture)
-            value["load_command"] = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s",
+            value["load_command"] = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s", "--no-tls-proto=h2c",
                                      "-i", str(uris), f"--log-file={log}"]
             value["expected_completed"] = None
             proof = fixture["root"] / f"profile-proof-{name}-{metric}-{port}.json"
@@ -86,15 +93,28 @@ def invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
     value = config(metric, name, family, binary, case, fixture, cpus, h2load, port)
     config_path.write_text(json.dumps(value, indent=2) + "\n")
     try:
-        result = subprocess.run(["/usr/bin/python3", str(script), "--config", str(config_path),
-                                 "--out", str(output)], capture_output=True, text=True, timeout=300,
-                                preexec_fn=run.affinity(cpus["allowed"]))
+        proc = subprocess.Popen(["/usr/bin/python3", str(script), "--config", str(config_path),
+                                 "--out", str(output)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, preexec_fn=run.affinity(cpus["allowed"]))
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=value["timeout_seconds"] + 20)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
         (raw / f"profile-{metric}-{name}-launcher.json").write_text(json.dumps(
-            {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}, indent=2) + "\n")
+            {"returncode": proc.returncode, "timed_out": timed_out, "stdout": stdout, "stderr": stderr}, indent=2) + "\n")
         result_file = output / "result.json"
         if not result_file.is_file():
             return {"contender": name, "family": family, "status": "failed", "reason": "profiler emitted no result"}
         parsed = json.loads(result_file.read_text())
+        if timed_out:
+            parsed.update(status="failed", reason="profiler exceeded its time limit")
         retained = []
         for name in parsed.get("raw", []):
             path = output / name
@@ -112,5 +132,5 @@ def invoke(metric, name, family, binary, case, fixture, cpus, h2load, port, raw)
         parsed["raw"] = [str(artifact_dir / name) for name in retained]
         parsed["artifact_dir"] = str(artifact_dir)
         return parsed
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {"contender": name, "family": family, "status": "failed", "reason": repr(exc)}

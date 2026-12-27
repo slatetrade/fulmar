@@ -54,8 +54,11 @@ def cases():
 
 def group(entry):
     row = entry["row"]
-    if row == "8f":
-        return f'{row}-{entry["protocol"]}-{"tls" if entry["tls"] else "plain"}'
+    transport = f'{entry["protocol"]}-{"tls" if entry["tls"] else "plain"}'
+    if row == "8a" and entry["protocol"] == "h2":
+        return f'{row}-{transport}-c{entry["connections"]}'
+    if row in ("8a", "8d", "8e", "8f"):
+        return f"{row}-{transport}"
     return f'{row}-{entry["protocol"]}'
 
 
@@ -84,7 +87,7 @@ def plan(expression, smoke=False):
             first.setdefault(entry["row"], group(entry))
         smoke_groups = set(first.values())
         if any(entry["row"] == "8a" and entry["protocol"] == "h2" and entry["tls"] for entry in selected):
-            smoke_groups.add("8a-h2")
+            smoke_groups.add(next(group(entry) for entry in selected if entry["row"] == "8a" and entry["protocol"] == "h2" and entry["tls"]))
         groups = sorted(smoke_groups)
     return {"include": [{"os": os_name, "arch": arch, "slot": slot, "group": name}
                         for name in groups for os_name, arch, slot in slots]}

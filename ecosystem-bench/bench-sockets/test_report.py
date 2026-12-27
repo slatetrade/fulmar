@@ -108,6 +108,9 @@ class ReportingTests(unittest.TestCase):
         data = result()
         data["case"].pop("concurrency")
         self.assertFalse(self.analyze(data)["ranking"])
+        data = result()
+        data["rounds"][0]["application_protocol"] = "h2"
+        self.assertFalse(self.analyze(data)["ranking"])
 
     def test_failed_or_malformed_records_are_retained_and_excluded(self):
         data = result()
@@ -179,15 +182,17 @@ class ReportingTests(unittest.TestCase):
         self.assertFalse(self.analyze(mixed)["ranking"])
         proof = {"family": "server", "status": "ok", "interval_seconds": 5,
                  "started": 1004, "done": 1000, "intentional_incomplete_streams": 4, "cutoff_small_streams": 0,
+                 "traffic_data_bytes": 401000, "long_data_bytes_at_least": 1000,
                  "preflight": {"long_stream_bytes": {str(n): 100 for n in (1, 3, 5, 7)},
                                "long_ended": False, "small_status": 200, "small_body_bytes": 400},
                  "shaping": {"kind": "tbf", "rate_mbit": 100}}
         for sample in mixed["rounds"]:
-            sample.update(started=1004, done=1000, intentional_incomplete_streams=4, cutoff_small_streams=0)
+            sample.update(started=1004, done=1000, intentional_incomplete_streams=4, cutoff_small_streams=0,
+                          traffic_data_bytes=401000, long_data_bytes_at_least=1000)
             sample["mixed_evidence"] = deepcopy(proof)
             if sample["contender"] == "hyper":
-                sample.update(requested=0, completed=900, started=904, done=900)
-                sample["mixed_evidence"].update(started=904, done=900)
+                sample.update(requested=0, completed=900, started=904, done=900, traffic_data_bytes=361000)
+                sample["mixed_evidence"].update(started=904, done=900, traffic_data_bytes=361000)
         self.assertTrue(self.analyze(mixed)["ranking"])
         mixed["rounds"][0]["mixed_evidence"]["preflight"]["long_ended"] = True
         self.assertFalse(self.analyze(mixed)["ranking"])
@@ -218,12 +223,14 @@ class ReportingTests(unittest.TestCase):
         for sample in data["rounds"]:
             sample.update(started=1005, done=1000, completed=1000,
                           intentional_incomplete_streams=4, cutoff_small_streams=1,
+                          traffic_data_bytes=401400, long_data_bytes_at_least=1000,
                           response_bytes=400)
             data["mixed"].append({
                 "contender": sample["contender"], "family": "server", "status": "ok",
                 "round": sample["round"], "mode": sample["mode"], "interval_seconds": 5,
                 "started": 1005, "done": 1000, "intentional_incomplete_streams": 4,
-                "cutoff_small_streams": 1,
+                "cutoff_small_streams": 1, "traffic_data_bytes": 401400,
+                "long_data_bytes_at_least": 1000,
                 "preflight": {"long_stream_bytes": {str(n): 100 for n in (1, 3, 5, 7)},
                               "long_ended": False, "small_status": 200, "small_body_bytes": 400},
                 "shaping": {"kind": "tbf", "rate_mbit": 100},
@@ -252,6 +259,10 @@ class ReportingTests(unittest.TestCase):
         bad["rounds"][0].update(started=1006, cutoff_small_streams=2)
         bad["mixed"][0].update(started=1006, cutoff_small_streams=2)
         self.assertFalse(self.analyze(bad)["ranking"])
+        bad = deepcopy(data)
+        bad["rounds"][0].update(traffic_data_bytes=400001, long_data_bytes_at_least=1)
+        bad["mixed"][0].update(traffic_data_bytes=400001, long_data_bytes_at_least=1)
+        self.assertFalse(self.analyze(bad)["ranking"])
 
     def test_cli_produces_ranked_and_invalid_input_evidence(self):
         good = self.root / "runner-1" / "case"
@@ -266,6 +277,28 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(summary["observations"][0]["comparison"]["rank"], 2)
         self.assertEqual(len(summary["input_errors"]), 1)
         self.assertIn("hyper 1.50×", (output / "summary.md").read_text())
+
+    def test_cli_reports_missing_runner_case_markers(self):
+        good = self.root / "runner-1" / "case"
+        missing = self.root / "runner-2" / "group"
+        good.mkdir(parents=True)
+        missing.mkdir(parents=True)
+        (good / "result.json").write_text(json.dumps(result()))
+        marker = {"slot": "x86-2", "group": "8a-h1-plain", "run_id": "123",
+                  "missing_cases": ["8a-h1-plain-c1-m1", "8a-h1-plain-c32-m1"],
+                  "error": "runner did not produce a case result"}
+        (missing / "infrastructure.json").write_text(json.dumps(marker))
+        output = self.root / "rendered"
+        self.assertEqual(report.main(["--input", str(self.root), "--output", str(output)]), 0)
+        summary = json.loads((output / "summary.json").read_text())
+        error = summary["input_errors"][0]
+        self.assertEqual(error["kind"], "infrastructure")
+        self.assertEqual(error["slot"], "x86-2")
+        self.assertEqual(error["group"], "8a-h1-plain")
+        self.assertEqual(error["missing_cases"], marker["missing_cases"])
+        markdown = (output / "summary.md").read_text()
+        for text in ("x86-2", "8a-h1-plain", marker["run_id"], *marker["missing_cases"]):
+            self.assertIn(text, markdown)
 
 
 if __name__ == "__main__":

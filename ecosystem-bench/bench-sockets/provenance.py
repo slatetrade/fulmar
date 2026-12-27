@@ -65,12 +65,22 @@ def verify(root, os_name, branch, repository, rustc):
         if meta.get("program") not in ("nginx", "nghttp2") and meta.get("rustc") != rustc:
             raise ValueError(f"Rust toolchain mismatch: {directory}")
         sums = directory / "provenance" / "binaries.sha256"
+        bin_dir = directory / "bin"
+        actual = {item.name for item in bin_dir.iterdir() if item.is_file()} if bin_dir.is_dir() else set()
+        if actual and not sums.is_file():
+            raise ValueError(f"missing binary hashes: {directory}")
+        recorded_names = set()
         if sums.is_file():
             for line in sums.read_text().splitlines():
                 expected_sum, recorded = line.split(maxsplit=1)
-                binary = directory / "bin" / Path(recorded.strip().lstrip("*")).name
+                binary = bin_dir / Path(recorded.strip().lstrip("*")).name
+                if binary.name in recorded_names:
+                    raise ValueError(f"duplicate binary digest: {binary}")
+                recorded_names.add(binary.name)
                 if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != expected_sum:
                     raise ValueError(f"binary digest mismatch: {binary}")
+        if actual != recorded_names:
+            raise ValueError(f"binary/hash set differs: {directory}")
         expected_arch = "ARM64" if os_name.endswith("-arm") else "X64"
         if meta.get("runner_arch") != expected_arch:
             raise ValueError(f"runner architecture mismatch: {directory}")

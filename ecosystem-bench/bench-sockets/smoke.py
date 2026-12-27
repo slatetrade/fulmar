@@ -24,17 +24,13 @@ def server(name, binary, case, fixture, cpus, logfile):
     command = native.server_command(name, binary, port, case, fixture)
     with logfile.open("w") as log:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                env=native.environment(fixture), preexec_fn=run.affinity(cpus))
+                                env=native.environment(fixture), start_new_session=True,
+                                preexec_fn=run.affinity(cpus))
         try:
             run.await_server(proc, port)
             yield port, command
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            native.stop_server(proc)
 
 
 def validate_server(name, port, case, fixture, out):

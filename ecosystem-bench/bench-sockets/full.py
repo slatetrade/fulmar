@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import selectors
 import socket
 import statistics
@@ -111,18 +112,13 @@ def server(name, binary, case, fixture, cpus, log_path, counting=False):
     with log_path.open("w") as log:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE if counting else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE if counting else log, stderr=log,
-                                text=counting, env=native.environment(fixture),
+                                text=counting, env=native.environment(fixture), start_new_session=True,
                                 preexec_fn=run.affinity(cpus))
         try:
             run.await_server(proc, port)
             yield proc, port, argv
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            native.stop_server(proc)
 
 
 def url(case, port, name):
@@ -173,11 +169,29 @@ def validate(name, case, port, fixture, out, cpus):
             "headers_file": str(head_path), "raw": str(out)}
 
 
+def expected_protocol(case):
+    if case["protocol"] == "h1":
+        return "http/1.1"
+    return "h2" if case["tls"] else "h2c"
+
+
+def verify_protocol(text, case):
+    match = re.search(r"^Application protocol:\s*(\S+)\s*$", text, re.MULTILINE)
+    expected = expected_protocol(case)
+    if not match or match.group(1) != expected:
+        raise ValueError(f"h2load protocol differs: expected {expected}, got {match.group(1) if match else 'missing'}")
+    return expected
+
+
 def h2load_args(h2load, name, case, port, fixture, requests, rate=None, logfile=None):
     argv = [str(h2load), f'-c{case["connections"]}', f'-m{case["streams"]}',
             "-t1", f"-n{requests}", "-N10s"]
     if case["protocol"] == "h1":
         argv.append("--h1")
+    elif case["tls"]:
+        argv.append("--alpn-list=h2")
+    else:
+        argv.append("--no-tls-proto=h2c")
     if case["tls"]:
         argv.append("--tls13-ciphers=TLS_AES_128_GCM_SHA256")
     if case["method"] == "POST":
@@ -262,7 +276,8 @@ def server_sample(name, binary, case, fixture, cpus, out, requests, rate, h2load
     with server(name, binary, case, fixture, cpus["server"], out.with_suffix(".server.log")) as (proc, port, argv):
         verified = validate(name, case, port, fixture, out.with_suffix(".validation.json"), cpus["load"])
         warm = h2load_args(h2load, name, case, port, fixture, min(200, requests))
-        command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
+        warm_result = command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
+        verify_protocol(warm_result.stdout, case)
         log = out.with_suffix(".tsv")
         log.unlink(missing_ok=True)
         load = h2load_args(h2load, name, case, port, fixture, requests, rate, log)
@@ -272,12 +287,14 @@ def server_sample(name, binary, case, fixture, cpus, out, requests, rate, h2load
             result = command(load, out=out, env=native.environment(fixture), cpus=cpus["load"], timeout=90)
             elapsed = time.monotonic_ns() - start
             after = cpu_snapshot(proc.pid)
+        protocol = verify_protocol(result.stdout, case)
         completed = run.parse_load(result.stdout, requests)
         user_ns, sys_ns = cpu_delta(before, after)
         sample = {"requested": requests, "completed": completed, "errors": 0, "elapsed_ns": elapsed,
                   "user_ns": user_ns, "sys_ns": sys_ns, "rps": completed * 1e9 / elapsed,
                   "cpu_ns_per_exchange": (user_ns + sys_ns) / completed,
-                  "response_bytes": case["response_bytes"], "p50_us": None, "p99_us": None,
+                  "response_bytes": case["response_bytes"], "application_protocol": protocol,
+                  "p50_us": None, "p99_us": None,
                   "rate_per_connection": rate, "raw": str(out), "cpu_before": before, "cpu_after": after,
                   "idle_evidence": idle}
         if rate is not None:
@@ -336,12 +353,14 @@ def server_allocations(name, binary, case, fixture, cpus, out, requests, h2load)
         startup_total = read_count(proc)
         validate(name, case, port, fixture, out.with_suffix(".validation.json"), cpus["load"])
         warm = h2load_args(h2load, name, case, port, fixture, 200)
-        command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
+        warm_result = command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
+        verify_protocol(warm_result.stdout, case)
         warm_total = read_count(proc)
         with idle_connections(proc, port, case, cpus, out) as idle:
             start = read_count(proc)
             load = h2load_args(h2load, name, case, port, fixture, requests)
             result = command(load, out=out, env=native.environment(fixture), cpus=cpus["load"])
+            verify_protocol(result.stdout, case)
             done = run.parse_load(result.stdout, requests)
             end = read_count(proc)
         return {"contender": name, "family": "server", "status": "ok", "completed": done,
@@ -405,7 +424,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             stream.write((small_url + "\n") * 300000)
         log = out.with_suffix(".tsv")
         log.unlink(missing_ok=True)
-        argv = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s", "-i", str(uris),
+        argv = [str(h2load), "-c1", "-m5", "-t1", "-D5s", "-N10s", "--no-tls-proto=h2c", "-i", str(uris),
                 f"--log-file={log}"]
         if rate is not None:
             argv.append(f"--rps={rate}")
@@ -416,6 +435,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
         elapsed = time.monotonic_ns() - start
         after = cpu_snapshot(proc.pid)
         count_after = read_count(proc) if counting else None
+        protocol = verify_protocol(result.stdout, case)
         match = run.REQUESTS.search(result.stdout)
         if not match:
             raise ValueError("could not parse mixed request counts")
@@ -424,9 +444,18 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
         successful = [row for row in rows if len(row) >= 3 and row[1] == "200"]
         if len(successful) < 20 or any(len(row) < 3 or row[1] not in ("200", "-1") for row in rows):
             raise ValueError("mixed request log has insufficient small responses or invalid statuses")
+        if succeeded != len(successful):
+            raise ValueError("mixed success count differs from completed 200 responses")
+        traffic = re.search(r"traffic:\s+\S+\s+\((\d+)\) total,.*?,\s+\S+\s+\((\d+)\) data", result.stdout)
+        if not traffic:
+            raise ValueError("mixed traffic byte totals are missing")
+        data_bytes = int(traffic.group(2))
         outstanding = started - done
         if outstanding not in (4, 5):
             raise ValueError(f"unexpected streams in flight: started={started}, done={done}")
+        long_bytes = data_bytes - (len(successful) + outstanding - 4) * 400
+        if long_bytes <= 0 or data_bytes >= 268435456:
+            raise ValueError("mixed DATA bytes do not demonstrate active unfinished long streams")
         p50 = run.quantile([int(row[2]) for row in successful], .50)
         p99 = run.quantile([int(row[2]) for row in successful], .99)
         compressed = log.with_suffix(".tsv.gz")
@@ -438,10 +467,12 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
         completed = len(successful)
         sample = {"requested": total, "started": started, "done": done, "completed": completed,
                   "errors": max(0, failed), "intentional_incomplete_streams": 4,
-                  "cutoff_small_streams": outstanding - 4,
+                  "cutoff_small_streams": outstanding - 4, "traffic_data_bytes": data_bytes,
+                  "long_data_bytes_at_least": long_bytes,
                   "elapsed_ns": elapsed, "user_ns": user_ns, "sys_ns": sys_ns,
                   "rps": completed * 1e9 / elapsed, "cpu_ns_per_exchange": (user_ns + sys_ns) / completed,
-                  "response_bytes": 400, "p50_us": p50 if rate is not None else None,
+                  "response_bytes": 400, "application_protocol": protocol,
+                  "p50_us": p50 if rate is not None else None,
                   "p99_us": p99 if rate is not None else None, "rate_per_connection": rate,
                   "raw": str(out), "request_log": str(compressed), "cpu_before": before, "cpu_after": after}
         if counting:
@@ -453,6 +484,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
         evidence = {"family": "server", "status": "ok", "preflight": proof, "shaping": shaping,
                     "interval_seconds": 5, "started": started, "done": done,
                     "intentional_incomplete_streams": 4, "cutoff_small_streams": outstanding - 4,
+                    "traffic_data_bytes": data_bytes, "long_data_bytes_at_least": long_bytes,
                     "raw": str(preflight)}
         return {"status": 200, "http_version": "2", "content_type": "application/octet-stream",
                 "body_verified": True, "body_bytes": 400, "preflight": str(preflight)}, sample, evidence
@@ -543,6 +575,20 @@ def save(path, value):
     tmp.replace(path)
 
 
+def rotated_order(active, round_no):
+    groups = {}
+    for entry in active:
+        groups.setdefault(entry[1], []).append(entry)
+    families = list(groups)
+    offset = (round_no - 1) % len(families)
+    order = []
+    for family in families[offset:] + families[:offset]:
+        members = groups[family]
+        shift = (round_no - 1) % len(members)
+        order.extend(members[shift:] + members[:shift])
+    return order
+
+
 def needs_profile(ours, rival):
     return ours > rival * 0.95
 
@@ -616,8 +662,7 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
     save(result_path, record)
     for mode in ("saturated", "fixed"):
         for round_no in range(1, args.rounds + 1):
-            offset = (round_no - 1) % len(active)
-            for contender in active[offset:] + active[:offset]:
+            for contender in rotated_order(active, round_no):
                 name, family, _ = contender
                 measured_rate = rate if mode == "fixed" else None
                 requests = fixed_requests if mode == "fixed" else saturated_requests
