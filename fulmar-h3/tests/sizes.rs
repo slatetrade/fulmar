@@ -4,8 +4,12 @@
 use core::time::Duration;
 use fulmar_h3::{
   ClientOptions, Limits, ServerOptions,
-  engine::{Client, ClientConfig, Ecn, Engine, Event, RecvMeta, Server, ServerConfig, ShardId},
+  engine::{
+    BodyRead, Client, ClientConfig, Ecn, Engine, Event, RecvMeta, RequestSettings, Server,
+    ServerConfig, ShardId,
+  },
 };
+use fulmar_proto::{BodyLength, Method, Request, ResponseHead, StatusCode};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
   crypto::{CryptoProvider, Identity, kx::NamedGroup},
@@ -28,6 +32,8 @@ use std::{
 struct Counting;
 
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+static LARGE_ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SCRATCH_ALLOC_THRESHOLD: usize = 64 * 1024;
 
 // SAFETY: every call delegates directly to `System` with identical arguments and invariants;
 // atomic byte tracking does not allocate or unwind.
@@ -36,6 +42,9 @@ unsafe impl GlobalAlloc for Counting {
     let ptr = unsafe { System.alloc(layout) };
     if !ptr.is_null() {
       LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+      if layout.size() >= SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     ptr
   }
@@ -44,6 +53,9 @@ unsafe impl GlobalAlloc for Counting {
     let ptr = unsafe { System.alloc_zeroed(layout) };
     if !ptr.is_null() {
       LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+      if layout.size() >= SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     ptr
   }
@@ -53,6 +65,9 @@ unsafe impl GlobalAlloc for Counting {
     if !new_ptr.is_null() {
       let delta = (new_size as isize) - (layout.size() as isize);
       LIVE_BYTES.fetch_add(delta, Ordering::Relaxed);
+      if new_size >= SCRATCH_ALLOC_THRESHOLD && layout.size() < SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     new_ptr
   }
@@ -304,5 +319,148 @@ fn sizes() {
   assert!(
     (server_min..=server_max).contains(&server_per_conn),
     "idle server connection size {server_per_conn} B outside +-10% of {SERVER_BASELINE} B ({server_min}..={server_max})"
+  );
+
+  // Also verify shared client scratch-buffer reuse: 100 consecutive GETs on one client with NO
+  // `handle_timeout` between them allocate the ~72 KiB client scratch buffer ONCE, not 100 times!
+  let (c_tls2, s_tls2) = make_tls(provider());
+  let c_cfg2 = ClientConfig::new(ClientOptions::new(c_tls2)).unwrap();
+  let s_cfg2 = ServerConfig::new(ServerOptions::new(s_tls2)).unwrap();
+  let mut c = Engine::<Client>::new(c_cfg2, false, start).unwrap();
+  let mut s = Engine::<Server>::new(s_cfg2, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(99, start);
+  let ca: SocketAddr = "192.0.2.1:41000".parse().unwrap();
+  let cid = c.connect(start, sa, "localhost").unwrap();
+  let mut buf = Vec::with_capacity(16_384);
+  let mut c_ok = false;
+  let mut s_ok = false;
+  while !(c_ok && s_ok) {
+    while let Some(tx) = c.poll_transmit(net.now(), 10, &mut buf) {
+      net.send(
+        ca,
+        tx.destination(),
+        ecn_bits(tx.ecn()),
+        tx.segment_size(),
+        &buf,
+      );
+    }
+    while let Some(tx) = s.poll_transmit(net.now(), 10, &mut buf) {
+      net.send(
+        sa,
+        tx.destination(),
+        ecn_bits(tx.ecn()),
+        tx.segment_size(),
+        &buf,
+      );
+    }
+    while let Some(ev) = c.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        c_ok = true;
+      }
+    }
+    while let Some(ev) = s.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        s_ok = true;
+      }
+    }
+    if c_ok && s_ok {
+      break;
+    }
+    let at = net.next().unwrap();
+    for a in net.advance(at) {
+      let m = RecvMeta::new(a.from());
+      if a.to() == ca {
+        c.handle_datagrams(at, &m, a.data());
+      } else {
+        s.handle_datagrams(at, &m, a.data());
+      }
+    }
+  }
+
+  let before_large = LARGE_ALLOCS.load(Ordering::Relaxed);
+  for i in 0..100usize {
+    let head = Request::new(Method::GET, &format!("https://localhost/g/{i}"))
+      .unwrap()
+      .into_parts()
+      .0;
+    let ck = c
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut done = false;
+    while !done {
+      let now = net.now();
+      while let Some(tx) = c.poll_transmit(now, 10, &mut buf) {
+        net.send(
+          ca,
+          tx.destination(),
+          ecn_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while let Some(tx) = s.poll_transmit(now, 10, &mut buf) {
+        net.send(
+          sa,
+          tx.destination(),
+          ecn_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while let Some(ev) = s.poll_event() {
+        if let Event::Head(sk) = ev
+          && s.take_request(sk).is_some()
+        {
+          let _ = s.respond(
+            now,
+            sk,
+            &ResponseHead::new(StatusCode::OK),
+            BodyLength::Exact(0),
+            true,
+          );
+          s.release(now, sk);
+        }
+      }
+      while let Some(ev) = c.poll_event() {
+        if let Event::Head(k) = ev
+          && k == ck
+          && c.take_response(k).is_some()
+        {
+          let mut b = Vec::new();
+          if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+            c.release(now, k);
+            done = true;
+          }
+        }
+      }
+      if done {
+        break;
+      }
+      let at = net.next().unwrap();
+      for a in net.advance(at) {
+        let m = RecvMeta::new(a.from());
+        if a.to() == ca {
+          c.handle_datagrams(at, &m, a.data());
+        } else {
+          s.handle_datagrams(at, &m, a.data());
+        }
+      }
+    }
+  }
+  let scratch_allocs = LARGE_ALLOCS.load(Ordering::Relaxed) - before_large;
+  assert!(
+    scratch_allocs <= 4,
+    "expected client scratch buffer to be allocated once across 100 consecutive GETs, got {scratch_allocs} >=64 KiB allocations"
+  );
+  assert!(
+    scratch_allocs >= 1,
+    "expected at least one >=64 KiB client scratch buffer allocation"
   );
 }
