@@ -1390,7 +1390,11 @@ fn row_x10() {
   let certs = Ed25519Certs::new(fast_provider());
   let sa = addr("192.0.2.2:443");
   let start = epoch();
-  let c_limits = default_test_limits(false).with_max_head_bytes(256);
+  let c_limits = default_test_limits(false).with_common(
+    fulmar_proto::Limits::client()
+      .with_max_head_bytes(256)
+      .with_max_fields(4),
+  );
   let mut client = Engine::<Client>::new(
     make_client_cfg(&certs, c_limits, Timeouts::client(), None),
     false,
@@ -1886,7 +1890,7 @@ fn no_post_twice() {
   let mut next_order_id: u64 = 1;
   let mut exchanges_played: usize = 0;
 
-  let mut check_order = |id: u64, succeeded: bool, reported: bool, acted: &BTreeMap<u64, usize>| {
+  let check_order = |id: u64, succeeded: bool, reported: bool, acted: &BTreeMap<u64, usize>| {
     let count = acted.get(&id).copied().unwrap_or(0);
     assert!(
       count <= 1,
