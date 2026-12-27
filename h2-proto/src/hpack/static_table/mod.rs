@@ -14,6 +14,20 @@ pub(super) fn tag(index: usize) -> Tag {
   STATIC_TAGS.get(index).copied().unwrap_or(Tag::NONE)
 }
 
+/// Returns the entry that has `value`, among those with the same name as the one at
+/// `first`, which has to be the first of them, as [`find_name`] returns it.
+#[inline]
+pub(super) fn with_value(first: usize, value: &[u8]) -> Option<usize> {
+  let entries = match first {
+    // `:method`, `:path`, `:scheme`
+    2 | 4 | 6 => 2,
+    // `:status`
+    8 => 7,
+    _ => 1,
+  };
+  (first..first.saturating_add(entries)).find(|&index| entry(index).is_some_and(|e| e.1 == value))
+}
+
 /// Returns the `(name, value)` pair at 1-based static index `index` (`1..=61`),
 /// or `None` for `0` or any index above `61`.
 #[inline]

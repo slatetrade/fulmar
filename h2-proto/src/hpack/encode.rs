@@ -6,16 +6,26 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-#[cfg(any(feature = "alloc", feature = "std"))]
-use super::table::{Blocks, memory};
 use super::{
-  DynamicTable, ENTRY_OVERHEAD, EntryMeta, HeaderField, HpackError, HuffmanMode, IndexingPolicy,
-  Tag, huffman, int, static_table,
-  table::{AnyTable, DynamicLookup, Memory, Table, on_table, validate_buffers},
+  DynamicTable, EntryMeta, HeaderField, HpackError, HuffmanMode, IndexingPolicy, Tag,
+  choose::{Choice, Seen},
+  huffman,
+  index::{Indexed, Key, NoPlaces, Places},
+  int,
+  static_table::{self, STATIC_TABLE_LEN},
+  table::{AnyTable, Memory, validate_buffers},
+};
+#[cfg(any(feature = "alloc", feature = "std"))]
+use super::{
+  index::places_for,
+  table::{Blocks, Table, memory},
 };
 use crate::{DEFAULT_HEADER_TABLE_SIZE, error::BufferTooSmallDetail};
 #[cfg(any(feature = "alloc", feature = "std"))]
-use crate::{block::Reserved, error::NoMemory};
+use crate::{
+  block::{Block, Reserved},
+  error::NoMemory,
+};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum EncodedFieldPlan {
@@ -49,6 +59,80 @@ impl EncodedFieldPlan {
   }
 }
 
+/// How a field goes out, and what the table has to do with it.
+#[derive(Copy, Clone)]
+struct Plan {
+  wire: EncodedFieldPlan,
+  /// What is known about the field.
+  tag: Tag,
+  /// What an entry of the table is to remember, and which one.
+  seen: Option<(usize, Seen)>,
+  /// Set if the field goes into the table.
+  key: Key,
+}
+
+impl Plan {
+  /// A field that the static table has at `index`.
+  #[inline]
+  fn of_static(index: usize) -> Self {
+    Self {
+      wire: EncodedFieldPlan::Indexed(index),
+      tag: static_table::tag(index),
+      seen: None,
+      key: Key::default(),
+    }
+  }
+
+  /// A field that entry `at` of the dynamic table has.
+  #[inline]
+  fn of_entry(at: usize, tag: Tag) -> Self {
+    Self {
+      wire: EncodedFieldPlan::Indexed(hpack_index(at)),
+      tag,
+      seen: Some((at, Seen::USED)),
+      key: Key::default(),
+    }
+  }
+
+  /// A literal that no table gets. `is_secret` forbids that to everyone.
+  #[inline]
+  fn literal(name_index: usize, is_secret: bool) -> Self {
+    Self {
+      wire: EncodedFieldPlan::Literal {
+        prefix_bits: 4,
+        prefix_flags: if is_secret { 0x10 } else { 0x00 },
+        name_index,
+        insert: false,
+      },
+      tag: Tag::NONE,
+      seen: None,
+      key: Key::default(),
+    }
+  }
+
+  /// A literal that goes into the table.
+  #[inline]
+  fn inserted(name_index: usize, key: Key) -> Self {
+    Self {
+      wire: EncodedFieldPlan::Literal {
+        prefix_bits: 6,
+        prefix_flags: 0x40,
+        name_index,
+        insert: true,
+      },
+      tag: Tag::NONE,
+      seen: None,
+      key,
+    }
+  }
+}
+
+/// The index on the wire of entry `at` of the dynamic table, `0` being the newest.
+#[inline]
+const fn hpack_index(at: usize) -> usize {
+  at.saturating_add(STATIC_TABLE_LEN).saturating_add(1)
+}
+
 /// Stateful RFC 7541 HPACK header-block encoder.
 ///
 /// Every slice-writing method ([`encode_field`] and
@@ -74,6 +158,27 @@ impl EncodedFieldPlan {
 pub struct Encoder<'a> {
   state: EncoderState,
   table: DynamicTable<'a>,
+  /// They lead to the entries of a table on the heap, and stay empty for another one.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  places: Block<u64>,
+}
+
+/// Runs the same expression on the encoder's table, whichever it is.
+macro_rules! on_indexed {
+  ($encoder:expr, $table:ident => $body:expr) => {
+    match &mut $encoder.table.0 {
+      AnyTable::Slices(table) => {
+        let mut places = NoPlaces;
+        let $table = &mut Indexed::new(table, &mut places);
+        $body
+      }
+      #[cfg(any(feature = "alloc", feature = "std"))]
+      AnyTable::Blocks(table) => {
+        let $table = &mut Indexed::new(table, &mut $encoder.places);
+        $body
+      }
+    }
+  };
 }
 
 /// What an encoder knows apart from its table.
@@ -115,6 +220,8 @@ impl Encoder<'static> {
     Self {
       state: EncoderState::new(0),
       table: DynamicTable::disabled(),
+      #[cfg(any(feature = "alloc", feature = "std"))]
+      places: Block::new(0),
     }
   }
 }
@@ -136,7 +243,12 @@ cfg_heap! {
     pub const fn new(max_table_size: u32) -> Self {
       let state = EncoderState::new(max_table_size);
       let table = DynamicTable::new(state.target_table_size);
-      Self { state, table }
+      let places = Block::new(places_for(u32::MAX));
+      Self {
+        state,
+        table,
+        places,
+      }
     }
   }
 
@@ -170,9 +282,7 @@ cfg_heap! {
       policy: IndexingPolicy,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<(usize, bool), HpackError> {
-      on_table!(&mut self.table.0, table => {
-        self.state.encode_field_vec(table, name, value, policy, out)
-      })
+      on_indexed!(self, table => self.state.encode_field_vec(table, name, value, policy, out))
     }
 
     /// Appends a complete sequence of `(name, value, policy)` fields to `out`,
@@ -237,9 +347,9 @@ cfg_heap! {
   }
 
   impl EncoderState {
-    fn encode_field_vec<M: Memory>(
+    fn encode_field_vec<M: Memory, P: Places>(
       &mut self,
-      table: &mut Table<M>,
+      table: &mut Indexed<'_, M, P>,
       name: &[u8],
       value: &[u8],
       policy: IndexingPolicy,
@@ -249,14 +359,15 @@ cfg_heap! {
         return Err(HpackError::EncoderInvalidated);
       }
       let had_pending = self.pending_min_update.is_some() || self.pending_final_update.is_some();
-      let plan = self.plan_field(table, name, value, policy);
-      let needed = self.most_wire_len(name, value, plan)?;
+      let mut plan = self.plan_field(table, name, value, policy);
+      plan.tag = Tag::NONE;
+      let needed = self.most_wire_len(name, value, plan.wire)?;
       let start = out.len();
       // One octet to spare: without a place in the table, the index of the name can
       // be that much longer.
       extend_zeroed(out, needed.saturating_add(1))?;
       let dst = out.get_mut(start..).unwrap_or(&mut []);
-      match self.write_field(table, HeaderField::new(name, value), Tag::NONE, plan, needed, dst) {
+      match self.write_field(table, HeaderField::new(name, value), plan, needed, dst) {
         Ok((written, did_insert)) => {
           out.truncate(start.saturating_add(written));
           Ok((written, did_insert || had_pending))
@@ -279,11 +390,13 @@ cfg_heap! {
   pub(crate) struct OwnedEncoder<A: Allocator = Global> {
     state: EncoderState,
     table: Table<Blocks<A>>,
+    /// They lead to the entries of the table.
+    places: Block<u64, A>,
   }
 
   /// `so_far` and what [`OwnedEncoder::new_in`] can need with the same number.
   pub(crate) const fn encoder_memory(max_table_size: u32, so_far: Reserved) -> Reserved {
-    memory(max_table_size, so_far)
+    memory(max_table_size, so_far).and::<u64>(places_for(max_table_size))
   }
 
   impl<A: Allocator + Clone> OwnedEncoder<A> {
@@ -291,8 +404,13 @@ cfg_heap! {
     /// `max_table_size`, whatever the peer allows.
     pub(crate) fn new_in(max_table_size: u32, alloc: A) -> Self {
       let state = EncoderState::new(max_table_size);
-      let table = Table::new_in(state.target_table_size, max_table_size, alloc);
-      Self { state, table }
+      let table = Table::new_in(state.target_table_size, max_table_size, alloc.clone());
+      let places = Block::new_in(places_for(max_table_size), alloc);
+      Self {
+        state,
+        table,
+        places,
+      }
     }
   }
 
@@ -304,6 +422,7 @@ cfg_heap! {
       Self {
         state: EncoderState::new(max_table_size),
         table: Table::<Blocks>::new(max_table_size.min(DEFAULT_HEADER_TABLE_SIZE), memory),
+        places: Block::new(places_for(memory)),
       }
     }
   }
@@ -311,7 +430,8 @@ cfg_heap! {
   impl<A: Allocator> OwnedEncoder<A> {
     /// Takes all the memory that the encoder can need, and keeps it.
     pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
-      self.table.take_all()
+      self.table.take_all()?;
+      self.places.take_all()
     }
 
     /// What the encoder is now, for [`undo`](Self::undo).
@@ -340,7 +460,8 @@ cfg_heap! {
 
     /// As [`Encoder::set_peer_max_table_size`].
     pub(crate) fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
-      self.state.set_peer_max_table_size(&mut self.table, peer_max)
+      let table = &mut Indexed::new(&mut self.table, &mut self.places);
+      self.state.set_peer_max_table_size(table, peer_max)
     }
 
     /// As [`Encoder::flush_table_size_updates`].
@@ -358,9 +479,10 @@ cfg_heap! {
       out: &mut [u8],
       check: impl FnOnce(Tag) -> Tag,
     ) -> Result<usize, HpackError> {
+      let table = &mut Indexed::new(&mut self.table, &mut self.places);
       self
         .state
-        .encode_field(&mut self.table, name, value, policy, out, check)
+        .encode_field(table, name, value, policy, out, check)
     }
 
     /// How many entries the table has.
@@ -372,6 +494,12 @@ cfg_heap! {
     #[cfg(test)]
     pub(crate) fn table_len(&self) -> usize {
       self.table.len()
+    }
+
+    /// Goes on as if `inserted` entries had gone in already.
+    #[cfg(test)]
+    pub(crate) fn start_at(&mut self, inserted: usize) {
+      self.table.start_at(inserted);
     }
   }
 }
@@ -397,7 +525,12 @@ impl<'a> Encoder<'a> {
     let state = EncoderState::new(max_table_size);
     let table =
       DynamicTable::from_validated_buffers(state.target_table_size, table_bytes, table_meta);
-    Ok(Self { state, table })
+    Ok(Self {
+      state,
+      table,
+      #[cfg(any(feature = "alloc", feature = "std"))]
+      places: Block::new(0),
+    })
   }
 
   /// Configures the outbound Huffman encoding mode ([`HuffmanMode::Auto`] by
@@ -469,7 +602,7 @@ impl<'a> Encoder<'a> {
   /// `peer_max_table_size()`. Leaves all encoder state unchanged on error.
   #[inline]
   pub fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
-    on_table!(&mut self.table.0, table => self.state.set_peer_max_table_size(table, peer_max))
+    on_indexed!(self, table => self.state.set_peer_max_table_size(table, peer_max))
   }
 
   /// Changes the encoder's active dynamic table maximum size to `new_size`
@@ -478,7 +611,7 @@ impl<'a> Encoder<'a> {
   /// encoder state unchanged on error.
   #[inline]
   pub fn set_max_table_size(&mut self, new_size: u32) -> Result<(), HpackError> {
-    on_table!(&mut self.table.0, table => self.state.set_max_table_size(table, new_size))
+    on_indexed!(self, table => self.state.set_max_table_size(table, new_size))
   }
 
   /// Emits any pending RFC 7541 §4.2 dynamic table size updates into `out`,
@@ -509,7 +642,7 @@ impl<'a> Encoder<'a> {
     policy: IndexingPolicy,
     out: &mut [u8],
   ) -> Result<usize, HpackError> {
-    on_table!(&mut self.table.0, table => {
+    on_indexed!(self, table => {
       self
         .state
         .encode_field(table, name, value, policy, out, |_| Tag::NONE)
@@ -546,9 +679,9 @@ impl EncoderState {
   }
 
   #[inline]
-  fn set_peer_max_table_size<M: Memory>(
+  fn set_peer_max_table_size<M: Memory, P: Places>(
     &mut self,
-    table: &mut Table<M>,
+    table: &mut Indexed<'_, M, P>,
     peer_max: u32,
   ) -> Result<(), HpackError> {
     if self.invalidated {
@@ -567,9 +700,9 @@ impl EncoderState {
   }
 
   #[inline]
-  fn set_max_table_size<M: Memory>(
+  fn set_max_table_size<M: Memory, P: Places>(
     &mut self,
-    table: &mut Table<M>,
+    table: &mut Indexed<'_, M, P>,
     new_size: u32,
   ) -> Result<(), HpackError> {
     if self.invalidated {
@@ -583,9 +716,9 @@ impl EncoderState {
     Ok(())
   }
 
-  fn apply_target_size<M: Memory>(
+  fn apply_target_size<M: Memory, P: Places>(
     &mut self,
-    table: &mut Table<M>,
+    table: &mut Indexed<'_, M, P>,
     new_size: u32,
   ) -> Result<(), HpackError> {
     if new_size == self.target_table_size {
@@ -636,9 +769,9 @@ impl EncoderState {
   /// `check` hears what is known about the field, and says what is to be known with the
   /// entry that it may become. It is called once, before anything changes.
   #[inline]
-  fn encode_field<M: Memory>(
+  fn encode_field<M: Memory, P: Places>(
     &mut self,
-    table: &mut Table<M>,
+    table: &mut Indexed<'_, M, P>,
     name: &[u8],
     value: &[u8],
     policy: IndexingPolicy,
@@ -648,22 +781,23 @@ impl EncoderState {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
-    let plan = self.plan_field(table, name, value, policy);
-    let tag = check(match plan {
-      EncodedFieldPlan::Indexed(index) if index <= static_table::STATIC_TABLE_LEN => {
-        static_table::tag(index)
+    let mut plan = self.plan_field(table, name, value, policy);
+    plan.tag = check(plan.tag);
+    if let EncodedFieldPlan::Indexed(index) = plan.wire
+      && self.pending_min_update.is_none()
+      && self.pending_final_update.is_none()
+    {
+      let written = int::encode(index as u64, 7, 0x80, out)?;
+      if let Some((at, seen)) = plan.seen {
+        table.remember(at, seen);
       }
-      EncodedFieldPlan::Indexed(index) => {
-        let entry = table.get_hpack_tagged(index);
-        entry.map_or(Tag::NONE, |(_, _, tag)| tag)
-      }
-      EncodedFieldPlan::Literal { .. } => Tag::NONE,
-    });
+      return Ok(written);
+    }
     // Counting a string in Huffman code costs as much as writing it. So it is only
     // counted when the room may be too short.
-    let mut needed = self.most_wire_len(name, value, plan)?;
+    let mut needed = self.most_wire_len(name, value, plan.wire)?;
     if out.len() < needed {
-      needed = self.planned_wire_len(name, value, plan)?;
+      needed = self.planned_wire_len(name, value, plan.wire)?;
       if out.len() < needed {
         return Err(HpackError::Buffer(BufferTooSmallDetail::new(
           needed,
@@ -672,7 +806,7 @@ impl EncoderState {
       }
     }
     self
-      .write_field(table, HeaderField::new(name, value), tag, plan, needed, out)
+      .write_field(table, HeaderField::new(name, value), plan, needed, out)
       .map(|(written, _)| written)
   }
 
@@ -779,74 +913,76 @@ impl EncoderState {
     Ok(Some(prefix.saturating_add(len)))
   }
 
-  fn plan_field<M: Memory>(
+  /// Decides how a field goes out. Nothing changes by that.
+  #[inline]
+  fn plan_field<M: Memory, P: Places>(
     &self,
-    table: &Table<M>,
+    table: &Indexed<'_, M, P>,
     name: &[u8],
     value: &[u8],
     policy: IndexingPolicy,
-  ) -> EncodedFieldPlan {
-    if policy != IndexingPolicy::NeverIndex
-      && let Some(idx) = static_table::find_name_value(name, value)
-    {
-      return EncodedFieldPlan::Indexed(idx);
-    }
-
-    let dyn_lookup = table.find(name, value);
-    if policy != IndexingPolicy::NeverIndex
-      && let DynamicLookup::Exact(idx) = dyn_lookup
-    {
-      return EncodedFieldPlan::Indexed(idx);
-    }
-
-    let name_index = if let Some(idx) = static_table::find_name(name) {
-      idx
-    } else {
-      match dyn_lookup {
-        DynamicLookup::Exact(idx) | DynamicLookup::NameOnly(idx) => idx,
-        DynamicLookup::None => 0,
-      }
+  ) -> Plan {
+    let known = static_table::find_name(name);
+    let choice = match policy {
+      IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
+      IndexingPolicy::Index => Choice::Always,
+      IndexingPolicy::WithoutIndexing => Choice::Never,
+      IndexingPolicy::NeverIndex => Choice::Secret,
     };
-
-    match policy {
-      IndexingPolicy::Index => {
-        let max_usize = usize::try_from(table.max_size()).unwrap_or(usize::MAX);
-        let fits_table = name
-          .len()
-          .checked_add(value.len())
-          .and_then(|n| n.checked_add(ENTRY_OVERHEAD))
-          .is_some_and(|entry_size| entry_size <= max_usize);
-        if fits_table {
-          EncodedFieldPlan::Literal {
-            prefix_bits: 6,
-            prefix_flags: 0x40,
-            name_index,
-            insert: true,
-          }
-        } else {
-          // Entry exceeds table max_size; emit without indexing rather than
-          // flushing every existing entry in the dynamic table.
-          EncodedFieldPlan::Literal {
-            prefix_bits: 4,
-            prefix_flags: 0x00,
-            name_index,
-            insert: false,
-          }
-        }
-      }
-      IndexingPolicy::WithoutIndexing => EncodedFieldPlan::Literal {
-        prefix_bits: 4,
-        prefix_flags: 0x00,
-        name_index,
-        insert: false,
-      },
-      IndexingPolicy::NeverIndex => EncodedFieldPlan::Literal {
-        prefix_bits: 4,
-        prefix_flags: 0x10,
-        name_index,
-        insert: false,
-      },
+    if choice == Choice::Secret {
+      let name_index = known.or_else(|| {
+        let (at, _) = table.find_name(Key::new(0, name, &[]), name)?;
+        Some(hpack_index(at))
+      });
+      return Plan::literal(name_index.unwrap_or(0), true);
     }
+    if let Some(first) = known {
+      if let Some(index) = static_table::with_value(first, value) {
+        return Plan::of_static(index);
+      }
+      if choice == Choice::Never && policy == IndexingPolicy::Auto {
+        return Plan::literal(first, false);
+      }
+    }
+
+    // An entry larger than the table would empty it (RFC 7541, section 4.4).
+    let max = usize::try_from(table.table().max_size()).unwrap_or(usize::MAX);
+    let most = match choice {
+      Choice::Always => max,
+      Choice::ByUse => max.saturating_sub(max.div_ceil(4)),
+      Choice::Never | Choice::Secret => 0,
+    };
+    let size = HeaderField::new(name, value).encoded_size();
+    let fits = size.is_some_and(|size| size <= most);
+    if !fits && table.table().len() == 0 {
+      return Plan::literal(known.unwrap_or(0), false);
+    }
+
+    let key = Key::new(known.unwrap_or(0), name, value);
+    if let Some((at, tag)) = table.find_field(key, name, value) {
+      return Plan::of_entry(at, tag);
+    }
+    let last = match known {
+      Some(_) if choice != Choice::ByUse => None,
+      _ => table.find_name(key, name),
+    };
+    let name_index = match (known, last) {
+      (Some(index), _) => index,
+      (None, Some((at, _))) => hpack_index(at),
+      (None, None) => 0,
+    };
+    if !fits {
+      return Plan::literal(name_index, false);
+    }
+    if choice == Choice::ByUse
+      && let Some((at, seen)) = last
+      && let Err(seen) = seen.admits(key.field())
+    {
+      let mut plan = Plan::literal(name_index, false);
+      plan.seen = Some((at, seen));
+      return plan;
+    }
+    Plan::inserted(name_index, key)
   }
 
   /// Returns how many octets [`write_field`](Self::write_field) writes at most.
@@ -911,18 +1047,21 @@ impl EncoderState {
   /// has the `needed` octets. Returns how many were written, and whether the table
   /// has the field now.
   #[inline(always)]
-  fn write_field<M: Memory>(
+  fn write_field<M: Memory, P: Places>(
     &mut self,
-    table: &mut Table<M>,
+    table: &mut Indexed<'_, M, P>,
     field: HeaderField<'_>,
-    tag: Tag,
-    mut plan: EncodedFieldPlan,
+    planned: Plan,
     mut needed: usize,
     out: &mut [u8],
   ) -> Result<(usize, bool), HpackError> {
     let (name, value) = (field.name(), field.value());
+    let mut plan = planned.wire;
+    if let Some((at, seen)) = planned.seen {
+      table.remember(at, seen);
+    }
     // `plan` has all indices already, as they were before the insertion.
-    if plan.inserts() && table.insert(name, value, tag).is_err() {
+    if plan.inserts() && table.insert(name, value, planned.tag, planned.key).is_err() {
       // No memory. The slice may be an octet too short now, and then nothing has
       // changed.
       plan = plan.without_indexing();
