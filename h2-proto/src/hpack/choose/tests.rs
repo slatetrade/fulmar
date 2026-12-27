@@ -1,5 +1,4 @@
 use super::*;
-use crate::hpack::static_table;
 
 #[test]
 fn the_names_are_those_of_the_static_table() {
@@ -26,6 +25,7 @@ fn the_names_are_those_of_the_static_table() {
       Choice::ByUse
     };
     assert_eq!(Choice::by_name(index), expected, "{index}");
+    assert_eq!(Choice::is_secret(name), expected == Choice::Secret);
   }
   assert_eq!(Choice::by_name(0), Choice::ByUse);
 }

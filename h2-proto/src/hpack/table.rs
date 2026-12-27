@@ -12,7 +12,9 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-use super::{ENTRY_OVERHEAD, HpackError, Tag, choose::Seen, static_table::STATIC_TABLE_LEN};
+use super::{
+  ENTRY_OVERHEAD, HpackError, Tag, choose::Seen, octets::same, static_table::STATIC_TABLE_LEN,
+};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::{
   block::{Block, Reserved},
@@ -30,6 +32,18 @@ pub struct EntryMeta {
   value_len: u32,
   tag: Tag,
   seen: Seen,
+}
+
+impl EntryMeta {
+  #[inline]
+  pub(super) const fn tag(&self) -> Tag {
+    self.tag
+  }
+
+  #[inline]
+  pub(super) const fn seen(&self) -> Seen {
+    self.seen
+  }
 }
 
 /// Returns the maximum number of entries a [`DynamicTable`] of `max_size`
@@ -364,6 +378,48 @@ impl TableState {
     self.write_pos = live_len;
   }
 
+  /// Puts an entry in front if there is room for it as everything lies, and changes
+  /// nothing otherwise.
+  #[inline]
+  fn append(
+    &mut self,
+    bytes: &mut [u8],
+    meta: &mut [EntryMeta],
+    name: &[u8],
+    value: &[u8],
+    tag: Tag,
+  ) -> Option<()> {
+    let raw_len = name.len().checked_add(value.len())?;
+    let size = self
+      .size
+      .checked_add(raw_len)?
+      .checked_add(ENTRY_OVERHEAD)?;
+    if size > self.max_size as usize || self.count >= meta.len() {
+      return None;
+    }
+    let end = self.write_pos.checked_add(raw_len)?;
+    let (its_name, rest) = bytes
+      .get_mut(self.write_pos..end)?
+      .split_at_mut_checked(name.len())?;
+    let (its_value, _) = rest.split_at_mut_checked(value.len())?;
+    let slot = meta.get_mut(ring_slot(self.head, self.count, meta.len()))?;
+    // The size of a table fits in 32 bits, so the lengths do.
+    *slot = EntryMeta {
+      name_offset: u32::try_from(self.write_pos).ok()?,
+      name_len: name.len() as u32,
+      value_len: value.len() as u32,
+      tag,
+      seen: Seen::default(),
+    };
+    its_name.copy_from_slice(name);
+    its_value.copy_from_slice(value);
+    self.write_pos = end;
+    self.inserted = self.inserted.wrapping_add(1);
+    self.count = self.count.saturating_add(1);
+    self.size = size;
+    Some(())
+  }
+
   #[inline]
   fn write_entry(
     &mut self,
@@ -484,27 +540,32 @@ impl<M: Memory> Table<M> {
     Some((octets.get(start..mid)?, octets.get(mid..end)?))
   }
 
-  /// The tag of the entry at `rel_index`, if there is one with this name and value.
+  /// The entry at `rel_index`, if there is one with this name and value.
   #[inline]
-  pub(super) fn has_field(&self, rel_index: usize, name: &[u8], value: &[u8]) -> Option<Tag> {
+  pub(super) fn with_field(
+    &self,
+    rel_index: usize,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<&EntryMeta> {
     let entry = self.entry(rel_index)?;
     // The lengths lie beside each other, and nearly always settle it.
     if entry.value_len as usize != value.len() || entry.name_len as usize != name.len() {
       return None;
     }
     let (its_name, its_value) = self.octets_of(entry)?;
-    (its_value == value && its_name == name).then_some(entry.tag)
+    (same(its_value, value) && same(its_name, name)).then_some(entry)
   }
 
-  /// What the entry at `rel_index` remembers, if there is one with this name.
+  /// The entry at `rel_index`, if there is one with this name.
   #[inline]
-  pub(super) fn has_name(&self, rel_index: usize, name: &[u8]) -> Option<Seen> {
+  pub(super) fn with_name(&self, rel_index: usize, name: &[u8]) -> Option<&EntryMeta> {
     let entry = self.entry(rel_index)?;
     if entry.name_len as usize != name.len() {
       return None;
     }
     let (its_name, _) = self.octets_of(entry)?;
-    (its_name == name).then_some(entry.seen)
+    same(its_name, name).then_some(entry)
   }
 
   /// Notes `seen` with the entry at `rel_index`.
@@ -686,6 +747,15 @@ impl<M: Memory> Table<M> {
   /// (RFC 7541 §4.4). An error changes nothing.
   #[inline]
   pub(super) fn insert(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
+    let (octets, entries) = self.memory.parts_mut();
+    match self.state.append(octets, entries, name, value, tag) {
+      Some(()) => Ok(()),
+      None => self.insert_after_all(name, value, tag),
+    }
+  }
+
+  /// As [`insert`](Self::insert), when something has to make room first.
+  fn insert_after_all(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
     let Some(place) = self.make_room(name.len(), value.len())? else {
       // RFC 7541 §4.4: an entry larger than the table empties it.
       self.state.clear();
