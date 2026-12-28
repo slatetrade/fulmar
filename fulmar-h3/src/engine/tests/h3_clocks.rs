@@ -8983,10 +8983,7 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
     make_client_cfg(
       &certs,
       c_limits,
-      Timeouts::client()
-        .with_idle(None)
-        .with_total(None)
-        .with_write(Some(Duration::from_secs(10))),
+      Timeouts::client().with_idle(None).with_total(None),
       None,
     ),
     false,
@@ -9051,7 +9048,9 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
       make_req(Method::POST, "https://localhost/held-trailer-b"),
       BodyLength::Exact(1024 * 1024),
       false,
-      RequestSettings::default().with_priority(Some(lo)),
+      RequestSettings::default()
+        .with_priority(Some(lo))
+        .with_limit_for(Phase::Write, Some(Duration::from_secs(10))),
     )
     .unwrap();
   client
