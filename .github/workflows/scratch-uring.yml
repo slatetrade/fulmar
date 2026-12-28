@@ -1,0 +1,66 @@
+# A trial on a scratch branch: the same programs as plain functions and as futures in
+# slots, in instructions for a message. Never merged.
+name: scratch-uring
+
+on:
+  push:
+    branches: ['scratch/uring-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-uring-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shape:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: scratch-uring/shape
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup update stable --no-self-update && rustup default stable && rustc -V
+          cargo build --release
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+      - name: Count
+        run: |
+          set -euo pipefail
+          count() { valgrind --tool=callgrind --callgrind-out-file=/dev/null ./target/release/shape "$@" 2>&1 | sed -n 's/.*Collected : \([0-9]*\).*/\1/p'; }
+          {
+            uname -m
+            ./target/release/shape sizes
+            echo '| Program | Written as | Instructions for a message | More than the wire alone |'
+            echo '|---|---|---|---|'
+            for program in echo relay quote; do
+              for style in bare plain future; do
+                few=$(count $program $style 50000); many=$(count $program $style 150000)
+                each=$(( (many - few) / 100000 ))
+                [ $style = bare ] && floor=$each
+                echo "| $program | $style | $each | $((each - floor)) |"
+              done
+            done
+            echo
+            echo '| Program | Written as | ns for a message, the best of 9 |'
+            echo '|---|---|---|'
+            for program in echo relay quote; do
+              for style in bare plain future; do
+                best=999999999999
+                for _ in 1 2 3 4 5 6 7 8 9; do
+                  from=$(date +%s%N); ./target/release/shape $program $style 20000000; to=$(date +%s%N)
+                  [ $((to - from)) -lt $best ] && best=$((to - from))
+                done
+                echo "| $program | $style | $(python3 -c "print(f'{$best / 20000000:.1f}')") |"
+              done
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
