@@ -2048,12 +2048,12 @@ async fn closing_discards_stale_staged_packets() {
         now,
         cid,
         make_post("/stale-staged"),
-        BodyLength::Exact(16 * 1024),
+        BodyLength::Exact(4 * 1024),
         false,
         RequestSettings::default(),
       )
       .unwrap();
-    let _ = eng.send(now, key, Bytes::from(vec![0xabu8; 16 * 1024]));
+    let _ = eng.send(now, key, Bytes::from(vec![0xabu8; 4 * 1024]));
     *ks.lock().unwrap() = Some(key);
   }));
   let mut cx = Context::from_waker(Waker::noop());
@@ -2357,4 +2357,155 @@ async fn oversized_datagrams_do_not_starve_timer() {
     late <= Duration::from_millis(20),
     "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
   );
+}
+
+// ============================================================================
+// 24. recv_errors_during_draining_preserve_closing_error
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn recv_errors_during_draining_preserve_closing_error() {
+  let provider = super::fast_provider();
+
+  // Trusted CA for server cert and server's client verifier.
+  let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+  let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+  let mut roots = fulmar_tls::rustls::RootCertStore::empty();
+  roots.add(ca.der().clone()).unwrap();
+  let roots = Arc::new(roots);
+
+  let mut server_params = rcgen::CertificateParams::new([SERVER_NAME.to_owned()]).unwrap();
+  server_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let server_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> =
+    server_params.signed_by(&server_key, &ca).unwrap().into();
+  let server_id =
+    Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![server_cert]).unwrap());
+
+  // Untrusted second CA signing the client's certificate so the server rejects it post-handshake.
+  let mut other_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+  other_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+  let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let other_ca = rcgen::CertifiedIssuer::self_signed(other_params, other_key).unwrap();
+  let mut client_params = rcgen::CertificateParams::new(["client.example".to_owned()]).unwrap();
+  client_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let client_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> = client_params
+    .signed_by(&client_key, &other_ca)
+    .unwrap()
+    .into();
+  let client_id =
+    Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![client_cert]).unwrap());
+
+  let mut client_tls = fulmar_tls::rustls::ClientConfig::builder(provider.clone())
+    .with_root_certificates(roots.clone())
+    .with_client_auth_cert(
+      client_id,
+      fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
+    )
+    .unwrap();
+  client_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+  let verifier = fulmar_tls::rustls::server::WebPkiClientVerifier::builder(roots, &provider)
+    .build()
+    .unwrap();
+  let mut server_tls = fulmar_tls::rustls::ServerConfig::builder(provider)
+    .with_client_cert_verifier(Arc::new(verifier))
+    .with_single_cert(
+      server_id,
+      fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+    )
+    .unwrap();
+  server_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(client_tls))
+      .with_limits(Limits::client())
+      .with_timeouts(Timeouts::client())
+      .with_keep_alive(None),
+  )
+  .unwrap();
+  let s_cfg = crate::engine::ServerConfig::new(
+    crate::ServerOptions::new(Arc::new(server_tls))
+      .with_limits(Limits::server())
+      .with_timeouts(Timeouts::server()),
+  )
+  .unwrap();
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(24024, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(Duration::from_millis(20)..Duration::from_millis(21)));
+  let server_addr = sim_addr(24, 443);
+  let client_addr = sim_addr(28, 34024);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  // In TLS 1.3 the client finishes its handshake before the server rejects the client cert.
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .expect("TLS 1.3 client resolves Connecting before server verifies client cert");
+
+  // Drive until the client receives the server's TLS alert and enters `Stage::Closing` while
+  // still draining (driver still Pending).
+  let closing = Arc::new(AtomicBool::new(false));
+  let mut resolved: Option<Result<(), Error>> = None;
+  for _ in 0..40 {
+    let flag = closing.clone();
+    let _ = conn.with_engine(move |eng, cid, _now| {
+      if eng.stage(cid) == crate::engine::Stage::Closing {
+        flag.store(true, Ordering::Release);
+      }
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    if let Poll::Ready(res) = Pin::new(&mut driver).poll(&mut cx) {
+      resolved = Some(res);
+      break;
+    }
+    if closing.load(Ordering::Acquire) {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  assert!(
+    resolved.is_none() && closing.load(Ordering::Acquire),
+    "client must be draining in Stage::Closing after server TLS rejection"
+  );
+
+  // Inject 16 consecutive receive errors while draining; the recorded TLS error must win over Io.
+  {
+    let mut w = world.lock().unwrap();
+    let mut wake = None;
+    for _ in 0..16 {
+      if let Some(wk) = w.push_rx_error(client_addr, io::Error::other("drain recv fault")) {
+        wake = Some(wk);
+      }
+    }
+    drop(w);
+    if let Some(wk) = wake {
+      wk.wake();
+    }
+  }
+
+  let err = ::tokio::time::timeout(Duration::from_secs(5), driver)
+    .await
+    .expect("driver must finish promptly after recv errors during draining")
+    .expect_err("TLS client-cert rejection must fail driver");
+  assert_eq!(
+    err.kind(),
+    ErrorKind::Tls,
+    "16 recv errors during draining must preserve recorded Tls error, got {err:?}"
+  );
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
 }

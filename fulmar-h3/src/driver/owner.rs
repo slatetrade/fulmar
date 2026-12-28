@@ -814,12 +814,14 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           } else {
             RetryClass::Unprocessed
           };
-          self.closed = Some(Error::new(ErrorKind::Io, class).with_source(err));
-          self.io_aborted = true;
-          if let Some(conn) = self.conn_id() {
+          let io_err = Error::new(ErrorKind::Io, class).with_source(err);
+          self.record_close_error(io_err, false);
+          if self.io_aborted
+            && let Some(conn) = self.conn_id()
+          {
             self.engine.abort(now, conn, Code::INTERNAL_ERROR);
-            self.flush_drop_packets(now);
           }
+          self.flush_drop_packets(now);
           self.io = None;
           self.staged = None;
           self.write_backoff = false;
@@ -1099,9 +1101,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           if stats.streams() > 0 || stats.queued() > 0 {
             self.had_open_at_end = true;
           }
-          if !self.io_aborted {
-            self.closed = Some(err.clone());
-          }
+          self.record_close_error(err.clone(), true);
           self.io = None;
           self.staged = None;
           self.write_backoff = false;
@@ -1188,6 +1188,33 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
   }
 
+  /// Records the terminal error of the connection under one rule: an error the engine has
+  /// recorded always wins over a socket I/O error.
+  fn record_close_error(&mut self, err: Error, from_engine: bool) {
+    if from_engine {
+      if !self.io_aborted && self.closed.is_none() {
+        self.closed = Some(err);
+      }
+      return;
+    }
+    // Socket I/O error: preserve any error the engine already recorded when entering Closing.
+    if let Some(engine_err) = self
+      .conn_id()
+      .and_then(|conn| self.engine.closing_error(conn))
+      .cloned()
+    {
+      let stats = self.engine.stats();
+      if stats.streams() == 0 && stats.queued() == 0 && self.closed.is_none() {
+        self.closed = Some(engine_err);
+      }
+      return;
+    }
+    if self.closed.is_none() {
+      self.closed = Some(err);
+      self.io_aborted = true;
+    }
+  }
+
   fn take_ready(
     &mut self,
     mode: PollMode,
@@ -1201,25 +1228,24 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         if let Some(info) = connected_info.take() {
           return Some(OwnerDone::Connected(info));
         }
-        if let Some(err) = self.closed.take() {
-          self.finished = true;
-          let _ = self.hub.inbox.close();
-          return Some(OwnerDone::Closed(Err(err)));
-        }
         #[cfg(test)]
         let fast_close = !self.wait_for_closed_on_connect;
         #[cfg(not(test))]
         let fast_close = true;
         if fast_close
           && !self.was_connected
+          && self.closed.is_none()
           && let Some(conn) = self.conn_id()
           && let Some(err) = self.engine.closing_error(conn).cloned()
         {
           let now = LazyTimer::<U::Runtime>::now();
           self.flush_drop_packets(now);
+          self.record_close_error(err, true);
           self.io = None;
           self.staged = None;
           self.write_backoff = false;
+        }
+        if let Some(err) = self.closed.take() {
           self.finished = true;
           let _ = self.hub.inbox.close();
           return Some(OwnerDone::Closed(Err(err)));
