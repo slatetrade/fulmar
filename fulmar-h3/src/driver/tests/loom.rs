@@ -943,7 +943,7 @@ fn loom_first_read() {
       let mut chunks = VecDeque::new();
       let mut rx_end = None;
       if known_with_head {
-        chunks.push_back(Bytes::from_static(b"x"));
+        chunks.push_back(Bytes::copy_from_slice(b"x"));
         rx_end = Some(Ok(None));
       }
       Self {
@@ -1234,7 +1234,7 @@ fn loom_first_read() {
           match (client, client_step) {
             (ClientAct::Sends, 0) => {
               client_step = 1;
-              fake.chunks.push_back(Bytes::from_static(b"x"));
+              fake.chunks.push_back(Bytes::copy_from_slice(b"x"));
               fake.rx_end = Some(Ok(None));
               if ports.get(key).is_some_and(|p| p.role.begun) {
                 ports.mark_news(key);
@@ -1243,7 +1243,7 @@ fn loom_first_read() {
             }
             (ClientAct::Resets, 0) => {
               client_step = 1;
-              fake.chunks.push_back(Bytes::from_static(b"x"));
+              fake.chunks.push_back(Bytes::copy_from_slice(b"x"));
               if ports.get(key).is_some_and(|p| p.role.begun) {
                 ports.mark_news(key);
               }
@@ -1259,7 +1259,7 @@ fn loom_first_read() {
             }
             (ClientAct::Leaves, 0) => {
               client_step = 1;
-              fake.chunks.push_back(Bytes::from_static(b"x"));
+              fake.chunks.push_back(Bytes::copy_from_slice(b"x"));
               fake.rx_end = Some(Ok(None));
               if ports.get(key).is_some_and(|p| p.role.begun) {
                 ports.mark_news(key);

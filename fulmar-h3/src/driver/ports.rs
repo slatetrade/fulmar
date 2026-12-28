@@ -431,11 +431,14 @@ impl<S: Sharing, P> Ports<S, P> {
 
   /// Attaches an outbound channel receiver to `key` and updates `open_receivers`.
   pub(crate) fn set_receiver(&mut self, key: StreamKey, rx: BodyReceiver) {
-    if let Some(port) = self.get_mut(key) {
-      if port.receiver.replace(rx).is_none() {
-        self.open_receivers = self.open_receivers.saturating_add(1);
-      }
+    let added = if let Some(port) = self.get_mut(key) {
       port.wants = true;
+      port.receiver.replace(rx).is_none()
+    } else {
+      false
+    };
+    if added {
+      self.open_receivers = self.open_receivers.saturating_add(1);
     }
   }
 

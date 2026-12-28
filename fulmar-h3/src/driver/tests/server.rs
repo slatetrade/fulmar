@@ -640,7 +640,7 @@ async fn every_drop_leaves_a_whole_or_a_reset() {
             let (_req, r) = ex.into_parts();
             let ab = Arc::new(AtomicBool::new(false));
             let src = PendingSource {
-              first: Some(Bytes::from_static(b"part")),
+              first: Some(Bytes::copy_from_slice(b"part")),
               abandoned: ab.clone(),
             };
             let mut fut = Box::pin(
@@ -668,7 +668,7 @@ async fn every_drop_leaves_a_whole_or_a_reset() {
               )
               .await
               .unwrap();
-            let _ = w.send(Bytes::from_static(b"partial")).await;
+            let _ = w.send(Bytes::copy_from_slice(b"partial")).await;
             drop(w);
           }
           "/cancel-inform-before-poll" => {
@@ -703,7 +703,7 @@ async fn every_drop_leaves_a_whole_or_a_reset() {
               let mut cx = Context::from_waker(Waker::noop());
               assert!(f.as_mut().poll(&mut cx).is_pending());
             }
-            w.send(Bytes::from_static(b"whole")).await.unwrap();
+            w.send(Bytes::copy_from_slice(b"whole")).await.unwrap();
             w.finish(None).await.unwrap();
           }
           _ => {
@@ -894,7 +894,7 @@ async fn a_request_that_nobody_took() {
       "untaken {i}: {:?}",
       err.error()
     );
-    let req_back = err.into_request().expect("untaken request must come back");
+    let req_back = *err.into_parts().1.expect("untaken request must come back");
     let resp = bounded(cli2.send_request(req_back)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -1154,7 +1154,7 @@ async fn everybody_is_answered() {
     // On Conn 1, open 5 exchanges:
     // (a) begun streaming body (`data`), with initial bytes arrived
     let (mut tx_a, body_a) = Body::channel(64 * 1024);
-    tx_a.send(Bytes::from_static(b"hello-")).await.unwrap();
+    tx_a.send(Bytes::copy_from_slice(b"hello-")).await.unwrap();
     let _req_a = ::tokio::spawn({
       let c = cli1.clone();
       async move {
@@ -1169,7 +1169,10 @@ async fn everybody_is_answered() {
     let ex_a = bounded(sconn1.next_request()).await.unwrap().unwrap();
     let (req_a, mut resp_a) = ex_a.into_parts();
     let mut rbody_a = req_a.into_body();
-    assert_eq!(bounded(rbody_a.data()).await.unwrap().unwrap(), b"hello-");
+    assert_eq!(
+      bounded(rbody_a.data()).await.unwrap().unwrap().as_slice(),
+      b"hello-"
+    );
     let data_task = ::tokio::spawn(async move { rbody_a.data().await });
     let peer_closed_task = ::tokio::spawn(async move {
       resp_a.peer_closed().await;
@@ -1178,7 +1181,7 @@ async fn everybody_is_answered() {
 
     // (b) begun collecting body (`collect`)
     let (mut tx_b, body_b) = Body::channel(64 * 1024);
-    tx_b.send(Bytes::from_static(b"col-")).await.unwrap();
+    tx_b.send(Bytes::copy_from_slice(b"col-")).await.unwrap();
     let _req_b = ::tokio::spawn({
       let c = cli1.clone();
       async move {
@@ -1231,7 +1234,7 @@ async fn everybody_is_answered() {
       .unwrap();
     let writer_closed_task = ::tokio::spawn(async move {
       writer_d.closed().await;
-      let send_res = writer_d.send(Bytes::from_static(b"late")).await;
+      let send_res = writer_d.send(Bytes::copy_from_slice(b"late")).await;
       send_res
     });
 
@@ -1244,7 +1247,7 @@ async fn everybody_is_answered() {
     });
     let ex_e = bounded(sconn1.next_request()).await.unwrap().unwrap();
     let src_e = PendingSource {
-      first: Some(Bytes::from_static(b"x")),
+      first: Some(Bytes::copy_from_slice(b"x")),
       abandoned: Arc::new(AtomicBool::new(false)),
     };
     let respond_src_task = ::tokio::spawn(async move {
@@ -1424,7 +1427,7 @@ async fn everybody_is_answered() {
         RequestSettings::default(),
       )
       .unwrap();
-    let _ = cli.engine.send(now, k1, Bytes::from_static(b"abc"));
+    let _ = cli.engine.send(now, k1, Bytes::copy_from_slice(b"abc"));
     let h2 = Request::post("https://localhost/d2")
       .unwrap()
       .into_parts()
@@ -1440,7 +1443,7 @@ async fn everybody_is_answered() {
         RequestSettings::default(),
       )
       .unwrap();
-    let _ = cli.engine.send(now, k2, Bytes::from_static(b"xyz"));
+    let _ = cli.engine.send(now, k2, Bytes::copy_from_slice(b"xyz"));
     for _ in 0..10 {
       cli.step();
       ::tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1451,7 +1454,10 @@ async fn everybody_is_answered() {
     let (r1, mut resp1) = ex1.into_parts();
     let (r2, resp2) = ex2.into_parts();
     let mut b1 = r1.into_body();
-    assert_eq!(bounded(b1.data()).await.unwrap().unwrap(), b"abc");
+    assert_eq!(
+      bounded(b1.data()).await.unwrap().unwrap().as_slice(),
+      b"abc"
+    );
     let mut w2 = resp2
       .start(
         Response::new(StatusCode::OK).map_body(|_| ()),
@@ -1473,7 +1479,7 @@ async fn everybody_is_answered() {
     bounded(resp1.peer_closed()).await;
     bounded(w2.closed()).await;
     assert_eq!(
-      bounded(w2.send(Bytes::from_static(b"nope")))
+      bounded(w2.send(Bytes::copy_from_slice(b"nope")))
         .await
         .unwrap_err()
         .kind(),
@@ -1509,7 +1515,7 @@ async fn everybody_is_answered() {
     let cid = sconn.test_conn_id();
 
     let (mut tx, body) = Body::channel(64 * 1024);
-    tx.send(Bytes::from_static(b"hi")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"hi")).await.unwrap();
     let _req = ::tokio::spawn({
       let c = cli.clone();
       async move {
@@ -1524,7 +1530,10 @@ async fn everybody_is_answered() {
     let ex = bounded(sconn.next_request()).await.unwrap().unwrap();
     let (req, resp) = ex.into_parts();
     let mut rbody = req.into_body();
-    assert_eq!(bounded(rbody.data()).await.unwrap().unwrap(), b"hi");
+    assert_eq!(
+      bounded(rbody.data()).await.unwrap().unwrap().as_slice(),
+      b"hi"
+    );
     let mut writer = resp
       .start(
         Response::new(StatusCode::OK).map_body(|_| ()),
@@ -1535,7 +1544,7 @@ async fn everybody_is_answered() {
 
     handle.with_engine(move |eng, _, _| eng.test_arm_panic(cid, PanicAt::Poll));
     // Trigger traffic on cid so Poll panics behind the wall.
-    let _ = tx.send(Bytes::from_static(b"boom")).await;
+    let _ = tx.send(Bytes::copy_from_slice(b"boom")).await;
     let nr_err = bounded(sconn.next_request())
       .await
       .expect_err("panicked connection must report Internal");
@@ -1547,7 +1556,7 @@ async fn everybody_is_answered() {
     );
     bounded(writer.closed()).await;
     assert_eq!(
-      bounded(writer.send(Bytes::from_static(b"x")))
+      bounded(writer.send(Bytes::copy_from_slice(b"x")))
         .await
         .unwrap_err()
         .kind(),
@@ -1748,7 +1757,7 @@ async fn a_client_cannot_pile_up_handlers() {
         )
         .unwrap();
       if !is_stop_sending {
-        let _ = cli.engine.send(now, k, Bytes::from_static(b"1"));
+        let _ = cli.engine.send(now, k, Bytes::copy_from_slice(b"1"));
       }
       keys.push(k);
     }
@@ -2063,7 +2072,7 @@ async fn a_client_that_wants_no_answer() {
     writer.closed().await;
     // Wait until writer hears Closed; subsequent `send` must return Closed.
     let err = writer
-      .send(Bytes::from_static(b"after-stop-sending"))
+      .send(Bytes::copy_from_slice(b"after-stop-sending"))
       .await
       .expect_err("send after STOP_SENDING must fail");
     assert_eq!(err.kind(), ErrorKind::Closed);
@@ -2213,7 +2222,7 @@ async fn an_index_that_is_used_again() {
 
   // Now Client 1's old handler answers R1! Must NOT disturb Client 2!
   let _ = resp1
-    .respond(Response::new(StatusCode::IM_A_TEAPOT).with_body("stale"))
+    .respond(Response::new(StatusCode::ACCEPTED).with_body("stale"))
     .await;
   // Client 1's queue now ends cleanly (Timeout(Idle) -> Ok(None)) once its last stream released.
   assert!(bounded(sconn1.next_request()).await.unwrap().is_none());
@@ -2385,9 +2394,9 @@ async fn a_handler_can_raise_the_limit() {
     let _ = cli.engine.finish(now, key, None);
 
     let srv = ::tokio::spawn(async move {
-      let ex = sconn.next_request().await.unwrap().unwrap();
+      let mut ex = sconn.next_request().await.unwrap().unwrap();
+      ex.set_max_body(Some(1025));
       let (req, resp) = ex.into_parts();
-      resp.set_max_body(Some(1025));
       if wait_ms > 0 {
         ::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       }
@@ -2513,9 +2522,9 @@ async fn a_handler_can_raise_the_limit() {
     let mut sent = 0usize;
     let mut writable = true;
     let srv = ::tokio::spawn(async move {
-      let ex = sconn.next_request().await.unwrap().unwrap();
+      let mut ex = sconn.next_request().await.unwrap().unwrap();
+      ex.set_max_body(None);
       let (req, resp) = ex.into_parts();
-      resp.set_max_body(None);
       if wait_ms > 0 {
         ::tokio::time::sleep(Duration::from_millis(wait_ms)).await;
       }
@@ -2593,7 +2602,7 @@ async fn expect_100() {
     let c_cfg = make_client_config(
       &env.certs,
       Limits::client().with_common(fulmar_proto::Limits::client().with_max_interim(1)),
-      Timeouts::client().with_expect_continue(Some(Duration::from_secs(30))),
+      Timeouts::client().with_continue_wait(Some(Duration::from_secs(30))),
       None,
     );
     let c_addr = env.next_client_addr();
@@ -2657,10 +2666,11 @@ async fn expect_100() {
           let_go = true;
           sent = true;
           let t = LazyTimer::<TokioRuntime>::now();
-          let _ = cli.engine.send(t, key, Bytes::from_static(b"hello"));
+          let _ = cli.engine.send(t, key, Bytes::copy_from_slice(b"hello"));
           let _ = cli.engine.finish(t, key, None);
         }
-        if matches!(ev, Event::Head(k) if k == key)
+        if let Event::Head(k) = ev
+          && k == key
           && let Some(r) = cli.engine.take_response(k)
           && r.head().status() == StatusCode::OK
         {
@@ -2689,7 +2699,7 @@ async fn expect_100() {
     let c_cfg = make_client_config(
       &env.certs,
       Limits::client().with_common(fulmar_proto::Limits::client().with_max_interim(0)),
-      Timeouts::client().with_expect_continue(Some(Duration::from_secs(30))),
+      Timeouts::client().with_continue_wait(Some(Duration::from_secs(30))),
       None,
     );
     let c_addr = env.next_client_addr();
@@ -2765,7 +2775,9 @@ async fn expect_100() {
           RequestSettings::default(),
         )
         .unwrap();
-      let _ = cli.engine.send(now, key, Bytes::from_static(b"0123456789"));
+      let _ = cli
+        .engine
+        .send(now, key, Bytes::copy_from_slice(b"0123456789"));
       let _ = cli.engine.finish(now, key, None);
       let srv = ::tokio::spawn(async move {
         let ex = sconn.next_request().await.unwrap().unwrap();
@@ -2929,7 +2941,7 @@ async fn a_body_that_nobody_read() {
     // Subcase: client cancels before answer while Request is kept; handler resets; writer drops.
     let (mut cancel_tx, cancel_body) = Body::channel(64 * 1024);
     cancel_tx
-      .send(Bytes::from_static(b"partial"))
+      .send(Bytes::copy_from_slice(b"partial"))
       .await
       .unwrap();
     let cancel_req = ::tokio::spawn({
@@ -2951,7 +2963,9 @@ async fn a_body_that_nobody_read() {
     for path in ["/reset", "/drop-writer"] {
       let t0 = ::tokio::time::Instant::now();
       let (mut tx, body) = Body::channel(64 * 1024);
-      tx.send(Bytes::from_static(b"unread-chunk")).await.unwrap();
+      tx.send(Bytes::copy_from_slice(b"unread-chunk"))
+        .await
+        .unwrap();
       let res = bounded(
         cli.send_request(
           Request::post(&format!("https://localhost{path}"))
@@ -3125,8 +3139,11 @@ async fn broken_requests_are_answered() {
   let mut sconn = bounded(ep.accept()).await.unwrap();
 
   let srv_task = ::tokio::spawn(async move {
-    while let Ok(Some(ex)) = sconn.next_request().await {
+    while let Ok(Some(mut ex)) = sconn.next_request().await {
       ::tokio::spawn(async move {
+        if ex.request().head().path() == "/408" {
+          ex.set_limit_for(Wait::Body, Some(Duration::from_millis(80)));
+        }
         let (req, resp) = ex.into_parts();
         match req.head().path() {
           "/500" => drop(resp),
@@ -3148,7 +3165,6 @@ async fn broken_requests_are_answered() {
               .await;
           }
           "/408" => {
-            resp.set_limit_for(Wait::Body, Some(Duration::from_millis(80)));
             let err = req.into_body().collect(4096).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
             drop(resp);
@@ -3278,7 +3294,7 @@ async fn head_requests_and_writers() {
           } else if path.ends_with("/channel") {
             let (mut tx, body) = Body::channel(4096);
             ::tokio::spawn(async move {
-              let _ = tx.send(Bytes::from_static(b"ignored-ch")).await;
+              let _ = tx.send(Bytes::copy_from_slice(b"ignored-ch")).await;
               tx.finish(None);
             });
             resp
@@ -3286,7 +3302,7 @@ async fn head_requests_and_writers() {
               .await
               .unwrap();
           } else if path.ends_with("/source") {
-            let src = VecSource::new(vec![Bytes::from_static(b"never-polled")], None, true);
+            let src = VecSource::new(vec![Bytes::copy_from_slice(b"never-polled")], None, true);
             checks
               .lock()
               .unwrap()
@@ -3303,7 +3319,7 @@ async fn head_requests_and_writers() {
               )
               .await
               .unwrap();
-            w.send(Bytes::from_static(b"0123456789")).await.unwrap();
+            w.send(Bytes::copy_from_slice(b"0123456789")).await.unwrap();
             w.finish(None).await.unwrap();
           } else if path.ends_with("/writer-drop") {
             let mut w = resp
@@ -3313,7 +3329,7 @@ async fn head_requests_and_writers() {
               )
               .await
               .unwrap();
-            w.send(Bytes::from_static(b"01234")).await.unwrap();
+            w.send(Bytes::copy_from_slice(b"01234")).await.unwrap();
             drop(w);
           }
         });
@@ -3389,7 +3405,7 @@ async fn head_requests_and_writers() {
             .unwrap();
           w.closed().await;
           let err = w
-            .send(Bytes::from_static(b"after-close"))
+            .send(Bytes::copy_from_slice(b"after-close"))
             .await
             .expect_err("send behind closed() must fail");
           assert_eq!(err.kind(), ErrorKind::Closed);
@@ -3579,7 +3595,7 @@ async fn peer_closed_hears() {
     let ex = bounded(sconn.next_request()).await.unwrap().unwrap();
     let (req, mut resp) = ex.into_parts();
     let t = LazyTimer::<TokioRuntime>::now();
-    let _ = cli.engine.send(t, key, Bytes::from_static(b"clean"));
+    let _ = cli.engine.send(t, key, Bytes::copy_from_slice(b"clean"));
     let _ = cli.engine.finish(t, key, None);
     let srv = ::tokio::spawn(async move {
       let mut f = std::pin::pin!(resp.peer_closed());
@@ -3747,7 +3763,7 @@ async fn responder_inform_and_reset() {
     assert_eq!(err_rej.error().kind(), ErrorKind::Reset);
     assert_eq!(err_rej.error().code(), Some(Code::REQUEST_REJECTED.get()));
     assert_eq!(err_rej.error().retry_class(), RetryClass::Unprocessed);
-    assert!(err_rej.into_request().is_some());
+    assert!(err_rej.into_parts().1.is_some());
 
     let err_int = bounded(cli2.send_request(Request::get("https://localhost/int").unwrap()))
       .await
@@ -3786,7 +3802,7 @@ async fn a_connect_is_not_accepted() {
     let mut b = fulmar_proto::HeadBuilder::new(Version::H3);
     b.method(b"CONNECT");
     b.authority(authority);
-    b.build_request().unwrap()
+    b.request().unwrap()
   };
 
   for (idx, mode) in ["respond-200", "start-200", "respond-405"]
@@ -4163,8 +4179,8 @@ async fn a_stop_ends_in_time() {
           let now = LazyTimer::<TokioRuntime>::now();
           let wake = {
             let mut w = world.lock().unwrap();
-            w.net
-              .send(now, from, s_addr, Bytes::from_static(&[0x40; 64]), 0);
+            let _ = w.advance_to(now);
+            w.net.send(from, s_addr, 0, None, &[0x40; 64]);
             w.wake_pump()
           };
           if let Some(wk) = wake {
@@ -4432,15 +4448,11 @@ async fn strangers() {
     // Send first 33 unique spoofed Initials so server crosses the Retry threshold.
     for (i, pkt) in initial_pkts[..33].iter().enumerate() {
       let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, (i + 1) as u8), 40000 + i as u16));
+      let now = LazyTimer::<TokioRuntime>::now();
       let wake = {
         let mut w = env.world.lock().unwrap();
-        w.net.send(
-          LazyTimer::<TokioRuntime>::now(),
-          from,
-          env.server_addr,
-          pkt.clone(),
-          0,
-        );
+        let _ = w.advance_to(now);
+        w.net.send(from, env.server_addr, 0, None, pkt.as_slice());
         w.wake_pump()
       };
       if let Some(wk) = wake {
@@ -4459,7 +4471,9 @@ async fn strangers() {
       let now = LazyTimer::<TokioRuntime>::now();
       let wake = {
         let mut w = env.world.lock().unwrap();
-        w.net.send(now, from, env.server_addr, template.clone(), 0);
+        let _ = w.advance_to(now);
+        w.net
+          .send(from, env.server_addr, 0, None, template.as_slice());
         w.wake_pump()
       };
       if let Some(wk) = wake {
@@ -4642,7 +4656,7 @@ async fn an_idle_connection_costs_nothing() {
 
   // Let handshake ACKs / SETTINGS / NewSessionTicket settle cleanly.
   ::tokio::time::sleep(Duration::from_secs(1)).await;
-  assert_eq!(handle.stats().connections(), IDLE + 1);
+  assert_eq!(handle.stats().connections(), (IDLE + 1) as u64);
 
   // Reset the engine's turned-connection tracker, then serve 10 exchanges ONLY on active_cli.
   let cleared = Arc::new(::tokio::sync::Notify::new());
@@ -4695,7 +4709,7 @@ async fn an_idle_connection_costs_nothing() {
       "an idle connection ({cid:?}) was turned while only active ({active_cid:?}) had traffic"
     );
   }
-  assert_eq!(handle.stats().connections(), IDLE + 1);
+  assert_eq!(handle.stats().connections(), (IDLE + 1) as u64);
 
   drop((idle_sconns, active_cli, idle_clients, ep));
   active_drv.abort();
@@ -4743,7 +4757,7 @@ async fn a_panic_in_one_connection() {
 
     // Open a streaming request on bad_sc, arm Poll panic on bad_cid, and send a chunk.
     let (mut tx, body) = Body::channel(64 * 1024);
-    tx.send(Bytes::from_static(b"first")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"first")).await.unwrap();
     let _bad_req = ::tokio::spawn({
       let c = bad_cli.clone();
       async move {
@@ -4758,7 +4772,10 @@ async fn a_panic_in_one_connection() {
     let bad_ex = bounded(bad_sc.next_request()).await.unwrap().unwrap();
     let (req, resp) = bad_ex.into_parts();
     let mut rbody = req.into_body();
-    assert_eq!(bounded(rbody.data()).await.unwrap().unwrap(), b"first");
+    assert_eq!(
+      bounded(rbody.data()).await.unwrap().unwrap().as_slice(),
+      b"first"
+    );
     let mut writer = resp
       .start(
         Response::new(StatusCode::OK).map_body(|_| ()),
@@ -4768,7 +4785,7 @@ async fn a_panic_in_one_connection() {
       .unwrap();
 
     handle.with_engine(move |eng, _, _| eng.test_arm_panic(bad_cid, PanicAt::Poll));
-    let _ = tx.send(Bytes::from_static(b"trigger")).await;
+    let _ = tx.send(Bytes::copy_from_slice(b"trigger")).await;
 
     let nr_err = bounded(bad_sc.next_request())
       .await
@@ -4857,15 +4874,12 @@ async fn a_panic_in_one_connection() {
       });
       bounded(armed.notified()).await;
       let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10 + i as u8), 50000 + i));
+      let now = LazyTimer::<TokioRuntime>::now();
       let wake = {
         let mut w = env.world.lock().unwrap();
-        w.net.send(
-          LazyTimer::<TokioRuntime>::now(),
-          from,
-          env.server_addr,
-          init_bytes.clone(),
-          0,
-        );
+        let _ = w.advance_to(now);
+        w.net
+          .send(from, env.server_addr, 0, None, init_bytes.as_slice());
         w.wake_pump()
       };
       if let Some(wk) = wake {
@@ -4901,7 +4915,7 @@ async fn a_panic_in_one_connection() {
     let mut sconn = bounded(ep.accept()).await.unwrap();
 
     let (mut tx, body) = Body::channel(64 * 1024);
-    tx.send(Bytes::from_static(b"hello")).await.unwrap();
+    tx.send(Bytes::copy_from_slice(b"hello")).await.unwrap();
     let _req = ::tokio::spawn({
       let c = cli.clone();
       async move {
@@ -4951,8 +4965,11 @@ async fn a_socket_that_fails() {
   let mut sconn = bounded(ep.accept()).await.unwrap();
 
   let srv_task = ::tokio::spawn(async move {
-    while let Ok(Some(ex)) = sconn.next_request().await {
+    while let Ok(Some(mut ex)) = sconn.next_request().await {
       ::tokio::spawn(async move {
+        if ex.request().head().path() == "/408" {
+          ex.set_limit_for(Wait::Body, Some(Duration::from_millis(80)));
+        }
         let (req, resp) = ex.into_parts();
         if req.head().path() == "/delayed" {
           // Answer AFTER deaf window starts!
@@ -5121,7 +5138,7 @@ async fn who_has_turned_resumption_off() {
       Err(err) => err,
     };
     match err {
-      ServerError::Options(oe) => assert_eq!(oe.field(), "session_memory"),
+      ServerError::Options(oe) => assert_eq!(oe.option(), "session_memory"),
       other => panic!("expected ServerError::Options(\"session_memory\"), got {other:?}"),
     }
   }
@@ -5404,12 +5421,9 @@ async fn a_small_exchange_counts() {
       .unwrap();
     step_net(&world, &mut cli);
     let _ = owner.poll(&mut ocx, PollMode::Running);
-    let ex = {
-      let mut f = std::pin::pin!(sconn.next_request());
-      match f.as_mut().poll(&mut ocx) {
-        Poll::Ready(Ok(Some(ex))) => ex,
-        other => panic!("warm next_request: {other:?}"),
-      }
+    let ex = match sconn.poll_next_request(&mut ocx) {
+      Poll::Ready(Ok(Some(ex))) => ex,
+      other => panic!("warm next_request: {other:?}"),
     };
     let mut rf = std::pin::pin!(
       ex.responder
@@ -5454,12 +5468,9 @@ async fn a_small_exchange_counts() {
     // Owner receives GET -> pushes to conn queue (lock 1) -> parks on inbox (lock 2).
     assert!(owner.poll(&mut ocx, PollMode::Running).is_pending());
     // App pops exchange from conn queue (lock 3).
-    let ex = {
-      let mut f = std::pin::pin!(sconn.next_request());
-      match f.as_mut().poll(&mut ocx) {
-        Poll::Ready(Ok(Some(ex))) => ex,
-        other => panic!("alone next_request: {other:?}"),
-      }
+    let ex = match sconn.poll_next_request(&mut ocx) {
+      Poll::Ready(Ok(Some(ex))) => ex,
+      other => panic!("alone next_request: {other:?}"),
     };
     // Verify NO InboundCell was allocated for empty GET body!
     assert!(matches!(
@@ -5526,8 +5537,7 @@ async fn a_small_exchange_counts() {
       step_net(&world, &mut cli);
       let _ = owner.poll(&mut ocx, PollMode::Running);
       loop {
-        let mut f = std::pin::pin!(sconn.next_request());
-        match f.as_mut().poll(&mut ocx) {
+        match sconn.poll_next_request(&mut ocx) {
           Poll::Ready(Ok(Some(ex))) => exs.push(ex),
           _ => break,
         }
@@ -5658,7 +5668,7 @@ async fn the_server_and_its_application() {
     let srv_task = ::tokio::spawn(async move {
       let mut handled = 0usize;
       let mut htasks = Vec::new();
-      while let Ok(Some(ex)) = sconn.next_request().await {
+      while let Ok(Some(mut ex)) = sconn.next_request().await {
         let idx = handled;
         handled += 1;
         let choice = choices.get(idx).copied().unwrap_or(0);
@@ -5666,6 +5676,9 @@ async fn the_server_and_its_application() {
         pk_srv.fetch_max(cur, Ordering::AcqRel);
         let lh = lh_srv.clone();
         htasks.push(::tokio::spawn(async move {
+          if choice == 1 && idx % 2 == 0 {
+            ex.set_max_body(None);
+          }
           let (req, resp) = ex.into_parts();
           match choice {
             0 => {
@@ -5677,9 +5690,6 @@ async fn the_server_and_its_application() {
             }
             1 => {
               // Read body (or raise limit if needed) then echo known.
-              if idx % 2 == 0 {
-                resp.set_max_body(None);
-              }
               match req.into_body().collect(4096).await {
                 Ok(b) => {
                   let _ = resp
@@ -5698,7 +5708,7 @@ async fn the_server_and_its_application() {
                 )
                 .await
               {
-                let _ = w.send(Bytes::from_static(b"wr")).await;
+                let _ = w.send(Bytes::copy_from_slice(b"wr")).await;
                 let _ = w.finish(None).await;
               }
             }
@@ -5711,7 +5721,7 @@ async fn the_server_and_its_application() {
                 )
                 .await
               {
-                let _ = w.send(Bytes::from_static(b"cut")).await;
+                let _ = w.send(Bytes::copy_from_slice(b"cut")).await;
                 drop(w);
               }
             }

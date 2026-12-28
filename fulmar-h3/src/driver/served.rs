@@ -22,7 +22,7 @@ use core::{
 };
 use fulmar_proto::{
   Body, BodyLength, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Limit, Method,
-  Phase, Request, RequestHead, RequestOptions, ResponseHead, RetryClass, StatusCode,
+  Phase, Request, RequestHead, RequestOptions, ResponseHead, RetryClass, StatusCode, Wait,
   mux::{InboundCell, Inbox, Reply, Sharing},
 };
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Instant};

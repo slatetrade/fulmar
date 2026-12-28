@@ -838,7 +838,7 @@ impl EndpointHandle {
   /// [`ServerConnection::next_request`] until they say `None`, or drop what they belong to: what
   /// waits there holds it up, and so does a handler that waits for this.
   pub async fn shutdown(&self, within: Option<Duration>) -> usize {
-    ShutdownFuture {
+    ShutdownFuture::<Threads> {
       hub: self.hub.clone(),
       within,
       reply: None,
