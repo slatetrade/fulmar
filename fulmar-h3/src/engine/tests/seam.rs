@@ -2438,7 +2438,15 @@ fn run_two_stream_truncation(certs: &Ed25519Certs, faults: PlantedMistakes) -> T
   assert!(got_head_a && got_head_b, "both response heads must arrive");
   assert_eq!(b_pos, b_wire.len(), "peer must finish writing B");
 
-  // Half-read B so part of B's body is consumed and the rest remains in QUIC.
+  // Drain A's initial kept prefix so the later truncated tail triggers a fresh Event::Readable(A),
+  // and half-read B so part of B's body is consumed while the rest remains in QUIC.
+  let mut got_a = Vec::new();
+  let first_a = client
+    .read_body_into(net.now(), key_a, 16_384, &mut got_a)
+    .expect("initial read of A must succeed");
+  assert_eq!(first_a, BodyRead::Wait);
+  assert!(!got_a.is_empty());
+
   let mut got_b = Vec::new();
   let first_b = client
     .read_body_into(net.now(), key_b, 512, &mut got_b)
@@ -2446,23 +2454,42 @@ fn run_two_stream_truncation(certs: &Ed25519Certs, faults: PlantedMistakes) -> T
   assert_eq!(first_b, BodyRead::More);
   assert!(!got_b.is_empty() && got_b.len() < B_BODY_LEN);
 
-  // Deliver the truncated remainder of A's DATA frame + FIN to client QUIC without reading A yet.
+  // Let B's entire 32 KiB flight + FIN finish arriving and being ACKed so peer's cwnd is clear.
+  let settle_until = net.now() + Duration::from_millis(100);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    settle_until,
+    &mut evs,
+    |_, _, _| false,
+  );
+
+  // Deliver the truncated remainder of A's DATA frame + FIN in one packet without reading A yet.
+  evs.clear();
   peer.write(id_a, &a_data_full[16..a_trunc_len]).unwrap();
   peer.finish(id_a);
-  peer.flush(&mut net);
-  while let Some(at) = net.next() {
-    for arrival in net.advance(at) {
-      if arrival.to() == ca {
-        deliver_arrival(&mut client, at, &arrival);
-      } else if arrival.to() == peer.local {
-        peer.handle_datagram(at, arrival.from(), arrival.data());
-      }
-    }
-  }
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Readable(k) if *k == key_a))
+    },
+  );
+  assert!(
+    evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Readable(k) if *k == key_a)),
+    "peer's truncated tail on A must reach client QUIC"
+  );
   assert_eq!(client.stage(cid), Stage::Open);
 
   // Read A then B in one turn (no poll_event / poll_transmit / handle_timeout between them).
-  let mut got_a = Vec::new();
   let res_a = client.read_body_into(net.now(), key_a, 16_384, &mut got_a);
   let res_b = client.read_body_into(net.now(), key_b, 16_384, &mut got_b);
   let stage_after_turn = client.stage(cid);
