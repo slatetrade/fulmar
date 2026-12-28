@@ -342,6 +342,9 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   /// Returns the number of live ports for `Debug`.
   fn ports_len(ports: &Self::Ports) -> usize;
 
+  /// Shrinks empty port tables beyond their resting capacity after an idle pause.
+  fn maybe_shrink(ports: &mut Self::Ports);
+
   /// Answers all remaining ports, cells, collectors, and queued commands during [`Owner::finish`]
   /// or when an end in order begins. `refused` is the reason for requests that never reached the
   /// engine, if a `shutdown()` waited with them.
@@ -508,6 +511,29 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
   #[inline]
   pub(crate) fn in_orderly_end(&self) -> bool {
     self.orderly_end != OrderlyEnd::Active
+  }
+
+  /// Whether the engine has no open streams and has already shrunk its tables after an idle pause.
+  #[inline]
+  pub(crate) fn tables_shrunk(&self) -> bool {
+    self.engine.tables_shrunk()
+  }
+
+  /// Releases oversized owner scratch buffers once empty after an idle pause.
+  fn shrink_owner_buffers(&mut self) {
+    const RETAIN: usize = 8;
+    if self.commands.is_empty() && self.commands.capacity() > RETAIN {
+      self.commands.shrink_to_fit();
+    }
+    if self.taken.is_empty() && self.taken.capacity() > RETAIN {
+      self.taken.shrink_to_fit();
+    }
+    if self.pulled.is_empty() && self.pulled.capacity() > RETAIN {
+      self.pulled.shrink_to_fit();
+    }
+    if self.wake.is_empty() && self.wake.capacity() > RETAIN {
+      self.wake.shrink_to_fit();
+    }
   }
 
   /// Returns live engine statistics while active, or the final snapshot once finished.
@@ -937,6 +963,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     if self.engine.deadline().is_none_or(|deadline| deadline > now) {
       return false;
     }
+    let shrink_before = self.engine.shrink_epoch();
     let info = &self.hub.info;
     let ports = &mut self.ports;
     let res = self
@@ -947,6 +974,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     }
     if self.engine.stage() != Stage::Closed {
       Ro::apply_notes(&mut self.ports, now, &mut self.engine);
+      if self.engine.shrink_epoch() != shrink_before {
+        Ro::maybe_shrink(&mut self.ports);
+        self.shrink_owner_buffers();
+      }
     }
     true
   }

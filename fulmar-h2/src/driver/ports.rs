@@ -460,7 +460,8 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  /// Removes and returns the port matching `key`, shrinking backing storage when the last port goes.
+  /// Removes and returns the port matching `key`, clearing empty slot storage while keeping
+  /// backing capacity warm until the idle shrink timer fires.
   pub(crate) fn remove(&mut self, key: StreamKey) -> Option<Port<S>> {
     let idx = usize::try_from(key.index()).ok()?;
     let slot = self.slots.get_mut(idx)?;
@@ -471,7 +472,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.maybe_shrink();
+        self.slots.clear();
       }
       port
     } else {
@@ -500,7 +501,7 @@ impl<S: Sharing> Ports<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.maybe_shrink();
+        self.slots.clear();
       }
     }
     found
@@ -1715,9 +1716,6 @@ impl<S: Sharing> Ports<S> {
     }
 
     keys.extend(retry_keys);
-    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
-      keys.shrink_to_fit();
-    }
     self.news_keys = keys;
 
     if self.retire_flushed(now, engine) {
@@ -2033,7 +2031,10 @@ impl<S: Sharing> Ports<S> {
     Self::slot_mut(&mut self.slots, key)
   }
 
-  fn maybe_shrink(&mut self) {
+  pub(crate) fn maybe_shrink(&mut self) {
+    if self.live > 0 {
+      return;
+    }
     empty(&mut self.slots);
     empty(&mut self.news_keys);
     empty(&mut self.consumed_keys);

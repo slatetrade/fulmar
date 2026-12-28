@@ -127,6 +127,8 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           scheduler: &mut self.scheduler,
           out: &mut self.out,
           clocks: &mut self.clocks,
+          shrink: &mut self.shrink,
+          tables_shrunk: &mut self.tables_shrunk,
           head_builder: &mut self.head_builder,
           head_stream: &mut self.head_stream,
           head_fields: &mut self.head_fields,
@@ -698,6 +700,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     self.handshake.stop();
     self.idle.stop();
+    self.shrink.stop();
     self.drain.stop();
     self.max_age.stop();
     self.request_head.stop();
@@ -1001,6 +1004,8 @@ struct RecvCtx<'e, B, A: Allocator> {
   scheduler: &'e mut Scheduler<A>,
   out: &'e mut Outbound<B, A>,
   clocks: &'e mut Clocks,
+  shrink: &'e mut Clock,
+  tables_shrunk: &'e mut bool,
   head_builder: &'e mut HeadBuilder<A>,
   head_stream: &'e mut Option<StreamId>,
   head_fields: &'e mut usize,
@@ -1084,6 +1089,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     }
     self.streams.bind(key, sid);
     let _ = self.round_attaches.push(key);
+    self.shrink.stop();
+    *self.tables_shrunk = false;
     *self.max_slot_index = (*self.max_slot_index).max(key.index().saturating_add(1));
     *self.counted_streams = self.counted_streams.saturating_add(1);
     Some(key)

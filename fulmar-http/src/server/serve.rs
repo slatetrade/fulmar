@@ -47,6 +47,7 @@ thread_local! {
     std::cell::RefCell::new(None)
   };
   static H2_FORCED_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  static H2_SEAT_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -744,15 +745,19 @@ impl<F> Drop for SeatFuture<F> {
 }
 
 #[cfg(feature = "h2")]
-async fn next_h2_request<N: Net>(
+async fn next_h2_request<N: Net, F>(
   connection: &mut ServerConnection<N>,
   ready_streak: &mut usize,
+  seat: &mut Option<Pin<Box<Option<F>>>>,
 ) -> Result<Option<Exchange<N>>, fulmar_proto::Error> {
-  let mut next = pin!(connection.next_request());
   poll_fn(|cx| {
-    let result = next.as_mut().poll(cx);
+    let result = connection.poll_next_h2_request(cx);
     if result.is_pending() {
       *ready_streak = 0;
+      if connection.h2_tables_shrunk() && seat.take().is_some() {
+        #[cfg(test)]
+        H2_SEAT_DROPS.with(|drops| drops.set(drops.get().saturating_add(1)));
+      }
     }
     result
   })
@@ -796,7 +801,11 @@ async fn run_h2_connection<N, H, F>(
 
     let (next, stopping) = if !shut_down {
       let outcome = {
-        let mut req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
+        let mut req_fut = pin!(next_h2_request(
+          &mut connection,
+          &mut ready_streak,
+          &mut seat
+        ));
         match race_signal(req_fut.as_mut(), wait_sig.as_mut()).await {
           Either::Left(res) => Ok((res, false)),
           Either::Right(Phase::Stopping) if !served_any => {
@@ -824,7 +833,11 @@ async fn run_h2_connection<N, H, F>(
         }
       }
     } else {
-      let req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
+      let req_fut = pin!(next_h2_request(
+        &mut connection,
+        &mut ready_streak,
+        &mut seat
+      ));
       match race_signal(req_fut, wait_sig.as_mut()).await {
         Either::Left(res) => (res, false),
         Either::Right(_) => break,
@@ -1962,6 +1975,86 @@ mod tests {
         finished,
         "connection must finish cleanly when a cancelled handler panics in Drop"
       );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_second_releases_seat_while_short_pause_keeps_it() {
+      H2_SEAT_DROPS.with(|drops| drops.set(0));
+      let (client_end, server_end) = link(950, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let addrs = Arc::new(Mutex::new(Vec::new()));
+      let handler_addrs = Arc::clone(&addrs);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let addrs = Arc::clone(&handler_addrs);
+        async move {
+          AddressProbe { addrs }.await;
+          let (_, responder) = exchange.into_parts();
+          responder
+            .respond(Response::new(StatusCode::OK).with_body("ok"))
+            .await
+            .unwrap();
+        }
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+
+      fn run_one<Fut: Future<Output = ()>>(
+        client: &mut H2Client,
+        mut server: Pin<&mut Fut>,
+        cx: &mut Context<'_>,
+      ) {
+        let sid = get(client, "/burst");
+        let mut flush = pin!(client.flush());
+        assert!(matches!(flush.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        for _ in 0..16 {
+          assert!(server.as_mut().poll(cx).is_pending());
+          read_client(client);
+          if client.stream(sid).is_some_and(|stream| stream.end_stream) {
+            break;
+          }
+        }
+        assert!(server.as_mut().poll(cx).is_pending());
+        assert_eq!(client.stream(sid).unwrap().status(), Some("200"));
+      }
+
+      run_one(&mut client, server.as_mut(), &mut cx);
+      // Short pause (< 1 s): seat stays warm and is reused by the next burst.
+      tokio::time::advance(Duration::from_millis(200)).await;
+      assert!(server.as_mut().poll(&mut cx).is_pending());
+      H2_SEAT_DROPS.with(|drops| assert_eq!(drops.get(), 0, "seat dropped too early"));
+
+      run_one(&mut client, server.as_mut(), &mut cx);
+      {
+        let recorded = addrs.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+          recorded[0], recorded[1],
+          "seat must stay warm across a short pause between bursts"
+        );
+      }
+
+      // Idle pause (>= 1 s): connection timer shrinks tables and releases the seat.
+      tokio::time::advance(Duration::from_secs(1)).await;
+      assert!(server.as_mut().poll(&mut cx).is_pending());
+      H2_SEAT_DROPS.with(|drops| {
+        assert_eq!(
+          drops.get(),
+          1,
+          "idle connection must release its seat after 1 second without open streams"
+        );
+      });
+
+      // A request arriving after the idle shrink allocates a new seat and completes cleanly.
+      run_one(&mut client, server.as_mut(), &mut cx);
+      assert_eq!(addrs.lock().unwrap().len(), 3);
     }
   }
 }

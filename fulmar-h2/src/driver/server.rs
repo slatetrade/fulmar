@@ -395,6 +395,11 @@ impl<S: Sharing> ServerPorts<S> {
     self.live == 0
   }
 
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) fn slots_capacity(&self) -> usize {
+    self.slots.capacity()
+  }
+
   #[inline]
   pub(crate) fn has_ready(&self) -> bool {
     self.ready.iter().any(|&key| {
@@ -443,7 +448,7 @@ impl<S: Sharing> ServerPorts<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.maybe_shrink();
+        self.slots.clear();
       }
       port
     } else {
@@ -1681,9 +1686,6 @@ impl<S: Sharing> ServerPorts<S> {
       engine.release(now, key);
       did_work = true;
     }
-    if self.live == 0 && self.refused_keys.capacity() > RETAIN_PORTS {
-      self.refused_keys.shrink_to_fit();
-    }
 
     let mut keys = mem::take(&mut self.news_keys);
     let mut retry_keys = Vec::new();
@@ -1865,9 +1867,6 @@ impl<S: Sharing> ServerPorts<S> {
     }
 
     keys.extend(retry_keys);
-    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
-      keys.shrink_to_fit();
-    }
     self.news_keys = keys;
 
     if engine.stage() != Stage::Closed {
@@ -2081,7 +2080,10 @@ impl<S: Sharing> ServerPorts<S> {
     slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
   }
 
-  fn maybe_shrink(&mut self) {
+  pub(crate) fn maybe_shrink(&mut self) {
+    if self.live > 0 {
+      return;
+    }
     empty(&mut self.slots);
     empty(&mut self.news_keys);
     if self.refused_keys.is_empty() {
@@ -2347,6 +2349,10 @@ impl<S: Sharing> DriverRole<S> for Server {
 
   fn ports_len(ports: &Self::Ports) -> usize {
     ports.len()
+  }
+
+  fn maybe_shrink(ports: &mut Self::Ports) {
+    ports.maybe_shrink();
   }
 
   fn finish_remaining(
@@ -2668,6 +2674,11 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
 
   pub(crate) fn stats(&self) -> Stats {
     self.owner.stats()
+  }
+
+  #[inline]
+  pub(crate) fn tables_shrunk(&self) -> bool {
+    self.owner.tables_shrunk()
   }
 }
 
@@ -3293,6 +3304,17 @@ impl<N: Net> ServerConnection<N> {
   /// Current connection statistics.
   pub fn stats(&self) -> Stats {
     self.inner.stats()
+  }
+
+  /// Whether this connection has no open streams and has already shrunk its internal tables after
+  /// an idle pause.
+  ///
+  /// Callers holding per-connection scratch state beside [`ServerConnection`] can release it when
+  /// [`poll_next_request`](Self::poll_next_request) returns [`Poll::Pending`] and this is `true`,
+  /// reusing the connection's own timer.
+  #[inline]
+  pub fn tables_shrunk(&self) -> bool {
+    self.inner.tables_shrunk()
   }
 }
 

@@ -167,6 +167,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) conn_write: Clock,
   pub(crate) conn_window_clock: Clock,
   pub(crate) idle: Clock,
+  pub(crate) shrink: Clock,
   pub(crate) drain: Clock,
   pub(crate) request_head: Clock,
   pub(crate) request_head_stream: Option<StreamId>,
@@ -202,6 +203,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) local_shutdown: bool,
   pub(crate) carried: bool,
   pub(crate) is_quiet: bool,
+  pub(crate) tables_shrunk: bool,
+  pub(crate) shrink_epoch: u64,
   pub(crate) prio_signaled: bool,
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
@@ -516,6 +519,18 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   #[inline]
   pub fn stage(&self) -> Stage {
     self.stage
+  }
+
+  /// Whether the engine has no open streams and has already shrunk its tables after an idle pause.
+  #[inline]
+  pub(crate) const fn tables_shrunk(&self) -> bool {
+    self.tables_shrunk
+  }
+
+  /// Monotonic counter incremented each time the idle shrink timer fires.
+  #[inline]
+  pub(crate) const fn shrink_epoch(&self) -> u64 {
+    self.shrink_epoch
   }
 
   /// Snapshot of connection counters and measurements.

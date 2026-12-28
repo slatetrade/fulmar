@@ -34,8 +34,11 @@ pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 /// Below this queued payload size a stream is considered hungry for more chunks.
 const HUNGRY_LIMIT: usize = 32 * 1024;
 
-/// Maximum per-stream table capacity kept warm when the last slot retires.
+/// Maximum per-stream table capacity kept warm when empty tables shrink after an idle pause.
 pub(crate) const RETAIN_SLOTS: usize = 8;
+
+/// Time without an open stream before empty tables shrink back to their resting size.
+pub(crate) const SHRINK_IDLE_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum `DATA` payload octets emitted in one HTTP/2 frame.
 const MAX_DATA_FRAME_PAYLOAD: usize = 16_384;
@@ -1676,7 +1679,15 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         self.out.clear(&mut slot.queue);
       }
       self.scheduler.close(key.index());
-      self.maybe_shrink();
+      if self.streams.is_empty() {
+        self.max_slot_index = 0;
+        if !self.tables_shrunk
+          && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
+        {
+          self.shrink.start(self.last_now);
+          self.clocks.note(self.shrink.end());
+        }
+      }
       self.check_server_slot_bound();
     }
   }
@@ -1719,6 +1730,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.owes_ping = None;
       self.handshake.stop();
       self.idle.stop();
+      self.shrink.stop();
       self.conn_window_clock.stop();
       self.drain.stop();
       self.max_age.stop();

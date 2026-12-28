@@ -313,6 +313,27 @@ impl<N: Net> ServerConnection<N> {
   pub fn info(&self) -> &Arc<ConnectInfo> {
     &self.info
   }
+
+  #[cfg(feature = "h2")]
+  pub(crate) fn poll_next_h2_request(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<Option<Exchange<N>>, Error>> {
+    match &mut self.inner {
+      ServerConnInner::H2(conn) => conn
+        .poll_next_request(cx)
+        .map_ok(|opt| opt.map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info)))),
+      ServerConnInner::Http11(_) => Poll::Ready(Ok(None)),
+    }
+  }
+
+  #[cfg(feature = "h2")]
+  pub(crate) fn h2_tables_shrunk(&self) -> bool {
+    match &self.inner {
+      ServerConnInner::H2(conn) => conn.tables_shrunk(),
+      ServerConnInner::Http11(_) => true,
+    }
+  }
 }
 
 impl<N: Net> fmt::Debug for ServerConnection<N> {
