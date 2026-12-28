@@ -1,8 +1,8 @@
-use super::{BodyWriter, Exchange, Responder, ServerConnection};
+use super::{BodyWriter, Exchange, INLINE_BODY_LIMIT, Responder, ServerConnection};
 use crate::Options;
 use fulmar_net::NetStream;
-use fulmar_proto::{BodyLength, Bytes, ConnectInfo, Response, StatusCode};
-use h2_proto::StreamId;
+use fulmar_proto::{Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Response, StatusCode};
+use h2_proto::{H2Error, StreamId};
 use http_sim::{
   Plan,
   h2::{H2Client, ScriptControl},
@@ -10,12 +10,23 @@ use http_sim::{
 };
 use std::{
   future::Future,
-  pin::pin,
+  pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
 
 type TokioNet = agnostic_net::tokio::Net;
 type TokioTcp = agnostic_net::tokio::TcpStream;
+
+/// A connection whose handshake is done.
+fn connect(seed: u64, options: &Options) -> (ServerConnection<TokioNet>, H2Client) {
+  let (client_end, server_end) = link(seed, Plan::new());
+  let stream = NetStream::<TokioTcp>::boxed(server_end, ConnectInfo::new(None));
+  let mut server = ServerConnection::<TokioNet>::new(stream, options).unwrap();
+  let mut client = H2Client::new(client_end);
+  step_client(&mut client);
+  pump(&mut server, &mut client);
+  (server, client)
+}
 
 fn step_client(client: &mut H2Client) {
   let mut cx = Context::from_waker(Waker::noop());
@@ -51,13 +62,8 @@ fn request(client: &mut H2Client, method: &str) -> StreamId {
 }
 
 async fn a_finished_writer_releases_its_place(method: &str, seed: u64) {
-  let (client_end, server_end) = link(seed, Plan::new());
-  let stream = NetStream::<TokioTcp>::boxed(server_end, ConnectInfo::new(None));
   let options = Options::server().with_max_concurrent_streams(100);
-  let mut server = ServerConnection::<TokioNet>::new(stream, &options).unwrap();
-  let mut client = H2Client::new(client_end);
-  step_client(&mut client);
-  pump(&mut server, &mut client);
+  let (mut server, mut client) = connect(seed, &options);
 
   let mut writers: Vec<(StreamId, BodyWriter)> = Vec::new();
   for _ in 0..100 {
@@ -133,4 +139,77 @@ async fn a_finished_streaming_writer_releases_its_place() {
 #[tokio::test(start_paused = true)]
 async fn a_finished_omitted_writer_releases_its_place() {
   a_finished_writer_releases_its_place("HEAD", 73_002).await;
+}
+
+/// Reads a body to its end, at once or piece by piece, and says how long it was.
+async fn read(mut body: Body, at_once: bool) -> Result<usize, Error> {
+  if at_once {
+    return body.collect(usize::MAX).await.map(|all| all.len());
+  }
+  let mut length = 0;
+  while let Some(data) = body.data().await {
+    length += data?.len();
+  }
+  Ok(length)
+}
+
+/// How far a reader comes when it is polled once.
+fn step_reader(
+  reader: Pin<&mut impl Future<Output = Result<usize, Error>>>,
+) -> Poll<Result<usize, ErrorKind>> {
+  let mut cx = Context::from_waker(Waker::noop());
+  reader
+    .poll(&mut cx)
+    .map(|end| end.map_err(|error| error.kind()))
+}
+
+/// The answer is whole before anybody has begun to read, so the body is given up. Its writer is
+/// still there, and with it what the connection keeps of the exchange.
+#[tokio::test(start_paused = true)]
+async fn a_first_read_behind_a_whole_answer_ends() {
+  for (is_whole, at_once) in [(false, false), (false, true), (true, false), (true, true)] {
+    let (mut server, mut client) = connect(73_003, &Options::server());
+    let sid = client
+      .send_request_head("POST", "http", "sim.test", "/", &[], false)
+      .unwrap();
+    client.push_data(sid, vec![b'x'; INLINE_BODY_LIMIT + 1], is_whole);
+    let (request, responder) = pull(&mut server, &mut client).into_parts();
+    pump(&mut server, &mut client);
+
+    let head = Response::new(StatusCode::NO_CONTENT).map_body(|_| ());
+    let _writer = responder.start(head, BodyLength::Unknown).await.unwrap();
+    let mut reader = pin!(read(request.into_body(), at_once));
+    assert_eq!(step_reader(reader.as_mut()), Poll::Pending);
+    pump(&mut server, &mut client);
+    assert_eq!(
+      step_reader(reader.as_mut()),
+      Poll::Ready(Err(ErrorKind::Closed)),
+      "whole: {is_whole}, at once: {at_once}"
+    );
+  }
+}
+
+/// The client gives up a request that has arrived whole, before anybody has begun to read. The
+/// first read says so, and does not find an empty body.
+#[tokio::test(start_paused = true)]
+async fn a_first_read_behind_a_reset_fails() {
+  for at_once in [false, true] {
+    let (mut server, mut client) = connect(73_004, &Options::server());
+    let body = vec![b'x'; INLINE_BODY_LIMIT + 1];
+    let sid = client
+      .send_request("POST", "http", "sim.test", "/", &[], body, None)
+      .unwrap();
+    let (request, _responder) = pull(&mut server, &mut client).into_parts();
+    pump(&mut server, &mut client);
+    client.reset_stream(sid, H2Error::Cancel).unwrap();
+    step_client(&mut client);
+    pump(&mut server, &mut client);
+
+    let reader = pin!(read(request.into_body(), at_once));
+    assert_eq!(
+      step_reader(reader),
+      Poll::Ready(Err(ErrorKind::Reset)),
+      "at once: {at_once}"
+    );
+  }
 }
