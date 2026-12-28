@@ -1,7 +1,7 @@
 //! Options, limits, and admission control for HTTP/3 endpoints.
 
 use crate::{engine::keys::Secret, quic::Incoming};
-use core::fmt;
+use core::{fmt, time::Duration};
 use fulmar_proto::Timeouts;
 use fulmar_tls::rustls;
 use std::{net::SocketAddr, sync::Arc};
@@ -22,6 +22,7 @@ pub struct ClientOptions {
   pub(crate) tls: Arc<rustls::ClientConfig>,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
+  pub(crate) keep_alive: Option<Duration>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -35,6 +36,7 @@ impl ClientOptions {
       tls,
       limits: Limits::client(),
       timeouts: Timeouts::client(),
+      keep_alive: Some(Duration::from_secs(15)),
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -56,6 +58,14 @@ impl ClientOptions {
     self
   }
 
+  /// Sets how often the client sends a QUIC `PING` while an exchange has an open half and nothing
+  /// has been heard from the peer (RFC 9114 §5.1). Defaults to 15 s; `None` disables pings.
+  #[must_use]
+  pub fn with_keep_alive(mut self, every: Option<Duration>) -> Self {
+    self.keep_alive = every;
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -64,6 +74,11 @@ impl ClientOptions {
   /// Returns the configured [`Timeouts`].
   pub const fn timeouts(&self) -> Timeouts {
     self.timeouts
+  }
+
+  /// Returns the active keep-alive `PING` interval, if enabled.
+  pub const fn keep_alive(&self) -> Option<Duration> {
+    self.keep_alive
   }
 
   /// Returns the TLS client configuration.
@@ -95,6 +110,7 @@ impl fmt::Debug for ClientOptions {
     f.debug_struct("ClientOptions")
       .field("limits", &self.limits)
       .field("timeouts", &self.timeouts)
+      .field("keep_alive", &self.keep_alive)
       .finish_non_exhaustive()
   }
 }

@@ -10,7 +10,7 @@ use fulmar_h3::{
     Unreachable,
   },
 };
-use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, pool::Lane};
+use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, Wait, pool::Lane};
 use fulmar_tls::{
   rustls::{ClientConfig as RustlsClientConfig, RootCertStore, enums::ApplicationProtocol},
   rustls_ring::DEFAULT_PROVIDER,
@@ -76,7 +76,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       break;
     }
     now += Duration::from_millis(u.int_in_range(0..=5_000)?);
-    match u.int_in_range(0..=14)? {
+    match u.int_in_range(0..=18)? {
       0 => {
         if let Ok(id) = client.connect(now, sa, "localhost") {
           conns.push(id);
@@ -130,6 +130,27 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
           .with_after_refusal(u.arbitrary()?);
         if u.arbitrary()? {
           st = st.with_deadline(now + Duration::from_millis(u.int_in_range(0..=2_000)?));
+        }
+        if u.arbitrary()? {
+          let wait = match u.int_in_range(0..=2)? {
+            0 => Wait::ResponseHead,
+            1 => Wait::Body,
+            _ => Wait::Write,
+          };
+          let lim = if u.arbitrary()? {
+            Some(Duration::from_millis(u.int_in_range(1..=60_000)?))
+          } else {
+            None
+          };
+          st = st.with_limit_for(wait, lim);
+        }
+        if u.arbitrary()? {
+          let bytes = if u.arbitrary()? {
+            Some(u.int_in_range(0..=4_096)?)
+          } else {
+            None
+          };
+          st = st.with_max_body(bytes);
         }
         let end = u.arbitrary()?;
         if let Ok(k) = client.request(now, id, head, BodyLength::Unknown, end, st) {
@@ -187,6 +208,38 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
           Unreachable::Icmp
         };
         client.handle_unreachable(now, sa, who);
+      }
+      14 if !conns.is_empty() => {
+        let id = conns[u.int_in_range(0..=conns.len() - 1)?];
+        client.shutdown(now, id);
+      }
+      15 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let back = Duration::from_millis(u.int_in_range(0..=60_000)?);
+        client.wait_longer(k, now.checked_sub(back).unwrap_or(now));
+      }
+      16 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let wait = match u.int_in_range(0..=2)? {
+          0 => Wait::ResponseHead,
+          1 => Wait::Body,
+          _ => Wait::Write,
+        };
+        let lim = if u.arbitrary()? {
+          Some(Duration::from_millis(u.int_in_range(1..=60_000)?))
+        } else {
+          None
+        };
+        client.set_limit_for(now, k, wait, lim);
+      }
+      17 if !keys.is_empty() => {
+        let k = keys[u.int_in_range(0..=keys.len() - 1)?];
+        let bytes = if u.arbitrary()? {
+          Some(u.int_in_range(0..=4_096)?)
+        } else {
+          None
+        };
+        client.set_max_body(now, k, bytes);
       }
       _ if !conns.is_empty() => {
         let id = conns[u.int_in_range(0..=conns.len() - 1)?];

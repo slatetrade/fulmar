@@ -46,6 +46,60 @@ pub(crate) const fn may_recv(is_client: bool, id: h3_proto::StreamId) -> bool {
   (raw & 2) == 0 || ((raw & 1) == 0) != is_client
 }
 
+/// Sums all inbound QUIC frame counters except `connection_close`.
+pub(crate) fn frame_rx_heard(conn: &Connection) -> u64 {
+  let quinn_proto::FrameStats {
+    acks,
+    ack_frequency,
+    connection_close: _,
+    crypto,
+    data_blocked,
+    datagram,
+    handshake_done,
+    immediate_ack,
+    max_data,
+    max_stream_data,
+    max_streams_bidi,
+    max_streams_uni,
+    new_connection_id,
+    new_token,
+    path_challenge,
+    path_response,
+    ping,
+    reset_stream,
+    retire_connection_id,
+    stream_data_blocked,
+    streams_blocked_bidi,
+    streams_blocked_uni,
+    stop_sending,
+    stream,
+    ..
+  } = conn.stats().frame_rx;
+  acks
+    .saturating_add(ack_frequency)
+    .saturating_add(crypto)
+    .saturating_add(data_blocked)
+    .saturating_add(datagram)
+    .saturating_add(u64::from(handshake_done))
+    .saturating_add(immediate_ack)
+    .saturating_add(max_data)
+    .saturating_add(max_stream_data)
+    .saturating_add(max_streams_bidi)
+    .saturating_add(max_streams_uni)
+    .saturating_add(new_connection_id)
+    .saturating_add(new_token)
+    .saturating_add(path_challenge)
+    .saturating_add(path_response)
+    .saturating_add(ping)
+    .saturating_add(reset_stream)
+    .saturating_add(retire_connection_id)
+    .saturating_add(stream_data_blocked)
+    .saturating_add(streams_blocked_bidi)
+    .saturating_add(streams_blocked_uni)
+    .saturating_add(stop_sending)
+    .saturating_add(stream)
+}
+
 #[cfg(any(test, feature = "test-harness"))]
 pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
 

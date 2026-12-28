@@ -1,13 +1,16 @@
 //! Public value types for [`crate::engine`].
 
-use crate::quic::{
-  Connection, EcnCodepoint, QuicTransmit,
-  tls::{HandshakeData, PeerCertificates},
+use crate::{
+  engine::facts::Facts,
+  quic::{
+    Connection, EcnCodepoint, QuicTransmit,
+    tls::{HandshakeData, PeerCertificates},
+  },
 };
 use core::{fmt, time::Duration};
 use fulmar_proto::{
   Bytes, Error, ErrorKind, RequestHead, RequestOptions, ResponseHead, RetryClass, TlsInfo,
-  TlsVersion, pool::Lane,
+  TlsVersion, Wait, pool::Lane,
 };
 use http_semantics::priority::Priority;
 use std::{
@@ -144,17 +147,15 @@ pub struct RequestSettings {
   expects_continue: bool,
   after_refusal: bool,
   deadline: Option<Instant>,
+  response_head_limit: Option<Option<Duration>>,
+  body_limit: Option<Option<Duration>>,
+  write_limit: Option<Option<Duration>>,
+  max_body: Option<Option<u64>>,
 }
 
 impl Default for RequestSettings {
   fn default() -> Self {
-    Self {
-      lane: Lane::Normal,
-      priority: None,
-      expects_continue: false,
-      after_refusal: false,
-      deadline: None,
-    }
+    Self::new()
   }
 }
 
@@ -167,6 +168,10 @@ impl RequestSettings {
       expects_continue: false,
       after_refusal: false,
       deadline: None,
+      response_head_limit: None,
+      body_limit: None,
+      write_limit: None,
+      max_body: None,
     }
   }
 
@@ -205,6 +210,25 @@ impl RequestSettings {
     self
   }
 
+  /// Overrides one per-exchange timeout limit (`None` disables that clock).
+  #[must_use]
+  pub fn with_limit_for(mut self, wait: Wait, limit: Option<Duration>) -> Self {
+    match wait {
+      Wait::ResponseHead => self.response_head_limit = Some(limit),
+      Wait::Body => self.body_limit = Some(limit),
+      Wait::Write => self.write_limit = Some(limit),
+      _ => {}
+    }
+    self
+  }
+
+  /// Overrides the maximum response body length in octets (`None` disables the limit).
+  #[must_use]
+  pub const fn with_max_body(mut self, bytes: Option<u64>) -> Self {
+    self.max_body = Some(bytes);
+    self
+  }
+
   /// Returns the scheduling [`Lane`].
   pub const fn lane(&self) -> Lane {
     self.lane
@@ -229,6 +253,21 @@ impl RequestSettings {
   pub const fn deadline(&self) -> Option<Instant> {
     self.deadline
   }
+
+  /// Returns any per-exchange timeout override for `wait`.
+  pub fn limit_for(&self, wait: Wait) -> Option<Option<Duration>> {
+    match wait {
+      Wait::ResponseHead => self.response_head_limit,
+      Wait::Body => self.body_limit,
+      Wait::Write => self.write_limit,
+      _ => None,
+    }
+  }
+
+  /// Returns any per-exchange response body length override.
+  pub const fn max_body(&self) -> Option<Option<u64>> {
+    self.max_body
+  }
 }
 
 impl From<&RequestOptions> for RequestSettings {
@@ -239,6 +278,10 @@ impl From<&RequestOptions> for RequestSettings {
       expects_continue: options.expects_continue(),
       after_refusal: options.after_refusal(),
       deadline: None,
+      response_head_limit: options.limit_for(Wait::ResponseHead),
+      body_limit: options.limit_for(Wait::Body),
+      write_limit: options.limit_for(Wait::Write),
+      max_body: options.max_body(),
     }
   }
 }
@@ -274,11 +317,13 @@ impl OpenRefused {
 pub struct StreamFailure {
   error: Error,
   head: Option<RequestHead>,
+  #[allow(dead_code)] // for the class of a failure
+  facts: Option<Facts>,
 }
 
 impl StreamFailure {
-  pub(crate) const fn new(error: Error, head: Option<RequestHead>) -> Self {
-    Self { error, head }
+  pub(crate) const fn new(error: Error, head: Option<RequestHead>, facts: Option<Facts>) -> Self {
+    Self { error, head, facts }
   }
 
   /// Returns the exchange error.
@@ -289,6 +334,11 @@ impl StreamFailure {
   /// Takes back the client's [`RequestHead`], if retained for retry.
   pub fn take_head(&mut self) -> Option<RequestHead> {
     self.head.take()
+  }
+
+  #[cfg(test)]
+  pub(crate) const fn facts(&self) -> Option<Facts> {
+    self.facts
   }
 }
 
@@ -870,6 +920,9 @@ pub enum Event {
   Sent(StreamKey),
   /// On a client, the peer wants no more of the request body; the response may still arrive.
   Stopped(StreamKey),
+  /// Nothing of the body has arrived for as long as [`Wait::Body`] allows and nothing waits to be
+  /// read; only the caller knows whether a reader is waiting.
+  BodyLate(StreamKey),
   /// The exchange failed; inspect [`Engine::failure`](crate::engine::Engine::failure).
   Failed(StreamKey),
 }
