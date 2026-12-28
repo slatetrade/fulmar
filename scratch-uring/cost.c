@@ -1,14 +1,17 @@
 // What one core of a server spends, with plain system calls and with io_uring.
 //
 //   cost micro <core>
-//   cost fan   <send|uring|files>  <clients> <bytes> <messages> <core> <client cores>
-//   cost ask   <epoll|uring>       <clients> <request> <answer> <seconds> <core> <client cores>
-//   cost proxy <epoll|uring>       <clients> <bytes> <seconds> <core> <client cores>
+//   cost fan   <send|uring|files|vector> <clients> <bytes> <messages> <core> <client cores>
+//   cost ask   <epoll|espin|uring|batch|spin>  <clients> <request> <answer> <seconds> <core> <client cores>
+//   cost proxy <epoll|espin|uring|batch|spin>  <clients> <bytes> <seconds> <core> <client cores>
 //
 // fan:   one message goes to every client. The time from the first send to the end of
 //        the last one, divided by the clients.
 // ask:   each client sends a request, waits for the whole answer, and sends the next.
 // proxy: each client sends a message through the server to an echo behind it.
+//
+// vector: four pieces with one entry. batch: a turn waits for 16 things, but no longer than
+// 50 us. spin and espin: the server never sleeps.
 //
 // The server has a core of its own. "busy" is what /proc/stat says about this core, so
 // it holds the kernel's work that is done there for nobody in particular (softirq).
@@ -155,7 +158,7 @@ static char *memory;
 static void open_ring(unsigned completions) {
   struct io_uring_params params = {
       .flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_SUBMIT_ALL |
-               IORING_SETUP_CQSIZE,
+               IORING_SETUP_CQSIZE | IORING_SETUP_TASKRUN_FLAG,
       .cq_entries = completions,
   };
   int error = io_uring_queue_init_params(BATCH, &ring, &params);
@@ -245,6 +248,7 @@ static int fan(char **arg) {
   int clients = atoi(arg[1]), bytes = atoi(arg[2]), messages = atoi(arg[3]), core = atoi(arg[4]);
   int cores[64], threads = cores_of(arg[5], cores), port;
   int uses_ring = strcmp(how, "send") != 0, files = !strcmp(how, "files");
+  int vector = !strcmp(how, "vector");
   int listener = listen_on(&port), *fds = calloc((size_t)clients, sizeof *fds);
   struct readers readers[64];
   for (int i = 0; i < threads; i++) {
@@ -262,6 +266,11 @@ static int fan(char **arg) {
   }
   char *message = malloc((size_t)bytes);
   memset(message, 'm', (size_t)bytes);
+  struct iovec pieces[4];
+  for (int i = 0; i < 4; i++) {
+    pieces[i] = (struct iovec){message + i * (bytes / 4), (size_t)(bytes / 4)};
+  }
+  struct msghdr four = {.msg_iov = pieces, .msg_iovlen = 4};
 
   const int warm = messages / 5 + 2;
   struct spent sum = {0}, zero = {0};
@@ -277,7 +286,11 @@ static int fan(char **arg) {
     } else {
       for (int i = 0; i < clients; i++) {
         struct io_uring_sqe *sqe = entry();
-        io_uring_prep_send(sqe, files ? i : fds[i], message, (size_t)bytes, MSG_NOSIGNAL);
+        if (vector) {
+          io_uring_prep_sendmsg(sqe, fds[i], &four, MSG_NOSIGNAL);
+        } else {
+          io_uring_prep_send(sqe, files ? i : fds[i], message, (size_t)bytes, MSG_NOSIGNAL);
+        }
         if (files) sqe->flags |= IOSQE_FIXED_FILE;
         sqe->user_data = (uint64_t)i;
       }
@@ -386,6 +399,7 @@ struct work {
   int answer;  // 0 for a proxy, which hands on what it got
   int core;
   uint64_t warm, seconds;
+  int spins, batch;
 };
 
 static void serve_epoll(struct work work, const int *fds, int count) {
@@ -397,7 +411,7 @@ static void serve_epoll(struct work work, const int *fds, int count) {
   uint64_t start = now();
   for (;;) {
     calls++;
-    int found = epoll_wait(set, events, EVENTS, 100);
+    int found = epoll_wait(set, events, EVENTS, work.spins ? 0 : 100);
     for (int i = 0; i < found; i++) {
       int fd = events[i].data.fd;
       calls++;
@@ -429,10 +443,19 @@ static void serve_uring(struct work work, const int *fds, int count) {
   struct spent first = {0};
   uint64_t start = now();
   for (;;) {
-    calls++;
-    struct __kernel_timespec limit = {.tv_nsec = 100000000};
+    struct __kernel_timespec limit = {.tv_nsec = work.batch ? 50000 : 100000000};
     struct io_uring_cqe *cqe;
-    int result = io_uring_submit_and_wait_timeout(&ring, &cqe, 1, &limit, NULL);
+    int result = 0;
+    if (!work.spins) {
+      calls++;
+      result = io_uring_submit_and_wait_timeout(&ring, &cqe, work.batch ? 16 : 1, &limit, NULL);
+    } else if (io_uring_sq_ready(&ring)) {
+      calls++;
+      result = io_uring_submit_and_get_events(&ring);
+    } else if (IO_URING_READ_ONCE(*ring.sq.kflags) & IORING_SQ_TASKRUN) {
+      calls++;
+      result = io_uring_get_events(&ring);
+    }
     if (result < 0 && result != -EINTR && result != -ETIME) fail("a turn", -result);
     unsigned head, seen = 0;
     io_uring_for_each_cqe(&ring, head, cqe) {
@@ -475,7 +498,7 @@ static int serve(char **arg, int is_proxy) {
   arg += is_proxy ? 3 : 4;
   double seconds = atof(arg[0]);
   int core = atoi(arg[1]), cores[64], threads = cores_of(arg[2], cores), port, blocks;
-  blocks = !strcmp(how, "uring");
+  blocks = strcmp(how, "epoll") && strcmp(how, "espin");
   if (threads > clients) threads = clients;
   int listener = listen_on(&port), *fds = calloc((size_t)clients * 2, sizeof *fds);
   struct echo behind = {.count = clients, .core = cores[0]};
@@ -510,7 +533,9 @@ static int serve(char **arg, int is_proxy) {
   struct work work = {.answer = is_proxy ? 0 : answer,
                       .core = core,
                       .warm = 500000000u,
-                      .seconds = (uint64_t)(seconds * 1e9)};
+                      .seconds = (uint64_t)(seconds * 1e9),
+                      .spins = !strcmp(how, "spin") || !strcmp(how, "espin"),
+                      .batch = !strcmp(how, "batch")};
   (blocks ? serve_uring : serve_epoll)(work, fds, count);
   fflush(stdout);
   _exit(0);

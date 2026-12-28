@@ -13,8 +13,12 @@ CORE, CLIENTS, ROUNDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 
 def run(*words: object) -> dict[str, float]:
-    line = subprocess.run(["./cost", *map(str, words)], check=True, stdout=subprocess.PIPE,
-                          text=True, timeout=120).stdout
+    done = subprocess.run(["./cost", *map(str, words)], stdout=subprocess.PIPE, text=True,
+                          timeout=120)
+    if done.returncode:
+        print("failed:", *words, file=sys.stderr)
+        return {}
+    line = done.stdout
     return {name: float(value) for name, value in re.findall(r"(\w+)=([\d.]+)", line)}
 
 
@@ -27,14 +31,15 @@ def main() -> None:
     print(f"\nOne empty system call {middle(small, 'getppid'):.0f} ns, one empty entry in a call "
           f"of its own {middle(small, 'nop_alone'):.0f} ns, one of 256 in a call "
           f"{middle(small, 'nop_of_256'):.0f} ns.\n")
-    cases: list[tuple[str, list[str], list[object]]] = []
-    for clients, messages in ((10_000, 30), (1_000, 300)):
-        for size in (200, 1_000, 4_000):
-            cases.append(("fan", ["send", "uring", "files"], [clients, size, messages]))
-    for clients in (1, 32, 1_000, 5_000):
-        cases.append(("ask", ["epoll", "uring"], [clients, 200, 400, 2]))
-    for clients in (1, 32, 1_000):
-        cases.append(("proxy", ["epoll", "uring"], [clients, 200, 2]))
+    cases: list[tuple[str, list[str], list[object]]] = [
+        ("fan", ["send", "uring"], [10_000, 200, 30]),
+        ("fan", ["send", "uring", "vector"], [10_000, 800, 30]),
+        ("fan", ["send", "uring"], [10_000, 16_000, 30]),
+        ("ask", ["epoll", "espin", "uring", "spin"], [1, 200, 400, 2]),
+        ("ask", ["epoll", "uring", "batch"], [32, 200, 400, 2]),
+        ("ask", ["epoll", "uring", "batch"], [1_000, 200, 400, 2]),
+        ("proxy", ["epoll", "uring", "batch"], [1_000, 200, 2]),
+    ]
     print("| | Clients | Bytes | How | Core, us | Wall, us | Thread: user | Thread: system "
           "| Softirq | Steal | Calls | Against the first | Spread |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
@@ -42,7 +47,12 @@ def main() -> None:
         found: dict[str, list[dict[str, float]]] = {way: [] for way in ways}
         for turn in range(ROUNDS):
             for way in ways if turn % 2 == 0 else reversed(ways):
-                found[way].append(run(what, way, *numbers, CORE, CLIENTS))
+                one = run(what, way, *numbers, CORE, CLIENTS)
+                if one:
+                    found[way].append(one)
+        ways = [way for way in ways if found[way]]
+        if not ways:
+            continue
         # The loop of `fan` never waits, so its time is the core's time.
         cost = "wall" if what == "fan" else "busy"
         base = middle(found[ways[0]], cost)
