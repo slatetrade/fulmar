@@ -1925,19 +1925,13 @@ impl<S: Sharing> ServerPorts<S> {
         .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown))
     };
 
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    let port = Self::slot_mut(&mut self.slots, key);
+    let Some(port) = port.filter(|port| port.begun && port.cell.is_some()) else {
       if let Some(waker) = reply.put(Err(fallback_err())) {
         wake.push(waker);
       }
       return;
     };
-
-    if !port.begun {
-      if let Some(waker) = reply.put(Err(fallback_err())) {
-        wake.push(waker);
-      }
-      return;
-    }
 
     let mut cell_chunks = VecDeque::new();
     let mut cell_end = None;
