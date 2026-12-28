@@ -170,6 +170,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) clk_critical: Option<Instant>,
   pub(crate) clk_drain: Option<Instant>,
   pub(crate) clk_last_call: Option<Instant>,
+  pub(crate) goaway_target_sent: Option<u64>,
   pub(crate) clk_keep_alive: Option<Instant>,
   pub(crate) goaway_step: GoAwayStep,
   pub(crate) local_shutdown: bool,
@@ -1627,6 +1628,18 @@ impl<Ro: Role> Engine<Ro> {
           self.fell(id, "handle_event");
           return;
         }
+        if Ro::IS_CLIENT
+          && let Some(conn) = self.get_mut(id)
+        {
+          let heard_sum = frame_rx_heard(&conn.quic);
+          if heard_sum > conn.last_heard_sum {
+            conn.last_heard_sum = heard_sum;
+            conn.last_heard_at = Some(now);
+            if conn.clk_keep_alive.is_some() {
+              conn.clk_keep_alive = Some(now);
+            }
+          }
+        }
         self.touch(id);
       }
       DatagramEvent::NewConnection(incoming) => self.admit(incoming),
@@ -1795,6 +1808,7 @@ impl<Ro: Role> Engine<Ro> {
       clk_critical: None,
       clk_drain: None,
       clk_last_call: None,
+      goaway_target_sent: None,
       clk_keep_alive: None,
       goaway_step: GoAwayStep::None,
       local_shutdown: false,

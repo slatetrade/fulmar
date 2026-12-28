@@ -386,6 +386,7 @@ pub(crate) struct CriticalOut {
   pub(crate) id: Option<StreamId>,
   pub(crate) queue: VecDeque<QuicBytes>,
   pub(crate) queued: usize,
+  pub(crate) sent_bytes: u64,
 }
 
 impl CriticalOut {
@@ -395,6 +396,7 @@ impl CriticalOut {
       id: None,
       queue: VecDeque::new(),
       queued: 0,
+      sent_bytes: 0,
     }
   }
 

@@ -421,6 +421,7 @@ impl<Ro: Role> Conn<Ro> {
     self.clk_critical = None;
     self.clk_drain = None;
     self.clk_last_call = None;
+    self.goaway_target_sent = None;
     self.clk_keep_alive = None;
   }
 
@@ -511,7 +512,10 @@ impl<Ro: Role> Conn<Ro> {
       }
     } else {
       s.clk_body = None;
-      s.body_late_sent = false;
+      if s.rx != RxState::Body || !s.holds() {
+        s.body_late_sent = false;
+        s.events &= !EV_BODY_LATE;
+      }
     }
 
     // write: while octets or the FIN wait in `s.queue` (a head too), not body held for a 100.
@@ -575,6 +579,7 @@ impl<Ro: Role> Conn<Ro> {
         return;
       }
       s.body_late_sent = false;
+      s.events &= !EV_BODY_LATE;
       s.clk_body = Some(from);
       s.limit_body.and_then(|d| from.checked_add(d))
     };
@@ -701,12 +706,120 @@ impl<Ro: Role> Conn<Ro> {
     } else {
       let _ = self.core.announce_goaway();
       self.flush(sc);
+      if self.stage == Stage::Closing {
+        return;
+      }
+      let (took, stopped) = self.drain_critical_one(0);
+      if took {
+        self.fresh = true;
+      }
+      if stopped && let Some(id) = self.critical.first().and_then(|c| c.id) {
+        self.core.handle_stop_sending(h3_stream_id(id));
+        self.flush(sc);
+        if self.stage == Stage::Closing {
+          return;
+        }
+      }
+      self.sync_critical_clock(sc.now, sc.timeouts, took);
+      let target = self
+        .critical
+        .first()
+        .map_or(0, |c| c.sent_bytes.saturating_add(c.queued as u64));
       self.goaway_step = GoAwayStep::Announced;
-      let dl = sc.now.checked_add(last_call_duration(self.quic.rtt()));
+      self.goaway_target_sent = Some(target);
+      self.clk_last_call = None;
+      self.sync_goaway_last_call(sc.now);
+    }
+    self.reclaim_freed();
+  }
+
+  /// Starts the pending server `last_call` timer once QUIC has accepted the queued GOAWAY bytes.
+  fn sync_goaway_last_call(&mut self, now: Instant) {
+    if !Ro::IS_CLIENT
+      && self.stage == Stage::Draining
+      && self.lost.is_none()
+      && !self.ended_local
+      && !self.drained_from_quic
+      && let Some(target) = self.goaway_target_sent
+      && self
+        .critical
+        .first()
+        .is_some_and(|c| c.sent_bytes >= target)
+    {
+      self.goaway_target_sent = None;
+      let dl = now.checked_add(last_call_duration(self.quic.rtt()));
       self.clk_last_call = dl;
       self.note_next_opt(dl);
     }
-    self.reclaim_freed();
+  }
+
+  /// Keeps the connection `critical` write clock aligned with queued critical-stream bytes.
+  fn sync_critical_clock(&mut self, now: Instant, timeouts: Timeouts, took_any: bool) {
+    if self.stage == Stage::Closing
+      || self.lost.is_some()
+      || self.ended_local
+      || self.drained_from_quic
+    {
+      self.clk_critical = None;
+      return;
+    }
+    let any_crit_waiting = self.critical.iter().any(|c| c.queued > 0);
+    if !any_crit_waiting {
+      self.clk_critical = None;
+    } else if took_any {
+      self.clk_critical = Some(now);
+    } else if self.clk_critical.is_none() {
+      self.clk_critical = Some(now);
+      self.note_next_opt(timeouts.write().and_then(|d| now.checked_add(d)));
+    }
+  }
+
+  /// Writes as many queued bytes as QUIC accepts from critical stream `idx`.
+  ///
+  /// Returns `(took_any, stopped_by_peer)`.
+  fn drain_critical_one(&mut self, idx: usize) -> (bool, bool) {
+    if self.stage == Stage::Closing
+      || self.lost.is_some()
+      || self.ended_local
+      || self.drained_from_quic
+    {
+      return (false, false);
+    }
+    let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
+      return (false, false);
+    };
+    let mut took_any = false;
+    loop {
+      let Some(front) = self
+        .critical
+        .get(idx)
+        .and_then(|c| c.queue.front().cloned())
+      else {
+        return (took_any, false);
+      };
+      let mut slice = [front];
+      match self.quic.send_stream(id).write_chunks(&mut slice) {
+        Ok(written) => {
+          if written.bytes == 0 {
+            return (took_any, false);
+          }
+          took_any = true;
+          if let Some(crit) = self.critical.get_mut(idx) {
+            crit.queued = crit.queued.saturating_sub(written.bytes);
+            crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
+            if let Some(head) = crit.queue.front_mut() {
+              let take = written.bytes.min(head.len());
+              let _ = head.split_to(take);
+              if head.is_empty() {
+                let _ = crit.queue.pop_front();
+              }
+            }
+          }
+        }
+        Err(WriteError::Blocked | WriteError::ClosedStream) => return (took_any, false),
+        Err(WriteError::Stopped(_)) => return (took_any, true),
+      }
+    }
   }
 
   /// Handles peer `Event::GoAway(id)` on a client connection.
@@ -732,11 +845,14 @@ impl<Ro: Role> Conn<Ro> {
 
     let indices = self.streams.all_indices();
     for slot in indices {
-      let should_cancel = self.streams.get(slot).is_some_and(|s| {
-        matches!(s.rx, RxState::Head | RxState::Body)
-          && s.id.is_some_and(|sid| u64::from(sid) >= effective)
-      });
-      if should_cancel {
+      let Some(rx) = self.streams.get(slot).and_then(|s| {
+        ((matches!(s.rx, RxState::Head | RxState::Body) || s.tx != TxState::Done)
+          && s.id.is_some_and(|sid| u64::from(sid) >= effective))
+        .then_some(s.rx)
+      }) else {
+        continue;
+      };
+      if matches!(rx, RxState::Head | RxState::Body) {
         let err = self.stream_error_for_end(slot, End::GoAway, None);
         if let Some(s) = self.streams.get_mut(slot) {
           if s.end_reason.is_none() {
@@ -746,8 +862,8 @@ impl<Ro: Role> Conn<Ro> {
             s.rx_error = Some(err);
           }
         }
-        self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::GoAway, sc);
       }
+      self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::GoAway, sc);
     }
     self.reclaim_freed();
   }
@@ -769,7 +885,10 @@ impl<Ro: Role> Conn<Ro> {
       if self.quic.streams().send_streams() > usize::from(self.critical_open_count) {
         return;
       }
-      if self.goaway_step != GoAwayStep::ReadyToClose {
+      if self.goaway_step != GoAwayStep::ReadyToClose
+        || self.goaway_target_sent.is_some()
+        || self.critical.first().is_some_and(|c| c.queued > 0)
+      {
         return;
       }
     }
@@ -845,8 +964,29 @@ impl<Ro: Role> Conn<Ro> {
         GoAwayStep::Announced => {
           let _ = self.core.goaway();
           self.flush(sc);
+          if self.stage == Stage::Closing {
+            return;
+          }
+          let (took, stopped) = self.drain_critical_one(0);
+          if took {
+            self.fresh = true;
+          }
+          if stopped && let Some(id) = self.critical.first().and_then(|c| c.id) {
+            self.core.handle_stop_sending(h3_stream_id(id));
+            self.flush(sc);
+            if self.stage == Stage::Closing {
+              return;
+            }
+          }
+          self.sync_critical_clock(sc.now, sc.timeouts, took);
+          let target = self
+            .critical
+            .first()
+            .map_or(0, |c| c.sent_bytes.saturating_add(c.queued as u64));
           self.goaway_step = GoAwayStep::Final;
-          self.clk_last_call = sc.now.checked_add(last_call_duration(self.quic.rtt()));
+          self.goaway_target_sent = Some(target);
+          self.clk_last_call = None;
+          self.sync_goaway_last_call(sc.now);
         }
         GoAwayStep::Final => {
           self.goaway_step = GoAwayStep::ReadyToClose;
@@ -1715,6 +1855,7 @@ impl<Ro: Role> Conn<Ro> {
 
       if body_bytes_added > 0 {
         s.body_late_sent = false;
+        s.events &= !EV_BODY_LATE;
         if s.clk_body.is_some() {
           s.clk_body = Some(sc.now);
         }
@@ -2331,50 +2472,62 @@ impl<Ro: Role> Conn<Ro> {
   ) {
     let mut resets: Vec<(h3_proto::StreamId, Code)> = Vec::new();
     let mut stops: Vec<(h3_proto::StreamId, Code)> = Vec::new();
+    let mut stopped_crit: Vec<usize> = Vec::new();
     let mut added_critical = false;
+    let mut crit_took_any = false;
+    let mut crit_overflow = false;
 
     while let Some(t) = self.core.poll_transmit() {
       let len = t.len();
       let kind = t.kind();
-      if self.stage != Stage::Closing {
-        match kind {
-          StreamKind::OpenUni(role) => {
-            if let Some(idx) = critical_index(role)
-              && let Some(crit) = self.critical.get_mut(idx)
-            {
-              let before = crit.queued;
-              for seg in t.segments() {
-                crit.push(seg);
-              }
-              if crit.queued > before {
-                added_critical = true;
-              }
-              self.fresh = true;
-            }
-          }
-          StreamKind::Existing(id) => {
-            if let Some(crit) = self
-              .critical
-              .iter_mut()
-              .find(|c| c.id.is_some_and(|cid| u64::from(cid) == id.get()))
-            {
-              let before = crit.queued;
-              for seg in t.segments() {
-                crit.push(seg);
-              }
-              if crit.queued > before {
-                added_critical = true;
-              }
-              self.fresh = true;
-            }
-          }
+      if self.stage != Stage::Closing && !crit_overflow {
+        let crit_idx = match kind {
+          StreamKind::OpenUni(role) => critical_index(role),
+          StreamKind::Existing(id) => self
+            .critical
+            .iter()
+            .position(|c| c.id.is_some_and(|cid| u64::from(cid) == id.get())),
           StreamKind::ResetStream { id, code } => {
             resets.push((id, Code::new(code)));
+            None
           }
           StreamKind::StopSending { id, code } => {
             stops.push((id, Code::new(code)));
+            None
           }
-          _ => {}
+          _ => None,
+        };
+        if let Some(idx) = crit_idx {
+          let would_exceed = self
+            .critical
+            .get(idx)
+            .is_some_and(|c| c.queued.saturating_add(len) > CRITICAL_LIMIT);
+          if would_exceed {
+            let (took, stopped) = self.drain_critical_one(idx);
+            if took {
+              crit_took_any = true;
+              self.fresh = true;
+            }
+            if stopped && !stopped_crit.contains(&idx) {
+              stopped_crit.push(idx);
+            }
+          }
+          let still_exceeds = self
+            .critical
+            .get(idx)
+            .is_some_and(|c| c.queued.saturating_add(len) > CRITICAL_LIMIT);
+          if still_exceeds {
+            crit_overflow = true;
+          } else if let Some(crit) = self.critical.get_mut(idx) {
+            let before = crit.queued;
+            for seg in t.segments() {
+              crit.push(seg);
+            }
+            if crit.queued > before {
+              added_critical = true;
+            }
+            self.fresh = true;
+          }
         }
       }
       self.core.consume_transmit(len);
@@ -2384,9 +2537,34 @@ impl<Ro: Role> Conn<Ro> {
       return;
     }
 
-    if added_critical && self.clk_critical.is_none() && self.lost.is_none() && !self.ended_local {
-      self.clk_critical = Some(sc.now);
-      self.note_next_opt(sc.timeouts.write().and_then(|d| sc.now.checked_add(d)));
+    if crit_overflow {
+      let class = if self.was_connected {
+        RetryClass::Unknown
+      } else {
+        RetryClass::Unprocessed
+      };
+      let why = Error::new(ErrorKind::Protocol, class).with_code(Code::EXCESSIVE_LOAD.get());
+      self.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
+      return;
+    }
+
+    if crit_took_any || added_critical {
+      self.sync_critical_clock(sc.now, sc.timeouts, crit_took_any);
+      self.sync_goaway_last_call(sc.now);
+    }
+
+    for idx in stopped_crit {
+      if self.stage == Stage::Closing {
+        return;
+      }
+      if let Some(id) = self.critical.get(idx).and_then(|c| c.id) {
+        self.core.handle_stop_sending(h3_stream_id(id));
+        self.flush(sc);
+      }
+    }
+
+    if self.stage == Stage::Closing {
+      return;
     }
 
     for (id, code) in resets {
@@ -2618,50 +2796,18 @@ impl<Ro: Role> Conn<Ro> {
 
     // 1. Critical streams: control, QPACK encoder, QPACK decoder.
     for idx in 0..3 {
-      let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
-        continue;
-      };
-      loop {
-        let Some(front) = self
-          .critical
-          .get(idx)
-          .and_then(|c| c.queue.front().cloned())
-        else {
-          break;
-        };
-        let mut slice = [front];
-        match self.quic.send_stream(id).write_chunks(&mut slice) {
-          Ok(written) => {
-            if written.bytes == 0 {
-              break;
-            }
-            moved = true;
-            crit_took_any = true;
-            if let Some(crit) = self.critical.get_mut(idx) {
-              crit.queued = crit.queued.saturating_sub(written.bytes);
-              if let Some(head) = crit.queue.front_mut() {
-                let take = written.bytes.min(head.len());
-                let _ = head.split_to(take);
-                if head.is_empty() {
-                  let _ = crit.queue.pop_front();
-                }
-              }
-            }
-          }
-          Err(WriteError::Blocked) => break,
-          Err(WriteError::Stopped(_)) => {
-            self.core.handle_stop_sending(h3_stream_id(id));
-            self.flush(sc);
-            break;
-          }
-          Err(WriteError::ClosedStream) => break,
-        }
+      let (took, stopped) = self.drain_critical_one(idx);
+      moved |= took;
+      crit_took_any |= took;
+      if stopped && let Some(id) = self.critical.get(idx).and_then(|c| c.id) {
+        self.core.handle_stop_sending(h3_stream_id(id));
+        self.flush(sc);
+      }
+      if self.stage == Stage::Closing {
+        return moved;
       }
     }
-
-    if self.stage == Stage::Closing {
-      return moved;
-    }
+    self.sync_goaway_last_call(sc.now);
 
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
@@ -2827,15 +2973,7 @@ impl<Ro: Role> Conn<Ro> {
       return moved;
     }
 
-    let any_crit_waiting = self.critical.iter().any(|c| c.queued > 0);
-    if !any_crit_waiting {
-      self.clk_critical = None;
-    } else if crit_took_any {
-      self.clk_critical = Some(sc.now);
-    } else if self.clk_critical.is_none() {
-      self.clk_critical = Some(sc.now);
-      self.note_next_opt(sc.timeouts.write().and_then(|d| sc.now.checked_add(d)));
-    }
+    self.sync_critical_clock(sc.now, sc.timeouts, crit_took_any);
 
     moved
   }
@@ -3569,6 +3707,9 @@ impl<Ro: Role> Conn<Ro> {
         self.core.open_request_into(h3_id, &headers, sc.out_buf)
       };
       self.flush(sc);
+      if self.stage == Stage::Closing {
+        return moved;
+      }
 
       match encode_res {
         Ok(()) => {
@@ -3592,6 +3733,9 @@ impl<Ro: Role> Conn<Ro> {
               .core
               .send_priority_update(PriorityTarget::Request(h3_id), prio);
             self.flush(sc);
+            if self.stage == Stage::Closing {
+              return moved;
+            }
           }
           if waits_100 {
             if let Some(s) = self.streams.get_mut(slot) {
@@ -3740,6 +3884,9 @@ impl<Ro: Role> Conn<Ro> {
         };
         let started = self.core.start_data(h3_stream_id(id), len, false);
         self.flush(sc);
+        if self.stage == Stage::Closing {
+          return Err(SendRefused::Gone);
+        }
         match started {
           Ok(start) => {
             sc.stats.body_out = sc.stats.body_out.saturating_add(len as u64);
@@ -3847,6 +3994,9 @@ impl<Ro: Role> Conn<Ro> {
       sc.out_buf.clear();
       let res = self.core.send_trailers_into(h3_id, &adapter, sc.out_buf);
       self.flush(sc);
+      if self.stage == Stage::Closing {
+        return Err(SendRefused::Gone);
+      }
       if res.is_err() {
         self.fail_body_wrong(slot, sc);
         return Err(SendRefused::Gone);
@@ -3857,6 +4007,9 @@ impl<Ro: Role> Conn<Ro> {
 
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);
+    if self.stage == Stage::Closing {
+      return Err(SendRefused::Gone);
+    }
     match started {
       Ok(_) => {
         if let Some(s) = self.streams.get_mut(slot) {
@@ -3906,6 +4059,9 @@ impl<Ro: Role> Conn<Ro> {
       .core
       .send_response_into(h3_stream_id(id), &adapter, false, sc.out_buf);
     self.flush(sc);
+    if self.stage == Stage::Closing {
+      return Err(SendRefused::Gone);
+    }
     if res.is_err() {
       return Err(SendRefused::Invalid);
     }
@@ -3956,6 +4112,9 @@ impl<Ro: Role> Conn<Ro> {
       .core
       .send_response_into(h3_stream_id(id), &adapter, true, sc.out_buf);
     self.flush(sc);
+    if self.stage == Stage::Closing {
+      return Err(SendRefused::Gone);
+    }
     if res.is_err() {
       return Err(SendRefused::Invalid);
     }
