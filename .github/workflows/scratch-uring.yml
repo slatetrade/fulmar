@@ -21,7 +21,6 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, slot: 1 }
-          - { os: ubuntu-latest, slot: 2 }
           - { os: ubuntu-24.04-arm, slot: 1 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -37,36 +36,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq liburing-dev
           cc -O2 -Wall -Wextra -Werror -o cost cost.c -luring -lpthread
-      - name: Measure
+      - name: Memory of the kernel, and where its time goes
         run: |
-          set -euo pipefail
-          sudo prlimit --pid $$ --nofile=1048576:1048576 --memlock=unlimited:unlimited
           sudo sysctl -q net.core.somaxconn=8192 net.ipv4.ip_local_port_range="1100 65000"
-          {
-            uname -r
-            lscpu | grep -E 'Model name|Thread|Core\(s\)|L2|L3|Hypervisor'
-            grep -H . /sys/devices/system/cpu/cpu*/topology/thread_siblings_list
-            grep -H . /sys/devices/system/cpu/vulnerabilities/* | sed 's/.*vulnerabilities.//' | grep -iv 'not affected' || true
-          } | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
-          # The server's core, and the ones that are not its other half.
+          sudo apt-get install -y -qq linux-tools-azure "linux-tools-$(uname -r)" >/dev/null || true
+          lscpu | grep 'Model name' | tee -a "$GITHUB_STEP_SUMMARY"
           mine=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list | tr '-' ',')
           others=$(for core in 1 2 3; do [[ ",$mine," == *",$core,"* ]] || echo $core; done | paste -sd,)
-          echo "server 0, clients $others" | tee -a "$GITHUB_STEP_SUMMARY"
           mask=0; for core in ${others//,/ }; do mask=$((mask | 1 << core)); done
-          part() { echo; echo "## $1" | tee -a "$GITHUB_STEP_SUMMARY"; python3 run.py 0 "$others" 3 | tee -a "$GITHUB_STEP_SUMMARY"; }
-          part 'same core, with the packet filter of the runner'
-          sudo nft list ruleset | grep -c . || true
-          sudo nft flush ruleset || true; sudo iptables -t nat -F || true; sudo iptables -F || true
-          sudo sysctl -q net.netfilter.nf_conntrack_count || true
-          part 'same core, without a packet filter'
+          sudo bash -c 'ulimit -n 1048576; ulimit -l unlimited; for _ in 1 2 3; do ./cost idle 10000 0; done' | tee -a "$GITHUB_STEP_SUMMARY"
           printf '%x' "$mask" | sudo tee /sys/class/net/lo/queues/rx-0/rps_cpus
-          part 'away, without a packet filter'
-      - name: Where the time goes
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get install -y -qq linux-tools-azure "linux-tools-$(uname -r)" >/dev/null || true
-          sudo prlimit --pid $$ --nofile=1048576:1048576 --memlock=unlimited:unlimited
-          for what in "fan uring 10000 200 200" "ask uring 1000 200 400 6"; do
-            sudo perf record -q -e cpu-clock -F 1999 -C 0 -o perf.data -- ./cost $what 0 2,3 || true
-            { echo; echo "### $what"; echo '```'; sudo perf report -i perf.data --no-children --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -45; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          for what in "fan uring 10000 200 300" "ask uring 1000 200 400 6"; do
+            sudo bash -c "ulimit -n 1048576; ulimit -l unlimited; perf record -q -e cpu-clock -F 1999 -C 0 -o perf.data -- ./cost $what 0 $others" || true
+            { echo; echo "### $what"; echo '```'; sudo perf report -i perf.data --no-children --comm cost --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           done

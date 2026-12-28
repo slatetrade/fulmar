@@ -1,6 +1,7 @@
 // What one core of a server spends, with plain system calls and with io_uring.
 //
 //   cost micro <core>
+//   cost idle <clients> <core>
 //   cost fan   <send|uring|files|vector> <clients> <bytes> <messages> <core> <client cores>
 //   cost ask   <epoll|espin|uring|batch|spin>  <clients> <request> <answer> <seconds> <core> <client cores>
 //   cost proxy <epoll|espin|uring|batch|spin>  <clients> <bytes> <seconds> <core> <client cores>
@@ -568,9 +569,49 @@ static int micro(char **arg) {
   return 0;
 }
 
+// ---------------------------------------------------------------- idle
+
+static long slab(void) {
+  FILE *file = fopen("/proc/meminfo", "r");
+  char line[128];
+  long kilobytes = -1;
+  if (!file) fail("/proc/meminfo", errno);
+  while (fgets(line, sizeof line, file)) {
+    if (sscanf(line, "Slab: %ld", &kilobytes) == 1) break;
+  }
+  fclose(file);
+  return kilobytes;
+}
+
+// What the kernel keeps for a connection on which nothing happens: both ends, and then a
+// receive that waits on one of them.
+static int idle(char **arg) {
+  int clients = atoi(arg[0]), port, listener = listen_on(&port);
+  int *ours = calloc((size_t)clients, sizeof *ours);
+  pin(atoi(arg[1]));
+  long start = slab();
+  for (int i = 0; i < clients; i++) {
+    connect_to(port);
+    ours[i] = accept_one(listener, 1);
+  }
+  sleep(2);
+  long open = slab();
+  open_ring(32768);
+  open_buffers();
+  long ring_too = slab();
+  for (int i = 0; i < clients; i++) receive(ours[i]);
+  io_uring_submit_and_get_events(&ring);
+  sleep(1);
+  long armed = slab();
+  printf("idle clients=%d both_ends=%.0f bytes, a waiting receive=%.0f bytes\n", clients,
+         (double)(open - start) * 1024 / clients, (double)(armed - ring_too) * 1024 / clients);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   memset(pattern, 'p', sizeof pattern);
   if (argc == 3 && !strcmp(argv[1], "micro")) return micro(argv + 2);
+  if (argc == 4 && !strcmp(argv[1], "idle")) return idle(argv + 2);
   if (argc == 8 && !strcmp(argv[1], "fan")) return fan(argv + 2);
   if (argc == 9 && !strcmp(argv[1], "ask")) return serve(argv + 2, 0);
   if (argc == 8 && !strcmp(argv[1], "proxy")) return serve(argv + 2, 1);
