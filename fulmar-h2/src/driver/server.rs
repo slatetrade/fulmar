@@ -612,7 +612,7 @@ impl<S: Sharing> ServerPorts<S> {
       if port.is_connect {
         let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
         #[cfg(feature = "websocket")]
-        let connect_head = head.protocol().is_some().then(|| head.clone());
+        let connect_head = head.protocol().is_some().then(|| Box::new(head.clone()));
         port.cell = Some(cell.clone());
         port.reads = true;
         port.responder_held = true;
@@ -2779,7 +2779,7 @@ pub(crate) struct ServerResponder<S: Sharing> {
   tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
   tell_at: usize,
   #[cfg(feature = "websocket")]
-  connect_head: Option<RequestHead>,
+  connect_head: Option<Box<RequestHead>>,
 }
 
 impl<S: Sharing> ServerResponder<S> {
@@ -2809,7 +2809,7 @@ impl<S: Sharing> ServerResponder<S> {
     max_interim: u32,
     inbound: S::Ref<InboundCell<S>>,
     tell_at: usize,
-    #[cfg(feature = "websocket")] connect_head: Option<RequestHead>,
+    #[cfg(feature = "websocket")] connect_head: Option<Box<RequestHead>>,
   ) -> Self {
     Self {
       hub,
@@ -2832,8 +2832,8 @@ impl<S: Sharing> ServerResponder<S> {
 
   #[cfg(feature = "websocket")]
   #[inline]
-  pub(crate) const fn connect_head(&self) -> Option<&RequestHead> {
-    self.connect_head.as_ref()
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.connect_head.as_deref()
   }
 
   pub(crate) async fn respond(mut self, response: Response) -> Result<(), Error> {

@@ -856,3 +856,12 @@ async fn with_limits_clamps_extreme_head_and_field_limits_for_h2() {
   drop(h2);
   srv.await.unwrap();
 }
+
+#[test]
+fn h2_responder_stays_compact() {
+  assert!(
+    std::mem::size_of::<super::Responder<TokioNet>>() <= 96,
+    "Responder<TokioNet> grew unexpectedly: {} bytes",
+    std::mem::size_of::<super::Responder<TokioNet>>()
+  );
+}

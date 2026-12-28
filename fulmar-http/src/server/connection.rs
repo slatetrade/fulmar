@@ -449,7 +449,10 @@ enum ResponderInner<N: Net> {
     protocol: Option<Box<str>>,
   },
   #[cfg(feature = "h2")]
-  H2(Box<(fulmar_h2::Responder, Arc<ConnectInfo>)>),
+  H2 {
+    responder: fulmar_h2::Responder,
+    info: Arc<ConnectInfo>,
+  },
 }
 
 /// Handle for sending the response to one [`Exchange`].
@@ -473,7 +476,7 @@ impl<N: Net> Responder<N> {
   #[cfg(feature = "h2")]
   fn from_h2(responder: fulmar_h2::Responder, info: Arc<ConnectInfo>) -> Self {
     Self {
-      inner: ResponderInner::H2(Box::new((responder, info))),
+      inner: ResponderInner::H2 { responder, info },
     }
   }
 
@@ -490,7 +493,7 @@ impl<N: Net> Responder<N> {
     match self.inner {
       ResponderInner::Http11 { responder, .. } => responder.respond(response).await,
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => boxed.0.respond(response).await,
+      ResponderInner::H2 { responder, .. } => responder.respond(response).await,
     }
   }
 
@@ -512,8 +515,8 @@ impl<N: Net> Responder<N> {
         Ok(BodyWriter::from_h1(writer))
       }
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => {
-        let writer = boxed.0.start(response, length).await?;
+      ResponderInner::H2 { responder, .. } => {
+        let writer = responder.start(response, length).await?;
         Ok(BodyWriter::from_h2(writer))
       }
     }
@@ -532,7 +535,7 @@ impl<N: Net> Responder<N> {
     match &mut self.inner {
       ResponderInner::Http11 { responder, .. } => responder.inform(status, fields).await,
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => boxed.0.inform(status, fields).await,
+      ResponderInner::H2 { responder, .. } => responder.inform(status, fields).await,
     }
   }
 
@@ -544,7 +547,7 @@ impl<N: Net> Responder<N> {
     match &mut self.inner {
       ResponderInner::Http11 { responder, .. } => responder.peer_closed().await,
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => boxed.0.peer_closed().await,
+      ResponderInner::H2 { responder, .. } => responder.peer_closed().await,
     }
   }
 
@@ -579,8 +582,7 @@ impl<N: Net> Responder<N> {
           .map_err(|error| UpgradeError::from_h1(error, protocol))
       }
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => {
-        let (responder, info) = *boxed;
+      ResponderInner::H2 { responder, info } => {
         let response = rewrite_upgrade_head(response, StatusCode::OK);
         responder
           .upgrade(response)
@@ -620,8 +622,7 @@ impl<N: Net> Responder<N> {
         Ok(ws.map_stream(Upgraded::from_h1_stream))
       }
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => {
-        let (responder, info) = *boxed;
+      ResponderInner::H2 { responder, info } => {
         let ws = responder
           .into_websocket::<N::Runtime>(options)
           .await
@@ -639,7 +640,7 @@ impl<N: Net> fmt::Debug for Responder<N> {
         f.debug_tuple("Responder").field(responder).finish()
       }
       #[cfg(feature = "h2")]
-      ResponderInner::H2(boxed) => f.debug_tuple("Responder").field(&boxed.0).finish(),
+      ResponderInner::H2 { responder, .. } => f.debug_tuple("Responder").field(responder).finish(),
     }
   }
 }
