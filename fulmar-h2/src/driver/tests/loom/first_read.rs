@@ -8,7 +8,7 @@ use crate::{
   Options,
   driver::{
     owner::{DriverRole, Hub, Published},
-    server::{ServerCommand, ServerExchange, ServerPorts, ServerResponder},
+    server::{ServerBodyWriter, ServerCommand, ServerExchange, ServerPorts, ServerResponder},
   },
   engine::{Engine, Server, StreamKey},
 };
@@ -39,7 +39,7 @@ const RESET: &[u8] = b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08";
 const END: &[u8] = b"";
 
 /// What the client does behind the head.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Client {
   /// It sends the body.
   Sends,
@@ -59,36 +59,46 @@ impl Client {
   }
 }
 
-/// How the handler answers, on another task than the one that reads.
-#[derive(Clone, Copy, Debug)]
+/// How the handler answers. One task of it reads the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Answer {
-  /// Whole, along with the head.
+  /// Not at all. The task that reads has the responder, and lets it go in the end.
+  Never,
+  /// Before the same task reads, by a writer that it keeps until the end. The status has no body,
+  /// so that the answer is whole all the same.
+  First,
+  /// On a second task: whole, along with the head.
   Whole,
-  /// By a writer that comes to its end.
+  /// On a second task, by a writer that comes to its end.
   Finished,
-  /// By a writer that goes before its end.
+  /// On a second task, by a writer that goes before its end.
   Cut,
-  /// By a writer, to a status that has no body. The answer is whole while the writer is there.
-  Bodiless,
 }
 
 impl Answer {
+  const fn has_a_task(self) -> bool {
+    matches!(self, Self::Whole | Self::Finished | Self::Cut)
+  }
+
+  /// What the second task does.
   async fn give(self, responder: ServerResponder<Threads>) -> Result<(), Error> {
-    let status = match self {
+    match self {
       Self::Whole => {
         let answer = Response::new(StatusCode::OK).with_body("x");
-        return responder.respond(answer).await;
+        responder.respond(answer).await
       }
-      Self::Finished | Self::Cut => StatusCode::OK,
-      Self::Bodiless => StatusCode::NO_CONTENT,
-    };
-    let head = Response::new(status).map_body(|_| ());
-    let writer = responder.start(head, BodyLength::Unknown).await?;
-    match self {
-      Self::Finished => writer.finish(None).await,
-      _ => Ok(()),
+      Self::Finished => start(responder, StatusCode::OK).await?.finish(None).await,
+      _ => start(responder, StatusCode::OK).await.map(drop),
     }
   }
+}
+
+async fn start(
+  responder: ServerResponder<Threads>,
+  status: StatusCode,
+) -> Result<ServerBodyWriter<Threads>, Error> {
+  let head = Response::new(status).map_body(|_| ());
+  responder.start(head, BodyLength::Unknown).await
 }
 
 /// The time stands still, so that each order repeats up to the point where it leaves the last one.
@@ -252,21 +262,20 @@ async fn read(mut body: Body, at_once: bool) -> Result<usize, Error> {
   Ok(length)
 }
 
-/// The owner's thread, in one order. It says what the reader has come to. Without an answer the
-/// handler has one task, which reads and then lets the responder go.
-fn run(answer: Option<Answer>, client: Client, at_once: bool) -> Result<usize, ErrorKind> {
+/// The owner's thread, in one order. It says what the reader has come to.
+fn run(answer: Answer, client: Client, at_once: bool) -> Result<usize, ErrorKind> {
   let (mut owner, exchange) = Owner::accept(client.sent());
   let (request, responder) = exchange.into_parts();
-  let (answerer, kept) = match answer {
-    Some(answer) => {
-      let answerer = thread::spawn(move || drop(block_on(answer.give(responder))));
-      (Some(answerer), None)
-    }
-    None => (None, Some(responder)),
-  };
+  let mut responder = Some(responder);
+  let answerer = responder
+    .take_if(|_| answer.has_a_task())
+    .map(|responder| thread::spawn(move || drop(block_on(answer.give(responder)))));
   let reader = thread::spawn(move || {
+    let writer = responder
+      .take_if(|_| answer == Answer::First)
+      .map(|responder| block_on(start(responder, StatusCode::NO_CONTENT)));
     let end = block_on(read(request.into_body(), at_once));
-    drop(kept);
+    drop((responder, writer));
     end.map_err(|error| error.kind())
   });
 
@@ -278,13 +287,16 @@ fn run(answer: Option<Answer>, client: Client, at_once: bool) -> Result<usize, E
   reader.join().unwrap()
 }
 
-/// Goes through all orders. The reader comes to each of the ends that it can have, and to no other.
-fn explore(answer: Option<Answer>, client: Client, at_once: bool) {
-  let mut ends = vec![Ok(1)];
-  if answer.is_some() || matches!(client, Client::Leaves) {
+/// Goes through the orders. The reader comes to each of the ends that it can have, and to no other.
+fn explore(answer: Answer, client: Client, at_once: bool) {
+  let mut ends = Vec::new();
+  if answer != Answer::First {
+    ends.push(Ok(1));
+  }
+  if answer != Answer::Never || client == Client::Leaves {
     ends.push(Err(ErrorKind::Closed));
   }
-  if matches!(client, Client::Resets) {
+  if client == Client::Resets {
     ends.push(Err(ErrorKind::Reset));
   }
 
@@ -292,7 +304,8 @@ fn explore(answer: Option<Answer>, client: Client, at_once: bool) {
   let world = format!("{answer:?}, {client:?}, at once: {at_once}");
   let seen = StdArc::new(StdMutex::new((0_usize, Vec::new())));
   let mut builder = loom::model::Builder::new();
-  builder.preemption_bound.get_or_insert(2);
+  // Two threads have so few orders that they can interrupt each other more often.
+  builder.preemption_bound = Some(if answer.has_a_task() { 2 } else { 4 });
   builder.check({
     let (world, ends, seen) = (world.clone(), ends.clone(), StdArc::clone(&seen));
     move || {
@@ -320,20 +333,35 @@ fn explore(answer: Option<Answer>, client: Client, at_once: bool) {
   assert_eq!(seen.len(), ends.len(), "{world}: only {seen:?} of {ends:?}");
 }
 
-#[test]
-fn a_first_read_comes_to_its_end() {
-  let answers = [
-    None,
-    Some(Answer::Whole),
-    Some(Answer::Finished),
-    Some(Answer::Cut),
-    Some(Answer::Bodiless),
-  ];
-  for answer in answers {
-    for client in [Client::Sends, Client::Resets, Client::Leaves] {
-      for at_once in [true, false] {
-        explore(answer, client, at_once);
-      }
+fn against_every_client(answer: Answer) {
+  for client in [Client::Sends, Client::Resets, Client::Leaves] {
+    for at_once in [true, false] {
+      explore(answer, client, at_once);
     }
   }
+}
+
+#[test]
+fn a_read_without_an_answer() {
+  against_every_client(Answer::Never);
+}
+
+#[test]
+fn a_read_behind_an_answer() {
+  against_every_client(Answer::First);
+}
+
+#[test]
+fn a_read_beside_a_whole_answer() {
+  against_every_client(Answer::Whole);
+}
+
+#[test]
+fn a_read_beside_a_writer_that_ends() {
+  against_every_client(Answer::Finished);
+}
+
+#[test]
+fn a_read_beside_a_writer_that_goes() {
+  against_every_client(Answer::Cut);
 }
