@@ -23,6 +23,8 @@ pub struct ClientConfig {
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(test)]
+  pub(crate) max_core_events: Option<usize>,
 }
 
 impl ClientConfig {
@@ -49,7 +51,17 @@ impl ClientConfig {
       timeouts: options.timeouts,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
+      #[cfg(test)]
+      max_core_events: options.max_core_events,
     }))
+  }
+
+  pub(crate) fn h3_limits(&self) -> h3_proto::Limits {
+    build_h3_limits(
+      self.limits,
+      #[cfg(test)]
+      self.max_core_events,
+    )
   }
 
   /// Returns the validated [`Limits`].
@@ -85,6 +97,8 @@ pub struct ServerConfig {
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(test)]
+  pub(crate) max_core_events: Option<usize>,
 }
 
 impl ServerConfig {
@@ -143,7 +157,17 @@ impl ServerConfig {
       timeouts: options.timeouts,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
+      #[cfg(test)]
+      max_core_events: options.max_core_events,
     }))
+  }
+
+  pub(crate) fn h3_limits(&self) -> h3_proto::Limits {
+    build_h3_limits(
+      self.limits,
+      #[cfg(test)]
+      self.max_core_events,
+    )
   }
 
   /// Returns the validated [`Limits`].
@@ -173,6 +197,47 @@ impl fmt::Debug for ServerConfig {
   }
 }
 
+const MAX_QPACK_TABLE: usize = 65_536;
+const MAX_QPACK_BLOCKED: u64 = 256;
+const MAX_FIELD_SECTION_BYTES: usize = 1_048_576;
+const MAX_COMMON_FIELDS: usize = 4_091;
+const PSEUDO_FIELD_ALLOWANCE: usize = 5;
+const FIELD_OVERHEAD: usize = 32;
+const CRITICAL_WINDOW_RESERVE: u128 = 65_536;
+
+pub(crate) fn field_section_bytes(limits: Limits) -> usize {
+  let common = limits.common();
+  common.max_head_bytes().saturating_add(
+    FIELD_OVERHEAD.saturating_mul(common.max_fields().saturating_add(PSEUDO_FIELD_ALLOWANCE)),
+  )
+}
+
+pub(crate) fn scratch_bytes(limits: Limits) -> usize {
+  let common = limits.common();
+  common
+    .max_head_bytes()
+    .saturating_add(FIELD_OVERHEAD.saturating_mul(common.max_fields()))
+}
+
+fn build_h3_limits(
+  limits: Limits,
+  #[cfg(test)] max_core_events: Option<usize>,
+) -> h3_proto::Limits {
+  let common = limits.common();
+  let lines = common.max_fields().saturating_add(PSEUDO_FIELD_ALLOWANCE);
+  let bytes = field_section_bytes(limits);
+  let table = limits.qpack_table();
+  let h3 = h3_proto::Limits::new()
+    .with_max_field_section(bytes, lines)
+    .with_qpack(table, limits.qpack_blocked(), table);
+  #[cfg(test)]
+  let h3 = match max_core_events {
+    Some(places) => h3.with_max_events(places),
+    None => h3,
+  };
+  h3
+}
+
 fn build_transport(
   limits: Limits,
   timeouts: Timeouts,
@@ -183,11 +248,34 @@ fn build_transport(
   if limits.max_handshakes() == 0 {
     return Err(OptionsError::new("max_handshakes"));
   }
+  if limits.qpack_table() > MAX_QPACK_TABLE {
+    return Err(OptionsError::new("qpack_table"));
+  }
+  if limits.qpack_blocked() > MAX_QPACK_BLOCKED {
+    return Err(OptionsError::new("qpack_blocked"));
+  }
+  let common = limits.common();
+  if common.max_fields() > MAX_COMMON_FIELDS {
+    return Err(OptionsError::new("max_fields"));
+  }
+  if field_section_bytes(limits) > MAX_FIELD_SECTION_BYTES {
+    return Err(OptionsError::new("max_head_bytes"));
+  }
   let stream_window =
     VarInt::from_u64(limits.stream_window()).map_err(|_| OptionsError::new("stream_window"))?;
   let connection_window = VarInt::from_u64(limits.connection_window())
     .map_err(|_| OptionsError::new("connection_window"))?;
   let _ = VarInt::from_u64(limits.send_window()).map_err(|_| OptionsError::new("send_window"))?;
+
+  // 7/8 * connection_window >= blocked * stream_window + 65_536
+  let usable_x8 = u128::from(limits.connection_window()).saturating_mul(7);
+  let needed_x8 = u128::from(limits.qpack_blocked())
+    .saturating_mul(u128::from(limits.stream_window()))
+    .saturating_add(CRITICAL_WINDOW_RESERVE)
+    .saturating_mul(8);
+  if usable_x8 < needed_x8 {
+    return Err(OptionsError::new("connection_window"));
+  }
 
   let idle_timeout = match timeouts.idle() {
     None => None,

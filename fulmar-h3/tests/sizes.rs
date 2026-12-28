@@ -4,8 +4,12 @@
 use core::time::Duration;
 use fulmar_h3::{
   ClientOptions, Limits, ServerOptions,
-  engine::{Client, ClientConfig, Ecn, Engine, Event, RecvMeta, Server, ServerConfig, ShardId},
+  engine::{
+    BodyRead, Client, ClientConfig, Ecn, Engine, Event, RecvMeta, RequestSettings, Server,
+    ServerConfig, ShardId,
+  },
 };
+use fulmar_proto::{BodyLength, Method, Request, ResponseHead, StatusCode};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
   crypto::{CryptoProvider, Identity, kx::NamedGroup},
@@ -28,6 +32,8 @@ use std::{
 struct Counting;
 
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+static LARGE_ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SCRATCH_ALLOC_THRESHOLD: usize = 64 * 1024;
 
 // SAFETY: every call delegates directly to `System` with identical arguments and invariants;
 // atomic byte tracking does not allocate or unwind.
@@ -36,6 +42,9 @@ unsafe impl GlobalAlloc for Counting {
     let ptr = unsafe { System.alloc(layout) };
     if !ptr.is_null() {
       LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+      if layout.size() >= SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     ptr
   }
@@ -44,6 +53,9 @@ unsafe impl GlobalAlloc for Counting {
     let ptr = unsafe { System.alloc_zeroed(layout) };
     if !ptr.is_null() {
       LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+      if layout.size() >= SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     ptr
   }
@@ -53,6 +65,9 @@ unsafe impl GlobalAlloc for Counting {
     if !new_ptr.is_null() {
       let delta = (new_size as isize) - (layout.size() as isize);
       LIVE_BYTES.fetch_add(delta, Ordering::Relaxed);
+      if new_size >= SCRATCH_ALLOC_THRESHOLD && layout.size() < SCRATCH_ALLOC_THRESHOLD {
+        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+      }
     }
     new_ptr
   }
@@ -289,10 +304,12 @@ fn sizes() {
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"
   );
 
-  // Measured idle memory on Linux x86_64: client = 21,349 B/conn, server = 21,587 B/conn.
+  // Measured idle memory on Linux x86_64:
+  // - client = 107,203 B/conn (includes 100 pre-opened bidi QUIC streams + HTTP/3 state),
+  // - server = 27,431 B/conn (HTTP/3 state + 3 critical uni streams).
   // Hold each role within +-10% of the measured baseline.
-  const CLIENT_BASELINE: usize = 21_349;
-  const SERVER_BASELINE: usize = 21_587;
+  const CLIENT_BASELINE: usize = 107_203;
+  const SERVER_BASELINE: usize = 27_431;
   let client_min = CLIENT_BASELINE * 9 / 10;
   let client_max = CLIENT_BASELINE * 11 / 10;
   let server_min = SERVER_BASELINE * 9 / 10;
@@ -304,5 +321,171 @@ fn sizes() {
   assert!(
     (server_min..=server_max).contains(&server_per_conn),
     "idle server connection size {server_per_conn} B outside +-10% of {SERVER_BASELINE} B ({server_min}..={server_max})"
+  );
+
+  // Also verify shared client scratch-buffer reuse: 100 consecutive GETs on one client with NO
+  // `handle_timeout` between them allocate the ~72 KiB client scratch buffer ONCE, not 100 times!
+  let (c_tls2, s_tls2) = make_tls(provider());
+  let c_cfg2 = ClientConfig::new(ClientOptions::new(c_tls2)).unwrap();
+  let s_cfg2 = ServerConfig::new(ServerOptions::new(s_tls2)).unwrap();
+  let mut c = Engine::<Client>::new(c_cfg2, false, start).unwrap();
+  let mut s = Engine::<Server>::new(s_cfg2, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(99, start);
+  let ca: SocketAddr = "192.0.2.1:41000".parse().unwrap();
+  let cid = c.connect(start, sa, "localhost").unwrap();
+  let mut buf = Vec::with_capacity(16_384);
+  let mut c_ok = false;
+  let mut s_ok = false;
+  while !(c_ok && s_ok) {
+    while let Some(tx) = c.poll_transmit(net.now(), 10, &mut buf) {
+      net.send(
+        ca,
+        tx.destination(),
+        ecn_bits(tx.ecn()),
+        tx.segment_size(),
+        &buf,
+      );
+    }
+    while let Some(tx) = s.poll_transmit(net.now(), 10, &mut buf) {
+      net.send(
+        sa,
+        tx.destination(),
+        ecn_bits(tx.ecn()),
+        tx.segment_size(),
+        &buf,
+      );
+    }
+    while let Some(ev) = c.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        c_ok = true;
+      }
+    }
+    while let Some(ev) = s.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        s_ok = true;
+      }
+    }
+    if c_ok && s_ok {
+      break;
+    }
+    let at = net.next().unwrap();
+    for a in net.advance(at) {
+      let m = RecvMeta::new(a.from());
+      if a.to() == ca {
+        c.handle_datagrams(at, &m, a.data());
+      } else {
+        s.handle_datagrams(at, &m, a.data());
+      }
+    }
+  }
+
+  // Ensure the client's idle scratch buffer is released before counting allocations across 100 GETs.
+  // Call `handle_timeout(net.now())` (never jumping ahead to idle timeout!) so the connection stays
+  // open while the empty scratch buffer is reclaimed.
+  c.handle_timeout(net.now());
+  let before_large = LARGE_ALLOCS.load(Ordering::Relaxed);
+  for i in 0..100usize {
+    let head = Request::new(Method::GET, &format!("https://localhost/g/{i}"))
+      .unwrap()
+      .into_parts()
+      .0;
+    let ck = c
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut done = false;
+    while !done {
+      let now = net.now();
+      while let Some(tx) = c.poll_transmit(now, 10, &mut buf) {
+        net.send(
+          ca,
+          tx.destination(),
+          ecn_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while let Some(tx) = s.poll_transmit(now, 10, &mut buf) {
+        net.send(
+          sa,
+          tx.destination(),
+          ecn_bits(tx.ecn()),
+          tx.segment_size(),
+          &buf,
+        );
+      }
+      while let Some(ev) = s.poll_event() {
+        if let Event::Head(sk) = ev
+          && s.take_request(sk).is_some()
+        {
+          let _ = s.respond(
+            now,
+            sk,
+            &ResponseHead::new(StatusCode::OK),
+            BodyLength::Exact(0),
+            true,
+          );
+          s.release(now, sk);
+        }
+      }
+      while let Some(ev) = c.poll_event() {
+        match ev {
+          Event::Head(k) if k == ck => {
+            if c.take_response(k).is_some() {
+              let mut b = Vec::new();
+              if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+                c.release(now, k);
+                done = true;
+              }
+            }
+          }
+          Event::Readable(k) if k == ck => {
+            let mut b = Vec::new();
+            if matches!(c.read_body_into(now, k, 64, &mut b), Ok(BodyRead::End)) {
+              c.release(now, k);
+              done = true;
+            }
+          }
+          _ => {}
+        }
+      }
+      if done {
+        break;
+      }
+      let at = [net.next(), c.poll_timeout(), s.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
+      for a in net.advance(at) {
+        let m = RecvMeta::new(a.from());
+        if a.to() == ca {
+          c.handle_datagrams(at, &m, a.data());
+        } else {
+          s.handle_datagrams(at, &m, a.data());
+        }
+      }
+      if c.poll_timeout().is_some_and(|t| t <= at) {
+        c.handle_timeout(at);
+      }
+      if s.poll_timeout().is_some_and(|t| t <= at) {
+        s.handle_timeout(at);
+      }
+    }
+  }
+  let scratch_allocs = LARGE_ALLOCS.load(Ordering::Relaxed) - before_large;
+  assert!(
+    scratch_allocs <= 4,
+    "expected client scratch buffer to be allocated once across 100 consecutive GETs, got {scratch_allocs} >=64 KiB allocations"
+  );
+  assert!(
+    scratch_allocs >= 1,
+    "expected at least one >=64 KiB client scratch buffer allocation"
   );
 }

@@ -28,6 +28,7 @@ test-harness = []
 
 [dependencies]
 h3-proto = { workspace = true, features = ["std"] }
+http-semantics = { workspace = true }
 fulmar-proto = { workspace = true }
 fulmar-trace.workspace = true
 fulmar-tls = { workspace = true, features = ["std", "rustls"] }
