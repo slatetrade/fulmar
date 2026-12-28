@@ -513,12 +513,6 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.orderly_end != OrderlyEnd::Active
   }
 
-  /// Whether the engine has no open streams and has already shrunk its tables after an idle pause.
-  #[inline]
-  pub(crate) fn tables_shrunk(&self) -> bool {
-    self.engine.tables_shrunk()
-  }
-
   /// Releases oversized owner scratch buffers once empty after an idle pause.
   fn shrink_owner_buffers(&mut self) {
     const RETAIN: usize = 8;

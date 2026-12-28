@@ -754,7 +754,7 @@ async fn next_h2_request<N: Net, F>(
     let result = connection.poll_next_h2_request(cx);
     if result.is_pending() {
       *ready_streak = 0;
-      if connection.h2_tables_shrunk() && seat.take().is_some() {
+      if seat.take().is_some() {
         #[cfg(test)]
         H2_SEAT_DROPS.with(|drops| drops.set(drops.get().saturating_add(1)));
       }
@@ -1609,7 +1609,7 @@ mod tests {
     async fn ready_handlers_reuse_their_seat() {
       let (client_end, server_end) = link(947, Plan::new());
       let mut client = H2Client::new(client_end);
-      let sids: Vec<_> = (0..8).map(|_| get(&mut client, "/reuse")).collect();
+      let sids: Vec<_> = (0..10).map(|_| get(&mut client, "/reuse")).collect();
       let connection = accept(&mut client, server_end).await;
       let state = ServeState::new(1, None);
       let addrs = Arc::new(Mutex::new(Vec::new()));
@@ -1650,7 +1650,7 @@ mod tests {
         assert!(response.end_stream);
       }
       let recorded = addrs.lock().unwrap();
-      assert_eq!(recorded.len(), 8);
+      assert_eq!(recorded.len(), 10);
       assert!(
         recorded.windows(2).all(|pair| pair[0] == pair[1]),
         "ready handlers must reuse the same pinned seat: {recorded:?}"
@@ -1978,7 +1978,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_second_releases_seat_while_short_pause_keeps_it() {
+    async fn waiting_connection_releases_seat_without_clock() {
       H2_SEAT_DROPS.with(|drops| drops.set(0));
       let (client_end, server_end) = link(950, Plan::new());
       let mut client = H2Client::new(client_end);
@@ -2027,36 +2027,28 @@ mod tests {
         assert_eq!(client.stream(sid).unwrap().status(), Some("200"));
       }
 
+      // As soon as the connection waits for its next request, the seat is dropped without
+      // advancing the clock.
       run_one(&mut client, server.as_mut(), &mut cx);
-      // Short pause (< 1 s): seat stays warm and is reused by the next burst.
-      tokio::time::advance(Duration::from_millis(200)).await;
-      assert!(server.as_mut().poll(&mut cx).is_pending());
-      H2_SEAT_DROPS.with(|drops| assert_eq!(drops.get(), 0, "seat dropped too early"));
-
-      run_one(&mut client, server.as_mut(), &mut cx);
-      {
-        let recorded = addrs.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(
-          recorded[0], recorded[1],
-          "seat must stay warm across a short pause between bursts"
-        );
-      }
-
-      // Idle pause (>= 1 s): connection timer shrinks tables and releases the seat.
-      tokio::time::advance(Duration::from_secs(1)).await;
-      assert!(server.as_mut().poll(&mut cx).is_pending());
       H2_SEAT_DROPS.with(|drops| {
         assert_eq!(
           drops.get(),
           1,
-          "idle connection must release its seat after 1 second without open streams"
+          "waiting connection must release its seat immediately without advancing a clock"
         );
       });
 
-      // A request arriving after the idle shrink allocates a new seat and completes cleanly.
+      // A subsequent request after waiting allocates a seat, completes, and drops it again when
+      // returning to wait.
       run_one(&mut client, server.as_mut(), &mut cx);
-      assert_eq!(addrs.lock().unwrap().len(), 3);
+      assert_eq!(addrs.lock().unwrap().len(), 2);
+      H2_SEAT_DROPS.with(|drops| {
+        assert_eq!(
+          drops.get(),
+          2,
+          "second wait must release the newly allocated seat immediately"
+        );
+      });
     }
   }
 }

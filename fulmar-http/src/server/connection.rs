@@ -326,14 +326,6 @@ impl<N: Net> ServerConnection<N> {
       ServerConnInner::Http11(_) => Poll::Ready(Ok(None)),
     }
   }
-
-  #[cfg(feature = "h2")]
-  pub(crate) fn h2_tables_shrunk(&self) -> bool {
-    match &self.inner {
-      ServerConnInner::H2(conn) => conn.tables_shrunk(),
-      ServerConnInner::Http11(_) => true,
-    }
-  }
 }
 
 impl<N: Net> fmt::Debug for ServerConnection<N> {

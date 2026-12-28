@@ -521,13 +521,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.stage
   }
 
-  /// Whether the engine has no open streams and has already shrunk its tables after an idle pause.
-  #[cfg(feature = "net")]
-  #[inline]
-  pub(crate) const fn tables_shrunk(&self) -> bool {
-    self.tables_shrunk
-  }
-
   /// Monotonic counter incremented each time the idle shrink timer fires.
   #[cfg(feature = "net")]
   #[inline]

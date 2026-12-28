@@ -2675,11 +2675,6 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
   pub(crate) fn stats(&self) -> Stats {
     self.owner.stats()
   }
-
-  #[inline]
-  pub(crate) fn tables_shrunk(&self) -> bool {
-    self.owner.tables_shrunk()
-  }
 }
 
 /// Generic internal exchange carrying the request and its responder.
@@ -3304,17 +3299,6 @@ impl<N: Net> ServerConnection<N> {
   /// Current connection statistics.
   pub fn stats(&self) -> Stats {
     self.inner.stats()
-  }
-
-  /// Whether this connection has no open streams and has already shrunk its internal tables after
-  /// an idle pause.
-  ///
-  /// Callers holding per-connection scratch state beside [`ServerConnection`] can release it when
-  /// [`poll_next_request`](Self::poll_next_request) returns [`Poll::Pending`] and this is `true`,
-  /// reusing the connection's own timer.
-  #[inline]
-  pub fn tables_shrunk(&self) -> bool {
-    self.inner.tables_shrunk()
   }
 }
 
