@@ -169,8 +169,10 @@ pub(crate) struct Conn<Ro> {
   pub(crate) on_told_conn: bool,
   pub(crate) clk_connect: Option<Instant>,
   pub(crate) clk_critical: Option<Instant>,
+  pub(crate) critical_progress_bytes: usize,
   pub(crate) clk_drain: Option<Instant>,
   pub(crate) clk_last_call: Option<Instant>,
+  pub(crate) goaway_target_sent: Option<u64>,
   pub(crate) clk_keep_alive: Option<Instant>,
   pub(crate) goaway_step: GoAwayStep,
   pub(crate) local_shutdown: bool,
@@ -179,8 +181,6 @@ pub(crate) struct Conn<Ro> {
   pub(crate) last_heard_sum: u64,
   pub(crate) last_heard_at: Option<Instant>,
   pub(crate) given: u64,
-  pub(crate) conn_write_progress_at: Instant,
-  pub(crate) conn_write_progress_bytes: usize,
   attempt: TlsAttempt,
   pub(crate) next: Option<Instant>,
   armed: Option<Instant>,
@@ -1625,6 +1625,18 @@ impl<Ro: Role> Engine<Ro> {
           self.fell(id, "handle_event");
           return;
         }
+        if Ro::IS_CLIENT
+          && let Some(conn) = self.get_mut(id)
+        {
+          let heard_sum = frame_rx_heard(&conn.quic);
+          if heard_sum > conn.last_heard_sum {
+            conn.last_heard_sum = heard_sum;
+            conn.last_heard_at = Some(now);
+            if conn.clk_keep_alive.is_some() {
+              conn.clk_keep_alive = Some(now);
+            }
+          }
+        }
         self.touch(id);
       }
       DatagramEvent::NewConnection(incoming) => self.admit(incoming),
@@ -1791,8 +1803,10 @@ impl<Ro: Role> Engine<Ro> {
       on_told_conn: false,
       clk_connect: next,
       clk_critical: None,
+      critical_progress_bytes: 0,
       clk_drain: None,
       clk_last_call: None,
+      goaway_target_sent: None,
       clk_keep_alive: None,
       goaway_step: GoAwayStep::None,
       local_shutdown: false,
@@ -1801,8 +1815,6 @@ impl<Ro: Role> Engine<Ro> {
       last_heard_sum: 0,
       last_heard_at: None,
       given: 0,
-      conn_write_progress_at: self.now,
-      conn_write_progress_bytes: 0,
       attempt,
       next,
       armed: None,
