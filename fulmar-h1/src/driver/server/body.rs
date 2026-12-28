@@ -83,8 +83,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
         )
       } else {
         core.body_begun = true;
-        let now = core.now_monotonic();
-        core.engine.want_body(now);
         Ok(())
       }
     };
