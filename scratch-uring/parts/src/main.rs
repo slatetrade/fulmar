@@ -398,6 +398,11 @@ fn sizes() {
 }
 
 fn main() {
+  match std::env::args().nth(1).as_deref() {
+    Some("h2") => return http2(100, true),
+    Some("h1") => return http1(),
+    _ => {}
+  }
   tls(if cfg!(feature = "aws") { "aws-lc-rs" } else { "ring" });
   if cfg!(feature = "aws") {
     http1();

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -33,5 +33,10 @@ jobs:
           set -euo pipefail
           rustup update stable --no-self-update && rustup default stable && rustc -V
           lscpu | grep 'Model name' | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo run --release --features aws | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo run --release --features ring | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo build --release --features aws
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          for what in h2 h1; do
+            valgrind --tool=callgrind --callgrind-out-file=out.$what --separate-callers=0 ./target/release/parts $what
+            { echo; echo "### $what"; echo '```'; callgrind_annotate --inclusive=no --threshold=92 out.$what | sed 's/ \[.*//' | cut -c1-190 | head -75; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+            { echo; echo "### $what, inclusive"; echo '```'; callgrind_annotate --inclusive=yes --threshold=99 out.$what | sed 's/ \[.*//' | cut -c1-190 | head -75; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
