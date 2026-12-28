@@ -2778,4 +2778,4 @@ impl<Ro: Role> Engine<Ro> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

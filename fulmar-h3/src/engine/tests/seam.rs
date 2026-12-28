@@ -11,22 +11,24 @@ use super::{
     BarePeer, assert_clean_engine, connect_client_to_peer, connect_peer_to_server, drive_with_peer,
     encode_data, encode_get_headers, encode_headers_frame, encode_post_headers,
     encode_priority_update, encode_qpack_blocked_section, encode_qpack_insert_literal,
-    encode_qpack_set_capacity, encode_response_headers,
+    encode_qpack_set_capacity, encode_response_headers, encode_settings,
   },
 };
 use crate::{
   ClientOptions, Limits, ServerOptions,
   engine::{
     BodyRead, Client, ClientConfig, Code, ConnId, Engine, Event, RequestSettings, Server,
-    ServerConfig, ShardId, StreamKey,
+    ServerConfig, ShardId, Stage, StreamKey,
     stream::{PlantedMistakes, RxState, TxState},
   },
   testing::epoch,
 };
 use core::time::Duration;
-use fulmar_proto::{BodyLength, Bytes, ErrorKind, Method, ResponseHead, StatusCode};
+use fulmar_proto::{
+  BodyLength, Bytes, Error, ErrorKind, Method, ResponseHead, StatusCode, Timeouts,
+};
 use quic_sim::SimNet;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, error::Error as StdError, sync::Arc};
 
 struct SplitMix64(u64);
 
@@ -130,9 +132,17 @@ fn run_server_seam_seed(
   if use_qpack {
     s_limits = s_limits.with_qpack(4_096, 4);
   }
+  // Terminal clocks have their own suite; keep non-terminal timers enabled.
+  let s_timeouts = Timeouts::server()
+    .with_request_head(None)
+    .with_response_head(None)
+    .with_body(None)
+    .with_write(None)
+    .with_idle(None);
   let s_cfg = ServerConfig::new(
     ServerOptions::new(Arc::new(certs.server.clone()))
       .with_limits(s_limits)
+      .with_timeouts(s_timeouts)
       .isolate_panics(false),
   )
   .unwrap();
@@ -141,14 +151,10 @@ fn run_server_seam_seed(
 
   let mut net = SimNet::new(seed ^ 0x51a0, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr((seed % 40_000) as usize));
-  let (mut peer, sid) = connect_peer_to_server(
-    &mut net,
-    certs,
-    BarePeer::transport_from_limits(Limits::client()),
-    &mut server,
-    sa,
-    ca,
-  );
+  let mut peer_transport = BarePeer::transport_from_limits(Limits::client());
+  peer_transport.max_idle_timeout(None);
+  let (mut peer, sid) =
+    connect_peer_to_server(&mut net, certs, peer_transport, &mut server, sa, ca);
   let (_ctrl, enc, _dec) = if use_qpack {
     peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)])
   } else {
@@ -285,7 +291,6 @@ fn run_server_seam_seed(
   let mut bodies: BTreeMap<StreamKey, Vec<u8>> = BTreeMap::new();
   let mut ended_ok: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
   let mut failed_or_dropped: BTreeMap<usize, bool> = BTreeMap::new();
-  let mut diag: Vec<String> = Vec::new();
   let mut evs = Vec::new();
   let mut buf = Vec::with_capacity(16_384);
 
@@ -347,12 +352,6 @@ fn run_server_seam_seed(
         }
       }
       if server.poll_timeout().is_some_and(|t| t <= at) {
-        if seed == 165 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
-          diag.push(format!(
-            "rand step={step} t={:?} server.handle_timeout",
-            at.saturating_duration_since(start)
-          ));
-        }
         server.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -366,18 +365,10 @@ fn run_server_seam_seed(
       evs.push(ev);
     }
     for ev in &evs {
-      match ev {
+      match *ev {
         Event::Head(key) => {
-          let key = *key;
           if let Some(req) = server.take_request(key) {
             let sidx = by_path[req.head().path()];
-            if seed == 165 {
-              diag.push(format!(
-                "rand step={step} t={:?} Event::Head sidx={sidx} key_idx={}",
-                net.now().saturating_duration_since(start),
-                key.index
-              ));
-            }
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
             // Immediately check invariants BEFORE releasing.
@@ -392,45 +383,11 @@ fn run_server_seam_seed(
           }
         }
         Event::Failed(key) => {
-          let key = *key;
-          let elapsed = net.now().saturating_duration_since(start);
-          let st_info = server
-            .get(sid)
-            .and_then(|c| c.streams.get(key.index))
-            .map(|s| {
-              format!(
-                "id={:?} rx={:?} tx={:?} blocked={}",
-                s.id, s.rx, s.tx, s.blocked
-              )
-            });
-          let fail = server.failure(key);
-          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
-          if let Some(sidx) = sidx_opt {
+          if let Some((_, sidx)) = active.remove(&key) {
             failed_or_dropped.insert(sidx, true);
           }
-          diag.push(format!(
-            "rand step={step} t={elapsed:?} Event::Failed sidx={sidx_opt:?} st={st_info:?} kind={:?} err={:?} facts={:?}",
-            fail.as_ref().map(|f| f.error().kind()),
-            fail.as_ref().map(|f| f.error()),
-            fail.as_ref().and_then(|f| f.facts()),
-          ));
           bodies.remove(&key);
           server.release(net.now(), key);
-        }
-        Event::BodyLate(key) => {
-          let key = *key;
-          diag.push(format!(
-            "rand step={step} t={:?} Event::BodyLate key_idx={}",
-            net.now().saturating_duration_since(start),
-            key.index
-          ));
-        }
-        Event::Closed(_, err) => {
-          diag.push(format!(
-            "rand step={step} t={:?} Event::Closed kind={:?} err={err:?}",
-            net.now().saturating_duration_since(start),
-            err.kind()
-          ));
         }
         _ => {}
       }
@@ -469,16 +426,10 @@ fn run_server_seam_seed(
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
-        Err(err) => {
-          let elapsed = net.now().saturating_duration_since(start);
-          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
-          if let Some(sidx) = sidx_opt {
+        Err(_) => {
+          if let Some((_, sidx)) = active.remove(&key) {
             failed_or_dropped.insert(sidx, true);
           }
-          diag.push(format!(
-            "rand step={step} t={elapsed:?} read_body_into Err sidx={sidx_opt:?} kind={:?} err={err:?}",
-            err.kind()
-          ));
           bodies.remove(&key);
           server.release(net.now(), key);
         }
@@ -498,7 +449,7 @@ fn run_server_seam_seed(
 
   // Deterministic finish-up phase: send any remaining peer script bytes and drain every open
   // server stream unless the connection itself closed (e.g. a sibling stream truncated a frame).
-  for finish_step in 0..400 {
+  for _ in 0..400 {
     let conn_closed = server
       .get(sid)
       .is_none_or(|c| c.stage == crate::engine::Stage::Closing || c.lost.is_some());
@@ -555,12 +506,6 @@ fn run_server_seam_seed(
         }
       }
       if server.poll_timeout().is_some_and(|t| t <= at) {
-        if seed == 165 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
-          diag.push(format!(
-            "finish step={finish_step} t={:?} server.handle_timeout",
-            at.saturating_duration_since(start)
-          ));
-        }
         server.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -573,55 +518,16 @@ fn run_server_seam_seed(
         Event::Head(key) => {
           if let Some(req) = server.take_request(key) {
             let sidx = by_path[req.head().path()];
-            if seed == 165 {
-              diag.push(format!(
-                "finish step={finish_step} t={:?} Event::Head sidx={sidx} key_idx={}",
-                net.now().saturating_duration_since(start),
-                key.index
-              ));
-            }
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
           }
         }
         Event::Failed(key) => {
-          let elapsed = net.now().saturating_duration_since(start);
-          let st_info = server
-            .get(sid)
-            .and_then(|c| c.streams.get(key.index))
-            .map(|s| {
-              format!(
-                "id={:?} rx={:?} tx={:?} blocked={}",
-                s.id, s.rx, s.tx, s.blocked
-              )
-            });
-          let fail = server.failure(key);
-          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
-          if let Some(sidx) = sidx_opt {
+          if let Some((_, sidx)) = active.remove(&key) {
             failed_or_dropped.insert(sidx, true);
           }
-          diag.push(format!(
-            "finish step={finish_step} t={elapsed:?} Event::Failed sidx={sidx_opt:?} st={st_info:?} kind={:?} err={:?} facts={:?}",
-            fail.as_ref().map(|f| f.error().kind()),
-            fail.as_ref().map(|f| f.error()),
-            fail.as_ref().and_then(|f| f.facts()),
-          ));
           bodies.remove(&key);
           server.release(net.now(), key);
-        }
-        Event::BodyLate(key) => {
-          diag.push(format!(
-            "finish step={finish_step} t={:?} Event::BodyLate key_idx={}",
-            net.now().saturating_duration_since(start),
-            key.index
-          ));
-        }
-        Event::Closed(_, err) => {
-          diag.push(format!(
-            "finish step={finish_step} t={:?} Event::Closed kind={:?} err={err:?}",
-            net.now().saturating_duration_since(start),
-            err.kind()
-          ));
         }
         _ => {}
       }
@@ -651,16 +557,10 @@ fn run_server_seam_seed(
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
-        Err(err) => {
-          let elapsed = net.now().saturating_duration_since(start);
-          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
-          if let Some(sidx) = sidx_opt {
+        Err(_) => {
+          if let Some((_, sidx)) = active.remove(&key) {
             failed_or_dropped.insert(sidx, true);
           }
-          diag.push(format!(
-            "finish step={finish_step} t={elapsed:?} read_body_into Err sidx={sidx_opt:?} kind={:?} err={err:?}",
-            err.kind()
-          ));
           bodies.remove(&key);
           server.release(net.now(), key);
         }
@@ -725,34 +625,6 @@ fn run_server_seam_seed(
           )));
         }
         None => {
-          let elapsed = net.now().saturating_duration_since(start);
-          let peer_st = peer.streams.get(&sc.id).map(|ps| {
-            format!(
-              "reset={:?} stopped={:?} fin={}",
-              ps.reset_code, ps.stopped_code, ps.fin
-            )
-          });
-          let conn_st = server.get(sid).map(|c| {
-            format!(
-              "stage={:?} lost={:?} live_streams={}",
-              c.stage,
-              c.lost.as_ref().map(|(e, end)| (e.kind(), end)),
-              c.streams.live()
-            )
-          });
-          eprintln!(
-            "DIAG server seed={seed} stream={i} t={elapsed:?} use_qpack={use_qpack} qpack_inserted={qpack_inserted} ins_rem={} id={:?} pos={}/{} finished={} reset_sent={} stop_sent={} peer_st={peer_st:?} conn={conn_st:?}",
-            next_ins_bytes.len(),
-            sc.id,
-            sc.pos,
-            sc.wire.len(),
-            sc.finished,
-            sc.reset_sent,
-            sc.stop_sent,
-          );
-          for line in &diag {
-            eprintln!("  DIAG server seed={seed}: {line}");
-          }
           return Err(SeamFinding(format!(
             "whole stream {i} never reached BodyRead::End"
           )));
@@ -787,9 +659,17 @@ fn run_client_seam_seed(
   if use_qpack {
     c_limits = c_limits.with_qpack(4_096, 4);
   }
+  // Terminal clocks have their own suite; keep continue_wait and keep_alive enabled.
+  let c_timeouts = Timeouts::client()
+    .with_request_head(None)
+    .with_response_head(None)
+    .with_body(None)
+    .with_write(None)
+    .with_idle(None);
   let c_cfg = ClientConfig::new(
     ClientOptions::new(Arc::new(certs.client.clone()))
       .with_limits(c_limits)
+      .with_timeouts(c_timeouts)
       .isolate_panics(false),
   )
   .unwrap();
@@ -798,14 +678,11 @@ fn run_client_seam_seed(
 
   let mut net = SimNet::new(seed ^ 0xc11e, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr((seed % 40_000) as usize));
-  let (mut peer, cid) = connect_client_to_peer(
-    &mut net,
-    certs,
-    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8)),
-    &mut client,
-    ca,
-    sa,
-  );
+  let mut peer_transport =
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8));
+  peer_transport.max_idle_timeout(None);
+  let (mut peer, cid) =
+    connect_client_to_peer(&mut net, certs, peer_transport, &mut client, ca, sa);
   let (_ctrl, enc, _dec) = if use_qpack {
     peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)])
   } else {
@@ -938,7 +815,6 @@ fn run_client_seam_seed(
 
   let mut buf = Vec::with_capacity(16_384);
   let mut next_unmatched = 0usize;
-  let mut diag: Vec<String> = Vec::new();
 
   for step in 0..400 {
     if !ins_bytes.is_empty() && (rng.chance(1, 3) || step > 30) {
@@ -1001,12 +877,6 @@ fn run_client_seam_seed(
         }
       }
       if client.poll_timeout().is_some_and(|t| t <= at) {
-        if seed == 103 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
-          diag.push(format!(
-            "client step={step} t={:?} client.handle_timeout",
-            at.saturating_duration_since(start)
-          ));
-        }
         client.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -1027,33 +897,10 @@ fn run_client_seam_seed(
           }
         }
         Event::Failed(k) => {
-          let elapsed = net.now().saturating_duration_since(start);
-          let fail = client.failure(k);
-          let r_idx = reqs.iter().position(|r| r.key == k);
-          diag.push(format!(
-            "client step={step} t={elapsed:?} Event::Failed req={r_idx:?} kind={:?} err={:?} facts={:?}",
-            fail.as_ref().map(|f| f.error().kind()),
-            fail.as_ref().map(|f| f.error()),
-            fail.as_ref().and_then(|f| f.facts()),
-          ));
           if let Some(r) = reqs.iter_mut().find(|r| r.key == k && !r.done) {
             r.done = true;
             client.release(net.now(), k);
           }
-        }
-        Event::BodyLate(k) => {
-          let r_idx = reqs.iter().position(|r| r.key == k);
-          diag.push(format!(
-            "client step={step} t={:?} Event::BodyLate req={r_idx:?}",
-            net.now().saturating_duration_since(start),
-          ));
-        }
-        Event::Closed(_, err) => {
-          diag.push(format!(
-            "client step={step} t={:?} Event::Closed kind={:?} err={err:?}",
-            net.now().saturating_duration_since(start),
-            err.kind()
-          ));
         }
         _ => {}
       }
@@ -1080,13 +927,7 @@ fn run_client_seam_seed(
             client.release(net.now(), r.key);
           }
           Ok(BodyRead::More | BodyRead::Wait) => {}
-          Err(err) => {
-            let elapsed = net.now().saturating_duration_since(start);
-            diag.push(format!(
-              "client step={step} t={elapsed:?} read_body_into Err key_idx={} kind={:?} err={err:?}",
-              r.key.index,
-              err.kind()
-            ));
+          Err(_) => {
             r.done = true;
             client.release(net.now(), r.key);
           }
@@ -1113,32 +954,6 @@ fn run_client_seam_seed(
     }
     if r.whole_resp && !r.drop_early && !conn_closed {
       if !r.ended_clean {
-        let elapsed = net.now().saturating_duration_since(start);
-        let conn_st = client.get(cid).map(|c| {
-          format!(
-            "stage={:?} lost={:?} live_streams={}",
-            c.stage,
-            c.lost.as_ref().map(|(e, end)| (e.kind(), end)),
-            c.streams.live()
-          )
-        });
-        eprintln!(
-          "DIAG client seed={seed} req={i} key_idx={} t={elapsed:?} use_qpack={use_qpack} ins_rem={} peer_id={:?} got_head={} got_body={}/{} resp_pos={}/{} resp_fin={} send_stop={} stop_sent={} conn={conn_st:?}",
-          r.key.index,
-          ins_bytes.len(),
-          r.peer_id,
-          r.got_head,
-          r.got_body.len(),
-          r.expected_resp.len(),
-          r.resp_pos,
-          r.resp_wire.len(),
-          r.resp_fin,
-          r.send_stop,
-          r.stop_sent,
-        );
-        for line in &diag {
-          eprintln!("  DIAG client seed={seed}: {line}");
-        }
         return Err(SeamFinding(format!(
           "whole client response {i} (stop={}) did not end cleanly",
           r.send_stop
@@ -2490,5 +2305,618 @@ fn each_rule_is_needed() {
     assert_clean_engine::<Client>,
     ErrorKind::Closed,
     RxState::Head,
+  );
+}
+
+fn error_source_code(err: &Error) -> Option<u64> {
+  err
+    .source()
+    .and_then(|s| s.downcast_ref::<Error>())
+    .and_then(Error::code)
+}
+
+struct TwoStreamOutcome {
+  res_a: Result<BodyRead, Error>,
+  res_b: Result<BodyRead, Error>,
+  stage_after_turn: Stage,
+  closed_err: Option<Error>,
+  surprises: u64,
+}
+
+fn run_two_stream_truncation(certs: &Ed25519Certs, faults: PlantedMistakes) -> TwoStreamOutcome {
+  const B_BODY_LEN: usize = 32 * 1024;
+  let start = epoch();
+  let c_limits = default_test_limits(false)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(c_limits)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  client.test_set_faults(faults);
+
+  let mut net = SimNet::new(0x5ea3_0103, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(103));
+  let (mut peer, cid) = connect_client_to_peer(
+    &mut net,
+    certs,
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8)),
+    &mut client,
+    ca,
+    sa,
+  );
+  let _ = peer.open_h3_critical(&[]);
+
+  let key_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/trunc-a"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let key_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/whole-b"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.len() >= 2,
+  );
+  let id_a = client
+    .get(cid)
+    .and_then(|c| c.streams.get(key_a.index))
+    .and_then(|s| s.id)
+    .expect("key_a must have a QUIC stream id");
+  let id_b = client
+    .get(cid)
+    .and_then(|c| c.streams.get(key_b.index))
+    .and_then(|s| s.id)
+    .expect("key_b must have a QUIC stream id");
+
+  // Stream A: response HEADERS + prefix of a 64-byte DATA frame (no FIN yet).
+  let mut a_head = encode_response_headers(b"200", Some(64));
+  let a_data_full = encode_data(&[b'a'; 64]);
+  let a_trunc_len = a_data_full.len() - 10;
+  a_head.extend_from_slice(&a_data_full[..16]);
+  peer.write(id_a, &a_head).unwrap();
+
+  // Stream B: whole 32 KiB response + FIN so at least 16 KiB remains in QUIC after the first read.
+  let mut b_wire = encode_response_headers(b"200", Some(B_BODY_LEN as u64));
+  let b_payload = vec![b'b'; B_BODY_LEN];
+  b_wire.extend_from_slice(&encode_data(&b_payload));
+  let mut b_pos = 0usize;
+
+  let mut got_head_a = false;
+  let mut got_head_b = false;
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, p, e| {
+      if b_pos < b_wire.len()
+        && let Ok(n) = p.write(id_b, &b_wire[b_pos..])
+      {
+        b_pos += n;
+        if b_pos == b_wire.len() {
+          p.finish(id_b);
+        }
+      }
+      for ev in e {
+        if let &Event::Head(k) = ev {
+          if k == key_a && c.take_response(k).is_some_and(|r| !r.is_interim()) {
+            got_head_a = true;
+          } else if k == key_b && c.take_response(k).is_some_and(|r| !r.is_interim()) {
+            got_head_b = true;
+          }
+        }
+      }
+      got_head_a && got_head_b && b_pos == b_wire.len()
+    },
+  );
+  assert!(got_head_a && got_head_b, "both response heads must arrive");
+  assert_eq!(b_pos, b_wire.len(), "peer must finish writing B");
+
+  // Half-read B so part of B's body is consumed and the rest remains in QUIC.
+  let mut got_b = Vec::new();
+  let first_b = client
+    .read_body_into(net.now(), key_b, 512, &mut got_b)
+    .expect("initial read of B must succeed");
+  assert_eq!(first_b, BodyRead::More);
+  assert!(!got_b.is_empty() && got_b.len() < B_BODY_LEN);
+
+  // Deliver the truncated remainder of A's DATA frame + FIN to client QUIC without reading A yet.
+  peer.write(id_a, &a_data_full[16..a_trunc_len]).unwrap();
+  peer.finish(id_a);
+  peer.flush(&mut net);
+  while let Some(at) = net.next() {
+    for arrival in net.advance(at) {
+      if arrival.to() == ca {
+        deliver_arrival(&mut client, at, &arrival);
+      } else if arrival.to() == peer.local {
+        peer.handle_datagram(at, arrival.from(), arrival.data());
+      }
+    }
+  }
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Read A then B in one turn (no poll_event / poll_transmit / handle_timeout between them).
+  let mut got_a = Vec::new();
+  let res_a = client.read_body_into(net.now(), key_a, 16_384, &mut got_a);
+  let res_b = client.read_body_into(net.now(), key_b, 16_384, &mut got_b);
+  let stage_after_turn = client.stage(cid);
+  let surprises = client.stats().surprises();
+
+  client.release(net.now(), key_a);
+  client.release(net.now(), key_b);
+  evs.clear();
+  let dl = net.now() + Duration::from_secs(6);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, _, e| {
+      c.stage(cid) == Stage::Closed
+        && e
+          .iter()
+          .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
+    },
+  );
+  let closed_err = evs.into_iter().find_map(|ev| match ev {
+    Event::Closed(id, err) if id == cid => Some(err),
+    _ => None,
+  });
+
+  TwoStreamOutcome {
+    res_a,
+    res_b,
+    stage_after_turn,
+    closed_err,
+    surprises,
+  }
+}
+
+#[test]
+fn core_failure_closes_sibling_stream_in_same_turn() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let out = run_two_stream_truncation(&certs, PlantedMistakes::default());
+
+  let err_a = out.res_a.expect_err("truncated stream A must fail");
+  assert_eq!(err_a.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    error_source_code(&err_a),
+    Some(Code::FRAME_ERROR.get()),
+    "stream A must carry H3_FRAME_ERROR in its source: {err_a:?}"
+  );
+
+  let err_b = out.res_b.expect_err("sibling stream B must fail");
+  assert_eq!(err_b.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    error_source_code(&err_b),
+    Some(Code::FRAME_ERROR.get()),
+    "stream B must carry H3_FRAME_ERROR in its source: {err_b:?}"
+  );
+
+  assert_eq!(out.stage_after_turn, Stage::Closing);
+  assert_eq!(out.surprises, 0);
+
+  let closed = out.closed_err.expect("connection must emit Event::Closed");
+  assert_eq!(closed.kind(), ErrorKind::Protocol);
+  assert_eq!(closed.code(), Some(Code::FRAME_ERROR.get()));
+}
+
+#[test]
+fn core_failure_while_qpack_blocked_stream_unblocks() {
+  let certs = Ed25519Certs::new(fast_provider());
+
+  // Case A: QPACK encoder stream inserts entry 0 (unblocking S) and immediately fails with
+  // H3_QPACK_ENCODER_STREAM_ERROR in the same chunk.
+  {
+    let start = epoch();
+    let c_limits = default_test_limits(false)
+      .with_qpack(4_096, 4)
+      .with_stream_window(64 * 1024)
+      .with_connection_window(512 * 1024);
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(c_limits)
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut net = SimNet::new(0x5ea3_0201, start);
+    let (sa, ca) = (addr("192.0.2.2:443"), client_addr(201));
+    let (mut peer, cid) = connect_client_to_peer(
+      &mut net,
+      &certs,
+      BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8)),
+      &mut client,
+      ca,
+      sa,
+    );
+    let (_ctrl, enc, _dec) = peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)]);
+
+    let key_s = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/qpack-fail-a"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let id_s = peer.opened_bi.pop_front().unwrap();
+
+    let mut wire = encode_headers_frame(&encode_qpack_blocked_section(
+      4_096,
+      1,
+      &[(b":status", b"200"), (b"content-length", b"4")],
+      &[0],
+    ));
+    wire.extend_from_slice(&encode_data(b"body"));
+    peer.write(id_s, &wire).unwrap();
+    peer.finish(id_s);
+
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        c.get(cid)
+          .and_then(|conn| conn.streams.get(key_s.index))
+          .is_some_and(|s| s.blocked)
+      },
+    );
+    assert!(
+      client
+        .get(cid)
+        .and_then(|conn| conn.streams.get(key_s.index))
+        .is_some_and(|s| s.blocked),
+      "stream S must be blocked on QPACK entry 0"
+    );
+
+    // Insert entry 0 (unblocking S), then immediately exceed announced table capacity (4_096).
+    let mut enc_batch = encode_qpack_set_capacity(4_096);
+    enc_batch.extend_from_slice(&encode_qpack_insert_literal(b"x-test", b"ok"));
+    enc_batch.extend_from_slice(&encode_qpack_set_capacity(8_192));
+    peer.write(enc, &enc_batch).unwrap();
+
+    evs.clear();
+    let dl = net.now() + Duration::from_millis(300);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, e| {
+        c.stage(cid) == Stage::Closing
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Failed(k) if *k == key_s))
+      },
+    );
+
+    let expected_code = h3_proto::H3Error::QpackEncoderStreamError.code();
+    let fail_count = evs
+      .iter()
+      .filter(|ev| matches!(ev, Event::Failed(k) if *k == key_s))
+      .count();
+    assert_eq!(fail_count, 1, "blocked stream S must fail exactly once");
+    assert!(
+      evs
+        .iter()
+        .all(|ev| !matches!(ev, Event::Head(k) if *k == key_s)),
+      "blocked stream S must not deliver Head after fatal encoder error"
+    );
+    let fail = client.failure(key_s).expect("stream S failure missing");
+    assert_eq!(fail.error().kind(), ErrorKind::Protocol);
+    assert_eq!(error_source_code(fail.error()), Some(expected_code));
+    assert_eq!(client.stats().surprises(), 0);
+
+    client.release(net.now(), key_s);
+    evs.clear();
+    let dl = net.now() + Duration::from_secs(6);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, e| {
+        c.stage(cid) == Stage::Closed
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
+      },
+    );
+    assert!(
+      evs
+        .iter()
+        .all(|ev| !matches!(ev, Event::Failed(k) if *k == key_s)),
+      "stream S must not emit a second Failed event"
+    );
+    let closed = evs
+      .into_iter()
+      .find_map(|ev| match ev {
+        Event::Closed(id, err) if id == cid => Some(err),
+        _ => None,
+      })
+      .expect("Event::Closed missing");
+    assert_eq!(closed.kind(), ErrorKind::Protocol);
+    assert_eq!(closed.code(), Some(expected_code));
+  }
+
+  // Case B: two QPACK-blocked streams S1 and S2 unblock together; S1's trailing SETTINGS frame
+  // fails the core with H3_FRAME_UNEXPECTED while S2 is also freshly released.
+  {
+    let start = epoch();
+    let c_limits = default_test_limits(false)
+      .with_qpack(4_096, 4)
+      .with_stream_window(64 * 1024)
+      .with_connection_window(512 * 1024);
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(c_limits)
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut net = SimNet::new(0x5ea3_0202, start);
+    let (sa, ca) = (addr("192.0.2.2:443"), client_addr(202));
+    let (mut peer, cid) = connect_client_to_peer(
+      &mut net,
+      &certs,
+      BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8)),
+      &mut client,
+      ca,
+      sa,
+    );
+    let (_ctrl, enc, _dec) = peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)]);
+
+    let key_1 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/qpack-fail-b1"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let key_2 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/qpack-fail-b2"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| p.opened_bi.len() >= 2,
+    );
+    let id_1 = client
+      .get(cid)
+      .and_then(|c| c.streams.get(key_1.index))
+      .and_then(|s| s.id)
+      .unwrap();
+    let id_2 = client
+      .get(cid)
+      .and_then(|c| c.streams.get(key_2.index))
+      .and_then(|s| s.id)
+      .unwrap();
+
+    let blocked_head = encode_headers_frame(&encode_qpack_blocked_section(
+      4_096,
+      1,
+      &[(b":status", b"200")],
+      &[0],
+    ));
+    let mut wire_1 = blocked_head.clone();
+    wire_1.extend_from_slice(&encode_settings(&[]));
+    peer.write(id_1, &wire_1).unwrap();
+    peer.finish(id_1);
+
+    let mut wire_2 = blocked_head;
+    wire_2.extend_from_slice(&encode_data(b"ok"));
+    peer.write(id_2, &wire_2).unwrap();
+    peer.finish(id_2);
+
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        let b1 = c
+          .get(cid)
+          .and_then(|conn| conn.streams.get(key_1.index))
+          .is_some_and(|s| s.blocked);
+        let b2 = c
+          .get(cid)
+          .and_then(|conn| conn.streams.get(key_2.index))
+          .is_some_and(|s| s.blocked);
+        b1 && b2
+      },
+    );
+
+    let mut ins = encode_qpack_set_capacity(4_096);
+    ins.extend_from_slice(&encode_qpack_insert_literal(b"x-test", b"ok"));
+    peer.write(enc, &ins).unwrap();
+
+    evs.clear();
+    let dl = net.now() + Duration::from_millis(300);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, e| {
+        c.stage(cid) == Stage::Closing
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Failed(k) if *k == key_1))
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Failed(k) if *k == key_2))
+      },
+    );
+
+    for (label, key) in [("S1", key_1), ("S2", key_2)] {
+      let count = evs
+        .iter()
+        .filter(|ev| matches!(ev, Event::Failed(k) if *k == key))
+        .count();
+      assert_eq!(count, 1, "{label} must emit Event::Failed exactly once");
+      let fail = client
+        .failure(key)
+        .unwrap_or_else(|| panic!("{label} failure missing"));
+      assert_eq!(fail.error().kind(), ErrorKind::Protocol);
+      assert_eq!(
+        error_source_code(fail.error()),
+        Some(Code::FRAME_UNEXPECTED.get()),
+        "{label} must carry H3_FRAME_UNEXPECTED in its source"
+      );
+    }
+    assert_eq!(client.stats().surprises(), 0);
+
+    client.release(net.now(), key_1);
+    client.release(net.now(), key_2);
+    evs.clear();
+    let dl = net.now() + Duration::from_secs(6);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, e| {
+        c.stage(cid) == Stage::Closed
+          && e
+            .iter()
+            .any(|ev| matches!(ev, Event::Closed(id, _) if *id == cid))
+      },
+    );
+    assert!(
+      evs
+        .iter()
+        .all(|ev| !matches!(ev, Event::Failed(k) if *k == key_1 || *k == key_2)),
+      "neither S1 nor S2 may emit a second Failed event"
+    );
+    let closed = evs
+      .into_iter()
+      .find_map(|ev| match ev {
+        Event::Closed(id, err) if id == cid => Some(err),
+        _ => None,
+      })
+      .expect("Event::Closed missing");
+    assert_eq!(closed.kind(), ErrorKind::Protocol);
+    assert_eq!(closed.code(), Some(Code::FRAME_UNEXPECTED.get()));
+  }
+}
+
+#[test]
+fn planted_core_failure_rules() {
+  let certs = Ed25519Certs::new(fast_provider());
+
+  // Without the core-failed check in flush: both the two-stream test and client seed 103 fail.
+  let skip_flush = PlantedMistakes {
+    skip_flush_core_over: true,
+    ..Default::default()
+  };
+  let out_skip = run_two_stream_truncation(&certs, skip_flush);
+  let err_a_skip = out_skip.res_a.expect_err("A must fail");
+  let err_b_skip = out_skip.res_b.expect_err("B must fail");
+  assert_ne!(
+    out_skip.stage_after_turn,
+    Stage::Closing,
+    "without flush check, connection stays open across the turn"
+  );
+  assert_eq!(
+    error_source_code(&err_a_skip),
+    None,
+    "without flush check, stream A loses H3_FRAME_ERROR"
+  );
+  assert_eq!(
+    error_source_code(&err_b_skip),
+    None,
+    "without flush check, stream B loses H3_FRAME_ERROR"
+  );
+  assert!(
+    run_client_seam_seed(&certs, 103, skip_flush).is_err(),
+    "without flush check, client seed 103 must fail"
+  );
+
+  // Without flushing between handle_stream_fin and match in Read::End: A loses H3_FRAME_ERROR
+  // while the connection still closes and gives B the code.
+  let flush_late = PlantedMistakes {
+    fin_flush_after_match: true,
+    ..Default::default()
+  };
+  let out_late = run_two_stream_truncation(&certs, flush_late);
+  let err_a_late = out_late.res_a.expect_err("A must fail");
+  let err_b_late = out_late.res_b.expect_err("B must fail");
+  assert_eq!(out_late.stage_after_turn, Stage::Closing);
+  assert_eq!(err_a_late.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    error_source_code(&err_a_late),
+    None,
+    "without early flush in Read::End, stream A must be missing H3_FRAME_ERROR"
+  );
+  assert_eq!(err_b_late.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    error_source_code(&err_b_late),
+    Some(Code::FRAME_ERROR.get()),
+    "stream B still receives H3_FRAME_ERROR from the late close"
   );
 }
