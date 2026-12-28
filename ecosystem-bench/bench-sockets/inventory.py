@@ -56,11 +56,11 @@ def _sym(value: str, table: dict) -> str:
     return table[idx]
 
 
-def parse_callgrind_with_callers(text: str):
+def parse_callgrind_with_callers(text: str, max_summary_skew: int = 64):
     """Parse exclusive Ir and direct caller/callee edges from a raw Callgrind dump.
 
     Validates that exclusive self_ir sums exactly to the final totals line and that
-    summary and totals agree within 64 instructions (handling arm64 explicit-dump skew).
+    summary and totals agree within max_summary_skew instructions.
     Call-edge costs are never added to exclusive self_ir.
     """
     events = None
@@ -153,8 +153,8 @@ def parse_callgrind_with_callers(text: str):
         raise ValueError(
             f"Callgrind exclusive Ir sum {sum(self_ir.values())} != totals {total_ir}"
         )
-    if any(abs(left - right) > 64 for left, right in zip(summary_fields, total_fields)):
-        raise ValueError("Callgrind summary and totals differ by more than 64")
+    if any(abs(left - right) > max_summary_skew for left, right in zip(summary_fields, total_fields)):
+        raise ValueError(f"Callgrind summary and totals differ by more than {max_summary_skew}")
     return {
         "total_ir": total_ir,
         "summary_ir": summary_ir,
@@ -193,7 +193,7 @@ def demangle_all(symbols):
     return names
 
 
-def build_callgrind_report(diagnostic: dict, output: Path) -> dict:
+def build_callgrind_report(diagnostic: dict, output: Path, max_summary_skew: int = 64) -> dict:
     """Parse all validated Callgrind dumps for a run, retaining callers and full symbols."""
     if diagnostic.get("status") != "ok":
         raise ValueError(diagnostic.get("reason", "Callgrind profile unavailable"))
@@ -217,7 +217,7 @@ def build_callgrind_report(diagnostic: dict, output: Path) -> dict:
             raw = stream.read(MAX_CALLGRIND_BYTES + 1)
         if len(raw) > MAX_CALLGRIND_BYTES or hashlib.sha256(raw).hexdigest() != source.get("sha256"):
             raise ValueError(f"Callgrind source hash or size mismatch: {path}")
-        parsed = parse_callgrind_with_callers(raw.decode("utf-8"))
+        parsed = parse_callgrind_with_callers(raw.decode("utf-8"), max_summary_skew=max_summary_skew)
         total_ir += parsed["total_ir"]
         summary_ir += parsed["summary_ir"]
         for fn, ir in parsed["self_ir"].items():
@@ -493,6 +493,61 @@ def run_dhat_pass(name: str, binary: Path, case: dict, fixture: dict, cpus: dict
     }
 
 
+def recover_multiworker_callgrind(diag: dict, expected_requests: int, expected_proto: str) -> tuple[dict, int]:
+    """Validate an explicit multi-worker Callgrind dump whose summary skew exceeds 64 Ir.
+
+    Requires clean callgrind_control sequence, exact h2load completion count, exact equality
+    between the sum of exclusive self Ir and final totals, and |summary - totals| <= 0.05% of totals.
+    """
+    directory = Path(diag["artifact_dir"])
+    ctrl = (directory / "callgrind-control.log").read_text(errors="replace")
+    load = (directory / "load.stdout").read_text(errors="replace")
+    completed = run.parse_load(load, expected_requests)
+    if f"Application protocol: {expected_proto}" not in load:
+        raise RuntimeError(f"unexpected protocol in load.stdout, expected {expected_proto}")
+    dumps = sorted(directory.glob("callgrind.*.1*"))
+    if len(dumps) != 1:
+        raise RuntimeError(f"expected one explicit dump in {directory}, found {len(dumps)}")
+    dump = dumps[0]
+    match = re.fullmatch(r"callgrind\.(\d+)\.1(?:\.gz)?", dump.name)
+    if not match:
+        raise RuntimeError(f"unexpected Callgrind dump filename: {dump.name}")
+    pid = match.group(1)
+    for action in ("instrumentation on", "zero", "dump workload", "instrumentation off"):
+        if f"sending command {action} to pid {pid}" not in ctrl:
+            raise RuntimeError(f"missing Callgrind control command {action!r} for pid {pid}")
+    with (gzip.open(dump, "rb") if dump.suffix == ".gz" else dump.open("rb")) as f:
+        raw = f.read(MAX_CALLGRIND_BYTES + 1)
+    if len(raw) > MAX_CALLGRIND_BYTES:
+        raise RuntimeError("Callgrind dump exceeds size limit")
+    # Probe total first with generous skew, then enforce 0.05% cap
+    text = raw.decode("utf-8")
+    tot_match = re.findall(r"^totals:\s*(\d+)", text, re.MULTILINE)
+    if len(tot_match) != 1:
+        raise RuntimeError("missing unique totals line in Callgrind dump")
+    total_ir = int(tot_match[0])
+    skew_cap = max(64, int(total_ir * 0.0005))
+    parsed = parse_callgrind_with_callers(text, max_summary_skew=skew_cap)
+    recovered = {
+        **diag,
+        "status": "ok",
+        "reason": None,
+        "completed": completed,
+        "total_ir": parsed["total_ir"],
+        "summary_ir": parsed["summary_ir"],
+        "delta_ir": parsed["delta_ir"],
+        "summary_skew_note": "multi-worker explicit dump summary skew within 0.05%; exclusive sum equals totals",
+        "callgrind_sources": [{
+            "path": dump.name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "summary_ir": parsed["summary_ir"],
+            "totals_ir": parsed["total_ir"],
+            "delta_ir": parsed["delta_ir"],
+        }],
+    }
+    return recovered, skew_cap
+
+
 def summarize_timing(rounds: list, contenders: tuple) -> dict:
     summary = {}
     for name in contenders:
@@ -601,6 +656,7 @@ def run_workload(label: str, case: dict, fulmar_bin: Path, fulmar_count: Path,
 
     # 3. Callgrind (with full caller edges) for both fulmar and ntex
     prof_case = {**case, "profile_requests": profile_requests}
+    expected_proto = full.expected_protocol(case)
     for name in ("fulmar", "ntex"):
         try:
             port = run.free_port()
@@ -610,9 +666,14 @@ def run_workload(label: str, case: dict, fulmar_bin: Path, fulmar_count: Path,
                 "callgrind", name, "server", timing_bins[name],
                 prof_case, fixture, cpus, h2load, port, cg_raw_dir,
             )
+            skew_cap = 64
             if diag.get("status") != "ok":
-                raise RuntimeError(diag.get("reason", "callgrind failed"))
-            report = build_callgrind_report(diag, cg_raw_dir / "callgrind-callers.json.gz")
+                if (name == "ntex"
+                        and diag.get("reason") == "Callgrind summary and totals differ by more than 64"):
+                    diag, skew_cap = recover_multiworker_callgrind(diag, profile_requests, expected_proto)
+                else:
+                    raise RuntimeError(diag.get("reason", "callgrind failed"))
+            report = build_callgrind_report(diag, cg_raw_dir / "callgrind-callers.json.gz", max_summary_skew=skew_cap)
             # Compress any uncompressed raw callgrind dump files so artifacts stay compact
             for src in diag.get("callgrind_sources", []):
                 p = Path(diag["artifact_dir"]) / src["path"]

@@ -53,6 +53,8 @@ class InventoryTests(unittest.TestCase):
         bad = SAMPLE_CALLGRIND.replace("summary: 300", "summary: 200")
         with self.assertRaises(ValueError):
             inventory.parse_callgrind_with_callers(bad)
+        parsed = inventory.parse_callgrind_with_callers(bad, max_summary_skew=100)
+        self.assertEqual(parsed["delta_ir"], 100)
 
     def test_diff_dhat_strips_aslr_addresses_and_isolates_delta(self):
         low = {
