@@ -267,6 +267,43 @@ fn many_cookies_cost_no_more_than_one_large_one() {
   assert!(cookie.chunks(3).all(|crumb| b"x; ".starts_with(crumb)));
 }
 
+#[test]
+fn set_capacity_and_target_capacity_size_the_next_taken_head() {
+  let mut builder = HeadBuilder::new(Version::H2);
+  builder.set_capacity(64, 8);
+  builder.set_target_capacity(64);
+  assert_eq!(builder.request.text.capacity(), 0);
+  assert_eq!(builder.request.fields.len(), 0);
+
+  builder.method(b"GET");
+  builder.scheme(b"https");
+  builder.authority(b"api.example");
+  builder.path(b"/ok");
+  builder.field(b"x-a", b"1", false);
+  builder.field(b"x-b", b"2", false);
+  let small = builder.take_request().unwrap();
+  assert_eq!(small.text.capacity(), 64);
+  assert_eq!(small.fields.len(), 2);
+
+  // A 30-field request behind the small hint grows cleanly and keeps every field intact.
+  builder.method(b"GET");
+  builder.scheme(b"https");
+  builder.authority(b"api.example");
+  builder.path(b"/many");
+  for i in 0..30usize {
+    let name = format!("x-field-{i:02}");
+    let val = format!("value-{i:02}");
+    builder.field(name.as_bytes(), val.as_bytes(), false);
+  }
+  let large = builder.take_request().unwrap();
+  assert_eq!(large.fields().len(), 30);
+  for i in 0..30usize {
+    let name = format!("x-field-{i:02}");
+    let val = format!("value-{i:02}");
+    assert_eq!(large.fields().get(&name), Some(val.as_bytes()));
+  }
+}
+
 proptest! {
   #[test]
   fn builder_and_append_agree(

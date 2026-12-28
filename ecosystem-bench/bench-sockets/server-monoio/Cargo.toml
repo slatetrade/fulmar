@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "server-monoio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+count = ["socket-server-common/count"]
+
+[dependencies]
+socket-server-common = { path = "../server-common" }
+bytes = "=1.12.2"
+http = "=1.6.0"
+monoio = { version = "=0.2.4", features = ["macros"] }
+monoio-http = "=0.3.12"
+monoio-rustls = { version = "=0.4.0", default-features = false }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

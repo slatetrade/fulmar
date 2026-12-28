@@ -446,7 +446,7 @@ pub fn parse_chunk(input: &[u8], max_data: usize) -> Result<Option<ParsedChunk<'
 /// - **Field count cap (`MAX_HEADERS.min(N)`):** permits at most
 ///   `MAX_HEADERS.min(N)` trailer fields (where [`MAX_HEADERS`] is 64 and `N`
 ///   is `slots`'s capacity), failing with
-///   [`H1Error::TooManyHeaders`](crate::H1Error::TooManyHeaders) (`431`).
+///   [`H1Error::TooManyHeaders`] (`431`).
 /// - **Syntax and precedence:** enforces strict CRLF-only line termination and
 ///   RFC 9112 §5 field-line grammar (rejecting obs-fold on every trailer line).
 ///   Symmetric with [`parse_request_head_into`](crate::parse_request_head_into),

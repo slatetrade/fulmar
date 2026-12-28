@@ -395,6 +395,11 @@ impl<S: Sharing> ServerPorts<S> {
     self.live == 0
   }
 
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) fn slots_capacity(&self) -> usize {
+    self.slots.capacity()
+  }
+
   #[inline]
   pub(crate) fn has_ready(&self) -> bool {
     self.ready.iter().any(|&key| {
@@ -443,7 +448,7 @@ impl<S: Sharing> ServerPorts<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.maybe_shrink();
+        self.slots.clear();
       }
       port
     } else {
@@ -612,7 +617,7 @@ impl<S: Sharing> ServerPorts<S> {
       if port.is_connect {
         let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
         #[cfg(feature = "websocket")]
-        let connect_head = head.protocol().is_some().then(|| head.clone());
+        let connect_head = head.protocol().is_some().then(|| Box::new(head.clone()));
         port.cell = Some(cell.clone());
         port.reads = true;
         port.responder_held = true;
@@ -1681,9 +1686,6 @@ impl<S: Sharing> ServerPorts<S> {
       engine.release(now, key);
       did_work = true;
     }
-    if self.live == 0 && self.refused_keys.capacity() > RETAIN_PORTS {
-      self.refused_keys.shrink_to_fit();
-    }
 
     let mut keys = mem::take(&mut self.news_keys);
     let mut retry_keys = Vec::new();
@@ -1865,9 +1867,6 @@ impl<S: Sharing> ServerPorts<S> {
     }
 
     keys.extend(retry_keys);
-    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
-      keys.shrink_to_fit();
-    }
     self.news_keys = keys;
 
     if engine.stage() != Stage::Closed {
@@ -2081,7 +2080,10 @@ impl<S: Sharing> ServerPorts<S> {
     slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
   }
 
-  fn maybe_shrink(&mut self) {
+  pub(crate) fn maybe_shrink(&mut self) {
+    if self.live > 0 {
+      return;
+    }
     empty(&mut self.slots);
     empty(&mut self.news_keys);
     if self.refused_keys.is_empty() {
@@ -2347,6 +2349,10 @@ impl<S: Sharing> DriverRole<S> for Server {
 
   fn ports_len(ports: &Self::Ports) -> usize {
     ports.len()
+  }
+
+  fn maybe_shrink(ports: &mut Self::Ports) {
+    ports.maybe_shrink();
   }
 
   fn finish_remaining(
@@ -2779,7 +2785,7 @@ pub(crate) struct ServerResponder<S: Sharing> {
   tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
   tell_at: usize,
   #[cfg(feature = "websocket")]
-  connect_head: Option<RequestHead>,
+  connect_head: Option<Box<RequestHead>>,
 }
 
 impl<S: Sharing> ServerResponder<S> {
@@ -2809,7 +2815,7 @@ impl<S: Sharing> ServerResponder<S> {
     max_interim: u32,
     inbound: S::Ref<InboundCell<S>>,
     tell_at: usize,
-    #[cfg(feature = "websocket")] connect_head: Option<RequestHead>,
+    #[cfg(feature = "websocket")] connect_head: Option<Box<RequestHead>>,
   ) -> Self {
     Self {
       hub,
@@ -2832,8 +2838,8 @@ impl<S: Sharing> ServerResponder<S> {
 
   #[cfg(feature = "websocket")]
   #[inline]
-  pub(crate) const fn connect_head(&self) -> Option<&RequestHead> {
-    self.connect_head.as_ref()
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.connect_head.as_deref()
   }
 
   pub(crate) async fn respond(mut self, response: Response) -> Result<(), Error> {

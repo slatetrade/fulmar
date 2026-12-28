@@ -7,7 +7,7 @@ use crate::{
     Engine, KeepAliveState, OwedGoAway,
     clocks::{Clock, Clocks},
     flow::discard_data_u64,
-    head::feed_header_field,
+    head::{HeadSizes, feed_header_field},
     key::StreamKey,
     memory::Belt,
     out::{Outbound, Queue},
@@ -127,10 +127,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
           scheduler: &mut self.scheduler,
           out: &mut self.out,
           clocks: &mut self.clocks,
+          shrink: &mut self.shrink,
+          tables_shrunk: &mut self.tables_shrunk,
           head_builder: &mut self.head_builder,
           head_stream: &mut self.head_stream,
           head_fields: &mut self.head_fields,
           head_bytes: &mut self.head_bytes,
+          head_sizes: &mut self.head_sizes,
           head_over_limit: &mut self.head_over_limit,
           head_saw_authority: &mut self.head_saw_authority,
           head_saw_scheme: &mut self.head_saw_scheme,
@@ -697,6 +700,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     }
     self.handshake.stop();
     self.idle.stop();
+    self.shrink.stop();
     self.drain.stop();
     self.max_age.stop();
     self.request_head.stop();
@@ -710,6 +714,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.head_stream = None;
     self.head_fields = 0;
     self.head_bytes = 0;
+    self.head_sizes = HeadSizes::default();
     self.head_over_limit = false;
     self.head_saw_authority = false;
     self.head_saw_scheme = false;
@@ -999,10 +1004,13 @@ struct RecvCtx<'e, B, A: Allocator> {
   scheduler: &'e mut Scheduler<A>,
   out: &'e mut Outbound<B, A>,
   clocks: &'e mut Clocks,
+  shrink: &'e mut Clock,
+  tables_shrunk: &'e mut bool,
   head_builder: &'e mut HeadBuilder<A>,
   head_stream: &'e mut Option<StreamId>,
   head_fields: &'e mut usize,
   head_bytes: &'e mut usize,
+  head_sizes: &'e mut HeadSizes,
   head_over_limit: &'e mut bool,
   head_saw_authority: &'e mut bool,
   head_saw_scheme: &'e mut bool,
@@ -1033,6 +1041,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     *self.head_stream = None;
     *self.head_fields = 0;
     *self.head_bytes = 0;
+    *self.head_sizes = HeadSizes::default();
     *self.head_over_limit = false;
     *self.head_saw_authority = false;
     *self.head_saw_scheme = false;
@@ -1080,6 +1089,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
     }
     self.streams.bind(key, sid);
     let _ = self.round_attaches.push(key);
+    self.shrink.stop();
+    *self.tables_shrunk = false;
     *self.max_slot_index = (*self.max_slot_index).max(key.index().saturating_add(1));
     *self.counted_streams = self.counted_streams.saturating_add(1);
     Some(key)
@@ -1367,6 +1378,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
           is_new_server_req,
           self.head_saw_authority,
           self.head_saw_scheme,
+          self.head_sizes,
         );
       }
       InboundItem::HeadersTooLarge(htl) => {
@@ -1461,6 +1473,16 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
               return;
             }
           };
+
+          // Size the next taken request head on this connection from this one, rounded up to 64
+          // octets (and 8 field entries = 64 octets for the index).
+          self.head_builder.set_capacity(
+            round_up_64(self.head_sizes.field_bytes),
+            round_up_8(self.head_sizes.field_count),
+          );
+          self
+            .head_builder
+            .set_target_capacity(round_up_64(self.head_sizes.target_bytes));
 
           if saw_prio_signal
             && self.options.scheduling() == Scheduling::Auto
@@ -1887,4 +1909,20 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
       _ => {}
     }
   }
+}
+
+/// Rounds `n` up to a non-zero multiple of 64.
+#[inline]
+const fn round_up_64(n: usize) -> usize {
+  if n == 0 {
+    64
+  } else {
+    n.saturating_add(63) & !63
+  }
+}
+
+/// Rounds a field count up to a non-zero multiple of 8 (each index entry is 8 octets).
+#[inline]
+const fn round_up_8(n: usize) -> usize {
+  if n == 0 { 8 } else { n.saturating_add(7) & !7 }
 }
