@@ -6,9 +6,16 @@ use core::{
   task::{Context, Poll},
   time::Duration,
 };
-use fulmar_h3::{ClientOptions, Limits, engine::ClientConfig, tokio::Connecting};
+use fulmar_h3::{
+  ClientOptions, Limits,
+  engine::ClientConfig,
+  tokio::{Connecting, H3},
+};
+use fulmar_net::{ClientPool, DialOptions, Lease, Resolve, TlsClient};
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, Error, Fields, Method, Request, StatusCode, Timeouts,
+  Body, BodyLength, BodySource, Bytes, Error, Fields, Method, Origin, Request, RetryClass,
+  StatusCode, Timeouts, Version,
+  pool::{PoolLimits, Want},
 };
 use fulmar_tls::rustls::{
   ClientConfig as Rustls24ClientConfig, RootCertStore as RootCertStore24, crypto::kx::NamedGroup,
@@ -395,6 +402,180 @@ async fn exchanges_of_every_shape() {
     "client driver must end cleanly: {drv_res:?}"
   );
 
+  endpoint.close(0u32.into(), b"done");
+  server_task.abort();
+}
+
+#[tokio::test]
+async fn pooled() {
+  struct StaticResolver(SocketAddr);
+  impl Resolve for StaticResolver {
+    fn resolve(
+      &self,
+      _host: &str,
+      _port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>
+    {
+      let addr = self.0;
+      Box::pin(std::future::ready(Ok(vec![addr])))
+    }
+  }
+
+  let (client_tls, server_cfg) = make_certs();
+  let endpoint =
+    quinn::Endpoint::server(server_cfg, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let server_addr = endpoint.local_addr().unwrap();
+
+  let goaway_conn = Arc::new(tokio::sync::Notify::new());
+  let goaway_bg = Arc::clone(&goaway_conn);
+  let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let conn_count_bg = Arc::clone(&conn_count);
+
+  let server_task = tokio::spawn({
+    let ep = endpoint.clone();
+    async move {
+      while let Some(incoming) = ep.accept().await {
+        let conn = match incoming.await {
+          Ok(c) => c,
+          Err(_) => continue,
+        };
+        let conn_idx = conn_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let notify = Arc::clone(&goaway_bg);
+        tokio::spawn(async move {
+          let mut h3_conn: h3::server::Connection<h3_quinn::Connection, bytes::Bytes> =
+            match h3::server::builder()
+              .build(h3_quinn::Connection::new(conn))
+              .await
+            {
+              Ok(c) => c,
+              Err(_) => return,
+            };
+          let mut shutdown_sent = false;
+          loop {
+            tokio::select! {
+              _ = notify.notified(), if conn_idx == 0 && !shutdown_sent => {
+                shutdown_sent = true;
+                let _ = h3_conn.shutdown(0).await;
+              }
+              accepted = h3_conn.accept() => {
+                match accepted {
+                  Ok(Some(resolver)) => {
+                    tokio::spawn(async move {
+                      if let Ok((req, stream)) = resolver.resolve_request().await {
+                        handle_h3_stream(req, stream).await;
+                      }
+                    });
+                  }
+                  _ => break,
+                }
+              }
+            }
+          }
+        });
+      }
+    }
+  });
+
+  let dial = DialOptions::new()
+    .with_tls(TlsClient::from_config(client_tls))
+    .with_peer_certificates(true)
+    .with_resolver(Arc::new(StaticResolver(server_addr)));
+  let h3 = H3::new(dial, ClientOptions::default()).unwrap();
+  let pool = ClientPool::<agnostic_lite::tokio::TokioRuntime, H3>::new(
+    h3,
+    PoolLimits::default(),
+    &Timeouts::client(),
+  );
+  let origin = Origin::parse(&format!("https://localhost:{}", server_addr.port())).unwrap();
+
+  // 100 concurrent requests + 1 MiB upload and download over the pooled connection.
+  let mut tasks = Vec::with_capacity(100);
+  for idx in 0..100usize {
+    let pool = pool.clone();
+    let origin = origin.clone();
+    tasks.push(tokio::spawn(async move {
+      let Lease::Shared { connection, .. } =
+        pool.checkout(&origin, Want::new()).await.expect("checkout")
+      else {
+        unreachable!();
+      };
+      assert_eq!(connection.info().version(), Some(Version::H3));
+      assert!(connection.info().tls().is_some());
+      let uri = format!("https://localhost:{}/ans/400/cl/notr?i={idx}", origin.port());
+      let resp = connection
+        .send_request(Request::get(&uri).unwrap())
+        .await
+        .expect("pooled request");
+      assert_eq!(resp.status(), StatusCode::OK);
+      let body = resp.into_body().collect(4096).await.unwrap();
+      assert_eq!(body.len(), 400);
+    }));
+  }
+  for t in tasks {
+    t.await.unwrap();
+  }
+  assert_eq!(conn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+  // 1 MiB upload and download.
+  {
+    let Lease::Shared { connection, .. } =
+      pool.checkout(&origin, Want::new()).await.expect("checkout 1MB")
+    else {
+      unreachable!();
+    };
+    let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+    let req = Request::post(&format!("https://localhost:{}/echo", origin.port()))
+      .unwrap()
+      .with_body(Body::from(payload.clone()));
+    let resp = tokio::time::timeout(Duration::from_secs(30), connection.send_request(req))
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got = tokio::time::timeout(
+      Duration::from_secs(30),
+      resp.into_body().collect(2 * 1024 * 1024),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(got, payload);
+  }
+
+  // Trigger h3 server GOAWAY on connection 0 and verify subsequent checkouts dial connection 1.
+  goaway_conn.notify_one();
+  let mut saw_second_conn = false;
+  for attempt in 0..30usize {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let Lease::Shared { connection, .. } = pool
+      .checkout(&origin, Want::new())
+      .await
+      .expect("checkout after goaway")
+    else {
+      unreachable!();
+    };
+    let uri = format!("https://localhost:{}/ans/64/cl/notr?a={attempt}", origin.port());
+    match connection.send_request(Request::get(&uri).unwrap()).await {
+      Ok(resp) => {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect(1024).await.unwrap();
+        assert_eq!(body.len(), 64);
+        if conn_count.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+          saw_second_conn = true;
+          break;
+        }
+      }
+      Err(send_err) => {
+        assert_eq!(send_err.error().retry_class(), RetryClass::Unprocessed);
+      }
+    }
+  }
+  assert!(
+    saw_second_conn,
+    "pool must dial a second connection after h3 server GOAWAY"
+  );
+
+  drop(pool);
   endpoint.close(0u32.into(), b"done");
   server_task.abort();
 }

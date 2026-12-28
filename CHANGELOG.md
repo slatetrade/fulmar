@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `fulmar-h3` — HTTP/3 for `ClientPool` and path-doubt handling
+
+### Added
+
+- `H3<U>`, `Dialing<U>` (with `heard()`), `Never`, `tokio::H3`, `tokio::Dialing`, and `Default` for `ClientOptions` (with `tls()` returning `Option`).
+- `fulmar_proto::pool::Shared` and `fulmar_net::SharedConnection` implementations on `ClientConnection`, publishing pool counters and state transitions before answering waiting requests and reporting `Change::Ended` as soon as the UDP socket closes.
+- `Engine<Client>::is_open`, client path suspicion/doubt handling on locally refused sends (holding packets until the socket drains empty and clearing doubt one min-RTT after a sent packet is answered), and proactive client `quiet` idle shutdown before peer idle timeout.
+- `platform-roots` feature on `fulmar-h3` and `fulmar-h3?/tokio` / `fulmar-h3?/platform-roots` forwarding in `fulmar`, plus `examples/pooled.rs`.
+
+### Changed
+
+- Pre-handshake QUIC `no_application_protocol` (`0x0178`) errors are now classified as `ErrorKind::OtherVersion` (`RetryClass::Unprocessed`) instead of `ErrorKind::Tls`.
+
 ## `fulmar-h3` — client requests and streamed bodies
 
 ### Added

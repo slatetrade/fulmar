@@ -1919,6 +1919,7 @@ async fn a_small_exchange_counts() {
       PollMode::Connecting {
         local_addr: c_addr,
         peer: s_addr,
+        peer_certificates: true,
       },
     ) {
       Poll::Ready(OwnerDone::Connected(info)) => break info,
@@ -3308,6 +3309,7 @@ async fn a_held_cell() {
         PollMode::Connecting {
           local_addr: c_addr,
           peer: s_addr,
+          peer_certificates: true,
         },
       ) {
         Poll::Ready(OwnerDone::Connected(info)) => Poll::Ready(info),

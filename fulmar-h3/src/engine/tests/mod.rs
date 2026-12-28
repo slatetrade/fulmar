@@ -776,6 +776,22 @@ fn every_end_has_its_reason() {
       None,
     ),
     (
+      ConnectionError::TransportError(TransportError::from(TransportErrorCode::crypto(0x78))),
+      ErrorKind::OtherVersion,
+      ErrorKind::Tls,
+      None,
+    ),
+    (
+      ConnectionError::ConnectionClosed(ConnectionClose {
+        error_code: TransportErrorCode::crypto(0x78),
+        frame_type: None,
+        reason: QuicBytes::new(),
+      }),
+      ErrorKind::OtherVersion,
+      ErrorKind::Tls,
+      None,
+    ),
+    (
       ConnectionError::TransportError(TransportError::from(TransportErrorCode::PROTOCOL_VIOLATION)),
       ErrorKind::Connect,
       ErrorKind::Protocol,
@@ -1153,7 +1169,7 @@ fn every_end_has_its_reason() {
     let Event::Closed(_, err) = &ce[0] else {
       panic!("expected Closed on client: {ce:?}");
     };
-    assert_eq!(err.kind(), ErrorKind::Tls);
+    assert_eq!(err.kind(), ErrorKind::OtherVersion);
     assert_eq!(err.retry_class(), RetryClass::Unprocessed);
     assert_eq!(server.stats().handshakes_failed(), 1);
   }

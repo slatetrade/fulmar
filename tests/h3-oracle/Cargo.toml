@@ -7,8 +7,10 @@ description = "Interoperability oracle testing fulmar-h3 client against h3 and q
 
 [dev-dependencies]
 fulmar-h3 = { path = "../../fulmar-h3", features = ["tokio", "tls-aws-lc-rs"] }
+fulmar-net = { path = "../../fulmar-net", features = ["tokio", "tls-aws-lc-rs"] }
 fulmar-proto = { path = "../../fulmar-proto" }
 fulmar-tls = { path = "../../fulmar-tls", features = ["tls-aws-lc-rs"] }
+agnostic-lite = { version = "0.7", features = ["tokio"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
