@@ -15,8 +15,8 @@ use crate::{
   engine::{BodyRead, Client, ClientConfig, ConnId, Stats, StreamKey},
 };
 use fulmar_proto::{
-  BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, Request, RequestOptions, RetryClass,
-  SendError,
+  BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, Request, RequestHead, RequestOptions,
+  RetryClass, SendError,
   mux::{InboundCell, Reply, Threads},
 };
 use fulmar_tls::rustls::{
@@ -171,6 +171,10 @@ impl BodyReader for FakeReader {
     None
   }
 
+  fn failure(&mut self, _key: StreamKey) -> Option<(Error, Option<RequestHead>)> {
+    None
+  }
+
   fn release(&mut self, _key: StreamKey) {
     self.released += 1;
   }
@@ -223,7 +227,7 @@ fn run_finish_loom(
   let fault = crate::driver::body::loom_fault();
 
   if fault == LoomFault::Order {
-    finish_ports_with(ports, Some(reader), |_| (fallback.clone(), None), &mut wake);
+    finish_ports_with(ports, Some(reader), &fallback, &mut wake);
     thread::yield_now();
   }
 
@@ -276,7 +280,7 @@ fn run_finish_loom(
   }
 
   if fault != LoomFault::Order {
-    finish_ports_with(ports, Some(reader), |_| (fallback.clone(), None), &mut wake);
+    finish_ports_with(ports, Some(reader), &fallback, &mut wake);
   }
 
   for w in wake {

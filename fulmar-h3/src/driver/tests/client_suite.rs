@@ -4312,3 +4312,215 @@ async fn draining_recv_errors_preserve_body_and_closing_error() {
   srv_task.abort();
   pump_task.abort();
 }
+
+// ============================================================================
+// 24. panic_in_command_batch_answers_remaining_commands
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn panic_in_command_batch_answers_remaining_commands() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(2401, start);
+  let s_addr = sim_addr(74, 443);
+  let c_addr = sim_addr(75, 22401);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let srv_io = SimSocket::bind(world.clone(), s_addr);
+  let srv_engine =
+    Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
+  let (mut handler, _, _) = ScriptedServer::new(|_eng, _key, req, _now| {
+    if req.head().path_and_query() == "/stream" {
+      ServerAction::HeadThenHold {
+        head: ResponseHead::new(StatusCode::OK),
+        length: BodyLength::Unknown,
+        initial: vec![Bytes::copy_from_slice(b"part1")],
+        read_body: false,
+      }
+    } else {
+      ServerAction::Hold { read_body: false }
+    }
+  });
+  let srv_owner =
+    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+      handler.on_event(e, ev, t)
+    });
+  let srv_stop = Arc::new(AtomicBool::new(false));
+  let srv_task = ::tokio::spawn(ServerTask::new(srv_owner, srv_stop.clone()));
+
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ))
+  .await
+  .unwrap();
+
+  // Pause-capable wrapper so we can take the live driver out before queueing one atomic batch.
+  let driver_holder: Arc<Mutex<Option<ClientDriver<SimUdp>>>> = Arc::new(Mutex::new(None));
+  let pause_flag = Arc::new(AtomicBool::new(false));
+  struct PauseWrap {
+    driver: Option<ClientDriver<SimUdp>>,
+    holder: Arc<Mutex<Option<ClientDriver<SimUdp>>>>,
+    pause: Arc<AtomicBool>,
+  }
+  impl Future for PauseWrap {
+    type Output = Result<(), Error>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if self.pause.load(Ordering::Acquire) {
+        *self.holder.lock().unwrap() = self.driver.take();
+        return Poll::Ready(Ok(()));
+      }
+      let Some(d) = self.driver.as_mut() else {
+        return Poll::Ready(Ok(()));
+      };
+      Pin::new(d).poll(cx)
+    }
+  }
+  let driver_task = ::tokio::spawn(PauseWrap {
+    driver: Some(driver),
+    holder: driver_holder.clone(),
+    pause: pause_flag.clone(),
+  });
+
+  // Establish an open streamed body so a `Command::Collect` can be queued in the same batch.
+  let resp = bounded(conn.send_request(Request::get("https://localhost/stream").unwrap()))
+    .await
+    .unwrap();
+  let mut body = resp.into_body();
+  let first = bounded(body.data()).await.unwrap().unwrap();
+  assert_eq!(first.as_ref(), b"part1");
+
+  // Park and retrieve the live driver.
+  pause_flag.store(true, Ordering::Release);
+  assert!(conn.with_engine(|_, _, _| {}));
+  let _ = bounded(driver_task).await.unwrap();
+  let driver = driver_holder
+    .lock()
+    .unwrap()
+    .take()
+    .expect("driver parked into holder");
+
+  // Queue one batch: panicking `Command::With`, followed by 3 `Open` and 1 `Collect`.
+  assert!(conn.with_engine(|_, _, _| {
+    panic!("injected command-batch panic");
+  }));
+  let mut open_tasks = Vec::with_capacity(3);
+  for i in 0..3 {
+    let c = conn.clone();
+    open_tasks.push(::tokio::spawn(async move {
+      c.send_request(Request::get(&format!("https://localhost/after-panic/{i}")).unwrap())
+        .await
+    }));
+  }
+  let collect_task = ::tokio::spawn(async move { body.collect(64 * 1024).await });
+  // Let all 4 tasks execute their first poll so their commands sit behind `With` in the inbox.
+  for _ in 0..4 {
+    ::tokio::task::yield_now().await;
+  }
+
+  // Poll the driver inside `catch_unwind` so unwinding drops `driver` with `panicking() == true`.
+  let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    let mut driver = driver;
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = Pin::new(&mut driver).poll(&mut cx);
+  }));
+  assert!(caught.is_err(), "command batch must unwind on With panic");
+
+  // All 3 `Open` and 1 `Collect` must be answered promptly with `Internal`, `Unknown`.
+  let deadline = Duration::from_secs(2);
+  for (i, t) in open_tasks.into_iter().enumerate() {
+    let (err, req) = ::tokio::time::timeout(deadline, t)
+      .await
+      .unwrap_or_else(|_| panic!("open[{i}] hung behind panicking command"))
+      .unwrap()
+      .expect_err("open behind panic must fail")
+      .into_parts();
+    assert_eq!(err.kind(), ErrorKind::Internal, "open[{i}]: {err:?}");
+    assert_eq!(err.retry_class(), RetryClass::Unknown, "open[{i}]: {err:?}");
+    assert!(req.is_none(), "open[{i}] behind panic must not return req");
+  }
+  let col_err = ::tokio::time::timeout(deadline, collect_task)
+    .await
+    .expect("collect hung behind panicking command")
+    .unwrap()
+    .expect_err("collect behind panic must fail");
+  assert_eq!(col_err.kind(), ErrorKind::Internal, "collect: {col_err:?}");
+  assert_eq!(
+    col_err.retry_class(),
+    RetryClass::Unknown,
+    "collect: {col_err:?}"
+  );
+
+  drop(conn);
+  srv_stop.store(true, Ordering::Release);
+  pump_stop.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 25. panic_after_head_answer_still_wakes_caller
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn panic_after_head_answer_still_wakes_caller() {
+  let pair = spawn_sim_pair(
+    2501,
+    Limits::client(),
+    Timeouts::client(),
+    Limits::server(),
+    Timeouts::server(),
+    false,
+    |_eng, _key, _req, _now| ServerAction::Respond {
+      status: StatusCode::OK,
+      content_length: BodyLength::Exact(13),
+      chunks: vec![Bytes::copy_from_slice(b"complete-body")],
+      trailers: None,
+      stop_reading: false,
+      close_conn_after: None,
+    },
+  )
+  .await;
+
+  // Observer runs right after `handle_client_head` has put `OwnerAnswer::Full` and pushed the
+  // caller's waker into `IoScratch::wake`, before step 5 flushes wakers.
+  assert!(pair.conn.set_observer(|_eng, ev, _now| {
+    if matches!(ev, Event::Head(_)) {
+      panic!("injected observer panic after Head");
+    }
+  }));
+
+  let req_task = ::tokio::spawn({
+    let c = pair.conn.clone();
+    async move {
+      c.send_request(Request::get("https://localhost/panic-after-head").unwrap())
+        .await
+    }
+  });
+
+  let deadline = Duration::from_secs(2);
+  let drv_res = ::tokio::time::timeout(deadline, pair.driver_task)
+    .await
+    .expect("driver must unwind on observer panic");
+  assert!(drv_res.is_err(), "driver task must have panicked");
+
+  let resp = ::tokio::time::timeout(deadline, req_task)
+    .await
+    .expect("caller hung because ScratchLease::drop failed to wake scratch.wake")
+    .unwrap()
+    .expect("request must still receive its whole answer");
+  assert_eq!(resp.status(), StatusCode::OK);
+  let body = bounded(resp.into_body().collect(1024)).await.unwrap();
+  assert_eq!(body.as_slice(), b"complete-body");
+
+  drop(pair.conn);
+  pair.server_stop.store(true, Ordering::Release);
+  pair.pump_stop.store(true, Ordering::Release);
+  pair.server_task.abort();
+  pair.pump_task.abort();
+}

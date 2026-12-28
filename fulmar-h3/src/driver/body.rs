@@ -5,7 +5,8 @@ use crate::{
   engine::{BodyRead, StreamKey},
 };
 use fulmar_proto::{
-  Body, BodyLength, BodySender, BodySource, Bytes, Error, ErrorKind, Fields, Limit, RetryClass,
+  Body, BodyLength, BodySender, BodySource, Bytes, Error, ErrorKind, Fields, Limit, RequestHead,
+  RetryClass,
   mux::{InboundCell, Inbox, PushError, Reply, Sharing, Threads},
 };
 use std::{
@@ -69,6 +70,8 @@ pub(crate) trait BodyReader {
   ) -> Result<BodyRead, Error>;
 
   fn take_trailers(&mut self, key: StreamKey) -> Option<Fields>;
+
+  fn failure(&mut self, key: StreamKey) -> Option<(Error, Option<RequestHead>)>;
 
   fn release(&mut self, key: StreamKey);
 }

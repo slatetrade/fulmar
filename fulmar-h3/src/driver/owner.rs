@@ -32,8 +32,8 @@ use core::{
 };
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
-  BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RetryClass, SendError, Version,
-  Wait,
+  BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
+  SendError, Version, Wait,
   mux::{InboundCell, Inbox, Lock, Reply, Sharing},
 };
 use std::{
@@ -540,6 +540,11 @@ impl<Ro: Role> BodyReader for EngineBodyReader<'_, Ro> {
     self.engine.take_trailers(key)
   }
 
+  fn failure(&mut self, key: StreamKey) -> Option<(Error, Option<RequestHead>)> {
+    let mut failure = self.engine.failure(key)?;
+    Some((failure.error().clone(), failure.take_head()))
+  }
+
   fn release(&mut self, key: StreamKey) {
     self.engine.release(self.now, key);
   }
@@ -552,7 +557,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: Vec<Command<Ro, S>>,
+  commands: VecDeque<Command<Ro, S>>,
   staged: Option<Box<StagedPacket>>,
   closed: Option<Error>,
   ports: Option<Box<Ports<S>>>,
@@ -598,7 +603,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: Vec::new(),
+      commands: VecDeque::new(),
       staged: None,
       closed: None,
       ports: None,
@@ -636,7 +641,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: Vec::new(),
+      commands: VecDeque::new(),
       staged: None,
       closed: None,
       ports: None,
@@ -818,23 +823,32 @@ where
     let now = LazyTimer::<U::Runtime>::now();
     let mut did = false;
 
-    // 1. Inbox: take all waiting commands, execute at most 256; remainder stays with the owner.
-    self.hub.inbox.take(&mut self.commands);
+    // 1. Inbox: take all waiting commands into `self.commands`, then execute at most 256.
+    // Unexecuted commands remain in `self.commands` at every moment so unwinding in `Drop`
+    // answers all remaining `Open` and `Collect` commands.
+    if self.commands.is_empty() {
+      let mut buf = Vec::from(core::mem::take(&mut self.commands));
+      self.hub.inbox.take(&mut buf);
+      self.commands = VecDeque::from(buf);
+    } else {
+      let mut incoming = Vec::new();
+      self.hub.inbox.take(&mut incoming);
+      self.commands.extend(incoming);
+    }
+    let mut carried = 0usize;
+    while carried < MAX_COMMANDS_PER_ROUND {
+      let Some(cmd) = self.commands.pop_front() else {
+        break;
+      };
+      carried = carried.saturating_add(1);
+      did = true;
+      self.handle_command(cmd, now, lease);
+    }
+    if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
+      self.commands.shrink_to(MIN_TABLE_SHRINK);
+    }
     if !self.commands.is_empty() {
-      let take = self.commands.len().min(MAX_COMMANDS_PER_ROUND);
-      let mut rest = self.commands.split_off(take);
-      core::mem::swap(&mut self.commands, &mut rest);
-      // `rest` holds the batch to execute; `self.commands` retains any overflow across panics.
-      for cmd in rest {
-        did = true;
-        self.handle_command(cmd, now, lease);
-      }
-      if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
-        self.commands.shrink_to(MIN_TABLE_SHRINK);
-      }
-      if !self.commands.is_empty() {
-        did = true;
-      }
+      did = true;
     }
     if let Some(ports) = self.ports.as_mut() {
       ports.poll_take_pulls();
@@ -1776,29 +1790,35 @@ where
     } else {
       let refusal_err = self.hub.load_refusal_or_closed();
       let stream_window = self.client_stream_window();
-      let drained = core::mem::take(&mut self.commands);
-      for cmd in drained {
+      while let Some(cmd) = self.commands.pop_front() {
         match cmd {
           Command::Open(open) => {
             let reply = open.reply.clone();
-            let req = open.into_request();
-            let err = SendError::new(refusal_err.clone(), req.map(Box::new));
+            let err = if panicking {
+              SendError::new(Error::new(ErrorKind::Internal, RetryClass::Unknown), None)
+            } else {
+              let req = open.into_request();
+              SendError::new(refusal_err.clone(), req.map(Box::new))
+            };
             if let Some(w) = reply.put(OwnerAnswer::Err(err)) {
               wake.push(w);
             }
           }
           Command::Collect(col) => {
-            if let Some(ports) = self.ports.as_mut() {
-              if let Some(key) = carry_collect(ports, *col, stream_window, now, &mut wake)
-                && !panicking
+            if panicking {
+              if let Some(w) = col
+                .reply
+                .put(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)))
               {
+                wake.push(w);
+              }
+            } else if let Some(ports) = self.ports.as_mut() {
+              if let Some(key) = carry_collect(ports, *col, stream_window, now, &mut wake) {
                 let mut reader = EngineBodyReader {
                   engine: &mut self.engine,
                   now,
                 };
                 cut_port(ports, key, &mut reader);
-              } else if panicking {
-                // On panic, any remaining port will be answered with Internal in step 4.
               }
             } else if let Some(w) = col
               .reply
@@ -1896,19 +1916,13 @@ where
     };
 
     if panicking {
-      finish_ports_with::<S, EngineBodyReader<'_, Ro>>(
-        &mut ports,
-        None,
-        |_| (fallback.clone(), None),
-        wake,
-      );
+      finish_ports_with::<S, EngineBodyReader<'_, Ro>>(&mut ports, None, &fallback, wake);
     } else {
       let mut reader = EngineBodyReader {
         engine: &mut self.engine,
         now,
       };
-      // `finish_ports_with` needs both `reader` and `failure(key)`; query failure via `reader`.
-      finish_ports_with_engine(&mut ports, &mut reader, &fallback, wake);
+      finish_ports_with(&mut ports, Some(&mut reader), &fallback, wake);
     }
   }
 
@@ -2292,7 +2306,15 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
         .ports
         .as_mut()
         .and_then(|p| p.get_mut(key))
-        .and_then(|port| port.reply.take())
+        .and_then(|port| {
+          // Once the final response head has arrived, the request can never be returned as
+          // unprocessed; drop any retained known request body and trailers immediately.
+          if let PortBody::Known { data, trailers } = &mut port.body {
+            *data = Bytes::new();
+            *trailers = None;
+          }
+          port.reply.take()
+        })
       else {
         continue;
       };
@@ -2382,123 +2404,6 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Server, U, S> {
   fn maybe_publish_refusal(&mut self) {}
   fn client_stream_window(&self) -> usize {
     0
-  }
-}
-
-/// Drains ports against a live [`Engine`] while querying `engine.failure(key)` for each port.
-fn finish_ports_with_engine<Ro: Role, S: Sharing>(
-  ports: &mut Ports<S>,
-  reader: &mut EngineBodyReader<'_, Ro>,
-  fallback: &Error,
-  wake: &mut Vec<Waker>,
-) {
-  let drained = ports.drain_all();
-  for (key, mut port) in drained {
-    if port.reply.is_none()
-      && (port.collecting.is_some()
-        || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none()))
-    {
-      loop {
-        match reader.read_body(
-          key,
-          crate::driver::body::COLLECT_READ_CHUNK,
-          &mut port.arrived,
-        ) {
-          Ok(BodyRead::More) => {}
-          Ok(BodyRead::End) => {
-            port.end = Some(Ok(reader.take_trailers(key)));
-            break;
-          }
-          Ok(BodyRead::Wait) | Err(_) => break,
-        }
-      }
-    }
-
-    let needs_err = port.reply.is_some()
-      || (port.collecting.is_some() && port.end.is_none())
-      || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none());
-    let failure = if needs_err {
-      if let Some(mut f) = reader.engine.failure(key) {
-        Some((f.error().clone(), f.take_head()))
-      } else {
-        Some((fallback.clone(), None))
-      }
-    } else {
-      None
-    };
-
-    if let Some(reply) = port.reply.take() {
-      let (err, head) = failure.unwrap_or_else(|| (fallback.clone(), None));
-      let returned_req = head.and_then(|h| port.into_request(h));
-      let send_err = SendError::new(err, returned_req.map(Box::new));
-      if let Some(w) = reply.put(OwnerAnswer::Err(send_err)) {
-        wake.push(w);
-      }
-      reader.release(key);
-      continue;
-    }
-
-    if let Some(mut col) = port.collecting.take() {
-      let mut exceeded = false;
-      for chunk in port.arrived.drain(..) {
-        if col
-          .buf
-          .len()
-          .checked_add(chunk.len())
-          .is_none_or(|n| n > col.limit)
-          || col.buf.try_reserve(chunk.len()).is_err()
-        {
-          exceeded = true;
-          break;
-        }
-        col.buf.extend_from_slice(&chunk);
-      }
-      let res = if exceeded {
-        Err(crate::driver::body::refused_collect())
-      } else if let Some(end) = port.end.take() {
-        match end {
-          Ok(trailers) => Ok((col.buf, trailers)),
-          Err(err) => Err(err),
-        }
-      } else {
-        let err = failure
-          .as_ref()
-          .map(|(e, _)| e.clone())
-          .unwrap_or_else(|| fallback.clone());
-        Err(err)
-      };
-      if let Some(w) = col.reply.put(res) {
-        wake.push(w);
-      }
-    } else if let Some(cell) = port.cell.take()
-      && port.reads
-      && !port.cell_ended
-    {
-      while !port.arrived.is_empty() {
-        match cell.push(&mut port.arrived, 0) {
-          Some(pushed) => {
-            if let Some(w) = pushed.into_waker() {
-              wake.push(w);
-            }
-          }
-          None => yield_now(),
-        }
-      }
-      let final_end = port.end.take().unwrap_or_else(|| {
-        let err = failure
-          .as_ref()
-          .map(|(e, _)| e.clone())
-          .unwrap_or_else(|| fallback.clone());
-        Err(err)
-      });
-      if let Some(w) = cell.end(final_end) {
-        wake.push(w);
-      }
-    }
-
-    let _ = port.receiver.take();
-    port.waker = None;
-    reader.release(key);
   }
 }
 

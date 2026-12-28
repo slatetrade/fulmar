@@ -620,7 +620,7 @@ pub(crate) fn carry_collect<S: Sharing>(
 pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
   ports: &mut Ports<S>,
   mut reader: Option<&mut R>,
-  mut port_failure: impl FnMut(StreamKey) -> (Error, Option<RequestHead>),
+  fallback: &Error,
   wake: &mut Vec<Waker>,
 ) {
   for (key, mut port) in ports.drain_all() {
@@ -647,14 +647,14 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
       || (port.collecting.is_some() && port.end.is_none())
       || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none());
     let failure = if needs_err {
-      Some(port_failure(key))
+      let from_reader = reader.as_deref_mut().and_then(|r| r.failure(key));
+      Some(from_reader.unwrap_or_else(|| (fallback.clone(), None)))
     } else {
       None
     };
 
     if let Some(reply) = port.reply.take() {
-      let (err, head) =
-        failure.unwrap_or_else(|| (Error::new(ErrorKind::Closed, RetryClass::Unknown), None));
+      let (err, head) = failure.unwrap_or_else(|| (fallback.clone(), None));
       let returned_req = head.and_then(|h| port.into_request(h));
       let send_err = SendError::new(err, returned_req.map(Box::new));
       if let Some(w) = reply.put(OwnerAnswer::Err(send_err)) {
@@ -692,7 +692,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
         let err = failure
           .as_ref()
           .map(|(e, _)| e.clone())
-          .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
+          .unwrap_or_else(|| fallback.clone());
         Err(err)
       };
       if let Some(w) = col.reply.put(res) {
@@ -717,7 +717,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
         let err = failure
           .as_ref()
           .map(|(e, _)| e.clone())
-          .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
+          .unwrap_or_else(|| fallback.clone());
         Err(err)
       });
       if let Some(w) = cell.end(final_end) {
