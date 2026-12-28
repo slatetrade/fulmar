@@ -4578,12 +4578,8 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       .is_some_and(|e| e.observed)
   }
 
-  /// Whether the connection is in the terminal `Failed` phase (a fatal,
-  /// connection-scoped error occurred). Test-only probe used to assert that a
-  /// per-stream event (e.g. a future non-tunnel reset) does NOT fail the whole
-  /// connection.
-  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) const fn is_failed(&self) -> bool {
+  /// Whether the connection has entered its terminal failed phase.
+  pub const fn is_failed(&self) -> bool {
     self.phase.is_failed()
   }
 
