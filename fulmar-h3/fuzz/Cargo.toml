@@ -1,0 +1,57 @@
+[package]
+name = "fulmar-h3-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+fulmar-h3 = { path = "..", default-features = false, features = ["test-harness", "tls-ring"] }
+fulmar-proto = { path = "../../fulmar-proto" }
+fulmar-tls = { path = "../../fulmar-tls", features = ["tls-ring"] }
+h3-proto = { path = "../../h3-proto" }
+http-semantics = { path = "../../http-semantics" }
+quinn-proto = { version = "0.11.19", default-features = false }
+bytes = "1"
+rcgen = "0.14"
+
+[[bin]]
+name = "quic_tls_session"
+path = "fuzz_targets/quic_tls_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_engine_datagrams"
+path = "fuzz_targets/h3_engine_datagrams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_streams"
+path = "fuzz_targets/h3_streams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_engine_server"
+path = "fuzz_targets/h3_engine_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_engine_client"
+path = "fuzz_targets/h3_engine_client.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]

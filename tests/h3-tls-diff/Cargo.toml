@@ -1,0 +1,18 @@
+[package]
+name = "h3-tls-diff"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "The TLS of fulmar-h3 against quinn-proto's own"
+
+[dependencies]
+bytes = "1"
+fulmar-h3 = { path = "../../fulmar-h3", default-features = false, features = ["test-harness", "tls-ring", "tls-aws-lc-rs"] }
+fulmar-tls = { path = "../../fulmar-tls", features = ["tls-ring", "tls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring", "rustls-aws-lc-rs"] }
+rcgen = "0.14"
+# The one that quinn-proto's adapter speaks.
+rustls-023 = { package = "rustls", version = "0.23", default-features = false, features = ["std", "ring", "aws-lc-rs"] }
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]

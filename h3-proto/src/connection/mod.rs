@@ -46,32 +46,28 @@ mod queue;
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
-use queue::{BoundedQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
+use queue::{EarlyPriorities, EventQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
+use std::{boxed::Box, vec::Vec};
 
 use crate::{
   Error, HeaderSet,
   error::H3Error,
   event::{
-    Event, OriginInfo, PriorityTarget, PriorityUpdate, ROLE_COUNT, StreamId, StreamKind,
-    StreamRole, Transmit,
+    DataItem, Event, OriginInfo, PriorityTarget, PriorityUpdate, Provided, ROLE_COUNT, StreamId,
+    StreamKind, StreamRole, Transmit,
   },
   frame::{self, FrameType},
   headers::Headers,
+  limits::Limits,
   origin::{self, OriginValidator, PeerOrigins},
-  qpack,
+  qpack::{self, SectionLimits},
   settings::Settings,
-  stream::{AdvanceError, Advanced, BodyPhase, HeadersKind, ReqBufAlloc, Stream},
-  stream_store::{StreamStore, sealed::StoreToken},
+  stream::{AdvanceError, Advanced, BodyPhase, HeadersKind, Section, Stream},
+  stream_store::SlabStore,
   validate::{self, MessageKind},
   varint,
 };
 use http_semantics::priority::Priority;
-
-#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-use crate::stream_store::{ArraySlot, ArrayStore};
-
-pub use crate::stream::DefaultReqBuf;
-pub use queue::{DefaultEventBuf, DefaultTxBuf};
 
 mod sealed {
   pub trait Sealed {}
@@ -122,7 +118,7 @@ pub trait Mode: sealed::SealedMode {
 }
 
 /// Connection marker: a single CONNECT tunnel. The default `Mo` of
-/// [`Connection`] (so `Connection<'…, Client>` is the shipped tunnel). A protocol
+/// [`Connection`] (so `Connection<Client>` is the shipped tunnel). A protocol
 /// violation is connection-fatal and the tunnel's final response establishes the
 /// whole connection. See [`Mode`].
 pub struct Tunnel;
@@ -167,74 +163,34 @@ const STREAM_TYPE_QPACK_DEC: u64 = 0x03;
 /// server delivering an early response preserves its queued response DATA and FIN.
 const fn is_client_request_abort_code(code: u64) -> bool {
   matches!(
-    code,
-    0x0033 // H3_DATAGRAM_ERROR (RFC 9297 §2)
-      | 0x0101 // H3_GENERAL_PROTOCOL_ERROR
-      | 0x0102 // H3_INTERNAL_ERROR
-      | 0x0107 // H3_EXCESSIVE_LOAD
-      | 0x010c // H3_REQUEST_CANCELLED
-      | 0x010e // H3_MESSAGE_ERROR
+    H3Error::from_code(code),
+    Some(
+      H3Error::DatagramError
+        | H3Error::GeneralProtocol
+        | H3Error::InternalError
+        | H3Error::ExcessiveLoad
+        | H3Error::RequestCancelled
+        | H3Error::MessageError
+    )
   )
 }
 
-/// Heap-backed FIFO queue of outbound framed RFC 9297 HTTP Datagrams, wrapped
-/// in a dedicated struct so `Option<Box<DatagramTxQueue>>` stays 8 bytes inline
-/// on `Connection` without tripping `clippy::box_collection`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-struct DatagramTxQueue(std::collections::VecDeque<(StreamId, crate::backend::DataBuf)>);
-
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-impl DatagramTxQueue {
-  fn new() -> Self {
-    Self(std::collections::VecDeque::new())
-  }
-
-  fn len(&self) -> usize {
-    self.0.len()
-  }
-
-  fn clear(&mut self) {
-    self.0.clear();
-  }
-
-  fn retain(&mut self, f: impl FnMut(&(StreamId, crate::backend::DataBuf)) -> bool) {
-    self.0.retain(f);
-  }
-
-  fn push_back(&mut self, item: (StreamId, crate::backend::DataBuf)) {
-    self.0.push_back(item);
-  }
-
-  fn pop_front(&mut self) -> Option<(StreamId, crate::backend::DataBuf)> {
-    self.0.pop_front()
-  }
-}
-
-/// Lazily allocated heap-tier extension state for optional HTTP/3 extensions
-/// (outbound HTTP/3 Datagram FIFO queue, RFC 9114 Server Push tracker, client
-/// push header-buffer factory, and RFC 9204 QPACK dynamic table pair), grouped
-/// behind one `Option<Box<HeapExtras<ReqBuf>>>` so `Connection` pays only 8
-/// inline bytes (zero on bare `no_std`) and zero heap allocation unless an
-/// extension is used.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-struct HeapExtras<ReqBuf> {
-  dgram_tx: DatagramTxQueue,
-  push: Option<std::boxed::Box<crate::push::PushTracker>>,
-  /// Installed by `set_max_push_id` so `open_inbound_push_stream` can allocate
-  /// fresh `HDR_CAP` header buffers without adding crate-private `ReqBufAlloc`
-  /// to the public `handle_stream` signature.
-  push_buf_factory: Option<fn() -> ReqBuf>,
+/// Lazily allocated state of the optional HTTP/3 extensions (RFC 9218 priorities that
+/// come before their request, RFC 9114 Server Push tracker, and RFC 9204 QPACK dynamic
+/// table pair), grouped behind one `Option<Box<HeapExtras>>` so `Connection` pays
+/// only 8 inline bytes and no heap allocation unless an extension is used.
+struct HeapExtras {
+  early_priorities: EarlyPriorities,
+  push: Option<Box<crate::push::PushTracker>>,
   /// Optional RFC 9204 QPACK dynamic table encoder/decoder bundle.
-  qpack: Option<std::boxed::Box<qpack::DynamicQpack>>,
+  qpack: Option<Box<qpack::DynamicQpack>>,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-impl<ReqBuf> HeapExtras<ReqBuf> {
+impl HeapExtras {
   fn new() -> Self {
     Self {
-      dgram_tx: DatagramTxQueue::new(),
+      early_priorities: EarlyPriorities::new(),
       push: None,
-      push_buf_factory: None,
       qpack: None,
     }
   }
@@ -246,7 +202,7 @@ impl<ReqBuf> HeapExtras<ReqBuf> {
   fn push_mut(&mut self) -> &mut crate::push::PushTracker {
     self
       .push
-      .get_or_insert_with(|| std::boxed::Box::new(crate::push::PushTracker::new()))
+      .get_or_insert_with(|| Box::new(crate::push::PushTracker::new()))
   }
 
   fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
@@ -268,48 +224,10 @@ impl<ReqBuf> HeapExtras<ReqBuf> {
 /// too big"), never [`H3Error::FrameError`] (which would mean "malformed") and
 /// never a panic. Decoding still uses [`Settings::decode_payload`] over the
 /// buffered payload.
-pub const CTRL_CAP: usize = 1024;
+const CTRL_CAP: usize = 1024;
 
 /// Bytes available to one queued transmit.
-///
-/// The public alias of the internal `queue::TX_CAP`.
-pub const TX_SLOT_CAP: usize = queue::TX_CAP;
-
-/// Total byte storage needed by the default transmit ring.
-pub const TX_BYTES_CAP: usize = queue::TX_BYTES_CAP;
-
-/// Maximum number of outbound RFC 9297 HTTP Datagrams buffered on heap tiers
-/// before `Connection::send_datagram` returns [`Error::WouldBlock`].
-///
-/// Named in plain code rather than linked on `no_std` bare builds where
-/// `send_datagram` does not exist (bare callers use
-/// [`Connection::encode_datagram`] directly).
-pub const MAX_QUEUED_DATAGRAMS: usize = 64;
-
-/// Lifecycle-event queue slots needed by the default connection.
-///
-/// The public alias of the internal `queue::EVENT_CAP`.
-pub const EVENT_QUEUE_CAP: usize = queue::EVENT_CAP;
-
-/// Default control-stream SETTINGS payload storage.
-///
-/// With `std` or `alloc`, the default connection stores this in a heap-backed
-/// `Vec<u8>` so the default owned `Connection` stays small.
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub type DefaultCtrlBuf<'a> = std::vec::Vec<u8>;
-
-/// Default control-stream SETTINGS payload storage.
-///
-/// With no allocator available, the default is borrowed caller-owned storage so
-/// borrowed connections stay small. Construct it with
-/// [`Connection::with_buffers`].
-#[cfg(not(any(feature = "std", feature = "alloc")))]
-pub type DefaultCtrlBuf<'a> = &'a mut [u8];
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-fn default_ctrl_buf() -> DefaultCtrlBuf<'static> {
-  std::vec![0u8; CTRL_CAP]
-}
+pub const TX_SLOT_CAP: usize = TX_CAP;
 
 /// The largest a frame header (type varint + length varint) can be: two 8-byte
 /// QUIC varints. Mirrors the request FSM's bound.
@@ -403,7 +321,30 @@ pub enum Frame<'a> {
   /// zero-length DATA frame is a real occurrence that is consumed but NOT surfaced as
   /// an empty `Frame::Data` (it carries no tunnel bytes). A post-`Open` half-close
   /// still delivers peer DATA.
-  Data(&'a [u8]),
+  ///
+  /// The octets always lie in the input of this [`handle_stream`](Connection::handle_stream)
+  /// call, and [`DataItem::place`] says where.
+  Data(DataItem<'a>),
+  /// The peer's request (server side), or an interim or final response to one of ours
+  /// (client side), has a field section that is larger than
+  /// [`Limits::with_max_field_section`] allows (RFC 9114 §4.2.2). It is not kept, and the
+  /// connection goes on.
+  ///
+  /// Nothing more is read of the stream: what still comes on it is taken unseen, and its
+  /// FIN is [`Error::Closed`]. The other half is the driver's to end:
+  ///
+  /// - A server can answer, as it does a request that it has seen, for example with a 431.
+  ///   The connection does not know the method, so the answer has to do without a body. It
+  ///   then calls [`stop_receiving`](Connection::stop_receiving), or
+  ///   [`reset_stream`](Connection::reset_stream) instead of all this.
+  /// - A client calls [`reset_stream`](Connection::reset_stream), or
+  ///   [`stop_receiving`](Connection::stop_receiving) to finish its request first.
+  ///
+  /// A trailing section, a promised request, and anything on the stream of a [`Tunnel`]
+  /// connection or on a push stream that is too large is no such frame but an error,
+  /// [`H3Error::ExcessiveLoad`]; so is a head that is too large when [`Frames`] is dropped
+  /// before it was read.
+  HeadersTooLarge,
 }
 
 /// The per-stream LOCAL send half-FSM: the single source of truth for what the
@@ -481,56 +422,38 @@ enum SendOp {
   Finish,
 }
 
-/// Per-slot recv-FSM wrapper for [`StreamEntry`], shared across all storage tiers.
+/// Per-slot recv-FSM wrapper for [`StreamEntry`].
 ///
 /// A live request stream holds its [`Stream`] recv FSM. When a peer `RESET_STREAM`
 /// aborts a `General` stream whose local send half has not yet finished on the wire,
-/// the slot transitions in place to `CancelPending`: any HEADERS accumulator buffer is
-/// immediately recycled (`req_seed`) or dropped (heap unseeded), the slot remains
+/// the slot transitions in place to `CancelPending`: the parser and what it holds go at
+/// once, the slot remains
 /// counted in `streams` until `poll_transmit` emits `RESET_STREAM(H3_REQUEST_CANCELLED)`
 /// (matching RFC 9000 §4.6 stream accounting with no secondary heap queue), and slots
 /// link into an O(1) FIFO intrusive list by stable 1-based slot index
 /// (`Connection::cancel_head`..`cancel_tail`).
-enum StreamSlotFsm<'req, ReqBuf> {
-  Live(Stream<'req, ReqBuf>),
+enum StreamSlotFsm {
+  Live(Stream),
   CancelPending {
     next: Option<core::num::NonZeroUsize>,
   },
 }
 
-impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
-  const fn live(fsm: Stream<'req, ReqBuf>) -> Self {
-    Self::Live(fsm)
-  }
-
+impl StreamSlotFsm {
   const fn is_cancel_pending(&self) -> bool {
     matches!(self, Self::CancelPending { .. })
   }
 
-  const fn as_ref(&self) -> Option<&Stream<'req, ReqBuf>> {
+  const fn as_ref(&self) -> Option<&Stream> {
     match self {
       Self::Live(fsm) => Some(fsm),
       Self::CancelPending { .. } => None,
     }
   }
 
-  fn as_mut(&mut self) -> Option<&mut Stream<'req, ReqBuf>> {
+  fn as_mut(&mut self) -> Option<&mut Stream> {
     match self {
       Self::Live(fsm) => Some(fsm),
-      Self::CancelPending { .. } => None,
-    }
-  }
-
-  fn into_buffer(self) -> Option<ReqBuf> {
-    match self {
-      Self::Live(fsm) => Some(fsm.into_buffer()),
-      Self::CancelPending { .. } => None,
-    }
-  }
-
-  fn replace_with_cancel(&mut self, next: Option<core::num::NonZeroUsize>) -> Option<ReqBuf> {
-    match core::mem::replace(self, Self::CancelPending { next }) {
-      Self::Live(fsm) => Some(fsm.into_buffer()),
       Self::CancelPending { .. } => None,
     }
   }
@@ -551,18 +474,18 @@ impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
 
 /// Per-stream connection-side state: the inbound recv FSM, the local send half-FSM
 /// (`SendState`), plus the per-stream lifecycle markers (one set PER stream, held
-/// in the [`StreamStore`]). The CONNECT tunnel uses exactly one entry, keyed by the
+/// in the [`SlabStore`]). The CONNECT tunnel uses exactly one entry, keyed by the
 /// tunnel's `tunnel_id`.
-///
-/// Its fields are private connection bookkeeping; the type is `pub` only so the
-/// bare-tier caller can name `StreamSlot` when allocating
-/// [`with_buffers`](Connection::with_buffers) storage (the same way [`UniSlot`]
-/// is a public opaque handle around private parser state).
-pub struct StreamEntry<'req, ReqBuf> {
+struct StreamEntry {
   /// The inbound recv FSM for this stream (the read side of the request/response
-  /// exchange), or `CancelPending`: a peer-reset stream parked until its local
-  /// `RESET_STREAM` is sent, on every storage tier.
-  fsm: StreamSlotFsm<'req, ReqBuf>,
+  /// exchange); or `CancelPending`: a peer-reset stream parked until its local
+  /// `RESET_STREAM` is sent.
+  fsm: StreamSlotFsm,
+  /// Nothing more is read of the stream: its head was too large
+  /// ([`Frame::HeadersTooLarge`]), or the driver has stopped the peer's half
+  /// ([`Connection::stop_receiving`]). What still arrives is taken unseen, and the QPACK
+  /// decoder has given the stream up already.
+  unseen: bool,
   /// The first HEADERS was OBSERVED (yielded to the driver via [`Frames::next`]),
   /// not merely decoded. Server: gates [`accept_with`](Connection::accept_with).
   observed: bool,
@@ -580,8 +503,9 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// are allowed before the final response). Unused on the server (a request has exactly
   /// one leading section, gated by `first_headers_seen`).
   final_response_seen: bool,
-  /// The peer FIN'd its send half on this stream and the clean half-close already
-  /// surfaced [`Event::PeerClosed`] (de-dups a second clean FIN).
+  /// The peer's half of this stream is over: its FIN was taken (and, on a tunnel, has
+  /// surfaced [`Event::PeerClosed`]), or it reset the stream, or the driver stopped it
+  /// ([`Connection::stop_receiving`]).
   peer_closed: bool,
   /// A clean pre-establishment peer FIN, deferred until establish so
   /// [`Event::PeerClosed`] never precedes [`Event::Established`].
@@ -590,11 +514,6 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// UNOBSERVED, so the stream is permanently inert to the driver (validated, but
   /// never surfaces tunnel data / grants readiness).
   abandoned: bool,
-  /// Whether this entry owns the connection's seeded HEADERS accumulator buffer
-  /// (`Connection::req_seed`) rather than `ReqBuf::fresh()`. When `true`, removing
-  /// the entry recycles its buffer back into `req_seed` so a borrowed-buffer
-  /// connection can reuse it for the next sequential request stream.
-  seeded: bool,
   /// Whether this stream carries a `CONNECT` request (always `true` in [`Tunnel`]
   /// mode, or when `:method` is `CONNECT` on a [`General`] stream).
   is_connect: bool,
@@ -626,11 +545,9 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// (RFC 9204 §2.2.2.2), disabling subsequent dynamic-table references on it
   /// so references cannot remain permanently pinned if cancellation arrived
   /// before the QUIC abort. Fits in existing trailing padding (0 extra bytes).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   qpack_peer_cancelled: bool,
   /// Latest RFC 9218 priority recorded for this stream from an inbound
-  /// `PRIORITY_UPDATE` frame, preserved even if a burst overflows the bounded
-  /// event queue.
+  /// `PRIORITY_UPDATE` frame.
   priority: Option<Priority>,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
@@ -639,6 +556,10 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// the full role-shaped transition table; it is orthogonal to the inbound recv FSM
   /// and to `peer_closed` (the PEER's half-close).
   send: SendState,
+  /// The peer asked us to stop sending ([`Connection::handle_stop_sending`]), so `send`
+  /// is `Closed` and the driver resets the stream itself: no `RESET_STREAM` for it may
+  /// come from here (at most one for each stream, RFC 9114 §4.1.2).
+  send_stopped: bool,
 }
 
 /// Per-stream RFC 9297 HTTP Datagram eligibility state (1 byte inline).
@@ -711,8 +632,8 @@ impl DatagramState {
   }
 }
 
-impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
-  /// A fresh entry wrapping the recv FSM `fsm`, with every recv-side lifecycle marker
+impl StreamEntry {
+  /// A fresh entry with every recv-side lifecycle marker
   /// clear and the send half-FSM seeded to `send`. `send` is the role-shaped start
   /// state: [`SendState::RequestSent`] for a CLIENT-opened stream (its request HEADERS
   /// are already enqueued, so request body may follow) or [`SendState::Idle`] for an
@@ -721,16 +642,16 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// The CONNECT-tunnel-vs-general identity is NOT stored per entry: it derives from
   /// the connection's [`Mode`] marker (`Mo::IS_TUNNEL`), the single source of truth for
   /// the error-scope and establish splits.
-  fn new(fsm: Stream<'req, ReqBuf>, send: SendState, seeded: bool, is_connect: bool) -> Self {
+  const fn new(send: SendState, is_connect: bool) -> Self {
     Self {
-      fsm: StreamSlotFsm::live(fsm),
+      fsm: StreamSlotFsm::Live(Stream::new()),
+      unseen: false,
       observed: false,
       established: false,
       final_response_seen: false,
       peer_closed: false,
       peer_fin_pending: false,
       abandoned: false,
-      seeded,
       is_connect,
       req_method_head: false,
       connect_open: false,
@@ -742,10 +663,10 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       },
       datagrams: DatagramState::Disabled,
       is_push: false,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       qpack_peer_cancelled: false,
       priority: None,
       send,
+      send_stopped: false,
     }
   }
 
@@ -758,17 +679,16 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// - **Client (`is_client`):** inbound-only push stream; there is no local
   ///   send half (`SendState::Closed`), while the server's sending half
   ///   remains open.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn new_push(fsm: Stream<'req, ReqBuf>, is_client: bool, seeded: bool, method_head: bool) -> Self {
+  const fn new_push(is_client: bool, method_head: bool) -> Self {
     Self {
-      fsm: StreamSlotFsm::live(fsm),
+      fsm: StreamSlotFsm::Live(Stream::new()),
+      unseen: false,
       observed: !is_client,
       established: false,
       final_response_seen: false,
       peer_closed: !is_client,
       peer_fin_pending: false,
       abandoned: false,
-      seeded,
       is_connect: false,
       req_method_head: method_head,
       connect_open: false,
@@ -791,6 +711,7 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       } else {
         SendState::Idle
       },
+      send_stopped: false,
     }
   }
 
@@ -799,46 +720,67 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   const fn is_cancel_pending(&self) -> bool {
     self.fsm.is_cancel_pending()
   }
+
+  /// Whether the peer's half of the stream still goes on.
+  const fn peer_open(&self) -> bool {
+    !self.peer_closed && !self.peer_fin_pending
+  }
+
+  /// The [`SendState`] transition table for `op` (see [`Connection::guard_send_on`]).
+  fn guard(&self, op: SendOp) -> Result<(), Error> {
+    let allowed = match op {
+      // A FIN may terminate the send half from a body-open state or after the trailing
+      // section; a body requires the body-open window; trailers additionally require
+      // that the stream is not an established CONNECT tunnel (RFC 9114 §4.4).
+      SendOp::Finish => self.send.can_send_body() || self.send == SendState::TrailersSent,
+      SendOp::Body => self.send.can_send_body(),
+      SendOp::Trailers => self.send.can_send_body() && !self.connect_open,
+    };
+    if allowed {
+      Ok(())
+    } else {
+      Err(Error::Protocol(H3Error::FrameUnexpected))
+    }
+  }
+
+  /// Our half of the stream is over. Returns whether the peer's is too, so that the entry
+  /// is not needed any more.
+  const fn end_send_half(&mut self) -> bool {
+    self.send = SendState::Closed;
+    self.send_body = BodyPhase::Done;
+    self.peer_closed
+  }
+
+  /// Reads nothing more of the stream, and gives back what its parser holds.
+  fn stop_reading(&mut self) {
+    self.unseen = true;
+    if let Some(fsm) = self.fsm.as_mut() {
+      fsm.release();
+    }
+  }
+
+  /// What the connection still needs to know of this entry once it is removed.
+  const fn removed(&self) -> RemovedStream {
+    RemovedStream {
+      peer_open: self.peer_open(),
+      unseen: self.unseen,
+      is_push: self.is_push,
+      send_stopped: self.send_stopped,
+    }
+  }
 }
 
-/// Summary returned by [`Connection::remove_stream`] after recycling any seeded
-/// HEADERS accumulator buffer back into `req_seed`.
+/// Summary returned by [`Connection::remove_stream`].
 struct RemovedStream {
   /// Whether the peer's sending half was still open (`!peer_closed && !peer_fin_pending`).
   peer_open: bool,
+  /// Whether nothing more was read of it, so that the QPACK decoder has given it up.
+  unseen: bool,
   /// Whether the removed entry was an RFC 9114 unidirectional push stream (`0x01`).
   is_push: bool,
+  /// Whether the driver resets our half itself, because the peer asked us to stop.
+  send_stopped: bool,
 }
-
-/// The default per-tier [`StreamStore`] the [`Connection`] holds.
-///
-/// On the heap tiers (`std` / `alloc` / `no-atomic`) it is the dynamically
-/// growing [`SlabStore`](crate::stream_store::SlabStore); `Connection::new`
-/// builds it internally.
-///
-/// That constructor is named in plain code rather than linked: it exists only
-/// under `alloc`/`std`, while this alias also exists under `no-atomic`, and an
-/// intra-doc link to a gated item is a rustdoc error in every build without it.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub type DefaultStreamStore<'req, ReqBuf> =
-  crate::stream_store::SlabStore<StreamEntry<'req, ReqBuf>>;
-
-/// The default per-tier [`StreamStore`] the [`Connection`] holds.
-///
-/// On the bare `no_std` tier it is a zero-allocation [`ArrayStore`] over
-/// caller-provided slots (pass them to
-/// [`with_buffers`](Connection::with_buffers) as `stream_slots`). The slot
-/// storage shares the `'req` lifetime of the per-stream recv FSMs it holds, so
-/// the connection keeps the same five storage lifetimes on every tier.
-#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-pub type DefaultStreamStore<'req, ReqBuf> = ArrayStore<'req, StreamEntry<'req, ReqBuf>, 0>;
-
-/// One caller-provided storage slot for a bare-tier [`Connection`]'s stream
-/// table — a [`StreamStore`] entry slot. Initialize borrowed storage with
-/// [`ArraySlot::EMPTY`] and pass `&mut [StreamSlot<'_, _>]` to
-/// [`with_buffers`](Connection::with_buffers) as `stream_slots`.
-#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-pub type StreamSlot<'req, ReqBuf> = ArraySlot<StreamEntry<'req, ReqBuf>>;
 
 /// A lending iterator over the [`Frame`]s a single
 /// [`handle_stream`](Connection::handle_stream) call produced.
@@ -855,38 +797,21 @@ pub type StreamSlot<'req, ReqBuf> = ArraySlot<StreamEntry<'req, ReqBuf>>;
 /// [`Event::ConnError`] is delivered by [`poll_event`](Connection::poll_event)). This
 /// is the yield-path twin of the drop path's `drain_for_errors` `is_failed()` top guard
 /// (next/drain parity).
-pub struct Frames<
-  'a,
-  'req,
-  'event,
-  ReqBuf = DefaultReqBuf<'req>,
-  EventBuf = DefaultEventBuf<'event>,
-> {
-  inner: Option<RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>>,
+pub struct Frames<'a, Ro: Role> {
+  inner: Option<RequestFrames<'a, Ro>>,
+  /// How many octets were taken, for a stream without frames.
+  taken: usize,
 }
 
 /// Per-call mode flags passed into `Connection::build_request_frames`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-#[derive(Clone, Copy)]
-struct ReplayArgs {
-  use_replay: bool,
-  replay_prefix: Option<qpack::DynamicPrefix>,
-}
-
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-impl ReplayArgs {
-  const NONE: Self = Self {
-    use_replay: false,
-    replay_prefix: None,
-  };
-}
-
 #[derive(Clone, Copy)]
 struct RequestFrameFlags {
   establish_on_response: bool,
   needs_request: bool,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  replay: ReplayArgs,
+  /// Where the stream's own octets begin in the input.
+  at: usize,
+  /// The prefix of the field section that waited, when the stream goes on.
+  replay_prefix: Option<qpack::DynamicPrefix>,
 }
 
 /// The request-stream branch of [`Frames`]: wraps the inbound [`Stream`]
@@ -923,9 +848,9 @@ struct RequestFrameFlags {
 /// the full validation-vs-observation invariant.
 ///
 /// [`on_headers_decoded`]: RequestFrames::on_headers_decoded
-struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
-  drain_on_drop: fn(&mut RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>),
-  items: crate::stream::Items<'a, 'req, ReqBuf>,
+struct RequestFrames<'a, Ro: Role> {
+  _ro: PhantomData<fn() -> Ro>,
+  items: crate::stream::Items<'a>,
   /// The id of the request stream this carrier drives. Names the stream to free +
   /// `RESET_STREAM` when a NON-tunnel stream error is recorded into the
   /// `pending_resets` channel (see [`fail_or_reset`](Self::fail_or_reset)); on the
@@ -934,7 +859,7 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// A disjoint borrow of the connection's lifecycle phase (see the struct docs).
   phase: &'a mut Phase,
   /// A disjoint borrow of the connection's event queue (see the struct docs).
-  events: &'a mut BoundedQueue<'event, Event, EventBuf>,
+  events: &'a mut EventQueue,
   /// A disjoint borrow of the connection's `close_pending` flag. The fail
   /// transition clears it so a `Failed` connection never flushes a deferred
   /// graceful FIN — the same invariant that [`Connection::fail`] maintains on
@@ -967,7 +892,6 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// stays disjoint from `phase` / `events` / `close_pending` / `conn_error`. Backs
   /// the drop glue exactly like `conn_error`.
   request_abandoned: &'a mut bool,
-  is_client: bool,
   /// Client-only: arm the establish on the FIRST FINAL (non-interim) response the
   /// moment [`Frames::next`] YIELDS it to the driver (the observation point — NOT
   /// merely when the FSM decodes it, so a dropped-unobserved iterator does not
@@ -1039,11 +963,6 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// recognized datagram Extended CONNECT requests and terminally rejected on
   /// non-2xx client final responses).
   datagrams: &'a mut DatagramState,
-  /// Disjoint borrow of the outbound datagram queue (heap tiers) so a non-2xx
-  /// final response immediately purges queued optimistic client datagrams for
-  /// `self.id`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  dgram_tx: Option<&'a mut DatagramTxQueue>,
   /// Whether this carrier drives an inbound RFC 9114 unidirectional push stream
   /// (`0x01`), where `PUSH_PROMISE` is `H3_FRAME_UNEXPECTED` and stream-scoped
   /// client aborts emit `STOP_SENDING` only (never `RESET_STREAM`).
@@ -1051,37 +970,31 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   /// Snapshot of the connection's `local_goaway` identifier (used on clients to
   /// ignore in-flight `PUSH_PROMISE` frames at or above the client's GOAWAY
   /// push ID per RFC 9114 §5.2).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   local_goaway: OptGoAwayId,
   /// Disjoint borrow of the connection's optional Server Push tracker (`General`
-  /// heap tiers only) so inbound `PUSH_PROMISE` frames validate Push IDs and
-  /// duplicate consistency inline.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// only) so inbound `PUSH_PROMISE` frames validate Push IDs and duplicate
+  /// consistency inline.
   push: Option<&'a mut crate::push::PushTracker>,
   /// Whether `TxRing`'s in-flight front holds an unconsumed polled client
   /// `MAX_PUSH_ID` transmit, consulted provisionally without mutating
   /// `local_max_push_id`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   provisional_max_push_id: bool,
   /// Disjoint borrow of the connection's optional RFC 9204 QPACK dynamic
-  /// decoder (heap tiers only).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// decoder.
   qpack_dec: Option<&'a mut qpack::QpackDecoder>,
   /// Disjoint borrow of the transient decoded-lines buffer for dynamic QPACK
-  /// field sections (heap tiers only).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  qpack_decoded: Option<&'a mut std::vec::Vec<qpack::OwnedHeaderField>>,
-  /// Disjoint borrow of `peer_closed` on this stream's `StreamEntry`, so a
-  /// stream-scoped abort of a client push stream whose peer already ended it is
-  /// retired without a `STOP_SENDING` (heap tiers only).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  peer_closed: &'a mut bool,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// field sections.
+  qpack_decoded: Option<&'a mut Vec<qpack::OwnedHeaderField>>,
   replay_prefix: Option<qpack::DynamicPrefix>,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  blocked_now: bool,
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  retired_now: bool,
+  /// The largest field section that is taken.
+  limits: SectionLimits,
+  /// Whether our SETTINGS offer Extended CONNECT, so that a request may have a `:protocol`.
+  extended_connect: bool,
+  /// Disjoint borrow of the stream's `unseen` flag.
+  unseen: &'a mut bool,
+  /// Nothing more comes out of this call: a field section waits, or the head was too
+  /// large.
+  over: bool,
   /// Whether a HEADERS section already completed on this stream (initialized from
   /// the recv FSM's [`headers_seen`](crate::stream::Stream::headers_seen) at build
   /// time, then set `true` the moment this carrier first observes / abandons a
@@ -1096,19 +1009,16 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   first_headers_seen: bool,
 }
 
-impl<ReqBuf, EventBuf> Frames<'_, '_, '_, ReqBuf, EventBuf> {
-  /// An empty frame iterator (non-request streams produce no frames).
+impl<Ro: Role> Frames<'_, Ro> {
+  /// No frames, and `taken` octets of the input used up (non-request streams produce no
+  /// frames).
   #[inline]
-  const fn empty() -> Self {
-    Self { inner: None }
+  const fn empty(taken: usize) -> Self {
+    Self { inner: None, taken }
   }
 }
 
-impl<ReqBuf, EventBuf> Frames<'_, '_, '_, ReqBuf, EventBuf>
-where
-  ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-  EventBuf: AsMut<[Option<Event>]>,
-{
+impl<Ro: Role> Frames<'_, Ro> {
   /// The next decoded frame, or `Ok(None)` when the fed bytes are exhausted.
   ///
   /// The returned [`Frame`] borrows the `handle_stream` input (`Data`) or its
@@ -1120,6 +1030,8 @@ where
   /// every subsequent `next()` then yields `Ok(None)`, so no `Frame` can surface after
   /// the terminal error (terminal-priority, parity with the drop path's
   /// `drain_for_errors`).
+  ///
+  /// [`Frame::HeadersTooLarge`] ends the iterator too.
   // A lending iterator (each `Frame` borrows `self`), so `Iterator` cannot be
   // implemented; mirrors `qpack::FieldLines` and `stream::Items`.
   #[allow(clippy::should_implement_trait)]
@@ -1143,8 +1055,7 @@ where
     if rf.stream_reset_recorded() {
       return Ok(None);
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if rf.blocked_now {
+    if rf.over {
       return Ok(None);
     }
     // Drive the request FSM via the borrow-free `advance` (it reports each item as
@@ -1165,10 +1076,13 @@ where
       // the `Err` so the driver learns the code.
       let advanced = match rf.advance_next_item() {
         Ok(advanced) => advanced,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Err(AdvanceError::Blocked(ric)) => {
           rf.handle_blocked(ric)?;
           return Ok(None);
+        }
+        Err(AdvanceError::TooLarge { leading: true }) if rf.reports_a_large_head() => {
+          rf.give_up_head()?;
+          return Ok(Some(Frame::HeadersTooLarge));
         }
         Err(e) => return Err(rf.route_advance_error(e)),
       };
@@ -1181,31 +1095,25 @@ where
         // `accept_headers_section` routine the drop-drain runs too (next/drain parity);
         // break out so it (and the readiness side effect + the borrowing yield) run once,
         // outside the skip loop.
-        Some(Advanced::Headers { acc_end, kind }) => {
+        Some(Advanced::Headers { section, kind }) => {
           break NextBuffered::Headers {
-            src: SectionSource::Buffered(acc_end),
+            src: SectionSource::Static(section),
             kind,
           };
         }
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Some(Advanced::DynamicHeaders { kind }) => {
           break NextBuffered::Headers {
             src: SectionSource::Dynamic,
             kind,
           };
         }
-        Some(Advanced::PushPromise {
-          push_id,
-          section_start,
-          acc_end,
-        }) => {
-          let src = SectionSource::BufferedSlice(section_start, acc_end);
+        Some(Advanced::PushPromise { push_id, section }) => {
+          let src = SectionSource::Static(section);
           if rf.accept_push_promise(push_id, src)? {
             break NextBuffered::PushPromise { push_id, src };
           }
           continue;
         }
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Some(Advanced::DynamicPushPromise { push_id }) => {
           let src = SectionSource::Dynamic;
           if rf.accept_push_promise(push_id, src)? {
@@ -1237,7 +1145,7 @@ where
             .input()
             .get(start..end)
             .ok_or(H3Error::FrameError)?;
-          return Ok(Some(Frame::Data(chunk)));
+          return Ok(Some(Frame::Data(DataItem::new(chunk, start))));
         }
       }
     };
@@ -1255,6 +1163,10 @@ where
     // do the observation side effects + the borrowing yield run — so a section that
     // fails validation never marks the request observed nor establishes.
     let outcome = rf.accept_headers_section(kind, src)?;
+    if let HeadersAccept::TooLarge = outcome {
+      rf.give_up_head()?;
+      return Ok(Some(Frame::HeadersTooLarge));
+    }
     // A trailing section is just `Frame::Trailers` (either role): it carries no handshake
     // readiness (the leading section already granted it). Re-decode the now-validated
     // buffered section and yield it.
@@ -1271,7 +1183,7 @@ where
     // drop-drain (`drain_for_errors`) validates the same section but does NOT run this, so
     // an iterator dropped before any `next()` never advances the handshake on a request
     // the driver never observed.
-    RequestFrames::<ReqBuf, EventBuf>::on_headers_decoded(&mut rf.on_first_request);
+    RequestFrames::<Ro>::on_headers_decoded(&mut rf.on_first_request);
     if let HeadersAccept::Response { interim } = outcome {
       // Establish on the FIRST FINAL response (the observation point). An interim 1xx
       // establishes NOTHING — it leaves the carrier armed so a later final response still
@@ -1311,17 +1223,39 @@ where
       Ok(Some(Frame::Request(hs)))
     }
   }
+
+  /// How many octets of the input this [`handle_stream`](Connection::handle_stream) call
+  /// has taken, once [`next`](Self::next) has said `Ok(None)`.
+  ///
+  /// All of them, but for two cases. What is not taken has had no effect and is not kept:
+  /// the driver gives it again, in front of what comes behind it.
+  ///
+  /// - **A field section waits** for the peer's QPACK encoder stream (RFC 9204 §2.1.2).
+  ///   The octets up to its end are taken, and
+  ///   [`is_stream_blocked`](Connection::is_stream_blocked) says yes. The stream goes on
+  ///   after [`Event::StreamUnblocked`], with a call that has what was left, or nothing;
+  ///   the head that waited comes out first.
+  /// - **An event would find no place** ([`Limits::with_max_events`]), on the peer's
+  ///   control stream. What lies in front of its frame is taken. The stream goes on as soon
+  ///   as [`poll_event`](Connection::poll_event) has made a place, without a further sign.
+  ///
+  /// Only a driver that calls [`next`](Self::next) to the end learns of the first case. One
+  /// that drops the iterator before cannot, so it must not ask for a dynamic table
+  /// ([`Limits::with_qpack`]).
+  pub fn taken(&self) -> usize {
+    self
+      .inner
+      .as_ref()
+      .map_or(self.taken, |frames| frames.items.taken())
+  }
 }
 
 /// Where a completed HEADERS / `PUSH_PROMISE` section's decoded lines come from.
 #[derive(Clone, Copy)]
 enum SectionSource {
-  /// Static-only section stored in `fsm.hdr_acc[..acc_end]`.
-  Buffered(usize),
-  /// Static-only `PUSH_PROMISE` section stored in `fsm.hdr_acc[start..end]`.
-  BufferedSlice(usize, usize),
+  /// The octets of a section without a dynamic reference, decoded on the way out.
+  Static(Section),
   /// Dynamically decoded UTF-8 lines stored in `qpack_decoded`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   Dynamic,
 }
 
@@ -1356,29 +1290,9 @@ enum HeadersAccept {
   },
   /// A trailing section, either direction (validated as [`MessageKind::Trailers`]).
   Trailers,
-}
-
-/// The outcome of [`provide_request_stream`](Connection::provide_request_stream):
-/// whether the request stream's [`StreamEntry`] is now tracked or was rejected at
-/// store capacity. A caller that also enqueues request HEADERS
-/// ([`open_request`](Connection::open_request)) keys on this so it never writes on a
-/// rejected (untracked, already-reset) id.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RequestRegister {
-  /// The entry is tracked: freshly inserted, or already present (an idempotent
-  /// re-provide). The caller may enqueue HEADERS on `id`.
-  Inserted,
-  /// The stream is NOT tracked and the caller must NOT enqueue HEADERS on `id`,
-  /// for one of three non-fatal reasons: the store was at capacity (the overflow stream
-  /// was aborted with `H3_REQUEST_REJECTED` / `H3_REQUEST_CANCELLED`), the stream was
-  /// rejected after our GOAWAY, or `id`'s own abort is still pending (recorded but not
-  /// yet polled). The connection remains live.
-  Rejected,
-  /// Recording the capacity abort overflowed the reset channel (`RESET_CAP` undrained
-  /// required aborts) and failed the connection
-  /// (`Event::ConnError(H3Error::ExcessiveLoad)`). The connection is now terminal and no
-  /// stream abort will be emitted.
-  Failed,
+  /// A leading section over the connection's limits, on a stream whose driver is told
+  /// ([`Frame::HeadersTooLarge`]).
+  TooLarge,
 }
 
 /// Whether an HTTP/3 request-stream error is connection-fatal even in [`General`]
@@ -1398,14 +1312,12 @@ const fn is_connection_error(error: H3Error) -> bool {
   )
 }
 
-impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
+impl<Ro: Role> RequestFrames<'_, Ro> {
   /// Fails the connection terminally with `error` unconditionally (used for
   /// connection-scoped push violations such as inconsistent duplicate
   /// `PUSH_PROMISE` per RFC 9114 §7.2.5 or push-tracker saturation).
-  fn fail_connection(&mut self, error: H3Error)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn fail_connection(&mut self, error: H3Error) {
+    self.items.give_up();
     Phase::fail_into(
       self.phase,
       self.close_pending,
@@ -1413,28 +1325,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       self.conn_error,
       error,
     );
-  }
-
-  /// Retires an inbound client push stream whose peer already sent FIN
-  /// (cancelling QPACK decoding and scheduling `uni`-slot release without
-  /// emitting a redundant `STOP_SENDING`, RFC 9000 §3.5).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn retire_closed_client_push(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    self.retired_now = true;
-    let mut cancel_err = None;
-    if let Some(decoder) = self.qpack_dec.as_deref_mut() {
-      if let Err(h3) = decoder.on_stream_cancelled(self.id) {
-        cancel_err = Some(h3);
-      } else {
-        decoder.deferred_retire.push((self.id, true));
-      }
-    }
-    if let Some(h3) = cancel_err {
-      self.fail_connection(h3);
-    }
   }
 
   /// Routes a request-FSM / validator / placement error by SCOPE — the single
@@ -1460,47 +1350,60 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// The caller still returns the `Err(error)` so the driver learns the code; only
   /// the connection-level effect differs by scope. Operates on `&mut self` (no `items`
   /// borrow is live at any call site).
-  fn fail_or_reset(&mut self, error: H3Error)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn fail_or_reset(&mut self, error: H3Error) {
     if self.is_tunnel || is_connection_error(error) {
       self.fail_connection(error);
     } else {
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      if self.is_push && self.is_client && *self.peer_closed {
-        self.retire_closed_client_push();
-        return;
-      }
       // Record the abort into the dedicated reset channel (deduped by id, FIRST code
       // wins — a later error on the same already-condemned stream neither overwrites
       // the code nor adds a duplicate). Inbound server-initiated push streams carry no
       // local send half, so a client emits `STOP_SENDING` only (RFC 9000 §3.5).
-      let recorded = if self.is_push && self.is_client {
+      let recorded = if self.is_push && Ro::IS_CLIENT {
         self.pending_resets.record_stop(self.id, error.code())
       } else {
         self.pending_resets.record(self.id, error.code())
       };
+      self.items.give_up();
       if !recorded {
         self.fail_connection(H3Error::ExcessiveLoad);
-      } else {
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        if let Some(decoder) = self.qpack_dec.as_deref_mut()
-          && let Err(h3) = decoder.on_stream_cancelled(self.id)
-        {
-          self.fail_connection(h3);
-        }
+      } else if let Err(h3) = self.cancel_qpack() {
+        self.fail_connection(h3);
       }
     }
+  }
+
+  /// Tells the peer's QPACK encoder that we read no more of this stream.
+  fn cancel_qpack(&mut self) -> Result<(), H3Error> {
+    self
+      .qpack_dec
+      .as_deref_mut()
+      .map_or(Ok(()), |decoder| decoder.on_stream_cancelled(self.id))
+  }
+
+  /// Whether the driver is told of a head that is too large, instead of the stream or the
+  /// connection failing.
+  const fn reports_a_large_head(&self) -> bool {
+    !self.is_tunnel && !self.is_push
+  }
+
+  /// Reads nothing more of the stream, whose head is larger than this connection takes. A
+  /// server has seen the request, so it can answer it.
+  fn give_up_head(&mut self) -> Result<(), H3Error> {
+    self.over = true;
+    *self.unseen = true;
+    self.items.give_up();
+    Self::on_headers_decoded(&mut self.on_first_request);
+    self
+      .cancel_qpack()
+      .inspect_err(|&h3| self.fail_connection(h3))
   }
 
   /// Whether this client push stream's response needs no body because of its
   /// promise: no `DATA` octet has arrived, and the promise says `HEAD` or is not here
   /// yet (RFC 9114 §4.6). Asked again at the trailers, since the head may overtake
   /// the promise.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn pushed_head_without_body(&self) -> bool {
-    self.is_client
+    Ro::IS_CLIENT
       && self.is_push
       && self.recv_body.body_without_octets()
       && self
@@ -1512,10 +1415,9 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// Whether inbound `PUSH_PROMISE` frames are permitted on this stream
   /// (client `General` request stream with server push enabled, never on a push
   /// stream or established CONNECT tunnel).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn allow_push_promise(&self) -> bool {
     !self.is_tunnel
-      && self.is_client
+      && Ro::IS_CLIENT
       && !self.is_push
       && self.push.as_ref().is_some_and(|p| {
         p.provisional_local_max_push_id(self.provisional_max_push_id)
@@ -1523,85 +1425,54 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       })
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  const fn allow_push_promise(&self) -> bool {
-    false
-  }
-
-  /// Advances the underlying stream FSM, passing optional dynamic QPACK context
-  /// on heap tiers when dynamic QPACK is enabled.
-  fn advance_next_item(&mut self) -> Result<Option<Advanced>, AdvanceError>
-  where
-    ReqBuf: AsMut<[u8]>,
-  {
+  /// Advances the underlying stream FSM, with the dynamic QPACK context when the
+  /// dynamic table is enabled.
+  fn advance_next_item(&mut self) -> Result<Option<Advanced>, AdvanceError> {
     let allow_push = self.allow_push_promise();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    {
-      let second_initial_illegal = if self.is_client {
-        *self.final_response_seen
-      } else {
-        self.first_headers_seen
-      };
-      let ctx = match (
-        self.qpack_dec.as_deref_mut(),
-        self.qpack_decoded.as_deref_mut(),
-      ) {
-        (Some(decoder), Some(decoded)) => Some(crate::stream::DynamicDecodeCtx {
-          stream_id: self.id,
-          decoder,
-          decoded,
-          replay_prefix: &mut self.replay_prefix,
-          second_initial_illegal,
-        }),
-        _ => None,
-      };
-      self
-        .items
-        .advance_with_qpack(*self.connect_open, allow_push, ctx)
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    {
-      self.items.advance_with(*self.connect_open, allow_push)
-    }
+    let second_initial_illegal = if Ro::IS_CLIENT {
+      *self.final_response_seen
+    } else {
+      self.first_headers_seen
+    };
+    let ctx = match (
+      self.qpack_dec.as_deref_mut(),
+      self.qpack_decoded.as_deref_mut(),
+    ) {
+      (Some(decoder), Some(decoded)) => Some(crate::stream::DynamicDecodeCtx {
+        stream_id: self.id,
+        decoder,
+        decoded,
+        replay_prefix: &mut self.replay_prefix,
+        second_initial_illegal,
+      }),
+      _ => None,
+    };
+    self.items.advance(*self.connect_open, allow_push, ctx)
   }
 
   /// Parks this stream when a dynamic QPACK field section requires entries not
-  /// yet received on the peer's encoder stream (`ric > insert_count`), storing
-  /// any unconsumed tail bytes.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn handle_blocked(&mut self, ric: u64) -> Result<(), H3Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let Some(decoder) = self.qpack_dec.as_deref_mut() else {
-      self.fail_or_reset(H3Error::QpackDecompressionFailed);
-      return Err(H3Error::QpackDecompressionFailed);
+  /// yet received on the peer's encoder stream (`ric > insert_count`). What lies behind
+  /// the section stays with the driver.
+  fn handle_blocked(&mut self, ric: u64) -> Result<(), H3Error> {
+    let parked = match self.qpack_dec.as_deref_mut() {
+      Some(decoder) => decoder.park_blocked(self.id, ric),
+      None => Err(H3Error::QpackDecompressionFailed),
     };
-    let (tail_head, tail_next) = self.items.remaining_inputs();
-    if let Err(h3) = decoder.park_blocked_parts(self.id, ric, tail_head, tail_next) {
+    if let Err(h3) = parked {
       self.fail_or_reset(h3);
       return Err(h3);
     }
-    self.blocked_now = true;
-    self.items.consume_all_input();
+    self.over = true;
     Ok(())
   }
 
-  /// Yields a [`HeaderSet`] from either the buffered static accumulator or the
+  /// Yields a [`HeaderSet`] from either the octets of the section or the
   /// dynamically decoded QPACK lines buffer.
-  fn decode_source(&mut self, src: SectionSource) -> Result<HeaderSet<'_>, H3Error>
-  where
-    ReqBuf: AsRef<[u8]>,
-  {
+  fn decode_source(&mut self, src: SectionSource) -> Result<HeaderSet<'_>, H3Error> {
     match src {
-      SectionSource::Buffered(acc_end) => self.items.decode_buffered_headers(acc_end),
-      SectionSource::BufferedSlice(start, end) => self.items.decode_buffered_slice(start, end),
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      SectionSource::Static(section) => self.items.decode_section(section),
       SectionSource::Dynamic => {
-        let lines = self
-          .qpack_decoded
-          .as_deref()
-          .map_or(&[][..], std::vec::Vec::as_slice);
+        let lines = self.qpack_decoded.as_deref().map_or(&[][..], Vec::as_slice);
         Ok(qpack::field_lines_from_dynamic(lines))
       }
     }
@@ -1610,7 +1481,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// Records `push_id` as refused/cancelled on this client, queues
   /// `CANCEL_PUSH(push_id)`, and refuses any already-open push stream bound to
   /// `push_id` (`STOP_SENDING` + deferred removal from `Connection::streams`).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn refuse_client_push_id(&mut self, push_id: u64, max_push_id: u64) {
     if self
       .local_goaway
@@ -1640,12 +1510,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// Returns `Ok(true)` if the promise should be surfaced as
   /// [`Frame::PushPromise`], or `Ok(false)` if it was unpushable, already
   /// cancelled, or falls at or above the client's `GOAWAY` push ID.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn accept_push_promise(&mut self, push_id: u64, src: SectionSource) -> Result<bool, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn accept_push_promise(&mut self, push_id: u64, src: SectionSource) -> Result<bool, H3Error> {
     let Some(max_push_id) = self
       .push
       .as_ref()
@@ -1658,6 +1523,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       self.fail_connection(H3Error::IdError);
       return Err(H3Error::IdError);
     }
+    let limits = self.limits;
     let mut hs = match self.decode_source(src) {
       Ok(hs) => hs,
       Err(e) => {
@@ -1668,7 +1534,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
         return Err(e);
       }
     };
-    let (fp, method_head) = match validate::validate_push_promise_connection(&mut hs) {
+    let (fp, method_head) = match validate::validate_push_promise_connection(&mut hs, limits) {
       Ok(validate::PromiseValidation::Valid {
         fingerprint,
         method_head,
@@ -1713,39 +1579,25 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn accept_push_promise(&mut self, _push_id: u64, _src: SectionSource) -> Result<bool, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    self.fail_connection(H3Error::IdError);
-    Err(H3Error::IdError)
-  }
-
   /// Maps an [`AdvanceError`] onto [`H3Error`] and routes it through
-  /// [`fail_or_reset`](Self::fail_or_reset): local HEADERS accumulator or scratch-buffer
-  /// exhaustion becomes [`H3Error::ExcessiveLoad`] (stream-scoped in `General` mode,
+  /// [`fail_or_reset`](Self::fail_or_reset): a field section over the connection's limits
+  /// becomes [`H3Error::ExcessiveLoad`] (stream-scoped in `General` mode,
   /// RFC 9114 §4.2.2), `PUSH_PROMISE` resolves by receiving role and stream type
   /// (RFC 9114 §7.2.5 / §4.4: `FrameUnexpected` on a server, push stream, or
   /// established CONNECT tunnel; `IdError` on a client with server push disabled),
   /// and malformed wire framing or peer QPACK decoding violations stay connection-fatal.
-  fn route_advance_error(&mut self, error: AdvanceError) -> H3Error
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn route_advance_error(&mut self, error: AdvanceError) -> H3Error {
     let h3 = match error {
       AdvanceError::Protocol(e) => e,
       AdvanceError::PushPromise => {
-        if !self.is_client || self.is_push || *self.connect_open {
+        if !Ro::IS_CLIENT || self.is_push || *self.connect_open {
           H3Error::FrameUnexpected
         } else {
           H3Error::IdError
         }
       }
-      AdvanceError::HeaderBufferFull | AdvanceError::LocalQpackLimit => H3Error::ExcessiveLoad,
+      AdvanceError::TooLarge { .. } => H3Error::ExcessiveLoad,
       AdvanceError::InvalidFieldName => H3Error::MessageError,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       AdvanceError::Blocked(_) => H3Error::QpackDecompressionFailed,
     };
     self.fail_or_reset(h3);
@@ -1757,10 +1609,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// stream-scoped twin of the `phase.is_failed()` fuse the tunnel path uses, keeping
   /// [`Frames::next`] and [`drain_for_errors`](Self::drain_for_errors) at parity.
   fn stream_reset_recorded(&self) -> bool {
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self.retired_now {
-      return true;
-    }
     self.pending_resets.contains(self.id)
   }
 
@@ -1769,9 +1617,8 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// [`fail_or_reset`](Self::fail_or_reset) — connection-fatal on the tunnel, a
   /// stream-scoped reset on a general request stream (RFC 9114 §4.1.2) — before
   /// returning it. The decode pass is independent of the yield decode the caller
-  /// performs next (each
-  /// [`decode_buffered_headers`](crate::stream::Items::decode_buffered_headers) is a
-  /// fresh, idempotent decode over the same owned bytes).
+  /// performs next (each [`decode_section`](crate::stream::Items::decode_section) is a
+  /// fresh, idempotent decode over the same octets).
   ///
   /// The QPACK DECODE itself is routed too: the recv FSM eager-validates only the
   /// FIRST section (see [`Items::advance`](crate::stream::Items::advance)), so for a
@@ -1784,28 +1631,31 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     &mut self,
     kind: MessageKind,
     src: SectionSource,
-  ) -> Result<validate::ValidatedSection, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<validate::ValidatedSection, H3Error> {
     let capsule_rules =
       matches!(kind, MessageKind::Response) && self.datagrams.is_datagram_protocol();
     let response_to_connect = matches!(kind, MessageKind::Response) && *self.is_connect;
-    let mut hs = match self.decode_source(src) {
-      Ok(hs) => hs,
-      Err(e) => {
-        self.fail_or_reset(e);
-        return Err(e);
-      }
-    };
-    match validate::validate_connection(kind, &mut hs, capsule_rules, response_to_connect) {
-      Ok(summary) => Ok(summary),
-      Err(e) => {
-        self.fail_or_reset(e);
-        Err(e)
-      }
+    let limits = self.limits;
+    let summary = self.decode_source(src).and_then(|mut hs| {
+      validate::validate_connection(kind, &mut hs, limits, capsule_rules, response_to_connect)
+    });
+    let leading = !matches!(kind, MessageKind::Trailers);
+    summary.inspect_err(|&e| self.refuse_section(leading, e))
+  }
+
+  /// Routes the error `e` of a field section by scope
+  /// ([`fail_or_reset`](Self::fail_or_reset)), unless it is a head that is too large and
+  /// the driver is told.
+  fn refuse_section(&mut self, leading: bool, e: H3Error) {
+    if !self.is_large_head(leading, e) {
+      self.fail_or_reset(e);
     }
+  }
+
+  /// Whether `e` says that a section is a head over the connection's limits, of which the
+  /// driver is told.
+  const fn is_large_head(&self, leading: bool, e: H3Error) -> bool {
+    leading && matches!(e, H3Error::ExcessiveLoad) && self.reports_a_large_head()
   }
 
   /// Validates and classifies ONE accepted HEADERS section, the single routine
@@ -1826,7 +1676,9 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   ///    class selects: `Request` (server), `Interim`/`Response` (client), `Trailers`
   ///    (either). EVERY decode / [`response_is_interim`](validate::response_is_interim)
   ///    / validate error is funnelled through [`fail_or_reset`](Self::fail_or_reset)
-  ///    BEFORE it is returned (no bare `?` that would leave a condemned stream live).
+  ///    BEFORE it is returned (no bare `?` that would leave a condemned stream live). The
+  ///    one exception is a head over the connection's limits: it is
+  ///    [`HeadersAccept::TooLarge`], and each caller gives the stream up in its own way.
   /// 3. **Bookkeeping** — `first_headers_seen` is set for an accepted `Initial`, and
   ///    `final_response_seen` (client) when that `Initial` is the final response (a
   ///    `Trailers` section re-arms neither). Both are committed BEFORE the semantic
@@ -1849,11 +1701,18 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     &mut self,
     kind: HeadersKind,
     src: SectionSource,
-  ) -> Result<HeadersAccept, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<HeadersAccept, H3Error> {
+    match self.accept_section(kind, src) {
+      Err(e) if self.is_large_head(!kind.is_trailers(), e) => Ok(HeadersAccept::TooLarge),
+      accepted => accepted,
+    }
+  }
+
+  fn accept_section(
+    &mut self,
+    kind: HeadersKind,
+    src: SectionSource,
+  ) -> Result<HeadersAccept, H3Error> {
     // A trailing section is never a placement violation (the FSM enforces
     // at-most-one / nothing-after) and never re-arms `first_headers_seen`.
     // Validate the trailing field section first so any QPACK wire error takes
@@ -1862,7 +1721,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       self.validate_section(MessageKind::Trailers, src)?;
       // A pushed answer whose promise said `HEAD`, or has not arrived yet, needed no
       // body: with no `DATA` octet received, its `Content-Length` is not enforced.
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if self.pushed_head_without_body() {
         *self.recv_body = BodyPhase::Done;
         return Ok(HeadersAccept::Trailers);
@@ -1885,7 +1743,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     //   readiness flag, set only on the LIVE yield), which on the drop path stays clear
     //   and would let a second leading section slip through unvalidated. THIS is the
     //   parity fix.
-    let second_initial_illegal = if self.is_client {
+    let second_initial_illegal = if Ro::IS_CLIENT {
       *self.final_response_seen
     } else {
       self.first_headers_seen
@@ -1898,7 +1756,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
     // across `handle_stream` calls too) before validating, so the placement state is
     // committed identically on both paths even if validation then fails.
     self.first_headers_seen = true;
-    if self.is_client {
+    if Ro::IS_CLIENT {
       // A response: decide interim vs final by `:status` (a dedicated decode pass),
       // routing the decode AND the missing-`:status` malformed-message error through
       // the scope splitter, then validate under the kind the `:status` class selects.
@@ -1922,7 +1780,6 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       };
       let summary = self.validate_section(kind, src)?;
       if !interim {
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         if self.is_push
           && !*self.req_method_head
           && self
@@ -1945,14 +1802,8 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           *self.datagrams = self.datagrams.finalize_2xx();
         } else {
           // A non-2xx final response permanently terminates HTTP Datagram
-          // eligibility on this request stream (RFC 9297 §2) and immediately
-          // purges any queued optimistic client datagrams.
+          // eligibility on this request stream (RFC 9297 §2).
           *self.datagrams = self.datagrams.reject();
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-          if let Some(q) = self.dgram_tx.as_mut() {
-            let sid = self.id;
-            q.retain(|(s, _)| *s != sid);
-          }
         }
         // The leading message is complete on the FINAL (non-interim) response: signal the
         // recv FSM so the NEXT HEADERS section is classified as the trailing section even
@@ -1972,6 +1823,12 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
       // A request: validate under `Request` (pseudo-header presence/ordering, CONNECT
       // / Extended-CONNECT shape, field rules).
       let summary = self.validate_section(MessageKind::Request, src)?;
+      // A `:protocol` that we have not offered is an undefined pseudo-header, which makes the
+      // request malformed (RFC 8441 §3, RFC 9114 §4.3).
+      if summary.is_extended_connect && !self.extended_connect {
+        self.fail_or_reset(H3Error::MessageError);
+        return Err(H3Error::MessageError);
+      }
       if summary.is_connect {
         *self.is_connect = true;
       }
@@ -2000,25 +1857,11 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// message). A dedicated decode pass whose decode error is routed through
   /// [`fail_or_reset`](Self::fail_or_reset) before being returned, so a malformed
   /// QPACK interim section (the FSM defers its validation) is not a silent `Err`.
-  fn classify_response(&mut self, src: SectionSource) -> Result<Option<bool>, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let mut hs = match self.decode_source(src) {
-      Ok(hs) => hs,
-      Err(e) => {
-        self.fail_or_reset(e);
-        return Err(e);
-      }
-    };
-    match validate::response_is_interim_connection(&mut hs) {
-      Ok(interim) => Ok(interim),
-      Err(e) => {
-        self.fail_or_reset(e);
-        Err(e)
-      }
-    }
+  fn classify_response(&mut self, src: SectionSource) -> Result<Option<bool>, H3Error> {
+    self
+      .decode_source(src)
+      .and_then(|mut hs| validate::response_is_interim_connection(&mut hs))
+      .inspect_err(|&e| self.refuse_section(true, e))
   }
 
   /// The SERVER's handshake-READINESS side effect of the driver OBSERVING the first
@@ -2085,21 +1928,18 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   ///
   /// Called on `&mut self` at a point where no `items` borrow is live (the DATA chunk
   /// is re-sliced only after this returns `false`).
-  fn fail_if_premature_data(&mut self) -> bool
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn fail_if_premature_data(&mut self) -> bool {
     // A `General` stream keys on its completed leading section (`final_response_seen`
     // on a client, `leading_complete` on a server) so drop-drain can discard legal body
     // DATA and still reach trailing HEADERS, while application readiness stays gated on
     // observation in `Frames::next`. A `Tunnel` connection keys on `tunnel_established`.
     let gate_open = if !self.is_tunnel {
-      if self.is_client {
+      if Ro::IS_CLIENT {
         *self.final_response_seen
       } else {
         self.items.leading_complete()
       }
-    } else if !self.is_client && self.datagrams.is_datagram_protocol() {
+    } else if !Ro::IS_CLIENT && self.datagrams.is_datagram_protocol() {
       // RFC 9298 §5 / RFC 9484 §7.1 / RFC 9297 §3.5: recognized CONNECT-UDP /
       // CONNECT-IP requests allow optimistic client capsule DATA after request
       // HEADERS complete, before the server's 2xx response. Other Tunnel
@@ -2117,11 +1957,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   }
 }
 
-impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf>
-where
-  ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-  EventBuf: AsMut<[Option<Event>]>,
-{
+impl<Ro: Role> RequestFrames<'_, Ro> {
   /// Drives the request FSM over any input the driver did not consume, purely to
   /// detect a protocol violation, and routes the first one through the centralized
   /// fail transition. The yielded items are discarded (the driver chose not to read
@@ -2173,8 +2009,7 @@ where
     if self.stream_reset_recorded() {
       return;
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self.blocked_now {
+    if self.over {
       return;
     }
     loop {
@@ -2182,22 +2017,14 @@ where
         // No protocol error in the remaining bytes: every supplied byte is now
         // validated. Discarding the items is intentional (the driver abandoned them).
         Ok(None) => return,
-        Ok(Some(Advanced::PushPromise {
-          push_id,
-          section_start,
-          acc_end,
-        })) => {
+        Ok(Some(Advanced::PushPromise { push_id, section })) => {
           if self
-            .accept_push_promise(
-              push_id,
-              SectionSource::BufferedSlice(section_start, acc_end),
-            )
+            .accept_push_promise(push_id, SectionSource::Static(section))
             .is_err()
           {
             return;
           }
         }
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Ok(Some(Advanced::DynamicPushPromise { push_id })) => {
           if self
             .accept_push_promise(push_id, SectionSource::Dynamic)
@@ -2213,23 +2040,14 @@ where
         // `fail_or_reset` (connection-fatal on the tunnel, a stream reset on a general
         // stream) before it returns. The routine also sets `first_headers_seen`; the drop
         // path adds only the UNOBSERVED-first-HEADERS abandonment bookkeeping below.
-        Ok(Some(Advanced::Headers { acc_end, kind })) => {
-          match self.accept_headers_section(kind, SectionSource::Buffered(acc_end)) {
-            Ok(HeadersAccept::Request | HeadersAccept::Response { interim: false }) => {
-              *self.request_abandoned = true;
-            }
-            Ok(HeadersAccept::Response { interim: true } | HeadersAccept::Trailers) => {}
-            Err(_) => return,
+        Ok(Some(Advanced::Headers { section, kind })) => {
+          if !self.check_unread_section(kind, SectionSource::Static(section)) {
+            return;
           }
         }
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Ok(Some(Advanced::DynamicHeaders { kind })) => {
-          match self.accept_headers_section(kind, SectionSource::Dynamic) {
-            Ok(HeadersAccept::Request | HeadersAccept::Response { interim: false }) => {
-              *self.request_abandoned = true;
-            }
-            Ok(HeadersAccept::Response { interim: true } | HeadersAccept::Trailers) => {}
-            Err(_) => return,
+          if !self.check_unread_section(kind, SectionSource::Dynamic) {
+            return;
           }
         }
         // A DATA frame on the drop path passes the SAME establishment gate as
@@ -2255,7 +2073,6 @@ where
           }
         }
         Ok(Some(Advanced::Data { .. })) => {}
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         Err(AdvanceError::Blocked(ric)) => {
           let _ = self.handle_blocked(ric);
           return;
@@ -2264,7 +2081,7 @@ where
           // The same scope split the live path uses (`route_advance_error` →
           // `fail_or_reset`): connection-fatal on the tunnel or connection-level
           // framing/placement violations, a stream reset on a general stream (including
-          // local HEADERS buffer exhaustion). Stop.
+          // a field section over the limits). Stop.
           let _ = self.route_advance_error(e);
           return;
         }
@@ -2273,7 +2090,27 @@ where
   }
 }
 
-impl<ReqBuf, EventBuf> Drop for RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
+impl<Ro: Role> RequestFrames<'_, Ro> {
+  /// The drain's half of accepting a HEADERS section that the driver did not read. Returns
+  /// whether the stream goes on.
+  fn check_unread_section(&mut self, kind: HeadersKind, src: SectionSource) -> bool {
+    match self.accept_headers_section(kind, src) {
+      Ok(HeadersAccept::Request | HeadersAccept::Response { interim: false }) => {
+        *self.request_abandoned = true;
+        true
+      }
+      Ok(HeadersAccept::Response { interim: true } | HeadersAccept::Trailers) => true,
+      // Nobody reads the frame that would say so.
+      Ok(HeadersAccept::TooLarge) => {
+        self.fail_or_reset(H3Error::ExcessiveLoad);
+        false
+      }
+      Err(_) => false,
+    }
+  }
+}
+
+impl<Ro: Role> Drop for RequestFrames<'_, Ro> {
   /// Validates every byte handed to [`handle_stream`](Connection::handle_stream)
   /// for the request stream even when the returned iterator is not fully drained:
   /// an early-stopping driver still gets the remaining input checked for protocol
@@ -2281,8 +2118,7 @@ impl<ReqBuf, EventBuf> Drop for RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// panics; the drain just discards items and `fail`s on the first error. A normal
   /// full drain leaves nothing here, so this is a no-op on the common path.
   fn drop(&mut self) {
-    (self.drain_on_drop)(self);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    self.drain_for_errors();
     if let Some(decoded) = self.qpack_decoded.as_deref_mut() {
       decoded.clear();
       if decoded.capacity() > 64 {
@@ -2365,43 +2201,14 @@ struct UniEntry {
 /// critical stream.
 const UNI_CAP: usize = 16;
 
-/// Slots needed by the default inbound unidirectional-stream tracking table.
-pub const UNI_TRACKING_CAP: usize = UNI_CAP;
-
-/// One caller-provided storage slot for inbound unidirectional-stream tracking.
-///
-/// The contents are intentionally opaque: the connection stores private parser
-/// state here while classifying peer-opened unidirectional streams. Use
-/// [`UniSlot::EMPTY`] to initialize borrowed storage for
-/// [`Connection::with_buffers`].
+/// One slot of the inbound unidirectional-stream tracking table.
 #[derive(Clone, Copy)]
-pub struct UniSlot {
+struct UniSlot {
   entry: Option<UniEntry>,
 }
 
 impl UniSlot {
-  /// An empty inbound-uni tracking slot.
-  pub const EMPTY: Self = Self { entry: None };
-}
-
-/// Default inbound-uni tracking storage.
-///
-/// With `std` or `alloc`, the default connection stores this in a heap-backed
-/// `Vec` so the default owned `Connection` stays small.
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub type DefaultUniBuf<'a> = std::vec::Vec<UniSlot>;
-
-/// Default inbound-uni tracking storage.
-///
-/// With no allocator available, the default is borrowed caller-owned storage so
-/// borrowed connections stay small. Construct it with
-/// [`Connection::with_buffers`].
-#[cfg(not(any(feature = "std", feature = "alloc")))]
-pub type DefaultUniBuf<'a> = &'a mut [UniSlot];
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-fn default_uni_buf() -> DefaultUniBuf<'static> {
-  std::vec![UniSlot::EMPTY; UNI_CAP]
+  const EMPTY: Self = Self { entry: None };
 }
 
 /// Sub-state while streaming one RFC 9412 `Origin-Entry` on the client peer
@@ -2614,14 +2421,12 @@ impl OptGoAwayId {
 ///   in `goaway`.
 /// - GREASE / unknown frames → skipped.
 ///
-/// Bounded and no-alloc: a frame header buffers in `hdr_buf`, the SETTINGS
-/// payload in `payload`, and single-varint control payloads in
-/// [`CtrlCur::SingleVarint`]. An
-/// oversize frame header is a graceful [`H3Error::FrameError`]; a SETTINGS payload
-/// over the configured buffer capacity is [`H3Error::ExcessiveLoad`] (an
-/// excessive-load policy). Neither panics. The default payload storage follows
-/// [`DefaultCtrlBuf`].
-struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
+/// Bounded: a frame header buffers in `hdr_buf`, the SETTINGS payload in `payload`,
+/// which grows with what arrives up to [`CTRL_CAP`], and single-varint control payloads in
+/// [`CtrlCur::SingleVarint`]. An oversize frame header is a graceful
+/// [`H3Error::FrameError`]; a SETTINGS payload over [`CTRL_CAP`] is
+/// [`H3Error::ExcessiveLoad`] (an excessive-load policy). Neither panics.
+struct ControlState {
   settings_seen: bool,
   /// Whether at least one validated RFC 9412 `ORIGIN` frame has completed on
   /// this client's peer control stream (distinguishing an empty `ORIGIN` frame
@@ -2646,13 +2451,24 @@ struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   cur: CtrlCur,
   hdr_buf: [u8; CTRL_HDR_CAP],
   hdr_len: u8,
-  payload: B,
-  _storage: PhantomData<&'a mut ()>,
+  /// Up to [`CTRL_CAP`] octets, as many as were needed at once so far.
+  payload: Vec<u8>,
+}
+
+/// What [`Connection::handle_non_request`] made of the octets of a stream.
+enum NonRequest {
+  /// So many are taken, and there are no frames.
+  Taken(usize),
+  /// A push stream has begun, and its frames begin at this octet.
+  PushOpened(usize),
 }
 
 /// What one [`ControlState::feed`] call completed on the peer control stream.
 #[derive(Default)]
 struct CtrlFeed {
+  /// How many octets were taken: fewer than were given if the event of the next frame finds
+  /// no place.
+  taken: usize,
   /// The peer's SETTINGS, from the call whose bytes completed that frame (at most
   /// once per connection).
   settings: Option<Settings>,
@@ -2671,7 +2487,7 @@ enum CtrlAction {
   /// `PRIORITY_UPDATE` (`0xf0701`) has actually been promised on this server
   /// connection before any Priority Field Value decoding/ignoring runs.
   CheckPushPriority(u64),
-  /// Validated RFC 9218 `PRIORITY_UPDATE` frame.
+  /// Validated RFC 9218 `PRIORITY_UPDATE` frame, whose event is queued.
   PriorityUpdate(PriorityUpdate),
   /// Client raised `MAX_PUSH_ID` (server only).
   MaxPushId(u64),
@@ -2679,9 +2495,9 @@ enum CtrlAction {
   CancelPush { push_id: u64, peer_max: Option<u64> },
 }
 
-impl<B> ControlState<'_, B> {
-  /// A fresh parser backed by caller-provided SETTINGS payload storage.
-  fn with_buffer(payload: B) -> Self {
+impl ControlState {
+  /// A fresh parser.
+  fn new() -> Self {
     Self {
       settings_seen: false,
       origin_received: false,
@@ -2693,21 +2509,17 @@ impl<B> ControlState<'_, B> {
       cur: CtrlCur::None,
       hdr_buf: [0u8; CTRL_HDR_CAP],
       hdr_len: 0,
-      payload,
-      _storage: PhantomData,
+      payload: Vec::new(),
     }
   }
 
   /// Returns an iterator over the validated RFC 9412 `ORIGIN` entries when at
   /// least one `ORIGIN` frame has completed, or `None` before any has arrived.
-  fn peer_origins(&self) -> Option<PeerOrigins<'_>>
-  where
-    B: AsRef<[u8]>,
-  {
+  fn peer_origins(&self) -> Option<PeerOrigins<'_>> {
     if !self.origin_received {
       return None;
     }
-    let slice = self.payload.as_ref().get(..usize::from(self.origin_len))?;
+    let slice = self.payload.get(..usize::from(self.origin_len))?;
     Some(PeerOrigins::new(slice))
   }
 
@@ -2739,10 +2551,7 @@ impl<B> ControlState<'_, B> {
   /// Safe to call even while another `ORIGIN` frame is partially buffered across
   /// fragmented reads: shifts any pending entries and the single staged entry
   /// down in place.
-  fn remove_peer_origin(&mut self, target: &str) -> bool
-  where
-    B: AsMut<[u8]>,
-  {
+  fn remove_peer_origin(&mut self, target: &str) -> bool {
     if !self.origin_received || self.origin_len == 0 {
       return false;
     }
@@ -2755,7 +2564,7 @@ impl<B> ControlState<'_, B> {
       payload,
       ..
     } = self;
-    let payload = payload.as_mut();
+    let payload = payload.as_mut_slice();
     let Some(committed) = payload.get(..orig_len) else {
       return false;
     };
@@ -2826,6 +2635,9 @@ impl<B> ControlState<'_, B> {
   /// protocol violation takes precedence over anything completed earlier in the
   /// same call.
   ///
+  /// It stops in front of a `PRIORITY_UPDATE` whose event finds no place in `events`:
+  /// a peer can send any number of them, and none may push another out.
+  ///
   /// `is_client` selects the role-dependent policy (RFC 9114 §7.2, RFC 9412 §2.1,
   /// RFC 9218 §7.2): a client rejects `MAX_PUSH_ID` and `PRIORITY_UPDATE`, while
   /// a server ignores `ORIGIN`; and a client requires a GOAWAY to carry a
@@ -2834,29 +2646,39 @@ impl<B> ControlState<'_, B> {
     &mut self,
     is_client: bool,
     bytes: &[u8],
+    events: &mut EventQueue,
     on_action: &mut impl FnMut(CtrlAction) -> Result<(), H3Error>,
-  ) -> Result<CtrlFeed, H3Error>
-  where
-    B: AsMut<[u8]>,
-  {
+  ) -> Result<CtrlFeed, H3Error> {
     let mut pos = 0usize;
-    let mut fed = CtrlFeed::default();
+    let mut fed = CtrlFeed {
+      taken: bytes.len(),
+      ..CtrlFeed::default()
+    };
     loop {
       match self.cur {
-        CtrlCur::None => match self.read_header(bytes, &mut pos)? {
-          None => return Ok(fed), // header not yet complete
-          Some(hdr) => {
-            self.begin_frame(is_client, hdr, &mut fed)?;
+        CtrlCur::None => {
+          let (begin, hdr_len) = (pos, self.hdr_len);
+          let Some(hdr) = self.read_header(bytes, &mut pos)? else {
+            return Ok(fed); // header not yet complete
+          };
+          self.begin_frame(is_client, hdr, &mut fed)?;
+          if matches!(self.cur, CtrlCur::PriorityUpdate { .. }) && events.is_full() {
+            // The part of the header that came with this call is read again with the next.
+            self.cur = CtrlCur::None;
+            self.hdr_len = hdr_len;
+            fed.taken = begin;
+            return Ok(fed);
           }
-        },
+        }
         CtrlCur::Settings { remaining, acc } => {
-          match Self::take_into(self.payload.as_mut(), acc, remaining, bytes, &mut pos)? {
+          self.make_room(acc, remaining, bytes, pos);
+          match Self::take_into(&mut self.payload, acc, remaining, bytes, &mut pos)? {
             FramePart::More { remaining, acc } => {
               self.cur = CtrlCur::Settings { remaining, acc };
               return Ok(fed);
             }
             FramePart::Done { acc } => {
-              let payload = self.payload.as_mut().get(..acc).unwrap_or(&[]);
+              let payload = self.payload.get(..acc).unwrap_or(&[]);
               let settings = Settings::decode_payload(payload).map_err(|e| match e {
                 crate::settings::SettingsError::Truncated(_)
                 | crate::settings::SettingsError::Varint(_) => H3Error::FrameError,
@@ -3064,11 +2886,7 @@ impl<B> ControlState<'_, B> {
                   continue;
                 }
                 let p_len = usize::from(pending_len);
-                let cap = self
-                  .payload
-                  .as_mut()
-                  .len()
-                  .min(origin::MAX_ORIGIN_PAYLOAD_LEN);
+                let cap = CTRL_CAP.min(origin::MAX_ORIGIN_PAYLOAD_LEN);
                 let fits = p_len
                   .checked_add(2)
                   .and_then(|v| v.checked_add(usize::from(entry_len)))
@@ -3110,7 +2928,8 @@ impl<B> ControlState<'_, B> {
                 if staging {
                   let dst_start = p_len.saturating_add(2).saturating_add(e_pos);
                   let dst_end = dst_start.saturating_add(take);
-                  if let Some(dst) = self.payload.as_mut().get_mut(dst_start..dst_end) {
+                  self.grow_payload(dst_end);
+                  if let Some(dst) = self.payload.get_mut(dst_start..dst_end) {
                     dst.copy_from_slice(chunk);
                   } else {
                     staging = false;
@@ -3130,7 +2949,7 @@ impl<B> ControlState<'_, B> {
                       let e_len = usize::from(entry_len);
                       let body_start = p_len.saturating_add(2);
                       let body_end = body_start.saturating_add(e_len);
-                      let payload = self.payload.as_mut();
+                      let payload = self.payload.as_mut_slice();
                       let is_dup = match (payload.get(..p_len), payload.get(body_start..body_end)) {
                         (Some(retained), Some(candidate)) => contains_origin(retained, candidate),
                         _ => false,
@@ -3166,8 +2985,9 @@ impl<B> ControlState<'_, B> {
           acc,
           remaining,
         } => {
+          self.make_room(usize::from(acc), remaining, bytes, pos);
           let part = Self::take_into(
-            self.payload.as_mut(),
+            &mut self.payload,
             usize::from(acc),
             remaining,
             bytes,
@@ -3184,11 +3004,7 @@ impl<B> ControlState<'_, B> {
               return Ok(fed);
             }
             FramePart::Done { acc } => {
-              let slice = self
-                .payload
-                .as_mut()
-                .get(..acc)
-                .ok_or(H3Error::FrameError)?;
+              let slice = self.payload.get(..acc).ok_or(H3Error::FrameError)?;
               if push {
                 // Validate the element-ID varint first (empty/truncated is FrameError),
                 // then enforce RFC 9218 §7.2: Push ID must not exceed peer MAX_PUSH_ID
@@ -3205,6 +3021,7 @@ impl<B> ControlState<'_, B> {
               }
               if let Some(update) = frame::decode_priority_update(push, slice)? {
                 on_action(CtrlAction::PriorityUpdate(update))?;
+                events.push_priority_update(update);
               }
               self.cur = CtrlCur::None;
             }
@@ -3306,10 +3123,7 @@ impl<B> ControlState<'_, B> {
     is_client: bool,
     hdr: frame::FrameHeader,
     fed: &mut CtrlFeed,
-  ) -> Result<(), H3Error>
-  where
-    B: AsMut<[u8]>,
-  {
+  ) -> Result<(), H3Error> {
     match hdr.kind() {
       frame::FrameKind::Settings => {
         if self.settings_seen {
@@ -3318,8 +3132,7 @@ impl<B> ControlState<'_, B> {
         }
         self.settings_seen = true;
         let remaining = hdr.length();
-        let cap = self.payload.as_mut().len().min(CTRL_CAP);
-        if usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)? > cap {
+        if usize::try_from(remaining).map_err(|_| H3Error::ExcessiveLoad)? > CTRL_CAP {
           // The SETTINGS payload exceeded the configured memory bound: an
           // excessive-load policy, not a malformed-frame error.
           return Err(H3Error::ExcessiveLoad);
@@ -3435,8 +3248,7 @@ impl<B> ControlState<'_, B> {
           // Must at least carry the Prioritized Element ID varint.
           return Err(H3Error::FrameError);
         }
-        let cap = self.payload.as_mut().len().min(CTRL_CAP);
-        if !usize::try_from(remaining).is_ok_and(|rem_usize| rem_usize <= cap) {
+        if !usize::try_from(remaining).is_ok_and(|rem_usize| rem_usize <= CTRL_CAP) {
           return Err(H3Error::ExcessiveLoad);
         }
         self.cur = CtrlCur::PriorityUpdate {
@@ -3462,6 +3274,24 @@ impl<B> ControlState<'_, B> {
       | frame::FrameKind::PushPromise
       | frame::FrameKind::Reserved => Err(H3Error::FrameUnexpected),
     }
+  }
+
+  /// Makes `payload` at least `len` octets long, up to [`CTRL_CAP`].
+  fn grow_payload(&mut self, len: usize) {
+    let len = len.min(CTRL_CAP);
+    if self.payload.len() < len {
+      self.payload.resize(len, 0);
+    }
+  }
+
+  /// Makes room in `payload`, behind its first `acc` octets, for what has arrived at
+  /// `bytes[pos..]` of a payload with `remaining` octets to come.
+  fn make_room(&mut self, acc: usize, remaining: u64, bytes: &[u8], pos: usize) {
+    let arrived = bytes.len().saturating_sub(pos);
+    let take = usize::try_from(remaining)
+      .unwrap_or(usize::MAX)
+      .min(arrived);
+    self.grow_payload(acc.saturating_add(take));
   }
 
   /// Copies up to `remaining` payload bytes from `bytes[*pos..]` into
@@ -3557,17 +3387,11 @@ impl Phase {
   /// half-close): the phase moves on but the tunnel was, in fact, established. It
   /// gates [`Frames::next`] yielding [`Frame::Data`] (DATA only after the CONNECT
   /// exchange completes, RFC 9114 §4.4).
-  fn establish_into<EventBuf>(
-    phase: &mut Self,
-    events: &mut BoundedQueue<'_, Event, EventBuf>,
-    tunnel_established: &mut bool,
-  ) where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn establish_into(phase: &mut Self, events: &mut EventQueue, tunnel_established: &mut bool) {
     if phase.is_handshaking() {
       *phase = Self::Open;
       *tunnel_established = true;
-      let _ = events.push_lifecycle(Event::Established);
+      events.push_lifecycle(Event::Established);
     }
   }
 
@@ -3596,15 +3420,13 @@ impl Phase {
   /// Idempotent and exactly-once: a no-op when already `Failed`, and the FIRST fatal
   /// error wins the slot (a second fatal condition neither overwrites it nor
   /// re-records a duplicate).
-  fn fail_into<EventBuf>(
+  fn fail_into(
     phase: &mut Self,
     close_pending: &mut bool,
-    events: &mut BoundedQueue<'_, Event, EventBuf>,
+    events: &mut EventQueue,
     conn_error: &mut Option<H3Error>,
     error: H3Error,
-  ) where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) {
     if phase.is_failed() {
       return;
     }
@@ -3670,13 +3492,10 @@ enum LastTransmit {
   /// The dedicated control-stream GOAWAY frame ([`GoAwayTx`]).
   GoAway,
   /// A connection-generated control-stream `CANCEL_PUSH` frame (`PushTracker`).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   CancelPush,
   /// Outbound RFC 9204 QPACK encoder-stream (`0x02`) instructions.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   QpackEnc,
   /// Outbound RFC 9204 QPACK decoder-stream (`0x03`) instructions.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   QpackDec,
   /// A byte transmit from the [`TxRing`].
   Ring,
@@ -3708,7 +3527,8 @@ enum LastTransmit {
 /// GOAWAY is not a phase: it changes none (it does not by itself close the
 /// connection, RFC 9114 §7.2.6). It only stops new requests: the client opens none
 /// ([`Error::GoingAway`]), and a server that sent one rejects each new request stream
-/// at or above its identifier.
+/// at or above its identifier. The first of two GOAWAYs, which
+/// [`announce_goaway`](Self::announce_goaway) sends, stops the peer alone.
 ///
 /// ## Transitions (the only places the phase changes)
 ///
@@ -3735,11 +3555,12 @@ enum LastTransmit {
 /// |---|---|---|---|---|
 /// | [`start`](Self::start) | enqueue setup → `Handshaking` (ring full → `WouldBlock`) | no-op `Ok` | no-op `Ok` | `Err(Closed)` |
 /// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | `request_sent` ⇒ no-op `Ok`; a GOAWAY received or sent → `GoingAway`; no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
-/// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` / no peer SETTINGS → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
+/// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
 /// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
 /// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (waits for our control stream and its leading SETTINGS; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
+/// | [`announce_goaway`](Self::announce_goaway) | `Err(Closed)` | as `goaway`, with the largest identifier; no-op `Ok` after either of the two | as `Handshaking` | as `goaway` |
 ///
 /// The `Created` terminal guard on the send paths enforces setup-before-traffic:
 /// the control stream's SETTINGS must reach the wire before any request / response
@@ -3795,7 +3616,7 @@ enum LastTransmit {
 ///
 /// ### Dropped-unobserved: the request stream goes inert (`request_abandoned`)
 ///
-/// Decoding the first HEADERS advances the inbound [`Stream`] FSM into its
+/// Decoding the first HEADERS advances the inbound stream FSM into its
 /// tunnel phase as a side effect, and the drop-drain decodes that HEADERS too. So a
 /// [`Frames`] dropped before any `next()` over a valid first HEADERS leaves the FSM
 /// in `Tunnel` even though the driver never observed the CONNECT request / response —
@@ -3851,6 +3672,8 @@ enum LastTransmit {
 /// | [`Frames::next`] (a live request iterator) | fused: `Ok(None)` (a lazy fatal error inside THIS iterator already routed through the fail transition; no `Frame` surfaces past the terminal `ConnError`) — parity with the drop path's `drain_for_errors` | yields normally (the close is not terminal) |
 /// | [`handle_stream_fin`](Self::handle_stream_fin) | no-op (no `PeerClosed`, no second `ConnError`) | processes; a clean request FIN is `PeerClosed` (idempotent — at most once) |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | no-op (no `Reset` after the fatal `ConnError`) | no-op (already terminal; `Reset` enqueued at most once) |
+/// | [`handle_stop_sending`](Self::handle_stop_sending) | no-op | processes; no deferred close FIN follows on a stopped tunnel stream |
+/// | [`stop_receiving`](Self::stop_receiving) | no-op | processes |
 /// | [`provide_stream`](Self::provide_stream) | no-op (binds no id) | binds (a deferred close FIN may target a late request stream) |
 /// | [`poll_transmit`](Self::poll_transmit) | no-op: emits nothing (no stale queued bytes, no graceful FIN) | drains; retries the deferred close FIN |
 /// | [`poll_event`](Self::poll_event) | yields EXACTLY the terminal `ConnError` (first, once), then `None` | delivers queued events |
@@ -3876,27 +3699,13 @@ enum LastTransmit {
 /// [`poll_transmit`](Self::poll_transmit) (also retries a deferred close FIN),
 /// [`poll_event`](Self::poll_event), [`peer_settings`](Self::peer_settings), and
 /// [`is_established`](Self::is_established).
-pub struct Connection<
-  'req,
-  'ctrl,
-  'tx,
-  'event,
-  'uni,
-  Ro,
-  Mo = Tunnel,
-  ReqBuf = DefaultReqBuf<'req>,
-  CtrlBuf = DefaultCtrlBuf<'ctrl>,
-  TxBuf = DefaultTxBuf<'tx>,
-  EventBuf = DefaultEventBuf<'event>,
-  UniBuf = DefaultUniBuf<'uni>,
-  St = DefaultStreamStore<'req, ReqBuf>,
-> {
+pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   settings_local: Settings,
   settings_peer: Option<Settings>,
   /// Per-stream state ([`StreamEntry`]) keyed by [`StreamId`]. A CONNECT tunnel
-  /// ([`Tunnel`]) uses exactly one entry, pointed at by `tunnel_id`; the singular
-  /// `request` FSM and per-tunnel markers moved onto that entry. See [`StreamStore`].
-  streams: St,
+  /// ([`Tunnel`]) uses exactly one entry, pointed at by `tunnel_id`. See
+  /// [`SlabStore`].
+  streams: SlabStore<StreamEntry>,
   /// The CONNECT-tunnel stream slot's id, set ONLY on a [`Tunnel`] connection (the
   /// tunnel path: [`open_with`](Self::open_with) → [`provide_stream`](Self::provide_stream),
   /// [`accept_with`](Self::accept_with)). It is the tunnel-specialization pointer so
@@ -3904,14 +3713,8 @@ pub struct Connection<
   /// one stream, and gates the connection-scoped establish. A [`General`] connection
   /// leaves this `None` (the general API is id-explicit — no tunnel pointer).
   tunnel_id: Option<StreamId>,
-  /// The caller-provided (or default) HEADERS accumulator buffer, held until the
-  /// FIRST request stream is registered. The CONNECT tunnel preallocates exactly
-  /// one recv FSM, so its buffer is seeded here at construction and moved into the
-  /// tunnel's [`StreamEntry`] on the first
-  /// [`provide_stream`](Self::provide_stream)`(Request, …)`. (Additional request
-  /// ids — the relaxed multi-stream path — mint a fresh `ReqBuf::default()` buffer;
-  /// the general per-stream buffering is wired in a later task.)
-  req_seed: Option<ReqBuf>,
+  /// The largest field section that is taken from the peer.
+  section_limits: SectionLimits,
   /// Role → stream id for the streams *we* open (outbound uni streams) and the
   /// bidirectional request stream; index by [`StreamRole::index`]. Inbound uni
   /// streams the peer opens are tracked in `uni` instead.
@@ -3920,7 +3723,7 @@ pub struct Connection<
   /// role-aware policy for the push frames; GOAWAY parsed and checked, its
   /// identifier kept; GREASE skipped; DATA / HEADERS / PUSH_PROMISE / reserved /
   /// duplicate SETTINGS rejected). See [`ControlState`].
-  ctrl: ControlState<'ctrl, CtrlBuf>,
+  ctrl: ControlState,
   /// Incremental parser for the peer's QPACK decoder stream (RFC 9204 §4.4), accepting
   /// valid `Stream Cancellation` instructions across chunk boundaries while rejecting
   /// dynamic-table instructions.
@@ -3934,9 +3737,9 @@ pub struct Connection<
   /// [`H3Error::ExcessiveLoad`] rather than a silent drop — so a flood of partial
   /// or GREASE streams cannot saturate the table and then hide the peer's real
   /// control stream.
-  uni: UniBuf,
-  events: BoundedQueue<'event, Event, EventBuf>,
-  tx: TxRing<'tx, TxBuf>,
+  uni: Vec<UniSlot>,
+  events: EventQueue,
+  tx: TxRing,
   /// The single lifecycle state (see [`Phase`]). Every public operation's
   /// preconditions are derived from this, and it changes ONLY through the
   /// centralized transitions ([`start`](Self::start) / [`establish`](Self::establish)
@@ -3949,8 +3752,7 @@ pub struct Connection<
   /// This stays a connection field (not on the per-stream [`StreamEntry`]) because
   /// the client enqueues the request as an `OpenRequest` transmit BEFORE the driver
   /// reports the stream id via [`provide_stream`](Self::provide_stream) — i.e. before
-  /// the tunnel's `StreamEntry` exists. The general per-stream send marker is wired
-  /// with the per-stream send API in a later task.
+  /// the tunnel's `StreamEntry` exists.
   request_sent: bool,
   /// Client [`Tunnel`] only: whether the request committed by [`open_with`](Self::open_with)
   /// carried a recognized HTTP Datagram `:protocol` (`"connect-udp"` / `"connect-ip"`),
@@ -3976,13 +3778,18 @@ pub struct Connection<
   /// `poll_transmit` or fully consumed via `consume_transmit`), gating outbound
   /// RFC 9297 §2.1.1 HTTP Datagrams so they never precede local `SETTINGS`.
   local_settings_sent: bool,
-  /// The identifier of the GOAWAY this endpoint began with [`goaway`](Self::goaway)
-  /// (RFC 9114 §5.2), or `None` before that. Fixed by the first call. A client then
-  /// opens no new request; a server rejects every new request stream at or above it
-  /// (see [`rejected_by_goaway`](Self::rejected_by_goaway)).
+  /// The identifier of this endpoint's latest GOAWAY (RFC 9114 §5.2), or `None` before the
+  /// first: the largest there is after [`announce_goaway`](Self::announce_goaway), and the
+  /// real one, which nothing changes any more, after [`goaway`](Self::goaway). A server
+  /// rejects every new request stream at or above it (see
+  /// [`rejected_by_goaway`](Self::rejected_by_goaway)), and a client every push.
   local_goaway: OptGoAwayId,
-  /// Dedicated transmit slot for this endpoint's own GOAWAY frame, armed by
-  /// [`goaway`](Self::goaway) and scheduled independently of the byte [`TxRing`] so
+  /// Set by [`goaway`](Self::goaway), and not by the announcement: `local_goaway` is the
+  /// real identifier. A client then opens no new request.
+  goaway_begun: bool,
+  /// Dedicated transmit slot for this endpoint's own GOAWAY frames, armed by
+  /// [`announce_goaway`](Self::announce_goaway) and [`goaway`](Self::goaway), and
+  /// scheduled independently of the byte [`TxRing`] so
   /// a flow-controlled request/response stream cannot delay GOAWAY indefinitely.
   /// Waits until the driver provides our control stream's id and the leading
   /// `OpenUni(ControlOut)` SETTINGS transmit has drained.
@@ -3997,16 +3804,16 @@ pub struct Connection<
   /// An [`Event::GoAway`] is owed for the peer's current GOAWAY identifier (kept in
   /// `ctrl`): set when a GOAWAY sets or lowers it, cleared when
   /// [`poll_event`](Self::poll_event) delivers it. A flag rather than a queued event,
-  /// so the notice never takes or waits on a slot of the caller-sized event queue, and
+  /// so the notice never takes or waits on a slot of the bounded event queue, and
   /// several lowering GOAWAYs before a poll make one event carrying the lowest.
   /// `poll_event` drops it once the connection has `Failed`.
   goaway_event_due: bool,
-  /// A pending [`Event::Origin`] summary kept outside the caller-sized event
-  /// queue so an RFC 9412 `ORIGIN` frame never displaces lifecycle events.
+  /// A pending [`Event::Origin`] summary kept outside the bounded event
+  /// queue, so that it needs no place there.
   origin_event_due: Option<OriginInfo>,
   /// Server (`General` mode): an [`Event::MaxPushId`] is owed for the client's
   /// latest highest `MAX_PUSH_ID` (stored in `ctrl.peer_max_push_id`), kept
-  /// outside the bounded event queue so bursts never displace lifecycle events.
+  /// outside the bounded event queue, so that it needs no place there.
   max_push_id_event_due: bool,
   /// Server only: the smallest client-initiated bidirectional stream ID above every
   /// request stream accepted so far, `0` before the first — the identifier the
@@ -4021,11 +3828,11 @@ pub struct Connection<
   /// FIFO intrusive singly-linked list (`cancel_head`..`cancel_tail`) of parked
   /// `CancelPending` slots in `streams` by stable 1-based slot index; drains in O(1)
   /// via direct slot removal, keeps undrained cancellations accounted inside `streams`
-  /// with zero secondary heap queues, and leaves all `pending_resets` inline slots free.
+  /// with zero secondary heap queues, and leaves all places of `pending_resets` free.
   cancel_head: Option<core::num::NonZeroUsize>,
   cancel_tail: Option<core::num::NonZeroUsize>,
   /// Number of parked `CancelPending` slots currently linked in `cancel_head`..`cancel_tail`,
-  /// bounded at [`MAX_PENDING_PEER_CANCELS`] across every storage tier.
+  /// bounded at [`MAX_PENDING_PEER_CANCELS`].
   cancel_len: u16,
   /// Fair 1:1 alternation toggle when BOTH `pending_resets` (required) and the
   /// peer-cancellation list have work ready, preventing steady arrivals in either
@@ -4050,27 +3857,22 @@ pub struct Connection<
   /// saturated at `u32::MAX` — 4 bytes inline), reported by the QUIC driver via
   /// [`set_peer_max_datagram_size`](Self::set_peer_max_datagram_size).
   peer_max_datagram_size: u32,
-  /// Lazily allocated heap-tier optional extension state (outbound HTTP/3
-  /// Datagram FIFO queue and RFC 9114 Server Push tracker). Boxed behind
-  /// `Option` so idle and [`Tunnel`] connections carry only an 8-byte null
-  /// pointer inline (0 bytes on bare `no_std`) and zero heap allocation.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  extras: Option<std::boxed::Box<HeapExtras<ReqBuf>>>,
-  /// The dedicated reset control-signal channel: a small bounded, id-keyed queue of
+  /// Lazily allocated optional extension state (RFC 9218 priorities that come early,
+  /// RFC 9114 Server Push tracker, and the QPACK dynamic tables). Boxed
+  /// behind `Option` so idle and [`Tunnel`] connections carry only an 8-byte null
+  /// pointer inline.
+  extras: Option<Box<HeapExtras>>,
+  /// The dedicated reset control-signal channel: a bounded, id-keyed queue of
   /// stream-scoped `RESET_STREAM` aborts, the SOLE source of `RESET_STREAM`. A reset is
   /// modeled as a per-stream SIGNAL, not bytes: it is recorded here and emitted directly
   /// by [`poll_transmit`](Self::poll_transmit) (FIRST, one per call, never gated by byte
   /// [`TxRing`] slot capacity), so an abort can never be ring-gated, dropped, or stranded
-  /// behind a held front transmit. Two sources feed it:
-  ///
-  /// - the lending [`Frames`] carrier (its [`RequestFrames`]) on a non-tunnel stream
-  ///   error — a malformed message / validator violation / premature DATA — that resets
-  ///   only that stream rather than failing the connection. The carrier holds disjoint
-  ///   borrows of the per-stream entry's fields and cannot reach `streams` / `tx`, so it
-  ///   only RECORDS the abort here; and
-  /// - the capacity backstop ([`provide_request_stream`](Self::provide_request_stream)):
-  ///   an at-capacity request stream is rejected and its `RESET_STREAM(RequestRejected)`
-  ///   recorded here (RFC 9114 §4.1 — `H3_REQUEST_REJECTED` lets the peer safely retry).
+  /// behind a held front transmit. One of its sources is the lending [`Frames`] carrier
+  /// (its [`RequestFrames`]) on a non-tunnel stream error — a malformed message /
+  /// validator violation / premature DATA — that resets only that stream rather than
+  /// failing the connection. The carrier holds disjoint borrows of the per-stream
+  /// entry's fields and cannot reach `streams` / `tx`, so it only RECORDS the abort
+  /// here.
   ///
   /// Recording is DEDUPED by stream id (FIRST code wins — exactly-once per RFC 9114
   /// §4.1.2). The slot bookkeeping (free the entry, clear `tunnel_id`) and DATA purge a
@@ -4079,8 +3881,9 @@ pub struct Connection<
   /// entrances, [`reset_stream`](Self::reset_stream), the registration and send paths,
   /// and [`poll_transmit`](Self::poll_transmit)), DECOUPLED from the abort emission — the
   /// abort lives in this channel regardless of whether the DATA tombstones have drained.
-  /// A full channel is pathological (`RESET_CAP` distinct undrained resets), so it fails
-  /// the connection closed rather than silently dropping an abort.
+  /// A full channel is pathological (as many distinct undrained resets as
+  /// [`Limits::with_max_aborts`] allows), so it fails the connection closed rather than
+  /// silently dropping an abort.
   ///
   /// This is the stream-scoped twin of `conn_error` (the connection-fatal slot): a
   /// distinct `Connection` field so the carrier's borrow of it stays disjoint from
@@ -4088,165 +3891,49 @@ pub struct Connection<
   pending_resets: PendingResets,
   _ro: PhantomData<fn() -> Ro>,
   _mo: PhantomData<fn() -> Mo>,
-  _storage: PhantomData<(
-    &'req mut (),
-    &'ctrl mut (),
-    &'tx mut (),
-    &'event mut (),
-    &'uni mut (),
-  )>,
 }
 
-/// A connection backed by borrowed byte buffers.
-///
-/// This is the no-alloc, small-value form: callers own the request HEADERS
-/// accumulator, control-stream payload buffer, transmit-ring byte storage,
-/// event slots, and inbound-uni tracking slots. Each storage class has its own
-/// lifetime parameter so the buffers do not have to come from the same owner.
-pub type BorrowedConnection<'req, 'ctrl, 'tx, 'event, 'uni, Ro, Mo = Tunnel> = Connection<
-  'req,
-  'ctrl,
-  'tx,
-  'event,
-  'uni,
-  Ro,
-  Mo,
-  &'req mut [u8],
-  &'ctrl mut [u8],
-  &'tx mut [u8],
-  &'event mut [Option<Event>],
-  &'uni mut [UniSlot],
->;
-
-#[cfg(any(feature = "std", feature = "alloc"))]
-impl<Ro: Role, Mo: Mode> Connection<'static, 'static, 'static, 'static, 'static, Ro, Mo> {
-  /// A fresh connection in the role `Ro`, with our local settings selected and
-  /// all queues empty. Nothing is sent until [`start`](Self::start) (both roles);
+impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
+  /// A fresh connection in the role `Ro`, which takes from its peer what `limits` allow
+  /// and announces them in its SETTINGS. It takes no memory for what it does not hold
+  /// yet, and sends nothing until [`start`](Self::start) (both roles);
   /// the client then sends its CONNECT request with
   /// [`open_with`](Connection::open_with) once the peer's SETTINGS arrive.
-  ///
-  /// No `Default` is implemented: in the bare no-alloc tier the default storage
-  /// is borrowed slices, so there is no honest feature-independent default
-  /// connection value.
-  #[allow(clippy::new_without_default)]
-  pub fn new() -> Self {
-    Self::with_buffers(
-      crate::stream::default_req_buf(),
-      default_ctrl_buf(),
-      queue::default_tx_buf(),
-      queue::default_event_buf(),
-      default_uni_buf(),
-    )
-  }
-}
-
-impl<'req, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf>
-  Connection<
-    'req,
-    '_,
-    '_,
-    '_,
-    '_,
-    Ro,
-    Mo,
-    ReqBuf,
-    CtrlBuf,
-    TxBuf,
-    EventBuf,
-    UniBuf,
-    DefaultStreamStore<'req, ReqBuf>,
-  >
-where
-  Ro: Role,
-  Mo: Mode,
-{
-  /// A fresh connection backed by caller-provided storage buffers (heap tiers).
-  ///
-  /// This constructor is the no-alloc-`Connection`-value alternative to
-  /// `new`: put the buffers wherever your application wants (arena, static
-  /// storage, stack, or an allocator outside this crate) and the connection
-  /// value itself stores only the buffer handles. On the heap tiers the
-  /// [`StreamStore`] grows dynamically, so it is constructed internally — no
-  /// caller-provided slots are needed.
-  ///
-  /// `new` is named in plain code rather than linked: it exists only under
-  /// `alloc`/`std`, while this constructor also exists under `no-atomic`, and an
-  /// intra-doc link to a gated item is a rustdoc error in every build without
-  /// it.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub fn with_buffers(
-    request_headers: ReqBuf,
-    control_payload: CtrlBuf,
-    tx_bytes: TxBuf,
-    event_slots: EventBuf,
-    uni_slots: UniBuf,
-  ) -> Self {
-    Self::from_parts(
-      request_headers,
-      control_payload,
-      tx_bytes,
-      event_slots,
-      uni_slots,
-      crate::stream_store::SlabStore::new(),
-    )
-  }
-
-  /// A fresh connection backed by caller-provided storage buffers (bare tier).
-  ///
-  /// Identical to the heap-tier [`with_buffers`](Self::with_buffers), but the bare
-  /// `no_std` [`StreamStore`] is a fixed-capacity [`ArrayStore`] over
-  /// caller-provided `stream_slots` (mirroring how the inbound-uni table takes
-  /// `uni_slots`): initialize a `[StreamSlot::EMPTY; N]` (or
-  /// `[ArraySlot::EMPTY; N]`) and pass `&mut slots[..]`. The slice length bounds
-  /// concurrent streams (the CONNECT tunnel needs one).
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  pub fn with_buffers(
-    request_headers: ReqBuf,
-    control_payload: CtrlBuf,
-    tx_bytes: TxBuf,
-    event_slots: EventBuf,
-    uni_slots: UniBuf,
-    stream_slots: &'req mut [ArraySlot<StreamEntry<'req, ReqBuf>>],
-  ) -> Self {
-    Self::from_parts(
-      request_headers,
-      control_payload,
-      tx_bytes,
-      event_slots,
-      uni_slots,
-      ArrayStore::with_slots(stream_slots),
-    )
-  }
-
-  /// The construction body shared by both tiers' [`with_buffers`](Self::with_buffers):
-  /// seeds the single tunnel HEADERS buffer (moved into the tunnel
-  /// [`StreamEntry`] at the first [`provide_stream`](Self::provide_stream)) and
-  /// stores the already-built [`StreamStore`].
-  fn from_parts(
-    request_headers: ReqBuf,
-    control_payload: CtrlBuf,
-    tx_bytes: TxBuf,
-    event_slots: EventBuf,
-    uni_slots: UniBuf,
-    streams: DefaultStreamStore<'req, ReqBuf>,
-  ) -> Self {
+  pub fn new(limits: Limits) -> Self {
     let settings_local = if Ro::IS_CLIENT {
       Settings::for_client()
     } else {
       Settings::for_server()
-    };
+    }
+    .with_max_field_section_size(
+      u64::try_from(limits.max_field_section_bytes()).unwrap_or(u64::MAX),
+    )
+    .with_qpack_max_table_capacity(u64::try_from(limits.qpack_table()).unwrap_or(u64::MAX))
+    .with_qpack_blocked_streams(limits.qpack_blocked());
+    let dynamic =
+      limits.qpack_table() > 0 || limits.qpack_blocked() > 0 || limits.qpack_encoder() > 0;
+    let extras = dynamic.then(|| {
+      let mut extras = HeapExtras::new();
+      extras.qpack = Some(Box::new(qpack::DynamicQpack::new(
+        limits.qpack_table(),
+        limits.qpack_blocked(),
+        limits.qpack_encoder(),
+        limits.section(),
+      )));
+      Box::new(extras)
+    });
     Self {
       settings_local,
       settings_peer: None,
-      streams,
+      section_limits: limits.section(),
+      streams: SlabStore::new(),
       tunnel_id: None,
-      req_seed: Some(request_headers),
       roles: [None; ROLE_COUNT],
-      ctrl: ControlState::with_buffer(control_payload),
+      ctrl: ControlState::new(),
       qpack_dec: QpackDecoderState::new(),
-      uni: uni_slots,
-      events: BoundedQueue::with_buffer(event_slots),
-      tx: TxRing::with_buffer(tx_bytes),
+      uni: std::vec![UniSlot::EMPTY; UNI_CAP],
+      events: EventQueue::new(limits.max_events()),
+      tx: TxRing::new(),
       phase: Phase::Created,
       request_sent: false,
       tunnel_request_datagrams: false,
@@ -4255,6 +3942,7 @@ where
       setup_queued: false,
       local_settings_sent: false,
       local_goaway: OptGoAwayId::NONE,
+      goaway_begun: false,
       goaway_tx: GoAwayTx::new(),
       last_tx: LastTransmit::None,
       reset_signal_streak: 0,
@@ -4270,29 +3958,22 @@ where
       conn_error: None,
       local_max_datagram_size: 0,
       peer_max_datagram_size: 0,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      extras: None,
-      pending_resets: PendingResets::new(),
+      extras,
+      pending_resets: PendingResets::new(limits.max_aborts()),
       _ro: PhantomData,
       _mo: PhantomData,
-      _storage: PhantomData,
     }
   }
-}
 
-impl<Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'_, '_, '_, '_, '_, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Ro: Role,
-  Mo: Mode,
-{
   /// The peer's settings, once its control-stream SETTINGS frame has been
   /// received and validated (`None` until then).
   ///
   /// The client polls this after [`handle_stream`](Self::handle_stream) to learn
   /// the peer's SETTINGS have arrived (there is no separate event): once it is
   /// `Some`, call [`open_with`](Connection::open_with) to send the CONNECT
-  /// request.
+  /// request. Only what the peer has to allow waits for them, Extended CONNECT, a promise and
+  /// datagrams; every other head goes out before, without a limit for its field section
+  /// (RFC 9114 §7.2.4.2).
   ///
   /// # Field-section size
   ///
@@ -4303,13 +3984,21 @@ where
   /// it synchronously at send time — [`open_with`](Connection::open_with) (client)
   /// and [`accept_with`](Connection::accept_with) (server) return
   /// [`Error::FieldSectionTooLarge`] when the request/response exceeds the limit.
-  /// (Our own peers never advertise it, so it reads back as `None` = unlimited.)
   ///
-  /// This is distinct from the internal `HDR_CAP` bound, which limits the
-  /// *encoded* inbound HEADERS buffer (a memory bound that fails oversize input
-  /// gracefully with [`H3Error::FrameError`]).
+  /// What we take ourselves is [`Limits::with_max_field_section`].
   pub const fn peer_settings(&self) -> Option<Settings> {
     self.settings_peer
+  }
+
+  /// What bounds a head that goes to the peer: its SETTINGS, and until they are here the
+  /// values with which every setting begins, no limit for a field section and no extension
+  /// (RFC 9114 §7.2.4.2). The packet that brings the SETTINGS can be late or lost, so a head
+  /// does not wait for them. What they say later does not concern a head that has gone.
+  const fn settings_for_sending(&self) -> Settings {
+    match self.settings_peer {
+      Some(settings) => settings,
+      None => Settings::wire_defaults(),
+    }
   }
 
   /// The identifier the peer's GOAWAY carried (RFC 9114 §5.2), or `None` before the
@@ -4338,16 +4027,14 @@ where
     self.ctrl.peer_max_push_id.get()
   }
 
-  /// Returns a shared reference to the optional Server Push tracker (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Returns a shared reference to the optional Server Push tracker.
   fn push_ref(&self) -> Option<&crate::push::PushTracker> {
     self.extras.as_deref().and_then(HeapExtras::push_ref)
   }
 
   /// Whether this client connection has enabled RFC 9114 Server Push
-  /// (`General` mode on heap tiers with `set_max_push_id` transmitted or
-  /// provisionally in flight).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// (`General` mode with `set_max_push_id` transmitted or provisionally in
+  /// flight).
   fn client_push_enabled(&self) -> bool {
     let prov = self.last_tx == LastTransmit::Ring && self.tx.provisional_front_max_push_id();
     !Mo::IS_TUNNEL
@@ -4362,30 +4049,22 @@ where
     self.push_ref().is_some()
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  const fn client_push_enabled(&self) -> bool {
-    false
-  }
-
   /// Lazily allocates and returns a mutable reference to the Server Push
-  /// tracker (heap tiers only).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// tracker.
   fn push_mut(&mut self) -> &mut crate::push::PushTracker {
     self
       .extras
-      .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()))
+      .get_or_insert_with(|| Box::new(HeapExtras::new()))
       .push_mut()
   }
 
   /// Clears any active/unflushed push-stream binding for `id` in the push
   /// tracker when the stream closes, flushes FIN, or resets, compacting
   /// contiguous retired Push IDs while retaining `stream_opened` history.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_stream_binding(&mut self, id: StreamId) {
     self.clear_push_stream_binding_with_preamble(id, false);
   }
 
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_stream_binding_with_preamble(&mut self, id: StreamId, preamble_unstarted: bool) {
     if let Some(push) = self
       .extras
@@ -4396,11 +4075,7 @@ where
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn clear_push_stream_binding(&mut self, _id: StreamId) {}
-
-  /// Records a push-stream abort signal in the push-owned FIFO (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Records a push-stream abort signal in the push-owned FIFO.
   fn queue_push_abort(&mut self, id: StreamId, is_stop: bool) {
     if !self.pending_resets.contains(id) {
       self.push_mut().queue_abort(id, is_stop);
@@ -4408,30 +4083,17 @@ where
   }
 
   /// Whether a push-owned abort is already queued for `id`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn has_push_abort_for(&self, id: StreamId) -> bool {
     self.push_ref().is_some_and(|p| p.has_abort_for(id))
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn has_push_abort_for(&self, _id: StreamId) -> bool {
-    false
-  }
-
   /// Whether any push-owned abort is waiting in `PushTracker::pending_aborts`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn has_pending_push_aborts(&self) -> bool {
     self.push_ref().is_some_and(|p| p.has_pending_aborts())
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  const fn has_pending_push_aborts(&self) -> bool {
-    false
-  }
-
   /// Alternates required-abort priority between push-owned aborts and inline
   /// resets when both have signals ready.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn take_fair_push_abort_turn(&mut self) -> bool {
     self
       .extras
@@ -4440,13 +4102,7 @@ where
       .is_some_and(|p| p.take_fair_abort_turn())
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  const fn take_fair_push_abort_turn(&mut self) -> bool {
-    false
-  }
-
-  /// Pops the next queued push-stream abort signal (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Pops the next queued push-stream abort signal.
   fn pop_push_abort(&mut self) -> Option<StreamKind> {
     let abort = self
       .extras
@@ -4461,13 +4117,7 @@ where
     })
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn pop_push_abort(&mut self) -> Option<StreamKind> {
-    None
-  }
-
   /// Clears a pending client push `STOP_SENDING` once the peer ends the stream.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_stop_abort(&mut self, id: StreamId) {
     if let Some(push) = self
       .extras
@@ -4478,11 +4128,7 @@ where
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn clear_push_stop_abort(&mut self, _id: StreamId) {}
-
-  /// Pops the next guaranteed-delivery push lifecycle event (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Pops the next guaranteed-delivery push lifecycle event.
   fn pop_push_event(&mut self) -> Option<Event> {
     self
       .extras
@@ -4491,14 +4137,8 @@ where
       .pop_event(Ro::IS_CLIENT)
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn pop_push_event(&mut self) -> Option<Event> {
-    None
-  }
-
   /// Marks the oldest queued outbound `PUSH_PROMISE` on `request_stream` as
-  /// fully transmitted on QUIC (server heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// fully transmitted on QUIC (server).
   fn ack_queued_push_promise(&mut self, request_stream: StreamId) {
     if let Some(push) = self
       .extras
@@ -4511,7 +4151,6 @@ where
 
   /// Advances the client's transmitted `MAX_PUSH_ID` limit once the oldest
   /// queued `MAX_PUSH_ID` control frame finishes writing to QUIC.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn ack_queued_max_push_id(&mut self) {
     if let Some(push) = self
       .extras
@@ -4528,15 +4167,12 @@ where
     if let Some(fin_sid) = completion.fin_stream {
       self.clear_push_stream_binding(fin_sid);
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(promise_sid) = completion.push_promise_stream {
       self.ack_queued_push_promise(promise_sid);
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if completion.max_push_id {
       self.ack_queued_max_push_id();
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some((sid, token)) = completion.qpack_section
       && let Some(q) = self.qpack_mut()
     {
@@ -4545,7 +4181,6 @@ where
   }
 
   /// Clears push-owned abort and event queues on terminal failure.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn clear_push_queues(&mut self) {
     if let Some(push) = self
       .extras
@@ -4555,9 +4190,6 @@ where
       push.clear_queues();
     }
   }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn clear_push_queues(&mut self) {}
 
   /// The validated ASCII origins accumulated from the server's RFC 9412
   /// `ORIGIN` frames (RFC 8336 §2.3 union semantics), or `None` before any
@@ -4575,10 +4207,7 @@ where
   /// server ignores inbound `ORIGIN` frames received after `SETTINGS` per
   /// RFC 9412 §2.1 / RFC 8336 §2.2. Authority verification and connection
   /// coalescing policy stay with the driver.
-  pub fn peer_origins(&self) -> Option<PeerOrigins<'_>>
-  where
-    CtrlBuf: AsRef<[u8]>,
-  {
+  pub fn peer_origins(&self) -> Option<PeerOrigins<'_>> {
     self.ctrl.peer_origins()
   }
 
@@ -4622,6 +4251,27 @@ where
     self.settings_local = self
       .settings_local
       .with_h3_datagram(self.local_max_datagram_size > 0);
+    Ok(())
+  }
+
+  /// Whether the SETTINGS of this server offer Extended CONNECT (RFC 9220), which a client
+  /// needs before it sends a request with `:protocol`. They do unless told otherwise.
+  ///
+  /// To a server that does not offer it such a request is malformed: its stream is reset
+  /// with [`H3Error::MessageError`], and a [`Tunnel`] connection fails with it.
+  ///
+  /// Must be called before [`start`](Self::start), which sends the SETTINGS. After it, and
+  /// on a client, which has nothing to offer, this is
+  /// [`Error::Protocol`]`(`[`H3Error::SettingsError`]`)`; on a connection that is closing or
+  /// has failed it is [`Error::Closed`].
+  pub fn set_extended_connect(&mut self, offer: bool) -> Result<(), Error> {
+    if self.is_terminal() {
+      return Err(Error::Closed);
+    }
+    if Ro::IS_CLIENT || !self.phase.is_created() {
+      return Err(Error::Protocol(H3Error::SettingsError));
+    }
+    self.settings_local = self.settings_local.with_enable_connect_protocol(offer);
     Ok(())
   }
 
@@ -4701,110 +4351,21 @@ where
     self.can_receive_datagrams() && self.can_send_datagrams()
   }
 
-  /// Clears any queued outbound HTTP Datagrams (heap tiers only).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn clear_datagrams(&mut self) {
-    if let Some(ex) = self.extras.as_deref_mut() {
-      ex.dgram_tx.clear();
-    }
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn clear_datagrams(&mut self) {}
-
-  /// Returns a shared reference to the optional QPACK dynamic pair (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Returns a shared reference to the optional QPACK dynamic pair.
   fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
     self.extras.as_deref().and_then(HeapExtras::qpack_ref)
   }
 
-  /// Returns a mutable reference to the optional QPACK dynamic pair (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Returns a mutable reference to the optional QPACK dynamic pair.
   fn qpack_mut(&mut self) -> Option<&mut qpack::DynamicQpack> {
     self.extras.as_deref_mut().and_then(HeapExtras::qpack_mut)
   }
 
-  /// Drops queued outbound QPACK encoder/decoder stream bytes (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  /// Drops queued outbound QPACK encoder/decoder stream bytes.
   fn clear_qpack_outbound(&mut self) {
     if let Some(q) = self.qpack_mut() {
       q.clear_outbound();
     }
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn clear_qpack_outbound(&mut self) {}
-
-  /// Configures RFC 9204 QPACK dynamic-table support before [`start`](Self::start)
-  /// (heap tiers only).
-  ///
-  /// `decoder_max_table_capacity` and `max_blocked_streams` control what this
-  /// endpoint advertises in `SETTINGS_QPACK_MAX_TABLE_CAPACITY` and
-  /// `SETTINGS_QPACK_BLOCKED_STREAMS` for inbound field sections;
-  /// `encoder_max_table_capacity` independently caps our outbound encoder
-  /// dynamic table (`0` allows decoding with a dynamic table while refusing to
-  /// insert on outbound requests/responses). Passing `(0, 0, 0)` disables the
-  /// dynamic table in both directions and leaves `Connection` in its default
-  /// zero-allocation static-only profile.
-  ///
-  /// **Memory bound for blocked streams:** the call to
-  /// [`handle_stream`](Self::handle_stream) in which a stream blocks parks the
-  /// remaining bytes of that single read, and every later `handle_stream` call
-  /// for that stream returns [`Error::Blocked`] without taking any bytes until
-  /// [`Event::StreamUnblocked`] arrives. Peak parked input is therefore bounded
-  /// by the rest of one driver read for each blocked stream (at most
-  /// `max_blocked_streams` blocked plus up to 64 ready-to-replay streams),
-  /// while subsequent stream bytes stay in QUIC's flow-control window (RFC 9204
-  /// §2.2.1).
-  ///
-  /// Must be called while the connection is still `Created` (before `start()`).
-  /// Rejects capacities above [`MAX_DYNAMIC_TABLE_CAPACITY`](qpack::MAX_DYNAMIC_TABLE_CAPACITY)
-  /// (64 KiB) or `max_blocked_streams` above
-  /// [`MAX_QPACK_BLOCKED_STREAMS`](qpack::MAX_QPACK_BLOCKED_STREAMS) (256) with
-  /// [`Error::Protocol`]`(`[`H3Error::SettingsError`]`)`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub fn configure_qpack(
-    &mut self,
-    decoder_max_table_capacity: usize,
-    max_blocked_streams: u64,
-    encoder_max_table_capacity: usize,
-  ) -> Result<(), Error> {
-    if self.is_terminal() {
-      return Err(Error::Closed);
-    }
-    if !self.phase.is_created() {
-      return Err(Error::Protocol(H3Error::SettingsError));
-    }
-    if decoder_max_table_capacity > qpack::MAX_DYNAMIC_TABLE_CAPACITY
-      || encoder_max_table_capacity > qpack::MAX_DYNAMIC_TABLE_CAPACITY
-      || max_blocked_streams > qpack::MAX_QPACK_BLOCKED_STREAMS
-    {
-      return Err(Error::Protocol(H3Error::SettingsError));
-    }
-    let cap_u64 = u64::try_from(decoder_max_table_capacity)
-      .map_err(|_| Error::Protocol(H3Error::SettingsError))?;
-    self.settings_local = self
-      .settings_local
-      .with_qpack_max_table_capacity(cap_u64)
-      .with_qpack_blocked_streams(max_blocked_streams);
-    if decoder_max_table_capacity == 0
-      && max_blocked_streams == 0
-      && encoder_max_table_capacity == 0
-    {
-      if let Some(ex) = self.extras.as_deref_mut() {
-        ex.qpack = None;
-      }
-    } else {
-      let ex = self
-        .extras
-        .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()));
-      ex.qpack = Some(std::boxed::Box::new(qpack::DynamicQpack::new(
-        decoder_max_table_capacity,
-        max_blocked_streams,
-        encoder_max_table_capacity,
-      )));
-    }
-    Ok(())
   }
 
   /// Local advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (`0` by default).
@@ -4839,13 +4400,11 @@ where
 
   /// Number of inbound streams currently blocked waiting for peer QPACK
   /// encoder-stream inserts (`0` when dynamic QPACK is disabled).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn qpack_blocked_streams(&self) -> usize {
     self.qpack_ref().map_or(0, |q| q.decoder.blocked_count())
   }
 
   /// Our outbound QPACK encoder stream's id once provided.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn qpack_enc_out_id(&self) -> Option<StreamId> {
     self
       .roles
@@ -4855,7 +4414,6 @@ where
   }
 
   /// Our outbound QPACK decoder stream's id once provided.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn qpack_dec_out_id(&self) -> Option<StreamId> {
     self
       .roles
@@ -4864,23 +4422,12 @@ where
       .flatten()
   }
 
-  /// Drops any queued outbound HTTP Datagrams associated with `id` (heap tiers).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn purge_datagrams(&mut self, id: StreamId) {
-    if let Some(ex) = self.extras.as_deref_mut() {
-      ex.dgram_tx.retain(|(sid, _)| *sid != id);
-    }
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn purge_datagrams(&mut self, _id: StreamId) {}
-
   /// Whether this connection takes no new requests because it is shutting down
   /// (RFC 9114 §5.2): the peer's GOAWAY arrived, or this endpoint began its own with
-  /// [`goaway`](Self::goaway). The client's request-opening paths refuse with
-  /// [`Error::GoingAway`] from then on.
+  /// [`goaway`](Self::goaway). An announcement is not enough. The client's
+  /// request-opening paths refuse with [`Error::GoingAway`] from then on.
   const fn going_away(&self) -> bool {
-    self.ctrl.goaway.is_some() || self.local_goaway.is_some()
+    self.ctrl.goaway.is_some() || self.goaway_begun
   }
 
   /// Our outbound control stream's id once the driver has provided it.
@@ -4905,9 +4452,7 @@ where
   }
 
   /// Whether [`start`](Self::start) has queued the setup (phase past `Created`).
-  /// Used by the lifecycle tests to assert the setup-before-traffic ordering, and
-  /// gated to the same cfg as the test module that consumes it (the bare tier
-  /// omits both).
+  /// Used by the lifecycle tests to assert the setup-before-traffic ordering.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   pub(crate) const fn is_started(&self) -> bool {
     !self.phase.is_created()
@@ -4924,30 +4469,32 @@ where
   }
 }
 
-impl<'req, 'event, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, 'event, '_, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Ro: Role,
-  Mo: Mode,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
-  /// Returns the latest RFC 9218 [`Priority`] received for tracked request
-  /// stream `id` via a `PRIORITY_UPDATE` frame, or `None` if no priority update
-  /// has been recorded for that live stream.
+impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
+  /// The [`Priority`] that the client last gave to request stream `id` in a
+  /// `PRIORITY_UPDATE` frame (RFC 9218 §7), or `None` if it gave none.
   ///
-  /// Keeping the latest priority on each tracked stream entry ensures bursts of
-  /// updates that overflow the bounded advisory event queue never lose the
-  /// priority of an open request stream.
+  /// It is the latest also while the [`Event::PriorityUpdate`] still waits to be polled.
+  ///
+  /// An update can overtake the request that it speaks of, since the two come on different
+  /// streams. A [`General`] server keeps the last one for each of 32 requests that are not
+  /// here yet, and gives up the oldest for one more. So a driver that asks when a request
+  /// arrives needs no event for it. An update that comes for a request that is gone looks
+  /// like an early one, and is kept like it.
   pub fn stream_priority(&self, id: StreamId) -> Option<Priority> {
-    self.streams.get(id).and_then(|entry| entry.priority)
+    match self.streams.get(id) {
+      Some(entry) => entry.priority,
+      None => self.extras.as_deref()?.early_priorities.get(id),
+    }
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn stream_recv_buf_len(&self, id: StreamId) -> Option<usize>
-  where
-    ReqBuf: AsRef<[u8]>,
-  {
-    self.streams.get(id)?.fsm.as_ref().map(Stream::buf_len)
+  pub(crate) fn stream_held_capacity(&self, id: StreamId) -> Option<usize> {
+    self
+      .streams
+      .get(id)?
+      .fsm
+      .as_ref()
+      .map(Stream::held_capacity)
   }
 
   // ── Centralized transitions: the ONLY places `self.phase` changes ────────────
@@ -4956,10 +4503,7 @@ where
   /// (control+SETTINGS and the two idle QPACK streams). All-or-nothing on a full
   /// ring (see [`enqueue_setup`](Self::enqueue_setup)); on an empty ring it always
   /// fits. Idempotent no-op once past `Created`; `Err(Closed)` when terminal.
-  fn start_handshake(&mut self) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn start_handshake(&mut self) -> Result<(), Error> {
     match self.phase {
       // The setup is enqueued exactly once; a repeat (in any non-terminal post-
       // setup phase) is a no-op so it never opens a duplicate control stream.
@@ -4994,10 +4538,7 @@ where
   /// `establish_into` was itself a no-op (not `Handshaking`): `tunnel_established`
   /// stays `false`, so `peer_fin_pending` could not have been set on this path, and
   /// even a stray flag is harmless because nothing established.
-  fn establish(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn establish(&mut self) {
     // Connection-level establishment is the CONNECT tunnel's: only a `Tunnel`
     // connection derives `Event::Established` + `Phase::Open` here. A `General`
     // connection establishes per-stream (the carrier sets the entry's `established`),
@@ -5022,7 +4563,7 @@ where
     if entry.peer_fin_pending && !entry.peer_closed {
       entry.peer_closed = true;
       entry.peer_fin_pending = false;
-      let _ = self.events.push_lifecycle(Event::PeerClosed);
+      self.events.push_lifecycle(Event::PeerClosed);
     }
   }
 
@@ -5030,7 +4571,7 @@ where
   /// entry's `observed`, the gate [`accept_with`](Self::accept_with) waits on, was
   /// the singular `request_received`). Test-only accessor: the marker now lives on
   /// the per-stream [`StreamEntry`], so the tunnel suite reads it through here rather
-  /// than a bare field. Gated to the same cfg as the test module that consumes it.
+  /// than a bare field.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   pub(crate) fn request_received(&self) -> bool {
     self
@@ -5042,7 +4583,7 @@ where
   /// Whether the connection is in the terminal `Failed` phase (a fatal,
   /// connection-scoped error occurred). Test-only probe used to assert that a
   /// per-stream event (e.g. a future non-tunnel reset) does NOT fail the whole
-  /// connection. Gated to the same cfg as the test module that consumes it.
+  /// connection.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   pub(crate) const fn is_failed(&self) -> bool {
     self.phase.is_failed()
@@ -5103,11 +4644,7 @@ where
   /// `Phase::Closing` as belt-and-suspenders. This matters when a local
   /// [`close`](Self::close) deferred its FIN under a full ring and a fatal error
   /// then arrives before the FIN flushed.
-  fn fail(&mut self, error: H3Error)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    self.clear_datagrams();
+  fn fail(&mut self, error: H3Error) {
     self.clear_push_queues();
     self.clear_qpack_outbound();
     Phase::fail_into(
@@ -5119,10 +4656,9 @@ where
     );
   }
 
-  /// Pops the next guaranteed-delivery `Event::StreamUnblocked` (heap tiers),
+  /// Pops the next guaranteed-delivery `Event::StreamUnblocked`,
   /// discarding stale notifications for streams that have already been replayed,
   /// cancelled, or retired.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
     let Self {
       streams, extras, ..
@@ -5137,16 +4673,10 @@ where
     None
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
-    None
-  }
-
   /// Reconciles dynamic QPACK field sections reported in `summary` after
   /// purging queued transmits for `id`: marks any implicitly completed head
   /// section transmitted first, then rolls back wholly unstarted sections, and
   /// flushes any deferred provisional decoder feedback.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn reconcile_purged_qpack_tokens(&mut self, id: StreamId, summary: &queue::PurgeSummary) {
     let count = usize::from(summary.purged_qpack_count);
     let prov = if self.last_tx == LastTransmit::Ring {
@@ -5176,7 +4706,6 @@ where
   /// Whether outbound encoding on `id` may reference the QPACK dynamic table:
   /// requires active encoder capacity and that the peer has not already sent
   /// QPACK `StreamCancellation(id)` (RFC 9204 §2.2.2.2).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn can_encode_dynamic_on(&self, id: StreamId) -> bool {
     self
       .qpack_ref()
@@ -5189,7 +4718,6 @@ where
 
   /// Flushes deferred QPACK decoder-stream instructions against updated
   /// transmit state, updating `qpack_peer_cancelled` on any cancelled stream.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   fn flush_qpack_deferred_decoder(&mut self, provisional_section: Option<(StreamId, u16)>) {
     let Self {
       streams, extras, ..
@@ -5207,11 +4735,7 @@ where
 
   /// Fails the connection if a prior `consume_transmit` or purge disproved a
   /// deferred provisional QPACK decoder-stream acknowledgment.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn reconcile_qpack_decoder_error(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn reconcile_qpack_decoder_error(&mut self) {
     if let Some(err) = self
       .qpack_mut()
       .and_then(|q| q.encoder.take_decoder_stream_error())
@@ -5220,22 +4744,12 @@ where
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn reconcile_qpack_decoder_error(&mut self)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-  }
-
   /// Notifies the QPACK decoder that inbound stream `id` was cancelled/reset
   /// (removing any blocked entry and queueing `StreamCancellation(id)`).
   /// Fails the connection with `H3Error::ExcessiveLoad` if the outbound QPACK
-  /// decoder buffer cannot accept the cancellation instruction.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn qpack_cancel_inbound_stream(&mut self, id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  /// decoder buffer cannot accept the cancellation instruction. The caller has seen to it
+  /// that the decoder has not given the stream up before ([`StreamEntry::unseen`]).
+  fn qpack_cancel_inbound_stream(&mut self, id: StreamId) {
     let err = self
       .qpack_mut()
       .and_then(|q| q.decoder.on_stream_cancelled(id).err());
@@ -5244,35 +4758,21 @@ where
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn qpack_cancel_inbound_stream(&mut self, _id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-  }
-
   /// Records a driver-assigned `id` for `role`. The driver calls this for every
   /// stream it opens (after acting on an `OpenUni` / `OpenRequest` transmit) and
   /// for the inbound request stream the peer opens (server side).
   ///
-  /// For [`StreamRole::Request`] this inserts a fresh per-stream [`StreamEntry`]
-  /// (its recv FSM + lifecycle markers) into the [`StreamStore`] under `id`, which must
+  /// For [`StreamRole::Request`] this registers the request stream `id`, which must
   /// be a client-initiated bidirectional stream ID (RFC 9114 §6.1): any other `id` is a
   /// stream-creation error, treated like a duplicate critical stream below — the
   /// connection is `fail`ed with [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)`
   /// and nothing is registered.
   /// Unlike the critical streams, a request stream is **not** write-once-singular: each
-  /// new request `id` gets its own store entry (the multi-stream core). At store capacity
-  /// the insert is dropped and the overflow stream is aborted in both directions,
-  /// `RESET_STREAM` then `STOP_SENDING` (RFC 9114 §4.1.1), with
-  /// [`H3Error::RequestRejected`] on a server or [`H3Error::RequestCancelled`] on a
-  /// client (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers). That is NOT
-  /// connection-fatal, unless the reset channel already holds four required aborts that
-  /// [`poll_transmit`](Self::poll_transmit) has not yet sent: recording this one then
-  /// fails the connection with [`H3Error::ExcessiveLoad`]. On a
-  /// [`Tunnel`] connection the FIRST request id also records `tunnel_id`, the CONNECT
-  /// tunnel-slot pointer the tunnel send paths use; a [`General`] connection records no
-  /// tunnel pointer.
+  /// new request `id` is a stream of its own. HTTP/3 has no setting that bounds how many
+  /// there are at once, and neither has the core: the driver bounds them with QUIC's
+  /// `MAX_STREAMS`. On a [`Tunnel`] connection the FIRST request id also records
+  /// `tunnel_id`, the CONNECT tunnel-slot pointer the tunnel send paths use; a
+  /// [`General`] connection records no tunnel pointer.
   ///
   /// The driver provides each request stream ONCE per QUIC stream. Re-providing the SAME
   /// request `id` is an idempotent no-op while its entry is live or its abort is still
@@ -5289,8 +4789,7 @@ where
   /// id is a duplicate critical stream (RFC 9114 §6.1 / §6.2.1) — the connection is
   /// `fail`ed (phase → `Failed`) with a terminal
   /// [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)`, the stored id left
-  /// UNCHANGED. (`provide_stream` keeps its `()` signature; the failure is signalled
-  /// terminally via the phase and the event.)
+  /// UNCHANGED.
   ///
   /// On a [`Tunnel`] connection a [`close`](Self::close) before the request stream is
   /// bound leaves `tunnel_id` unbound, so the later FIRST `provide_stream(Request, id)`
@@ -5298,13 +4797,14 @@ where
   /// `Failed` connection is terminal, so `provide_stream` is a no-op there: it does
   /// not bind a new id (nothing usable could come of it after the terminal
   /// `ConnError`).
-  #[allow(private_bounds)]
-  pub fn provide_stream(&mut self, role: StreamRole, id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    ReqBuf: ReqBufAlloc,
-    TxBuf: AsMut<[u8]>,
-  {
+  ///
+  /// The answer says what became of the stream. [`Provided::Registered`]: the connection
+  /// knows it, from now on or already. [`Provided::Rejected`]: a request stream that is
+  /// turned away, because it is at or above the identifier of our GOAWAY (see
+  /// [`goaway`](Self::goaway)), or because its abort is still pending. The driver need
+  /// not keep it: [`poll_transmit`](Self::poll_transmit) says how to abort it.
+  /// [`Provided::Failed`]: the connection has failed, now or before.
+  pub fn provide_stream(&mut self, role: StreamRole, id: StreamId) -> Provided {
     // A `Failed` connection is terminal: registering a new stream id on it serves
     // no purpose and must not happen — the driver should not be opening streams
     // for a connection-fatal core. No-op so a late registration cannot resurrect
@@ -5312,125 +4812,108 @@ where
     // deferred close FIN may target a request stream the driver opens late — see
     // the method docs.)
     if self.phase.is_failed() {
-      return;
+      return Provided::Failed;
     }
     // Reconcile any deferred stream-scoped reset FIRST, so a request stream a prior
     // `Frames` carrier condemned is freed before the membership check in
     // `provide_request_stream` below. Its abort stays recorded, so a same-id re-provide
     // inside that pending window is refused rather than read as a live re-provide.
     self.reconcile_pending_resets();
-    if role.is_request() {
-      // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
-      // so every id in `streams` has that type and an inbound entrance can route a
-      // store-absent id by its type alone. Any other id is a stream-creation error,
-      // the treatment a duplicate critical stream gets below.
-      if !is_client_bidi(id.get()) {
-        self.fail(H3Error::StreamCreation);
-        return;
-      }
-      // The error scope and establish split derive from the connection's `Mode` marker
-      // (`Mo::IS_TUNNEL`), the single source of truth — not a per-entry guess. On a
-      // `Tunnel` connection the FIRST request id records the `tunnel_id` pointer (so a
-      // protocol violation on it is connection-fatal and its final response establishes
-      // the whole connection); a `General` connection records no tunnel pointer (every
-      // request stream is per-stream scoped). See [`provide_request_stream`].
-      //
-      // The driver provides an INBOUND stream; the core enqueues no HEADERS of its own
-      // here (the server responds later via `accept_with` / `send_response`), so a
-      // capacity rejection (the overflow stream already reset inside) needs no further
-      // action — discard the outcome.
-      let _ = self.provide_request_stream(id);
-      return;
+    let provided = if role.is_request() {
+      self.provide_request_stream(id)
+    } else {
+      self.provide_critical_stream(role, id)
+    };
+    // What the call had to do on its way may have failed the connection too, for example
+    // the QPACK cancellation of a stream it turned away.
+    if self.phase.is_failed() {
+      Provided::Failed
+    } else {
+      provided
     }
-    // Critical (control / QPACK) streams stay write-once-singular in `roles`.
+  }
+
+  /// Binds a critical (control / QPACK) role to `id`: write-once-singular in `roles`.
+  fn provide_critical_stream(&mut self, role: StreamRole, id: StreamId) -> Provided {
     if let Some(Some(existing)) = self.roles.get(role.index()) {
       if *existing == id {
-        return; // Idempotent: the same (role, id) re-registered is a no-op.
+        return Provided::Registered; // Idempotent: the same (role, id) again.
       }
       // The role is already bound to a different id: a duplicate critical stream.
       // Do NOT rebind; fail the connection terminally (exactly once).
       self.fail(H3Error::StreamCreation);
-      return;
+      return Provided::Failed;
     }
     if let Some(slot) = self.roles.get_mut(role.index()) {
       *slot = Some(id);
       self.tx.bind_open_uni(role, id);
     }
+    Provided::Registered
   }
 
-  /// Registers an inbound request stream `id`: inserts a fresh [`StreamEntry`] into
-  /// the [`StreamStore`] (seeding the FIRST entry's recv-FSM buffer from the
-  /// construction-time `req_seed`, additional entries from `ReqBuf::default()`), and —
-  /// on a [`Tunnel`] connection only — records the CONNECT tunnel-slot pointer
-  /// `tunnel_id` the first time. A re-provide is a no-op while the id's entry is live or
-  /// its abort is still pending (the single-use contract on
-  /// [`provide_stream`](Self::provide_stream)); an at-capacity insert is dropped and the
-  /// overflow stream reset with [`H3Error::RequestRejected`] via
-  /// [`enqueue_stream_reset`](Self::enqueue_stream_reset) (not connection-fatal). The
-  /// caller has already checked that `id` is client-initiated bidirectional.
+  /// Registers an inbound request stream `id`, unless it is known or refused. A
+  /// re-provide is a no-op while the id's entry is live or its abort is still pending
+  /// (the single-use contract on [`provide_stream`](Self::provide_stream)).
   ///
-  /// Returns the [`RequestRegister`] outcome so a caller that also enqueues request
-  /// HEADERS ([`open_request`](Self::open_request)) can tell an accepted/idempotent
-  /// registration from a capacity rejection: it MUST NOT enqueue HEADERS on a rejected
-  /// (untracked) id (the stream was reset, not opened).
-  ///
-  /// The tunnel-vs-general identity is NOT stored per entry — the error scope and
-  /// establish split derive from the connection's [`Mode`] marker (`Mo::IS_TUNNEL`). The
-  /// `tunnel_id` pointer is recorded ONLY on a [`Tunnel`] connection (the first request
-  /// id is the one tunnel); a [`General`] connection records no tunnel pointer (the
-  /// general API is id-explicit, every stream per-stream scoped — RFC 9114 §4.1.2).
-  #[allow(private_bounds)]
-  fn provide_request_stream(&mut self, id: StreamId) -> RequestRegister
-  where
-    ReqBuf: ReqBufAlloc,
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  /// The error scope and establish split derive from the connection's `Mode` marker
+  /// (`Mo::IS_TUNNEL`), the single source of truth — not a per-entry guess. On a
+  /// `Tunnel` connection the FIRST request id records the `tunnel_id` pointer (so a
+  /// protocol violation on it is connection-fatal and its final response establishes
+  /// the whole connection); a `General` connection records no tunnel pointer (every
+  /// request stream is per-stream scoped).
+  fn provide_request_stream(&mut self, id: StreamId) -> Provided {
+    // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
+    // so every id in `streams` has that type and an inbound entrance can route a
+    // store-absent id by its type alone. Any other id is a stream-creation error,
+    // the treatment a duplicate critical stream gets.
+    if !is_client_bidi(id.get()) {
+      self.fail(H3Error::StreamCreation);
+      return Provided::Failed;
+    }
+    // Idempotent re-provide of an already-registered request id: the entry (and its
+    // in-flight recv FSM) is kept as-is, also while a `STOP_SENDING` for it still waits.
+    // A `CancelPending` entry is already dead and awaiting its local `RESET_STREAM`, so
+    // it is not registered again either.
+    if let Some(entry) = self.streams.get(id) {
+      return if entry.is_cancel_pending() {
+        Provided::Rejected
+      } else {
+        Provided::Registered
+      };
+    }
     // REFUSE a re-provide inside the id's abort window: its reset is recorded but not yet
     // polled, so the stream is spent and a fresh entry must not sit behind the queued
-    // abort. No new entry, no second RESET, no `tunnel_id`. `open_request` pre-checks the
+    // abort. No new entry, no second RESET, no `tunnel_id`. `open_request` checks the
     // same window and reports `StreamCreation`. Once the abort is polled the core keeps
     // no record of the id; single use is then the driver's contract (see
     // `provide_stream`).
     if self.pending_resets.contains(id) {
-      return RequestRegister::Rejected;
-    }
-    // Idempotent re-provide of an already-registered LIVE request id: the entry (and
-    // its in-flight recv FSM) is kept as-is. A `CancelPending` entry is already dead and
-    // awaiting its local `RESET_STREAM`, so refuse re-registration identically to
-    // `pending_resets.contains(id)`.
-    if let Some(entry) = self.streams.get(id) {
-      return if entry.is_cancel_pending() {
-        RequestRegister::Rejected
-      } else {
-        RequestRegister::Inserted
-      };
+      return Provided::Rejected;
     }
     // A server that sent GOAWAY rejects each NEW request stream at or above the
     // identifier it sent. RFC 9114 §5.2: "Requests or pushes with the indicated
     // identifier or greater are rejected (Section 4.1.1) by the sender of the GOAWAY."
     // Only a server's GOAWAY carries a stream ID (a client's carries a push ID), so a
     // client's own GOAWAY rejects none of its requests. This runs after the live
-    // re-provide above, so a request accepted before the GOAWAY is never rejected by it,
-    // and before the seed buffer is taken, so a rejection consumes nothing.
+    // re-provide above, so a request accepted before the GOAWAY is never rejected by it.
     if self.rejected_by_goaway(id) {
       self.reject_after_goaway(id);
-      if self.phase.is_failed() {
-        return RequestRegister::Failed;
-      }
-      return RequestRegister::Rejected;
+      return Provided::Rejected;
     }
-    // The CONNECT tunnel preallocates exactly one recv FSM, seeded at construction; the
-    // first request id takes that buffer. Additional concurrent streams mint a fresh,
-    // CORRECTLY-SIZED accumulator via `ReqBufAlloc::fresh` — NOT `ReqBuf::default()`,
-    // whose `Vec` value is empty (zero capacity) and would reject the second stream's
-    // first HEADERS with `FrameError`. (A borrowed-buffer connection's `fresh` is an
-    // empty slice, so it supports only the seeded tunnel stream — bare multi-stream
-    // buffering is a later task.)
-    let (buf, seeded) = match self.req_seed.take() {
-      Some(buf) => (buf, true),
-      None => (ReqBuf::fresh(), false),
-    };
+    self.register_request_stream(id);
+    Provided::Registered
+  }
+
+  /// Puts a fresh [`StreamEntry`] for request stream `id` into the store and — on a
+  /// [`Tunnel`] connection only — records the CONNECT tunnel-slot pointer `tunnel_id`
+  /// the first time. The caller has checked that `id` is new and may be registered.
+  ///
+  /// The tunnel-vs-general identity is NOT stored per entry — the error scope and
+  /// establish split derive from the connection's [`Mode`] marker (`Mo::IS_TUNNEL`). The
+  /// `tunnel_id` pointer is recorded ONLY on a [`Tunnel`] connection (the first request
+  /// id is the one tunnel); a [`General`] connection records no tunnel pointer (the
+  /// general API is id-explicit, every stream per-stream scoped — RFC 9114 §4.1.2).
+  fn register_request_stream(&mut self, id: StreamId) {
     // Seed the send half-FSM by role: a CLIENT registers a stream only when it has
     // already enqueued the request HEADERS (`open_request` / `open_with`), so it starts
     // in `RequestSent` (request body may follow); an inbound SERVER request stream has
@@ -5440,7 +4923,14 @@ where
     } else {
       SendState::Idle
     };
-    let mut entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded, Mo::IS_TUNNEL);
+    let mut entry = StreamEntry::new(send, Mo::IS_TUNNEL);
+    // A priority that overtook its request (RFC 9218 §7).
+    if !Mo::IS_TUNNEL
+      && !Ro::IS_CLIENT
+      && let Some(ex) = self.extras.as_deref_mut()
+    {
+      entry.priority = ex.early_priorities.take(id);
+    }
     if Mo::IS_TUNNEL && Ro::IS_CLIENT {
       if self.tunnel_request_datagrams {
         entry.datagrams = DatagramState::EnabledProtocol;
@@ -5448,41 +4938,7 @@ where
         entry.datagrams = DatagramState::PendingUnknownProtocol;
       }
     }
-    if let Err(returned) = self.streams.insert(id, entry) {
-      if returned.seeded
-        && let Some(buf) = returned.fsm.into_buffer()
-      {
-        self.req_seed = Some(buf);
-      }
-      // If a tunnel client already queued / partly wrote an `OpenRequest` for this
-      // stream, bind it to `id` BEFORE enqueueing the capacity reset so `purge_stream`
-      // drops any remaining HEADERS suffix and `poll_transmit` never offers stale
-      // request bytes after `RESET_STREAM`.
-      if Mo::IS_TUNNEL && Ro::IS_CLIENT && self.tunnel_id.is_none() {
-        self.tx.bind_open_request(id);
-      }
-      // At store capacity: drop the overflow stream and abort BOTH directions
-      // (`RESET_STREAM` then `STOP_SENDING`, RFC 9114 §4.1.1) — `H3_REQUEST_REJECTED`
-      // on a server (unprocessed request, safely retriable) or `H3_REQUEST_CANCELLED` on
-      // a client (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers). The entry
-      // was never inserted, so `reset_stream`'s `streams.remove` would no-op — record the
-      // abort directly via `enqueue_stream_reset`, which puts it in the dedicated reset
-      // channel (and purges any bound `OpenRequest` suffix). `poll_transmit` emits it
-      // FIRST and unconditionally — never byte-ring-gated, so it is delivered even under
-      // a full ring. NOT connection-fatal; the driver also bounds concurrency via QUIC
-      // `MAX_STREAMS`.
-      // The rejected id was never inserted, so it is absent from the store like a freed
-      // reset id: the inbound entrances absorb the peer's already-in-flight bytes on it
-      // by its type (a store-absent request id), never as a fresh uni stream.
-      self.enqueue_stream_reset(id, Self::capacity_overflow_error().code(), true);
-      if !Ro::IS_CLIENT {
-        self.qpack_cancel_inbound_stream(id);
-      }
-      if self.phase.is_failed() {
-        return RequestRegister::Failed;
-      }
-      return RequestRegister::Rejected;
-    }
+    self.streams.insert(id, entry);
     // On a `Tunnel` connection the first registered request id names the single CONNECT
     // tunnel slot. A `General` connection records no tunnel pointer (per-stream scoped).
     // Bind any outstanding `OpenRequest` transmit to `Existing(id)` so a partial write
@@ -5503,40 +4959,22 @@ where
         None => self.request_ids_spent = true,
       }
     }
-    RequestRegister::Inserted
   }
 
   /// Removes `id` from `streams` without clearing its `PushTracker` binding
   /// (used by `reset_stream` so the server can purge `self.tx` first and
   /// inspect whether the push-stream preamble ever left `TxRing`).
   fn remove_stream_defer_push_binding(&mut self, id: StreamId) -> Option<RemovedStream> {
-    let entry = self.streams.remove(id)?;
-    let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
-    let is_push = entry.is_push;
-    if entry.seeded
-      && let Some(buf) = entry.fsm.into_buffer()
-    {
-      self.req_seed = Some(buf);
-    }
-    Some(RemovedStream { peer_open, is_push })
+    self.streams.remove(id).map(|entry| entry.removed())
   }
 
-  /// Removes `id` from `streams`, recycling the seeded HEADERS accumulator buffer back
-  /// into `req_seed` if this entry owned it so the next sequential request stream on a
-  /// borrowed-buffer connection can reuse it.
+  /// Removes `id` from `streams`.
   fn remove_stream(&mut self, id: StreamId) -> Option<RemovedStream> {
-    let entry = self.streams.remove(id)?;
-    let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
-    let is_push = entry.is_push;
-    if entry.seeded
-      && let Some(buf) = entry.fsm.into_buffer()
-    {
-      self.req_seed = Some(buf);
-    }
-    if is_push {
+    let removed = self.streams.remove(id)?.removed();
+    if removed.is_push {
       self.clear_push_stream_binding(id);
     }
-    Some(RemovedStream { peer_open, is_push })
+    Some(removed)
   }
 
   /// Removes a server outbound push stream from `streams` on `finish()` without
@@ -5544,29 +4982,16 @@ where
   /// before the queued FIN reaches QUIC can still purge `self.tx` and emit
   /// `RESET_STREAM(H3_REQUEST_CANCELLED)`.
   fn remove_stream_keep_push_binding(&mut self, id: StreamId) {
-    let Some(entry) = self.streams.remove(id) else {
-      return;
-    };
-    if entry.seeded
-      && let Some(buf) = entry.fsm.into_buffer()
-    {
-      self.req_seed = Some(buf);
-    }
+    let _ = self.streams.remove(id);
   }
 
-  /// Removes the stream at stable slot `idx` in O(1), recycling its seeded HEADERS
-  /// accumulator buffer back into `req_seed` if owned and clearing `tunnel_id` if it
+  /// Removes the stream at stable slot `idx` in O(1), clearing `tunnel_id` if it
   /// matched the removed stream.
   fn remove_stream_at(&mut self, idx: usize) {
-    let Some((id, entry)) = self.streams.remove_at(idx, StoreToken::new()) else {
+    let Some((id, entry)) = self.streams.remove_at(idx) else {
       return;
     };
     let is_push = entry.is_push;
-    if entry.seeded
-      && let Some(buf) = entry.fsm.into_buffer()
-    {
-      self.req_seed = Some(buf);
-    }
     if self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }
@@ -5577,12 +5002,11 @@ where
 
   /// Schedules a local `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING`)
   /// for the peer-reset `General` stream at already-resolved stable slot `idx` whose
-  /// local send half had not yet finished on the wire, immediately recycling any seeded
-  /// HEADERS buffer (and dropping any unseeded recv buffer).
+  /// local send half had not yet finished on the wire, and drops its parser.
   ///
-  /// Kept strictly separate from `pending_resets` on every storage tier so peer
-  /// cancellations never occupy the bounded inline slots required by application
-  /// `reset_stream`, carrier errors, or capacity backstops regardless of callback order:
+  /// Kept strictly separate from `pending_resets` so peer cancellations never occupy
+  /// the places required by application `reset_stream` and carrier errors
+  /// regardless of callback order:
   /// the stream parks in place inside its existing `streams` slot (`CancelPending`),
   /// stays counted against `streams` until emitted with an explicit cap of
   /// [`MAX_PENDING_PEER_CANCELS`] (failing closed with [`H3Error::ExcessiveLoad`] if
@@ -5593,10 +5017,7 @@ where
   /// The stream has no abort recorded in `pending_resets`: the only caller,
   /// [`handle_stream_reset`](Self::handle_stream_reset), has reconciled deferred resets
   /// and found it live, and registration refuses an id whose abort is pending.
-  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize) {
     if self.cancel_len >= MAX_PENDING_PEER_CANCELS {
       self.remove_stream_at(idx);
       self.fail(H3Error::ExcessiveLoad);
@@ -5605,21 +5026,15 @@ where
     let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
       return;
     };
-    let Some(entry) = self.streams.get_at_mut(idx, StoreToken::new()) else {
+    let Some(entry) = self.streams.get_at_mut(idx) else {
       return;
     };
-    let reclaimed = entry.fsm.replace_with_cancel(None);
-    if entry.seeded {
-      if let Some(buf) = reclaimed {
-        self.req_seed = Some(buf);
-      }
-      entry.seeded = false;
-    }
+    entry.fsm = StreamSlotFsm::CancelPending { next: None };
     let is_push = entry.is_push;
     entry.peer_closed = true;
     if let Some(tail_tag) = self.cancel_tail {
       let tail_idx = tail_tag.get().saturating_sub(1);
-      if let Some(tail) = self.streams.get_at_mut(tail_idx, StoreToken::new()) {
+      if let Some(tail) = self.streams.get_at_mut(tail_idx) {
         tail.fsm.set_next_cancel(Some(slot_tag));
       }
       self.cancel_tail = Some(slot_tag);
@@ -5643,7 +5058,7 @@ where
   fn take_peer_cancel(&mut self) -> Option<StreamId> {
     let head_tag = self.cancel_head?;
     let head_idx = head_tag.get().saturating_sub(1);
-    let (id, entry) = self.streams.remove_at(head_idx, StoreToken::new())?;
+    let (id, entry) = self.streams.remove_at(head_idx)?;
     self.cancel_head = entry.fsm.next_cancel();
     if self.cancel_head.is_none() {
       self.cancel_tail = None;
@@ -5698,17 +5113,6 @@ where
     }
   }
 
-  /// Error code for a local `StreamStore` capacity overflow: RFC 9114 §4.1.1 reserves
-  /// `H3_REQUEST_REJECTED` for servers rejecting an unprocessed request; a client
-  /// cancelling its own overflow stream sends `H3_REQUEST_CANCELLED`.
-  const fn capacity_overflow_error() -> H3Error {
-    if Ro::IS_CLIENT {
-      H3Error::RequestCancelled
-    } else {
-      H3Error::RequestRejected
-    }
-  }
-
   /// Whether this server rejects the new request stream `id` for arriving at or above
   /// its GOAWAY identifier (RFC 9114 §5.2): a client-initiated bidirectional stream ID
   /// (RFC 9000 §2.1) at or above `local_goaway`. Never true on a client, whose GOAWAY
@@ -5734,16 +5138,13 @@ where
   /// recommends for a cancelled request.
   ///
   /// The id is never registered, so it needs no per-stream state: its late bytes and
-  /// close are absorbed as a store-absent request id. The explicit abort is best effort,
-  /// unlike the capacity backstop's: RFC 9114 §5.2 asks for it with a SHOULD, "in order
+  /// close are absorbed as a store-absent request id. The explicit abort is best effort:
+  /// RFC 9114 §5.2 asks for it with a SHOULD, "in order
   /// to clean up transport state", and the GOAWAY has already told the peer that this
   /// stream will not be processed. So a reset channel full of other aborts skips it
   /// rather than failing a graceful shutdown with `H3_EXCESSIVE_LOAD` when a burst of
   /// requests was in flight, and a required reset may later take its place.
-  fn reject_after_goaway(&mut self, id: StreamId)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn reject_after_goaway(&mut self, id: StreamId) {
     if !self.phase.is_failed() {
       let _ = self
         .pending_resets
@@ -5755,14 +5156,15 @@ where
   /// Resets request stream `id` with application error `code`: records the abort in the
   /// dedicated reset channel (the SOLE source of `RESET_STREAM` — a QUIC `RESET_STREAM`
   /// carrying no bytes, the driver issues `reset_stream(id, code)` on QUIC), purges the
-  /// stream's already-queued DATA/FIN from the transmit ring, frees the stream's
-  /// [`StreamStore`] slot, and leaves the connection and every OTHER stream live. This
+  /// stream's already-queued DATA/FIN from the transmit ring, forgets the stream, and
+  /// leaves the connection and every OTHER stream live. This
   /// is the stream-scoped counterpart to the connection-fatal `fail` transition: the
   /// connection `phase` is unchanged (it stays `Open` / `Handshaking` / `Closing`) and
-  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It holds
-  /// four required aborts that [`poll_transmit`](Self::poll_transmit) has not yet sent
-  /// (a best-effort GOAWAY rejection gives up its place to one), and recording a fifth
-  /// fails the connection with [`H3Error::ExcessiveLoad`] rather than drop the abort.
+  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It has
+  /// [`Limits::with_max_aborts`] places for required aborts that
+  /// [`poll_transmit`](Self::poll_transmit) has not yet sent (a best-effort GOAWAY rejection
+  /// gives up its place to one), and one more fails the connection with
+  /// [`H3Error::ExcessiveLoad`] rather than drop the abort.
   ///
   /// Used for stream-scoped errors on a GENERAL (non-tunnel) request stream — a
   /// malformed message / validator violation / premature DATA (RFC 9114 §4.1.2) — and
@@ -5775,7 +5177,10 @@ where
   /// [`handle_stream_reset`](Self::handle_stream_reset)), or if the connection is
   /// already `Failed` (a reset is moot then, and a stale `RESET_STREAM` must not follow
   /// the terminal `ConnError`). If `id` was the tunnel-slot pointer (`tunnel_id`) it is
-  /// cleared.
+  /// cleared. A half that was over already is not signalled again: no `RESET_STREAM`
+  /// comes for a stream on which the peer asked us to stop
+  /// ([`handle_stop_sending`](Self::handle_stop_sending)), and no `STOP_SENDING` when the
+  /// peer had ended.
   ///
   /// EXACTLY-ONCE (RFC 9114 §4.1.2 — at most one `RESET_STREAM` per stream): pending
   /// carrier-recorded resets are reconciled FIRST (their slots freed + DATA purged), so
@@ -5783,12 +5188,7 @@ where
   /// membership check below. As a second guard, an `id` already in the reset channel is
   /// left to that recorded abort — the FIRST code wins; this call does not record a
   /// second with a possibly-different `code`.
-  #[allow(private_bounds)]
-  pub fn reset_stream(&mut self, id: StreamId, code: u64)
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn reset_stream(&mut self, id: StreamId, code: u64) {
     self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
       return;
@@ -5819,19 +5219,15 @@ where
   /// [`handle_stream_fin`](Self::handle_stream_fin) knows all three from its entrance
   /// and its one lookup, so its stream-scoped resets call this directly and search the
   /// store only to remove the entry.
-  fn reset_live_stream(&mut self, id: StreamId, code: u64)
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn reset_live_stream(&mut self, id: StreamId, code: u64) {
     // A reset for `id` already recorded already owns this stream's single abort — do not
     // record a duplicate with a different code (first code wins).
-    if self.pending_resets.contains(id) || self.has_push_abort_for(id) {
+    if self.pending_resets.resets(id) || self.has_push_abort_for(id) {
       return;
     }
     if let Some(removed) = self.remove_stream_defer_push_binding(id) {
       let peer_open = removed.peer_open;
-      if !(removed.is_push && !Ro::IS_CLIENT) {
+      if !removed.unseen && !(removed.is_push && !Ro::IS_CLIENT) {
         self.qpack_cancel_inbound_stream(id);
       }
       if self.tunnel_id == Some(id) {
@@ -5843,7 +5239,6 @@ where
         // so emit `STOP_SENDING` only while the peer's sending half is still open
         // (RFC 9000 §3.5) and absorb any late in-flight bytes until peer FIN/RESET.
         if peer_open {
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if let Some(push) = self
             .extras
             .as_deref_mut()
@@ -5853,61 +5248,179 @@ where
           }
           self.enqueue_stream_stop(id, code);
         }
+      } else if removed.send_stopped {
+        // The driver resets our half itself, so only the peer's may still need a signal.
+        if peer_open {
+          self.enqueue_stream_stop(id, code);
+        }
       } else {
         // Request stream or server outbound push stream (for server push streams
         // `peer_open` is false, so only `RESET_STREAM` is emitted).
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         let server_push_id = if removed.is_push && !Ro::IS_CLIENT {
           self.push_ref().and_then(|p| p.push_id_of(id))
         } else {
           None
         };
-        let purge = self.enqueue_stream_reset_with_purge(id, code, peer_open);
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        let purge = self.enqueue_stream_reset(id, code, peer_open);
         if removed.is_push {
-          self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
-          if let Some(pid) = server_push_id
-            && let Some(push) = self
-              .extras
-              .as_deref_mut()
-              .and_then(|ex| ex.push.as_deref_mut())
-          {
-            let _ = push.mark_cancelled(false, pid, false, false);
-            push.queue_cancel_push(pid);
-          }
+          self.take_back_server_push(id, server_push_id, &purge);
         }
-        #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-        let _ = purge;
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       return;
     }
     // Server outbound push stream whose FIN was already queued via `finish()`
     // (removed from `streams`) but not yet flushed to QUIC: purge its queued
     // bytes, release its push binding, emit `RESET_STREAM`, and send `CANCEL_PUSH`.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if !Ro::IS_CLIENT
       && let Some(pid) = self.push_ref().and_then(|p| p.push_id_of(id))
     {
-      let purge = self.enqueue_stream_reset_with_purge(id, code, false);
-      self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
-      if let Some(push) = self
-        .extras
-        .as_deref_mut()
-        .and_then(|ex| ex.push.as_deref_mut())
-      {
-        let _ = push.mark_cancelled(false, pid, false, false);
-        push.queue_cancel_push(pid);
-      }
+      let purge = self.enqueue_stream_reset(id, code, false);
+      self.take_back_server_push(id, Some(pid), &purge);
     }
   }
 
-  /// Records a required `STOP_SENDING`-only abort for a client inbound push
-  /// stream `id` (RFC 9000 §3.5: no local send half on a peer uni stream).
-  fn enqueue_stream_stop(&mut self, id: StreamId, code: u64)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  /// Takes back the promise of the push stream `id` that this server sends: releases the
+  /// stream's binding, and queues `CANCEL_PUSH` for its `push_id`. The caller has removed
+  /// the stream and dropped what was queued for it, which `purge` describes.
+  fn take_back_server_push(
+    &mut self,
+    id: StreamId,
+    push_id: Option<u64>,
+    purge: &queue::PurgeSummary,
+  ) {
+    self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
+    if let Some(push_id) = push_id
+      && let Some(push) = self
+        .extras
+        .as_deref_mut()
+        .and_then(|ex| ex.push.as_deref_mut())
+    {
+      let _ = push.mark_cancelled(false, push_id, false, false);
+      push.queue_cancel_push(push_id);
+    }
+  }
+
+  /// The peer has asked us to stop sending on `id` (a QUIC `STOP_SENDING` frame): our
+  /// half of the stream is over, and the peer's goes on.
+  ///
+  /// The driver sends the `RESET_STREAM` that RFC 9000 §3.5 demands. This call queues
+  /// nothing for the stream, and what waited for it is dropped: no octet of it, no FIN and
+  /// no [`StreamKind::ResetStream`] comes any more.
+  ///
+  /// - **A request stream:** its head, DATA and FIN go as far as they are not sent. Every
+  ///   later send on it, a datagram too, answers as after
+  ///   [`finish`](Connection::finish). What the peer sends on it, its FIN and its reset
+  ///   are taken as before. If the peer's half was over, the connection forgets the
+  ///   stream.
+  /// - **The stream of a [`Tunnel`] connection:** the same. No [`Event::Reset`] comes and
+  ///   the connection stays; [`accept_with`](Connection::accept_with) and
+  ///   [`send_data`](Connection::send_data) are [`Error::Closed`] from then on, and a
+  ///   [`close`](Connection::close) sends no FIN.
+  /// - **A push stream that this server sends** ends as
+  ///   [`reset_stream`](Self::reset_stream) ends it, without the `RESET_STREAM`.
+  /// - **Our control stream or one of our QPACK streams:** the connection fails with
+  ///   [`H3Error::ClosedCriticalStream`]. No peer may ask for this (RFC 9114 §6.2.1,
+  ///   RFC 9204 §4.2).
+  /// - **Any other stream,** and one whose sending half is over with nothing queued:
+  ///   nothing.
+  pub fn handle_stop_sending(&mut self, id: StreamId) {
+    self.reconcile_qpack_decoder_error();
+    self.reconcile_pending_resets();
+    if self.phase.is_failed() {
+      return;
+    }
+    if self.role_of(id).is_some_and(is_sent_critical_role) {
+      self.fail(H3Error::ClosedCriticalStream);
+      return;
+    }
+    // Parked until our own `RESET_STREAM` is sent: nothing is queued for it, and the
+    // answer to the peer is on its way.
+    if self
+      .streams
+      .get(id)
+      .is_some_and(StreamEntry::is_cancel_pending)
+    {
+      return;
+    }
+    if !Ro::IS_CLIENT && is_server_uni(id.get()) {
+      let push_id = self.push_ref().and_then(|p| p.push_id_of(id));
+      if self.remove_stream_defer_push_binding(id).is_some() || push_id.is_some() {
+        let purge = self.purge_stream_tx_summary(id);
+        self.take_back_server_push(id, push_id, &purge);
+      }
+      return;
+    }
+    // Also for an id without an entry: `finish` removes the entry of a stream whose peer
+    // had ended, while its DATA and FIN may still wait in the ring.
+    self.purge_stream_tx(id);
+    let Some(entry) = self.streams.get_mut(id) else {
+      return;
+    };
+    entry.send = SendState::Closed;
+    entry.send_body = BodyPhase::Done;
+    entry.send_stopped = true;
+    if !entry.peer_open() {
+      self.forget_stream(id);
+    }
+  }
+
+  /// We do not want the rest of what the peer sends on request stream `id`: its half of
+  /// the stream is over, and ours goes on. Queues a `STOP_SENDING` with `code`
+  /// ([`StreamKind::StopSending`]), and no `RESET_STREAM`.
+  ///
+  /// From then on [`handle_stream`](Self::handle_stream) takes what still arrives on `id`
+  /// unseen, without a frame and without an error, and the peer's reset changes nothing.
+  /// [`handle_stream_fin`](Self::handle_stream_fin) is [`Error::Closed`]: nobody has
+  /// looked at the rest, so nobody can say that the message was whole. A field section
+  /// that waits for the peer's QPACK encoder stream is given up, and no
+  /// [`Event::StreamUnblocked`] comes for it. If our half was over already, the
+  /// connection forgets the stream.
+  ///
+  /// It works before the peer's head is complete too. For a stream whose peer's half is
+  /// over, and for any other id, it does nothing: a push is given up with
+  /// [`cancel_push`](Connection::cancel_push).
+  ///
+  /// The `STOP_SENDING` takes one of the places for aborts that
+  /// [`poll_transmit`](Self::poll_transmit) has not sent yet
+  /// ([`Limits::with_max_aborts`]), as an abort of [`reset_stream`](Self::reset_stream)
+  /// does: with none left the connection fails with [`H3Error::ExcessiveLoad`].
+  pub fn stop_receiving(&mut self, id: StreamId, code: u64) {
+    self.reconcile_qpack_decoder_error();
+    self.reconcile_pending_resets();
+    if self.phase.is_failed() {
+      return;
+    }
+    let Some(entry) = self.streams.get_mut(id) else {
+      return;
+    };
+    if entry.is_push || entry.is_cancel_pending() || !entry.peer_open() {
+      return;
+    }
+    entry.peer_closed = true;
+    let send_over = entry.send == SendState::Closed;
+    if !entry.unseen {
+      entry.stop_reading();
+      // For QPACK an abandoned stream is a cancelled one (RFC 9204 §2.2.2.2).
+      self.qpack_cancel_inbound_stream(id);
+    }
+    self.enqueue_stream_stop(id, code);
+    if send_over {
+      self.forget_stream(id);
+    }
+  }
+
+  /// Removes `id`, both halves of which are over, and the tunnel pointer if it names it.
+  fn forget_stream(&mut self, id: StreamId) {
+    self.remove_stream(id);
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+  }
+
+  /// Records a required `STOP_SENDING`-only abort: for a client's inbound push stream
+  /// (RFC 9000 §3.5: no local send half on a peer uni stream), or for a request stream
+  /// whose peer's half the driver has stopped.
+  fn enqueue_stream_stop(&mut self, id: StreamId, code: u64) {
     if self.phase.is_failed() {
       return;
     }
@@ -5918,20 +5431,11 @@ where
 
   /// Withdraws an orphaned dependent server push stream whose sole queued
   /// `PUSH_PROMISE` was discarded before reaching QUIC.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn withdraw_orphaned_push_stream(&mut self, orphaned: crate::push::OrphanedPush)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn withdraw_orphaned_push_stream(&mut self, orphaned: crate::push::OrphanedPush) {
     let Some(bound_sid) = orphaned.bound_stream else {
       return;
     };
-    if let Some(entry) = self.streams.remove(bound_sid)
-      && entry.seeded
-      && let Some(buf) = entry.fsm.into_buffer()
-    {
-      self.req_seed = Some(buf);
-    }
+    let _ = self.streams.remove(bound_sid);
     let ps = self.tx.purge_stream(bound_sid);
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
@@ -5951,11 +5455,7 @@ where
 
   /// Server: withdraws all wholly unstarted queued `PUSH_PROMISE` transmits
   /// (and any dependent push streams) when peer `GOAWAY` arrives (RFC 9114 §5.2).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn withdraw_unstarted_server_pushes(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn withdraw_unstarted_server_pushes(&mut self) {
     if Ro::IS_CLIENT {
       return;
     }
@@ -5987,24 +5487,16 @@ where
     }
   }
 
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn withdraw_unstarted_server_pushes(&mut self) {}
-
   /// Purges queued transmits for `id` from `self.tx`, reconciling any
   /// already-completed or discarded outbound `PUSH_PROMISE` frames on `id` and
   /// withdrawing any dependent outbound push streams whose sole promise was
   /// discarded before reaching QUIC.
-  fn purge_stream_tx_summary(&mut self, id: StreamId) -> queue::PurgeSummary
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn purge_stream_tx_summary(&mut self, id: StreamId) -> queue::PurgeSummary {
     let summary = self.tx.purge_stream(id);
     if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
       self.last_tx = LastTransmit::None;
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     self.reconcile_purged_qpack_tokens(id, &summary);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if !Ro::IS_CLIENT {
       for _ in 0..summary.completed_promises {
         self.ack_queued_push_promise(id);
@@ -6023,73 +5515,43 @@ where
     summary
   }
 
-  fn purge_stream_tx(&mut self, id: StreamId) -> bool
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn purge_stream_tx(&mut self, id: StreamId) -> bool {
     self.purge_stream_tx_summary(id).purged_uncompleted
   }
 
-  fn enqueue_stream_reset_with_purge(
-    &mut self,
-    id: StreamId,
-    code: u64,
-    stop: bool,
-  ) -> queue::PurgeSummary
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
+  /// `STOP_SENDING` too when `stop` is true, RFC 9114 §4.1.1) and purges the stream's
+  /// already-queued ordinary transmits ([`Existing(id)`](StreamKind::Existing) DATA/FIN,
+  /// freeing held bodies) from the byte [`TxRing`], so no stale same-stream transmit is
+  /// ever yielded once the stream is reset (RFC 9114 §4.1.2). The abort itself is emitted
+  /// LATER, directly from the channel by [`poll_transmit`](Self::poll_transmit) — never
+  /// from the byte ring — so it can never be ring-slot-gated, dropped, or stranded behind
+  /// a held front transmit. The purge is therefore DECOUPLED from the abort: it only
+  /// drops stale DATA and neither gates nor is gated by emission.
+  ///
+  /// Callers do their own slot bookkeeping first, so the recorded entry is marked
+  /// already-reconciled. A no-op when already `Failed` (a reset is moot — a stale
+  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by
+  /// id (FIRST code wins); a full channel is pathological (its distinct
+  /// undrained resets), so the connection fails closed ([`H3Error::ExcessiveLoad`])
+  /// rather than silently dropping the abort.
+  fn enqueue_stream_reset(&mut self, id: StreamId, code: u64, stop: bool) -> queue::PurgeSummary {
     if self.phase.is_failed() {
       return queue::PurgeSummary::default();
     }
-    // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
-    // decoupled from the abort, which emits from the channel below.
     let summary = self.purge_stream_tx_summary(id);
-    self.purge_datagrams(id);
     if !self.pending_resets.record_reconciled(id, code, stop) {
       self.fail(H3Error::ExcessiveLoad);
     }
     summary
   }
 
-  /// Records `id`'s abort into the dedicated reset channel (`RESET_STREAM`, and
-  /// `STOP_SENDING` too when `stop` is true, e.g. capacity cancellation per RFC 9114
-  /// §4.1.1) and purges the stream's already-queued ordinary transmits
-  /// ([`Existing(id)`](StreamKind::Existing) DATA/FIN, freeing held bodies) from the
-  /// byte [`TxRing`], so no stale same-stream transmit is ever yielded once the stream
-  /// is reset (RFC 9114 §4.1.2). The abort itself is emitted LATER, directly from the
-  /// channel by [`poll_transmit`](Self::poll_transmit) — never from the byte ring — so
-  /// it can never be ring-slot-gated, dropped, or stranded behind a held front
-  /// transmit. The purge is therefore DECOUPLED from the abort: it only drops stale
-  /// DATA and neither gates nor is gated by emission.
-  ///
-  /// Requires NO existing [`StreamStore`] entry — the capacity backstop's at-capacity
-  /// stream was never inserted, yet must still be aborted on the wire; its purge drops
-  /// any bound `OpenRequest` suffix (or no-ops if none was queued). Callers do their
-  /// own slot bookkeeping first, so the recorded entry is marked already-reconciled.
-  /// A no-op when already `Failed` (a reset is moot — a stale
-  /// `RESET_STREAM` must not follow the terminal `ConnError`). Recording is deduped by
-  /// id (FIRST code wins); a full channel is pathological (`RESET_CAP` distinct
-  /// undrained resets), so the connection fails closed ([`H3Error::ExcessiveLoad`])
-  /// rather than silently dropping the abort.
-  fn enqueue_stream_reset(&mut self, id: StreamId, code: u64, stop: bool)
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let _ = self.enqueue_stream_reset_with_purge(id, code, stop);
-  }
-
   /// Reconciles any NOT-YET-RECONCILED entries in the dedicated reset channel against
   /// `streams` and the transmit ring, ONE-SHOT per reset, WITHOUT emitting (or removing)
-  /// any abort. For each unreconciled deferred carrier reset it frees the
-  /// [`StreamStore`] slot (clearing the tunnel-slot pointer `tunnel_id` if it matched),
-  /// purges the stream's already-queued DATA/FIN from the ring, and clears a pending
-  /// `STOP_SENDING` when the peer's sending half had already ended
-  /// (`peer_closed || peer_fin_pending`). None of these steps can fail the connection
-  /// (with no `EventBuf` bound, `fail` is out of reach), so an entrance's own `Failed`
-  /// check still holds after reconciling.
+  /// any abort. For each unreconciled deferred carrier reset it frees the store slot
+  /// (clearing the tunnel-slot pointer `tunnel_id` if it matched), purges the stream's
+  /// already-queued DATA/FIN from the ring, and clears a pending `STOP_SENDING` when the
+  /// peer's sending half had already ended (`peer_closed || peer_fin_pending`).
   ///
   /// Run at the head of every `&mut self` entry that can observe the effect — the inbound
   /// entrances ([`handle_stream`](Self::handle_stream),
@@ -6102,65 +5564,30 @@ where
   /// is therefore reconciled at whichever entrance comes first, whatever stream that
   /// entrance is about; that changes only when its slot is freed and its queue purged,
   /// never which signals are emitted or with what codes.
-  fn reconcile_pending_resets(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    // Snapshot and mark unreconciled ids first so the per-id `&mut self` store / ring
-    // calls below do not hold a borrow of `pending_resets`. At most `RESET_CAP` ids; the
-    // aborts stay recorded for `poll_transmit` to emit.
-    for id in self
-      .pending_resets
-      .take_unreconciled_ids()
-      .into_iter()
-      .flatten()
-    {
+  fn reconcile_pending_resets(&mut self) {
+    // The aborts stay recorded for `poll_transmit` to emit.
+    while let Some(id) = self.pending_resets.take_unreconciled() {
       self.finish_reconcile_reset(id);
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    while let Some(sid) = self
+      .extras
+      .as_deref_mut()
+      .and_then(|ex| ex.push.as_deref_mut())
+      .and_then(crate::push::PushTracker::pop_deferred_remove_stream)
     {
-      self.reconcile_deferred_qpack_retires();
-      while let Some(sid) = self
-        .extras
-        .as_deref_mut()
-        .and_then(|ex| ex.push.as_deref_mut())
-        .and_then(crate::push::PushTracker::pop_deferred_remove_stream)
-      {
-        let _ = self.remove_stream(sid);
-        self.qpack_cancel_inbound_stream(sid);
-      }
-    }
-  }
-
-  /// Removes the client push streams a `Frames` carrier retired because their peer
-  /// had already ended them when a stream-scoped error was found.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn reconcile_deferred_qpack_retires(&mut self) {
-    let mut retired = std::vec::Vec::new();
-    if let Some(q) = self.qpack_mut()
-      && !q.decoder.deferred_retire.is_empty()
-    {
-      core::mem::swap(&mut retired, &mut q.decoder.deferred_retire);
-    }
-    for (id, _is_push) in retired {
-      let _ = self.remove_stream(id);
+      let _ = self.remove_stream(sid);
+      self.qpack_cancel_inbound_stream(sid);
     }
   }
 
   /// Completes slot removal, DATA purge, and `STOP_SENDING` bookkeeping for an already
   /// marked-reconciled deferred reset `id`.
-  fn finish_reconcile_reset(&mut self, id: StreamId)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn finish_reconcile_reset(&mut self, id: StreamId) {
     let removed = self.remove_stream(id);
     if removed.is_some() && self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }
     let _ = self.purge_stream_tx(id);
-    self.purge_datagrams(id);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if Ro::IS_CLIENT
       && matches!(removed, Some(ref r) if r.is_push && r.peer_open)
       && let Some(push) = self
@@ -6170,8 +5597,13 @@ where
     {
       push.record_ignored_push_stream(id);
     }
-    if matches!(removed, Some(r) if !r.peer_open) {
-      self.pending_resets.clear_stop(id);
+    if let Some(removed) = removed {
+      if !removed.peer_open {
+        self.pending_resets.clear_stop(id);
+      }
+      if removed.send_stopped {
+        self.pending_resets.clear_reset(id);
+      }
     }
   }
 
@@ -6188,11 +5620,7 @@ where
   ///   [`reset_live_stream`](Self::reset_live_stream): the FIN branch's own lookup
   ///   already found `id` live and not `CancelPending`, so
   ///   [`reset_stream`](Self::reset_stream)'s guard lookup is not repeated.
-  fn fail_or_reset_stream(&mut self, id: StreamId, error: H3Error)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-  {
+  fn fail_or_reset_stream(&mut self, id: StreamId, error: H3Error) {
     if Mo::IS_TUNNEL || is_connection_error(error) {
       self.fail(error);
     } else {
@@ -6204,10 +5632,7 @@ where
   /// GOAWAY or local [`goaway`](Self::goaway)); an already-polled zero-progress head is
   /// deferred until [`poll_transmit`](Self::poll_transmit) so a driver that already
   /// allocated the stream can still register it via `provide_stream` first.
-  fn withdraw_unstarted_open_requests(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn withdraw_unstarted_open_requests(&mut self) {
     if Ro::IS_CLIENT && self.tx.withdraw_open_requests() > 0 {
       self.request_sent = false;
       self.tunnel_request_datagrams = false;
@@ -6226,33 +5651,30 @@ where
   /// `Created`, and a retry would emit a SECOND (partial) setup sequence, opening
   /// duplicate critical streams the peer rejects with `H3_STREAM_CREATION_ERROR`.
   /// The three enqueues below therefore cannot individually fail on a full ring.
-  fn enqueue_setup(&mut self) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn enqueue_setup(&mut self) -> Result<(), Error> {
     const SETUP_TRANSMITS: usize = 3;
-    if !self.tx.has_capacity_mut(SETUP_TRANSMITS) {
+    if !self.tx.has_capacity(SETUP_TRANSMITS) {
       return Err(Error::WouldBlock);
     }
     let settings = self.settings_local;
     // Control stream: type byte 0x00, then a SETTINGS frame.
     self
       .tx
-      .enqueue(StreamKind::OpenUni(StreamRole::ControlOut), false, |out| {
+      .enqueue_small(StreamKind::OpenUni(StreamRole::ControlOut), false, |out| {
         write_control_settings(out, &settings)
       })
       .map_err(map_tx)?;
     // QPACK encoder stream: just the type byte (then idle).
     self
       .tx
-      .enqueue(StreamKind::OpenUni(StreamRole::QpackEncOut), false, |out| {
+      .enqueue_small(StreamKind::OpenUni(StreamRole::QpackEncOut), false, |out| {
         write_type_byte(out, STREAM_TYPE_QPACK_ENC)
       })
       .map_err(map_tx)?;
     // QPACK decoder stream: just the type byte (then idle).
     self
       .tx
-      .enqueue(StreamKind::OpenUni(StreamRole::QpackDecOut), false, |out| {
+      .enqueue_small(StreamKind::OpenUni(StreamRole::QpackDecOut), false, |out| {
         write_type_byte(out, STREAM_TYPE_QPACK_DEC)
       })
       .map_err(map_tx)?;
@@ -6291,19 +5713,12 @@ where
   /// tell the driver to open the request stream after receipt, so it is dropped and
   /// [`open_with`](Self::open_with) refuses from then on. A request the driver already
   /// holds, even partly written, was initiated before receipt and finishes.
-  fn handle_control(&mut self, bytes: &[u8]) -> Result<(), H3Error>
-  where
-    CtrlBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-  {
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  fn handle_control(&mut self, bytes: &[u8]) -> Result<usize, H3Error> {
     let fed = {
       let Self {
         ctrl,
         events,
         streams,
-        req_seed,
         tunnel_id,
         tx,
         last_tx,
@@ -6311,7 +5726,7 @@ where
         extras,
         ..
       } = self;
-      ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
+      ctrl.feed(Ro::IS_CLIENT, bytes, events, &mut |action| match action {
         CtrlAction::CheckPushPriority(push_id) => {
           // RFC 9218 §7.2: push PRIORITY_UPDATE MUST reference a Push ID that
           // the server has actually transmitted in a PUSH_PROMISE (or holds as
@@ -6336,12 +5751,16 @@ where
           Ok(())
         }
         CtrlAction::PriorityUpdate(update) => {
-          if let PriorityTarget::Request(sid) = update.target()
-            && let Some(entry) = streams.get_mut(sid)
-          {
-            entry.priority = Some(update.priority());
+          if let PriorityTarget::Request(sid) = update.target() {
+            if let Some(entry) = streams.get_mut(sid) {
+              entry.priority = Some(update.priority());
+            } else if !Mo::IS_TUNNEL {
+              extras
+                .get_or_insert_with(|| Box::new(HeapExtras::new()))
+                .early_priorities
+                .keep(sid, update.priority());
+            }
           }
-          events.push_priority_update(update);
           Ok(())
         }
         CtrlAction::MaxPushId(max_push_id) => {
@@ -6398,15 +5817,8 @@ where
             prov_promised,
           )?;
           if let Some(bound_id) = outcome.bound_stream {
-            if let Some(entry) = streams.remove(bound_id) {
-              if entry.seeded
-                && let Some(buf) = entry.fsm.into_buffer()
-              {
-                *req_seed = Some(buf);
-              }
-              if *tunnel_id == Some(bound_id) {
-                *tunnel_id = None;
-              }
+            if streams.remove(bound_id).is_some() && *tunnel_id == Some(bound_id) {
+              *tunnel_id = None;
             }
             if Ro::IS_CLIENT {
               if let Some(q) = qpack.as_deref_mut() {
@@ -6450,41 +5862,8 @@ where
         }
       })?
     };
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let fed = {
-      let Self {
-        ctrl,
-        events,
-        streams,
-        ..
-      } = self;
-      ctrl.feed(Ro::IS_CLIENT, bytes, &mut |action| match action {
-        CtrlAction::CheckPushPriority(push_id) => {
-          let _ = push_id;
-          Err(H3Error::IdError)
-        }
-        CtrlAction::PriorityUpdate(update) => {
-          if let PriorityTarget::Request(sid) = update.target()
-            && let Some(entry) = streams.get_mut(sid)
-          {
-            entry.priority = Some(update.priority());
-          }
-          events.push_priority_update(update);
-          Ok(())
-        }
-        CtrlAction::MaxPushId(max_push_id) => {
-          let _ = max_push_id;
-          Ok(())
-        }
-        CtrlAction::CancelPush { push_id, peer_max } => {
-          let _ = (push_id, peer_max);
-          Err(H3Error::IdError)
-        }
-      })?
-    };
     if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if let Some(q) = self.qpack_mut() {
         q.configure_peer(
           settings.qpack_max_table_capacity(),
@@ -6509,7 +5888,7 @@ where
       self.withdraw_unstarted_open_requests();
       self.withdraw_unstarted_server_pushes();
     }
-    Ok(())
+    Ok(fed.taken)
   }
 
   /// Drives the inbound request stream FSM with `bytes`, returning a lending
@@ -6519,30 +5898,30 @@ where
   /// flip it a round early; see [`RequestFrames::establish_on_response`]. A lazy
   /// fatal error surfaced while draining the iterator routes through
   /// [`Phase::fail_into`] (see [`Frames::next`]). `observed` is the entry's `observed`
-  /// marker, read by the caller's routing lookup so this path does not search again.
+  /// marker, read by the caller's routing lookup so this path does not search again. The
+  /// stream's own octets begin `at` into `bytes`, and `replay_prefix` is that of its
+  /// section that waited.
   #[inline]
   fn handle_request<'a>(
     &'a mut self,
     id: StreamId,
     bytes: &'a [u8],
+    at: usize,
     scratch: &'a mut [u8],
     observed: bool,
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] replay: ReplayArgs,
-  ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, H3Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+    replay_prefix: Option<qpack::DynamicPrefix>,
+  ) -> Frames<'a, Ro> {
     let is_client = Ro::IS_CLIENT;
     let flags = RequestFrameFlags {
       establish_on_response: is_client,
       needs_request: !is_client && !observed,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      replay,
+      at,
+      replay_prefix,
     };
-    Ok(Frames {
+    Frames {
       inner: self.build_request_frames(id, bytes, scratch, flags),
-    })
+      taken: bytes.len(),
+    }
   }
 
   /// Builds the [`RequestFrames`] carrier for the tunnel stream `id`, shared by the
@@ -6557,25 +5936,18 @@ where
     bytes: &'a [u8],
     scratch: &'a mut [u8],
     flags: RequestFrameFlags,
-  ) -> Option<RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let is_client = Ro::IS_CLIENT;
+  ) -> Option<RequestFrames<'a, Ro>> {
     let RequestFrameFlags {
       establish_on_response,
       needs_request,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        replay: ReplayArgs {
-        use_replay,
-        replay_prefix,
-      },
+      at,
+      replay_prefix,
     } = flags;
+    let limits = self.section_limits;
+    let extended_connect = self.settings_local.enable_connect_protocol();
     // Destructure `self` into disjoint field borrows: the per-stream FSM + markers come
     // from the looked-up entry in `streams` (one field), the rest are distinct
     // connection-shared fields, so all the carrier's borrows are disjoint.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let provisional_max_push_id =
       self.last_tx == LastTransmit::Ring && self.tx.provisional_front_max_push_id();
     let Self {
@@ -6585,22 +5957,14 @@ where
       close_pending,
       conn_error,
       pending_resets,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       local_goaway,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       extras,
       ..
     } = self;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let (dgram_tx, push, qpack) = match extras.as_deref_mut() {
-      Some(ex) => (
-        Some(&mut ex.dgram_tx),
-        ex.push.as_deref_mut(),
-        ex.qpack.as_deref_mut(),
-      ),
-      None => (None, None, None),
+    let (push, qpack) = match extras.as_deref_mut() {
+      Some(ex) => (ex.push.as_deref_mut(), ex.qpack.as_deref_mut()),
+      None => (None, None),
     };
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let local_goaway = *local_goaway;
     let entry = streams.get_mut(id)?;
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
@@ -6616,31 +5980,14 @@ where
     let datagrams = &mut entry.datagrams;
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let peer_closed = &mut entry.peer_closed;
-    let fsm = entry.fsm.as_mut()?;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let (qpack_dec, qpack_decoded, items) = match qpack {
-      Some(q) => {
-        let qpack::DynamicQpack {
-          decoder,
-          decoded,
-          replay_buf,
-          ..
-        } = q;
-        let items = if use_replay {
-          fsm.handle_chained(replay_buf.as_slice(), bytes, scratch)
-        } else {
-          fsm.handle(bytes, scratch)
-        };
-        (Some(decoder), Some(decoded), items)
-      }
-      None => (None, None, fsm.handle(bytes, scratch)),
+    let unseen = &mut entry.unseen;
+    let items = entry.fsm.as_mut()?.handle(bytes, at, scratch, limits);
+    let (qpack_dec, qpack_decoded) = match qpack {
+      Some(q) => (Some(&mut q.decoder), Some(&mut q.decoded)),
+      None => (None, None),
     };
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let items = fsm.handle(bytes, scratch);
     Some(RequestFrames {
-      drain_on_drop: RequestFrames::<ReqBuf, EventBuf>::drain_for_errors,
+      _ro: PhantomData,
       items,
       id,
       phase,
@@ -6649,7 +5996,6 @@ where
       conn_error,
       pending_resets,
       request_abandoned,
-      is_client,
       establish_on_response,
       is_tunnel,
       on_first_request,
@@ -6660,110 +6006,89 @@ where
       connect_open,
       recv_body,
       datagrams,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      dgram_tx,
       is_push,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       local_goaway,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       push,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       provisional_max_push_id,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       qpack_dec,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       qpack_decoded,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      peer_closed,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       replay_prefix,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      blocked_now: false,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      retired_now: false,
+      limits,
+      extended_connect,
+      unseen,
+      over: false,
       first_headers_seen,
     })
   }
 
   /// Drives later request-stream `bytes` through the VALIDATION-ONLY path on an
-  /// already-abandoned (dropped-unobserved) request stream, surfacing nothing.
+  /// already-abandoned (dropped-unobserved) request stream, surfacing nothing. Returns how
+  /// many octets were taken.
   fn drain_request_abandoned(
     &mut self,
     id: StreamId,
     bytes: &[u8],
     scratch: &mut [u8],
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))] replay: ReplayArgs,
-  ) where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+    replay_prefix: Option<qpack::DynamicPrefix>,
+  ) -> usize {
     let flags = RequestFrameFlags {
       establish_on_response: false,
       needs_request: false,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      replay,
+      at: 0,
+      replay_prefix,
     };
-    if let Some(mut rf) = self.build_request_frames(id, bytes, scratch, flags) {
-      rf.drain_for_errors();
-    }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if replay.use_replay
-      && let Some(q) = self.qpack_mut()
-    {
-      q.replay_buf.clear();
-      if q.replay_buf.capacity() > 4096 {
-        q.replay_buf.shrink_to(4096);
+    match self.build_request_frames(id, bytes, scratch, flags) {
+      Some(mut rf) => {
+        rf.drain_for_errors();
+        rf.items.taken()
       }
+      None => bytes.len(),
     }
   }
 
   fn handle_qpack(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let provisional_section = if self.last_tx == LastTransmit::Ring {
       self.tx.provisional_front_qpack_section()
     } else {
       None
     };
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    {
-      let Self {
-        streams, extras, ..
-      } = self;
-      if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
-        return match role {
-          StreamRole::QpackEncIn => {
-            let mut unblocked = std::vec::Vec::new();
-            q.decoder
-              .feed_encoder_stream(bytes, |id| unblocked.push(id))?;
-            for id in unblocked {
-              q.decoder.push_unblocked(id);
-            }
+    let Self {
+      streams, extras, ..
+    } = self;
+    if let Some(q) = extras.as_deref_mut().and_then(HeapExtras::qpack_mut) {
+      return match role {
+        StreamRole::QpackEncIn => {
+          let mut unblocked = Vec::new();
+          q.decoder
+            .feed_encoder_stream(bytes, |id| unblocked.push(id))?;
+          for id in unblocked {
+            q.decoder.push_unblocked(id);
+          }
+          Ok(())
+        }
+        StreamRole::QpackDecIn => {
+          q.encoder
+            .feed_decoder_stream_with_provisional(bytes, provisional_section, |cid| {
+              if let Some(entry) = streams.get_mut(cid) {
+                entry.qpack_peer_cancelled = true;
+              }
+            })
+        }
+        StreamRole::QpackEncOut => {
+          if bytes.is_empty() {
             Ok(())
+          } else {
+            Err(H3Error::QpackEncoderStreamError)
           }
-          StreamRole::QpackDecIn => {
-            q.encoder
-              .feed_decoder_stream_with_provisional(bytes, provisional_section, |cid| {
-                if let Some(entry) = streams.get_mut(cid) {
-                  entry.qpack_peer_cancelled = true;
-                }
-              })
+        }
+        _ => {
+          if bytes.is_empty() {
+            Ok(())
+          } else {
+            Err(H3Error::QpackDecoderStreamError)
           }
-          StreamRole::QpackEncOut => {
-            if bytes.is_empty() {
-              Ok(())
-            } else {
-              Err(H3Error::QpackEncoderStreamError)
-            }
-          }
-          _ => {
-            if bytes.is_empty() {
-              Ok(())
-            } else {
-              Err(H3Error::QpackDecoderStreamError)
-            }
-          }
-        };
-      }
+        }
+      };
     }
     match role {
       StreamRole::QpackEncIn | StreamRole::QpackEncOut => {
@@ -6789,10 +6114,7 @@ where
   /// Advances an inbound uni stream's leading type varint (and, for an enabled
   /// client push stream `0x01`, its trailing Push ID varint) across arbitrary
   /// chunk boundaries, buffering partial varints in its `uni` slot.
-  fn advance_uni_header(&mut self, id: StreamId, bytes: &[u8]) -> Result<UniAdvance, H3Error>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn advance_uni_header(&mut self, id: StreamId, bytes: &[u8]) -> Result<UniAdvance, H3Error> {
     let slot_idx = self.uni_slot(id)?;
     let mut consumed = 0usize;
     loop {
@@ -6816,7 +6138,7 @@ where
             if !self.client_push_enabled() {
               return Err(H3Error::IdError);
             }
-            if let Some(slot) = self.uni.as_mut().get_mut(slot_idx) {
+            if let Some(slot) = self.uni.get_mut(slot_idx) {
               slot.entry = Some(UniEntry {
                 id,
                 state: UniState::PushIdPending {
@@ -6856,12 +6178,7 @@ where
   /// bytes absorbed via `ignored_push_streams` and
   /// `STOP_SENDING(H3_REQUEST_CANCELLED)` recorded), or `Err(H3Error)` on a
   /// connection-fatal violation (`H3_ID_ERROR`).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  fn open_inbound_push_stream(&mut self, id: StreamId, push_id: u64) -> Result<bool, H3Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn open_inbound_push_stream(&mut self, id: StreamId, push_id: u64) -> Result<bool, H3Error> {
     let _ = self.take_uni_state(id);
     let prov_max = self.last_tx == LastTransmit::Ring && self.tx.provisional_front_max_push_id();
     let Some(max_push_id) = self
@@ -6873,9 +6190,6 @@ where
     if push_id > max_push_id {
       return Err(H3Error::IdError);
     }
-    let Some(alloc_buf) = self.extras.as_deref().and_then(|ex| ex.push_buf_factory) else {
-      return Err(H3Error::IdError);
-    };
     // RFC 9114 §6.2.2 + §5.2: record and check push-stream ID uniqueness BEFORE
     // applying post-GOAWAY rejection so two post-GOAWAY streams with the same
     // Push ID still fail with H3_ID_ERROR, without advancing client_goaway_bound.
@@ -6901,28 +6215,11 @@ where
       return Ok(false);
     }
     let method_head = self.push_ref().is_some_and(|p| p.is_push_head(push_id));
-    let buf = alloc_buf();
-    let entry = StreamEntry::new_push(Stream::with_buffer(buf), true, false, method_head);
-    if self.streams.insert(id, entry).is_err() {
-      self.clear_push_stream_binding(id);
-      self.push_mut().record_ignored_push_stream(id);
-      self.queue_push_abort(id, true);
-      if let Some(q) = self.qpack_mut() {
-        q.decoder.on_stream_cancelled(id)?;
-      }
-      return Ok(false);
-    }
+    self
+      .streams
+      .insert(id, StreamEntry::new_push(true, method_head));
     self.push_mut().push_stream_event(id, push_id);
     Ok(true)
-  }
-
-  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-  fn open_inbound_push_stream(&mut self, _id: StreamId, _push_id: u64) -> Result<bool, H3Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
-    Err(H3Error::IdError)
   }
 
   /// The index of `id`'s slot in the `uni` table, reserving a free slot as a
@@ -6930,11 +6227,8 @@ where
   /// be reserved is [`H3Error::ExcessiveLoad`] (consistent with the
   /// classified-overflow behavior), so a flood of partial / GREASE streams cannot
   /// hide a later critical stream.
-  fn uni_slot(&mut self, id: StreamId) -> Result<usize, H3Error>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
-    let slots = self.uni.as_mut();
+  fn uni_slot(&mut self, id: StreamId) -> Result<usize, H3Error> {
+    let slots = &mut self.uni;
     if let Some(i) = slots
       .iter()
       .position(|s| matches!(s.entry, Some(e) if e.id == id))
@@ -6960,16 +6254,8 @@ where
   /// The partial varint bytes buffered in slot `slot_idx` (`is_push_id == false`
   /// for `Pending`, `true` for `PushIdPending`). Reaching a classified (or empty)
   /// slot here is an internal inconsistency surfaced as `H3_STREAM_CREATION_ERROR`.
-  fn pending_buf(&mut self, slot_idx: usize) -> Result<(bool, [u8; 8], usize), H3Error>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
-    match self
-      .uni
-      .as_mut()
-      .get_mut(slot_idx)
-      .and_then(|s| s.entry.as_ref())
-    {
+  fn pending_buf(&self, slot_idx: usize) -> Result<(bool, [u8; 8], usize), H3Error> {
+    match self.uni.get(slot_idx).and_then(|s| s.entry.as_ref()) {
       Some(UniEntry {
         state: UniState::Pending { buf, len },
         ..
@@ -6984,16 +6270,8 @@ where
 
   /// Appends one byte to the partial varint buffer in slot `slot_idx` (`Pending`
   /// or `PushIdPending`). A varint exceeding 8 bytes is malformed (`FrameError`).
-  fn push_pending_byte(&mut self, slot_idx: usize, b: u8) -> Result<(), H3Error>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
-    match self
-      .uni
-      .as_mut()
-      .get_mut(slot_idx)
-      .and_then(|s| s.entry.as_mut())
-    {
+  fn push_pending_byte(&mut self, slot_idx: usize, b: u8) -> Result<(), H3Error> {
+    match self.uni.get_mut(slot_idx).and_then(|s| s.entry.as_mut()) {
       Some(UniEntry {
         state: UniState::Pending { buf, len } | UniState::PushIdPending { buf, len },
         ..
@@ -7014,10 +6292,12 @@ where
   /// *different* id is `H3_STREAM_CREATION_ERROR` (RFC 9114 §6.2.1 / RFC 9204
   /// §4.2). The slot was already reserved while pending, so no capacity check is
   /// needed here.
-  fn classify_pending(&mut self, slot_idx: usize, id: StreamId, ty: u64) -> Result<UniRole, H3Error>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn classify_pending(
+    &mut self,
+    slot_idx: usize,
+    id: StreamId,
+    ty: u64,
+  ) -> Result<UniRole, H3Error> {
     let role = classify_stream_type(ty)?;
     // Check explicit `roles` ownership first so a peer stream automatically classified
     // under a critical role already registered via `provide_stream` fails with
@@ -7028,7 +6308,7 @@ where
     {
       return Err(H3Error::StreamCreation);
     }
-    let slots = self.uni.as_mut();
+    let slots = &mut self.uni;
     // A duplicate critical stream (same role, classified under a different id) is
     // a creation error. Pending slots carry no role yet, so they never match.
     if role != UniRole::Ignored
@@ -7059,13 +6339,9 @@ where
   /// already classified. A still-`Pending` stream returns `None` (its bytes flow
   /// back into [`advance_uni_header`](Self::advance_uni_header) to continue the type varint), so its
   /// continuation is never routed to a handler before its type is known.
-  fn uni_role_of(&self, id: StreamId) -> Option<UniRole>
-  where
-    UniBuf: AsRef<[UniSlot]>,
-  {
+  fn uni_role_of(&self, id: StreamId) -> Option<UniRole> {
     self
       .uni
-      .as_ref()
       .iter()
       .filter_map(|s| s.entry.as_ref())
       .find(|e| e.id == id)
@@ -7094,7 +6370,8 @@ where
   ///   are validated regardless (see the terminal-error note below), but unread
   ///   tunnel DATA in a call whose iterator is dropped early is discarded.
   /// - The peer control stream's SETTINGS frame is parsed and stored.
-  /// - QPACK streams must stay idle past their type byte.
+  /// - The peer's QPACK encoder stream may only set the table's capacity to 0, unless the
+  ///   [`Limits`] ask for a dynamic table.
   /// - An id with no request entry is routed by its QUIC type (`id` is the QUIC stream
   ///   ID, RFC 9000 §2.1):
   ///   - an unknown unidirectional id is a new inbound uni stream: its leading type
@@ -7112,19 +6389,25 @@ where
   ///     [`H3Error::StreamCreation`] (RFC 9114 §6.1: no extension that permits one is
   ///     negotiated).
   ///
-  /// `scratch` is transient Huffman-decode space for the request stream's HEADERS
-  /// decode (see [`Stream::handle`]): an in-progress field section is
-  /// buffered inside the request FSM, so `scratch` need NOT be preserved across
-  /// calls — it may be a fresh buffer each call. It must outlive the returned
-  /// [`Frames`] (and so shares its lifetime) and be large enough for the longest
-  /// single decoded field line's name+value.
+  /// Nothing is copied that lies in `bytes` whole: the pieces of a body are lent, and a
+  /// field section is read where it lies. Of a section that comes in pieces, or that has to
+  /// wait for the peer's QPACK encoder stream, the connection holds what has arrived,
+  /// however much its frame announces.
+  ///
+  /// `scratch` is transient space for the Huffman-coded strings of a field section. It need
+  /// NOT be preserved across calls — it may be a fresh buffer each call. It must outlive the
+  /// returned [`Frames`] (and so shares its lifetime). A field line whose name and value do
+  /// not fit makes its section too large, so a `scratch` of
+  /// [`Limits::max_field_section_bytes`] octets is always enough.
+  ///
+  /// [`Frames::taken`] says how many octets were taken. That is all of them, unless a field
+  /// section has to wait or an event finds no place.
   ///
   /// Returns:
   /// - [`Err`]`(`[`Error::Blocked`]`)` when `id` is currently blocked awaiting
   ///   RFC 9204 QPACK encoder-stream inserts; **no bytes from `bytes` are
   ///   taken** (leave them in QUIC's receive buffer and call again once
-  ///   [`Event::StreamUnblocked`] arrives for `id`). The call in which a stream
-  ///   first blocks parks only the remaining tail of that single read.
+  ///   [`Event::StreamUnblocked`] arrives for `id`).
   /// - [`Err`]`(`[`Error::Protocol`]`(h3))` on a connection-fatal protocol
   ///   violation; the driver closes the QUIC connection with `h3.code()`. Every
   ///   connection-fatal inbound error ALSO drives the connection's centralized
@@ -7150,7 +6433,8 @@ where
   /// routes any such error through the same fail transition. So a peer cannot smuggle
   /// a forbidden frame (a second HEADERS, PUSH_PROMISE, DATA before HEADERS, …) past
   /// an early-stopping driver and leave the connection non-terminal — but a driver
-  /// that wants the tunnel DATA must drain.
+  /// that wants the tunnel DATA must drain, and so must one that has a dynamic table (see
+  /// [`Frames::taken`]).
   ///
   /// Validation is NOT observation: dropping [`Frames`] checks the bytes but advances
   /// no readiness, so the driver must pull the request / response via [`Frames::next`]
@@ -7161,14 +6445,7 @@ where
     id: StreamId,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
-  ) -> Result<Frames<'a, 'req, 'event, ReqBuf, EventBuf>, Error>
-  where
-    ReqBuf: AsRef<[u8]> + AsMut<[u8]>,
-    CtrlBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-    UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
-  {
+  ) -> Result<Frames<'a, Ro>, Error> {
     // A `Failed` connection is terminal: it must neither process nor yield any
     // inbound bytes, on ANY stream (request, control, QPACK, uni). The terminal
     // `ConnError` is the last observable signal — surfacing application DATA (or
@@ -7180,7 +6457,7 @@ where
     // `Closing` still supersedes the close — see `drain_for_errors`).
     self.reconcile_qpack_decoder_error();
     if self.phase.is_failed() {
-      return Ok(Frames::empty());
+      return Ok(Frames::empty(bytes.len()));
     }
     // Materialize a stream-scoped reset a prior `Frames` carrier deferred (free the
     // slot + purge its queued DATA) before routing these bytes, so a reset stream is
@@ -7191,170 +6468,126 @@ where
     // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
     // and reads every flag the path needs. An id with no entry is routed by its QUIC
     // type alone (RFC 9000 §2.1).
-    let Some((cancel_pending, abandoned, observed)) = self
+    let Some((unseen, abandoned, observed)) = self
       .streams
       .get(id)
-      .map(|e| (e.is_cancel_pending(), e.abandoned, e.observed))
+      .map(|e| (e.unseen || e.is_cancel_pending(), e.abandoned, e.observed))
     else {
       return match absent_stream(Ro::IS_CLIENT, id.get()) {
         // A unidirectional stream (control, QPACK, GREASE, or a new inbound push
-        // stream). If a brand-new push stream completes its Push ID varint here,
-        // `handle_non_request` returns `Ok(Some(body_offset))` so we yield frames
-        // from `bytes[body_offset..]` immediately in the same call.
+        // stream). If a brand-new push stream completes its Push ID varint here, its
+        // frames are yielded immediately in the same call.
         AbsentStream::Uni => match self.handle_non_request(id, bytes) {
-          Ok(None) => Ok(Frames::empty()),
-          Ok(Some(body_offset)) => {
-            let rest = bytes.get(body_offset..).unwrap_or(&[]);
-            self
-              .handle_request(
-                id,
-                rest,
-                scratch,
-                false,
-                #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-                ReplayArgs::NONE,
-              )
-              .map_err(Error::Protocol)
+          Ok(NonRequest::Taken(taken)) => Ok(Frames::empty(taken)),
+          Ok(NonRequest::PushOpened(at)) => {
+            Ok(self.handle_request(id, bytes, at, scratch, false, None))
           }
           Err(e) => {
             self.fail(e);
             Err(Error::Protocol(e))
           }
         },
-        AbsentStream::Spent => Ok(Frames::empty()),
+        AbsentStream::Spent => Ok(Frames::empty(bytes.len())),
         AbsentStream::ServerBidi => {
           self.fail(H3Error::StreamCreation);
           Err(Error::Protocol(H3Error::StreamCreation))
         }
       };
     };
-    if cancel_pending {
-      return Ok(Frames::empty());
+    // The head was too large, or the driver has stopped the peer's half, or the stream only
+    // waits for our own `RESET_STREAM`: the bytes are taken unseen.
+    if unseen {
+      return Ok(Frames::empty(bytes.len()));
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    let replay = {
-      let mut args = ReplayArgs::NONE;
-      let mut still_blocked = false;
-      if let Some(q) = self.qpack_mut()
-        && q.decoder.is_blocked(id)
-      {
-        if let Some(parked) = q.decoder.take_ready(id) {
-          let use_replay = !parked.tail.is_empty();
-          if use_replay {
-            q.replay_buf = parked.tail;
-          } else {
-            q.replay_buf.clear();
-          }
-          args = ReplayArgs {
-            use_replay,
-            replay_prefix: parked.prefix,
-          };
-        } else {
-          still_blocked = true;
-        }
-      }
-      if still_blocked {
-        return Err(Error::Blocked);
-      }
-      args
-    };
+    if self.is_stream_blocked(id) {
+      return Err(Error::Blocked);
+    }
+    let prefix = self.qpack_mut().and_then(|q| q.decoder.take_ready(id));
     if abandoned {
-      self.drain_request_abandoned(
-        id,
-        bytes,
-        scratch,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        replay,
-      );
-      return Ok(Frames::empty());
+      let taken = self.drain_request_abandoned(id, bytes, scratch, prefix);
+      return Ok(Frames::empty(taken));
     }
-    self
-      .handle_request(
-        id,
-        bytes,
-        scratch,
-        observed,
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        replay,
-      )
-      .map_err(Error::Protocol)
+    Ok(self.handle_request(id, bytes, 0, scratch, observed, prefix))
   }
 
-  /// Processes inbound `bytes` on a stream `id` not currently in `streams`,
-  /// returning `Ok(Some(body_offset))` if a newly classified client push stream
-  /// (`0x01`) just opened so `handle_stream` can drive its remaining response
+  /// Whether [`handle_stream`](Self::handle_stream) would answer [`Error::Blocked`] for
+  /// `id` now: a field section on it waits for inserts that have not come on the peer's
+  /// QPACK encoder stream (RFC 9204 §2.1.2).
+  ///
+  /// `false` once the inserts are here, also before `handle_stream` has taken the section
+  /// up again, and for an id that the connection does not know.
+  pub fn is_stream_blocked(&self, id: StreamId) -> bool {
+    !self.phase.is_failed()
+      && self.qpack_ref().is_some_and(|q| {
+        // An error of the peer's decoder stream that the next call will find fails the
+        // connection, and then nothing waits.
+        q.encoder.decoder_stream_error().is_none()
+          && q.decoder.is_blocked(id)
+          && !q.decoder.is_ready_to_unblock(id)
+      })
+  }
+
+  /// Processes inbound `bytes` on a stream `id` not currently in `streams`. A newly
+  /// classified client push stream (`0x01`) just opened is
+  /// [`NonRequest::PushOpened`], so `handle_stream` can drive its remaining response
   /// frames in the same call.
-  fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<Option<usize>, H3Error>
-  where
-    CtrlBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-    UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
-  {
+  fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<NonRequest, H3Error> {
+    let all = NonRequest::Taken(bytes.len());
     // A refused or cancelled client push stream whose peer sending half has not
     // ended yet: absorb late bytes without occupying a `uni` slot or reparsing
     // the stream header.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if Ro::IS_CLIENT
       && self
         .push_ref()
         .is_some_and(|p| p.is_ignored_push_stream(id))
     {
-      return Ok(None);
+      return Ok(all);
     }
     // An already-tracked inbound uni stream: route by its recorded role. A
     // critical role goes to its handler; `Ignored` discards late bytes.
     if let Some(role) = self.uni_role_of(id) {
-      if let Some(sr) = role.stream_role() {
-        self.dispatch_registered(sr, bytes)?;
-      }
-      return Ok(None);
+      return match role.stream_role() {
+        Some(sr) => self.dispatch_registered(sr, bytes).map(NonRequest::Taken),
+        None => Ok(all),
+      };
     }
     // A stream *we* opened (outbound uni / request) that the driver delivers bytes
     // on. The request id is handled by the caller; outbound uni streams are
     // write-only, so this is defensive.
     if let Some(role) = self.role_of(id) {
-      self.dispatch_registered(role, bytes)?;
-      return Ok(None);
+      return self.dispatch_registered(role, bytes).map(NonRequest::Taken);
     }
     // A brand-new (or mid-header) inbound uni stream: advance its leading type
     // varint (and Push ID varint for enabled client push streams).
     match self.advance_uni_header(id, bytes)? {
-      UniAdvance::More => Ok(None),
-      UniAdvance::Classified {
-        role: UniRole::Ignored,
-        ..
-      } => Ok(None),
-      UniAdvance::Classified { role, offset } => {
-        let rest = bytes.get(offset..).unwrap_or(&[]);
-        if let Some(sr) = role.stream_role() {
-          self.dispatch_registered(sr, rest)?;
+      UniAdvance::More => Ok(all),
+      UniAdvance::Classified { role, offset } => match role.stream_role() {
+        Some(sr) => {
+          let rest = bytes.get(offset..).unwrap_or(&[]);
+          let taken = self.dispatch_registered(sr, rest)?;
+          Ok(NonRequest::Taken(offset.saturating_add(taken)))
         }
-        Ok(None)
-      }
+        None => Ok(all),
+      },
       UniAdvance::PushOpened { push_id, offset } => {
         if self.open_inbound_push_stream(id, push_id)? {
-          Ok(Some(offset))
+          Ok(NonRequest::PushOpened(offset))
         } else {
-          Ok(None)
+          Ok(all)
         }
       }
     }
   }
 
-  /// Routes a registered non-request stream by role. Produces no frames.
-  fn dispatch_registered(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error>
-  where
-    CtrlBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-  {
+  /// Routes a registered non-request stream by role. Produces no frames, and says how many
+  /// octets were taken.
+  fn dispatch_registered(&mut self, role: StreamRole, bytes: &[u8]) -> Result<usize, H3Error> {
     match role {
       StreamRole::ControlIn | StreamRole::ControlOut => self.handle_control(bytes),
       StreamRole::QpackEncIn
       | StreamRole::QpackDecIn
       | StreamRole::QpackEncOut
-      | StreamRole::QpackDecOut => self.handle_qpack(role, bytes),
+      | StreamRole::QpackDecOut => self.handle_qpack(role, bytes).map(|()| bytes.len()),
       // A registered request id is handled before role lookup; reaching here for
       // Request means the role table and request id diverged, which is a protocol
       // error from the caller's stream registration sequence.
@@ -7363,37 +6596,26 @@ where
   }
 }
 
-impl<'req, Ro, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Ro, Tunnel, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Ro: Role,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl<Ro: Role> Connection<Ro, Tunnel> {
   /// Sends a chunk of tunnel payload as an HTTP/3 DATA frame on the CONNECT tunnel's
   /// request stream — the [`Tunnel`]-marker analogue of the general
   /// [`send_data_on`](Connection::send_data_on): it shares the same per-id DATA enqueue
   /// (`enqueue_data_on`), so the DATA frame travels the exact same per-id path as a
   /// general request/response body. The difference is only the signature and the implicit
   /// id: it keeps the tunnel's `send_data(&[u8])` arity (copying the borrowed slice into a
-  /// `backend::DataBuf` on the heap tiers, since the caller hands no owned buffer) and
-  /// targets the single tunnel-slot pointer (`tunnel_id`) instead of an explicit id. That
-  /// alias is named in plain code rather than linked: it exists only under `alloc`/`std`,
-  /// and an intra-doc link to a gated item is a rustdoc error in every build without it.
+  /// [`DataBuf`](crate::backend::DataBuf), since the caller hands no owned buffer) and
+  /// targets the single tunnel-slot pointer (`tunnel_id`) instead of an explicit id.
   ///
   /// As a [`Tunnel`] method, a framing/transport error here is CONNECTION-fatal (one
   /// tunnel = one connection), where a general stream resets per-stream.
   ///
   /// Returns:
-  /// - [`Err`]`(`[`Error::Closed`]`)` before the tunnel is established or after
-  ///   it has been closed;
+  /// - [`Err`]`(`[`Error::Closed`]`)` before the tunnel is established, after
+  ///   it has been closed, or once the peer asked us to stop sending
+  ///   ([`handle_stop_sending`](Self::handle_stop_sending));
   /// - [`Err`]`(`[`Error::WouldBlock`]`)` when the transmit queue is full — drain
-  ///   it with [`poll_transmit`](Self::poll_transmit) and retry;
-  /// - [`Err`]`(`[`Error::Protocol`]`(`[`H3Error::FrameError`]`))` when the framed
-  ///   payload does not fit a single transmit slot (the v1 no-alloc bound).
-  pub fn send_data(&mut self, payload: &[u8]) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  ///   it with [`poll_transmit`](Self::poll_transmit) and retry.
+  pub fn send_data(&mut self, payload: &[u8]) -> Result<(), Error> {
     // The tunnel precondition: DATA flows only while the tunnel is `Open`. This one
     // phase check covers every non-open state — `Created` / `Handshaking` (not yet
     // open) and `Closing` / `Failed` (no longer open) all report `Closed`. It also
@@ -7404,18 +6626,13 @@ where
       return Err(Error::Closed);
     }
     let id = self.tunnel_id.ok_or(Error::Closed)?;
-    // The tunnel keeps its `send_data(&[u8])` arity over the shared DATA enqueue. On heap
-    // tiers the shared helper takes an owned `DataBuf`, so the borrowed slice is copied
-    // into one here (the caller did not hand us a buffer to hold zero-copy); on bare it
-    // forwards the slice to the copy-into-ring path.
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      self.enqueue_data_on(id, crate::backend::copy_from_slice(payload))
+    if self.tunnel_send_over(id) {
+      return Err(Error::Closed);
     }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      self.enqueue_data_on(id, payload)
-    }
+    // The tunnel keeps its `send_data(&[u8])` arity over the shared DATA enqueue, which
+    // takes an owned `DataBuf`, so the borrowed slice is copied into one here (the caller
+    // did not hand us a buffer to hold zero-copy).
+    self.enqueue_data_on(id, crate::backend::copy_from_slice(payload))
   }
 
   /// Closes the tunnel: moves to phase `Closing` (from any non-terminal phase) and
@@ -7433,34 +6650,25 @@ where
   /// exactly once: a second `close` while one is already pending is a no-op, and
   /// once enqueued `close_pending` is cleared. A `close` on an already-terminal
   /// connection (`Closing`/`Failed`) is a no-op.
-  pub fn close(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  pub fn close(&mut self) {
     // Enter `Closing` (a no-op if already terminal), and on the FIRST transition
     // arm the deferred FIN — the local half-close sends an empty FIN on the request
     // stream (deferred via `close_pending` if the ring is full / the stream is not
     // yet bound). Arming only on a real transition keeps the FIN exactly-once.
     if self.begin_close() {
-      self.clear_datagrams();
       self.close_pending = true;
       self.try_send_fin();
     }
   }
 }
 
-impl<'req, Ro, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Ro, General, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Ro: Role,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl<Ro: Role> Connection<Ro, General> {
   /// Sends a chunk of DATA-frame payload (request/response body, or tunnel bytes) on
   /// the request stream `id` — the GENERAL per-stream DATA entry point.
   ///
-  /// On the heap tiers (`alloc` / `std` / `no-atomic`) `body` is anything that
-  /// converts into the refcounted [`DataBuf`](crate::backend::DataBuf) (e.g.
-  /// `bytes::Bytes` / `portable_atomic_util::Arc<[u8]>`); it is held **zero-copy**
+  /// `body` is anything that converts into the refcounted
+  /// [`DataBuf`](crate::backend::DataBuf) (e.g. `bytes::Bytes` /
+  /// `portable_atomic_util::Arc<[u8]>`); it is held **zero-copy**
   /// as the DATA frame's body segment (a cheap clone, not a memcpy into the ring),
   /// so only the small frame header is bounded by the per-slot capacity — a large
   /// body no longer has to fit one transmit slot. The driver writes the resulting
@@ -7478,11 +6686,8 @@ where
   ///   — drain it with [`poll_transmit`](Self::poll_transmit) and retry;
   /// - [`Err`]`(`[`Error::Protocol`]`(`[`H3Error::FrameError`]`))` when the DATA
   ///   frame header does not fit a transmit slot (only the header is so bounded).
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   pub fn send_data_on<B>(&mut self, id: StreamId, body: B) -> Result<(), Error>
   where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
     B: Into<crate::backend::DataBuf>,
   {
     self.guard_send_on(id, SendOp::Body)?;
@@ -7497,44 +6702,6 @@ where
       .check_data(body_len)
       .map_err(Error::Protocol)?;
     self.enqueue_data_on(id, body)?;
-    if let Some(entry) = self.streams.get_mut(id) {
-      entry.send_body = next_body;
-    }
-    Ok(())
-  }
-
-  /// Sends a chunk of DATA-frame payload on the request stream `id` — the GENERAL
-  /// per-stream DATA entry point (bare `no_std` tier).
-  ///
-  /// With no refcounted buffer type available, `payload` is copied into the
-  /// caller-provided transmit storage as a single framed DATA segment (the v1
-  /// no-alloc bound: the framed payload must fit one transmit slot). See the heap
-  /// tiers' [`send_data_on`](Self::send_data_on) for the zero-copy variant.
-  ///
-  /// Returns:
-  /// - [`Err`]`(`[`Error::Closed`]`)` when the connection is closing/failed, setup
-  ///   has not run, or `id` is not a known request stream;
-  /// - [`Err`]`(`[`Error::WouldBlock`]`)` when the transmit ring is momentarily full
-  ///   — drain it with [`poll_transmit`](Self::poll_transmit) and retry;
-  /// - [`Err`]`(`[`Error::Protocol`]`(`[`H3Error::FrameError`]`))` when the framed
-  ///   payload does not fit a single transmit slot (the v1 no-alloc bound).
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  pub fn send_data_on(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    self.guard_send_on(id, SendOp::Body)?;
-    let payload_len =
-      u64::try_from(payload.len()).map_err(|_| Error::Protocol(H3Error::MessageError))?;
-    let next_body = self
-      .streams
-      .get(id)
-      .ok_or(Error::Closed)?
-      .send_body
-      .check_data(payload_len)
-      .map_err(Error::Protocol)?;
-    self.enqueue_data_on(id, payload)?;
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send_body = next_body;
     }
@@ -7562,11 +6729,35 @@ where
     &mut self,
     id: StreamId,
     headers: &H,
-  ) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<(), Error> {
+    self.send_trailers_to(id, headers, HeadTo::Ring)
+  }
+
+  /// [`send_trailers`](Self::send_trailers) with the HEADERS frame put behind what `out`
+  /// holds, instead of queued for [`poll_transmit`](Self::poll_transmit).
+  ///
+  /// The caller owes the stream these octets, behind those that it already has. The section
+  /// may be as large as the peer allows, up to 1 MiB. See
+  /// [`open_request_into`](Connection::open_request_into) for a dynamic table.
+  ///
+  /// Returns the errors of [`send_trailers`](Self::send_trailers). Here
+  /// [`Error::WouldBlock`] says that something of this stream still waits for
+  /// [`poll_transmit`](Self::poll_transmit). An error leaves `out` as it was.
+  pub fn send_trailers_into<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Error> {
+    self.send_trailers_to(id, headers, HeadTo::Buffer(out))
+  }
+
+  fn send_trailers_to<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    to: HeadTo<'_>,
+  ) -> Result<(), Error> {
     self.guard_send_on(id, SendOp::Trailers)?;
     let next_body = self
       .streams
@@ -7575,55 +6766,12 @@ where
       .send_body
       .check_trailers()
       .map_err(Error::Protocol)?;
-    // The peer's SETTINGS bound the trailers' field-section size, as for any HEADERS
-    // frame. When they have not arrived the size is unbounded locally; matching the
-    // request/response paths, block until they do.
-    let limit = self
-      .settings_peer
-      .ok_or(Error::WouldBlock)?
-      .max_field_section_size();
+    let limit = self.settings_for_sending().max_field_section_size();
     let trailers = OutboundValidator::new(headers);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self.can_encode_dynamic_on(id) {
-      if !self.tx.has_capacity_mut(1) {
-        return Err(Error::WouldBlock);
-      }
-      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) = qpack::collect_headers_with_limit(&trailers, max_decoded)
-        .map_err(map_dynamic_encode_err)?;
-      trailers.validate(MessageKind::Trailers)?;
-      let Self { tx, extras, .. } = self;
-      let enc = &mut extras
-        .as_deref_mut()
-        .and_then(HeapExtras::qpack_mut)
-        .ok_or(Error::Closed)?
-        .encoder;
-      let mut qpack_token = 0u16;
-      tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
-      })
-      .map_err(map_tx)?;
-      tx.tag_last_qpack_token(qpack_token);
-    } else {
-      self
-        .tx
-        .enqueue(StreamKind::Existing(id), false, |out| {
-          let frame_len = write_headers_frame(out, &trailers, limit)?;
-          trailers.validate(MessageKind::Trailers)?;
-          Ok(frame_len)
-        })
-        .map_err(map_tx)?;
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    self
-      .tx
-      .enqueue(StreamKind::Existing(id), false, |out| {
-        let frame_len = write_headers_frame(out, &trailers, limit)?;
-        trailers.validate(MessageKind::Trailers)?;
-        Ok(frame_len)
-      })
-      .map_err(map_tx)?;
-    // The trailing section is queued: move the send half to `TrailersSent` so nothing but
+    self.write_head(id, &trailers, limit, to, |trailers| {
+      trailers.validate(MessageKind::Trailers)
+    })?;
+    // The trailing section is out: move the send half to `TrailersSent` so nothing but
     // the FIN may follow (no DATA-after-trailers, no second trailing section). Only reached
     // on success, so a `WouldBlock` retry does not advance the state.
     if let Some(entry) = self.streams.get_mut(id) {
@@ -7648,11 +6796,7 @@ where
   /// [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)`. A [`Error::WouldBlock`] (full
   /// ring) does NOT advance the state — the caller retries the same `finish` — so the FIN
   /// is enqueued, and the half closed, exactly once.
-  pub fn finish(&mut self, id: StreamId) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn finish(&mut self, id: StreamId) -> Result<(), Error> {
     self.guard_send_on(id, SendOp::Finish)?;
     self
       .streams
@@ -7666,24 +6810,17 @@ where
     // and maps to `WouldBlock` (retry after `poll_transmit`).
     self
       .tx
-      .enqueue(StreamKind::Existing(id), true, |_out| Ok::<usize, ()>(0))
+      .enqueue_small(StreamKind::Existing(id), true, |_out| Ok::<usize, ()>(0))
       .map_err(|e| match e {
         TxError::Full => Error::WouldBlock,
         TxError::Fill(()) => too_large(),
       })?;
     // The FIN is queued: close the local send half so nothing follows it on the wire.
     // Only reached on success, so a backpressure retry does not double-close.
-    self.purge_datagrams(id);
-    let mut retire = false;
-    let mut is_push = false;
-    if let Some(entry) = self.streams.get_mut(id) {
-      entry.send = SendState::Closed;
-      entry.send_body = BodyPhase::Done;
-      retire = entry.peer_closed;
-      is_push = entry.is_push;
-    }
-    if retire {
-      if is_push {
+    if let Some(entry) = self.streams.get_mut(id)
+      && entry.end_send_half()
+    {
+      if entry.is_push {
         self.remove_stream_keep_push_binding(id);
       } else {
         self.remove_stream(id);
@@ -7692,11 +6829,60 @@ where
     Ok(())
   }
 
+  /// Begins a DATA frame of `len` octets on `id`, whose payload the caller sends itself:
+  /// nothing is queued for [`poll_transmit`](Self::poll_transmit). With `end_stream` the
+  /// stream's FIN follows, as with [`finish`](Self::finish).
+  ///
+  /// The answer has the frame's header. The caller owes the stream the header, then
+  /// [`len`](DataStart::len) octets, then the FIN if [`end_stream`](DataStart::end_stream)
+  /// says so, with nothing in between: they are counted as sent. A
+  /// [`reset_stream`](Self::reset_stream) or [`handle_stop_sending`](Self::handle_stop_sending)
+  /// that follows does not take them back.
+  ///
+  /// Without payload there is no frame: `len` 0 with `end_stream` is the FIN alone, which
+  /// may follow trailers too, and without `end_stream` it changes nothing.
+  ///
+  /// Returns, when several apply, the first in this order, and an error changes nothing:
+  ///
+  /// 1. [`Error::Closed`], as [`send_data_on`](Self::send_data_on).
+  /// 2. [`Error::WouldBlock`]: something of this stream still waits for
+  ///    [`poll_transmit`](Self::poll_transmit), and has to go out before.
+  /// 3. [`Error::Protocol`], as [`send_data_on`](Self::send_data_on) and, with
+  ///    `end_stream`, [`finish`](Self::finish) after these octets: the message has no body
+  ///    now, or not of this length.
+  pub fn start_data(
+    &mut self,
+    id: StreamId,
+    len: usize,
+    end_stream: bool,
+  ) -> Result<DataStart, Error> {
+    self.guard_sending(id)?;
+    if self.tx.holds(id) {
+      return Err(Error::WouldBlock);
+    }
+    let start = DataStart::new(len, end_stream)?;
+    let entry = self.streams.get_mut(id).ok_or(Error::Closed)?;
+    let mut body = entry.send_body;
+    if len > 0 {
+      entry.guard(SendOp::Body)?;
+      let len = u64::try_from(len).map_err(|_| too_large())?;
+      body = body.check_data(len).map_err(Error::Protocol)?;
+    }
+    if end_stream {
+      entry.guard(SendOp::Finish)?;
+      body.check_complete().map_err(Error::Protocol)?;
+    }
+    entry.send_body = body;
+    if end_stream && entry.end_send_half() {
+      self.remove_stream(id);
+    }
+    Ok(start)
+  }
+
   /// The maximum Push ID queued or advertised by this client via
   /// `set_max_push_id`, or `None` if server push is disabled (or on a server
   /// connection). Inbound promises and push streams are validated against the
   /// transmitted limit once the `MAX_PUSH_ID` frame completes transmission.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn local_max_push_id(&self) -> Option<u64> {
     self.push_ref().and_then(|p| p.queued_local_max_push_id())
   }
@@ -7704,13 +6890,11 @@ where
   /// Looks up the Push ID bound to an active unidirectional push stream
   /// `stream_id` (client inbound or server outbound), or `None` if `stream_id`
   /// is not an active push stream.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn push_id_of(&self, stream_id: StreamId) -> Option<u64> {
     self.push_ref().and_then(|p| p.push_id_of(stream_id))
   }
 
   /// Looks up the active unidirectional push stream bound to `push_id`, if any.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn push_stream_of(&self, push_id: u64) -> Option<StreamId> {
     self.push_ref().and_then(|p| p.stream_of(push_id))
   }
@@ -7728,12 +6912,7 @@ where
   ///   transmit ring is full;
   /// - [`Error::Protocol`]`(`[`H3Error::ExcessiveLoad`]`)` if the push tracker
   ///   has reached `MAX_TRACKED_PUSHES`.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub fn cancel_push(&mut self, push_id: u64) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn cancel_push(&mut self, push_id: u64) -> Result<(), Error> {
     self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
@@ -7772,7 +6951,7 @@ where
       let Some(control) = self.control_out_id() else {
         return Err(Error::WouldBlock);
       };
-      if !self.tx.has_capacity_mut(1) {
+      if !self.tx.has_capacity(1) {
         return Err(Error::WouldBlock);
       }
       self
@@ -7800,19 +6979,12 @@ where
   }
 }
 
-impl<'req, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Ro, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Ro: Role,
-  Mo: Mode,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// Clears zero-progress stall markers across all transmit channels after any
   /// channel makes positive forward progress.
   fn clear_tx_stalls(&mut self) {
     self.goaway_tx.clear_stall();
     self.tx.clear_stall();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(push) = self
       .extras
       .as_deref_mut()
@@ -7820,7 +6992,6 @@ where
     {
       push.clear_cancel_push_stall();
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(q) = self.qpack_mut() {
       q.encoder.out.clear_stall();
       q.decoder.out.clear_stall();
@@ -7846,7 +7017,6 @@ where
         data_channel = true;
         self.goaway_tx.consume(n);
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::CancelPush => {
         data_channel = true;
         if let Some(push) = self
@@ -7857,7 +7027,6 @@ where
           push.consume_cancel_push(n);
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackEnc => {
         data_channel = true;
         let Self {
@@ -7871,7 +7040,6 @@ where
           });
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackDec => {
         data_channel = true;
         if let Some(q) = self.qpack_mut() {
@@ -7887,11 +7055,8 @@ where
         }
         let completion = self.tx.take_front_completion();
         self.apply_tx_completion(completion);
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-        {
-          let prov = self.tx.provisional_front_qpack_section();
-          self.flush_qpack_deferred_decoder(prov);
-        }
+        let prov = self.tx.provisional_front_qpack_section();
+        self.flush_qpack_deferred_decoder(prov);
       }
     }
     if data_channel && n > 0 {
@@ -7909,24 +7074,35 @@ where
   /// does not flush a clean close FIN. `fail` already clears `close_pending` (the
   /// primary guard), so this phase check is belt-and-suspenders against a deferred
   /// FIN surviving a later failure.
-  fn try_send_fin(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn try_send_fin(&mut self) {
     if !self.close_pending || !self.phase.is_closing() {
       return;
     }
     let Some(id) = self.tunnel_id else {
       return; // No request stream yet; retry once it is provided.
     };
+    // Our half is over already: the peer asked us to stop, and the driver resets it.
+    if self.tunnel_send_over(id) {
+      self.close_pending = false;
+      return;
+    }
     // An empty FIN: zero bytes, fin = true. The fill closure writes nothing.
     if self
       .tx
-      .enqueue(StreamKind::Existing(id), true, |_out| Ok::<usize, ()>(0))
+      .enqueue_small(StreamKind::Existing(id), true, |_out| Ok::<usize, ()>(0))
       .is_ok()
     {
       self.close_pending = false;
     }
+  }
+
+  /// Whether our half of the tunnel's stream `id` is over although the tunnel is not
+  /// closed: the peer asked us to stop sending on it.
+  fn tunnel_send_over(&self, id: StreamId) -> bool {
+    self
+      .streams
+      .get(id)
+      .is_some_and(|entry| entry.send == SendState::Closed)
   }
 
   /// Shared precondition for the general per-stream send paths
@@ -7957,48 +7133,33 @@ where
   ///   response leaves the response with no HEADERS) and [`SendState::Closed`] (a second
   ///   FIN). The CLIENT never holds [`SendState::Idle`], so its request body / trailers /
   ///   FIN before any response stay legal (no over-restriction).
-  fn guard_send_on(&mut self, id: StreamId, op: SendOp) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn guard_send_on(&mut self, id: StreamId, op: SendOp) -> Result<(), Error> {
+    self.guard_sending(id)?.guard(op)
+  }
+
+  /// What every send on request stream `id` asks for before the stream's own state (see
+  /// [`guard_send_on`](Self::guard_send_on)): its entry, on a connection that has begun and
+  /// is not over.
+  fn guard_sending(&mut self, id: StreamId) -> Result<&StreamEntry, Error> {
     self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
       Phase::Closing | Phase::Failed | Phase::Created => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {}
     }
-    let Some(entry) = self.streams.get(id) else {
-      return Err(Error::Closed);
-    };
-    if entry.is_cancel_pending() {
-      return Err(Error::Closed);
+    match self.streams.get(id) {
+      Some(entry) if !entry.is_cancel_pending() => Ok(entry),
+      _ => Err(Error::Closed),
     }
-    let allowed = match op {
-      // A FIN may terminate the send half from a body-open state or after the trailing
-      // section; a body requires the body-open window; trailers additionally require
-      // that the stream is not an established CONNECT tunnel (RFC 9114 §4.4).
-      SendOp::Finish => entry.send.can_send_body() || entry.send == SendState::TrailersSent,
-      SendOp::Body => entry.send.can_send_body(),
-      SendOp::Trailers => entry.send.can_send_body() && !entry.connect_open,
-    };
-    if !allowed {
-      return Err(Error::Protocol(H3Error::FrameUnexpected));
-    }
-    Ok(())
   }
 
   /// Enqueues a DATA frame for `body` on the request stream `id`, the shared body of the
-  /// tunnel [`send_data`](Self::send_data) (heap tiers) and the general
+  /// tunnel [`send_data`](Self::send_data) and the general
   /// [`send_data_on`](Self::send_data_on). Holds `body` zero-copy as the DATA frame's body
   /// segment (a refcounted clone, not a memcpy into the ring), so only the small frame
   /// header is bounded by the per-slot capacity. The caller has already run its own
   /// precondition (the tunnel `is_open` gate, or the general [`guard_send_on`](Self::guard_send_on)).
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  fn enqueue_data_on(&mut self, id: StreamId, body: crate::backend::DataBuf) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  fn enqueue_data_on(&mut self, id: StreamId, body: crate::backend::DataBuf) -> Result<(), Error> {
     use core::ops::Deref;
     let body_len = body.deref().len();
     self
@@ -8009,23 +7170,86 @@ where
       .map_err(map_tx)
   }
 
-  /// Enqueues a DATA frame for `payload` on the request stream `id` (bare `no_std` tier),
-  /// the shared body of the tunnel [`send_data`](Self::send_data) and the general
-  /// [`send_data_on`](Self::send_data_on). With no refcounted buffer type, `payload` is
-  /// copied into the transmit storage as a single framed DATA segment (the v1 no-alloc
-  /// bound: the framed payload must fit one transmit slot). The caller has already run its
-  /// own precondition (the tunnel `is_open` gate, or [`guard_send_on`](Self::guard_send_on)).
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn enqueue_data_on(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
-    self
-      .tx
-      .enqueue(StreamKind::Existing(id), false, |out| {
-        write_data_frame(out, payload)
-      })
-      .map_err(map_tx)
+  /// Writes a HEADERS frame of `id` with the field section `headers`, of at most `limit`
+  /// decoded octets, unless `check` finds fault with what the one encoding pass has seen.
+  /// An error leaves the ring, or the caller's buffer, as it was.
+  fn write_head<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &OutboundValidator<'_, H>,
+    limit: Option<u64>,
+    to: HeadTo<'_>,
+    check: impl FnOnce(&OutboundValidator<'_, H>) -> Result<(), Error>,
+  ) -> Result<(), Error> {
+    match to {
+      HeadTo::Ring if !self.tx.has_capacity(1) => return Err(Error::WouldBlock),
+      // What waits in the ring has to go out before.
+      HeadTo::Buffer(_) if self.tx.holds(id) => return Err(Error::WouldBlock),
+      _ => {}
+    }
+    if !self.can_encode_dynamic_on(id) {
+      return match to {
+        HeadTo::Ring => self
+          .tx
+          .enqueue(StreamKind::Existing(id), false, |out| {
+            let frame_len = write_headers_frame(out, headers, limit)?;
+            check(headers)?;
+            Ok(frame_len)
+          })
+          .map_err(map_tx),
+        HeadTo::Buffer(out) => append_headers_frame(out, |out, at| {
+          let max_decoded = max_sent_section(limit);
+          let len = qpack::encode_field_section_behind(headers, out, at, max_decoded)
+            .map_err(map_encode_err)?;
+          check(headers)?;
+          Ok(len)
+        }),
+      };
+    }
+    let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+    let (pairs, _) =
+      qpack::collect_headers_with_limit(headers, max_decoded).map_err(map_encode_err)?;
+    check(headers)?;
+    let Self { tx, extras, .. } = self;
+    let enc = &mut extras
+      .as_deref_mut()
+      .and_then(HeapExtras::qpack_mut)
+      .ok_or(Error::Closed)?
+      .encoder;
+    let mut token = 0u16;
+    match to {
+      HeadTo::Ring => {
+        tx.enqueue(StreamKind::Existing(id), false, |out| {
+          write_dynamic_headers_frame(out, enc, id, &pairs, &mut token)
+        })
+        .map_err(map_tx)?;
+        tx.tag_last_qpack_token(token);
+      }
+      HeadTo::Buffer(out) => {
+        let written = append_headers_frame(out, |out, at| {
+          // What the encoder can need: a literal for every line, and the prefix.
+          let room = pairs.iter().fold(24usize, |room, field| {
+            room
+              .saturating_add(field.name.len())
+              .saturating_add(field.value.len())
+              .saturating_add(24)
+          });
+          out.resize(at.saturating_add(room), 0);
+          let workspace = out.get_mut(at..).ok_or_else(too_large)?;
+          let (len, section) = enc
+            .encode_pairs_tracked(Some(id), &pairs, workspace)
+            .map_err(map_encode_err)?;
+          token = section;
+          Ok(len)
+        });
+        if let Err(e) = written {
+          enc.rollback_section(id, token);
+          return Err(e);
+        }
+        enc.mark_section_transmitted(id, token);
+      }
+    }
+    Ok(())
   }
 
   /// Signal a QUIC `RESET_STREAM` for `id` with application error `code`. A no-op
@@ -8036,6 +7260,9 @@ where
   /// the same `resolve_absent_close` body) — with each `id` matching at most one
   /// case:
   ///
+  /// - **A request stream whose peer's half the driver has stopped**
+  ///   ([`stop_receiving`](Self::stop_receiving)): the reset is the peer's answer to that,
+  ///   and changes nothing, on either kind of connection.
   /// - **Request stream**, scoped by whether the connection is a CONNECT tunnel (the
   ///   `Mode` marker `Mo::IS_TUNNEL`):
   ///   - a **general** connection's request stream is stream-scoped: the connection
@@ -8084,12 +7311,7 @@ where
   /// - **A server-initiated bidirectional id on a client** is
   ///   [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)` (RFC 9114 §6.1): a lone
   ///   `RESET_STREAM` is a receipt of the stream (RFC 9000 §3.2).
-  pub fn handle_stream_reset(&mut self, id: StreamId, code: u64)
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  pub fn handle_stream_reset(&mut self, id: StreamId, code: u64) {
     // A `Failed` connection is terminal: a reset is moot. Do nothing — no `Reset`
     // (it would be delivered, FIFO, BEFORE the terminal `ConnError` from the
     // dedicated slot, breaking terminal ordering) and no second `ConnError`.
@@ -8103,9 +7325,13 @@ where
     // ONE store lookup per mode: a hit takes the request-stream path; a miss routes by
     // the id's type in `resolve_absent_close`, with no second lookup.
     if !Mo::IS_TUNNEL
-      && let Some((idx, entry)) = self.streams.get_mut_indexed(id, StoreToken::new())
+      && let Some((idx, entry)) = self.streams.get_mut_indexed(id)
     {
       if entry.is_cancel_pending() {
+        return;
+      }
+      if entry.unseen && entry.peer_closed {
+        self.pending_resets.clear_stop(id);
         return;
       }
       let send = entry.send;
@@ -8118,6 +7344,9 @@ where
         self.qpack_cancel_inbound_stream(id);
         return;
       }
+      // The decoder has given up a stream whose head was too large, and never reads one that
+      // this side sends on alone.
+      let decoding = !entry.unseen && !is_push;
       // RFC 9114 §§4.1, 8–8.1: a server may send `STOP_SENDING(H3_NO_ERROR)` while
       // delivering an early response, and the client answers with `RESET_STREAM`
       // carrying `H3_NO_ERROR` or a reserved/unknown/context-inappropriate code (all
@@ -8132,11 +7361,12 @@ where
       {
         if send != SendState::Closed {
           entry.peer_closed = true;
-          self.qpack_cancel_inbound_stream(id);
-          return;
+        } else {
+          self.remove_stream_at(idx);
         }
-        self.remove_stream_at(idx);
-        self.qpack_cancel_inbound_stream(id);
+        if decoding {
+          self.qpack_cancel_inbound_stream(id);
+        }
         return;
       }
       // Otherwise the peer aborted the stream: purge any queued same-stream transmits
@@ -8149,12 +7379,10 @@ where
       let send_open = send != SendState::Closed;
       let purge = self.purge_stream_tx_summary(id);
       let purged = purge.purged_uncompleted;
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if is_push && !Ro::IS_CLIENT {
         self.clear_push_stream_binding_with_preamble(id, purge.purged_unstarted_preamble);
       }
-      self.purge_datagrams(id);
-      if !(is_push && !Ro::IS_CLIENT) {
+      if decoding {
         self.qpack_cancel_inbound_stream(id);
       }
       if send_open || purged {
@@ -8167,6 +7395,10 @@ where
     if Mo::IS_TUNNEL
       && let Some(entry) = self.streams.get_mut(id)
     {
+      if entry.unseen {
+        self.pending_resets.clear_stop(id);
+        return;
+      }
       // The peer's `RESET_STREAM` ended its sending half (RFC 9000 §3.5): record it on
       // the retained tunnel entry (abandoned or live) so a later explicit `reset_stream`
       // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING`.
@@ -8186,8 +7418,7 @@ where
       // `Closing` via the phase-only transition. No deferred FIN is armed: the peer
       // already reset the request stream, so FINing it would be spurious.
       if !self.is_terminal() {
-        self.clear_datagrams();
-        let _ = self.events.push_lifecycle(Event::Reset(code));
+        self.events.push_lifecycle(Event::Reset(code));
         let _ = self.begin_close();
       }
       return;
@@ -8209,8 +7440,8 @@ where
   /// - [`Err`]`(`[`Error::Blocked`]`)` when `id` is blocked awaiting RFC 9204 QPACK
   ///   encoder-stream inserts. **Nothing is taken**: the FIN is not recorded. Once
   ///   [`Event::StreamUnblocked`] arrives for `id`, call
-  ///   [`handle_stream`](Self::handle_stream) for it (with any bytes still unread, or
-  ///   none) to replay the parked bytes, then call this again; the stream may block
+  ///   [`handle_stream`](Self::handle_stream) for it with the octets that were not taken, or
+  ///   none, then call this again; the stream may block
   ///   once more. If the stream is reset or cancelled meanwhile no unblock event
   ///   comes, and calling this again releases what the core still holds for it.
   /// - [`Err`]`(`[`Error::Protocol`]`(h3))` when the core refuses the end or the
@@ -8221,14 +7452,19 @@ where
   /// - [`Err`]`(`[`Error::Closed`]`)` when the connection has already failed, or when
   ///   the stream's message can no longer be judged: its id has no live entry (it was
   ///   reset, found bad, rejected, retired, or never provided), the stream awaits our
-  ///   own reset, or it is a client push stream that was refused or cancelled.
+  ///   own reset, its head was too large ([`Frame::HeadersTooLarge`]), the driver has
+  ///   stopped the peer's half ([`stop_receiving`](Self::stop_receiving)), or it is a
+  ///   client push stream that was refused or cancelled.
+  ///
+  /// QUIC delivers the end of a stream once, and so must the driver: an answer to a second
+  /// FIN of the same stream says nothing about its message.
   ///
   /// A no-op once the connection is `Failed` (terminal): a FIN is moot then, and
   /// surfacing anything — a `PeerClosed` or a second `ConnError` — would land ahead
   /// of the terminal `ConnError` and break terminal ordering. Otherwise the full
   /// matrix (each `id` matches at most one case):
   ///
-  /// - **Request stream or client push stream** (routed through [`Stream::fin`]):
+  /// - **Request stream or client push stream**:
   ///   - a clean end at a frame boundary once the leading message completed (the
   ///     request / final response) and its body matched any `Content-Length` is a
   ///     graceful half-close that does NOT make the connection terminal; its SCOPE
@@ -8282,12 +7518,7 @@ where
   /// - **A server-initiated bidirectional id on a client** is
   ///   [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)` (RFC 9114 §6.1).
   #[must_use = "an `Err` means the message on the stream was not whole, or the FIN was not taken"]
-  pub fn handle_stream_fin(&mut self, id: StreamId) -> Result<(), Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  pub fn handle_stream_fin(&mut self, id: StreamId) -> Result<(), Error> {
     // A `Failed` connection is terminal: a FIN on any stream is moot. Change nothing —
     // no `PeerClosed` (it would be delivered, FIFO, BEFORE the terminal `ConnError`
     // that `poll_event` surfaces from the dedicated slot, breaking terminal
@@ -8301,20 +7532,16 @@ where
     // Materialize deferred stream-scoped resets first, so a stream a `Frames` carrier
     // condemned is already gone and routes as a spent id below.
     self.reconcile_pending_resets();
-    // A stream parked on QPACK (still waiting, or ready but not yet replayed by
-    // `handle_stream`) has bytes the FSM has not seen, so its end cannot be judged.
+    // A stream parked on QPACK (still waiting, or ready but not yet taken up by
+    // `handle_stream`) has a section that nobody has read, so its end cannot be judged.
     // Take nothing, exactly as `handle_stream` does.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if self.qpack_ref().is_some_and(|q| q.decoder.is_blocked(id)) {
       return Err(Error::Blocked);
     }
     // A client push stream whose promise says `HEAD`, or has not arrived yet, may end
     // without the body its `Content-Length` names (RFC 9114 §4.6: the push stream may
     // overtake the promise). Asked here, at the end, not when the head arrived.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let may_answer_head = Ro::IS_CLIENT && self.push_ref().is_some_and(|p| p.may_answer_head(id));
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let may_answer_head = false;
     // ONE store lookup: a hit takes the request-stream path, where the same mutable
     // borrow reads the guards and records the peer's half-close; a miss routes by the
     // id's type in `resolve_absent_close`, with no second lookup. A path that then frees
@@ -8323,6 +7550,18 @@ where
     if let Some(entry) = self.streams.get_mut(id) {
       // A stream parked until our own `RESET_STREAM` is sent is being discarded.
       if entry.is_cancel_pending() {
+        return Err(Error::Closed);
+      }
+      // What came after `stop_receiving`, or after a head that was too large, was taken
+      // unseen, so nobody can say that the message was whole. The peer has ended by itself:
+      // a `STOP_SENDING` that still waits is not needed any more (RFC 9000 §3.5).
+      if entry.unseen {
+        entry.peer_closed = true;
+        let send_over = entry.send == SendState::Closed;
+        self.pending_resets.clear_stop(id);
+        if send_over {
+          self.forget_stream(id);
+        }
         return Err(Error::Closed);
       }
       // A second FIN after an accepted one: the verdict stands.
@@ -8372,7 +7611,7 @@ where
             if entry.established {
               if !entry.peer_closed {
                 entry.peer_closed = true;
-                let _ = self.events.push_lifecycle(Event::PeerClosed);
+                self.events.push_lifecycle(Event::PeerClosed);
               }
             } else {
               entry.peer_fin_pending = true;
@@ -8411,11 +7650,7 @@ where
   /// Resolves the close of an id with no request entry by its QUIC type. For a FIN,
   /// the result is [`handle_stream_fin`](Self::handle_stream_fin)'s answer; a reset
   /// ignores it.
-  fn resolve_absent_close(&mut self, id: StreamId, is_fin: bool) -> Result<(), Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn resolve_absent_close(&mut self, id: StreamId, is_fin: bool) -> Result<(), Error> {
     match absent_stream(Ro::IS_CLIENT, id.get()) {
       AbsentStream::Uni => self.resolve_non_request_close(id, is_fin),
       AbsentStream::Spent => {
@@ -8429,16 +7664,11 @@ where
     }
   }
 
-  fn resolve_non_request_close(&mut self, id: StreamId, is_fin: bool) -> Result<(), Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn resolve_non_request_close(&mut self, id: StreamId, is_fin: bool) -> Result<(), Error> {
     // Clear any pending `STOP_SENDING` for this peer-initiated uni stream now
     // that the peer's sending half has ended (RFC 9000 §3.5).
     self.pending_resets.clear_stop(id);
     self.clear_push_stop_abort(id);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let was_ignored_push = Ro::IS_CLIENT
       && self
         .extras
@@ -8480,7 +7710,6 @@ where
         UniState::Pending { .. } | UniState::Classified(UniRole::Ignored) => {}
       }
     } else {
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if !was_ignored_push
         && !is_fin
         && Ro::IS_CLIENT
@@ -8495,7 +7724,6 @@ where
         self.qpack_cancel_inbound_stream(id);
       }
       // A client push stream we refused or cancelled: its message was never taken.
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       if was_ignored_push {
         return Err(Error::Closed);
       }
@@ -8510,13 +7738,9 @@ where
   /// still-`Pending` stream frees its capacity (it can no longer send bytes, so it
   /// need not be retained), and a closed critical stream's now-moot slot is
   /// reclaimed while the connection fails.
-  fn take_uni_state(&mut self, id: StreamId) -> Option<UniState>
-  where
-    UniBuf: AsMut<[UniSlot]>,
-  {
+  fn take_uni_state(&mut self, id: StreamId) -> Option<UniState> {
     let slot = self
       .uni
-      .as_mut()
       .iter_mut()
       .find(|s| matches!(s.entry, Some(e) if e.id == id))?;
     slot.entry.take().map(|e| e.state)
@@ -8550,11 +7774,7 @@ where
   /// construction. The stream's stale queued DATA was already purged from the ring when
   /// the reset was recorded (and re-asserted by the reconcile below), so the abort
   /// supersedes — never trails — it.
-  pub fn poll_transmit(&mut self) -> Option<Transmit<'_>>
-  where
-    TxBuf: AsRef<[u8]> + AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
     // Reconcile any deferred stream-scoped reset (free the slot + purge the stream's
     // queued DATA) BEFORE the `Failed` guard, so a condemned stream reads as gone and no
     // stale same-stream DATA is yielded. A stream reset does not fail the connection, so
@@ -8576,7 +7796,6 @@ where
       LastTransmit::GoAway => {
         made_progress = self.goaway_tx.reclaim();
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::CancelPush => {
         if let Some(push) = self
           .extras
@@ -8586,7 +7805,6 @@ where
           made_progress = push.reclaim_cancel_push();
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackEnc => {
         if let Some(q) = self.qpack_mut() {
           made_progress = q.encoder.out.reclaim();
@@ -8594,7 +7812,6 @@ where
         }
         self.flush_qpack_deferred_decoder(None);
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       LastTransmit::QpackDec => {
         if let Some(q) = self.qpack_mut() {
           made_progress = q.decoder.out.reclaim();
@@ -8604,7 +7821,6 @@ where
         let completion = self.tx.reclaim();
         made_progress = completion.implicit_ack;
         self.apply_tx_completion(completion);
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         self.flush_qpack_deferred_decoder(None);
       }
     }
@@ -8615,15 +7831,6 @@ where
     }
     if made_progress {
       self.clear_tx_stalls();
-    }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if let Some(q) = self.qpack_mut()
-      && !q.replay_buf.is_empty()
-    {
-      q.replay_buf.clear();
-      if q.replay_buf.capacity() > 4096 {
-        q.replay_buf.shrink_to(4096);
-      }
     }
     // Defer withdrawal of an already-polled zero-progress `OpenRequest` until here so a
     // driver that allocated the stream before GOAWAY / `consume_transmit(0)` can still
@@ -8657,7 +7864,6 @@ where
     let setup_unstalled = self.tx.front_is_unstalled_setup();
     // Check dynamic QPACK state and pending buffers BEFORE scanning the ring
     // for setup roles so static-only connections perform zero extra ring walks.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let (
       qpack_enc_id,
       qpack_enc_elig,
@@ -8702,7 +7908,6 @@ where
     let ring_front_on_control = control.is_some_and(|c| self.tx.front_targets_stream(c));
     let ring_partial_control = control.is_some_and(|c| self.tx.front_is_partial_on_stream(c));
     let goaway_partial = self.goaway_tx.has_progress();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let (cancel_ready, cancel_partial, cancel_stalled) =
       self.push_ref().map_or((false, false, false), |p| {
         (
@@ -8711,17 +7916,11 @@ where
           p.cancel_push_is_stalled(),
         )
       });
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let cancel_partial = false;
     let goaway_elig = goaway_ready && !ring_partial_control && !cancel_partial && !setup_unstalled;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let cancel_elig = cancel_ready && !ring_partial_control && !goaway_partial && !setup_unstalled;
     let ring_elig = ring_ready && !((goaway_partial || cancel_partial) && ring_front_on_control);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let data_or_goaway_ready =
       goaway_elig || cancel_elig || qpack_enc_elig || qpack_dec_elig || ring_elig;
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let data_or_goaway_ready = goaway_elig || ring_elig;
     // Stream-abort signals (required resets and peer cancellations first, then
     // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
     // bounded bursts (`RESET_SIGNAL_BURST`) while either has work ready so sustained
@@ -8751,38 +7950,27 @@ where
     //   (`QPACK_ENC_DEC_BURST`), tracked independently of `TxRing` turns so
     //   continuous encoder writes cannot starve decoder feedback.
     // Pass 2 rotates round-robin when every eligible channel is stalled.
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     const QPACK_TX_BURST: u8 = 4;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     const QPACK_ENC_DEC_BURST: u8 = 2;
     #[derive(Clone, Copy)]
     enum TxPick {
       GoAway,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       CancelPush,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       QpackEnc,
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       QpackDec,
       Ring,
     }
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let ring_unstalled = ring_elig && !self.tx.is_stalled();
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let enc_unstalled = qpack_enc_elig && !qpack_enc_stalled;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let dec_unstalled = qpack_dec_elig && !qpack_dec_stalled;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let yield_qpack_to_ring = ring_unstalled
       && self
         .qpack_ref()
         .is_some_and(|q| q.qpack_tx_streak >= QPACK_TX_BURST);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let yield_enc_to_dec = dec_unstalled
       && self
         .qpack_ref()
         .is_some_and(|q| q.qpack_enc_streak >= QPACK_ENC_DEC_BURST);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
       Some(TxPick::GoAway)
     } else if cancel_elig && !cancel_stalled {
@@ -8829,39 +8017,17 @@ where
       }
       chosen
     };
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    let pick = if goaway_elig && !self.goaway_tx.is_stalled() {
-      Some(TxPick::GoAway)
-    } else if ring_elig && !self.tx.is_stalled() {
-      Some(TxPick::Ring)
-    } else if prev_tx == LastTransmit::GoAway {
-      if ring_elig {
-        Some(TxPick::Ring)
-      } else if goaway_elig {
-        Some(TxPick::GoAway)
-      } else {
-        None
-      }
-    } else if goaway_elig {
-      Some(TxPick::GoAway)
-    } else if ring_elig {
-      Some(TxPick::Ring)
-    } else {
-      None
-    };
     match pick {
       Some(TxPick::GoAway) => {
-        if let Some(control) = control {
+        if let (Some(control), Some(id)) = (control, self.local_goaway.get()) {
           self.reset_signal_streak = 0;
-          #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
           if let Some(q) = self.qpack_mut() {
             q.stall_rr = 1;
           }
           self.last_tx = LastTransmit::GoAway;
-          return self.goaway_tx.poll(control);
+          return self.goaway_tx.poll(control, id);
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       Some(TxPick::CancelPush) => {
         if let Some(control) = control {
           self.reset_signal_streak = 0;
@@ -8876,7 +8042,6 @@ where
             .and_then(|p| p.poll_cancel_push(control));
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       Some(TxPick::QpackEnc) => {
         if let Some(enc_id) = qpack_enc_id {
           self.reset_signal_streak = 0;
@@ -8902,7 +8067,6 @@ where
             .map(|slice| Transmit::new(StreamKind::Existing(enc_id), slice, false));
         }
       }
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       Some(TxPick::QpackDec) => {
         if let Some(dec_id) = qpack_dec_id {
           self.reset_signal_streak = 0;
@@ -8926,7 +8090,6 @@ where
       }
       Some(TxPick::Ring) => {
         self.reset_signal_streak = 0;
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
         if let Some(q) = self.qpack_mut() {
           q.stall_rr = 0;
           q.qpack_tx_streak = 0;
@@ -8940,7 +8103,6 @@ where
     // is eligible, and then one of the arms above returns. So `poll_transmit`
     // never reports idle while a signal or frame is pending.
     self.reset_signal_streak = 0;
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if let Some(q) = self.qpack_mut() {
       q.qpack_tx_streak = 0;
       q.qpack_enc_streak = 0;
@@ -8948,11 +8110,11 @@ where
     None
   }
 
-  /// Read-only send-eligibility predicate for stream `id`, shared across
-  /// [`max_datagram_payload_size`](Self::max_datagram_payload_size),
-  /// `guard_send_datagram`, and `poll_datagram`.
+  /// Whether stream `id` can send datagrams now: for
+  /// [`max_datagram_payload_size`](Self::max_datagram_payload_size), which has no reason to
+  /// give where `guard_send_datagram` has one.
   fn stream_can_send_datagrams(&self, id: StreamId) -> bool {
-    if !self.can_send_datagrams() || self.pending_resets.contains(id) {
+    if !self.can_send_datagrams() || self.pending_resets.resets(id) {
       return false;
     }
     self.streams.get(id).is_some_and(|entry| {
@@ -8986,11 +8148,7 @@ where
   /// Returns [`Error::DatagramUnsupported`] if a non-2xx final response has
   /// already terminally rejected datagrams on `id`, and [`Error::Closed`] if
   /// the connection or stream is closed/abandoned.
-  pub fn enable_stream_datagrams(&mut self, id: StreamId) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn enable_stream_datagrams(&mut self, id: StreamId) -> Result<(), Error> {
     self.reconcile_pending_resets();
     if self.is_terminal() {
       return Err(Error::Closed);
@@ -9022,7 +8180,8 @@ where
   ///   malformed/truncated/overflowing Quarter Stream IDs fail the connection
   ///   with [`H3Error::DatagramError`].
   /// - Valid datagrams targeting an unknown, closed, peer-half-closed
-  ///   (`FIN`/`RESET`), cancelled, abandoned, or pre-header server stream (as
+  ///   (`FIN`/`RESET`, or stopped by the driver), cancelled, abandoned, or pre-header server
+  ///   stream, or one whose head was too large ([`Frame::HeadersTooLarge`]) (as
   ///   well as Extended CONNECT requests with an unknown `:protocol` before the
   ///   final response, or late in-flight client datagrams on a server stream
   ///   after a non-2xx rejection of a datagram-enabled request) are silently
@@ -9040,11 +8199,7 @@ where
   pub fn handle_datagram<'a>(
     &mut self,
     datagram: &'a [u8],
-  ) -> Result<Option<crate::datagram::HttpDatagram<'a>>, H3Error>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-    TxBuf: AsMut<[u8]>,
-  {
+  ) -> Result<Option<crate::datagram::HttpDatagram<'a>>, H3Error> {
     self.reconcile_pending_resets();
     if self.phase.is_failed() {
       return Ok(None);
@@ -9065,7 +8220,7 @@ where
     let Some(entry) = self.streams.get(sid) else {
       return Ok(None);
     };
-    if entry.is_cancel_pending() || entry.abandoned || entry.peer_closed || entry.peer_fin_pending {
+    if entry.is_cancel_pending() || entry.abandoned || entry.unseen || !entry.peer_open() {
       return Ok(None);
     }
     // On a server, datagrams may arrive ahead of request HEADERS due to QUIC
@@ -9108,10 +8263,9 @@ where
     }
   }
 
-  /// Read-only validation of outbound HTTP/3 Datagram preconditions for `id`
-  /// and `payload_len`, returning the exact wire byte length
-  /// `[Quarter Stream ID][payload]`.
-  fn guard_send_datagram(&self, id: StreamId, payload_len: usize) -> Result<usize, Error> {
+  /// The preconditions for [`start_datagram`](Self::start_datagram) on stream `id` with
+  /// `payload_len` octets of payload.
+  fn guard_send_datagram(&self, id: StreamId, payload_len: usize) -> Result<(), Error> {
     if !self.setup_queued || self.is_terminal() {
       return Err(Error::Closed);
     }
@@ -9127,7 +8281,7 @@ where
     if !self.local_settings_sent {
       return Err(Error::WouldBlock);
     }
-    if self.pending_resets.contains(id) {
+    if self.pending_resets.resets(id) {
       return Err(Error::Closed);
     }
     let Some(entry) = self.streams.get(id) else {
@@ -9152,122 +8306,26 @@ where
     if wire_len > Self::usable_datagram_data(self.peer_max_datagram_size) {
       return Err(Error::DatagramTooLarge);
     }
-    Ok(wire_len)
-  }
-
-  /// Encodes an outbound RFC 9297 HTTP Datagram for request stream `id`
-  /// directly into caller-provided `out`, returning the bytes written.
-  ///
-  /// Available on all feature tiers (including bare `no_std`, zero heap
-  /// allocation). Enforces negotiation (`SETTINGS_H3_DATAGRAM` sent and
-  /// received, plus peer QUIC `max_datagram_frame_size`), datagram-eligible
-  /// live stream state, and RFC 9221 size bounds before writing.
-  pub fn encode_datagram(
-    &self,
-    id: StreamId,
-    payload: &[u8],
-    out: &mut [u8],
-  ) -> Result<usize, Error> {
-    let wire_len = self.guard_send_datagram(id, payload.len())?;
-    if out.len() < wire_len {
-      return Err(Error::DatagramTooLarge);
-    }
-    crate::datagram::encode_http_datagram(id, payload, out).map_err(|_| Error::DatagramTooLarge)
-  }
-
-  /// Enqueues an outbound RFC 9297 HTTP Datagram for request stream `id` into
-  /// the connection's bounded datagram queue for retrieval via
-  /// `poll_datagram` (heap tiers).
-  ///
-  /// Returns [`Error::WouldBlock`] if local `SETTINGS` have not finished
-  /// transmitting, peer `SETTINGS` have not arrived yet, or
-  /// [`MAX_QUEUED_DATAGRAMS`] datagrams are already queued;
-  /// [`Error::DatagramUnsupported`] if HTTP Datagrams are not negotiated or the
-  /// request stream does not support datagrams; [`Error::DatagramTooLarge`] if
-  /// the framed datagram exceeds the usable RFC 9221 transport budget; and
-  /// [`Error::Closed`] if the connection or stream is closed.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub fn send_datagram(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    self.reconcile_pending_resets();
-    let wire_len = self.guard_send_datagram(id, payload.len())?;
-    if self
-      .extras
-      .as_deref()
-      .is_some_and(|ex| ex.dgram_tx.len() >= MAX_QUEUED_DATAGRAMS)
-    {
-      return Err(Error::WouldBlock);
-    }
-    let mut buf = std::vec::Vec::new();
-    buf
-      .try_reserve_exact(wire_len)
-      .map_err(|_| Error::DatagramTooLarge)?;
-    buf.resize(wire_len, 0);
-    let n = crate::datagram::encode_http_datagram(id, payload, &mut buf)
-      .map_err(|_| Error::DatagramTooLarge)?;
-    buf.truncate(n);
-    let queue = &mut self
-      .extras
-      .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()))
-      .dgram_tx;
-    queue.push_back((id, crate::backend::from_vec(buf)));
     Ok(())
   }
 
-  /// Pops the next outbound QUIC `DATAGRAM` frame payload (already prefixed
-  /// with its RFC 9297 Quarter Stream ID) queued by `send_datagram` (heap
-  /// tiers).
+  /// Begins an HTTP datagram (RFC 9297 §2.1) with `len` octets of payload on request stream
+  /// `id`, and gives the header that goes in front of them. The caller sends the two as one
+  /// QUIC DATAGRAM frame: the payload never comes here, and nothing is kept.
   ///
-  /// Clears stale queued datagrams when the connection is `Closing` or `Failed`,
-  /// waits while local `SETTINGS` have not yet finished transmitting, and
-  /// revalidates each queued packet against current stream send-side
-  /// eligibility and the current RFC 9221 transport size ceiling (discarding
-  /// stale or now-oversized packets while preserving FIFO order among eligible
-  /// ones).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  pub fn poll_datagram(&mut self) -> Option<crate::backend::DataBuf> {
-    if self.is_terminal() {
-      self.clear_datagrams();
-      return None;
-    }
-    if !self.local_settings_sent {
-      return None;
-    }
-    let peer_ok = self.can_receive_datagrams()
-      && self
-        .settings_peer
-        .as_ref()
-        .is_some_and(Settings::enable_h3_datagram);
-    let budget = if peer_ok {
-      Self::usable_datagram_data(self.peer_max_datagram_size)
-    } else {
-      0
-    };
-    let Self {
-      streams,
-      pending_resets,
-      extras,
-      ..
-    } = self;
-    let queue = &mut extras.as_deref_mut()?.dgram_tx;
-    while let Some((sid, data)) = queue.pop_front() {
-      if pending_resets.contains(sid) || data.len() > budget {
-        continue;
-      }
-      let eligible = streams.get(sid).is_some_and(|entry| {
-        !entry.is_cancel_pending()
-          && !entry.abandoned
-          && entry.datagrams.is_enabled()
-          && entry.send.can_send_body()
-      });
-      if eligible {
-        return Some(data);
-      }
-    }
-    None
+  /// - [`Error::WouldBlock`]: our SETTINGS have not gone out, or those of the peer are not
+  ///   here (RFC 9297 §2.1.1).
+  /// - [`Error::DatagramUnsupported`]: one side does not take datagrams, or the request
+  ///   does not. Those with a `:protocol` of `connect-udp` or `connect-ip` do, and others
+  ///   after [`enable_stream_datagrams`](Self::enable_stream_datagrams).
+  /// - [`Error::DatagramTooLarge`]: header and payload do not fit into a DATAGRAM frame
+  ///   of the peer, see [`max_datagram_payload_size`](Self::max_datagram_payload_size).
+  /// - [`Error::Closed`]: the connection or our half of the stream is over.
+  /// - [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)`: a server has not sent its
+  ///   final response.
+  pub fn start_datagram(&self, id: StreamId, len: usize) -> Result<DatagramStart, Error> {
+    self.guard_send_datagram(id, len)?;
+    DatagramStart::new(id)
   }
 
   /// Enqueues the control + QPACK setup streams: the control stream's type byte
@@ -9295,11 +8353,35 @@ where
   /// call on an empty ring, so this never blocks; the guard just rules out the
   /// partial path. Drain the ring with [`poll_transmit`](Self::poll_transmit) and
   /// retry.
-  pub fn start(&mut self) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  pub fn start(&mut self) -> Result<(), Error> {
     self.start_handshake()
+  }
+
+  /// Announces a graceful shutdown: the first of the two GOAWAYs of RFC 9114 §5.2, with the
+  /// largest identifier there is, 2^62-4 from a server and 2^62-1 from a client. The peer
+  /// opens nothing new once it has the frame, and what was on its way still counts. After a
+  /// time for that to arrive, a round trip at least, [`goaway`](Self::goaway) sends the
+  /// second one, which says where the line is.
+  ///
+  /// Nothing else changes here. A server registers every request that comes, but for one on
+  /// the stream ID 2^62-4 itself, which the frame turns down. A client goes on to open
+  /// requests, since its GOAWAY speaks of pushes.
+  ///
+  /// The frame goes the way of the other one: behind our SETTINGS, in a place of its own. A
+  /// second call does nothing, and neither does one after `goaway`. Nor does one after the
+  /// peer has used that largest identifier, when `goaway` has nothing to send either. The
+  /// errors are those of `goaway`.
+  pub fn announce_goaway(&mut self) -> Result<(), Error> {
+    self.guard_goaway()?;
+    if self.local_goaway.is_some() || self.goaway_bound().is_none() {
+      return Ok(());
+    }
+    self.send_goaway(if Ro::IS_CLIENT {
+      varint::MAX
+    } else {
+      MAX_REQUEST_STREAM_ID
+    });
+    Ok(())
   }
 
   /// Begins a graceful shutdown (RFC 9114 §5.2): sends a GOAWAY frame on our control
@@ -9308,6 +8390,10 @@ where
   /// connection, so no phase changes: requests already accepted complete, and the
   /// driver closes the connection once they have (RFC 9114 §5.2 suggests
   /// `H3_NO_ERROR`).
+  ///
+  /// A request that is on its way when the frame goes out is turned down, although the
+  /// client could not know. A server that wants to lose none calls
+  /// [`announce_goaway`](Self::announce_goaway) first, and this some time later.
   ///
   /// The identifier is the one the RFC asks of each role. RFC 9114 §5.2: "The server
   /// sends a client-initiated bidirectional stream ID; the client sends a push ID."
@@ -9322,7 +8408,8 @@ where
   ///
   ///   The rejection's abort is best effort: RFC 9114 §5.2 asks for it with a SHOULD,
   ///   and the GOAWAY already tells the client that the request was not processed. So
-  ///   when four other aborts are waiting to be sent, the reset channel's capacity, the
+  ///   when other aborts that wait to be sent have every place
+  ///   ([`Limits::with_max_aborts`]), the
   ///   abort is dropped rather than fail the shutdown with `H3_EXCESSIVE_LOAD`, and a
   ///   queued one gives up its place to a required abort. The stream is rejected either
   ///   way: never registered, its late bytes and close absorbed.
@@ -9351,53 +8438,57 @@ where
   /// rejections, the refused requests — takes effect at once.
   ///
   /// Sent once: the identifier is fixed by the first call, which already sits above
-  /// every request accepted, and a repeat returns it again and sends nothing. So
-  /// this endpoint never sends a larger identifier than before, which RFC 9114 §5.2
-  /// forbids. Allowed while `Closing` once [`start`](Self::start) has queued the setup
-  /// (the control stream outlives a closed tunnel).
+  /// every request accepted, and a repeat returns it again and sends nothing. That of an
+  /// announcement is the largest there is. So this endpoint never sends a larger
+  /// identifier than before, which RFC 9114 §5.2 forbids. An announcement that is still
+  /// waiting is not sent at all: this frame takes its place. Allowed while `Closing` once
+  /// [`start`](Self::start) has queued the setup (the control stream outlives a closed
+  /// tunnel).
   ///
   /// Returns [`Error::Closed`] before `start` (no SETTINGS have gone out to precede
   /// it), while `Closing` after a `close()` that came before `start` (no control stream
   /// will ever carry it), and once the connection has `Failed`.
-  pub fn goaway(&mut self) -> Result<Option<u64>, Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
-    match self.phase {
-      Phase::Created | Phase::Failed => return Err(Error::Closed),
-      Phase::Closing if !self.setup_queued => return Err(Error::Closed),
-      Phase::Handshaking | Phase::Open | Phase::Closing => {}
+  pub fn goaway(&mut self) -> Result<Option<u64>, Error> {
+    self.guard_goaway()?;
+    if self.goaway_begun {
+      return Ok(self.local_goaway.get());
     }
-    if let Some(id) = self.local_goaway.get() {
-      return Ok(Some(id));
-    }
-    let id = if Ro::IS_CLIENT {
-      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      {
-        match self.push_ref() {
-          Some(p) => match p.client_goaway_id() {
-            Some(pid) => pid,
-            None => return Ok(None),
-          },
-          None => 0,
-        }
-      }
-      #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-      {
-        0
-      }
-    } else if self.request_ids_spent {
-      return Ok(None);
-    } else {
-      self.accept_bound
-    };
-    let Some(encoded) = OptGoAwayId::some(id) else {
+    let Some(id) = self.goaway_bound() else {
       return Ok(None);
     };
-    self.local_goaway = encoded;
-    self.goaway_tx.arm(id);
+    self.send_goaway(id);
+    self.goaway_begun = true;
     self.withdraw_unstarted_open_requests();
     Ok(Some(id))
+  }
+
+  /// Puts a GOAWAY frame that carries `id`, an integer that QUIC can encode, on the way.
+  fn send_goaway(&mut self, id: u64) {
+    if let Some(encoded) = OptGoAwayId::some(id) {
+      self.local_goaway = encoded;
+      self.goaway_tx.arm();
+    }
+  }
+
+  /// Whether a GOAWAY can go out: there is, or will be, a control stream that carries it.
+  fn guard_goaway(&self) -> Result<(), Error> {
+    match self.phase {
+      Phase::Created | Phase::Failed => Err(Error::Closed),
+      Phase::Closing if !self.setup_queued => Err(Error::Closed),
+      Phase::Handshaking | Phase::Open | Phase::Closing => Ok(()),
+    }
+  }
+
+  /// The smallest identifier above everything that this endpoint has accepted: of requests
+  /// on a server, and of pushes on a client. `None` if there is no larger one.
+  fn goaway_bound(&self) -> Option<u64> {
+    if Ro::IS_CLIENT {
+      self
+        .push_ref()
+        .map_or(Some(0), |push| push.client_goaway_id())
+    } else {
+      (!self.request_ids_spent).then_some(self.accept_bound)
+    }
   }
 
   /// The next connection event, or `None` if there is none.
@@ -9417,13 +8508,10 @@ where
   ///
   /// Before any failure (the `conn_error` slot empty) this drains the lifecycle queue
   /// in FIFO order, then delivers an [`Event::GoAway`] if one is owed. That notice is
-  /// kept apart from the caller-sized queue (`goaway_event_due`), so it never takes a
+  /// kept apart from the event queue (`goaway_event_due`), so it never takes a
   /// slot a lifecycle event needs nor is lost to a full queue; it carries the peer's
   /// current, lowest identifier.
-  pub fn poll_event(&mut self) -> Option<Event>
-  where
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn poll_event(&mut self) -> Option<Event> {
     self.reconcile_qpack_decoder_error();
     if let Some(error) = self.conn_error.take() {
       return Some(Event::ConnError(error));
@@ -9468,12 +8556,7 @@ where
   }
 }
 
-impl<'req, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Server, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Mo: Mode,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl<Mo: Mode> Connection<Server, Mo> {
   /// Sends an RFC 9412 `ORIGIN` frame (`0x0c`) advertising `origins` on the
   /// server's control stream.
   ///
@@ -9492,7 +8575,6 @@ where
   pub fn send_origin<'a, I>(&mut self, origins: I) -> Result<(), Error>
   where
     I: IntoIterator<Item = &'a str>,
-    TxBuf: AsMut<[u8]>,
   {
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
@@ -9512,12 +8594,7 @@ where
   }
 }
 
-impl<'req, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Client, Mo, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  Mo: Mode,
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl<Mo: Mode> Connection<Client, Mo> {
   /// Configures whether this client ignores RFC 9412 `ORIGIN` frames as
   /// unknown/skipped (RFC 8336 §2.2: clients configured to use a proxy MUST
   /// ignore `ORIGIN` frames).
@@ -9548,10 +8625,7 @@ where
   /// Removing an origin frees its retained slot and lets a subsequent server
   /// `ORIGIN` frame re-advertise it visibly. Safe to call even while another
   /// `ORIGIN` frame is partially received across fragmented reads.
-  pub fn remove_peer_origin(&mut self, origin: &str) -> bool
-  where
-    CtrlBuf: AsMut<[u8]>,
-  {
+  pub fn remove_peer_origin(&mut self, origin: &str) -> bool {
     self.ctrl.remove_peer_origin(origin)
   }
 
@@ -9569,10 +8643,7 @@ where
     &mut self,
     target: PriorityTarget,
     priority: Priority,
-  ) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  ) -> Result<(), Error> {
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {}
@@ -9585,8 +8656,7 @@ where
       }
       PriorityTarget::Push(pid) => {
         // RFC 9218 §7.2: client may only send push PRIORITY_UPDATE for a Push ID
-        // within the MAX_PUSH_ID it has advertised (General mode on heap tiers).
-        #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+        // within the MAX_PUSH_ID it has advertised (General mode).
         let allowed = !Mo::IS_TUNNEL && {
           let prov = self.last_tx == LastTransmit::Ring && self.tx.provisional_front_max_push_id();
           self.push_ref().is_some_and(|p| {
@@ -9594,11 +8664,6 @@ where
               .is_some_and(|max| pid <= max)
               && p.was_known_to_client(pid)
           })
-        };
-        #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-        let allowed = {
-          let _ = pid;
-          false
         };
         if !allowed {
           return Err(Error::Protocol(H3Error::IdError));
@@ -9618,11 +8683,7 @@ where
   }
 }
 
-impl<'req, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Client, Tunnel, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl Connection<Client, Tunnel> {
   /// Sends the CONNECT request HEADERS — call this AFTER the peer's SETTINGS have
   /// been received (i.e. [`peer_settings`](Connection::peer_settings) is `Some`).
   ///
@@ -9671,10 +8732,7 @@ where
   /// [`provide_stream`](Connection::provide_stream). Calling `open_with` again
   /// after the request was already sent is a no-op `Ok(())` (the request is sent
   /// exactly once).
-  pub fn open_with<H: Headers + ?Sized>(&mut self, request: &H) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-  {
+  pub fn open_with<H: Headers + ?Sized>(&mut self, request: &H) -> Result<(), Error> {
     let limit = match self.guard_open()? {
       SendGuard::AlreadyDone => return Ok(()),
       SendGuard::Proceed(limit) => limit,
@@ -9739,8 +8797,8 @@ where
       // Definitive, so it is checked before the retriable SETTINGS gate below.
       Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       Phase::Handshaking | Phase::Open => {
-        // The peer's SETTINGS gate the request: the RFC 8441 opt-in and the peer's
-        // MAX_FIELD_SECTION_SIZE are both checked synchronously here at send time.
+        // Only the peer's SETTINGS can allow Extended CONNECT (RFC 8441 §3), so this
+        // request waits for them.
         let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
         if !settings.enable_connect_protocol() {
           return Err(Error::ExtendedConnectUnsupported);
@@ -9751,18 +8809,14 @@ where
   }
 }
 
-impl<'req, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Client, General, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl Connection<Client, General> {
   /// Opens a new request stream on the driver-minted QUIC bidi id `id`, registering
-  /// its [`StreamEntry`] slot and enqueuing the request HEADERS as an `Existing(id)`
+  /// it and enqueuing the request HEADERS as an `Existing(id)`
   /// transmit so the bytes flush on `id` via
   /// [`poll_transmit`](Connection::poll_transmit).
   ///
   /// This is the GENERAL request entry point (any HTTP request), distinct from the
-  /// CONNECT-tunnel [`open_with`](Connection::open_with) in two ways:
+  /// CONNECT-tunnel [`open_with`](Connection::open_with) in three ways:
   ///
   /// - **Id-explicit, no round-trip.** It mirrors
   ///   [`provide_stream`](Connection::provide_stream) ("ids are the driver's"): the
@@ -9775,8 +8829,10 @@ where
   ///   (`CONNECT` carrying `:protocol`) requires the peer to have advertised
   ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled and returns
   ///   [`Error::ExtendedConnectUnsupported`] pre-commit otherwise (RFC 8441 §3 /
-  ///   RFC 9220 §3). Both require a non-terminal post-setup phase and the peer's
-  ///   SETTINGS for the `MAX_FIELD_SECTION_SIZE` size check.
+  ///   RFC 9220 §3). Both require a non-terminal post-setup phase.
+  /// - **Only Extended CONNECT waits for the peer's SETTINGS,** which alone can allow it.
+  ///   Any other request goes out before them (see
+  ///   [`peer_settings`](Connection::peer_settings)).
   ///
   /// Transactional: it registers the stream entry AND enqueues its leading HEADERS
   /// together, or registers nothing. The transmit slot is preflighted before the entry
@@ -9798,41 +8854,34 @@ where
   ///    shutdown with [`goaway`](Connection::goaway). Nothing is registered or
   ///    enqueued; open the request on a new connection. Requests opened before the
   ///    GOAWAY are in transit and continue.
-  /// 3. [`Error::WouldBlock`] — the peer's SETTINGS have not arrived yet: pump more
-  ///    inbound bytes and retry.
-  /// 4. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` is not a
+  /// 3. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` is not a
   ///    client-initiated bidirectional stream ID, the only kind that carries a request
   ///    (RFC 9114 §6.1), refused before the call changes any state. No open on such an
   ///    id can succeed, so this permanent refusal comes before the transient full-ring
   ///    [`Error::WouldBlock`] below, and the caller does not retry an id that will
   ///    always fail.
-  /// 5. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
+  /// 4. [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
   ///    again, refused BEFORE any transmit (no HEADERS, no entry, no rollback):
-  ///    - its abort is still pending: it was RESET (locally or rejected at capacity) and
-  ///      that abort has not been polled yet. The request must be retried on a NEW id;
-  ///      OR
+  ///    - its abort is still pending: it was RESET and that abort has not been polled
+  ///      yet. The request must be retried on a NEW id; OR
   ///    - it is ALREADY a tracked LIVE request stream (a duplicate / retried open). Its
   ///      leading HEADERS are already enqueued and its send half-FSM is past `Idle`, so
   ///      opening it again would write a SECOND leading field section onto the same
   ///      QUIC stream (an invalid `HEADERS HEADERS DATA` sequence, RFC 9114 §4.1).
-  /// 6. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
+  /// 5. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
   ///    [`poll_transmit`](Connection::poll_transmit) and retry. Nothing is registered,
   ///    so the retry is a clean re-open.
-  /// 7. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
+  /// 6. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
   ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), or the
   ///    encoded section does not fit a transmit slot, which applies even when the peer
   ///    advertised no limit. At the same point a malformed request section is refused
   ///    with [`Error::Protocol`]`(`[`H3Error::MessageError`]`)`, and an error from the
   ///    `headers` supplier itself is returned unchanged. The HEADERS are encoded and
   ///    validated BEFORE the stream is registered, so any of these failures leaves no
-  ///    entry and does not consume the construction-time recv-buffer seed.
-  /// 8. [`Error::Protocol`]`(`[`H3Error::RequestCancelled`]`)` — the stream store is at
-  ///    capacity, so the stream cannot be tracked. The overflow id is reset with
-  ///    `H3_REQUEST_CANCELLED` (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for
-  ///    servers) and NO HEADERS are enqueued for it — the open failed. NOT
-  ///    connection-fatal, unless the reset channel is already full: recording that
-  ///    abort then fails the connection with `H3_EXCESSIVE_LOAD`, and this returns
-  ///    [`Error::Closed`].
+  ///    entry.
+  /// 7. For an Extended CONNECT request, [`Error::WouldBlock`] until the peer's SETTINGS
+  ///    are here (pump more inbound bytes and retry), and
+  ///    [`Error::ExtendedConnectUnsupported`] if they do not allow it.
   ///
   /// The driver opens each request stream ONCE per QUIC stream (RFC 9114 §4.1: "A
   /// client MUST send only a single request on a given stream."). A retry after
@@ -9840,23 +8889,47 @@ where
   /// nothing. Re-opening an id after its abort was polled breaks this contract: the core
   /// keeps no record of spent ids, so the open is not refused, and the stream's later
   /// bytes may fail the connection — never a panic.
-  #[allow(private_bounds)]
   pub fn open_request<H: Headers + ?Sized>(
     &mut self,
     id: StreamId,
     headers: &H,
-  ) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    ReqBuf: ReqBufAlloc,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<(), Error> {
+    self.open_request_to(id, headers, HeadTo::Ring)
+  }
+
+  /// [`open_request`](Self::open_request) with the HEADERS frame put behind what `out`
+  /// holds, instead of queued for [`poll_transmit`](Self::poll_transmit).
+  ///
+  /// The caller owes the stream these octets, before any others: they are counted as sent.
+  /// The section may be as large as the peer allows, up to 1 MiB.
+  ///
+  /// With a dynamic table of our own ([`Limits::with_qpack`]) the section may refer to
+  /// entries that still wait for [`poll_transmit`](Self::poll_transmit) on our QPACK encoder
+  /// stream: what waits there goes to QUIC before the section, so that no lack of flow
+  /// control holds it back behind a section that needs it (RFC 9204 §2.1.3). A driver that
+  /// throws the section away has to [`reset_stream`](Self::reset_stream), for the peer never
+  /// acknowledges it.
+  ///
+  /// Returns the errors of [`open_request`](Self::open_request) in the same order, without
+  /// the [`Error::WouldBlock`] of a full transmit ring. An error registers nothing and leaves
+  /// `out` as it was.
+  pub fn open_request_into<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Error> {
+    self.open_request_to(id, headers, HeadTo::Buffer(out))
+  }
+
+  fn open_request_to<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    to: HeadTo<'_>,
+  ) -> Result<(), Error> {
     self.reconcile_qpack_decoder_error();
-    // Same phase + peer-SETTINGS preconditions as `open_with`, resolving both
-    // `MAX_FIELD_SECTION_SIZE` and peer `ENABLE_CONNECT_PROTOCOL` before any
-    // state is mutated. Extended CONNECT (`:protocol`) requests enforce peer
-    // `ENABLE_CONNECT_PROTOCOL` inside the transactional encode closure below.
-    let (limit, peer_enable_connect) = self.guard_open_request()?;
+    self.guard_open_request()?;
     // Only a client-initiated bidirectional stream carries a request (RFC 9114 §6.1),
     // and every id in `streams` has that type. Refused before any state is touched, so
     // ahead of the reconciliation the checks below need. The refusal is permanent, so
@@ -9886,118 +8959,59 @@ where
     if self.streams.get(id).is_some() {
       return Err(Error::Protocol(H3Error::StreamCreation));
     }
-    // Preflight the one transmit slot the request HEADERS need BEFORE registering the
-    // stream, so a full ring registers NOTHING (no entry lingers without its leading
-    // HEADERS, and the construction-time seed buffer is not consumed) and the caller
-    // simply retries once the ring drains. This keeps `open_request` transactional —
-    // either the entry AND its HEADERS are committed, or neither — mirroring
-    // `enqueue_setup`'s all-or-nothing preflight.
-    if !self.tx.has_capacity_mut(1) {
-      return Err(Error::WouldBlock);
-    }
-    // Encode + validate the request HEADERS into the preflighted ring slot BEFORE
-    // registering the stream, so the seed buffer is consumed only on a committed
-    // open. `tx.enqueue` bumps the queue length only after `fill` returns `Ok`, so a
-    // size / structure failure (`Fill`: the field section exceeds the peer's
-    // `MAX_FIELD_SECTION_SIZE`, or a malformed request — duplicate/misplaced pseudo,
-    // forbidden field, …) commits NOTHING to the ring AND leaves `req_seed` intact,
-    // so the next valid `open_request` on a borrowed/no-alloc (bare) tier still gets
-    // the seeded recv buffer (not `ReqBufAlloc::fresh()`'s empty `&mut []`). No entry
-    // exists yet, so there is nothing to roll back and no `RESET_STREAM` to send (the
-    // HEADERS never reached the wire). The single encode pass mirrors `open_with`.
+    // Encode + validate the request HEADERS BEFORE registering the stream. An error (the
+    // ring is full, the field section exceeds the peer's `MAX_FIELD_SECTION_SIZE`, or the
+    // request is malformed — duplicate/misplaced pseudo, forbidden field, …) commits
+    // nothing. No entry exists yet, so there is nothing to roll back and no `RESET_STREAM`
+    // to send (the HEADERS never reached the wire), and no entry lingers without its
+    // leading HEADERS. The single encode pass mirrors `open_with`.
     let request = OutboundValidator::new(headers);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self.can_encode_dynamic_on(id) {
-      if !self.tx.has_capacity_mut(1) {
-        return Err(Error::WouldBlock);
-      }
-      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) =
-        qpack::collect_headers_with_limit(&request, max_decoded).map_err(map_dynamic_encode_err)?;
+    let limit = self.settings_for_sending().max_field_section_size();
+    let offered = self
+      .settings_peer
+      .as_ref()
+      .map(Settings::enable_connect_protocol);
+    self.write_head(id, &request, limit, to, |request| {
       request.validate(MessageKind::Request)?;
-      if request.is_extended_connect() && !peer_enable_connect {
-        return Err(Error::ExtendedConnectUnsupported);
+      match offered {
+        _ if !request.is_extended_connect() => Ok(()),
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::ExtendedConnectUnsupported),
+        // Only the peer's SETTINGS can allow it (RFC 8441 §3).
+        None => Err(Error::WouldBlock),
       }
-      let Self { tx, extras, .. } = self;
-      let enc = &mut extras
-        .as_deref_mut()
-        .and_then(HeapExtras::qpack_mut)
-        .ok_or(Error::Closed)?
-        .encoder;
-      let mut qpack_token = 0u16;
-      tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
-      })
-      .map_err(map_tx)?;
-      tx.tag_last_qpack_token(qpack_token);
-    } else if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
-      let frame_len = write_headers_frame(out, &request, limit)?;
-      request.validate(MessageKind::Request)?;
-      if request.is_extended_connect() && !peer_enable_connect {
-        return Err(Error::ExtendedConnectUnsupported);
-      }
-      Ok(frame_len)
-    }) {
-      return Err(map_tx(e));
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    if let Err(e) = self.tx.enqueue(StreamKind::Existing(id), false, |out| {
-      let frame_len = write_headers_frame(out, &request, limit)?;
-      request.validate(MessageKind::Request)?;
-      if request.is_extended_connect() && !peer_enable_connect {
-        return Err(Error::ExtendedConnectUnsupported);
-      }
-      Ok(frame_len)
-    }) {
-      return Err(map_tx(e));
-    }
+    })?;
     let is_connect = request.is_connect();
     let is_head = request.is_head();
     let content_length = request.content_length();
     let is_datagram_protocol = request.is_datagram_protocol();
     let is_unknown_protocol = request.is_unknown_protocol();
-    match self.provide_request_stream(id) {
-      RequestRegister::Inserted => {
-        if let Some(entry) = self.streams.get_mut(id) {
-          if is_connect {
-            entry.is_connect = true;
-          }
-          entry.req_method_head = is_head;
-          entry.send_body = BodyPhase::for_request(is_connect, content_length);
-          if is_datagram_protocol {
-            entry.datagrams = DatagramState::EnabledProtocol;
-          } else if is_unknown_protocol {
-            entry.datagrams = DatagramState::PendingUnknownProtocol;
-          }
-        }
-        Ok(())
+    self.register_request_stream(id);
+    if let Some(entry) = self.streams.get_mut(id) {
+      if is_connect {
+        entry.is_connect = true;
       }
-      RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
-      RequestRegister::Failed => Err(Error::Closed),
+      entry.req_method_head = is_head;
+      entry.send_body = BodyPhase::for_request(is_connect, content_length);
+      if is_datagram_protocol {
+        entry.datagrams = DatagramState::EnabledProtocol;
+      } else if is_unknown_protocol {
+        entry.datagrams = DatagramState::PendingUnknownProtocol;
+      }
     }
+    Ok(())
   }
 
-  /// The preconditions for [`open_request`](Self::open_request): resolves the
-  /// peer's `MAX_FIELD_SECTION_SIZE` and `ENABLE_CONNECT_PROTOCOL` flag once
-  /// peer `SETTINGS` arrive (Extended CONNECT opt-in is checked inside
-  /// `open_request` only when the request carries `:protocol`).
-  fn guard_open_request(&self) -> Result<(Option<u64>, bool), Error> {
+  /// Whether [`open_request`](Self::open_request) may open a stream now.
+  fn guard_open_request(&self) -> Result<(), Error> {
     match self.phase {
       // Terminal, or setup not yet run: the request must not be sent (mirrors
       // `guard_open`'s `Closing`/`Failed`/`Created` arms).
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
       // No new request after the peer's GOAWAY, at any id (RFC 9114 §5.2; see
-      // `guard_open`). Definitive, so ahead of the retriable SETTINGS gate.
+      // `guard_open`).
       Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
-      // The peer's SETTINGS gate the request for `MAX_FIELD_SECTION_SIZE` and
-      // (for Extended CONNECT requests) `ENABLE_CONNECT_PROTOCOL`.
-      Phase::Handshaking | Phase::Open => {
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok((
-          settings.max_field_section_size(),
-          settings.enable_connect_protocol(),
-        ))
-      }
+      Phase::Handshaking | Phase::Open => Ok(()),
     }
   }
 
@@ -10018,22 +9032,10 @@ where
   /// Returns [`Error::Closed`] before `start` or once closing/failed, and
   /// [`Error::WouldBlock`] until `ControlOut` is provided or while the transmit
   /// ring is full (transactional: `local_max_push_id` updates only once queued).
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  #[allow(private_bounds)]
-  pub fn set_max_push_id(&mut self, max_push_id: u64) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    ReqBuf: ReqBufAlloc,
-  {
+  pub fn set_max_push_id(&mut self, max_push_id: u64) -> Result<(), Error> {
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {}
-    }
-    // Borrowed-buffer connections cannot allocate concurrent `HDR_CAP` header
-    // accumulators for inbound server push streams; refuse before advertising
-    // any `MAX_PUSH_ID` credit on the wire.
-    if !ReqBuf::CAN_ALLOC {
-      return Err(Error::Protocol(H3Error::ExcessiveLoad));
     }
     if let Some(push) = self.push_ref() {
       push
@@ -10058,11 +9060,7 @@ where
           .map_err(|_| Error::Protocol(H3Error::FrameError))
       })
       .map_err(map_tx)?;
-    let extras = self
-      .extras
-      .get_or_insert_with(|| std::boxed::Box::new(HeapExtras::new()));
-    extras.push_buf_factory = Some(ReqBuf::fresh);
-    extras
+    self
       .push_mut()
       .queue_local_max_push_id(max_push_id)
       .map_err(Error::Protocol)?;
@@ -10070,11 +9068,7 @@ where
   }
 }
 
-impl<'req, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Server, Tunnel, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl Connection<Server, Tunnel> {
   /// Accepts the peer's request, enqueuing the response HEADERS frame on the
   /// (already-registered) request stream, marking the tunnel established, and
   /// enqueuing [`Event::Established`].
@@ -10106,31 +9100,24 @@ where
   /// field is rejected with the same `MessageError`, pre-commit, so a malformed acceptance
   /// neither reaches the wire nor establishes the tunnel.
   ///
-  /// The preconditions mirror the client's [`open_with`](Connection::open_with)
-  /// (QUIC streams are unordered, so the request stream — and this call — can
-  /// arrive before the peer's control-stream SETTINGS):
+  /// It does not wait for the peer's SETTINGS (QUIC streams are unordered, so the request
+  /// can arrive before them): see [`peer_settings`](Connection::peer_settings).
   ///
-  /// - [`Error::WouldBlock`] — the server is not ready to respond yet, for either
-  ///   of two reasons (pump more inbound bytes through
-  ///   [`handle_stream`](Connection::handle_stream) and retry):
-  ///   - the peer's CONNECT request HEADERS have not been decoded yet. The request
-  ///     stream id is registered (via [`provide_stream`](Connection::provide_stream))
-  ///     when the QUIC stream opens, *before* any HEADERS arrive, so registration
-  ///     alone is not enough: the server must first see the request as a
-  ///     [`Frame::Request`] from `handle_stream`.
-  ///   - the peer's SETTINGS have not arrived yet, so the peer's
-  ///     `MAX_FIELD_SECTION_SIZE` is not yet known and the response must not be
-  ///     sent. This matches `open_with`'s peer-SETTINGS gate; the server has no
-  ///     `enable_connect_protocol` opt-in to check (that is client-only).
+  /// - [`Error::WouldBlock`] — the peer's CONNECT request HEADERS have not been decoded
+  ///   yet (pump more inbound bytes through
+  ///   [`handle_stream`](Connection::handle_stream) and retry). The request
+  ///   stream id is registered (via [`provide_stream`](Connection::provide_stream))
+  ///   when the QUIC stream opens, *before* any HEADERS arrive, so registration
+  ///   alone is not enough: the server must first see the request as a
+  ///   [`Frame::Request`] from `handle_stream`. Or the transmit ring is momentarily full:
+  ///   drain it with [`poll_transmit`](Connection::poll_transmit).
   /// - [`Error::Closed`] after the tunnel has begun closing (a prior
   ///   [`close`](Connection::close) or a peer reset via
   ///   [`handle_stream_reset`](Connection::handle_stream_reset)).
   /// - [`Error::FieldSectionTooLarge`] if the response's decoded field-section
   ///   size exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114
   ///   §4.2.2 / §7.2.4.1), enforced in the single encode+measure pass exactly as
-  ///   `open_with` enforces it for the request. Our own client advertises no
-  ///   limit, so this never fires against our peers, but it is enforced against
-  ///   real ones.
+  ///   `open_with` enforces it for the request.
   /// - [`Error::Protocol`]`(`[`H3Error::MessageError`]`)` if the committed `:status`
   ///   is not a valid `2xx` (missing / malformed / interim / non-`2xx` final — see
   ///   above): a CONNECT acceptance must be a `2xx`. Nothing is committed.
@@ -10142,11 +9129,7 @@ where
   /// `Ok(())` (no second HEADERS, no second `Established`), mirroring the client's
   /// exactly-once `request_sent` guard. A single CONNECT phase carries exactly one
   /// response HEADERS, so re-sending it would be a protocol violation.
-  pub fn accept_with<H: Headers + ?Sized>(&mut self, response: &H) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn accept_with<H: Headers + ?Sized>(&mut self, response: &H) -> Result<(), Error> {
     // Reconcile any deferred stream-scoped reset FIRST (as the general send guards do).
     // On a `Tunnel` connection an error on the tunnel stream is connection-fatal (it never
     // records a per-stream reset), so this is a defensive no-op for the tunnel slot, kept
@@ -10172,14 +9155,13 @@ where
       .get(id)
       .is_some_and(|e| e.datagrams.is_datagram_protocol());
     let observer = OutboundValidator::new(response);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
     if self.can_encode_dynamic_on(id) {
-      if !self.tx.has_capacity_mut(1) {
+      if !self.tx.has_capacity(1) {
         return Err(Error::WouldBlock);
       }
       let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) = qpack::collect_headers_with_limit(&observer, max_decoded)
-        .map_err(map_dynamic_encode_err)?;
+      let (pairs, _) =
+        qpack::collect_headers_with_limit(&observer, max_decoded).map_err(map_encode_err)?;
       observer.validate_outbound(MessageKind::Response, capsule_rules, true)?;
       observer.require_2xx()?;
       let Self { tx, extras, .. } = self;
@@ -10205,16 +9187,6 @@ where
         })
         .map_err(map_tx)?;
     }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    self
-      .tx
-      .enqueue(StreamKind::Existing(id), false, |out| {
-        let frame_len = write_headers_frame(out, &observer, limit)?;
-        observer.validate_outbound(MessageKind::Response, capsule_rules, true)?;
-        observer.require_2xx()?;
-        Ok(frame_len)
-      })
-      .map_err(map_tx)?;
     // The slot is committed (the closure returned `Ok` only after structural
     // validation and `require_2xx` succeeded), so this re-read cannot diverge from
     // the committed bytes.
@@ -10267,6 +9239,10 @@ where
         if !entry.observed {
           return Err(Error::WouldBlock);
         }
+        // The peer asked us to stop sending before we answered.
+        if entry.send == SendState::Closed {
+          return Err(Error::Closed);
+        }
         // The CONNECT 2xx is a FINAL leading section: legal only from `Idle`. A non-`Idle`
         // send-state means a final response was already sent on this stream by the general
         // `send_response`, or trailers / a FIN already followed it — a second leading section
@@ -10276,22 +9252,14 @@ where
         if entry.send != SendState::Idle {
           return Err(Error::Protocol(H3Error::FrameUnexpected));
         }
-        // The peer's SETTINGS gate the response, exactly as in `open_with`: its
-        // MAX_FIELD_SECTION_SIZE is checked synchronously at send time. Until it
-        // arrives, an unlimited limit could send an over-limit response and commit
-        // the tunnel — so block and retry instead.
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok(SendGuard::Proceed((id, settings.max_field_section_size())))
+        let limit = self.settings_for_sending().max_field_section_size();
+        Ok(SendGuard::Proceed((id, limit)))
       }
     }
   }
 }
 
-impl<'req, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-  Connection<'req, '_, '_, '_, '_, Server, General, ReqBuf, CtrlBuf, TxBuf, EventBuf, UniBuf, St>
-where
-  St: StreamStore<StreamEntry<'req, ReqBuf>>,
-{
+impl Connection<Server, General> {
   /// Sends a response HEADERS frame on the request stream `id`, the GENERAL
   /// (non-CONNECT) server response entry point.
   ///
@@ -10336,9 +9304,9 @@ where
   ///
   /// Returns:
   /// - [`Error::WouldBlock`] — the request registered on `id` has not been observed yet,
-  ///   the peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown),
   ///   or the transmit ring is momentarily full (drain it with
-  ///   [`poll_transmit`](Connection::poll_transmit) and retry).
+  ///   [`poll_transmit`](Connection::poll_transmit) and retry). It does not wait for the
+  ///   peer's SETTINGS (see [`peer_settings`](Connection::peer_settings)).
   /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run; or
   ///   `id` can never take a response, because the peer reset the stream or `id` is
   ///   spent (reset, retired, rejected or never provided).
@@ -10357,11 +9325,39 @@ where
     id: StreamId,
     headers: &H,
     last: bool,
-  ) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<(), Error> {
+    self.send_response_to(id, headers, last, HeadTo::Ring)
+  }
+
+  /// [`send_response`](Self::send_response) with the HEADERS frame put behind what `out`
+  /// holds, instead of queued for [`poll_transmit`](Self::poll_transmit).
+  ///
+  /// The caller owes the stream these octets, behind those that it already has: they are
+  /// counted as sent. The section may be as large as the peer allows, up to 1 MiB. For our
+  /// own dynamic table the same holds as for
+  /// [`open_request_into`](Connection::open_request_into).
+  ///
+  /// Returns the errors of [`send_response`](Self::send_response), without the
+  /// [`Error::WouldBlock`] of a full transmit ring, but with one while something of this
+  /// stream still waits for [`poll_transmit`](Self::poll_transmit). An error leaves `out` as
+  /// it was.
+  pub fn send_response_into<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    last: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Error> {
+    self.send_response_to(id, headers, last, HeadTo::Buffer(out))
+  }
+
+  fn send_response_to<H: Headers + ?Sized>(
+    &mut self,
+    id: StreamId,
+    headers: &H,
+    last: bool,
+    to: HeadTo<'_>,
+  ) -> Result<(), Error> {
     // The guard materializes any deferred stream-scoped reset first, so a stream
     // condemned for reset (e.g. a malformed General-mode request) is gone before the
     // response can be enqueued — see `guard_send_response`. It also rejects a response
@@ -10379,14 +9375,7 @@ where
       (e.datagrams.is_datagram_protocol(), e.is_connect)
     });
     let observer = OutboundValidator::new(headers);
-    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-    if self.can_encode_dynamic_on(id) {
-      if !self.tx.has_capacity_mut(1) {
-        return Err(Error::WouldBlock);
-      }
-      let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) = qpack::collect_headers_with_limit(&observer, max_decoded)
-        .map_err(map_dynamic_encode_err)?;
+    self.write_head(id, &observer, limit, to, |observer| {
       let interim = observer.finality()?;
       observer.validate_outbound(
         if interim {
@@ -10400,62 +9389,9 @@ where
       if last == interim {
         return Err(Error::Protocol(H3Error::MessageError));
       }
-      let Self { tx, extras, .. } = self;
-      let enc = &mut extras
-        .as_deref_mut()
-        .and_then(HeapExtras::qpack_mut)
-        .ok_or(Error::Closed)?
-        .encoder;
-      let mut qpack_token = 0u16;
-      tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
-      })
-      .map_err(map_tx)?;
-      tx.tag_last_qpack_token(qpack_token);
-    } else {
-      self
-        .tx
-        .enqueue(StreamKind::Existing(id), false, |out| {
-          let frame_len = write_headers_frame(out, &observer, limit)?;
-          let interim = observer.finality()?;
-          observer.validate_outbound(
-            if interim {
-              MessageKind::Interim
-            } else {
-              MessageKind::Response
-            },
-            capsule_rules,
-            response_to_connect,
-          )?;
-          if last == interim {
-            return Err(Error::Protocol(H3Error::MessageError));
-          }
-          Ok(frame_len)
-        })
-        .map_err(map_tx)?;
-    }
-    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-    self
-      .tx
-      .enqueue(StreamKind::Existing(id), false, |out| {
-        let frame_len = write_headers_frame(out, &observer, limit)?;
-        let interim = observer.finality()?;
-        observer.validate_outbound(
-          if interim {
-            MessageKind::Interim
-          } else {
-            MessageKind::Response
-          },
-          capsule_rules,
-          response_to_connect,
-        )?;
-        if last == interim {
-          return Err(Error::Protocol(H3Error::MessageError));
-        }
-        Ok(frame_len)
-      })
-      .map_err(map_tx)?;
-    // The slot is committed: re-read the class the encode pass recorded to drive the
+      Ok(())
+    })?;
+    // The head is out: re-read the class the encode pass recorded to drive the
     // state transition. It is `Some(Some(_))` (the closure returned `Ok` only after
     // `finality()` succeeded), so this cannot diverge from the committed bytes.
     let interim = observer.finality()?;
@@ -10494,16 +9430,13 @@ where
       // would be premature DATA (RFC 9114 §4.1).
       entry.send = SendState::FinalSent;
     }
-    if !interim && !is_2xx {
-      self.purge_datagrams(id);
-    }
     Ok(())
   }
 
   /// The preconditions for [`send_response`](Self::send_response). Returns the
   /// resolved `MAX_FIELD_SECTION_SIZE` limit, or the appropriate `Err`. Like
   /// [`guard_accept`](Self::guard_accept) it gates on a non-terminal post-setup
-  /// phase, the request being OBSERVED on `id`, and the peer's SETTINGS — but it is
+  /// phase and the request being OBSERVED on `id` — but it is
   /// per-`id` (not the single tunnel slot) and has no exactly-once short-circuit
   /// (interim 1xx then final responses are several `send_response` calls).
   ///
@@ -10532,11 +9465,7 @@ where
   /// the final, none after the FIN). A DEFINITIVE refusal (the connection stays live),
   /// distinct from the retriable `WouldBlock` readiness gates. Several interim responses
   /// before the first final stay allowed (each leaves the state [`SendState::Idle`]).
-  fn guard_send_response(&mut self, id: StreamId) -> Result<Option<u64>, Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  fn guard_send_response(&mut self, id: StreamId) -> Result<Option<u64>, Error> {
     self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
@@ -10563,9 +9492,7 @@ where
         if entry.send != SendState::Idle {
           return Err(Error::Protocol(H3Error::FrameUnexpected));
         }
-        // The peer's SETTINGS gate the response for its `MAX_FIELD_SECTION_SIZE`.
-        let settings = self.settings_peer.ok_or(Error::WouldBlock)?;
-        Ok(settings.max_field_section_size())
+        Ok(self.settings_for_sending().max_field_section_size())
       }
     }
   }
@@ -10584,17 +9511,12 @@ where
   /// A promise that is withdrawn before it was written has spent its push ID:
   /// if a reset of `request_stream` discards the only promise of `push_id`, that
   /// ID cannot be promised again.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub fn send_push_promise<H: Headers + ?Sized>(
     &mut self,
     request_stream: StreamId,
     push_id: u64,
     headers: &H,
-  ) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  ) -> Result<(), Error> {
     self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
     match self.phase {
@@ -10617,6 +9539,7 @@ where
     if !entry.observed {
       return Err(Error::WouldBlock);
     }
+    // A promise needs the peer's `MAX_PUSH_ID`, which comes behind its SETTINGS.
     let limit = self
       .settings_peer
       .ok_or(Error::WouldBlock)?
@@ -10630,14 +9553,14 @@ where
     if self.push_ref().is_some_and(|p| p.is_cancelled(push_id)) {
       return Err(Error::Closed);
     }
-    if !self.tx.has_capacity_mut(1) {
+    if !self.tx.has_capacity(1) {
       return Err(Error::WouldBlock);
     }
     let validator = OutboundPushValidator::new(headers);
     if self.can_encode_dynamic_on(request_stream) {
       let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) = qpack::collect_headers_with_limit(&validator, max_decoded)
-        .map_err(map_dynamic_encode_err)?;
+      let (pairs, _) =
+        qpack::collect_headers_with_limit(&validator, max_decoded).map_err(map_encode_err)?;
       let fp = validator.finish()?;
       if let Some(tracker) = self.push_ref() {
         tracker
@@ -10698,14 +9621,7 @@ where
   /// Transactional: rejects invalid stream IDs, out-of-range or duplicate push
   /// IDs, cancelled pushes, and pushes at or above the client's `GOAWAY` push
   /// ID before mutating state.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-  #[allow(private_bounds)]
-  pub fn open_push_stream(&mut self, stream_id: StreamId, push_id: u64) -> Result<(), Error>
-  where
-    TxBuf: AsMut<[u8]>,
-    ReqBuf: ReqBufAlloc,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
+  pub fn open_push_stream(&mut self, stream_id: StreamId, push_id: u64) -> Result<(), Error> {
     self.reconcile_pending_resets();
     match self.phase {
       Phase::Created | Phase::Closing | Phase::Failed => return Err(Error::Closed),
@@ -10744,7 +9660,7 @@ where
     if !tracker.can_open_server_push_stream() {
       return Err(Error::WouldBlock);
     }
-    if !self.tx.has_capacity_mut(1) {
+    if !self.tx.has_capacity(1) {
       return Err(Error::WouldBlock);
     }
     self
@@ -10758,19 +9674,9 @@ where
       })
       .map_err(map_tx)?;
     let method_head = self.push_ref().is_some_and(|p| p.is_push_head(push_id));
-    let entry = StreamEntry::new_push(
-      Stream::with_buffer(ReqBuf::empty()),
-      false,
-      false,
-      method_head,
-    );
-    if self.streams.insert(stream_id, entry).is_err() {
-      let _ = self.tx.purge_stream(stream_id);
-      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
-        self.last_tx = LastTransmit::None;
-      }
-      return Err(Error::Protocol(H3Error::ExcessiveLoad));
-    }
+    self
+      .streams
+      .insert(stream_id, StreamEntry::new_push(false, method_head));
     let _ = self
       .push_mut()
       .record_server_push_stream(push_id, stream_id)
@@ -10986,13 +9892,11 @@ impl<H: Headers + ?Sized> Headers for OutboundValidator<'_, H> {
 
 /// Single-pass outbound validator + fingerprint accumulator for server
 /// `PUSH_PROMISE` frames (`0x05`, RFC 9114 §4.6 / §7.2.5).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 struct OutboundPushValidator<'a, H: Headers + ?Sized> {
   inner: &'a H,
   scan: core::cell::Cell<validate::OutboundPushScan>,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl<'a, H: Headers + ?Sized> OutboundPushValidator<'a, H> {
   const fn new(inner: &'a H) -> Self {
     Self {
@@ -11016,7 +9920,6 @@ impl<'a, H: Headers + ?Sized> OutboundPushValidator<'a, H> {
   }
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl<H: Headers + ?Sized> Headers for OutboundPushValidator<'_, H> {
   fn for_each(&self, f: &mut dyn FnMut(crate::headers::HeaderField<'_>)) -> Result<(), Error> {
     self.inner.for_each(&mut |field| {
@@ -11030,12 +9933,10 @@ impl<H: Headers + ?Sized> Headers for OutboundPushValidator<'_, H> {
 
 /// Bytes reserved at the front of a [`TX_CAP`] workspace for a `PUSH_PROMISE`
 /// frame header (`<= 16` bytes) plus its leading Push ID varint (`<= 8` bytes).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const PUSH_PROMISE_HDR_RESERVE: usize = CTRL_HDR_CAP + 8;
 
 /// Writes a `PUSH_PROMISE` frame (`[0x05][len][push_id][QPACK field section]`)
 /// into `out` in a single traversal of `headers`, enforcing `limit`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn write_push_promise_frame<H: Headers + ?Sized>(
   out: &mut [u8],
   push_id: u64,
@@ -11079,9 +9980,124 @@ fn write_push_promise_frame<H: Headers + ?Sized>(
   Ok(frame_len)
 }
 
-/// Maps a [`qpack::EncodeError`] from dynamic encoding onto [`Error`].
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-fn map_dynamic_encode_err(e: qpack::EncodeError) -> Error {
+/// Where the HEADERS frame of a head or of trailers goes.
+enum HeadTo<'a> {
+  /// Into the transmit ring, for [`Connection::poll_transmit`].
+  Ring,
+  /// Behind what the caller's buffer holds.
+  Buffer(&'a mut Vec<u8>),
+}
+
+/// A DATA frame that [`Connection::start_data`] has begun, and whose payload the caller
+/// sends itself.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DataStart {
+  header: [u8; DATA_HDR_CAP],
+  header_len: u8,
+  len: usize,
+  end_stream: bool,
+}
+
+/// The longest header of a DATA frame: its type, which takes one octet, and its length.
+const DATA_HDR_CAP: usize = 9;
+
+impl core::fmt::Debug for DataStart {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("DataStart")
+      .field("len", &self.len)
+      .field("end_stream", &self.end_stream)
+      .finish_non_exhaustive()
+  }
+}
+
+impl DataStart {
+  fn new(len: usize, end_stream: bool) -> Result<Self, Error> {
+    let mut header = [0u8; DATA_HDR_CAP];
+    let header_len = if len == 0 {
+      0
+    } else {
+      write_data_header(&mut header, len)?
+    };
+    Ok(Self {
+      header,
+      header_len: u8::try_from(header_len).map_err(|_| too_large())?,
+      len,
+      end_stream,
+    })
+  }
+
+  /// The frame's header, which goes out in front of the payload: 2 to 9 octets, and none
+  /// for a frame without payload, which is not sent.
+  #[inline]
+  pub fn header(&self) -> &[u8] {
+    self
+      .header
+      .get(..usize::from(self.header_len))
+      .unwrap_or(&self.header)
+  }
+
+  /// How many octets of payload the caller owes behind the header: as many as it asked for.
+  #[inline]
+  pub const fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Whether there is no payload, and so no frame.
+  #[inline]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  /// Whether the stream's FIN follows.
+  #[inline]
+  pub const fn end_stream(&self) -> bool {
+    self.end_stream
+  }
+}
+
+/// The header of an HTTP datagram that [`Connection::start_datagram`] has begun, and whose
+/// payload the caller sends itself.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct DatagramStart {
+  header: [u8; DATAGRAM_HDR_CAP],
+  header_len: u8,
+}
+
+/// The longest header of an HTTP datagram: a quarter of the stream's ID, as an integer.
+const DATAGRAM_HDR_CAP: usize = 8;
+
+impl core::fmt::Debug for DatagramStart {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("DatagramStart")
+      .field("header", &self.header())
+      .finish()
+  }
+}
+
+impl DatagramStart {
+  fn new(id: StreamId) -> Result<Self, Error> {
+    let mut header = [0u8; DATAGRAM_HDR_CAP];
+    let header_len = crate::datagram::encode_http_datagram(id, &[], &mut header)
+      .map_err(|_| Error::DatagramTooLarge)?;
+    Ok(Self {
+      header,
+      header_len: u8::try_from(header_len).map_err(|_| Error::DatagramTooLarge)?,
+    })
+  }
+
+  /// The octets in front of the payload: 1 to 8.
+  #[inline]
+  pub fn header(&self) -> &[u8] {
+    self
+      .header
+      .get(..usize::from(self.header_len))
+      .unwrap_or(&self.header)
+  }
+}
+
+/// Maps a [`qpack::EncodeError`] onto [`Error`]. Both "over the peer's limit" and "too large
+/// for the local workspace" are a LOCAL refusal, not a peer protocol error.
+fn map_encode_err(e: qpack::EncodeError) -> Error {
   match e {
     qpack::EncodeError::TooLarge | qpack::EncodeError::BufferExhausted => {
       Error::FieldSectionTooLarge
@@ -11091,9 +10107,54 @@ fn map_dynamic_encode_err(e: qpack::EncodeError) -> Error {
   }
 }
 
+/// The largest decoded field section that goes out to a peer that allows `limit`.
+fn max_sent_section(limit: Option<u64>) -> usize {
+  limit
+    .and_then(|limit| usize::try_from(limit).ok())
+    .map_or(qpack::MAX_SENT_FIELD_SECTION_BYTES, |limit| {
+      limit.min(qpack::MAX_SENT_FIELD_SECTION_BYTES)
+    })
+}
+
+/// Puts a HEADERS frame behind what `out` holds. `section` writes the field section into
+/// `out` from the given octet on, and returns its length. On an error `out` is as it was.
+fn append_headers_frame(
+  out: &mut Vec<u8>,
+  section: impl FnOnce(&mut Vec<u8>, usize) -> Result<usize, Error>,
+) -> Result<(), Error> {
+  // The type and a length of two octets, which that of nearly every head takes.
+  const ROOM: usize = 3;
+  let start = out.len();
+  let at = start.saturating_add(ROOM);
+  let framed = section(out, at).and_then(|len| {
+    let mut header = [0u8; CTRL_HDR_CAP];
+    let header_len = write_frame_header(&mut header, 0, FrameType::Headers, len)?;
+    let header = header.get(..header_len).ok_or_else(too_large)?;
+    let to = start.saturating_add(header_len);
+    let end = to.saturating_add(len);
+    if out.len() < end {
+      out.resize(end, 0);
+    }
+    if to != at {
+      let section = at..at.saturating_add(len);
+      out.get(section.clone()).ok_or_else(too_large)?;
+      out.copy_within(section, to);
+    }
+    out
+      .get_mut(start..to)
+      .ok_or_else(too_large)?
+      .copy_from_slice(header);
+    out.truncate(end);
+    Ok(())
+  });
+  if framed.is_err() {
+    out.truncate(start);
+  }
+  framed
+}
+
 /// Finishes framing a dynamically encoded HEADERS payload already placed at
 /// `out[HEADERS_HDR_RESERVE..HEADERS_HDR_RESERVE + fs_len]`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn finish_dynamic_headers_frame(out: &mut [u8], fs_len: usize) -> Result<usize, Error> {
   let at = write_frame_header(out, 0, FrameType::Headers, fs_len)?;
   if at > HEADERS_HDR_RESERVE {
@@ -11114,7 +10175,6 @@ fn finish_dynamic_headers_frame(out: &mut [u8], fs_len: usize) -> Result<usize, 
 /// Writes a dynamically encoded HEADERS frame (`[header][QPACK field section]`)
 /// into `out` using `encoder` for stream `id`, recording the rollback token in
 /// `token_out` and rolling back immediately if framing fails post-encode.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn write_dynamic_headers_frame(
   out: &mut [u8],
   encoder: &mut qpack::QpackEncoder,
@@ -11126,7 +10186,7 @@ fn write_dynamic_headers_frame(
     let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or_else(too_large)?;
     encoder
       .encode_pairs_tracked(Some(id), pairs, workspace)
-      .map_err(map_dynamic_encode_err)?
+      .map_err(map_encode_err)?
   };
   match finish_dynamic_headers_frame(out, fs_len) {
     Ok(frame_len) => {
@@ -11142,7 +10202,6 @@ fn write_dynamic_headers_frame(
 
 /// Finishes framing a dynamically encoded `PUSH_PROMISE` payload already placed
 /// at `out[PUSH_PROMISE_HDR_RESERVE..PUSH_PROMISE_HDR_RESERVE + fs_len]`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn finish_dynamic_push_promise_frame(
   out: &mut [u8],
   push_id: u64,
@@ -11175,7 +10234,6 @@ fn finish_dynamic_push_promise_frame(
 /// (`[0x05][len][push_id][QPACK field section]`) into `out` using `encoder` for
 /// `request_stream`, recording the rollback token in `token_out` and rolling
 /// back immediately if framing fails post-encode.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn write_dynamic_push_promise_frame(
   out: &mut [u8],
   encoder: &mut qpack::QpackEncoder,
@@ -11190,7 +10248,7 @@ fn write_dynamic_push_promise_frame(
       .ok_or_else(too_large)?;
     encoder
       .encode_pairs_tracked(Some(request_stream), pairs, workspace)
-      .map_err(map_dynamic_encode_err)?
+      .map_err(map_encode_err)?
   };
   match finish_dynamic_push_promise_frame(out, push_id, fs_len) {
     Ok(frame_len) => {
@@ -11239,16 +10297,7 @@ fn write_headers_frame<H: Headers + ?Sized>(
   let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
   let (fs_len, _decoded_size) = {
     let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or(too_large())?;
-    match qpack::encode_field_section_from(headers, workspace, max_decoded) {
-      Ok(out) => out,
-      // Both "over the peer's limit" and "too large for the local workspace" are a
-      // LOCAL refusal, not a peer protocol error.
-      Err(qpack::EncodeError::TooLarge | qpack::EncodeError::BufferExhausted) => {
-        return Err(Error::FieldSectionTooLarge);
-      }
-      Err(qpack::EncodeError::Qpack(e)) => return Err(Error::Protocol(e.to_h3())),
-      Err(qpack::EncodeError::Supplier(e)) => return Err(e),
-    }
+    qpack::encode_field_section_from(headers, workspace, max_decoded).map_err(map_encode_err)?
   };
   let at = write_frame_header(out, 0, FrameType::Headers, fs_len)?;
   if at > HEADERS_HDR_RESERVE {
@@ -11264,18 +10313,9 @@ fn write_headers_frame<H: Headers + ?Sized>(
   Ok(frame_len)
 }
 
-/// Writes a DATA frame (`[header][payload]`) for `payload` — the bare-tier path
-/// that copies the whole framed DATA into one transmit slot (no refcounted body).
-#[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-fn write_data_frame(out: &mut [u8], payload: &[u8]) -> Result<usize, Error> {
-  let at = write_frame_header(out, 0, FrameType::Data, payload.len())?;
-  copy_into(out, at, payload)
-}
-
 /// Writes ONLY a DATA frame header (type + length varints) for a body of
-/// `body_len` bytes — the heap-tier vectored path, whose body segment is the held
+/// `body_len` bytes: the body segment is the held
 /// [`DataBuf`](crate::backend::DataBuf) and so is never copied into the ring.
-#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 fn write_data_header(out: &mut [u8], body_len: usize) -> Result<usize, Error> {
   write_frame_header(out, 0, FrameType::Data, body_len)
 }
@@ -11352,6 +10392,14 @@ const fn is_critical_role(role: StreamRole) -> bool {
   )
 }
 
+/// Whether `role` is that of a critical stream which this endpoint opens and sends on.
+const fn is_sent_critical_role(role: StreamRole) -> bool {
+  matches!(
+    role,
+    StreamRole::ControlOut | StreamRole::QpackEncOut | StreamRole::QpackDecOut
+  )
+}
+
 /// Classifies an inbound uni-stream type code into the [`UniRole`] we track, or
 /// [`UniRole::Ignored`] for a GREASE / unknown stream type.
 ///
@@ -11378,7 +10426,6 @@ const fn is_client_bidi(id: u64) -> bool {
 
 /// Whether `id` is a server-initiated unidirectional QUIC stream ID — the kind
 /// every HTTP/3 push stream is (RFC 9114 §6.2.2 / RFC 9000 §2.1: both low bits set).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const fn is_server_uni(id: u64) -> bool {
   (id & 0x03) == 0x03
 }
@@ -11392,8 +10439,8 @@ enum AbsentStream {
   /// another inbound uni stream, or one of our own, routed through the `uni` table and
   /// `roles` as before.
   Uni,
-  /// A request id without an entry — reset, retired, rejected at capacity or after our
-  /// GOAWAY, or never provided — or, on a server, a server-initiated bidirectional id.
+  /// A request id without an entry — reset, retired, rejected after our GOAWAY, or
+  /// never provided — or, on a server, a server-initiated bidirectional id.
   /// Its bytes are absorbed, and its FIN or `RESET_STREAM` only clears a pending
   /// `STOP_SENDING` (the peer's sending half has ended, RFC 9000 §3.5).
   Spent,

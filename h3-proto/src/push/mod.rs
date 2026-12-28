@@ -10,11 +10,9 @@
 //! bounded push-owned abort/event queues with Push ID correlation surviving
 //! stream closure, and the client's RFC 9114 §5.2 `GOAWAY` push-ID watermark.
 //!
-//! On heap tiers (`std` / `alloc` / `no-atomic`), `Connection` stores this
-//! tracker lazily behind `HeapExtras`, keeping idle and `Tunnel` connections at
-//! zero heap allocations when push is unused.
+//! `Connection` stores this tracker lazily behind `HeapExtras`, so that a connection
+//! without push allocates nothing for it.
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 use crate::{
   error::H3Error,
   event::{StreamId, StreamKind, Transmit},
@@ -23,29 +21,24 @@ use crate::{
   varint,
 };
 
-/// Maximum number of unretired Push IDs tracked concurrently on heap tiers.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+/// Maximum number of unretired Push IDs tracked concurrently.
 pub const MAX_TRACKED_PUSHES: usize = 64;
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const NONE_U64: u64 = u64::MAX;
 
 /// Upper bound on retired client Push IDs that were cancelled before any
 /// server `0x01` push stream arrived (so the first late `0x01` gets
 /// `STOP_SENDING(H3_REQUEST_CANCELLED)` while a second gets `H3_ID_ERROR`,
 /// without blocking client `MAX_PUSH_ID` credit replenishment).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const MAX_CANCELLED_AWAITING_STREAM: usize = MAX_TRACKED_PUSHES * 4;
 
 /// Upper bound on closed/refused client push stream IDs remembered while late
 /// peer bytes may still arrive before the server's FIN or RESET_STREAM.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const MAX_IGNORED_PUSH_STREAMS: usize = MAX_TRACKED_PUSHES * 4;
 
 /// Pending push-stream abort signal owned by [`PushTracker`] so cancelling up
 /// to `MAX_TRACKED_PUSHES` active pushes in a single control-stream read never
 /// overflows the 4-slot inline `PendingResets` channel.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct PendingPushAbort {
   pub(crate) id: StreamId,
@@ -59,7 +52,6 @@ pub(crate) struct PendingPushAbort {
 /// Preserves the `(StreamId, push_id)` correlation through event delivery even
 /// if the push stream finishes, resets, or cancels before `poll_event()` runs,
 /// while keeping public `Event` within its 16-byte size budget.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 enum PendingPushEvent {
   PushStream { stream_id: StreamId, push_id: u64 },
@@ -67,7 +59,6 @@ enum PendingPushEvent {
 }
 
 /// Lifecycle state of one unretired tracked Push ID.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy)]
 struct PushSlot {
   /// Push ID (`NONE_U64` = unoccupied slot).
@@ -102,7 +93,6 @@ struct PushSlot {
   method_head: bool,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl PushSlot {
   const EMPTY: Self = Self {
     push_id: NONE_U64,
@@ -126,7 +116,6 @@ impl PushSlot {
 
 /// Outcome of recording a client-side inbound `PUSH_PROMISE` or server-side
 /// outbound `PUSH_PROMISE`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum PromiseOutcome {
   /// Valid promise recorded (or consistent duplicate); deliver/send it.
@@ -137,7 +126,6 @@ pub(crate) enum PromiseOutcome {
 }
 
 /// Outcome of recording an inbound server-initiated push stream (`0x01`).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum PushStreamOutcome {
   /// Valid live push stream bound to `push_id`.
@@ -148,7 +136,6 @@ pub(crate) enum PushStreamOutcome {
 }
 
 /// Outcome of marking a Push ID cancelled via `CANCEL_PUSH`.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct CancelOutcome {
   /// Active or unflushed push stream bound to `push_id` that must be purged
@@ -161,7 +148,6 @@ pub(crate) struct CancelOutcome {
 
 /// Outcome when purging an uncompleted queued outbound `PUSH_PROMISE` on a
 /// reset request stream leaves a Push ID with zero remaining promises.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct OrphanedPush {
   pub(crate) push_id: u64,
@@ -171,7 +157,6 @@ pub(crate) struct OrphanedPush {
 /// Dedicated transmitter for connection-generated RFC 9114 §7.2.3 `CANCEL_PUSH`
 /// frames (queued from inbound unpushable/malformed promises or server push
 /// stream resets without requiring `TxRing` space or mutating `TxRing`).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 struct CancelPushTx {
   queue: std::collections::VecDeque<u64>,
   active_id: u64,
@@ -182,7 +167,6 @@ struct CancelPushTx {
   stalled: bool,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl CancelPushTx {
   const fn new() -> Self {
     Self {
@@ -283,7 +267,6 @@ impl CancelPushTx {
 }
 
 /// Bounded RFC 9114 Server Push tracker owned by `Connection` (`General` mode).
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) struct PushTracker {
   /// Client: maximum Push ID queued via `set_max_push_id` (`NONE_U64` means disabled),
   /// used for monotonic API validation and `local_max_push_id()`.
@@ -352,7 +335,6 @@ pub(crate) struct PushTracker {
   ignored_push_streams: std::collections::VecDeque<StreamId>,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl PushTracker {
   /// Fresh tracker with server push disabled (no `MAX_PUSH_ID` set).
   pub(crate) fn new() -> Self {
@@ -1492,5 +1474,5 @@ impl PushTracker {
   }
 }
 
-#[cfg(all(test, any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[cfg(test)]
 mod tests;
