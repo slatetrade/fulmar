@@ -15,10 +15,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use h3_proto::{
-  Client, Connection, Error, Event, Frame, General, Role, Server, StreamId, StreamKind, StreamRole,
+  Client, Connection, Error, Event, Frame, General, Limits, Role, Server, StreamId, StreamKind,
+  StreamRole,
 };
 
-type Conn<Ro> = Connection<'static, 'static, 'static, 'static, 'static, Ro, General>;
+type Conn<Ro> = Connection<Ro, General>;
 type Fields = Vec<(String, String)>;
 
 const CLIENT: usize = 0;
@@ -34,6 +35,11 @@ const SEEDS: u64 = 64;
 const MAX_STEPS: u64 = 40;
 #[cfg(not(miri))]
 const MAX_STEPS: u64 = 400;
+/// Exchanges before the control streams arrive.
+#[cfg(miri)]
+const EARLY_EXCHANGES: usize = 10;
+#[cfg(not(miri))]
+const EARLY_EXCHANGES: usize = 1_000;
 const SETTLE_ROUNDS: usize = 20_000;
 
 /// SplitMix64: a small deterministic generator, so a failing seed replays exactly.
@@ -320,7 +326,7 @@ macro_rules! read_frames {
             .is_some()
           {}
         }
-        Ok(Some(Frame::Data(d))) => $recs.push(Rec::Data(d.to_vec())),
+        Ok(Some(Frame::Data(d))) => $recs.push(Rec::Data(d.payload().to_vec())),
         Ok(Some(_)) => {}
         Ok(None) => break,
         Err(e) => panic!(
@@ -379,7 +385,8 @@ fn deliver<Ro: Role>(
     match conn.handle_stream(sid, &chunk, scratch) {
       Ok(mut frames) => {
         read_frames!(frames, side, id, recs);
-        h.buf.drain(..n);
+        // What lies behind a field section that waits is given again.
+        h.buf.drain(..frames.taken());
         return (recs, true);
       }
       Err(Error::Blocked) => return (recs, false),
@@ -438,31 +445,28 @@ struct Sim {
   pushes: BTreeMap<u64, Push>,
   push_of_sid: BTreeMap<u64, u64>,
   scratch: [Vec<u8>; 2],
+  /// How many exchanges there may be.
+  most: usize,
+  /// The network keeps the control streams of both sides back.
+  late_control: bool,
 }
 
 impl Sim {
   fn new(seed: u64, dynamic: bool) -> Self {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(dynamic));
-    let mut client = Connection::<Client, General>::new();
-    let mut server = Connection::<Server, General>::new();
+    let mut limits = [Limits::new(); 2];
     if dynamic {
-      for side in [CLIENT, SERVER] {
+      for side in &mut limits {
         if rng.chance(4, 5) {
           let cap = rng.pick(&[0, 120, 256, 1024, 4096]);
           let blocked = rng.pick(&[0, 1, 2, 16]);
           let enc = rng.pick(&[0, 120, 400, 4096]);
-          if side == CLIENT {
-            client
-              .configure_qpack(cap, blocked, enc)
-              .expect("configure_qpack");
-          } else {
-            server
-              .configure_qpack(cap, blocked, enc)
-              .expect("configure_qpack");
-          }
+          *side = side.with_qpack(cap, blocked, enc);
         }
       }
     }
+    let mut client = Connection::<Client, General>::new(limits[CLIENT]);
+    let mut server = Connection::<Server, General>::new(limits[SERVER]);
     client.start().expect("client start");
     server.start().expect("server start");
     let whole = [rng.chance(1, 2), rng.chance(1, 2)];
@@ -485,13 +489,15 @@ impl Sim {
       pushes: BTreeMap::new(),
       push_of_sid: BTreeMap::new(),
       scratch: [std::vec![0u8; 4096], std::vec![0u8; 4096]],
+      most: 48,
+      late_control: false,
     }
   }
 
   // The client application ------------------------------------------------------
 
   fn new_request(&mut self) {
-    if self.client.peer_settings().is_none() || self.exchanges.len() >= 48 {
+    if self.exchanges.len() >= self.most {
       return;
     }
     let id = self.next_bidi;
@@ -877,7 +883,11 @@ impl Sim {
       .wire
       .halves
       .iter()
-      .filter(|((from, _), h)| *from == 1 - side && !h.done)
+      .filter(|((from, id), h)| {
+        // Each side opens its control stream first.
+        let held_back = self.late_control && matches!(id, 2 | 3);
+        *from == 1 - side && !h.done && !held_back
+      })
       .filter(|(_, h)| !h.buf.is_empty() || h.fin || h.reset.is_some())
       .map(|(&(_, id), _)| id)
       .collect()
@@ -1139,6 +1149,48 @@ fn run(seed: u64, dynamic: bool) {
   sim.goaway();
   sim.settle();
   sim.check();
+}
+
+/// The packets with the SETTINGS of both sides are lost for a long time: everything else goes
+/// on, and when they come nothing breaks.
+#[test]
+fn honest_traffic_before_the_settings_ends_whole_and_holds_nothing() {
+  for dynamic in [false, true] {
+    let mut sim = Sim::new(7, dynamic);
+    sim.late_control = true;
+    sim.most = EARLY_EXCHANGES;
+    while sim.exchanges.len() < EARLY_EXCHANGES {
+      sim.ctx.calm = false;
+      for _ in 0..200 {
+        sim.step();
+      }
+      sim.settle();
+    }
+    assert!(sim.client.peer_settings().is_none());
+    assert!(sim.server.peer_settings().is_none());
+    let whole = |sim: &Sim| {
+      sim
+        .exchanges
+        .values()
+        .filter(|x| !x.cancelled)
+        .inspect(|x| assert!(x.srv_whole && x.cli_whole))
+        .count()
+    };
+    assert!(whole(&sim) > EARLY_EXCHANGES / 4, "most are not cancelled");
+    // The control streams come at last.
+    sim.late_control = false;
+    sim.ctx.calm = false;
+    sim.most += 48;
+    for _ in 0..MAX_STEPS {
+      sim.step();
+    }
+    sim.settle();
+    assert!(sim.client.peer_settings().is_some());
+    assert!(sim.server.peer_settings().is_some());
+    sim.goaway();
+    sim.settle();
+    sim.check();
+  }
 }
 
 #[test]

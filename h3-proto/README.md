@@ -11,7 +11,7 @@
 
 **Sans-I/O HTTP/3 state machine for Rust.**
 
-HTTP/3 framing, QPACK (static on all tiers, optional dynamic table on heap tiers), general request/response streams, Extended-CONNECT tunnels, Server Push, `ORIGIN`, `PRIORITY_UPDATE`, HTTP Datagrams, Capsules, and MASQUE (`connect-udp` / `connect-ip`) — `no_std` + no-alloc capable, panic-free codec leaves.
+HTTP/3 framing, QPACK (static on all tiers, optional dynamic table with a heap), general request/response streams, Extended-CONNECT tunnels, Server Push, `ORIGIN`, `PRIORITY_UPDATE`, HTTP Datagrams, Capsules, and MASQUE (`connect-udp` / `connect-ip`) — `no_std`, the codecs also without an allocator, panic-free codec leaves.
 
 </div>
 
@@ -25,11 +25,10 @@ threads, and no async runtime. Callers feed inbound QUIC stream bytes and
 datagrams in, and shuttle the produced bytes, stream resets, and datagrams out
 to their QUIC implementation (e.g. `quinn`).
 
-The crate supports two connection modes:
+A `Connection` needs a heap (`std`, `alloc` or `no-atomic`) and has two modes:
 
 - `Connection<Role, Tunnel>` (the default `Connection<Role>`): single-stream
-  HTTP/3 Extended-CONNECT tunnel mode (e.g. WebSocket over HTTP/3), available
-  on every tier including bare `no_std`, no-`alloc`.
+  HTTP/3 Extended-CONNECT tunnel mode (e.g. WebSocket over HTTP/3).
 - `Connection<Role, General>`: multi-stream HTTP/3 requests, interim and final
   responses, trailers, `Content-Length` framing enforcement (RFC 9114 §4.1.2 /
   RFC 9110 §8.6, 62-bit QUIC varint lengths), Server Push, `ORIGIN`,
@@ -44,7 +43,7 @@ Key components:
   every tier), plus optional dynamic table, encoder/decoder streams,
   never-indexed markings (including automatic never-indexed encoding for `authorization`,
   `proxy-authorization`, `cookie`, and `set-cookie`), and bounded blocked-stream
-  support on heap tiers. Field values are raw `&[u8]` slices (`HeaderField` and
+  support with a heap. Field values are raw `&[u8]` slices (`HeaderField` and
   `Pair`) so RFC 9110 §5.5 `obs-text` bytes (`0x80..=0xFF`) round-trip
   verbatim.
 - HTTP/3 SETTINGS frame encode/decode (RFC 9114 §7.2.4, RFC 9204 §5, RFC 9220
@@ -62,65 +61,51 @@ The core stays HTTP-status-agnostic: it reports the peer's HEADERS as
 
 | Feature | Default | Enables |
 |---------|:-------:|---------|
-| `std` | ✅ | `thiserror/std`, `bytes`, `slab`, `hashbrown`, heap-backed `General` / push / dynamic QPACK, and `decode_field_section` |
-| `alloc` | | same heap-backed features without `std` |
+| `std` | ✅ | `thiserror/std`, `bytes`, `slab`, `hashbrown`, `Connection`, and `decode_field_section` |
+| `alloc` | | the same without `std` |
 | `no-atomic` | | `no_std` + `alloc` tier for cores without native atomic CAS (`thumbv6m` / Cortex-M0+), using `portable-atomic` (`critical-section`) instead of `bytes`; mutually exclusive with `std` / `alloc` |
-| `slab` | | optional `SlabStore` on bare builds |
 
-The bare `no_std`, no-`alloc` tier compiles with `--no-default-features`. Its
-external dependencies are `http-semantics`, `thiserror` (with `std` off), and
-`derive_more`.
+With none of them (`--no-default-features`) the crate is `no_std` without an
+allocator: the codecs are there, over memory of the caller, and `Connection` is
+not. Its external dependencies are then `http-semantics`, `thiserror` (with `std`
+off), and `derive_more`.
 
 ## Storage model
 
-The default request/connection storage is feature-configured through
-`DefaultReqBuf<'a>`, `DefaultCtrlBuf<'a>`, `DefaultTxBuf<'a>`, and
-`DefaultEventBuf<'a>` / `DefaultUniBuf<'a>`.
+`Connection::<Role>::new(limits)` makes a connection. It takes memory for what it
+has to hold, and the value itself holds the handles:
 
-With `std`, `alloc`, or `no-atomic`, `Connection::<Role>::new()` allocates the
-request/control/transmit byte buffers, event-slot buffer, and inbound-uni
-tracking buffer, and stores only their handles in the connection value.
-In the bare `no_std`, no-`alloc` tier, the default buffer aliases are borrowed
-`&mut [u8]`, `&mut [Option<Event>]`, and `&mut [UniSlot]` slices. Each
-connection storage class has its own lifetime, so request, control, transmit,
-event, and uni-tracking storage can come from different owners/scopes. The
-connection still stores only handles and is constructed with
-`RequestStream::with_buffer(...)` / `Connection::with_buffers(...)` /
-`BorrowedConnection`.
+- **Nothing that arrives whole is held.** `handle_stream` reads a field section where
+  it lies in the input, and lends the pieces of a body. Of a section that comes in
+  pieces the connection keeps what has arrived, not what its frame announces, and
+  gives the memory back when the section has been read.
+- **What waits to be sent** lies in one queue of at most 8 transmits of up to 2,048
+  octets, whose memory grows with what waits there at once. A driver that sends its
+  heads with the `_into` calls and its bodies with `start_data` leaves only small
+  frames in it.
+- **Events and aborts** have as many places as the `Limits` say, and take memory when
+  they are used.
+- **Streams** are kept in a store that grows as they come: HTTP/3 has no setting that
+  bounds their number, so the driver bounds it with QUIC's `MAX_STREAMS`.
 
-On every tier (including Cortex-M0 / `thumbv6m`), each `Stream::handle` /
-`Connection::handle_stream` call places an `Items` iterator on the stack
-(roughly 576 bytes, holding the 64-entry first-section QPACK decode cache).
-Account for this stack frame when sizing embedded task stacks.
+So an idle connection is about 2 KiB in all, on a 64-bit target.
 
-For production code that wants explicit placement, use `BorrowedConnection` /
-`Connection::with_buffers(...)` and keep those buffers in caller-owned
-storage instead:
+`Limits` also say how large a field section may be, and whether there is a dynamic
+QPACK table:
 
 ```rust,ignore
-use h3_proto::{BorrowedConnection, Client, UniSlot};
-use h3_proto::connection::{CTRL_CAP, EVENT_QUEUE_CAP, TX_BYTES_CAP, UNI_TRACKING_CAP};
-use h3_proto::stream::HDR_CAP;
+use h3_proto::{Connection, General, Limits, Server};
 
-let mut request_headers = [0u8; HDR_CAP];
-let mut control_payload = [0u8; CTRL_CAP];
-let mut tx_bytes = [0u8; TX_BYTES_CAP];
-let mut event_slots = [None; EVENT_QUEUE_CAP];
-let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
-
-let mut conn = BorrowedConnection::<Client>::with_buffers(
-    &mut request_headers,
-    &mut control_payload,
-    &mut tx_bytes,
-    &mut event_slots,
-    &mut uni_slots,
-);
+let limits = Limits::new()
+  .with_max_field_section(16_384, 128)
+  .with_qpack(4_096, 16, 4_096)
+  .with_max_events(32);
+let connection = Connection::<Server, General>::new(limits);
 ```
 
-Borrowed storage does not require `alloc`; it just moves the backing buffers out
-of the connection value. Smaller buffers are allowed. A shorter HEADERS,
-SETTINGS, event, or inbound-uni buffer lowers that memory bound, and transmit
-storage is used in complete slot-sized chunks up to the default queue depth.
+Each `Connection::handle_stream` call places an iterator on the stack (roughly 576
+bytes, holding the 64-entry first-section QPACK decode cache). Account for this
+stack frame when sizing embedded task stacks.
 
 ## Driver contract
 
@@ -133,12 +118,12 @@ are checked synchronously. The driver learns the peer's SETTINGS arrived by
 polling `conn.peer_settings().is_some()` after `handle_stream` (there is no
 separate event).
 
-The driver loop — simplified, `std` tier:
+The driver loop — simplified:
 
 ```rust,ignore
-use h3_proto::{Connection, Client, Error, event::{StreamId, StreamRole}};
+use h3_proto::{Connection, Client, Error, Limits, event::{StreamId, StreamRole}};
 
-let mut conn = Connection::<Client>::new();
+let mut conn = Connection::<Client>::new(Limits::new());
 
 // 1. start(): enqueue the control stream + the two QPACK streams.
 conn.start()?;
@@ -154,11 +139,11 @@ while let Some(tx) = conn.poll_transmit() {
 }
 
 // 3. On each inbound QUIC stream data event:
-//    `scratch` is transient Huffman-decode space only: an in-progress HEADERS
-//    field section is buffered inside the connection, so this buffer need NOT be
+//    `scratch` is transient Huffman-decode space only, so this buffer need NOT be
 //    preserved across calls — a fresh (even stack-local) buffer per event is
-//    fine. It must hold the longest single decoded field line's name+value.
-let mut scratch = [0u8; 4096]; // Huffman decode scratch (bare tier: stack)
+//    fine. A field line that does not fit makes its section too large, and
+//    `Limits::max_field_section_bytes` octets are always enough.
+let mut scratch = [0u8; 4096]; // Huffman decode scratch
 // Drain `frames` to receive all DATA / HEADERS in this call. Every supplied
 // request-stream byte is validated regardless — dropping the iterator early still
 // checks the rest for protocol errors (a forbidden frame makes the connection
@@ -169,12 +154,16 @@ while let Some(frame) = frames.next()? {
         h3_proto::Frame::Response { headers, .. } => {
             // Check headers for :status 200 — tunnel established.
         }
-        h3_proto::Frame::Data(chunk) => {
-            // Forward chunk to the WebSocket layer.
+        h3_proto::Frame::Data(piece) => {
+            // Forward piece.payload() to the WebSocket layer, or keep `bytes` and
+            // remember piece.place(): it is where the octets lie in `bytes`.
         }
         _ => {}
     }
 }
+// Only with a dynamic QPACK table, or on the control stream of a server whose events
+// nobody polls, this can be fewer octets than were given: give the rest again.
+let taken = frames.taken();
 
 // 4. Once the peer's SETTINGS have arrived, send the CONNECT request. Call this
 //    after each inbound pump until it no longer returns WouldBlock.
@@ -207,13 +196,9 @@ The server is symmetric: `start()` to send setup, then `accept_with(response)`
 **only after the peer's `Frame::Request` has been yielded by `handle_stream`**.
 Registering the request stream id (`provide_stream`) is not enough — that happens
 when the QUIC stream opens, before any HEADERS — so `accept_with` returns
-`Error::WouldBlock` until the CONNECT request has actually been decoded. QUIC
-streams are also unordered, so the request can arrive before the client's
-control-stream SETTINGS; until those SETTINGS are decoded `accept_with` likewise
-returns `Error::WouldBlock` (the peer's `MAX_FIELD_SECTION_SIZE` is not yet known),
-so the driver pumps more inbound bytes and retries — the same peer-SETTINGS gate
-the client's `open_with` applies. The response is sent exactly once: a repeat
-`accept_with` after a successful one is a no-op `Ok(())`.
+`Error::WouldBlock` until the CONNECT request has actually been decoded. The
+response is sent exactly once: a repeat `accept_with` after a successful one is a
+no-op `Ok(())`.
 
 Both send paths are terminal once the connection is closing: after `close()` or a
 peer reset (`handle_stream_reset`), `open_with` / `accept_with` return
@@ -224,6 +209,44 @@ closing.
 On an open `CONNECT` tunnel (classic or Extended CONNECT), HTTP/3 trailers are
 forbidden (RFC 9114 §4.4): inbound `HEADERS` on an established tunnel fails
 with `H3_FRAME_UNEXPECTED` and `send_trailers` is refused.
+
+### Before the peer's SETTINGS
+
+QUIC streams are unordered, and the packet that brings the peer's SETTINGS can be
+late or lost. A head does not wait for them: until they are here every setting has
+the value that it begins with (RFC 9114 §7.2.4.2), so there is no limit for a field
+section, the QPACK encoder does not use its dynamic table, and no extension is on.
+A limit that comes later holds for the next head, and changes nothing for one that
+has gone.
+
+Three things wait, because the peer has to allow them, and are `Error::WouldBlock`
+until then: a request with `:protocol` (Extended CONNECT; also `open_with`), a
+`PUSH_PROMISE`, and HTTP Datagrams. `peer_settings()` is `None` as long as the
+SETTINGS are not here.
+
+A server's own SETTINGS offer Extended CONNECT. `set_extended_connect(false)` before
+`start()` takes the offer back, and then a request with `:protocol` is malformed
+(`H3_MESSAGE_ERROR`).
+
+### Two ways out
+
+What a `General` connection sends can go one of two ways, and both give the same
+octets:
+
+- **Through the connection:** `open_request`, `send_response`, `send_trailers`,
+  `send_data_on` and `finish` queue transmits for `poll_transmit`. A head has to fit
+  into 2,048 octets there.
+- **Through the driver:** `open_request_into`, `send_response_into` and
+  `send_trailers_into` put a HEADERS frame behind what a `Vec<u8>` of the driver
+  holds, of any size that the peer allows, up to 1 MiB. `start_data(id, len, end)`
+  gives the header of a DATA frame whose payload the driver sends itself, and with
+  `end` the FIN follows. Nothing is queued, so nothing waits for `poll_transmit`; the
+  driver owes the stream these octets in the order of the calls.
+
+On one stream they can follow each other, but not overtake: a call of the second kind is
+`Error::WouldBlock` while something of its stream waits for `poll_transmit`. What the
+connection sends by itself (SETTINGS, GOAWAY, QPACK, aborts) always comes from
+`poll_transmit`.
 
 ### Stream IDs
 
@@ -240,6 +263,25 @@ or never provided) whose bytes are absorbed, so a request's bytes must follow it
 per QUIC stream (RFC 9114 §4.1); the core does not detect an id reused after its
 abort was polled.
 
+### Ending one half of a stream
+
+QUIC ends each half of a request stream by itself, and so does the core:
+
+- **The peer asks us to stop** (a `STOP_SENDING` frame): call
+  `handle_stop_sending(id)`, and send the `RESET_STREAM` that RFC 9000 §3.5
+  demands. What was queued for the stream is dropped, later sends on it are
+  refused, and what the peer sends still arrives.
+- **We want no more of what the peer sends:** `stop_receiving(id, code)` queues a
+  `STOP_SENDING` for `poll_transmit`, and our half goes on. What still arrives is
+  taken unseen, so `handle_stream_fin(id)` is `Err(Error::Closed)`: nobody can say
+  that the message was whole.
+- **Both halves at once:** `reset_stream(id, code)`.
+
+`provide_stream` answers what became of a stream: `Provided::Registered`,
+`Provided::Rejected` (it came after our GOAWAY, or its abort is still pending), or
+`Provided::Failed` with the connection. `is_stream_blocked(id)` says whether
+`handle_stream` would answer `Error::Blocked` for it now.
+
 ### Lifecycle
 
 Internally the connection is a single explicit state machine, moving through the
@@ -248,8 +290,8 @@ phases `Created → Handshaking → Open`, plus the terminal `Closing` (graceful
 `Event::ConnError`). Every operation's preconditions derive from the current
 phase, so the driver-visible contract reduces to:
 
-- **Created**: only configuration calls (`configure_qpack`,
-  `enable_h3_datagram`, `set_ignore_origin`) and `start()` are meaningful; the
+- **Created**: only configuration calls (`enable_h3_datagram`,
+  `set_extended_connect`, `set_ignore_origin`) and `start()` are meaningful; the
   send paths return `Error::Closed` (setup must precede any request / response
   / DATA).
 - **Handshaking**: the SETTINGS exchange and the CONNECT request/response run here.
@@ -270,14 +312,13 @@ phase, so the driver-visible contract reduces to:
 ### Dynamic QPACK and blocked streams
 
 Dynamic QPACK is disabled by default (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`,
-`SETTINGS_QPACK_BLOCKED_STREAMS = 0`). On heap tiers (`std`, `alloc`,
-`no-atomic`), call
-`configure_qpack(decoder_max_table_capacity, max_blocked_streams, encoder_max_table_capacity)`
-before `start()`:
+`SETTINGS_QPACK_BLOCKED_STREAMS = 0`). `Limits::with_qpack(table, blocked, encoder)`
+enables it:
 
-- `decoder_max_table_capacity` and `encoder_max_table_capacity` are capped at
-  `qpack::MAX_DYNAMIC_TABLE_CAPACITY` (65,536 bytes).
-- `max_blocked_streams` is capped at `qpack::MAX_QPACK_BLOCKED_STREAMS` (256).
+- `table` octets are for the peer's encoder and `encoder` octets for ours, each up to
+  `qpack::MAX_DYNAMIC_TABLE_CAPACITY` (65,536).
+- `blocked` streams may wait for an entry of the table, up to
+  `qpack::MAX_QPACK_BLOCKED_STREAMS` (256).
 - Sensitive headers (`authorization`, `proxy-authorization`, `cookie`,
   `set-cookie`) and any field marked via `HeaderField::never_indexed` are
   always encoded as never-indexed literals and never inserted into the dynamic table.
@@ -285,11 +326,12 @@ before `start()`:
 **Driver obligations for blocked streams:**
 
 - When a request, response, or push stream blocks waiting for peer QPACK
-  encoder-stream inserts, the `handle_stream` call in which the block occurs
-  parks the remaining unread tail of that single call's input slice inside the
-  connection (so keep per-call read buffers bounded — memory per blocked stream
-  is bounded by `HDR_CAP` plus the unread tail of that one read, times
-  `max_blocked_streams`).
+  encoder-stream inserts, the `handle_stream` call in which the block occurs takes
+  the octets up to the end of the field section that waits, and none behind it. Read
+  its frames until `next()` says `Ok(None)`: then `Frames::taken()` says how many
+  octets that is, and `is_stream_blocked(stream_id)` that the stream waits. The
+  driver keeps the rest. The connection holds the section alone, at most
+  `Limits::max_field_section_bytes` octets for each stream that waits.
 - Every subsequent `handle_stream` or `handle_stream_fin` call on that blocked
   stream returns `Err(Error::Blocked)` and takes nothing (`handle_stream`
   consumes zero bytes; `handle_stream_fin` does not record the FIN). The driver
@@ -297,8 +339,8 @@ before `start()`:
   and retain any unconsumed bytes and any pending FIN until `poll_event()`
   yields `Event::StreamUnblocked(stream_id)`.
 - Once `Event::StreamUnblocked(stream_id)` arrives, call `handle_stream` on
-  `stream_id` (passing `&[]` if no new bytes are buffered, or re-offering the
-  retained bytes) to decode and drain the unblocked headers and frames, then
+  `stream_id` with the octets that were not taken, and those that came since, or
+  with `&[]` if there are none. The head that waited comes out first. Then
   call `handle_stream_fin(stream_id)` again if the stream ended (`Ok(())`
   confirms a whole message; `Err(...)` reports a refused or incomplete end).
 - Always continue pumping `QpackEncIn` (`0x02`), `QpackDecIn` (`0x03`), and
@@ -307,7 +349,7 @@ before `start()`:
 
 ### Server Push
 
-Server Push is opt-in and available on `General` heap-tier connections:
+Server Push is opt-in and available on `General` connections:
 
 - **Client**: call `set_max_push_id(max_push_id)` after `start()` to permit
   pushes `0..=max_push_id` (monotonic — values cannot decrease). Inbound
@@ -323,7 +365,8 @@ Server Push is opt-in and available on `General` heap-tier connections:
 - **Server**: watch `Event::MaxPushId(id)` / `peer_max_push_id()`, send
   promises on open client request streams via `send_push_promise`, open each
   promised unidirectional stream via `open_push_stream(stream_id, push_id)`,
-  and write its response via `send_response` / `send_data_on` / `finish`. Watch
+  and write its response via `send_response` / `send_data_on` / `finish`, or via
+  `send_response_into` / `start_data`. Watch
   `Event::CancelPush(id)` and avoid sending cancelled pushes.
 
 ### ORIGIN and PRIORITY_UPDATE
@@ -340,17 +383,25 @@ Server Push is opt-in and available on `General` heap-tier connections:
   (Misdirected Request). Servers call `send_origin(...)` to advertise origins.
 - **`PRIORITY_UPDATE` (RFC 9218)**: clients call
   `send_priority_update(target, priority)`. Servers receive
-  `Event::PriorityUpdate(PriorityUpdate)` and can query the latest priority for
-  any tracked stream via `stream_priority(stream_id)`. Per RFC 9218 §7.2,
-  updates may name closed, never-opened, or far-future request stream IDs; the
-  driver MUST bound any state it keeps for unknown stream IDs.
+  `Event::PriorityUpdate(PriorityUpdate)` and can query the latest priority of a
+  request via `stream_priority(stream_id)`. An update can overtake its request, so a
+  `General` server keeps the last priority for each of 32 requests that are not here
+  yet, and the oldest gives up its place (RFC 9218 §7). A driver that asks when a
+  request arrives need not keep any. Per RFC 9218 §7.2, updates may name closed,
+  never-opened, or far-future request stream IDs; the driver MUST bound any state
+  that it does keep for them. No event is lost:
+  when `Limits::with_max_events` places are taken, the connection stops in front of
+  the next one, and `Frames::taken()` is less than what was given. Poll the events,
+  and give the rest again.
 
 ### HTTP Datagrams, Capsules, and MASQUE
 
 - Call `enable_h3_datagram(local_max_datagram_size)` before `start()` and report
   the peer's QUIC transport parameter via `set_peer_max_datagram_size(...)`.
-  Route inbound QUIC datagrams through `handle_datagram(...)` and send/drain
-  outbound datagrams via `send_datagram(...)` / `poll_datagram()`.
+  Route inbound QUIC datagrams through `handle_datagram(...)`. For an outbound one
+  `start_datagram(stream_id, len)` checks that it may go, and gives the 1 to 8 octets
+  that the driver sends in front of the payload, in one QUIC datagram. The payload
+  never comes to the connection, and nothing is queued.
 - `CapsuleDecoder` parses RFC 9297 capsule streams incrementally from HTTP/3
   `DATA` chunks and yields `CapsuleItem::Capsule` or
   `CapsuleItem::OversizedDatagram(len)` (oversized DATAGRAM capsules are skipped
@@ -368,13 +419,23 @@ length + 32 bytes of per-field overhead (RFC 9114 §4.2.2). The core enforces it
 synchronously at send time — `open_with`, `open_request`, `accept_with`,
 `send_response`, `send_trailers`, and `send_push_promise` return
 `Error::FieldSectionTooLarge` when the section exceeds the peer's advertised
-limit. Our own connections advertise `qpack::MAX_DECODED_FIELD_SECTION_BYTES`
-(65,536 bytes) by default and enforce that bound on inbound sections as well.
+limit. A head or trailers that do not fit into one of the 8 places of `poll_transmit`,
+2,048 octets each, are too large for it as well; the `_into` calls have no such bound.
 
-This is separate from the internal HEADERS accumulator bound (`HDR_CAP` by
-default, or the caller-provided request buffer length for `BorrowedConnection`),
-which caps the *encoded* inbound HEADERS buffer and fails oversize input
-gracefully with `H3_FRAME_ERROR`.
+`Limits::with_max_field_section(bytes, lines)` bounds what we take, 65,536 octets and
+512 lines unless told otherwise. `bytes` is what we advertise and what we enforce,
+on the frame header already: a HEADERS frame that announces more is refused before a
+single octet of it is held.
+
+What happens to a section that is too large:
+
+- **A request, or a response, on a `General` connection** surfaces as
+  `Frame::HeadersTooLarge`, and the connection goes on. Nothing more is read of the
+  stream, and the driver ends the other half: a server can answer with a 431 first
+  (`send_response_into`, `start_data(id, 0, true)`, `stop_receiving`).
+- **Anything else** (trailers, a promise, a pushed response, or a head that the driver
+  dropped unread) resets its stream with `H3_EXCESSIVE_LOAD`, and on a `Tunnel`
+  connection fails the connection with it.
 
 ### Control-stream frame handling
 
@@ -403,29 +464,32 @@ role-aware policy (RFC 9114 §7.2):
   stream ID just above every request it accepted (none is sent once a request used
   the last stream ID), and later requests at or above it are never registered and
   get `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED`. Those aborts
-  are best effort (RFC 9114 §5.2 asks for them with a SHOULD): one that finds four
-  other aborts waiting to be sent is dropped rather than fail the shutdown, and a
-  queued one gives up its place to a required abort. A client's carries the next
-  unused push ID (`0` when push is disabled).
+  are best effort (RFC 9114 §5.2 asks for them with a SHOULD): one that finds every
+  place for aborts taken (`Limits::with_max_aborts`, 4 by default) is dropped rather
+  than fail the shutdown, and a queued one gives up its place to a required abort. A
+  client's carries the next unused push ID (`0` when push is disabled).
+
+  That frame alone turns down the requests that were on their way when it left. A server
+  that wants to lose none calls `announce_goaway()` first: this GOAWAY carries the largest
+  identifier there is, so the client opens nothing new, and what still arrives is
+  accepted. `goaway()` then draws the line, a round trip later at least.
 - GREASE / unknown extension frames → skipped (RFC 9114 §9).
 
-The peer's SETTINGS payload is buffered into a no-alloc bound (`CTRL_CAP` = 1024
-bytes by default, or the caller-provided control buffer length for
-`BorrowedConnection`) before decoding. The default is generous enough to hold many
-settings plus unknown/GREASE extension settings (RFC 9114 §7.2.4.1), so a
-conforming peer is never rejected for carrying GREASE. A SETTINGS payload that
-exceeds the configured bound is rejected with `H3_EXCESSIVE_LOAD` (an
-excessive-load policy — "this SETTINGS frame is too big"), never `H3_FRAME_ERROR`
+The peer's SETTINGS payload is buffered before it is decoded, up to 1,024 bytes.
+That is generous enough to hold many settings plus unknown/GREASE extension
+settings (RFC 9114 §7.2.4.1), so a conforming peer is never rejected for carrying
+GREASE. A SETTINGS payload that exceeds the bound is rejected with
+`H3_EXCESSIVE_LOAD` (an excessive-load policy — "this SETTINGS frame is too big"), never `H3_FRAME_ERROR`
 ("malformed") and never a panic.
 
 ## Tiers
 
-| Cargo features | Heap | Target example |
-|---|---|---|
-| `default` (`std`) | yes | any std platform |
-| `alloc` | yes (no `std`) | WASM, embedded with allocator |
-| `no-atomic` | yes (no `std`, `critical-section`) | `thumbv6m-none-eabi` with allocator |
-| _(none)_ | **no** | `thumbv6m-none-eabi`, `thumbv7em-none-eabihf` |
+| Cargo features | Heap | What is there | Target example |
+|---|---|---|---|
+| `default` (`std`) | yes | all | any std platform |
+| `alloc` | yes (no `std`) | all | WASM, embedded with allocator |
+| `no-atomic` | yes (no `std`, `critical-section`) | all | `thumbv6m-none-eabi` with allocator |
+| _(none)_ | **no** | the codecs, no `Connection` | `thumbv6m-none-eabi`, `thumbv7em-none-eabihf` |
 
 ## Conformance
 

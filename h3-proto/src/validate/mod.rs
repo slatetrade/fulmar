@@ -12,7 +12,7 @@
 //! `:protocol` is `websocket` stays a driver-level concern. The driver's checks
 //! are additive on top of this layer, not replaced by it.
 
-use crate::{HeaderSet, error::H3Error};
+use crate::{HeaderSet, error::H3Error, qpack::SectionLimits};
 
 /// The message context being validated.
 ///
@@ -155,6 +155,9 @@ pub(crate) struct ValidatedSection {
   /// Whether `:method` was `CONNECT` and `:protocol` was a recognized HTTP
   /// Datagram protocol (`"connect-udp"` or `"connect-ip"`).
   pub(crate) is_datagram_protocol: bool,
+  /// Whether `:method` was `CONNECT` and `:protocol` was present (Extended CONNECT,
+  /// RFC 8441 / RFC 9220).
+  pub(crate) is_extended_connect: bool,
   /// Whether `:method` was `CONNECT` and `:protocol` was an extension token
   /// unknown to the core (neither `"connect-udp"`, `"connect-ip"`, nor
   /// `"websocket"`).
@@ -204,14 +207,23 @@ pub(crate) fn parse_content_length(bytes: &[u8]) -> Option<u64> {
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
-  validate_with(kind, headers, crate::qpack::QpackError::to_h3, false, false).map(|_| ())
+  validate_with(
+    kind,
+    headers,
+    crate::qpack::QpackError::to_h3,
+    SectionLimits::DEFAULT,
+    false,
+    false,
+  )
+  .map(|_| ())
 }
 
 /// Connection-layer sibling of [`validate`]: maps local decoder limits
 /// (`QpackError::Buffer` -> [`H3Error::ExcessiveLoad`]) and non-UTF-8 field
 /// names (`QpackError::InvalidString` -> [`H3Error::MessageError`]) while
 /// keeping peer QPACK wire decompression violations as
-/// [`H3Error::QpackDecompressionFailed`], enforces RFC 9297 §3.2 capsule rules
+/// [`H3Error::QpackDecompressionFailed`], takes no section over `limits`, enforces RFC
+/// 9297 §3.2 capsule rules
 /// when `capsule_rules` is `true` (for responses on `connect-udp`/`connect-ip`
 /// streams), ignores `content-length` on inbound `2xx` responses to `CONNECT`
 /// when `response_to_connect` is `true` (RFC 9110 §9.3.6), and returns the
@@ -219,6 +231,7 @@ pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3
 pub(crate) fn validate_connection(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
+  limits: SectionLimits,
   capsule_rules: bool,
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
@@ -226,6 +239,7 @@ pub(crate) fn validate_connection(
     kind,
     headers,
     crate::qpack::QpackError::to_connection_h3,
+    limits,
     capsule_rules,
     response_to_connect,
   )
@@ -235,6 +249,7 @@ fn validate_with(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
   map_qpack: fn(crate::qpack::QpackError) -> H3Error,
+  limits: SectionLimits,
   capsule_rules: bool,
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
@@ -259,9 +274,7 @@ fn validate_with(
           .saturating_add(name.len())
           .saturating_add(value.len())
           .saturating_add(crate::qpack::FIELD_LINE_OVERHEAD);
-        if line_count > crate::qpack::MAX_DECODED_FIELD_LINES
-          || decoded_bytes > crate::qpack::MAX_DECODED_FIELD_SECTION_BYTES
-        {
+        if line_count > limits.lines || decoded_bytes > limits.bytes {
           stream_err = Some(H3Error::ExcessiveLoad);
           continue;
         }
@@ -329,6 +342,7 @@ fn validate_with(
   Ok(ValidatedSection {
     is_connect,
     is_head: scan.method == Some(MethodKind::Head),
+    is_extended_connect: is_connect && scan.protocol.is_some(),
     is_datagram_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Datagram)),
     is_unknown_protocol: is_connect && matches!(scan.protocol, Some(ProtocolKind::Unknown)),
     is_2xx: matches!(scan.status, Some(StatusClass::Final2xx(_))),
@@ -1023,6 +1037,7 @@ pub(crate) enum PromiseValidation {
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) fn validate_push_promise_connection(
   headers: &mut HeaderSet<'_>,
+  limits: SectionLimits,
 ) -> Result<PromiseValidation, H3Error> {
   let mut scan = Scan::new();
   let mut fp = FieldFingerprint::new();
@@ -1054,9 +1069,7 @@ pub(crate) fn validate_push_promise_connection(
           .saturating_add(name.len())
           .saturating_add(value.len())
           .saturating_add(crate::qpack::FIELD_LINE_OVERHEAD);
-        if line_count > crate::qpack::MAX_DECODED_FIELD_LINES
-          || decoded_bytes > crate::qpack::MAX_DECODED_FIELD_SECTION_BYTES
-        {
+        if line_count > limits.lines || decoded_bytes > limits.bytes {
           stream_err = Some(H3Error::ExcessiveLoad);
           continue;
         }

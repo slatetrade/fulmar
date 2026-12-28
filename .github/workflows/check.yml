@@ -11,6 +11,16 @@ name: Check
 # what is red without a turn:
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
+#
+# And with a crate as `tiers` it builds that crate as `--all-features` never does,
+# and runs its tests: without a feature, with `alloc` alone and with `no-atomic` alone.
+#
+#     gh workflow run check.yml -f ref=<branch> -f tiers=h3-proto
+#
+# With a crate as `fuzz` it runs the crate's fuzz targets, two minutes each, or those
+# alone that are named behind the crate.
+#
+#     gh workflow run check.yml -f ref=<branch> -f fuzz='h3-proto connection_handle'
 on:
   workflow_dispatch:
     inputs:

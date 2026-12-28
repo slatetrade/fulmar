@@ -169,8 +169,8 @@ jobs:
       - run: cargo clippy -p uri-proto -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc -- -D warnings
-      # h1-proto carries websocket-proto's `no-atomic` tier (h3-proto has
-      # no such feature), so the lint wall is checked on it too.
+      # h1-proto carries websocket-proto's `no-atomic` tier, so the lint wall is
+      # checked on it too.
       - run: cargo clippy -p h1-proto --no-default-features --features no-atomic -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features memspan -- -D warnings
       - run: cargo clippy -p h1-proto --no-default-features --features alloc,memspan -- -D warnings
@@ -179,6 +179,7 @@ jobs:
       - run: cargo clippy -p h2-proto --no-default-features --features alloc -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features -- -D warnings
       - run: cargo clippy -p h3-proto --no-default-features --features alloc -- -D warnings
+      - run: cargo clippy -p h3-proto --no-default-features --features no-atomic -- -D warnings
       # fulmar-tls: the core and `alloc` tiers, `alloc` with rustls, and `std`.
       # The workspace line at the top of this job has both providers.
       - run: cargo clippy -p fulmar-tls --no-default-features -- -D warnings
@@ -296,6 +297,8 @@ jobs:
       # Ten features: all of their combinations take 22 minutes, all pairs two.
       - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
+      # `tls` only turns on `tls-aws-lc-rs`, and so does `default`.
+      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default
 
   hack-3:
     runs-on: ubuntu-latest
@@ -449,6 +452,28 @@ jobs:
             || { echo "::error::the tree of fulmar-h2 was not read"; exit 1; }
           found="$(grep -E '^(tokio|smol|async|futures|agnostic|rustls)(-|$)' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::the engine of fulmar-h2 depends on" $found; exit 1; }
+      # Without `--target all`: for WebAssembly js-sys brings futures-util and tokio.
+      - name: fulmar-h3 holds one TLS library, one QUIC stack and no async crate
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tls-ring,tls-aws-lc-rs \
+            --prefix none --format '{p}' | awk '{print $1, $2}' | sort -u)"
+          for one in quinn-proto rustls ring aws-lc-rs; do
+            n="$(grep -c "^$one v" <<<"$tree" || true)"
+            [ "$n" = 1 ] || { echo "::error::fulmar-h3 resolves $one $n times"; exit 1; }
+          done
+          found="$(grep -E '^(quinn|tokio|smol|async|futures|agnostic)(-| )' <<<"$tree" | grep -v '^quinn-proto ' || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-h3 depends on" $found; exit 1; }
+      # At its level TRACE rustls prints whole session tickets. `-e features` names only
+      # what a manifest asks for by itself, so this reads the features of the package.
+      - name: the feature tracing of fulmar-h3 does not turn on the trace of rustls
+        run: |
+          set -euo pipefail
+          features="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tracing \
+            --prefix none --format '{p} {f}' | awk '$1 == "rustls" {print $3}' | sort -u)"
+          [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
+          ! grep -qwE 'tracing|log|logging' <<<"$features" \
+            || { echo "::error::fulmar-h3/tracing turns on rustls with $features"; exit 1; }
 
   test:
     strategy:
@@ -515,6 +540,16 @@ jobs:
           H2_SIM_SEEDS: ${{ github.event_name == 'schedule' && '100000' || '5000' }}
         run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
       - run: cargo test -p fulmar-h3 --all-features
+        if: ${{ !cancelled() }}
+      - name: HTTP/3 driver without UDP offload
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: FULMAR_H3_NO_OFFLOAD=1 cargo test -p fulmar-h3 --all-features --lib driver
+      - name: The seam between QUIC and HTTP/3
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          H3_SEAM_SEEDS: ${{ github.event_name == 'schedule' && '20000' || '1000' }}
+        run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
+      - run: cargo test -p quic-sim
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
         if: ${{ !cancelled() }}
@@ -784,13 +819,12 @@ jobs:
       - run: cargo check -p h1-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h1-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       # The `no-atomic` tier, checked on the core that motivates it — mirroring
-      # websocket-proto above. h3-proto has no such feature, so nothing here
-      # corresponds to it.
+      # websocket-proto above.
       - run: cargo check -p h1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      # Run the bare tier on the host (x86_64), the same reason as h3-proto's
-      # `--test tiers` below: a cross-compiled target cannot execute tests in CI
-      # without QEMU. h1-proto has no separate tier smoke — its whole suite is
-      # tier-agnostic and runs at `--no-default-features`, so that IS the smoke.
+      # Run the bare tier on the host (x86_64): a cross-compiled target cannot
+      # execute tests in CI without QEMU. h1-proto has no separate tier smoke — its
+      # whole suite is tier-agnostic and runs at `--no-default-features`, so that IS
+      # the smoke.
       - run: cargo test -p h1-proto --no-default-features
       # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
       - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv7em-none-eabihf
@@ -807,15 +841,14 @@ jobs:
       - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
       - run: cargo test -p h2-proto --no-default-features
-      # h3-proto bare tier: no std, no alloc — varint/frame/QPACK codecs and
-      # the Connection state machine must compile without any allocator.
+      # h3-proto: the codecs over slices without any allocator, and the whole crate
+      # with each kind of heap.
       - run: cargo check -p h3-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p h3-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p h3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
-      # Run the bare-tier smoke test on the host (x86_64) to confirm it executes
-      # without panics (cross-compiled targets cannot run tests in CI without QEMU).
-      - run: cargo test -p h3-proto --no-default-features --test tiers
+      - run: cargo check -p h3-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo test -p h3-proto --no-default-features
       # fulmar-tls: the core tier, and `alloc` with rustls, which links `alloc`
       # and needs pointer-width atomics, so it has no thumbv6m row.
       - run: cargo check -p fulmar-tls --no-default-features --target thumbv6m-none-eabi
@@ -1315,6 +1348,7 @@ jobs:
             fulmar-net/fuzz
             fulmar-h1/fuzz
             fulmar-h2/fuzz
+            fulmar-h3/fuzz
             tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
@@ -1391,6 +1425,13 @@ jobs:
           done
       - name: Fuzz all targets — fulmar-h2 (bounded smoke)
         working-directory: fulmar-h2
+        run: |
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
+          done
+      # The TLS sessions and QUIC endpoint of fulmar-h3. No `unsafe` here either.
+      - name: Fuzz all targets — fulmar-h3 (bounded smoke)
+        working-directory: fulmar-h3
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
@@ -1766,6 +1807,10 @@ jobs:
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+      - run: cargo test -p fulmar-h3 --lib --release loom -- --nocapture
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 3
       - run: cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
@@ -1794,6 +1839,36 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
           LOOM_MAX_PREEMPTIONS: 2
+
+  # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
+  # The crate is a workspace of its own, since it holds the rustls of both.
+  h3-tls-diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tests/h3-tls-diff
+      - run: cargo test --release
+        working-directory: tests/h3-tls-diff
+
+  # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
+  # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
+  h3-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tests/h3-oracle
+      - run: cargo test --release
+        working-directory: tests/h3-oracle
 
   uri-corpus:
     runs-on: ubuntu-latest
