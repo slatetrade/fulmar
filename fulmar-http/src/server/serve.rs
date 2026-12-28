@@ -41,7 +41,7 @@ const MAX_STOPPING_PROBE_POLLS: usize = 8;
 
 /// Maximum immediately completed HTTP/2 handlers before moving the connection.
 #[cfg(feature = "h2")]
-const H2_READY_LIMIT: usize = 16;
+const H2_READY_LIMIT: usize = 32;
 
 #[cfg(all(test, feature = "h2"))]
 thread_local! {
