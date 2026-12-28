@@ -495,10 +495,7 @@ async fn pooled() {
     let origin = origin.clone();
     tasks.push(tokio::spawn(async move {
       let Lease::Shared { connection, .. } =
-        pool.checkout(&origin, Want::new()).await.expect("checkout")
-      else {
-        unreachable!();
-      };
+        pool.checkout(&origin, Want::new()).await.expect("checkout");
       assert_eq!(connection.info().version(), Some(Version::H3));
       assert!(connection.info().tls().is_some());
       let uri = format!("https://localhost:{}/ans/400/cl/notr?i={idx}", origin.port());
@@ -518,11 +515,10 @@ async fn pooled() {
 
   // 1 MiB upload and download.
   {
-    let Lease::Shared { connection, .. } =
-      pool.checkout(&origin, Want::new()).await.expect("checkout 1MB")
-    else {
-      unreachable!();
-    };
+    let Lease::Shared { connection, .. } = pool
+      .checkout(&origin, Want::new())
+      .await
+      .expect("checkout 1MB");
     let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 17 + 5) % 251) as u8).collect();
     let req = Request::post(&format!("https://localhost:{}/echo", origin.port()))
       .unwrap()
@@ -550,10 +546,7 @@ async fn pooled() {
     let Lease::Shared { connection, .. } = pool
       .checkout(&origin, Want::new())
       .await
-      .expect("checkout after goaway")
-    else {
-      unreachable!();
-    };
+      .expect("checkout after goaway");
     let uri = format!("https://localhost:{}/ans/64/cl/notr?a={attempt}", origin.port());
     match connection.send_request(Request::get(&uri).unwrap()).await {
       Ok(resp) => {

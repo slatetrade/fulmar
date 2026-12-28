@@ -920,7 +920,7 @@ async fn two_connections() {
             if path == "/warm" {
               let head = ResponseHead::new(StatusCode::OK);
               let _ = eng.respond(now, *key, &head, BodyLength::Exact(4), false);
-              let _ = eng.send(now, *key, Bytes::from_static(b"warm"));
+              let _ = eng.send(now, *key, Bytes::from(b"warm".to_vec()));
               let _ = eng.finish(now, *key, None);
               eng.release(now, *key);
             } else {
@@ -1483,7 +1483,7 @@ async fn a_path_that_comes_back() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s1_addr = sim_addr(1, 443);
     let s2_addr = sim_addr(2, 443);
@@ -1724,7 +1724,7 @@ async fn one_refused_send() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s_addr = sim_addr(1, 443);
 
@@ -2017,7 +2017,7 @@ async fn a_path_that_answers_no() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(10)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s1_addr = sim_addr(1, 443);
     let s2_addr = sim_addr(2, 443);
@@ -2127,7 +2127,7 @@ async fn an_old_packet_is_no_sign_of_life() {
       world
         .lock()
         .unwrap()
-        .set_plan(Plan::new().with_latency(Duration::from_micros(500)));
+        .set_plan(Plan::new().with_delay(Duration::from_micros(500)));
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
       let s_addr = sim_addr(1, 443);
 
@@ -2146,7 +2146,7 @@ async fn an_old_packet_is_no_sign_of_life() {
               // 256 KiB generates ~200+ UDP packets!
               Bytes::from(vec![b'x'; 256 * 1024])
             } else {
-              Bytes::from_static(b"ok")
+              Bytes::from(b"ok".to_vec())
             };
             let _ = eng.respond(
               now,
@@ -2608,7 +2608,7 @@ async fn the_pool_hears_of_every_end() {
               eng.shutdown(now, key.conn());
               let head = ResponseHead::new(StatusCode::OK);
               let _ = eng.respond(now, *key, &head, BodyLength::Exact(2), false);
-              let _ = eng.send(now, *key, Bytes::from_static(b"ok"));
+              let _ = eng.send(now, *key, Bytes::from(b"ok".to_vec()));
               let _ = eng.finish(now, *key, None);
               eng.release(now, *key);
             }
@@ -2619,7 +2619,7 @@ async fn the_pool_hears_of_every_end() {
             _ => {
               let head = ResponseHead::new(StatusCode::OK);
               let _ = eng.respond(now, *key, &head, BodyLength::Exact(2), false);
-              let _ = eng.send(now, *key, Bytes::from_static(b"ok"));
+              let _ = eng.send(now, *key, Bytes::from(b"ok".to_vec()));
               let _ = eng.finish(now, *key, None);
               eng.release(now, *key);
             }
@@ -2921,7 +2921,7 @@ async fn a_reader_does_not_hold_a_place() {
           let head = ResponseHead::new(StatusCode::OK);
           if req.head().path_and_query() == "/final" {
             let _ = eng.respond(now, *key, &head, BodyLength::Exact(2), false);
-            let _ = eng.send(now, *key, Bytes::from_static(b"ok"));
+            let _ = eng.send(now, *key, Bytes::from(b"ok".to_vec()));
             let _ = eng.finish(now, *key, None);
             eng.release(now, *key);
           } else {
@@ -3278,8 +3278,12 @@ async fn quiet_and_gone() {
       // To test "quiet counts from last_heard_at, NOT from end of last exchange", block incoming
       // packets after t = 1 s (or just hold_rx from 19.5 s to 20.5 s? No, hold_rx from 1 s on
       // would mean server doesn't deliver ACK so last_heard_at stays at ~0 s!).
-      let req_fut = c1.send_request(Request::get("https://localhost/hold").unwrap());
-      let mut req_task = ::tokio::spawn(req_fut);
+      let c1_req = c1.clone();
+      let mut req_task = ::tokio::spawn(async move {
+        c1_req
+          .send_request(Request::get("https://localhost/hold").unwrap())
+          .await
+      });
       step_paused(100, 10).await;
       // Block incoming packets after server ACKed the request so `last_heard_at` freezes at ~0.1 s,
       // while the connection itself is kept open by the open request!
@@ -3440,7 +3444,7 @@ async fn the_dial() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(10)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
     // 1. http origin -> InvalidMessage, Unprocessed, at once, resolver NOT asked.
@@ -3796,7 +3800,7 @@ async fn one_address_is_dead() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
     // Server 1 accepts the Initial (handshake stays open because we drop its replies, OR we let
@@ -3885,7 +3889,7 @@ async fn heard() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_latency(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let origin = Origin::parse("https://localhost:443").unwrap();
 
@@ -4162,7 +4166,7 @@ async fn the_pool_on_two_networks() {
       world
         .lock()
         .unwrap()
-        .set_plan(Plan::new().with_latency(Duration::from_millis(5)));
+        .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
       let tc_ms = [300u64, 500, 800][rng.range(3)];

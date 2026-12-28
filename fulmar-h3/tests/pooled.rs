@@ -292,10 +292,7 @@ async fn run_https_with_provider(base: &CryptoProvider) {
     let leaf_der = leaf_der.clone();
     tasks.push(tokio::spawn(async move {
       let Lease::Shared { connection, .. } =
-        pool.checkout(&origin, Want::new()).await.expect("checkout")
-      else {
-        unreachable!();
-      };
+        pool.checkout(&origin, Want::new()).await.expect("checkout");
       let info = connection.info();
       assert_eq!(info.version(), Some(Version::H3));
       let tls = info.tls().expect("TLS info present");
@@ -322,10 +319,7 @@ async fn run_https_with_provider(base: &CryptoProvider) {
   // 1 MB up and down.
   {
     let Lease::Shared { connection, .. } =
-      pool.checkout(&origin, Want::new()).await.expect("checkout")
-    else {
-      unreachable!();
-    };
+      pool.checkout(&origin, Want::new()).await.expect("checkout");
     let big: Vec<u8> = (0..(1024 * 1024))
       .map(|i| ((i * 31 + 7) % 251) as u8)
       .collect();
