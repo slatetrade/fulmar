@@ -2016,6 +2016,22 @@ async fn closing_discards_stale_staged_packets() {
       .await
       .unwrap();
 
+  // Let client's handshake Finished and critical streams reach the server so both sides are Open.
+  {
+    let settle = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() + Duration::from_millis(50);
+    let sleep = ::tokio::time::sleep_until(settle.into());
+    ::tokio::pin!(sleep);
+    core::future::poll_fn(|cx| {
+      assert!(Pin::new(&mut driver).poll(cx).is_pending());
+      if sleep.as_mut().poll(cx).is_ready() {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
   // Block the socket and stage a large non-close application packet (`is_close == false`).
   {
     let mut w = world.lock().unwrap();
