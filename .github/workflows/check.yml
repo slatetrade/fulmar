@@ -43,6 +43,16 @@ on:
         required: false
         default: ''
         type: string
+      seam_seeds:
+        description: Number of seeds for the HTTP/3 seam test
+        required: false
+        default: '1000'
+        type: string
+      fuzz_seconds:
+        description: Duration in seconds per target for the fuzz job
+        required: false
+        default: '120'
+        type: string
 
 # Read the repository and nothing else. No job here writes through the token.
 permissions:
@@ -53,7 +63,7 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.seam_seeds }}-${{ inputs.fuzz_seconds }}
   cancel-in-progress: true
 
 jobs:
@@ -61,7 +71,7 @@ jobs:
     name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -147,7 +157,7 @@ jobs:
       - name: The seam between QUIC and HTTP/3
         if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
         env:
-          H3_SEAM_SEEDS: 1000
+          H3_SEAM_SEEDS: ${{ inputs.seam_seeds }}
           RUSTFLAGS: ''
         run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - name: Its models under loom
@@ -207,6 +217,7 @@ jobs:
       - name: The fuzz targets of the crate
         env:
           FUZZ: ${{ inputs.fuzz }}
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
           RUSTFLAGS: ''
         run: |
           read -r crate targets <<< "$FUZZ"
@@ -217,7 +228,7 @@ jobs:
             inputs=("fuzz/corpus/$target")
             mkdir -p "${inputs[0]}"
             if [ -d "fuzz/seeds/$target" ]; then inputs+=("fuzz/seeds/$target"); fi
-            cargo fuzz run "$target" "${inputs[@]}" --target x86_64-unknown-linux-gnu -- -max_total_time=120 ||
+            cargo fuzz run "$target" "${inputs[@]}" --target x86_64-unknown-linux-gnu -- -max_total_time="$FUZZ_SECONDS" ||
               { echo "::error::$target"; failed=1; }
             echo "::endgroup::"
           done
