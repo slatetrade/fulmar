@@ -46,42 +46,6 @@ use std::{collections::VecDeque, time::Instant};
 /// Maximum `DataItem` slices gathered into one `read_body` chunk before materializing.
 const MAX_GATHER_SLICES: usize = 64;
 
-/// Writes as many queued bytes as QUIC accepts from `crit`, returning `(took_any, stopped)`.
-fn drain_critical_out(
-  quic: &mut Connection,
-  crit: &mut crate::engine::stream::CriticalOut,
-) -> (bool, bool) {
-  let Some(id) = crit.id else {
-    return (false, false);
-  };
-  let mut took_any = false;
-  loop {
-    let Some(front) = crit.queue.front().cloned() else {
-      return (took_any, false);
-    };
-    let mut slice = [front];
-    match quic.send_stream(id).write_chunks(&mut slice) {
-      Ok(written) => {
-        if written.bytes == 0 {
-          return (took_any, false);
-        }
-        took_any = true;
-        crit.queued = crit.queued.saturating_sub(written.bytes);
-        crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
-        if let Some(head) = crit.queue.front_mut() {
-          let take = written.bytes.min(head.len());
-          let _ = head.split_to(take);
-          if head.is_empty() {
-            let _ = crit.queue.pop_front();
-          }
-        }
-      }
-      Err(WriteError::Blocked | WriteError::ClosedStream) => return (took_any, false),
-      Err(WriteError::Stopped(_)) => return (took_any, true),
-    }
-  }
-}
-
 /// Computes `last_call`: two round trips, at least 50 ms and at most 1 s.
 pub(crate) fn last_call_duration(rtt: Duration) -> Duration {
   rtt
@@ -561,13 +525,13 @@ impl<Ro: Role> Conn<Ro> {
       if s.clk_write.is_none() {
         s.clk_write = Some(now);
         s.write_progress_bytes = 0;
-        s.write_own = false;
+        s.excused_at = None;
         note(s.limit_write.and_then(|d| now.checked_add(d)));
       }
     } else {
       s.clk_write = None;
       s.write_progress_bytes = 0;
-      s.write_own = false;
+      s.excused_at = None;
     }
 
     self.note_next_opt(earliest);
@@ -624,7 +588,6 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Overrides one per-exchange timeout limit for `slot` without changing a running clock's start.
   pub(crate) fn set_limit_for(&mut self, slot: u32, wait: Wait, limit: Option<Duration>) {
-    let conn_progress = self.conn_write_progress_at;
     let next_end = {
       let Some(s) = self.streams.get_mut(slot) else {
         return;
@@ -642,14 +605,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         Wait::Write => {
           s.limit_write = limit;
-          s.clk_write.zip(limit).and_then(|(st, d)| {
-            let base = if s.write_own {
-              st
-            } else {
-              st.max(conn_progress)
-            };
-            base.checked_add(d)
-          })
+          s.write_deadline()
         }
         _ => None,
       }
@@ -745,18 +701,6 @@ impl<Ro: Role> Conn<Ro> {
       if self.stage == Stage::Closing {
         return;
       }
-      let (took, stopped) = self.drain_critical_one(0);
-      if took {
-        self.fresh = true;
-      }
-      if stopped && let Some(id) = self.critical.first().and_then(|c| c.id) {
-        self.core.handle_stop_sending(h3_stream_id(id));
-        self.flush(sc);
-        if self.stage == Stage::Closing {
-          return;
-        }
-      }
-      self.sync_critical_clock(sc.now, sc.timeouts, took);
       let target = self
         .critical
         .first()
@@ -764,6 +708,7 @@ impl<Ro: Role> Conn<Ro> {
       self.goaway_step = GoAwayStep::Announced;
       self.goaway_target_sent = Some(target);
       self.clk_last_call = None;
+      self.fresh = true;
       self.sync_goaway_last_call(sc.now);
     }
     self.reclaim_freed();
@@ -810,23 +755,6 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Writes as many queued bytes as QUIC accepts from critical stream `idx`.
-  ///
-  /// Returns `(took_any, stopped_by_peer)`.
-  fn drain_critical_one(&mut self, idx: usize) -> (bool, bool) {
-    if self.stage == Stage::Closing
-      || self.lost.is_some()
-      || self.ended_local
-      || self.drained_from_quic
-    {
-      return (false, false);
-    }
-    let Some(crit) = self.critical.get_mut(idx) else {
-      return (false, false);
-    };
-    drain_critical_out(&mut self.quic, crit)
-  }
-
   /// Handles peer `Event::GoAway(id)` on a client connection.
   fn on_peer_goaway(&mut self, id: u64, sc: &mut Scratch<'_>) {
     if !Ro::IS_CLIENT || self.stage == Stage::Closing || self.lost.is_some() || self.ended_local {
@@ -850,10 +778,10 @@ impl<Ro: Role> Conn<Ro> {
 
     let indices = self.streams.all_indices();
     for slot in indices {
-      let Some(rx) = self.streams.get(slot).and_then(|s| {
+      let Some((rx, tx)) = self.streams.get(slot).and_then(|s| {
         ((matches!(s.rx, RxState::Head | RxState::Body) || s.tx != TxState::Done)
           && s.id.is_some_and(|sid| u64::from(sid) >= effective))
-        .then_some(s.rx)
+        .then_some((s.rx, s.tx))
       }) else {
         continue;
       };
@@ -869,6 +797,9 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
       self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::GoAway, sc);
+      if tx != TxState::Done {
+        self.mark_stream(slot, EV_STOPPED);
+      }
     }
     self.reclaim_freed();
   }
@@ -972,18 +903,6 @@ impl<Ro: Role> Conn<Ro> {
           if self.stage == Stage::Closing {
             return;
           }
-          let (took, stopped) = self.drain_critical_one(0);
-          if took {
-            self.fresh = true;
-          }
-          if stopped && let Some(id) = self.critical.first().and_then(|c| c.id) {
-            self.core.handle_stop_sending(h3_stream_id(id));
-            self.flush(sc);
-            if self.stage == Stage::Closing {
-              return;
-            }
-          }
-          self.sync_critical_clock(sc.now, sc.timeouts, took);
           let target = self
             .critical
             .first()
@@ -991,6 +910,7 @@ impl<Ro: Role> Conn<Ro> {
           self.goaway_step = GoAwayStep::Final;
           self.goaway_target_sent = Some(target);
           self.clk_last_call = None;
+          self.fresh = true;
           self.sync_goaway_last_call(sc.now);
         }
         GoAwayStep::Final => {
@@ -1017,7 +937,6 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     // 2. Per-stream clocks, once per live slot.
-    let conn_progress = self.conn_write_progress_at;
     let indices = self.streams.all_indices();
     for slot in indices {
       if self.stage == Stage::Closing {
@@ -1033,9 +952,7 @@ impl<Ro: Role> Conn<Ro> {
         clk_continue_wait,
         clk_response_head,
         limit_response_head,
-        clk_write,
-        limit_write,
-        write_own,
+        write_dl,
         clk_body,
         limit_body,
       )) = self.streams.get(slot).map(|s| {
@@ -1049,9 +966,7 @@ impl<Ro: Role> Conn<Ro> {
           s.clk_continue_wait,
           s.clk_response_head,
           s.limit_response_head,
-          s.clk_write,
-          s.limit_write,
-          s.write_own,
+          s.write_deadline(),
           s.clk_body,
           s.limit_body,
         )
@@ -1123,18 +1038,9 @@ impl<Ro: Role> Conn<Ro> {
       }
 
       // write
-      if let Some(start) = clk_write
-        && let Some(lim) = limit_write
-      {
-        let base = if write_own {
-          start
-        } else {
-          start.max(conn_progress)
-        };
-        if base.checked_add(lim).is_some_and(|dl| dl <= sc.now) {
-          self.fail_stream_clock(slot, Phase::Write, Code::REQUEST_CANCELLED, sc);
-          continue;
-        }
+      if write_dl.is_some_and(|dl| dl <= sc.now) {
+        self.fail_stream_clock(slot, Phase::Write, Code::REQUEST_CANCELLED, sc);
+        continue;
       }
 
       // body
@@ -1198,7 +1104,6 @@ impl<Ro: Role> Conn<Ro> {
         .and_then(|(s, d)| s.checked_add(d)),
     );
 
-    let conn_progress = self.conn_write_progress_at;
     for s in self.streams.iter() {
       let both_ended = matches!(s.rx, RxState::End | RxState::Over) && s.tx == TxState::Done;
       if !both_ended {
@@ -1229,14 +1134,7 @@ impl<Ro: Role> Conn<Ro> {
           .zip(s.limit_body)
           .and_then(|(st, d)| st.checked_add(d)),
       );
-      if let (Some(st), Some(d)) = (s.clk_write, s.limit_write) {
-        let base = if s.write_own {
-          st
-        } else {
-          st.max(conn_progress)
-        };
-        note(base.checked_add(d));
-      }
+      note(s.write_deadline());
     }
     self.next = earliest;
   }
@@ -2477,9 +2375,7 @@ impl<Ro: Role> Conn<Ro> {
   ) {
     let mut resets: Vec<(h3_proto::StreamId, Code)> = Vec::new();
     let mut stops: Vec<(h3_proto::StreamId, Code)> = Vec::new();
-    let mut stopped_crit: Vec<usize> = Vec::new();
     let mut added_critical = false;
-    let mut crit_took_any = false;
     let mut crit_overflow = false;
 
     while let Some(t) = self.core.poll_transmit() {
@@ -2505,20 +2401,6 @@ impl<Ro: Role> Conn<Ro> {
         if let Some(idx) = crit_idx
           && let Some(crit) = self.critical.get_mut(idx)
         {
-          if crit.queued.saturating_add(len) > CRITICAL_LIMIT
-            && self.lost.is_none()
-            && !self.ended_local
-            && !self.drained_from_quic
-          {
-            let (took, stopped) = drain_critical_out(&mut self.quic, crit);
-            if took {
-              crit_took_any = true;
-              self.fresh = true;
-            }
-            if stopped && !stopped_crit.contains(&idx) {
-              stopped_crit.push(idx);
-            }
-          }
           if crit.queued.saturating_add(len) > CRITICAL_LIMIT {
             crit_overflow = true;
           } else {
@@ -2551,23 +2433,8 @@ impl<Ro: Role> Conn<Ro> {
       return;
     }
 
-    if crit_took_any || added_critical {
-      self.sync_critical_clock(sc.now, sc.timeouts, crit_took_any);
-      self.sync_goaway_last_call(sc.now);
-    }
-
-    for idx in stopped_crit {
-      if self.stage == Stage::Closing {
-        return;
-      }
-      if let Some(id) = self.critical.get(idx).and_then(|c| c.id) {
-        self.core.handle_stop_sending(h3_stream_id(id));
-        self.flush(sc);
-      }
-    }
-
-    if self.stage == Stage::Closing {
-      return;
+    if added_critical {
+      self.sync_critical_clock(sc.now, sc.timeouts, false);
     }
 
     for (id, code) in resets {
@@ -2799,12 +2666,44 @@ impl<Ro: Role> Conn<Ro> {
 
     // 1. Critical streams: control, QPACK encoder, QPACK decoder.
     for idx in 0..3 {
-      let (took, stopped) = self.drain_critical_one(idx);
-      moved |= took;
-      crit_took_any |= took;
-      if stopped && let Some(id) = self.critical.get(idx).and_then(|c| c.id) {
-        self.core.handle_stop_sending(h3_stream_id(id));
-        self.flush(sc);
+      let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
+        continue;
+      };
+      loop {
+        let Some(front) = self
+          .critical
+          .get(idx)
+          .and_then(|c| c.queue.front().cloned())
+        else {
+          break;
+        };
+        let mut slice = [front];
+        match self.quic.send_stream(id).write_chunks(&mut slice) {
+          Ok(written) => {
+            if written.bytes == 0 {
+              break;
+            }
+            moved = true;
+            crit_took_any = true;
+            if let Some(crit) = self.critical.get_mut(idx) {
+              crit.queued = crit.queued.saturating_sub(written.bytes);
+              crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
+              if let Some(head) = crit.queue.front_mut() {
+                let take = written.bytes.min(head.len());
+                let _ = head.split_to(take);
+                if head.is_empty() {
+                  let _ = crit.queue.pop_front();
+                }
+              }
+            }
+          }
+          Err(WriteError::Blocked | WriteError::ClosedStream) => break,
+          Err(WriteError::Stopped(_)) => {
+            self.core.handle_stop_sending(h3_stream_id(id));
+            self.flush(sc);
+            break;
+          }
+        }
       }
       if self.stage == Stage::Closing {
         return moved;
@@ -2814,7 +2713,11 @@ impl<Ro: Role> Conn<Ro> {
 
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
-    let mut refused_slots: Vec<(u32, u64)> = Vec::new();
+    let start = self.given;
+    let mut room = false;
+    let mut last_giver: Option<u32> = None;
+    let mut refused_slots: Vec<(u32, u64, bool)> = Vec::new();
+    let mut held_slots: Vec<u32> = Vec::new();
 
     // 2. Request streams by strict urgency 0..=7; within each urgency, ring streams and the head
     // of `seq[u]` share persistent round-robin order in 16 KiB turns.
@@ -2870,9 +2773,7 @@ impl<Ro: Role> Conn<Ro> {
         }
 
         if hold && next_is_head {
-          if let Some(s) = self.streams.get_mut(slot) {
-            s.write_own = false;
-          }
+          held_slots.push(slot);
           #[cfg(test)]
           if sc.faults.drop_held_head_from_list {
             self.remove_from_sched(slot, place);
@@ -2889,7 +2790,16 @@ impl<Ro: Role> Conn<Ro> {
           panic!("injected serve panic");
         }
 
+        let before_given = self.given;
+        let before_room = room;
         let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, hold, sc);
+        if self.given > before_given {
+          room = !matches!(outcome, Offer::Refused { .. });
+          last_giver = Some(slot);
+        } else if matches!(outcome, Offer::Refused { .. }) && last_giver == Some(slot) {
+          // The last stream that gave octets hit `Blocked` on its next turn without emptying.
+          room = false;
+        }
         match outcome {
           Offer::More { wrote } => {
             moved |= wrote;
@@ -2901,16 +2811,14 @@ impl<Ro: Role> Conn<Ro> {
             if wrote {
               self.sched.rotate_member_to_back(u, member);
             }
-            refused_slots.push((slot, self.given));
+            refused_slots.push((slot, before_given, before_room));
           }
           Offer::Held { wrote } => {
             moved |= wrote;
             if wrote {
               self.sched.rotate_member_to_back(u, member);
             }
-            if let Some(s) = self.streams.get_mut(slot) {
-              s.write_own = false;
-            }
+            held_slots.push(slot);
           }
           Offer::Empty { wrote } | Offer::Gone { wrote } => {
             moved |= wrote;
@@ -2945,23 +2853,40 @@ impl<Ro: Role> Conn<Ro> {
       }
     }
 
-    // 3. Determine per-stream `write_own`: true iff another stream wrote after this one was refused.
-    for (slot, noted_given) in refused_slots {
-      let is_own = self.given > noted_given;
-      let maybe_end = if let Some(s) = self.streams.get_mut(slot) {
-        let was_own = s.write_own;
-        s.write_own = is_own;
-        if is_own && !was_own {
-          s.clk_write
-            .zip(s.limit_write)
-            .and_then(|(start, lim)| start.checked_add(lim))
-        } else {
-          None
+    // 3. Excuse refused streams only when the connection moved and may have been full behind
+    // another refused giver. If a sibling's last octet happens to fill the connection window to
+    // the exact brim without hitting `Blocked`, that single pass does not excuse a refused stream
+    // behind it; a false reset would require hitting the exact brim on every pass for the entire
+    // `write` timeout.
+    #[cfg(test)]
+    let excuse_despite_room = sc.faults.write_excuse_despite_room;
+    #[cfg(not(test))]
+    let excuse_despite_room = false;
+    #[cfg(test)]
+    let never_excuse = sc.faults.write_never_excuse;
+    #[cfg(not(test))]
+    let never_excuse = false;
+
+    if !never_excuse {
+      if self.given > start {
+        for slot in held_slots {
+          if let Some(s) = self.streams.get_mut(slot)
+            && s.clk_write.is_some()
+          {
+            s.excused_at = Some(sc.now);
+          }
         }
-      } else {
-        None
-      };
-      self.note_next_opt(maybe_end);
+      }
+      for (slot, noted_given, noted_room) in refused_slots {
+        let own_window_shut = self.given > noted_given || (noted_room && !excuse_despite_room);
+        if !own_window_shut
+          && noted_given > start
+          && let Some(s) = self.streams.get_mut(slot)
+          && s.clk_write.is_some()
+        {
+          s.excused_at = Some(sc.now);
+        }
+      }
     }
 
     // 4. Critical stream byte bound (64 KiB each) and `critical` clock state.
@@ -3040,11 +2965,6 @@ impl<Ro: Role> Conn<Ro> {
           wrote_any = true;
           left = left.saturating_sub(n);
           self.given = self.given.saturating_add(n as u64);
-          self.conn_write_progress_bytes = self.conn_write_progress_bytes.saturating_add(n);
-          if self.conn_write_progress_bytes >= WRITE_PROGRESS_THRESHOLD {
-            self.conn_write_progress_bytes = 0;
-            self.conn_write_progress_at = sc.now;
-          }
 
           let first_octet = self.streams.get(slot).is_some_and(|s| !s.to_quic);
           let (was_idle, heard_now) = if first_octet && Ro::IS_CLIENT {
@@ -3075,6 +2995,7 @@ impl<Ro: Role> Conn<Ro> {
               s.write_progress_bytes = 0;
               if s.clk_write.is_some() {
                 s.clk_write = Some(sc.now);
+                s.excused_at = None;
               }
             }
             if let Some(front) = s.queue.front_mut() {

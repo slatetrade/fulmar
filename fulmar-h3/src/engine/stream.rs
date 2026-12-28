@@ -467,7 +467,7 @@ pub(crate) struct Stream {
   pub(crate) clk_body: Option<Instant>,
   pub(crate) clk_write: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
-  pub(crate) write_own: bool,
+  pub(crate) excused_at: Option<Instant>,
   pub(crate) body_late_sent: bool,
   pub(crate) rx_error: Option<Error>,
   pub(crate) trailers: Option<Fields>,
@@ -573,7 +573,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       write_progress_bytes: 0,
-      write_own: false,
+      excused_at: None,
       body_late_sent: false,
       rx_error: None,
       trailers: None,
@@ -677,7 +677,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       write_progress_bytes: 0,
-      write_own: false,
+      excused_at: None,
       body_late_sent: false,
       rx_error: None,
       trailers: None,
@@ -729,6 +729,17 @@ impl Stream {
   /// Whether the application currently holds a handle to this stream.
   pub(crate) const fn holds(&self) -> bool {
     self.handed && !self.released
+  }
+
+  /// Current deadline of the per-stream `write` clock (`max(clk_write, excused_at) + limit_write`).
+  pub(crate) fn write_deadline(&self) -> Option<Instant> {
+    let start = self.clk_write?;
+    let lim = self.limit_write?;
+    let base = match self.excused_at {
+      Some(ex) => start.max(ex),
+      None => start,
+    };
+    base.checked_add(lim)
   }
 
   /// Whether the slot is completely finished and ready to be reclaimed.
@@ -1177,4 +1188,8 @@ pub(crate) struct PlantedMistakes {
   pub(crate) ignore_after_refusal: bool,
   /// 15. Open a queued request whose deadline has passed.
   pub(crate) open_expired_request: bool,
+  /// 16. Excuse a refused stream in spite of `room` in `serve`.
+  pub(crate) write_excuse_despite_room: bool,
+  /// 17. Never excuse a refused stream in `serve`.
+  pub(crate) write_never_excuse: bool,
 }

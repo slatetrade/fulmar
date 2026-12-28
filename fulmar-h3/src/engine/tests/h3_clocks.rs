@@ -18,7 +18,7 @@ use crate::{
     ServerConfig, ShardId, Stage, StreamKey,
     facts::End,
     prng::Prng,
-    stream::{RxState, Stream, TxState},
+    stream::{PlantedMistakes, RxState, Stream, TxState},
   },
   quic::{StreamId, VarInt},
   testing::epoch,
@@ -1608,7 +1608,6 @@ fn oracle_table_for_client(
   timeouts: Timeouts,
 ) -> BTreeMap<(u32, OracleClockKind), OracleEntry> {
   let mut table = BTreeMap::new();
-  let conn_progress = conn.conn_write_progress_at;
   for s in conn.streams.iter() {
     let slot = s.slot_index;
     let both_ended = matches!(s.rx, RxState::End | RxState::Over) && s.tx == TxState::Done;
@@ -1680,11 +1679,7 @@ fn oracle_table_for_client(
       && (!s.queue.is_empty() || s.tx == TxState::Ending)
       && let Some(st) = s.clk_write
     {
-      let base = if s.write_own {
-        st
-      } else {
-        st.max(conn_progress)
-      };
+      let base = s.excused_at.map_or(st, |ex| st.max(ex));
       table.insert(
         (slot, OracleClockKind::Write),
         OracleEntry {
@@ -2385,8 +2380,9 @@ fn each_clock_has_its_state() {
         .unwrap();
       assert!(s.clk_body.is_some());
     }
-    // shutdown starts drain and last_call.
+    // shutdown starts drain and last_call once serve writes the announcement GOAWAY.
     server.shutdown(net.now(), sid);
+    let _ = server.poll_timeout();
     {
       let c = server.get(sid).unwrap();
       assert!(c.clk_drain.is_some());
@@ -2400,8 +2396,7 @@ fn each_clock_has_its_state() {
 // 4. waiting_for_a_turn_is_no_fault (urgency 3 beside urgency 1 for 1 hour)
 // ============================================================================
 
-#[test]
-fn waiting_for_a_turn_is_no_fault() {
+fn run_waiting_for_a_turn(duration: Duration, faults: PlantedMistakes) -> Result<(), String> {
   let start = epoch();
   let certs = Ed25519Certs::new(fast_provider());
   let sa = addr("192.0.2.2:443");
@@ -2419,6 +2414,7 @@ fn waiting_for_a_turn_is_no_fault() {
     start,
   )
   .unwrap();
+  server.test_set_faults(faults);
 
   let mut t = BarePeer::transport_from_limits(Limits::client());
   t.max_idle_timeout(None);
@@ -2490,11 +2486,11 @@ fn waiting_for_a_turn_is_no_fault() {
   }
   evs.clear();
 
-  // Drive for 1 simulated hour (3,600 s): peer drains ONLY b_fast (16 KiB every 2 s) so b_fast
-  // saturates send_window continuously and b_slow waits for its turn the entire hour.
-  let end_hour = net.now() + Duration::from_secs(3_600);
-  while net.now() < end_hour {
-    let next_step = (net.now() + Duration::from_secs(2)).min(end_hour);
+  // Drive for `duration`: peer drains ONLY b_fast (every 2 s) so b_fast saturates send_window
+  // continuously and b_slow waits for its turn the entire time.
+  let end_at = net.now() + duration;
+  while net.now() < end_at {
+    let next_step = (net.now() + Duration::from_secs(2)).min(end_at);
     peer.drain_stream(b_fast);
     drive_to_time_with_peer(
       &mut net,
@@ -2513,16 +2509,15 @@ fn waiting_for_a_turn_is_no_fault() {
           while server.send(net.now(), k_slow, chunk.clone()).unwrap() {}
         }
         Event::Failed(k) => {
-          panic!(
-            "urgency 3 stream (or urgency 1) must NEVER be reset while waiting its turn: {k:?}"
-          );
+          return Err(format!(
+            "urgency 3 stream (or urgency 1) failed while waiting its turn: {k:?}"
+          ));
         }
         _ => {}
       }
     }
   }
 
-  // Verify urgency 3 stream is STILL Open and never failed after a full hour!
   let slow_tx = server
     .get(sid)
     .unwrap()
@@ -2530,9 +2525,10 @@ fn waiting_for_a_turn_is_no_fault() {
     .get_checked(k_slow.index, k_slow.generation)
     .unwrap()
     .tx;
-  assert_eq!(slow_tx, TxState::Open);
+  if slow_tx != TxState::Open {
+    return Err(format!("expected urgency 3 stream Open, got {slow_tx:?}"));
+  }
 
-  // Now finish both streams and let peer drain both to confirm clean completion.
   server.finish(net.now(), k_fast, None).unwrap();
   server.finish(net.now(), k_slow, None).unwrap();
   peer.auto_read = true;
@@ -2549,10 +2545,18 @@ fn waiting_for_a_turn_is_no_fault() {
       p.streams.get(&b_fast).is_some_and(|s| s.fin) && p.streams.get(&b_slow).is_some_and(|s| s.fin)
     },
   );
-  assert!(peer.streams.get(&b_slow).unwrap().fin);
+  if !peer.streams.get(&b_slow).is_some_and(|s| s.fin) {
+    return Err("urgency 3 stream did not finish cleanly".to_owned());
+  }
   server.release(net.now(), k_fast);
   server.release(net.now(), k_slow);
   assert_clean_engine(&mut server, &[sid]);
+  Ok(())
+}
+
+#[test]
+fn waiting_for_a_turn_is_no_fault() {
+  run_waiting_for_a_turn(Duration::from_secs(3_600), PlantedMistakes::default()).unwrap();
 }
 
 // ============================================================================
@@ -6303,7 +6307,7 @@ fn a_thousand_exchanges() {
   net.set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(10)));
   server.shutdown(net.now(), sid);
   let (mut ce, mut se) = (Vec::new(), Vec::new());
-  let dl = net.now() + Duration::from_secs(10);
+  let dl = net.now() + Duration::from_secs(40);
   drive_pair(
     &mut net,
     (&mut client, ca),
@@ -6313,7 +6317,13 @@ fn a_thousand_exchanges() {
     |c, s, _, _| c.is_empty() && s.is_empty(),
   );
   assert_eq!(client.stats().connections(), 0);
-  assert_eq!(server.stats().connections(), 0);
+  assert_eq!(
+    server.stats().connections(),
+    0,
+    "server did not drain within 40 s (stage={:?}, streams={})",
+    server.stage(sid),
+    server.stats().streams()
+  );
   assert_eq!(client.stats().streams(), 0);
   assert_eq!(server.stats().streams(), 0);
   assert_eq!(client.stats().queued(), 0);
@@ -6630,6 +6640,7 @@ fn blocked_control_stream_does_not_discard_goaway_on_shutdown() {
   );
   let shut_at = net2.now();
   server2.shutdown(shut_at, sid2);
+  let _ = server2.poll_timeout();
   assert!(
     server2.get(sid2).unwrap().critical[0].queued > 0,
     "announcement GOAWAY must remain partially queued behind 4-byte control window"
@@ -7113,4 +7124,248 @@ fn deferred_poll_preserves_ingress_heard_timestamp() {
   );
   client.release(t_req, key);
   assert_clean_engine(&mut client, &[cid]);
+}
+
+fn run_small_neighbour_case(
+  seed: u64,
+  small_urgency: u8,
+  shut_count: usize,
+  faults: PlantedMistakes,
+) -> Result<(), String> {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(260 + seed as usize);
+
+  let s_limits = default_test_limits(true)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024)
+    .with_send_window(512 * 1024);
+  let mut server = Engine::<Server>::new(
+    make_server_cfg(&certs, s_limits, Timeouts::server().with_idle(None)),
+    ShardId::new(0),
+    false,
+    start,
+  )
+  .unwrap();
+  server.test_set_faults(faults);
+
+  let mut t = BarePeer::transport_from_limits(Limits::client());
+  t.max_idle_timeout(None);
+  t.stream_receive_window(VarInt::from_u32(16 * 1024));
+  t.receive_window(VarInt::from_u32(512 * 1024));
+  let mut net = SimNet::new(9300 + seed, start);
+  let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
+  peer.auto_read = false;
+  let _ = peer.open_h3_critical(&[]);
+
+  let b_small = peer.open_bi().unwrap();
+  let prio_small = format!("u={small_urgency}, i");
+  let req_small = encode_headers_frame(&encode_qpack_literal_section(&[
+    (b":method", b"GET"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost"),
+    (b":path", b"/small"),
+    (b"priority", prio_small.as_bytes()),
+  ]));
+  peer.write(b_small, &req_small).unwrap();
+  peer.finish(b_small);
+
+  for i in 0..shut_count {
+    let b_shut = peer.open_bi().unwrap();
+    let path = format!("/shut/{i}");
+    let req_shut = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":method", b"GET"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", path.as_bytes()),
+      (b"priority", b"u=3, i"),
+    ]));
+    peer.write(b_shut, &req_shut).unwrap();
+    peer.finish(b_shut);
+  }
+
+  let mut evs = Vec::new();
+  let total_streams = 1 + shut_count;
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().filter(|ev| matches!(ev, Event::Head(_))).count() == total_streams,
+  );
+  let mut k_small = None;
+  let mut k_shuts = Vec::new();
+  for ev in &evs {
+    if let Event::Head(k) = *ev {
+      let req = server.take_request(k).unwrap();
+      if req.head().path() == "/small" {
+        k_small = Some(k);
+      } else {
+        k_shuts.push(k);
+      }
+    }
+  }
+  let k_small = k_small.expect("small stream head");
+  assert_eq!(k_shuts.len(), shut_count);
+
+  let small_chunk = Bytes::from(vec![0x61u8; 4 * 1024]);
+  let shut_chunk = Bytes::from(vec![0x62u8; 16 * 1024]);
+
+  server
+    .respond(
+      net.now(),
+      k_small,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Unknown,
+      false,
+    )
+    .unwrap();
+  let _ = server
+    .send(net.now(), k_small, small_chunk.clone())
+    .unwrap();
+
+  for &k in &k_shuts {
+    server
+      .respond(
+        net.now(),
+        k,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Unknown,
+        false,
+      )
+      .unwrap();
+    // Fill past the 32 KiB peer stream window so each shut stream stays refused on its own window.
+    for _ in 0..4 {
+      if !server.send(net.now(), k, shut_chunk.clone()).unwrap() {
+        break;
+      }
+    }
+  }
+
+  // Let initial frames land and drain ONLY b_small.
+  let dl = net.now() + Duration::from_millis(200);
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_small);
+  evs.clear();
+
+  // Every 10 s for 45 s, send 4 KiB on the small neighbour (which empties every time) and drain
+  // ONLY b_small. Every shut stream must fail with Timeout(Write) within 40 s.
+  let t0 = net.now();
+  let mut failed_shuts = Vec::new();
+  for step in 1..=5u64 {
+    let at = t0 + Duration::from_secs(step * 10 - 2);
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      at,
+      &mut evs,
+      |_, _, _| false,
+    );
+    let _ = server.send(net.now(), k_small, small_chunk.clone());
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      at + Duration::from_millis(200),
+      &mut evs,
+      |_, _, _| false,
+    );
+    peer.drain_stream(b_small);
+    for ev in evs.drain(..) {
+      if let Event::Failed(k) = ev {
+        if k == k_small {
+          return Err("small neighbour must not fail".to_owned());
+        }
+        if k_shuts.contains(&k) && !failed_shuts.contains(&k) {
+          failed_shuts.push(k);
+        }
+      }
+    }
+    if failed_shuts.len() == shut_count {
+      break;
+    }
+  }
+
+  if failed_shuts.len() != shut_count {
+    return Err(format!(
+      "expected all {shut_count} shut stream(s) to reset (u_small={small_urgency}), got {}",
+      failed_shuts.len()
+    ));
+  }
+  for &k in &k_shuts {
+    let fail = server
+      .failure(k)
+      .ok_or_else(|| "missing failure on shut stream".to_owned())?;
+    if fail.error().kind() != ErrorKind::Timeout(Phase::Write) {
+      return Err(format!(
+        "expected Timeout(Write), got {:?}",
+        fail.error().kind()
+      ));
+    }
+    server.release(net.now(), k);
+  }
+  server.finish(net.now(), k_small, None).unwrap();
+  peer.auto_read = true;
+  peer.drain_stream(b_small);
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.streams.get(&b_small).is_some_and(|s| s.fin),
+  );
+  server.release(net.now(), k_small);
+  assert_clean_engine(&mut server, &[sid]);
+  Ok(())
+}
+
+#[test]
+fn a_small_neighbour_excuses_nobody() {
+  // Small neighbour above (u=1), beside (u=3), below (u=5), and two shut streams behind u=1.
+  run_small_neighbour_case(1, 1, 1, PlantedMistakes::default()).unwrap();
+  run_small_neighbour_case(2, 3, 1, PlantedMistakes::default()).unwrap();
+  run_small_neighbour_case(3, 5, 1, PlantedMistakes::default()).unwrap();
+  run_small_neighbour_case(4, 1, 2, PlantedMistakes::default()).unwrap();
+}
+
+#[test]
+fn write_clock_planted_faults_are_caught() {
+  let excuse_err = run_small_neighbour_case(
+    11,
+    1,
+    1,
+    PlantedMistakes {
+      write_excuse_despite_room: true,
+      ..Default::default()
+    },
+  );
+  assert!(
+    excuse_err.is_err(),
+    "excusing in spite of `room` must turn a_small_neighbour_excuses_nobody red"
+  );
+
+  let never_err = run_waiting_for_a_turn(
+    Duration::from_secs(60),
+    PlantedMistakes {
+      write_never_excuse: true,
+      ..Default::default()
+    },
+  );
+  assert!(
+    never_err.is_err(),
+    "never excusing must turn waiting_for_a_turn_is_no_fault red"
+  );
 }
