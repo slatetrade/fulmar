@@ -422,6 +422,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
 
       ports.take_news(&mut news_keys);
       let mut wake = Vec::new();
+      let mut retry = false;
       for &k in &news_keys {
         if let Some(port) = ports.get_mut(k) {
           port.news = false;
@@ -431,6 +432,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
             }
             FillOutcome::Retry => {
               did = true;
+              retry = true;
               ports.mark_news(k);
             }
             FillOutcome::Cut => {
@@ -442,6 +444,9 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
       }
       for w in wake {
         w.wake();
+      }
+      if retry {
+        thread::yield_now();
       }
 
       if ports.is_empty() {
@@ -832,7 +837,7 @@ fn loom_the_queue() {
         let _ = owner_inbox.push(Next::End(None), None);
       });
 
-      let mut queue = Queue::new(inbox);
+      let mut queue: Queue<TrackedItem, Threads> = Queue::new(inbox);
       let mut got = Vec::new();
       block_on(async {
         while let Some(item) = poll_fn(|cx| queue.poll_next(cx)).await.expect("clean end") {
@@ -866,7 +871,7 @@ fn loom_first_read() {
   use crate::{
     driver::{
       ports::ServerPort,
-      served::{self, Conn, Next, ServerEngine, ServerHubExtra, ServerState},
+      served::{self, Conn, ServerEngine, ServerHubExtra, ServerState},
       server::{ServerBodyWriter, ServerConn, ServerResponder},
     },
     engine::{BodyRule, Code, InboundRequest, SendRefused, Server},
@@ -1280,6 +1285,7 @@ fn loom_first_read() {
         }
 
         ports.take_news(&mut news_keys);
+        let mut retry = false;
         for &k in &news_keys {
           if let Some(port) = ports.get_mut(k) {
             port.news = false;
@@ -1287,6 +1293,7 @@ fn loom_first_read() {
               FillOutcome::Done => served::settle(k, &mut ports, &mut fake),
               FillOutcome::Retry => {
                 did = true;
+                retry = true;
                 ports.mark_news(k);
               }
               FillOutcome::Cut => {
@@ -1297,6 +1304,9 @@ fn loom_first_read() {
           }
         }
         wake.drain(..).for_each(std::task::Waker::wake);
+        if retry {
+          thread::yield_now();
+        }
 
         if ports.is_empty() {
           return Poll::Ready(());
