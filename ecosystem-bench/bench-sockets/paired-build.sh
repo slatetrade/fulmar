@@ -31,7 +31,7 @@ import sys
 
 text = Path(sys.argv[1]).read_text()
 packages = ["fulmar-http", "server-fulmar"]
-packages += {"A": ["fulmar-proto"], "B": ["fulmar-h1"], "legacy": []}[sys.argv[2]]
+packages += {"A": ["fulmar-proto"], "B": ["fulmar-h1"], "C": ["fulmar-proto", "fulmar-h2"], "legacy": []}[sys.argv[2]]
 missing = [name for name in packages
            if not re.search(r"(?m)^\s*Compiling\s+" + re.escape(name) + r"\s+v", text)]
 if missing:
@@ -44,7 +44,7 @@ comparison="$(python3 - "$out/provenance/source.json" <<'PY'
 import json, sys
 source = json.load(open(sys.argv[1]))
 comparison = source.get("comparison", "legacy")
-expected = {"legacy": {"base", "16", "32", "64"}, "A": {"base", "32"}, "B": {"base", "h1"}}
+expected = {"legacy": {"base", "16", "32", "64"}, "A": {"base", "32"}, "B": {"base", "h1"}, "C": {"base", "32"}}
 if comparison not in expected or set(source["variants"]) != expected[comparison]:
     raise SystemExit("invalid source variant manifest")
 print(comparison)
@@ -52,7 +52,7 @@ PY
 )"
 case "$comparison" in
   legacy) variants=(base 16 32 64) ;;
-  A) variants=(base 32) ;;
+  A|C) variants=(base 32) ;;
   B) variants=(base h1) ;;
   *) exit 1 ;;
 esac
@@ -71,6 +71,8 @@ for variant in "${variants[@]}"; do
     touch "$source/fulmar-proto/src/mux.rs"
   elif [ "$comparison" = B ]; then
     touch "$source/fulmar-h1/src/driver/server/core.rs"
+  elif [ "$comparison" = C ]; then
+    touch "$source/fulmar-proto/src/head.rs" "$source/fulmar-h2/src/engine.rs"
   fi
   active_log="$out/provenance/build-$variant.log"
   cargo build --release --locked --manifest-path "$manifest" > "$active_log" 2>&1
@@ -84,6 +86,8 @@ for variant in "${variants[@]}"; do
     touch "$source/fulmar-proto/src/mux.rs"
   elif [ "$comparison" = B ]; then
     touch "$source/fulmar-h1/src/driver/server/core.rs"
+  elif [ "$comparison" = C ]; then
+    touch "$source/fulmar-proto/src/head.rs" "$source/fulmar-h2/src/engine.rs"
   fi
   active_log="$out/provenance/count-$variant.log"
   cargo build --release --locked --features count --manifest-path "$manifest" > "$active_log" 2>&1

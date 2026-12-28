@@ -84,7 +84,7 @@ def plan(mode, selection, comparison="legacy"):
     slots = [("ubuntu-24.04", "x86_64", n) for n in range(1, 5)] + [
         ("ubuntu-24.04-arm", "aarch64", n) for n in range(1, 3)]
     selected = selected_cases(mode, selection, comparison)
-    if mode == "full" and comparison in ("A", "B"):
+    if mode == "full" and comparison in ("A", "B", "C"):
         batches = {}
         for entry in selected:
             batches.setdefault(batch_for(entry), []).append(entry["id"])
@@ -150,11 +150,11 @@ def verify_build(build, load, candidate_sha, arch, mode, limit, comparison="lega
                 or source["variants"][limit]["serve_sha256"] != source.get("candidate_serve_sha256")):
             raise ValueError("selected variant is not the exact candidate source")
     else:
-        if comparison not in ("A", "B") or source.get("comparison") != comparison:
+        if comparison not in ("A", "B", "C") or source.get("comparison") != comparison:
             raise ValueError("comparison does not match its build")
-        if comparison == "A" and limit != "32":
-            raise ValueError("comparison A requires limit 32")
-        label = "32" if comparison == "A" else "h1"
+        if comparison in ("A", "C") and limit != "32":
+            raise ValueError(f"comparison {comparison} requires limit 32")
+        label = "32" if comparison in ("A", "C") else "h1"
         variants = ("base", label)
         module = importlib.util.spec_from_file_location("paired_build", Path(__file__).with_name("paired-build.py"))
         build_module = importlib.util.module_from_spec(module)
@@ -626,7 +626,7 @@ def exact_cases(mode, comparison, value):
     available = {entry["id"]: entry for entry in selected_cases(mode, "all", comparison)}
     if any(name not in available for name in names):
         raise ValueError("--case must contain only exact case IDs")
-    if len(names) > 1 and (mode != "full" or comparison not in ("A", "B")
+    if len(names) > 1 and (mode != "full" or comparison not in ("A", "B", "C")
                            or len({batch_for(available[name]) for name in names}) != 1
                            or any(available[name]["row"] == "8c" for name in names)):
         raise ValueError("a batch must contain only cases in one non-mixed group")
@@ -636,7 +636,7 @@ def exact_cases(mode, comparison, value):
 def execute_cases(chosen, mode, comparison, variants, binaries, fixture, cpus, h2load, out, raw, machine, rounds):
     failed = False
     for case in chosen:
-        grouped = comparison in ("A", "B") and mode == "full"
+        grouped = comparison in ("A", "B", "C") and mode == "full"
         compact = out / case["id"] if grouped else out
         case_raw = raw / case["id"] if grouped else raw
         compact.mkdir(parents=True, exist_ok=True)
@@ -664,7 +664,7 @@ def main():
     planning = sub.add_parser("plan")
     planning.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     planning.add_argument("--select", default="all")
-    planning.add_argument("--comparison", choices=("legacy", "A", "B"), default="legacy")
+    planning.add_argument("--comparison", choices=("legacy", "A", "B", "C"), default="legacy")
     execute = sub.add_parser("run")
     execute.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     execute.add_argument("--case", required=True)
@@ -672,7 +672,7 @@ def main():
     execute.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
     execute.add_argument("--candidate-sha", required=True)
     execute.add_argument("--base-sha", default=BASE)
-    execute.add_argument("--comparison", choices=("legacy", "A", "B"), default="legacy")
+    execute.add_argument("--comparison", choices=("legacy", "A", "B", "C"), default="legacy")
     execute.add_argument("--limit", choices=("16", "32", "64"), default="16")
     execute.add_argument("--rounds", type=int, default=5)
     execute.add_argument("--build", type=Path, required=True)
@@ -685,7 +685,7 @@ def main():
         return
     if args.mode != "profile" and args.rounds < 5:
         parser.error("at least five paired rounds are required")
-    if args.mode == "full" and args.comparison in ("A", "B") and args.rounds != 5:
+    if args.mode == "full" and args.comparison in ("A", "B", "C") and args.rounds != 5:
         parser.error("the pinned full comparison requires five paired rounds")
     if platform.machine() != args.arch:
         parser.error("runner architecture differs from the requested slot")

@@ -1358,7 +1358,7 @@ jobs:
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
           case "$COMPARISON" in
             legacy) [[ -z "$BASE_SHA" || "$BASE_SHA" = abfe0f1c1789193b18430cb884c6c454615c8f1e ]] ;;
-            A|B) [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ;;
+            A|B|C) [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v7
@@ -1546,7 +1546,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           from pathlib import Path
-          grouped = os.environ['PAIR_MODE'] == 'full' and os.environ['PAIR_COMPARISON'] in ('A', 'B')
+          grouped = os.environ['PAIR_MODE'] == 'full' and os.environ['PAIR_COMPARISON'] in ('A', 'B', 'C')
           for case in os.environ['PAIR_CASE'].split(','):
               directory = Path('paired-compact') / case if grouped else Path('paired-compact')
               directory.mkdir(parents=True, exist_ok=True)
