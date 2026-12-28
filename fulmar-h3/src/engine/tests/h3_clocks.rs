@@ -9050,7 +9050,7 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
       false,
       RequestSettings::default()
         .with_priority(Some(lo))
-        .with_limit_for(Phase::Write, Some(Duration::from_secs(10))),
+        .with_limit_for(fulmar_proto::Wait::Write, Some(Duration::from_secs(10))),
     )
     .unwrap();
   client
