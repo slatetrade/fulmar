@@ -9263,11 +9263,12 @@ fn partial_write_after_full_chunk_turn_excuses_sibling() {
     if let Some(&b_b) = peer.opened_bi.get(1) {
       peer.drain_stream(b_b);
     }
+    let step_end = net.now() + Duration::from_millis(200);
     drive_to_time_with_peer(
       &mut net,
       (&mut client, ca),
       &mut peer,
-      net.now() + Duration::from_millis(200),
+      step_end,
       &mut evs,
       |_, _, _| false,
     );
