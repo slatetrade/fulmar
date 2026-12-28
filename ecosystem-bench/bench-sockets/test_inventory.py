@@ -87,6 +87,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(diff["sites"][0]["bytes_per_block"], 64.0)
         self.assertEqual(diff["sites"][0]["stack"][1], "foo::bar (server.rs:42)")
 
+    def test_summarize_timing_computes_user_and_sys_per_exchange(self):
+        rounds = [
+            {"contender": "fulmar", "valid": True, "completed": 1000,
+             "user_ns": 3_000_000, "sys_ns": 1_000_000,
+             "cpu_ns_per_exchange": 4000.0, "rps": 250000.0},
+            {"contender": "ntex", "valid": True, "completed": 1000,
+             "user_ns": 1_500_000, "sys_ns": 500_000,
+             "cpu_ns_per_exchange": 2000.0, "rps": 500000.0},
+        ]
+        summary = inventory.summarize_timing(rounds, ("fulmar", "ntex"))
+        self.assertAlmostEqual(summary["fulmar"]["user_ns_per_exchange"]["median"], 3000.0)
+        self.assertAlmostEqual(summary["fulmar"]["sys_ns_per_exchange"]["median"], 1000.0)
+        self.assertAlmostEqual(summary["fulmar_over_ntex_cpu"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -499,15 +499,15 @@ def summarize_timing(rounds: list, contenders: tuple) -> dict:
         valid = [r for r in rounds if r["contender"] == name and r.get("valid")]
         if not valid:
             continue
-        def stats(field):
-            vals = [r[field] for r in valid]
+        def stats(fn):
+            vals = [fn(r) for r in valid]
             return {"median": statistics.median(vals), "min": min(vals), "max": max(vals), "values": vals}
         summary[name] = {
             "rounds": len(valid),
-            "cpu_ns_per_exchange": stats("cpu_ns_per_exchange"),
-            "user_ns_per_exchange": stats("user_ns_per_exchange"),
-            "sys_ns_per_exchange": stats("sys_ns_per_exchange"),
-            "rps": stats("rps"),
+            "cpu_ns_per_exchange": stats(lambda r: r["cpu_ns_per_exchange"]),
+            "user_ns_per_exchange": stats(lambda r: r["user_ns"] / r["completed"]),
+            "sys_ns_per_exchange": stats(lambda r: r["sys_ns"] / r["completed"]),
+            "rps": stats(lambda r: r["rps"]),
         }
     if "fulmar" in summary and "ntex" in summary:
         f_med = summary["fulmar"]["cpu_ns_per_exchange"]["median"]
