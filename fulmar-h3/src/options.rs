@@ -22,7 +22,7 @@ impl fmt::Debug for Redacted {
 /// [`engine::ClientConfig::new`](crate::engine::ClientConfig::new).
 #[derive(Clone)]
 pub struct ClientOptions {
-  pub(crate) tls: Arc<rustls::ClientConfig>,
+  pub(crate) tls: Option<Arc<rustls::ClientConfig>>,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
   pub(crate) keep_alive: Option<Duration>,
@@ -33,11 +33,12 @@ pub struct ClientOptions {
   pub(crate) max_core_events: Option<usize>,
 }
 
-impl ClientOptions {
-  /// Creates client options with `tls` and the default client [`Limits`] and [`Timeouts`].
-  pub fn new(tls: Arc<rustls::ClientConfig>) -> Self {
+/// Without TLS: `H3` takes that of its `DialOptions`. [`ClientConfig::new`](crate::engine::ClientConfig::new)
+/// refuses it by the name `tls`.
+impl Default for ClientOptions {
+  fn default() -> Self {
     Self {
-      tls,
+      tls: None,
       limits: Limits::client(),
       timeouts: Timeouts::client(),
       keep_alive: Some(Duration::from_secs(15)),
@@ -46,6 +47,16 @@ impl ClientOptions {
       isolate_panics: true,
       #[cfg(test)]
       max_core_events: None,
+    }
+  }
+}
+
+impl ClientOptions {
+  /// Creates client options with `tls` and the default client [`Limits`] and [`Timeouts`].
+  pub fn new(tls: Arc<rustls::ClientConfig>) -> Self {
+    Self {
+      tls: Some(tls),
+      ..Self::default()
     }
   }
 
@@ -98,9 +109,9 @@ impl ClientOptions {
     self.local_address
   }
 
-  /// Returns the TLS client configuration.
-  pub fn tls(&self) -> &Arc<rustls::ClientConfig> {
-    &self.tls
+  /// Returns the TLS client configuration, if explicitly set.
+  pub fn tls(&self) -> Option<&Arc<rustls::ClientConfig>> {
+    self.tls.as_ref()
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.

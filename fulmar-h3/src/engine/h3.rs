@@ -359,6 +359,55 @@ impl<Ro: Role> Conn<Ro> {
     self.clk_last_call = None;
     self.goaway_target_sent = None;
     self.clk_keep_alive = None;
+    self.clk_quiet = None;
+  }
+
+  /// Whether this connection accepts new client requests.
+  pub(crate) fn is_open(&self) -> bool {
+    self.stage == Stage::Open
+      && self.lost.is_none()
+      && !self.ended_local
+      && !self.doubt.is_some_and(|d| d.twice)
+  }
+
+  /// Effective `quiet` deadline duration: `min(our_idle, peer_idle)` minus `min(2 s, half)`.
+  pub(crate) fn quiet_limit(&self, our_idle: Option<Duration>) -> Option<Duration> {
+    let effective = match (our_idle, self.peer_idle_timeout) {
+      (Some(a), Some(b)) => a.min(b),
+      (Some(a), None) | (None, Some(a)) => a,
+      (None, None) => return None,
+    };
+    let half = effective.checked_div(2).unwrap_or(Duration::ZERO);
+    let margin = Duration::from_secs(2).min(half);
+    Some(effective.saturating_sub(margin))
+  }
+
+  /// Observes any newly received QUIC frame other than `CONNECTION_CLOSE` on a client connection.
+  pub(crate) fn note_heard(&mut self, now: Instant) {
+    let heard_sum = crate::quic::frame_rx_heard(&self.quic);
+    if heard_sum > self.last_heard_sum {
+      self.last_heard_sum = heard_sum;
+      self.last_heard_at = Some(now);
+      if self.clk_keep_alive.is_some() {
+        self.clk_keep_alive = Some(now);
+      }
+      if self.clk_quiet.is_some() {
+        self.clk_quiet = Some(now);
+      }
+      // What lay in the socket at a refused send says nothing about the path.
+      if let Some(d) = self.doubt
+        && d.empty
+      {
+        if !d.twice {
+          self.doubt = None;
+        } else if let Some(at) = d.given {
+          let min_rtt = self.quic.stats().path.min_rtt;
+          if at.checked_add(min_rtt).is_some_and(|until| now >= until) {
+            self.doubt = None;
+          }
+        }
+      }
+    }
   }
 
   /// Whether any stream on this connection still has an active receive or send half.
@@ -480,8 +529,13 @@ impl<Ro: Role> Conn<Ro> {
     self.note_next_opt(earliest);
   }
 
-  /// Keeps the client `keep_alive` clock running only while an exchange has an open half.
-  pub(crate) fn sync_keep_alive(&mut self, now: Instant, keep_alive: Option<Duration>) {
+  /// Keeps the client `keep_alive` and `quiet` clocks aligned with open exchanges.
+  pub(crate) fn sync_keep_alive(
+    &mut self,
+    now: Instant,
+    timeouts: Timeouts,
+    keep_alive: Option<Duration>,
+  ) {
     if !Ro::IS_CLIENT
       || !matches!(self.stage, Stage::Open | Stage::Draining)
       || self.lost.is_some()
@@ -489,19 +543,34 @@ impl<Ro: Role> Conn<Ro> {
       || self.drained_from_quic
     {
       self.clk_keep_alive = None;
+      self.clk_quiet = None;
       return;
     }
-    let Some(every) = keep_alive else {
-      self.clk_keep_alive = None;
-      return;
-    };
-    if self.has_active_exchange() {
-      if self.clk_keep_alive.is_none() {
-        self.clk_keep_alive = Some(now);
-        self.note_next_opt(now.checked_add(every));
+    let active = self.has_active_exchange();
+    if let Some(every) = keep_alive {
+      if active {
+        if self.clk_keep_alive.is_none() {
+          self.clk_keep_alive = Some(now);
+          self.note_next_opt(now.checked_add(every));
+        }
+      } else {
+        self.clk_keep_alive = None;
       }
     } else {
       self.clk_keep_alive = None;
+    }
+
+    // A client ends a quiet connection itself, shortly before the server forgets it.
+    if self.stage == Stage::Open
+      && !active
+      && self.wait_queue.is_empty()
+      && let Some(limit) = self.quiet_limit(timeouts.idle())
+    {
+      let from = self.last_heard_at.unwrap_or(now);
+      self.clk_quiet = Some(from);
+      self.note_next_opt(from.checked_add(limit));
+    } else {
+      self.clk_quiet = None;
     }
   }
 
@@ -785,6 +854,11 @@ impl<Ro: Role> Conn<Ro> {
         Error::new(ErrorKind::ShutDown, RetryClass::Unknown),
         End::ShutDown,
       )
+    } else if self.closed_end == Some(End::IdleTimeout) {
+      (
+        Error::new(ErrorKind::Timeout(Phase::Idle), RetryClass::Unknown),
+        End::IdleTimeout,
+      )
     } else {
       (
         Error::new(ErrorKind::Closed, RetryClass::Unknown).with_code(Code::NO_ERROR.get()),
@@ -881,6 +955,22 @@ impl<Ro: Role> Conn<Ro> {
       } else {
         self.clk_keep_alive = None;
       }
+    }
+
+    if Ro::IS_CLIENT
+      && self.stage == Stage::Open
+      && !self.has_active_exchange()
+      && self.wait_queue.is_empty()
+      && let Some(start) = self.clk_quiet
+      && let Some(lim) = self.quiet_limit(sc.timeouts.idle())
+      && start.checked_add(lim).is_some_and(|dl| dl <= sc.now)
+    {
+      self.record_closed_end(End::IdleTimeout);
+      self.stage = Stage::Draining;
+      self.ids.clear();
+      self.clk_quiet = None;
+      self.end_if_done(sc);
+      return;
     }
 
     // 2. Per-stream clocks, once per live slot.
@@ -1000,7 +1090,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     self.reclaim_freed();
-    self.sync_keep_alive(sc.now, sc.keep_alive);
+    self.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
     self.recompute_next(sc.timeouts, sc.keep_alive);
   }
 
@@ -1044,6 +1134,12 @@ impl<Ro: Role> Conn<Ro> {
       self
         .clk_keep_alive
         .zip(keep_alive)
+        .and_then(|(s, d)| s.checked_add(d)),
+    );
+    note(
+      self
+        .clk_quiet
+        .zip(self.quiet_limit(timeouts.idle()))
         .and_then(|(s, d)| s.checked_add(d)),
     );
 
@@ -3446,6 +3542,10 @@ impl<Ro: Role> Conn<Ro> {
       let (_, err) = judge_not_sent(end, self.why.clone());
       return Err(OpenRefused::new(err, head));
     }
+    if self.doubt.is_some_and(|d| d.twice) {
+      let (_, err) = judge_not_sent(End::Transport, None);
+      return Err(OpenRefused::new(err, head));
+    }
     if self.wait_queue.len() >= sc.limits.max_queued() {
       let err = Error::new(ErrorKind::PoolFull, RetryClass::Unprocessed);
       return Err(OpenRefused::new(err, head));
@@ -3748,7 +3848,13 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Fails a queued client request before it ever acquired a stream.
-  fn fail_waiting_end(&mut self, slot: u32, end: End, source: Option<Error>, sc: &mut Scratch<'_>) {
+  pub(crate) fn fail_waiting_end(
+    &mut self,
+    slot: u32,
+    end: End,
+    source: Option<Error>,
+    sc: &mut Scratch<'_>,
+  ) {
     let (facts, err) = judge_not_sent(end, source);
     if let Some(s) = self.streams.get_mut(slot) {
       s.in_wait_queue = false;
