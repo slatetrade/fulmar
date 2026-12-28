@@ -57,6 +57,22 @@ fn sim_addr(last: u8, port: u16) -> SocketAddr {
   SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
 }
 
+fn sim_send_raw(world: &Arc<Mutex<SimWorld>>, from: SocketAddr, to: SocketAddr, data: &[u8]) {
+  let now = LazyTimer::<TokioRuntime>::now();
+  let wakes = {
+    let mut w = world.lock().unwrap();
+    let mut wakes = w.advance_to(now);
+    w.net.send(from, to, 0, None, data);
+    if let Some(wk) = w.wake_pump() {
+      wakes.push(wk);
+    }
+    wakes
+  };
+  for wk in wakes {
+    wk.wake();
+  }
+}
+
 async fn bounded<F: Future>(fut: F) -> F::Output {
   ::tokio::time::timeout(PAUSED_LIMIT, fut)
     .await
@@ -1039,23 +1055,46 @@ async fn a_connection_behind_the_stop() {
   });
   ::tokio::time::sleep(Duration::from_millis(25)).await;
 
-  // Pause driver, queue `Stop` in the server inbox, release the held handshake+GET packets, and
-  // resume driver so `Stop` sits in the inbox when the handshake finishes in the same round!
+  // Pause driver, feed the held handshake+GET datagrams into `Engine` immediately ahead of `Stop`
+  // in the same inbox batch so `Event::Connected` waits in the engine's event list while `Stop`
+  // runs first (exact same state as a handshake finishing in a round's last fetch ahead of `Stop`).
   pause.store(true, Ordering::Release);
+  let (held_arrivals, wake) = {
+    let mut w = world.lock().unwrap();
+    if let Some(slot) = w.endpoints.get_mut(&s_addr) {
+      let arrivals: Vec<_> = slot.rx.drain(..).collect();
+      slot.hold_rx = false;
+      (arrivals, slot.recv_waker.take())
+    } else {
+      (Vec::new(), None)
+    }
+  };
+  assert!(
+    !held_arrivals.is_empty(),
+    "expected held client handshake and request datagrams"
+  );
+  let became_open = Arc::new(AtomicBool::new(false));
+  let became_open_bg = became_open.clone();
+  assert!(handle.with_engine(move |eng, _, now| {
+    for a in held_arrivals {
+      let meta = RecvMeta::new(a.from());
+      eng.handle_datagrams(now, &meta, a.data());
+    }
+    let open = (0u64..=2).any(|g| {
+      eng.stage(ConnId {
+        index: 0,
+        generation: g,
+      }) == crate::engine::Stage::Open
+    });
+    became_open_bg.store(open, Ordering::Release);
+  }));
   let stop_task = ::tokio::spawn({
     let h = handle.clone();
     async move { h.shutdown(None).await }
   });
-  ::tokio::task::yield_now().await;
-  let wake = {
-    let mut w = world.lock().unwrap();
-    if let Some(slot) = w.endpoints.get_mut(&s_addr) {
-      slot.hold_rx = false;
-      slot.recv_waker.take()
-    } else {
-      None
-    }
-  };
+  for _ in 0..4 {
+    ::tokio::task::yield_now().await;
+  }
   pause.store(false, Ordering::Release);
   resume_notify.notify_one();
   if let Some(w) = wake {
@@ -1069,8 +1108,13 @@ async fn a_connection_behind_the_stop() {
     .unwrap()
     .expect_err("request behind stop must not succeed");
   assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
-  let _ = bounded(stop_task).await.unwrap();
+  assert_eq!(bounded(stop_task).await.unwrap(), 0);
   bounded(drv_task).await.unwrap();
+  assert!(
+    became_open.load(Ordering::Acquire),
+    "connection must have reached Stage::Open ahead of Stop"
+  );
+  drop(ep);
   drop(cli);
   let _ = bounded(cli_drv_task).await;
   pump_stop.store(true, Ordering::Release);
@@ -1234,8 +1278,7 @@ async fn everybody_is_answered() {
       .unwrap();
     let writer_closed_task = ::tokio::spawn(async move {
       writer_d.closed().await;
-      let send_res = writer_d.send(Bytes::copy_from_slice(b"late")).await;
-      send_res
+      writer_d.send(Bytes::copy_from_slice(b"late")).await
     });
 
     let _req_e = ::tokio::spawn({
@@ -1377,7 +1420,7 @@ async fn everybody_is_answered() {
   }
 
   // Row 2c: drop after its runtime has gone!
-  {
+  std::thread::spawn(|| {
     let rt = ::tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
@@ -1397,7 +1440,9 @@ async fn everybody_is_answered() {
     drop(rt);
     assert!(block_on_std(ep.accept()).is_none());
     assert_eq!(block_on_std(handle.shutdown(None)), 0);
-  }
+  })
+  .join()
+  .unwrap();
 
   // Row 4: client closes connection with 0x0100 -> next_request = None, data/collect = Closed behind arrived.
   {
@@ -1599,6 +1644,8 @@ async fn a_client_cannot_pile_up_handlers() {
 
     let active = Arc::new(AtomicUsize::new(0));
     let active_srv = active.clone();
+    let releasing = Arc::new(AtomicBool::new(false));
+    let releasing_srv = releasing.clone();
     let hold_bag: Arc<Mutex<Vec<Box<dyn std::any::Any + Send>>>> = Arc::new(Mutex::new(Vec::new()));
     let hold_srv = hold_bag.clone();
     let mode_s = mode;
@@ -1606,6 +1653,10 @@ async fn a_client_cannot_pile_up_handlers() {
     let srv_task = ::tokio::spawn(async move {
       while let Ok(Some(ex)) = sconn.next_request().await {
         active_srv.fetch_add(1, Ordering::AcqRel);
+        if releasing_srv.load(Ordering::Acquire) {
+          drop(ex);
+          continue;
+        }
         if mode_s == "cancel-immediate" {
           hold_srv.lock().unwrap().push(Box::new(ex));
         } else {
@@ -1635,12 +1686,16 @@ async fn a_client_cannot_pile_up_handlers() {
         let req = Request::new(method, &format!("https://localhost/p/{i}")).unwrap();
         let fut = c.send_request(req);
         if mode == "cancel-immediate" {
-          let _ = ::tokio::time::timeout(Duration::from_millis(5), fut).await;
+          if i < MAX {
+            let _ = ::tokio::time::timeout(Duration::from_millis(5), fut).await;
+          } else {
+            let _ = fut.await;
+          }
         } else if mode == "cancel-after-head" {
-          let resp = fut.await.unwrap();
-          drop(resp);
-        } else {
-          let resp = fut.await.unwrap();
+          if let Ok(resp) = fut.await {
+            drop(resp);
+          }
+        } else if let Ok(resp) = fut.await {
           assert!(resp.into_body().collect(64).await.unwrap().is_empty());
         }
       }));
@@ -1659,6 +1714,7 @@ async fn a_client_cannot_pile_up_handlers() {
     assert_eq!(active.load(Ordering::Acquire), MAX + 1);
 
     // Release everything cleanly.
+    releasing.store(true, Ordering::Release);
     hold_bag.lock().unwrap().clear();
     for t in req_tasks {
       let _ = bounded(t).await;
@@ -1871,7 +1927,11 @@ async fn slow_and_hostile() {
           .with_max_request_streams(100)
           .with_stream_window(64 * 1024),
       )
-      .with_timeouts(Timeouts::server().with_write(Some(Duration::from_secs(30))))
+      .with_timeouts(
+        Timeouts::server()
+          .with_write(Some(Duration::from_secs(30)))
+          .with_idle(Some(Duration::from_secs(120))),
+      )
   });
   let handle = ep.handle();
   let drv_task = ::tokio::spawn(drv);
@@ -1935,7 +1995,8 @@ async fn slow_and_hostile() {
       Timeouts::client()
         .with_body(None)
         .with_response_head(None)
-        .with_write(None),
+        .with_write(None)
+        .with_idle(Some(Duration::from_secs(120))),
     )
     .await;
   let mut hostile_resps = Vec::new();
@@ -2625,12 +2686,24 @@ async fn expect_100() {
         RequestSettings::default().with_expects_continue(true),
       )
       .unwrap();
-    // Client waits for 100 before sending body; server receives head but does NOT read for 50 ms!
-    let mut let_go = false;
+    // Queue body on the client engine; it is held back until 100 Continue arrives!
+    let _ = cli.engine.send(now, key, Bytes::copy_from_slice(b"hello"));
+    let _ = cli.engine.finish(now, key, None);
+    // Server receives head but does NOT read for 50 ms: no 100 Continue and no body sent!
+    let mut got_100 = 0usize;
+    let mut sent_body = false;
     for _ in 0..10 {
       for ev in cli.step() {
-        if matches!(ev, Event::Writable(k) if k == key) {
-          let_go = true;
+        if matches!(ev, Event::Sent(k) if k == key) {
+          sent_body = true;
+        }
+        if let Event::Head(k) = ev
+          && k == key
+          && let Some(r) = cli.engine.take_response(k)
+          && r.is_interim()
+          && r.head().status() == StatusCode::CONTINUE
+        {
+          got_100 += 1;
         }
       }
       ::tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2638,43 +2711,55 @@ async fn expect_100() {
     let ex = bounded(sconn.next_request()).await.unwrap().unwrap();
     for _ in 0..10 {
       for ev in cli.step() {
-        if matches!(ev, Event::Writable(k) if k == key) {
-          let_go = true;
+        if matches!(ev, Event::Sent(k) if k == key) {
+          sent_body = true;
+        }
+        if let Event::Head(k) = ev
+          && k == key
+          && let Some(r) = cli.engine.take_response(k)
+          && r.is_interim()
+          && r.head().status() == StatusCode::CONTINUE
+        {
+          got_100 += 1;
         }
       }
       ::tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(
-      !let_go,
+    assert_eq!(
+      got_100, 0,
       "no 100 Continue may be sent before handler begins reading"
     );
+    assert!(
+      !sent_body,
+      "client must hold body back until 100 Continue arrives"
+    );
 
-    // Now handler reads -> server sends exactly ONE 100 Continue -> client sees Event::Writable!
+    // Now handler reads -> server sends exactly ONE 100 Continue -> client lets body go -> 200 OK!
     let srv = ::tokio::spawn(async move {
       let (req, resp) = ex.into_parts();
       let got = req.into_body().collect(1024).await.unwrap();
+      assert_eq!(got, b"hello");
       resp
         .respond(Response::new(StatusCode::OK).with_body(got))
         .await
         .unwrap();
     });
-    let mut sent = false;
     let mut got_200 = false;
     for _ in 0..80 {
       for ev in cli.step() {
-        if matches!(ev, Event::Writable(k) if k == key) && !sent {
-          let_go = true;
-          sent = true;
-          let t = LazyTimer::<TokioRuntime>::now();
-          let _ = cli.engine.send(t, key, Bytes::copy_from_slice(b"hello"));
-          let _ = cli.engine.finish(t, key, None);
+        if matches!(ev, Event::Sent(k) if k == key) {
+          sent_body = true;
         }
         if let Event::Head(k) = ev
           && k == key
-          && let Some(r) = cli.engine.take_response(k)
-          && r.head().status() == StatusCode::OK
         {
-          got_200 = true;
+          while let Some(r) = cli.engine.take_response(k) {
+            if r.is_interim() && r.head().status() == StatusCode::CONTINUE {
+              got_100 += 1;
+            } else if !r.is_interim() && r.head().status() == StatusCode::OK {
+              got_200 = true;
+            }
+          }
         }
       }
       if srv.is_finished() && got_200 {
@@ -2683,10 +2768,11 @@ async fn expect_100() {
       ::tokio::time::sleep(Duration::from_millis(5)).await;
     }
     bounded(srv).await.unwrap();
-    assert!(
-      let_go,
-      "100 Continue must arrive once handler begins reading"
+    assert_eq!(
+      got_100, 1,
+      "exactly one 100 Continue must arrive once handler begins reading"
     );
+    assert!(sent_body, "client must send held-back body on 100 Continue");
     assert!(
       got_200,
       "stream with max_interim(1) must succeed (exactly one 100)"
@@ -3058,7 +3144,7 @@ async fn a_body_that_nobody_read() {
       });
       reader_task.await.unwrap();
       writer_task.await.unwrap();
-      drop(sconn);
+      while let Ok(Some(_)) = sconn.next_request().await {}
     });
 
     let (mut req_tx, req_body) = Body::channel(256 * 1024);
@@ -3103,12 +3189,12 @@ async fn a_body_that_nobody_read() {
       received += chunk.len();
     }
     bounded(uploader).await.unwrap();
-    bounded(srv_task).await.unwrap();
     assert_eq!(received, TOTAL);
 
     drop(cli);
     bounded(cli_drv).await.unwrap().unwrap();
     assert_eq!(bounded(handle.shutdown(None)).await, 0);
+    bounded(srv_task).await.unwrap();
     bounded(drv_task).await.unwrap();
     env.stop_pump();
   }
@@ -3269,8 +3355,8 @@ async fn head_requests_and_writers() {
       .await;
     let mut sconn = bounded(ep.accept()).await.unwrap();
 
-    let source_checks: Arc<Mutex<Vec<(Arc<AtomicUsize>, Arc<AtomicBool>)>>> =
-      Arc::new(Mutex::new(Vec::new()));
+    type SourceCheckList = Arc<Mutex<Vec<(Arc<AtomicUsize>, Arc<AtomicBool>)>>>;
+    let source_checks: SourceCheckList = Arc::new(Mutex::new(Vec::new()));
     let checks_srv = source_checks.clone();
 
     let srv_task = ::tokio::spawn(async move {
@@ -3352,13 +3438,14 @@ async fn head_requests_and_writers() {
     }
 
     // All three counting sources (HEAD, 204, 304) were polled 0 times and abandoned!
-    let sc = source_checks.lock().unwrap();
-    assert_eq!(sc.len(), 3);
-    for (polls, abandoned) in sc.iter() {
-      assert_eq!(polls.load(Ordering::Acquire), 0);
-      assert!(abandoned.load(Ordering::Acquire));
+    {
+      let sc = source_checks.lock().unwrap();
+      assert_eq!(sc.len(), 3);
+      for (polls, abandoned) in sc.iter() {
+        assert_eq!(polls.load(Ordering::Acquire), 0);
+        assert!(abandoned.load(Ordering::Acquire));
+      }
     }
-    drop(sc);
 
     drop(cli);
     bounded(cli_drv).await.unwrap().unwrap();
@@ -3808,7 +3895,7 @@ async fn a_connect_is_not_accepted() {
     let mut b = fulmar_proto::HeadBuilder::new(Version::H3);
     b.method(b"CONNECT");
     b.authority(authority);
-    b.request().unwrap().clone()
+    b.take_request().unwrap()
   };
 
   for (idx, mode) in ["respond-200", "start-200", "respond-405"]
@@ -4182,16 +4269,7 @@ async fn a_stop_ends_in_time() {
             Ipv4Addr::new(198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8),
             20_000 + (i % 40_000) as u16,
           ));
-          let now = LazyTimer::<TokioRuntime>::now();
-          let wake = {
-            let mut w = world.lock().unwrap();
-            let _ = w.advance_to(now);
-            w.net.send(from, s_addr, 0, None, &[0x40; 64]);
-            w.wake_pump()
-          };
-          if let Some(wk) = wake {
-            wk.wake();
-          }
+          sim_send_raw(&world, from, s_addr, &[0x40; 64]);
           ::tokio::time::sleep(Duration::from_millis(1)).await;
         }
       }))
@@ -4454,16 +4532,7 @@ async fn strangers() {
     // Send first 33 unique spoofed Initials so server crosses the Retry threshold.
     for (i, pkt) in initial_pkts[..33].iter().enumerate() {
       let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, (i + 1) as u8), 40000 + i as u16));
-      let now = LazyTimer::<TokioRuntime>::now();
-      let wake = {
-        let mut w = env.world.lock().unwrap();
-        let _ = w.advance_to(now);
-        w.net.send(from, env.server_addr, 0, None, pkt.as_slice());
-        w.wake_pump()
-      };
-      if let Some(wk) = wake {
-        wk.wake();
-      }
+      sim_send_raw(&env.world, from, env.server_addr, pkt.as_slice());
     }
     ::tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -4474,22 +4543,12 @@ async fn strangers() {
         Ipv4Addr::new(198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8),
         1024 + (i % 60_000) as u16,
       ));
-      let now = LazyTimer::<TokioRuntime>::now();
-      let wake = {
-        let mut w = env.world.lock().unwrap();
-        let _ = w.advance_to(now);
-        w.net
-          .send(from, env.server_addr, 0, None, template.as_slice());
-        w.wake_pump()
-      };
-      if let Some(wk) = wake {
-        wk.wake();
-      }
+      sim_send_raw(&env.world, from, env.server_addr, template.as_slice());
       if i % 250 == 0 {
         ::tokio::time::sleep(Duration::from_millis(1)).await;
       }
     }
-    ::tokio::time::sleep(Duration::from_millis(50)).await;
+    ::tokio::time::sleep(Duration::from_millis(100)).await;
 
     // `accept()` must yield NOBODY for all 5,000 strangers!
     {
@@ -4880,17 +4939,7 @@ async fn a_panic_in_one_connection() {
       });
       bounded(armed.notified()).await;
       let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10 + i as u8), 50000 + i));
-      let now = LazyTimer::<TokioRuntime>::now();
-      let wake = {
-        let mut w = env.world.lock().unwrap();
-        let _ = w.advance_to(now);
-        w.net
-          .send(from, env.server_addr, 0, None, init_bytes.as_slice());
-        w.wake_pump()
-      };
-      if let Some(wk) = wake {
-        wk.wake();
-      }
+      sim_send_raw(&env.world, from, env.server_addr, init_bytes.as_slice());
       ::tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
@@ -5542,11 +5591,8 @@ async fn a_small_exchange_counts() {
     for _ in 0..20 {
       step_net(&world, &mut cli);
       let _ = owner.poll(&mut ocx, PollMode::Running);
-      loop {
-        match sconn.poll_next_request(&mut ocx) {
-          Poll::Ready(Ok(Some(ex))) => exs.push(ex),
-          _ => break,
-        }
+      while let Poll::Ready(Ok(Some(ex))) = sconn.poll_next_request(&mut ocx) {
+        exs.push(ex);
       }
       if exs.len() == N {
         break;

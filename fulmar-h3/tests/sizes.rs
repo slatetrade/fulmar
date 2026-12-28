@@ -220,7 +220,7 @@ fn sizes() {
     }
   }
 
-  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut server = Engine::<Server>::new(s_cfg.clone(), ShardId::new(0), false, start).unwrap();
   let mut clients: Vec<Engine<Client>> = (0..N)
     .map(|_| Engine::<Client>::new(c_cfg.clone(), false, start).unwrap())
     .collect();
@@ -295,6 +295,8 @@ fn sizes() {
   drop(server);
   let after_server_dropped = live_bytes();
   let server_total = after_clients_dropped.saturating_sub(after_server_dropped);
+  // Keep endpoint-level `s_cfg` (with its session cache) alive until after `server_total` is read.
+  drop(s_cfg);
 
   let client_per_conn = client_total / N;
   let server_per_conn = server_total / N;
