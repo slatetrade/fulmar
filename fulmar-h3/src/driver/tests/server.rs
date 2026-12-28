@@ -3599,15 +3599,20 @@ async fn peer_closed_hears() {
     let _ = cli.engine.finish(t, key, None);
     let srv = ::tokio::spawn(async move {
       let mut f = std::pin::pin!(resp.peer_closed());
-      let mut cx = Context::from_waker(Waker::noop());
-      assert!(f.as_mut().poll(&mut cx).is_pending());
+      {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(f.as_mut().poll(&mut cx).is_pending());
+      }
       let got = req.into_body().collect(1024).await.unwrap();
       assert_eq!(got, b"clean");
       ::tokio::time::sleep(Duration::from_millis(20)).await;
-      assert!(
-        f.as_mut().poll(&mut cx).is_pending(),
-        "clean request completion must NOT resolve peer_closed"
-      );
+      {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+          f.as_mut().poll(&mut cx).is_pending(),
+          "clean request completion must NOT resolve peer_closed"
+        );
+      }
       drop(f);
       resp
         .respond(Response::new(StatusCode::OK).with_body("done"))
@@ -3802,7 +3807,7 @@ async fn a_connect_is_not_accepted() {
     let mut b = fulmar_proto::HeadBuilder::new(Version::H3);
     b.method(b"CONNECT");
     b.authority(authority);
-    b.request().unwrap()
+    b.request().unwrap().clone()
   };
 
   for (idx, mode) in ["respond-200", "start-200", "respond-405"]
@@ -5423,7 +5428,7 @@ async fn a_small_exchange_counts() {
     let _ = owner.poll(&mut ocx, PollMode::Running);
     let ex = match sconn.poll_next_request(&mut ocx) {
       Poll::Ready(Ok(Some(ex))) => ex,
-      other => panic!("warm next_request: {other:?}"),
+      _ => panic!("warm next_request did not yield exchange"),
     };
     let mut rf = std::pin::pin!(
       ex.responder
@@ -5470,7 +5475,7 @@ async fn a_small_exchange_counts() {
     // App pops exchange from conn queue (lock 3).
     let ex = match sconn.poll_next_request(&mut ocx) {
       Poll::Ready(Ok(Some(ex))) => ex,
-      other => panic!("alone next_request: {other:?}"),
+      _ => panic!("alone next_request did not yield exchange"),
     };
     // Verify NO InboundCell was allocated for empty GET body!
     assert!(matches!(

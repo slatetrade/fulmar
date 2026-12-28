@@ -141,8 +141,8 @@ async fn handle_shape(exchange: Exchange) {
   }
   let req_tr = body.trailers();
 
-  if path.starts_with("/known/") {
-    let n: usize = path["/known/".len()..].parse().unwrap_or(0);
+  if let Some(size_str) = path.strip_prefix("/known/") {
+    let n: usize = size_str.parse().unwrap_or(0);
     let payload: Vec<u8> = (0..n).map(|i| ((i * 19 + 3) % 251) as u8).collect();
     let _ = responder
       .respond(Response::new(StatusCode::OK).with_body(Bytes::from(payload)))
@@ -234,8 +234,7 @@ async fn run_provider_thousand(provider: Arc<CryptoProvider>, spawn_handlers: bo
   let cli_drv_task = tokio::spawn(cli_drv);
 
   let mut tasks = Vec::new();
-  let count = if spawn_handlers { 500 } else { 500 };
-  for i in 0..count {
+  for i in 0..500usize {
     let conn = conn.clone();
     let fut = async move {
       match i % 8 {

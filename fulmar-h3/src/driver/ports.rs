@@ -193,7 +193,7 @@ impl<T> Table<T> {
   }
 }
 
-/// Client-only fields stored in [`Port::role`] on [`Client`] and omitted (`()`) on [`Server`].
+/// Client-only fields stored in [`Port::role`] on [`Client`] and omitted (`()`) on [`Server`](crate::engine::Server).
 pub(crate) struct ClientPort<S: Sharing> {
   pub(crate) reply: Option<S::Ref<Reply<OwnerAnswer<S>, S>>>,
   pub(crate) body: PortBody,
@@ -201,7 +201,7 @@ pub(crate) struct ClientPort<S: Sharing> {
   pub(crate) chunk_taken: bool,
 }
 
-/// Server-only fields stored in [`Port::role`] on [`Server`] and omitted (`()`) on [`Client`].
+/// Server-only fields stored in [`Port::role`] on [`Server`](crate::engine::Server) and omitted (`()`) on [`Client`].
 pub(crate) struct ServerPort<S: Sharing> {
   pub(crate) ours: bool,
   pub(crate) omit: bool,
