@@ -16,7 +16,7 @@ use crate::{
 use core::{
   future::{Future, poll_fn},
   pin::Pin,
-  task::{Context, Poll, Wake, Waker},
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 use fulmar_net::{
@@ -44,6 +44,7 @@ use std::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
   },
+  task::Wake,
   thread,
   time::Instant,
 };

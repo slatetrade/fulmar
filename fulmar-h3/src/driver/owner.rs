@@ -2243,7 +2243,7 @@ where
       && let Some(port) = ports.get_mut(key)
     {
       if let Some(reply) = port.reply.take() {
-        reply_to_answer = Some(reply);
+        reply_to_answer = Some((reply, err));
         should_settle = true;
       } else if let Some(col) = port.collecting.take() {
         waker = col.reply.put(Err(err));
@@ -2254,7 +2254,7 @@ where
         ports.mark_news(key);
       }
     }
-    if let Some(reply) = reply_to_answer {
+    if let Some((reply, err)) = reply_to_answer {
       self.answer(reply, OwnerAnswer::Err(SendError::new(err, None)), lease);
     } else {
       push_or_wake(lease, waker);
