@@ -44,7 +44,8 @@ def mixed_uris(name, case, port, fixture):
 
 
 def config(metric, name, family, binary, case, fixture, cpus, h2load, port, tc_stats=None):
-    count = max(200, case["concurrency"], 2 * case["connections"] * case["streams"])
+    count = max(200, case["concurrency"], 2 * case["connections"] * case["streams"],
+                case.get("profile_requests", 0))
     value = {"metric": metric, "role": "server" if family == "server" else "client",
              "contender": name, "family": family, "port": port if family == "server" else None,
              "target_cpus": cpus["server"] if family == "server" else cpus["load"],

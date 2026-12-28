@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Plan and run paired server measurements on one host per case."""
+
+import argparse
+import contextlib
+import fnmatch
+import gzip
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import statistics
+import tempfile
+
+import cases
+import full
+import native
+import profile as socket_profile
+import run
+
+
+BASE = "abfe0f1c1789193b18430cb884c6c454615c8f1e"
+SCREEN = {f"8a-h2-{transport}-c{connections}-m100"
+          for transport in ("plain", "tls") for connections in (1, 32)}
+VARIANTS = ("base", "16", "32", "64")
+MAX_CALLGRIND_BYTES = 128 * 1024 * 1024
+
+
+def extra_cases():
+    delay = cases.case("8a", "h2", False, connections=1, streams=20, path="/delay")
+    delay.update(id="handler-h2-plain-delay", handler="delay-1ms")
+    upload = cases.case("8a", "h2", False, method="POST", connections=1, streams=20,
+                        path="/post200", request_bytes=200)
+    upload.update(id="handler-h2-plain-post200", handler="post-200")
+    return [delay, upload]
+
+
+def selected_cases(mode, selection):
+    available = [entry for entry in cases.cases() if entry["row"] in ("8a", "8b", "8c", "8d")]
+    if mode == "screen":
+        available = [entry for entry in available if entry["id"] in SCREEN]
+    elif mode == "full":
+        available += extra_cases()
+    else:
+        raise ValueError("mode must be screen or full")
+    filters = [part.strip() for part in selection.split(",") if part.strip()]
+    if not filters or filters == ["all"]:
+        return available
+    result = [entry for entry in available if any(
+        token == entry["id"] or token == cases.group(entry) or fnmatch.fnmatchcase(entry["id"], token)
+        for token in filters)]
+    if not result:
+        raise ValueError("no paired cases match the selection")
+    return result
+
+
+def plan(mode, selection):
+    slots = [("ubuntu-24.04", "x86_64", n) for n in range(1, 5)] + [
+        ("ubuntu-24.04-arm", "aarch64", n) for n in range(1, 3)]
+    return {"include": [{"os": os_name, "arch": arch, "slot": slot, "case": entry["id"]}
+                        for entry in selected_cases(mode, selection) for os_name, arch, slot in slots]}
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def elf_arch(path):
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    if len(header) != 20 or header[:4] != b"\x7fELF" or header[4] != 2 or header[5] not in (1, 2):
+        raise ValueError(f"invalid 64-bit ELF: {path}")
+    machine = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
+    return {62: "x86_64", 183: "aarch64"}.get(machine, "unknown")
+
+
+def recorded_hashes(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            raise ValueError(f"invalid hash record in {path}")
+        name = PurePosixPath(parts[1].lstrip("*")).parts
+        key = "/".join(name[-2:])
+        if key in result:
+            raise ValueError(f"duplicate hash for {key}")
+        result[key] = parts[0]
+    return result
+
+
+def adapter_digest():
+    spec = importlib.util.spec_from_file_location("paired_build", Path(__file__).with_name("paired-build.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.adapter_digest(Path(__file__).resolve().parents[2])
+
+
+def verify_build(build, load, candidate_sha, arch, mode, limit):
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+        raise ValueError("candidate must be a full lowercase SHA")
+    provenance = build / "provenance"
+    source = read_json(provenance / "source.json")
+    if source.get("base_sha") != BASE or source.get("candidate_sha") != candidate_sha:
+        raise ValueError("build commits do not match the requested pair")
+    if source.get("adapter_sha256") != adapter_digest():
+        raise ValueError("benchmark adapter differs from the built adapter")
+    if mode == "full" and (source.get("candidate_limit") != int(limit)
+            or source["variants"][limit]["serve_sha256"] != source.get("candidate_serve_sha256")):
+        raise ValueError("selected variant is not the exact candidate source")
+    if (provenance / "rustc.txt").read_text().strip() != run.command_output(["rustc", "-vV"]):
+        raise ValueError("measurement Rust toolchain differs from the build")
+    for suffix in ("graph", "count-graph"):
+        reference = (provenance / f"{suffix}-base.txt").read_bytes()
+        if any((provenance / f"{suffix}-{name}.txt").read_bytes() != reference for name in VARIANTS):
+            raise ValueError(f"variant {suffix} differs")
+    inputs = recorded_hashes(provenance / "inputs.sha256")
+    for name in ("Cargo.lock", "graph-base.txt", "count-graph-base.txt"):
+        if inputs.get(f"provenance/{name}") != sha256(provenance / name):
+            raise ValueError(f"build input hash differs: {name}")
+    hashes = recorded_hashes(provenance / "binaries.sha256")
+    timing = read_json(provenance / "timing-sha256.json")
+    if set(timing) != set(VARIANTS) or len(set(timing.values())) != len(VARIANTS):
+        raise ValueError("timing binary hashes are not distinct")
+    binaries = {}
+    for variant in VARIANTS:
+        for suffix in ("", "-count"):
+            name = "server-fulmar" + suffix
+            path = (build / "bin" / variant / name).resolve()
+            if hashes.get(f"{variant}/{name}") != sha256(path) or elf_arch(path) != arch:
+                raise ValueError(f"binary hash or architecture differs: {variant}/{name}")
+            if not suffix and timing[variant] != hashes[f"{variant}/{name}"]:
+                raise ValueError(f"timing hash differs for {variant}")
+        binaries[variant] = (build / "bin" / variant / "server-fulmar").resolve()
+    h2load = (load / "bin" / "h2load").resolve()
+    load_hashes = recorded_hashes(load / "provenance" / "binaries.sha256")
+    if load_hashes.get("bin/h2load") != sha256(h2load) or elf_arch(h2load) != arch:
+        raise ValueError("h2load hash or architecture differs")
+    return source, binaries, h2load
+
+
+def describe(values):
+    if not values:
+        return None
+    return {"median": statistics.median(values), "min": min(values), "max": max(values)}
+
+
+def sample_valid(sample, case, mode):
+    try:
+        valid, reason = full.valid_sample(sample)
+        if not valid:
+            return valid, reason
+        completed, elapsed = sample["completed"], sample["elapsed_ns"]
+        if (not isinstance(completed, int) or isinstance(completed, bool) or completed <= 0
+                or not isinstance(elapsed, int) or isinstance(elapsed, bool) or elapsed <= 0
+                or sample.get("response_bytes") != case["response_bytes"]
+                or sample.get("application_protocol") != full.expected_protocol(case)):
+            return False, "inconsistent completion, body or protocol"
+        cpu = (sample["user_ns"] + sample["sys_ns"]) / completed
+        if not math.isfinite(cpu) or cpu <= 0 or not math.isclose(sample["cpu_ns_per_exchange"], cpu, rel_tol=1e-12):
+            return False, "inconsistent CPU per exchange"
+        rps = completed * 1e9 / elapsed
+        if not math.isfinite(sample["rps"]) or not math.isclose(sample["rps"], rps, rel_tol=1e-12):
+            return False, "inconsistent throughput"
+        if mode == "fixed" and (not all(isinstance(sample.get(name), (int, float))
+                                        and not isinstance(sample[name], bool)
+                                        and math.isfinite(sample[name]) and sample[name] >= 0
+                                        for name in ("p50_us", "p99_us")) or sample["p50_us"] > sample["p99_us"]):
+            return False, "invalid fixed-rate latency"
+        return True, None
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return False, "invalid measurement fields"
+
+
+def summarize(record):
+    variants = record["variants"]
+    rounds = record["expected_rounds"]
+    selected = {}
+    problems = []
+    for mode in ("saturated", "fixed"):
+        for variant in variants:
+            samples = [item for item in record["rounds"]
+                       if item["mode"] == mode and item["variant"] == variant]
+            ids = [item["round"] for item in samples]
+            if sorted(ids) != list(range(1, rounds + 1)) or any(not item["valid"] for item in samples):
+                problems.append(f"{variant} {mode} has missing or invalid rounds")
+            selected[mode, variant] = {item["round"]: item for item in samples if item["valid"]}
+    if problems:
+        return {"complete": False, "problems": problems, "variants": {}, "comparisons": {}}
+    summary = {}
+    for variant in variants:
+        saturated = list(selected["saturated", variant].values())
+        fixed = list(selected["fixed", variant].values())
+        summary[variant] = {
+            "cpu_ns_per_exchange": describe([item["cpu_ns_per_exchange"] for item in saturated]),
+            "user_ns_per_exchange": describe([item["user_ns"] / item["completed"] for item in saturated]),
+            "sys_ns_per_exchange": describe([item["sys_ns"] / item["completed"] for item in saturated]),
+            "exchanges_per_second": describe([item["rps"] for item in saturated]),
+            "fixed_p50_us": describe([item["p50_us"] for item in fixed]),
+            "fixed_p99_us": describe([item["p99_us"] for item in fixed]),
+        }
+    comparisons = {}
+    for variant in variants:
+        if variant == "base":
+            continue
+        ratios = [selected["saturated", variant][number]["cpu_ns_per_exchange"] /
+                  selected["saturated", "base"][number]["cpu_ns_per_exchange"]
+                  for number in range(1, rounds + 1)]
+        median_ratio = statistics.median(ratios)
+        comparisons[variant] = {"paired_cpu_ratio": describe(ratios),
+                                "ratio_of_cpu_medians": summary[variant]["cpu_ns_per_exchange"]["median"] /
+                                                        summary["base"]["cpu_ns_per_exchange"]["median"],
+                                "within_three_percent": median_ratio <= 1.03}
+        if record["case"]["row"] == "8a" and record["case"]["protocol"] == "h2" and record["case"]["streams"] == 100:
+            comparisons[variant]["forty_percent_cpu_reduction"] = median_ratio <= 0.60
+    return {"complete": True, "problems": [], "variants": summary, "comparisons": comparisons}
+
+
+def workload(case, calibration):
+    fastest = max(value["rps"] for value in calibration)
+    slowest = min(value["rps"] for value in calibration)
+    if not math.isfinite(fastest) or not math.isfinite(slowest) or slowest <= 0:
+        raise ValueError("calibration did not produce a positive rate")
+    if case["row"] == "8c":
+        return 0, 0, max(1, int(slowest / 3))
+    calibration_count = 40 if case["row"] == "8d" else max(2000, 2 * case["connections"] * case["streams"])
+    saturated = full.saturated_count(case, calibration_count, fastest, slowest)
+    rate = max(1, int(slowest / (3 * case["connections"])))
+    fixed = max(200, min(100_000, rate * case["connections"]))
+    if case.get("handler") == "delay-1ms":
+        saturated = 20_000
+        fixed = 20_000
+    if fixed / (rate * case["connections"]) > 60:
+        raise ValueError("fixed-rate workload would exceed the per-round time budget")
+    return saturated, fixed, rate
+
+
+def futex_per_exchange(diagnostic):
+    calls = diagnostic.get("syscalls")
+    completed = diagnostic.get("completed")
+    if (diagnostic.get("status") != "ok" or not isinstance(calls, dict) or not calls
+            or not isinstance(completed, int) or isinstance(completed, bool) or completed <= 0):
+        return None
+    total = 0
+    for name, value in calls.items():
+        if name == "futex" or name.startswith("futex_"):
+            if (not isinstance(value, dict) or not isinstance(value.get("calls"), int)
+                    or isinstance(value["calls"], bool) or value["calls"] < 0):
+                return None
+            total += value["calls"]
+    return total / completed
+
+
+def inbox_costs(diagnostic):
+    if diagnostic.get("status") != "ok":
+        return {"status": "unavailable", "reason": diagnostic.get("reason", "Callgrind unavailable")}
+    directory = Path(diagnostic.get("artifact_dir", ""))
+    costs = {}
+    total = 0
+    try:
+        for source in diagnostic.get("callgrind_sources", []):
+            name = source.get("path", "")
+            if not isinstance(name, str) or Path(name).name != name or not re.fullmatch(r"callgrind\.\d+\.1(?:\.gz)?", name):
+                raise ValueError("invalid Callgrind artifact name")
+            path = directory / name
+            with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as stream:
+                data = stream.read(MAX_CALLGRIND_BYTES + 1)
+            if len(data) > MAX_CALLGRIND_BYTES or hashlib.sha256(data).hexdigest() != source.get("sha256"):
+                raise ValueError("Callgrind artifact size or hash differs")
+            part_total, part_costs, _ = socket_profile.parse_callgrind(data.decode("utf-8", errors="replace"))
+            total += part_total
+            for name, count in part_costs.items():
+                if "inbox" in name.lower():
+                    costs[name] = costs.get(name, 0) + count
+        if total <= 0:
+            raise ValueError("no validated Callgrind sources")
+        names = socket_profile.demangle(costs)
+        return {"status": "ok", "total_ir": total,
+                "reason": None if costs else "no visible inbox symbols in the validated profile",
+                "functions": [{"name": names[name], "raw_name": name, "self_ir": count,
+                               "fraction": count / total}
+                              for name, count in sorted(costs.items(), key=lambda item: (-item[1], item[0]))]}
+    except (OSError, ValueError, socket_profile.Invalid) as error:
+        return {"status": "unavailable", "reason": str(error)}
+
+
+def measure(variant, binary, case, fixture, cpus, out, requests, rate, h2load, shaping):
+    if case["row"] == "8c":
+        verified, sample, evidence = full.mixed_sample("fulmar", binary, case, fixture, cpus,
+                                                       out, rate, h2load, shaping)
+        return verified, sample, evidence
+    verified, sample = full.server_sample("fulmar", binary, case, fixture, cpus, out, requests, rate, h2load)
+    return verified, sample, sample.get("idle_evidence")
+
+
+def profile(variant, binary, case, fixture, cpus, raw, h2load, shaping, metric):
+    raw.mkdir(parents=True, exist_ok=True)
+    selected = dict(case)
+    if metric == "strace" and case["row"] != "8c":
+        selected["profile_requests"] = (1000 if case["row"] == "8d" else
+                                        max(10_000, 20 * case["connections"] * case["streams"]))
+    try:
+        result = full.run_profile(metric, ("fulmar", "server", binary), selected, fixture, cpus,
+                                  raw, h2load, Path("unused"), shaping)
+    except Exception as error:
+        result = {"status": "failed", "reason": repr(error)}
+    result["variant"] = variant
+    if metric == "strace":
+        result["futex_per_exchange"] = futex_per_exchange(result)
+    if metric == "callgrind":
+        result["inbox"] = inbox_costs(result)
+    return result
+
+
+def allocation(variant, binary, case, fixture, cpus, raw, h2load, shaping):
+    count_binary = binary.with_name(binary.name + "-count")
+    try:
+        if case["row"] == "8c":
+            _, sample, evidence = full.mixed_sample("fulmar", count_binary, case, fixture, cpus,
+                                                    raw / "alloc.json", None, h2load, shaping, counting=True)
+            result = sample["allocation_evidence"]
+            result["mixed_evidence"] = evidence
+        else:
+            requests = max(200, 10 * case["connections"] * case["streams"])
+            result = full.server_allocations("fulmar", count_binary, case, fixture, cpus,
+                                             raw / "alloc.json", requests, h2load)
+    except Exception as error:
+        result = {"status": "failed", "reason": repr(error)}
+    result["variant"] = variant
+    return result
+
+
+def case_run(case, mode, variants, binaries, fixture, cpus, h2load, shaping, out, raw, machine, rounds):
+    out.mkdir(parents=True, exist_ok=True)
+    raw.mkdir(parents=True, exist_ok=True)
+    result_path = out / "paired.json"
+    record = {"schema_version": 1, "kind": "paired-server", "mode": mode, "case": case,
+              "run": machine, "variants": list(variants), "expected_rounds": rounds,
+              "validation": {}, "calibration": [], "rounds": [], "scenario_evidence": [],
+              "strace": [], "allocations": [], "callgrind": [], "failures": [], "summary": None,
+              "finished": False}
+    full.save(result_path, record)
+    initial = 40 if case["row"] == "8d" else max(2000, 2 * case["connections"] * case["streams"])
+    for variant in variants:
+        directory = raw / variant
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            verified, sample, evidence = measure(variant, binaries[variant], case, fixture, cpus,
+                                                 directory / "calibration.json", initial, None, h2load, shaping)
+            valid, reason = sample_valid(sample, case, "saturated")
+            record["validation"][variant] = verified
+            record["calibration"].append({"variant": variant, "valid": valid, "invalid_reason": reason,
+                                          **sample, "scenario_evidence": evidence})
+        except Exception as error:
+            record["failures"].append({"variant": variant, "stage": "calibration", "error": repr(error)})
+        full.save(result_path, record)
+    if len(record["calibration"]) != len(variants):
+        record["summary"] = {"complete": False, "problems": ["calibration failed"], "variants": {}, "comparisons": {}}
+        record["finished"] = True
+        full.save(result_path, record)
+        return record
+    try:
+        saturated, fixed, rate = workload(case, record["calibration"])
+    except ValueError as error:
+        record["failures"].append({"stage": "calibration", "error": str(error)})
+        record["summary"] = {"complete": False, "problems": [str(error)], "variants": {}, "comparisons": {}}
+        record["finished"] = True
+        full.save(result_path, record)
+        return record
+    record["load"] = {"saturated_requests": saturated, "fixed_requests": fixed,
+                      "fixed_rate_per_connection": rate}
+    for mode_name in ("saturated", "fixed"):
+        for number in range(1, rounds + 1):
+            shift = (number - 1) % len(variants)
+            order = variants[shift:] + variants[:shift]
+            for variant in order:
+                try:
+                    verified, sample, evidence = measure(
+                        variant, binaries[variant], case, fixture, cpus,
+                        raw / variant / f"{mode_name}-{number}.json",
+                        fixed if mode_name == "fixed" else saturated,
+                        rate if mode_name == "fixed" else None, h2load, shaping)
+                    valid, reason = sample_valid(sample, case, mode_name)
+                    record["validation"][variant] = verified
+                    record["rounds"].append({"variant": variant, "mode": mode_name, "round": number,
+                                             "valid": valid, "invalid_reason": reason, **sample})
+                    if evidence is not None:
+                        record["scenario_evidence"].append({"variant": variant, "mode": mode_name,
+                                                            "round": number, **evidence})
+                except Exception as error:
+                    record["failures"].append({"variant": variant, "mode": mode_name, "round": number,
+                                               "stage": "measurement", "error": repr(error)})
+                full.save(result_path, record)
+    record["summary"] = summarize(record)
+    full.save(result_path, record)
+    for variant in variants:
+        traced = profile(variant, binaries[variant], case, fixture, cpus,
+                         raw / variant, h2load, shaping, "strace")
+        record["strace"].append(traced)
+        if traced.get("status") != "ok" or traced.get("futex_per_exchange") is None:
+            record["failures"].append({"variant": variant, "stage": "strace",
+                                       "error": traced.get("reason", "futex counts unavailable")})
+        if mode == "full":
+            counted = allocation(variant, binaries[variant], case, fixture, cpus,
+                                 raw / variant, h2load, shaping)
+            record["allocations"].append(counted)
+            if counted.get("status") != "ok":
+                record["failures"].append({"variant": variant, "stage": "allocations",
+                                           "error": counted.get("reason", "allocation count unavailable")})
+        if (mode == "full" and case["row"] == "8a" and case["protocol"] == "h2"
+                and case["connections"] == 1 and case["streams"] == 100 and "handler" not in case):
+            callgrind = profile(variant, binaries[variant], case, fixture, cpus,
+                                raw / variant, h2load, shaping, "callgrind")
+            record["callgrind"].append(callgrind)
+            if callgrind.get("status") != "ok":
+                record["failures"].append({"variant": variant, "stage": "callgrind",
+                                           "error": callgrind.get("reason", "Callgrind unavailable")})
+        full.save(result_path, record)
+    if record["summary"]["complete"]:
+        for variant, comparison in record["summary"]["comparisons"].items():
+            value = next((entry.get("futex_per_exchange") for entry in record["strace"]
+                          if entry.get("variant") == variant), None)
+            comparison["futex_per_exchange"] = value
+            if case["row"] == "8a" and case["protocol"] == "h2" and case["streams"] == 100:
+                comparison["futex_below_0_05"] = value < 0.05 if value is not None else None
+    record["finished"] = True
+    full.save(result_path, record)
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    planning = sub.add_parser("plan")
+    planning.add_argument("--mode", choices=("screen", "full"), required=True)
+    planning.add_argument("--select", default="all")
+    execute = sub.add_parser("run")
+    execute.add_argument("--mode", choices=("screen", "full"), required=True)
+    execute.add_argument("--case", required=True)
+    execute.add_argument("--slot", required=True)
+    execute.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
+    execute.add_argument("--candidate-sha", required=True)
+    execute.add_argument("--limit", choices=("16", "32", "64"), default="16")
+    execute.add_argument("--rounds", type=int, default=5)
+    execute.add_argument("--build", type=Path, required=True)
+    execute.add_argument("--load", type=Path, required=True)
+    execute.add_argument("--out", type=Path, required=True)
+    execute.add_argument("--raw", type=Path, required=True)
+    args = parser.parse_args()
+    if args.action == "plan":
+        print(json.dumps(plan(args.mode, args.select), separators=(",", ":")))
+        return
+    if args.rounds < 5:
+        parser.error("at least five paired rounds are required")
+    if platform.machine() != args.arch:
+        parser.error("runner architecture differs from the requested slot")
+    chosen = selected_cases(args.mode, args.case)
+    if len(chosen) != 1 or chosen[0]["id"] != args.case:
+        parser.error("--case must name exactly one case")
+    source, binaries, h2load = verify_build(args.build.resolve(), args.load.resolve(), args.candidate_sha,
+                                            args.arch, args.mode, args.limit)
+    variants = list(VARIANTS) if args.mode == "screen" else ["base", args.limit]
+    cpus = run.topology()
+    os.sched_setaffinity(0, cpus["load"])
+    args.out.mkdir(parents=True, exist_ok=True)
+    args.raw.mkdir(parents=True, exist_ok=True)
+    machine = {"slot": args.slot, "arch": args.arch, "runner": os.getenv("RUNNER_NAME"),
+               "run_id": os.getenv("GITHUB_RUN_ID"), "cpu_topology": cpus,
+               "lscpu": run.command_output(["lscpu"]), "kernel": platform.release(),
+               "clock_ticks_per_second": full.TICK, "source": source,
+               "h2load": run.command_output([str(h2load), "--version"]),
+               "h2load_sha256": sha256(h2load), "rustc": run.command_output(["rustc", "-vV"])}
+    with tempfile.TemporaryDirectory(prefix="paired-fixture-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
+        fixture = native.prepare(tmp)
+        shape = full.shaped_loopback(args.raw / "qdisc.json") if chosen[0]["row"] == "8c" else contextlib.nullcontext(None)
+        with shape as shaping:
+            result = case_run(chosen[0], args.mode, variants, binaries, fixture, cpus, h2load, shaping,
+                              args.out, args.raw, machine, args.rounds)
+    if result["failures"] or not result["summary"]["complete"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
