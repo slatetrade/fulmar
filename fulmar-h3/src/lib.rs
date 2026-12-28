@@ -51,6 +51,8 @@ mod driver;
 pub use driver::{ClientConnection, ClientDriver, Connecting, Udp};
 
 /// HTTP/3 driver bindings for the `tokio` runtime.
+///
+/// The `tokio` feature requires 64-bit atomics.
 #[cfg(all(
   feature = "tokio",
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")

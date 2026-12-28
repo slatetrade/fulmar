@@ -53,6 +53,9 @@ pub(super) struct EndpointSlot {
   pub(super) gso_disable_on_multi: bool,
   pub(super) block_after_gso_disable: Option<usize>,
   pub(super) block_after_sends: Option<usize>,
+  pub(super) block_sends_remaining: Option<usize>,
+  pub(super) room_opened_at: Option<Instant>,
+  pub(super) sent_after_open_at: Option<Instant>,
 }
 
 impl EndpointSlot {
@@ -81,6 +84,9 @@ impl EndpointSlot {
       gso_disable_on_multi: false,
       block_after_gso_disable: None,
       block_after_sends: None,
+      block_sends_remaining: None,
+      room_opened_at: None,
+      sent_after_open_at: None,
     }
   }
 }
@@ -361,6 +367,22 @@ impl UdpIo for SimSocket {
         return out;
       }
 
+      if let Some(rem) = slot.block_sends_remaining
+        && rem > 0
+      {
+        let next = rem - 1;
+        slot.block_sends_remaining = Some(next);
+        if next == 0 {
+          slot.room_opened_at = Some(now);
+          slot.writable = true;
+        }
+        drop(w);
+        for wk in wake_list {
+          wk.wake();
+        }
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+      }
+
       if !slot.writable {
         drop(w);
         for wk in wake_list {
@@ -377,6 +399,9 @@ impl UdpIo for SimSocket {
         }
         (Err(io::Error::from(io::ErrorKind::WouldBlock)), wake_list)
       } else {
+        if slot.room_opened_at.is_some() && slot.sent_after_open_at.is_none() {
+          slot.sent_after_open_at = Some(now);
+        }
         if let Some(left) = slot.block_after_sends {
           if left == 0 {
             slot.block_after_sends = None;

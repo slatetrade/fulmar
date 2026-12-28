@@ -15,7 +15,7 @@ publish = false
 
 [features]
 default = ["tls-aws-lc-rs", "tokio"]
-# The driver on tokio.
+# The driver on tokio. Requires 64-bit atomics.
 tokio = ["dep:tokio", "dep:quinn-udp", "dep:agnostic-lite", "dep:fulmar-net", "agnostic-lite/tokio", "fulmar-net/tokio"]
 # A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins, but not
 # inside of quinn-proto: it seals the tokens that prove a client's address with ring.

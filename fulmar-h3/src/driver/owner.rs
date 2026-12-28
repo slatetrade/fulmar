@@ -18,6 +18,7 @@ use core::{
   fmt,
   sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
   task::{Context, Poll},
+  time::Duration,
 };
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
@@ -48,6 +49,10 @@ const MAX_DROP_CLOSE_PACKETS: usize = 2;
 
 /// Retained command-queue capacity floor when shrinking after bursts.
 const MIN_TABLE_SHRINK: usize = 8;
+
+/// Fixed retry delay when `poll_writable` reported ready yet `try_send` immediately blocked
+/// without transmitting anything (e.g. sticky `WRITE_CLOSED` readiness after an ICMP error).
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 type EngineHook<Ro> = Box<dyn FnOnce(&mut Engine<Ro>, ConnId, Instant) + Send + 'static>;
@@ -423,6 +428,9 @@ pub(crate) struct Owner<Ro: DriverRole, U: Udp, S: Sharing> {
   had_open_at_end: bool,
   io_aborted: bool,
   finished: bool,
+  write_backoff: bool,
+  #[cfg(test)]
+  ignore_write_backoff: bool,
   #[cfg(test)]
   on_event: Option<EventObserver<Ro>>,
 }
@@ -455,6 +463,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       had_open_at_end: false,
       io_aborted: false,
       finished: false,
+      write_backoff: false,
+      #[cfg(test)]
+      ignore_write_backoff: false,
       #[cfg(test)]
       on_event: None,
     }
@@ -484,6 +495,8 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       had_open_at_end: false,
       io_aborted: false,
       finished: false,
+      write_backoff: false,
+      ignore_write_backoff: false,
       on_event: Some(Box::new(on_event)),
     }
   }
@@ -531,10 +544,18 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     let mut lease = ScratchLease::acquire(batch, buf_len);
 
     let mut rounds = 0usize;
+    let mut send_state = SendPollState::default();
     loop {
       while rounds < MAX_ROUNDS {
         rounds = rounds.saturating_add(1);
-        let did = self.round(cx, &mut lease, batch, mode, &mut connected_info);
+        let did = self.round(
+          cx,
+          &mut lease,
+          batch,
+          mode,
+          &mut connected_info,
+          &mut send_state,
+        );
         if let Some(done) = self.take_ready(mode, &mut connected_info) {
           self.publish();
           return Poll::Ready(done);
@@ -556,27 +577,43 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       }
       self.publish();
 
-      // 1. Timer: deadline is asked HERE, after the last poll_transmit.
-      let mut wake_again = self
-        .timer
-        .poll(
-          cx,
-          LazyTimer::<U::Runtime>::now(),
-          self.engine.poll_timeout(),
-        )
-        .is_ready();
+      // 1. Timer: deadline is asked HERE, after the last poll_transmit. When write backpressure
+      // saw `poll_writable` ready followed by an immediate `WouldBlock`, cap the sleep at 1 ms
+      // instead of trusting `poll_writable` again in this poll.
+      let now = LazyTimer::<U::Runtime>::now();
+      let deadline = if self.write_backoff && self.staged.is_some() {
+        let retry_at = now.checked_add(WRITE_RETRY_DELAY);
+        match (self.engine.poll_timeout(), retry_at) {
+          (Some(eng), Some(retry)) => Some(eng.min(retry)),
+          (Some(eng), None) => Some(eng),
+          (None, retry) => retry,
+        }
+      } else {
+        self.engine.poll_timeout()
+      };
+      let mut wake_again = if self.timer.poll(cx, now, deadline).is_ready() {
+        self.write_backoff = false;
+        true
+      } else {
+        false
+      };
 
-      // 2. Staged packet: ask socket writability.
+      // 2. Staged packet: ask socket writability unless backed off onto the 1 ms timer.
       if !wake_again
         && self.staged.is_some()
+        && !self.write_backoff
         && let Some(io) = self.io.as_ref()
       {
         match io.poll_writable(cx) {
           Poll::Ready(Ok(())) => {
+            send_state.blocked = false;
+            send_state.believed_writable = true;
             wake_again = true;
           }
           Poll::Ready(Err(err)) => {
             self.staged = None;
+            self.write_backoff = false;
+            send_state = SendPollState::default();
             let now = LazyTimer::<U::Runtime>::now();
             if err.kind() == io::ErrorKind::ConnectionRefused
               && let Some(peer) = self.peer_addr()
@@ -615,6 +652,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     batch: usize,
     mode: PollMode,
     connected_info: &mut Option<Arc<ConnectInfo>>,
+    send_state: &mut SendPollState,
   ) -> bool {
     let now = LazyTimer::<U::Runtime>::now();
     let mut did = false;
@@ -671,9 +709,31 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     // 6. Send: up to 64 packets, sending any staged packet first.
     if let Some(scratch) = lease.get_mut()
       && self.io.is_some()
-      && self.send_batch(now, scratch)
+      && (!send_state.blocked || self.staged.is_none())
     {
-      did = true;
+      let outcome = self.send_batch(now, scratch);
+      if outcome.sent_any {
+        did = true;
+        send_state.blocked = false;
+        send_state.believed_writable = false;
+        self.write_backoff = false;
+      }
+      if outcome.blocked {
+        send_state.blocked = true;
+        if send_state.believed_writable && !outcome.sent_any {
+          #[cfg(test)]
+          let enable_backoff = !self.ignore_write_backoff;
+          #[cfg(not(test))]
+          let enable_backoff = true;
+          if enable_backoff {
+            self.write_backoff = true;
+          }
+        }
+      }
+    }
+    if self.staged.is_none() {
+      self.write_backoff = false;
+      send_state.blocked = false;
     }
     self.observe_stage_and_socket();
 
@@ -765,15 +825,17 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           }
           self.io = None;
           self.staged = None;
+          self.write_backoff = false;
         }
         true
       }
     }
   }
 
-  fn send_batch(&mut self, now: Instant, scratch: &mut IoScratch) -> bool {
+  fn send_batch(&mut self, now: Instant, scratch: &mut IoScratch) -> SendBatchOutcome {
     let mut sent = 0usize;
-    let mut did = false;
+    let mut sent_any = false;
+    let mut blocked = false;
 
     while sent < MAX_PACKETS_PER_ROUND {
       let max_segments = match self.io.as_ref() {
@@ -800,12 +862,15 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       match self.send_one(now, fresh, &scratch.send_buf) {
         SendStep::Sent => {
           sent = sent.saturating_add(1);
-          did = true;
+          sent_any = true;
         }
-        SendStep::WouldBlock { sent_any } => {
-          if sent_any {
-            did = true;
+        SendStep::WouldBlock {
+          sent_any: split_sent,
+        } => {
+          if split_sent {
+            sent_any = true;
           }
+          blocked = true;
           break;
         }
         SendStep::NoSocket => {
@@ -814,7 +879,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       }
     }
 
-    did
+    SendBatchOutcome { sent_any, blocked }
   }
 
   /// Sends either the staged packet (when `fresh` is `None`) or the freshly polled packet in
@@ -1042,6 +1107,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           }
           self.io = None;
           self.staged = None;
+          self.write_backoff = false;
         }
         Event::Failed(_) => {
           if let Some(conn) = self.conn_id()
@@ -1114,9 +1180,14 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         self.had_open_at_end = true;
       }
     }
+    if stage == Stage::Closing && self.staged.as_ref().is_some_and(|pkt| !pkt.is_close) {
+      self.staged = None;
+      self.write_backoff = false;
+    }
     if stage == Stage::Closed && self.io.is_some() {
       self.io = None;
       self.staged = None;
+      self.write_backoff = false;
     }
   }
 
@@ -1227,6 +1298,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     if std::thread::panicking() {
       self.io = None;
       self.staged = None;
+      self.write_backoff = false;
       return;
     }
     if self.closed.is_none()
@@ -1239,11 +1311,16 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     }
     self.io = None;
     self.staged = None;
+    self.write_backoff = false;
   }
 }
 
 #[cfg(test)]
 impl<U: Udp, S: Sharing> Owner<Client, U, S> {
+  pub(crate) fn test_disable_write_backoff(&mut self) {
+    self.ignore_write_backoff = true;
+  }
+
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {
     let conn = self.conn;
     let now = LazyTimer::<U::Runtime>::now();
@@ -1269,6 +1346,17 @@ fn flush_wakers(scratch: &mut IoScratch) {
   for waker in scratch.wake.drain(..) {
     waker.wake();
   }
+}
+
+#[derive(Default)]
+struct SendPollState {
+  blocked: bool,
+  believed_writable: bool,
+}
+
+struct SendBatchOutcome {
+  sent_any: bool,
+  blocked: bool,
 }
 
 enum SendStep {

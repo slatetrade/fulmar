@@ -217,6 +217,10 @@ impl<U: Udp> fmt::Debug for ClientDriver<U> {
 
 #[cfg(test)]
 impl<U: Udp> ClientDriver<U> {
+  pub(crate) fn test_disable_write_backoff(&mut self) {
+    self.owner.test_disable_write_backoff();
+  }
+
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {
     self.owner.test_prepare_last_fetch_panic();
   }
