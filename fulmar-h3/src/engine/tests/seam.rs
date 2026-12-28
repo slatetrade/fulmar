@@ -285,6 +285,7 @@ fn run_server_seam_seed(
   let mut bodies: BTreeMap<StreamKey, Vec<u8>> = BTreeMap::new();
   let mut ended_ok: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
   let mut failed_or_dropped: BTreeMap<usize, bool> = BTreeMap::new();
+  let mut diag: Vec<String> = Vec::new();
   let mut evs = Vec::new();
   let mut buf = Vec::with_capacity(16_384);
 
@@ -346,6 +347,12 @@ fn run_server_seam_seed(
         }
       }
       if server.poll_timeout().is_some_and(|t| t <= at) {
+        if seed == 165 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
+          diag.push(format!(
+            "rand step={step} t={:?} server.handle_timeout",
+            at.saturating_duration_since(start)
+          ));
+        }
         server.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -359,10 +366,18 @@ fn run_server_seam_seed(
       evs.push(ev);
     }
     for ev in &evs {
-      match *ev {
+      match ev {
         Event::Head(key) => {
+          let key = *key;
           if let Some(req) = server.take_request(key) {
             let sidx = by_path[req.head().path()];
+            if seed == 165 {
+              diag.push(format!(
+                "rand step={step} t={:?} Event::Head sidx={sidx} key_idx={}",
+                net.now().saturating_duration_since(start),
+                key.index
+              ));
+            }
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
             // Immediately check invariants BEFORE releasing.
@@ -377,11 +392,45 @@ fn run_server_seam_seed(
           }
         }
         Event::Failed(key) => {
-          if let Some((_, sidx)) = active.remove(&key) {
+          let key = *key;
+          let elapsed = net.now().saturating_duration_since(start);
+          let st_info = server
+            .get(sid)
+            .and_then(|c| c.streams.get(key.index))
+            .map(|s| {
+              format!(
+                "id={:?} rx={:?} tx={:?} blocked={}",
+                s.id, s.rx, s.tx, s.blocked
+              )
+            });
+          let fail = server.failure(key);
+          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
+          if let Some(sidx) = sidx_opt {
             failed_or_dropped.insert(sidx, true);
           }
+          diag.push(format!(
+            "rand step={step} t={elapsed:?} Event::Failed sidx={sidx_opt:?} st={st_info:?} kind={:?} err={:?} facts={:?}",
+            fail.as_ref().map(|f| f.error().kind()),
+            fail.as_ref().map(|f| f.error()),
+            fail.as_ref().and_then(|f| f.facts()),
+          ));
           bodies.remove(&key);
           server.release(net.now(), key);
+        }
+        Event::BodyLate(key) => {
+          let key = *key;
+          diag.push(format!(
+            "rand step={step} t={:?} Event::BodyLate key_idx={}",
+            net.now().saturating_duration_since(start),
+            key.index
+          ));
+        }
+        Event::Closed(_, err) => {
+          diag.push(format!(
+            "rand step={step} t={:?} Event::Closed kind={:?} err={err:?}",
+            net.now().saturating_duration_since(start),
+            err.kind()
+          ));
         }
         _ => {}
       }
@@ -420,10 +469,16 @@ fn run_server_seam_seed(
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
-        Err(_) => {
-          if let Some((_, sidx)) = active.remove(&key) {
+        Err(err) => {
+          let elapsed = net.now().saturating_duration_since(start);
+          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
+          if let Some(sidx) = sidx_opt {
             failed_or_dropped.insert(sidx, true);
           }
+          diag.push(format!(
+            "rand step={step} t={elapsed:?} read_body_into Err sidx={sidx_opt:?} kind={:?} err={err:?}",
+            err.kind()
+          ));
           bodies.remove(&key);
           server.release(net.now(), key);
         }
@@ -443,7 +498,7 @@ fn run_server_seam_seed(
 
   // Deterministic finish-up phase: send any remaining peer script bytes and drain every open
   // server stream unless the connection itself closed (e.g. a sibling stream truncated a frame).
-  for _ in 0..400 {
+  for finish_step in 0..400 {
     let conn_closed = server
       .get(sid)
       .is_none_or(|c| c.stage == crate::engine::Stage::Closing || c.lost.is_some());
@@ -500,6 +555,12 @@ fn run_server_seam_seed(
         }
       }
       if server.poll_timeout().is_some_and(|t| t <= at) {
+        if seed == 165 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
+          diag.push(format!(
+            "finish step={finish_step} t={:?} server.handle_timeout",
+            at.saturating_duration_since(start)
+          ));
+        }
         server.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -512,16 +573,55 @@ fn run_server_seam_seed(
         Event::Head(key) => {
           if let Some(req) = server.take_request(key) {
             let sidx = by_path[req.head().path()];
+            if seed == 165 {
+              diag.push(format!(
+                "finish step={finish_step} t={:?} Event::Head sidx={sidx} key_idx={}",
+                net.now().saturating_duration_since(start),
+                key.index
+              ));
+            }
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
           }
         }
         Event::Failed(key) => {
-          if let Some((_, sidx)) = active.remove(&key) {
+          let elapsed = net.now().saturating_duration_since(start);
+          let st_info = server
+            .get(sid)
+            .and_then(|c| c.streams.get(key.index))
+            .map(|s| {
+              format!(
+                "id={:?} rx={:?} tx={:?} blocked={}",
+                s.id, s.rx, s.tx, s.blocked
+              )
+            });
+          let fail = server.failure(key);
+          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
+          if let Some(sidx) = sidx_opt {
             failed_or_dropped.insert(sidx, true);
           }
+          diag.push(format!(
+            "finish step={finish_step} t={elapsed:?} Event::Failed sidx={sidx_opt:?} st={st_info:?} kind={:?} err={:?} facts={:?}",
+            fail.as_ref().map(|f| f.error().kind()),
+            fail.as_ref().map(|f| f.error()),
+            fail.as_ref().and_then(|f| f.facts()),
+          ));
           bodies.remove(&key);
           server.release(net.now(), key);
+        }
+        Event::BodyLate(key) => {
+          diag.push(format!(
+            "finish step={finish_step} t={:?} Event::BodyLate key_idx={}",
+            net.now().saturating_duration_since(start),
+            key.index
+          ));
+        }
+        Event::Closed(_, err) => {
+          diag.push(format!(
+            "finish step={finish_step} t={:?} Event::Closed kind={:?} err={err:?}",
+            net.now().saturating_duration_since(start),
+            err.kind()
+          ));
         }
         _ => {}
       }
@@ -551,10 +651,16 @@ fn run_server_seam_seed(
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
-        Err(_) => {
-          if let Some((_, sidx)) = active.remove(&key) {
+        Err(err) => {
+          let elapsed = net.now().saturating_duration_since(start);
+          let sidx_opt = active.remove(&key).map(|(_, sidx)| sidx);
+          if let Some(sidx) = sidx_opt {
             failed_or_dropped.insert(sidx, true);
           }
+          diag.push(format!(
+            "finish step={finish_step} t={elapsed:?} read_body_into Err sidx={sidx_opt:?} kind={:?} err={err:?}",
+            err.kind()
+          ));
           bodies.remove(&key);
           server.release(net.now(), key);
         }
@@ -619,6 +725,34 @@ fn run_server_seam_seed(
           )));
         }
         None => {
+          let elapsed = net.now().saturating_duration_since(start);
+          let peer_st = peer.streams.get(&sc.id).map(|ps| {
+            format!(
+              "reset={:?} stopped={:?} fin={}",
+              ps.reset_code, ps.stopped_code, ps.fin
+            )
+          });
+          let conn_st = server.get(sid).map(|c| {
+            format!(
+              "stage={:?} lost={:?} live_streams={}",
+              c.stage,
+              c.lost.as_ref().map(|(e, end)| (e.kind(), end)),
+              c.streams.live()
+            )
+          });
+          eprintln!(
+            "DIAG server seed={seed} stream={i} t={elapsed:?} use_qpack={use_qpack} qpack_inserted={qpack_inserted} ins_rem={} id={:?} pos={}/{} finished={} reset_sent={} stop_sent={} peer_st={peer_st:?} conn={conn_st:?}",
+            next_ins_bytes.len(),
+            sc.id,
+            sc.pos,
+            sc.wire.len(),
+            sc.finished,
+            sc.reset_sent,
+            sc.stop_sent,
+          );
+          for line in &diag {
+            eprintln!("  DIAG server seed={seed}: {line}");
+          }
           return Err(SeamFinding(format!(
             "whole stream {i} never reached BodyRead::End"
           )));
@@ -804,6 +938,7 @@ fn run_client_seam_seed(
 
   let mut buf = Vec::with_capacity(16_384);
   let mut next_unmatched = 0usize;
+  let mut diag: Vec<String> = Vec::new();
 
   for step in 0..400 {
     if !ins_bytes.is_empty() && (rng.chance(1, 3) || step > 30) {
@@ -866,6 +1001,12 @@ fn run_client_seam_seed(
         }
       }
       if client.poll_timeout().is_some_and(|t| t <= at) {
+        if seed == 103 && at.saturating_duration_since(start) >= Duration::from_secs(1) {
+          diag.push(format!(
+            "client step={step} t={:?} client.handle_timeout",
+            at.saturating_duration_since(start)
+          ));
+        }
         client.handle_timeout(at);
       }
       if peer.poll_timeout().is_some_and(|t| t <= at) {
@@ -886,10 +1027,33 @@ fn run_client_seam_seed(
           }
         }
         Event::Failed(k) => {
+          let elapsed = net.now().saturating_duration_since(start);
+          let fail = client.failure(k);
+          let r_idx = reqs.iter().position(|r| r.key == k);
+          diag.push(format!(
+            "client step={step} t={elapsed:?} Event::Failed req={r_idx:?} kind={:?} err={:?} facts={:?}",
+            fail.as_ref().map(|f| f.error().kind()),
+            fail.as_ref().map(|f| f.error()),
+            fail.as_ref().and_then(|f| f.facts()),
+          ));
           if let Some(r) = reqs.iter_mut().find(|r| r.key == k && !r.done) {
             r.done = true;
             client.release(net.now(), k);
           }
+        }
+        Event::BodyLate(k) => {
+          let r_idx = reqs.iter().position(|r| r.key == k);
+          diag.push(format!(
+            "client step={step} t={:?} Event::BodyLate req={r_idx:?}",
+            net.now().saturating_duration_since(start),
+          ));
+        }
+        Event::Closed(_, err) => {
+          diag.push(format!(
+            "client step={step} t={:?} Event::Closed kind={:?} err={err:?}",
+            net.now().saturating_duration_since(start),
+            err.kind()
+          ));
         }
         _ => {}
       }
@@ -916,7 +1080,13 @@ fn run_client_seam_seed(
             client.release(net.now(), r.key);
           }
           Ok(BodyRead::More | BodyRead::Wait) => {}
-          Err(_) => {
+          Err(err) => {
+            let elapsed = net.now().saturating_duration_since(start);
+            diag.push(format!(
+              "client step={step} t={elapsed:?} read_body_into Err key_idx={} kind={:?} err={err:?}",
+              r.key.index,
+              err.kind()
+            ));
             r.done = true;
             client.release(net.now(), r.key);
           }
@@ -943,6 +1113,32 @@ fn run_client_seam_seed(
     }
     if r.whole_resp && !r.drop_early && !conn_closed {
       if !r.ended_clean {
+        let elapsed = net.now().saturating_duration_since(start);
+        let conn_st = client.get(cid).map(|c| {
+          format!(
+            "stage={:?} lost={:?} live_streams={}",
+            c.stage,
+            c.lost.as_ref().map(|(e, end)| (e.kind(), end)),
+            c.streams.live()
+          )
+        });
+        eprintln!(
+          "DIAG client seed={seed} req={i} key_idx={} t={elapsed:?} use_qpack={use_qpack} ins_rem={} peer_id={:?} got_head={} got_body={}/{} resp_pos={}/{} resp_fin={} send_stop={} stop_sent={} conn={conn_st:?}",
+          r.key.index,
+          ins_bytes.len(),
+          r.peer_id,
+          r.got_head,
+          r.got_body.len(),
+          r.expected_resp.len(),
+          r.resp_pos,
+          r.resp_wire.len(),
+          r.resp_fin,
+          r.send_stop,
+          r.stop_sent,
+        );
+        for line in &diag {
+          eprintln!("  DIAG client seed={seed}: {line}");
+        }
         return Err(SeamFinding(format!(
           "whole client response {i} (stop={}) did not end cleanly",
           r.send_stop
