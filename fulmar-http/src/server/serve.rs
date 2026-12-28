@@ -43,6 +43,13 @@ const MAX_STOPPING_PROBE_POLLS: usize = 8;
 #[cfg(feature = "h2")]
 const H2_READY_LIMIT: usize = 16;
 
+#[cfg(all(test, feature = "h2"))]
+thread_local! {
+  static H2_BEFORE_SPAWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+    std::cell::RefCell::new(None)
+  };
+}
+
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) type BoxedStreamFuture<N> =
   Pin<Box<dyn Future<Output = NetStream<<N as Net>::TcpStream>> + Send>>;
@@ -704,7 +711,7 @@ async fn run_h2_connection<N, H, F>(
   let handlers = ConnHandlers::new();
   let mut shut_down = false;
   let mut served_any = false;
-  let mut ready_streak = 0;
+  let mut ready_streak = 0usize;
 
   loop {
     let phase = state.phase();
@@ -782,7 +789,7 @@ async fn run_h2_connection<N, H, F>(
     let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
       fulmar_trace::warn!("server HTTP/2 handler clone panicked; dropping exchange");
       drop(exchange);
-      ready_streak += 1;
+      ready_streak = ready_streak.saturating_add(1);
       continue;
     };
 
@@ -797,14 +804,21 @@ async fn run_h2_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
-    let mut work = Box::pin(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
+    let mut work =
+      Box::pin(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
     match poll_h2_handler_once(work.as_mut()) {
-      Poll::Ready(Ok(())) => ready_streak += 1,
+      Poll::Ready(Ok(())) => ready_streak = ready_streak.saturating_add(1),
       Poll::Ready(Err(_)) => {
         fulmar_trace::warn!("server HTTP/2 handler panicked");
-        ready_streak += 1;
+        ready_streak = ready_streak.saturating_add(1);
       }
       Poll::Pending => {
+        #[cfg(test)]
+        H2_BEFORE_SPAWN.with(|hook| {
+          if let Some(hook) = hook.take() {
+            hook();
+          }
+        });
         ready_streak = 0;
         // Keep the future before its guard even if the task is dropped without being polled.
         let guarded = (work, handlers.acquire());
@@ -957,5 +971,481 @@ mod tests {
       raced.as_mut().poll(&mut cx),
       Poll::Ready(Either::Right(Phase::Over))
     ));
+  }
+
+  #[cfg(all(feature = "h2", feature = "tokio"))]
+  mod h2_dispatch {
+    use super::*;
+    use fulmar_net::{AcceptorOptions, Duplex, NetStream};
+    use fulmar_proto::{ConnectInfo, Response, StatusCode};
+    use futures_util::io::{AsyncRead, AsyncWrite};
+    use http_sim::{
+      End, Plan,
+      h2::{H2Client, ScriptControl},
+      link,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    type TokioNet = agnostic_net::tokio::Net;
+    type TokioTcp = <TokioNet as Net>::TcpStream;
+
+    async fn accept(client: &mut H2Client, server: impl Duplex) -> ServerConnection<TokioNet> {
+      client.flush().await.unwrap();
+      let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+      let stream = NetStream::<TokioTcp>::boxed(server, ConnectInfo::new(None));
+      options.accept_boxed(stream).await.unwrap()
+    }
+
+    fn get(client: &mut H2Client, path: &str) -> fulmar_h2::proto::StreamId {
+      client
+        .send_request("GET", "http", "localhost", path, &[], Vec::new(), None)
+        .unwrap()
+    }
+
+    fn read_client(client: &mut H2Client) {
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut read = pin!(client.run_script(|_, _| ScriptControl::Continue));
+      let _ = read.as_mut().poll(&mut cx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_handler_is_polled_without_spawning() {
+      let (client_end, server_end) = link(940, Plan::new());
+      let mut client = H2Client::new(client_end);
+      get(&mut client, "/ready");
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let polls = Arc::new(AtomicUsize::new(0));
+      let handler_polls = Arc::clone(&polls);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let handler_polls = Arc::clone(&handler_polls);
+        async move {
+          poll_fn(|cx| {
+            assert!(cx.waker().will_wake(Waker::noop()));
+            handler_polls.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(())
+          })
+          .await;
+          drop(exchange);
+        }
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      let metrics = tokio::runtime::Handle::current().metrics();
+      let before = metrics.num_alive_tasks();
+      assert!(server.as_mut().poll(&mut cx).is_pending());
+      assert_eq!(metrics.num_alive_tasks(), before, "ready handler spawned");
+      assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    struct PollObservation {
+      address: usize,
+      noop_waker: bool,
+      connection_waker: bool,
+    }
+
+    struct GapProbe {
+      receiver: oneshot::Receiver<()>,
+      connection_waker: Waker,
+      observations: Arc<Mutex<Vec<PollObservation>>>,
+    }
+
+    impl Future for GapProbe {
+      type Output = ();
+
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let address = self.as_ref().get_ref() as *const Self as usize;
+        self.observations.lock().unwrap().push(PollObservation {
+          address,
+          noop_waker: cx.waker().will_wake(Waker::noop()),
+          connection_waker: cx.waker().will_wake(&self.connection_waker),
+        });
+        Pin::new(&mut self.receiver)
+          .poll(cx)
+          .map(|result| result.unwrap())
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_handler_is_repolled_with_its_pin_and_waker() {
+      let (client_end, server_end) = link(941, Plan::new());
+      let mut client = H2Client::new(client_end);
+      get(&mut client, "/pending");
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let observations = Arc::new(Mutex::new(Vec::new()));
+      let (sender, receiver) = oneshot::channel();
+      let connection_waker = Waker::from(CountingWaker::new());
+      let probe = Arc::new(Mutex::new(Some(GapProbe {
+        receiver,
+        connection_waker: connection_waker.clone(),
+        observations: Arc::clone(&observations),
+      })));
+      let hook_observations = Arc::clone(&observations);
+      super::super::H2_BEFORE_SPAWN.with(|hook| {
+        assert!(hook.borrow().is_none());
+        *hook.borrow_mut() = Some(Box::new(move || {
+          assert_eq!(hook_observations.lock().unwrap().len(), 1);
+          sender.send(()).unwrap();
+        }));
+      });
+      let completed = Arc::new(AtomicBool::new(false));
+      let handler_completed = Arc::clone(&completed);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let probe = probe.lock().unwrap().take().unwrap();
+        let handler_completed = Arc::clone(&handler_completed);
+        async move {
+          probe.await;
+          handler_completed.store(true, Ordering::SeqCst);
+          drop(exchange);
+        }
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(&connection_waker);
+      let metrics = tokio::runtime::Handle::current().metrics();
+      let before = metrics.num_alive_tasks();
+      assert!(server.as_mut().poll(&mut cx).is_pending());
+      assert_eq!(metrics.num_alive_tasks(), before.saturating_add(1));
+      assert_eq!(observations.lock().unwrap().len(), 1);
+
+      for _ in 0..8 {
+        tokio::task::yield_now().await;
+      }
+      assert!(
+        completed.load(Ordering::SeqCst),
+        "pending handler did not resume"
+      );
+      let observed = observations.lock().unwrap();
+      assert_eq!(observed.len(), 2);
+      assert_eq!(
+        observed[0].address, observed[1].address,
+        "the pinned future moved"
+      );
+      assert!(
+        observed[0].noop_waker,
+        "the first poll must use the noop waker"
+      );
+      assert!(
+        !observed[1].noop_waker,
+        "the spawned poll must use its task waker"
+      );
+      assert!(
+        !observed[0].connection_waker && !observed[1].connection_waker,
+        "the handler used the connection waker"
+      );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_poll_panic_ends_only_its_stream() {
+      let (client_end, server_end) = link(942, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let panicked = get(&mut client, "/panic");
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let handler = |exchange: Exchange<TokioNet>| async move {
+        if exchange.request().head().path() == "/panic" {
+          panic!("handler panic");
+        }
+        let (_, responder) = exchange.into_parts();
+        responder
+          .respond(Response::new(StatusCode::OK).with_body("ok"))
+          .await
+          .unwrap();
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..16 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(panicked)
+          .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      let failed = client.stream(panicked).unwrap();
+      assert_eq!(failed.status(), Some("500"));
+      assert!(failed.end_stream);
+
+      let later = get(&mut client, "/later");
+      client.flush().await.unwrap();
+      for _ in 0..16 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client.stream(later).is_some_and(|stream| stream.end_stream) {
+          break;
+        }
+      }
+      let response = client.stream(later).unwrap();
+      assert_eq!(response.status(), Some("200"));
+      assert_eq!(response.data, b"ok");
+      assert!(response.end_stream);
+    }
+
+    struct PhaseOnClone {
+      state: Arc<ServeState>,
+      target: Phase,
+      enabled: bool,
+    }
+
+    impl Clone for PhaseOnClone {
+      fn clone(&self) -> Self {
+        if self.enabled {
+          self.state.set_phase(self.target);
+        }
+        Self {
+          state: Arc::clone(&self.state),
+          target: self.target,
+          enabled: self.enabled,
+        }
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn over_stops_before_the_first_poll_even_after_clone() {
+      for transition_on_clone in [false, true] {
+        let (client_end, server_end) = link(943, Plan::new());
+        let mut client = H2Client::new(client_end);
+        get(&mut client, "/over");
+        let connection = accept(&mut client, server_end).await;
+        let state = ServeState::new(1, None);
+        if !transition_on_clone {
+          state.set_phase(Phase::Over);
+        }
+        let transition = PhaseOnClone {
+          state: Arc::clone(&state),
+          target: Phase::Over,
+          enabled: transition_on_clone,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler = move |exchange: Exchange<TokioNet>| {
+          let _ = &transition;
+          let handler_calls = Arc::clone(&handler_calls);
+          async move {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            drop(exchange);
+          }
+        };
+        let mut wait = pin!(state.wait_for(Phase::Stopping));
+        let mut server = pin!(run_h2_connection(
+          connection,
+          handler,
+          &state,
+          wait.as_mut()
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(server.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(state.phase(), Phase::Over);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_finishes_a_buffered_request_even_after_clone() {
+      for transition_on_clone in [false, true] {
+        let (client_end, server_end) = link(944, Plan::new());
+        let mut client = H2Client::new(client_end);
+        let sid = get(&mut client, "/stopping");
+        let connection = accept(&mut client, server_end).await;
+        let state = ServeState::new(1, None);
+        if !transition_on_clone {
+          state.set_phase(Phase::Stopping);
+        }
+        let transition = PhaseOnClone {
+          state: Arc::clone(&state),
+          target: Phase::Stopping,
+          enabled: transition_on_clone,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler_state = Arc::clone(&state);
+        let handler = move |exchange: Exchange<TokioNet>| {
+          let _ = &transition;
+          let handler_calls = Arc::clone(&handler_calls);
+          let handler_state = Arc::clone(&handler_state);
+          async move {
+            assert_eq!(handler_state.phase(), Phase::Stopping);
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            let (_, responder) = exchange.into_parts();
+            responder
+              .respond(Response::new(StatusCode::OK).with_body("drained"))
+              .await
+              .unwrap();
+          }
+        };
+        let mut wait = pin!(state.wait_for(Phase::Stopping));
+        let mut server = pin!(run_h2_connection(
+          connection,
+          handler,
+          &state,
+          wait.as_mut()
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut done = false;
+        for _ in 0..16 {
+          if !done {
+            done = server.as_mut().poll(&mut cx).is_ready();
+          }
+          read_client(&mut client);
+          if client.stream(sid).is_some_and(|stream| stream.end_stream) {
+            break;
+          }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let response = client.stream(sid).unwrap();
+        assert_eq!(response.status(), Some("200"));
+        assert_eq!(response.data, b"drained");
+        assert!(response.end_stream);
+        assert!(!client.report().goaways.is_empty());
+      }
+    }
+
+    const PING: [u8; 8] = *b"dispatch";
+
+    struct ObservedEnd {
+      inner: End,
+      bytes: Vec<u8>,
+      calls: Arc<AtomicUsize>,
+      ack_at: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for ObservedEnd {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+      }
+    }
+
+    impl AsyncWrite for ObservedEnd {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+          this.bytes.extend_from_slice(&buf[..n]);
+          while this.bytes.len() >= 9 {
+            let length =
+              u32::from_be_bytes([0, this.bytes[0], this.bytes[1], this.bytes[2]]) as usize;
+            let end = 9usize.saturating_add(length);
+            if this.bytes.len() < end {
+              break;
+            }
+            if length == 8
+              && this.bytes[3] == 6
+              && this.bytes[4] & 1 != 0
+              && this.bytes[5..9] == [0, 0, 0, 0]
+              && this.bytes[9..17] == PING
+            {
+              this
+                .ack_at
+                .store(this.calls.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            this.bytes.drain(..end);
+          }
+        }
+        result
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+      }
+
+      fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_close(cx)
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_handlers_drive_ping_before_the_limit() {
+      let (client_end, server_end) = link(945, Plan::new());
+      let mut client = H2Client::new(client_end);
+      for _ in 0..H2_READY_LIMIT.saturating_add(16) {
+        get(&mut client, "/ready");
+      }
+      let calls = Arc::new(AtomicUsize::new(0));
+      let ack_at = Arc::new(AtomicUsize::new(usize::MAX));
+      let observed = ObservedEnd {
+        inner: server_end,
+        bytes: Vec::new(),
+        calls: Arc::clone(&calls),
+        ack_at: Arc::clone(&ack_at),
+      };
+      let connection = accept(&mut client, observed).await;
+      let client = Arc::new(Mutex::new(client));
+      let handler_client = Arc::clone(&client);
+      let handler_calls = Arc::clone(&calls);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let client = Arc::clone(&handler_client);
+        let calls = Arc::clone(&handler_calls);
+        async move {
+          if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut client = client.lock().unwrap();
+            client.send_ping(PING).unwrap();
+            let mut flush = pin!(client.flush());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+          }
+          drop(exchange);
+        }
+      };
+      let state = ServeState::new(1, None);
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..32 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        if calls.load(Ordering::SeqCst) > H2_READY_LIMIT
+          && ack_at.load(Ordering::SeqCst) != usize::MAX
+        {
+          break;
+        }
+      }
+      assert!(calls.load(Ordering::SeqCst) > H2_READY_LIMIT);
+      assert!(
+        ack_at.load(Ordering::SeqCst) <= H2_READY_LIMIT,
+        "PING was not driven at the ready limit"
+      );
+      read_client(&mut client.lock().unwrap());
+      assert!(
+        client
+          .lock()
+          .unwrap()
+          .report()
+          .pings
+          .contains(&(PING, true))
+      );
+    }
   }
 }
