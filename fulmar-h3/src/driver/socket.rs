@@ -7,11 +7,9 @@ use std::{
   task::Waker,
 };
 
-/// Receive buffer size when GRO may coalesce multiple datagrams into one message.
-pub(crate) const RECV_BUF_GRO: usize = 65_535;
-
-/// Receive buffer size when GRO is unavailable (`receive_segments() <= 1`).
-pub(crate) const RECV_BUF_PLAIN: usize = 2_048;
+/// Receive buffer size for every UDP socket, sized to hold a full UDP payload or GRO batch
+/// without kernel truncation.
+pub(crate) const RECV_BUF_LEN: usize = 65_535;
 
 /// Maximum receive messages requested in one client poll call.
 pub(crate) const CLIENT_RECV_BATCH: usize = 8;

@@ -5,8 +5,7 @@ use crate::engine::Server;
 use crate::{
   driver::{
     socket::{
-      CLIENT_RECV_BATCH, IoScratch, MAX_RECV_BATCH, RECV_BUF_GRO, RECV_BUF_PLAIN,
-      SERVER_RECV_BATCH, ScratchLease,
+      CLIENT_RECV_BATCH, IoScratch, MAX_RECV_BATCH, RECV_BUF_LEN, SERVER_RECV_BATCH, ScratchLease,
     },
     udp::sealed::{Udp, UdpIo},
   },
@@ -432,6 +431,8 @@ pub(crate) struct Owner<Ro: DriverRole, U: Udp, S: Sharing> {
   #[cfg(test)]
   ignore_write_backoff: bool,
   #[cfg(test)]
+  wait_for_closed_on_connect: bool,
+  #[cfg(test)]
   on_event: Option<EventObserver<Ro>>,
 }
 
@@ -467,6 +468,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       #[cfg(test)]
       ignore_write_backoff: false,
       #[cfg(test)]
+      wait_for_closed_on_connect: false,
+      #[cfg(test)]
       on_event: None,
     }
   }
@@ -497,6 +500,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       finished: false,
       write_backoff: false,
       ignore_write_backoff: false,
+      wait_for_closed_on_connect: false,
       on_event: Some(Box::new(on_event)),
     }
   }
@@ -534,14 +538,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     } else {
       SERVER_RECV_BATCH
     };
-    let buf_len = self.io.as_ref().map_or(RECV_BUF_PLAIN, |io| {
-      if io.receive_segments() > 1 {
-        RECV_BUF_GRO
-      } else {
-        RECV_BUF_PLAIN
-      }
-    });
-    let mut lease = ScratchLease::acquire(batch, buf_len);
+    let mut lease = ScratchLease::acquire(batch, RECV_BUF_LEN);
 
     let mut rounds = 0usize;
     let mut send_state = SendPollState::default();
@@ -1209,6 +1206,24 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           let _ = self.hub.inbox.close();
           return Some(OwnerDone::Closed(Err(err)));
         }
+        #[cfg(test)]
+        let fast_close = !self.wait_for_closed_on_connect;
+        #[cfg(not(test))]
+        let fast_close = true;
+        if fast_close
+          && !self.was_connected
+          && let Some(conn) = self.conn_id()
+          && let Some(err) = self.engine.closing_error(conn).cloned()
+        {
+          let now = LazyTimer::<U::Runtime>::now();
+          self.flush_drop_packets(now);
+          self.io = None;
+          self.staged = None;
+          self.write_backoff = false;
+          self.finished = true;
+          let _ = self.hub.inbox.close();
+          return Some(OwnerDone::Closed(Err(err)));
+        }
         None
       }
       PollMode::Running => {
@@ -1319,6 +1334,10 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
 impl<U: Udp, S: Sharing> Owner<Client, U, S> {
   pub(crate) fn test_disable_write_backoff(&mut self) {
     self.ignore_write_backoff = true;
+  }
+
+  pub(crate) fn test_wait_for_closed_on_connect(&mut self) {
+    self.wait_for_closed_on_connect = true;
   }
 
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {

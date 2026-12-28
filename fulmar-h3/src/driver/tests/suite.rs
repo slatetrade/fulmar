@@ -1851,6 +1851,7 @@ async fn always_ready_poll_writable_backs_off() {
     let mut last_seen_wake = 0usize;
     let mut first = true;
     let mut last_sends = 0usize;
+    let mut last_sock_wakes = world.lock().unwrap().endpoints[&client_addr].socket_wakes;
     let mut last_remaining = None;
     let mut last_room_opened = None;
     let mut last_sent_after_open = None;
@@ -1865,12 +1866,13 @@ async fn always_ready_poll_writable_backs_off() {
         if first || counting.count() != last_seen_wake {
           first = false;
           last_seen_wake = counting.count();
-          let before_sends = world
-            .lock()
-            .unwrap()
-            .endpoints
-            .get(&client_addr)
-            .map_or(last_sends, |s| s.try_send_calls);
+          let (before_sends, before_sock_wakes) = {
+            let w = world.lock().unwrap();
+            match w.endpoints.get(&client_addr) {
+              Some(s) => (s.try_send_calls, s.socket_wakes),
+              None => (last_sends, last_sock_wakes),
+            }
+          };
           let before_wakes = counting.count();
           polls += 1;
           let poll_res = Pin::new(&mut driver).poll(&mut dcx);
@@ -1878,6 +1880,7 @@ async fn always_ready_poll_writable_backs_off() {
             let w = world.lock().unwrap();
             if let Some(slot) = w.endpoints.get(&client_addr) {
               last_sends = slot.try_send_calls;
+              last_sock_wakes = slot.socket_wakes;
               last_remaining = slot.block_sends_remaining;
               last_room_opened = slot.room_opened_at;
               last_sent_after_open = slot.sent_after_open_at;
@@ -1889,9 +1892,13 @@ async fn always_ready_poll_writable_backs_off() {
             "poll #{polls} attempted {sends_in_poll} sends (expected at most 2)"
           );
           if poll_res.is_pending() {
+            // Subtract wakes fired by `SimSocket` delivering incoming datagrams inside `try_send`.
+            let owner_self_wakes = counting
+              .count()
+              .saturating_sub(before_wakes)
+              .saturating_sub(last_sock_wakes.saturating_sub(before_sock_wakes));
             assert_eq!(
-              counting.count(),
-              before_wakes,
+              owner_self_wakes, 0,
               "poll #{polls} must not self-wake while backing off on blocked send"
             );
           }
@@ -2042,12 +2049,12 @@ async fn closing_discards_stale_staged_packets() {
     "application packet must remain staged while socket is unwritable"
   );
 
-  // Transition to `Stage::Closing` while the non-close packet is still staged; the owner must
-  // discard the stale application packet and stage `CONNECTION_CLOSE` instead.
+  // Transition to `Stage::Closing` while the non-close packet is still staged and the request is
+  // still live; the owner records `had_open_at_end`, discards the stale application packet, and
+  // stages `CONNECTION_CLOSE` instead.
   let held_key = key_slot.lock().unwrap().expect("request opened");
-  assert!(conn.with_engine(move |eng, cid, now| {
+  assert!(conn.with_engine(|eng, cid, now| {
     eng.abort(now, cid, Code::NO_ERROR);
-    eng.release(now, held_key);
   }));
   assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
 
@@ -2073,6 +2080,11 @@ async fn closing_discards_stale_staged_packets() {
     sent_log.iter().map(|(_, _, b)| b.len()).collect::<Vec<_>>()
   );
 
+  // Release the held request key now so `Event::Closed` fires and the driver ends with `Err`.
+  assert!(conn.with_engine(move |eng, _cid, now| {
+    eng.release(now, held_key);
+  }));
+
   let res = ::tokio::time::timeout(Duration::from_secs(5), driver)
     .await
     .expect("driver must finish closing promptly");
@@ -2095,4 +2107,238 @@ async fn closing_discards_stale_staged_packets() {
   stop_pump.store(true, Ordering::Release);
   srv_task.abort();
   pump_task.abort();
+}
+
+// ============================================================================
+// 22. connect_deadline_returns_without_waiting_for_drain
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn connect_deadline_returns_without_waiting_for_drain() {
+  let certs = make_certs();
+  let c_timeouts = Timeouts::client().with_connect(Some(Duration::from_millis(100)));
+  let c_cfg = make_client_config(&certs, Limits::client(), c_timeouts, None);
+
+  // Part A: silent peer with connect = 100 ms -> Timeout(Connect) before 200 ms.
+  let fast_err = {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22022, start);
+    let server_addr = sim_addr(22, 443);
+    let client_addr = sim_addr(26, 32022);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+
+    let err = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock)
+      .await
+      .expect_err("silent peer must time out at connect deadline");
+    let elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+    assert_eq!(err.retry_class(), fulmar_proto::RetryClass::Unprocessed);
+    assert!(
+      elapsed < Duration::from_millis(200),
+      "100 ms connect timeout must resolve before 200 ms, took {elapsed:?}"
+    );
+    stop_pump.store(true, Ordering::Release);
+    pump_task.abort();
+    err
+  };
+
+  // Part B (planted fault + exact Event::Closed equality): waiting for Event::Closed takes ~3.1 s
+  // (red against < 200 ms) and produces the exact same error kind, retry class, and code.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22023, start);
+    let server_addr = sim_addr(22, 444);
+    let client_addr = sim_addr(26, 32023);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+
+    let mut attempt =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock);
+    attempt.test_wait_for_closed_on_connect();
+    let slow_err = attempt
+      .await
+      .expect_err("planted-fault silent peer must time out");
+    let slow_elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert!(
+      slow_elapsed >= Duration::from_secs(2),
+      "waiting for Event::Closed must overrun into 3x PTO drain, took {slow_elapsed:?}"
+    );
+    assert_eq!(fast_err.kind(), slow_err.kind());
+    assert_eq!(fast_err.retry_class(), slow_err.retry_class());
+    assert_eq!(fast_err.code(), slow_err.code());
+    stop_pump.store(true, Ordering::Release);
+    pump_task.abort();
+  }
+
+  // Part C: peer that answers once (first Initial/Handshake flight) and then stalls mid-handshake
+  // -> client still returns Timeout(Connect) before 200 ms AND peer receives CONNECTION_CLOSE.
+  {
+    // Build a server certificate with extra SAN entries so the server's handshake flight spans
+    // multiple datagrams; dropping everything after the first datagram lets the peer answer once
+    // and then stall before handshake completion.
+    let provider = super::fast_provider();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let mut roots = fulmar_tls::rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+
+    let mut sans = vec![SERVER_NAME.to_owned()];
+    for i in 0..40 {
+      sans.push(format!("handshake-padding-{i:02}.example.invalid"));
+    }
+    let mut leaf_params = rcgen::CertificateParams::new(sans).unwrap();
+    leaf_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let leaf_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> =
+      leaf_params.signed_by(&leaf_key, &ca).unwrap().into();
+    let identity =
+      Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+
+    let mut client_tls = fulmar_tls::rustls::ClientConfig::builder(provider.clone())
+      .with_root_certificates(Arc::new(roots))
+      .with_no_client_auth()
+      .unwrap();
+    client_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+    let mut server_tls = fulmar_tls::rustls::ServerConfig::builder(provider)
+      .with_no_client_auth()
+      .with_single_cert(
+        identity,
+        fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+      )
+      .unwrap();
+    server_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+    let stall_c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(client_tls))
+        .with_limits(Limits::client())
+        .with_timeouts(c_timeouts)
+        .with_keep_alive(None),
+    )
+    .unwrap();
+    let stall_s_cfg = crate::engine::ServerConfig::new(
+      crate::ServerOptions::new(Arc::new(server_tls))
+        .with_limits(Limits::server())
+        .with_timeouts(Timeouts::server()),
+    )
+    .unwrap();
+
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22024, start);
+    world
+      .lock()
+      .unwrap()
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(11)));
+    let server_addr = sim_addr(22, 445);
+    let client_addr = sim_addr(26, 32024);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (closed_events, _cnt, stop_srv, srv_task) =
+      setup_sim_server(world.clone(), server_addr, stall_s_cfg);
+    world
+      .lock()
+      .unwrap()
+      .endpoints
+      .get_mut(&server_addr)
+      .unwrap()
+      .drop_outgoing_after = Some(1);
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let err = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, stall_c_cfg, c_sock)
+      .await
+      .expect_err("stalled handshake must time out at connect deadline");
+    let elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+    assert_eq!(err.retry_class(), fulmar_proto::RetryClass::Unprocessed);
+    assert!(
+      elapsed < Duration::from_millis(200),
+      "stalled handshake must resolve before 200 ms, took {elapsed:?}"
+    );
+    assert_eq!(
+      world.lock().unwrap().endpoints[&server_addr].drop_outgoing_after,
+      Some(0),
+      "server must have transmitted its initial reply before stalling"
+    );
+
+    // Server receives the client's handshake-space CONNECTION_CLOSE (APPLICATION_ERROR ->
+    // ErrorKind::Connect) and finishes draining well before its 10 s connect / 30 s idle timers.
+    ::tokio::time::sleep(Duration::from_secs(1)).await;
+    let closed = closed_events.lock().unwrap();
+    assert!(
+      closed.iter().any(|e| e.kind() == ErrorKind::Connect),
+      "stalled server must receive CONNECTION_CLOSE (ErrorKind::Connect), got {closed:?}"
+    );
+    drop(closed);
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+}
+
+// ============================================================================
+// 23. oversized_datagrams_do_not_starve_timer
+// ============================================================================
+
+#[::tokio::test]
+async fn oversized_datagrams_do_not_starve_timer() {
+  let certs = make_certs();
+  let connect_limit = Duration::from_millis(80);
+  let timeouts = Timeouts::client().with_connect(Some(connect_limit));
+  let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
+
+  let flooder = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  flooder
+    .set_read_timeout(Some(Duration::from_secs(2)))
+    .unwrap();
+  let peer_addr = flooder.local_addr().unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_bg = stop.clone();
+  let initial_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+  let initial_bg = initial_at.clone();
+  let sent_count = Arc::new(AtomicUsize::new(0));
+  let sent_bg = sent_count.clone();
+
+  let flood_thread = std::thread::spawn(move || {
+    let mut rx = [0u8; 2_048];
+    let Ok((_, client_addr)) = flooder.recv_from(&mut rx) else {
+      return;
+    };
+    *initial_bg.lock().unwrap() = Some(std::time::Instant::now());
+    let oversized = [0x42u8; 3_000];
+    while !stop_bg.load(Ordering::Acquire) {
+      if flooder.send_to(&oversized, client_addr).is_ok() {
+        sent_bg.fetch_add(1, Ordering::Relaxed);
+      }
+      std::thread::yield_now();
+    }
+  });
+
+  let err = Connecting::<TokioUdp>::new(peer_addr, SERVER_NAME, c_cfg)
+    .await
+    .expect_err("connect timer must fire under oversized datagram flood");
+  let done_at = std::time::Instant::now();
+  stop.store(true, Ordering::Release);
+  flood_thread.join().unwrap();
+
+  assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+  assert!(
+    sent_count.load(Ordering::Relaxed) > 0,
+    "flooder must have sent 3,000-octet datagrams during the attempt"
+  );
+  let started = initial_at
+    .lock()
+    .unwrap()
+    .expect("flooder must receive Initial datagram");
+  let late = done_at
+    .saturating_duration_since(started)
+    .saturating_sub(connect_limit);
+  assert!(
+    late <= Duration::from_millis(20),
+    "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
+  );
 }

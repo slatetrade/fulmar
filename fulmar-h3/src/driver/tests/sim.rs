@@ -56,6 +56,7 @@ pub(super) struct EndpointSlot {
   pub(super) block_sends_remaining: Option<usize>,
   pub(super) room_opened_at: Option<Instant>,
   pub(super) sent_after_open_at: Option<Instant>,
+  pub(super) drop_outgoing_after: Option<usize>,
 }
 
 impl EndpointSlot {
@@ -87,6 +88,7 @@ impl EndpointSlot {
       block_sends_remaining: None,
       room_opened_at: None,
       sent_after_open_at: None,
+      drop_outgoing_after: None,
     }
   }
 }
@@ -427,6 +429,16 @@ impl UdpIo for SimSocket {
         }
         if slot.record_send_times {
           slot.pacing_send_times.push(now);
+        }
+        if let Some(left) = slot.drop_outgoing_after {
+          if left == 0 {
+            drop(w);
+            for wk in wake_list {
+              wk.wake();
+            }
+            return Ok(());
+          }
+          slot.drop_outgoing_after = Some(left - 1);
         }
         let ecn = ecn_to_bits(transmit.ecn);
         w.net.send(
