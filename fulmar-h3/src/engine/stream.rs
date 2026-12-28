@@ -467,6 +467,10 @@ pub(crate) struct Stream {
   pub(crate) clk_body: Option<Instant>,
   pub(crate) clk_write: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
+  /// Last pass in which a refused or held stream was excused because the connection moved without
+  /// showing free connection credit. The `write` clock never resets a stream that may be waiting
+  /// for the connection and resets one whenever a pass shows room; because `quinn-proto` reports a
+  /// single `Blocked` for both stream and connection limits, `total` bounds the rest.
   pub(crate) excused_at: Option<Instant>,
   pub(crate) body_late_sent: bool,
   pub(crate) rx_error: Option<Error>,
