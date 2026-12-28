@@ -48,6 +48,7 @@ thread_local! {
   static H2_BEFORE_SPAWN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
     std::cell::RefCell::new(None)
   };
+  static H2_FORCED_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -698,6 +699,22 @@ fn poll_h2_handler_once<F: Future + ?Sized>(work: Pin<&mut F>) -> Poll<F::Output
 }
 
 #[cfg(feature = "h2")]
+async fn next_h2_request<N: Net>(
+  connection: &mut ServerConnection<N>,
+  ready_streak: &mut usize,
+) -> Result<Option<Exchange<N>>, fulmar_proto::Error> {
+  let mut next = pin!(connection.next_request());
+  poll_fn(|cx| {
+    let result = next.as_mut().poll(cx);
+    if result.is_pending() {
+      *ready_streak = 0;
+    }
+    result
+  })
+  .await
+}
+
+#[cfg(feature = "h2")]
 async fn run_h2_connection<N, H, F>(
   mut connection: ServerConnection<N>,
   handler: H,
@@ -724,6 +741,8 @@ async fn run_h2_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
     if ready_streak == H2_READY_LIMIT {
+      #[cfg(test)]
+      H2_FORCED_TURNS.with(|turns| turns.set(turns.get().saturating_add(1)));
       connection.drive_with(std::future::ready(())).await;
       ready_streak = 0;
       continue;
@@ -731,7 +750,7 @@ async fn run_h2_connection<N, H, F>(
 
     let (next, stopping) = if !shut_down {
       let outcome = {
-        let mut req_fut = pin!(connection.next_request());
+        let mut req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
         match race_signal(req_fut.as_mut(), wait_sig.as_mut()).await {
           Either::Left(res) => Ok((res, false)),
           Either::Right(Phase::Stopping) if !served_any => {
@@ -759,7 +778,7 @@ async fn run_h2_connection<N, H, F>(
         }
       }
     } else {
-      let req_fut = pin!(connection.next_request());
+      let req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
       match race_signal(req_fut, wait_sig.as_mut()).await {
         Either::Left(res) => (res, false),
         Either::Right(_) => break,
@@ -1319,6 +1338,53 @@ mod tests {
         assert!(response.end_stream);
         assert!(!client.report().goaways.is_empty());
       }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serial_requests_do_not_force_connection_turns() {
+      H2_FORCED_TURNS.with(|turns| turns.set(0));
+      let (client_end, server_end) = link(946, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let handler = |exchange: Exchange<TokioNet>| async move {
+        let (_, responder) = exchange.into_parts();
+        responder
+          .respond(Response::new(StatusCode::OK).with_body("ok"))
+          .await
+          .unwrap();
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      let mut completed = 0usize;
+
+      for _ in 0..100 {
+        let sid = get(&mut client, "/serial");
+        client.flush().await.unwrap();
+        for _ in 0..32 {
+          assert!(server.as_mut().poll(&mut cx).is_pending());
+          read_client(&mut client);
+          if client.stream(sid).is_some_and(|stream| stream.end_stream) {
+            break;
+          }
+        }
+        let response = client.stream(sid).expect("serial response is missing");
+        assert_eq!(response.status(), Some("200"));
+        assert_eq!(response.data, b"ok");
+        assert!(response.end_stream, "serial response is incomplete");
+        completed = completed.saturating_add(1);
+      }
+
+      assert_eq!(completed, 100);
+      H2_FORCED_TURNS.with(|turns| {
+        assert_eq!(turns.get(), 0, "serial requests triggered forced turns");
+      });
     }
 
     const PING: [u8; 8] = *b"dispatch";
