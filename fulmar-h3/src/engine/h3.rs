@@ -2661,7 +2661,7 @@ impl<Ro: Role> Conn<Ro> {
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
     let mut last_giver: Option<u32> = None;
-    let mut refused_slots: Vec<(u32, u64, bool)> = Vec::new();
+    let mut refused_slots: Vec<(u32, u64, u64, bool)> = Vec::new();
     let mut held_slots: Vec<u32> = Vec::new();
 
     // 2. Request streams by strict urgency 0..=7; within each urgency, ring streams and the head
@@ -2739,10 +2739,14 @@ impl<Ro: Role> Conn<Ro> {
         let before_room = room;
         let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, hold, sc);
         if self.given > before_given {
-          room = !matches!(outcome, Offer::Refused { .. });
+          room = matches!(outcome, Offer::More { .. } | Offer::Empty { .. });
           last_giver = Some(slot);
-        } else if matches!(outcome, Offer::Refused { .. }) && last_giver == Some(slot) {
-          // The last stream that gave octets hit `Blocked` on its next turn without emptying.
+        } else if matches!(
+          outcome,
+          Offer::Refused { .. } | Offer::Held { .. } | Offer::Gone { .. }
+        ) && last_giver == Some(slot)
+        {
+          // The last stream that gave octets stopped on its next turn without emptying.
           room = false;
         }
         match outcome {
@@ -2756,7 +2760,7 @@ impl<Ro: Role> Conn<Ro> {
             if wrote {
               self.sched.rotate_member_to_back(u, member);
             }
-            refused_slots.push((slot, before_given, before_room));
+            refused_slots.push((slot, before_given, self.given, before_room));
           }
           Offer::Held { wrote } => {
             moved |= wrote;
@@ -2833,17 +2837,17 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
       }
-      for (slot, noted_given, noted_room) in refused_slots {
-        // If no stream wrote after `slot` was refused, the only possible update to `room` was the
-        // last giver hitting `Blocked` on its next turn in this same pass (`room = false`).
-        let effective_room = if self.given == noted_given {
+      for (slot, before_given, after_given, noted_room) in refused_slots {
+        // If `slot` wrote zero bytes and no later stream wrote anything, the only possible update
+        // to `room` was the last giver stopping on its next turn without emptying (`room = false`).
+        let effective_room = if self.given == before_given {
           noted_room && room
         } else {
           noted_room
         };
-        let own_window_shut = self.given > noted_given || (effective_room && !excuse_despite_room);
+        let own_window_shut = self.given > after_given || (effective_room && !excuse_despite_room);
         if !own_window_shut
-          && noted_given > start
+          && before_given > start
           && let Some(s) = self.streams.get_mut(slot)
           && s.clk_write.is_some()
         {

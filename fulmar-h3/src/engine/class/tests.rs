@@ -2932,10 +2932,10 @@ fn peer_reset_drops_unsent_finished_request_queue() {
       |_, _, _| false,
     );
   }
-  while client
-    .send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024])),
+    Ok(true)
+  ) {}
   let dl = net.now() + Duration::from_millis(100);
   drive_with_peer(
     &mut net,
@@ -2974,10 +2974,10 @@ fn peer_reset_drops_unsent_finished_request_queue() {
       RequestSettings::default().with_priority(Some(high_prio)),
     )
     .unwrap();
-  while client
-    .send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024])),
+    Ok(true)
+  ) {}
   peer.drain_stream(b_fill);
   let dl = net.now() + Duration::from_millis(200);
   drive_with_peer(
@@ -3124,10 +3124,10 @@ fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
       |_, _, _| false,
     );
   }
-  while client
-    .send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024])),
+    Ok(true)
+  ) {}
   let dl = net.now() + Duration::from_millis(100);
   drive_with_peer(
     &mut net,
@@ -3159,10 +3159,10 @@ fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
       RequestSettings::default().with_priority(Some(high_prio)),
     )
     .unwrap();
-  while client
-    .send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024])),
+    Ok(true)
+  ) {}
   peer.drain_stream(b_fill);
   let dl = net.now() + Duration::from_millis(200);
   drive_with_peer(

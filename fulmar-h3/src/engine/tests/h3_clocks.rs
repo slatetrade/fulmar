@@ -8888,10 +8888,10 @@ fn exact_chunk_turn_still_excuses_connection_blocked_sibling() {
     |_, _, _| false,
   );
   let b_a = peer.opened_bi[0];
-  while client
-    .send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+    Ok(true)
+  ) {}
 
   let k_b = client
     .request(
@@ -8903,10 +8903,10 @@ fn exact_chunk_turn_still_excuses_connection_blocked_sibling() {
       RequestSettings::default().with_priority(Some(prio)),
     )
     .unwrap();
-  while client
-    .send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024]))
-    .is_ok()
-  {}
+  while matches!(
+    client.send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024])),
+    Ok(true)
+  ) {}
   let t0 = net.now();
   evs.clear();
 
@@ -8960,6 +8960,192 @@ fn exact_chunk_turn_still_excuses_connection_blocked_sibling() {
     !peer.streams[&b_b].recv.is_empty(),
     "excused sibling must write once next credit grant arrives"
   );
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
+}
+
+/// When the QPACK encoder stream is blocked on its own window (`hold == true`) and a higher-urgency
+/// stream writes body octets exhausting connection credit before stopping at a held trailer
+/// (`Offer::Held { wrote: true }`), a connection-blocked sibling must still be excused.
+#[test]
+fn held_trailer_after_body_write_still_excuses_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(278);
+
+  let c_limits = default_test_limits(false)
+    .with_qpack(65_536, 16)
+    .with_stream_window(128 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(10))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  // Stream window 16 KiB, connection window 24 KiB: QPACK encoder fills its own 16 KiB stream
+  // window (leaving 4 KiB queued -> `hold == true`), while `k_a` fills the remaining 8 KiB.
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.stream_receive_window(VarInt::from_u32(16 * 1024));
+  t.receive_window(VarInt::from_u32(24 * 1024));
+  let mut net = SimNet::new(9504, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, p, _| {
+      c.get(cid).is_some_and(|conn| conn.peer_settings_received)
+        && p.opened_uni.len() >= 3
+        && p
+          .opened_uni
+          .iter()
+          .any(|id| p.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    },
+  );
+  let enc_uni = *peer
+    .opened_uni
+    .iter()
+    .find(|id| peer.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    .expect("client QPACK encoder stream");
+
+  peer.auto_read = false;
+
+  // Open `k_a` (u=1) and `k_b` (u=3) before blocking the QPACK encoder so both heads are sent
+  // cleanly, then push 20 KiB onto the QPACK encoder stream to block it on its 16 KiB window.
+  let hi = http_semantics::priority::Priority::new(1, true).unwrap();
+  let lo = http_semantics::priority::Priority::new(3, true).unwrap();
+  let body_a_len = 16 * 1024 - 160;
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/held-trailer-a"),
+      BodyLength::Exact(body_a_len as u64),
+      false,
+      RequestSettings::default().with_priority(Some(hi)),
+    )
+    .unwrap();
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/held-trailer-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(lo)),
+    )
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.len() >= 2,
+  );
+  let b_a = peer.opened_bi[0];
+  let b_b = peer.opened_bi[1];
+
+  // Fill `enc_uni`'s 16 KiB stream window (leaving 4 KiB queued -> `hold == true`), and send
+  // `body_a_len` + trailers on `k_a` so `k_a` consumes the remaining ~8 KiB of connection credit
+  // and keeps the rest of its body followed by a held trailer.
+  {
+    let conn = client.get_mut(cid).unwrap();
+    conn.critical[1].push(&[0x3f; 20 * 1024]);
+  }
+  client
+    .send(net.now(), k_a, Bytes::from(vec![b'a'; body_a_len]))
+    .unwrap();
+  let mut trailers = fulmar_proto::Fields::new();
+  trailers.append("x-tr", "held").unwrap();
+  client.finish(net.now(), k_a, Some(trailers)).unwrap();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  assert!(
+    client.get(cid).unwrap().critical[1].queued > 0,
+    "QPACK encoder must remain blocked on its own stream window (hold == true)"
+  );
+
+  // Queue body on `k_b` while connection credit is 0 and `k_b`'s own stream window is open.
+  client
+    .send(net.now(), k_b, Bytes::from(vec![b'b'; 16 * 1024]))
+    .unwrap();
+  let t0 = net.now();
+  evs.clear();
+
+  // At `t0 + 6 s`, draining `b_a` releases ~8 KiB of connection credit. `k_a` writes its remaining
+  // ~8 KiB body, stops at the held trailer (`Offer::Held { wrote: true }`), and `k_b` is refused
+  // solely by connection credit — extending `k_b`'s 10 s write deadline to `t0 + 16 s`.
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(6),
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_a);
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(13),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} after giver stopped on held trailer",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Unblock `enc_uni` and `b_a` and confirm `k_b` finishes writing cleanly.
+  peer.auto_read = true;
+  peer.drain_stream(enc_uni);
+  peer.drain_stream(b_a);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_b);
+  assert!(peer.streams[&b_b].recv.len() > 100);
 
   client.release(net.now(), k_a);
   client.release(net.now(), k_b);
