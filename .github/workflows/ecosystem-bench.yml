@@ -91,7 +91,7 @@ on:
         default: '32'
         type: string
       first_poll_cases:
-        description: 'Optional comma-separated paired case IDs or patterns'
+        description: 'Optional comma-separated paired case IDs, groups, rows, or patterns'
         required: false
         default: 'all'
         type: string
@@ -1455,9 +1455,11 @@ jobs:
         env:
           PAIR_MODE: ${{ inputs.first_poll_mode }}
           PAIR_CASES: ${{ inputs.first_poll_cases }}
+          PAIR_COMPARISON: ${{ inputs.first_poll_comparison }}
         run: |
           set -euo pipefail
-          matrix="$(python3 ecosystem-bench/bench-sockets/paired.py plan --mode "$PAIR_MODE" --select "${PAIR_CASES:-all}")"
+          matrix="$(python3 ecosystem-bench/bench-sockets/paired.py plan --mode "$PAIR_MODE" \
+            --comparison "$PAIR_COMPARISON" --select "${PAIR_CASES:-all}")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   first-poll-build-check:
@@ -1480,7 +1482,7 @@ jobs:
             }
 
   first-poll-measure:
-    name: paired server (${{ matrix.arch }}, ${{ matrix.slot }}, ${{ matrix.case }})
+    name: paired server (${{ matrix.arch }}, ${{ matrix.slot }}, ${{ matrix.group || matrix.case }})
     if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full","profile"]'), inputs.first_poll_mode)
     needs: [first-poll-plan, first-poll-build-check]
     strategy:
@@ -1508,7 +1510,7 @@ jobs:
           path: paired-load
           github-token: ${{ github.token }}
           run-id: ${{ inputs.first_poll_build_run }}
-      - name: Run paired case
+      - name: Run paired cases
         timeout-minutes: 26
         env:
           PAIR_MODE: ${{ inputs.first_poll_mode }}
@@ -1516,48 +1518,58 @@ jobs:
           PAIR_ARCH: ${{ matrix.arch }}
           PAIR_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
           PAIR_SHA: ${{ inputs.first_poll_candidate_sha }}
+          PAIR_BASE: ${{ inputs.first_poll_base_sha }}
+          PAIR_COMPARISON: ${{ inputs.first_poll_comparison }}
           PAIR_LIMIT: ${{ inputs.first_poll_limit }}
           PAIR_ROUNDS: ${{ inputs.rounds }}
         run: |
           set -euo pipefail
           chmod +x paired-build/bin/*/server-fulmar*
           chmod +x paired-load/bin/h2load
+          if [[ "$PAIR_MODE" = full && "$PAIR_COMPARISON" != legacy ]]; then
+            PAIR_ROUNDS=5
+          fi
           python3 ecosystem-bench/bench-sockets/paired.py run \
             --mode "$PAIR_MODE" --case "$PAIR_CASE" --arch "$PAIR_ARCH" --slot "$PAIR_SLOT" \
-            --candidate-sha "$PAIR_SHA" --limit "$PAIR_LIMIT" --rounds "$PAIR_ROUNDS" \
+            --candidate-sha "$PAIR_SHA" --base-sha "${PAIR_BASE:-abfe0f1c1789193b18430cb884c6c454615c8f1e}" \
+            --comparison "$PAIR_COMPARISON" --limit "$PAIR_LIMIT" --rounds "$PAIR_ROUNDS" \
             --build paired-build --load paired-load --out paired-compact --raw paired-raw
-      - name: Record an interrupted case
+      - name: Record interrupted cases
         if: always()
         env:
           PAIR_CASE: ${{ matrix.case }}
           PAIR_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
           PAIR_MODE: ${{ inputs.first_poll_mode }}
+          PAIR_COMPARISON: ${{ inputs.first_poll_comparison }}
         run: |
           mkdir -p paired-compact
           python3 - <<'PY'
           import json, os
           from pathlib import Path
-          result = Path('paired-compact/paired.json')
-          try:
-              finished = json.loads(result.read_text()).get('finished') is True
-          except (OSError, ValueError, AttributeError):
-              finished = False
-          if not result.is_file() or (os.environ['PAIR_MODE'] == 'profile' and not finished):
-              marker = {'case': os.environ['PAIR_CASE'], 'slot': os.environ['PAIR_SLOT'],
-                        'error': 'case did not finish'}
-              Path('paired-compact/infrastructure.json').write_text(json.dumps(marker, indent=2) + '\n')
+          grouped = os.environ['PAIR_MODE'] == 'full' and os.environ['PAIR_COMPARISON'] in ('A', 'B')
+          for case in os.environ['PAIR_CASE'].split(','):
+              directory = Path('paired-compact') / case if grouped else Path('paired-compact')
+              directory.mkdir(parents=True, exist_ok=True)
+              try:
+                  finished = json.loads((directory / 'paired.json').read_text()).get('finished') is True
+              except (OSError, ValueError, AttributeError):
+                  finished = False
+              marker = directory / 'infrastructure.json'
+              if not finished and not marker.exists():
+                  marker.write_text(json.dumps({'case': case, 'slot': os.environ['PAIR_SLOT'],
+                                                'error': 'case did not finish'}, indent=2) + '\n')
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: first-poll-result-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.case }}
+          name: first-poll-result-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.group || matrix.case }}
           path: paired-compact/
           if-no-files-found: warn
           retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: first-poll-raw-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.case }}
+          name: first-poll-raw-${{ matrix.arch }}-${{ matrix.slot }}-${{ matrix.group || matrix.case }}
           path: paired-raw/
           if-no-files-found: warn
           retention-days: 30

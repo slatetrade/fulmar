@@ -29,6 +29,7 @@ BASE = "abfe0f1c1789193b18430cb884c6c454615c8f1e"
 SCREEN = {f"8a-h2-{transport}-c{connections}-m100"
           for transport in ("plain", "tls") for connections in (1, 32)}
 SERIAL_PROFILE = {f"8a-h2-{transport}-c1-m1" for transport in ("plain", "tls")}
+SERIAL_H1_PROFILE = {f"8a-h1-{transport}-c1-m1" for transport in ("plain", "tls")}
 VARIANTS = ("base", "16", "32", "64")
 MAX_CALLGRIND_BYTES = 128 * 1024 * 1024
 
@@ -42,12 +43,27 @@ def extra_cases():
     return [delay, upload]
 
 
-def selected_cases(mode, selection):
+def batch_for(entry):
+    if entry["row"] == "8c":
+        return "mixed"
+    if "handler" in entry:
+        return "handlers"
+    if entry["row"] == "8b":
+        return "idle"
+    if entry["row"] == "8d" and entry["protocol"] == "h2":
+        return "h2-bodies"
+    return f'{entry["protocol"]}-{"tls" if entry["tls"] else "plain"}'
+
+
+def selected_cases(mode, selection, comparison="legacy"):
     available = [entry for entry in cases.cases() if entry["row"] in ("8a", "8b", "8c", "8d")]
     if mode == "screen":
+        if comparison != "legacy":
+            raise ValueError("screen mode requires the legacy build")
         available = [entry for entry in available if entry["id"] in SCREEN]
     elif mode == "profile":
-        available = [entry for entry in available if entry["id"] in SERIAL_PROFILE]
+        serial = SERIAL_H1_PROFILE if comparison == "B" else SERIAL_PROFILE
+        available = [entry for entry in available if entry["id"] in serial]
     elif mode == "full":
         available += extra_cases()
     else:
@@ -56,18 +72,27 @@ def selected_cases(mode, selection):
     if not filters or filters == ["all"]:
         return available
     result = [entry for entry in available if any(
-        token == entry["id"] or token == cases.group(entry) or fnmatch.fnmatchcase(entry["id"], token)
+        token in (entry["id"], entry["row"], cases.group(entry), batch_for(entry))
+        or fnmatch.fnmatchcase(entry["id"], token)
         for token in filters)]
     if not result:
         raise ValueError("no paired cases match the selection")
     return result
 
 
-def plan(mode, selection):
+def plan(mode, selection, comparison="legacy"):
     slots = [("ubuntu-24.04", "x86_64", n) for n in range(1, 5)] + [
         ("ubuntu-24.04-arm", "aarch64", n) for n in range(1, 3)]
+    selected = selected_cases(mode, selection, comparison)
+    if mode == "full" and comparison in ("A", "B"):
+        batches = {}
+        for entry in selected:
+            batches.setdefault(batch_for(entry), []).append(entry["id"])
+        return {"include": [{"os": os_name, "arch": arch, "slot": slot, "group": group,
+                             "case": ",".join(ids)}
+                            for group, ids in batches.items() for os_name, arch, slot in slots]}
     return {"include": [{"os": os_name, "arch": arch, "slot": slot, "case": entry["id"]}
-                        for entry in selected_cases(mode, selection) for os_name, arch, slot in slots]}
+                        for entry in selected for os_name, arch, slot in slots]}
 
 
 def read_json(path):
@@ -108,23 +133,57 @@ def adapter_digest():
     return module.adapter_digest(Path(__file__).resolve().parents[2])
 
 
-def verify_build(build, load, candidate_sha, arch, mode, limit):
-    if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
-        raise ValueError("candidate must be a full lowercase SHA")
+def verify_build(build, load, candidate_sha, arch, mode, limit, comparison="legacy", base_sha=BASE):
+    if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base_sha, candidate_sha)):
+        raise ValueError("base and candidate must be full lowercase SHAs")
     provenance = build / "provenance"
     source = read_json(provenance / "source.json")
-    if source.get("base_sha") != BASE or source.get("candidate_sha") != candidate_sha:
+    if source.get("base_sha") != base_sha or source.get("candidate_sha") != candidate_sha:
         raise ValueError("build commits do not match the requested pair")
     if source.get("adapter_sha256") != adapter_digest():
         raise ValueError("benchmark adapter differs from the built adapter")
-    if mode in ("full", "profile") and (source.get("candidate_limit") != int(limit)
-            or source["variants"][limit]["serve_sha256"] != source.get("candidate_serve_sha256")):
-        raise ValueError("selected variant is not the exact candidate source")
+    if comparison == "legacy":
+        if base_sha != BASE or source.get("comparison", "legacy") != "legacy":
+            raise ValueError("legacy comparison does not match its build")
+        variants = VARIANTS
+        if mode in ("full", "profile") and (source.get("candidate_limit") != int(limit)
+                or source["variants"][limit]["serve_sha256"] != source.get("candidate_serve_sha256")):
+            raise ValueError("selected variant is not the exact candidate source")
+    else:
+        if comparison not in ("A", "B") or source.get("comparison") != comparison:
+            raise ValueError("comparison does not match its build")
+        if comparison == "A" and limit != "32":
+            raise ValueError("comparison A requires limit 32")
+        label = "32" if comparison == "A" else "h1"
+        variants = ("base", label)
+        module = importlib.util.spec_from_file_location("paired_build", Path(__file__).with_name("paired-build.py"))
+        build_module = importlib.util.module_from_spec(module)
+        module.loader.exec_module(build_module)
+        changed = source.get("changed_files")
+        if (not isinstance(changed, dict) or not build_module.changed_allowed(comparison, list(changed))
+                or set(source.get("variants", {})) != set(variants)
+                or not re.fullmatch(r"[0-9a-f]{64}", source.get("harness_sha256", ""))):
+            raise ValueError("invalid pinned source manifest")
+        for variant, side in (("base", "base_sha256"), (label, "candidate_sha256")):
+            actual = source["variants"][variant]
+            expected = {}
+            for name, hashes in changed.items():
+                if not isinstance(hashes, dict) or set(hashes) != {"base_sha256", "candidate_sha256"}:
+                    raise ValueError("invalid changed-file hashes")
+                if hashes["base_sha256"] == hashes["candidate_sha256"]:
+                    raise ValueError("changed-file digests do not differ")
+                for value in hashes.values():
+                    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)):
+                        raise ValueError("invalid changed-file digest")
+                expected[name] = hashes[side]
+            if (actual.get("changed_files") != expected or actual.get("adapter_sha256") != source["adapter_sha256"]
+                    or actual.get("harness_sha256") != source["harness_sha256"]):
+                raise ValueError("prepared source hashes differ")
     if (provenance / "rustc.txt").read_text().strip() != run.command_output(["rustc", "-vV"]):
         raise ValueError("measurement Rust toolchain differs from the build")
     for suffix in ("graph", "count-graph"):
         reference = (provenance / f"{suffix}-base.txt").read_bytes()
-        if any((provenance / f"{suffix}-{name}.txt").read_bytes() != reference for name in VARIANTS):
+        if any((provenance / f"{suffix}-{name}.txt").read_bytes() != reference for name in variants):
             raise ValueError(f"variant {suffix} differs")
     inputs = recorded_hashes(provenance / "inputs.sha256")
     for name in ("Cargo.lock", "graph-base.txt", "count-graph-base.txt"):
@@ -132,10 +191,10 @@ def verify_build(build, load, candidate_sha, arch, mode, limit):
             raise ValueError(f"build input hash differs: {name}")
     hashes = recorded_hashes(provenance / "binaries.sha256")
     timing = read_json(provenance / "timing-sha256.json")
-    if set(timing) != set(VARIANTS) or len(set(timing.values())) != len(VARIANTS):
+    if set(timing) != set(variants) or len(set(timing.values())) != len(variants):
         raise ValueError("timing binary hashes are not distinct")
     binaries = {}
-    for variant in VARIANTS:
+    for variant in variants:
         for suffix in ("", "-count"):
             name = "server-fulmar" + suffix
             path = (build / "bin" / variant / name).resolve()
@@ -222,6 +281,8 @@ def summarize(record):
         comparisons[variant] = {"paired_cpu_ratio": describe(ratios),
                                 "ratio_of_cpu_medians": summary[variant]["cpu_ns_per_exchange"]["median"] /
                                                         summary["base"]["cpu_ns_per_exchange"]["median"],
+                                "within_two_percent": median_ratio <= 1.02,
+                                "five_percent_cpu_reduction": median_ratio <= 0.95,
                                 "within_three_percent": median_ratio <= 1.03}
         if record["case"]["row"] == "8a" and record["case"]["protocol"] == "h2" and record["case"]["streams"] == 100:
             comparisons[variant]["forty_percent_cpu_reduction"] = median_ratio <= 0.60
@@ -525,8 +586,8 @@ def case_run(case, mode, variants, binaries, fixture, cpus, h2load, shaping, out
 
 def serial_profile(case, variants, binaries, fixture, cpus, h2load, out, raw, machine):
     """Capture unranked serial profiles without running the timing suite."""
-    if case["id"] not in SERIAL_PROFILE:
-        raise ValueError("serial profiling requires an H2 c1 m1 case")
+    if case["id"] not in SERIAL_PROFILE | SERIAL_H1_PROFILE:
+        raise ValueError("serial profiling requires an H1 or H2 c1 m1 case")
     out.mkdir(parents=True, exist_ok=True)
     raw.mkdir(parents=True, exist_ok=True)
     result_path = out / "paired.json"
@@ -558,18 +619,60 @@ def serial_profile(case, variants, binaries, fixture, cpus, h2load, out, raw, ma
     return record
 
 
+def exact_cases(mode, comparison, value):
+    names = value.split(",")
+    if not names or any(not name for name in names) or len(set(names)) != len(names):
+        raise ValueError("--case must name distinct cases")
+    available = {entry["id"]: entry for entry in selected_cases(mode, "all", comparison)}
+    if any(name not in available for name in names):
+        raise ValueError("--case must contain only exact case IDs")
+    if len(names) > 1 and (mode != "full" or comparison not in ("A", "B")
+                           or len({batch_for(available[name]) for name in names}) != 1
+                           or any(available[name]["row"] == "8c" for name in names)):
+        raise ValueError("a batch must contain only cases in one non-mixed group")
+    return [available[name] for name in names]
+
+
+def execute_cases(chosen, mode, comparison, variants, binaries, fixture, cpus, h2load, out, raw, machine, rounds):
+    failed = False
+    for case in chosen:
+        grouped = comparison in ("A", "B") and mode == "full"
+        compact = out / case["id"] if grouped else out
+        case_raw = raw / case["id"] if grouped else raw
+        compact.mkdir(parents=True, exist_ok=True)
+        case_raw.mkdir(parents=True, exist_ok=True)
+        try:
+            shape = full.shaped_loopback(case_raw / "qdisc.json") if case["row"] == "8c" else contextlib.nullcontext(None)
+            with shape as shaping:
+                if mode == "profile":
+                    result = serial_profile(case, variants, binaries, fixture, cpus, h2load,
+                                            compact, case_raw, machine)
+                else:
+                    result = case_run(case, mode, variants, binaries, fixture, cpus, h2load, shaping,
+                                      compact, case_raw, machine, rounds)
+            failed |= bool(result["failures"]) or (mode != "profile" and not result["summary"]["complete"])
+        except Exception as error:
+            failed = True
+            full.save(compact / "infrastructure.json", {"case": case["id"], "slot": machine["slot"],
+                                                         "error": repr(error)})
+    return failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     planning = sub.add_parser("plan")
     planning.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     planning.add_argument("--select", default="all")
+    planning.add_argument("--comparison", choices=("legacy", "A", "B"), default="legacy")
     execute = sub.add_parser("run")
     execute.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     execute.add_argument("--case", required=True)
     execute.add_argument("--slot", required=True)
     execute.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
     execute.add_argument("--candidate-sha", required=True)
+    execute.add_argument("--base-sha", default=BASE)
+    execute.add_argument("--comparison", choices=("legacy", "A", "B"), default="legacy")
     execute.add_argument("--limit", choices=("16", "32", "64"), default="16")
     execute.add_argument("--rounds", type=int, default=5)
     execute.add_argument("--build", type=Path, required=True)
@@ -578,18 +681,22 @@ def main():
     execute.add_argument("--raw", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "plan":
-        print(json.dumps(plan(args.mode, args.select), separators=(",", ":")))
+        print(json.dumps(plan(args.mode, args.select, args.comparison), separators=(",", ":")))
         return
     if args.mode != "profile" and args.rounds < 5:
         parser.error("at least five paired rounds are required")
+    if args.mode == "full" and args.comparison in ("A", "B") and args.rounds != 5:
+        parser.error("the pinned full comparison requires five paired rounds")
     if platform.machine() != args.arch:
         parser.error("runner architecture differs from the requested slot")
-    chosen = selected_cases(args.mode, args.case)
-    if len(chosen) != 1 or chosen[0]["id"] != args.case:
-        parser.error("--case must name exactly one case")
+    try:
+        chosen = exact_cases(args.mode, args.comparison, args.case)
+    except ValueError as error:
+        parser.error(str(error))
     source, binaries, h2load = verify_build(args.build.resolve(), args.load.resolve(), args.candidate_sha,
-                                            args.arch, args.mode, args.limit)
-    variants = list(VARIANTS) if args.mode == "screen" else ["base", args.limit]
+                                            args.arch, args.mode, args.limit, args.comparison, args.base_sha)
+    selected = "h1" if args.comparison == "B" else args.limit
+    variants = list(VARIANTS) if args.mode == "screen" else ["base", selected]
     cpus = run.topology()
     os.sched_setaffinity(0, cpus["load"])
     args.out.mkdir(parents=True, exist_ok=True)
@@ -602,15 +709,9 @@ def main():
                "h2load_sha256": sha256(h2load), "rustc": run.command_output(["rustc", "-vV"])}
     with tempfile.TemporaryDirectory(prefix="paired-fixture-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
         fixture = native.prepare(tmp)
-        shape = full.shaped_loopback(args.raw / "qdisc.json") if chosen[0]["row"] == "8c" else contextlib.nullcontext(None)
-        with shape as shaping:
-            if args.mode == "profile":
-                result = serial_profile(chosen[0], variants, binaries, fixture, cpus, h2load,
-                                        args.out, args.raw, machine)
-            else:
-                result = case_run(chosen[0], args.mode, variants, binaries, fixture, cpus, h2load, shaping,
-                                  args.out, args.raw, machine, args.rounds)
-    if result["failures"] or (args.mode != "profile" and not result["summary"]["complete"]):
+        failed = execute_cases(chosen, args.mode, args.comparison, variants, binaries, fixture, cpus, h2load,
+                               args.out, args.raw, machine, args.rounds)
+    if failed:
         raise SystemExit(1)
 
 

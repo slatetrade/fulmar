@@ -38,6 +38,38 @@ class Paired(unittest.TestCase):
                             and item["streams"] == 20 and not item["tls"] for item in cases))
         self.assertEqual(next(item for item in cases if item["handler"] == "post-200")["request_bytes"], 200)
 
+    def test_pinned_plan_batches_each_case_once_per_slot_and_retries_groups(self):
+        for comparison in ("A", "B"):
+            with self.subTest(comparison=comparison):
+                matrix = paired.plan("full", "all", comparison)["include"]
+                self.assertEqual(len(matrix), 48)
+                expected = {item["id"] for item in paired.selected_cases("full", "all", comparison)}
+                self.assertEqual(len(expected), 25)
+                for arch, count in (("x86_64", 4), ("aarch64", 2)):
+                    for slot in range(1, count + 1):
+                        jobs = [job for job in matrix if job["arch"] == arch and job["slot"] == slot]
+                        names = [name for job in jobs for name in job["case"].split(",")]
+                        self.assertEqual(len(jobs), 8)
+                        self.assertEqual(len(names), 25)
+                        self.assertEqual(set(names), expected)
+                        for job in jobs:
+                            entries = paired.exact_cases("full", comparison, job["case"])
+                            self.assertEqual({paired.batch_for(entry) for entry in entries}, {job["group"]})
+                            if job["group"] == "mixed":
+                                self.assertEqual(len(entries), 1)
+                retry = paired.plan("full", "h2-bodies", comparison)["include"]
+                self.assertEqual(len(retry), 6)
+                self.assertTrue(all(job["group"] == "h2-bodies" for job in retry))
+                self.assertEqual(len(retry[0]["case"].split(",")), 4)
+                with self.assertRaises(ValueError):
+                    paired.exact_cases("full", comparison, "8c-h2-plain,8a-h1-plain-c1-m1")
+                with self.assertRaises(ValueError):
+                    paired.exact_cases("full", comparison, "8a-h1-plain-c1-m1,8a-h1-plain-c1-m1")
+        self.assertEqual({item["id"] for item in paired.selected_cases("profile", "all", "A")},
+                         paired.SERIAL_PROFILE)
+        self.assertEqual({item["id"] for item in paired.selected_cases("profile", "all", "B")},
+                         paired.SERIAL_H1_PROFILE)
+
     def test_verified_build_rejects_wrong_candidate_or_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -92,6 +124,90 @@ class Paired(unittest.TestCase):
                 binaries["16"].write_bytes(b"altered")
                 with self.assertRaisesRegex(ValueError, "hash or architecture"):
                     paired.verify_build(build, load, sha, "x86_64", "screen", "16")
+
+    def test_pinned_build_requires_matching_sources_and_binary_hashes(self):
+        for comparison, label, changed in (("A", "32", "fulmar-http/src/server/serve.rs"),
+                                            ("B", "h1", "fulmar-h1/src/driver/server/core.rs")):
+            with self.subTest(comparison=comparison), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                build, load = root / "build", root / "load"
+                provenance = build / "provenance"
+                provenance.mkdir(parents=True)
+                (load / "provenance").mkdir(parents=True)
+                (load / "bin").mkdir()
+                base, candidate = "a" * 40, "b" * 40
+                adapter, harness = "adapter", "e" * 64
+                before, after = "c" * 64, "d" * 64
+                variants = ("base", label)
+                source = {"comparison": comparison, "base_sha": base, "candidate_sha": candidate,
+                          "harness_sha": "different-build-revision", "adapter_sha256": adapter,
+                          "harness_sha256": harness,
+                          "changed_files": {changed: {"base_sha256": before, "candidate_sha256": after}},
+                          "variants": {name: {"changed_files": {changed: before if name == "base" else after},
+                                              "adapter_sha256": adapter, "harness_sha256": harness}
+                                       for name in variants}}
+                (provenance / "source.json").write_text(json.dumps(source))
+                (provenance / "rustc.txt").write_text("rustc fixture\n")
+                for name, contents in (("Cargo.lock", b"lock"), ("graph-base.txt", b"graph"),
+                                       ("count-graph-base.txt", b"count graph")):
+                    (provenance / name).write_bytes(contents)
+                for name in variants:
+                    (provenance / f"graph-{name}.txt").write_bytes(b"graph")
+                    (provenance / f"count-graph-{name}.txt").write_bytes(b"count graph")
+                (provenance / "inputs.sha256").write_text("".join(
+                    f"{digest(provenance / name)}  {provenance / name}\n"
+                    for name in ("Cargo.lock", "graph-base.txt", "count-graph-base.txt")))
+                hashes, timing = [], {}
+                for name in variants:
+                    directory = build / "bin" / name
+                    directory.mkdir(parents=True)
+                    for suffix in ("", "-count"):
+                        binary = directory / ("server-fulmar" + suffix)
+                        binary.write_bytes(elf("x86_64", name + suffix))
+                        hashes.append(f"{digest(binary)}  {binary}\n")
+                        if not suffix:
+                            timing[name] = digest(binary)
+                (provenance / "binaries.sha256").write_text("".join(hashes))
+                (provenance / "timing-sha256.json").write_text(json.dumps(timing))
+                h2load = load / "bin/h2load"
+                h2load.write_bytes(elf("x86_64", "load"))
+                (load / "provenance/binaries.sha256").write_text(f"{digest(h2load)}  {h2load}\n")
+                with patch.object(paired, "adapter_digest", return_value=adapter), \
+                     patch.object(paired.run, "command_output", return_value="rustc fixture"):
+                    _, bins, _ = paired.verify_build(build, load, candidate, "x86_64", "full", "32", comparison, base)
+                    self.assertEqual(set(bins), set(variants))
+                    with self.assertRaisesRegex(ValueError, "commits"):
+                        paired.verify_build(build, load, candidate, "x86_64", "full", "32", comparison, "0" * 40)
+                    source["variants"][label]["changed_files"][changed] = "0" * 64
+                    (provenance / "source.json").write_text(json.dumps(source))
+                    with self.assertRaisesRegex(ValueError, "prepared source"):
+                        paired.verify_build(build, load, candidate, "x86_64", "full", "32", comparison, base)
+
+    def test_batch_preserves_case_outputs_and_continues_after_failure(self):
+        chosen = paired.exact_cases("full", "A", "8a-h1-plain-c1-m1,8a-h1-plain-c32-m1")
+        calls = []
+
+        def fake_run(case, mode, variants, binaries, fixture, cpus, h2load, shaping, out, raw, machine, rounds):
+            calls.append((case["id"], out, raw, tuple(variants), rounds))
+            if len(calls) == 1:
+                raise RuntimeError("synthetic failure")
+            paired.full.save(out / "paired.json", {"finished": True})
+            return {"failures": [], "summary": {"complete": True}}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paired, "case_run", side_effect=fake_run):
+            root = Path(tmp)
+            failed = paired.execute_cases(chosen, "full", "A", ["base", "32"], {}, {}, {}, root / "h2load",
+                                          root / "compact", root / "raw", {"slot": "x86_64-1"}, 5)
+            self.assertTrue(failed)
+            self.assertEqual(len(calls), 2)
+            for ident, compact, raw, variants, rounds in calls:
+                self.assertEqual(compact, root / "compact" / ident)
+                self.assertEqual(raw, root / "raw" / ident)
+                self.assertEqual(variants, ("base", "32"))
+                self.assertEqual(rounds, 5)
+            marker = json.loads((root / "compact" / chosen[0]["id"] / "infrastructure.json").read_text())
+            self.assertEqual(marker["case"], chosen[0]["id"])
+            self.assertTrue((root / "compact" / chosen[1]["id"] / "paired.json").is_file())
 
     def test_paired_rounds_rotate_and_incomplete_results_do_not_rank(self):
         case = next(item for item in paired.selected_cases("screen", "all") if item["connections"] == 1)
