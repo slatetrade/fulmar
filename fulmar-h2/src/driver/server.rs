@@ -1218,7 +1218,9 @@ impl<S: Sharing> ServerPorts<S> {
     } = collect;
 
     let stream_window = self.stream_window;
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    // Without a cell the body has been given up, because the answer was whole before this reader
+    // had begun. It looked into the cell just before the end was put there.
+    let Some(port) = Self::slot_mut(&mut self.slots, key).filter(|port| port.cell.is_some()) else {
       let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
       if let Some(waker) = reply.put(Err(err)) {
         wake.push(waker);
@@ -1546,7 +1548,8 @@ impl<S: Sharing> ServerPorts<S> {
           port.peer_failed = true;
           port.received_in_call = 0;
           port.needs_stop_reading = false;
-          if !port.recv_ended {
+          // A body that nobody has begun to read goes with its stream, even if it has come whole.
+          if !port.recv_ended || !port.begun {
             port.clear_arrived();
             port.recv_ended = true;
             port.end = Some(Err(err));
@@ -1923,19 +1926,13 @@ impl<S: Sharing> ServerPorts<S> {
         .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown))
     };
 
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    let port = Self::slot_mut(&mut self.slots, key);
+    let Some(port) = port.filter(|port| port.begun && port.cell.is_some()) else {
       if let Some(waker) = reply.put(Err(fallback_err())) {
         wake.push(waker);
       }
       return;
     };
-
-    if !port.begun {
-      if let Some(waker) = reply.put(Err(fallback_err())) {
-        wake.push(waker);
-      }
-      return;
-    }
 
     let mut cell_chunks = VecDeque::new();
     let mut cell_end = None;
