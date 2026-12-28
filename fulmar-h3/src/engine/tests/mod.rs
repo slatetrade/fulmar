@@ -3,7 +3,7 @@
 mod h3_behavior;
 mod h3_clocks;
 mod h3_rows;
-pub(super) mod peer;
+pub(crate) mod peer;
 mod seam;
 
 use super::*;
