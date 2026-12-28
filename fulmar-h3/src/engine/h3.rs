@@ -46,6 +46,42 @@ use std::{collections::VecDeque, time::Instant};
 /// Maximum `DataItem` slices gathered into one `read_body` chunk before materializing.
 const MAX_GATHER_SLICES: usize = 64;
 
+/// Writes as many queued bytes as QUIC accepts from `crit`, returning `(took_any, stopped)`.
+fn drain_critical_out(
+  quic: &mut Connection,
+  crit: &mut crate::engine::stream::CriticalOut,
+) -> (bool, bool) {
+  let Some(id) = crit.id else {
+    return (false, false);
+  };
+  let mut took_any = false;
+  loop {
+    let Some(front) = crit.queue.front().cloned() else {
+      return (took_any, false);
+    };
+    let mut slice = [front];
+    match quic.send_stream(id).write_chunks(&mut slice) {
+      Ok(written) => {
+        if written.bytes == 0 {
+          return (took_any, false);
+        }
+        took_any = true;
+        crit.queued = crit.queued.saturating_sub(written.bytes);
+        crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
+        if let Some(head) = crit.queue.front_mut() {
+          let take = written.bytes.min(head.len());
+          let _ = head.split_to(take);
+          if head.is_empty() {
+            let _ = crit.queue.pop_front();
+          }
+        }
+      }
+      Err(WriteError::Blocked | WriteError::ClosedStream) => return (took_any, false),
+      Err(WriteError::Stopped(_)) => return (took_any, true),
+    }
+  }
+}
+
 /// Computes `last_call`: two round trips, at least 50 ms and at most 1 s.
 pub(crate) fn last_call_duration(rtt: Duration) -> Duration {
   rtt
@@ -785,41 +821,10 @@ impl<Ro: Role> Conn<Ro> {
     {
       return (false, false);
     }
-    let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
+    let Some(crit) = self.critical.get_mut(idx) else {
       return (false, false);
     };
-    let mut took_any = false;
-    loop {
-      let Some(front) = self
-        .critical
-        .get(idx)
-        .and_then(|c| c.queue.front().cloned())
-      else {
-        return (took_any, false);
-      };
-      let mut slice = [front];
-      match self.quic.send_stream(id).write_chunks(&mut slice) {
-        Ok(written) => {
-          if written.bytes == 0 {
-            return (took_any, false);
-          }
-          took_any = true;
-          if let Some(crit) = self.critical.get_mut(idx) {
-            crit.queued = crit.queued.saturating_sub(written.bytes);
-            crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
-            if let Some(head) = crit.queue.front_mut() {
-              let take = written.bytes.min(head.len());
-              let _ = head.split_to(take);
-              if head.is_empty() {
-                let _ = crit.queue.pop_front();
-              }
-            }
-          }
-        }
-        Err(WriteError::Blocked | WriteError::ClosedStream) => return (took_any, false),
-        Err(WriteError::Stopped(_)) => return (took_any, true),
-      }
-    }
+    drain_critical_out(&mut self.quic, crit)
   }
 
   /// Handles peer `Event::GoAway(id)` on a client connection.
@@ -2497,13 +2502,15 @@ impl<Ro: Role> Conn<Ro> {
           }
           _ => None,
         };
-        if let Some(idx) = crit_idx {
-          let would_exceed = self
-            .critical
-            .get(idx)
-            .is_some_and(|c| c.queued.saturating_add(len) > CRITICAL_LIMIT);
-          if would_exceed {
-            let (took, stopped) = self.drain_critical_one(idx);
+        if let Some(idx) = crit_idx
+          && let Some(crit) = self.critical.get_mut(idx)
+        {
+          if crit.queued.saturating_add(len) > CRITICAL_LIMIT
+            && self.lost.is_none()
+            && !self.ended_local
+            && !self.drained_from_quic
+          {
+            let (took, stopped) = drain_critical_out(&mut self.quic, crit);
             if took {
               crit_took_any = true;
               self.fresh = true;
@@ -2512,13 +2519,9 @@ impl<Ro: Role> Conn<Ro> {
               stopped_crit.push(idx);
             }
           }
-          let still_exceeds = self
-            .critical
-            .get(idx)
-            .is_some_and(|c| c.queued.saturating_add(len) > CRITICAL_LIMIT);
-          if still_exceeds {
+          if crit.queued.saturating_add(len) > CRITICAL_LIMIT {
             crit_overflow = true;
-          } else if let Some(crit) = self.critical.get_mut(idx) {
+          } else {
             let before = crit.queued;
             for seg in t.segments() {
               crit.push(seg);
