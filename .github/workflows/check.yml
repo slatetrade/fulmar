@@ -11,6 +11,9 @@ name: Check
 # what is red without a turn:
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
+#
+# The mutation mode checks the HTTP/2 dispatch tests against three isolated defects. In this mode,
+# `ref` must be the full candidate commit SHA.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +26,11 @@ on:
         required: false
         default: ''
         type: string
+      mutations:
+        description: Exercise the HTTP/2 dispatch regression tests against planted defects
+        required: false
+        default: false
+        type: boolean
 
 # Read the repository and nothing else. No job here writes through the token.
 permissions:
@@ -33,11 +41,12 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}${{ inputs.mutations && '-mutations' || '' }}
   cancel-in-progress: true
 
 jobs:
   check:
+    if: ${{ !inputs.mutations }}
     name: check ${{ inputs.ref }} ${{ inputs.test }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -96,3 +105,102 @@ jobs:
             fulmar-h2) LOOM_MAX_PREEMPTIONS=2 cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture ;;
             *) echo "$CRATE has no model" ;;
           esac
+
+  dispatch-mutations:
+    if: ${{ inputs.mutations }}
+    name: HTTP/2 dispatch ${{ matrix.defect }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - defect: first-poll
+            test: server::serve::tests::h2_dispatch::ready_handler_is_polled_without_spawning
+            assertion: ready handler spawned
+          - defect: repoll
+            test: server::serve::tests::h2_dispatch::pending_handler_is_repolled_with_its_pin_and_waker
+            assertion: pending handler did not resume
+          - defect: connection-turn
+            test: server::serve::tests::h2_dispatch::ready_handlers_drive_ping_before_the_limit
+            assertion: PING was not driven at the ready limit
+    env:
+      CANDIDATE: ${{ inputs.ref }}
+      TEST_NAME: ${{ matrix.test }}
+      DEFECT: ${{ matrix.defect }}
+      ASSERTION: ${{ matrix.assertion }}
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: ''
+      CARGO_TARGET_DIR: ${{ runner.temp }}/h2-dispatch-target
+    steps:
+      - name: Require a candidate commit
+        shell: bash
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || { echo 'ref must be a full commit SHA'; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Verify the checkout
+        shell: bash
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$CANDIDATE" ]] || { echo 'checkout does not match ref'; exit 1; }
+          [[ -z "$(git status --porcelain)" ]] || { echo 'checkout is not clean'; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pass the unmodified test
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=10s 1200s cargo test -p fulmar-http --features h2 --lib "$TEST_NAME" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/baseline.log"
+      - name: Plant one defect in a temporary copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=fulmar-http/src/server/serve.rs
+          cp "$source" "$RUNNER_TEMP/serve-original.rs"
+          python3 - "$DEFECT" "$RUNNER_TEMP/serve-original.rs" "$RUNNER_TEMP/serve-mutated.rs" <<'PY'
+          from pathlib import Path
+          import sys
+
+          defect, source, destination = sys.argv[1:]
+          changes = {
+              "first-poll": (
+                  "match poll_h2_handler_once(work.as_mut()) {",
+                  "match if false { poll_h2_handler_once(work.as_mut()) } else { Poll::Pending } {",
+              ),
+              "repoll": (
+                  "match race_signal(guarded.0.as_mut(), over).await {",
+                  "std::future::pending::<()>().await;\n          match race_signal(guarded.0.as_mut(), over).await {",
+              ),
+              "connection-turn": (
+                  "connection.drive_with(std::future::ready(())).await;",
+                  "std::future::ready(()).await;",
+              ),
+          }
+          if defect not in changes:
+              raise SystemExit("unknown defect")
+          old, new = changes[defect]
+          text = Path(source).read_text()
+          if text.count(old) != 1:
+              raise SystemExit("mutation anchor is missing or ambiguous")
+          Path(destination).write_text(text.replace(old, new, 1))
+          PY
+          cp "$RUNNER_TEMP/serve-mutated.rs" "$source"
+      - name: Compile the mutated test
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=10s 1200s cargo test -p fulmar-http --features h2 --lib "$TEST_NAME" --no-run
+      - name: Require the intended runtime failure
+        shell: bash
+        run: |
+          set +e
+          timeout --kill-after=10s 120s cargo test -p fulmar-http --features h2 --lib "$TEST_NAME" -- --exact --nocapture > "$RUNNER_TEMP/mutation.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/mutation.log"
+          [[ "$status" == 101 ]] || { echo "expected a test failure, got $status"; exit 1; }
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$RUNNER_TEMP/mutation.log"
+          grep -Fx "    $TEST_NAME" "$RUNNER_TEMP/mutation.log"
+          grep -F "$ASSERTION" "$RUNNER_TEMP/mutation.log"
