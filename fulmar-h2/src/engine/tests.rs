@@ -2142,18 +2142,19 @@ fn tables_up_to_eight_slots_stay_warm_and_larger_tables_shrink() {
     "by_id for <= 8 slots must stay warm (got by_id_cap={by_id_cap})"
   );
 
-  // A burst of 16 concurrent slots exceeds 8 and shrinks back when the last slot retires.
+  // A burst of 16 concurrent slots exceeds 8: it stays warm across a short pause and a second
+  // burst, then shrinks back once the connection has been without a stream for a full second.
   keys.clear();
   for i in 0..16u32 {
     let k = engine
       .request(
         t0,
-        get_head("https://a.example/burst"),
+        get_head("https://a.example/burst1"),
         BodyLength::Exact(0),
         true,
         RequestSettings::default(),
       )
-      .expect("burst req");
+      .expect("burst1 req");
     keys.push((StreamId::new(17 + i * 2).expect("sid"), k));
   }
   flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
@@ -2166,10 +2167,60 @@ fn tables_up_to_eight_slots_stay_warm_and_larger_tables_shrink() {
     engine.release(t0, k);
   }
   flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+  assert!(
+    engine.streams.capacities().0 >= 16,
+    "table larger than 8 slots must stay warm immediately after a burst"
+  );
+
+  // Short pause (< 1 s): still warm.
+  let t1 = t0 + Duration::from_millis(500);
+  engine.handle_deadline(t1, |_| {}).expect("short pause");
+  assert!(
+    engine.streams.capacities().0 >= 16,
+    "table larger than 8 slots must stay warm during a short pause"
+  );
+
+  // Second burst resets the idle shrink timer.
+  keys.clear();
+  for i in 0..16u32 {
+    let k = engine
+      .request(
+        t1,
+        get_head("https://a.example/burst2"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("burst2 req");
+    keys.push((StreamId::new(49 + i * 2).expect("sid"), k));
+  }
+  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+  for &(sid, _) in &keys {
+    peer.send_response(sid, "200", &[], b"", None);
+  }
+  let wire = peer.take_tx();
+  engine.receive(t1, &wire, |_| {}).expect("recv burst2");
+  for &(_, k) in &keys {
+    engine.release(t1, k);
+  }
+  flush_to_peer(&mut engine, &mut peer, t1, &mut exposed);
+
+  // 1 s after burst 1 (only 500 ms after burst 2): still warm.
+  let t2 = t0 + Duration::from_secs(1);
+  engine.handle_deadline(t2, |_| {}).expect("mid pause");
+  assert!(
+    engine.streams.capacities().0 >= 16,
+    "second burst must delay the idle shrink timer"
+  );
+
+  // 1 full second after burst 2 ended: shrinks back to resting size.
+  let t3 = t1 + Duration::from_secs(1);
+  assert!(engine.deadline().is_some_and(|d| d <= t3));
+  engine.handle_deadline(t3, |_| {}).expect("idle shrink");
   assert_eq!(
     engine.streams.capacities(),
     (0, 0),
-    "table larger than 8 slots must release memory when empty"
+    "table larger than 8 slots must release memory after 1 second without open streams"
   );
 }
 

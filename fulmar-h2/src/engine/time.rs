@@ -47,7 +47,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     // `settle` queues fresh bytes.
     self.update_conn_write_on_written(now);
     self.settle(Some(now));
-    if self.streams.is_empty() && self.out.is_empty() {
+    if self.streams.is_empty() && self.out.is_empty() && self.tables_shrunk {
       self.out.shrink_if_large(RETAIN_SLOTS);
     }
     self.update_conn_write_clock(now);
@@ -266,6 +266,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.drain.stop();
       self.handshake.stop();
       self.idle.stop();
+      self.shrink.stop();
       self.conn_window_clock.stop();
       self.max_age.stop();
       self.request_head.stop();
@@ -425,6 +426,15 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       return Err(fault);
     }
 
+    if self.shrink.has_ended(now) {
+      self.shrink.stop();
+      if self.streams.is_empty() {
+        self.maybe_shrink();
+        self.tables_shrunk = true;
+        self.shrink_epoch = self.shrink_epoch.wrapping_add(1);
+      }
+    }
+
     // 9. Re-note all still-running connection clocks.
     self.update_conn_write_clock(now);
     self.update_conn_window_clock(now);
@@ -434,6 +444,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.clocks.note(self.conn_write.end());
     self.clocks.note(self.conn_window_clock.end());
     self.clocks.note(self.idle.end());
+    self.clocks.note(self.shrink.end());
     self.clocks.note(self.drain.end());
     self.clocks.note(self.request_head.end());
     self.clocks.note(self.max_age.end());
@@ -643,6 +654,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.conn_write.stop();
     self.conn_window_clock.stop();
     self.idle.stop();
+    self.shrink.stop();
     self.drain.stop();
     self.request_head.stop();
     self.request_head_stream = None;

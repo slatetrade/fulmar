@@ -10,8 +10,6 @@ use agnostic_net::Net;
 use fulmar_net::NetStream;
 #[cfg(feature = "h2")]
 use fulmar_proto::Version;
-#[cfg(feature = "h2")]
-use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
 #[cfg(feature = "h2")]
 use std::sync::{Mutex, PoisonError};
@@ -49,6 +47,7 @@ thread_local! {
     std::cell::RefCell::new(None)
   };
   static H2_FORCED_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  static H2_SEAT_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -699,15 +698,66 @@ fn poll_h2_handler_once<F: Future + ?Sized>(work: Pin<&mut F>) -> Poll<F::Output
 }
 
 #[cfg(feature = "h2")]
-async fn next_h2_request<N: Net>(
+fn clear_h2_seat<F>(seat: &mut Pin<Box<Option<F>>>) {
+  if catch_unwind(AssertUnwindSafe(|| seat.set(None))).is_err() {
+    fulmar_trace::warn!("server HTTP/2 handler panicked during drop");
+  }
+}
+
+/// Owns a handler future that returned [`Poll::Pending`] on its first poll inside its pinned
+/// seat, keeping panics in both [`Future::poll`] and [`Drop::drop`] isolated to that stream.
+#[cfg(feature = "h2")]
+struct SeatFuture<F> {
+  seat: Pin<Box<Option<F>>>,
+}
+
+#[cfg(feature = "h2")]
+impl<F: Future<Output = ()>> Future for SeatFuture<F> {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let polled = catch_unwind(AssertUnwindSafe(|| {
+      let Some(fut) = self.seat.as_mut().as_pin_mut() else {
+        return Poll::Ready(());
+      };
+      fut.poll(cx)
+    }));
+    match polled {
+      Ok(Poll::Pending) => Poll::Pending,
+      Ok(Poll::Ready(())) => {
+        clear_h2_seat(&mut self.seat);
+        Poll::Ready(())
+      }
+      Err(_) => {
+        fulmar_trace::warn!("server HTTP/2 handler panicked");
+        clear_h2_seat(&mut self.seat);
+        Poll::Ready(())
+      }
+    }
+  }
+}
+
+#[cfg(feature = "h2")]
+impl<F> Drop for SeatFuture<F> {
+  fn drop(&mut self) {
+    clear_h2_seat(&mut self.seat);
+  }
+}
+
+#[cfg(feature = "h2")]
+async fn next_h2_request<N: Net, F>(
   connection: &mut ServerConnection<N>,
   ready_streak: &mut usize,
+  seat: &mut Option<Pin<Box<Option<F>>>>,
 ) -> Result<Option<Exchange<N>>, fulmar_proto::Error> {
-  let mut next = pin!(connection.next_request());
   poll_fn(|cx| {
-    let result = next.as_mut().poll(cx);
+    let result = connection.poll_next_h2_request(cx);
     if result.is_pending() {
       *ready_streak = 0;
+      if seat.take().is_some() {
+        #[cfg(test)]
+        H2_SEAT_DROPS.with(|drops| drops.set(drops.get().saturating_add(1)));
+      }
     }
     result
   })
@@ -726,6 +776,7 @@ async fn run_h2_connection<N, H, F>(
   F: Future<Output = ()> + Send + 'static,
 {
   let handlers = ConnHandlers::new();
+  let mut seat: Option<Pin<Box<Option<F>>>> = None;
   let mut shut_down = false;
   let mut served_any = false;
   let mut ready_streak = 0usize;
@@ -750,7 +801,11 @@ async fn run_h2_connection<N, H, F>(
 
     let (next, stopping) = if !shut_down {
       let outcome = {
-        let mut req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
+        let mut req_fut = pin!(next_h2_request(
+          &mut connection,
+          &mut ready_streak,
+          &mut seat
+        ));
         match race_signal(req_fut.as_mut(), wait_sig.as_mut()).await {
           Either::Left(res) => Ok((res, false)),
           Either::Right(Phase::Stopping) if !served_any => {
@@ -778,7 +833,11 @@ async fn run_h2_connection<N, H, F>(
         }
       }
     } else {
-      let req_fut = pin!(next_h2_request(&mut connection, &mut ready_streak));
+      let req_fut = pin!(next_h2_request(
+        &mut connection,
+        &mut ready_streak,
+        &mut seat
+      ));
       match race_signal(req_fut, wait_sig.as_mut()).await {
         Either::Left(res) => (res, false),
         Either::Right(_) => break,
@@ -823,15 +882,37 @@ async fn run_h2_connection<N, H, F>(
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
 
-    let mut work =
-      Box::pin(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
-    match poll_h2_handler_once(work.as_mut()) {
-      Poll::Ready(Ok(())) => ready_streak = ready_streak.saturating_add(1),
-      Poll::Ready(Err(_)) => {
-        fulmar_trace::warn!("server HTTP/2 handler panicked");
+    let work_fut = catch_unwind(AssertUnwindSafe(|| handler(exchange)));
+    if catch_unwind(AssertUnwindSafe(move || drop(handler))).is_err() {
+      fulmar_trace::warn!("server HTTP/2 handler panicked during drop");
+    }
+    let Ok(work_fut) = work_fut else {
+      fulmar_trace::warn!("server HTTP/2 handler panicked");
+      ready_streak = ready_streak.saturating_add(1);
+      continue;
+    };
+
+    let mut box_seat = seat.take().unwrap_or_else(|| Box::pin(None));
+    box_seat.set(Some(work_fut));
+    let polled = catch_unwind(AssertUnwindSafe(|| {
+      let Some(fut) = box_seat.as_mut().as_pin_mut() else {
+        return Poll::Ready(());
+      };
+      poll_h2_handler_once(fut)
+    }));
+    match polled {
+      Ok(Poll::Ready(())) => {
+        clear_h2_seat(&mut box_seat);
+        seat = Some(box_seat);
         ready_streak = ready_streak.saturating_add(1);
       }
-      Poll::Pending => {
+      Err(_) => {
+        fulmar_trace::warn!("server HTTP/2 handler panicked");
+        clear_h2_seat(&mut box_seat);
+        seat = Some(box_seat);
+        ready_streak = ready_streak.saturating_add(1);
+      }
+      Ok(Poll::Pending) => {
         #[cfg(test)]
         H2_BEFORE_SPAWN.with(|hook| {
           if let Some(hook) = hook.take() {
@@ -840,7 +921,7 @@ async fn run_h2_connection<N, H, F>(
         });
         ready_streak = 0;
         // Keep the future before its guard even if the task is dropped without being polled.
-        let guarded = (work, handlers.acquire());
+        let guarded = (SeatFuture { seat: box_seat }, handlers.acquire());
         let task_state = Arc::clone(state);
         N::Runtime::spawn_detach(async move {
           let mut guarded = guarded;
@@ -848,18 +929,14 @@ async fn run_h2_connection<N, H, F>(
             return;
           }
           let over = pin!(task_state.wait_for(Phase::Over));
-          match race_signal(guarded.0.as_mut(), over).await {
-            Either::Left(Err(_)) => {
-              fulmar_trace::warn!("server HTTP/2 handler panicked");
-            }
-            Either::Left(Ok(())) | Either::Right(_) => {}
-          }
+          let _ = race_signal(Pin::new(&mut guarded.0), over).await;
         });
       }
     }
   }
 
   // Close the socket before waiting for every handler future to end or be dropped on `Phase::Over`.
+  drop(seat);
   drop(connection);
   handlers.wait_zero().await;
 }
@@ -1512,6 +1589,466 @@ mod tests {
           .pings
           .contains(&(PING, true))
       );
+    }
+
+    struct AddressProbe {
+      addrs: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Future for AddressProbe {
+      type Output = ();
+
+      fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let addr = self.as_ref().get_ref() as *const Self as usize;
+        self.addrs.lock().unwrap().push(addr);
+        Poll::Ready(())
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_handlers_reuse_their_seat() {
+      let (client_end, server_end) = link(947, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let sids: Vec<_> = (0..10).map(|_| get(&mut client, "/reuse")).collect();
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let addrs = Arc::new(Mutex::new(Vec::new()));
+      let handler_addrs = Arc::clone(&addrs);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let addrs = Arc::clone(&handler_addrs);
+        async move {
+          AddressProbe { addrs }.await;
+          let (_, responder) = exchange.into_parts();
+          responder
+            .respond(Response::new(StatusCode::OK).with_body("ok"))
+            .await
+            .unwrap();
+        }
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..32 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if sids
+          .iter()
+          .all(|&sid| client.stream(sid).is_some_and(|stream| stream.end_stream))
+        {
+          break;
+        }
+      }
+      for sid in sids {
+        let response = client.stream(sid).unwrap();
+        assert_eq!(response.status(), Some("200"));
+        assert_eq!(response.data, b"ok");
+        assert!(response.end_stream);
+      }
+      let recorded = addrs.lock().unwrap();
+      assert_eq!(recorded.len(), 10);
+      assert!(
+        recorded.windows(2).all(|pair| pair[0] == pair[1]),
+        "ready handlers must reuse the same pinned seat: {recorded:?}"
+      );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_handler_gives_seat_away_and_next_handler_gets_fresh_seat() {
+      let (client_end, server_end) = link(948, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let slow_sid = get(&mut client, "/slow");
+      let fast1_sid = get(&mut client, "/fast1");
+      let fast2_sid = get(&mut client, "/fast2");
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let (tx, rx) = oneshot::channel::<()>();
+      let rx = Arc::new(Mutex::new(Some(rx)));
+      let slow_addrs = Arc::new(Mutex::new(Vec::new()));
+      let fast_addrs = Arc::new(Mutex::new(Vec::new()));
+
+      struct SlotWait {
+        rx: Option<oneshot::Receiver<()>>,
+        addrs: Arc<Mutex<Vec<usize>>>,
+      }
+
+      impl Future for SlotWait {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+          let addr = self.as_ref().get_ref() as *const Self as usize;
+          self.addrs.lock().unwrap().push(addr);
+          let Some(rx) = self.rx.as_mut() else {
+            return Poll::Ready(());
+          };
+          match Pin::new(rx).poll(cx) {
+            Poll::Ready(res) => {
+              res.unwrap();
+              self.rx = None;
+              Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+          }
+        }
+      }
+
+      let h_rx = Arc::clone(&rx);
+      let h_slow = Arc::clone(&slow_addrs);
+      let h_fast = Arc::clone(&fast_addrs);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let is_slow = exchange.request().head().path() == "/slow";
+        let rx = if is_slow {
+          h_rx.lock().unwrap().take()
+        } else {
+          None
+        };
+        let addrs = if is_slow {
+          Arc::clone(&h_slow)
+        } else {
+          Arc::clone(&h_fast)
+        };
+        async move {
+          SlotWait { rx, addrs }.await;
+          let (_, responder) = exchange.into_parts();
+          let body = if is_slow { "slow" } else { "fast" };
+          responder
+            .respond(Response::new(StatusCode::OK).with_body(body))
+            .await
+            .unwrap();
+        }
+      };
+
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..16 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(fast1_sid)
+          .is_some_and(|stream| stream.end_stream)
+          && client
+            .stream(fast2_sid)
+            .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      assert_eq!(client.stream(fast1_sid).unwrap().data, b"fast");
+      assert_eq!(client.stream(fast2_sid).unwrap().data, b"fast");
+      assert!(
+        client
+          .stream(slow_sid)
+          .is_none_or(|stream| !stream.end_stream),
+        "slow handler must still be waiting"
+      );
+
+      tx.send(()).unwrap();
+      for _ in 0..16 {
+        tokio::task::yield_now().await;
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(slow_sid)
+          .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      let slow_resp = client.stream(slow_sid).unwrap();
+      assert_eq!(slow_resp.status(), Some("200"));
+      assert_eq!(slow_resp.data, b"slow");
+      assert!(slow_resp.end_stream);
+
+      let slow_obs = slow_addrs.lock().unwrap();
+      let fast_obs = fast_addrs.lock().unwrap();
+      assert_eq!(slow_obs.len(), 2);
+      assert_eq!(
+        slow_obs[0], slow_obs[1],
+        "pending handler must keep its pinned seat address"
+      );
+      assert_eq!(fast_obs.len(), 2);
+      assert_ne!(
+        fast_obs[0], slow_obs[0],
+        "next handler must allocate a fresh seat while the pending handler holds the old one"
+      );
+      assert_eq!(
+        fast_obs[0], fast_obs[1],
+        "subsequent ready handlers must reuse the fresh seat"
+      );
+    }
+
+    enum DropCase {
+      ReadyPanicDrop,
+      PollAndDropPanic,
+      PendingPanicDrop(oneshot::Receiver<()>),
+      CancelPanicDrop(oneshot::Receiver<()>),
+      Ok,
+    }
+
+    struct DropPanicFuture {
+      case: DropCase,
+      exchange: Option<Exchange<TokioNet>>,
+      respond: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+      panic_on_drop: bool,
+    }
+
+    impl Future for DropPanicFuture {
+      type Output = ();
+
+      fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if let Some(respond) = this.respond.as_mut() {
+          return respond.as_mut().poll(cx);
+        }
+        match &mut this.case {
+          DropCase::ReadyPanicDrop => Poll::Ready(()),
+          DropCase::PollAndDropPanic => panic!("first-poll panic before drop panic"),
+          DropCase::PendingPanicDrop(rx) => match Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(res) => {
+              res.unwrap();
+              let exchange = this.exchange.take().unwrap();
+              let mut fut = Box::pin(async move {
+                let (_, responder) = exchange.into_parts();
+                let _ = responder
+                  .respond(Response::new(StatusCode::OK).with_body("pending-ok"))
+                  .await;
+              });
+              let poll = fut.as_mut().poll(cx);
+              if poll.is_pending() {
+                this.respond = Some(fut);
+              }
+              poll
+            }
+          },
+          DropCase::CancelPanicDrop(rx) => match Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => Poll::Ready(()),
+          },
+          DropCase::Ok => {
+            let exchange = this.exchange.take().unwrap();
+            let mut fut = Box::pin(async move {
+              let (_, responder) = exchange.into_parts();
+              responder
+                .respond(Response::new(StatusCode::OK).with_body("ok"))
+                .await
+                .unwrap();
+            });
+            let poll = fut.as_mut().poll(cx);
+            if poll.is_pending() {
+              this.respond = Some(fut);
+            }
+            poll
+          }
+        }
+      }
+    }
+
+    impl Drop for DropPanicFuture {
+      fn drop(&mut self) {
+        if self.panic_on_drop {
+          panic!("drop panic");
+        }
+      }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_panic_ends_only_its_stream() {
+      let (client_end, server_end) = link(949, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let ready_drop = get(&mut client, "/ready-drop");
+      let poll_and_drop = get(&mut client, "/poll-and-drop");
+      let pending_drop = get(&mut client, "/pending-drop");
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let (tx_done, rx_done) = oneshot::channel::<()>();
+      let rx_done = Arc::new(Mutex::new(Some(rx_done)));
+      let (_tx_over, rx_over) = oneshot::channel::<()>();
+      let rx_over = Arc::new(Mutex::new(Some(rx_over)));
+
+      let h_done = Arc::clone(&rx_done);
+      let h_over = Arc::clone(&rx_over);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let (case, panic_on_drop) = match exchange.request().head().path() {
+          "/ready-drop" => (DropCase::ReadyPanicDrop, true),
+          "/poll-and-drop" => (DropCase::PollAndDropPanic, true),
+          "/pending-drop" => (
+            DropCase::PendingPanicDrop(h_done.lock().unwrap().take().unwrap()),
+            true,
+          ),
+          "/cancel-drop" => (
+            DropCase::CancelPanicDrop(h_over.lock().unwrap().take().unwrap()),
+            true,
+          ),
+          _ => (DropCase::Ok, false),
+        };
+        DropPanicFuture {
+          case,
+          exchange: Some(exchange),
+          respond: None,
+          panic_on_drop,
+        }
+      };
+
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..16 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(ready_drop)
+          .is_some_and(|stream| stream.end_stream)
+          && client
+            .stream(poll_and_drop)
+            .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      assert_eq!(client.stream(ready_drop).unwrap().status(), Some("500"));
+      assert_eq!(client.stream(poll_and_drop).unwrap().status(), Some("500"));
+
+      tx_done.send(()).unwrap();
+      for _ in 0..16 {
+        tokio::task::yield_now().await;
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(pending_drop)
+          .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      assert_eq!(client.stream(pending_drop).unwrap().status(), Some("200"));
+      assert_eq!(client.stream(pending_drop).unwrap().data, b"pending-ok");
+
+      // A normal request behind all three drop panics still succeeds on the same connection.
+      let ok_sid = get(&mut client, "/ok");
+      client.flush().await.unwrap();
+      for _ in 0..16 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client
+          .stream(ok_sid)
+          .is_some_and(|stream| stream.end_stream)
+        {
+          break;
+        }
+      }
+      assert_eq!(client.stream(ok_sid).unwrap().status(), Some("200"));
+      assert_eq!(client.stream(ok_sid).unwrap().data, b"ok");
+
+      // A parked handler whose `Drop` panics when cancelled by `Phase::Over` must still let
+      // `run_h2_connection` exit cleanly.
+      let _cancel_sid = get(&mut client, "/cancel-drop");
+      client.flush().await.unwrap();
+      for _ in 0..8 {
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+      }
+      state.set_phase(Phase::Over);
+      let mut finished = false;
+      for _ in 0..32 {
+        tokio::task::yield_now().await;
+        if server.as_mut().poll(&mut cx).is_ready() {
+          finished = true;
+          break;
+        }
+      }
+      assert!(
+        finished,
+        "connection must finish cleanly when a cancelled handler panics in Drop"
+      );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_connection_releases_seat_without_clock() {
+      H2_SEAT_DROPS.with(|drops| drops.set(0));
+      let (client_end, server_end) = link(950, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let connection = accept(&mut client, server_end).await;
+      let state = ServeState::new(1, None);
+      let addrs = Arc::new(Mutex::new(Vec::new()));
+      let handler_addrs = Arc::clone(&addrs);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let addrs = Arc::clone(&handler_addrs);
+        async move {
+          AddressProbe { addrs }.await;
+          let (_, responder) = exchange.into_parts();
+          responder
+            .respond(Response::new(StatusCode::OK).with_body("ok"))
+            .await
+            .unwrap();
+        }
+      };
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_h2_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let mut cx = Context::from_waker(Waker::noop());
+
+      fn run_one<Fut: Future<Output = ()>>(
+        client: &mut H2Client,
+        mut server: Pin<&mut Fut>,
+        cx: &mut Context<'_>,
+      ) {
+        let sid = get(client, "/burst");
+        {
+          let mut flush = pin!(client.flush());
+          assert!(matches!(flush.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        }
+        for _ in 0..16 {
+          assert!(server.as_mut().poll(cx).is_pending());
+          read_client(client);
+          if client.stream(sid).is_some_and(|stream| stream.end_stream) {
+            break;
+          }
+        }
+        assert!(server.as_mut().poll(cx).is_pending());
+        assert_eq!(client.stream(sid).unwrap().status(), Some("200"));
+      }
+
+      // As soon as the connection waits for its next request, the seat is dropped without
+      // advancing the clock.
+      run_one(&mut client, server.as_mut(), &mut cx);
+      H2_SEAT_DROPS.with(|drops| {
+        assert_eq!(
+          drops.get(),
+          1,
+          "waiting connection must release its seat immediately without advancing a clock"
+        );
+      });
+
+      // A subsequent request after waiting allocates a seat, completes, and drops it again when
+      // returning to wait.
+      run_one(&mut client, server.as_mut(), &mut cx);
+      assert_eq!(addrs.lock().unwrap().len(), 2);
+      H2_SEAT_DROPS.with(|drops| {
+        assert_eq!(
+          drops.get(),
+          2,
+          "second wait must release the newly allocated seat immediately"
+        );
+      });
     }
   }
 }

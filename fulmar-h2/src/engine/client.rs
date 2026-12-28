@@ -5,7 +5,8 @@ use crate::{
   engine::{
     Client, Engine, HeadStep, KeepAliveState,
     clocks::{Clock, Clocks},
-    head::{RequestHeaders, check_request_head},
+    flow::SHRINK_IDLE_DELAY,
+    head::{HeadSizes, RequestHeaders, check_request_head},
     key::StreamKey,
     memory::Belt,
     out::{Outbound, Queue},
@@ -105,6 +106,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       head_stream: None,
       head_fields: 0,
       head_bytes: 0,
+      head_sizes: HeadSizes::default(),
       head_over_limit: false,
       head_saw_authority: false,
       head_saw_scheme: false,
@@ -122,6 +124,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       conn_write: Clock::new(options.timeouts().write()),
       conn_window_clock: Clock::new(options.timeouts().write()),
       idle,
+      shrink: Clock::new(Some(SHRINK_IDLE_DELAY)),
       drain: Clock::new(options.timeouts().drain()),
       request_head: Clock::new(None),
       request_head_stream: None,
@@ -155,6 +158,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       local_shutdown: false,
       carried: false,
       is_quiet: false,
+      tables_shrunk: true,
+      shrink_epoch: 0,
       prio_signaled: false,
       refuse_reason: None,
       fatal_fault: None,
@@ -351,6 +356,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       slot.head = SlotHead::Request(head);
     }
 
+    self.shrink.stop();
+    self.tables_shrunk = false;
     self.max_slot_index = self.max_slot_index.max(key.index().saturating_add(1));
 
     let seq = self.next_queue_seq;

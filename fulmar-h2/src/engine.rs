@@ -74,6 +74,7 @@ use crate::{
   Options, Reason,
   engine::{
     clocks::{Clock, Clocks},
+    head::HeadSizes,
     memory::Belt,
     sched::Scheduler,
     slot::{
@@ -148,6 +149,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) head_stream: Option<StreamId>,
   pub(crate) head_fields: usize,
   pub(crate) head_bytes: usize,
+  pub(crate) head_sizes: HeadSizes,
   pub(crate) head_over_limit: bool,
   pub(crate) head_saw_authority: bool,
   pub(crate) head_saw_scheme: bool,
@@ -165,6 +167,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) conn_write: Clock,
   pub(crate) conn_window_clock: Clock,
   pub(crate) idle: Clock,
+  pub(crate) shrink: Clock,
   pub(crate) drain: Clock,
   pub(crate) request_head: Clock,
   pub(crate) request_head_stream: Option<StreamId>,
@@ -200,6 +203,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) local_shutdown: bool,
   pub(crate) carried: bool,
   pub(crate) is_quiet: bool,
+  pub(crate) tables_shrunk: bool,
+  pub(crate) shrink_epoch: u64,
   pub(crate) prio_signaled: bool,
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
@@ -514,6 +519,13 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   #[inline]
   pub fn stage(&self) -> Stage {
     self.stage
+  }
+
+  /// Monotonic counter incremented each time the idle shrink timer fires.
+  #[cfg(feature = "net")]
+  #[inline]
+  pub(crate) const fn shrink_epoch(&self) -> u64 {
+    self.shrink_epoch
   }
 
   /// Snapshot of connection counters and measurements.
