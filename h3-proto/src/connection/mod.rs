@@ -1987,8 +1987,6 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// stops at the first error after calling [`Phase::fail_into`] (idempotent). It is
   /// the body [`Drop`] calls so the drain logic owns the `&mut` borrows directly
   /// rather than fighting the borrow checker across the drop glue.
-  ///
-  /// [`Items::next`]: crate::stream::Items::next
   fn drain_for_errors(&mut self) {
     // Already in the truly-terminal Failed state: the FSM error already routed
     // through `fail_into` (either eagerly by `Frames::next` or by an earlier drain),
