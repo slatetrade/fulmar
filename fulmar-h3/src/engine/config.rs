@@ -10,7 +10,7 @@ use crate::{
     tls::{ClientTls, ServerTls},
   },
 };
-use core::fmt;
+use core::{fmt, time::Duration};
 use fulmar_proto::{OptionsError, Timeouts};
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ pub struct ClientConfig {
   pub(crate) transport: Arc<TransportConfig>,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
+  pub(crate) keep_alive: Option<Duration>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -38,6 +39,9 @@ impl ClientConfig {
   /// invalid for QUIC.
   pub fn new(options: ClientOptions) -> Result<Arc<Self>, OptionsError> {
     let transport = build_transport(options.limits, options.timeouts)?;
+    if options.keep_alive.is_some_and(|d| d.is_zero()) {
+      return Err(OptionsError::new("keep_alive"));
+    }
     let mut tls_config = options.tls;
     if tls_config.enable_early_data {
       Arc::make_mut(&mut tls_config).enable_early_data = false;
@@ -49,6 +53,7 @@ impl ClientConfig {
       transport,
       limits: options.limits,
       timeouts: options.timeouts,
+      keep_alive: options.keep_alive,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
       #[cfg(test)]
@@ -73,6 +78,11 @@ impl ClientConfig {
   pub const fn timeouts(&self) -> Timeouts {
     self.timeouts
   }
+
+  /// Returns the active keep-alive `PING` interval, if enabled.
+  pub const fn keep_alive(&self) -> Option<Duration> {
+    self.keep_alive
+  }
 }
 
 impl fmt::Debug for ClientConfig {
@@ -80,6 +90,7 @@ impl fmt::Debug for ClientConfig {
     f.debug_struct("ClientConfig")
       .field("limits", &self.limits)
       .field("timeouts", &self.timeouts)
+      .field("keep_alive", &self.keep_alive)
       .finish_non_exhaustive()
   }
 }
