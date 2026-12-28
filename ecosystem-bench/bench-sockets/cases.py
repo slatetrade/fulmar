@@ -5,6 +5,30 @@ import fnmatch
 import json
 
 
+MIXED_DURATION_SECONDS = 16
+LEGACY_MIXED_DURATION_SECONDS = 5
+MIXED_LONG_STREAMS = 4
+MIXED_SMALL_URIS = 300_000
+MIXED_MAX_STARTED = MIXED_LONG_STREAMS + MIXED_SMALL_URIS
+MIXED_BURST_BYTES = 256 * 1024
+MIXED_LONG_BYTES = 256 * 1024 * 1024
+
+
+def mixed_duration(case):
+    """Return the declared interval, using five seconds only for older records."""
+    duration = case.get("interval_seconds", LEGACY_MIXED_DURATION_SECONDS)
+    rate = case.get("link_mbit", 100)
+    size = case.get("long_bytes", MIXED_LONG_BYTES)
+    if any(type(value) is not int or value <= 0 for value in (duration, rate, size)):
+        raise ValueError("mixed interval, link rate and long body size must be positive integers")
+    if rate != 100 or size != MIXED_LONG_BYTES:
+        raise ValueError("mixed workload requires a 100 Mbit link and 256 MiB long bodies")
+    # Allow the initial token bucket burst as well as all bytes sent at the link rate.
+    if duration * rate * 1_000_000 + MIXED_BURST_BYTES * 8 >= size * 8:
+        raise ValueError("mixed interval and burst cannot prove the long downloads remain unfinished")
+    return duration
+
+
 def case(row, protocol, tls, method="GET", connections=1, streams=1, workers=1,
          concurrency=1, path="/small", request_bytes=0, response_bytes=400, **extra):
     fields = {"row": row, "protocol": protocol, "tls": tls, "method": method,
@@ -47,8 +71,9 @@ def cases():
             for workers in range(1, 9):
                 all_cases.append(case("8f", protocol, tls, workers=workers, concurrency=20))
         all_cases.append(case("8b", protocol, False, connections=20, idle_connections=1000))
-    all_cases.append(case("8c", "h2", False, streams=5, long_streams=4,
-                          long_bytes=268435456, link_mbit=100))
+    all_cases.append(case("8c", "h2", False, streams=5, long_streams=MIXED_LONG_STREAMS,
+                          long_bytes=MIXED_LONG_BYTES, link_mbit=100,
+                          interval_seconds=MIXED_DURATION_SECONDS))
     return all_cases
 
 

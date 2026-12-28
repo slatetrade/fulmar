@@ -106,9 +106,26 @@ class Harness(unittest.TestCase):
         fixture["root"] = root
         cpus = {"allowed": [0, 1], "server": [0], "load": [1]}
         case = next(c for c in cases.cases() if c["id"] == "8c-h2-plain")
+        self.assertEqual(case["interval_seconds"], 16)
+        self.assertEqual(cases.MIXED_MAX_STARTED, 300004)
+        self.assertLess(16 * 100 * 1_000_000 + cases.MIXED_BURST_BYTES * 8,
+                        cases.MIXED_LONG_BYTES * 8)
+        self.assertEqual(cases.mixed_duration(case), 16)
+        self.assertEqual(cases.mixed_duration({k: v for k, v in case.items() if k != "interval_seconds"}), 5)
+        self.assertEqual(cases.mixed_duration({**case, "interval_seconds": 21}), 21)
+        for invalid in (None, 0, True, "16", 22):
+            with self.subTest(interval=invalid), self.assertRaises(ValueError):
+                cases.mixed_duration({**case, "interval_seconds": invalid})
         with patch.object(diagnostics, "mixed_uris", return_value=root / "uris"):
             cfg = diagnostics.config("strace", "fulmar", "server", root / "server", case,
                                      fixture, cpus, root / "h2load", 12345, root / "stats.json")
+            legacy = diagnostics.config("callgrind", "fulmar", "server", root / "server",
+                                        {k: v for k, v in case.items() if k != "interval_seconds"},
+                                        fixture, cpus, root / "h2load", 12345, root / "stats.json")
+        self.assertIn("-D16s", cfg["load_command"])
+        self.assertEqual(cfg["mixed"]["duration_seconds"], 16)
+        self.assertIn("-D5s", legacy["load_command"])
+        self.assertEqual(legacy["mixed"]["duration_seconds"], 5)
         self.assertIn("-w16", cfg["load_command"])
         self.assertIn("-W20", cfg["load_command"])
         self.assertIn("-w16", cfg["warmup_command"])
@@ -169,8 +186,9 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
             stats = Path(tmp) / "tc.json"
             argv = ["tc-load.py", "--stats", str(stats), "--port", "12345", "--", "h2load", "-w16", "-W20"]
             with patch("sys.argv", argv), patch.object(traffic, "snapshot", side_effect=[before, after]), \
-                 patch.object(tc_load.subprocess, "run", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                 patch.object(tc_load.subprocess, "run", return_value=result) as load, contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(tc_load.main(), 0)
+                self.assertEqual(load.call_args.kwargs["timeout"], 30)
             record = json.loads(stats.read_text())
             self.assertEqual((record["data_bytes"], record["shaped_bytes"], record["drops_delta"]), (1000, 2000, 0))
             after["tbf"]["dropped"] = 1
@@ -179,6 +197,70 @@ qdisc tbf 20: parent 1:2 rate 100Mbit burst 256Kb
                  contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(tc_load.main(), 1)
             self.assertEqual(json.loads(stats.read_text())["drops_delta"], 1)
+
+    def test_mixed_timing_and_counting_use_declared_interval(self):
+        case = next(c for c in cases.cases() if c["id"] == "8c-h2-plain")
+        proof = {"long_stream_bytes": {"1": 1, "3": 1, "5": 1, "7": 1},
+                 "long_ended": False, "small_status": 200, "small_body_bytes": 400}
+        observed = []
+        started = [24]
+
+        @contextlib.contextmanager
+        def fake_server(*args, **kwargs):
+            yield SimpleNamespace(pid=42), 12345, []
+
+        class Shaper:
+            @contextlib.contextmanager
+            def port(self, port):
+                yield {"rate_mbit": 100, "kind": "tbf", "burst_bytes": cases.MIXED_BURST_BYTES}
+
+        def fake_command(argv, **kwargs):
+            if str(argv[1]).endswith("verify-mixed.py"):
+                return SimpleNamespace(stdout=json.dumps(proof))
+            observed.append((argv, kwargs))
+            stats = Path(argv[argv.index("--stats") + 1])
+            stats.write_text(json.dumps({"drops_delta": 0, "elapsed_ns": 16_000_000_000,
+                                         "data_bytes": 9000}))
+            logfile = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--log-file="))
+            Path(logfile).write_text("1 200 42\n" * 20)
+            return SimpleNamespace(stdout=(f"Application protocol: h2c\nrequests: 20 total, {started[0]} started, "
+                                           "20 done, 20 succeeded, 0 failed\n"
+                                           "traffic: 9KB (9000) total, 1KB (1000) headers "
+                                           "(space savings 0%), 9KB (9000) data\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = {"root": root, "openssl_conf": root / "openssl.cnf"}
+            cpus = {"server": [0], "load": [1]}
+            with patch.object(cases, "MIXED_SMALL_URIS", 20), patch.object(cases, "MIXED_MAX_STARTED", 24), \
+                 patch.object(full, "server", side_effect=fake_server), patch.object(full, "command", side_effect=fake_command), \
+                 patch.object(full, "cpu_snapshot", return_value={}), patch.object(full, "cpu_delta", return_value=(100, 100)), \
+                 patch.object(full, "read_count", side_effect=[5, 7, 11]):
+                for index, (counting, rate) in enumerate(((False, None), (False, 7), (True, None))):
+                    _, sample, evidence = full.mixed_sample("fulmar", root / "server", case, fixture, cpus,
+                                                            root / f"round-{index}.json", rate, root / "h2load",
+                                                            Shaper(), counting=counting)
+                    argv, kwargs = observed[-1]
+                    self.assertIn("-D16s", argv)
+                    self.assertIn("-w16", argv)
+                    self.assertIn("-W20", argv)
+                    self.assertEqual(kwargs["timeout"], 40)
+                    self.assertEqual(sample["interval_seconds"], 16)
+                    self.assertEqual(evidence["interval_seconds"], 16)
+                    self.assertEqual(evidence["shaping"]["drops_delta"], 0)
+                    self.assertEqual(evidence["flow_control"], {"stream_window_bytes": 65535,
+                                                                 "connection_window_bytes": 1048575})
+                    self.assertEqual("--rps=7" in argv, rate is not None)
+                    if counting:
+                        self.assertEqual(sample["allocation_evidence"]["allocations"], 4)
+                uris = (root / "mixed-fulmar.txt").read_text().splitlines()
+                self.assertEqual(len(uris), 24)
+                self.assertTrue(all(uri.endswith("/long") for uri in uris[:4]))
+                self.assertTrue(all(uri.endswith("/small") for uri in uris[4:]))
+                started[0] = 25
+                with self.assertRaisesRegex(ValueError, "exceeds the URI list"):
+                    full.mixed_sample("fulmar", root / "server", case, fixture, cpus, root / "overflow.json",
+                                      None, root / "h2load", Shaper())
 
     def test_h2c_nginx_literal_is_only_after_post_route(self):
         with tempfile.TemporaryDirectory() as tmp:

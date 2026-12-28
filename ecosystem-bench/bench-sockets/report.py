@@ -7,6 +7,7 @@ import argparse
 from collections import defaultdict
 import gzip
 import hashlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -17,6 +18,11 @@ import sys
 MIN_ROUNDS = 5
 MIN_NS = 20_000_000
 FAMILIES = {"server", "async", "blocking"}
+
+# The report is also loaded by path from outside this directory.
+_cases_spec = importlib.util.spec_from_file_location("sockets_cases", Path(__file__).with_name("cases.py"))
+_cases = importlib.util.module_from_spec(_cases_spec)
+_cases_spec.loader.exec_module(_cases)
 
 
 def numeric(value, *, positive=False):
@@ -47,6 +53,8 @@ def case_identity(case):
     # Rate is chosen from this host's saturated measurements, not a workload identity.
     ignored = {"id", "group", "fixed_rate_per_connection", "fixed_rate", "rate_total"}
     workload = {key: value for key, value in case.items() if key not in ignored}
+    if case.get("row") == "8c" and "interval_seconds" not in workload:
+        workload["interval_seconds"] = _cases.LEGACY_MIXED_DURATION_SECONDS
     return canonical(workload)
 
 
@@ -96,6 +104,11 @@ def identity_issues(run, case):
             issues.append(f"case.{field} is missing or invalid")
     if not integer(case.get("request_bytes")):
         issues.append("case.request_bytes is missing or invalid")
+    if case.get("row") == "8c":
+        try:
+            _cases.mixed_duration(case)
+        except ValueError as error:
+            issues.append(f"case.interval_seconds is invalid: {error}")
     return issues
 
 
@@ -155,13 +168,14 @@ def sample_error(sample, mode, case):
         if (not integer(sample.get("requested")) or not integer(sample.get("started"))
                 or not integer(sample.get("done")) or not integer(sample.get("completed"), positive=True)
                 or sample["completed"] < 20 or sample["completed"] != sample["done"]
+                or sample["started"] > _cases.MIXED_MAX_STARTED
                 or sample["started"] - sample["done"] not in (4, 5)
                 or sample.get("intentional_incomplete_streams") != 4
                 or not integer(sample.get("cutoff_small_streams"))
                 or sample["cutoff_small_streams"] != sample["started"] - sample["done"] - 4
                 or not integer(sample.get("traffic_data_bytes"), positive=True)
                 or not integer(sample.get("long_data_bytes_at_least"), positive=True)
-                or sample["traffic_data_bytes"] >= 268435456
+                or sample["traffic_data_bytes"] >= _cases.MIXED_LONG_BYTES
                 or sample["long_data_bytes_at_least"] != sample["traffic_data_bytes"] -
                    (sample["completed"] + sample["cutoff_small_streams"]) * 400):
             return "invalid fixed-duration mixed request counts"
@@ -326,6 +340,10 @@ def scenario_verified(case, diagnostics, sample):
                                     rel_tol=1e-6, abs_tol=1e-6)
                    for entry in candidates)
     if case.get("row") == "8c":
+        try:
+            interval = _cases.mixed_duration(case)
+        except ValueError:
+            return False
         for entry in candidates:
             preflight, shaping = entry.get("preflight"), entry.get("shaping")
             if (entry.get("status") != "ok" or not isinstance(preflight, dict)
@@ -334,7 +352,7 @@ def scenario_verified(case, diagnostics, sample):
             streams = preflight.get("long_stream_bytes")
             if (case.get("protocol") == "h2" and case.get("method") == "GET"
                     and case.get("connections") == 1 and case.get("streams") == 5
-                    and case.get("long_streams") == 4 and case.get("long_bytes") == 268435456
+                    and case.get("long_streams") == _cases.MIXED_LONG_STREAMS and case.get("long_bytes") == _cases.MIXED_LONG_BYTES
                     and case.get("request_bytes") == 0 and case.get("response_bytes") == 400
                     and isinstance(streams, dict) and set(streams) == {"1", "3", "5", "7"}
                     and all(numeric(value, positive=True) for value in streams.values())
@@ -342,7 +360,9 @@ def scenario_verified(case, diagnostics, sample):
                     and preflight.get("small_status") == 200
                     and preflight.get("small_body_bytes") == case.get("response_bytes", 400)
                     and case.get("link_mbit", 100) == 100 and shaping.get("kind") == "tbf" and shaping.get("rate_mbit") == 100
-                    and entry.get("interval_seconds") == 5
+                    and type(entry.get("interval_seconds")) is int and entry["interval_seconds"] == interval
+                    and ("interval_seconds" not in sample or
+                         (type(sample["interval_seconds"]) is int and sample["interval_seconds"] == interval))
                     and entry.get("started") == sample.get("started")
                     and entry.get("done") == sample.get("done")
                     and entry.get("intentional_incomplete_streams") == 4

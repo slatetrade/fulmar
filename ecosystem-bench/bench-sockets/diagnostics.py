@@ -5,6 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import cases
 import native
 import run
 
@@ -37,8 +38,8 @@ def mixed_uris(name, case, port, fixture):
     small_url = uri(case, port, name, "/small")
     path = fixture["root"] / f"profile-uris-{name}-{port}.txt"
     with path.open("w") as stream:
-        stream.write((long_url + "\n") * 4)
-        stream.write((small_url + "\n") * 300000)
+        stream.write((long_url + "\n") * cases.MIXED_LONG_STREAMS)
+        stream.write((small_url + "\n") * cases.MIXED_SMALL_URIS)
     return path
 
 
@@ -66,17 +67,18 @@ def config(metric, name, family, binary, case, fixture, cpus, h2load, port, tc_s
                                       "--port", str(port), "--protocol", case["protocol"], "--count", "1000"]
             value["setup_ready_prefix"] = "READY "
         if case["row"] == "8c":
+            interval = cases.mixed_duration(case)
             log = fixture["root"] / f"profile-mixed-{name}-{metric}-{port}.tsv"
             uris = mixed_uris(name, case, port, fixture)
             if tc_stats is None:
                 raise ValueError("mixed profiling requires a traffic-control output path")
             value["load_command"] = ["/usr/bin/python3", str(Path(__file__).with_name("tc-load.py").resolve()),
                                      "--stats", str(tc_stats), "--port", str(port), "--", str(h2load),
-                                     "-c1", "-m5", "-t1", "-D5s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
+                                     "-c1", "-m5", "-t1", f"-D{interval}s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
                                      "-i", str(uris), f"--log-file={log}"]
             value["expected_completed"] = None
             proof = fixture["root"] / f"profile-proof-{name}-{metric}-{port}.json"
-            value["mixed"] = {"link_mbit": 100, "duration_seconds": 5, "preflight_path": str(proof)}
+            value["mixed"] = {"link_mbit": 100, "duration_seconds": interval, "preflight_path": str(proof)}
             value["preflight_command"] = ["/usr/bin/python3", str(Path(__file__).with_name("verify-mixed.py").resolve()),
                                           "--port", str(port)]
             if name == "nghttpd":

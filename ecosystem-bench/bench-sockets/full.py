@@ -404,6 +404,7 @@ def shaped_loopback(out):
 
 
 def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, counting=False):
+    interval = cases.mixed_duration(case)
     with server(name, binary, case, fixture, cpus["server"], out.with_suffix(".server.log"), counting) as (proc, port, _):
         with shaping.port(port) as shaping_info:
             startup_total = read_count(proc) if counting else None
@@ -419,21 +420,21 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             small_url = url({**case, "path": "/small"}, port, name)
             uris = fixture["root"] / f"mixed-{name}.txt"
             with uris.open("w") as stream:
-                stream.write((long_url + "\n") * 4)
-                stream.write((small_url + "\n") * 300000)
+                stream.write((long_url + "\n") * cases.MIXED_LONG_STREAMS)
+                stream.write((small_url + "\n") * cases.MIXED_SMALL_URIS)
             log = out.with_suffix(".tsv")
             log.unlink(missing_ok=True)
             stats_path = out.with_suffix(".tc.json").resolve()
             argv = ["/usr/bin/python3", str(Path(__file__).with_name("tc-load.py").resolve()),
                     "--stats", str(stats_path), "--port", str(port), "--", str(h2load),
-                    "-c1", "-m5", "-t1", "-D5s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
+                    "-c1", "-m5", "-t1", f"-D{interval}s", "-N10s", "-w16", "-W20", "--no-tls-proto=h2c",
                     "-i", str(uris), f"--log-file={log}"]
             if rate is not None:
                 argv.append(f"--rps={rate}")
             count_before = read_count(proc) if counting else None
             before = cpu_snapshot(proc.pid)
             start = time.monotonic_ns()
-            result = command(argv, out=out, env=native.environment(fixture), cpus=cpus["load"], timeout=20)
+            result = command(argv, out=out, env=native.environment(fixture), cpus=cpus["load"], timeout=40)
             elapsed = time.monotonic_ns() - start
             after = cpu_snapshot(proc.pid)
             count_after = read_count(proc) if counting else None
@@ -446,6 +447,8 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             if not match:
                 raise ValueError("could not parse mixed request counts")
             total, started, done, succeeded, failed = map(int, match.groups())
+            if started > cases.MIXED_MAX_STARTED:
+                raise ValueError("mixed request count exceeds the URI list")
             rows = [line.split() for line in log.read_text().splitlines() if line.strip()]
             successful = [row for row in rows if len(row) >= 3 and row[1] == "200"]
             if len(successful) < 20 or any(len(row) < 3 or row[1] not in ("200", "-1") for row in rows):
@@ -462,7 +465,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             if outstanding not in (4, 5):
                 raise ValueError(f"unexpected streams in flight: started={started}, done={done}")
             long_bytes = data_bytes - (len(successful) + outstanding - 4) * 400
-            if long_bytes <= 0 or data_bytes >= 268435456:
+            if long_bytes <= 0 or data_bytes >= cases.MIXED_LONG_BYTES:
                 raise ValueError("mixed DATA bytes do not demonstrate active unfinished long streams")
             p50 = run.quantile([int(row[2]) for row in successful], .50)
             p99 = run.quantile([int(row[2]) for row in successful], .99)
@@ -476,7 +479,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             sample = {"requested": total, "started": started, "done": done, "completed": completed,
                       "errors": max(0, failed), "intentional_incomplete_streams": 4,
                       "cutoff_small_streams": outstanding - 4, "traffic_data_bytes": data_bytes,
-                      "long_data_bytes_at_least": long_bytes,
+                      "long_data_bytes_at_least": long_bytes, "interval_seconds": interval,
                       "elapsed_ns": elapsed, "user_ns": user_ns, "sys_ns": sys_ns,
                       "rps": completed * 1e9 / elapsed, "cpu_ns_per_exchange": (user_ns + sys_ns) / completed,
                       "response_bytes": 400, "application_protocol": protocol,
@@ -492,7 +495,7 @@ def mixed_sample(name, binary, case, fixture, cpus, out, rate, h2load, shaping, 
             evidence = {"family": "server", "status": "ok", "preflight": proof,
                         "flow_control": {"stream_window_bytes": 65535, "connection_window_bytes": 1048575},
                         "shaping": {**shaping_info, "raw": str(out.with_suffix(".tc.json")), "drops_delta": tc_evidence["drops_delta"]},
-                        "interval_seconds": 5, "started": started, "done": done,
+                        "interval_seconds": interval, "started": started, "done": done,
                         "intentional_incomplete_streams": 4, "cutoff_small_streams": outstanding - 4,
                         "traffic_data_bytes": data_bytes, "long_data_bytes_at_least": long_bytes,
                         "raw": str(preflight)}

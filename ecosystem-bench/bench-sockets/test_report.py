@@ -240,6 +240,42 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(accepted["rounds"][0]["cutoff_small_streams"], 1)
         self.assertEqual(accepted["rounds"][0]["errors"], 0)
 
+        explicit_legacy = deepcopy(data)
+        explicit_legacy["case"]["interval_seconds"] = 5
+        self.assertEqual(report.case_identity(data["case"]), report.case_identity(explicit_legacy["case"]))
+        self.assertTrue(self.analyze(explicit_legacy)["ranking"])
+        current = deepcopy(data)
+        current["case"]["interval_seconds"] = 16
+        for sample in current["rounds"]:
+            sample["interval_seconds"] = 16
+        for evidence in current["mixed"]:
+            evidence["interval_seconds"] = 16
+        self.assertNotEqual(report.case_identity(data["case"]), report.case_identity(current["case"]))
+        self.assertTrue(self.analyze(current)["ranking"])
+        for invalid in (None, 0, True, "16", 22):
+            bad = deepcopy(current)
+            bad["case"]["interval_seconds"] = invalid
+            self.assertFalse(self.analyze(bad)["ranking"], invalid)
+        bad = deepcopy(current)
+        bad["mixed"][0]["interval_seconds"] = 5
+        self.assertFalse(self.analyze(bad)["ranking"])
+        bad = deepcopy(current)
+        bad["rounds"][0]["interval_seconds"] = 5
+        self.assertFalse(self.analyze(bad)["ranking"])
+        bad = deepcopy(current)
+        del bad["case"]["interval_seconds"]
+        self.assertFalse(self.analyze(bad)["ranking"])
+        boundary = deepcopy(current)
+        sample, evidence = boundary["rounds"][0], boundary["mixed"][0]
+        sample.update(started=300004, done=300000, completed=300000, cutoff_small_streams=0,
+                      traffic_data_bytes=120001000, long_data_bytes_at_least=1000)
+        evidence.update(started=300004, done=300000, cutoff_small_streams=0,
+                        traffic_data_bytes=120001000, long_data_bytes_at_least=1000)
+        self.assertTrue(self.analyze(boundary)["ranking"])
+        sample.update(started=300005, done=300001, completed=300001, traffic_data_bytes=120001400)
+        evidence.update(started=300005, done=300001, traffic_data_bytes=120001400)
+        self.assertFalse(self.analyze(boundary)["ranking"])
+
         bad = deepcopy(data)
         bad["rounds"][0]["errors"] = 1
         self.assertFalse(self.analyze(bad)["ranking"])

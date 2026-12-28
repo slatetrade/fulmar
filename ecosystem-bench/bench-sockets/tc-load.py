@@ -29,7 +29,7 @@ def main():
         record["before"] = traffic.snapshot(args.port)
         start = time.monotonic_ns()
         try:
-            result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
             record["returncode"] = result.returncode
             match = re.search(r"traffic:\s+\S+\s+\((\d+)\) total,.*?,\s+\S+\s+\((\d+)\) data", result.stdout)
             if match:
