@@ -12,7 +12,7 @@ name: Check
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
 #
-# The mutation mode checks the HTTP/2 dispatch tests against three isolated defects. In this mode,
+# The mutation mode checks the HTTP/2 dispatch tests against four isolated defects. In this mode,
 # `ref` must be the full candidate commit SHA.
 on:
   workflow_dispatch:
@@ -124,6 +124,9 @@ jobs:
           - defect: connection-turn
             test: server::serve::tests::h2_dispatch::ready_handlers_drive_ping_before_the_limit
             assertion: PING was not driven at the ready limit
+          - defect: request-wait
+            test: server::serve::tests::h2_dispatch::serial_requests_do_not_force_connection_turns
+            assertion: serial requests triggered forced turns
     env:
       CANDIDATE: ${{ inputs.ref }}
       TEST_NAME: ${{ matrix.test }}
@@ -178,6 +181,10 @@ jobs:
               "connection-turn": (
                   "connection.drive_with(std::future::ready(())).await;",
                   "std::future::ready(()).await;",
+              ),
+              "request-wait": (
+                  "*ready_streak = 0;",
+                  "let _ = &ready_streak;",
               ),
           }
           if defect not in changes:
