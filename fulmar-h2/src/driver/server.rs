@@ -1218,7 +1218,8 @@ impl<S: Sharing> ServerPorts<S> {
     } = collect;
 
     let stream_window = self.stream_window;
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    // Without a cell the body was given up with the answer, right behind this reader's look into it.
+    let Some(port) = Self::slot_mut(&mut self.slots, key).filter(|port| port.cell.is_some()) else {
       let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
       if let Some(waker) = reply.put(Err(err)) {
         wake.push(waker);
