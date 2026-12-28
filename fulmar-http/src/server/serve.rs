@@ -39,6 +39,10 @@ const MAX_ACCEPT_READY_STREAK: usize = 32;
 /// Maximum synchronous self-waking polls when probing accept or the first request after `stop`.
 const MAX_STOPPING_PROBE_POLLS: usize = 8;
 
+/// Maximum immediately completed HTTP/2 handlers before moving the connection.
+#[cfg(feature = "h2")]
+const H2_READY_LIMIT: usize = 16;
+
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) type BoxedStreamFuture<N> =
   Pin<Box<dyn Future<Output = NetStream<<N as Net>::TcpStream>> + Send>>;
@@ -76,6 +80,9 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 ///
 /// **Dropped before its end:** the listener closes immediately, and every active connection and
 /// handler is cut and dropped as at the end of `drain`.
+///
+/// On both HTTP/1.1 and HTTP/2, a handler that computes for a long time before its first `.await`
+/// holds up its connection.
 ///
 /// **Upgraded connections:** if a handler hands an [`Upgraded`](crate::Upgraded) stream or
 /// `WebSocket` to a task of its own and returns, this connection's slot is freed and
@@ -676,6 +683,14 @@ impl Drop for HandlerGuard {
 }
 
 #[cfg(feature = "h2")]
+fn poll_h2_handler_once<F: Future + ?Sized>(work: Pin<&mut F>) -> Poll<F::Output> {
+  // A pending future keeps this pin and its task polls it again unless the server is over, so a
+  // wake before that poll need not be retained.
+  let mut cx = Context::from_waker(Waker::noop());
+  work.poll(&mut cx)
+}
+
+#[cfg(feature = "h2")]
 async fn run_h2_connection<N, H, F>(
   mut connection: ServerConnection<N>,
   handler: H,
@@ -689,6 +704,7 @@ async fn run_h2_connection<N, H, F>(
   let handlers = ConnHandlers::new();
   let mut shut_down = false;
   let mut served_any = false;
+  let mut ready_streak = 0;
 
   loop {
     let phase = state.phase();
@@ -699,6 +715,11 @@ async fn run_h2_connection<N, H, F>(
       connection.shutdown();
       shut_down = true;
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+    }
+    if ready_streak == H2_READY_LIMIT {
+      connection.drive_with(std::future::ready(())).await;
+      ready_streak = 0;
+      continue;
     }
 
     let (next, stopping) = if !shut_down {
@@ -761,30 +782,48 @@ async fn run_h2_connection<N, H, F>(
     let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
       fulmar_trace::warn!("server HTTP/2 handler clone panicked; dropping exchange");
       drop(exchange);
+      ready_streak += 1;
       continue;
     };
 
-    // Acquire before spawning so `wait_zero` accounts for every handler even if the connection ends
-    // before the spawned task gets its first poll.
-    let handler_guard = handlers.acquire();
-    let task_state = Arc::clone(state);
-    N::Runtime::spawn_detach(async move {
-      // `_handler_guard` is declared first so it drops last — only after the handler future and
-      // its `Exchange`/`Responder` have dropped, even on panic or `Phase::Over`.
-      let _handler_guard = handler_guard;
-      if task_state.phase() == Phase::Over {
-        drop(exchange);
-        return;
+    let phase = state.phase();
+    if phase == Phase::Over {
+      drop(exchange);
+      break;
+    }
+    if phase == Phase::Stopping && !shut_down {
+      connection.shutdown();
+      shut_down = true;
+      wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+    }
+
+    let mut work = Box::pin(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
+    match poll_h2_handler_once(work.as_mut()) {
+      Poll::Ready(Ok(())) => ready_streak += 1,
+      Poll::Ready(Err(_)) => {
+        fulmar_trace::warn!("server HTTP/2 handler panicked");
+        ready_streak += 1;
       }
-      let work = pin!(AssertUnwindSafe(async move { handler(exchange).await }).catch_unwind());
-      let over = pin!(task_state.wait_for(Phase::Over));
-      match race_signal(work, over).await {
-        Either::Left(Err(_)) => {
-          fulmar_trace::warn!("server HTTP/2 handler panicked");
-        }
-        Either::Left(Ok(())) | Either::Right(_) => {}
+      Poll::Pending => {
+        ready_streak = 0;
+        // Keep the future before its guard even if the task is dropped without being polled.
+        let guarded = (work, handlers.acquire());
+        let task_state = Arc::clone(state);
+        N::Runtime::spawn_detach(async move {
+          let mut guarded = guarded;
+          if task_state.phase() == Phase::Over {
+            return;
+          }
+          let over = pin!(task_state.wait_for(Phase::Over));
+          match race_signal(guarded.0.as_mut(), over).await {
+            Either::Left(Err(_)) => {
+              fulmar_trace::warn!("server HTTP/2 handler panicked");
+            }
+            Either::Left(Ok(())) | Either::Right(_) => {}
+          }
+        });
       }
-    });
+    }
   }
 
   // Close the socket before waiting for every handler future to end or be dropped on `Phase::Over`.
