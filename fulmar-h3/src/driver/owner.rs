@@ -2007,8 +2007,10 @@ where
             ports.drop_receiver(key);
           }
           self.engine.reset(now, key, Code::REQUEST_CANCELLED);
+          // The head has left, so nothing that a source says about its failure makes the request one
+          // that can be sent again.
           let body_err = if src_err.kind() == ErrorKind::BodySource {
-            src_err
+            src_err.with_worse_class(RetryClass::Unknown)
           } else {
             Error::new(ErrorKind::BodySource, RetryClass::Unknown).with_source(src_err)
           };
