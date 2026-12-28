@@ -470,9 +470,10 @@ pub(super) struct Levels {
   output_empty: bool,
   ahead_can_read: bool,
   peer_eof: bool,
-  /// The body has failed, or was dropped or detached, and its rest is for anybody to drain. A drain
-  /// that begins only with the end of the response needs no level of its own: either the turn comes
-  /// back with it, or the writer has pumped, and the fan-out's waker is with the socket.
+  /// Nobody reads the body any more: it has failed, or was dropped or detached. If its rest is to
+  /// be drained, that is for anybody now. A drain that begins only with the end of the response
+  /// needs no level of its own: either the turn comes back with it, or the writer has pumped, and
+  /// the fan-out's waker is with the socket.
   body_gone: bool,
   body_comes: bool,
   over: bool,

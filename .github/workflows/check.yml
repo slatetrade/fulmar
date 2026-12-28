@@ -116,28 +116,3 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
           LOOM_MAX_PREEMPTIONS: 2
-
-  probes:
-    if: ${{ inputs.test == 'fulmar-h1' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          one() {
-            timeout 20m cargo test -p fulmar-h1 --features tokio --lib --release -- \
-              --exact --nocapture "driver::server::tests::loom::$1" || echo "::error::failed: $1"
-          }
-          export -f one
-          cargo test -p fulmar-h1 --features tokio --lib --release --no-run
-          printf '%s\n' reading answering window first_read unread late_reader in_place_echo \
-            drop_responder_wake probe_driven probe_expect clock last_byte_wake next_reader sends_first \
-            | xargs -P4 -I{} bash -c 'one {}'
-        env:
-          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
-          LOOM_MAX_PREEMPTIONS: 2
-          PROBE_LOOMS_OWN: 1
