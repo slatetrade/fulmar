@@ -1448,6 +1448,13 @@ impl<Ro: Role> Conn<Ro> {
             }
           }
           self.flush(sc);
+          if Ro::IS_CLIENT
+            && self.streams.get(slot).is_some_and(|s| {
+              s.rx == RxState::Over && matches!(s.tx, TxState::Open | TxState::Ending)
+            })
+          {
+            self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+          }
           self.free(slot, sc);
           return;
         }
@@ -2050,6 +2057,17 @@ impl<Ro: Role> Conn<Ro> {
     self.over_with_end(slot, end, None, false, sc);
     self.core.handle_stream_reset(h3_stream_id(id), code.get());
     self.flush(sc);
+    if Ro::IS_CLIENT
+      && self
+        .streams
+        .get(slot)
+        .is_some_and(|s| matches!(s.tx, TxState::Open | TxState::Ending))
+    {
+      // `h3-proto` skips emitting `ResetStream` once `finish()` put its send state in `Closed`,
+      // even while encoded frames still sit in `s.queue` (`TxState::Ending`). Drop the queue and
+      // reset the send half here so a request reported `Unprocessed` can never be written later.
+      self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+    }
     self.free(slot, sc);
   }
 
@@ -2559,12 +2577,23 @@ impl<Ro: Role> Conn<Ro> {
     }
     let mut moved = false;
     let mut crit_written: usize = 0;
+    let start = self.given;
+    let mut room = false;
+
+    #[cfg(test)]
+    let ignore_critical_givers = sc.faults.write_ignore_critical_givers;
+    #[cfg(not(test))]
+    let ignore_critical_givers = false;
 
     // 1. Critical streams: control, QPACK encoder, QPACK decoder.
+    // Critical streams draw on the same QUIC connection send limit as request streams, so they
+    // participate as givers in the same `(given, room)` write-clock excuse rule.
     for idx in 0..3 {
       let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
         continue;
       };
+      let mut crit_wrote = false;
+      let mut crit_blocked = false;
       loop {
         let Some(front) = self
           .critical
@@ -2577,10 +2606,15 @@ impl<Ro: Role> Conn<Ro> {
         match self.quic.send_stream(id).write_chunks(&mut slice) {
           Ok(written) => {
             if written.bytes == 0 {
+              crit_blocked = true;
               break;
             }
             moved = true;
+            crit_wrote = true;
             crit_written = crit_written.saturating_add(written.bytes);
+            if !ignore_critical_givers {
+              self.given = self.given.saturating_add(written.bytes as u64);
+            }
             if let Some(crit) = self.critical.get_mut(idx) {
               crit.queued = crit.queued.saturating_sub(written.bytes);
               crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
@@ -2593,13 +2627,20 @@ impl<Ro: Role> Conn<Ro> {
               }
             }
           }
-          Err(WriteError::Blocked | WriteError::ClosedStream) => break,
+          Err(WriteError::Blocked) => {
+            crit_blocked = true;
+            break;
+          }
+          Err(WriteError::ClosedStream) => break,
           Err(WriteError::Stopped(_)) => {
             self.core.handle_stop_sending(h3_stream_id(id));
             self.flush(sc);
             break;
           }
         }
+      }
+      if crit_wrote && !ignore_critical_givers {
+        room = !crit_blocked;
       }
       if self.stage == Stage::Closing {
         return moved;
@@ -2609,8 +2650,6 @@ impl<Ro: Role> Conn<Ro> {
 
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
-    let start = self.given;
-    let mut room = false;
     let mut last_giver: Option<u32> = None;
     let mut refused_slots: Vec<(u32, u64, bool)> = Vec::new();
     let mut held_slots: Vec<u32> = Vec::new();
