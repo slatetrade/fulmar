@@ -160,20 +160,26 @@ class Recovery(unittest.TestCase):
         self.assertEqual(source["artifact_sha256"], hashlib.sha256(compressed).hexdigest())
         self.assertEqual(source["sha256"], hashlib.sha256(self.dump.encode()).hexdigest())
 
-    def test_recovers_client_termination_phase_without_running_its_command(self):
-        case = next(item for item in recover.cases.cases() if item["row"] == "8e" and item["protocol"] == "h1"
+    def make_client_case(self, reason=recover.FAILURE, summary=23, compressed=False, h2=False, marker=None):
+        protocol = "h2" if h2 else "h1"
+        case = next(item for item in recover.cases.cases() if item["row"] == "8e" and item["protocol"] == protocol
                     and not item["tls"] and item["method"] == "GET")
         case = {**case, "group": recover.cases.group(case)}
+        if marker is not None:
+            case["nginx_fixture_id"] = marker
+        else:
+            case.pop("nginx_fixture_id", None)
         result_root = self.input / f'sockets-result-aarch64-2-{case["group"]}' / case["id"]
         case_root = self.input / f'sockets-raw-aarch64-2-{case["group"]}' / case["id"]
         dump_root = case_root / self.stem
         result_root.mkdir(parents=True)
         dump_root.mkdir(parents=True)
-        cmd = ["/fixtures/client-fulmar", "http://127.0.0.1:8000/small", "h1", "GET", "1", "1", "200", "0", "-"]
+        cmd = ["/fixtures/client-fulmar", "http://127.0.0.1:8000/small", protocol, "GET", "1", "1", "200", "0", "-"]
         config = {**self.config, "role": "client", "family": "async", "port": None, "command": cmd,
-                  "warmup_command": [], "load_command": []}
-        names = ["benchmark.stdout", "benchmark.stderr", "callgrind-control.log", "callgrind.42", "valgrind.42.log"]
-        raw = {**self.raw_result, "family": "async", "raw": names}
+                  "expected_protocol": "h2c" if h2 else "http/1.1", "warmup_command": [], "load_command": []}
+        dump_name = "callgrind.42.gz" if compressed else "callgrind.42"
+        names = ["benchmark.stdout", "benchmark.stderr", "callgrind-control.log", dump_name, "valgrind.42.log"]
+        raw = {**self.raw_result, "family": "async", "raw": names, "reason": reason}
         artifact_dir = f'socket-raw/{case["id"]}/{self.stem}'
         entry = {**raw, "artifact_dir": artifact_dir, "raw": [f"{artifact_dir}/{name}" for name in names]}
         self.write_json(result_root / "result.json", {**self.record, "case": case, "callgrind": [entry]})
@@ -182,17 +188,103 @@ class Recovery(unittest.TestCase):
         self.write_json(dump_root / "result.json", raw)
         self.write_json(dump_root / "benchmark.stdout", {"completed": 200, "errors": 0, "elapsed_ns": 50})
         (dump_root / "benchmark.stderr").write_text("READY 42\n")
-        (dump_root / "callgrind.42").write_text(self.dump.replace(" ".join(self.command), " ".join(cmd))
-                                               .replace("dump workload", "Program termination"))
+        dump = (self.dump.replace(" ".join(self.command), " ".join(cmd))
+                .replace("dump workload", "Program termination").replace("summary: 96", f"summary: {summary}"))
+        dump_data = dump.encode()
+        (dump_root / dump_name).write_bytes(gzip.compress(dump_data, mtime=0) if compressed else dump_data)
         control = "".join(f'PID 42: {" ".join(cmd)}\n  OK.\nsending command {item} to pid 42\n'
                           for item in ("instrumentation on", "zero"))
         (dump_root / "callgrind-control.log").write_text(control)
-        (dump_root / "valgrind.42.log").write_text(f'==42== Command: {" ".join(cmd)}\n')
+        (dump_root / "valgrind.42.log").write_text(f'==42== Command: {" ".join(cmd)}\n'
+                                                   "==42== Events    : Ir\n==42== Collected : 100\n"
+                                                   "==42== I   refs:      100\n")
+        return dump_root, dump, dump_name
+
+    def test_recovers_client_termination_phase_without_running_its_command(self):
+        self.make_client_case()
         with patch.object(recover.profile.subprocess, "run", side_effect=AssertionError("artifact command ran")):
             ledger = self.run_recovery()
         self.assertEqual(len(ledger["successes"]), 2)
         source = ledger["successes"][1]["evidence"]["sources"][0]
         self.assertEqual((source["path"], source["phase"]), ("callgrind.42", "Program termination"))
+        self.assertEqual((source["delta_ir"], source["collected_ir"], source["i_refs"]), (77, 100, 100))
+
+    def test_recovers_later_gap_failures_with_signed_delta_and_compression(self):
+        for summary, delta in ((23, 77), (177, -77)):
+            with self.subTest(summary=summary):
+                fixture = Recovery()
+                fixture.setUp()
+                try:
+                    root, dump, name = fixture.make_client_case(recover.GAP_FAILURE, summary, compressed=True)
+                    ledger = fixture.run_recovery()
+                    self.assertEqual(len(ledger["successes"]), 2)
+                    evidence = ledger["successes"][1]["evidence"]
+                    source = evidence["sources"][0]
+                    self.assertEqual((evidence["original_reason"], source["delta_ir"]), (recover.GAP_FAILURE, delta))
+                    self.assertEqual(source["sha256"], hashlib.sha256(dump.encode()).hexdigest())
+                    self.assertEqual(source["artifact_sha256"], hashlib.sha256((root / name).read_bytes()).hexdigest())
+                finally:
+                    fixture.doCleanups()
+
+    def test_recovers_h2c_clients_with_or_without_fixture_marker(self):
+        for marker in (None, "corrected"):
+            with self.subTest(marker=marker):
+                fixture = Recovery()
+                fixture.setUp()
+                try:
+                    fixture.make_client_case(recover.GAP_FAILURE, 23, compressed=True, h2=True, marker=marker)
+                    ledger = fixture.run_recovery()
+                    self.assertEqual(len(ledger["successes"]), 2)
+                    client = next(item for item in ledger["successes"] if "8e-h2-plain" in item["compact"])
+                    self.assertEqual(client["evidence"]["sources"][0]["delta_ir"], 77)
+                    path = fixture.output / client["compact"]
+                    case = json.loads(path.read_text())["case"]
+                    self.assertEqual(case.get("nginx_fixture_id"), marker)
+                finally:
+                    fixture.doCleanups()
+
+    def test_client_recovery_rejects_tampering_and_false_failure_reason(self):
+        for name in ("collected", "refs", "pid", "phase", "part", "ready", "control", "reason", "legacy_negative"):
+            with self.subTest(name=name):
+                fixture = Recovery()
+                fixture.setUp()
+                try:
+                    reason = recover.FAILURE if name == "legacy_negative" else recover.GAP_FAILURE
+                    summary = 96 if name == "reason" else 177 if name == "legacy_negative" else 23
+                    root, dump, dump_name = fixture.make_client_case(reason, summary)
+                    if name in ("collected", "refs"):
+                        path = root / "valgrind.42.log"
+                        text = path.read_text()
+                        text = (text.replace("Collected : 100", "Collected : 99") if name == "collected"
+                                else text.replace("refs:      100", "refs:      99"))
+                        path.write_text(text)
+                    elif name in ("pid", "phase", "part"):
+                        old, new = {"pid": ("pid: 42", "pid: 43"),
+                                    "phase": ("Program termination", "dump workload"),
+                                    "part": ("part: 1", "part: 2")}[name]
+                        (root / dump_name).write_text(dump.replace(old, new))
+                    elif name == "ready":
+                        (root / "benchmark.stderr").write_text("READY 43\n")
+                    elif name == "control":
+                        path = root / "callgrind-control.log"
+                        path.write_text(path.read_text().replace("instrumentation on", "instrumentation off"))
+                    ledger = fixture.run_recovery()
+                    self.assertEqual(len(ledger["successes"]), 1)
+                    self.assertEqual(len(ledger["exclusions"]), 1)
+                finally:
+                    fixture.doCleanups()
+
+    def test_server_gap_cannot_be_excused_by_termination_log(self):
+        self.raw_result["reason"] = recover.GAP_FAILURE
+        self.record["callgrind"][0]["reason"] = recover.GAP_FAILURE
+        self.write_json(self.raw_dir / "result.json", self.raw_result)
+        self.write_json(self.compact, self.record)
+        (self.raw_dir / "callgrind.42.1").write_text(self.dump.replace("summary: 96", "summary: 23"))
+        with (self.raw_dir / "valgrind.42.log").open("a") as stream:
+            stream.write("==42== Events    : Ir\n==42== Collected : 100\n==42== I   refs:      100\n")
+        ledger = self.run_recovery()
+        self.assertEqual(len(ledger["successes"]), 0)
+        self.assertIn("more than 64", ledger["exclusions"][0]["reason"])
 
 
 if __name__ == "__main__":

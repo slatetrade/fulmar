@@ -51,7 +51,7 @@ on:
         default: ''
         type: string
       sockets_recover_group:
-        description: 'Optional exact arm64 case group for recovery'
+        description: 'Optional comma-separated exact arm64 case groups for recovery'
         required: false
         default: ''
         type: string
@@ -1119,6 +1119,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.original.outputs.matrix }}
+      sha: ${{ steps.original.outputs.sha }}
     steps:
       - id: original
         uses: actions/github-script@v7
@@ -1130,13 +1131,15 @@ jobs:
           script: |
             const id = process.env.ORIGINAL_RUN;
             const sha = process.env.ORIGINAL_SHA;
-            const filter = process.env.GROUP;
+            const filter = process.env.GROUP.trim();
+            const requested = filter ? filter.split(',').map(value => value.trim()) : [];
             const runId = Number(id);
             if (!/^[0-9]+$/.test(id) || !Number.isSafeInteger(runId) || runId < 1 || String(runId) !== id ||
                 !/^[0-9a-fA-F]{40}$/.test(sha)) {
               throw new Error('recovery requires a numeric run ID and a full original SHA');
             }
-            if (filter && !/^8[a-f]-[a-z0-9-]+$/.test(filter)) throw new Error('invalid recovery group');
+            if (requested.some(group => !/^8[a-f]-[a-z0-9-]+$/.test(group)) ||
+                new Set(requested).size !== requested.length) throw new Error('invalid or duplicate recovery group');
             const request = { ...context.repo, run_id: runId };
             const { data } = await github.rest.actions.getWorkflowRun(request);
             const branch = context.ref.replace(/^refs\/heads\//, '');
@@ -1146,18 +1149,54 @@ jobs:
               throw new Error('original run must be the requested completed dispatch on this branch and SHA');
             }
             const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { ...request, per_page: 100 });
-            const names = new Set(artifacts.map(item => item.name));
-            const groups = new Set();
-            for (const name of names) {
-              const match = /^sockets-result-aarch64-([12])-(8[a-f]-[a-z0-9-]+)$/.exec(name);
-              if (match && !match[2].startsWith('8c-') && (!filter || match[2] === filter)) groups.add(match[2]);
+            const byName = new Map();
+            for (const artifact of artifacts) {
+              const existing = byName.get(artifact.name) || [];
+              existing.push(artifact);
+              byName.set(artifact.name, existing);
             }
-            if (groups.size === 0) throw new Error('no matching arm64 compact artifacts in the original run');
-            if (groups.size > 256) throw new Error('too many recovery groups for one matrix');
-            core.setOutput('matrix', JSON.stringify({ include: [...groups].sort().map(group => ({ group })) }));
+            const discovered = new Set();
+            for (const name of byName.keys()) {
+              const match = /^sockets-(?:result|raw)-aarch64-([12])-(8[a-f]-[a-z0-9-]+)$/.exec(name);
+              if (match) discovered.add(match[2]);
+            }
+            const groups = requested.length ? requested : [...discovered].filter(group => !group.startsWith('8c-'));
+            const missing = [];
+            const pairs = [];
+            function issue(name) {
+              const matches = byName.get(name) || [];
+              if (matches.length === 0) return `${name}: missing`;
+              if (matches.length !== 1) return `${name}: duplicate artifact name`;
+              if (matches[0].expired) return `${name}: expired`;
+              return null;
+            }
+            for (const group of groups.sort()) {
+              if (group.startsWith('8c-')) {
+                missing.push({ group, slot: '-', reason: 'original mixed cohort is being rerun' });
+                continue;
+              }
+              for (const slot of [1, 2]) {
+                const compact = `sockets-result-aarch64-${slot}-${group}`;
+                const raw = `sockets-raw-aarch64-${slot}-${group}`;
+                const reasons = [issue(compact), issue(raw)].filter(Boolean);
+                if (reasons.length) missing.push({ group, slot, reason: reasons.join('; ') });
+                else pairs.push({ group, slot, compact, raw });
+              }
+            }
+            core.summary.addHeading('Arm64 recovery artifact pairs', 3);
+            core.summary.addRaw(`${pairs.length} complete pair(s) selected.\n\n`);
+            if (missing.length) {
+              core.summary.addTable([['Group', 'Slot', 'Unavailable'],
+                ...missing.map(item => [item.group, String(item.slot), item.reason])]);
+            }
+            await core.summary.write();
+            if (pairs.length === 0) throw new Error('no complete arm64 artifact pairs in the original run');
+            if (pairs.length > 256) throw new Error('too many recovery pairs for one matrix');
+            core.setOutput('matrix', JSON.stringify({ include: pairs }));
+            core.setOutput('sha', data.head_sha.toLowerCase());
 
   sockets-recovery:
-    name: recover original arm64 profiles (${{ matrix.group }})
+    name: recover original arm64 profiles (${{ matrix.group }}, slot ${{ matrix.slot }})
     if: github.event_name == 'workflow_dispatch' && inputs.suites == 'suite8' && inputs.check_only != true && inputs.sockets_mode == 'recover'
     needs: [sockets-recovery-plan]
     strategy:
@@ -1171,36 +1210,91 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils rustfilt
-      - name: Download original compact artifacts
+      - name: Download exact compact artifact
+        id: compact
         uses: actions/download-artifact@v7
         continue-on-error: true
         with:
-          pattern: sockets-result-aarch64-*-${{ matrix.group }}
-          path: original-artifacts
+          name: ${{ matrix.compact }}
+          path: original-artifacts/${{ matrix.compact }}
           github-token: ${{ github.token }}
           run-id: ${{ inputs.sockets_recover_run }}
-      - name: Download matching original raw artifacts
+      - name: Download exact matching raw artifact
+        id: raw
         uses: actions/download-artifact@v7
         continue-on-error: true
         with:
-          pattern: sockets-raw-aarch64-*-${{ matrix.group }}
-          path: original-artifacts
+          name: ${{ matrix.raw }}
+          path: original-artifacts/${{ matrix.raw }}
           github-token: ${{ github.token }}
           run-id: ${{ inputs.sockets_recover_run }}
       - name: Recover diagnostics without rerunning workloads
+        id: recover
+        if: steps.compact.outcome == 'success' && steps.raw.outcome == 'success'
         env:
           ORIGINAL_RUN: ${{ inputs.sockets_recover_run }}
-          ORIGINAL_SHA: ${{ inputs.sockets_recover_sha }}
+          ORIGINAL_SHA: ${{ needs.sockets-recovery-plan.outputs.sha }}
         run: |
           set -euo pipefail
-          mkdir -p original-artifacts
           /usr/bin/python3 ecosystem-bench/bench-sockets/recover.py --input original-artifacts --output recovered \
             --run-id "$ORIGINAL_RUN" --sha "$ORIGINAL_SHA"
+      - name: Summarize recovery and retain missing-pair reasons
+        id: summary
+        if: always()
+        env:
+          ORIGINAL_RUN: ${{ inputs.sockets_recover_run }}
+          ORIGINAL_SHA: ${{ needs.sockets-recovery-plan.outputs.sha }}
+          RECOVERY_GROUP: ${{ matrix.group }}
+          RECOVERY_SLOT: ${{ matrix.slot }}
+          COMPACT_NAME: ${{ matrix.compact }}
+          RAW_NAME: ${{ matrix.raw }}
+          COMPACT_OUTCOME: ${{ steps.compact.outcome }}
+          RAW_OUTCOME: ${{ steps.raw.outcome }}
+          RECOVER_OUTCOME: ${{ steps.recover.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path('recovered/recovery-ledger.json')
+          ledger_missing = not path.is_file()
+          if not ledger_missing:
+              ledger = json.loads(path.read_text())
+          else:
+              reasons = []
+              for label, artifact, outcome in (
+                  ('compact', os.environ['COMPACT_NAME'], os.environ['COMPACT_OUTCOME']),
+                  ('raw', os.environ['RAW_NAME'], os.environ['RAW_OUTCOME']),
+              ):
+                  if outcome != 'success':
+                      reasons.append(f'{label} artifact {artifact}: download {outcome or "not run"}')
+              if not reasons:
+                  outcome = os.environ['RECOVER_OUTCOME'] or 'not run'
+                  reasons.append('recovery completed without a ledger' if outcome == 'success'
+                                 else f'recovery script: {outcome}')
+              ledger = {'run_id': os.environ['ORIGINAL_RUN'], 'git_sha': os.environ['ORIGINAL_SHA'],
+                        'successes': [], 'exclusions': [{'compact': os.environ['COMPACT_NAME'],
+                                                         'reason': '; '.join(reasons)}]}
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(ledger, indent=2) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+              outputs.write(f'ledger_missing={str(ledger_missing).lower()}\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(f'### Recovery {os.environ["RECOVERY_GROUP"]}, arm64 slot {os.environ["RECOVERY_SLOT"]}\n\n')
+              summary.write(f'{len(ledger.get("successes", []))} recovered; {len(ledger.get("exclusions", []))} excluded.\n\n')
+              for item in ledger.get('exclusions', []):
+                  summary.write('- ' + json.dumps(item, ensure_ascii=True) + '\n')
+              summary.write('\n')
+          PY
+      - name: Mark failed downloads or missing ledger
+        if: steps.compact.outcome != 'success' || steps.raw.outcome != 'success' || steps.summary.outputs.ledger_missing == 'true'
+        run: exit 1
       - name: Upload recovered compact data and ledger
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sockets-recovery-${{ inputs.sockets_recover_run }}-${{ matrix.group }}
+          name: sockets-recovery-${{ inputs.sockets_recover_run }}-aarch64-${{ matrix.slot }}-${{ matrix.group }}
           path: recovered/
           if-no-files-found: warn
           retention-days: 30

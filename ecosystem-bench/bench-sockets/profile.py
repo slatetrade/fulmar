@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 
+import cases
+
 
 class Unavailable(RuntimeError):
     """A profiling tool or permission is unavailable."""
@@ -160,8 +162,8 @@ def _symbol(value, symbols):
     return symbols[number]
 
 
-def parse_callgrind(text):
-    """Read exclusive Ir from Callgrind data, not rounded annotation percentages."""
+def _parse_callgrind(text):
+    """Read complete Callgrind counters and exclusive function costs."""
     events = None
     positions = ["line"]
     summary = None
@@ -230,16 +232,80 @@ def parse_callgrind(text):
     totals = [_number(token) for token in totals]
     summary_fields = summary + [0] * (len(events) - len(summary))
     total_fields = totals + [0] * (len(events) - len(totals))
-    if any(abs(left - right) > 64 for left, right in zip(summary_fields, total_fields)):
-        raise Invalid("Callgrind summary and totals differ by more than 64")
     index = events.index("Ir")
     total = total_fields[index]
     if summary_fields[index] <= 0 or total <= 0 or not costs or sum(costs.values()) != total:
         raise Invalid("Callgrind self costs do not equal its Ir total")
     counters = {"events": events, "summary": summary, "totals": totals,
                 "summary_raw": summary_raw, "totals_raw": totals_raw,
-                "summary_ir": summary_fields[index], "totals_ir": total}
+                "summary_ir": summary_fields[index], "totals_ir": total,
+                "delta_ir": total - summary_fields[index]}
     return total, dict(costs), counters
+
+
+def parse_callgrind(text):
+    """Validate an explicit dump against its summary, event by event."""
+    total, costs, counters = _parse_callgrind(text)
+    count = len(counters["events"])
+    summary = counters["summary"] + [0] * (count - len(counters["summary"]))
+    totals = counters["totals"] + [0] * (count - len(counters["totals"]))
+    if any(abs(left - right) > 64 for left, right in zip(summary, totals)):
+        raise Invalid("Callgrind summary and totals differ by more than 64")
+    return total, costs, counters
+
+
+def parse_client_callgrind(text, *, pid, command, ready, control, valgrind):
+    """Validate a client's termination dump using its process and final log."""
+    if not _uint(pid) or pid == 0 or not isinstance(command, list) or not command or any(
+        not isinstance(part, str) or not part for part in command
+    ) or not Path(command[0]).name.startswith("client-"):
+        raise Invalid("invalid Callgrind client identity")
+    joined = " ".join(command)
+    for key, expected in (("pid", str(pid)), ("cmd", joined), ("part", "1")):
+        if re.findall(rf"^{key}:\s*(.*?)\s*$", text, re.MULTILINE) != [expected]:
+            raise Invalid(f"Callgrind client {key} differs")
+    if re.findall(r"^desc: Trigger:\s*(.*?)\s*$", text, re.MULTILINE) != ["Program termination"]:
+        raise Invalid("Callgrind client dump phase differs")
+    if READY.findall(ready) != [str(pid)]:
+        raise Invalid("Callgrind client readiness PID differs")
+    headers = re.findall(r"^PID (\d+): (.*)$", control, re.MULTILINE)
+    if headers != [(str(pid), joined)] * 2:
+        raise Invalid("Callgrind client control identity differs")
+    lines = control.splitlines()
+    header_lines = [index for index, line in enumerate(lines) if line == f"PID {pid}: {joined}"]
+    ok_lines = [index for index, line in enumerate(lines) if line.strip() == "OK."]
+    positions = []
+    for action in ("instrumentation on", "zero"):
+        line = f"sending command {action} to pid {pid}"
+        found = [index for index, item in enumerate(lines) if item == line]
+        if len(found) != 1:
+            raise Invalid("Callgrind client control evidence differs")
+        positions.append(found[0])
+    if (len(header_lines) != 2 or len(ok_lines) != 2 or not
+            (header_lines[0] < ok_lines[0] < positions[0] < header_lines[1] < ok_lines[1] < positions[1])):
+        raise Invalid("Callgrind client control events are out of order")
+    if re.findall(r"^==(\d+)== Command: (.*)$", valgrind, re.MULTILINE) != [(str(pid), joined)]:
+        raise Invalid("Callgrind client log identity differs")
+    events = re.findall(r"^==(\d+)==\s+Events\s*:\s*(\S.*?)\s*$", valgrind, re.MULTILINE)
+    if events != [(str(pid), "Ir")]:
+        raise Invalid("Callgrind client log events differ")
+
+    def log_counter(label):
+        values = re.findall(rf"^==(\d+)==\s+{label}\s*:\s*([\d,]+)\s*$", valgrind, re.MULTILINE)
+        if len(values) != 1 or values[0][0] != str(pid):
+            raise Invalid("Callgrind client log counters are missing or ambiguous")
+        number = values[0][1]
+        if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)", number):
+            raise Invalid("invalid Callgrind client log counter")
+        return int(number.replace(",", ""))
+
+    collected = log_counter("Collected")
+    refs = log_counter(r"I\s+refs")
+    total, costs, counters = _parse_callgrind(text)
+    if counters["events"] != ["Ir"] or total != collected or total != refs:
+        raise Invalid("Callgrind client final counters differ")
+    counters.update(collected_ir=collected, i_refs=refs, validation="client termination log")
+    return total, costs, counters
 
 
 def parse_h2load(text, expected=None, protocol=None):
@@ -320,7 +386,8 @@ def validate_mixed(mixed, command):
     if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
             or not math.isfinite(duration) or duration <= 0):
         raise Invalid("mixed duration_seconds must be positive")
-    if duration_from_command(command) != duration or duration >= LONG_BYTES * 8 / (link * 1_000_000):
+    if (duration_from_command(command) != duration
+            or duration * link * 1_000_000 + cases.MIXED_BURST_BYTES * 8 >= LONG_BYTES * 8):
         raise Invalid("mixed duration cannot establish that long transfers remain unfinished")
     path = mixed.get("preflight_path")
     if not isinstance(path, str) or not Path(path).is_absolute():
@@ -702,15 +769,31 @@ def top_callgrind_functions(total, merged):
              "fraction": count / total} for name, count in selected]
 
 
-def collect_callgrind(paths, out, raw, env):
+def collect_callgrind(paths, out, raw, env, *, client=None):
     annotate = require_tool("callgrind_annotate")
     totals = 0
     merged = defaultdict(int)
     sources = []
+    if client is not None and (len(paths) != 1 or paths[0].name != f"callgrind.{client[0]}"):
+        raise Invalid("Callgrind client termination dump is missing or ambiguous")
     for index, path in enumerate(paths):
         content = path.read_bytes()
-        total, functions, counters = parse_callgrind(content.decode("utf-8", errors="replace"))
-        sources.append({"path": path.name, "sha256": hashlib.sha256(content).hexdigest(), **counters})
+        text = content.decode("utf-8", errors="replace")
+        source = {"path": path.name, "sha256": hashlib.sha256(content).hexdigest()}
+        if client is None:
+            total, functions, counters = parse_callgrind(text)
+        else:
+            pid, command = client
+            ready = (out / "benchmark.stderr").read_bytes()
+            control = (out / "callgrind-control.log").read_bytes()
+            valgrind = (out / f"valgrind.{pid}.log").read_bytes()
+            total, functions, counters = parse_client_callgrind(
+                text, pid=pid, command=command, ready=ready.decode("utf-8", errors="replace"),
+                control=control.decode("utf-8", errors="replace"), valgrind=valgrind.decode("utf-8", errors="replace"))
+            source.update(ready_sha256=hashlib.sha256(ready).hexdigest(),
+                          control_sha256=hashlib.sha256(control).hexdigest(),
+                          valgrind_log_sha256=hashlib.sha256(valgrind).hexdigest())
+        sources.append({**source, **counters})
         totals += total
         for name, count in functions.items():
             merged[name] += count
@@ -806,6 +889,8 @@ def run_server_load(config, env, out, raw, timeout):
     counts = parse_h2load(output, config.get("expected_completed"), config["expected_protocol"])
     if mixed is None:
         return counts["done"], None
+    if counts["started"] > cases.MIXED_MAX_STARTED:
+        raise Invalid("mixed run exceeded its URI list")
     outstanding = counts["started"] - counts["done"]
     if outstanding not in (4, 5):
         raise Invalid("mixed run did not leave four long streams and at most one small stream")
@@ -976,7 +1061,9 @@ def profile(config, out, result, raw, scratch):
                 callgrind_control(control, prefix, pids, "--dump=workload", env, out, raw)
                 callgrind_control(control, prefix, pids, "--instr=off", env, out, raw)
             paths = callgrind_outputs(out, raw, pids, dumped=config["role"] == "server")
-            result["total_ir"], result["functions"], result["callgrind_sources"] = collect_callgrind(paths, out, raw, env)
+            client = (pids[0], config["command"]) if config["role"] == "client" else None
+            result["total_ir"], result["functions"], result["callgrind_sources"] = collect_callgrind(
+                paths, out, raw, env, client=client)
 
         if setup is not None:
             finish_setup(setup, setup_stdout, setup_status, timeout)

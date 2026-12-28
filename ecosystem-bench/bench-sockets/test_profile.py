@@ -15,6 +15,19 @@ profile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profile)
 
 
+def client_evidence(summary=923):
+    command = ["/fixtures/client-fulmar", "h1", "GET"]
+    joined = " ".join(command)
+    text = (f"pid: 42\ncmd: {joined}\npart: 1\ndesc: Trigger: Program termination\n"
+            f"events: Ir\nsummary: {summary}\nfn=alpha\n1 1000\ntotals: 1000\n")
+    control = "".join(f"PID 42: {joined}\n  OK.\nsending command {action} to pid 42\n"
+                      for action in ("instrumentation on", "zero"))
+    valgrind = (f"==42== Command: {joined}\n==42== Events    : Ir\n==42== Collected : 1000\n"
+                "==42== I   refs:      1,000\n")
+    return {"text": text, "pid": 42, "command": command, "ready": "READY 42\n",
+            "control": control, "valgrind": valgrind}
+
+
 class Parsers(unittest.TestCase):
     def test_strace_exact_counts_and_errors(self):
         text = """% time seconds usecs/call calls errors syscall
@@ -97,6 +110,71 @@ totals: 10 275 20
         self.assertEqual(sources[0]["totals_raw"], "100")
         self.assertEqual(sources[0]["sha256"], hashlib.sha256(content).hexdigest())
 
+    def test_client_termination_uses_corroborated_final_counters(self):
+        for summary, delta in ((923, 77), (1077, -77), (1, 999)):
+            evidence = client_evidence(summary)
+            with self.assertRaisesRegex(profile.Invalid, "more than 64"):
+                profile.parse_callgrind(evidence["text"])
+            total, costs, counters = profile.parse_client_callgrind(**evidence)
+            self.assertEqual((total, costs, counters["delta_ir"]), (1000, {"alpha": 1000}, delta))
+            self.assertEqual((counters["summary_raw"], counters["totals_raw"]), (str(summary), "1000"))
+            self.assertEqual((counters["collected_ir"], counters["i_refs"]), (1000, 1000))
+
+    def test_client_termination_rejects_mismatched_evidence(self):
+        valid = client_evidence()
+        mutations = [
+            ("text", "pid: 42", "pid: 43"),
+            ("text", "pid: 42", "pid: 42\npid: 42"),
+            ("text", "part: 1", "part: 2"),
+            ("text", "part: 1", "part: 1\npart: 1"),
+            ("text", "Program termination", "dump workload"),
+            ("text", "cmd: /fixtures/client-fulmar", "cmd: /fixtures/client-other"),
+            ("text", "events: Ir\n", "events: Ir Dr\n"),
+            ("text", "summary: 923", "summary: 0"),
+            ("text", "1 1000", "1 999"),
+            ("text", "totals: 1000\n", ""),
+            ("ready", "READY 42", "READY 43"),
+            ("ready", "READY 42", "READY 42\nREADY 42"),
+            ("control", "instrumentation on", "instrumentation off"),
+            ("control", "PID 42:", "PID 43:"),
+            ("control", "  OK.", "  ERROR."),
+            ("valgrind", "Collected : 1000", "Collected : 999"),
+            ("valgrind", "I   refs:      1,000", "I   refs:      999"),
+            ("valgrind", "==42== Collected", "==43== Collected"),
+            ("valgrind", "Collected : 1000", "Collected : 1000\n==42== Collected : 1000"),
+            ("valgrind", "Events    : Ir", "Events    : Ir Dr"),
+            ("valgrind", "==42== Command:", "==43== Command:"),
+        ]
+        for key, old, new in mutations:
+            with self.subTest(key=key, old=old, new=new):
+                altered = {**valid, key: valid[key].replace(old, new)}
+                with self.assertRaises(profile.Invalid):
+                    profile.parse_client_callgrind(**altered)
+        with self.assertRaises(profile.Invalid):
+            profile.parse_client_callgrind(**{**valid, "command": ["/fixtures/server-fulmar", "h1", "GET"]})
+
+    def test_client_collection_keeps_log_provenance(self):
+        evidence = client_evidence()
+        with tempfile.TemporaryDirectory(prefix="profile-fixture-") as temp:
+            out = Path(temp)
+            path = out / "callgrind.42"
+            path.write_text(evidence["text"])
+            for name, key in (("benchmark.stderr", "ready"), ("callgrind-control.log", "control"),
+                              ("valgrind.42.log", "valgrind")):
+                (out / name).write_text(evidence[key])
+            with patch.object(profile, "require_tool", return_value="annotate"), patch.object(
+                profile.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+            ), patch.object(profile, "demangle", side_effect=lambda names: {name: name for name in names}):
+                total, _, sources = profile.collect_callgrind(
+                    [path], out, [], {}, client=(42, evidence["command"]))
+                with self.assertRaises(profile.Invalid):
+                    profile.collect_callgrind([path], out, [], {}, client=None)
+                with self.assertRaises(profile.Invalid):
+                    profile.collect_callgrind([out / "callgrind.42.1"], out, [], {}, client=(42, evidence["command"]))
+        self.assertEqual((total, sources[0]["delta_ir"]), (1000, 77))
+        self.assertEqual(sources[0]["sha256"], hashlib.sha256(evidence["text"].encode()).hexdigest())
+        self.assertEqual(sources[0]["valgrind_log_sha256"], hashlib.sha256(evidence["valgrind"].encode()).hexdigest())
+
     def test_legacy_and_v0_demangling(self):
         legacy = "_ZN3foo3bar17h0123456789abcdefE"
         self.assertEqual(profile.legacy_rust_name(legacy), "foo::bar")
@@ -137,6 +215,10 @@ totals: 10 275 20
             path.write_text(json.dumps(evidence))
             settings = {"link_mbit": 100, "duration_seconds": 5, "preflight_path": str(path)}
             self.assertEqual(profile.validate_mixed(settings, ["h2load", "-D5"]), evidence)
+            settings16 = {**settings, "duration_seconds": 16}
+            self.assertEqual(profile.validate_mixed(settings16, ["h2load", "-D16s"]), evidence)
+            with self.assertRaises(profile.Invalid):
+                profile.validate_mixed({**settings, "duration_seconds": 21.46}, ["h2load", "-D21.46s"])
             with self.assertRaises(profile.Invalid):
                 profile.validate_mixed(settings, ["h2load", "-D30"])
 
@@ -191,6 +273,23 @@ totals: 10 275 20
             self.assertEqual(completed, 5)
             self.assertEqual(mixed["long_streams_expected_unfinished"], 4)
             self.assertEqual(mixed["cutoff_small_streams"], 1)
+            config16 = {**config, "load_command": ["h2load", "-D16s", f"--log-file={request_log}"],
+                        "mixed": {**config["mixed"], "duration_seconds": 16}}
+            with patch.object(profile, "run_command", return_value=summary):
+                completed16, mixed16 = profile.run_server_load(config16, {}, out, [], 1)
+            self.assertEqual((completed16, mixed16["duration_seconds"]), (5, 16))
+            limit = profile.cases.MIXED_MAX_STARTED
+            done = limit - 4
+            boundary = (f"Application protocol: h2c\nrequests: {done} total, {limit} started, {done} done, "
+                        f"{done} succeeded, 0 failed\nstatus codes: {limit} 2xx, 0 3xx, 0 4xx, 0 5xx")
+            with patch.object(profile, "run_command", return_value=boundary), patch.object(
+                profile, "parse_request_log", return_value={200: done}
+            ):
+                self.assertEqual(profile.run_server_load(config16, {}, out, [], 1)[0], done)
+            excess = boundary.replace(f"{limit} started", f"{limit + 1} started")
+            with patch.object(profile, "run_command", return_value=excess):
+                with self.assertRaisesRegex(profile.Invalid, "URI list"):
+                    profile.run_server_load(config16, {}, out, [], 1)
             with patch.object(profile, "run_command", return_value=summary.replace("0 failed", "1 failed")):
                 with self.assertRaises(profile.Invalid):
                     profile.run_server_load(config, {}, out, [], 1)

@@ -17,6 +17,8 @@ import profile
 
 
 FAILURE = "Callgrind self costs do not fit its Ir summary"
+GAP_FAILURE = "Callgrind summary and totals differ by more than 64"
+FAILURES = (FAILURE, GAP_FAILURE)
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 MAX_FILE = 128 * 1024 * 1024
 
@@ -175,10 +177,15 @@ def dump_parts(root, directory, raw_result, config):
     valgrind = valgrind_bytes.decode("utf-8", errors="replace")
     require(f"=={pid}== Command: {command}\n" in valgrind, "Valgrind command or PID differs")
     if config["role"] == "client":
-        stderr = text_file(root, directory, "benchmark.stderr")
-        require(profile.READY.findall(stderr) == [str(pid)], "client readiness PID differs")
-    total, functions, counters = profile.parse_callgrind(text)
-    require(counters["totals_ir"] > counters["summary_ir"], "the original counter failure is not established")
+        ready = text_file(root, directory, "benchmark.stderr")
+        total, functions, counters = profile.parse_client_callgrind(
+            text, pid=pid, command=config["command"], ready=ready, control=log, valgrind=valgrind)
+    else:
+        total, functions, counters = profile.parse_callgrind(text)
+    delta = counters["delta_ir"]
+    require((raw_result["reason"] == FAILURE and delta > 0)
+            or (raw_result["reason"] == GAP_FAILURE and abs(delta) > 64),
+            "the original counter failure is not established")
     source = {"path": name, "pid": pid, "phase": trigger, "sha256": digest(unpacked),
               "artifact_sha256": digest(content), "valgrind_log_sha256": digest(valgrind_bytes), **counters}
     return total, functions, source
@@ -201,7 +208,8 @@ def recover_entry(root, raw_dir, case, entry, run_id, sha, compact_digest):
     require(config["metric"] == "callgrind" and config["contender"] == label
             and config["family"] == family and config["role"] == ("server" if family == "server" else "client"),
             "profile config labels differ")
-    require(raw_result.get("status") == "failed" and raw_result.get("reason") == FAILURE
+    require(raw_result.get("status") == "failed" and raw_result.get("reason") in FAILURES
+            and raw_result.get("reason") == entry.get("reason")
             and all(raw_result.get(key) == entry.get(key) for key in ("metric", "contender", "family", "completed")),
             "compact and original profiler results differ")
     require(launcher.get("returncode") == 1 and launcher.get("timed_out") is False,
@@ -229,7 +237,7 @@ def recover_entry(root, raw_dir, case, entry, run_id, sha, compact_digest):
                 "profile_result_sha256": digest(read_file(root, raw_dir, directory, "result.json")),
                 "launcher_sha256": digest(read_file(root, raw_dir, case_id, f"{stem}-launcher.json")),
                 "control_sha256": digest(read_file(root, raw_dir, directory, "callgrind-control.log")),
-                "sources": [source], "original_reason": FAILURE}
+                "sources": [source], "original_reason": raw_result["reason"]}
     for name in sorted(needed - {"callgrind-control.log"}):
         evidence[f"{name}_sha256"] = digest(read_file(root, raw_dir, directory, name))
     updated = dict(entry)
@@ -263,9 +271,6 @@ def recover(input_root, output_root, run_id, sha):
             run, case = record["run"], record["case"]
             require(isinstance(run, dict) and isinstance(case, dict) and case.get("id") == case_id,
                     "compact case differs from its directory")
-            matches = [known for known in cases.cases() if known["id"] == case_id]
-            require(len(matches) == 1 and all(case.get(key) == value for key, value in matches[0].items())
-                    and case.get("group") == cases.group(matches[0]), "compact case settings differ")
             slot, group = run.get("slot"), case.get("group")
             require(safe_name(slot) and safe_name(group) and artifact == f"sockets-result-{slot}-{group}",
                     "artifact slot or group differs")
@@ -273,6 +278,13 @@ def recover(input_root, output_root, run_id, sha):
                     and run.get("arch") in ("aarch64", "x86_64") and slot.startswith(run["arch"] + "-")
                     and isinstance(run.get("machine_id"), str)
                     and run["machine_id"].startswith(f"{run_id}:{slot}:"), "run identity differs")
+            if case.get("row") == "8c":
+                exclusions.append({"compact": reference, "reason": "original mixed cohort is being repeated after shaping calibration"})
+                continue
+            matches = [known for known in cases.cases() if known["id"] == case_id]
+            require(len(matches) == 1 and all(case.get(key) == value or (key == "nginx_fixture_id" and key not in case)
+                    for key, value in matches[0].items())
+                    and case.get("group") == cases.group(matches[0]), "compact case settings differ")
             raw_dir = f"sockets-raw-{slot}-{group}"
             entries = record.get("callgrind")
             require(isinstance(entries, list), "compact Callgrind entries are invalid")
@@ -282,9 +294,7 @@ def recover(input_root, output_root, run_id, sha):
             for index, entry in enumerate(entries):
                 label = entry.get("contender") if isinstance(entry, dict) else None
                 item = {"compact": reference, "contender": label}
-                if case.get("row") == "8c":
-                    exclusions.append({**item, "reason": "original mixed cohort is being repeated after shaping calibration"})
-                elif not isinstance(entry, dict) or entry.get("status") != "failed" or entry.get("reason") != FAILURE:
+                if not isinstance(entry, dict) or entry.get("status") != "failed" or entry.get("reason") not in FAILURES:
                     exclusions.append({**item, "reason": "not the targeted counter failure"})
                 else:
                     try:
