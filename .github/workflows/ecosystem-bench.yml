@@ -61,7 +61,7 @@ on:
         default: 'suite8'
         type: string
       first_poll_mode:
-        description: 'Paired server benchmark mode (build, screen, or full)'
+        description: 'Paired server benchmark mode (build, screen, full, or profile)'
         required: false
         default: ''
         type: string
@@ -1420,7 +1420,7 @@ jobs:
 
   first-poll-plan:
     name: paired server measurement plan
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full"]'), inputs.first_poll_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full","profile"]'), inputs.first_poll_mode)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -1440,7 +1440,7 @@ jobs:
 
   first-poll-build-check:
     name: verify paired build run
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full"]'), inputs.first_poll_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full","profile"]'), inputs.first_poll_mode)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1459,7 +1459,7 @@ jobs:
 
   first-poll-measure:
     name: paired server (${{ matrix.arch }}, ${{ matrix.slot }}, ${{ matrix.case }})
-    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full"]'), inputs.first_poll_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && contains(fromJSON('["screen","full","profile"]'), inputs.first_poll_mode)
     needs: [first-poll-plan, first-poll-build-check]
     strategy:
       fail-fast: false
@@ -1509,11 +1509,22 @@ jobs:
         env:
           PAIR_CASE: ${{ matrix.case }}
           PAIR_SLOT: ${{ matrix.arch }}-${{ matrix.slot }}
+          PAIR_MODE: ${{ inputs.first_poll_mode }}
         run: |
           mkdir -p paired-compact
-          if [ ! -f paired-compact/paired.json ]; then
-            python3 -c 'import json,os,pathlib; pathlib.Path("paired-compact/infrastructure.json").write_text(json.dumps({"case":os.environ["PAIR_CASE"],"slot":os.environ["PAIR_SLOT"],"error":"case did not produce a result"},indent=2)+"\n")'
-          fi
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = Path('paired-compact/paired.json')
+          try:
+              finished = json.loads(result.read_text()).get('finished') is True
+          except (OSError, ValueError, AttributeError):
+              finished = False
+          if not result.is_file() or (os.environ['PAIR_MODE'] == 'profile' and not finished):
+              marker = {'case': os.environ['PAIR_CASE'], 'slot': os.environ['PAIR_SLOT'],
+                        'error': 'case did not finish'}
+              Path('paired-compact/infrastructure.json').write_text(json.dumps(marker, indent=2) + '\n')
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

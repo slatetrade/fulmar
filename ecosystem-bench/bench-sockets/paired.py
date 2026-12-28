@@ -13,7 +13,9 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shutil
 import statistics
+import subprocess
 import tempfile
 
 import cases
@@ -26,6 +28,7 @@ import run
 BASE = "abfe0f1c1789193b18430cb884c6c454615c8f1e"
 SCREEN = {f"8a-h2-{transport}-c{connections}-m100"
           for transport in ("plain", "tls") for connections in (1, 32)}
+SERIAL_PROFILE = {f"8a-h2-{transport}-c1-m1" for transport in ("plain", "tls")}
 VARIANTS = ("base", "16", "32", "64")
 MAX_CALLGRIND_BYTES = 128 * 1024 * 1024
 
@@ -43,10 +46,12 @@ def selected_cases(mode, selection):
     available = [entry for entry in cases.cases() if entry["row"] in ("8a", "8b", "8c", "8d")]
     if mode == "screen":
         available = [entry for entry in available if entry["id"] in SCREEN]
+    elif mode == "profile":
+        available = [entry for entry in available if entry["id"] in SERIAL_PROFILE]
     elif mode == "full":
         available += extra_cases()
     else:
-        raise ValueError("mode must be screen or full")
+        raise ValueError("mode must be screen, profile or full")
     filters = [part.strip() for part in selection.split(",") if part.strip()]
     if not filters or filters == ["all"]:
         return available
@@ -112,7 +117,7 @@ def verify_build(build, load, candidate_sha, arch, mode, limit):
         raise ValueError("build commits do not match the requested pair")
     if source.get("adapter_sha256") != adapter_digest():
         raise ValueError("benchmark adapter differs from the built adapter")
-    if mode == "full" and (source.get("candidate_limit") != int(limit)
+    if mode in ("full", "profile") and (source.get("candidate_limit") != int(limit)
             or source["variants"][limit]["serve_sha256"] != source.get("candidate_serve_sha256")):
         raise ValueError("selected variant is not the exact candidate source")
     if (provenance / "rustc.txt").read_text().strip() != run.command_output(["rustc", "-vV"]):
@@ -291,6 +296,89 @@ def inbox_costs(diagnostic):
         return {"status": "unavailable", "reason": str(error)}
 
 
+def symbol_groups(name):
+    lower = name.lower()
+    groups = []
+    if "inbox" in lower:
+        groups.append("inbox")
+    if "tokio" in lower and any(word in lower for word in ("notify", "notification", "wake")):
+        groups.append("tokio-notification")
+    if any(word in lower for word in ("reactor", "parking", "park", "epoll")):
+        groups.append("reactor-parking")
+    if "tokio" in lower and any(word in lower for word in ("task", "schedule", "scheduler", "worker", "run_queue")):
+        groups.append("tokio-scheduling")
+    return groups
+
+
+def whole_callgrind(diagnostic, output):
+    """Retain all validated nonzero exclusive costs from the profiled workload."""
+    if diagnostic.get("status") != "ok":
+        raise ValueError(diagnostic.get("reason", "Callgrind profile unavailable"))
+    completed = diagnostic.get("completed")
+    if not isinstance(completed, int) or isinstance(completed, bool) or completed <= 0:
+        raise ValueError("Callgrind completion count is missing")
+    directory = Path(diagnostic.get("artifact_dir", ""))
+    sources = diagnostic.get("callgrind_sources")
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("Callgrind sources are missing")
+    total = 0
+    costs = {}
+    seen = set()
+    for source in sources:
+        name = source.get("path", "") if isinstance(source, dict) else ""
+        if (not isinstance(name, str) or Path(name).name != name or name in seen
+                or not re.fullmatch(r"callgrind\.\d+\.1(?:\.gz)?", name)):
+            raise ValueError("invalid or duplicate Callgrind source")
+        seen.add(name)
+        path = directory / name
+        with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as stream:
+            content = stream.read(MAX_CALLGRIND_BYTES + 1)
+        if len(content) > MAX_CALLGRIND_BYTES or hashlib.sha256(content).hexdigest() != source.get("sha256"):
+            raise ValueError("Callgrind source size or hash differs")
+        part_total, functions, _ = socket_profile.parse_callgrind(content.decode("utf-8"))
+        total += part_total
+        for symbol, count in functions.items():
+            if count:
+                costs[symbol] = costs.get(symbol, 0) + count
+    if total <= 0 or total != diagnostic.get("total_ir") or sum(costs.values()) != total:
+        raise ValueError("Callgrind total does not match the validated sources")
+    names = {}
+    symbols = sorted(costs)
+    for first in range(0, len(symbols), 128):
+        names.update(socket_profile.demangle(symbols[first:first + 128]))
+    if set(names) != set(symbols):
+        raise ValueError("Callgrind symbol names are incomplete")
+    unresolved = [symbol for symbol in symbols
+                  if symbol.startswith(("_R", "_ZN")) and names[symbol] == symbol]
+    tool = shutil.which("c++filt")
+    if unresolved and tool:
+        for first in range(0, len(unresolved), 128):
+            chunk = unresolved[first:first + 128]
+            try:
+                result = subprocess.run([tool, *chunk], capture_output=True, text=True, timeout=15, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            decoded = result.stdout.splitlines()
+            if result.returncode == 0 and len(decoded) == len(chunk):
+                names.update(zip(chunk, decoded))
+        unresolved = [symbol for symbol in unresolved if names[symbol] == symbol]
+    entries = [{"name": names[symbol], "raw_name": symbol, "matched_groups": symbol_groups(names[symbol]), "self_ir": count,
+                "self_ir_per_exchange": count / completed, "fraction": count / total}
+               for symbol, count in sorted(costs.items(), key=lambda item: (-item[1], item[0]))]
+    groups = {name: sum(name in entry["matched_groups"] for entry in entries)
+              for name in ("inbox", "tokio-notification", "reactor-parking", "tokio-scheduling")}
+    payload = {"completed": completed, "total_ir": total, "self_ir_per_exchange": total / completed,
+               "unresolved_symbols": unresolved, "matched_function_counts": groups, "functions": entries}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("wb") as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as stream:
+            stream.write(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    return {"status": "ok" if not unresolved else "incomplete", "path": str(output),
+            "sha256": sha256(output), "completed": completed, "total_ir": total,
+            "self_ir_per_exchange": total / completed, "functions": len(entries),
+            "unresolved_symbols": len(unresolved), "matched_function_counts": groups}
+
+
 def measure(variant, binary, case, fixture, cpus, out, requests, rate, h2load, shaping):
     if case["row"] == "8c":
         verified, sample, evidence = full.mixed_sample("fulmar", binary, case, fixture, cpus,
@@ -300,7 +388,7 @@ def measure(variant, binary, case, fixture, cpus, out, requests, rate, h2load, s
     return verified, sample, sample.get("idle_evidence")
 
 
-def profile(variant, binary, case, fixture, cpus, raw, h2load, shaping, metric):
+def profile(variant, binary, case, fixture, cpus, raw, h2load, shaping, metric, *, include_inbox=True):
     raw.mkdir(parents=True, exist_ok=True)
     selected = dict(case)
     if metric == "strace" and case["row"] != "8c":
@@ -314,7 +402,7 @@ def profile(variant, binary, case, fixture, cpus, raw, h2load, shaping, metric):
     result["variant"] = variant
     if metric == "strace":
         result["futex_per_exchange"] = futex_per_exchange(result)
-    if metric == "callgrind":
+    if metric == "callgrind" and include_inbox:
         result["inbox"] = inbox_costs(result)
     return result
 
@@ -435,14 +523,49 @@ def case_run(case, mode, variants, binaries, fixture, cpus, h2load, shaping, out
     return record
 
 
+def serial_profile(case, variants, binaries, fixture, cpus, h2load, out, raw, machine):
+    """Capture unranked serial profiles without running the timing suite."""
+    if case["id"] not in SERIAL_PROFILE:
+        raise ValueError("serial profiling requires an H2 c1 m1 case")
+    out.mkdir(parents=True, exist_ok=True)
+    raw.mkdir(parents=True, exist_ok=True)
+    result_path = out / "paired.json"
+    record = {"schema_version": 1, "kind": "paired-server-profile", "mode": "profile", "ranked": False,
+              "case": case, "run": machine, "variants": list(variants), "strace": [], "callgrind": [],
+              "failures": [], "finished": False}
+    full.save(result_path, record)
+    for variant in variants:
+        directory = raw / variant
+        directory.mkdir(parents=True, exist_ok=True)
+        for metric in ("strace", "callgrind"):
+            try:
+                diagnostic = profile(variant, binaries[variant], case, fixture, cpus,
+                                     directory, h2load, None, metric, include_inbox=False)
+                record[metric].append(diagnostic)
+                if diagnostic.get("status") != "ok":
+                    raise ValueError(diagnostic.get("reason", f"{metric} unavailable"))
+                if metric == "strace" and diagnostic.get("futex_per_exchange") is None:
+                    raise ValueError("futex counts are unavailable")
+                if metric == "callgrind":
+                    diagnostic["whole_callgrind"] = whole_callgrind(diagnostic, directory / "whole-callgrind.json.gz")
+                    if diagnostic["whole_callgrind"]["status"] != "ok":
+                        raise ValueError("some Callgrind symbols could not be demangled")
+            except Exception as error:
+                record["failures"].append({"variant": variant, "stage": metric, "error": str(error)})
+            full.save(result_path, record)
+    record["finished"] = True
+    full.save(result_path, record)
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     planning = sub.add_parser("plan")
-    planning.add_argument("--mode", choices=("screen", "full"), required=True)
+    planning.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     planning.add_argument("--select", default="all")
     execute = sub.add_parser("run")
-    execute.add_argument("--mode", choices=("screen", "full"), required=True)
+    execute.add_argument("--mode", choices=("screen", "full", "profile"), required=True)
     execute.add_argument("--case", required=True)
     execute.add_argument("--slot", required=True)
     execute.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
@@ -457,7 +580,7 @@ def main():
     if args.action == "plan":
         print(json.dumps(plan(args.mode, args.select), separators=(",", ":")))
         return
-    if args.rounds < 5:
+    if args.mode != "profile" and args.rounds < 5:
         parser.error("at least five paired rounds are required")
     if platform.machine() != args.arch:
         parser.error("runner architecture differs from the requested slot")
@@ -481,9 +604,13 @@ def main():
         fixture = native.prepare(tmp)
         shape = full.shaped_loopback(args.raw / "qdisc.json") if chosen[0]["row"] == "8c" else contextlib.nullcontext(None)
         with shape as shaping:
-            result = case_run(chosen[0], args.mode, variants, binaries, fixture, cpus, h2load, shaping,
-                              args.out, args.raw, machine, args.rounds)
-    if result["failures"] or not result["summary"]["complete"]:
+            if args.mode == "profile":
+                result = serial_profile(chosen[0], variants, binaries, fixture, cpus, h2load,
+                                        args.out, args.raw, machine)
+            else:
+                result = case_run(chosen[0], args.mode, variants, binaries, fixture, cpus, h2load, shaping,
+                                  args.out, args.raw, machine, args.rounds)
+    if result["failures"] or (args.mode != "profile" and not result["summary"]["complete"]):
         raise SystemExit(1)
 
 
