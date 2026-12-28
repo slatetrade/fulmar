@@ -4016,7 +4016,7 @@ async fn open_requests_fail_on_closing_without_waiting_for_drain() {
     }
   });
 
-  let (sender, upload_body) = Body::channel(4096);
+  let (mut sender, upload_body) = Body::channel(4096);
   let upload_req_task = ::tokio::spawn({
     let c = conn.clone();
     async move {
