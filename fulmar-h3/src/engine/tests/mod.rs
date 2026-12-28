@@ -3,7 +3,7 @@
 mod h3_behavior;
 mod h3_clocks;
 mod h3_rows;
-mod peer;
+pub(super) mod peer;
 mod seam;
 
 use super::*;
@@ -43,7 +43,7 @@ use std::{
   time::Instant,
 };
 
-const SERVER_NAME: &str = "localhost";
+pub(super) const SERVER_NAME: &str = "localhost";
 
 fn base_provider() -> &'static CryptoProvider {
   #[cfg(feature = "tls-aws-lc-rs")]
@@ -56,7 +56,7 @@ fn base_provider() -> &'static CryptoProvider {
   }
 }
 
-fn fast_provider() -> Arc<CryptoProvider> {
+pub(super) fn fast_provider() -> Arc<CryptoProvider> {
   let mut provider = base_provider().clone();
   provider
     .kx_groups
@@ -65,25 +65,25 @@ fn fast_provider() -> Arc<CryptoProvider> {
   Arc::new(provider)
 }
 
-fn addr(s: &str) -> SocketAddr {
+pub(super) fn addr(s: &str) -> SocketAddr {
   s.parse().unwrap()
 }
 
-fn client_addr(i: usize) -> SocketAddr {
+pub(super) fn client_addr(i: usize) -> SocketAddr {
   let port = 10_000 + (i % 50_000) as u16;
   let oct3 = ((i / 50_000) % 250) as u8;
   SocketAddr::from(([192, 0, 2, 10 + oct3], port))
 }
 
-struct Ed25519Certs {
+pub(super) struct Ed25519Certs {
   authority: CertifiedIssuer<'static, KeyPair>,
   roots: Arc<RootCertStore>,
-  client: RustlsClientConfig,
-  server: RustlsServerConfig,
+  pub(super) client: RustlsClientConfig,
+  pub(super) server: RustlsServerConfig,
 }
 
 impl Ed25519Certs {
-  fn new(provider: Arc<CryptoProvider>) -> Self {
+  pub(super) fn new(provider: Arc<CryptoProvider>) -> Self {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.distinguished_name = DistinguishedName::new();
     ca_params
@@ -179,7 +179,7 @@ fn bits_to_ecn(bits: u8) -> Option<Ecn> {
   }
 }
 
-fn flush_engine<Ro: Role>(
+pub(super) fn flush_engine<Ro: Role>(
   engine: &mut Engine<Ro>,
   local: SocketAddr,
   net: &mut SimNet,
@@ -199,7 +199,11 @@ fn flush_engine<Ro: Role>(
   }
 }
 
-fn deliver_arrival<Ro: Role>(engine: &mut Engine<Ro>, now: Instant, arrival: &quic_sim::Arrival) {
+pub(super) fn deliver_arrival<Ro: Role>(
+  engine: &mut Engine<Ro>,
+  now: Instant,
+  arrival: &quic_sim::Arrival,
+) {
   let mut meta = RecvMeta::new(arrival.from());
   if let Some(ecn) = bits_to_ecn(arrival.ecn()) {
     meta = meta.with_ecn(ecn);
@@ -211,7 +215,7 @@ fn deliver_arrival<Ro: Role>(engine: &mut Engine<Ro>, now: Instant, arrival: &qu
 }
 
 /// Drives one client and one server over `SimNet` until `stop` returns true or `deadline` passes.
-fn drive_pair(
+pub(super) fn drive_pair(
   net: &mut SimNet,
   (client, c_addr): (&mut Engine<Client>, SocketAddr),
   (server, s_addr): (&mut Engine<Server>, SocketAddr),
@@ -260,7 +264,7 @@ fn drive_pair(
   }
 }
 
-fn default_test_limits(is_server: bool) -> Limits {
+pub(super) fn default_test_limits(is_server: bool) -> Limits {
   let base = if is_server {
     Limits::server()
   } else {
@@ -530,7 +534,7 @@ fn send_h3_echo_pair(
   }
 }
 
-fn connect_pair(
+pub(super) fn connect_pair(
   net: &mut SimNet,
   client: &mut Engine<Client>,
   c_addr: SocketAddr,

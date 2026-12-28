@@ -1218,4 +1218,6 @@ pub(crate) struct PlantedMistakes {
   pub(crate) write_excuse_despite_room: bool,
   /// 17. Never excuse a refused stream in `serve`.
   pub(crate) write_never_excuse: bool,
+  /// 18. Do not count critical streams as givers in `serve`.
+  pub(crate) write_ignore_critical_givers: bool,
 }

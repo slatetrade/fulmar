@@ -10,14 +10,11 @@ pub(crate) struct Facts {
   pub(crate) to_quic: bool,
   /// A header section of an answer has come. An interim one counts, and so does one that we have
   /// refused.
-  #[allow(dead_code)] // for the class of a failure
   pub(crate) answered: bool,
   /// When QUIC took its first octet, no other request was open, and nothing had been heard for one
   /// second.
-  #[allow(dead_code)] // for the class of a failure
   pub(crate) was_idle: bool,
   /// After that octet anything has come from the peer, an acknowledgement too.
-  #[allow(dead_code)] // for the class of a failure
   pub(crate) heard: bool,
 }
 

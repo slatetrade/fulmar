@@ -25,14 +25,14 @@ use std::{
 };
 
 /// Encodes a QUIC variable-length integer (RFC 9000 §16) into `out`.
-pub(super) fn push_varint(out: &mut Vec<u8>, value: u64) {
+pub(in crate::engine) fn push_varint(out: &mut Vec<u8>, value: u64) {
   let mut tmp = [0u8; 8];
   let n = h3_proto::varint::encode(value, &mut tmp).expect("varint fits 62 bits");
   out.extend_from_slice(&tmp[..n]);
 }
 
 /// Encodes one HTTP/3 frame (`type`, `length`, `payload`).
-pub(super) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(16 + payload.len());
   push_varint(&mut out, frame_type);
   push_varint(&mut out, payload.len() as u64);
@@ -41,17 +41,17 @@ pub(super) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes an HTTP/3 `DATA` frame (type `0x00`).
-pub(super) fn encode_data(payload: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_data(payload: &[u8]) -> Vec<u8> {
   encode_frame(0x00, payload)
 }
 
 /// Encodes an HTTP/3 `HEADERS` frame (type `0x01`).
-pub(super) fn encode_headers_frame(qpack_block: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_headers_frame(qpack_block: &[u8]) -> Vec<u8> {
   encode_frame(0x01, qpack_block)
 }
 
 /// Encodes an HTTP/3 `SETTINGS` frame (type `0x04`) from `(id, value)` pairs.
-pub(super) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
+pub(in crate::engine) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
   let mut payload = Vec::new();
   for &(id, val) in settings {
     push_varint(&mut payload, id);
@@ -61,7 +61,7 @@ pub(super) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
 }
 
 /// Encodes a unidirectional control stream opening (`type = 0x00`) plus a `SETTINGS` frame.
-pub(super) fn encode_control_stream(settings: &[(u64, u64)]) -> Vec<u8> {
+pub(in crate::engine) fn encode_control_stream(settings: &[(u64, u64)]) -> Vec<u8> {
   let mut out = Vec::new();
   push_varint(&mut out, 0x00);
   out.extend_from_slice(&encode_settings(settings));
@@ -69,7 +69,7 @@ pub(super) fn encode_control_stream(settings: &[(u64, u64)]) -> Vec<u8> {
 }
 
 /// Encodes a `PRIORITY_UPDATE` frame for a request stream (RFC 9218 §7.2, frame type `0x0F0700`).
-pub(super) fn encode_priority_update(stream_id: u64, field_value: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_priority_update(stream_id: u64, field_value: &[u8]) -> Vec<u8> {
   let mut payload = Vec::with_capacity(8 + field_value.len());
   push_varint(&mut payload, stream_id);
   payload.extend_from_slice(field_value);
@@ -77,7 +77,12 @@ pub(super) fn encode_priority_update(stream_id: u64, field_value: &[u8]) -> Vec<
 }
 
 /// Encodes an RFC 9204 prefix integer into `out`.
-pub(super) fn push_prefixed_int(out: &mut Vec<u8>, prefix_bits: u8, high_mask: u8, value: u64) {
+pub(in crate::engine) fn push_prefixed_int(
+  out: &mut Vec<u8>,
+  prefix_bits: u8,
+  high_mask: u8,
+  value: u64,
+) {
   let max_prefix = (1u64 << prefix_bits) - 1;
   if value < max_prefix {
     out.push(high_mask | (value as u8));
@@ -93,7 +98,7 @@ pub(super) fn push_prefixed_int(out: &mut Vec<u8>, prefix_bits: u8, high_mask: u
 }
 
 /// Encodes a QPACK encoder instruction: Set Dynamic Table Capacity (RFC 9204 §4.3.1, `001xxxxx`).
-pub(super) fn encode_qpack_set_capacity(capacity: u64) -> Vec<u8> {
+pub(in crate::engine) fn encode_qpack_set_capacity(capacity: u64) -> Vec<u8> {
   let mut out = Vec::new();
   push_prefixed_int(&mut out, 5, 0x20, capacity);
   out
@@ -101,7 +106,7 @@ pub(super) fn encode_qpack_set_capacity(capacity: u64) -> Vec<u8> {
 
 /// Encodes a QPACK encoder instruction: Insert With Literal Name (RFC 9204 §4.3.3, `010xxxxx`,
 /// no Huffman).
-pub(super) fn encode_qpack_insert_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_qpack_insert_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
   push_prefixed_int(&mut out, 5, 0x40, name.len() as u64);
   out.extend_from_slice(name);
@@ -111,7 +116,7 @@ pub(super) fn encode_qpack_insert_literal(name: &[u8], value: &[u8]) -> Vec<u8> 
 }
 
 /// Encodes a literal-only QPACK field section (RFC 9204 §4.5, RIC = 0, DeltaBase = 0).
-pub(super) fn encode_qpack_literal_section(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+pub(in crate::engine) fn encode_qpack_literal_section(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
   let mut out = Vec::new();
   out.push(0x00); // Required Insert Count = 0
   out.push(0x00); // Sign = 0, Delta Base = 0
@@ -132,7 +137,7 @@ pub(super) fn encode_qpack_literal_section(fields: &[(&[u8], &[u8])]) -> Vec<u8>
 ///
 /// Requires `max_entries = table_capacity / 32` to match the receiver's announced QPACK table
 /// capacity (`RFC 9204 §4.5.1.1`).
-pub(super) fn encode_qpack_blocked_section(
+pub(in crate::engine) fn encode_qpack_blocked_section(
   table_capacity: usize,
   required_insert_count: u64,
   prefix_literals: &[(&[u8], &[u8])],
@@ -161,7 +166,7 @@ pub(super) fn encode_qpack_blocked_section(
 
 /// Standard minimal GET request `HEADERS` frame (`:method GET`, `:scheme https`, `:authority
 /// localhost`, `:path /`).
-pub(super) fn encode_get_headers(path: &[u8]) -> Vec<u8> {
+pub(in crate::engine) fn encode_get_headers(path: &[u8]) -> Vec<u8> {
   encode_headers_frame(&encode_qpack_literal_section(&[
     (b":method", b"GET"),
     (b":scheme", b"https"),
@@ -171,7 +176,7 @@ pub(super) fn encode_get_headers(path: &[u8]) -> Vec<u8> {
 }
 
 /// Standard minimal POST request `HEADERS` frame with optional `content-length`.
-pub(super) fn encode_post_headers(path: &[u8], content_length: Option<u64>) -> Vec<u8> {
+pub(in crate::engine) fn encode_post_headers(path: &[u8], content_length: Option<u64>) -> Vec<u8> {
   let cl_str = content_length.map(|n| n.to_string());
   let mut fields: Vec<(&[u8], &[u8])> = vec![
     (b":method", b"POST"),
@@ -186,7 +191,10 @@ pub(super) fn encode_post_headers(path: &[u8], content_length: Option<u64>) -> V
 }
 
 /// Standard minimal response `HEADERS` frame (`:status`, optional `content-length`).
-pub(super) fn encode_response_headers(status: &[u8], content_length: Option<u64>) -> Vec<u8> {
+pub(in crate::engine) fn encode_response_headers(
+  status: &[u8],
+  content_length: Option<u64>,
+) -> Vec<u8> {
   let cl_str = content_length.map(|n| n.to_string());
   let mut fields: Vec<(&[u8], &[u8])> = vec![(b":status", status)];
   if let Some(ref s) = cl_str {
@@ -197,32 +205,32 @@ pub(super) fn encode_response_headers(status: &[u8], content_length: Option<u64>
 
 /// Stream state recorded on [`BarePeer`] for test assertions.
 #[derive(Default, Debug)]
-pub(super) struct PeerStream {
-  pub(super) recv: Vec<u8>,
-  pub(super) fin: bool,
-  pub(super) reset_code: Option<u64>,
-  pub(super) stopped_code: Option<u64>,
+pub(in crate::engine) struct PeerStream {
+  pub(in crate::engine) recv: Vec<u8>,
+  pub(in crate::engine) fin: bool,
+  pub(in crate::engine) reset_code: Option<u64>,
+  pub(in crate::engine) stopped_code: Option<u64>,
 }
 
 /// Bare `quinn-proto` endpoint + single connection used as a controllable test peer.
-pub(super) struct BarePeer {
-  pub(super) endpoint: Endpoint,
-  pub(super) handle: Option<ConnectionHandle>,
-  pub(super) conn: Option<Connection>,
-  pub(super) local: SocketAddr,
-  pub(super) connected: bool,
-  pub(super) lost: Option<ConnectionError>,
-  pub(super) drained: bool,
-  pub(super) opened_bi: VecDeque<StreamId>,
-  pub(super) opened_uni: VecDeque<StreamId>,
-  pub(super) streams: BTreeMap<StreamId, PeerStream>,
-  pub(super) auto_read: bool,
+pub(in crate::engine) struct BarePeer {
+  pub(in crate::engine) endpoint: Endpoint,
+  pub(in crate::engine) handle: Option<ConnectionHandle>,
+  pub(in crate::engine) conn: Option<Connection>,
+  pub(in crate::engine) local: SocketAddr,
+  pub(in crate::engine) connected: bool,
+  pub(in crate::engine) lost: Option<ConnectionError>,
+  pub(in crate::engine) drained: bool,
+  pub(in crate::engine) opened_bi: VecDeque<StreamId>,
+  pub(in crate::engine) opened_uni: VecDeque<StreamId>,
+  pub(in crate::engine) streams: BTreeMap<StreamId, PeerStream>,
+  pub(in crate::engine) auto_read: bool,
   buf: Vec<u8>,
 }
 
 impl BarePeer {
   /// Builds a bare client peer using `certs.client`.
-  pub(super) fn client(certs: &Ed25519Certs, local: SocketAddr) -> Self {
+  pub(in crate::engine) fn client(certs: &Ed25519Certs, local: SocketAddr) -> Self {
     let ep_cfg = EndpointConfig::default();
     let endpoint = Endpoint::new(Arc::new(ep_cfg), None, true, None);
     let _ = certs;
@@ -243,7 +251,7 @@ impl BarePeer {
   }
 
   /// Initiates a client handshake toward `remote`.
-  pub(super) fn start_connect(
+  pub(in crate::engine) fn start_connect(
     &mut self,
     now: Instant,
     certs: &Ed25519Certs,
@@ -262,7 +270,7 @@ impl BarePeer {
   }
 
   /// Builds a bare server peer using `certs.server` and custom `transport`.
-  pub(super) fn server(
+  pub(in crate::engine) fn server(
     certs: &Ed25519Certs,
     local: SocketAddr,
     transport: TransportConfig,
@@ -276,7 +284,7 @@ impl BarePeer {
   /// Builds a bare server peer that advertises `advertised_bidi` in its QUIC
   /// `initial_max_streams_bidi` transport parameter while keeping local transport allocations
   /// bounded by `transport`.
-  pub(super) fn server_with_advertised_bidi(
+  pub(in crate::engine) fn server_with_advertised_bidi(
     certs: &Ed25519Certs,
     local: SocketAddr,
     transport: TransportConfig,
@@ -308,7 +316,7 @@ impl BarePeer {
     }
   }
 
-  pub(super) fn transport_from_limits(limits: Limits) -> TransportConfig {
+  pub(in crate::engine) fn transport_from_limits(limits: Limits) -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(limits.max_request_streams()))
       .max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams()))
@@ -319,7 +327,7 @@ impl BarePeer {
   }
 
   /// Feeds one arrived datagram into the bare peer and processes events.
-  pub(super) fn handle_datagram(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
+  pub(in crate::engine) fn handle_datagram(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
     self.buf.clear();
     let dgram = QuicBuffer::from(data);
     if let Some(ev) = self
@@ -345,18 +353,18 @@ impl BarePeer {
     self.poll_all();
   }
 
-  pub(super) fn handle_timeout(&mut self, now: Instant) {
+  pub(in crate::engine) fn handle_timeout(&mut self, now: Instant) {
     if let Some(conn) = self.conn.as_mut() {
       conn.handle_timeout(now);
     }
     self.poll_all();
   }
 
-  pub(super) fn poll_timeout(&mut self) -> Option<Instant> {
+  pub(in crate::engine) fn poll_timeout(&mut self) -> Option<Instant> {
     self.conn.as_mut().and_then(Connection::poll_timeout)
   }
 
-  pub(super) fn flush(&mut self, net: &mut SimNet) {
+  pub(in crate::engine) fn flush(&mut self, net: &mut SimNet) {
     self.poll_all();
     let now = net.now();
     let mut out = Vec::with_capacity(16_384);
@@ -376,7 +384,7 @@ impl BarePeer {
     }
   }
 
-  pub(super) fn poll_all(&mut self) {
+  pub(in crate::engine) fn poll_all(&mut self) {
     for _ in 0..16 {
       let mut progressed = false;
       while let Some(ev) = self.conn.as_mut().and_then(Connection::poll) {
@@ -443,7 +451,7 @@ impl BarePeer {
   }
 
   /// Reads all currently available bytes/FIN/Reset on `id` into `self.streams[id]`.
-  pub(super) fn drain_stream(&mut self, id: StreamId) {
+  pub(in crate::engine) fn drain_stream(&mut self, id: StreamId) {
     let Some(conn) = self.conn.as_mut() else {
       return;
     };
@@ -475,20 +483,24 @@ impl BarePeer {
     }
   }
 
-  pub(super) fn open_bi(&mut self) -> Option<StreamId> {
+  pub(in crate::engine) fn open_bi(&mut self) -> Option<StreamId> {
     let id = self.conn.as_mut()?.streams().open(Dir::Bi)?;
     self.streams.entry(id).or_default();
     Some(id)
   }
 
-  pub(super) fn open_uni(&mut self) -> Option<StreamId> {
+  pub(in crate::engine) fn open_uni(&mut self) -> Option<StreamId> {
     let id = self.conn.as_mut()?.streams().open(Dir::Uni)?;
     self.streams.entry(id).or_default();
     Some(id)
   }
 
   /// Writes as much of `data` as QUIC accepts immediately, returning bytes written.
-  pub(super) fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError> {
+  pub(in crate::engine) fn write(
+    &mut self,
+    id: StreamId,
+    data: &[u8],
+  ) -> Result<usize, WriteError> {
     let conn = self.conn.as_mut().expect("no conn");
     let mut written_total = 0;
     let mut rem = QuicBytes::copy_from_slice(data);
@@ -509,13 +521,13 @@ impl BarePeer {
     Ok(written_total)
   }
 
-  pub(super) fn finish(&mut self, id: StreamId) {
+  pub(in crate::engine) fn finish(&mut self, id: StreamId) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn.send_stream(id).finish();
     }
   }
 
-  pub(super) fn reset(&mut self, id: StreamId, code: u64) {
+  pub(in crate::engine) fn reset(&mut self, id: StreamId, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn
         .send_stream(id)
@@ -523,7 +535,7 @@ impl BarePeer {
     }
   }
 
-  pub(super) fn stop(&mut self, id: StreamId, code: u64) {
+  pub(in crate::engine) fn stop(&mut self, id: StreamId, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn
         .recv_stream(id)
@@ -531,7 +543,7 @@ impl BarePeer {
     }
   }
 
-  pub(super) fn close_app(&mut self, now: Instant, code: u64) {
+  pub(in crate::engine) fn close_app(&mut self, now: Instant, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       conn.close(
         now,
@@ -543,7 +555,7 @@ impl BarePeer {
 
   /// Opens the three standard peer critical streams (control + empty SETTINGS, QPACK encoder,
   /// QPACK decoder) and returns `(control_id, enc_id, dec_id)`.
-  pub(super) fn open_h3_critical(
+  pub(in crate::engine) fn open_h3_critical(
     &mut self,
     settings: &[(u64, u64)],
   ) -> (StreamId, StreamId, StreamId) {
@@ -559,7 +571,7 @@ impl BarePeer {
 
 /// Drives a bare peer against an [`Engine<Ro>`] over `SimNet` until `stop` returns `true` or
 /// `deadline` passes.
-pub(super) fn drive_with_peer<Ro: Role>(
+pub(in crate::engine) fn drive_with_peer<Ro: Role>(
   net: &mut SimNet,
   (engine, eng_addr): (&mut Engine<Ro>, SocketAddr),
   peer: &mut BarePeer,
@@ -605,7 +617,7 @@ pub(super) fn drive_with_peer<Ro: Role>(
 }
 
 /// Connects a [`BarePeer`] client to an [`Engine<Server>`] and returns the server's [`ConnId`].
-pub(super) fn connect_peer_to_server(
+pub(in crate::engine) fn connect_peer_to_server(
   net: &mut SimNet,
   certs: &Ed25519Certs,
   transport: TransportConfig,
@@ -636,7 +648,7 @@ pub(super) fn connect_peer_to_server(
 }
 
 /// Connects an [`Engine<Client>`] to a [`BarePeer`] server and returns the client's [`ConnId`].
-pub(super) fn connect_client_to_peer(
+pub(in crate::engine) fn connect_client_to_peer(
   net: &mut SimNet,
   certs: &Ed25519Certs,
   transport: TransportConfig,
@@ -666,7 +678,7 @@ pub(super) fn connect_client_to_peer(
 
 /// Asserts post-test invariants on `engine`:
 /// - `stats().surprises() == 0`
-pub(super) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[ConnId]) {
+pub(in crate::engine) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[ConnId]) {
   assert_eq!(engine.stats().surprises(), 0, "engine recorded surprises");
   for &cid in conns {
     if let Some(c) = engine.get(cid)
@@ -679,6 +691,6 @@ pub(super) fn assert_clean_engine<Ro: Role>(engine: &mut Engine<Ro>, conns: &[Co
 
 /// Suppresses dead-code lint for helpers used only by some test submodules.
 #[allow(dead_code)]
-pub(super) fn _keep_imports() {
+pub(in crate::engine) fn _keep_imports() {
   let _ = (addr, bits_to_ecn, Code::NO_ERROR, EndpointEvent::drained);
 }

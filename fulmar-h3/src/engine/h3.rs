@@ -10,7 +10,7 @@
 use crate::{
   Limits,
   engine::{
-    Conn,
+    Conn, class, closed_error,
     facts::{End, Facts},
     headers::{
       AutoResponseHeaders, DecodeHeadError, RequestHeaders, ResponseHeaders, TrailerHeaders,
@@ -53,109 +53,44 @@ pub(crate) fn last_call_duration(rtt: Duration) -> Duration {
     .clamp(Duration::from_millis(50), Duration::from_secs(1))
 }
 
-/// Builds a stream [`Error`] from [`End`], preserving any peer code or source carried by `orig`.
-pub(crate) fn error_from_end(
-  end: End,
-  to_quic: bool,
-  is_client: bool,
-  orig: Option<Error>,
-) -> Error {
-  let class = if is_client && !to_quic {
-    RetryClass::Unprocessed
+/// Builds a stream [`Error`] from judged [`Facts`].
+///
+/// Client failures keep the class from [`class::judge`]; server failures always carry
+/// [`RetryClass::Unknown`].
+fn judge_error(facts: &Facts, is_client: bool, source: Option<Error>) -> Error {
+  let verdict = class::judge(facts);
+  let class = if is_client {
+    verdict.class
   } else {
     RetryClass::Unknown
   };
-  match end {
-    End::HeadRefused => {
-      if let Some(orig) = orig
-        && orig.retry_class() == class
-      {
-        return orig;
-      }
-      Error::new(ErrorKind::InvalidMessage, class)
-    }
-    End::Clock(phase) => Error::new(ErrorKind::Timeout(phase), class),
-    End::ShutDown => Error::new(ErrorKind::ShutDown, class),
-    End::OwnReset => {
-      let mut err = Error::new(ErrorKind::Closed, class);
-      if let Some(code) = orig.as_ref().and_then(Error::code) {
-        err = err.with_code(code);
-      }
-      err
-    }
-    End::BodyWrong => Error::new(ErrorKind::BodySource, class),
-    End::AnswerRefused(kind) => {
-      let mut err = Error::new(kind, class);
-      if let Some(code) = orig.as_ref().and_then(Error::code) {
-        err = err.with_code(code);
-      }
-      err
-    }
-    End::GoAway => Error::new(ErrorKind::Closed, class).with_code(Code::NO_ERROR.get()),
-    End::StreamReset(code) => Error::new(ErrorKind::Reset, class).with_code(code),
-    End::Attempt(kind) => match orig {
-      Some(o) if o.kind() == kind && o.retry_class() == class => o,
-      other => {
-        let mut err = Error::new(kind, class);
-        if let Some(code) = other.as_ref().and_then(Error::code) {
-          err = err.with_code(code);
-        }
-        err
-      }
-    },
-    End::PeerClosed(code) => {
-      if let Some(orig) = orig
-        && orig.kind() == ErrorKind::Closed
-        && orig.code() == Some(code)
-        && orig.retry_class() == class
-      {
-        return orig;
-      }
-      Error::new(ErrorKind::Closed, class).with_code(code)
-    }
-    End::IdleTimeout => {
-      if let Some(orig) = orig
-        && orig.kind() == ErrorKind::Timeout(Phase::Idle)
-        && orig.retry_class() == class
-      {
-        return orig;
-      }
-      Error::new(ErrorKind::Timeout(Phase::Idle), class)
-    }
-    End::StatelessReset => {
-      if let Some(orig) = orig
-        && orig.kind() == ErrorKind::Closed
-        && orig.code().is_none()
-        && orig.retry_class() == class
-      {
-        return orig;
-      }
-      Error::new(ErrorKind::Closed, class)
-    }
-    End::Transport => {
-      if let Some(orig) = orig {
-        if orig.retry_class() == class {
-          return orig;
-        }
-        let mut err = Error::new(orig.kind(), class);
-        if let Some(code) = orig.code() {
-          err = err.with_code(code);
-        }
-        return err;
-      }
-      Error::new(ErrorKind::Closed, class)
-    }
-    End::OwnClose(kind) => match orig {
-      Some(o) if o.kind() == kind && o.retry_class() == class => o,
-      other => {
-        let mut err = Error::new(kind, class);
-        if let Some(code) = other.as_ref().and_then(Error::code) {
-          err = err.with_code(code);
-        }
-        err
-      }
-    },
+  let mut err = Error::new(verdict.kind, class);
+  if let Some(code) = verdict.code {
+    err = err.with_code(code);
   }
+  if let Some(src) = source {
+    err = err.with_source(src);
+  }
+  err
+}
+
+/// Judges a client request that never handed an octet to QUIC (`fail_waiting` or refused
+/// `request`), substituting [`End::Transport`] for [`End::OwnClose(ErrorKind::Protocol)`] so the
+/// caller sees `Closed` with the connection's reason as its source.
+fn judge_not_sent(end: End, source: Option<Error>) -> (Facts, Error) {
+  let effective = match end {
+    End::OwnClose(ErrorKind::Protocol) => End::Transport,
+    other => other,
+  };
+  let facts = Facts {
+    end: effective,
+    to_quic: false,
+    answered: false,
+    was_idle: false,
+    heard: false,
+  };
+  let err = judge_error(&facts, true, source);
+  (facts, err)
 }
 
 /// Shared engine scratchpad passed into connection-scoped HTTP/3 operations.
@@ -640,7 +575,7 @@ impl<Ro: Role> Conn<Ro> {
 
     if exceeded {
       let end = End::AnswerRefused(ErrorKind::Refused(Limit::Body));
-      let err = self.stream_error_for_end(slot, end, None);
+      let (facts, err) = self.judge_stream(slot, end, None);
       if let Some(s) = self.streams.get_mut(slot) {
         s.kept.clear();
         s.kept_bytes = 0;
@@ -648,10 +583,18 @@ impl<Ro: Role> Conn<Ro> {
           s.end_reason = Some(end);
         }
         s.rx_error = Some(err.clone());
+        if Ro::IS_CLIENT {
+          if s.failure.is_none() {
+            s.failure = Some(err);
+          }
+          if s.facts.is_none() {
+            s.facts = facts;
+          }
+        }
       }
       let conn_live = self.lost.is_none() && !self.ended_local && !self.drained_from_quic;
       if rx == RxState::End || !conn_live {
-        self.over_with_end(slot, err, end, false, sc);
+        self.over_with_end(slot, end, None, false, sc);
         if Ro::IS_CLIENT
           && conn_live
           && self
@@ -663,7 +606,7 @@ impl<Ro: Role> Conn<Ro> {
             self
               .core
               .reset_stream(h3_stream_id(id), Code::REQUEST_CANCELLED.get());
-            self.flush(sc);
+            self.flush_with_stream_error(sc, Some((slot, end, None)));
           }
           self.end_out(slot, Code::REQUEST_CANCELLED, sc);
         }
@@ -672,7 +615,7 @@ impl<Ro: Role> Conn<Ro> {
           self
             .core
             .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
-          self.flush(sc);
+          self.flush_with_stream_error(sc, Some((slot, end, None)));
           self.stop_in_with_end(slot, Code::NO_ERROR, end, false, sc);
         }
       } else {
@@ -798,24 +741,13 @@ impl<Ro: Role> Conn<Ro> {
 
     let indices = self.streams.all_indices();
     for slot in indices {
-      let Some((rx, tx)) = self.streams.get(slot).and_then(|s| {
+      let Some(tx) = self.streams.get(slot).and_then(|s| {
         ((matches!(s.rx, RxState::Head | RxState::Body) || s.tx != TxState::Done)
           && s.id.is_some_and(|sid| u64::from(sid) >= effective))
-        .then_some((s.rx, s.tx))
+        .then_some(s.tx)
       }) else {
         continue;
       };
-      if matches!(rx, RxState::Head | RxState::Body) {
-        let err = self.stream_error_for_end(slot, End::GoAway, None);
-        if let Some(s) = self.streams.get_mut(slot) {
-          if s.end_reason.is_none() {
-            s.end_reason = Some(End::GoAway);
-          }
-          if s.rx_error.is_none() {
-            s.rx_error = Some(err);
-          }
-        }
-      }
       self.cancel_with_end(slot, Code::REQUEST_CANCELLED, End::GoAway, sc);
       if tx != TxState::Done {
         self.mark_stream(slot, EV_STOPPED);
@@ -883,7 +815,7 @@ impl<Ro: Role> Conn<Ro> {
         *handshakes = handshakes.saturating_sub(1);
         sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
       }
-      let why = Error::new(ErrorKind::Timeout(Phase::Connect), RetryClass::Unprocessed);
+      let why = closed_error(ErrorKind::Timeout(Phase::Connect), false);
       self.close_local(
         why,
         End::Attempt(ErrorKind::Timeout(Phase::Connect)),
@@ -897,12 +829,7 @@ impl<Ro: Role> Conn<Ro> {
       && let Some(lim) = sc.timeouts.drain()
       && start.checked_add(lim).is_some_and(|dl| dl <= sc.now)
     {
-      let class = if self.was_connected {
-        RetryClass::Unknown
-      } else {
-        RetryClass::Unprocessed
-      };
-      let why = Error::new(ErrorKind::Timeout(Phase::Drain), class);
+      let why = closed_error(ErrorKind::Timeout(Phase::Drain), self.was_connected);
       self.close_local(why, End::Clock(Phase::Drain), Code::NO_ERROR, sc);
       return;
     }
@@ -1157,12 +1084,8 @@ impl<Ro: Role> Conn<Ro> {
       *handshakes = handshakes.saturating_sub(1);
       sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
     }
-    let class = if self.was_connected {
-      RetryClass::Unknown
-    } else {
-      RetryClass::Unprocessed
-    };
-    let why = Error::new(ErrorKind::Protocol, class).with_code(Code::EXCESSIVE_LOAD.get());
+    let why =
+      closed_error(ErrorKind::Protocol, self.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
     let end = if self.was_connected {
       End::OwnClose(ErrorKind::Protocol)
     } else {
@@ -1175,12 +1098,7 @@ impl<Ro: Role> Conn<Ro> {
   /// facts even when the response half already reached `End`.
   fn fail_stream_clock(&mut self, slot: u32, phase: Phase, code: Code, sc: &mut Scratch<'_>) {
     let end = End::Clock(phase);
-    let facts = if self.streams.get(slot).is_some_and(|s| s.facts.is_none()) {
-      self.take_facts_for(slot, end)
-    } else {
-      None
-    };
-    let err = self.stream_error_for_end(slot, end, None);
+    let (facts, err) = self.judge_stream(slot, end, None);
     if let Some(s) = self.streams.get_mut(slot) {
       if s.end_reason.is_none() {
         s.end_reason = Some(end);
@@ -1217,9 +1135,37 @@ impl<Ro: Role> Conn<Ro> {
     })
   }
 
-  fn stream_error_for_end(&self, slot: u32, end: End, orig: Option<Error>) -> Error {
-    let to_quic = self.streams.get(slot).is_some_and(|s| s.to_quic);
-    error_from_end(end, to_quic, Ro::IS_CLIENT, orig)
+  /// Captures facts (on a client) and builds the judged stream [`Error`] via [`class::judge`].
+  fn judge_stream(&self, slot: u32, end: End, source: Option<Error>) -> (Option<Facts>, Error) {
+    if Ro::IS_CLIENT {
+      let mut facts = self
+        .streams
+        .get(slot)
+        .and_then(|s| s.facts)
+        .or_else(|| self.take_facts_for(slot, end))
+        .unwrap_or(Facts {
+          end,
+          to_quic: false,
+          answered: false,
+          was_idle: false,
+          heard: false,
+        });
+      if !facts.to_quic && matches!(facts.end, End::OwnClose(ErrorKind::Protocol)) {
+        facts.end = End::Transport;
+      }
+      let err = judge_error(&facts, true, source);
+      (Some(facts), err)
+    } else {
+      let facts = Facts {
+        end,
+        to_quic: false,
+        answered: false,
+        was_idle: false,
+        heard: false,
+      };
+      let err = judge_error(&facts, false, source);
+      (None, err)
+    }
   }
 
   /// Marks an event bit on `slot` (suppressing non-`Head` bits on unhanded server streams).
@@ -1308,13 +1254,8 @@ impl<Ro: Role> Conn<Ro> {
           while let Some(id) = self.quic.streams().accept(Dir::Bi) {
             if Ro::IS_CLIENT {
               // RFC 9114 §6.1: server-initiated bidirectional streams are a connection error.
-              let class = if self.stage == Stage::Handshake {
-                RetryClass::Unprocessed
-              } else {
-                RetryClass::Unknown
-              };
-              let err =
-                Error::new(ErrorKind::Protocol, class).with_code(Code::STREAM_CREATION_ERROR.get());
+              let err = closed_error(ErrorKind::Protocol, self.was_connected)
+                .with_code(Code::STREAM_CREATION_ERROR.get());
               self.close_conn_error(err, Code::STREAM_CREATION_ERROR, sc);
               return;
             }
@@ -1432,8 +1373,7 @@ impl<Ro: Role> Conn<Ro> {
         #[cfg(not(test))]
         let skip_lost = false;
         if !skip_lost && let Some((err, end)) = self.lost.clone() {
-          let stream_err = self.stream_error_for_end(slot, end, Some(err));
-          self.over_with_end(slot, stream_err, end, false, sc);
+          self.over_with_end(slot, end, Some(err), false, sc);
           self.free(slot, sc);
           return;
         }
@@ -1495,25 +1435,26 @@ impl<Ro: Role> Conn<Ro> {
                 self.one_may_go();
               }
             }
-            Err(h3_proto::Error::Protocol(h3_err)) => {
+            Err(h3_proto::Error::Protocol(_)) => {
               let end = End::AnswerRefused(ErrorKind::Protocol);
-              let err = self.stream_error_for_end(
-                slot,
-                end,
-                Some(Error::new(ErrorKind::Protocol, RetryClass::Unknown).with_code(h3_err.code())),
-              );
-              self.over_with_end(slot, err, end, false, sc);
+              self.over_with_end(slot, end, None, false, sc);
             }
             Err(h3_proto::Error::Closed) => {
               let end = End::OwnClose(ErrorKind::Protocol);
-              let err = self.stream_error_for_end(slot, end, None);
-              self.over_with_end(slot, err, end, false, sc);
+              self.over_with_end(slot, end, self.why.clone(), false, sc);
             }
             Err(_) => {
               self.surprise(slot, sc);
             }
           }
           self.flush(sc);
+          if Ro::IS_CLIENT
+            && self.streams.get(slot).is_some_and(|s| {
+              s.rx == RxState::Over && matches!(s.tx, TxState::Open | TxState::Ending)
+            })
+          {
+            self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+          }
           self.free(slot, sc);
           return;
         }
@@ -1527,8 +1468,7 @@ impl<Ro: Role> Conn<Ro> {
           #[cfg(not(test))]
           let skip_lost = false;
           if !skip_lost && let Some((err, end)) = self.lost.clone() {
-            let stream_err = self.stream_error_for_end(slot, end, Some(err));
-            self.over_with_end(slot, stream_err, end, false, sc);
+            self.over_with_end(slot, end, Some(err), false, sc);
             self.free(slot, sc);
           } else {
             self.look(slot, sc.now, sc.timeouts);
@@ -1889,13 +1829,6 @@ impl<Ro: Role> Conn<Ro> {
         self.answer_alone(slot, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, sc);
       } else {
         let end = End::AnswerRefused(ErrorKind::Refused(Limit::Head));
-        let err = self.stream_error_for_end(slot, end, None);
-        if let Some(s) = self.streams.get_mut(slot) {
-          if s.end_reason.is_none() {
-            s.end_reason = Some(end);
-          }
-          s.rx_error = Some(err);
-        }
         self.cancel_with_end(slot, Code::REQUEST_CANCELLED, end, sc);
       }
       return;
@@ -1911,13 +1844,6 @@ impl<Ro: Role> Conn<Ro> {
         self.answer_alone(slot, status, sc);
       } else {
         let end = End::AnswerRefused(ErrorKind::Protocol);
-        let err = self.stream_error_for_end(slot, end, None);
-        if let Some(s) = self.streams.get_mut(slot) {
-          if s.end_reason.is_none() {
-            s.end_reason = Some(end);
-          }
-          s.rx_error = Some(err);
-        }
         self.cancel_with_end(slot, Code::MESSAGE_ERROR, end, sc);
       }
       return;
@@ -1925,60 +1851,34 @@ impl<Ro: Role> Conn<Ro> {
 
     if late.bad_trailers {
       let end = End::AnswerRefused(ErrorKind::Protocol);
-      let err = self.stream_error_for_end(slot, end, None);
-      if let Some(s) = self.streams.get_mut(slot) {
-        if s.end_reason.is_none() {
-          s.end_reason = Some(end);
-        }
-        s.rx_error = Some(err);
-      }
       self.cancel_with_end(slot, Code::MESSAGE_ERROR, end, sc);
       return;
     }
 
     if late.too_many_interim {
       let end = End::AnswerRefused(ErrorKind::Protocol);
-      let err = self.stream_error_for_end(slot, end, None);
-      if let Some(s) = self.streams.get_mut(slot) {
-        if s.end_reason.is_none() {
-          s.end_reason = Some(end);
-        }
-        s.rx_error = Some(err);
-      }
       self.cancel_with_end(slot, Code::MESSAGE_ERROR, end, sc);
       return;
     }
 
     if late.trailers_too_large {
       let end = End::AnswerRefused(ErrorKind::Refused(Limit::Head));
-      let err = self.stream_error_for_end(slot, end, None);
-      if let Some(s) = self.streams.get_mut(slot) {
-        if s.end_reason.is_none() {
-          s.end_reason = Some(end);
-        }
-        s.rx_error = Some(err);
-      }
       self.cancel_with_end(slot, Code::EXCESSIVE_LOAD, end, sc);
       return;
     }
 
     if late.body_too_long {
       let end = End::AnswerRefused(ErrorKind::Refused(Limit::Body));
-      let err = self.stream_error_for_end(slot, end, None);
       if let Some(s) = self.streams.get_mut(slot) {
         s.kept.clear();
         s.kept_bytes = 0;
-        if s.end_reason.is_none() {
-          s.end_reason = Some(end);
-        }
-        s.rx_error = Some(err);
       }
       if !Ro::IS_CLIENT {
         if let Some(id) = self.streams.get(slot).and_then(|s| s.id) {
           self
             .core
             .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
-          self.flush(sc);
+          self.flush_with_stream_error(sc, Some((slot, end, None)));
           self.stop_in_with_end(slot, Code::NO_ERROR, end, false, sc);
         }
       } else {
@@ -2070,12 +1970,12 @@ impl<Ro: Role> Conn<Ro> {
     self.pump_in(slot, None, sc);
   }
 
-  /// Ends the receiving half of stream `slot` with `error` and failure reason `end`.
+  /// Ends the receiving half of stream `slot` with failure reason `end`.
   pub(crate) fn over_with_end(
     &mut self,
     slot: u32,
-    error: Error,
     end: End,
+    source: Option<Error>,
     by_application: bool,
     sc: &mut Scratch<'_>,
   ) {
@@ -2084,10 +1984,24 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .and_then(|s| s.end_reason)
       .unwrap_or(end);
-    let facts = if !by_application && self.streams.get(slot).is_some_and(|s| s.facts.is_none()) {
-      self.take_facts_for(slot, chosen_end)
+    let need_judge = self.streams.get(slot).is_some_and(|s| {
+      s.rx_error.is_none() || (!by_application && Ro::IS_CLIENT && s.facts.is_none())
+    });
+    let (facts, judged_err) = if need_judge {
+      let (f, e) = self.judge_stream(slot, chosen_end, source);
+      if by_application {
+        // Application-initiated receive-only stops leave the send half live, so never classify the
+        // read error as `Unprocessed` or `IdleClosed`.
+        let mut err = Error::new(e.kind(), RetryClass::Unknown);
+        if let Some(code) = e.code() {
+          err = err.with_code(code);
+        }
+        (None, Some(err))
+      } else {
+        (f, Some(e))
+      }
     } else {
-      None
+      (None, None)
     };
 
     let (had_stream, server_rejected, rx_already_ended) = match self.streams.get_mut(slot) {
@@ -2103,7 +2017,8 @@ impl<Ro: Role> Conn<Ro> {
         let resolved_err = if let Some(existing) = s.rx_error.clone() {
           existing
         } else {
-          let built = error_from_end(chosen_end, s.to_quic, Ro::IS_CLIENT, Some(error));
+          let built =
+            judged_err.unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
           s.rx_error = Some(built.clone());
           built
         };
@@ -2149,10 +2064,20 @@ impl<Ro: Role> Conn<Ro> {
       s.server_rejected = true;
     }
     let end = End::StreamReset(code.get());
-    let err = self.stream_error_for_end(slot, end, None);
-    self.over_with_end(slot, err, end, false, sc);
+    self.over_with_end(slot, end, None, false, sc);
     self.core.handle_stream_reset(h3_stream_id(id), code.get());
     self.flush(sc);
+    if Ro::IS_CLIENT
+      && self
+        .streams
+        .get(slot)
+        .is_some_and(|s| matches!(s.tx, TxState::Open | TxState::Ending))
+    {
+      // `h3-proto` skips emitting `ResetStream` once `finish()` put its send state in `Closed`,
+      // even while encoded frames still sit in `s.queue` (`TxState::Ending`). Drop the queue and
+      // reset the send half here so a request reported `Unprocessed` can never be written later.
+      self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+    }
     self.free(slot, sc);
   }
 
@@ -2243,15 +2168,6 @@ impl<Ro: Role> Conn<Ro> {
     #[cfg(not(test))]
     debug_assert!(false, "unexpected QUIC/HTTP3 state");
     let end = End::AnswerRefused(ErrorKind::Internal);
-    let err = self.stream_error_for_end(slot, end, None);
-    if let Some(s) = self.streams.get_mut(slot) {
-      if s.end_reason.is_none() {
-        s.end_reason = Some(end);
-      }
-      if s.rx_error.is_none() {
-        s.rx_error = Some(err);
-      }
-    }
     self.cancel_with_end(slot, Code::INTERNAL_ERROR, end, sc);
   }
 
@@ -2351,13 +2267,8 @@ impl<Ro: Role> Conn<Ro> {
           self.unblocked(id, sc);
         }
         H3Event::ConnError(h3_err) => {
-          let class = if self.was_connected {
-            RetryClass::Unknown
-          } else {
-            RetryClass::Unprocessed
-          };
           let code = Code::new(h3_err.code());
-          let err = Error::new(ErrorKind::Protocol, class).with_code(code.get());
+          let err = closed_error(ErrorKind::Protocol, self.was_connected).with_code(code.get());
           self.close_conn_error(err, code, sc);
         }
         H3Event::PriorityUpdate(update) => {
@@ -2451,12 +2362,8 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     if crit_overflow {
-      let class = if self.was_connected {
-        RetryClass::Unknown
-      } else {
-        RetryClass::Unprocessed
-      };
-      let why = Error::new(ErrorKind::Protocol, class).with_code(Code::EXCESSIVE_LOAD.get());
+      let why =
+        closed_error(ErrorKind::Protocol, self.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
       self.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
       return;
     }
@@ -2471,20 +2378,24 @@ impl<Ro: Role> Conn<Ro> {
         continue;
       }
       if let Some(slot) = self.streams.slot_of_id(id.get()) {
-        if let Some((err_slot, end, err_code)) = core_stream_err
+        if let Some((err_slot, end, _err_code)) = core_stream_err
           && err_slot == slot
         {
-          let mut base = Error::new(ErrorKind::Protocol, RetryClass::Unknown);
-          if let Some(c) = err_code {
-            base = base.with_code(c);
-          }
-          let err = self.stream_error_for_end(slot, end, Some(base));
+          let (facts, err) = self.judge_stream(slot, end, None);
           if let Some(s) = self.streams.get_mut(slot) {
             if s.end_reason.is_none() {
               s.end_reason = Some(end);
             }
             if s.rx_error.is_none() {
-              s.rx_error = Some(err);
+              s.rx_error = Some(err.clone());
+            }
+            if Ro::IS_CLIENT {
+              if s.failure.is_none() {
+                s.failure = Some(err);
+              }
+              if s.facts.is_none() {
+                s.facts = facts;
+              }
             }
           }
         }
@@ -2498,22 +2409,7 @@ impl<Ro: Role> Conn<Ro> {
       }
       if let Some(slot) = self.streams.slot_of_id(id.get()) {
         let end = match core_stream_err {
-          Some((err_slot, e, err_code)) if err_slot == slot => {
-            let mut base = Error::new(ErrorKind::Protocol, RetryClass::Unknown);
-            if let Some(c) = err_code {
-              base = base.with_code(c);
-            }
-            let err = self.stream_error_for_end(slot, e, Some(base));
-            if let Some(s) = self.streams.get_mut(slot) {
-              if s.end_reason.is_none() {
-                s.end_reason = Some(e);
-              }
-              if s.rx_error.is_none() {
-                s.rx_error = Some(err);
-              }
-            }
-            e
-          }
+          Some((err_slot, e, _err_code)) if err_slot == slot => e,
           _ => End::AnswerRefused(ErrorKind::Protocol),
         };
         self.stop_in_with_end(slot, code, end, false, sc);
@@ -2691,12 +2587,23 @@ impl<Ro: Role> Conn<Ro> {
     }
     let mut moved = false;
     let mut crit_written: usize = 0;
+    let start = self.given;
+    let mut room = false;
+
+    #[cfg(test)]
+    let ignore_critical_givers = sc.faults.write_ignore_critical_givers;
+    #[cfg(not(test))]
+    let ignore_critical_givers = false;
 
     // 1. Critical streams: control, QPACK encoder, QPACK decoder.
+    // Critical streams draw on the same QUIC connection send limit as request streams, so they
+    // participate as givers in the same `(given, room)` write-clock excuse rule.
     for idx in 0..3 {
       let Some(id) = self.critical.get(idx).and_then(|c| c.id) else {
         continue;
       };
+      let mut crit_wrote = false;
+      let mut crit_blocked = false;
       loop {
         let Some(front) = self
           .critical
@@ -2709,10 +2616,15 @@ impl<Ro: Role> Conn<Ro> {
         match self.quic.send_stream(id).write_chunks(&mut slice) {
           Ok(written) => {
             if written.bytes == 0 {
+              crit_blocked = true;
               break;
             }
             moved = true;
+            crit_wrote = true;
             crit_written = crit_written.saturating_add(written.bytes);
+            if !ignore_critical_givers {
+              self.given = self.given.saturating_add(written.bytes as u64);
+            }
             if let Some(crit) = self.critical.get_mut(idx) {
               crit.queued = crit.queued.saturating_sub(written.bytes);
               crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
@@ -2725,13 +2637,20 @@ impl<Ro: Role> Conn<Ro> {
               }
             }
           }
-          Err(WriteError::Blocked | WriteError::ClosedStream) => break,
+          Err(WriteError::Blocked) => {
+            crit_blocked = true;
+            break;
+          }
+          Err(WriteError::ClosedStream) => break,
           Err(WriteError::Stopped(_)) => {
             self.core.handle_stop_sending(h3_stream_id(id));
             self.flush(sc);
             break;
           }
         }
+      }
+      if crit_wrote && !ignore_critical_givers {
+        room = !crit_blocked;
       }
       if self.stage == Stage::Closing {
         return moved;
@@ -2741,10 +2660,7 @@ impl<Ro: Role> Conn<Ro> {
 
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
-    let start = self.given;
-    let mut room = false;
-    let mut last_giver: Option<u32> = None;
-    let mut refused_slots: Vec<(u32, u64, bool)> = Vec::new();
+    let mut refused_slots: Vec<(u32, u64, u64, bool)> = Vec::new();
     let mut held_slots: Vec<u32> = Vec::new();
 
     // 2. Request streams by strict urgency 0..=7; within each urgency, ring streams and the head
@@ -2822,11 +2738,10 @@ impl<Ro: Role> Conn<Ro> {
         let before_room = room;
         let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, hold, sc);
         if self.given > before_given {
-          room = !matches!(outcome, Offer::Refused { .. });
-          last_giver = Some(slot);
-        } else if matches!(outcome, Offer::Refused { .. }) && last_giver == Some(slot) {
-          // The last stream that gave octets hit `Blocked` on its next turn without emptying.
-          room = false;
+          // Only a giver that empties its queue without blocking indicates spare connection credit;
+          // `Offer::More` stays in `round_members` and proves room via `self.given > after_given`
+          // only if it actually writes again on a later turn.
+          room = matches!(outcome, Offer::Empty { .. });
         }
         match outcome {
           Offer::More { wrote } => {
@@ -2839,7 +2754,7 @@ impl<Ro: Role> Conn<Ro> {
             if wrote {
               self.sched.rotate_member_to_back(u, member);
             }
-            refused_slots.push((slot, before_given, before_room));
+            refused_slots.push((slot, before_given, self.given, before_room));
           }
           Offer::Held { wrote } => {
             moved |= wrote;
@@ -2916,10 +2831,10 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
       }
-      for (slot, noted_given, noted_room) in refused_slots {
-        let own_window_shut = self.given > noted_given || (noted_room && !excuse_despite_room);
+      for (slot, before_given, after_given, noted_room) in refused_slots {
+        let own_window_shut = self.given > after_given || (noted_room && !excuse_despite_room);
         if !own_window_shut
-          && noted_given > start
+          && before_given > start
           && let Some(s) = self.streams.get_mut(slot)
           && s.clk_write.is_some()
         {
@@ -2930,12 +2845,8 @@ impl<Ro: Role> Conn<Ro> {
 
     // 4. Critical stream byte bound (64 KiB each) and `critical` clock state.
     if self.critical.iter().any(|c| c.queued > CRITICAL_LIMIT) {
-      let class = if self.was_connected {
-        RetryClass::Unknown
-      } else {
-        RetryClass::Unprocessed
-      };
-      let why = Error::new(ErrorKind::Protocol, class).with_code(Code::EXCESSIVE_LOAD.get());
+      let why =
+        closed_error(ErrorKind::Protocol, self.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
       self.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
       return moved;
     }
@@ -3183,19 +3094,14 @@ impl<Ro: Role> Conn<Ro> {
         let keep_rx = false;
 
         if !keep_rx {
+          let end = End::OwnClose(ErrorKind::Closed);
           if let Some(id) = id {
             self
               .core
               .stop_receiving(h3_stream_id(id), Code::REQUEST_REJECTED.get());
-            self.flush(sc);
+            self.flush_with_stream_error(sc, Some((slot, end, None)));
           }
-          self.stop_in_with_end(
-            slot,
-            Code::REQUEST_REJECTED,
-            End::OwnClose(ErrorKind::Closed),
-            false,
-            sc,
-          );
+          self.stop_in_with_end(slot, Code::REQUEST_REJECTED, end, false, sc);
         }
         if let Some(s) = self.streams.get_mut(slot) {
           s.events = 0;
@@ -3224,9 +3130,7 @@ impl<Ro: Role> Conn<Ro> {
         let qcode = VarInt::from_u64(code.get()).unwrap_or(VarInt::MAX);
         let _ = self.quic.recv_stream(id).stop(qcode);
       }
-      let orig = Error::new(ErrorKind::Protocol, RetryClass::Unknown).with_code(code.get());
-      let err = self.stream_error_for_end(slot, end, Some(orig));
-      self.over_with_end(slot, err, end, by_application, sc);
+      self.over_with_end(slot, end, None, by_application, sc);
     }
   }
 
@@ -3253,7 +3157,7 @@ impl<Ro: Role> Conn<Ro> {
 
     if let Some(id) = id {
       self.core.reset_stream(h3_stream_id(id), code.get());
-      self.flush(sc);
+      self.flush_with_stream_error(sc, Some((slot, end, None)));
     }
     self.end_out(slot, code, sc);
     self.stop_in_with_end(slot, code, end, false, sc);
@@ -3281,17 +3185,23 @@ impl<Ro: Role> Conn<Ro> {
       let Some((rx, tx, place)) = self.streams.get(slot).map(|s| (s.rx, s.tx, s.sched)) else {
         continue;
       };
-      let stream_err = self.stream_error_for_end(slot, end, Some(error.clone()));
       if matches!(rx, RxState::Head | RxState::Body) {
-        self.over_with_end(slot, stream_err.clone(), end, false, sc);
+        self.over_with_end(slot, end, Some(error.clone()), false, sc);
       }
       if tx != TxState::Done {
+        let server_err = if !Ro::IS_CLIENT {
+          Some(self.judge_stream(slot, end, Some(error.clone())).1)
+        } else {
+          None
+        };
         if let Some(s) = self.streams.get_mut(slot) {
           s.clear_queue();
           s.held_back = false;
           s.tx = TxState::Done;
-          if !Ro::IS_CLIENT && s.failure.is_none() {
-            s.failure = Some(stream_err);
+          if let Some(err) = server_err
+            && s.failure.is_none()
+          {
+            s.failure = Some(err);
           }
         }
         self.remove_from_sched(slot, place);
@@ -3350,15 +3260,20 @@ impl<Ro: Role> Conn<Ro> {
       else {
         continue;
       };
-      let stream_err = self.stream_error_for_end(slot, end, Some(error.clone()));
-
       if tx != TxState::Done {
+        let server_err = if !Ro::IS_CLIENT {
+          Some(self.judge_stream(slot, end, Some(error.clone())).1)
+        } else {
+          None
+        };
         if let Some(s) = self.streams.get_mut(slot) {
           s.clear_queue();
           s.held_back = false;
           s.tx = TxState::Done;
-          if !Ro::IS_CLIENT && s.failure.is_none() {
-            s.failure = Some(stream_err.clone());
+          if let Some(err) = server_err
+            && s.failure.is_none()
+          {
+            s.failure = Some(err);
           }
         }
         self.remove_from_sched(slot, place);
@@ -3370,13 +3285,13 @@ impl<Ro: Role> Conn<Ro> {
       }
 
       if !Ro::IS_CLIENT && !handed {
-        self.over_with_end(slot, stream_err, end, false, sc);
+        self.over_with_end(slot, end, Some(error.clone()), false, sc);
         if let Some(s) = self.streams.get_mut(slot) {
           s.events = 0;
           s.inbound_req = None;
         }
       } else if rx == RxState::Head || (rx == RxState::Body && (fail_at_once || blocked)) {
-        self.over_with_end(slot, stream_err, end, false, sc);
+        self.over_with_end(slot, end, Some(error.clone()), false, sc);
       } else if rx == RxState::Body {
         self.pump_in(slot, None, sc);
       }
@@ -3431,11 +3346,11 @@ impl<Ro: Role> Conn<Ro> {
         .is_some_and(|s| matches!(s.rx, RxState::Head | RxState::Body))
         && let Some(id) = id
       {
+        self.stop_in_with_end(slot, Code::NO_ERROR, End::OwnReset, true, sc);
         self
           .core
           .stop_receiving(h3_stream_id(id), Code::NO_ERROR.get());
         self.flush(sc);
-        self.stop_in_with_end(slot, Code::NO_ERROR, End::OwnReset, true, sc);
       }
     } else {
       #[cfg(test)]
@@ -3518,7 +3433,7 @@ impl<Ro: Role> Conn<Ro> {
       || self.ended_local
     {
       let end = self.closed_end.unwrap_or(End::OwnClose(ErrorKind::Closed));
-      let err = error_from_end(end, false, true, self.why.clone());
+      let (_, err) = judge_not_sent(end, self.why.clone());
       return Err(OpenRefused::new(err, head));
     }
     if self.wait_queue.len() >= sc.limits.max_queued() {
@@ -3736,9 +3651,20 @@ impl<Ro: Role> Conn<Ro> {
         Err(other) => {
           self.ids.push_front(id);
           self.wait_queue.remove_slot(slot);
-          let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed)
-            .with_source(InvalidHead::Core(other));
-          self.fail_waiting_end(slot, End::HeadRefused, Some(err), sc);
+          let (facts, base) = judge_not_sent(End::HeadRefused, None);
+          let err = base.with_source(InvalidHead::Core(other));
+          if let Some(s) = self.streams.get_mut(slot) {
+            s.in_wait_queue = false;
+            s.raw.chunks.clear();
+            s.raw.end = false;
+            s.raw.trailers = None;
+            s.tx = TxState::Done;
+            s.end_reason = Some(facts.end);
+            s.rx_error = Some(err.clone());
+            s.failure = Some(err);
+            s.facts = Some(facts);
+          }
+          self.over_with_end(slot, End::HeadRefused, None, false, sc);
           moved = true;
         }
       }
@@ -3812,16 +3738,20 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Fails a queued client request before it ever acquired a stream.
-  fn fail_waiting_end(&mut self, slot: u32, end: End, orig: Option<Error>, sc: &mut Scratch<'_>) {
+  fn fail_waiting_end(&mut self, slot: u32, end: End, source: Option<Error>, sc: &mut Scratch<'_>) {
+    let (facts, err) = judge_not_sent(end, source);
     if let Some(s) = self.streams.get_mut(slot) {
       s.in_wait_queue = false;
       s.raw.chunks.clear();
       s.raw.end = false;
       s.raw.trailers = None;
       s.tx = TxState::Done;
+      s.end_reason = Some(facts.end);
+      s.rx_error = Some(err.clone());
+      s.failure = Some(err);
+      s.facts = Some(facts);
     }
-    let err = self.stream_error_for_end(slot, end, orig);
-    self.over_with_end(slot, err, end, false, sc);
+    self.over_with_end(slot, facts.end, None, false, sc);
   }
 
   /// Enqueues an outbound body chunk on stream `slot`.
@@ -3900,12 +3830,7 @@ impl<Ro: Role> Conn<Ro> {
 
   fn fail_body_wrong(&mut self, slot: u32, sc: &mut Scratch<'_>) {
     let end = End::BodyWrong;
-    let facts = if self.streams.get(slot).is_some_and(|s| s.facts.is_none()) {
-      self.take_facts_for(slot, end)
-    } else {
-      None
-    };
-    let err = self.stream_error_for_end(slot, end, None);
+    let (facts, err) = self.judge_stream(slot, end, None);
     if let Some(s) = self.streams.get_mut(slot) {
       if s.end_reason.is_none() {
         s.end_reason = Some(end);
@@ -4128,14 +4053,21 @@ impl<Ro: Role> Conn<Ro> {
       return;
     }
     let end = End::OwnReset;
-    let orig = Error::new(ErrorKind::Closed, RetryClass::Unknown).with_code(code.get());
-    let err = self.stream_error_for_end(slot, end, Some(orig));
+    let (facts, err) = self.judge_stream(slot, end, None);
     if let Some(s) = self.streams.get_mut(slot) {
       if s.end_reason.is_none() {
         s.end_reason = Some(end);
       }
       if s.rx_error.is_none() && matches!(s.rx, RxState::Head | RxState::Body) {
-        s.rx_error = Some(err);
+        s.rx_error = Some(err.clone());
+      }
+      if Ro::IS_CLIENT {
+        if s.failure.is_none() {
+          s.failure = Some(err);
+        }
+        if s.facts.is_none() {
+          s.facts = facts;
+        }
       }
     }
     self.cancel_with_end(slot, code, end, sc);
