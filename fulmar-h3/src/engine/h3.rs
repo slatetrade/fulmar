@@ -419,6 +419,7 @@ impl<Ro: Role> Conn<Ro> {
     self.next = None;
     self.clk_connect = None;
     self.clk_critical = None;
+    self.critical_progress_bytes = 0;
     self.clk_drain = None;
     self.clk_last_call = None;
     self.goaway_target_sent = None;
@@ -507,12 +508,17 @@ impl<Ro: Role> Conn<Ro> {
     // body: tracks elapsed wait while `s.rx` is `Body` and held; expiry is suppressed while bytes
     // wait to be read (`s.waits || !s.kept.is_empty()`), and the interval only restarts on actual
     // body octets or `wait_longer`.
+    let mut renotify_body_late = false;
     if s.rx == RxState::Body && s.holds() {
       if !s.waits && s.kept.is_empty() {
         if s.clk_body.is_none() && !s.body_late_sent {
           s.clk_body = Some(now);
         }
         note(s.body_deadline());
+        if (s.events & EV_BODY_LATE) != 0 && !s.on_told && !s.released {
+          s.on_told = true;
+          renotify_body_late = true;
+        }
       }
     } else {
       s.clear_body_clock();
@@ -534,6 +540,9 @@ impl<Ro: Role> Conn<Ro> {
       s.excused_at = None;
     }
 
+    if renotify_body_late {
+      self.told.push_back(slot);
+    }
     self.note_next_opt(earliest);
   }
 
@@ -575,7 +584,7 @@ impl<Ro: Role> Conn<Ro> {
       let Some(s) = self.streams.get_mut(slot) else {
         return;
       };
-      if s.rx != RxState::Body || !s.holds() || s.waits || !s.kept.is_empty() {
+      if s.rx != RxState::Body || !s.holds() {
         return;
       }
       s.body_late_sent = false;
@@ -734,24 +743,32 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Keeps the connection `critical` write clock aligned with queued critical-stream bytes.
-  fn sync_critical_clock(&mut self, now: Instant, timeouts: Timeouts, took_any: bool) {
+  /// Keeps the connection `critical` write clock aligned with queued critical-stream bytes,
+  /// restarting it only once `WRITE_PROGRESS_THRESHOLD` octets have been accepted by QUIC.
+  fn sync_critical_clock(&mut self, now: Instant, timeouts: Timeouts, written_bytes: usize) {
     if self.stage == Stage::Closing
       || self.lost.is_some()
       || self.ended_local
       || self.drained_from_quic
     {
       self.clk_critical = None;
+      self.critical_progress_bytes = 0;
       return;
     }
     let any_crit_waiting = self.critical.iter().any(|c| c.queued > 0);
     if !any_crit_waiting {
       self.clk_critical = None;
-    } else if took_any {
-      self.clk_critical = Some(now);
+      self.critical_progress_bytes = 0;
     } else if self.clk_critical.is_none() {
       self.clk_critical = Some(now);
+      self.critical_progress_bytes = 0;
       self.note_next_opt(timeouts.write().and_then(|d| now.checked_add(d)));
+    } else if written_bytes > 0 {
+      self.critical_progress_bytes = self.critical_progress_bytes.saturating_add(written_bytes);
+      if self.critical_progress_bytes >= WRITE_PROGRESS_THRESHOLD {
+        self.critical_progress_bytes = 0;
+        self.clk_critical = Some(now);
+      }
     }
   }
 
@@ -1237,11 +1254,14 @@ impl<Ro: Role> Conn<Ro> {
         let _ = self.told.pop_front();
         continue;
       }
-      let mask = if !Ro::IS_CLIENT && !s.handed {
+      let mut mask = if !Ro::IS_CLIENT && !s.handed {
         s.events & EV_HEAD
       } else {
         s.events
       };
+      if s.waits || !s.kept.is_empty() {
+        mask &= !EV_BODY_LATE;
+      }
       if mask == 0 {
         s.on_told = false;
         let _ = self.told.pop_front();
@@ -2439,7 +2459,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     if added_critical {
-      self.sync_critical_clock(sc.now, sc.timeouts, false);
+      self.sync_critical_clock(sc.now, sc.timeouts, 0);
     }
 
     for (id, code) in resets {
@@ -2667,7 +2687,7 @@ impl<Ro: Role> Conn<Ro> {
       return false;
     }
     let mut moved = false;
-    let mut crit_took_any = false;
+    let mut crit_written: usize = 0;
 
     // 1. Critical streams: control, QPACK encoder, QPACK decoder.
     for idx in 0..3 {
@@ -2689,7 +2709,7 @@ impl<Ro: Role> Conn<Ro> {
               break;
             }
             moved = true;
-            crit_took_any = true;
+            crit_written = crit_written.saturating_add(written.bytes);
             if let Some(crit) = self.critical.get_mut(idx) {
               crit.queued = crit.queued.saturating_sub(written.bytes);
               crit.sent_bytes = crit.sent_bytes.saturating_add(written.bytes as u64);
@@ -2917,7 +2937,7 @@ impl<Ro: Role> Conn<Ro> {
       return moved;
     }
 
-    self.sync_critical_clock(sc.now, sc.timeouts, crit_took_any);
+    self.sync_critical_clock(sc.now, sc.timeouts, crit_written);
 
     moved
   }
@@ -3762,17 +3782,30 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Drops held-back request body when a final response arrives before 100 Continue.
-  fn never_send(&mut self, slot: u32, sc: &Scratch<'_>) {
-    if let Some(s) = self.streams.get_mut(slot) {
-      s.held_back = false;
-      s.never_send = true;
-      s.raw.chunks.clear();
-      s.raw.end = false;
-      s.raw.trailers = None;
+  /// Drops held-back request body and terminates the suppressed sending half when a final response
+  /// arrives before 100 Continue.
+  fn never_send(&mut self, slot: u32, sc: &mut Scratch<'_>) {
+    let (id, had_live_tx) = match self.streams.get_mut(slot) {
+      Some(s) => {
+        s.held_back = false;
+        s.never_send = true;
+        s.raw.chunks.clear();
+        s.raw.end = false;
+        s.raw.trailers = None;
+        (s.id, !matches!(s.tx, TxState::Done | TxState::Held(_)))
+      }
+      None => return,
+    };
+    if had_live_tx {
+      if let Some(id) = id {
+        self.core.handle_stop_sending(h3_stream_id(id));
+        self.flush(sc);
+      }
+      self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+      self.mark_stream(slot, EV_STOPPED);
+    } else {
+      self.look(slot, sc.now, sc.timeouts);
     }
-    self.look(slot, sc.now, sc.timeouts);
-    self.mark_stream(slot, EV_STOPPED);
   }
 
   /// Fails a queued client request before it ever acquired a stream.
