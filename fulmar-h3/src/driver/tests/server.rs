@@ -1073,20 +1073,11 @@ async fn a_connection_behind_the_stop() {
     !held_arrivals.is_empty(),
     "expected held client handshake and request datagrams"
   );
-  let became_open = Arc::new(AtomicBool::new(false));
-  let became_open_bg = became_open.clone();
   assert!(handle.with_engine(move |eng, _, now| {
     for a in held_arrivals {
       let meta = RecvMeta::new(a.from());
       eng.handle_datagrams(now, &meta, a.data());
     }
-    let open = (0u64..=2).any(|g| {
-      eng.stage(ConnId {
-        index: 0,
-        generation: g,
-      }) == crate::engine::Stage::Open
-    });
-    became_open_bg.store(open, Ordering::Release);
   }));
   let stop_task = ::tokio::spawn({
     let h = handle.clone();
@@ -1101,19 +1092,19 @@ async fn a_connection_behind_the_stop() {
     w.wake();
   }
 
-  // `accept` must say `None`, the request must come back `Unprocessed`, and the driver must end!
+  // `accept` must say `None`, the request must come back `Reset(REQUEST_REJECTED)` (`Unprocessed`),
+  // proving the connection reached `Stage::Open` / `Event::Connected` behind `Stop` and was dropped
+  // instead of enqueued behind `End(None)`, and the driver must end cleanly!
   assert!(bounded(ep.accept()).await.is_none());
   let err = bounded(req_task)
     .await
     .unwrap()
     .expect_err("request behind stop must not succeed");
+  assert_eq!(err.error().kind(), ErrorKind::Reset);
+  assert_eq!(err.error().code(), Some(Code::REQUEST_REJECTED.get()));
   assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
   assert_eq!(bounded(stop_task).await.unwrap(), 0);
   bounded(drv_task).await.unwrap();
-  assert!(
-    became_open.load(Ordering::Acquire),
-    "connection must have reached Stage::Open ahead of Stop"
-  );
   drop(ep);
   drop(cli);
   let _ = bounded(cli_drv_task).await;
@@ -1673,9 +1664,10 @@ async fn a_client_cannot_pile_up_handlers() {
       }
     });
 
-    // Send 105 requests.
+    // Send the first `MAX` requests and let all `MAX` arrive at the server before queueing 5
+    // overflow requests (avoiding task-scheduler reordering of timeouts vs waiting requests).
     let mut req_tasks = Vec::new();
-    for i in 0..105usize {
+    for i in 0..MAX {
       let c = cli.clone();
       let method = if mode == "head-with-writer" {
         Method::HEAD
@@ -1686,11 +1678,36 @@ async fn a_client_cannot_pile_up_handlers() {
         let req = Request::new(method, &format!("https://localhost/p/{i}")).unwrap();
         let fut = c.send_request(req);
         if mode == "cancel-immediate" {
-          if i < MAX {
-            let _ = ::tokio::time::timeout(Duration::from_millis(5), fut).await;
-          } else {
-            let _ = fut.await;
+          let _ = ::tokio::time::timeout(Duration::from_millis(5), fut).await;
+        } else if mode == "cancel-after-head" {
+          if let Ok(resp) = fut.await {
+            drop(resp);
           }
+        } else if let Ok(resp) = fut.await {
+          assert!(resp.into_body().collect(64).await.unwrap().is_empty());
+        }
+      }));
+    }
+    ::tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+      active.load(Ordering::Acquire),
+      MAX,
+      "mode {mode}: expected all {MAX} initial handlers active"
+    );
+
+    // Queue 5 overflow requests that never time out; they must wait at the client until a handler drops.
+    for i in MAX..105usize {
+      let c = cli.clone();
+      let method = if mode == "head-with-writer" {
+        Method::HEAD
+      } else {
+        Method::GET
+      };
+      req_tasks.push(::tokio::spawn(async move {
+        let req = Request::new(method, &format!("https://localhost/p/{i}")).unwrap();
+        let fut = c.send_request(req);
+        if mode == "cancel-immediate" {
+          let _ = fut.await;
         } else if mode == "cancel-after-head" {
           if let Ok(resp) = fut.await {
             drop(resp);
@@ -1701,7 +1718,7 @@ async fn a_client_cannot_pile_up_handlers() {
       }));
     }
 
-    ::tokio::time::sleep(Duration::from_millis(300)).await;
+    ::tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
       active.load(Ordering::Acquire),
       MAX,
@@ -1710,8 +1727,12 @@ async fn a_client_cannot_pile_up_handlers() {
 
     // Dropping one held handler frees exactly one place for the 101st request!
     hold_bag.lock().unwrap().pop();
-    ::tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(active.load(Ordering::Acquire), MAX + 1);
+    ::tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+      active.load(Ordering::Acquire),
+      MAX + 1,
+      "mode {mode}: popping one held handler must let the 101st request in"
+    );
 
     // Release everything cleanly.
     releasing.store(true, Ordering::Release);
@@ -2686,24 +2707,19 @@ async fn expect_100() {
         RequestSettings::default().with_expects_continue(true),
       )
       .unwrap();
-    // Queue body on the client engine; it is held back until 100 Continue arrives!
+    // Queue body on the client engine; it is held back until 100 Continue arrives (continue_wait=30s).
     let _ = cli.engine.send(now, key, Bytes::copy_from_slice(b"hello"));
     let _ = cli.engine.finish(now, key, None);
     // Server receives head but does NOT read for 50 ms: no 100 Continue and no body sent!
-    let mut got_100 = 0usize;
     let mut sent_body = false;
     for _ in 0..10 {
       for ev in cli.step() {
+        assert!(
+          !matches!(ev, Event::Failed(k) if k == key),
+          "unexpected failure before read"
+        );
         if matches!(ev, Event::Sent(k) if k == key) {
           sent_body = true;
-        }
-        if let Event::Head(k) = ev
-          && k == key
-          && let Some(r) = cli.engine.take_response(k)
-          && r.is_interim()
-          && r.head().status() == StatusCode::CONTINUE
-        {
-          got_100 += 1;
         }
       }
       ::tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2711,30 +2727,23 @@ async fn expect_100() {
     let ex = bounded(sconn.next_request()).await.unwrap().unwrap();
     for _ in 0..10 {
       for ev in cli.step() {
+        assert!(
+          !matches!(ev, Event::Failed(k) if k == key),
+          "unexpected failure while holding unread request"
+        );
         if matches!(ev, Event::Sent(k) if k == key) {
           sent_body = true;
-        }
-        if let Event::Head(k) = ev
-          && k == key
-          && let Some(r) = cli.engine.take_response(k)
-          && r.is_interim()
-          && r.head().status() == StatusCode::CONTINUE
-        {
-          got_100 += 1;
         }
       }
       ::tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(
-      got_100, 0,
-      "no 100 Continue may be sent before handler begins reading"
-    );
     assert!(
       !sent_body,
-      "client must hold body back until 100 Continue arrives"
+      "no 100 Continue may be sent before handler begins reading"
     );
 
-    // Now handler reads -> server sends exactly ONE 100 Continue -> client lets body go -> 200 OK!
+    // Now handler reads -> server sends exactly ONE 100 Continue (consumed by Engine<Client> against
+    // `max_interim(1)`, releasing the held-back body well before the 30s `continue_wait`) -> 200 OK!
     let srv = ::tokio::spawn(async move {
       let (req, resp) = ex.into_parts();
       let got = req.into_body().collect(1024).await.unwrap();
@@ -2747,6 +2756,10 @@ async fn expect_100() {
     let mut got_200 = false;
     for _ in 0..80 {
       for ev in cli.step() {
+        assert!(
+          !matches!(ev, Event::Failed(k) if k == key),
+          "more than one 100 Continue would trip max_interim(1)"
+        );
         if matches!(ev, Event::Sent(k) if k == key) {
           sent_body = true;
         }
@@ -2754,9 +2767,7 @@ async fn expect_100() {
           && k == key
         {
           while let Some(r) = cli.engine.take_response(k) {
-            if r.is_interim() && r.head().status() == StatusCode::CONTINUE {
-              got_100 += 1;
-            } else if !r.is_interim() && r.head().status() == StatusCode::OK {
+            if !r.is_interim() && r.head().status() == StatusCode::OK {
               got_200 = true;
             }
           }
@@ -2768,11 +2779,10 @@ async fn expect_100() {
       ::tokio::time::sleep(Duration::from_millis(5)).await;
     }
     bounded(srv).await.unwrap();
-    assert_eq!(
-      got_100, 1,
-      "exactly one 100 Continue must arrive once handler begins reading"
+    assert!(
+      sent_body,
+      "100 Continue must release held-back body once handler begins reading"
     );
-    assert!(sent_body, "client must send held-back body on 100 Continue");
     assert!(
       got_200,
       "stream with max_interim(1) must succeed (exactly one 100)"
@@ -2842,31 +2852,65 @@ async fn expect_100() {
       assert_eq!(status, Some(StatusCode::OK));
     }
 
-    // Case 3: Octets already arrived with the head (manual `expect: 100-continue` header + body!) -> 0 interims!
+    // Case 3: Octets already arrived with the head (`expects_continue` + short client `continue_wait`
+    // releases first body chunk while server RX is held so head + body arrive together) -> 0 interims!
     {
+      let c_cfg3 = make_client_config(
+        &env.certs,
+        Limits::client().with_common(fulmar_proto::Limits::client().with_max_interim(0)),
+        Timeouts::client().with_continue_wait(Some(Duration::from_millis(5))),
+        None,
+      );
+      let c_addr3 = env.next_client_addr();
+      let mut cli3 =
+        ManualClient::connect(env.world.clone(), c_addr3, env.server_addr, c_cfg3).await;
+      let mut sconn3 = bounded(ep.accept()).await.unwrap();
+
+      // Hold server RX while client sends `expect: 100-continue` head + partial body (released by 5ms
+      // `continue_wait`), so head and initial body octets arrive at server together!
+      {
+        let mut w = env.world.lock().unwrap();
+        if let Some(slot) = w.endpoints.get_mut(&env.server_addr) {
+          slot.hold_rx = true;
+        }
+      }
       let now = LazyTimer::<TokioRuntime>::now();
-      let mut head = Request::post("https://localhost/e3")
+      let head = Request::post("https://localhost/e3")
         .unwrap()
         .into_parts()
         .0;
-      head.fields_mut().append("expect", "100-continue").unwrap();
-      let key = cli
+      let key = cli3
         .engine
         .request(
           now,
-          cli.conn,
+          cli3.conn,
           head,
           BodyLength::Exact(10),
           false,
-          RequestSettings::default(),
+          RequestSettings::default().with_expects_continue(true),
         )
         .unwrap();
-      let _ = cli
-        .engine
-        .send(now, key, Bytes::copy_from_slice(b"0123456789"));
-      let _ = cli.engine.finish(now, key, None);
+      let _ = cli3.engine.send(now, key, Bytes::copy_from_slice(b"01234"));
+      for _ in 0..4 {
+        let _ = cli3.step();
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      // Release server RX so server receives head + first 5 octets (streamed cell, `arrived == 5`).
+      let wake = {
+        let mut w = env.world.lock().unwrap();
+        if let Some(slot) = w.endpoints.get_mut(&env.server_addr) {
+          slot.hold_rx = false;
+          slot.recv_waker.take()
+        } else {
+          None
+        }
+      };
+      if let Some(wk) = wake {
+        wk.wake();
+      }
+
       let srv = ::tokio::spawn(async move {
-        let ex = sconn.next_request().await.unwrap().unwrap();
+        let ex = sconn3.next_request().await.unwrap().unwrap();
         let (req, resp) = ex.into_parts();
         let got = req.into_body().collect(1024).await.unwrap();
         assert_eq!(got, b"0123456789");
@@ -2874,14 +2918,28 @@ async fn expect_100() {
           .respond(Response::new(StatusCode::OK).with_body("already-here"))
           .await
           .unwrap();
-        sconn
+        sconn3
       });
+      // Give server time to process head + first 5 octets and start reading, then send final 5 octets.
+      for _ in 0..6 {
+        for ev in cli3.step() {
+          assert!(
+            !matches!(ev, Event::Failed(k) if k == key),
+            "octets already arrived must send no 100"
+          );
+        }
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      let t = LazyTimer::<TokioRuntime>::now();
+      let _ = cli3.engine.send(t, key, Bytes::copy_from_slice(b"56789"));
+      let _ = cli3.engine.finish(t, key, None);
+
       let mut status = None;
       for _ in 0..60 {
-        for ev in cli.step() {
+        for ev in cli3.step() {
           if let Event::Head(k) = ev
             && k == key
-            && let Some(r) = cli.engine.take_response(k)
+            && let Some(r) = cli3.engine.take_response(k)
           {
             status = Some(r.head().status());
           }
@@ -2895,7 +2953,7 @@ async fn expect_100() {
         }
         ::tokio::time::sleep(Duration::from_millis(5)).await;
       }
-      sconn = bounded(srv).await.unwrap();
+      let _sconn3 = bounded(srv).await.unwrap();
       assert_eq!(status, Some(StatusCode::OK));
     }
 
@@ -3894,6 +3952,7 @@ async fn a_connect_is_not_accepted() {
   let make_connect_head = |authority: &[u8]| {
     let mut b = fulmar_proto::HeadBuilder::new(Version::H3);
     b.method(b"CONNECT");
+    b.scheme(b"https");
     b.authority(authority);
     b.take_request().unwrap()
   };

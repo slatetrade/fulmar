@@ -819,6 +819,9 @@ impl Engine<Server> {
   pub fn stop(&mut self, now: Instant) {
     self.now = now;
     self.stop_accepting();
+    // Complete any pending datagram turns first so a handshake whose final flight has already been
+    // delivered enters `Stage::Open` and queues `Event::Connected` before `stop` walks `conns`.
+    self.run();
     let ids: Vec<ConnId> = self
       .conns
       .iter()
