@@ -723,24 +723,19 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
           let send_high_water = core.send_high_water;
 
           self.armed = false;
-          if forbids_body {
+          if takes_body {
+            guard.mode = WriterDropMode::CutSending;
+            core.writer_state = WriterState::Sending;
+          } else {
             guard.mode = WriterDropMode::CompleteQueued;
             core.writer_state = WriterState::Complete;
             core.detach_unread_body(now);
-            (Some(Ok((true, false, send_high_water))), None, false)
-          } else {
-            guard.mode = if takes_body {
-              WriterDropMode::CutSending
-            } else {
-              WriterDropMode::CompleteQueued
-            };
-            core.writer_state = if takes_body {
-              WriterState::Sending
-            } else {
-              WriterState::Complete
-            };
-            (Some(Ok((false, takes_body, send_high_water))), None, false)
           }
+          (
+            Some(Ok((forbids_body, takes_body, send_high_water))),
+            None,
+            false,
+          )
         });
 
         match init {
