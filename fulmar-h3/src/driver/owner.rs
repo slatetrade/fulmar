@@ -425,7 +425,7 @@ pub(crate) struct Told {
   pub(crate) state: Change,
   pub(crate) reported: Change,
   pub(crate) waker: Option<Waker>,
-  pub(crate) refusal: Option<Error>,
+  pub(crate) refusal: Option<Box<Error>>,
 }
 
 impl Told {
@@ -451,18 +451,18 @@ pub(crate) fn park_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wake
 /// Tracks the last-published pool state on the owner so unchanged rounds skip atomics and locks.
 #[derive(Clone, Copy)]
 pub(crate) struct Published {
+  pub(crate) free: u32,
+  pub(crate) queued: u32,
   pub(crate) open: bool,
-  pub(crate) free: usize,
-  pub(crate) queued: usize,
   pub(crate) state: Change,
 }
 
 impl Published {
   pub(crate) const fn new() -> Self {
     Self {
-      open: true,
       free: 0,
       queued: 0,
+      open: true,
       state: Change::Open,
     }
   }
@@ -484,16 +484,18 @@ pub(crate) fn show_hub<Ro: DriverRole<S>, S: Sharing>(
     (open, free, queued)
   };
   // The three come first: the pool asks `is_open` as soon as it hears of a change.
+  let free_u32 = u32::try_from(free).unwrap_or(u32::MAX);
+  let queued_u32 = u32::try_from(queued).unwrap_or(u32::MAX);
   if published.open != open {
     published.open = open;
     hub.open.set(open);
   }
-  if published.free != free {
-    published.free = free;
+  if published.free != free_u32 {
+    published.free = free_u32;
     hub.free.store(free, Ordering::Release);
   }
-  if published.queued != queued {
-    published.queued = queued;
+  if published.queued != queued_u32 {
+    published.queued = queued_u32;
     hub.queued.store(queued, Ordering::Release);
   }
   // `Ended` is said when the socket has gone, in every way in which it can go, and not when the
@@ -577,7 +579,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   pub(crate) fn store_refusal_once(&self, err: Error) {
     self.change.with(|told| {
       if told.refusal.is_none() {
-        told.refusal = Some(err);
+        told.refusal = Some(Box::new(err));
       }
     });
   }
@@ -586,7 +588,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   pub(crate) fn load_refusal_or_closed(&self) -> Error {
     self
       .change
-      .with(|told| told.refusal.clone())
+      .with(|told| told.refusal.as_deref().cloned())
       .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unprocessed))
   }
 }
@@ -681,7 +683,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   hub: S::Ref<Hub<Ro, S>>,
   commands: VecDeque<Command<Ro, S>>,
   staged: Option<Box<StagedPacket>>,
-  closed: Option<Error>,
+  closed: Option<Box<Error>>,
   ports: Option<Box<Ports<S>>>,
   published: Published,
   consecutive_recv_errors: u8,
@@ -1523,9 +1525,11 @@ where
       }
       #[cfg(test)]
       Command::With(f) => {
-        if let Some(conn) = self.conn_id() {
-          f(&mut self.engine, conn, now);
-        }
+        let conn = self.conn_id().unwrap_or(ConnId {
+          index: 0,
+          generation: 0,
+        });
+        f(&mut self.engine, conn, now);
       }
       #[cfg(test)]
       Command::SetObserver(cb) => {
@@ -1690,7 +1694,7 @@ where
   fn record_close_error(&mut self, err: Error, from_engine: bool) {
     if from_engine {
       if !self.io_aborted && self.closed.is_none() {
-        self.closed = Some(err);
+        self.closed = Some(Box::new(err));
       }
       return;
     }
@@ -1702,12 +1706,12 @@ where
     {
       let stats = self.engine.stats();
       if stats.streams() == 0 && stats.queued() == 0 && self.closed.is_none() {
-        self.closed = Some(engine_err);
+        self.closed = Some(Box::new(engine_err));
       }
       return;
     }
     if self.closed.is_none() {
-      self.closed = Some(err);
+      self.closed = Some(Box::new(err));
       self.io_aborted = true;
     }
   }
@@ -1742,14 +1746,14 @@ where
           self.staged = None;
           self.write_backoff = false;
         }
-        if let Some(err) = self.closed.clone() {
+        if let Some(err) = self.closed.as_deref().cloned() {
           self.finish(false);
           return Some(OwnerDone::Closed(Err(err)));
         }
         None
       }
       PollMode::Running => {
-        let err = self.closed.clone()?;
+        let err = self.closed.as_deref().cloned()?;
         self.finish(false);
         if self.io_aborted {
           return Some(OwnerDone::Closed(Err(err)));
@@ -1923,7 +1927,7 @@ where
     if !panicking {
       self.maybe_publish_refusal();
       if !self.refusal_stored {
-        if let Some(closed) = self.closed.clone() {
+        if let Some(closed) = self.closed.as_deref().cloned() {
           self.record_refusal_from_closed(&closed);
         } else {
           self.refusal_stored = true;
@@ -2087,7 +2091,7 @@ where
     };
     let fallback = if panicking {
       Error::new(ErrorKind::Internal, RetryClass::Unknown)
-    } else if let Some(closed) = self.closed.as_ref() {
+    } else if let Some(closed) = self.closed.as_deref() {
       // If a connection fell behind the wall and took its keys along (`let_go`), the error is
       // `Internal` with the class of `Event::Closed` (and without the request).
       if closed.kind() == ErrorKind::Internal {

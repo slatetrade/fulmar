@@ -597,6 +597,15 @@ impl Engine<Client> {
     }
   }
 
+  /// Sends a QUIC PING on `conn` to elicit a transmit in tests.
+  #[cfg(test)]
+  pub(crate) fn test_ping(&mut self, conn: ConnId) {
+    if let Some(c) = self.get_mut(conn) {
+      c.quic.ping();
+      self.touch(conn);
+    }
+  }
+
   /// Returns a lower bound on how many requests could open immediately on `conn`.
   pub fn free_streams(&self, conn: ConnId) -> usize {
     let Some(c) = self.get(conn) else {

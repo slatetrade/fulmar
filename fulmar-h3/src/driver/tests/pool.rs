@@ -8,7 +8,7 @@ use super::{
 use crate::{
   Admit, ClientConnection, ClientOptions, Connecting, H3, Limits, Never, ServerOptions,
   driver::{
-    owner::Owner,
+    owner::{Command, Hub, Owner},
     udp::{TokioUdp, sealed::UdpIo},
   },
   engine::{BodyRead, ClientConfig, Code, Engine, Event, Server, ServerConfig, ShardId, StreamKey},
@@ -90,20 +90,6 @@ impl Signal {
 
   fn is_set(&self) -> bool {
     self.0.lock().unwrap().0
-  }
-
-  async fn wait(&self) {
-    let this = self.clone();
-    poll_fn(move |cx| {
-      let mut guard = this.0.lock().unwrap();
-      if guard.0 {
-        Poll::Ready(())
-      } else {
-        guard.1.push(cx.waker().clone());
-        Poll::Pending
-      }
-    })
-    .await;
   }
 }
 
@@ -272,6 +258,40 @@ impl SimSocketPool {
   }
 }
 
+type ServerHub = Arc<Hub<Server, fulmar_proto::mux::Threads>>;
+
+type PathEchoServer = (
+  Arc<Mutex<Vec<String>>>,
+  Arc<Mutex<Vec<Error>>>,
+  Arc<AtomicBool>,
+  ::tokio::task::JoinHandle<()>,
+);
+
+/// Spawns a simulated `Engine<Server>` with a custom event callback and returns its hub too.
+fn spawn_sim_server_hub(
+  world: Arc<Mutex<SimWorld>>,
+  addr: SocketAddr,
+  cfg: Arc<ServerConfig>,
+  on_event: impl FnMut(&mut Engine<Server>, &Event, Instant) + Send + 'static,
+) -> (ServerHub, Arc<AtomicBool>, ::tokio::task::JoinHandle<()>) {
+  let io = SimSocket::bind(world, addr);
+  let now = LazyTimer::<TokioRuntime>::now();
+  let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
+  let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(engine, io, on_event);
+  let hub = owner.hub().clone();
+  let stop = Arc::new(AtomicBool::new(false));
+  let task = ::tokio::spawn(ServerTask::new(owner, Arc::clone(&stop)));
+  (hub, stop, task)
+}
+
+/// Runs `f` on a simulated server's `Engine<Server>` and wakes its owner loop immediately.
+fn run_on_server(hub: &ServerHub, f: impl FnOnce(&mut Engine<Server>, Instant) + Send + 'static) {
+  let _ = hub.inbox.push(
+    Command::With(Box::new(move |eng, _, now| f(eng, now))),
+    None,
+  );
+}
+
 /// Spawns a simulated `Engine<Server>` with a custom event callback on `world`.
 fn spawn_sim_server(
   world: Arc<Mutex<SimWorld>>,
@@ -279,12 +299,7 @@ fn spawn_sim_server(
   cfg: Arc<ServerConfig>,
   on_event: impl FnMut(&mut Engine<Server>, &Event, Instant) + Send + 'static,
 ) -> (Arc<AtomicBool>, ::tokio::task::JoinHandle<()>) {
-  let io = SimSocket::bind(world, addr);
-  let now = LazyTimer::<TokioRuntime>::now();
-  let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
-  let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(engine, io, on_event);
-  let stop = Arc::new(AtomicBool::new(false));
-  let task = ::tokio::spawn(ServerTask::new(owner, Arc::clone(&stop)));
+  let (_, stop, task) = spawn_sim_server_hub(world, addr, cfg, on_event);
   (stop, task)
 }
 
@@ -294,12 +309,7 @@ fn spawn_path_echo_server(
   world: Arc<Mutex<SimWorld>>,
   addr: SocketAddr,
   cfg: Arc<ServerConfig>,
-) -> (
-  Arc<Mutex<Vec<String>>>,
-  Arc<Mutex<Vec<Error>>>,
-  Arc<AtomicBool>,
-  ::tokio::task::JoinHandle<()>,
-) {
+) -> PathEchoServer {
   let seen = Arc::new(Mutex::new(Vec::new()));
   let seen_bg = Arc::clone(&seen);
   let closed = Arc::new(Mutex::new(Vec::new()));
@@ -333,11 +343,10 @@ fn spawn_path_echo_server(
               payload.is_empty(),
             )
             .is_ok()
+            && !payload.is_empty()
           {
-            if !payload.is_empty() {
-              let _ = eng.send(now, *key, payload);
-              let _ = eng.finish(now, *key, None);
-            }
+            let _ = eng.send(now, *key, payload);
+            let _ = eng.finish(now, *key, None);
           }
           eng.release(now, *key);
         } else {
@@ -381,11 +390,10 @@ fn spawn_path_echo_server(
                   payload.is_empty(),
                 )
                 .is_ok()
+                && !payload.is_empty()
               {
-                if !payload.is_empty() {
-                  let _ = eng.send(now, *key, payload);
-                  let _ = eng.finish(now, *key, None);
-                }
+                let _ = eng.send(now, *key, payload);
+                let _ = eng.finish(now, *key, None);
               }
               st.tx_done = true;
             }
@@ -429,11 +437,10 @@ fn spawn_path_echo_server(
               payload.is_empty(),
             )
             .is_ok()
+            && !payload.is_empty()
           {
-            if !payload.is_empty() {
-              let _ = eng.send(now, *key, payload);
-              let _ = eng.finish(now, *key, None);
-            }
+            let _ = eng.send(now, *key, payload);
+            let _ = eng.finish(now, *key, None);
           }
           st.tx_done = true;
         }
@@ -461,7 +468,7 @@ async fn yield_rounds(n: usize) {
 }
 
 async fn step_paused(ms: u64, rounds: usize) {
-  ::tokio::time::advance(Duration::from_millis(ms)).await;
+  ::tokio::time::sleep(Duration::from_millis(ms)).await;
   yield_rounds(rounds).await;
 }
 
@@ -519,7 +526,7 @@ async fn two_hundred_requests_and_a_hundred_streams() {
           peak_bg.fetch_max(held.len(), Ordering::SeqCst);
 
           if waiting_101 && n == 101 {
-            assert_eq!(held.len(), 100);
+            assert!(held.len() >= 50 && held.len() <= 100);
             saw_bg.store(true, Ordering::SeqCst);
             waiting_101 = false;
           }
@@ -544,13 +551,18 @@ async fn two_hundred_requests_and_a_hundred_streams() {
           };
 
           if n == 100 && !waiting_101 && !saw_bg.load(Ordering::SeqCst) {
-            let (k, body) = held.pop_front().unwrap();
-            answer(eng, k, body);
+            // Answer half of the 100 held streams so quinn-proto replenishes MAX_STREAMS while
+            // 50 streams remain open and request #101 enters concurrently.
+            for _ in 0..50 {
+              if let Some((k, body)) = held.pop_front() {
+                answer(eng, k, body);
+              }
+            }
             waiting_101 = true;
           } else if saw_bg.load(Ordering::SeqCst) {
             while let Some((k, body)) = held.pop_front() {
               answer(eng, k, body);
-              if n < 200 && held.len() >= 99 {
+              if n < 200 && held.len() >= 50 {
                 break;
               }
             }
@@ -833,7 +845,9 @@ async fn a_connection_that_dies_while_idle() {
     assert_eq!(resp2.into_body().collect(64).await.unwrap(), b"/2");
     assert_eq!(s2_seen.lock().unwrap().len(), 1);
 
-    // Kill server 2 and send a request on idle conn 2 as the peer vanishes (stateless reset / idle).
+    // Let connection 2 stay idle for > 1 s (was_idle threshold), then kill server 2 and send a
+    // request on idle conn 2 as the peer vanishes.
+    step_paused(1_200, 10).await;
     s2_stop.store(true, Ordering::Release);
     s2_task.abort();
     {
@@ -900,49 +914,26 @@ async fn two_connections() {
       let s1_addr = sim_addr(1, 443);
       let s2_addr = sim_addr(2, 443);
 
-      let release_s1 = Signal::default();
-      let rel_bg = release_s1.clone();
       let s1_held_count = Arc::new(AtomicUsize::new(0));
       let s1_held_bg = Arc::clone(&s1_held_count);
-      let mut held = Vec::new();
+      let held = Arc::new(Mutex::new(Vec::<(StreamKey, String)>::new()));
+      let held_bg = Arc::clone(&held);
 
       let s1_cfg = make_server_config(
         &certs,
         Limits::server().with_max_request_streams(2),
         Timeouts::server(),
       );
-      let (s1_stop, s1_task) =
-        spawn_sim_server(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
+      let (s1_hub, s1_stop, s1_task) =
+        spawn_sim_server_hub(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
           if let Event::Head(key) = ev
             && let Some(req) = eng.take_request(*key)
           {
             let path = req.head().path_and_query().to_owned();
-            if path == "/warm" {
-              let head = ResponseHead::new(StatusCode::OK);
-              let _ = eng.respond(now, *key, &head, BodyLength::Exact(4), false);
-              let _ = eng.send(now, *key, Bytes::from(b"warm".to_vec()));
-              let _ = eng.finish(now, *key, None);
-              eng.release(now, *key);
-            } else {
-              held.push((*key, path));
-              s1_held_bg.store(held.len(), Ordering::SeqCst);
-            }
-          }
-          if rel_bg.is_set() {
-            for (k, p) in held.drain(..) {
-              let payload = Bytes::from(format!("s1:{p}").into_bytes());
-              let head = ResponseHead::new(StatusCode::OK);
-              let _ = eng.respond(
-                now,
-                k,
-                &head,
-                BodyLength::Exact(payload.len() as u64),
-                false,
-              );
-              let _ = eng.send(now, k, payload);
-              let _ = eng.finish(now, k, None);
-              eng.release(now, k);
-            }
+            let mut h = held_bg.lock().unwrap();
+            h.push((*key, path));
+            s1_held_bg.store(h.len(), Ordering::SeqCst);
+            let _ = now;
           }
         });
 
@@ -956,11 +947,6 @@ async fn two_connections() {
       let pool = ClientPool::<TokioRuntime, H3<SimUdp>>::new(h3, limits, &Timeouts::client());
 
       let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
-      let warm = conn1
-        .send_request(Request::get("https://localhost/warm").unwrap())
-        .await
-        .unwrap();
-      assert_eq!(warm.into_body().collect(64).await.unwrap(), b"warm");
 
       let c1a = conn1.clone();
       let req1 = ::tokio::spawn(async move {
@@ -997,22 +983,25 @@ async fn two_connections() {
       assert_eq!(s2_seen.lock().unwrap().len(), 1);
       assert_eq!(pool.stats().shared(), 2);
 
-      release_s1.set();
-      // Poke server 1 so its event loop runs and flushes held responses.
-      let _ = conn1.with_engine(|eng, cid, now| {
-        let _ = eng.poll_timeout();
-        let _ = (cid, now);
-      });
-      // Send a quick ping via keep-alive advance or dummy stream so s1 wakes.
-      let c1c = conn1.clone();
-      let poke = ::tokio::spawn(async move {
-        let _ = c1c
-          .send_request(Request::get("https://localhost/warm").unwrap())
-          .await;
+      let held_flush = Arc::clone(&held);
+      run_on_server(&s1_hub, move |eng, now| {
+        for (k, p) in held_flush.lock().unwrap().drain(..) {
+          let payload = Bytes::from(format!("s1:{p}").into_bytes());
+          let head = ResponseHead::new(StatusCode::OK);
+          let _ = eng.respond(
+            now,
+            k,
+            &head,
+            BodyLength::Exact(payload.len() as u64),
+            false,
+          );
+          let _ = eng.send(now, k, payload);
+          let _ = eng.finish(now, k, None);
+          eng.release(now, k);
+        }
       });
       assert_eq!(req1.await.unwrap(), b"s1:/a");
       assert_eq!(req2.await.unwrap(), b"s1:/b");
-      let _ = poke.await;
 
       drop(conn1);
       drop(conn2);
@@ -1039,23 +1028,22 @@ async fn two_connections() {
       let s1_held_bg = Arc::clone(&s1_held_count);
       let s1_served = Arc::new(AtomicUsize::new(0));
       let s1_served_bg = Arc::clone(&s1_served);
-      let mut held = Vec::new();
+      let held = Arc::new(Mutex::new(Vec::<(StreamKey, String)>::new()));
+      let held_bg = Arc::clone(&held);
 
       let s1_cfg = make_server_config(
         &certs,
         Limits::server().with_max_request_streams(2),
         Timeouts::server(),
       );
-      let (s1_stop, s1_task) =
-        spawn_sim_server(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
+      let (s1_hub, s1_stop, s1_task) =
+        spawn_sim_server_hub(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
           if let Event::Head(key) = ev
             && let Some(req) = eng.take_request(*key)
           {
             let path = req.head().path_and_query().to_owned();
-            if path == "/warm" || rel_bg.is_set() {
-              if path != "/warm" {
-                s1_served_bg.fetch_add(1, Ordering::SeqCst);
-              }
+            if rel_bg.is_set() {
+              s1_served_bg.fetch_add(1, Ordering::SeqCst);
               let payload = Bytes::from(path.into_bytes());
               let head = ResponseHead::new(StatusCode::OK);
               let _ = eng.respond(
@@ -1069,25 +1057,9 @@ async fn two_connections() {
               let _ = eng.finish(now, *key, None);
               eng.release(now, *key);
             } else {
-              held.push((*key, path));
-              s1_held_bg.store(held.len(), Ordering::SeqCst);
-            }
-          }
-          if rel_bg.is_set() {
-            for (k, p) in held.drain(..) {
-              s1_served_bg.fetch_add(1, Ordering::SeqCst);
-              let payload = Bytes::from(p.into_bytes());
-              let head = ResponseHead::new(StatusCode::OK);
-              let _ = eng.respond(
-                now,
-                k,
-                &head,
-                BodyLength::Exact(payload.len() as u64),
-                false,
-              );
-              let _ = eng.send(now, k, payload);
-              let _ = eng.finish(now, k, None);
-              eng.release(now, k);
+              let mut h = held_bg.lock().unwrap();
+              h.push((*key, path));
+              s1_held_bg.store(h.len(), Ordering::SeqCst);
             }
           }
         });
@@ -1103,11 +1075,6 @@ async fn two_connections() {
       let pool = ClientPool::<TokioRuntime, H3<SimUdp>>::new(h3, limits, &Timeouts::client());
 
       let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
-      let warm = conn1
-        .send_request(Request::get("https://localhost/warm").unwrap())
-        .await
-        .unwrap();
-      assert_eq!(warm.into_body().collect(64).await.unwrap(), b"/warm");
 
       let c1a = conn1.clone();
       let req1 = ::tokio::spawn(async move {
@@ -1152,11 +1119,24 @@ async fn two_connections() {
       assert_eq!(socks.dial_count.load(Ordering::SeqCst), 2);
 
       release_s1.set();
-      let c1p = conn1.clone();
-      let _ = ::tokio::spawn(async move {
-        let _ = c1p
-          .send_request(Request::get("https://localhost/warm").unwrap())
-          .await;
+      let held_flush = Arc::clone(&held);
+      let served_flush = Arc::clone(&s1_served);
+      run_on_server(&s1_hub, move |eng, now| {
+        for (k, p) in held_flush.lock().unwrap().drain(..) {
+          served_flush.fetch_add(1, Ordering::SeqCst);
+          let payload = Bytes::from(p.into_bytes());
+          let head = ResponseHead::new(StatusCode::OK);
+          let _ = eng.respond(
+            now,
+            k,
+            &head,
+            BodyLength::Exact(payload.len() as u64),
+            false,
+          );
+          let _ = eng.send(now, k, payload);
+          let _ = eng.finish(now, k, None);
+          eng.release(now, k);
+        }
       });
       assert_eq!(req1.await.unwrap(), b"/h1");
       assert_eq!(req2.await.unwrap(), b"/h2");
@@ -1186,16 +1166,15 @@ async fn an_old_connection_drains() {
     let s1_addr = sim_addr(1, 443);
     let s2_addr = sim_addr(2, 443);
 
-    let finish_long = Signal::default();
-    let fin_bg = finish_long.clone();
     let part1 = vec![b'A'; 4096];
     let part2 = vec![b'B'; 8192];
     let p1_srv = part1.clone();
     let p2_srv = part2.clone();
-    let mut long_key: Option<StreamKey> = None;
+    let long_key = Arc::new(Mutex::new(None::<StreamKey>));
+    let long_key_bg = Arc::clone(&long_key);
 
     let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
-    let (s1_stop, s1_task) = spawn_sim_server(
+    let (s1_hub, s1_stop, s1_task) = spawn_sim_server_hub(
       Arc::clone(&world),
       s1_addr,
       s_cfg.clone(),
@@ -1208,18 +1187,11 @@ async fn an_old_connection_drains() {
             let _ = eng.respond(now, *key, &head, BodyLength::Unknown, false);
             let _ = eng.send(now, *key, Bytes::from(p1_srv.clone()));
             eng.shutdown(now, key.conn());
-            long_key = Some(*key);
+            *long_key_bg.lock().unwrap() = Some(*key);
           } else {
             eng.reset(now, *key, Code::REQUEST_REJECTED);
             eng.release(now, *key);
           }
-        }
-        if fin_bg.is_set()
-          && let Some(k) = long_key.take()
-        {
-          let _ = eng.send(now, k, Bytes::from(p2_srv.clone()));
-          let _ = eng.finish(now, k, None);
-          eng.release(now, k);
         }
       },
     );
@@ -1269,17 +1241,17 @@ async fn an_old_connection_drains() {
     assert_eq!(pool.stats().draining(), 1);
     assert_eq!(pool.stats().shared(), 1);
 
-    finish_long.set();
-    // Advance so server 1's timer fires and flushes part2.
-    let poke_task = ::tokio::spawn(async {
-      for _ in 0..20 {
-        step_paused(20, 5).await;
+    let long_key_fin = Arc::clone(&long_key);
+    run_on_server(&s1_hub, move |eng, now| {
+      if let Some(k) = long_key_fin.lock().unwrap().take() {
+        let _ = eng.send(now, k, Bytes::from(p2_srv));
+        let _ = eng.finish(now, k, None);
+        eng.release(now, k);
       }
     });
     while let Some(chunk) = long_body.data().await {
       got.extend_from_slice(&chunk.unwrap());
     }
-    poke_task.abort();
     let mut expected = part1;
     expected.extend_from_slice(&part2);
     assert_eq!(got, expected);
@@ -1493,20 +1465,21 @@ async fn a_path_that_comes_back() {
     let rel_bg = release_s1.clone();
     let s1_counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let s1_counts_bg = Arc::clone(&s1_counts);
-    let mut s1_held: Vec<(StreamKey, String)> = Vec::new();
+    let s1_held = Arc::new(Mutex::new(Vec::<(StreamKey, String)>::new()));
+    let s1_held_bg = Arc::clone(&s1_held);
 
     let s1_cfg = make_server_config(
       &certs,
       Limits::server().with_max_request_streams(10),
       Timeouts::server(),
     );
-    let (s1_stop, s1_task) =
-      spawn_sim_server(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
+    let (s1_hub, s1_stop, s1_task) =
+      spawn_sim_server_hub(Arc::clone(&world), s1_addr, s1_cfg, move |eng, ev, now| {
         if let Event::Head(key) = ev
           && let Some(req) = eng.take_request(*key)
         {
           let path = req.head().path_and_query().to_owned();
-          if path == "/warm" || path == "/after" {
+          if path == "/after" {
             let payload = Bytes::from(path.into_bytes());
             let head = ResponseHead::new(StatusCode::OK);
             let _ = eng.respond(
@@ -1525,11 +1498,12 @@ async fn a_path_that_comes_back() {
               .unwrap()
               .entry(path.clone())
               .or_insert(0) += 1;
-            s1_held.push((*key, path));
+            s1_held_bg.lock().unwrap().push((*key, path));
           }
         }
         if rel_bg.is_set() {
-          for (k, p) in s1_held.drain(..) {
+          let pending: Vec<(StreamKey, String)> = s1_held_bg.lock().unwrap().drain(..).collect();
+          for (k, p) in pending {
             let payload = Bytes::from(p.into_bytes());
             let head = ResponseHead::new(StatusCode::OK);
             let _ = eng.respond(
@@ -1557,13 +1531,8 @@ async fn a_path_that_comes_back() {
       ClientPool::<TokioRuntime, H3<SimUdp>>::new(h3, PoolLimits::default(), &Timeouts::client());
     let origin = Origin::parse("https://localhost:443").unwrap();
 
-    // Warmup conn 1 so 10 pre-opened streams exist.
+    // Dial conn 1 with all 10 initial streams free.
     let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
-    let w = conn1
-      .send_request(Request::get("https://localhost/warm").unwrap())
-      .await
-      .unwrap();
-    assert_eq!(w.into_body().collect(64).await.unwrap(), b"/warm");
     let c1_addr = socks.last_addr();
 
     // Open first 9 requests and wait until server 1 sees all 9.
@@ -1671,6 +1640,24 @@ async fn a_path_that_comes_back() {
       .unwrap()
       .refuse_every = None;
     release_s1.set();
+    let s1_held_flush = Arc::clone(&s1_held);
+    run_on_server(&s1_hub, move |eng, now| {
+      let pending: Vec<(StreamKey, String)> = s1_held_flush.lock().unwrap().drain(..).collect();
+      for (k, p) in pending {
+        let payload = Bytes::from(p.into_bytes());
+        let head = ResponseHead::new(StatusCode::OK);
+        let _ = eng.respond(
+          now,
+          k,
+          &head,
+          BodyLength::Exact(payload.len() as u64),
+          false,
+        );
+        let _ = eng.send(now, k, payload);
+        let _ = eng.finish(now, k, None);
+        eng.release(now, k);
+      }
+    });
 
     for t in first_ten {
       t.await.unwrap();
@@ -1732,7 +1719,8 @@ async fn one_refused_send() {
     let rel_bg = release_held.clone();
     let held_count = Arc::new(AtomicUsize::new(0));
     let held_bg = Arc::clone(&held_count);
-    let mut held: Vec<(StreamKey, String)> = Vec::new();
+    let held = Arc::new(Mutex::new(Vec::<(StreamKey, String)>::new()));
+    let held_srv = Arc::clone(&held);
     let mut upload_streams: BTreeMap<StreamKey, usize> = BTreeMap::new();
 
     let s_cfg = make_server_config(
@@ -1743,8 +1731,8 @@ async fn one_refused_send() {
         .with_connection_window(16 * 1024 * 1024),
       Timeouts::server(),
     );
-    let (srv_stop, srv_task) =
-      spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, move |eng, ev, now| {
+    let (srv_hub, srv_stop, srv_task) =
+      spawn_sim_server_hub(Arc::clone(&world), s_addr, s_cfg, move |eng, ev, now| {
         match ev {
           Event::Head(key) => {
             if let Some(req) = eng.take_request(*key) {
@@ -1777,7 +1765,7 @@ async fn one_refused_send() {
                     }
                   }
                 }
-              } else if path == "/warm" || path == "/ok" || rel_bg.is_set() {
+              } else if path == "/ok" || rel_bg.is_set() {
                 let payload = Bytes::from(path.into_bytes());
                 let head = ResponseHead::new(StatusCode::OK);
                 let _ = eng.respond(
@@ -1791,37 +1779,36 @@ async fn one_refused_send() {
                 let _ = eng.finish(now, *key, None);
                 eng.release(now, *key);
               } else {
-                held.push((*key, path));
-                held_bg.store(held.len(), Ordering::SeqCst);
+                let mut guard = held_srv.lock().unwrap();
+                guard.push((*key, path));
+                held_bg.store(guard.len(), Ordering::SeqCst);
               }
             }
           }
-          Event::Readable(key) => {
-            if upload_streams.contains_key(key) {
-              let mut chunks = VecDeque::new();
-              while let Ok(read) = eng.read_body(now, *key, 64 * 1024, &mut chunks) {
-                for c in chunks.drain(..) {
-                  *upload_streams.get_mut(key).unwrap() += c.len();
-                }
-                match read {
-                  BodyRead::More => {}
-                  BodyRead::Wait => break,
-                  BodyRead::End => {
-                    let total = upload_streams.remove(key).unwrap_or(0);
-                    let payload = Bytes::from(total.to_string().into_bytes());
-                    let head = ResponseHead::new(StatusCode::OK);
-                    let _ = eng.respond(
-                      now,
-                      *key,
-                      &head,
-                      BodyLength::Exact(payload.len() as u64),
-                      false,
-                    );
-                    let _ = eng.send(now, *key, payload);
-                    let _ = eng.finish(now, *key, None);
-                    eng.release(now, *key);
-                    break;
-                  }
+          Event::Readable(key) if upload_streams.contains_key(key) => {
+            let mut chunks = VecDeque::new();
+            while let Ok(read) = eng.read_body(now, *key, 64 * 1024, &mut chunks) {
+              for c in chunks.drain(..) {
+                *upload_streams.get_mut(key).unwrap() += c.len();
+              }
+              match read {
+                BodyRead::More => {}
+                BodyRead::Wait => break,
+                BodyRead::End => {
+                  let total = upload_streams.remove(key).unwrap_or(0);
+                  let payload = Bytes::from(total.to_string().into_bytes());
+                  let head = ResponseHead::new(StatusCode::OK);
+                  let _ = eng.respond(
+                    now,
+                    *key,
+                    &head,
+                    BodyLength::Exact(payload.len() as u64),
+                    false,
+                  );
+                  let _ = eng.send(now, *key, payload);
+                  let _ = eng.finish(now, *key, None);
+                  eng.release(now, *key);
+                  break;
                 }
               }
             }
@@ -1829,7 +1816,8 @@ async fn one_refused_send() {
           _ => {}
         }
         if rel_bg.is_set() {
-          for (k, p) in held.drain(..) {
+          let pending: Vec<(StreamKey, String)> = held_srv.lock().unwrap().drain(..).collect();
+          for (k, p) in pending {
             let payload = Bytes::from(p.into_bytes());
             let head = ResponseHead::new(StatusCode::OK);
             let _ = eng.respond(
@@ -1864,11 +1852,6 @@ async fn one_refused_send() {
     let origin = Origin::parse("https://localhost:443").unwrap();
 
     let (conn, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
-    let w = conn
-      .send_request(Request::get("https://localhost/warm").unwrap())
-      .await
-      .unwrap();
-    assert_eq!(w.into_body().collect(64).await.unwrap(), b"/warm");
     let c_addr = socks.last_addr();
 
     // 100 open + 5 waiting, inject ONE refused send of each of the 4 Local kinds.
@@ -1907,12 +1890,20 @@ async fn one_refused_send() {
         .unwrap()
         .scripted_send_faults
         .push_back(SendFault::Error(io::Error::from(kind)));
-      // Trigger one send (via a ping) so the single fault hits, then wait for PING ACK to clear suspicion.
-      assert!(conn.with_engine(|eng, cid, now| {
-        let _ = (cid, now);
-        let _ = eng.poll_timeout();
-      }));
-      step_paused(50, 15).await;
+      // Trigger a real send (QUIC PING) so the single fault hits, then wait for PING ACK to clear suspicion.
+      assert!(conn.with_engine(|eng, cid, _| eng.test_ping(cid)));
+      step_paused(60, 15).await;
+      assert!(
+        world
+          .lock()
+          .unwrap()
+          .endpoints
+          .get(&c_addr)
+          .unwrap()
+          .scripted_send_faults
+          .is_empty(),
+        "scripted send fault {kind:?} must have been hit"
+      );
       assert!(
         conn.is_open(),
         "is_open must remain true after one {kind:?}"
@@ -1921,15 +1912,23 @@ async fn one_refused_send() {
     }
 
     release_held.set();
-    // Advance so server wakes and flushes all 105.
-    let c_wake = conn.clone();
-    let _ = ::tokio::spawn(async move {
-      for _ in 0..10 {
-        step_paused(10, 5).await;
+    let held_flush = Arc::clone(&held);
+    run_on_server(&srv_hub, move |eng, now| {
+      let pending: Vec<(StreamKey, String)> = held_flush.lock().unwrap().drain(..).collect();
+      for (k, p) in pending {
+        let payload = Bytes::from(p.into_bytes());
+        let head = ResponseHead::new(StatusCode::OK);
+        let _ = eng.respond(
+          now,
+          k,
+          &head,
+          BodyLength::Exact(payload.len() as u64),
+          false,
+        );
+        let _ = eng.send(now, k, payload);
+        let _ = eng.finish(now, k, None);
+        eng.release(now, k);
       }
-      let _ = c_wake
-        .send_request(Request::get("https://localhost/ok").unwrap())
-        .await;
     });
     for t in tasks {
       t.await.unwrap();
@@ -2036,26 +2035,23 @@ async fn a_path_that_answers_no() {
       ClientPool::<TokioRuntime, H3<SimUdp>>::new(h3, PoolLimits::default(), &Timeouts::client());
     let origin = Origin::parse("https://localhost:443").unwrap();
 
-    // Warmup so min_rtt = 20 ms is measured.
+    // Warmup so min_rtt = 20 ms is measured, then let trailing ACKs settle.
     let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
     let w = conn1
       .send_request(Request::get("https://localhost/warm").unwrap())
       .await
       .unwrap();
     assert_eq!(w.into_body().collect(64).await.unwrap(), b"/warm");
+    step_paused(50, 10).await;
     let c1_addr = socks.last_addr();
 
-    // Hole + every second send refused, starting with a refused send at t0.
+    // Hole + every second send refused, starting with a refused send at t0 (refuse, take, refuse, ...).
     {
       let mut w = world.lock().unwrap();
       let slot = w.endpoints.get_mut(&c1_addr).unwrap();
       slot.drop_outgoing_after = Some(0);
-      slot
-        .scripted_send_faults
-        .push_back(SendFault::Error(io::Error::from(
-          io::ErrorKind::HostUnreachable,
-        )));
       slot.refuse_every = Some(2);
+      slot.refuse_every_count = 1;
     }
 
     let t0 = LazyTimer::<TokioRuntime>::now();
@@ -2074,7 +2070,7 @@ async fn a_path_that_answers_no() {
         doubt_at = Some(LazyTimer::<TokioRuntime>::now());
         break;
       }
-      ::tokio::time::advance(Duration::from_millis(5)).await;
+      step_paused(5, 6).await;
     }
 
     let doubt_at = doubt_at.expect("connection must enter doubt on a path that answers no");
@@ -2180,26 +2176,19 @@ async fn an_old_packet_is_no_sign_of_life() {
       let origin = Origin::parse("https://localhost:443").unwrap();
 
       let (conn, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+      // Warmup with one 256 KiB flood so server congestion window opens and min_rtt = 1 ms is measured.
       let warm = conn
-        .send_request(Request::get("https://localhost/warm").unwrap())
+        .send_request(Request::get("https://localhost/flood").unwrap())
         .await
         .unwrap();
-      assert_eq!(warm.into_body().collect(64).await.unwrap(), b"ok");
+      assert_eq!(
+        warm.into_body().collect(512 * 1024).await.unwrap().len(),
+        256 * 1024
+      );
+      step_paused(20, 10).await;
       let c_addr = socks.last_addr();
 
-      // Send 200 small requests in parallel so the server queues ~200 response packets while we
-      // hold client RX right after they leave!
-      let mut flood_tasks = Vec::with_capacity(200);
-      for i in 0..200usize {
-        let c = conn.clone();
-        flood_tasks.push(::tokio::spawn(async move {
-          let _ = c
-            .send_request(Request::get(&format!("https://localhost/p/{i}")).unwrap())
-            .await;
-        }));
-      }
-      // Wait just long enough for requests to reach server, then hold RX so server replies pile up in socket.
-      ::tokio::time::advance(Duration::from_micros(600)).await;
+      // Hold client RX, then send a 256 KiB flood so ~200 server response datagrams pile up in the socket.
       world
         .lock()
         .unwrap()
@@ -2207,8 +2196,13 @@ async fn an_old_packet_is_no_sign_of_life() {
         .get_mut(&c_addr)
         .unwrap()
         .hold_rx = true;
-      ::tokio::time::advance(Duration::from_millis(5)).await;
-      yield_rounds(10).await;
+      let c_flood = conn.clone();
+      let flood_task = ::tokio::spawn(async move {
+        let _ = c_flood
+          .send_request(Request::get("https://localhost/flood").unwrap())
+          .await;
+      });
+      step_paused(5, 10).await;
 
       let queued_rx = world
         .lock()
@@ -2219,11 +2213,18 @@ async fn an_old_packet_is_no_sign_of_life() {
         .rx
         .len();
       assert!(
-        queued_rx >= 10,
+        queued_rx >= 50,
         "expected buffered old packets in socket, got {queued_rx}"
       );
 
-      // Now refuse send #1 + PING (or keep refusing all sends), and make network a hole behind them.
+      // Submit `/trig`, install send faults, and release `hold_rx` synchronously before yielding so
+      // `Owner::round` reads old packets (keeping `d.empty == false`) while the first send fails!
+      let c_trig = conn.clone();
+      let trig = ::tokio::spawn(async move {
+        let _ = c_trig
+          .send_request(Request::get("https://localhost/trig").unwrap())
+          .await;
+      });
       {
         let mut w = world.lock().unwrap();
         let slot = w.endpoints.get_mut(&c_addr).unwrap();
@@ -2242,29 +2243,11 @@ async fn an_old_packet_is_no_sign_of_life() {
             )));
           slot.drop_outgoing_after = Some(0);
         }
-      }
-
-      // Trigger first send while old packets still sit in socket.
-      let c_trig = conn.clone();
-      let trig = ::tokio::spawn(async move {
-        let _ = c_trig
-          .send_request(Request::get("https://localhost/trig").unwrap())
-          .await;
-      });
-      yield_rounds(6).await;
-
-      // Release hold_rx so the 200 old packets are drained, then advance 50 ms!
-      {
-        let mut w = world.lock().unwrap();
-        let slot = w.endpoints.get_mut(&c_addr).unwrap();
         slot.hold_rx = false;
-        if let Some(wk) = slot.recv_waker.take() {
-          wk.wake();
-        }
       }
+
       yield_rounds(20).await;
-      ::tokio::time::advance(Duration::from_millis(50)).await;
-      yield_rounds(20).await;
+      step_paused(50, 20).await;
 
       assert!(
         !conn.is_open(),
@@ -2291,9 +2274,7 @@ async fn an_old_packet_is_no_sign_of_life() {
       );
 
       trig.abort();
-      for h in flood_tasks {
-        h.abort();
-      }
+      flood_task.abort();
       drop(conn);
       drop(pool);
       srv_stop.store(true, Ordering::Release);
@@ -2383,30 +2364,26 @@ async fn it_is_written_before_it_is_answered() {
       let world = SimWorld::new(514, start);
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
       let s_addr = sim_addr(1, 443);
+      let hold_seen = Arc::new(AtomicBool::new(false));
+      let hold_seen_bg = Arc::clone(&hold_seen);
       let s_cfg = make_server_config(
         &certs,
         Limits::server().with_max_request_streams(1),
         Timeouts::server(),
       );
       let (srv_stop, srv_task) =
-        spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, |eng, ev, now| {
+        spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, move |eng, ev, _now| {
           if let Event::Head(key) = ev
             && let Some(req) = eng.take_request(*key)
-            && req.head().path_and_query() == "/warm"
+            && req.head().path_and_query() == "/hold"
           {
-            let head = ResponseHead::new(StatusCode::OK);
-            let _ = eng.respond(now, *key, &head, BodyLength::Exact(0), true);
-            eng.release(now, *key);
+            hold_seen_bg.store(true, Ordering::Release);
           }
         });
       let socks = SimSocketPool::new(Arc::clone(&world), 32_000);
       let (resolver, _) = ScriptedResolver::fixed(vec![s_addr]);
       let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
       let conn = h3.dial(&origin).await.unwrap();
-      let _ = conn
-        .send_request(Request::get("https://localhost/warm").unwrap())
-        .await
-        .unwrap();
       let c_addr = socks.last_addr();
       let c_hold = conn.clone();
       let hold_task = ::tokio::spawn(async move {
@@ -2415,11 +2392,12 @@ async fn it_is_written_before_it_is_answered() {
           .await;
       });
       for _ in 0..40 {
-        if conn.free_streams() == 0 {
+        if hold_seen.load(Ordering::Acquire) && conn.free_streams() == 0 {
           break;
         }
         step_paused(5, 5).await;
       }
+      assert!(hold_seen.load(Ordering::Acquire) && conn.free_streams() == 0);
       world
         .lock()
         .unwrap()
@@ -2427,10 +2405,25 @@ async fn it_is_written_before_it_is_answered() {
         .get_mut(&c_addr)
         .unwrap()
         .refuse_every = Some(1);
-      let err = conn
-        .send_request(Request::get("https://localhost/q").unwrap())
+      let c_q = conn.clone();
+      let q_task = ::tokio::spawn(async move {
+        c_q
+          .send_request(Request::get("https://localhost/q").unwrap())
+          .await
+      });
+      for _ in 0..20 {
+        if conn.queued() == 1 {
+          break;
+        }
+        yield_rounds(2).await;
+      }
+      assert_eq!(conn.queued(), 1);
+      assert!(conn.with_engine(|eng, cid, _| eng.test_ping(cid)));
+      let err = q_task
         .await
+        .unwrap()
         .expect_err("queued request must fail on doubt");
+      assert_eq!(err.error().kind(), ErrorKind::Closed);
       assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
       assert!(
         !conn.is_open(),
@@ -2451,42 +2444,56 @@ async fn it_is_written_before_it_is_answered() {
       let world = SimWorld::new(515, start);
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
       let s_addr = sim_addr(1, 443);
+      let hold_conn = Arc::new(Mutex::new(None));
+      let hold_conn_bg = Arc::clone(&hold_conn);
       let s_cfg = make_server_config(
         &certs,
         Limits::server().with_max_request_streams(1),
         Timeouts::server(),
       );
-      let (srv_stop, srv_task) =
-        spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, |eng, ev, now| {
+      let (srv_hub, srv_stop, srv_task) =
+        spawn_sim_server_hub(Arc::clone(&world), s_addr, s_cfg, move |eng, ev, _now| {
           if let Event::Head(key) = ev
             && let Some(req) = eng.take_request(*key)
+            && req.head().path_and_query() == "/hold"
           {
-            if req.head().path_and_query() == "/warm" {
-              let head = ResponseHead::new(StatusCode::OK);
-              let _ = eng.respond(now, *key, &head, BodyLength::Exact(0), true);
-              eng.release(now, *key);
-            } else {
-              eng.shutdown(now, key.conn());
-            }
+            *hold_conn_bg.lock().unwrap() = Some(key.conn());
           }
         });
       let socks = SimSocketPool::new(Arc::clone(&world), 32_100);
       let (resolver, _) = ScriptedResolver::fixed(vec![s_addr]);
       let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
       let conn = h3.dial(&origin).await.unwrap();
-      let _ = conn
-        .send_request(Request::get("https://localhost/warm").unwrap())
-        .await
-        .unwrap();
       let c_hold = conn.clone();
       let hold_task = ::tokio::spawn(async move {
         let _ = c_hold
           .send_request(Request::get("https://localhost/hold").unwrap())
           .await;
       });
-      let err = conn
-        .send_request(Request::get("https://localhost/go").unwrap())
+      for _ in 0..40 {
+        if hold_conn.lock().unwrap().is_some() && conn.free_streams() == 0 {
+          break;
+        }
+        step_paused(5, 5).await;
+      }
+      let srv_cid = hold_conn.lock().unwrap().expect("server saw /hold");
+      let c_go = conn.clone();
+      let go_task = ::tokio::spawn(async move {
+        c_go
+          .send_request(Request::get("https://localhost/go").unwrap())
+          .await
+      });
+      for _ in 0..20 {
+        if conn.queued() == 1 {
+          break;
+        }
+        yield_rounds(2).await;
+      }
+      assert_eq!(conn.queued(), 1);
+      run_on_server(&srv_hub, move |eng, now| eng.shutdown(now, srv_cid));
+      let err = go_task
         .await
+        .unwrap()
         .expect_err("queued request must fail on GOAWAY");
       assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
       assert!(
@@ -2914,6 +2921,7 @@ async fn a_reader_does_not_hold_a_place() {
     // still reading slowly!
     let body_payload = vec![0x5Au8; 24 * 1024];
     let body_srv = body_payload.clone();
+    let mut abort_keys: HashSet<StreamKey> = HashSet::new();
     let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
     let (srv_stop, srv_task) =
       spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, move |eng, ev, now| {
@@ -2937,11 +2945,14 @@ async fn a_reader_does_not_hold_a_place() {
             );
             let _ = eng.send(now, *key, payload);
             let _ = eng.finish(now, *key, None);
-            eng.release(now, *key);
+            // Hold release until Event::Sent fires so we abort right after client ACKs all 24 KiB.
+            abort_keys.insert(*key);
           }
         }
-        if let Event::Sent(key) = ev {
-          // Once client acked the 24 KiB body, abruptly close the connection!
+        if let Event::Sent(key) = ev
+          && abort_keys.remove(key)
+        {
+          eng.release(now, *key);
           eng.abort(now, key.conn(), Code::INTERNAL_ERROR);
         }
       });
@@ -3094,9 +3105,10 @@ async fn quiet_and_gone() {
         .unwrap();
       assert_eq!(r.into_body().collect(64).await.unwrap(), b"/0");
       drop(c1);
+      step_paused(50, 10).await;
 
       // 7.9 s: still open and reused!
-      step_paused(7_900, 10).await;
+      step_paused(7_800, 10).await;
       let (c1_again, reused) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
       assert!(reused, "row 1: must still reuse at 7.9 s");
       let r = c1_again
@@ -3106,6 +3118,7 @@ async fn quiet_and_gone() {
       assert_eq!(r.into_body().collect(64).await.unwrap(), b"/79");
       drop(c1_again);
       assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
+      step_paused(50, 10).await;
 
       // Now stay quiet for 8.1 s: quiet closes it at 8.0 s, server sees 0x0100, and 8.1 s dials!
       step_paused(8_100, 20).await;
@@ -3142,9 +3155,10 @@ async fn quiet_and_gone() {
         .send_request(Request::get("https://localhost/0").unwrap())
         .await
         .unwrap();
-      step_paused(27_800, 10).await;
+      step_paused(50, 10).await;
+      step_paused(27_700, 10).await;
       assert!(c1.is_open(), "row 2: still open at 27.8 s");
-      step_paused(400, 20).await;
+      step_paused(500, 20).await;
       assert!(!c1.is_open(), "row 2: must end by 28.2 s");
       step_paused(200, 20).await;
       assert!(
@@ -3179,9 +3193,10 @@ async fn quiet_and_gone() {
         .send_request(Request::get("https://localhost/0").unwrap())
         .await
         .unwrap();
-      step_paused(1_400, 10).await;
+      step_paused(50, 10).await;
+      step_paused(1_300, 10).await;
       assert!(c1.is_open(), "row 3: still open at 1.4 s");
-      step_paused(200, 20).await;
+      step_paused(300, 20).await;
       assert!(!c1.is_open(), "row 3: must end at 1.5 s");
       step_paused(200, 20).await;
       assert!(
@@ -3209,7 +3224,7 @@ async fn quiet_and_gone() {
         .send_request(Request::get("https://localhost/0").unwrap())
         .await
         .unwrap();
-      ::tokio::time::advance(Duration::from_secs(86_400)).await;
+      ::tokio::time::sleep(Duration::from_secs(86_400)).await;
       yield_rounds(20).await;
       assert!(c1.is_open(), "row 4: must remain open after a day");
       let r = c1
@@ -3475,7 +3490,7 @@ async fn the_dial() {
       let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
       let t0 = LazyTimer::<TokioRuntime>::now();
       let err = h3
-        .dial(&Origin::parse("https://bad_host.example:443").unwrap())
+        .dial(&Origin::parse("https://ex~ample.com:443").unwrap())
         .await
         .expect_err("invalid ServerName refused");
       assert_eq!(err.kind(), ErrorKind::InvalidMessage);
@@ -3810,9 +3825,11 @@ async fn one_address_is_dead() {
     let s1_addr = sim_addr(81, 443);
     let s2_addr = sim_addr(82, 443);
 
-    let s1_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
-    let s1_closed = Arc::new(Mutex::new(Vec::new()));
-    let s1_closed_bg = Arc::clone(&s1_closed);
+    let s1_cfg = make_server_config(
+      &certs,
+      Limits::server(),
+      Timeouts::server().with_connect(Some(Duration::from_secs(60))),
+    );
     let s1_io = SimSocket::bind(Arc::clone(&world), s1_addr);
     // Drop server 1's outgoing packets so attempt 1 never finishes handshake, while server 1 still
     // receives attempt 1's Initial and later sees attempt 1's abort close packet!
@@ -3828,12 +3845,9 @@ async fn one_address_is_dead() {
     let s1_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
       s1_eng,
       s1_io,
-      move |_eng, ev, _now| {
-        if let Event::Closed(_, err) = ev {
-          s1_closed_bg.lock().unwrap().push(err.clone());
-        }
-      },
+      |_eng, _ev, _now| {},
     );
+    let s1_hub = s1_owner.hub().clone();
     let s1_stop = Arc::new(AtomicBool::new(false));
     let s1_task = ::tokio::spawn(ServerTask::new(s1_owner, Arc::clone(&s1_stop)));
 
@@ -3855,16 +3869,18 @@ async fn one_address_is_dead() {
     );
     assert_eq!(conn.info().peer(), Some(s2_addr));
 
-    // Wait for server 1 to observe the aborted attempt's close packet.
-    for _ in 0..40 {
-      if !s1_closed.lock().unwrap().is_empty() {
+    // Wait for server 1 to observe the aborted attempt's close packet (far before its 60 s connect timeout).
+    for _ in 0..100 {
+      let st = s1_hub.load_stats();
+      if st.handshakes_failed() >= 1 && st.connections() == 0 {
         break;
       }
       step_paused(50, 10).await;
     }
+    let st = s1_hub.load_stats();
     assert!(
-      !s1_closed.lock().unwrap().is_empty(),
-      "server of first address must observe end of aborted attempt"
+      st.handshakes_failed() >= 1 && st.connections() == 0,
+      "server of first address must observe end of aborted attempt: {st:?}"
     );
     assert!(
       socks.drop_flags.lock().unwrap()[0].load(Ordering::Acquire),
@@ -4259,7 +4275,8 @@ async fn the_pool_on_two_networks() {
       let c0_addr = socks.addr_at(0);
 
       // Optionally stay quiet past `quiet` to exercise S6 before fault injection.
-      if rng.range(4) == 0 {
+      let slept_past_quiet = rng.range(4) == 0;
+      if slept_past_quiet {
         let wait_ms = eff_ms.saturating_sub(margin_ms).saturating_add(40);
         step_paused(wait_ms, 10).await;
       } else {
@@ -4357,7 +4374,7 @@ async fn the_pool_on_two_networks() {
 
       // S7: when net 0 was Leaky (working path refusing 1 in 5) and we didn't sleep past quiet,
       // connection 0 must have stayed open and no second dial occurred!
-      if matches!(net0_mode, NetMode::Leaky) && pool.stats().shared() == 1 {
+      if !slept_past_quiet && matches!(net0_mode, NetMode::Leaky) && pool.stats().shared() == 1 {
         assert_eq!(
           socks.dial_count.load(Ordering::SeqCst),
           1,

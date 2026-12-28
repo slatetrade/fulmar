@@ -1539,8 +1539,8 @@ async fn there_is_one_clock() {
   let wall_elapsed = wall_start.elapsed();
   assert!(res.is_ok(), "clean idle timeout ends driver Ok: {res:?}");
   assert!(
-    virtual_elapsed >= Duration::from_secs(30) && virtual_elapsed < Duration::from_secs(35),
-    "expected ~30s virtual time, got {virtual_elapsed:?}"
+    virtual_elapsed >= Duration::from_secs(28) && virtual_elapsed < Duration::from_secs(33),
+    "expected ~28s virtual time (30s idle minus 2s quiet margin), got {virtual_elapsed:?}"
   );
   assert!(
     wall_elapsed < Duration::from_secs(2),
