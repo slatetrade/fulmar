@@ -63,6 +63,14 @@ fn script<S: Sharing>() {
   let again = taken::<S>(&inbox);
   assert_eq!((again.as_slice(), again.as_ptr()), (&[5][..], memory));
 
+  // Something else wakes the taker. It is awake from its next look on, and a push lets it work.
+  assert!(inbox.poll_park(&mut cx).is_pending());
+  assert_eq!(taken::<S>(&inbox), []);
+  assert_eq!(handle.push(6, None), Ok(()));
+  assert_eq!(bell.rung(), 0);
+  assert!(inbox.poll_park(&mut cx).is_ready());
+  assert_eq!(taken::<S>(&inbox), [6]);
+
   assert!(inbox.poll_park(&mut cx).is_pending());
   assert_eq!(handle.push(6, None), Ok(()));
   assert_eq!(bell.rung(), 1);
