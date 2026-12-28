@@ -1573,3 +1573,68 @@ jobs:
           path: paired-raw/
           if-no-files-found: warn
           retention-days: 30
+
+  exchange-inventory:
+    name: exchange inventory (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' && inputs.suites == 'first-poll' && inputs.first_poll_mode == 'inventory'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check inventory harness logic
+        run: python3 -m unittest discover -s ecosystem-bench/bench-sockets -p 'test_inventory.py' -v
+      - name: Install measurement tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl libssl-dev libev-dev libc-ares-dev strace valgrind rustfilt binutils
+      - uses: actions/download-artifact@v7
+        with:
+          name: first-poll-build-${{ matrix.arch }}
+          path: paired-build
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.first_poll_build_run }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: first-poll-load-${{ matrix.arch }}
+          path: paired-load
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.first_poll_build_run }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: sockets-${{ matrix.os }}--server-ntex
+          path: ntex-build
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.sockets_build_run }}
+      - name: Run small-exchange inventory
+        timeout-minutes: 25
+        env:
+          INV_ARCH: ${{ matrix.arch }}
+          INV_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          chmod +x paired-build/bin/*/server-fulmar*
+          chmod +x paired-load/bin/h2load
+          chmod +x ntex-build/bin/server-ntex*
+          python3 ecosystem-bench/bench-sockets/inventory.py \
+            --arch "$INV_ARCH" \
+            --paired-build paired-build \
+            --paired-load paired-load \
+            --ntex-build ntex-build \
+            --out inventory-out \
+            --rounds "${INV_ROUNDS:-5}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: exchange-inventory-${{ matrix.arch }}
+          path: inventory-out/
+          if-no-files-found: warn
+          retention-days: 30
+
