@@ -1218,7 +1218,8 @@ impl<S: Sharing> ServerPorts<S> {
     } = collect;
 
     let stream_window = self.stream_window;
-    // Without a cell the body was given up with the answer, right behind this reader's look into it.
+    // Without a cell the body has been given up, because the answer was whole before this reader
+    // had begun. It looked into the cell just before the end was put there.
     let Some(port) = Self::slot_mut(&mut self.slots, key).filter(|port| port.cell.is_some()) else {
       let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
       if let Some(waker) = reply.put(Err(err)) {
