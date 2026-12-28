@@ -498,7 +498,10 @@ async fn pooled() {
         pool.checkout(&origin, Want::new()).await.expect("checkout");
       assert_eq!(connection.info().version(), Some(Version::H3));
       assert!(connection.info().tls().is_some());
-      let uri = format!("https://localhost:{}/ans/400/cl/notr?i={idx}", origin.port());
+      let uri = format!(
+        "https://localhost:{}/ans/400/cl/notr?i={idx}",
+        origin.port()
+      );
       let resp = connection
         .send_request(Request::get(&uri).unwrap())
         .await
@@ -519,7 +522,9 @@ async fn pooled() {
       .checkout(&origin, Want::new())
       .await
       .expect("checkout 1MB");
-    let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..(1024 * 1024))
+      .map(|i| ((i * 17 + 5) % 251) as u8)
+      .collect();
     let req = Request::post(&format!("https://localhost:{}/echo", origin.port()))
       .unwrap()
       .with_body(Body::from(payload.clone()));
@@ -547,7 +552,10 @@ async fn pooled() {
       .checkout(&origin, Want::new())
       .await
       .expect("checkout after goaway");
-    let uri = format!("https://localhost:{}/ans/64/cl/notr?a={attempt}", origin.port());
+    let uri = format!(
+      "https://localhost:{}/ans/64/cl/notr?a={attempt}",
+      origin.port()
+    );
     match connection.send_request(Request::get(&uri).unwrap()).await {
       Ok(resp) => {
         assert_eq!(resp.status(), StatusCode::OK);
@@ -571,4 +579,367 @@ async fn pooled() {
   drop(pool);
   endpoint.close(0u32.into(), b"done");
   server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thousand_exchanges() {
+  use fulmar_h3::{Exchange, ServerEndpoint, ServerOptions, tokio::TokioUdp};
+  use fulmar_proto::Response;
+  use fulmar_tls::rustls::{
+    ServerConfig as Rustls24ServerConfig, crypto::Identity, pki_types::PrivateKeyDer as KeyDer24,
+  };
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+  let ca = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+  let mut leaf_params = CertificateParams::new(["localhost".to_owned()]).unwrap();
+  leaf_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+  let leaf_cert = leaf_params.signed_by(&leaf_key, &ca).unwrap();
+
+  // Server TLS (rustls 0.24 via fulmar-tls).
+  let mut provider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER.clone();
+  provider
+    .kx_groups
+    .to_mut()
+    .retain(|g| g.name() == NamedGroup::X25519);
+  let identity = Arc::new(
+    Identity::from_cert_chain(vec![CertDer24::from(leaf_cert.der().as_ref().to_vec())]).unwrap(),
+  );
+  let mut server_tls = Rustls24ServerConfig::builder(Arc::new(provider))
+    .with_no_client_auth()
+    .with_single_cert(identity, KeyDer24::Pkcs8(leaf_key.serialize_der().into()))
+    .unwrap();
+  server_tls.alpn_protocols = vec![ApplicationProtocol::Http3];
+
+  // Client TLS (rustls 0.23 via quinn).
+  let mut roots = quinn::rustls::RootCertStore::empty();
+  roots
+    .add(quinn::rustls::pki_types::CertificateDer::from(
+      ca.der().as_ref().to_vec(),
+    ))
+    .unwrap();
+  let mut client_tls = quinn::rustls::ClientConfig::builder_with_provider(Arc::new(
+    quinn::rustls::crypto::aws_lc_rs::default_provider(),
+  ))
+  .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+  .unwrap()
+  .with_root_certificates(roots)
+  .with_no_client_auth();
+  client_tls.alpn_protocols = vec![b"h3".to_vec()];
+  let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+  let mut quinn_ep = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  quinn_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+
+  async fn handle(exchange: Exchange) {
+    let (req, responder) = exchange.into_parts();
+    let method = req.head().method().clone();
+    let path = req.head().path().to_owned();
+    if method == Method::HEAD {
+      let _ = responder
+        .respond(Response::new(StatusCode::OK).with_body(Bytes::from(vec![b'h'; 400])))
+        .await;
+      return;
+    }
+    if path == "/204" {
+      let _ = responder
+        .respond(Response::new(StatusCode::NO_CONTENT))
+        .await;
+      return;
+    }
+    if path == "/304" {
+      let _ = responder
+        .respond(Response::new(StatusCode::NOT_MODIFIED))
+        .await;
+      return;
+    }
+    let mut body = req.into_body();
+    let mut got = Vec::new();
+    while let Some(c) = body.data().await {
+      let Ok(chunk) = c else { return };
+      got.extend_from_slice(&chunk);
+    }
+    let req_tr = body.trailers();
+    match path.as_str() {
+      "/known" => {
+        let _ = responder
+          .respond(Response::new(StatusCode::OK).with_body(Bytes::from(vec![b'k'; 400])))
+          .await;
+      }
+      "/channel" => {
+        let (mut tx, body) = Body::channel(16 * 1024);
+        tokio::spawn(async move {
+          for p in got.chunks(4096) {
+            if tx.send(Bytes::copy_from_slice(p)).await.is_err() {
+              return;
+            }
+          }
+          let mut tr = Fields::new();
+          let _ = tr.append("x-ch", "yes");
+          tx.finish(Some(tr));
+        });
+        let _ = responder
+          .respond(Response::new(StatusCode::OK).with_body(body))
+          .await;
+      }
+      "/source" => {
+        let chunks: Vec<Bytes> = got.chunks(4096).map(Bytes::copy_from_slice).collect();
+        let mut tr = Fields::new();
+        let _ = tr.append("x-src", "yes");
+        let src = VecSource::new(chunks, Some(tr), false);
+        let _ = responder
+          .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+          .await;
+      }
+      _ => {
+        let mut head = Response::new(StatusCode::OK).map_body(|_| ());
+        if let Some(tr) = req_tr
+          && let Some(val) = tr.get("x-req")
+        {
+          let _ = head.head_mut().fields_mut().append("x-saw", val);
+        }
+        let Ok(mut w) = responder.start(head, BodyLength::Unknown).await else {
+          return;
+        };
+        for p in got.chunks(8192) {
+          if w.send(Bytes::copy_from_slice(p)).await.is_err() {
+            return;
+          }
+        }
+        let mut tr = Fields::new();
+        let _ = tr.append("x-wr", "ok");
+        let _ = w.finish(Some(&tr)).await;
+      }
+    }
+  }
+
+  let std_sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let (mut server_ep, drivers) = ServerEndpoint::new::<TokioUdp>(
+    vec![std_sock],
+    ServerOptions::new(Arc::new(server_tls))
+      .with_limits(Limits::server().with_max_request_streams(100)),
+  )
+  .unwrap();
+  let server_addr = server_ep.local_addr();
+  let server_handle = server_ep.handle();
+  let drv_tasks: Vec<_> = drivers.into_iter().map(tokio::spawn).collect();
+
+  let accept_task = tokio::spawn(async move {
+    let mut conn_idx = 0usize;
+    while let Some(mut conn) = server_ep.accept().await {
+      let in_place = conn_idx % 2 == 1;
+      conn_idx += 1;
+      tokio::spawn(async move {
+        while let Ok(Some(ex)) = conn.next_request().await {
+          if in_place {
+            handle(ex).await;
+          } else {
+            tokio::spawn(handle(ex));
+          }
+        }
+      });
+    }
+  });
+
+  // Two connections: conn 0 spawns handlers (500 concurrent), conn 1 awaits in place (500).
+  for conn_round in 0..2 {
+    let qconn = tokio::time::timeout(
+      Duration::from_secs(10),
+      quinn_ep.connect(server_addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut h3_drv, send_req) = h3::client::new(h3_quinn::Connection::new(qconn))
+      .await
+      .unwrap();
+    let h3_drv_task = tokio::spawn(async move {
+      let _ = std::future::poll_fn(|cx| h3_drv.poll_close(cx)).await;
+    });
+
+    let mut tasks = Vec::new();
+    for i in 0..500usize {
+      let mut sr = send_req.clone();
+      let fut = async move {
+        match i % 7 {
+          0 => {
+            let req = http::Request::builder()
+              .method(http::Method::HEAD)
+              .uri("https://localhost/head")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert!(s.recv_data().await.unwrap().is_none());
+          }
+          1 => {
+            let req = http::Request::builder()
+              .uri("https://localhost/204")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
+            assert!(s.recv_data().await.unwrap().is_none());
+          }
+          2 => {
+            let req = http::Request::builder()
+              .uri("https://localhost/304")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::NOT_MODIFIED);
+            assert!(s.recv_data().await.unwrap().is_none());
+          }
+          3 => {
+            let req = http::Request::builder()
+              .uri("https://localhost/known")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let mut got = Vec::new();
+            while let Some(mut c) = s.recv_data().await.unwrap() {
+              while c.has_remaining() {
+                let b = c.chunk();
+                got.extend_from_slice(b);
+                let n = b.len();
+                c.advance(n);
+              }
+            }
+            assert_eq!(got.len(), 400);
+          }
+          4 => {
+            let payload = vec![(i % 251) as u8; 5000];
+            let req = http::Request::builder()
+              .method(http::Method::POST)
+              .uri("https://localhost/channel")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.send_data(bytes::Bytes::from(payload.clone()))
+              .await
+              .unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let mut got = Vec::new();
+            while let Some(mut c) = s.recv_data().await.unwrap() {
+              while c.has_remaining() {
+                let b = c.chunk();
+                got.extend_from_slice(b);
+                let n = b.len();
+                c.advance(n);
+              }
+            }
+            assert_eq!(got, payload);
+            assert_eq!(
+              s.recv_trailers().await.unwrap().unwrap().get("x-ch"),
+              Some(&http::HeaderValue::from_static("yes"))
+            );
+          }
+          5 => {
+            let payload = vec![((i * 3) % 251) as u8; 5000];
+            let req = http::Request::builder()
+              .method(http::Method::POST)
+              .uri("https://localhost/source")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.send_data(bytes::Bytes::from(payload.clone()))
+              .await
+              .unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let mut got = Vec::new();
+            while let Some(mut c) = s.recv_data().await.unwrap() {
+              while c.has_remaining() {
+                let b = c.chunk();
+                got.extend_from_slice(b);
+                let n = b.len();
+                c.advance(n);
+              }
+            }
+            assert_eq!(got, payload);
+            assert_eq!(
+              s.recv_trailers().await.unwrap().unwrap().get("x-src"),
+              Some(&http::HeaderValue::from_static("yes"))
+            );
+          }
+          _ => {
+            let payload = vec![((i * 5) % 251) as u8; 8000];
+            let req = http::Request::builder()
+              .method(http::Method::POST)
+              .uri("https://localhost/writer")
+              .body(())
+              .unwrap();
+            let mut s = sr.send_request(req).await.unwrap();
+            s.send_data(bytes::Bytes::from(payload.clone()))
+              .await
+              .unwrap();
+            let mut rtr = http::HeaderMap::new();
+            rtr.insert(
+              "x-req",
+              http::HeaderValue::from_str(&format!("v{i}")).unwrap(),
+            );
+            s.send_trailers(rtr).await.unwrap();
+            s.finish().await.unwrap();
+            let resp = s.recv_response().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(
+              resp.headers().get("x-saw"),
+              Some(&http::HeaderValue::from_str(&format!("v{i}")).unwrap())
+            );
+            let mut got = Vec::new();
+            while let Some(mut c) = s.recv_data().await.unwrap() {
+              while c.has_remaining() {
+                let b = c.chunk();
+                got.extend_from_slice(b);
+                let n = b.len();
+                c.advance(n);
+              }
+            }
+            assert_eq!(got, payload);
+            assert_eq!(
+              s.recv_trailers().await.unwrap().unwrap().get("x-wr"),
+              Some(&http::HeaderValue::from_static("ok"))
+            );
+          }
+        }
+      };
+      if conn_round == 0 {
+        tasks.push(tokio::spawn(fut));
+      } else {
+        fut.await;
+      }
+    }
+    for t in tasks {
+      t.await.unwrap();
+    }
+    drop(send_req);
+    h3_drv_task.abort();
+  }
+
+  quinn_ep.close(0u32.into(), b"done");
+  let left = tokio::time::timeout(
+    Duration::from_secs(10),
+    server_handle.shutdown(Some(Duration::from_secs(5))),
+  )
+  .await
+  .unwrap();
+  let _ = left;
+  accept_task.await.unwrap();
+  for t in drv_tasks {
+    t.await.unwrap();
+  }
 }

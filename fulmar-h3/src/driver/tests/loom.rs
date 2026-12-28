@@ -205,7 +205,7 @@ fn setup_stream_port(
     RequestOptions::default(),
     None,
   );
-  port.reply = None;
+  port.role.reply = None;
   port.cell = Some(cell.clone());
   port.reads = true;
   let mut ports = Ports::new();
@@ -258,7 +258,7 @@ fn run_finish_loom(
         Command::Cancel(reply) => {
           if let Some(k) = ports.find_by_reply(&reply) {
             if let Some(p) = ports.get_mut(k) {
-              p.reply = None;
+              p.role.reply = None;
             }
             let _ = cut_port(ports, k, reader);
           }
@@ -789,5 +789,624 @@ fn loom_answer() {
   eprintln!(
     "loom_answer ok in {:.3}s (preemption_bound=2)",
     start.elapsed().as_secs_f64()
+  );
+}
+
+#[test]
+fn loom_the_queue() {
+  use crate::driver::{served::Next, server::Queue};
+  use fulmar_proto::mux::Inbox;
+
+  struct TrackedItem {
+    id: usize,
+    drops: std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>,
+  }
+
+  impl Drop for TrackedItem {
+    fn drop(&mut self) {
+      self.drops[self.id].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+
+  let start = Instant::now();
+  for drop_after_first in [false, true] {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(move || {
+      let inbox = Arc::new(Inbox::<Next<TrackedItem>, Threads>::new());
+      let drops = std::sync::Arc::new([
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+      ]);
+
+      let owner_inbox = inbox.clone();
+      let owner_drops = drops.clone();
+      let owner = thread::spawn(move || {
+        for id in 0..2 {
+          let item = TrackedItem {
+            id,
+            drops: owner_drops.clone(),
+          };
+          let _ = owner_inbox.push(Next::One(item), None);
+        }
+        let _ = owner_inbox.push(Next::End(None), None);
+      });
+
+      let mut queue = Queue::new(inbox);
+      let mut got = Vec::new();
+      block_on(async {
+        while let Some(item) = poll_fn(|cx| queue.poll_next(cx)).await.expect("clean end") {
+          got.push(item.id);
+          drop(item);
+          if drop_after_first {
+            break;
+          }
+        }
+      });
+      drop(queue);
+      owner.join().expect("owner thread failed");
+
+      if drop_after_first {
+        assert_eq!(got, vec![0]);
+      } else {
+        assert_eq!(got, vec![0, 1]);
+      }
+      assert_eq!(drops[0].load(std::sync::atomic::Ordering::SeqCst), 1);
+      assert_eq!(drops[1].load(std::sync::atomic::Ordering::SeqCst), 1);
+    });
+  }
+  eprintln!(
+    "loom_the_queue ok in {:.3}s (preemption_bound=2)",
+    start.elapsed().as_secs_f64()
+  );
+}
+
+#[test]
+fn loom_first_read() {
+  use crate::{
+    driver::{
+      ports::ServerPort,
+      served::{self, Conn, Next, ServerEngine, ServerHubExtra, ServerState},
+      server::{ServerBodyWriter, ServerConn, ServerResponder},
+    },
+    engine::{BodyRule, Code, InboundRequest, SendRefused, Server},
+  };
+  use fulmar_proto::{Body, Method, Response, ResponseHead, StatusCode, mux::Inbox};
+  use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  enum ClientAct {
+    Sends,
+    Resets,
+    Leaves,
+  }
+
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  enum AnswerAct {
+    Never,
+    First,
+    Whole,
+    Finished,
+    Cut,
+  }
+
+  impl AnswerAct {
+    const fn has_task(self) -> bool {
+      matches!(self, Self::Whole | Self::Finished | Self::Cut)
+    }
+
+    async fn give(self, responder: ServerResponder<Threads>) -> Result<(), Error> {
+      match self {
+        Self::Whole => {
+          responder
+            .respond(Response::new(StatusCode::OK).with_body("x"))
+            .await
+        }
+        Self::Finished => {
+          let w: ServerBodyWriter<Threads> = responder
+            .start(
+              Response::new(StatusCode::OK).map_body(|_| ()),
+              BodyLength::Unknown,
+            )
+            .await?;
+          w.finish(None).await
+        }
+        _ => {
+          let w = responder
+            .start(
+              Response::new(StatusCode::OK).map_body(|_| ()),
+              BodyLength::Unknown,
+            )
+            .await?;
+          drop(w);
+          Ok(())
+        }
+      }
+    }
+  }
+
+  struct FakeServerEngine {
+    req: Option<InboundRequest>,
+    chunks: VecDeque<Bytes>,
+    rx_end: Option<Result<Option<Fields>, Error>>,
+    rx_stopped: bool,
+    tx_done: bool,
+    released: usize,
+  }
+
+  impl FakeServerEngine {
+    fn new(known_with_head: bool) -> Self {
+      let head = Request::new(Method::POST, "https://localhost/p")
+        .unwrap()
+        .into_parts()
+        .0;
+      let mut chunks = VecDeque::new();
+      let mut rx_end = None;
+      if known_with_head {
+        chunks.push_back(Bytes::from_static(b"x"));
+        rx_end = Some(Ok(None));
+      }
+      Self {
+        req: Some(InboundRequest::new(head, false, false)),
+        chunks,
+        rx_end,
+        rx_stopped: false,
+        tx_done: false,
+        released: 0,
+      }
+    }
+  }
+
+  impl BodyReader for FakeServerEngine {
+    fn read_body(
+      &mut self,
+      _key: StreamKey,
+      room: usize,
+      out: &mut VecDeque<Bytes>,
+    ) -> Result<BodyRead, Error> {
+      if self.rx_stopped {
+        return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+      }
+      let mut took = false;
+      if room > 0
+        && let Some(c) = self.chunks.pop_front()
+      {
+        out.push_back(c);
+        took = true;
+      }
+      if !self.chunks.is_empty() {
+        return Ok(BodyRead::More);
+      }
+      match &self.rx_end {
+        Some(Ok(_)) => Ok(BodyRead::End),
+        Some(Err(e)) if took => {
+          let _ = e;
+          Ok(BodyRead::More)
+        }
+        Some(Err(e)) => Err(e.clone()),
+        None => Ok(BodyRead::Wait),
+      }
+    }
+
+    fn read_body_into(
+      &mut self,
+      _key: StreamKey,
+      room: usize,
+      out: &mut Vec<u8>,
+    ) -> Result<BodyRead, Error> {
+      if self.rx_stopped {
+        return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+      }
+      let mut took = false;
+      if room > 0
+        && let Some(c) = self.chunks.pop_front()
+      {
+        out.extend_from_slice(&c);
+        took = true;
+      }
+      if !self.chunks.is_empty() {
+        return Ok(BodyRead::More);
+      }
+      match &self.rx_end {
+        Some(Ok(_)) => Ok(BodyRead::End),
+        Some(Err(_)) if took => Ok(BodyRead::More),
+        Some(Err(e)) => Err(e.clone()),
+        None => Ok(BodyRead::Wait),
+      }
+    }
+
+    fn take_trailers(&mut self, _key: StreamKey) -> Option<Fields> {
+      None
+    }
+
+    fn failure(&mut self, _key: StreamKey) -> Option<(Error, Option<RequestHead>)> {
+      None
+    }
+
+    fn release(&mut self, _key: StreamKey) {
+      self.released += 1;
+    }
+  }
+
+  impl ServerEngine for FakeServerEngine {
+    fn take_request(&mut self, _key: StreamKey) -> Option<InboundRequest> {
+      self.req.take()
+    }
+
+    fn stop_reading(&mut self, _key: StreamKey) {
+      self.rx_stopped = true;
+      self.chunks.clear();
+    }
+
+    fn set_max_body(&mut self, _key: StreamKey, _bytes: Option<u64>) {}
+
+    fn inform(&mut self, _key: StreamKey, _head: &ResponseHead) -> Result<(), SendRefused> {
+      Ok(())
+    }
+
+    fn respond(
+      &mut self,
+      _key: StreamKey,
+      head: &ResponseHead,
+      _length: BodyLength,
+      end: bool,
+    ) -> Result<BodyRule, SendRefused> {
+      if self.tx_done {
+        return Err(SendRefused::Gone);
+      }
+      let omit = matches!(
+        head.status(),
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+      );
+      if end || omit {
+        self.tx_done = true;
+      }
+      Ok(if omit { BodyRule::Omit } else { BodyRule::Send })
+    }
+
+    fn send(&mut self, _key: StreamKey, _chunk: Bytes) -> Result<bool, SendRefused> {
+      if self.tx_done {
+        Err(SendRefused::Gone)
+      } else {
+        Ok(true)
+      }
+    }
+
+    fn finish(&mut self, _key: StreamKey, _trailers: Option<Fields>) -> Result<(), SendRefused> {
+      if self.tx_done {
+        Err(SendRefused::Gone)
+      } else {
+        self.tx_done = true;
+        Ok(())
+      }
+    }
+
+    fn reset(&mut self, _key: StreamKey, _code: Code) {
+      self.tx_done = true;
+      self.rx_stopped = true;
+      self.chunks.clear();
+    }
+
+    fn wait_longer(&mut self, _key: StreamKey, _from: Instant) {}
+  }
+
+  fn fixed_now() -> Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+  }
+
+  async fn read_body(mut body: Body, at_once: bool) -> Result<usize, Error> {
+    if at_once {
+      return body.collect(usize::MAX).await.map(|v| v.len());
+    }
+    let mut len = 0;
+    while let Some(item) = body.data().await {
+      len += item?.len();
+    }
+    Ok(len)
+  }
+
+  fn run_case(
+    answer: AnswerAct,
+    client: ClientAct,
+    at_once: bool,
+    known_with_head: bool,
+  ) -> Result<usize, ErrorKind> {
+    let hub = Arc::new(Hub::<Server, Threads>::new_server(
+      Stats::default(),
+      fixed_now,
+      ServerHubExtra {
+        left: core::sync::atomic::AtomicUsize::new(0),
+        max_interim: 4,
+        send_high_water: 64 * 1024,
+        drain: None,
+      },
+    ));
+    let accepts = Arc::new(Inbox::new());
+    let conn_id = ConnId {
+      index: 0,
+      generation: 1,
+    };
+    let key = StreamKey {
+      conn: conn_id,
+      index: 0,
+      generation: 1,
+    };
+    let queue_inbox = Arc::new(Inbox::new());
+    let info = StdArc::new(ConnectInfo::new(None));
+    let mut conn_handle = ServerConn::new(hub.clone(), conn_id, queue_inbox.clone(), info.clone());
+    let mut state = ServerState::new(
+      accepts,
+      "127.0.0.1:443".parse().unwrap(),
+      None,
+      None,
+      64 * 1024,
+      512 * 1024,
+    );
+    state.conns.insert(
+      conn_id,
+      Conn {
+        queue: queue_inbox,
+        info,
+      },
+    );
+    let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
+    let mut fake = FakeServerEngine::new(known_with_head);
+    served::head(key, &state, &mut ports, &hub, &mut fake);
+    let exchange = block_on(poll_fn(|cx| conn_handle.poll_next_request(cx)))
+      .unwrap()
+      .unwrap();
+    let (request, responder) = (exchange.request, exchange.responder);
+
+    let mut responder = Some(responder);
+    let answerer = responder
+      .take_if(|_| answer.has_task())
+      .map(|r| thread::spawn(move || drop(block_on(answer.give(r)))));
+    let reader = thread::spawn(move || {
+      let writer = responder.take_if(|_| answer == AnswerAct::First).map(|r| {
+        block_on(r.start(
+          Response::new(StatusCode::NO_CONTENT).map_body(|_| ()),
+          BodyLength::Unknown,
+        ))
+      });
+      let end = block_on(read_body(request.into_body(), at_once));
+      drop((responder, writer));
+      end.map_err(|e| e.kind())
+    });
+
+    let mut commands = Vec::new();
+    let mut news_keys = Vec::new();
+    let mut wake = Vec::new();
+    let mut client_step = 0u8;
+
+    block_on(poll_fn(|cx| {
+      loop {
+        let mut did = false;
+        hub.inbox.take(&mut commands);
+        for cmd in commands.drain(..) {
+          did = true;
+          match cmd {
+            Command::Respond(r) => served::respond(*r, &mut ports, &mut fake, &mut wake),
+            Command::WriterReleased(k) => served::writer_released(k, &mut ports, &mut fake),
+            Command::Unanswered(k) => served::unanswered(k, &mut ports, &mut fake, &mut wake),
+            Command::Reset(k, c) => served::reset(k, c, &mut ports, &mut fake, &mut wake),
+            Command::Begin(k) => served::begin(k, &mut ports, &mut fake, false),
+            Command::Room(k) => {
+              if let Some(p) = ports.get_mut(k) {
+                p.is_stopped = false;
+              }
+              ports.mark_news(k);
+            }
+            Command::Collect(col) => {
+              let ck = col.key;
+              served::begin(ck, &mut ports, &mut fake, false);
+              if let Some(cut) = carry_collect(&mut ports, *col, 64 * 1024, fixed_now(), &mut wake)
+              {
+                served::stop_reading_port(cut, &mut ports, &mut fake);
+              } else {
+                served::settle(ck, &mut ports, &mut fake);
+              }
+            }
+            Command::Released(k, HowRead::Whole) => {
+              if let Some(p) = ports.get_mut(k) {
+                p.reads = false;
+                p.cell = None;
+              }
+              served::settle(k, &mut ports, &mut fake);
+            }
+            Command::Released(k, HowRead::Cut) => {
+              served::stop_reading_port(k, &mut ports, &mut fake);
+            }
+            _ => {}
+          }
+        }
+
+        if ports.open_receivers() > 0 {
+          ports.poll_take_pulls();
+          let pulls = ports.take_pulls_buf();
+          for &k in &pulls {
+            did |= served::feed(k, &mut ports, &mut fake, &mut wake);
+          }
+          ports.recycle_pulls_buf(pulls);
+        }
+
+        if !known_with_head {
+          match (client, client_step) {
+            (ClientAct::Sends, 0) => {
+              client_step = 1;
+              fake.chunks.push_back(Bytes::from_static(b"x"));
+              fake.rx_end = Some(Ok(None));
+              if ports.get(key).is_some_and(|p| p.role.begun) {
+                ports.mark_news(key);
+              }
+              did = true;
+            }
+            (ClientAct::Resets, 0) => {
+              client_step = 1;
+              fake.chunks.push_back(Bytes::from_static(b"x"));
+              if ports.get(key).is_some_and(|p| p.role.begun) {
+                ports.mark_news(key);
+              }
+              did = true;
+            }
+            (ClientAct::Resets, 1) => {
+              client_step = 2;
+              fake.rx_end = Some(Err(Error::new(ErrorKind::Reset, RetryClass::Unknown)));
+              if ports.get(key).is_some_and(|p| p.role.begun) {
+                ports.mark_news(key);
+              }
+              did = true;
+            }
+            (ClientAct::Leaves, 0) => {
+              client_step = 1;
+              fake.chunks.push_back(Bytes::from_static(b"x"));
+              fake.rx_end = Some(Ok(None));
+              if ports.get(key).is_some_and(|p| p.role.begun) {
+                ports.mark_news(key);
+              }
+              did = true;
+            }
+            (ClientAct::Leaves, 1) => {
+              client_step = 2;
+              wake.drain(..).for_each(std::task::Waker::wake);
+              return Poll::Ready(());
+            }
+            _ => {}
+          }
+        } else if client == ClientAct::Leaves && client_step == 0 {
+          client_step = 1;
+          wake.drain(..).for_each(std::task::Waker::wake);
+          return Poll::Ready(());
+        }
+
+        ports.take_news(&mut news_keys);
+        for &k in &news_keys {
+          if let Some(port) = ports.get_mut(k) {
+            port.news = false;
+            match fill_port(k, port, &mut fake, &mut wake) {
+              FillOutcome::Done => served::settle(k, &mut ports, &mut fake),
+              FillOutcome::Retry => {
+                did = true;
+                ports.mark_news(k);
+              }
+              FillOutcome::Cut => {
+                did = true;
+                served::stop_reading_port(k, &mut ports, &mut fake);
+              }
+            }
+          }
+        }
+        wake.drain(..).for_each(std::task::Waker::wake);
+
+        if ports.is_empty() {
+          return Poll::Ready(());
+        }
+        if !did {
+          if ports.open_receivers() > 0
+            && let Some(p) = ports.pulls_ref()
+            && p.poll_park(cx).is_ready()
+          {
+            continue;
+          }
+          if hub.inbox.poll_park(cx).is_ready() {
+            continue;
+          }
+          return Poll::Pending;
+        }
+      }
+    }));
+
+    // End the owner cleanly as `finish` does.
+    let closed = Error::new(ErrorKind::Closed, RetryClass::Unknown);
+    for cmd in hub.inbox.close() {
+      if let Command::Collect(col) = cmd
+        && let Some(w) = col.reply.put(Err(closed.clone()))
+      {
+        wake.push(w);
+      }
+    }
+    served::part(
+      conn_id,
+      &mut state,
+      Some(&mut ports),
+      &closed,
+      false,
+      &mut wake,
+    );
+    wake.drain(..).for_each(std::task::Waker::wake);
+
+    if let Some(t) = answerer {
+      t.join().unwrap();
+    }
+    let out = reader.join().unwrap();
+    drop(conn_handle);
+    if client != ClientAct::Leaves {
+      assert_eq!(fake.released, 1, "stream must be released exactly once");
+    }
+    out
+  }
+
+  let total_start = Instant::now();
+  for answer in [
+    AnswerAct::Never,
+    AnswerAct::First,
+    AnswerAct::Whole,
+    AnswerAct::Finished,
+    AnswerAct::Cut,
+  ] {
+    for client in [ClientAct::Sends, ClientAct::Resets, ClientAct::Leaves] {
+      for at_once in [true, false] {
+        let mut expected = Vec::new();
+        if answer != AnswerAct::First && client != ClientAct::Resets {
+          expected.push(Ok(1));
+        }
+        if answer != AnswerAct::Never || client == ClientAct::Leaves {
+          expected.push(Err(ErrorKind::Closed));
+        }
+        if client == ClientAct::Resets && answer != AnswerAct::First {
+          expected.push(Err(ErrorKind::Reset));
+        }
+        let world = format!("{answer:?}, {client:?}, at_once={at_once}");
+        let seen = StdArc::new(StdMutex::new((0usize, Vec::new())));
+        let mut builder = loom::model::Builder::new();
+        let is_deep = client == ClientAct::Leaves && !answer.has_task();
+        builder.preemption_bound = Some(if is_deep { 3 } else { 2 });
+        builder.check({
+          let (world, expected, seen) = (world.clone(), expected.clone(), StdArc::clone(&seen));
+          move || {
+            let end = run_case(answer, client, at_once, false);
+            assert!(expected.contains(&end), "{world}: unexpected end {end:?}");
+            let mut g = seen.lock().unwrap();
+            g.0 += 1;
+            if !g.1.contains(&end) {
+              g.1.push(end);
+            }
+          }
+        });
+        let g = seen.lock().unwrap();
+        assert_eq!(
+          g.1.len(),
+          expected.len(),
+          "{world}: saw {:?}, expected {:?}",
+          g.1,
+          expected
+        );
+      }
+    }
+  }
+
+  // Known-with-head difference: body arrived whole with head -> known body, ALWAYS Ok(1).
+  for answer in [AnswerAct::First, AnswerAct::Whole, AnswerAct::Cut] {
+    for at_once in [true, false] {
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(2);
+      builder.check(move || {
+        assert_eq!(run_case(answer, ClientAct::Leaves, at_once, true), Ok(1));
+      });
+    }
+  }
+  eprintln!(
+    "loom_first_read ok in {:.3}s",
+    total_start.elapsed().as_secs_f64()
   );
 }
