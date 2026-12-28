@@ -304,9 +304,10 @@ fn explore(answer: Answer, client: Client, at_once: bool) {
   let world = format!("{answer:?}, {client:?}, at once: {at_once}");
   let seen = StdArc::new(StdMutex::new((0_usize, Vec::new())));
   let mut builder = loom::model::Builder::new();
-  // The end of the transport leaves so few orders that the threads can interrupt each other more
-  // often. Then a `collect` can also be among the commands that the end finds.
-  builder.preemption_bound = Some(if client == Client::Leaves { 4 } else { 2 });
+  // A `collect` is among the commands that the end of the transport finds only if the threads
+  // interrupt each other more often. Without a second task there are few orders even so.
+  let is_deep = client == Client::Leaves && !answer.has_a_task();
+  builder.preemption_bound = Some(if is_deep { 4 } else { 2 });
   builder.check({
     let (world, ends, seen) = (world.clone(), ends.clone(), StdArc::clone(&seen));
     move || {
