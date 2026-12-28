@@ -282,6 +282,7 @@ pub struct Limits {
   stream_window: u64,
   connection_window: u64,
   send_window: u64,
+  body_buffer: usize,
   max_queued: usize,
   qpack_table: usize,
   qpack_blocked: u64,
@@ -299,6 +300,7 @@ impl Limits {
       stream_window: 4_194_304,
       connection_window: 16_777_216,
       send_window: 8_388_608,
+      body_buffer: 256 * 1024,
       max_queued: 1_024,
       qpack_table: 0,
       qpack_blocked: 0,
@@ -316,6 +318,7 @@ impl Limits {
       stream_window: 524_288,
       connection_window: 2_097_152,
       send_window: 4_194_304,
+      body_buffer: 64 * 1024,
       max_queued: 0,
       qpack_table: 0,
       qpack_blocked: 0,
@@ -417,6 +420,20 @@ impl Limits {
   #[must_use]
   pub const fn with_send_window(mut self, value: u64) -> Self {
     self.send_window = value;
+    self
+  }
+
+  /// Maximum unread body octets buffered per stream between the owner and the reader.
+  ///
+  /// Defaults to 256 KiB for a client and 64 KiB for a server.
+  pub const fn body_buffer(&self) -> usize {
+    self.body_buffer
+  }
+
+  /// Sets [`body_buffer`](Self::body_buffer).
+  #[must_use]
+  pub const fn with_body_buffer(mut self, octets: usize) -> Self {
+    self.body_buffer = octets;
     self
   }
 
