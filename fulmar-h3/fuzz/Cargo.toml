@@ -1,0 +1,26 @@
+[package]
+name = "fulmar-h3-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+fulmar-h3 = { path = "..", default-features = false, features = ["test-harness", "tls-ring"] }
+fulmar-tls = { path = "../../fulmar-tls", features = ["tls-ring"] }
+quinn-proto = { version = "0.11.19", default-features = false }
+bytes = "1"
+rcgen = "0.14"
+
+[[bin]]
+name = "quic_tls_session"
+path = "fuzz_targets/quic_tls_session.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: not a member of the fulmar workspace.
+[workspace]
