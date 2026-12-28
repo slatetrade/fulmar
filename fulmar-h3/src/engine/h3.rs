@@ -527,6 +527,32 @@ impl<Ro: Role> Conn<Ro> {
       self.told.push_back(slot);
     }
     self.note_next_opt(earliest);
+
+    // Server place accounting: QUIC releases a bidi stream slot as soon as both QUIC halves close,
+    // even while an application handler still holds the stream. Lower QUIC's max concurrent bidi
+    // streams by one for every held stream whose send half QUIC already received.
+    if !Ro::IS_CLIENT {
+      let update = self.streams.get_mut(slot).and_then(|s| {
+        let should_count = s.given && s.holds();
+        if should_count != s.counted_kept {
+          s.counted_kept = should_count;
+          Some(should_count)
+        } else {
+          None
+        }
+      });
+      if let Some(inc) = update {
+        if inc {
+          self.kept = self.kept.saturating_add(1);
+        } else {
+          self.kept = self.kept.saturating_sub(1);
+        }
+        let allowed = self.max_request_streams.saturating_sub(self.kept);
+        self
+          .quic
+          .set_max_concurrent_streams(Dir::Bi, VarInt::from_u32(allowed));
+      }
+    }
   }
 
   /// Keeps the client `keep_alive` and `quiet` clocks aligned with open exchanges.
@@ -3084,6 +3110,7 @@ impl<Ro: Role> Conn<Ro> {
         Ok(()) => {
           if let Some(s) = self.streams.get_mut(slot) {
             s.tx = TxState::Sent;
+            s.given = true;
           }
           self.look(slot, sc.now, sc.timeouts);
           return Offer::Empty { wrote: true };
@@ -3282,29 +3309,37 @@ impl<Ro: Role> Conn<Ro> {
       if let Some(s) = self.streams.get_mut(slot) {
         s.clear_body_clock();
       }
-      let Some((rx, tx, place)) = self.streams.get(slot).map(|s| (s.rx, s.tx, s.sched)) else {
+      let Some((rx, tx, holds, place)) = self
+        .streams
+        .get(slot)
+        .map(|s| (s.rx, s.tx, s.holds(), s.sched))
+      else {
         continue;
       };
       if matches!(rx, RxState::Head | RxState::Body) {
         self.over_with_end(slot, end, Some(error.clone()), false, sc);
       }
-      if tx != TxState::Done {
+      if tx != TxState::Done || (!Ro::IS_CLIENT && holds) {
         let server_err = if !Ro::IS_CLIENT {
           Some(self.judge_stream(slot, end, Some(error.clone())).1)
         } else {
           None
         };
         if let Some(s) = self.streams.get_mut(slot) {
-          s.clear_queue();
-          s.held_back = false;
-          s.tx = TxState::Done;
+          if tx != TxState::Done {
+            s.clear_queue();
+            s.held_back = false;
+            s.tx = TxState::Done;
+          }
           if let Some(err) = server_err
             && s.failure.is_none()
           {
             s.failure = Some(err);
           }
         }
-        self.remove_from_sched(slot, place);
+        if tx != TxState::Done {
+          self.remove_from_sched(slot, place);
+        }
         if !Ro::IS_CLIENT {
           self.mark_failed_once(slot, sc);
         } else {
@@ -3353,30 +3388,34 @@ impl<Ro: Role> Conn<Ro> {
       if let Some(s) = self.streams.get_mut(slot) {
         s.clear_body_clock();
       }
-      let Some((rx, tx, blocked, handed, place)) = self
+      let Some((rx, tx, holds, blocked, handed, place)) = self
         .streams
         .get(slot)
-        .map(|s| (s.rx, s.tx, s.blocked, s.handed, s.sched))
+        .map(|s| (s.rx, s.tx, s.holds(), s.blocked, s.handed, s.sched))
       else {
         continue;
       };
-      if tx != TxState::Done {
+      if tx != TxState::Done || (!Ro::IS_CLIENT && holds) {
         let server_err = if !Ro::IS_CLIENT {
           Some(self.judge_stream(slot, end, Some(error.clone())).1)
         } else {
           None
         };
         if let Some(s) = self.streams.get_mut(slot) {
-          s.clear_queue();
-          s.held_back = false;
-          s.tx = TxState::Done;
+          if tx != TxState::Done {
+            s.clear_queue();
+            s.held_back = false;
+            s.tx = TxState::Done;
+          }
           if let Some(err) = server_err
             && s.failure.is_none()
           {
             s.failure = Some(err);
           }
         }
-        self.remove_from_sched(slot, place);
+        if tx != TxState::Done {
+          self.remove_from_sched(slot, place);
+        }
         if !Ro::IS_CLIENT {
           self.mark_failed_once(slot, sc);
         } else {

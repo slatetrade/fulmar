@@ -131,9 +131,20 @@ impl ServerConfig {
   /// TLS setting is invalid for QUIC.
   pub fn new(options: ServerOptions) -> Result<Arc<Self>, OptionsError> {
     let transport = build_transport(options.limits, options.timeouts)?;
+    if options.session_memory == Some(0) {
+      return Err(OptionsError::new("session_memory"));
+    }
     let mut tls_config = options.tls;
-    if tls_config.max_early_data_size != 0 {
-      Arc::make_mut(&mut tls_config).max_early_data_size = 0;
+    let needs_early_off = tls_config.max_early_data_size != 0;
+    let replace_sessions = options
+      .session_memory
+      .filter(|_| tls_config.session_storage.can_cache());
+    if needs_early_off || replace_sessions.is_some() {
+      let cfg = Arc::make_mut(&mut tls_config);
+      cfg.max_early_data_size = 0;
+      if let Some(n) = replace_sessions {
+        cfg.session_storage = fulmar_tls::rustls::server::ServerSessionMemoryCache::new(n);
+      }
     }
     let tls =
       ServerTls::new(tls_config).map_err(|error| OptionsError::new("tls").with_source(error))?;

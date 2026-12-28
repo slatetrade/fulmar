@@ -519,6 +519,10 @@ pub(crate) struct Stream {
   pub(crate) server_rejected: bool,
   /// Client: whether this stream is currently in `Conn::wait_queue`.
   pub(crate) in_wait_queue: bool,
+  /// Server: QUIC has taken our last octet and the end; never taken back.
+  pub(crate) given: bool,
+  /// Server: whether this stream is currently counted in `Conn::kept`.
+  pub(crate) counted_kept: bool,
   /// Pending failure awaiting `Engine::failure(key)`.
   pub(crate) failure: Option<Error>,
   /// Failure facts recorded when a client exchange fails.
@@ -607,6 +611,8 @@ impl Stream {
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
+      given: false,
+      counted_kept: false,
       failure: None,
       facts: None,
       end_reason: None,
@@ -715,6 +721,8 @@ impl Stream {
       quic_rank: None,
       server_rejected: false,
       in_wait_queue: false,
+      given: false,
+      counted_kept: false,
       failure: None,
       facts: None,
       end_reason: None,
