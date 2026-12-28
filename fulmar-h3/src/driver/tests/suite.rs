@@ -789,7 +789,11 @@ async fn a_busy_owner_lets_others_run() {
 #[::tokio::test]
 async fn nobody_listens() {
   let certs = make_certs();
-  let timeouts = Timeouts::client().with_connect(Some(Duration::from_secs(5)));
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  let connect_limit = Duration::from_millis(500);
+  #[cfg(not(any(target_os = "linux", target_os = "android")))]
+  let connect_limit = Duration::from_secs(5);
+  let timeouts = Timeouts::client().with_connect(Some(connect_limit));
   let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
 
   let dead_addr = {
@@ -808,13 +812,11 @@ async fn nobody_listens() {
     assert_eq!(
       err.kind(),
       ErrorKind::Connect,
-      "Linux connected UDP reports ICMP Connect"
+      "Linux connected UDP must report ICMP Connect before the 500 ms connect timeout"
     );
-    // tokio's poll_recv_ready does not wake on Ready::ERROR (EPOLLERR alone), so Linux delivers
-    // ECONNREFUSED on the first QUIC PTO retransmit (~1 s), well before the 5 s connect timeout.
     assert!(
-      elapsed < Duration::from_secs(2),
-      "expected ICMP failure before connect timeout on Linux, took {elapsed:?}"
+      elapsed < Duration::from_millis(500),
+      "expected ICMP failure within one round trip on Linux, took {elapsed:?}"
     );
   }
   #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -856,9 +858,20 @@ fn the_socket_of_each_system() {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
   );
 
-  // Mismatched address family is rejected.
+  // Explicit wildcard `0.0.0.0` still resolves to a concrete routed local IP.
+  let s4_wild = bind_client_socket(v4_peer, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))).unwrap();
+  let l4_wild = s4_wild.local_addr().unwrap();
+  assert!(l4_wild.is_ipv4());
+  assert!(
+    !l4_wild.ip().is_unspecified(),
+    "wildcard local_address must resolve to a concrete IP, got {l4_wild}"
+  );
+
+  // Mismatched address family is rejected (including wildcard of the wrong family).
   let mismatch = bind_client_socket(v4_peer, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
   assert!(mismatch.is_err());
+  let mismatch_wild = bind_client_socket(v4_peer, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+  assert!(mismatch_wild.is_err());
 
   if std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok() {
     let v6_peer = SocketAddr::from((Ipv6Addr::LOCALHOST, 4433));
@@ -870,6 +883,14 @@ fn the_socket_of_each_system() {
     assert_eq!(s6.peer_addr().unwrap(), v6_peer);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     assert!(s6.peer_addr().is_err());
+
+    let s6_wild = bind_client_socket(v6_peer, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))).unwrap();
+    let l6_wild = s6_wild.local_addr().unwrap();
+    assert!(l6_wild.is_ipv6());
+    assert!(
+      !l6_wild.ip().is_unspecified(),
+      "wildcard IPv6 local_address must resolve to a concrete IP, got {l6_wild}"
+    );
   }
 
   // Empirical probe on Windows: does quinn-udp `try_send` with a destination address succeed on
@@ -1595,4 +1616,194 @@ fn send_and_sync() {
   assert_debug::<ClientConnection>();
   assert_debug::<Connecting<TokioUdp>>();
   assert_debug::<ClientDriver<TokioUdp>>();
+}
+
+// ============================================================================
+// 17. gso_fallback_stages_blocked_segments
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn gso_fallback_stages_blocked_segments() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(17017, start);
+  let server_addr = sim_addr(17, 443);
+  let client_addr = sim_addr(21, 27017);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, driver) = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+    .await
+    .unwrap();
+  let driver_task = ::tokio::spawn(driver);
+
+  // Trigger a GSO disable on the first multi-segment transmit, let the first single segment go
+  // out, then block with `WouldBlock` on the second segment until scheduled drain wakes the owner.
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.gso_disable_on_multi = true;
+    slot.block_after_gso_disable = Some(1);
+    slot.record_sent = true;
+  }
+
+  ::tokio::time::timeout(Duration::from_secs(10), run_echo(&conn, 64 * 1024))
+    .await
+    .expect("echo must complete after GSO fallback stages blocked suffix");
+
+  let (disabled, blocked_mid_split, sent_log) = {
+    let w = world.lock().unwrap();
+    let slot = &w.endpoints[&client_addr];
+    (
+      slot.max_send_segments == 1 && !slot.gso_disable_on_multi,
+      slot.block_after_gso_disable.is_none() && slot.block_after_sends.is_none(),
+      slot.sent_log.clone(),
+    )
+  };
+  assert!(
+    disabled && blocked_mid_split,
+    "test must exercise GSO disable followed by mid-split WouldBlock"
+  );
+  for pair in sent_log.windows(2) {
+    assert_ne!(
+      pair[0].2, pair[1].2,
+      "split GSO fallback must not duplicate an already-sent segment"
+    );
+  }
+
+  conn.shutdown();
+  assert!(driver_task.await.unwrap().is_ok());
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 18. a_dropped_driver_flushes_staged_close
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn a_dropped_driver_flushes_staged_close() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(18018, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(11)));
+  let server_addr = sim_addr(18, 443);
+  let client_addr = sim_addr(22, 28018);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (closed_events, _cnt, stop_srv, srv_task) =
+    setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .unwrap();
+
+  // Make the client socket unwritable, request graceful shutdown, and poll the driver once so
+  // `quinn-proto` encodes `CONNECTION_CLOSE` (clearing its pending-close flag) into `staged`.
+  world.lock().unwrap().set_writable(client_addr, false);
+  conn.shutdown();
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver must stay pending while CONNECTION_CLOSE is staged on WouldBlock"
+  );
+
+  // Restore writability without polling the driver again, then drop the driver.
+  let _ = world.lock().unwrap().set_writable(client_addr, true);
+  drop(driver);
+  drop(conn);
+
+  // Server must observe `CONNECTION_CLOSE(0x0100)` within ~1 RTT rather than waiting for idle.
+  ::tokio::time::sleep(Duration::from_millis(500)).await;
+  let closed = closed_events.lock().unwrap();
+  assert!(
+    closed
+      .iter()
+      .any(|e| e.code() == Some(Code::NO_ERROR.get())),
+    "dropping driver must flush an already-staged CONNECTION_CLOSE, got {closed:?}"
+  );
+  drop(closed);
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 19. parking_retries_respect_fairness_budget
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn parking_retries_respect_fairness_budget() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(19019, start);
+  let server_addr = sim_addr(19, 443);
+  let client_addr = sim_addr(23, 29019);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .unwrap();
+
+  // Stage an outbound packet while `poll_writable` spuriously reports ready on every park attempt.
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.writable = false;
+    slot.spurious_writable = true;
+    slot.try_send_calls = 0;
+  }
+  conn.shutdown();
+
+  let counting = CountingWaker::new();
+  let waker = Waker::from(counting.clone());
+  let mut cx = Context::from_waker(&waker);
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver must yield once cumulative rounds reach the fairness budget"
+  );
+
+  let sends = world.lock().unwrap().endpoints[&client_addr].try_send_calls;
+  assert!(
+    sends <= 4,
+    "single poll must not bypass the 4-round fairness budget via parking retries (got {sends} sends)"
+  );
+  assert!(
+    counting.count() >= 1,
+    "driver must self-wake when yielding due to exhausted parking-retry budget"
+  );
+
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.spurious_writable = false;
+    slot.writable = true;
+  }
+  assert!(driver.await.is_ok());
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
 }

@@ -368,17 +368,24 @@ impl<Ro: DriverRole, S: Sharing> Hub<Ro, S> {
   }
 }
 
-/// One outbound packet held when `try_send` returns `WouldBlock`.
+/// One outbound packet (or remaining single-segment GSO fallback suffix) held when `try_send`
+/// returns `WouldBlock`.
 struct StagedPacket {
   meta: Transmit,
   bytes: Vec<u8>,
+  offset: usize,
+  split_size: Option<usize>,
+  is_close: bool,
 }
 
 impl StagedPacket {
-  fn from_transmit(meta: Transmit, data: &[u8]) -> Self {
+  fn from_transmit(meta: Transmit, data: &[u8], is_close: bool) -> Self {
     Self {
       meta,
       bytes: data.to_vec(),
+      offset: 0,
+      split_size: None,
+      is_close,
     }
   }
 }
@@ -523,24 +530,23 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     });
     let mut lease = ScratchLease::acquire(batch, buf_len);
 
+    let mut rounds = 0usize;
     loop {
-      let mut ran_all_rounds = true;
-      for _ in 0..MAX_ROUNDS {
+      while rounds < MAX_ROUNDS {
+        rounds = rounds.saturating_add(1);
         let did = self.round(cx, &mut lease, batch, mode, &mut connected_info);
         if let Some(done) = self.take_ready(mode, &mut connected_info) {
           self.publish();
           return Poll::Ready(done);
         }
         if !did {
-          ran_all_rounds = false;
           break;
         }
-      }
-
-      if ran_all_rounds {
-        self.publish();
-        cx.waker().wake_by_ref();
-        return Poll::Pending;
+        if rounds == MAX_ROUNDS {
+          self.publish();
+          cx.waker().wake_by_ref();
+          return Poll::Pending;
+        }
       }
 
       // rest:
@@ -551,24 +557,24 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       self.publish();
 
       // 1. Timer: deadline is asked HERE, after the last poll_transmit.
-      if self
+      let mut wake_again = self
         .timer
         .poll(
           cx,
           LazyTimer::<U::Runtime>::now(),
           self.engine.poll_timeout(),
         )
-        .is_ready()
-      {
-        continue;
-      }
+        .is_ready();
 
       // 2. Staged packet: ask socket writability.
-      if self.staged.is_some()
+      if !wake_again
+        && self.staged.is_some()
         && let Some(io) = self.io.as_ref()
       {
         match io.poll_writable(cx) {
-          Poll::Ready(Ok(())) => continue,
+          Poll::Ready(Ok(())) => {
+            wake_again = true;
+          }
           Poll::Ready(Err(err)) => {
             self.staged = None;
             let now = LazyTimer::<U::Runtime>::now();
@@ -577,14 +583,23 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
             {
               self.engine.handle_unreachable(now, peer, Unreachable::Icmp);
             }
-            continue;
+            wake_again = true;
           }
           Poll::Pending => {}
         }
       }
 
       // 3. Inbox: parked LAST so commands arriving during steps 1-2 wake immediately.
-      if self.hub.inbox.poll_park(cx).is_ready() {
+      if !wake_again && self.hub.inbox.poll_park(cx).is_ready() {
+        wake_again = true;
+      }
+
+      if wake_again {
+        if rounds >= MAX_ROUNDS {
+          self.publish();
+          cx.waker().wake_by_ref();
+          return Poll::Pending;
+        }
         continue;
       }
 
@@ -767,7 +782,7 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
       };
 
       let from_staged = self.staged.is_some();
-      let fresh_meta = if from_staged {
+      let fresh = if from_staged {
         None
       } else {
         let Some(tx) = self
@@ -776,15 +791,21 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         else {
           break;
         };
-        Some(tx)
+        let is_close = self
+          .conn_id()
+          .is_some_and(|c| matches!(self.engine.stage(c), Stage::Closing | Stage::Closed));
+        Some((tx, is_close))
       };
 
-      match self.send_one(now, fresh_meta, &scratch.send_buf) {
+      match self.send_one(now, fresh, &scratch.send_buf) {
         SendStep::Sent => {
           sent = sent.saturating_add(1);
           did = true;
         }
-        SendStep::WouldBlock => {
+        SendStep::WouldBlock { sent_any } => {
+          if sent_any {
+            did = true;
+          }
           break;
         }
         SendStep::NoSocket => {
@@ -796,29 +817,46 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     did
   }
 
-  /// Sends either the staged packet (when `fresh_meta` is `None`) or the freshly polled packet in
+  /// Sends either the staged packet (when `fresh` is `None`) or the freshly polled packet in
   /// `scratch_bytes`.
   fn send_one(
     &mut self,
     now: Instant,
-    fresh_meta: Option<Transmit>,
+    fresh: Option<(Transmit, bool)>,
     scratch_bytes: &[u8],
   ) -> SendStep {
-    let Some(io) = self.io.as_ref() else {
+    if self.io.is_none() {
       return SendStep::NoSocket;
-    };
+    }
 
-    let (meta, res) = match fresh_meta {
-      None => {
-        let Some(staged) = self.staged.as_ref() else {
-          return SendStep::NoSocket;
-        };
-        let udp_tx = engine_tx_to_udp(staged.meta, &staged.bytes);
-        (staged.meta, io.try_send(&udp_tx))
-      }
-      Some(meta) => {
-        let udp_tx = engine_tx_to_udp(meta, scratch_bytes);
-        (meta, io.try_send(&udp_tx))
+    if fresh.is_none()
+      && self
+        .staged
+        .as_ref()
+        .is_some_and(|pkt| pkt.split_size.is_some())
+    {
+      let Some(pkt) = self.staged.take() else {
+        return SendStep::NoSocket;
+      };
+      return self.send_split_staged(now, pkt);
+    }
+
+    let (meta, is_close, res) = {
+      let Some(io) = self.io.as_ref() else {
+        return SendStep::NoSocket;
+      };
+      match fresh {
+        None => {
+          let Some(staged) = self.staged.as_ref() else {
+            return SendStep::NoSocket;
+          };
+          let udp_tx = engine_tx_to_udp(staged.meta, &staged.bytes);
+          (staged.meta, staged.is_close, io.try_send(&udp_tx))
+        }
+        Some((meta, is_close)) => {
+          let udp_tx = engine_tx_to_udp(meta, scratch_bytes);
+          (meta, is_close, io.try_send(&udp_tx))
+        }
       }
     };
 
@@ -828,10 +866,14 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
         SendStep::Sent
       }
       Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-        if fresh_meta.is_some() {
-          self.staged = Some(Box::new(StagedPacket::from_transmit(meta, scratch_bytes)));
+        if fresh.is_some() {
+          self.staged = Some(Box::new(StagedPacket::from_transmit(
+            meta,
+            scratch_bytes,
+            is_close,
+          )));
         }
-        SendStep::WouldBlock
+        SendStep::WouldBlock { sent_any: false }
       }
       Err(err) => {
         let staged_owned = self.staged.take();
@@ -844,43 +886,113 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
           .is_some_and(|seg| seg > 0 && seg < bytes.len());
         let now_single = self.io.as_ref().is_some_and(|s| s.max_send_segments() == 1);
 
-        if quinn_udp::is_msg_size_err(&err) {
-          // Expected for path-MTU discovery probes.
-        } else if err.kind() == io::ErrorKind::ConnectionRefused {
-          self
-            .engine
-            .handle_unreachable(now, meta.destination(), Unreachable::Icmp);
-        } else if matches!(
-          err.kind(),
-          io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::PermissionDenied
-        ) {
-          self
-            .engine
-            .handle_unreachable(now, meta.destination(), Unreachable::Local);
+        if self.classify_send_error(now, meta.destination(), &err) {
+          SendStep::Sent
         } else if multi_segment && now_single {
-          // quinn-udp disabled GSO after EIO/EINVAL: send each segment once without GSO.
-          if let Some(seg) = meta.segment_size()
-            && seg > 0
-            && let Some(io) = self.io.as_ref()
-          {
-            for chunk in bytes.chunks(seg) {
-              let single = quinn_udp::Transmit {
-                destination: meta.destination(),
-                ecn: meta.ecn().map(engine_ecn_to_udp),
-                contents: chunk,
-                segment_size: None,
-                src_ip: meta.source_ip(),
-              };
-              let _ = io.try_send(&single);
+          // quinn-udp disabled GSO after EIO/EINVAL: send each segment once without GSO, staging
+          // any unsent suffix if `try_send` returns `WouldBlock`.
+          let Some(seg) = meta.segment_size().filter(|&s| s > 0) else {
+            return SendStep::Sent;
+          };
+          let pkt = match staged_owned {
+            Some(mut pkt) => {
+              pkt.offset = 0;
+              pkt.split_size = Some(seg);
+              pkt
             }
-          }
+            None => Box::new(StagedPacket {
+              meta,
+              bytes: scratch_bytes.to_vec(),
+              offset: 0,
+              split_size: Some(seg),
+              is_close,
+            }),
+          };
+          self.send_split_staged(now, pkt)
+        } else {
+          SendStep::Sent
         }
-        SendStep::Sent
       }
     }
+  }
+
+  /// Classifies a non-`WouldBlock` send error. Returns `true` when the error matched a dedicated
+  /// action (MTU probe or unreachable) and `false` for generic send errors.
+  fn classify_send_error(
+    &mut self,
+    now: Instant,
+    destination: SocketAddr,
+    err: &io::Error,
+  ) -> bool {
+    if quinn_udp::is_msg_size_err(err) {
+      // Expected for path-MTU discovery probes.
+      true
+    } else if err.kind() == io::ErrorKind::ConnectionRefused {
+      self
+        .engine
+        .handle_unreachable(now, destination, Unreachable::Icmp);
+      true
+    } else if matches!(
+      err.kind(),
+      io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::PermissionDenied
+    ) {
+      self
+        .engine
+        .handle_unreachable(now, destination, Unreachable::Local);
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Transmits the unsent segments of a split GSO packet one by one without offload, re-staging
+  /// the remaining suffix on `WouldBlock` and classifying non-`WouldBlock` errors normally.
+  fn send_split_staged(&mut self, now: Instant, mut pkt: Box<StagedPacket>) -> SendStep {
+    let Some(seg) = pkt.split_size.filter(|&s| s > 0) else {
+      return SendStep::Sent;
+    };
+    let mut sent_any = false;
+
+    while pkt.offset < pkt.bytes.len() {
+      let end = pkt.offset.saturating_add(seg).min(pkt.bytes.len());
+      let res = {
+        let Some(io) = self.io.as_ref() else {
+          return SendStep::NoSocket;
+        };
+        let Some(chunk) = pkt.bytes.get(pkt.offset..end) else {
+          break;
+        };
+        let single = quinn_udp::Transmit {
+          destination: pkt.meta.destination(),
+          ecn: pkt.meta.ecn().map(engine_ecn_to_udp),
+          contents: chunk,
+          segment_size: None,
+          src_ip: pkt.meta.source_ip(),
+        };
+        io.try_send(&single)
+      };
+
+      match res {
+        Ok(()) => {
+          pkt.offset = end;
+          sent_any = true;
+        }
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+          self.staged = Some(pkt);
+          return SendStep::WouldBlock { sent_any };
+        }
+        Err(err) => {
+          let _ = self.classify_send_error(now, pkt.meta.destination(), &err);
+          pkt.offset = end;
+          sent_any = true;
+        }
+      }
+    }
+
+    SendStep::Sent
   }
 
   fn handle_command(&mut self, cmd: Command<Ro>, now: Instant) {
@@ -1064,8 +1176,37 @@ impl<Ro: DriverRole, U: Udp, S: Sharing> Owner<Ro, U, S> {
     let Some(io) = self.io.as_ref() else {
       return;
     };
+    let mut remaining = MAX_DROP_CLOSE_PACKETS;
+    if let Some(staged) = self.staged.take()
+      && staged.is_close
+      && remaining > 0
+    {
+      if let Some(seg) = staged.split_size.filter(|&s| s > 0) {
+        let mut offset = staged.offset;
+        while offset < staged.bytes.len() && remaining > 0 {
+          let end = offset.saturating_add(seg).min(staged.bytes.len());
+          let Some(chunk) = staged.bytes.get(offset..end) else {
+            break;
+          };
+          let single = quinn_udp::Transmit {
+            destination: staged.meta.destination(),
+            ecn: staged.meta.ecn().map(engine_ecn_to_udp),
+            contents: chunk,
+            segment_size: None,
+            src_ip: staged.meta.source_ip(),
+          };
+          let _ = io.try_send(&single);
+          remaining = remaining.saturating_sub(1);
+          offset = end;
+        }
+      } else {
+        let udp_tx = engine_tx_to_udp(staged.meta, &staged.bytes);
+        let _ = io.try_send(&udp_tx);
+        remaining = remaining.saturating_sub(1);
+      }
+    }
     let mut buf = Vec::new();
-    for _ in 0..MAX_DROP_CLOSE_PACKETS {
+    for _ in 0..remaining {
       let Some(tx) = self.engine.poll_transmit(now, 1, &mut buf) else {
         break;
       };
@@ -1132,7 +1273,7 @@ fn flush_wakers(scratch: &mut IoScratch) {
 
 enum SendStep {
   Sent,
-  WouldBlock,
+  WouldBlock { sent_any: bool },
   NoSocket,
 }
 

@@ -75,7 +75,7 @@ fn judge_error(facts: &Facts, is_client: bool, source: Option<Error>) -> Error {
 }
 
 /// Judges a client request that never handed an octet to QUIC (`fail_waiting` or refused
-/// `request`), substituting [`End::Transport`] for [`End::OwnClose(ErrorKind::Protocol)`] so the
+/// `request`), substituting [`End::Transport`] for `End::OwnClose(ErrorKind::Protocol)` so the
 /// caller sees `Closed` with the connection's reason as its source.
 fn judge_not_sent(end: End, source: Option<Error>) -> (Facts, Error) {
   let effective = match end {
