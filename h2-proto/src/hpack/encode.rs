@@ -6,6 +6,8 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
+#[cfg(all(test, any(feature = "alloc", feature = "std")))]
+use super::index::Faults;
 use super::{
   DynamicTable, EntryMeta, HeaderField, HpackError, HuffmanMode, IndexingPolicy, Tag,
   choose::{Choice, Seen},
@@ -315,6 +317,8 @@ cfg_heap! {
     table: Table<Blocks<A>>,
     /// They lead to the entries of the table.
     places: Block<u64, A>,
+    #[cfg(test)]
+    faults: Faults,
   }
 
   /// `so_far` and what [`OwnedEncoder::new_in`] can need with the same number.
@@ -333,6 +337,8 @@ cfg_heap! {
         state,
         table,
         places,
+        #[cfg(test)]
+        faults: Faults::default(),
       }
     }
   }
@@ -346,7 +352,12 @@ cfg_heap! {
         state: EncoderState::new(max_table_size),
         table: Table::<Blocks>::new(max_table_size.min(DEFAULT_HEADER_TABLE_SIZE), memory),
         places: Block::new(places_for(memory)),
+        faults: Faults::default(),
       }
+    }
+
+    pub(super) fn set_faults(&mut self, faults: Faults) {
+      self.faults = faults;
     }
   }
 
@@ -383,6 +394,9 @@ cfg_heap! {
 
     /// As [`Encoder::set_peer_max_table_size`].
     pub(crate) fn set_peer_max_table_size(&mut self, peer_max: u32) -> Result<(), HpackError> {
+      #[cfg(test)]
+      let table = &mut Indexed::with_faults(&mut self.table, &mut self.places, self.faults);
+      #[cfg(not(test))]
       let table = &mut Indexed::new(&mut self.table, &mut self.places);
       self.state.set_peer_max_table_size(table, peer_max)
     }
@@ -402,6 +416,9 @@ cfg_heap! {
       out: &mut [u8],
       check: impl FnOnce(Tag) -> Tag,
     ) -> Result<usize, HpackError> {
+      #[cfg(test)]
+      let table = &mut Indexed::with_faults(&mut self.table, &mut self.places, self.faults);
+      #[cfg(not(test))]
       let table = &mut Indexed::new(&mut self.table, &mut self.places);
       self
         .state

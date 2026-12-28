@@ -60,6 +60,9 @@ impl Choice {
 pub(super) struct Seen(u16);
 
 impl Seen {
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  pub(super) const EMPTY: Self = Self(0);
+
   pub(super) const USED: Self = Self(1);
 
   /// The hash has the upper bits.

@@ -40,8 +40,14 @@ struct Pair {
 
 impl Pair {
   fn new() -> Self {
+    Self::with_faults(Faults::default())
+  }
+
+  fn with_faults(faults: Faults) -> Self {
+    let mut encoder = OwnedEncoder::new_in(4_096, std::alloc::Global);
+    encoder.set_faults(faults);
     Self {
-      encoder: OwnedEncoder::new_in(4_096, std::alloc::Global),
+      encoder,
       peer: Decoder::new(4_096),
     }
   }
@@ -59,22 +65,41 @@ impl Pair {
     wire
   }
 
-  /// Sends a head, and holds what arrives against it. Returns its octets.
-  fn send(&mut self, fields: &[(Field, IndexingPolicy)]) -> Vec<u8> {
+  /// Sends a head, and holds what arrives against it. Returns its octets or the
+  /// reason the peer disagreed.
+  fn try_send(&mut self, fields: &[(Field, IndexingPolicy)]) -> Result<Vec<u8>, String> {
     let wire = self.encode(fields);
     let mut arrived = Vec::new();
-    let decoded = self.peer.decode(&wire, |field| {
-      arrived.push((field.name().to_vec(), field.value().to_vec()));
-    });
-    decoded.expect("the tables are in step");
+    self
+      .peer
+      .decode(&wire, |field| {
+        arrived.push((field.name().to_vec(), field.value().to_vec()));
+      })
+      .map_err(|err| format!("peer rejected wire: {err:?}"))?;
     let sent: Vec<Field> = fields.iter().map(|(field, _)| field.clone()).collect();
-    assert_eq!(arrived, sent);
+    if arrived != sent {
+      return Err(format!("decoded head mismatch: {arrived:?} != {sent:?}"));
+    }
     // The encoder may know less than its peer, and nothing else.
     for at in 0..self.encoder.table_len() {
       let entry = self.encoder.table_entry(at);
-      assert_eq!(entry, self.peer.dynamic_table().get(at));
+      if entry != self.peer.dynamic_table().get(at) {
+        return Err(format!("table entry {at} diverged from peer"));
+      }
     }
-    wire
+    Ok(wire)
+  }
+
+  /// Sends a head, and holds what arrives against it. Returns its octets.
+  fn send(&mut self, fields: &[(Field, IndexingPolicy)]) -> Vec<u8> {
+    self
+      .try_send(fields)
+      .unwrap_or_else(|err| panic!("the tables are in step: {err}"))
+  }
+
+  fn try_send_one(&mut self, name: &[u8], value: &[u8]) -> Result<Vec<u8>, String> {
+    let field = (name.to_vec(), value.to_vec());
+    self.try_send(&[(field, IndexingPolicy::Index)])
   }
 
   fn send_one(&mut self, name: &[u8], value: &[u8]) -> Vec<u8> {
@@ -118,8 +143,7 @@ fn every_octet_counts() {
   }
 }
 
-#[test]
-fn fields_with_the_same_hash_are_told_apart() {
+fn check_same_hash(faults: Faults) -> Result<(), String> {
   // The hash multiplies the first eight octets with the last ones, after it has mixed
   // each with a factor. So a value that begins with that factor makes nothing of them.
   let name = b"x-id";
@@ -131,12 +155,124 @@ fn fields_with_the_same_hash_are_told_apart() {
     assert_eq!(key_of(name, value), key_of(name, &values[0]));
   }
   for policy in [IndexingPolicy::Index, IndexingPolicy::Auto] {
-    let mut pair = Pair::new();
+    let mut pair = Pair::with_faults(faults);
     for turn in 0..60 {
       let value = &values[turn * turn % values.len()];
-      pair.send(&[((name.to_vec(), value.clone()), policy)]);
+      pair.try_send(&[((name.to_vec(), value.clone()), policy)])?;
     }
   }
+  Ok(())
+}
+
+/// Inserts an entry, evicts it (and also undoes a second entry) without overwriting
+/// their places, then sends those fields again.
+fn check_stale_place(faults: Faults) -> Result<(), String> {
+  let mut pair = Pair::with_faults(faults);
+  let target_name = b"x-gone";
+  let target_value = b"old-value";
+  let target_key = key_of(target_name, target_value);
+  let target_field_place = place_of(target_key.field, PLACES);
+  let target_name_place = place_of(target_key.name, PLACES);
+
+  pair.try_send_one(target_name, target_value)?;
+
+  // Fill the 4,096-octet table with entries mapped to other places so the target
+  // entry is evicted while its number stays behind in its place.
+  let pad = "v".repeat(96);
+  let mut evicted = 0usize;
+  for i in 0u32.. {
+    let name = format!("x-fill-{i}");
+    let key = key_of(name.as_bytes(), pad.as_bytes());
+    if place_of(key.field, PLACES) == target_field_place
+      || place_of(key.name, PLACES) == target_name_place
+    {
+      continue;
+    }
+    pair.try_send_one(name.as_bytes(), pad.as_bytes())?;
+    evicted += 1;
+    if evicted == 40 {
+      break;
+    }
+  }
+  pair.try_send_one(target_name, target_value)?;
+
+  // Also test a place left behind by `undo`.
+  let mark = pair.encoder.mark();
+  let _ = pair.encode(&[(
+    (b"x-undone".to_vec(), b"val".to_vec()),
+    IndexingPolicy::Index,
+  )]);
+  pair.encoder.undo(mark);
+  pair.try_send_one(b"x-undone", b"val")?;
+  Ok(())
+}
+
+/// Inserts entries into a 4,096-octet table, shrinks it to evict the oldest ones,
+/// checks that evicted entries are not indexed while surviving ones stay indexed,
+/// and also exercises shrinking to 0 and growing back.
+fn check_after_shrink(faults: Faults) -> Result<(), String> {
+  let mut pair = Pair::with_faults(faults);
+  let entries: Vec<(Vec<u8>, Vec<u8>)> = (0u8..6)
+    .map(|i| (format!("x-s-{i}").into_bytes(), vec![b'a' + i; 32]))
+    .collect();
+  for (name, value) in &entries {
+    pair.try_send_one(name, value)?;
+  }
+  // Each entry is 5 + 32 + 32 = 69 octets; 6 entries = 414 octets.
+  // Shrinking to 160 keeps only the two newest entries (indices 4 and 5).
+  pair.resize(160);
+  // Surviving newest entry must still be sent and decoded cleanly.
+  pair.try_send_one(&entries[5].0, &entries[5].1)?;
+  // Evicted oldest entry must not be emitted as an indexed reference.
+  pair.try_send_one(&entries[0].0, &entries[0].1)?;
+  // Shrink to 0 (releases places) and grow back to 4,096.
+  pair.resize(0);
+  pair.try_send_one(&entries[5].0, &entries[5].1)?;
+  pair.resize(4_096);
+  pair.try_send_one(&entries[5].0, &entries[5].1)?;
+  let indexed = pair.try_send_one(&entries[5].0, &entries[5].1)?;
+  if indexed != [0xbe] {
+    return Err(format!(
+      "expected 1-octet indexed entry [0xbe], got {indexed:x?}"
+    ));
+  }
+  Ok(())
+}
+
+#[test]
+fn fields_with_the_same_hash_are_told_apart() {
+  check_same_hash(Faults::default()).expect("same hash entries are told apart");
+}
+
+#[test]
+fn a_place_for_a_gone_entry_is_ignored() {
+  check_stale_place(Faults::default()).expect("stale place is ignored");
+}
+
+#[test]
+fn a_smaller_table_drops_evicted_entries() {
+  check_after_shrink(Faults::default()).expect("shrunk table drops evicted entries");
+}
+
+#[test]
+fn each_planted_fault_turns_its_index_test_red() {
+  let stale = check_stale_place(Faults {
+    stale_place: true,
+    ..Faults::default()
+  });
+  assert!(stale.is_err(), "stale_place fault must turn the test red");
+
+  let same_hash = check_same_hash(Faults {
+    same_hash: true,
+    ..Faults::default()
+  });
+  assert!(same_hash.is_err(), "same_hash fault must turn the test red");
+
+  let shrink = check_after_shrink(Faults {
+    after_shrink: true,
+    ..Faults::default()
+  });
+  assert!(shrink.is_err(), "after_shrink fault must turn the test red");
 }
 
 #[test]
