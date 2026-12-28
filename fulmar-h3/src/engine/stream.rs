@@ -731,6 +731,13 @@ impl Stream {
     self.handed && !self.released
   }
 
+  /// Whether both halves of the exchange have ended for the `total` deadline (`Sent` or `Done`
+  /// on the send side and `End` or `Over` on the receive side).
+  pub(crate) const fn total_ended(&self) -> bool {
+    matches!(self.rx, RxState::End | RxState::Over)
+      && matches!(self.tx, TxState::Sent | TxState::Done)
+  }
+
   /// Current deadline of the per-stream `write` clock (`max(clk_write, excused_at) + limit_write`).
   pub(crate) fn write_deadline(&self) -> Option<Instant> {
     let start = self.clk_write?;

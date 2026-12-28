@@ -1610,8 +1610,9 @@ fn oracle_table_for_client(
   let mut table = BTreeMap::new();
   for s in conn.streams.iter() {
     let slot = s.slot_index;
-    let both_ended = matches!(s.rx, RxState::End | RxState::Over) && s.tx == TxState::Done;
-    if !both_ended && let Some(dl) = s.total_deadline {
+    if !s.total_ended()
+      && let Some(dl) = s.total_deadline
+    {
       table.insert(
         (slot, OracleClockKind::Total),
         OracleEntry {
@@ -8041,7 +8042,7 @@ fn early_final_response_ends_suppressed_upload_and_clocks() {
       false,
       RequestSettings::default()
         .with_expects_continue(true)
-        .with_deadline(Some(total_dl)),
+        .with_deadline(total_dl),
     )
     .unwrap();
   let _ = client
@@ -8087,7 +8088,7 @@ fn early_final_response_ends_suppressed_upload_and_clocks() {
     Some(Code::REQUEST_CANCELLED.get())
   );
   let resp = client.take_response(key).unwrap();
-  assert_eq!(resp.head().status(), StatusCode::PAYLOAD_TOO_LARGE);
+  assert_eq!(resp.head().status().as_u16(), 413);
   let mut body = Vec::new();
   assert_eq!(
     client
@@ -8248,4 +8249,267 @@ fn critical_stream_single_byte_drip_still_times_out() {
     .expect("critical stream timeout must close connection");
   assert_eq!(closed_err.kind(), ErrorKind::Protocol);
   assert_eq!(closed_err.code(), Some(Code::EXCESSIVE_LOAD.get()));
+}
+
+#[test]
+fn total_deadline_does_not_fail_completed_exchange_awaiting_fin_ack() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+
+  for release_before_deadline in [false, true] {
+    let start = epoch();
+    let ca = client_addr(277 + usize::from(release_before_deadline));
+    let mut client = Engine::<Client>::new(
+      make_client_cfg(
+        &certs,
+        default_test_limits(false),
+        Timeouts::client().with_idle(None),
+        None,
+      ),
+      false,
+      start,
+    )
+    .unwrap();
+    let mut t = BarePeer::transport_from_limits(Limits::server());
+    t.max_idle_timeout(None);
+    let mut net = SimNet::new(9408 + u64::from(release_before_deadline), start);
+    let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+    let _ = peer.open_h3_critical(&[]);
+
+    let total_dl = net.now() + Duration::from_secs(5);
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::POST, "https://localhost/sent-total"),
+        BodyLength::Exact(0),
+        false,
+        RequestSettings::default().with_deadline(total_dl),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_millis(500);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let bidi = peer.opened_bi.pop_front().unwrap();
+
+    // Peer completes the response half while the client's send half has not sent FIN yet.
+    peer
+      .write(bidi, &encode_response_headers(b"200", Some(0)))
+      .unwrap();
+    peer.finish(bidi);
+    let dl = net.now() + Duration::from_millis(500);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        c.get(cid)
+          .and_then(|conn| conn.streams.get_checked(key.index, key.generation))
+          .is_some_and(|s| s.rx == RxState::End)
+      },
+    );
+    let _ = client.take_response(key).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+      client.read_body_into(net.now(), key, 64, &mut out).unwrap(),
+      BodyRead::End
+    );
+
+    // Client finishes its send half and hands FIN to QUIC without delivering ACK yet:
+    // stream is now RxState::End + TxState::Sent.
+    client.finish(net.now(), key, None).unwrap();
+    let mut tx_buf = Vec::new();
+    flush_engine(&mut client, ca, &mut net, 10, &mut tx_buf);
+    {
+      let s = client
+        .get(cid)
+        .unwrap()
+        .streams
+        .get_checked(key.index, key.generation)
+        .unwrap();
+      assert_eq!(s.rx, RxState::End);
+      assert_eq!(s.tx, TxState::Sent);
+      assert!(
+        s.total_deadline.is_none(),
+        "total deadline must stop once rx=End and tx=Sent"
+      );
+    }
+    if release_before_deadline {
+      client.release(net.now(), key);
+    }
+    while client.poll_event().is_some() {}
+
+    // Advance client's clock past total_dl before peer ACKs the FIN: must not fail or reset.
+    let past_dl = total_dl + Duration::from_secs(2);
+    client.handle_timeout(past_dl);
+    let mut after = Vec::new();
+    while let Some(ev) = client.poll_event() {
+      after.push(ev);
+    }
+    assert!(
+      !after
+        .iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == key)),
+      "completed exchange awaiting FIN ACK must not fire Timeout(Total)"
+    );
+    if !release_before_deadline {
+      client.release(past_dl, key);
+    }
+
+    // Now deliver the in-flight FIN to peer and confirm it arrives cleanly without RESET_STREAM.
+    let dl = past_dl + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, p, _| c.stats().streams() == 0 && p.streams.get(&bidi).is_some_and(|s| s.fin),
+    );
+    assert!(peer.streams.get(&bidi).unwrap().fin);
+    assert_eq!(peer.streams.get(&bidi).unwrap().reset_code, None);
+    assert_clean_engine(&mut client, &[cid]);
+  }
+}
+
+#[test]
+fn lowering_max_body_after_reset_discards_kept_bytes() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+
+  for use_chunks_api in [false, true] {
+    let start = epoch();
+    let ca = client_addr(279 + usize::from(use_chunks_api));
+    let mut client = Engine::<Client>::new(
+      make_client_cfg(&certs, default_test_limits(false), Timeouts::client(), None),
+      false,
+      start,
+    )
+    .unwrap();
+    let mut t = BarePeer::transport_from_limits(Limits::server());
+    t.max_idle_timeout(None);
+    let mut net = SimNet::new(9410 + u64::from(use_chunks_api), start);
+    let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+    let _ = peer.open_h3_critical(&[]);
+
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/reset-kept"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_millis(500);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let bidi = peer.opened_bi.pop_front().unwrap();
+
+    // Send response head + DATA payload first so bytes sit in `s.kept`, then peer resets before
+    // the first read so `s.rx == RxState::Over` still holds `s.kept`.
+    let mut wire = encode_response_headers(b"200", None);
+    wire.extend_from_slice(&encode_data(b"hello"));
+    peer.write(bidi, &wire).unwrap();
+    let dl = net.now() + Duration::from_millis(500);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        c.get(cid)
+          .and_then(|conn| conn.streams.get_checked(key.index, key.generation))
+          .is_some_and(|s| s.rx == RxState::Body && s.kept_bytes == 5)
+      },
+    );
+    peer.reset(bidi, Code::INTERNAL_ERROR.get());
+    let dl = net.now() + Duration::from_millis(500);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        c.get(cid)
+          .and_then(|conn| conn.streams.get_checked(key.index, key.generation))
+          .is_some_and(|s| s.rx == RxState::Over)
+      },
+    );
+    let _ = client.take_response(key).unwrap();
+    assert_eq!(
+      client
+        .get(cid)
+        .unwrap()
+        .streams
+        .get_checked(key.index, key.generation)
+        .unwrap()
+        .kept_bytes,
+      5
+    );
+
+    // Lower max_body below 5 on the already-reset stream: must discard kept bytes while
+    // preserving the original Reset error.
+    client.set_max_body(net.now(), key, Some(0));
+    assert_eq!(
+      client
+        .get(cid)
+        .unwrap()
+        .streams
+        .get_checked(key.index, key.generation)
+        .unwrap()
+        .kept_bytes,
+      0
+    );
+
+    if use_chunks_api {
+      let mut chunks = std::collections::VecDeque::new();
+      let err = client
+        .read_body(net.now(), key, 64, &mut chunks)
+        .unwrap_err();
+      assert!(
+        chunks.is_empty(),
+        "read_body must not return discarded kept bytes"
+      );
+      assert_eq!(err.kind(), ErrorKind::Reset);
+    } else {
+      let mut buf = Vec::new();
+      let err = client
+        .read_body_into(net.now(), key, 64, &mut buf)
+        .unwrap_err();
+      assert!(
+        buf.is_empty(),
+        "read_body_into must not return discarded kept bytes"
+      );
+      assert_eq!(err.kind(), ErrorKind::Reset);
+    }
+
+    let fail = client.failure(key).expect("original reset failure kept");
+    assert_eq!(fail.error().kind(), ErrorKind::Reset);
+    assert_eq!(
+      fail.facts().unwrap().end,
+      End::StreamReset(Code::INTERNAL_ERROR.get())
+    );
+    client.release(net.now(), key);
+    assert_clean_engine(&mut client, &[cid]);
+  }
 }

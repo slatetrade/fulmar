@@ -447,7 +447,6 @@ impl<Ro: Role> Conn<Ro> {
       return;
     };
 
-    let both_ended = matches!(s.rx, RxState::End | RxState::Over) && s.tx == TxState::Done;
     let mut earliest: Option<Instant> = None;
     let mut note = |at: Option<Instant>| {
       if let Some(t) = at {
@@ -459,7 +458,7 @@ impl<Ro: Role> Conn<Ro> {
     };
 
     // total: from `request` until both halves have ended.
-    if both_ended {
+    if s.total_ended() {
       s.total_deadline = None;
     } else if let Some(dl) = s.total_deadline {
       note(Some(dl));
@@ -623,13 +622,17 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Sets the per-exchange body byte limit for `slot`, enforcing it immediately on bytes already
-  /// received (including when the body already reached [`RxState::End`]).
+  /// received (including when the body already reached [`RxState::End`] or [`RxState::Over`]).
   pub(crate) fn set_max_body(&mut self, slot: u32, bytes: Option<u64>, sc: &mut Scratch<'_>) {
     let (rx, id, exceeded) = match self.streams.get_mut(slot) {
       Some(s) => {
         s.max_body = bytes;
-        let exceeded = bytes.is_some_and(|limit| s.body_received > limit)
-          && matches!(s.rx, RxState::Head | RxState::Body | RxState::End);
+        let over_limit = bytes.is_some_and(|limit| s.body_received > limit);
+        if over_limit && s.rx == RxState::Over {
+          s.kept.clear();
+          s.kept_bytes = 0;
+        }
+        let exceeded = over_limit && matches!(s.rx, RxState::Head | RxState::Body | RxState::End);
         (s.rx, s.id, exceeded)
       }
       None => return,
@@ -963,6 +966,7 @@ impl<Ro: Role> Conn<Ro> {
         rx,
         tx,
         held_back,
+        total_ended,
         total_dl,
         clk_pool_wait,
         clk_request_head,
@@ -976,6 +980,7 @@ impl<Ro: Role> Conn<Ro> {
           s.rx,
           s.tx,
           s.held_back,
+          s.total_ended(),
           s.total_deadline,
           s.clk_pool_wait,
           s.clk_request_head,
@@ -991,8 +996,7 @@ impl<Ro: Role> Conn<Ro> {
       };
 
       // total
-      let both_ended = matches!(rx, RxState::End | RxState::Over) && tx == TxState::Done;
-      if !both_ended && total_dl.is_some_and(|dl| dl <= sc.now) {
+      if !total_ended && total_dl.is_some_and(|dl| dl <= sc.now) {
         if tx == TxState::Waiting {
           self.wait_queue.remove_slot(slot);
           self.fail_waiting_end(slot, End::Clock(Phase::Total), None, sc);
@@ -1117,8 +1121,7 @@ impl<Ro: Role> Conn<Ro> {
     );
 
     for s in self.streams.iter() {
-      let both_ended = matches!(s.rx, RxState::End | RxState::Over) && s.tx == TxState::Done;
-      if !both_ended {
+      if !s.total_ended() {
         note(s.total_deadline);
       }
       note(
