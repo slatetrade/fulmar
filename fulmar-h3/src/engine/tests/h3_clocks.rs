@@ -8642,7 +8642,7 @@ fn run_critical_stream_excuse(duration: Duration, faults: PlantedMistakes) -> Re
       |c, _, e| {
         e.iter()
           .any(|ev| matches!(ev, Event::Failed(k) if *k == k_req))
-          || c.stage(cid) != Stage::Connected
+          || c.stage(cid) != Stage::Open
       },
     );
     if evs
@@ -8655,9 +8655,9 @@ fn run_critical_stream_excuse(duration: Duration, faults: PlantedMistakes) -> Re
         net.now().saturating_duration_since(t0)
       ));
     }
-    if client.stage(cid) != Stage::Connected {
+    if client.stage(cid) != Stage::Open {
       return Err(format!(
-        "connection left Connected ({:?}) at {:?}",
+        "connection left Open ({:?}) at {:?}",
         client.stage(cid),
         net.now().saturating_duration_since(t0)
       ));
@@ -8814,6 +8814,153 @@ fn critical_stream_small_instructions_do_not_excuse_shut_request() {
     peer.streams[&enc_uni].recv.len() >= enc_before + 192,
     "expected >= 3 small QPACK encoder writes before timeout"
   );
-  assert_eq!(client.stage(cid), Stage::Connected);
+  assert_eq!(client.stage(cid), Stage::Open);
   client.release(net.now(), k_shut);
+}
+
+/// When a same-urgency sibling consumes an exact 16 KiB (`STREAM_CHUNK_LIMIT`) connection grant
+/// returning `Offer::More`, a refused sibling sees `before_room == true`, and the giver then hits
+/// `Offer::Refused` in the same pass (`room = false`), the refused sibling must still be excused.
+#[test]
+fn exact_chunk_turn_still_excuses_connection_blocked_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(277);
+
+  let c_limits = default_test_limits(false)
+    .with_stream_window(128 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  // 16 KiB connection window matches one `STREAM_CHUNK_LIMIT` turn; stream windows stay wide open.
+  t.receive_window(VarInt::from_u32(16 * 1024));
+  t.stream_receive_window(VarInt::from_u32(128 * 1024));
+  let mut net = SimNet::new(9503, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  peer.auto_read = false;
+  let prio = http_semantics::priority::Priority::new(3, true).unwrap();
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/exact-chunk-a"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_a, Bytes::from(vec![b'a'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_a = peer.opened_bi[0];
+  while client
+    .send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024]))
+    .is_ok()
+  {}
+
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/exact-chunk-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  while client
+    .send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024]))
+    .is_ok()
+  {}
+  let t0 = net.now();
+  evs.clear();
+
+  // Advance to `t0 + 15 s` and release exactly one 16 KiB `MAX_DATA` grant by draining `b_a`.
+  // `k_a` consumes all 16 KiB (`Offer::More`), `k_b` is refused, and `k_a` then hits `Blocked`
+  // (`room = false`) in the same pass, extending `k_b`'s write deadline to `t0 + 45 s`.
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(15),
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_a);
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(35),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} despite exact-16KiB turn by same-urgency giver",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Release credit again at `t0 + 35 s` and verify `k_b` now makes progress cleanly.
+  peer.auto_read = true;
+  peer.drain_stream(b_a);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.len() >= 2,
+  );
+  let b_b = peer.opened_bi[1];
+  peer.drain_stream(b_b);
+  assert!(
+    !peer.streams[&b_b].recv.is_empty(),
+    "excused sibling must write once next credit grant arrives"
+  );
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
 }

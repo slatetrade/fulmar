@@ -1989,7 +1989,17 @@ impl<Ro: Role> Conn<Ro> {
     });
     let (facts, judged_err) = if need_judge {
       let (f, e) = self.judge_stream(slot, chosen_end, source);
-      (if by_application { None } else { f }, Some(e))
+      if by_application {
+        // Application-initiated receive-only stops leave the send half live, so never classify the
+        // read error as `Unprocessed` or `IdleClosed`.
+        let mut err = Error::new(e.kind(), RetryClass::Unknown);
+        if let Some(code) = e.code() {
+          err = err.with_code(code);
+        }
+        (None, Some(err))
+      } else {
+        (f, Some(e))
+      }
     } else {
       (None, None)
     };
@@ -2824,7 +2834,14 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
       for (slot, noted_given, noted_room) in refused_slots {
-        let own_window_shut = self.given > noted_given || (noted_room && !excuse_despite_room);
+        // If no stream wrote after `slot` was refused, the only possible update to `room` was the
+        // last giver hitting `Blocked` on its next turn in this same pass (`room = false`).
+        let effective_room = if self.given == noted_given {
+          noted_room && room
+        } else {
+          noted_room
+        };
+        let own_window_shut = self.given > noted_given || (effective_room && !excuse_despite_room);
         if !own_window_shut
           && noted_given > start
           && let Some(s) = self.streams.get_mut(slot)
