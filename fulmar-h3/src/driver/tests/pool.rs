@@ -1483,7 +1483,7 @@ async fn a_path_that_comes_back() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s1_addr = sim_addr(1, 443);
     let s2_addr = sim_addr(2, 443);
@@ -1724,7 +1724,7 @@ async fn one_refused_send() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s_addr = sim_addr(1, 443);
 
@@ -2017,7 +2017,7 @@ async fn a_path_that_answers_no() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(10)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let s1_addr = sim_addr(1, 443);
     let s2_addr = sim_addr(2, 443);
@@ -2127,7 +2127,7 @@ async fn an_old_packet_is_no_sign_of_life() {
       world
         .lock()
         .unwrap()
-        .set_plan(Plan::new().with_delay(Duration::from_micros(500)));
+        .set_plan(Plan::new().with_delay(Duration::from_micros(500)..Duration::from_micros(500)));
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
       let s_addr = sim_addr(1, 443);
 
@@ -3444,7 +3444,7 @@ async fn the_dial() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(10)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
     // 1. http origin -> InvalidMessage, Unprocessed, at once, resolver NOT asked.
@@ -3800,7 +3800,7 @@ async fn one_address_is_dead() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
     // Server 1 accepts the Initial (handshake stays open because we drop its replies, OR we let
@@ -3889,7 +3889,7 @@ async fn heard() {
     world
       .lock()
       .unwrap()
-      .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
+      .set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(5)));
     let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
     let origin = Origin::parse("https://localhost:443").unwrap();
 
@@ -4166,7 +4166,7 @@ async fn the_pool_on_two_networks() {
       world
         .lock()
         .unwrap()
-        .set_plan(Plan::new().with_delay(Duration::from_millis(5)));
+        .set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(5)));
       let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
 
       let tc_ms = [300u64, 500, 800][rng.range(3)];
