@@ -2797,10 +2797,10 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     // 3. Excuse refused streams only when the connection moved and may have been full behind
-    // another refused giver. If a sibling's last octet happens to fill the connection window to
-    // the exact brim without hitting `Blocked`, that single pass does not excuse a refused stream
-    // behind it; a false reset would require hitting the exact brim on every pass for the entire
-    // `write` timeout.
+    // another refused giver. If the streams above empty and leave less than 1 KiB without hitting
+    // `Blocked`, that single pass does not excuse a refused stream behind them; a false reset
+    // would require the streams above to empty and leave less than 1 KiB on every pass for the
+    // entire `write` timeout.
     #[cfg(test)]
     let excuse_despite_room = sc.faults.write_excuse_despite_room;
     #[cfg(not(test))]
@@ -2871,6 +2871,10 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Writes up to `most` bytes from stream `slot`'s piece queue to QUIC.
   fn offer(&mut self, slot: u32, most: usize, hold: bool, sc: &mut Scratch<'_>) -> Offer {
+    debug_assert!(
+      !Ro::IS_CLIENT || self.streams.get(slot).is_none_or(|s| s.facts.is_none()),
+      "a client request that has been judged must not send any more"
+    );
     let Some(id) = self.streams.get(slot).and_then(|s| s.id) else {
       return Offer::Gone { wrote: false };
     };
