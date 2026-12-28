@@ -22,5 +22,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "h3_engine_datagrams"
+path = "fuzz_targets/h3_engine_datagrams.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the fulmar workspace.
 [workspace]
