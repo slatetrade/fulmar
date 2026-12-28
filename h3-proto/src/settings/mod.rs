@@ -37,7 +37,7 @@ impl Settings {
   /// All-zero RFC 9114 §7.2.4.1 wire defaults (used as the baseline when
   /// decoding a peer's `SETTINGS` frame where an omitted
   /// `SETTINGS_MAX_FIELD_SECTION_SIZE` means unlimited).
-  const fn wire_defaults() -> Self {
+  pub(crate) const fn wire_defaults() -> Self {
     Self {
       qpack_max_table_capacity: 0,
       qpack_blocked_streams: 0,
@@ -120,6 +120,28 @@ impl Settings {
   #[must_use = "returns the updated Settings without mutating self"]
   pub const fn with_qpack_blocked_streams(mut self, max_blocked_streams: u64) -> Self {
     self.qpack_blocked_streams = max_blocked_streams;
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_MAX_FIELD_SECTION_SIZE` (`0x06`) set to `size`, or to
+  /// the largest number that a setting can carry.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_max_field_section_size(mut self, size: u64) -> Self {
+    let size = if size > crate::varint::MAX {
+      crate::varint::MAX
+    } else {
+      size
+    };
+    self.max_field_section_size = core::num::NonZeroU64::new(size.wrapping_add(1));
+    self
+  }
+
+  /// Returns a copy with `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`) set to `enabled`.
+  #[inline]
+  #[must_use = "returns the updated Settings without mutating self"]
+  pub const fn with_enable_connect_protocol(mut self, enabled: bool) -> Self {
+    self.enable_connect_protocol = enabled;
     self
   }
 

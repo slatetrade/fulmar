@@ -959,7 +959,15 @@ mod decode_tests {
     let mut cache = SectionCache::empty();
     assert!(cache.is_empty());
     let mut scratch = [0u8; 64];
-    assert!(decode_and_cache(section, &mut scratch, &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        section,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(!cache.is_empty());
     assert!(cache.has_lines_for(section.len()));
 
@@ -991,7 +999,15 @@ mod decode_tests {
 
     // Empty field section caches 0 lines cleanly.
     let empty = [0x00, 0x00];
-    assert!(decode_and_cache(&empty, &mut [], &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        &empty,
+        &mut [],
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(cache.has_lines_for(empty.len()));
     let lines = cache.lines_for(empty.len()).unwrap();
     assert!(lines.is_empty());
@@ -999,7 +1015,12 @@ mod decode_tests {
     assert!(empty_iter.next().unwrap().is_none());
     // Malformed prefix clears any prior cache entry and leaves the cache empty.
     assert!(matches!(
-      decode_and_cache(&[0x01, 0x00], &mut [], &mut cache),
+      decode_and_cache(
+        &[0x01, 0x00],
+        &mut [],
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::Protocol(QpackError::DynamicReference))
     ));
     assert!(cache.is_empty());
@@ -1022,7 +1043,15 @@ mod decode_tests {
     // 8-byte scratch fits each individual line, not 3 cumulatively -> valid streaming fallback.
     let mut cache = SectionCache::empty();
     let mut scratch_8 = [0u8; 8];
-    assert!(decode_and_cache(section, &mut scratch_8, &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        section,
+        &mut scratch_8,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(cache.is_empty());
     assert!(!cache.has_lines_for(section.len()));
 
@@ -1039,7 +1068,12 @@ mod decode_tests {
     // 5-byte scratch cannot fit even a single 6-byte line -> LocalLimit, cache cleared.
     let mut scratch_5 = [0u8; 5];
     assert!(matches!(
-      decode_and_cache(section, &mut scratch_5, &mut cache),
+      decode_and_cache(
+        section,
+        &mut scratch_5,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::LocalLimit)
     ));
     assert!(cache.is_empty());
@@ -1056,7 +1090,15 @@ mod decode_tests {
 
     let mut cache = SectionCache::empty();
     let mut scratch = [0u8; 16];
-    assert!(decode_and_cache(&at_cap, &mut scratch, &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        &at_cap,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(cache.has_lines_for(at_cap.len()));
     let lines = cache.lines_for(at_cap.len()).unwrap();
     assert_eq!(lines.len(), SECTION_CACHE_CAP);
@@ -1073,7 +1115,15 @@ mod decode_tests {
     let mut over_cap = [0xcfu8; SECTION_CACHE_CAP + 3];
     over_cap[0] = 0x00;
     over_cap[1] = 0x00;
-    assert!(decode_and_cache(&over_cap, &mut scratch, &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        &over_cap,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(!cache.has_lines_for(over_cap.len()));
   }
 
@@ -1092,7 +1142,12 @@ mod decode_tests {
     let mut cache = SectionCache::empty();
     let mut scratch = [0u8; 8];
     assert!(matches!(
-      decode_and_cache(bad_huff_after_fill, &mut scratch, &mut cache),
+      decode_and_cache(
+        bad_huff_after_fill,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
     ));
     assert!(!cache.has_lines_for(bad_huff_after_fill.len()));
@@ -1105,7 +1160,12 @@ mod decode_tests {
       0xff, 0x24, // static index 99 (out of range)
     ];
     assert!(matches!(
-      decode_and_cache(local_then_bad_idx, &mut scratch, &mut cache),
+      decode_and_cache(
+        local_then_bad_idx,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::Protocol(QpackError::BadStaticIndex))
     ));
     assert!(!cache.has_lines_for(local_then_bad_idx.len()));
@@ -1126,7 +1186,15 @@ mod decode_tests {
 
     let mut cache = SectionCache::empty();
     let mut scratch = [0xAAu8; 1025];
-    assert!(decode_and_cache(&section, &mut scratch, &mut cache).is_ok());
+    assert!(
+      decode_and_cache(
+        &section,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      )
+      .is_ok()
+    );
     assert!(!cache.has_lines_for(section.len()));
     // Line 2 streamed directly into scratch[0..1024], leaving scratch[1024] untouched.
     assert!(scratch[..1024].iter().all(|&b| b == b'0'));
@@ -1140,7 +1208,12 @@ mod decode_tests {
       0x21, b'y', 0xff, 0x82, 0x04, // y: 641-byte Huffman value (bad trailing padding)
     ]);
     assert!(matches!(
-      decode_and_cache(&bad, &mut scratch[..1024], &mut cache),
+      decode_and_cache(
+        &bad,
+        &mut scratch[..1024],
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::Protocol(QpackError::HuffmanPadding))
     ));
     assert!(!cache.has_lines_for(bad.len()));
@@ -1244,7 +1317,13 @@ mod decode_tests {
     // Cached decode path (`decode_and_cache` -> `field_lines_from_cache`)
     // preserves `never_index()` and obs-text bytes identically.
     let mut cache = SectionCache::empty();
-    decode_and_cache(&wire[..n], &mut scratch, &mut cache).unwrap();
+    decode_and_cache(
+      &wire[..n],
+      &mut scratch,
+      &mut cache,
+      crate::qpack::SectionLimits::DEFAULT,
+    )
+    .unwrap();
     let lines = cache.lines_for(n).expect("cached");
     let mut cached_it = field_lines_from_cache(&wire[..n], &scratch, lines);
     for &(en, ev, eni) in expected {
@@ -1267,7 +1346,12 @@ mod decode_tests {
     let mut scratch = [0u8; 64];
     let mut cache = SectionCache::empty();
     assert!(matches!(
-      decode_and_cache(&over_lines, &mut scratch, &mut cache),
+      decode_and_cache(
+        &over_lines,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::LocalLimit)
     ));
     assert!(!cache.has_lines_for(over_lines.len()));
@@ -1281,7 +1365,12 @@ mod decode_tests {
     over_then_wire[tail] = 0xff;
     over_then_wire[tail + 1] = 0x24;
     assert!(matches!(
-      decode_and_cache(&over_then_wire, &mut scratch, &mut cache),
+      decode_and_cache(
+        &over_then_wire,
+        &mut scratch,
+        &mut cache,
+        crate::qpack::SectionLimits::DEFAULT
+      ),
       Err(DecodeSectionError::Protocol(QpackError::BadStaticIndex))
     ));
   }

@@ -649,8 +649,6 @@ fn validate_runs_clean() {
 
 // ── connection handle + drain (client role) ───────────────────────────────────
 
-type StaticConnection<Ro> = h3_proto::Connection<'static, 'static, 'static, 'static, 'static, Ro>;
-
 /// One full receive step: `handle_stream` → drain frames → drain transmits
 /// → drain events.
 ///
@@ -662,7 +660,7 @@ type StaticConnection<Ro> = h3_proto::Connection<'static, 'static, 'static, 'sta
 /// would surface as a test failure — which is why its arguments go through
 /// `black_box` at the call sites below.
 fn handle_step(
-  conn: &mut StaticConnection<h3_proto::Client>,
+  conn: &mut h3_proto::Connection<h3_proto::Client>,
   bytes: &[u8],
   scratch: &mut [u8],
 ) -> bool {
@@ -687,7 +685,7 @@ fn handle_step(
 #[test]
 fn connection_handle_step_runs_clean() {
   use h3_proto::Connection;
-  let mut conn = Connection::<h3_proto::Client>::new();
+  let mut conn = Connection::<h3_proto::Client>::new(h3_proto::Limits::new());
   let mut scratch = [0u8; 4096];
 
   // Arbitrary bytes: a partial HEADERS frame header (type=0x01, length=5).
@@ -720,7 +718,7 @@ fn connection_handle_step_runs_clean() {
 /// its identifier checks and the coalesced event in release, with its arguments
 /// through `black_box` at the call sites below.
 fn control_step(
-  conn: &mut StaticConnection<h3_proto::Client>,
+  conn: &mut h3_proto::Connection<h3_proto::Client>,
   bytes: &[u8],
   scratch: &mut [u8],
 ) -> bool {
@@ -736,7 +734,7 @@ fn control_step(
 #[test]
 fn connection_goaway_step_runs_clean() {
   use h3_proto::Connection;
-  let mut conn = Connection::<h3_proto::Client>::new();
+  let mut conn = Connection::<h3_proto::Client>::new(h3_proto::Limits::new());
   let mut scratch = [0u8; 256];
 
   // The peer's control stream: its type byte, then an empty SETTINGS frame.
@@ -781,7 +779,7 @@ fn connection_goaway_step_runs_clean() {
 /// Registers request stream `request`, sends (or repeats) our GOAWAY, then drains
 /// transmits and events. The same NOTE as `handle_step`: a smoke, not a link
 /// proof, run in release with its arguments through `black_box` below.
-fn goaway_send_step(conn: &mut StaticConnection<h3_proto::Server>, request: u64) -> bool {
+fn goaway_send_step(conn: &mut h3_proto::Connection<h3_proto::Server>, request: u64) -> bool {
   use h3_proto::event::{StreamId, StreamRole};
   conn.provide_stream(StreamRole::Request, StreamId::new(request));
   let sent = conn.goaway().is_ok();
@@ -796,7 +794,7 @@ fn connection_goaway_send_runs_clean() {
     Connection,
     event::{StreamId, StreamRole},
   };
-  let mut conn = Connection::<h3_proto::Server>::new();
+  let mut conn = Connection::<h3_proto::Server>::new(h3_proto::Limits::new());
   assert!(black_box(conn.start()).is_ok());
   conn.provide_stream(
     black_box(StreamRole::ControlOut),
@@ -808,7 +806,7 @@ fn connection_goaway_send_runs_clean() {
   assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
   // A request id past the QUIC range — the largest `u64` that is a client-initiated
   // bidirectional ID — leaves no ID to carry: no GOAWAY, no overflow.
-  let mut far = Connection::<h3_proto::Server>::new();
+  let mut far = Connection::<h3_proto::Server>::new(h3_proto::Limits::new());
   assert!(black_box(far.start()).is_ok());
   far.provide_stream(
     black_box(StreamRole::ControlOut),
