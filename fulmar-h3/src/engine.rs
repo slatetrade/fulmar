@@ -1370,6 +1370,19 @@ impl<Ro: Role> Engine<Ro> {
     self.get(conn).map_or(Stage::Closed, |c| c.stage)
   }
 
+  /// Returns the error recorded when `conn` entered [`Stage::Closing`], matching the error
+  /// [`Event::Closed`] carries once draining finishes.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn closing_error(&self, conn: ConnId) -> Option<&Error> {
+    self.get(conn).and_then(|c| {
+      if c.stage == Stage::Closing {
+        c.why.as_ref()
+      } else {
+        None
+      }
+    })
+  }
+
   /// Returns a read-only [`ConnView`] of `conn`, or `None` if `conn` names nothing.
   pub fn info(&self, conn: ConnId) -> Option<ConnView<'_>> {
     self.get(conn).map(|c| ConnView {

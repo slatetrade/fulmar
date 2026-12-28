@@ -12,7 +12,7 @@ use crate::{
 };
 use core::{fmt, time::Duration};
 use fulmar_proto::{OptionsError, Timeouts};
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 /// Validated client configuration shared across [`Engine<Client>`](crate::engine::Engine)
 /// instances.
@@ -22,6 +22,7 @@ pub struct ClientConfig {
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
   pub(crate) keep_alive: Option<Duration>,
+  pub(crate) local_address: Option<IpAddr>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -54,6 +55,7 @@ impl ClientConfig {
       limits: options.limits,
       timeouts: options.timeouts,
       keep_alive: options.keep_alive,
+      local_address: options.local_address,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
       #[cfg(test)]
@@ -83,6 +85,11 @@ impl ClientConfig {
   pub const fn keep_alive(&self) -> Option<Duration> {
     self.keep_alive
   }
+
+  /// Returns the configured local bind IP address, if any.
+  pub const fn local_address(&self) -> Option<IpAddr> {
+    self.local_address
+  }
 }
 
 impl fmt::Debug for ClientConfig {
@@ -91,6 +98,7 @@ impl fmt::Debug for ClientConfig {
       .field("limits", &self.limits)
       .field("timeouts", &self.timeouts)
       .field("keep_alive", &self.keep_alive)
+      .field("local_address", &self.local_address)
       .finish_non_exhaustive()
   }
 }
