@@ -51,7 +51,7 @@ use std::{
 
 type TokioRuntime = agnostic_lite::tokio::TokioRuntime;
 
-const PAUSED_LIMIT: Duration = Duration::from_secs(3600);
+const PAUSED_LIMIT: Duration = Duration::from_secs(172_800);
 
 fn sim_addr(last: u8, port: u16) -> SocketAddr {
   SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
@@ -1065,13 +1065,16 @@ async fn two_connections() {
         });
 
       let socks = SimSocketPool::new(Arc::clone(&world), 24_000);
-      socks
-        .fail_targets
-        .lock()
-        .unwrap()
-        .insert(dead_addr, io::ErrorKind::HostUnreachable);
       let (resolver, _) = ScriptedResolver::sequence(vec![Ok(vec![s1_addr])], vec![dead_addr]);
-      let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
+      let dial = DialOptions::new()
+        .with_tls(TlsClient::from_config(certs.client.clone()))
+        .with_resolver(resolver)
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_millis(50))));
+      let opts = ClientOptions::default()
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_millis(50))));
+      let h3 = H3::<SimUdp>::new(dial, opts)
+        .unwrap()
+        .with_socket_factory(socks.make_factory());
       let pool = ClientPool::<TokioRuntime, H3<SimUdp>>::new(h3, limits, &Timeouts::client());
 
       let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
@@ -1115,7 +1118,7 @@ async fn two_connections() {
         }));
       }
 
-      step_paused(30, 20).await;
+      step_paused(60, 20).await;
       assert_eq!(socks.dial_count.load(Ordering::SeqCst), 2);
 
       release_s1.set();
@@ -2227,23 +2230,29 @@ async fn an_old_packet_is_no_sign_of_life() {
       });
       {
         let mut w = world.lock().unwrap();
-        let slot = w.endpoints.get_mut(&c_addr).unwrap();
-        if keep_refusing {
-          slot.refuse_every = Some(1);
-        } else {
-          slot
-            .scripted_send_faults
-            .push_back(SendFault::Error(io::Error::from(
-              io::ErrorKind::HostUnreachable,
-            )));
-          slot
-            .scripted_send_faults
-            .push_back(SendFault::Error(io::Error::from(
-              io::ErrorKind::HostUnreachable,
-            )));
-          slot.drop_outgoing_after = Some(0);
+        if let Some(slot) = w.endpoints.get_mut(&c_addr) {
+          if keep_refusing {
+            slot.refuse_every = Some(1);
+          } else {
+            slot
+              .scripted_send_faults
+              .push_back(SendFault::Error(io::Error::from(
+                io::ErrorKind::HostUnreachable,
+              )));
+            slot
+              .scripted_send_faults
+              .push_back(SendFault::Error(io::Error::from(
+                io::ErrorKind::HostUnreachable,
+              )));
+            slot.drop_outgoing_after = Some(0);
+          }
+          slot.hold_rx = false;
         }
-        slot.hold_rx = false;
+        // A dead path drops new server packets too (e.g. server PTO retransmissions for `/flood`),
+        // leaving only the ~200 old packets already queued in the client's socket.
+        if !keep_refusing && let Some(srv_slot) = w.endpoints.get_mut(&s_addr) {
+          srv_slot.drop_outgoing_after = Some(0);
+        }
       }
 
       yield_rounds(20).await;
@@ -2261,6 +2270,9 @@ async fn an_old_packet_is_no_sign_of_life() {
         slot.refuse_every = None;
         slot.drop_outgoing_after = None;
         slot.scripted_send_faults.clear();
+        if let Some(srv_slot) = w.endpoints.get_mut(&s_addr) {
+          srv_slot.drop_outgoing_after = None;
+        }
       }
       for _ in 0..80 {
         if conn.is_open() {

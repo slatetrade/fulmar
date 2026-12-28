@@ -764,12 +764,7 @@ fn loom_answer() {
       assert_eq!(janitor_handle.queued(), 0);
     });
 
-    let mut published = Published {
-      open: true,
-      free: 4,
-      queued: 2,
-      state: Change::Open,
-    };
+    let mut published = Published::new();
     let err = SendError::new(Error::new(ErrorKind::Closed, RetryClass::Unprocessed), None);
     let (w1, w2) = answer_reply(
       &hub,

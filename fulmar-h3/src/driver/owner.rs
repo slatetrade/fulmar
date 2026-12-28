@@ -191,9 +191,7 @@ pub(crate) struct ClientHubStats {
   failed: AtomicU32,
   unreachable: AtomicU32,
   streams: AtomicU32,
-  queued: AtomicU32,
   surprises: AtomicU32,
-  answers_dropped: AtomicU32,
   connections: AtomicU8,
   handshakes_failed: AtomicU8,
   panics: AtomicU8,
@@ -213,9 +211,7 @@ impl HubStatsOps for ClientHubStats {
       failed: AtomicU32::new(u32::try_from(stats.failed).unwrap_or(u32::MAX)),
       unreachable: AtomicU32::new(u32::try_from(stats.unreachable).unwrap_or(u32::MAX)),
       streams: AtomicU32::new(u32::try_from(stats.streams).unwrap_or(u32::MAX)),
-      queued: AtomicU32::new(u32::try_from(stats.queued).unwrap_or(u32::MAX)),
       surprises: AtomicU32::new(u32::try_from(stats.surprises).unwrap_or(u32::MAX)),
-      answers_dropped: AtomicU32::new(u32::try_from(stats.answers_dropped).unwrap_or(u32::MAX)),
       connections: AtomicU8::new(u8::try_from(stats.connections).unwrap_or(u8::MAX)),
       handshakes_failed: AtomicU8::new(u8::try_from(stats.handshakes_failed).unwrap_or(u8::MAX)),
       panics: AtomicU8::new(u8::try_from(stats.panics).unwrap_or(u8::MAX)),
@@ -257,9 +253,7 @@ impl HubStatsOps for ClientHubStats {
     update_u32!(failed);
     update_u32!(unreachable);
     update_u32!(streams);
-    update_u32!(queued);
     update_u32!(surprises);
-    update_u32!(answers_dropped);
     update_u8!(connections);
     update_u8!(handshakes_failed);
     update_u8!(panics);
@@ -280,7 +274,7 @@ impl HubStatsOps for ClientHubStats {
       handshakes_failed: u64::from(self.handshakes_failed.load(Ordering::Relaxed)),
       foreign: 0,
       foreign_dropped: 0,
-      answers_dropped: u64::from(self.answers_dropped.load(Ordering::Relaxed)),
+      answers_dropped: 0,
       panics: u64::from(self.panics.load(Ordering::Relaxed)),
       endpoint_panics: u64::from(self.endpoint_panics.load(Ordering::Relaxed)),
       unreachable: u64::from(self.unreachable.load(Ordering::Relaxed)),
@@ -288,7 +282,7 @@ impl HubStatsOps for ClientHubStats {
       streams: u64::from(self.streams.load(Ordering::Relaxed)),
       opened: u64::from(self.opened.load(Ordering::Relaxed)),
       failed: u64::from(self.failed.load(Ordering::Relaxed)),
-      queued: u64::from(self.queued.load(Ordering::Relaxed)),
+      queued: 0,
       body_in: self.body_in.load(Ordering::Relaxed),
       body_out: self.body_out.load(Ordering::Relaxed),
       surprises: u64::from(self.surprises.load(Ordering::Relaxed)),
@@ -425,7 +419,7 @@ pub(crate) struct Told {
   pub(crate) state: Change,
   pub(crate) reported: Change,
   pub(crate) waker: Option<Waker>,
-  pub(crate) refusal: Option<Box<Error>>,
+  pub(crate) refusal: Option<Error>,
 }
 
 impl Told {
@@ -451,8 +445,6 @@ pub(crate) fn park_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Wake
 /// Tracks the last-published pool state on the owner so unchanged rounds skip atomics and locks.
 #[derive(Clone, Copy)]
 pub(crate) struct Published {
-  pub(crate) free: u32,
-  pub(crate) queued: u32,
   pub(crate) open: bool,
   pub(crate) state: Change,
 }
@@ -460,8 +452,6 @@ pub(crate) struct Published {
 impl Published {
   pub(crate) const fn new() -> Self {
     Self {
-      free: 0,
-      queued: 0,
       open: true,
       state: Change::Open,
     }
@@ -484,18 +474,14 @@ pub(crate) fn show_hub<Ro: DriverRole<S>, S: Sharing>(
     (open, free, queued)
   };
   // The three come first: the pool asks `is_open` as soon as it hears of a change.
-  let free_u32 = u32::try_from(free).unwrap_or(u32::MAX);
-  let queued_u32 = u32::try_from(queued).unwrap_or(u32::MAX);
   if published.open != open {
     published.open = open;
     hub.open.set(open);
   }
-  if published.free != free_u32 {
-    published.free = free_u32;
+  if hub.free.load(Ordering::Relaxed) != free {
     hub.free.store(free, Ordering::Release);
   }
-  if published.queued != queued_u32 {
-    published.queued = queued_u32;
+  if hub.queued.load(Ordering::Relaxed) != queued {
     hub.queued.store(queued, Ordering::Release);
   }
   // `Ended` is said when the socket has gone, in every way in which it can go, and not when the
@@ -547,7 +533,7 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) free: AtomicUsize,
   pub(crate) queued: AtomicUsize,
   pub(crate) change: S::Lock<Told>,
-  pub(crate) handles: AtomicUsize,
+  pub(crate) handles: AtomicU32,
   pub(crate) clock: fn() -> Instant,
   pub(crate) config: Ro::Config,
   #[cfg(test)]
@@ -563,7 +549,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       free: AtomicUsize::new(0),
       queued: AtomicUsize::new(0),
       change: Lock::new(Told::new()),
-      handles: AtomicUsize::new(0),
+      handles: AtomicU32::new(0),
       clock,
       config,
       #[cfg(test)]
@@ -572,14 +558,18 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   }
 
   pub(crate) fn load_stats(&self) -> Stats {
-    self.stats.load()
+    let mut stats = self.stats.load();
+    if Ro::IS_CLIENT {
+      stats.queued = self.queued.load(Ordering::Relaxed) as u64;
+    }
+    stats
   }
 
   /// Records the first refusal error; subsequent calls do not overwrite it.
   pub(crate) fn store_refusal_once(&self, err: Error) {
     self.change.with(|told| {
       if told.refusal.is_none() {
-        told.refusal = Some(Box::new(err));
+        told.refusal = Some(err);
       }
     });
   }
@@ -588,7 +578,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
   pub(crate) fn load_refusal_or_closed(&self) -> Error {
     self
       .change
-      .with(|told| told.refusal.as_deref().cloned())
+      .with(|told| told.refusal.clone())
       .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unprocessed))
   }
 }
@@ -674,6 +664,15 @@ impl<Ro: Role> BodyReader for EngineBodyReader<'_, Ro> {
   }
 }
 
+const FLAG_WAS_CONNECTED: u8 = 1 << 0;
+const FLAG_HAD_OPEN_AT_END: u8 = 1 << 1;
+const FLAG_IO_ABORTED: u8 = 1 << 2;
+const FLAG_REFUSAL_STORED: u8 = 1 << 3;
+const FLAG_HANDLES_GONE: u8 = 1 << 4;
+const FLAG_SHUTDOWN_SENT_FOR_HANDLES: u8 = 1 << 5;
+const FLAG_FINISHED: u8 = 1 << 6;
+const FLAG_WRITE_BACKOFF: u8 = 1 << 7;
+
 /// Single-task owner driving an [`Engine`], its UDP socket, timer, ports, and handle [`Inbox`].
 pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   engine: Engine<Ro>,
@@ -681,20 +680,13 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: VecDeque<Command<Ro, S>>,
+  commands: Option<Box<VecDeque<Command<Ro, S>>>>,
   staged: Option<Box<StagedPacket>>,
-  closed: Option<Box<Error>>,
+  closed: Option<Error>,
   ports: Option<Box<Ports<S>>>,
   published: Published,
   consecutive_recv_errors: u8,
-  was_connected: bool,
-  had_open_at_end: bool,
-  io_aborted: bool,
-  refusal_stored: bool,
-  handles_gone: bool,
-  shutdown_sent_for_handles: bool,
-  finished: bool,
-  write_backoff: bool,
+  flags: u8,
   #[cfg(test)]
   ignore_write_backoff: bool,
   #[cfg(test)]
@@ -707,9 +699,25 @@ impl<Ro: DriverRole<S>, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Owner")
       .field("has_socket", &self.io.is_some())
-      .field("was_connected", &self.was_connected)
+      .field("was_connected", &self.flag(FLAG_WAS_CONNECTED))
       .field("closed", &self.closed.is_some())
       .finish_non_exhaustive()
+  }
+}
+
+impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
+  #[inline]
+  fn flag(&self, bit: u8) -> bool {
+    (self.flags & bit) != 0
+  }
+
+  #[inline]
+  fn set_flag(&mut self, bit: u8, on: bool) {
+    if on {
+      self.flags |= bit;
+    } else {
+      self.flags &= !bit;
+    }
   }
 }
 
@@ -728,20 +736,13 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: VecDeque::new(),
+      commands: None,
       staged: None,
       closed: None,
       ports: None,
       published: Published::new(),
       consecutive_recv_errors: 0,
-      was_connected: false,
-      had_open_at_end: false,
-      io_aborted: false,
-      refusal_stored: false,
-      handles_gone: false,
-      shutdown_sent_for_handles: false,
-      finished: false,
-      write_backoff: false,
+      flags: 0,
       #[cfg(test)]
       ignore_write_backoff: false,
       #[cfg(test)]
@@ -767,20 +768,13 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       io: Some(io),
       timer: LazyTimer::new(),
       hub,
-      commands: VecDeque::new(),
+      commands: None,
       staged: None,
       closed: None,
       ports: None,
       published: Published::new(),
       consecutive_recv_errors: 0,
-      was_connected: false,
-      had_open_at_end: false,
-      io_aborted: false,
-      refusal_stored: false,
-      handles_gone: false,
-      shutdown_sent_for_handles: false,
-      finished: false,
-      write_backoff: false,
+      flags: 0,
       ignore_write_backoff: false,
       wait_for_closed_on_connect: false,
       on_event: Some(Box::new(on_event)),
@@ -816,7 +810,7 @@ where
   /// open), and inbox (last).
   pub(crate) fn poll(&mut self, cx: &mut Context<'_>, mode: PollMode) -> Poll<OwnerDone> {
     let mut connected_info = None;
-    if self.finished {
+    if self.flag(FLAG_FINISHED) {
       return Poll::Ready(OwnerDone::Closed(Ok(())));
     }
     if let Some(done) = self.take_ready(mode, &mut connected_info) {
@@ -868,7 +862,7 @@ where
       // saw `poll_writable` ready followed by an immediate `WouldBlock`, cap the sleep at 1 ms
       // instead of trusting `poll_writable` again in this poll.
       let now = LazyTimer::<U::Runtime>::now();
-      let deadline = if self.write_backoff && self.staged.is_some() {
+      let deadline = if self.flag(FLAG_WRITE_BACKOFF) && self.staged.is_some() {
         let retry_at = now.checked_add(WRITE_RETRY_DELAY);
         match (self.engine.poll_timeout(), retry_at) {
           (Some(eng), Some(retry)) => Some(eng.min(retry)),
@@ -879,7 +873,7 @@ where
         self.engine.poll_timeout()
       };
       let mut wake_again = if self.timer.poll(cx, now, deadline).is_ready() {
-        self.write_backoff = false;
+        self.set_flag(FLAG_WRITE_BACKOFF, false);
         true
       } else {
         false
@@ -888,7 +882,7 @@ where
       // 2. Staged packet: ask socket writability unless backed off onto the 1 ms timer.
       if !wake_again
         && self.staged.is_some()
-        && !self.write_backoff
+        && !self.flag(FLAG_WRITE_BACKOFF)
         && let Some(io) = self.io.as_ref()
       {
         match io.poll_writable(cx) {
@@ -899,7 +893,7 @@ where
           }
           Poll::Ready(Err(err)) => {
             self.staged = None;
-            self.write_backoff = false;
+            self.set_flag(FLAG_WRITE_BACKOFF, false);
             send_state = SendPollState::default();
             let now = LazyTimer::<U::Runtime>::now();
             if err.kind() == io::ErrorKind::ConnectionRefused
@@ -957,29 +951,39 @@ where
     // 1. Inbox: take all waiting commands into `self.commands`, then execute at most 256.
     // Unexecuted commands remain in `self.commands` at every moment so unwinding in `Drop`
     // answers all remaining `Open` and `Collect` commands.
-    if self.commands.is_empty() {
-      let mut buf = Vec::from(core::mem::take(&mut self.commands));
-      self.hub.inbox.take(&mut buf);
-      self.commands = VecDeque::from(buf);
+    if let Some(cmds) = self.commands.as_mut() {
+      if cmds.is_empty() {
+        let mut buf = Vec::from(core::mem::take(&mut **cmds));
+        self.hub.inbox.take(&mut buf);
+        **cmds = VecDeque::from(buf);
+      } else {
+        let mut incoming = Vec::new();
+        self.hub.inbox.take(&mut incoming);
+        cmds.extend(incoming);
+      }
     } else {
       let mut incoming = Vec::new();
       self.hub.inbox.take(&mut incoming);
-      self.commands.extend(incoming);
+      if !incoming.is_empty() {
+        self.commands = Some(Box::new(VecDeque::from(incoming)));
+      }
     }
     let mut carried = 0usize;
     while carried < MAX_COMMANDS_PER_ROUND {
-      let Some(cmd) = self.commands.pop_front() else {
+      let Some(cmd) = self.commands.as_mut().and_then(|cmds| cmds.pop_front()) else {
         break;
       };
       carried = carried.saturating_add(1);
       did = true;
       self.handle_command(cmd, now, lease);
     }
-    if self.commands.is_empty() && self.commands.capacity() > MIN_TABLE_SHRINK {
-      self.commands.shrink_to(MIN_TABLE_SHRINK);
-    }
-    if !self.commands.is_empty() {
-      did = true;
+    if let Some(cmds) = self.commands.as_mut() {
+      if cmds.is_empty() && cmds.capacity() > MIN_TABLE_SHRINK {
+        cmds.shrink_to(MIN_TABLE_SHRINK);
+      }
+      if !cmds.is_empty() {
+        did = true;
+      }
     }
     if let Some(ports) = self.ports.as_mut() {
       ports.poll_take_pulls();
@@ -1031,7 +1035,7 @@ where
         did = true;
         send_state.blocked = false;
         send_state.believed_writable = false;
-        self.write_backoff = false;
+        self.set_flag(FLAG_WRITE_BACKOFF, false);
       }
       if outcome.blocked {
         send_state.blocked = true;
@@ -1041,13 +1045,13 @@ where
           #[cfg(not(test))]
           let enable_backoff = true;
           if enable_backoff {
-            self.write_backoff = true;
+            self.set_flag(FLAG_WRITE_BACKOFF, true);
           }
         }
       }
     }
     if self.staged.is_none() {
-      self.write_backoff = false;
+      self.set_flag(FLAG_WRITE_BACKOFF, false);
       send_state.blocked = false;
     }
     self.observe_stage_and_socket(lease);
@@ -1208,14 +1212,14 @@ where
         }
         self.consecutive_recv_errors = self.consecutive_recv_errors.saturating_add(1);
         if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-          let class = if self.was_connected {
+          let class = if self.flag(FLAG_WAS_CONNECTED) {
             RetryClass::Unknown
           } else {
             RetryClass::Unprocessed
           };
           let io_err = Error::new(ErrorKind::Io, class).with_source(err);
           self.record_close_error(io_err, false);
-          if self.io_aborted
+          if self.flag(FLAG_IO_ABORTED)
             && let Some(conn) = self.conn_id()
           {
             self.engine.abort(now, conn, Code::INTERNAL_ERROR);
@@ -1223,7 +1227,7 @@ where
           self.flush_drop_packets(now);
           self.io = None;
           self.staged = None;
-          self.write_backoff = false;
+          self.set_flag(FLAG_WRITE_BACKOFF, false);
         }
         true
       }
@@ -1520,7 +1524,7 @@ where
         }
       }
       Command::HandlesGone => {
-        self.handles_gone = true;
+        self.set_flag(FLAG_HANDLES_GONE, true);
         self.maybe_shutdown_on_handles_gone(now);
       }
       #[cfg(test)]
@@ -1559,7 +1563,7 @@ where
     if Ro::IS_CLIENT {
       match &event {
         Event::Connected(id) => {
-          self.was_connected = true;
+          self.set_flag(FLAG_WAS_CONNECTED, true);
           if let PollMode::Connecting {
             local_addr,
             peer,
@@ -1573,15 +1577,15 @@ where
         Event::Closed(_id, err) => {
           let stats = self.engine.stats();
           if stats.streams() > 0 || stats.queued() > 0 {
-            self.had_open_at_end = true;
+            self.set_flag(FLAG_HAD_OPEN_AT_END, true);
           }
-          if !self.refusal_stored {
+          if !self.flag(FLAG_REFUSAL_STORED) {
             self.record_refusal_from_closed(err);
           }
           self.record_close_error(err.clone(), true);
           self.io = None;
           self.staged = None;
-          self.write_backoff = false;
+          self.set_flag(FLAG_WRITE_BACKOFF, false);
         }
         Event::Head(key) => {
           self.handle_client_head(*key, now, lease);
@@ -1614,7 +1618,7 @@ where
           if let Some(conn) = self.conn_id()
             && matches!(self.engine.stage(conn), Stage::Closing | Stage::Closed)
           {
-            self.had_open_at_end = true;
+            self.set_flag(FLAG_HAD_OPEN_AT_END, true);
           }
           self.handle_client_failed(*key, now, lease);
         }
@@ -1673,17 +1677,17 @@ where
     if matches!(stage, Stage::Closing | Stage::Closed) {
       let stats = self.engine.stats();
       if stats.streams() > 0 || stats.queued() > 0 {
-        self.had_open_at_end = true;
+        self.set_flag(FLAG_HAD_OPEN_AT_END, true);
       }
     }
     if stage == Stage::Closing && self.staged.as_ref().is_some_and(|pkt| !pkt.is_close) {
       self.staged = None;
-      self.write_backoff = false;
+      self.set_flag(FLAG_WRITE_BACKOFF, false);
     }
     if stage == Stage::Closed && self.io.is_some() {
       self.io = None;
       self.staged = None;
-      self.write_backoff = false;
+      self.set_flag(FLAG_WRITE_BACKOFF, false);
       let w = self.show(false);
       push_or_wake(lease, w);
     }
@@ -1693,8 +1697,8 @@ where
   /// recorded always wins over a socket I/O error.
   fn record_close_error(&mut self, err: Error, from_engine: bool) {
     if from_engine {
-      if !self.io_aborted && self.closed.is_none() {
-        self.closed = Some(Box::new(err));
+      if !self.flag(FLAG_IO_ABORTED) && self.closed.is_none() {
+        self.closed = Some(err);
       }
       return;
     }
@@ -1706,13 +1710,13 @@ where
     {
       let stats = self.engine.stats();
       if stats.streams() == 0 && stats.queued() == 0 && self.closed.is_none() {
-        self.closed = Some(Box::new(engine_err));
+        self.closed = Some(engine_err);
       }
       return;
     }
     if self.closed.is_none() {
-      self.closed = Some(Box::new(err));
-      self.io_aborted = true;
+      self.closed = Some(err);
+      self.set_flag(FLAG_IO_ABORTED, true);
     }
   }
 
@@ -1734,7 +1738,7 @@ where
         #[cfg(not(test))]
         let fast_close = true;
         if fast_close
-          && !self.was_connected
+          && !self.flag(FLAG_WAS_CONNECTED)
           && self.closed.is_none()
           && let Some(conn) = self.conn_id()
           && let Some(err) = self.engine.closing_error(conn).cloned()
@@ -1744,18 +1748,18 @@ where
           self.record_close_error(err, true);
           self.io = None;
           self.staged = None;
-          self.write_backoff = false;
+          self.set_flag(FLAG_WRITE_BACKOFF, false);
         }
-        if let Some(err) = self.closed.as_deref().cloned() {
+        if let Some(err) = self.closed.clone() {
           self.finish(false);
           return Some(OwnerDone::Closed(Err(err)));
         }
         None
       }
       PollMode::Running => {
-        let err = self.closed.as_deref().cloned()?;
+        let err = self.closed.clone()?;
         self.finish(false);
-        if self.io_aborted {
+        if self.flag(FLAG_IO_ABORTED) {
           return Some(OwnerDone::Closed(Err(err)));
         }
         if self.is_clean_client_close(&err) {
@@ -1768,7 +1772,7 @@ where
   }
 
   fn is_clean_client_close(&self, err: &Error) -> bool {
-    if !self.was_connected || self.had_open_at_end {
+    if !self.flag(FLAG_WAS_CONNECTED) || self.flag(FLAG_HAD_OPEN_AT_END) {
       return false;
     }
     match err.kind() {
@@ -1812,10 +1816,11 @@ where
   }
 
   fn publish(&mut self) {
+    let w = self.show(false);
     let current = self.engine.stats();
     self.hub.stats.publish(&current);
     self.maybe_publish_refusal();
-    if let Some(w) = self.show(false) {
+    if let Some(w) = w {
       w.wake();
     }
   }
@@ -1864,12 +1869,12 @@ where
   }
 
   fn maybe_shutdown_on_handles_gone(&mut self, now: Instant) {
-    if self.handles_gone
-      && !self.shutdown_sent_for_handles
+    if self.flag(FLAG_HANDLES_GONE)
+      && !self.flag(FLAG_SHUTDOWN_SENT_FOR_HANDLES)
       && self.ports.as_ref().is_none_or(|p| p.is_empty())
       && let Some(conn) = self.conn_id()
     {
-      self.shutdown_sent_for_handles = true;
+      self.set_flag(FLAG_SHUTDOWN_SENT_FOR_HANDLES, true);
       self.engine.shutdown(now, conn);
     }
   }
@@ -1916,21 +1921,21 @@ where
   /// 4. Drain every remaining port (reply, collector, cell with yield-retry, drop receiver, release).
   /// 5. Call all collected wakers outside any lock.
   pub(crate) fn finish(&mut self, panicking: bool) {
-    if self.finished {
+    if self.flag(FLAG_FINISHED) {
       return;
     }
-    self.finished = true;
+    self.set_flag(FLAG_FINISHED, true);
 
     let now = LazyTimer::<U::Runtime>::now();
 
     // Step 1: store refusal, abort (when not panicking), flush at most 2 packets, drop socket.
     if !panicking {
       self.maybe_publish_refusal();
-      if !self.refusal_stored {
-        if let Some(closed) = self.closed.as_deref().cloned() {
+      if !self.flag(FLAG_REFUSAL_STORED) {
+        if let Some(closed) = self.closed.clone() {
           self.record_refusal_from_closed(&closed);
         } else {
-          self.refusal_stored = true;
+          self.set_flag(FLAG_REFUSAL_STORED, true);
           self
             .hub
             .store_refusal_once(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
@@ -1947,15 +1952,15 @@ where
         }
         self.flush_drop_packets(now);
       }
-    } else if !self.refusal_stored {
-      self.refusal_stored = true;
+    } else if !self.flag(FLAG_REFUSAL_STORED) {
+      self.set_flag(FLAG_REFUSAL_STORED, true);
       self
         .hub
         .store_refusal_once(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
     }
     self.io = None;
     self.staged = None;
-    self.write_backoff = false;
+    self.set_flag(FLAG_WRITE_BACKOFF, false);
 
     let mut wake = Vec::new();
     if let Some(w) = self.show(panicking) {
@@ -1969,20 +1974,23 @@ where
 
     // Step 2: close inbox after the socket is gone; anything left goes behind `self.commands`.
     let rest = self.hub.inbox.close();
-    self.commands.extend(rest);
+    let queued = self.commands.take();
 
-    // Step 3: drain `self.commands`.
+    // Step 3: drain `self.commands` followed by `rest`.
     #[cfg(fulmar_loom)]
     let skip_box = loom_fault() == LoomFault::FinBox;
     #[cfg(not(fulmar_loom))]
     let skip_box = false;
 
-    if skip_box {
-      self.commands.clear();
-    } else {
+    if !skip_box {
       let refusal_err = self.hub.load_refusal_or_closed();
       let stream_window = self.client_stream_window();
-      while let Some(cmd) = self.commands.pop_front() {
+      let mut drain = match queued {
+        Some(cmds) => *cmds,
+        None => VecDeque::new(),
+      };
+      drain.extend(rest);
+      while let Some(cmd) = drain.pop_front() {
         match cmd {
           Command::Open(open) => {
             let reply = open.reply.clone();
@@ -2091,7 +2099,7 @@ where
     };
     let fallback = if panicking {
       Error::new(ErrorKind::Internal, RetryClass::Unknown)
-    } else if let Some(closed) = self.closed.as_deref() {
+    } else if let Some(closed) = self.closed.as_ref() {
       // If a connection fell behind the wall and took its keys along (`let_go`), the error is
       // `Internal` with the class of `Event::Closed` (and without the request).
       if closed.kind() == ErrorKind::Internal {
@@ -2119,7 +2127,7 @@ where
   }
 
   fn record_refusal_from_closed(&mut self, err: &Error) {
-    self.refusal_stored = true;
+    self.set_flag(FLAG_REFUSAL_STORED, true);
     let refusal = if err.code() == Some(Code::VERSION_FALLBACK.get())
       || err.kind() == ErrorKind::OtherVersion
     {
@@ -2584,10 +2592,10 @@ impl<U: Udp, S: Sharing> ClientOwnerOps<S> for Owner<Client, U, S> {
   }
 
   fn maybe_publish_refusal(&mut self) {
-    if !self.refusal_stored
+    if !self.flag(FLAG_REFUSAL_STORED)
       && let Some(err) = self.engine.refusal(self.conn)
     {
-      self.refusal_stored = true;
+      self.set_flag(FLAG_REFUSAL_STORED, true);
       self.hub.store_refusal_once(err);
     }
   }
