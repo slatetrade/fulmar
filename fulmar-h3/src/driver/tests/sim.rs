@@ -27,6 +27,7 @@ use std::{
 pub(super) enum SendFault {
   Error(io::Error),
   GsoDisable(io::Error),
+  Panic,
 }
 
 pub(super) struct EndpointSlot {
@@ -48,6 +49,9 @@ pub(super) struct EndpointSlot {
   pub(super) socket_wakes: usize,
   pub(super) pacing_send_times: Vec<Instant>,
   pub(super) record_send_times: bool,
+  pub(super) hold_rx: bool,
+  pub(super) recv_batches: usize,
+  pub(super) datagrams_delivered: usize,
   pub(super) spurious_writable: bool,
   pub(super) try_send_calls: usize,
   pub(super) gso_disable_on_multi: bool,
@@ -80,6 +84,9 @@ impl EndpointSlot {
       socket_wakes: 0,
       pacing_send_times: Vec::new(),
       record_send_times: false,
+      hold_rx: false,
+      recv_batches: 0,
+      datagrams_delivered: 0,
       spurious_writable: false,
       try_send_calls: 0,
       gso_disable_on_multi: false,
@@ -134,7 +141,9 @@ impl SimWorld {
     for a in arrivals {
       if let Some(slot) = self.endpoints.get_mut(&a.to()) {
         slot.rx.push_back(a);
-        if let Some(wk) = slot.recv_waker.take() {
+        if !slot.hold_rx
+          && let Some(wk) = slot.recv_waker.take()
+        {
           slot.socket_wakes += 1;
           wakers.push(wk);
         }
@@ -277,7 +286,7 @@ impl UdpIo for SimSocket {
       return Poll::Ready(Err(err));
     }
 
-    if slot.rx.is_empty() {
+    if slot.hold_rx || slot.rx.is_empty() {
       slot.recv_waker = Some(cx.waker().clone());
       return Poll::Pending;
     }
@@ -308,6 +317,10 @@ impl UdpIo for SimSocket {
       count += 1;
     }
 
+    if count > 0 {
+      slot.recv_batches += 1;
+      slot.datagrams_delivered += count;
+    }
     Poll::Ready(Ok(count))
   }
 
@@ -360,6 +373,13 @@ impl UdpIo for SimSocket {
           SendFault::GsoDisable(err) => {
             slot.max_send_segments = 1;
             Err(err)
+          }
+          SendFault::Panic => {
+            drop(w);
+            for wk in wake_list {
+              wk.wake();
+            }
+            panic!("scripted try_send panic");
           }
         };
         drop(w);

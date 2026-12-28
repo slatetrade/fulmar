@@ -601,6 +601,52 @@ impl Engine<Client> {
   pub fn queued(&self, conn: ConnId) -> usize {
     self.get(conn).map_or(0, |c| c.wait_queue.len())
   }
+
+  /// Returns the error with which [`request`](Self::request) would refuse a new request on `conn`,
+  /// or `None` while `conn` still accepts requests.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn refusal(&self, conn: ConnId) -> Option<Error> {
+    let Some(c) = self
+      .get(conn)
+      .or_else(|| self.leaving.get(&conn).map(Box::as_ref))
+    else {
+      let verdict = class::judge(&facts::Facts {
+        end: End::OwnClose(ErrorKind::Closed),
+        to_quic: false,
+        answered: false,
+        was_idle: false,
+        heard: false,
+      });
+      return Some(Error::new(verdict.kind, verdict.class));
+    };
+    if matches!(c.stage, Stage::Draining | Stage::Closing | Stage::Closed)
+      || c.peer_goaway_id.is_some()
+      || c.lost.is_some()
+      || c.ended_local
+    {
+      let end = match c.closed_end.unwrap_or(End::OwnClose(ErrorKind::Closed)) {
+        End::OwnClose(ErrorKind::Protocol) => End::Transport,
+        other => other,
+      };
+      let verdict = class::judge(&facts::Facts {
+        end,
+        to_quic: false,
+        answered: false,
+        was_idle: false,
+        heard: false,
+      });
+      let mut err = Error::new(verdict.kind, verdict.class);
+      if let Some(code) = verdict.code {
+        err = err.with_code(code);
+      }
+      if let Some(src) = c.why.clone() {
+        err = err.with_source(src);
+      }
+      Some(err)
+    } else {
+      None
+    }
+  }
 }
 
 impl Engine<Server> {

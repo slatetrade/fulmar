@@ -160,17 +160,22 @@ impl ScratchLease {
 
 impl Drop for ScratchLease {
   fn drop(&mut self) {
+    let Some(mut scratch) = self.scratch.take() else {
+      return;
+    };
+    // Wake any wakers queued during a round that unwound before step 5 flushed them.
+    for waker in scratch.wake.drain(..) {
+      waker.wake();
+    }
     if !self.return_to_tls {
       return;
     }
-    if let Some(scratch) = self.scratch.take() {
-      let _ = THREAD_SCRATCH.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut()
-          && matches!(*slot, ThreadSlot::Busy)
-        {
-          *slot = ThreadSlot::Idle(scratch);
-        }
-      });
-    }
+    let _ = THREAD_SCRATCH.try_with(|cell| {
+      if let Ok(mut slot) = cell.try_borrow_mut()
+        && matches!(*slot, ThreadSlot::Busy)
+      {
+        *slot = ThreadSlot::Idle(scratch);
+      }
+    });
   }
 }

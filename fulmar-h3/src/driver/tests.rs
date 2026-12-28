@@ -1,5 +1,8 @@
 //! Tests for the HTTP/3 UDP driver and socket owner loop.
 
+mod client_suite;
+#[cfg(fulmar_loom)]
+mod loom;
 mod sim;
 mod suite;
 
