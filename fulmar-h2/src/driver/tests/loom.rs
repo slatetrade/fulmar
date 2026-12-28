@@ -1,6 +1,8 @@
 //! Exhaustive concurrency tests for the inbound credit protocol over the real [`InboundCell`],
 //! [`Inbox`], shared low-window flag, and [`crate::driver::credit`] functions under `loom`.
 
+mod first_read;
+
 use crate::{
   driver::{
     credit::{
