@@ -48,7 +48,10 @@ mod driver;
     any(feature = "tls-ring", feature = "tls-aws-lc-rs")
   )))
 )]
-pub use driver::{ClientConnection, ClientDriver, Connecting, Dialing, H3, Never, Udp};
+pub use driver::{
+  BodyWriter, ClientConnection, ClientDriver, Connecting, Dialing, Driver, EndpointHandle,
+  Exchange, H3, Never, Responder, ServerConnection, ServerEndpoint, ServerError, Udp,
+};
 
 /// HTTP/3 driver bindings for the `tokio` runtime.
 ///
@@ -78,6 +81,9 @@ pub mod tokio {
 
   /// In-flight HTTP/3 dial driven on [`TokioUdp`].
   pub type Dialing = crate::Dialing<TokioUdp>;
+
+  /// A server driver driven on [`TokioUdp`].
+  pub type Driver = crate::Driver<TokioUdp>;
 }
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]

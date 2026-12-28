@@ -7,7 +7,7 @@ use crate::{
     ports::{Open, OpenBody, OwnerAnswer},
     socket::bind_client_socket,
     udp::{
-      Udp,
+      CLIENT_SOCKET_BUFFER_BYTES, Udp,
       sealed::{Udp as SealedUdp, UdpIo},
     },
   },
@@ -194,7 +194,7 @@ impl<U: Udp> Connecting<U> {
           let std_sock = bind_client_socket(to, config.local_address()).map_err(|err| {
             Error::new(ErrorKind::Connect, RetryClass::Unprocessed).with_source(err)
           })?;
-          U::Socket::from_std(std_sock).map_err(|err| {
+          U::Socket::from_std(std_sock, CLIENT_SOCKET_BUFFER_BYTES).map_err(|err| {
             Error::new(ErrorKind::Connect, RetryClass::Unprocessed).with_source(err)
           })?
         }
