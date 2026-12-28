@@ -1,0 +1,29 @@
+name: Advisories
+# What the RustSec database says about the dependencies. An advisory comes on a day of
+# its own, and not with a change of ours, so this looks every day.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - '.github/workflows/advisories.yml'
+      - '.github/deny.toml'
+  workflow_dispatch:
+# `ci.yml`'s rule, and its comment says why.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features --config .github/deny.toml check advisories
