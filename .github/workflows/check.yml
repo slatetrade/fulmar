@@ -131,7 +131,6 @@ jobs:
       ASSERTION: ${{ matrix.assertion }}
       CARGO_TERM_COLOR: never
       RUSTFLAGS: ''
-      CARGO_TARGET_DIR: ${{ runner.temp }}/h2-dispatch-target
     steps:
       - name: Require a candidate commit
         shell: bash
@@ -147,6 +146,9 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$CANDIDATE" ]] || { echo 'checkout does not match ref'; exit 1; }
           [[ -z "$(git status --porcelain)" ]] || { echo 'checkout is not clean'; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+      - name: Set the build directory
+        shell: bash
+        run: printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/h2-dispatch-target" >> "$GITHUB_ENV"
       - name: Pass the unmodified test
         shell: bash
         run: |
