@@ -729,7 +729,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
           } else {
             guard.mode = WriterDropMode::CompleteQueued;
             core.writer_state = WriterState::Complete;
-            core.detach_unread_body(now);
+            if forbids_body {
+              core.detach_unread_body(now);
+            }
           }
           (
             Some(Ok((forbids_body, takes_body, send_high_water))),
