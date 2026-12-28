@@ -222,12 +222,23 @@ pub(crate) fn wake(parked: Option<Waker>) {
 /// there was none it [parks](Self::poll_park). It never sleeps while something waits, because the
 /// last look and the parking are one critical section.
 ///
+/// **Whoever takes is awake.** From [`take`](Self::take) until the next
+/// [`poll_park`](Self::poll_park) a push wakes nobody: not the task that works, and not one that
+/// sleeps without having parked.
+///
 /// **There is one taker.** A second task that parks takes the place of the first, and nobody wakes
 /// that one any more.
 pub struct Inbox<T: 'static, S: Sharing = Threads> {
   /// Whether something waits. It is set under the lock, and [`take`](Self::take) looks at it
   /// without one.
   has_items: S::Flag,
+  /// Whether the taker has parked and not taken since. It is set under the lock, and `take` clears
+  /// it without one.
+  ///
+  /// A push looks at it under the lock. A taker that sleeps has parked last of all, so the push
+  /// comes behind that critical section and sees the flag. If the push does not see it, the taker
+  /// is awake, and finds the item when it parks.
+  has_parked: S::Flag,
   queue: S::Lock<Queue<T>>,
 }
 
@@ -235,7 +246,8 @@ struct Queue<T> {
   items: Vec<T>,
   /// How many of the items were pushed with a limit.
   limited: usize,
-  /// The taker, if it sleeps.
+  /// The task that has parked last. It stays here while the taker works, so that the next park
+  /// finds its waker.
   taker: Option<Waker>,
   is_closed: bool,
 }
@@ -245,6 +257,7 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
   pub fn new() -> Self {
     Self {
       has_items: Flag::new(false),
+      has_parked: Flag::new(false),
       queue: Lock::new(Queue {
         items: Vec::new(),
         limited: 0,
@@ -277,17 +290,22 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
       }
       queue.items.push(item);
       self.has_items.set(true);
-      Ok(queue.taker.take())
+      let sleeps = self.has_parked.get();
+      Ok(sleeps.then(|| queue.taker.take()).flatten())
     })?;
     wake(taker);
     Ok(())
   }
 
-  /// Moves everything that waits into `into`, in the order in which it was pushed.
+  /// Moves everything that waits into `into`, in the order in which it was pushed. From here on
+  /// the taker is awake.
   ///
   /// An empty `into` only changes places with the queue, which then goes on with its memory. In one
   /// that is not empty the items come behind those that it has.
   pub fn take(&self, into: &mut Vec<T>) {
+    if self.has_parked.get() {
+      self.has_parked.set(false);
+    }
     // An item that this look misses is found under the lock by `poll_park`, and by the next look
     // after that.
     if !self.has_items.get() {
@@ -311,6 +329,7 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
       if queue.is_closed || !queue.items.is_empty() {
         (Poll::Ready(()), None)
       } else {
+        self.has_parked.set(true);
         (Poll::Pending, park(&mut queue.taker, cx.waker()))
       }
     });
