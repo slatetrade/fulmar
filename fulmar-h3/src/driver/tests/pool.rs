@@ -3301,12 +3301,6 @@ async fn quiet_and_gone() {
 
       let (c1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
       let c_addr = socks.last_addr();
-      // Start a held request; wait briefly so server ACKs it, then hold RX? No: if we cancel
-      // the request at t = 20 s, server ACKs our RESET_STREAM unless we drop server's ACK?
-      // Wait: if server ACKs RESET_STREAM at t = 20 s, that IS a packet heard at t = 20 s!
-      // To test "quiet counts from last_heard_at, NOT from end of last exchange", block incoming
-      // packets after t = 1 s (or just hold_rx from 19.5 s to 20.5 s? No, hold_rx from 1 s on
-      // would mean server doesn't deliver ACK so last_heard_at stays at ~0 s!).
       let c1_req = c1.clone();
       let mut req_task = ::tokio::spawn(async move {
         c1_req
@@ -3314,8 +3308,8 @@ async fn quiet_and_gone() {
           .await
       });
       step_paused(100, 10).await;
-      // Block incoming packets after server ACKed the request so `last_heard_at` freezes at ~0.1 s,
-      // while the connection itself is kept open by the open request!
+      // Block incoming packets after server ACKed the request so `last_heard_at` freezes at ~0.1 s
+      // while the connection itself is kept open by the active exchange.
       world
         .lock()
         .unwrap()
@@ -3343,11 +3337,21 @@ async fn quiet_and_gone() {
         "row 5: must close at 28 s after last_heard_at (not cancel time)"
       );
 
-      // Unhold RX if the socket is still present, then check server saw 0x0100.
+      // Wait for the server's QUIC draining period (~3 * PTO) to finish and emit Event::Closed(0x0100).
       if let Some(slot) = world.lock().unwrap().endpoints.get_mut(&c_addr) {
         slot.hold_rx = false;
       }
-      step_paused(200, 20).await;
+      for _ in 0..40 {
+        if closed
+          .lock()
+          .unwrap()
+          .iter()
+          .any(|e| e.kind() == ErrorKind::Closed && e.code() == Some(Code::NO_ERROR.get()))
+        {
+          break;
+        }
+        step_paused(100, 10).await;
+      }
       assert!(
         closed
           .lock()
