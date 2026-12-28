@@ -54,11 +54,13 @@ static FAILED_SEALS: AtomicUsize = AtomicUsize::new(0);
 static DROPPED_KEYS: AtomicUsize = AtomicUsize::new(0);
 
 /// How many packets this process has sent as zeros, because their encryption failed.
+#[allow(dead_code)] // for diagnostics and the test harness
 pub(crate) fn failed_seals() -> u64 {
   FAILED_SEALS.load(Ordering::Relaxed) as u64
 }
 
 /// How many key changes this process has dropped, because they came out of turn.
+#[allow(dead_code)] // for diagnostics and tests
 pub(crate) fn dropped_keys() -> u64 {
   DROPPED_KEYS.load(Ordering::Relaxed) as u64
 }
@@ -897,6 +899,7 @@ pub(crate) struct HandshakeData {
 
 impl HandshakeData {
   /// The protocol that both sides have agreed on. `None`: neither has named one.
+  #[allow(dead_code)] // for ALPN checks in later layers and the test harness
   pub(crate) fn alpn(&self) -> Option<&[u8]> {
     self.alpn.as_deref()
   }
@@ -917,6 +920,7 @@ impl HandshakeData {
 
   /// Whether the peer lets us change our own address. A client must not if this is
   /// `false` (RFC 9000 section 9).
+  #[allow(dead_code)] // for client connection migration
   pub(crate) fn may_migrate(&self) -> bool {
     self.may_migrate
   }

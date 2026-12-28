@@ -1,0 +1,439 @@
+//! Options, limits, and admission control for HTTP/3 endpoints.
+
+use crate::{engine::keys::Secret, quic::Incoming};
+use core::fmt;
+use fulmar_proto::Timeouts;
+use fulmar_tls::rustls;
+use std::{net::SocketAddr, sync::Arc};
+
+/// Placeholder printed by [`ServerOptions`]'s [`fmt::Debug`] so secret material never appears.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("..")
+  }
+}
+
+/// Configuration options for a client HTTP/3 endpoint, validated by
+/// [`engine::ClientConfig::new`](crate::engine::ClientConfig::new).
+#[derive(Clone)]
+pub struct ClientOptions {
+  pub(crate) tls: Arc<rustls::ClientConfig>,
+  pub(crate) limits: Limits,
+  pub(crate) timeouts: Timeouts,
+  pub(crate) rng_seed: Option<[u8; 32]>,
+  pub(crate) isolate_panics: bool,
+}
+
+impl ClientOptions {
+  /// Creates client options with `tls` and the default client [`Limits`] and [`Timeouts`].
+  pub fn new(tls: Arc<rustls::ClientConfig>) -> Self {
+    Self {
+      tls,
+      limits: Limits::client(),
+      timeouts: Timeouts::client(),
+      rng_seed: None,
+      isolate_panics: true,
+    }
+  }
+
+  /// Replaces the connection and flow-control [`Limits`].
+  #[must_use]
+  pub fn with_limits(mut self, limits: Limits) -> Self {
+    self.limits = limits;
+    self
+  }
+
+  /// Replaces the protocol [`Timeouts`].
+  #[must_use]
+  pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+    self.timeouts = timeouts;
+    self
+  }
+
+  /// Returns the configured [`Limits`].
+  pub const fn limits(&self) -> Limits {
+    self.limits
+  }
+
+  /// Returns the configured [`Timeouts`].
+  pub const fn timeouts(&self) -> Timeouts {
+    self.timeouts
+  }
+
+  /// Returns the TLS client configuration.
+  pub fn tls(&self) -> &Arc<rustls::ClientConfig> {
+    &self.tls
+  }
+
+  /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
+  #[cfg(any(test, feature = "test-harness"))]
+  #[doc(hidden)]
+  #[must_use]
+  pub fn rng_seed(mut self, seed: [u8; 32]) -> Self {
+    self.rng_seed = Some(seed);
+    self
+  }
+
+  /// Controls whether panics in QUIC calls are isolated per connection. For tests and fuzzing.
+  #[cfg(any(test, feature = "test-harness"))]
+  #[doc(hidden)]
+  #[must_use]
+  pub fn isolate_panics(mut self, isolate: bool) -> Self {
+    self.isolate_panics = isolate;
+    self
+  }
+}
+
+impl fmt::Debug for ClientOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ClientOptions")
+      .field("limits", &self.limits)
+      .field("timeouts", &self.timeouts)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Configuration options for a server HTTP/3 endpoint, validated by
+/// [`engine::ServerConfig::new`](crate::engine::ServerConfig::new).
+#[derive(Clone)]
+pub struct ServerOptions {
+  pub(crate) tls: Arc<rustls::ServerConfig>,
+  pub(crate) limits: Limits,
+  pub(crate) timeouts: Timeouts,
+  pub(crate) admission: Option<Arc<dyn Admission>>,
+  pub(crate) secret: Option<Arc<Secret>>,
+  pub(crate) stateless_resets: Option<bool>,
+  pub(crate) rng_seed: Option<[u8; 32]>,
+  pub(crate) isolate_panics: bool,
+}
+
+impl ServerOptions {
+  /// Creates server options with `tls` and the default server [`Limits`] and [`Timeouts`].
+  pub fn new(tls: Arc<rustls::ServerConfig>) -> Self {
+    Self {
+      tls,
+      limits: Limits::server(),
+      timeouts: Timeouts::server(),
+      admission: None,
+      secret: None,
+      stateless_resets: None,
+      rng_seed: None,
+      isolate_panics: true,
+    }
+  }
+
+  /// Replaces the connection and flow-control [`Limits`].
+  #[must_use]
+  pub fn with_limits(mut self, limits: Limits) -> Self {
+    self.limits = limits;
+    self
+  }
+
+  /// Replaces the protocol [`Timeouts`].
+  #[must_use]
+  pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+    self.timeouts = timeouts;
+    self
+  }
+
+  /// Sets the [`Admission`] policy consulted for incoming connection attempts.
+  #[must_use]
+  pub fn with_admission(mut self, admission: impl Admission + 'static) -> Self {
+    self.admission = Some(Arc::new(admission));
+    self
+  }
+
+  /// Sets the 32-byte secret used to derive connection-ID signing and stateless-reset keys.
+  ///
+  /// RFC 9000 §21.11: "servers MUST NOT generate a stateless reset if a connection with the
+  /// corresponding connection ID could be active on any endpoint using the same static key."
+  ///
+  /// When a secret is configured with this method, stateless resets are disabled by default so
+  /// that rolling restarts sharing a secret do not terminate live connections on an older process.
+  /// Call [`with_stateless_resets(true)`](Self::with_stateless_resets) only once every other
+  /// process that used this secret has stopped.
+  #[must_use]
+  pub fn with_secret(mut self, secret: [u8; 32]) -> Self {
+    self.secret = Some(Arc::new(Secret::from_bytes(secret)));
+    self
+  }
+
+  /// Explicitly enables or disables sending QUIC stateless resets for unrecognized short-header
+  /// packets carrying a valid connection ID.
+  ///
+  /// With a random secret, resets are enabled by default. With [`with_secret`](Self::with_secret),
+  /// resets are disabled unless this is set to `true`.
+  #[must_use]
+  pub fn with_stateless_resets(mut self, enabled: bool) -> Self {
+    self.stateless_resets = Some(enabled);
+    self
+  }
+
+  /// Returns the configured [`Limits`].
+  pub const fn limits(&self) -> Limits {
+    self.limits
+  }
+
+  /// Returns the configured [`Timeouts`].
+  pub const fn timeouts(&self) -> Timeouts {
+    self.timeouts
+  }
+
+  /// Returns the TLS server configuration.
+  pub fn tls(&self) -> &Arc<rustls::ServerConfig> {
+    &self.tls
+  }
+
+  /// Returns whether stateless resets will be emitted for unrecognized valid connection IDs.
+  pub fn stateless_resets(&self) -> bool {
+    self.stateless_resets.unwrap_or(self.secret.is_none())
+  }
+
+  /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
+  #[cfg(any(test, feature = "test-harness"))]
+  #[doc(hidden)]
+  #[must_use]
+  pub fn rng_seed(mut self, seed: [u8; 32]) -> Self {
+    self.rng_seed = Some(seed);
+    self
+  }
+
+  /// Controls whether panics in QUIC calls are isolated per connection. For tests and fuzzing.
+  #[cfg(any(test, feature = "test-harness"))]
+  #[doc(hidden)]
+  #[must_use]
+  pub fn isolate_panics(mut self, isolate: bool) -> Self {
+    self.isolate_panics = isolate;
+    self
+  }
+}
+
+impl fmt::Debug for ServerOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ServerOptions")
+      .field("limits", &self.limits)
+      .field("timeouts", &self.timeouts)
+      .field("has_admission", &self.admission.is_some())
+      .field("secret", &Redacted)
+      .field("stateless_resets", &self.stateless_resets())
+      .finish_non_exhaustive()
+  }
+}
+
+/// Connection, stream, and flow-control limits for an HTTP/3 endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+  common: fulmar_proto::Limits,
+  max_connections: usize,
+  max_handshakes: usize,
+  max_request_streams: u32,
+  max_uni_streams: u32,
+  stream_window: u64,
+  connection_window: u64,
+  send_window: u64,
+}
+
+impl Limits {
+  /// Default limits for a client endpoint.
+  pub const fn client() -> Self {
+    Self {
+      common: fulmar_proto::Limits::client(),
+      max_connections: 65_536,
+      max_handshakes: 4_096,
+      max_request_streams: 0,
+      max_uni_streams: 8,
+      stream_window: 4_194_304,
+      connection_window: 16_777_216,
+      send_window: 8_388_608,
+    }
+  }
+
+  /// Default limits for a server endpoint.
+  pub const fn server() -> Self {
+    Self {
+      common: fulmar_proto::Limits::server(),
+      max_connections: 65_536,
+      max_handshakes: 4_096,
+      max_request_streams: 100,
+      max_uni_streams: 8,
+      stream_window: 524_288,
+      connection_window: 2_097_152,
+      send_window: 4_194_304,
+    }
+  }
+
+  /// Shared HTTP message limits.
+  pub const fn common(&self) -> fulmar_proto::Limits {
+    self.common
+  }
+
+  /// Sets [`common`](Self::common).
+  #[must_use]
+  pub const fn with_common(mut self, value: fulmar_proto::Limits) -> Self {
+    self.common = value;
+    self
+  }
+
+  /// Maximum concurrent connections held by one engine.
+  pub const fn max_connections(&self) -> usize {
+    self.max_connections
+  }
+
+  /// Sets [`max_connections`](Self::max_connections). Must be nonzero.
+  #[must_use]
+  pub const fn with_max_connections(mut self, value: usize) -> Self {
+    self.max_connections = value;
+    self
+  }
+
+  /// Maximum concurrent handshakes in progress in one engine.
+  pub const fn max_handshakes(&self) -> usize {
+    self.max_handshakes
+  }
+
+  /// Sets [`max_handshakes`](Self::max_handshakes). Must be nonzero.
+  #[must_use]
+  pub const fn with_max_handshakes(mut self, value: usize) -> Self {
+    self.max_handshakes = value;
+    self
+  }
+
+  /// Maximum concurrent peer-initiated bidirectional request streams per connection.
+  pub const fn max_request_streams(&self) -> u32 {
+    self.max_request_streams
+  }
+
+  /// Sets [`max_request_streams`](Self::max_request_streams).
+  #[must_use]
+  pub const fn with_max_request_streams(mut self, value: u32) -> Self {
+    self.max_request_streams = value;
+    self
+  }
+
+  /// Maximum concurrent peer-initiated unidirectional streams per connection.
+  pub const fn max_uni_streams(&self) -> u32 {
+    self.max_uni_streams
+  }
+
+  /// Sets [`max_uni_streams`](Self::max_uni_streams).
+  #[must_use]
+  pub const fn with_max_uni_streams(mut self, value: u32) -> Self {
+    self.max_uni_streams = value;
+    self
+  }
+
+  /// Per-stream QUIC receive window in octets. Must fit in a 62-bit QUIC variable-length integer.
+  pub const fn stream_window(&self) -> u64 {
+    self.stream_window
+  }
+
+  /// Sets [`stream_window`](Self::stream_window).
+  #[must_use]
+  pub const fn with_stream_window(mut self, value: u64) -> Self {
+    self.stream_window = value;
+    self
+  }
+
+  /// Connection-wide QUIC receive window in octets. Must fit in a 62-bit QUIC variable-length
+  /// integer.
+  pub const fn connection_window(&self) -> u64 {
+    self.connection_window
+  }
+
+  /// Sets [`connection_window`](Self::connection_window).
+  #[must_use]
+  pub const fn with_connection_window(mut self, value: u64) -> Self {
+    self.connection_window = value;
+    self
+  }
+
+  /// Connection-wide QUIC send window in octets. Must fit in a 62-bit QUIC variable-length
+  /// integer.
+  pub const fn send_window(&self) -> u64 {
+    self.send_window
+  }
+
+  /// Sets [`send_window`](Self::send_window).
+  #[must_use]
+  pub const fn with_send_window(mut self, value: u64) -> Self {
+    self.send_window = value;
+    self
+  }
+}
+
+/// Decides about each new connection attempt, before any work is done for it.
+pub trait Admission: Send + Sync {
+  /// Returns how the server should handle `attempt`.
+  fn decide(&self, attempt: &Attempt<'_>) -> Admit;
+}
+
+impl<F> Admission for F
+where
+  F: Fn(&Attempt<'_>) -> Admit + Send + Sync,
+{
+  fn decide(&self, attempt: &Attempt<'_>) -> Admit {
+    self(attempt)
+  }
+}
+
+/// Details of an incoming QUIC connection attempt presented to [`Admission::decide`].
+pub struct Attempt<'a> {
+  incoming: &'a Incoming,
+  handshakes: usize,
+  connections: usize,
+}
+
+impl<'a> Attempt<'a> {
+  pub(crate) fn new(incoming: &'a Incoming, handshakes: usize, connections: usize) -> Self {
+    Self {
+      incoming,
+      handshakes,
+      connections,
+    }
+  }
+
+  /// Remote socket address of the peer initiating the connection.
+  pub fn remote(&self) -> SocketAddr {
+    self.incoming.remote_address()
+  }
+
+  /// Whether the peer's address has already been validated (for example, via a Retry token).
+  pub fn is_validated(&self) -> bool {
+    self.incoming.remote_address_validated()
+  }
+
+  /// Number of handshakes currently in progress on this engine.
+  pub const fn handshakes(&self) -> usize {
+    self.handshakes
+  }
+
+  /// Total number of connections currently open or handshaking on this engine.
+  pub const fn connections(&self) -> usize {
+    self.connections
+  }
+}
+
+impl fmt::Debug for Attempt<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Attempt")
+      .field("is_validated", &self.is_validated())
+      .field("handshakes", &self.handshakes)
+      .field("connections", &self.connections)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Admission decision for a new incoming connection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+  /// Accept the attempt and start a TLS handshake.
+  Accept,
+  /// Send a stateless QUIC Retry packet to validate the peer's address.
+  Retry,
+  /// Send a `CONNECTION_REFUSED` close packet and drop the attempt.
+  Refuse,
+  /// Silently discard the attempt without sending any response.
+  Ignore,
+}
