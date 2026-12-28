@@ -386,6 +386,7 @@ pub(crate) struct CriticalOut {
   pub(crate) id: Option<StreamId>,
   pub(crate) queue: VecDeque<QuicBytes>,
   pub(crate) queued: usize,
+  pub(crate) sent_bytes: u64,
 }
 
 impl CriticalOut {
@@ -395,6 +396,7 @@ impl CriticalOut {
       id: None,
       queue: VecDeque::new(),
       queued: 0,
+      sent_bytes: 0,
     }
   }
 
@@ -465,7 +467,11 @@ pub(crate) struct Stream {
   pub(crate) clk_body: Option<Instant>,
   pub(crate) clk_write: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
-  pub(crate) write_own: bool,
+  /// Last pass in which a refused or held stream was excused because the connection moved without
+  /// showing free connection credit. The `write` clock never resets a stream that may be waiting
+  /// for the connection and resets one whenever a pass shows room; because `quinn-proto` reports a
+  /// single `Blocked` for both stream and connection limits, `total` bounds the rest.
+  pub(crate) excused_at: Option<Instant>,
   pub(crate) body_late_sent: bool,
   pub(crate) rx_error: Option<Error>,
   pub(crate) trailers: Option<Fields>,
@@ -571,7 +577,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       write_progress_bytes: 0,
-      write_own: false,
+      excused_at: None,
       body_late_sent: false,
       rx_error: None,
       trailers: None,
@@ -675,7 +681,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       write_progress_bytes: 0,
-      write_own: false,
+      excused_at: None,
       body_late_sent: false,
       rx_error: None,
       trailers: None,
@@ -727,6 +733,39 @@ impl Stream {
   /// Whether the application currently holds a handle to this stream.
   pub(crate) const fn holds(&self) -> bool {
     self.handed && !self.released
+  }
+
+  /// Whether both halves of the exchange have ended for the `total` deadline (`Sent` or `Done`
+  /// on the send side and `End` or `Over` on the receive side).
+  pub(crate) const fn total_ended(&self) -> bool {
+    matches!(self.rx, RxState::End | RxState::Over)
+      && matches!(self.tx, TxState::Sent | TxState::Done)
+  }
+
+  /// Current deadline of the per-stream `write` clock (`max(clk_write, excused_at) + limit_write`).
+  pub(crate) fn write_deadline(&self) -> Option<Instant> {
+    let start = self.clk_write?;
+    let lim = self.limit_write?;
+    let base = match self.excused_at {
+      Some(ex) => start.max(ex),
+      None => start,
+    };
+    base.checked_add(lim)
+  }
+
+  /// Current deadline of the per-stream `body` clock (suppressed while bytes wait to be read).
+  pub(crate) fn body_deadline(&self) -> Option<Instant> {
+    if self.rx != RxState::Body || !self.holds() || self.waits || !self.kept.is_empty() {
+      return None;
+    }
+    self.clk_body?.checked_add(self.limit_body?)
+  }
+
+  /// Clears the body clock, one-shot latch, and any pending `BodyLate` event.
+  pub(crate) fn clear_body_clock(&mut self) {
+    self.clk_body = None;
+    self.body_late_sent = false;
+    self.events &= !EV_BODY_LATE;
   }
 
   /// Whether the slot is completely finished and ready to be reclaimed.
@@ -1177,4 +1216,10 @@ pub(crate) struct PlantedMistakes {
   pub(crate) ignore_after_refusal: bool,
   /// 15. Open a queued request whose deadline has passed.
   pub(crate) open_expired_request: bool,
+  /// 16. Excuse a refused stream in spite of `room` in `serve`.
+  pub(crate) write_excuse_despite_room: bool,
+  /// 17. Never excuse a refused stream in `serve`.
+  pub(crate) write_never_excuse: bool,
+  /// 18. Do not count critical streams as givers in `serve`.
+  pub(crate) write_ignore_critical_givers: bool,
 }

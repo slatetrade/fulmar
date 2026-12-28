@@ -218,7 +218,7 @@ pub(super) struct TestCerts {
   pub(super) server_leaf_der: Vec<u8>,
 }
 
-fn fast_provider() -> Arc<CryptoProvider> {
+pub(super) fn fast_provider() -> Arc<CryptoProvider> {
   #[cfg(feature = "tls-aws-lc-rs")]
   let base = &fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
   #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]

@@ -44,6 +44,8 @@ enum ConnectingState<U: Udp> {
     config: Arc<ClientConfig>,
     #[cfg(test)]
     socket: Option<U::Socket>,
+    #[cfg(test)]
+    wait_for_closed_on_connect: bool,
   },
   Running {
     owner: Box<Owner<Client, U, Threads>>,
@@ -79,6 +81,8 @@ impl<U: Udp> Connecting<U> {
         config,
         #[cfg(test)]
         socket: None,
+        #[cfg(test)]
+        wait_for_closed_on_connect: false,
       },
     }
   }
@@ -96,7 +100,20 @@ impl<U: Udp> Connecting<U> {
         server_name: server_name.to_owned(),
         config,
         socket: Some(socket),
+        wait_for_closed_on_connect: false,
       },
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn test_wait_for_closed_on_connect(&mut self) {
+    match &mut self.state {
+      ConnectingState::Init {
+        wait_for_closed_on_connect,
+        ..
+      } => *wait_for_closed_on_connect = true,
+      ConnectingState::Running { owner, .. } => owner.test_wait_for_closed_on_connect(),
+      ConnectingState::Done => {}
     }
   }
 
@@ -108,6 +125,8 @@ impl<U: Udp> Connecting<U> {
       config,
       #[cfg(test)]
       socket,
+      #[cfg(test)]
+      wait_for_closed_on_connect,
     } = prev
     else {
       return Ok(());
@@ -139,8 +158,16 @@ impl<U: Udp> Connecting<U> {
     let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
     let mut engine = Engine::<Client>::new(Arc::clone(&config), io.may_fragment(), now)?;
     let conn = engine.connect(now, to, &server_name)?;
+    #[cfg(test)]
+    let mut owner = Box::new(Owner::new_client(engine, conn, io, config));
+    #[cfg(not(test))]
+    let owner = Box::new(Owner::new_client(engine, conn, io, config));
+    #[cfg(test)]
+    if wait_for_closed_on_connect {
+      owner.test_wait_for_closed_on_connect();
+    }
     self.state = ConnectingState::Running {
-      owner: Box::new(Owner::new_client(engine, conn, io, config)),
+      owner,
       local_addr,
       peer: to,
     };
@@ -225,6 +252,10 @@ impl<U: Udp> fmt::Debug for ClientDriver<U> {
 
 #[cfg(test)]
 impl<U: Udp> ClientDriver<U> {
+  pub(crate) fn test_disable_write_backoff(&mut self) {
+    self.owner.test_disable_write_backoff();
+  }
+
   pub(crate) fn test_prepare_last_fetch_panic(&mut self) {
     self.owner.test_prepare_last_fetch_panic();
   }

@@ -52,6 +52,15 @@ pub(super) struct EndpointSlot {
   pub(super) hold_rx: bool,
   pub(super) recv_batches: usize,
   pub(super) datagrams_delivered: usize,
+  pub(super) spurious_writable: bool,
+  pub(super) try_send_calls: usize,
+  pub(super) gso_disable_on_multi: bool,
+  pub(super) block_after_gso_disable: Option<usize>,
+  pub(super) block_after_sends: Option<usize>,
+  pub(super) block_sends_remaining: Option<usize>,
+  pub(super) room_opened_at: Option<Instant>,
+  pub(super) sent_after_open_at: Option<Instant>,
+  pub(super) drop_outgoing_after: Option<usize>,
 }
 
 impl EndpointSlot {
@@ -78,6 +87,15 @@ impl EndpointSlot {
       hold_rx: false,
       recv_batches: 0,
       datagrams_delivered: 0,
+      spurious_writable: false,
+      try_send_calls: 0,
+      gso_disable_on_multi: false,
+      block_after_gso_disable: None,
+      block_after_sends: None,
+      block_sends_remaining: None,
+      room_opened_at: None,
+      sent_after_open_at: None,
+      drop_outgoing_after: None,
     }
   }
 }
@@ -311,7 +329,7 @@ impl UdpIo for SimSocket {
     let Some(slot) = w.endpoints.get_mut(&self.addr) else {
       return Poll::Pending;
     };
-    if slot.writable {
+    if slot.writable || slot.spurious_writable {
       Poll::Ready(Ok(()))
     } else {
       slot.write_waker = Some(cx.waker().clone());
@@ -332,6 +350,22 @@ impl UdpIo for SimSocket {
         }
         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed"));
       };
+      slot.try_send_calls += 1;
+
+      if slot.gso_disable_on_multi
+        && transmit
+          .segment_size
+          .is_some_and(|seg| seg > 0 && seg < transmit.contents.len())
+      {
+        slot.gso_disable_on_multi = false;
+        slot.max_send_segments = 1;
+        slot.block_after_sends = slot.block_after_gso_disable.take();
+        drop(w);
+        for wk in wake_list {
+          wk.wake();
+        }
+        return Err(io::Error::other("simulated GSO EIO"));
+      }
 
       if let Some(fault) = slot.scripted_send_faults.pop_front() {
         let out = match fault {
@@ -355,6 +389,22 @@ impl UdpIo for SimSocket {
         return out;
       }
 
+      if let Some(rem) = slot.block_sends_remaining
+        && rem > 0
+      {
+        let next = rem - 1;
+        slot.block_sends_remaining = Some(next);
+        if next == 0 {
+          slot.room_opened_at = Some(now);
+          slot.writable = true;
+        }
+        drop(w);
+        for wk in wake_list {
+          wk.wake();
+        }
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+      }
+
       if !slot.writable {
         drop(w);
         for wk in wake_list {
@@ -371,6 +421,25 @@ impl UdpIo for SimSocket {
         }
         (Err(io::Error::from(io::ErrorKind::WouldBlock)), wake_list)
       } else {
+        if slot.room_opened_at.is_some() && slot.sent_after_open_at.is_none() {
+          slot.sent_after_open_at = Some(now);
+        }
+        if let Some(left) = slot.block_after_sends {
+          if left == 0 {
+            slot.block_after_sends = None;
+            slot.writable = false;
+            slot.drain_at = Some(now + Duration::from_millis(5));
+            if let Some(wk) = w.wake_pump() {
+              wake_list.push(wk);
+            }
+            drop(w);
+            for wk in wake_list {
+              wk.wake();
+            }
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+          }
+          slot.block_after_sends = Some(left - 1);
+        }
         if slot.record_sent {
           slot.sent_log.push((
             transmit.destination,
@@ -380,6 +449,16 @@ impl UdpIo for SimSocket {
         }
         if slot.record_send_times {
           slot.pacing_send_times.push(now);
+        }
+        if let Some(left) = slot.drop_outgoing_after {
+          if left == 0 {
+            drop(w);
+            for wk in wake_list {
+              wk.wake();
+            }
+            return Ok(());
+          }
+          slot.drop_outgoing_after = Some(left - 1);
         }
         let ecn = ecn_to_bits(transmit.ecn);
         w.net.send(

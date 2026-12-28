@@ -7,11 +7,9 @@ use std::{
   task::Waker,
 };
 
-/// Receive buffer size when GRO may coalesce multiple datagrams into one message.
-pub(crate) const RECV_BUF_GRO: usize = 65_535;
-
-/// Receive buffer size when GRO is unavailable (`receive_segments() <= 1`).
-pub(crate) const RECV_BUF_PLAIN: usize = 2_048;
+/// Receive buffer size for every UDP socket, sized to hold a full UDP payload or GRO batch
+/// without kernel truncation.
+pub(crate) const RECV_BUF_LEN: usize = 65_535;
 
 /// Maximum receive messages requested in one client poll call.
 pub(crate) const CLIENT_RECV_BATCH: usize = 8;
@@ -52,15 +50,17 @@ pub(crate) fn bind_client_socket(
 
   #[cfg(not(any(target_os = "linux", target_os = "android")))]
   {
-    let bind_ip = match local_address {
-      Some(ip) => ip,
-      None => {
+    let bind_addr = match local_address {
+      Some(ip) if !ip.is_unspecified() => SocketAddr::new(ip, 0),
+      _ => {
         let probe = UdpSocket::bind(SocketAddr::new(unspecified_for(to), 0))?;
         probe.connect(to)?;
-        probe.local_addr()?.ip()
+        let mut routed = probe.local_addr()?;
+        routed.set_port(0);
+        routed
       }
     };
-    UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+    UdpSocket::bind(bind_addr)
   }
 }
 

@@ -2871,3 +2871,393 @@ fn idle_means_idle() {
     client.release(net.now(), key);
   }
 }
+
+/// A finished client POST whose encoded frames have not yet left `s.queue` (`to_quic == false`,
+/// `h3-proto` already in `SendState::Closed`) must drop its send queue on peer `RESET_STREAM`
+/// so nothing is written to QUIC after reporting `RetryClass::Unprocessed`.
+#[test]
+fn peer_reset_drops_unsent_finished_request_queue() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let start = epoch();
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(&certs, default_test_limits(false), Timeouts::client(), None),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut net = SimNet::new(5099, start);
+  let ca = client_addr(99);
+  let mut transport = BarePeer::transport_from_limits(Limits::server());
+  transport
+    .receive_window(VarInt::from_u32(32 * 1024))
+    .stream_receive_window(VarInt::from_u32(32 * 1024));
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, transport, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  // Stop granting new `MAX_DATA` and saturate the 32 KiB connection window with an urgency-0
+  // stream (`StreamId(0)`), leaving another 32 KiB queued behind it at urgency 0.
+  peer.auto_read = false;
+  let high_prio = http_semantics::priority::Priority::new(0, true).unwrap();
+  let low_prio = http_semantics::priority::Priority::new(7, true).unwrap();
+  let k_fill = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/fill"),
+      BodyLength::Exact(128 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(high_prio)),
+    )
+    .unwrap();
+  for _ in 0..4 {
+    let _ = client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024]));
+    let step = net.now() + Duration::from_millis(50);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      step,
+      &mut evs,
+      |_, _, _| false,
+    );
+  }
+  while matches!(
+    client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  let dl = net.now() + Duration::from_millis(100);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let b_fill = peer.opened_bi[0];
+  assert_eq!(u64::from(b_fill), 0);
+
+  // Open an urgency-7 finished POST (`StreamId(4)`): flush so `open_queued` allocates
+  // `StreamId(4)` before `k_opener` is queued; `finish()` runs immediately in `let_go`, while the
+  // encoded HEADERS stay in `s.queue` with `to_quic == false` because `MAX_DATA` is full.
+  let k_post = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/unsent-reset"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_priority(Some(low_prio)),
+    )
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(20);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+
+  // Open a second urgency-0 stream (`StreamId(8)`) with queued body, then release one 32 KiB
+  // `MAX_DATA` window by draining `b_fill`. Urgency-0 round-robin (`k_fill` + `k_opener`) uses the
+  // entire grant, implicitly opening `StreamId(4)` on `peer` while `k_post` writes zero bytes.
+  let k_opener = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/opener"),
+      BodyLength::Exact(128 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(high_prio)),
+    )
+    .unwrap();
+  while matches!(
+    client.send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  peer.drain_stream(b_fill);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 8),
+  );
+  let b_post = *peer
+    .opened_bi
+    .iter()
+    .find(|id| u64::from(**id) == 4)
+    .expect("higher stream implicitly opens StreamId(4)");
+  let b_opener = *peer
+    .opened_bi
+    .iter()
+    .find(|id| u64::from(**id) == 8)
+    .expect("urgency-0 opener stream opened");
+  peer.drain_stream(b_post);
+  assert!(
+    peer.streams[&b_post].recv.is_empty() && !peer.streams[&b_post].fin,
+    "k_post must still have sent zero bytes to QUIC before peer reset"
+  );
+
+  // Peer sends `RESET_STREAM(H3_NO_ERROR)` on `StreamId(4)` without `STOP_SENDING`.
+  peer.reset(b_post, Code::NO_ERROR.get());
+  evs.clear();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_post))
+    },
+  );
+  let fail = client.failure(k_post).expect("k_post failure");
+  assert_eq!(
+    (
+      fail.error().kind(),
+      fail.error().retry_class(),
+      fail.error().code(),
+    ),
+    (
+      ErrorKind::Reset,
+      RetryClass::Unprocessed,
+      Some(Code::NO_ERROR.get()),
+    )
+  );
+  assert!(
+    !fail.facts().expect("facts").to_quic,
+    "k_post must record to_quic == false"
+  );
+
+  // Re-open connection credit completely and drive: `k_post`'s send queue must have been dropped
+  // so zero bytes of the POST ever arrive on the peer after `RetryClass::Unprocessed`.
+  peer.auto_read = true;
+  peer.drain_stream(b_fill);
+  peer.drain_stream(b_opener);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_post);
+  let post_stream = &peer.streams[&b_post];
+  assert!(
+    post_stream.recv.is_empty() && !post_stream.fin,
+    "unsent POST leaked to peer after RetryClass::Unprocessed: recv={} fin={}",
+    post_stream.recv.len(),
+    post_stream.fin
+  );
+  assert_eq!(post_stream.reset_code, Some(Code::REQUEST_CANCELLED.get()));
+
+  client.release(net.now(), k_post);
+  client.release(net.now(), k_fill);
+  client.release(net.now(), k_opener);
+}
+
+/// Application-initiated `stop_reading` on an unsent request (`to_quic == false`) that already
+/// received an early response head leaves the send half live and must surface `RetryClass::Unknown`
+/// from `read_body_into`, never `RetryClass::Unprocessed`.
+#[test]
+fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let start = epoch();
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(&certs, default_test_limits(false), Timeouts::client(), None),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut net = SimNet::new(5100, start);
+  let ca = client_addr(100);
+  let mut transport = BarePeer::transport_from_limits(Limits::server());
+  transport
+    .receive_window(VarInt::from_u32(32 * 1024))
+    .stream_receive_window(VarInt::from_u32(32 * 1024));
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, transport, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  peer.auto_read = false;
+  let high_prio = http_semantics::priority::Priority::new(0, true).unwrap();
+  let low_prio = http_semantics::priority::Priority::new(7, true).unwrap();
+  let k_fill = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/fill-sr"),
+      BodyLength::Exact(128 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(high_prio)),
+    )
+    .unwrap();
+  for _ in 0..4 {
+    let _ = client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024]));
+    let step = net.now() + Duration::from_millis(50);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      step,
+      &mut evs,
+      |_, _, _| false,
+    );
+  }
+  while matches!(
+    client.send(net.now(), k_fill, Bytes::from(vec![b'f'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  let dl = net.now() + Duration::from_millis(100);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let b_fill = peer.opened_bi[0];
+
+  let k_post = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/unsent-stop-reading"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_priority(Some(low_prio)),
+    )
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(20);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let k_opener = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/opener-sr"),
+      BodyLength::Exact(128 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(high_prio)),
+    )
+    .unwrap();
+  while matches!(
+    client.send(net.now(), k_opener, Bytes::from(vec![b'o'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  peer.drain_stream(b_fill);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 8),
+  );
+  let b_post = *peer
+    .opened_bi
+    .iter()
+    .find(|id| u64::from(**id) == 4)
+    .expect("StreamId(4) implicitly opened");
+  let b_opener = *peer
+    .opened_bi
+    .iter()
+    .find(|id| u64::from(**id) == 8)
+    .expect("StreamId(8) opened");
+  peer.drain_stream(b_post);
+  assert!(peer.streams[&b_post].recv.is_empty() && !peer.streams[&b_post].fin);
+
+  // Server sends an early final response head without FIN while `k_post` is still unsent.
+  peer
+    .write(b_post, &encode_response_headers(b"200", None))
+    .unwrap();
+  evs.clear();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Head(k) if *k == k_post))
+    },
+  );
+  let _ = client.take_response(k_post).expect("early 200 head");
+
+  // Application stops reading while the send half remains live; `read_body_into` must not return
+  // `RetryClass::Unprocessed`.
+  client.stop_reading(net.now(), k_post);
+  let mut buf = Vec::new();
+  let err = client
+    .read_body_into(net.now(), k_post, 64, &mut buf)
+    .unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::Closed);
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+  if let Some(f) = client.failure(k_post) {
+    assert_eq!(f.error().kind(), ErrorKind::Closed);
+    assert_eq!(f.error().retry_class(), RetryClass::Unknown);
+  }
+
+  // Restoring connection credit allows the live send half to transmit the POST.
+  peer.auto_read = true;
+  peer.drain_stream(b_fill);
+  peer.drain_stream(b_opener);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_post);
+  assert!(
+    !peer.streams[&b_post].recv.is_empty() && peer.streams[&b_post].fin,
+    "live send half transmitted the POST after stop_reading"
+  );
+
+  client.release(net.now(), k_post);
+  client.release(net.now(), k_fill);
+  client.release(net.now(), k_opener);
+}

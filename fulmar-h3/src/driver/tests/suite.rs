@@ -856,9 +856,20 @@ fn the_socket_of_each_system() {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
   );
 
-  // Mismatched address family is rejected.
+  // Explicit wildcard `0.0.0.0` still resolves to a concrete routed local IP.
+  let s4_wild = bind_client_socket(v4_peer, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))).unwrap();
+  let l4_wild = s4_wild.local_addr().unwrap();
+  assert!(l4_wild.is_ipv4());
+  assert!(
+    !l4_wild.ip().is_unspecified(),
+    "wildcard local_address must resolve to a concrete IP, got {l4_wild}"
+  );
+
+  // Mismatched address family is rejected (including wildcard of the wrong family).
   let mismatch = bind_client_socket(v4_peer, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
   assert!(mismatch.is_err());
+  let mismatch_wild = bind_client_socket(v4_peer, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+  assert!(mismatch_wild.is_err());
 
   if std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok() {
     let v6_peer = SocketAddr::from((Ipv6Addr::LOCALHOST, 4433));
@@ -870,6 +881,14 @@ fn the_socket_of_each_system() {
     assert_eq!(s6.peer_addr().unwrap(), v6_peer);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     assert!(s6.peer_addr().is_err());
+
+    let s6_wild = bind_client_socket(v6_peer, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))).unwrap();
+    let l6_wild = s6_wild.local_addr().unwrap();
+    assert!(l6_wild.is_ipv6());
+    assert!(
+      !l6_wild.ip().is_unspecified(),
+      "wildcard IPv6 local_address must resolve to a concrete IP, got {l6_wild}"
+    );
   }
 
   // Empirical probe on Windows: does quinn-udp `try_send` with a destination address succeed on
@@ -1595,4 +1614,898 @@ fn send_and_sync() {
   assert_debug::<ClientConnection>();
   assert_debug::<Connecting<TokioUdp>>();
   assert_debug::<ClientDriver<TokioUdp>>();
+}
+
+// ============================================================================
+// 17. gso_fallback_stages_blocked_segments
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn gso_fallback_stages_blocked_segments() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(17017, start);
+  let server_addr = sim_addr(17, 443);
+  let client_addr = sim_addr(21, 27017);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, driver) = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+    .await
+    .unwrap();
+  let driver_task = ::tokio::spawn(driver);
+
+  // Trigger a GSO disable on the first multi-segment transmit, let the first single segment go
+  // out, then block with `WouldBlock` on the second segment until scheduled drain wakes the owner.
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.gso_disable_on_multi = true;
+    slot.block_after_gso_disable = Some(1);
+    slot.record_sent = true;
+  }
+
+  ::tokio::time::timeout(Duration::from_secs(10), run_echo(&conn, 64 * 1024))
+    .await
+    .expect("echo must complete after GSO fallback stages blocked suffix");
+
+  let (disabled, blocked_mid_split, sent_log) = {
+    let w = world.lock().unwrap();
+    let slot = &w.endpoints[&client_addr];
+    (
+      slot.max_send_segments == 1 && !slot.gso_disable_on_multi,
+      slot.block_after_gso_disable.is_none() && slot.block_after_sends.is_none(),
+      slot.sent_log.clone(),
+    )
+  };
+  assert!(
+    disabled && blocked_mid_split,
+    "test must exercise GSO disable followed by mid-split WouldBlock"
+  );
+  for pair in sent_log.windows(2) {
+    assert_ne!(
+      pair[0].2, pair[1].2,
+      "split GSO fallback must not duplicate an already-sent segment"
+    );
+  }
+
+  conn.shutdown();
+  assert!(driver_task.await.unwrap().is_ok());
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 18. a_dropped_driver_flushes_staged_close
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn a_dropped_driver_flushes_staged_close() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(18018, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(11)));
+  let server_addr = sim_addr(18, 443);
+  let client_addr = sim_addr(22, 28018);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (closed_events, _cnt, stop_srv, srv_task) =
+    setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .unwrap();
+
+  // Make the client socket unwritable, request graceful shutdown, and poll the driver once so
+  // `quinn-proto` encodes `CONNECTION_CLOSE` (clearing its pending-close flag) into `staged`.
+  world.lock().unwrap().set_writable(client_addr, false);
+  conn.shutdown();
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver must stay pending while CONNECTION_CLOSE is staged on WouldBlock"
+  );
+
+  // Restore writability without polling the driver again, then drop the driver.
+  let _ = world.lock().unwrap().set_writable(client_addr, true);
+  drop(driver);
+  drop(conn);
+
+  // Server must observe `CONNECTION_CLOSE(0x0100)` within ~1 RTT rather than waiting for idle.
+  ::tokio::time::sleep(Duration::from_millis(500)).await;
+  let closed = closed_events.lock().unwrap();
+  assert!(
+    closed
+      .iter()
+      .any(|e| e.code() == Some(Code::NO_ERROR.get())),
+    "dropping driver must flush an already-staged CONNECTION_CLOSE, got {closed:?}"
+  );
+  drop(closed);
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 19. parking_retries_respect_fairness_budget
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn parking_retries_respect_fairness_budget() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(19019, start);
+  let server_addr = sim_addr(19, 443);
+  let client_addr = sim_addr(23, 29019);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .unwrap();
+
+  // Stage an outbound packet while `poll_writable` spuriously reports ready on every park attempt,
+  // with write backoff disabled so the cumulative 4-round fairness cap itself is exercised.
+  driver.test_disable_write_backoff();
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.writable = false;
+    slot.spurious_writable = true;
+    slot.try_send_calls = 0;
+  }
+  conn.shutdown();
+
+  let counting = CountingWaker::new();
+  let waker = Waker::from(counting.clone());
+  let mut cx = Context::from_waker(&waker);
+  assert!(
+    Pin::new(&mut driver).poll(&mut cx).is_pending(),
+    "driver must yield once cumulative rounds reach the fairness budget"
+  );
+
+  let sends = world.lock().unwrap().endpoints[&client_addr].try_send_calls;
+  assert!(
+    sends <= 4,
+    "single poll must not bypass the 4-round fairness budget via parking retries (got {sends} sends)"
+  );
+  assert!(
+    counting.count() >= 1,
+    "driver must self-wake when yielding due to exhausted parking-retry budget"
+  );
+
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.spurious_writable = false;
+    slot.writable = true;
+  }
+  assert!(driver.await.is_ok());
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 20. always_ready_poll_writable_backs_off
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn always_ready_poll_writable_backs_off() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  // Part A: with the write-backoff flag enabled, an always-ready `poll_writable` that blocks 100
+  // times does at most 2 sends per poll, never self-wakes, and transmits within 2 ms of room
+  // opening.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(20020, start);
+    let server_addr = sim_addr(20, 443);
+    let client_addr = sim_addr(24, 30020);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) =
+      setup_sim_server(world.clone(), server_addr, s_cfg.clone());
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock)
+        .await
+        .unwrap();
+
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.spurious_writable = true;
+      slot.block_sends_remaining = Some(100);
+      slot.try_send_calls = 0;
+    }
+    conn.shutdown();
+
+    let counting = CountingWaker::new();
+    let mut polls = 0usize;
+    let mut last_seen_wake = 0usize;
+    let mut first = true;
+    let mut last_sends = 0usize;
+    let mut last_sock_wakes = world.lock().unwrap().endpoints[&client_addr].socket_wakes;
+    let mut last_remaining = None;
+    let mut last_room_opened = None;
+    let mut last_sent_after_open = None;
+
+    let res = ::tokio::time::timeout(
+      Duration::from_secs(5),
+      core::future::poll_fn(|cx| {
+        counting.set_inner(cx.waker());
+        let wrapped = Waker::from(counting.clone());
+        let mut dcx = Context::from_waker(&wrapped);
+
+        if first || counting.count() != last_seen_wake {
+          first = false;
+          last_seen_wake = counting.count();
+          let (before_sends, before_sock_wakes) = {
+            let w = world.lock().unwrap();
+            match w.endpoints.get(&client_addr) {
+              Some(s) => (s.try_send_calls, s.socket_wakes),
+              None => (last_sends, last_sock_wakes),
+            }
+          };
+          let before_wakes = counting.count();
+          polls += 1;
+          let poll_res = Pin::new(&mut driver).poll(&mut dcx);
+          {
+            let w = world.lock().unwrap();
+            if let Some(slot) = w.endpoints.get(&client_addr) {
+              last_sends = slot.try_send_calls;
+              last_sock_wakes = slot.socket_wakes;
+              last_remaining = slot.block_sends_remaining;
+              last_room_opened = slot.room_opened_at;
+              last_sent_after_open = slot.sent_after_open_at;
+            }
+          }
+          let sends_in_poll = last_sends - before_sends;
+          assert!(
+            sends_in_poll <= 2,
+            "poll #{polls} attempted {sends_in_poll} sends (expected at most 2)"
+          );
+          if poll_res.is_pending() {
+            // Subtract wakes fired by `SimSocket` delivering incoming datagrams inside `try_send`.
+            let owner_self_wakes = counting
+              .count()
+              .saturating_sub(before_wakes)
+              .saturating_sub(last_sock_wakes.saturating_sub(before_sock_wakes));
+            assert_eq!(
+              owner_self_wakes, 0,
+              "poll #{polls} must not self-wake while backing off on blocked send"
+            );
+          }
+          return poll_res;
+        }
+        Poll::Pending
+      }),
+    )
+    .await
+    .expect("driver must finish promptly once room opens after 100 blocks");
+    assert!(res.is_ok(), "clean shutdown after backoff: {res:?}");
+
+    assert_eq!(last_remaining, Some(0), "all 100 blocks must have occurred");
+    let opened = last_room_opened.expect("room_opened_at recorded");
+    let sent = last_sent_after_open.expect("packet sent once room opened");
+    let delay = sent.saturating_duration_since(opened);
+    assert!(
+      delay <= Duration::from_millis(2),
+      "packet must go out within 2 ms after room opens, took {delay:?}"
+    );
+    assert!(
+      polls <= 115,
+      "expected ~100 timer-paced polls for 100 blocks, got {polls}"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+
+  // Part B (planted fault): without the write-backoff flag, an always-ready `poll_writable` spins
+  // immediately at t = 0 with self-wakes and exceeds the bounded poll count.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(20021, start);
+    let server_addr = sim_addr(20, 444);
+    let client_addr = sim_addr(24, 30021);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+        .await
+        .unwrap();
+
+    driver.test_disable_write_backoff();
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.spurious_writable = true;
+      slot.try_send_calls = 0;
+    }
+    conn.shutdown();
+
+    let counting = CountingWaker::new();
+    let waker = Waker::from(counting.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut self_wakes = 0usize;
+    let mut polls = 0usize;
+    while polls < 25 {
+      let before = counting.count();
+      polls += 1;
+      assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+      if counting.count() > before {
+        self_wakes += 1;
+      }
+    }
+    assert_eq!(
+      self_wakes, 25,
+      "without the backoff flag every poll spins and self-wakes immediately"
+    );
+
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.spurious_writable = false;
+      slot.writable = true;
+    }
+    assert!(driver.await.is_ok());
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+}
+
+// ============================================================================
+// 21. closing_discards_stale_staged_packets
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn closing_discards_stale_staged_packets() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(21021, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(11)));
+  let server_addr = sim_addr(21, 443);
+  let client_addr = sim_addr(25, 31021);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (closed_events, _cnt, stop_srv, srv_task) =
+    setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .unwrap();
+
+  // Let client's handshake Finished and critical streams reach the server so both sides are Open.
+  {
+    let settle = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() + Duration::from_millis(50);
+    let sleep = ::tokio::time::sleep_until(settle.into());
+    ::tokio::pin!(sleep);
+    core::future::poll_fn(|cx| {
+      assert!(Pin::new(&mut driver).poll(cx).is_pending());
+      if sleep.as_mut().poll(cx).is_ready() {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
+  // Block the socket and stage a large non-close application packet (`is_close == false`).
+  {
+    let mut w = world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&client_addr).unwrap();
+    slot.writable = false;
+    slot.record_sent = true;
+    slot.sent_log.clear();
+  }
+  let key_slot: Arc<Mutex<Option<StreamKey>>> = Arc::new(Mutex::new(None));
+  let ks = key_slot.clone();
+  assert!(conn.with_engine(move |eng, cid, now| {
+    let key = eng
+      .request(
+        now,
+        cid,
+        make_post("/stale-staged"),
+        BodyLength::Exact(4 * 1024),
+        false,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let _ = eng.send(now, key, Bytes::from(vec![0xabu8; 4 * 1024]));
+    *ks.lock().unwrap() = Some(key);
+  }));
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+  assert!(
+    world.lock().unwrap().endpoints[&client_addr]
+      .sent_log
+      .is_empty(),
+    "application packet must remain staged while socket is unwritable"
+  );
+
+  // Transition to `Stage::Closing` while the non-close packet is still staged and the request is
+  // still live; the owner records `had_open_at_end`, discards the stale application packet, and
+  // stages `CONNECTION_CLOSE` instead.
+  let held_key = key_slot.lock().unwrap().expect("request opened");
+  assert!(conn.with_engine(|eng, cid, now| {
+    eng.abort(now, cid, Code::NO_ERROR);
+  }));
+  assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+  // Unblock socket and poll once so `CONNECTION_CLOSE` transmits while the socket is still live.
+  let wk = world.lock().unwrap().set_writable(client_addr, true);
+  if let Some(w) = wk {
+    w.wake();
+  }
+  let _ = Pin::new(&mut driver).poll(&mut cx);
+
+  // Verify the stale large application packet was discarded and only small close packet(s) went
+  // out on the wire.
+  let sent_log = world.lock().unwrap().endpoints[&client_addr]
+    .sent_log
+    .clone();
+  assert!(
+    !sent_log.is_empty(),
+    "CONNECTION_CLOSE packet must be sent once writable"
+  );
+  assert!(
+    sent_log.iter().all(|(_, _, bytes)| bytes.len() < 512),
+    "stale staged application packet must be discarded on Stage::Closing, sent sizes: {:?}",
+    sent_log.iter().map(|(_, _, b)| b.len()).collect::<Vec<_>>()
+  );
+
+  // Release the held request key now so `Event::Closed` fires and the driver ends with `Err`.
+  assert!(conn.with_engine(move |eng, _cid, now| {
+    eng.release(now, held_key);
+  }));
+
+  let res = ::tokio::time::timeout(Duration::from_secs(5), driver)
+    .await
+    .expect("driver must finish closing promptly");
+  assert!(
+    res.is_err(),
+    "aborted connection with an open request must end Err"
+  );
+
+  ::tokio::time::sleep(Duration::from_millis(200)).await;
+  let closed = closed_events.lock().unwrap();
+  assert!(
+    closed
+      .iter()
+      .any(|e| e.code() == Some(Code::NO_ERROR.get())),
+    "server must observe CONNECTION_CLOSE(0x0100), got {closed:?}"
+  );
+  drop(closed);
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 22. connect_deadline_returns_without_waiting_for_drain
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn connect_deadline_returns_without_waiting_for_drain() {
+  let certs = make_certs();
+  let c_timeouts = Timeouts::client().with_connect(Some(Duration::from_millis(100)));
+  let c_cfg = make_client_config(&certs, Limits::client(), c_timeouts, None);
+
+  // Part A: silent peer with connect = 100 ms -> Timeout(Connect) before 200 ms.
+  let fast_err = {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22022, start);
+    let server_addr = sim_addr(22, 443);
+    let client_addr = sim_addr(26, 32022);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+
+    let err = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock)
+      .await
+      .expect_err("silent peer must time out at connect deadline");
+    let elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+    assert_eq!(err.retry_class(), fulmar_proto::RetryClass::Unprocessed);
+    assert!(
+      elapsed < Duration::from_millis(200),
+      "100 ms connect timeout must resolve before 200 ms, took {elapsed:?}"
+    );
+    stop_pump.store(true, Ordering::Release);
+    pump_task.abort();
+    err
+  };
+
+  // Part B (planted fault + exact Event::Closed equality): waiting for Event::Closed takes ~3.1 s
+  // (red against < 200 ms) and produces the exact same error kind, retry class, and code.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22023, start);
+    let server_addr = sim_addr(22, 444);
+    let client_addr = sim_addr(26, 32023);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+
+    let mut attempt =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock);
+    attempt.test_wait_for_closed_on_connect();
+    let slow_err = attempt
+      .await
+      .expect_err("planted-fault silent peer must time out");
+    let slow_elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert!(
+      slow_elapsed >= Duration::from_secs(2),
+      "waiting for Event::Closed must overrun into 3x PTO drain, took {slow_elapsed:?}"
+    );
+    assert_eq!(fast_err.kind(), slow_err.kind());
+    assert_eq!(fast_err.retry_class(), slow_err.retry_class());
+    assert_eq!(fast_err.code(), slow_err.code());
+    stop_pump.store(true, Ordering::Release);
+    pump_task.abort();
+  }
+
+  // Part C: peer that answers once (first Initial/Handshake flight) and then stalls mid-handshake
+  // -> client still returns Timeout(Connect) before 200 ms AND peer receives CONNECTION_CLOSE.
+  {
+    // Build a server certificate with extra SAN entries so the server's handshake flight spans
+    // multiple datagrams; dropping everything after the first datagram lets the peer answer once
+    // and then stall before handshake completion.
+    let provider = super::fast_provider();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let mut roots = fulmar_tls::rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+
+    let mut sans = vec![SERVER_NAME.to_owned()];
+    for i in 0..40 {
+      sans.push(format!("handshake-padding-{i:02}.example.invalid"));
+    }
+    let mut leaf_params = rcgen::CertificateParams::new(sans).unwrap();
+    leaf_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let leaf_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> =
+      leaf_params.signed_by(&leaf_key, &ca).unwrap().into();
+    let identity =
+      Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+
+    let mut client_tls = fulmar_tls::rustls::ClientConfig::builder(provider.clone())
+      .with_root_certificates(Arc::new(roots))
+      .with_no_client_auth()
+      .unwrap();
+    client_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+    let mut server_tls = fulmar_tls::rustls::ServerConfig::builder(provider)
+      .with_no_client_auth()
+      .with_single_cert(
+        identity,
+        fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+      )
+      .unwrap();
+    server_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+    let stall_c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(client_tls))
+        .with_limits(Limits::client())
+        .with_timeouts(c_timeouts)
+        .with_keep_alive(None),
+    )
+    .unwrap();
+    let stall_s_cfg = crate::engine::ServerConfig::new(
+      crate::ServerOptions::new(Arc::new(server_tls))
+        .with_limits(Limits::server())
+        .with_timeouts(Timeouts::server()),
+    )
+    .unwrap();
+
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(22024, start);
+    world
+      .lock()
+      .unwrap()
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(11)));
+    let server_addr = sim_addr(22, 445);
+    let client_addr = sim_addr(26, 32024);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (closed_events, _cnt, stop_srv, srv_task) =
+      setup_sim_server(world.clone(), server_addr, stall_s_cfg);
+    world
+      .lock()
+      .unwrap()
+      .endpoints
+      .get_mut(&server_addr)
+      .unwrap()
+      .drop_outgoing_after = Some(1);
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let err = Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, stall_c_cfg, c_sock)
+      .await
+      .expect_err("stalled handshake must time out at connect deadline");
+    let elapsed = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now().duration_since(start);
+    assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+    assert_eq!(err.retry_class(), fulmar_proto::RetryClass::Unprocessed);
+    assert!(
+      elapsed < Duration::from_millis(200),
+      "stalled handshake must resolve before 200 ms, took {elapsed:?}"
+    );
+    assert_eq!(
+      world.lock().unwrap().endpoints[&server_addr].drop_outgoing_after,
+      Some(0),
+      "server must have transmitted its initial reply before stalling"
+    );
+
+    // Server receives the client's handshake-space CONNECTION_CLOSE (APPLICATION_ERROR ->
+    // ErrorKind::Connect) and finishes draining well before its 10 s connect / 30 s idle timers.
+    ::tokio::time::sleep(Duration::from_secs(1)).await;
+    let closed = closed_events.lock().unwrap();
+    assert!(
+      closed.iter().any(|e| e.kind() == ErrorKind::Connect),
+      "stalled server must receive CONNECTION_CLOSE (ErrorKind::Connect), got {closed:?}"
+    );
+    drop(closed);
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+}
+
+// ============================================================================
+// 23. oversized_datagrams_do_not_starve_timer
+// ============================================================================
+
+#[::tokio::test]
+async fn oversized_datagrams_do_not_starve_timer() {
+  let certs = make_certs();
+  let connect_limit = Duration::from_millis(80);
+  let timeouts = Timeouts::client().with_connect(Some(connect_limit));
+  let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
+
+  let flooder = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  flooder
+    .set_read_timeout(Some(Duration::from_secs(2)))
+    .unwrap();
+  let peer_addr = flooder.local_addr().unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_bg = stop.clone();
+  let initial_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+  let initial_bg = initial_at.clone();
+  let sent_count = Arc::new(AtomicUsize::new(0));
+  let sent_bg = sent_count.clone();
+
+  let flood_thread = std::thread::spawn(move || {
+    let mut rx = [0u8; 2_048];
+    let Ok((_, client_addr)) = flooder.recv_from(&mut rx) else {
+      return;
+    };
+    *initial_bg.lock().unwrap() = Some(std::time::Instant::now());
+    let oversized = [0x42u8; 3_000];
+    while !stop_bg.load(Ordering::Acquire) {
+      if flooder.send_to(&oversized, client_addr).is_ok() {
+        sent_bg.fetch_add(1, Ordering::Relaxed);
+      }
+      std::thread::yield_now();
+    }
+  });
+
+  let err = Connecting::<TokioUdp>::new(peer_addr, SERVER_NAME, c_cfg)
+    .await
+    .expect_err("connect timer must fire under oversized datagram flood");
+  let done_at = std::time::Instant::now();
+  stop.store(true, Ordering::Release);
+  flood_thread.join().unwrap();
+
+  assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+  assert!(
+    sent_count.load(Ordering::Relaxed) > 0,
+    "flooder must have sent 3,000-octet datagrams during the attempt"
+  );
+  let started = initial_at
+    .lock()
+    .unwrap()
+    .expect("flooder must receive Initial datagram");
+  let late = done_at
+    .saturating_duration_since(started)
+    .saturating_sub(connect_limit);
+  assert!(
+    late <= Duration::from_millis(20),
+    "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
+  );
+}
+
+// ============================================================================
+// 24. recv_errors_during_draining_preserve_closing_error
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn recv_errors_during_draining_preserve_closing_error() {
+  let provider = super::fast_provider();
+
+  // Trusted CA for server cert and server's client verifier.
+  let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+  let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+  let mut roots = fulmar_tls::rustls::RootCertStore::empty();
+  roots.add(ca.der().clone()).unwrap();
+  let roots = Arc::new(roots);
+
+  let mut server_params = rcgen::CertificateParams::new([SERVER_NAME.to_owned()]).unwrap();
+  server_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let server_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> =
+    server_params.signed_by(&server_key, &ca).unwrap().into();
+  let server_id =
+    Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![server_cert]).unwrap());
+
+  // Untrusted second CA signing the client's certificate so the server rejects it post-handshake.
+  let mut other_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+  other_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+  let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let other_ca = rcgen::CertifiedIssuer::self_signed(other_params, other_key).unwrap();
+  let mut client_params = rcgen::CertificateParams::new(["client.example".to_owned()]).unwrap();
+  client_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+  let client_cert: fulmar_tls::rustls::pki_types::CertificateDer<'static> = client_params
+    .signed_by(&client_key, &other_ca)
+    .unwrap()
+    .into();
+  let client_id =
+    Arc::new(fulmar_tls::rustls::crypto::Identity::from_cert_chain(vec![client_cert]).unwrap());
+
+  let mut client_tls = fulmar_tls::rustls::ClientConfig::builder(provider.clone())
+    .with_root_certificates(roots.clone())
+    .with_client_auth_cert(
+      client_id,
+      fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
+    )
+    .unwrap();
+  client_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+  let verifier = fulmar_tls::rustls::server::WebPkiClientVerifier::builder(roots, &provider)
+    .build()
+    .unwrap();
+  let mut server_tls = fulmar_tls::rustls::ServerConfig::builder(provider)
+    .with_client_cert_verifier(Arc::new(verifier))
+    .with_single_cert(
+      server_id,
+      fulmar_tls::rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+    )
+    .unwrap();
+  server_tls.alpn_protocols = vec![fulmar_tls::rustls::enums::ApplicationProtocol::Http3];
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(client_tls))
+      .with_limits(Limits::client())
+      .with_timeouts(Timeouts::client())
+      .with_keep_alive(None),
+  )
+  .unwrap();
+  let s_cfg = crate::engine::ServerConfig::new(
+    crate::ServerOptions::new(Arc::new(server_tls))
+      .with_limits(Limits::server())
+      .with_timeouts(Timeouts::server()),
+  )
+  .unwrap();
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(24024, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(Duration::from_millis(20)..Duration::from_millis(21)));
+  let server_addr = sim_addr(24, 443);
+  let client_addr = sim_addr(28, 34024);
+  let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+  let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  // In TLS 1.3 the client finishes its handshake before the server rejects the client cert.
+  let (conn, mut driver) =
+    Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+      .await
+      .expect("TLS 1.3 client resolves Connecting before server verifies client cert");
+
+  // Drive until the client receives the server's TLS alert and enters `Stage::Closing` while
+  // still draining (driver still Pending).
+  let closing = Arc::new(AtomicBool::new(false));
+  let mut resolved: Option<Result<(), Error>> = None;
+  for _ in 0..40 {
+    let flag = closing.clone();
+    let _ = conn.with_engine(move |eng, cid, _now| {
+      if eng.stage(cid) == crate::engine::Stage::Closing {
+        flag.store(true, Ordering::Release);
+      }
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    if let Poll::Ready(res) = Pin::new(&mut driver).poll(&mut cx) {
+      resolved = Some(res);
+      break;
+    }
+    if closing.load(Ordering::Acquire) {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  assert!(
+    resolved.is_none() && closing.load(Ordering::Acquire),
+    "client must be draining in Stage::Closing after server TLS rejection"
+  );
+
+  // Inject 16 consecutive receive errors while draining; the recorded TLS error must win over Io.
+  {
+    let mut w = world.lock().unwrap();
+    let mut wake = None;
+    for _ in 0..16 {
+      if let Some(wk) = w.push_rx_error(client_addr, io::Error::other("drain recv fault")) {
+        wake = Some(wk);
+      }
+    }
+    drop(w);
+    if let Some(wk) = wake {
+      wk.wake();
+    }
+  }
+
+  let err = ::tokio::time::timeout(Duration::from_secs(5), driver)
+    .await
+    .expect("driver must finish promptly after recv errors during draining")
+    .expect_err("TLS client-cert rejection must fail driver");
+  assert_eq!(
+    err.kind(),
+    ErrorKind::Tls,
+    "16 recv errors during draining must preserve recorded Tls error, got {err:?}"
+  );
+
+  stop_srv.store(true, Ordering::Release);
+  stop_pump.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
 }

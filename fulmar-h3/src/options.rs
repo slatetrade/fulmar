@@ -189,8 +189,8 @@ impl ServerOptions {
 
   /// Sets the 32-byte secret used to derive connection-ID signing and stateless-reset keys.
   ///
-  /// RFC 9000 §21.11: "servers MUST NOT generate a stateless reset if a connection with the
-  /// corresponding connection ID could be active on any endpoint using the same static key."
+  /// Per RFC 9000 §21.11, servers must not generate a stateless reset while a connection with the
+  /// corresponding connection ID could still be active on any endpoint using the same static key.
   ///
   /// When a secret is configured with this method, stateless resets are disabled by default so
   /// that rolling restarts sharing a secret do not terminate live connections on an older process.
