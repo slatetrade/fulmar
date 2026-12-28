@@ -1737,7 +1737,11 @@ where
         && let Some(conn) = self.conn_id()
         && self.engine.stage(conn) != Stage::Closed
       {
-        self.engine.abort(now, conn, Code::NO_ERROR);
+        if let Some(engine_err) = self.engine.closing_error(conn).cloned() {
+          self.record_close_error(engine_err, true);
+        } else {
+          self.engine.abort(now, conn, Code::NO_ERROR);
+        }
         self.flush_drop_packets(now);
       }
     } else if !self.refusal_stored {

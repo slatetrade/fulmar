@@ -3882,3 +3882,433 @@ async fn the_types() {
 
   pair.shutdown_all().await;
 }
+
+// ============================================================================
+// 22. open_requests_fail_on_closing_without_waiting_for_drain
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn open_requests_fail_on_closing_without_waiting_for_drain() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(
+    &certs,
+    Limits::client(),
+    Timeouts::client()
+      .with_response_head(None)
+      .with_body(None)
+      .with_write(None),
+    None,
+  );
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(2201, start);
+  // 500 ms one-way delay -> 1 s RTT -> QUIC 3*PTO draining lasts >= 3 s.
+  world.lock().unwrap().set_plan(
+    quic_sim::Plan::new().with_delay(Duration::from_millis(500)..Duration::from_millis(500)),
+  );
+  let s_addr = sim_addr(70, 443);
+  let c_addr = sim_addr(71, 22201);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let (cmd_tx, mut cmd_rx) = ::tokio::sync::mpsc::unbounded_channel::<
+    Box<dyn FnOnce(&mut Engine<Server>, Instant) + Send>,
+  >();
+  let srv_conn_id: Arc<Mutex<Option<crate::engine::ConnId>>> = Arc::new(Mutex::new(None));
+  let srv_conn_id_c = srv_conn_id.clone();
+
+  let srv_io = SimSocket::bind(world.clone(), s_addr);
+  let mut srv_engine =
+    Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
+  let (mut handler, _, _) = ScriptedServer::new(move |_eng, key, req, _now| {
+    *srv_conn_id_c.lock().unwrap() = Some(key.conn());
+    match req.head().path_and_query() {
+      "/stream-data" | "/stream-collect" => ServerAction::HeadThenHold {
+        head: ResponseHead::new(StatusCode::OK),
+        length: BodyLength::Unknown,
+        initial: vec![Bytes::copy_from_slice(b"part1")],
+        read_body: false,
+      },
+      _ => ServerAction::Hold { read_body: false },
+    }
+  });
+
+  let srv_stop = Arc::new(AtomicBool::new(false));
+  let srv_stop_c = srv_stop.clone();
+  let srv_task = ::tokio::spawn(async move {
+    let mut rx_buf = vec![0u8; 65_535];
+    let mut tx_buf = Vec::with_capacity(4096);
+    while !srv_stop_c.load(Ordering::Acquire) {
+      {
+        let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+        while let Ok(f) = cmd_rx.try_recv() {
+          f(&mut srv_engine, now);
+        }
+        let mut metas = [quinn_udp::RecvMeta::default()];
+        let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+        let mut ncx = Context::from_waker(Waker::noop());
+        while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
+          if n == 0 {
+            break;
+          }
+          let m = metas[0];
+          let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
+          srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
+        }
+        if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
+          srv_engine.handle_timeout(now);
+        }
+        while let Some(ev) = srv_engine.poll_event() {
+          handler.on_event(&mut srv_engine, &ev, now);
+        }
+        while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
+          let utx = quinn_udp::Transmit {
+            destination: tx.destination(),
+            ecn: None,
+            contents: &tx_buf,
+            segment_size: tx.segment_size(),
+            src_ip: tx.source_ip(),
+          };
+          let _ = srv_io.try_send(&utx);
+        }
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  });
+
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ))
+  .await
+  .unwrap();
+  let driver_task = ::tokio::spawn(driver);
+
+  // Open 4 active operations: waiting for head, streaming data, collecting body, and uploading.
+  let data_resp =
+    bounded(conn.send_request(Request::get("https://localhost/stream-data").unwrap()))
+      .await
+      .unwrap();
+  let mut data_body = data_resp.into_body();
+  let first_chunk = bounded(data_body.data()).await.unwrap().unwrap();
+  assert_eq!(first_chunk.as_ref(), b"part1");
+  let data_task = ::tokio::spawn(async move {
+    while let Some(res) = data_body.data().await {
+      res?;
+    }
+    Ok::<(), Error>(())
+  });
+
+  let collect_resp =
+    bounded(conn.send_request(Request::get("https://localhost/stream-collect").unwrap()))
+      .await
+      .unwrap();
+  let collect_task =
+    ::tokio::spawn(async move { collect_resp.into_body().collect(64 * 1024).await });
+
+  let head_task = ::tokio::spawn({
+    let c = conn.clone();
+    async move {
+      c.send_request(Request::get("https://localhost/hold-head").unwrap())
+        .await
+    }
+  });
+
+  let (sender, upload_body) = Body::channel(4096);
+  let upload_req_task = ::tokio::spawn({
+    let c = conn.clone();
+    async move {
+      let req = Request::post("https://localhost/hold-upload")
+        .unwrap()
+        .with_body(upload_body);
+      c.send_request(req).await
+    }
+  });
+  let upload_closed_task = ::tokio::spawn(async move {
+    sender.closed().await;
+  });
+
+  // Let head and upload requests reach the server.
+  ::tokio::time::sleep(Duration::from_millis(700)).await;
+  let sid = srv_conn_id.lock().unwrap().expect("server accepted conn");
+
+  // Server sends CONNECTION_CLOSE(GENERAL_PROTOCOL_ERROR); all 4 open operations must fail
+  // as soon as the close arrives (~500 ms), without waiting for the 3*PTO drain (>= 3 s).
+  let t_abort = ::tokio::time::Instant::now();
+  cmd_tx
+    .send(Box::new(move |eng, now| {
+      eng.abort(now, sid, Code::GENERAL_PROTOCOL_ERROR);
+    }))
+    .unwrap();
+
+  let (head_err, _) = bounded(head_task)
+    .await
+    .unwrap()
+    .expect_err("head request must fail")
+    .into_parts();
+  let data_err = bounded(data_task)
+    .await
+    .unwrap()
+    .expect_err("streaming body must fail");
+  let collect_err = bounded(collect_task)
+    .await
+    .unwrap()
+    .expect_err("collecting body must fail");
+  bounded(upload_closed_task).await.unwrap();
+  let (upload_err, _) = bounded(upload_req_task)
+    .await
+    .unwrap()
+    .expect_err("upload request must fail")
+    .into_parts();
+  let req_elapsed = t_abort.elapsed();
+
+  for (label, err) in [
+    ("head", head_err),
+    ("data", data_err),
+    ("collect", collect_err),
+    ("upload", upload_err),
+  ] {
+    assert_eq!(err.kind(), ErrorKind::Closed, "{label}: {err:?}");
+    assert_eq!(
+      err.code(),
+      Some(Code::GENERAL_PROTOCOL_ERROR.get()),
+      "{label}: {err:?}"
+    );
+  }
+  assert!(
+    req_elapsed < Duration::from_millis(900),
+    "open requests must fail on Stage::Closing (~500 ms), took {req_elapsed:?}"
+  );
+
+  // Owner drains for 3*PTO and then finishes with the same error.
+  let driver_err = bounded(driver_task)
+    .await
+    .unwrap()
+    .expect_err("driver must fail with peer close error");
+  let driver_elapsed = t_abort.elapsed();
+  assert_eq!(driver_err.kind(), ErrorKind::Closed);
+  assert_eq!(driver_err.code(), Some(Code::GENERAL_PROTOCOL_ERROR.get()));
+  assert!(
+    driver_elapsed >= Duration::from_secs(2),
+    "driver drain should outlive prompt request failure (req={req_elapsed:?}, driver={driver_elapsed:?})"
+  );
+
+  drop(conn);
+  srv_stop.store(true, Ordering::Release);
+  pump_stop.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
+
+// ============================================================================
+// 23. draining_recv_errors_preserve_body_and_closing_error
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn draining_recv_errors_preserve_body_and_closing_error() {
+  const SIZE: usize = 64 * 1024;
+  let payload: Vec<u8> = (0..SIZE).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+  let first_part = payload[..32 * 1024].to_vec();
+  let tail_part = payload[32 * 1024..].to_vec();
+
+  let certs = make_certs();
+  let c_cfg = make_client_config(
+    &certs,
+    Limits::client().with_body_buffer(16 * 1024),
+    Timeouts::client(),
+    None,
+  );
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(2301, start);
+  world.lock().unwrap().set_plan(
+    quic_sim::Plan::new().with_delay(Duration::from_millis(40)..Duration::from_millis(41)),
+  );
+  let s_addr = sim_addr(72, 443);
+  let c_addr = sim_addr(73, 22301);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let (cmd_tx, mut cmd_rx) = ::tokio::sync::mpsc::unbounded_channel::<
+    Box<dyn FnOnce(&mut Engine<Server>, Instant) + Send>,
+  >();
+  let stream_key: Arc<Mutex<Option<StreamKey>>> = Arc::new(Mutex::new(None));
+  let stream_key_c = stream_key.clone();
+  let first_bytes = Bytes::from(first_part);
+
+  let srv_io = SimSocket::bind(world.clone(), s_addr);
+  let mut srv_engine =
+    Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
+  let (mut handler, _, _) = ScriptedServer::new(move |_eng, key, _req, _now| {
+    *stream_key_c.lock().unwrap() = Some(key);
+    ServerAction::HeadThenHold {
+      head: ResponseHead::new(StatusCode::OK),
+      length: BodyLength::Exact(SIZE as u64),
+      initial: vec![first_bytes.clone()],
+      read_body: false,
+    }
+  });
+
+  let srv_stop = Arc::new(AtomicBool::new(false));
+  let srv_stop_c = srv_stop.clone();
+  let srv_task = ::tokio::spawn(async move {
+    let mut rx_buf = vec![0u8; 65_535];
+    let mut tx_buf = Vec::with_capacity(4096);
+    while !srv_stop_c.load(Ordering::Acquire) {
+      {
+        let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+        while let Ok(f) = cmd_rx.try_recv() {
+          f(&mut srv_engine, now);
+        }
+        let mut metas = [quinn_udp::RecvMeta::default()];
+        let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+        let mut ncx = Context::from_waker(Waker::noop());
+        while let Poll::Ready(Ok(n)) = srv_io.poll_recv(&mut ncx, &mut slices, &mut metas) {
+          if n == 0 {
+            break;
+          }
+          let m = metas[0];
+          let meta = crate::engine::RecvMeta::new(m.addr).with_stride(m.stride);
+          srv_engine.handle_datagrams(now, &meta, &slices[0][..m.len]);
+        }
+        if srv_engine.poll_timeout().is_some_and(|at| at <= now) {
+          srv_engine.handle_timeout(now);
+        }
+        while let Some(ev) = srv_engine.poll_event() {
+          handler.on_event(&mut srv_engine, &ev, now);
+        }
+        while let Some(tx) = srv_engine.poll_transmit(now, 1, &mut tx_buf) {
+          let utx = quinn_udp::Transmit {
+            destination: tx.destination(),
+            ecn: None,
+            contents: &tx_buf,
+            segment_size: tx.segment_size(),
+            src_ip: tx.source_ip(),
+          };
+          let _ = srv_io.try_send(&utx);
+        }
+      }
+      ::tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+  });
+
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ))
+  .await
+  .unwrap();
+  let driver_task = ::tokio::spawn(driver);
+
+  // Receive headers and leave the streamed response body unread so the stream stays live.
+  let resp = bounded(conn.send_request(Request::get("https://localhost/64kb-drain-recv").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  // Deliver the rest of the body + FIN + CONNECTION_CLOSE(VERSION_FALLBACK) in one batch.
+  {
+    let mut w = world.lock().unwrap();
+    if let Some(slot) = w.endpoints.get_mut(&c_addr) {
+      slot.hold_rx = true;
+    }
+  }
+  let key = stream_key.lock().unwrap().expect("server accepted stream");
+  let tail_bytes = Bytes::from(tail_part);
+  cmd_tx
+    .send(Box::new(move |eng, now| {
+      let _ = eng.send(now, key, tail_bytes);
+      let _ = eng.finish(now, key, None);
+    }))
+    .unwrap();
+  ::tokio::time::sleep(Duration::from_millis(20)).await;
+  cmd_tx
+    .send(Box::new(move |eng, now| {
+      eng.abort(now, key.conn(), Code::VERSION_FALLBACK);
+    }))
+    .unwrap();
+  ::tokio::time::sleep(Duration::from_millis(60)).await;
+
+  let wake_cli = {
+    let mut w = world.lock().unwrap();
+    if let Some(slot) = w.endpoints.get_mut(&c_addr) {
+      slot.hold_rx = false;
+      slot.recv_waker.take()
+    } else {
+      None
+    }
+  };
+  if let Some(wk) = wake_cli {
+    wk.wake();
+  }
+  ::tokio::time::sleep(Duration::from_millis(10)).await;
+
+  let closing = Arc::new(AtomicBool::new(false));
+  let flag = closing.clone();
+  assert!(conn.with_engine(move |eng, cid, _now| {
+    if eng.stage(cid) == crate::engine::Stage::Closing {
+      flag.store(true, Ordering::Release);
+    }
+  }));
+  ::tokio::time::sleep(Duration::from_millis(10)).await;
+  assert!(
+    closing.load(Ordering::Acquire),
+    "client must be draining in Stage::Closing before recv faults"
+  );
+
+  // Inject 16 consecutive receive errors while draining with an unread response body.
+  {
+    let mut w = world.lock().unwrap();
+    let mut wake = None;
+    for _ in 0..16 {
+      if let Some(wk) = w.push_rx_error(c_addr, std::io::Error::other("drain recv fault")) {
+        wake = Some(wk);
+      }
+    }
+    drop(w);
+    if let Some(wk) = wake {
+      wk.wake();
+    }
+  }
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  // The buffered response body must still be readable whole.
+  let got = bounded(resp.into_body().collect(SIZE + 1024))
+    .await
+    .expect("buffered response body must survive draining recv faults");
+  assert_eq!(got, payload);
+
+  // Driver must end with the engine's VERSION_FALLBACK error, NOT ErrorKind::Io.
+  let driver_err = bounded(driver_task)
+    .await
+    .unwrap()
+    .expect_err("peer VERSION_FALLBACK close must fail driver");
+  assert_eq!(
+    driver_err.kind(),
+    ErrorKind::Closed,
+    "engine closing error must win over socket recv abort, got {driver_err:?}"
+  );
+  assert_eq!(driver_err.code(), Some(Code::VERSION_FALLBACK.get()));
+
+  // Subsequent requests must still observe OtherVersion (Unprocessed) with the request returned.
+  let (late_err, req_back) =
+    bounded(conn.send_request(Request::get("https://localhost/after-drain-recv").unwrap()))
+      .await
+      .expect_err("connection ended with VERSION_FALLBACK")
+      .into_parts();
+  assert_eq!(late_err.kind(), ErrorKind::OtherVersion);
+  assert_eq!(late_err.code(), Some(Code::VERSION_FALLBACK.get()));
+  assert_eq!(late_err.retry_class(), RetryClass::Unprocessed);
+  assert!(req_back.is_some());
+
+  drop(conn);
+  srv_stop.store(true, Ordering::Release);
+  pump_stop.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
