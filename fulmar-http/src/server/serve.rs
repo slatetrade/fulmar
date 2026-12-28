@@ -1805,7 +1805,7 @@ mod tests {
     impl Future for DropPanicFuture {
       type Output = ();
 
-      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         if let Some(respond) = this.respond.as_mut() {
           return respond.as_mut().poll(cx);
@@ -2012,8 +2012,10 @@ mod tests {
         cx: &mut Context<'_>,
       ) {
         let sid = get(client, "/burst");
-        let mut flush = pin!(client.flush());
-        assert!(matches!(flush.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        {
+          let mut flush = pin!(client.flush());
+          assert!(matches!(flush.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        }
         for _ in 0..16 {
           assert!(server.as_mut().poll(cx).is_pending());
           read_client(client);
