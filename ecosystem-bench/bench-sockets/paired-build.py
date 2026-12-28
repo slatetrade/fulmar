@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Prepare isolated source copies for the paired server benchmark."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+BASE = "abfe0f1c1789193b18430cb884c6c454615c8f1e"
+SERVE = Path("fulmar-http/src/server/serve.rs")
+ADAPTER = Path("ecosystem-bench/bench-sockets")
+VARIANTS = ("base", "16", "32", "64")
+LIMIT = re.compile(r"(?m)^const H2_READY_LIMIT: usize = (\d+);$")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(directory, *args):
+    return subprocess.run(["git", "-C", str(directory), *args], check=True, text=True,
+                          stdout=subprocess.PIPE).stdout.strip()
+
+
+def adapter_digest(harness):
+    root = harness / ADAPTER
+    files = []
+    for name in ("server-fulmar", "server-common"):
+        directory = root / name
+        if not directory.is_dir():
+            raise ValueError(f"missing adapter directory: {name}")
+        files.extend(path for path in directory.rglob("*") if path.is_file()
+                     and "target" not in path.relative_to(directory).parts and path.name != "Cargo.lock")
+    if not files:
+        raise ValueError("adapter has no source files")
+    hasher = hashlib.sha256()
+    for path in sorted(files, key=lambda value: value.relative_to(root).as_posix()):
+        hasher.update(path.relative_to(root).as_posix().encode() + b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def rewrite_limit(source, limit):
+    matches = list(LIMIT.finditer(source))
+    if limit not in (16, 32, 64) or len(matches) != 1 or int(matches[0].group(1)) not in (16, 32, 64):
+        raise ValueError("candidate must contain one supported handler limit")
+    return LIMIT.sub(f"const H2_READY_LIMIT: usize = {limit};", source, count=1)
+
+
+def copy_checkout(source, destination):
+    def ignore(directory, names):
+        return {".git"} if Path(directory) == source and ".git" in names else set()
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+
+
+def prepare(baseline, candidate, harness, destination, candidate_sha):
+    baseline, candidate, harness = (path.resolve(strict=True) for path in (baseline, candidate, harness))
+    destination = destination.resolve()
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+        raise ValueError("candidate must be a full lowercase commit SHA")
+    if destination.exists() or any(destination.is_relative_to(source) or source.is_relative_to(destination)
+                                   for source in (baseline, candidate, harness)):
+        raise ValueError("destination must be new and separate from the checkouts")
+    if git(baseline, "rev-parse", "HEAD") != BASE or git(candidate, "rev-parse", "HEAD") != candidate_sha:
+        raise ValueError("checkout SHA does not match the requested commits")
+    changed = git(candidate, "diff", "--name-only", "--no-renames", BASE, candidate_sha, "--").splitlines()
+    if changed != [SERVE.as_posix()]:
+        raise ValueError("candidate must change only the server dispatch source")
+    for checkout in (baseline, candidate, harness):
+        if git(checkout, "status", "--porcelain", "--untracked-files=no"):
+            raise ValueError("checkout has tracked modifications")
+    candidate_source = (candidate / SERVE).read_text()
+    rewrite_limit(candidate_source, 16)
+    candidate_limit = int(LIMIT.search(candidate_source).group(1))
+    adapter = adapter_digest(harness)
+    destination.mkdir(parents=True)
+    manifest = {"base_sha": BASE, "candidate_sha": candidate_sha,
+                "harness_sha": git(harness, "rev-parse", "HEAD"),
+                "adapter_sha256": adapter, "candidate_limit": candidate_limit,
+                "candidate_serve_sha256": digest(candidate_source.encode()), "variants": {}}
+    for variant in VARIANTS:
+        target = destination / variant
+        copy_checkout(baseline if variant == "base" else candidate, target)
+        bench = target / ADAPTER
+        if bench.exists():
+            raise ValueError("benchmark overlay destination already exists")
+        shutil.copytree(harness / ADAPTER, bench)
+        if adapter_digest(target) != adapter:
+            raise ValueError("benchmark adapter differs between source copies")
+        serve = target / SERVE
+        if variant != "base":
+            serve.write_text(rewrite_limit(candidate_source, int(variant)))
+        manifest["variants"][variant] = {"serve_sha256": digest(serve.read_bytes()),
+                                         "adapter_sha256": adapter}
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--harness", type=Path, required=True)
+    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--candidate-sha", required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    args = parser.parse_args()
+    result = prepare(args.baseline, args.candidate, args.harness, args.destination, args.candidate_sha)
+    args.manifest.parent.mkdir(parents=True, exist_ok=True)
+    args.manifest.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

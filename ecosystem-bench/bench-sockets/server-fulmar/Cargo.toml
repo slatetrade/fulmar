@@ -14,7 +14,7 @@ socket-server-common = { path = "../server-common" }
 fulmar-http = { path = "../../../fulmar-http", features = ["h2", "tls-aws-lc-rs"] }
 fulmar-tls = { path = "../../../fulmar-tls", features = ["tls-aws-lc-rs"] }
 agnostic-net = { version = "=0.4.3", features = ["tokio"] }
-tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "time"] }
 
 [profile.release]
 lto = "fat"

@@ -16,7 +16,7 @@ use fulmar_tls::{
   rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
 };
 use socket_server_common::{Config, DOWN, LONG_LEN, Protocol, Result, SMALL, UP_LEN, ZERO_CHUNK};
-use std::{borrow::Cow, future::pending, path::Path, sync::Arc};
+use std::{borrow::Cow, future::pending, path::Path, sync::Arc, time::Duration};
 
 type TokioNet = agnostic_net::tokio::Net;
 
@@ -59,6 +59,19 @@ async fn respond(exchange: Exchange) -> std::result::Result<(), fulmar_http::Err
   let (request, responder) = exchange.into_parts();
   let method = request.head().method();
   let path = request.head().path();
+  if method == &Method::GET && path == "/delay" {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    return responder.respond(response(&SMALL)).await;
+  }
+  if method == &Method::POST && path == "/post200" {
+    let body = request.into_body().collect(201).await?;
+    if body.len() == 200 && body.iter().all(|&byte| byte == b'a') {
+      return responder.respond(response(&SMALL)).await;
+    }
+    return responder
+      .respond(Response::new(StatusCode::BAD_REQUEST))
+      .await;
+  }
   if method == &Method::GET && path == "/small" {
     return responder.respond(response(&SMALL)).await;
   }
