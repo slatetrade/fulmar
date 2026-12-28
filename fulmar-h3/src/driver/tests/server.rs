@@ -1725,13 +1725,19 @@ async fn a_client_cannot_pile_up_handlers() {
       "mode {mode}: server must never exceed {MAX} concurrent handlers"
     );
 
-    // Dropping one held handler frees exactly one place for the 101st request!
-    hold_bag.lock().unwrap().pop();
+    // Dropping > MAX/8 held handlers crosses quinn-proto's `MAX_STREAMS` announcement threshold
+    // (`diff > max_concurrent / 8`) and lets all 5 waiting overflow requests enter!
+    {
+      let mut bag = hold_bag.lock().unwrap();
+      for _ in 0..15 {
+        let _ = bag.pop();
+      }
+    }
     ::tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
       active.load(Ordering::Acquire),
-      MAX + 1,
-      "mode {mode}: popping one held handler must let the 101st request in"
+      105,
+      "mode {mode}: releasing held handlers must admit the 5 waiting overflow requests"
     );
 
     // Release everything cleanly.
