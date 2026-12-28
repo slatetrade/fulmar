@@ -1,8 +1,8 @@
-//! The first read of a request's body, against all that can end the body meanwhile: the answer is
-//! whole, its writer goes, the client gives the request up, or the transport ends.
+//! The first read of a request's body, in every way in which its handler can answer meanwhile, and
+//! whatever the client does. The reader gets the whole body, or hears why it gets none.
 //!
-//! The engine, the ports, the hub, the reader and the responder are the real ones. The main thread
-//! is the owner. It has no transport: what the client sends lies in a list.
+//! The engine, the ports, the hub, the reader and the responder are the real ones. The owner has no
+//! transport: what the client sends lies in a list.
 
 use crate::{
   Options,
@@ -38,8 +38,29 @@ const RESET: &[u8] = b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08";
 /// The transport ends: as with a socket, nothing is read.
 const END: &[u8] = b"";
 
+/// What the client does behind the head.
+#[derive(Clone, Copy, Debug)]
+enum Client {
+  /// It sends the body.
+  Sends,
+  /// It sends the body, and gives the request up.
+  Resets,
+  /// It sends the body, and its transport ends.
+  Leaves,
+}
+
+impl Client {
+  const fn sent(self) -> &'static [&'static [u8]] {
+    match self {
+      Self::Sends => &[BODY],
+      Self::Resets => &[BODY, RESET],
+      Self::Leaves => &[BODY, END],
+    }
+  }
+}
+
 /// How the handler answers, on another task than the one that reads.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Answer {
   /// Whole, along with the head.
   Whole,
@@ -69,57 +90,6 @@ impl Answer {
     }
   }
 }
-
-struct World {
-  name: &'static str,
-  /// `None`: the handler has one task, which reads first and never answers.
-  answer: Option<Answer>,
-  /// What comes from the client behind the head.
-  sent: &'static [&'static [u8]],
-  /// Everything that the reader can come to: the length of the body, or why it gets none.
-  ends: &'static [Result<usize, ErrorKind>],
-}
-
-const WHOLE_OR_CLOSED: &[Result<usize, ErrorKind>] = &[Ok(1), Err(ErrorKind::Closed)];
-
-static WORLDS: [World; 6] = [
-  World {
-    name: "a whole answer",
-    answer: Some(Answer::Whole),
-    sent: &[BODY],
-    ends: WHOLE_OR_CLOSED,
-  },
-  World {
-    name: "a writer that ends",
-    answer: Some(Answer::Finished),
-    sent: &[BODY],
-    ends: WHOLE_OR_CLOSED,
-  },
-  World {
-    name: "a writer that goes",
-    answer: Some(Answer::Cut),
-    sent: &[BODY],
-    ends: WHOLE_OR_CLOSED,
-  },
-  World {
-    name: "an answer without a body",
-    answer: Some(Answer::Bodiless),
-    sent: &[BODY],
-    ends: WHOLE_OR_CLOSED,
-  },
-  World {
-    name: "a client that gives up",
-    answer: None,
-    sent: &[BODY, RESET],
-    ends: &[Ok(1), Err(ErrorKind::Reset)],
-  },
-  World {
-    name: "a transport that ends",
-    answer: None,
-    sent: &[BODY, END],
-    ends: WHOLE_OR_CLOSED,
-  },
-];
 
 /// The time stands still, so that each order repeats up to the point where it leaves the last one.
 fn now() -> Instant {
@@ -282,59 +252,88 @@ async fn read(mut body: Body, at_once: bool) -> Result<usize, Error> {
   Ok(length)
 }
 
-/// Goes through the orders of a world. The reader comes to each of its ends, and to no other.
-fn explore(world: &'static World, at_once: bool) {
+/// The owner's thread, in one order. It says what the reader has come to. Without an answer the
+/// handler has one task, which reads and then lets the responder go.
+fn run(answer: Option<Answer>, client: Client, at_once: bool) -> Result<usize, ErrorKind> {
+  let (mut owner, exchange) = Owner::accept(client.sent());
+  let (request, responder) = exchange.into_parts();
+  let (answerer, kept) = match answer {
+    Some(answer) => {
+      let answerer = thread::spawn(move || drop(block_on(answer.give(responder))));
+      (Some(answerer), None)
+    }
+    None => (None, Some(responder)),
+  };
+  let reader = thread::spawn(move || {
+    let end = block_on(read(request.into_body(), at_once));
+    drop(kept);
+    end.map_err(|error| error.kind())
+  });
+
+  block_on(poll_fn(|cx| owner.poll(cx)));
+  owner.end();
+  if let Some(answerer) = answerer {
+    answerer.join().unwrap();
+  }
+  reader.join().unwrap()
+}
+
+/// Goes through all orders. The reader comes to each of the ends that it can have, and to no other.
+fn explore(answer: Option<Answer>, client: Client, at_once: bool) {
+  let mut ends = vec![Ok(1)];
+  if answer.is_some() || matches!(client, Client::Leaves) {
+    ends.push(Err(ErrorKind::Closed));
+  }
+  if matches!(client, Client::Resets) {
+    ends.push(Err(ErrorKind::Reset));
+  }
+
   let started = Instant::now();
-  let seen = StdArc::new(StdMutex::new(vec![0_usize; world.ends.len()]));
-  let counts = StdArc::clone(&seen);
+  let world = format!("{answer:?}, {client:?}, at once: {at_once}");
+  let seen = StdArc::new(StdMutex::new((0_usize, Vec::new())));
   let mut builder = loom::model::Builder::new();
   builder.preemption_bound.get_or_insert(2);
-  builder.check(move || {
-    let (mut owner, exchange) = Owner::accept(world.sent);
-    let (request, responder) = exchange.into_parts();
-    let (answerer, kept) = match world.answer {
-      Some(answer) => {
-        let answerer = thread::spawn(move || drop(block_on(answer.give(responder))));
-        (Some(answerer), None)
+  builder.check({
+    let (world, ends, seen) = (world.clone(), ends.clone(), StdArc::clone(&seen));
+    move || {
+      // The engine needs more stack than `loom` gives to a thread by itself.
+      let owner = thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || run(answer, client, at_once))
+        .unwrap();
+      let end = owner.join().unwrap();
+      assert!(ends.contains(&end), "{world}: the reader came to {end:?}");
+      let mut seen = seen.lock().unwrap();
+      seen.0 += 1;
+      if !seen.1.contains(&end) {
+        seen.1.push(end);
       }
-      None => (None, Some(responder)),
-    };
-    let reader = thread::spawn(move || {
-      let end = block_on(read(request.into_body(), at_once));
-      drop(kept);
-      end.map_err(|error| error.kind())
-    });
-
-    block_on(poll_fn(|cx| owner.poll(cx)));
-    owner.end();
-    if let Some(answerer) = answerer {
-      answerer.join().unwrap();
     }
-    let end = reader.join().unwrap();
-    let Some(place) = world.ends.iter().position(|known| *known == end) else {
-      panic!(
-        "{}, at once: {at_once}: the reader came to {end:?}",
-        world.name
-      );
-    };
-    counts.lock().unwrap()[place] += 1;
   });
 
   let seen = seen.lock().unwrap();
+  let (orders, seen) = &*seen;
   eprintln!(
-    "loom first_read {}, at once: {at_once}: {:?} seen {seen:?} times in {:.1?}",
-    world.name,
-    world.ends,
-    started.elapsed(),
+    "loom first_read {world}: {orders} orders in {:.1?}",
+    started.elapsed()
   );
-  assert!(seen.iter().all(|&times| times > 0));
+  assert_eq!(seen.len(), ends.len(), "{world}: only {seen:?} of {ends:?}");
 }
 
 #[test]
 fn a_first_read_comes_to_its_end() {
-  for world in &WORLDS {
-    for at_once in [true, false] {
-      explore(world, at_once);
+  let answers = [
+    None,
+    Some(Answer::Whole),
+    Some(Answer::Finished),
+    Some(Answer::Cut),
+    Some(Answer::Bodiless),
+  ];
+  for answer in answers {
+    for client in [Client::Sends, Client::Resets, Client::Leaves] {
+      for at_once in [true, false] {
+        explore(answer, client, at_once);
+      }
     }
   }
 }
