@@ -46,6 +46,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
   /// Checks under the lock before the first read whether this exchange is still
   /// current and marks `body_begun = true`, without touching the reader waker
   /// slot if the body has already been detached or superseded.
+  ///
+  /// The engine is told under the same lock. If a response were completed in between, the engine
+  /// would drain a body for which a reader waits.
   fn ensure_begun(&mut self) -> Result<(), Error> {
     if self.begun {
       return Ok(());
@@ -80,6 +83,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
         )
       } else {
         core.body_begun = true;
+        let now = core.now_monotonic();
+        core.engine.want_body(now);
         Ok(())
       }
     };
