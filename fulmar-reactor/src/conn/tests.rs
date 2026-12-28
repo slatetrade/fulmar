@@ -610,6 +610,55 @@ async fn close_surfaces_transport_shutdown_error() {
   srv.abort();
 }
 
+#[tokio::test]
+async fn close_treats_not_connected_shutdown_as_clean() {
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::io;
+
+  struct NotConnectedOnClose(Pipe);
+
+  impl AsyncRead for NotConnectedOnClose {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for NotConnectedOnClose {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)))
+    }
+  }
+
+  let (c, s) = duplex();
+  let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    NotConnectedOnClose(c),
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  let mut server = server_over(s);
+  let srv = tokio::spawn(async move { while server.next().await.is_some() {} });
+  let closed = client.close(CloseCode::Normal, "bye").await.unwrap();
+  assert!(closed.clean());
+  assert_eq!(closed.code(), CloseCode::Normal);
+  srv.abort();
+}
+
 #[test]
 fn backpressured_send_fails_when_peer_close_arrives() {
   // A send parked at the soft-cap gate must observe a peer-initiated
@@ -993,14 +1042,327 @@ async fn symmetric_large_sends_do_not_deadlock() {
 // the default case is the one a missing `set_nodelay` call fails.
 #[tokio::test]
 async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
-  use agnostic_net::{Net, TcpListener as _, TcpStream as _};
-  type N = agnostic_net::tokio::Net;
+  use agnostic_net::{Net, TcpListener as _};
+  use std::{io, net::SocketAddr, sync::Mutex};
+
+  type TokioNet = agnostic_net::tokio::Net;
+  type TokioTcp = <TokioNet as Net>::TcpStream;
+  type TokioListener = <TokioNet as Net>::TcpListener;
+
+  static OBSERVED_NODELAY: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+  struct SpyTcpStream(TokioTcp);
+
+  struct SpyReuniteError(<TokioTcp as agnostic_net::TcpStream>::ReuniteError);
+
+  impl std::fmt::Debug for SpyReuniteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      std::fmt::Debug::fmt(&self.0, f)
+    }
+  }
+
+  impl std::fmt::Display for SpyReuniteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      std::fmt::Display::fmt(&self.0, f)
+    }
+  }
+
+  impl std::error::Error for SpyReuniteError {}
+
+  impl agnostic_net::ReuniteError<SpyTcpStream> for SpyReuniteError {
+    fn into_components(
+      self,
+    ) -> (
+      <TokioTcp as agnostic_net::TcpStream>::OwnedReadHalf,
+      <TokioTcp as agnostic_net::TcpStream>::OwnedWriteHalf,
+    ) {
+      agnostic_net::ReuniteError::into_components(self.0)
+    }
+  }
+
+  impl TryFrom<std::net::TcpStream> for SpyTcpStream {
+    type Error = io::Error;
+
+    fn try_from(stream: std::net::TcpStream) -> io::Result<Self> {
+      TokioTcp::try_from(stream).map(Self)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsFd for SpyTcpStream {
+    fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+      agnostic_net::os::AsFd::as_fd(&self.0)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsRawFd for SpyTcpStream {
+    fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+      agnostic_net::os::AsRawFd::as_raw_fd(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsSocket for SpyTcpStream {
+    fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+      agnostic_net::os::AsSocket::as_socket(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsRawSocket for SpyTcpStream {
+    fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+      agnostic_net::os::AsRawSocket::as_raw_socket(&self.0)
+    }
+  }
+
+  impl futures_util::AsyncRead for SpyTcpStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncRead::poll_read(Pin::new(&mut self.0), cx, buf)
+    }
+  }
+
+  impl futures_util::AsyncWrite for SpyTcpStream {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_write_vectored(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+      futures_util::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      futures_util::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      futures_util::AsyncWrite::poll_close(Pin::new(&mut self.0), cx)
+    }
+  }
+
+  impl tokio::io::AsyncRead for SpyTcpStream {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+      tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, buf)
+    }
+  }
+
+  impl tokio::io::AsyncWrite for SpyTcpStream {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_write_vectored(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+      tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.0), cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+      tokio::io::AsyncWrite::is_write_vectored(&self.0)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+    }
+  }
+
+  impl agnostic_net::TcpStream for SpyTcpStream {
+    type Runtime = TokioRuntime;
+    type OwnedReadHalf = <TokioTcp as agnostic_net::TcpStream>::OwnedReadHalf;
+    type OwnedWriteHalf = <TokioTcp as agnostic_net::TcpStream>::OwnedWriteHalf;
+    type ReuniteError = SpyReuniteError;
+
+    async fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
+      TokioTcp::connect(addr).await.map(Self)
+    }
+
+    async fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Self> {
+      TokioTcp::connect_timeout(addr, timeout).await.map(Self)
+    }
+
+    async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.peek(buf).await
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+      self.0.peer_addr()
+    }
+
+    fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+      self.0.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> io::Result<u32> {
+      self.0.ttl()
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+      self.0.set_nodelay(nodelay)?;
+      let actual = self.0.nodelay()?;
+      OBSERVED_NODELAY.lock().unwrap().push(actual);
+      Ok(())
+    }
+
+    fn nodelay(&self) -> io::Result<bool> {
+      self.0.nodelay()
+    }
+
+    fn is_write_vectored(&self) -> bool {
+      agnostic_net::TcpStream::is_write_vectored(&self.0)
+    }
+
+    fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
+      self.0.into_split()
+    }
+
+    fn reunite(
+      read: Self::OwnedReadHalf,
+      write: Self::OwnedWriteHalf,
+    ) -> Result<Self, Self::ReuniteError> {
+      TokioTcp::reunite(read, write)
+        .map(Self)
+        .map_err(SpyReuniteError)
+    }
+  }
+
+  struct EmptyIncoming;
+
+  impl Stream for EmptyIncoming {
+    type Item = io::Result<SpyTcpStream>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      Poll::Ready(None)
+    }
+  }
+
+  struct SpyTcpListener(TokioListener);
+
+  impl TryFrom<std::net::TcpListener> for SpyTcpListener {
+    type Error = io::Error;
+
+    fn try_from(listener: std::net::TcpListener) -> io::Result<Self> {
+      TokioListener::try_from(listener).map(Self)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsFd for SpyTcpListener {
+    fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+      agnostic_net::os::AsFd::as_fd(&self.0)
+    }
+  }
+
+  #[cfg(unix)]
+  impl agnostic_net::os::AsRawFd for SpyTcpListener {
+    fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+      agnostic_net::os::AsRawFd::as_raw_fd(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsSocket for SpyTcpListener {
+    fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+      agnostic_net::os::AsSocket::as_socket(&self.0)
+    }
+  }
+
+  #[cfg(windows)]
+  impl agnostic_net::os::AsRawSocket for SpyTcpListener {
+    fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+      agnostic_net::os::AsRawSocket::as_raw_socket(&self.0)
+    }
+  }
+
+  impl agnostic_net::TcpListener for SpyTcpListener {
+    type Runtime = TokioRuntime;
+    type Stream = SpyTcpStream;
+    type Incoming<'a> = EmptyIncoming;
+
+    async fn bind<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
+      TokioListener::bind(addr).await.map(Self)
+    }
+
+    async fn accept(&self) -> io::Result<(Self::Stream, SocketAddr)> {
+      self
+        .0
+        .accept()
+        .await
+        .map(|(tcp, addr)| (SpyTcpStream(tcp), addr))
+    }
+
+    fn incoming(&self) -> Self::Incoming<'_> {
+      EmptyIncoming
+    }
+
+    fn into_incoming(self) -> impl Stream<Item = io::Result<Self::Stream>> + Send {
+      EmptyIncoming
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+      self.0.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> io::Result<u32> {
+      self.0.ttl()
+    }
+  }
+
+  struct SpyNet;
+
+  impl Net for SpyNet {
+    type Runtime = TokioRuntime;
+    type TcpListener = SpyTcpListener;
+    type TcpStream = SpyTcpStream;
+    type UdpSocket = <TokioNet as Net>::UdpSocket;
+  }
 
   for (options, expected) in [
     (ClientOptions::new(), true),
-    (ClientOptions::new().with_nodelay(false), false),
+    (
+      ClientOptions::new().with_dial(
+        crate::DialOptions::new().with_tcp(crate::net::TcpOptions::new().with_nodelay(false)),
+      ),
+      false,
+    ),
   ] {
-    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    OBSERVED_NODELAY.lock().unwrap().clear();
+    let listener = <TokioNet as Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
     let server = async {
       let (tcp, _peer) = listener.accept().await.unwrap();
@@ -1008,14 +1370,10 @@ async fn connect_sets_tcp_nodelay_on_the_socket_it_dials() {
         .await
         .unwrap()
     };
-    let (client, _server) = futures_util::join!(crate::connect::<N>(&url, options), server);
-    let (client, _response) = client.unwrap();
-    let nodelay = match &client.inner.stream {
-      crate::MaybeTls::Plain(tcp) => tcp.nodelay().unwrap(),
-      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
-      crate::MaybeTls::Tls(_) => unreachable!("a ws:// URL dials plain TCP"),
-    };
-    assert_eq!(nodelay, expected, "TCP_NODELAY on the dialed socket");
+    let (client, _server) = futures_util::join!(crate::connect::<SpyNet>(&url, options), server);
+    let (_client, _response) = client.unwrap();
+    let observed = OBSERVED_NODELAY.lock().unwrap().clone();
+    assert_eq!(observed, [expected], "TCP_NODELAY on the dialed socket");
   }
 }
 
@@ -1741,4 +2099,391 @@ async fn generic_stream_and_sink_ext_methods_are_not_shadowed() {
 
   check_ws::<TokioRuntime, ClientRole, Pipe>(None).await;
   check_write_half::<TokioRuntime, ClientRole, Pipe>(None).await;
+}
+
+#[tokio::test]
+async fn after_handshake() {
+  use agnostic_net::Net;
+  use futures_util::AsyncWriteExt as _;
+
+  type TokioTcp = <agnostic_net::tokio::Net as Net>::TcpStream;
+
+  // 1. Both roles over a pipe on which no HTTP was ever spoken.
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    let echo = tokio::spawn(async move {
+      while let Some(Ok(msg)) = server.next().await {
+        server.send(msg).await.unwrap();
+      }
+      assert!(server.closed().unwrap().clean());
+    });
+    client.send_text("direct").await.unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::text("direct")
+    );
+    client.send_binary(&[9, 8, 7]).await.unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Binary(vec![9, 8, 7].into())
+    );
+    assert!(
+      client
+        .close(CloseCode::Normal, "done")
+        .await
+        .unwrap()
+        .clean()
+    );
+    echo.await.unwrap();
+  }
+
+  // 2. Frames that lay in the stream before `after_handshake` (including
+  //    already buffered inside a `NetStream` receive window) are not lost.
+  {
+    // Masked client text frame carrying "early" with mask [0x11, 0x22, 0x33, 0x44].
+    const CLIENT_EARLY: &[u8] = &[
+      0x81,
+      0x85,
+      0x11,
+      0x22,
+      0x33,
+      0x44,
+      b'e' ^ 0x11,
+      b'a' ^ 0x22,
+      b'r' ^ 0x33,
+      b'l' ^ 0x44,
+      b'y' ^ 0x11,
+    ];
+    let (mut c_raw, s_raw) = duplex();
+    c_raw.write_all(CLIENT_EARLY).await.unwrap();
+    c_raw.flush().await.unwrap();
+    drop(c_raw);
+
+    let mut s_net =
+      crate::NetStream::<TokioTcp>::boxed(s_raw, fulmar_proto::ConnectInfo::new(None));
+    let filled = futures_util::future::poll_fn(|cx| s_net.poll_fill(cx, 64))
+      .await
+      .unwrap();
+    assert_eq!(filled, CLIENT_EARLY.len());
+    assert_eq!(s_net.filled(), CLIENT_EARLY);
+
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_net,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::text("early")
+    );
+
+    // Unmasked server text frame carrying "hello" buffered in client's stream.
+    const SERVER_EARLY: &[u8] = &[0x81, 0x05, b'h', b'e', b'l', b'l', b'o'];
+    let (c_raw, mut s_raw) = duplex();
+    s_raw.write_all(SERVER_EARLY).await.unwrap();
+    s_raw.flush().await.unwrap();
+    drop(s_raw);
+
+    let mut c_net =
+      crate::NetStream::<TokioTcp>::boxed(c_raw, fulmar_proto::ConnectInfo::new(None));
+    let filled = futures_util::future::poll_fn(|cx| c_net.poll_fill(cx, 64))
+      .await
+      .unwrap();
+    assert_eq!(filled, SERVER_EARLY.len());
+    assert_eq!(c_net.filled(), SERVER_EARLY);
+
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_net,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::text("hello")
+    );
+  }
+
+  // 3. Deflate parameters from `Negotiated` are active on both roles.
+  #[cfg(feature = "deflate")]
+  {
+    let negotiated =
+      Negotiated::none().with_deflate(Some(websocket_proto::negotiation::DeflateParams::default()));
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &negotiated,
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &negotiated,
+      &AcceptOptions::new(),
+    );
+    let server_task = tokio::spawn(async move {
+      let msg = server.next().await.unwrap().unwrap();
+      assert_eq!(msg, Message::text("compressed client"));
+      server
+        .send_binary_compressed(b"compressed server")
+        .await
+        .unwrap();
+      while server.next().await.is_some() {}
+    });
+    client
+      .send_text_compressed("compressed client")
+      .await
+      .unwrap();
+    assert_eq!(
+      client.next().await.unwrap().unwrap(),
+      Message::Binary(b"compressed server".to_vec().into())
+    );
+    assert!(client.close(CloseCode::Normal, "").await.unwrap().clean());
+    server_task.await.unwrap();
+  }
+
+  // 4. `max_message_size` is enforced on both roles.
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new().with_max_message_size(8),
+    );
+    client.send_text("12345678").await.unwrap();
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::text("12345678")
+    );
+    client.send_text("123456789").await.unwrap();
+    let err = server.next().await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(CloseCode::MessageTooBig)),
+      "server must enforce max_message_size, got {err:?}"
+    );
+  }
+  {
+    let (c_pipe, s_pipe) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new().with_max_message_size(8),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    server.send_text("123456789").await.unwrap();
+    let err = client.next().await.unwrap().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(CloseCode::MessageTooBig)),
+      "client must enforce max_message_size, got {err:?}"
+    );
+  }
+}
+
+#[tokio::test]
+async fn the_wrapping_changes_nothing() {
+  use futures_util::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Sink as _};
+  use std::{
+    io,
+    sync::{
+      Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
+  };
+
+  struct Wrap<S>(S);
+
+  impl<S: AsyncRead + Unpin> AsyncRead for Wrap<S> {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl<S: AsyncWrite + Unpin> AsyncWrite for Wrap<S> {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_close(cx)
+    }
+  }
+
+  // 1. Mid-fragmented message, staged unflushed outbound bytes, and liveness
+  //    timestamps all survive `map_stream`.
+  {
+    let (c_pipe, mut s_raw) = duplex();
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Unsolicited server Pong + first fragment of a text message ("hello ").
+    s_raw.write_all(&[0x8A, 0x02, b'o', b'k']).await.unwrap();
+    s_raw
+      .write_all(&[0x01, 0x06, b'h', b'e', b'l', b'l', b'o', b' '])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Poll once so the Pong and the first fragment are decoded into the
+    // connection state while the message is still incomplete.
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    let recv_at = ws.last_received();
+    let pong_at = ws.last_pong().expect("pong timestamp recorded");
+
+    // Stage an outbound message without flushing it to the transport.
+    Pin::new(&mut ws)
+      .start_send(Message::text("staged-before-wrap"))
+      .unwrap();
+    assert!(!ws.inner.write_buf.is_empty());
+
+    let mut ws = ws.map_stream(Wrap);
+    let _wrapped_ref: &Wrap<Pipe> = ws.get_ref();
+    assert_eq!(ws.last_received(), recv_at);
+    assert_eq!(ws.last_pong(), Some(pong_at));
+
+    // Send the final continuation fragment ("world").
+    s_raw
+      .write_all(&[0x80, 0x05, b'w', b'o', b'r', b'l', b'd'])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Completing `next()` finishes the fragmented message AND flushes the
+    // staged outbound message.
+    assert_eq!(
+      ws.next().await.unwrap().unwrap(),
+      Message::text("hello world")
+    );
+
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_raw,
+      &Negotiated::none(),
+      &AcceptOptions::new(),
+    );
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::text("staged-before-wrap")
+    );
+  }
+
+  // 2. Half-completed peer close (peer Close decoded, our Close echo staged
+  //    and blocked in flush) survives `map_stream` and finishes cleanly.
+  {
+    struct HoldFlushPipe {
+      pipe: Pipe,
+      allow_flush: Arc<AtomicBool>,
+      waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl AsyncRead for HoldFlushPipe {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_read(cx, buf)
+      }
+    }
+
+    impl AsyncWrite for HoldFlushPipe {
+      fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_write(cx, buf)
+      }
+
+      fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.allow_flush.load(Ordering::SeqCst) {
+          *self.waker.lock().unwrap() = Some(cx.waker().clone());
+          return Poll::Pending;
+        }
+        Pin::new(&mut self.pipe).poll_flush(cx)
+      }
+
+      fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_close(cx)
+      }
+    }
+
+    let (c_pipe, mut s_raw) = duplex();
+    let allow_flush = Arc::new(AtomicBool::new(false));
+    let flush_waker = Arc::new(Mutex::new(None::<Waker>));
+    let held = HoldFlushPipe {
+      pipe: c_pipe,
+      allow_flush: Arc::clone(&allow_flush),
+      waker: Arc::clone(&flush_waker),
+    };
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      held,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Server sends Close(1001 GoingAway, "half").
+    s_raw
+      .write_all(&[0x88, 0x06, 0x03, 0xe9, b'h', b'a', b'l', b'f'])
+      .await
+      .unwrap();
+    s_raw.flush().await.unwrap();
+
+    // Poll once: peer Close is decoded into `staged_close` and our echo is
+    // queued in `write_buf`, waiting on the held flush.
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(ws.closed().is_none());
+    assert!(ws.inner.closing);
+    assert!(ws.inner.close_pending);
+    assert!(ws.inner.staged_close.is_some());
+
+    let mut ws = ws.map_stream(Wrap);
+    allow_flush.store(true, Ordering::SeqCst);
+    if let Some(w) = flush_waker.lock().unwrap().take() {
+      w.wake();
+    }
+
+    assert!(ws.next().await.is_none());
+    let closed = ws.closed().expect("close completed after map_stream");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::GoingAway);
+
+    drop(ws);
+    let mut echo = Vec::new();
+    s_raw.read_to_end(&mut echo).await.unwrap();
+    assert!(
+      echo.len() >= 6 && echo[0] == 0x88 && (echo[1] & 0x80) != 0,
+      "peer must receive our masked Close echo, got {echo:?}"
+    );
+  }
 }

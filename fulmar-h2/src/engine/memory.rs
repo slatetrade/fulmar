@@ -101,6 +101,7 @@ pub(crate) struct Belt<T, A: Allocator = Global> {
 
 impl<T: Copy> Belt<T> {
   /// Creates an empty belt on the global allocator.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new() -> Self {
     Self::new_in(Global)
   }
@@ -172,6 +173,12 @@ impl<T: Copy, A: Allocator> Belt<T, A> {
   #[inline]
   pub(crate) fn items(&self) -> &[T] {
     self.buf.get(self.head..).unwrap_or_default()
+  }
+
+  /// Backing allocator of this belt.
+  #[inline]
+  pub(crate) fn allocator(&self) -> &A {
+    self.buf.allocator()
   }
 
   /// Mutable view of the live items in order.
@@ -278,6 +285,13 @@ impl<T: Copy, A: Allocator> Belt<T, A> {
     }
   }
 
+  /// Releases backing memory when empty if capacity grew past `2 * keep_items`.
+  pub(crate) fn shrink_if_over(&mut self, keep_items: usize) {
+    if self.is_empty() && self.buf.capacity() > keep_items.saturating_mul(2) {
+      self.shrink();
+    }
+  }
+
   fn compact(&mut self) {
     if self.head == 0 {
       return;
@@ -294,7 +308,7 @@ impl<T: Copy, A: Allocator> Belt<T, A> {
     self.head = 0;
   }
 
-  #[cfg(test)]
+  #[inline]
   pub(crate) fn capacity(&self) -> usize {
     self.buf.capacity()
   }

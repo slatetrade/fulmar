@@ -83,6 +83,7 @@ pub(crate) struct Scheduler<A: Allocator = Global> {
 
 impl Scheduler {
   /// Creates an empty scheduler on the global allocator.
+  #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn new(rfc9218: bool) -> Self {
     Self::new_in(rfc9218, Global)
   }
@@ -395,6 +396,16 @@ impl<A: Allocator> Scheduler<A> {
       self.nodes.clear();
       self.nodes.shrink_to_fit();
       self.sequence.shrink();
+    }
+  }
+
+  /// Releases backing memory when no stream is open if storage grew past `keep_slots`.
+  pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
+    if self.open_count == 0
+      && (self.nodes.capacity() > keep_slots
+        || self.sequence.capacity() > keep_slots.saturating_mul(2))
+    {
+      self.shrink();
     }
   }
 

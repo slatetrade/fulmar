@@ -158,6 +158,11 @@ impl Options {
   }
 
   /// Shared connection and exchange timeouts.
+  ///
+  /// [`Timeouts::write`] also bounds what the transport has taken and not flushed. A boxed
+  /// transport shows no progress before its flush is done, so it must pass on one batch of up to
+  /// [`write_burst`](Self::write_burst) octets within that time. Without that limit a flush that
+  /// hangs keeps the connection for ever: `linger` begins only behind it.
   #[inline]
   pub const fn timeouts(&self) -> &Timeouts {
     &self.timeouts

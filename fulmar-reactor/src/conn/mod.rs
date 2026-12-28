@@ -38,9 +38,9 @@ use websocket_proto::{
 };
 
 use crate::{
+  Duplex,
   error::Error,
   options::{AcceptOptions, ClientOptions},
-  runtime::Duplex,
 };
 
 mod split;
@@ -359,6 +359,50 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       reactor,
       transport_waker,
       _marker: PhantomData,
+    }
+  }
+
+  /// Replaces only the underlying stream, keeping every other field intact.
+  fn map_stream<T>(self, f: impl FnOnce(S) -> T) -> Inner<R, Ro, T> {
+    let Self {
+      conn,
+      stream,
+      pending_input,
+      assembler,
+      ready,
+      write_buf,
+      write_cursor,
+      protocol_unflushed,
+      closed,
+      staged_close,
+      close_pending,
+      closing,
+      poisoned,
+      shutdown_done,
+      liveness,
+      reactor,
+      transport_waker,
+      _marker,
+    } = self;
+    Inner {
+      conn,
+      stream: f(stream),
+      pending_input,
+      assembler,
+      ready,
+      write_buf,
+      write_cursor,
+      protocol_unflushed,
+      closed,
+      staged_close,
+      close_pending,
+      closing,
+      poisoned,
+      shutdown_done,
+      liveness,
+      reactor,
+      transport_waker,
+      _marker,
     }
   }
 
@@ -733,6 +777,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           let mut tcx = Context::from_waker(&waker);
           match Pin::new(&mut self.stream).poll_close(&mut tcx) {
             Poll::Ready(Ok(())) => self.shutdown_done = true,
+            // POSIX `shutdown(SHUT_WR)` returns `ENOTCONN` (`NotConnected`) when
+            // the peer has already closed the socket (surfaced by `smol` /
+            // `async-net`, unlike `tokio` and `futures-rustls`; RFC 6455 §7.1.1
+            // expects the server to close TCP first). Once the WebSocket close
+            // handshake is done, an already-disconnected socket is shut down;
+            // every other transport shutdown error still surfaces below.
+            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::NotConnected => {
+              self.shutdown_done = true;
+            }
             // A failed transport shutdown is surfaced once (not swallowed as a clean
             // close); mark it done so the stream then ends, and wake a parked writer.
             Poll::Ready(Err(e)) => {
@@ -816,6 +869,12 @@ impl<R, Ro, S> std::fmt::Debug for WebSocket<R, Ro, S> {
 }
 
 impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
+  /// A WebSocket whose opening handshake somebody else has done. `stream`
+  /// begins with the first byte behind that handshake.
+  pub fn after_handshake(stream: S, negotiated: &Negotiated, options: &ClientOptions) -> Self {
+    Self::client(stream, negotiated, options, Vec::new())
+  }
+
   pub(crate) fn client(
     stream: S,
     negotiated: &Negotiated,
@@ -838,6 +897,12 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
 }
 
 impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
+  /// A WebSocket whose opening handshake somebody else has done. `stream`
+  /// begins with the first byte behind that handshake.
+  pub fn after_handshake(stream: S, negotiated: &Negotiated, options: &AcceptOptions) -> Self {
+    Self::server(stream, negotiated, options, Vec::new())
+  }
+
   pub(crate) fn server(
     stream: S,
     negotiated: &Negotiated,
@@ -849,6 +914,22 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
     let conn = Connection::new(negotiated, config, role::Server::new(), now);
     Self {
       inner: Inner::new(conn, cap, leftover, stream, now),
+    }
+  }
+}
+
+impl<R: RuntimeLite, Ro, S: Duplex> WebSocket<R, Ro, S> {
+  /// The stream, to ask it something: [`NetStream::info`](crate::NetStream::info),
+  /// for example.
+  pub fn get_ref(&self) -> &S {
+    &self.inner.stream
+  }
+
+  /// The same connection, with its stream in another wrapping. `f` neither
+  /// reads nor writes.
+  pub fn map_stream<T: Duplex>(self, f: impl FnOnce(S) -> T) -> WebSocket<R, Ro, T> {
+    WebSocket {
+      inner: self.inner.map_stream(f),
     }
   }
 }

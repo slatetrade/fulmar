@@ -22,10 +22,16 @@
   )
 )]
 
+/// Blocking byte streams and dialer over `std::net::TcpStream` with no async runtime.
+#[cfg(feature = "blocking")]
+#[cfg_attr(docsrs, doc(cfg(feature = "blocking")))]
+pub mod blocking;
 mod dial;
 mod eyeballs;
 mod options;
+mod pool;
 mod protocol;
+mod proxy;
 mod resolve;
 mod stream;
 #[cfg(test)]
@@ -46,7 +52,9 @@ pub use fulmar_proto::{
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
 pub use fulmar_tls::rustls;
 pub use options::{AcceptorOptions, DialOptions, Family, Keepalive, TcpOptions};
+pub use pool::{ClientPool, Home, Lease, WeakClientPool};
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
+pub use proxy::{Forward, ProxyOptions};
 pub use resolve::{Resolve, ServiceHint, SystemResolver};
 pub use stream::{Duplex, NetStream, Progress};
 pub use timer::LazyTimer;
@@ -54,6 +62,13 @@ pub use timer::LazyTimer;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
 pub use tls::{TlsClient, TlsServer};
 pub use watch::Watch;
+
+/// Fuzzing hooks for the Sans-I/O `CONNECT` response parser.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod __fuzz_connect {
+  pub use crate::proxy::connect::{Connect, Reply};
+}
 
 #[cfg(test)]
 mod tests {

@@ -75,7 +75,7 @@ impl Progress {
     self.wire
   }
 
-  fn record_sent(&mut self, bytes: usize) {
+  pub(crate) fn record_sent(&mut self, bytes: usize) {
     let n = u64::try_from(bytes).unwrap_or(u64::MAX);
     self.taken = self.taken.saturating_add(n);
     self.exposed = self.exposed.saturating_add(n);
@@ -854,16 +854,16 @@ fn poll_transport_close<T: agnostic_net::TcpStream>(
   }
 }
 
-fn closed_error() -> Error {
+pub(crate) fn closed_error() -> Error {
   Error::new(ErrorKind::Closed, RetryClass::Unknown)
 }
 
-fn internal_error() -> Error {
+pub(crate) fn internal_error() -> Error {
   Error::new(ErrorKind::Internal, RetryClass::Unknown)
 }
 
 /// Converts a transport `io::Error` into a [`Error`] with class [`RetryClass::Unknown`].
-fn io_error(err: io::Error) -> Error {
+pub(crate) fn io_error(err: io::Error) -> Error {
   let kind = match err.kind() {
     io::ErrorKind::ConnectionReset
     | io::ErrorKind::ConnectionAborted

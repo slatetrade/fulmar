@@ -425,6 +425,9 @@ enum OwedOutput {
   CoreResponse(StatusCode),
   /// Engine-encoded `408 Request Timeout` for a half-head timeout.
   HalfHeadTimeout,
+  /// Engine-encoded `414`/`431` refusal when a head exceeds `max_head_bytes`
+  /// below `h1-proto`'s 16 KiB floor.
+  HeadLimit(StatusCode),
 }
 
 /// Sans-I/O HTTP/1.1 server connection engine.
@@ -462,6 +465,7 @@ pub struct ServerConnection {
   max_interim: u32,
   interim_count: u32,
   discarded_bytes: u32,
+  max_head_bytes: u16,
   default_max_body: Option<u64>,
   max_body: Option<u64>,
   max_drain_bytes: u64,
@@ -489,6 +493,7 @@ impl ServerConnection {
     let core_limits = Connection::<Server, General>::default_limits()
       .with_max_body_bytes(u64::MAX)
       .with_max_chunk_framing_bytes(u64::MAX);
+    let max_head_bytes = u16::try_from(limits.max_head_bytes().max(1)).unwrap_or(u16::MAX);
     Self {
       core: Connection::<Server, General>::with_limits(core_limits),
       state: State::Idle,
@@ -517,6 +522,7 @@ impl ServerConnection {
       max_interim: limits.max_interim(),
       interim_count: 0,
       discarded_bytes: 0,
+      max_head_bytes,
       default_max_body: limits.max_body_bytes(),
       max_body: limits.max_body_bytes(),
       max_drain_bytes: limits.max_drain_bytes(),
@@ -656,6 +662,10 @@ impl ServerConnection {
               StatusCode::INTERNAL_SERVER_ERROR,
             ));
           };
+          if total_consumed > usize::from(self.max_head_bytes) {
+            let status = head_limit_status(input.get(..total_consumed).unwrap_or(input));
+            return Err(self.fault_head_limit(now, status));
+          }
           let request = self.commit_request_head(view, req_line);
           return Ok(Step::event(total_consumed, ServerEvent::Request(request)));
         }
@@ -695,6 +705,14 @@ impl ServerConnection {
         Ok(None) => {
           if step_consumed > 0 && total_consumed < input.len() {
             continue;
+          }
+          if matches!(mode, InputFor::Head)
+            && self.core.wants_read()
+            && input.len().saturating_sub(total_consumed) >= usize::from(self.max_head_bytes)
+          {
+            let pending = input.get(total_consumed..).unwrap_or_default();
+            let status = head_limit_status(pending);
+            return Err(self.fault_head_limit(now, status));
           }
           if step_consumed == 0
             && self.eof.is_some()
@@ -1463,7 +1481,8 @@ impl ServerConnection {
           )
           .map_err(map_out_error)?
       }
-      OwedOutput::HalfHeadTimeout => write_half_head_timeout(date, out)?,
+      OwedOutput::HalfHeadTimeout => write_fixed_refusal(StatusCode::REQUEST_TIMEOUT, date, out)?,
+      OwedOutput::HeadLimit(status) => write_fixed_refusal(status, date, out)?,
     };
 
     let was_continue = matches!(self.owed, OwedOutput::Continue);
@@ -1811,6 +1830,14 @@ impl ServerConnection {
     Fault::new(kind, RetryClass::Unknown)
   }
 
+  /// Enters `Staged` after a request head exceeds `max_head_bytes` while
+  /// `h1-proto` has not latched its own `Failed` state.
+  fn fault_head_limit(&mut self, now: Instant, status: StatusCode) -> Fault {
+    self.owed = OwedOutput::HeadLimit(status);
+    self.enter_staged(now);
+    Fault::new(ErrorKind::Refused(Limit::Head), RetryClass::Unknown)
+  }
+
   /// Marks the active request body as broken (`S10`, `S11a`, or `S12`).
   fn fault_broken_body(
     &mut self,
@@ -1953,26 +1980,46 @@ impl ServerConnection {
   }
 }
 
-/// Writes the fixed `408 Request Timeout` refusal for a half-head timeout into
-/// `out` without allocation, returning `OutError::Full(need)` without touching
-/// `out` if the slice is too short.
-fn write_half_head_timeout(date: &[u8; 29], out: &mut [u8]) -> Result<usize, OutError> {
-  const PREFIX: &[u8] = b"HTTP/1.1 408 Request Timeout\r\ndate: ";
+/// Selects `414 URI Too Long` when the first request line has not ended yet,
+/// or `431 Request Header Fields Too Large` once header lines are being read.
+fn head_limit_status(head_bytes: &[u8]) -> StatusCode {
+  if head_bytes.contains(&b'\n') {
+    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+  } else {
+    StatusCode::URI_TOO_LONG
+  }
+}
+
+/// Writes a fixed bare refusal (`408`, `414`, or `431`) with `date`,
+/// `content-length: 0`, and `connection: close` into `out` without allocation,
+/// returning `OutError::Full(need)` without touching `out` if too short.
+fn write_fixed_refusal(
+  status: StatusCode,
+  date: &[u8; 29],
+  out: &mut [u8],
+) -> Result<usize, OutError> {
+  let prefix: &[u8] = match status {
+    StatusCode::URI_TOO_LONG => b"HTTP/1.1 414 URI Too Long\r\ndate: ",
+    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => {
+      b"HTTP/1.1 431 Request Header Fields Too Large\r\ndate: "
+    }
+    _ => b"HTTP/1.1 408 Request Timeout\r\ndate: ",
+  };
   const SUFFIX: &[u8] = b"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-  let need = PREFIX
+  let need = prefix
     .len()
     .saturating_add(date.len())
     .saturating_add(SUFFIX.len());
   let Some(dst) = out.get_mut(..need) else {
     return Err(OutError::Full(need));
   };
-  let Some((p_dst, rest)) = dst.split_at_mut_checked(PREFIX.len()) else {
+  let Some((p_dst, rest)) = dst.split_at_mut_checked(prefix.len()) else {
     return Err(OutError::Full(need));
   };
   let Some((d_dst, s_dst)) = rest.split_at_mut_checked(date.len()) else {
     return Err(OutError::Full(need));
   };
-  p_dst.copy_from_slice(PREFIX);
+  p_dst.copy_from_slice(prefix);
   d_dst.copy_from_slice(date);
   s_dst.copy_from_slice(SUFFIX);
   Ok(need)

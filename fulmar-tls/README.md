@@ -58,5 +58,5 @@ is on a resumed session, and three things follow from that and from rustls:
 | `rustls` | TLS, with a configuration that the caller builds, and the re-export of `rustls`. With `std` also `SystemClock`, `quic_client_config` and `quic_server_config` |
 | `tls-ring`, `tls-aws-lc-rs`, or its alias `tls` | that crypto provider, re-exported, `default_provider`, and with `std` the default configurations. aws-lc-rs wins if both are on |
 | `platform-roots` | `platform_client_config`, with `std` and a provider |
-| `tracing` | the diagnostics of rustls |
+| `tracing` | diagnostics. It leaves the trace of rustls off, which prints whole session tickets |
 | `test-harness` | tests for crates that write their own receive window. No part of what the API promises |

@@ -4313,3 +4313,69 @@ fn debug_redacts_secrets() {
     );
   }
 }
+
+#[test]
+fn small_max_head_bytes_refuses_immediately() {
+  let t0 = Instant::now();
+  let limits = Limits::server().with_max_head_bytes(1024);
+  let timeouts = Timeouts::server();
+
+  // 1. Oversized header field with small max_head_bytes -> 431 immediately.
+  {
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let mut req = b"GET / HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+    req.extend_from_slice(&vec![b'a'; 1024]);
+    let fault = conn
+      .handle(t0, &req[..1024])
+      .expect_err("head above 1024 must fail at once");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    assert!(conn.owes_output());
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 431 "),
+      "expected 431, got {wire}"
+    );
+    assert!(wire.contains("connection: close\r\n"));
+  }
+
+  // 2. Oversized request line without newline -> 414 immediately.
+  {
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let mut req = b"GET /".to_vec();
+    req.extend_from_slice(&vec![b'p'; 1024]);
+    let fault = conn
+      .handle(t0, &req[..1024])
+      .expect_err("request line above 1024 must fail at once");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    assert!(conn.owes_output());
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 414 "),
+      "expected 414, got {wire}"
+    );
+    assert!(wire.contains("connection: close\r\n"));
+  }
+
+  // 3. Complete head arriving in one buffer above max_head_bytes -> 431 immediately.
+  {
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let mut req = b"GET / HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+    req.extend_from_slice(&vec![b'b'; 1100]);
+    req.extend_from_slice(b"\r\n\r\n");
+    let fault = conn
+      .handle(t0, &req)
+      .expect_err("complete head above 1024 must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 431 "),
+      "expected 431, got {wire}"
+    );
+  }
+}

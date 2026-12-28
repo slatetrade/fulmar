@@ -9,6 +9,9 @@ on:
       - main
     paths:
       - 'h2-proto/**'
+      - 'fulmar-h2/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
       - 'http-semantics/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -16,6 +19,9 @@ on:
   pull_request:
     paths:
       - 'h2-proto/**'
+      - 'fulmar-h2/**'
+      - 'fulmar-net/**'
+      - 'fulmar-proto/**'
       - 'http-semantics/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -105,6 +111,69 @@ jobs:
         with:
           name: h2spec-report
           path: h2spec-junit.xml
+          retention-days: 30
+
+  h2spec-driver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build fulmar-h2 example server (release)
+        run: cargo build -p fulmar-h2 --release --features tokio,tls-ring --example server
+
+      - name: Download and verify pinned h2spec
+        run: |
+          curl -fsSL "https://github.com/summerwind/h2spec/releases/download/${H2SPEC_VERSION}/h2spec_linux_amd64.tar.gz" -o h2spec.tar.gz
+          echo "${H2SPEC_SHA256}  h2spec.tar.gz" | sha256sum -c -
+          tar -xzf h2spec.tar.gz h2spec
+          chmod +x ./h2spec
+
+      - name: Start fulmar-h2 example server
+        run: |
+          set -euo pipefail
+          ./target/release/examples/server 127.0.0.1:8090 &
+          pid=$!
+          echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
+          ready=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::fulmar-h2 server exited prematurely during startup"
+              exit 1
+            fi
+            if (exec 3<>/dev/tcp/127.0.0.1/8090) 2>/dev/null; then
+              exec 3>&- 3<&-
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::fulmar-h2 server did not open 127.0.0.1:8090 within 10s"
+            kill "$pid" 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Run h2spec --strict against fulmar-h2 driver (all RFC 9113 applicable cases)
+        run: >-
+          ./h2spec --strict -h 127.0.0.1 -p 8090 -j h2spec-driver-junit.xml
+          generic http2/3 http2/4 http2/5.1 http2/5.4 http2/5.5
+          http2/6 http2/7 http2/8 hpack
+
+      - name: Stop fulmar-h2 example server
+        if: always()
+        run: kill "$SERVER_PID" 2>/dev/null || true
+
+      - name: Upload h2spec driver JUnit report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h2spec-driver-report
+          path: h2spec-driver-junit.xml
           retention-days: 30
 
   hpack-full-corpus:
