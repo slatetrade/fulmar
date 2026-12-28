@@ -343,12 +343,22 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
 
   pub(super) async fn drive_with<F: Future>(&mut self, work: F) -> F::Output {
     let mut work = pin!(work);
-    let _guard = LoopSlotGuard { link: &self.link };
+    let mut guard = None;
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
     poll_fn(|cx| {
       let work_poll = work.as_mut().poll(cx);
+      if work_poll.is_ready() {
+        let settled = {
+          let core = sync::lock(&self.link.core);
+          core.drive_is_settled()
+        };
+        if settled {
+          return work_poll;
+        }
+      }
+      guard.get_or_insert_with(|| LoopSlotGuard { link: &self.link });
       let _ = self.link.poll_party(Party::Loop, cx, |core, waker| {
         let (out, drop_io, wake_self) = core.pump(
           Party::Loop,

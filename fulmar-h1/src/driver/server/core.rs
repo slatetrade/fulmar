@@ -653,6 +653,33 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         && self.io.as_ref().is_none_or(|io| io.waiting() == 0))
   }
 
+  #[inline]
+  pub(super) fn head_turn(&self) -> bool {
+    self.turn == Turn::Connection
+  }
+
+  /// A completed exchange has returned its turn only after its writer and output finished. The
+  /// engine must also have finished any body drain before a ready `drive_with` can leave it alone.
+  #[inline]
+  pub(super) fn drive_is_settled(&self) -> bool {
+    self.exchange_no != 0
+      && self.head_turn()
+      && self.writer_state == WriterState::Complete
+      && self.body_state != BodyState::Failed
+      && self.lent == 0
+      && !self.head_bytes_seen
+      && !self.closed
+      && !self.io_failed
+      && !self.peer_eof
+      && self.io.is_some()
+      && self.conn_error.is_none()
+      && self.body_error.is_none()
+      && self.write_error.is_none()
+      && self.engine.closing().is_none()
+      && self.engine.input_for() == InputFor::Head
+      && !self.engine.owes_output()
+  }
+
   /// Number of unconsumed plaintext bytes currently buffered in `io`.
   #[inline]
   fn window_len(&mut self) -> usize {
@@ -1175,7 +1202,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
           } else {
             match input_for {
               InputFor::Drain => true,
-              InputFor::Head => party == Party::Loop && self.turn == Turn::Connection && !is_drive,
+              InputFor::Head => party == Party::Loop && self.head_turn() && !is_drive,
               InputFor::Body => party == Party::Reader && self.body_state == BodyState::Comes,
               InputFor::Nobody => false,
             }
