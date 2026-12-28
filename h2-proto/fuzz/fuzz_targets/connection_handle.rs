@@ -346,7 +346,7 @@ fuzz_target!(|data: &[u8]| {
     }
   }
   let _ = client.go_away(H2Error::NoError, b"");
-  let _ = server.begin_graceful_shutdown(b"");
+  let _ = server.begin_graceful_shutdown([0; 8]);
   let _ = server.finish_graceful_shutdown();
   drain_tx_discard(&mut client);
   drain_tx_discard(&mut server);

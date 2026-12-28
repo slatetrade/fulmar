@@ -160,7 +160,10 @@ impl PlainDecoder {
     if !is_huff {
       return Ok(raw.to_vec());
     }
-    let len = huffman::decoded_len(raw).map_err(err_kind)?;
+    let len = h2_proto::semantics::huffman::decoded_len(raw).map_err(|err| match err {
+      h2_proto::semantics::huffman::HuffmanError::Eos => ErrKind::HuffmanEos,
+      _ => ErrKind::HuffmanPadding,
+    })?;
     let mut out = vec![0u8; len];
     let n = huffman::decode(raw, &mut out).map_err(err_kind)?;
     assert_eq!(n, len);
