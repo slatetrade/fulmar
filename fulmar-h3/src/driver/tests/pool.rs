@@ -3270,11 +3270,14 @@ async fn quiet_and_gone() {
         Arc::clone(&world),
         s_addr,
         s_cfg,
-        move |eng, ev, _now| match ev {
+        move |eng, ev, now| match ev {
           Event::Closed(_, err) => closed_bg.lock().unwrap().push(err.clone()),
           Event::Head(key) => {
             let _ = eng.take_request(*key);
-            // Hold open without answering (and ignore reset without sending anything back!).
+            // Hold open without answering; release once the client cancels or the connection ends.
+          }
+          Event::Failed(key) => {
+            eng.release(now, *key);
           }
           _ => {}
         },
