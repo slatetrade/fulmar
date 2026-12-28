@@ -3598,22 +3598,23 @@ async fn peer_closed_hears() {
     let _ = cli.engine.send(t, key, Bytes::copy_from_slice(b"clean"));
     let _ = cli.engine.finish(t, key, None);
     let srv = ::tokio::spawn(async move {
-      let mut f = std::pin::pin!(resp.peer_closed());
       {
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(f.as_mut().poll(&mut cx).is_pending());
+        let mut f = std::pin::pin!(resp.peer_closed());
+        {
+          let mut cx = Context::from_waker(Waker::noop());
+          assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+        let got = req.into_body().collect(1024).await.unwrap();
+        assert_eq!(got, b"clean");
+        ::tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+          let mut cx = Context::from_waker(Waker::noop());
+          assert!(
+            f.as_mut().poll(&mut cx).is_pending(),
+            "clean request completion must NOT resolve peer_closed"
+          );
+        }
       }
-      let got = req.into_body().collect(1024).await.unwrap();
-      assert_eq!(got, b"clean");
-      ::tokio::time::sleep(Duration::from_millis(20)).await;
-      {
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(
-          f.as_mut().poll(&mut cx).is_pending(),
-          "clean request completion must NOT resolve peer_closed"
-        );
-      }
-      drop(f);
       resp
         .respond(Response::new(StatusCode::OK).with_body("done"))
         .await
