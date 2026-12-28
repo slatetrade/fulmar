@@ -5,7 +5,7 @@ use crate::{
   engine::{
     Client, Engine, HeadStep, KeepAliveState,
     clocks::{Clock, Clocks},
-    head::{RequestHeaders, check_request_head},
+    head::{HeadSizes, RequestHeaders, check_request_head},
     key::StreamKey,
     memory::Belt,
     out::{Outbound, Queue},
@@ -105,6 +105,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       head_stream: None,
       head_fields: 0,
       head_bytes: 0,
+      head_sizes: HeadSizes::default(),
       head_over_limit: false,
       head_saw_authority: false,
       head_saw_scheme: false,

@@ -74,6 +74,7 @@ use crate::{
   Options, Reason,
   engine::{
     clocks::{Clock, Clocks},
+    head::HeadSizes,
     memory::Belt,
     sched::Scheduler,
     slot::{
@@ -148,6 +149,7 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) head_stream: Option<StreamId>,
   pub(crate) head_fields: usize,
   pub(crate) head_bytes: usize,
+  pub(crate) head_sizes: HeadSizes,
   pub(crate) head_over_limit: bool,
   pub(crate) head_saw_authority: bool,
   pub(crate) head_saw_scheme: bool,

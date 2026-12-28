@@ -7,7 +7,7 @@ use crate::{
     Engine, HeadStep, KeepAliveState, Server,
     clocks::{Clock, Clocks},
     flow::GoAwayStep,
-    head::{AutoResponseHeaders, Continue100Headers, InterimHeaders, ResponseHeaders},
+    head::{AutoResponseHeaders, Continue100Headers, HeadSizes, InterimHeaders, ResponseHeaders},
     key::StreamKey,
     memory::{Belt, NoMemory},
     out::Outbound,
@@ -34,6 +34,15 @@ use std::{alloc::Allocator, time::Instant};
 
 /// Per-field HPACK overhead added into `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC 9113 §6.5.2).
 const HEADER_FIELD_OVERHEAD: usize = 32;
+
+/// Initial request-field byte room before a server connection has seen a request.
+const INITIAL_SERVER_HEAD_BYTES: usize = 256;
+
+/// Initial request-field line room before a server connection has seen a request.
+const INITIAL_SERVER_HEAD_FIELDS: usize = 8;
+
+/// Initial request-target byte room before a server connection has seen a request.
+const INITIAL_SERVER_TARGET_BYTES: usize = 64;
 
 /// A slot whose reset waits is open for the core. So there are at most
 /// `2 * max_concurrent_streams` slots, beside those of handlers that have answered and still hold
@@ -89,6 +98,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       KeepAliveState::Off
     };
 
+    let mut head_builder = HeadBuilder::new_in(Version::H2, alloc.clone());
+    head_builder.set_capacity(INITIAL_SERVER_HEAD_BYTES, INITIAL_SERVER_HEAD_FIELDS);
+    head_builder.set_target_capacity(INITIAL_SERVER_TARGET_BYTES);
+
     let mut engine = Self {
       options: options.clone(),
       core,
@@ -96,10 +109,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       scheduler: Scheduler::new_in(rfc9218, alloc.clone()),
       out: Outbound::new_in(alloc.clone()),
       walk: Walk::new(false),
-      head_builder: HeadBuilder::new_in(Version::H2, alloc.clone()).with_capacity(1_024, 24),
+      head_builder,
       head_stream: None,
       head_fields: 0,
       head_bytes: 0,
+      head_sizes: HeadSizes::default(),
       head_over_limit: false,
       head_saw_authority: false,
       head_saw_scheme: false,

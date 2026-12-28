@@ -366,6 +366,14 @@ impl<A: Allocator> Headers for TrailerHeaders<'_, A> {
   }
 }
 
+/// Byte and line counts observed while feeding one inbound header block into [`HeadBuilder`].
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct HeadSizes {
+  pub(crate) target_bytes: usize,
+  pub(crate) field_bytes: usize,
+  pub(crate) field_count: usize,
+}
+
 /// Feeds one decoded HPACK [`HeaderField`] into `builder`.
 ///
 /// When `is_server_request` is `true`, tracks `:scheme` and `:authority` presence and falls back
@@ -376,6 +384,7 @@ pub(crate) fn feed_header_field<A: Allocator>(
   is_server_request: bool,
   saw_authority: &mut bool,
   saw_scheme: &mut bool,
+  sizes: &mut HeadSizes,
 ) {
   let name = field.name();
   let value = field.value();
@@ -388,15 +397,28 @@ pub(crate) fn feed_header_field<A: Allocator>(
     }
     b":authority" => {
       *saw_authority = true;
+      sizes.target_bytes = sizes.target_bytes.saturating_add(value.len());
       builder.authority(value);
     }
-    b":path" => builder.path(value),
-    b":protocol" => builder.protocol(value),
+    b":path" => {
+      sizes.target_bytes = sizes.target_bytes.saturating_add(value.len());
+      builder.path(value);
+    }
+    b":protocol" => {
+      sizes.target_bytes = sizes.target_bytes.saturating_add(value.len());
+      builder.protocol(value);
+    }
     _ => {
       if is_server_request && !*saw_authority && name.eq_ignore_ascii_case(b"host") {
         *saw_authority = true;
+        sizes.target_bytes = sizes.target_bytes.saturating_add(value.len());
         builder.authority(value);
       }
+      sizes.field_bytes = sizes
+        .field_bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len());
+      sizes.field_count = sizes.field_count.saturating_add(1);
       builder.field(name, value, field.never_index());
     }
   }

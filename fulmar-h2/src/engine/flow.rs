@@ -5,7 +5,7 @@ use crate::{
   Reason,
   engine::{
     Engine, HeadStep, KeepAliveState, OwedGoAway,
-    head::TrailerHeaders,
+    head::{HeadSizes, TrailerHeaders},
     key::StreamKey,
     out::WriteOverrun,
     slot::{
@@ -1911,6 +1911,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.head_stream = None;
     self.head_fields = 0;
     self.head_bytes = 0;
+    self.head_sizes = HeadSizes::default();
     self.head_over_limit = false;
     self.head_saw_authority = false;
     self.head_saw_scheme = false;
