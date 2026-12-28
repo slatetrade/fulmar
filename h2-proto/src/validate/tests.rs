@@ -1,3 +1,6 @@
+#[cfg(not(any(feature = "alloc", feature = "std")))]
+extern crate std;
+
 use super::*;
 use crate::{
   continuation::{AssemblyOutput, ContinuationAssembler},
