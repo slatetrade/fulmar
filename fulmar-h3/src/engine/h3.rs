@@ -2660,7 +2660,6 @@ impl<Ro: Role> Conn<Ro> {
 
     // Hold heads behind our QPACK encoder stream while encoder bytes still wait (RFC 9204 §2.1.3).
     let hold = self.critical.get(1).is_some_and(|enc| enc.queued > 0);
-    let mut last_giver: Option<u32> = None;
     let mut refused_slots: Vec<(u32, u64, u64, bool)> = Vec::new();
     let mut held_slots: Vec<u32> = Vec::new();
 
@@ -2739,15 +2738,10 @@ impl<Ro: Role> Conn<Ro> {
         let before_room = room;
         let outcome = self.offer(slot, STREAM_CHUNK_LIMIT, hold, sc);
         if self.given > before_given {
-          room = matches!(outcome, Offer::More { .. } | Offer::Empty { .. });
-          last_giver = Some(slot);
-        } else if matches!(
-          outcome,
-          Offer::Refused { .. } | Offer::Held { .. } | Offer::Gone { .. }
-        ) && last_giver == Some(slot)
-        {
-          // The last stream that gave octets stopped on its next turn without emptying.
-          room = false;
+          // Only a giver that empties its queue without blocking indicates spare connection credit;
+          // `Offer::More` stays in `round_members` and proves room via `self.given > after_given`
+          // only if it actually writes again on a later turn.
+          room = matches!(outcome, Offer::Empty { .. });
         }
         match outcome {
           Offer::More { wrote } => {
@@ -2838,14 +2832,7 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
       for (slot, before_given, after_given, noted_room) in refused_slots {
-        // If `slot` wrote zero bytes and no later stream wrote anything, the only possible update
-        // to `room` was the last giver stopping on its next turn without emptying (`room = false`).
-        let effective_room = if self.given == before_given {
-          noted_room && room
-        } else {
-          noted_room
-        };
-        let own_window_shut = self.given > after_given || (effective_room && !excuse_despite_room);
+        let own_window_shut = self.given > after_given || (noted_room && !excuse_despite_room);
         if !own_window_shut
           && before_given > start
           && let Some(s) = self.streams.get_mut(slot)

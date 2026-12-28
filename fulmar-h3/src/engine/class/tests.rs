@@ -2948,8 +2948,9 @@ fn peer_reset_drops_unsent_finished_request_queue() {
   let b_fill = peer.opened_bi[0];
   assert_eq!(u64::from(b_fill), 0);
 
-  // Open an urgency-7 finished POST (`StreamId(4)`): `finish()` runs immediately in `let_go`,
-  // while the encoded HEADERS stay in `s.queue` with `to_quic == false` because `MAX_DATA` is full.
+  // Open an urgency-7 finished POST (`StreamId(4)`): flush so `open_queued` allocates
+  // `StreamId(4)` before `k_opener` is queued; `finish()` runs immediately in `let_go`, while the
+  // encoded HEADERS stay in `s.queue` with `to_quic == false` because `MAX_DATA` is full.
   let k_post = client
     .request(
       net.now(),
@@ -2960,6 +2961,15 @@ fn peer_reset_drops_unsent_finished_request_queue() {
       RequestSettings::default().with_priority(Some(low_prio)),
     )
     .unwrap();
+  let dl = net.now() + Duration::from_millis(20);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
 
   // Open a second urgency-0 stream (`StreamId(8)`) with queued body, then release one 32 KiB
   // `MAX_DATA` window by draining `b_fill`. Urgency-0 round-robin (`k_fill` + `k_opener`) uses the
@@ -2986,7 +2996,7 @@ fn peer_reset_drops_unsent_finished_request_queue() {
     &mut peer,
     dl,
     &mut evs,
-    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 4),
+    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 8),
   );
   let b_post = *peer
     .opened_bi
@@ -3149,6 +3159,15 @@ fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
       RequestSettings::default().with_priority(Some(low_prio)),
     )
     .unwrap();
+  let dl = net.now() + Duration::from_millis(20);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
   let k_opener = client
     .request(
       net.now(),
@@ -3171,7 +3190,7 @@ fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
     &mut peer,
     dl,
     &mut evs,
-    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 4),
+    |_, p, _| p.opened_bi.iter().any(|id| u64::from(*id) == 8),
   );
   let b_post = *peer
     .opened_bi

@@ -8533,8 +8533,8 @@ fn run_critical_stream_excuse(duration: Duration, faults: PlantedMistakes) -> Re
   let ca = client_addr(275);
 
   let c_limits = default_test_limits(false)
-    .with_qpack(65_536, 16)
-    .with_stream_window(128 * 1024)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
     .with_connection_window(512 * 1024);
   let mut client = Engine::<Client>::new(
     make_client_cfg(
@@ -8697,8 +8697,8 @@ fn critical_stream_small_instructions_do_not_excuse_shut_request() {
   let ca = client_addr(276);
 
   let c_limits = default_test_limits(false)
-    .with_qpack(65_536, 16)
-    .with_stream_window(128 * 1024)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
     .with_connection_window(512 * 1024);
   let mut client = Engine::<Client>::new(
     make_client_cfg(
@@ -8976,8 +8976,8 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
   let ca = client_addr(278);
 
   let c_limits = default_test_limits(false)
-    .with_qpack(65_536, 16)
-    .with_stream_window(128 * 1024)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
     .with_connection_window(512 * 1024);
   let mut client = Engine::<Client>::new(
     make_client_cfg(
@@ -9146,6 +9146,151 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
   );
   peer.drain_stream(b_b);
   assert!(peer.streams[&b_b].recv.len() > 100);
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
+}
+
+/// With two backlogged equal-urgency writers and repeated `16_385`-byte connection grants, stream A
+/// writes 16 KiB (`Offer::More`), stream B writes 1 byte (`< 1 KiB` progress threshold) and hits
+/// `Offer::Refused`, and stream A then hits `Offer::Refused` with zero bytes. Stream B must still
+/// be excused rather than timing out at its original write deadline.
+#[test]
+fn partial_write_after_full_chunk_turn_excuses_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(279);
+
+  let c_limits = default_test_limits(false)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.receive_window(VarInt::from_u32(16 * 1024 + 1));
+  t.stream_receive_window(VarInt::from_u32(128 * 1024));
+  let mut net = SimNet::new(9505, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  peer.auto_read = false;
+  let prio = http_semantics::priority::Priority::new(3, true).unwrap();
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/partial-a"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_a, Bytes::from(vec![b'a'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_a = peer.opened_bi[0];
+  while matches!(
+    client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+    Ok(true)
+  ) {}
+
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/partial-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  while matches!(
+    client.send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  let t0 = net.now();
+  evs.clear();
+
+  // Grant 16,385 bytes at `t0 + 10 s` and again at `t0 + 25 s`. Each grant gives `k_a` 16 KiB
+  // (`Offer::More`) and `k_b` 1 byte (`Offer::Refused`, below 1 KiB progress), rotating both back
+  // to `[k_a, k_b]`. `k_b` must still be alive past `t0 + 35 s`.
+  for step_s in [10u64, 25u64] {
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      t0 + Duration::from_secs(step_s),
+      &mut evs,
+      |_, _, _| false,
+    );
+    while matches!(
+      client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+      Ok(true)
+    ) {}
+    peer.drain_stream(b_a);
+    if let Some(&b_b) = peer.opened_bi.get(1) {
+      peer.drain_stream(b_b);
+    }
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      net.now() + Duration::from_millis(200),
+      &mut evs,
+      |_, _, _| false,
+    );
+  }
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(35),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} after 16385-byte partial-write turns",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
 
   client.release(net.now(), k_a);
   client.release(net.now(), k_b);
