@@ -1948,14 +1948,16 @@ async fn one_refused_send() {
     let upload_req = Request::post("https://localhost/upload")
       .unwrap()
       .with_body(Body::from(payload));
-    let up_fut = conn.send_request(upload_req);
-    let mut up_pin = std::pin::pin!(up_fut);
-    let up_resp = loop {
-      if let Ok(res) = ::tokio::time::timeout(Duration::from_millis(20), &mut up_pin).await {
-        break res.expect("1 MB upload must succeed with every 10th send refused");
+    let up_resp = {
+      let up_fut = conn.send_request(upload_req);
+      let mut up_pin = std::pin::pin!(up_fut);
+      loop {
+        if let Ok(res) = ::tokio::time::timeout(Duration::from_millis(20), &mut up_pin).await {
+          break res.expect("1 MB upload must succeed with every 10th send refused");
+        }
+        assert!(conn.is_open(), "is_open must stay true during leaky upload");
+        assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
       }
-      assert!(conn.is_open(), "is_open must stay true during leaky upload");
-      assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
     };
     assert_eq!(
       up_resp.into_body().collect(64).await.unwrap(),
