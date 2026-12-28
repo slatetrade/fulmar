@@ -2,6 +2,8 @@
 //!
 //! Main thread = connection loop; up to three spawned threads = body reader,
 //! responder/writer, and peer over a level-triggered mock socket.
+//!
+//! `ci/loom_h1.sh` puts each test of this file into a group, and CI refuses one that has none.
 
 use crate::driver::server::{
   core::{Clock, FaultSwitches},
@@ -9,10 +11,13 @@ use crate::driver::server::{
 };
 use fulmar_net::NetStream;
 use fulmar_proto::{
-  BodyLength, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
+  Body, BodyLength, Bytes, ConnectInfo, ErrorKind, Limits, Phase, Response, StatusCode, Timeouts,
 };
 use futures_util::{AsyncRead, AsyncWrite};
-use loom::{future::block_on, sync::Mutex as LoomMutex, thread};
+use loom::{
+  sync::{Condvar as LoomCondvar, Mutex as LoomMutex},
+  thread,
+};
 use std::{
   collections::VecDeque,
   env,
@@ -24,19 +29,81 @@ use std::{
     Arc, Mutex as StdMutex,
     atomic::{AtomicUsize, Ordering},
   },
-  task::{Context, Poll, Waker},
+  task::{Context, Poll, Wake, Waker},
   time::{Duration, Instant},
 };
 
 type LoomTcp = agnostic_net::tokio::TcpStream;
 
-/// Runs a `loom` model with at most 2 preemptions unless overridden by env.
+/// Runs a `loom` model with at most 2 preemptions unless overridden by env, and prints how many
+/// orders there were.
 fn run_model(f: impl Fn() + Send + Sync + 'static) {
   let mut builder = loom::model::Builder::new();
   if builder.preemption_bound.is_none() {
     builder.preemption_bound = Some(2);
   }
-  builder.check(f);
+  let orders = Arc::new(AtomicUsize::new(0));
+  let counted = Arc::clone(&orders);
+  let started = Instant::now();
+  builder.check(move || {
+    counted.fetch_add(1, Ordering::Relaxed);
+    f();
+  });
+  eprintln!(
+    "{}: {} orders in {:.1?}",
+    std::thread::current().name().unwrap_or_default(),
+    orders.load(Ordering::Relaxed),
+    started.elapsed(),
+  );
+}
+
+/// What a thread sleeps on while its future is pending.
+struct Parker {
+  sleep: LoomMutex<Sleep>,
+  called: LoomCondvar,
+}
+
+enum Sleep {
+  Awake,
+  Asleep,
+  Woken,
+}
+
+impl Wake for Parker {
+  fn wake(self: Arc<Self>) {
+    let before = std::mem::replace(&mut *self.sleep.lock().unwrap(), Sleep::Woken);
+    if matches!(before, Sleep::Asleep) {
+      self.called.notify_one();
+    }
+  }
+}
+
+/// Drives `work` on this thread, and polls it again only when it was woken.
+///
+/// `loom::future::block_on` tries one more poll in each call, that nobody has asked for, at every
+/// `Pending` in turn: with it `talk` had not ended after three hours. Its place is taken by the
+/// fan-out, which wakes all three parties for each event of the socket, most of them in vain.
+fn block_on<F: Future>(work: F) -> F::Output {
+  let parker = Arc::new(Parker {
+    sleep: LoomMutex::new(Sleep::Awake),
+    called: LoomCondvar::new(),
+  });
+  let waker = Waker::from(Arc::clone(&parker));
+  let mut cx = Context::from_waker(&waker);
+  let mut work = pin!(work);
+  loop {
+    if let Poll::Ready(output) = work.as_mut().poll(&mut cx) {
+      return output;
+    }
+    let mut sleep = parker.sleep.lock().unwrap();
+    if matches!(*sleep, Sleep::Awake) {
+      *sleep = Sleep::Asleep;
+      while matches!(*sleep, Sleep::Asleep) {
+        sleep = parker.called.wait(sleep).unwrap();
+      }
+    }
+    *sleep = Sleep::Awake;
+  }
 }
 
 /// Loom-tracked one-shot notification for coordinating test threads without
@@ -89,6 +156,7 @@ struct LoomSocketState {
   inb_eof: bool,
   eof_pending: bool,
   read_waker: Option<Waker>,
+  in_waiter: Option<Waker>,
   out: Vec<u8>,
   write_room: usize,
   write_waker: Option<Waker>,
@@ -111,6 +179,7 @@ fn loom_pair(initial_in: &[u8], initial_room: usize) -> (LoomSocket, LoomPeer) {
     inb_eof: false,
     eof_pending: false,
     read_waker: None,
+    in_waiter: None,
     out: Vec::new(),
     write_room: initial_room,
     write_waker: None,
@@ -204,6 +273,20 @@ impl LoomPeer {
     .await;
   }
 
+  /// Waits until the server has taken everything that was pushed.
+  async fn wait_taken(&self) {
+    poll_fn(|cx| {
+      let mut st = self.state.lock().unwrap();
+      if st.inb.is_empty() {
+        Poll::Ready(())
+      } else {
+        st.in_waiter = Some(cx.waker().clone());
+        Poll::Pending
+      }
+    })
+    .await;
+  }
+
   /// Fails the socket in both directions and wakes both slots.
   fn fail(&self) {
     let (rw, ww, ow) = {
@@ -248,6 +331,11 @@ impl AsyncRead for LoomSocket {
       let n = buf.len().min(st.inb.len());
       for slot in &mut buf[..n] {
         *slot = st.inb.pop_front().unwrap();
+      }
+      let taken = st.inb.is_empty().then(|| st.in_waiter.take()).flatten();
+      drop(st);
+      if let Some(w) = taken {
+        w.wake();
       }
       return Poll::Ready(Ok(n));
     }
@@ -449,7 +537,7 @@ fn make_server_clock(
 
 /// Marks `body_begun = true` on `body` before threads spawn so an active
 /// reader is not detached if the writer completes ahead of the reader's first poll.
-fn begin_body(body: &mut fulmar_proto::Body) {
+fn begin_body(body: &mut Body) {
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
   let poll = body.poll_data(&mut cx);
@@ -461,6 +549,8 @@ fn begin_body(body: &mut fulmar_proto::Body) {
 
 const REQ1_GET: &[u8] = b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n";
 const REQ1_POST4: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n";
+const REQ1_POST2: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n";
+const REQ1_CHUNKED: &[u8] = b"POST /1 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
 const REQ2_GET: &[u8] = b"GET /2 HTTP/1.1\r\nHost: h\r\n\r\n";
 const REQ2_POST2: &[u8] = b"POST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n";
 
@@ -525,11 +615,12 @@ fn whole() {
   run_whole(FaultSwitches::default());
 }
 
-/// Shared `talk` world: peer withholds piece 2 until reader finishes piece 1,
-/// and `peer_closed` runs beside reading.
-fn run_talk(faults: FaultSwitches) {
-  run_model(move || {
-    let (mut conn, peer) = make_server(REQ1_POST4, 256, 128, 40, faults);
+/// Peer withholds piece 2 until reader finishes piece 1, and `peer_closed` runs beside reading.
+/// By far the largest world: all four threads, and two of them wait for each other's progress.
+#[test]
+fn talk() {
+  run_model(|| {
+    let (mut conn, peer) = make_server(REQ1_POST4, 256, 128, 40, FaultSwitches::default());
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
@@ -578,9 +669,147 @@ fn run_talk(faults: FaultSwitches) {
   });
 }
 
+/// Shared `reading` world, the reader against the loop: the answer is out before a thread starts,
+/// so the body alone keeps the turn. The peer ends only when the reader has everything, so no later
+/// event makes up for a lost wakeup.
+fn run_reading(faults: FaultSwitches) {
+  run_model(move || {
+    let (mut conn, peer) = make_server(REQ1_POST2, 256, 128, 40, faults);
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    block_on(resp1.respond(Response::new(StatusCode::OK))).unwrap();
+    let peer_t = peer.clone();
+
+    let t_reader = thread::spawn(move || {
+      assert_eq!(block_on(body1.collect(64)).unwrap(), b"ab");
+      peer.send_eof();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer_t.push(b"ab");
+    });
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
 #[test]
-fn talk() {
-  run_talk(FaultSwitches::default());
+fn reading() {
+  run_reading(FaultSwitches::default());
+}
+
+/// Shared `answering` world, the writer against the loop: a request without a body, and an answer
+/// that needs two writes. The peer's end is there from the start, so no later event makes up for a
+/// lost wakeup.
+fn run_answering(faults: FaultSwitches) {
+  run_model(move || {
+    let (mut conn, peer) = make_server(REQ1_GET, 40, 128, 40, faults);
+    let (_req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    peer.send_eof();
+
+    let t_writer = thread::spawn(move || {
+      block_on(resp1.respond(Response::new(StatusCode::OK).with_body("ok"))).unwrap();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer.grant_room(256);
+    });
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_writer.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+#[test]
+fn answering() {
+  run_answering(FaultSwitches::default());
+}
+
+/// Shared `window` world, the reader against `peer_closed`: `peer_closed` takes the piece for which
+/// the reader sleeps, before the socket has told anybody. The peer ends only when the reader has
+/// that piece. The main thread is the writer first, and then the loop.
+fn run_window(faults: FaultSwitches) {
+  run_model(move || {
+    let (mut conn, peer) = make_server(REQ1_POST2, 256, 128, 40, faults);
+    let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let peer_t = peer.clone();
+
+    let t_reader = thread::spawn(move || {
+      assert_eq!(block_on(body1.collect(64)).unwrap(), b"ab");
+      peer.send_eof();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer_t.push(b"ab");
+    });
+
+    block_on(resp1.peer_closed());
+    block_on(resp1.respond(Response::new(StatusCode::OK))).unwrap();
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+#[test]
+fn window() {
+  run_window(FaultSwitches::default());
+}
+
+/// Nobody has begun to read the body, and its first read comes in any step of the answer. If it
+/// comes first the reader gets the whole body, and otherwise it hears `Closed`. Either way the next
+/// request is taken.
+#[test]
+fn first_read() {
+  for answer in [Answer::Known, Answer::EmptyStream, Answer::ByHand] {
+    run_model(move || {
+      let initial = [REQ1_POST2, b"ab", REQ2_GET].concat();
+      let (mut conn, _peer) = make_server(&initial, 256, 128, 40, FaultSwitches::default());
+      let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+
+      let t_reader = thread::spawn(move || match block_on(req1.into_body().collect(64)) {
+        Ok(body) => assert_eq!(body, b"ab"),
+        Err(err) => assert_eq!(err.kind(), ErrorKind::Closed),
+      });
+
+      block_on(answer.send(resp1));
+      assert!(block_on(conn.next_request()).unwrap().is_some());
+      t_reader.join().unwrap();
+    });
+  }
+}
+
+/// The three ways to give an answer that is complete in its first poll.
+#[derive(Clone, Copy)]
+enum Answer {
+  Known,
+  EmptyStream,
+  ByHand,
+}
+
+impl Answer {
+  async fn send<C: Clock>(self, resp: ResponderInner<LoomTcp, C>) {
+    let head = Response::new(StatusCode::OK);
+    match self {
+      Self::Known => resp.respond(head.with_body("ok")).await.unwrap(),
+      Self::EmptyStream => {
+        let (sender, body) = Body::channel(0);
+        sender.finish(None);
+        resp.respond(head.with_body(body)).await.unwrap();
+      }
+      Self::ByHand => {
+        let head = head.map_body(|_| ());
+        let writer = resp.start(head, BodyLength::Exact(0)).await.unwrap();
+        writer.finish(None).await.unwrap();
+      }
+    }
+  }
 }
 
 #[test]
@@ -724,11 +953,12 @@ fn handover() {
 fn run_pause(faults: FaultSwitches) {
   run_model(move || {
     let req = b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 120\r\n\r\n";
-    let initial = [req.as_slice(), &[b'x'; 60]].concat();
-    let (mut conn, peer) = make_server(&initial, 256, 60, 64, faults);
+    let (mut conn, peer) = make_server(req, 256, 60, 64, faults);
     let (req1, mut resp1) = block_on(conn.next_request()).unwrap().unwrap();
     let mut body = req1.into_body();
     begin_body(&mut body);
+    // Piece 1 lies in the socket before any thread starts.
+    peer.push(&[b'x'; 60]);
     let pc_done = Signal::new();
     let pc_done_r = pc_done.clone();
     let peer_t = peer.clone();
@@ -799,6 +1029,51 @@ fn run_unread(faults: FaultSwitches) {
 #[test]
 fn unread() {
   run_unread(FaultSwitches::default());
+}
+
+/// Shared `sends_first` world: a client that reads nothing until all that it sends was taken, and a
+/// chunked body that its reader drops while the answer is on its way. The engine drains such a body
+/// only behind the answer, so the drain begins with the drop or with `finish`, whichever is last.
+/// If nobody drained, each side would wait for the other.
+fn run_sends_first(faults: FaultSwitches) {
+  // `HTTP/1.1 200 OK\r\ndate: <29 bytes>\r\ncontent-length: 2\r\n\r\n` is 75 bytes. The head goes
+  // out while the body is read, and leaves no room for the two bytes behind it.
+  const HEAD_LEN: usize = 75;
+  run_model(move || {
+    let (mut conn, peer) = make_server(REQ1_CHUNKED, HEAD_LEN, 128, 256, faults);
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut body1 = req1.into_body();
+    begin_body(&mut body1);
+    let head = Response::new(StatusCode::OK).map_body(|_| ());
+    let mut w = block_on(resp1.start(head, BodyLength::Exact(2))).unwrap();
+    assert_eq!(peer.output().len(), HEAD_LEN);
+
+    let t_reader = thread::spawn(move || {
+      drop(body1);
+    });
+
+    let t_writer = thread::spawn(move || {
+      block_on(w.send(Bytes::copy_from_slice(b"ok"))).unwrap();
+      block_on(w.finish(None)).unwrap();
+    });
+
+    let t_peer = thread::spawn(move || {
+      peer.push(b"2\r\nab\r\n0\r\n\r\n");
+      block_on(peer.wait_taken());
+      peer.grant_room(256);
+      peer.send_eof();
+    });
+
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+    t_reader.join().unwrap();
+    t_writer.join().unwrap();
+    t_peer.join().unwrap();
+  });
+}
+
+#[test]
+fn sends_first() {
+  run_sends_first(FaultSwitches::default());
 }
 
 /// Shared `drops` world: dropping body, responder, or both in `whole`.
@@ -1049,6 +1324,11 @@ fn run_last_byte_wake(faults: FaultSwitches) {
   });
 }
 
+#[test]
+fn last_byte_wake() {
+  run_last_byte_wake(FaultSwitches::default());
+}
+
 /// Minimal world where Responder drops on a bodiless request while Loop sleeps,
 /// proving `no_drop_wake` hangs Loop.
 fn run_drop_responder_wake(faults: FaultSwitches) {
@@ -1066,80 +1346,53 @@ fn run_drop_responder_wake(faults: FaultSwitches) {
   });
 }
 
-const FAULT_CASES: [&str; 12] = [
-  "late_waker",
-  "own_waker",
-  "greedy_handle",
-  "quiet",
-  "no_window_wake",
-  "no_ahead_wake",
-  "drain_unsaid",
-  "no_drop_wake",
-  "no_last_byte_wake",
-  "late_take",
-  "blind_first_read",
-  "early_turn",
-];
-
-fn run_fault_case(case: &str) {
-  let mut f = FaultSwitches::default();
-  match case {
-    "late_waker" => {
-      f.late_waker = true;
-      run_talk(f);
-    }
-    "own_waker" => {
-      f.own_waker = true;
-      run_whole(f);
-    }
-    "greedy_handle" => {
-      f.greedy_handle = true;
-      run_whole(f);
-    }
-    "quiet" => {
-      f.quiet = true;
-      run_talk(f);
-    }
-    "no_window_wake" => {
-      f.no_window_wake = true;
-      run_talk(f);
-    }
-    "no_ahead_wake" => {
-      f.no_ahead_wake = true;
-      run_pause(f);
-    }
-    "drain_unsaid" => {
-      f.drain_unsaid = true;
-      run_unread(f);
-    }
-    "no_drop_wake" => {
-      f.no_drop_wake = true;
-      run_drop_responder_wake(f);
-    }
-    "no_last_byte_wake" => {
-      f.no_last_byte_wake = true;
-      run_last_byte_wake(f);
-    }
-    "late_take" => {
-      f.late_take = true;
-      run_next_writer(f);
-    }
-    "blind_first_read" => {
-      f.blind_first_read = true;
-      run_late_reader(f);
-    }
-    "early_turn" => {
-      f.early_turn = true;
-      run_next_writer(f);
-    }
-    other => panic!("unknown fault case: {other}"),
-  }
+#[test]
+fn drop_responder_wake() {
+  run_drop_responder_wake(FaultSwitches::default());
 }
+
+/// A switch in its world, the rule that it leaves out, the world, and how that must end then.
+/// Each world is a test of its own too: one that fails by itself catches no switch.
+type Fault = (
+  &'static str,
+  fn(&mut FaultSwitches),
+  fn(FaultSwitches),
+  &'static str,
+);
+
+/// How `loom` ends a run in which every thread that is left sleeps.
+const HANG: &str = "deadlock; threads";
+/// An assertion of the pump.
+const WRONG_PARTY: &str = "event reached wrong party";
+/// An assertion of the pump.
+const TOO_EARLY: &str = "Request taken while previous response output still waits";
+
+#[rustfmt::skip]
+const FAULTS: [Fault; 15] = [
+  ("late_waker in reading", |f| f.late_waker = true, run_reading, HANG),
+  ("late_waker in answering", |f| f.late_waker = true, run_answering, HANG),
+  ("own_waker in whole", |f| f.own_waker = true, run_whole, HANG),
+  ("greedy_handle in whole", |f| f.greedy_handle = true, run_whole, WRONG_PARTY),
+  ("quiet in reading", |f| f.quiet = true, run_reading, HANG),
+  ("quiet in answering", |f| f.quiet = true, run_answering, HANG),
+  ("no_window_wake in window", |f| f.no_window_wake = true, run_window, HANG),
+  ("no_ahead_wake in pause", |f| f.no_ahead_wake = true, run_pause, HANG),
+  ("drain_unsaid in unread", |f| f.drain_unsaid = true, run_unread, HANG),
+  ("drain_unsaid in sends_first", |f| f.drain_unsaid = true, run_sends_first, HANG),
+  ("no_drop_wake in drop_responder_wake", |f| f.no_drop_wake = true, run_drop_responder_wake, HANG),
+  ("no_last_byte_wake in last_byte_wake", |f| f.no_last_byte_wake = true, run_last_byte_wake, HANG),
+  ("late_take in next_writer", |f| f.late_take = true, run_next_writer, HANG),
+  ("blind_first_read in late_reader", |f| f.blind_first_read = true, run_late_reader, HANG),
+  ("early_turn in next_writer", |f| f.early_turn = true, run_next_writer, TOO_EARLY),
+];
 
 #[test]
 fn each_rule_is_needed() {
-  if let Ok(case) = env::var("FULMAR_H1_LOOM_FAULT_CASE") {
-    run_fault_case(&case);
+  if let Ok(name) = env::var("FULMAR_H1_LOOM_FAULT") {
+    let &(_, leave_out, world, _) = FAULTS.iter().find(|fault| fault.0 == name).unwrap();
+    let mut faults = FaultSwitches::default();
+    leave_out(&mut faults);
+    world(faults);
     return;
   }
 
@@ -1150,11 +1403,7 @@ fn each_rule_is_needed() {
   std::thread::scope(|scope| {
     for _ in 0..4 {
       scope.spawn(|| {
-        loop {
-          let idx = next.fetch_add(1, Ordering::Relaxed);
-          let Some(&case) = FAULT_CASES.get(idx) else {
-            break;
-          };
+        while let Some(&(name, _, _, end)) = FAULTS.get(next.fetch_add(1, Ordering::Relaxed)) {
           let started = Instant::now();
           let ran = Command::new(&exe)
             .args([
@@ -1162,22 +1411,24 @@ fn each_rule_is_needed() {
               "driver::server::tests::loom::each_rule_is_needed",
               "--nocapture",
             ])
-            .env("FULMAR_H1_LOOM_FAULT_CASE", case)
+            .env("FULMAR_H1_LOOM_FAULT", name)
             .output()
             .expect("spawn loom fault-switch subprocess");
           let stdout = String::from_utf8_lossy(&ran.stdout);
           let stderr = String::from_utf8_lossy(&ran.stderr);
-          if !stdout.contains("running 1 test") {
-            failures.lock().unwrap().push(format!(
-              "subprocess for `{case}` did not match exact test name!\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            ));
+          let failure = if !stdout.contains("running 1 test") {
+            "did not match exact test name"
           } else if ran.status.success() {
-            failures.lock().unwrap().push(format!(
-              "fault switch `{case}` was not caught by loom!\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            ));
+            "was not caught by loom"
+          } else if !stderr.contains(end) {
+            "has not ended as it must"
           } else {
-            eprintln!("loom fault `{case}` caught in {:.2?}", started.elapsed());
-          }
+            eprintln!("loom fault `{name}` caught in {:.2?}", started.elapsed());
+            continue;
+          };
+          failures.lock().unwrap().push(format!(
+            "`{name}` {failure}!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+          ));
         }
       });
     }
