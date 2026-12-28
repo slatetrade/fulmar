@@ -1,0 +1,37 @@
+# A trial on a scratch branch: what the parts of a server cost without a driver around
+# them. Never merged.
+name: scratch-uring
+
+on:
+  push:
+    branches: ['scratch/uring-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-uring-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: scratch-uring/parts
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          rustup update stable --no-self-update && rustup default stable && rustc -V
+          lscpu | grep 'Model name' | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run --release --features aws | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run --release --features ring | tee -a "$GITHUB_STEP_SUMMARY"

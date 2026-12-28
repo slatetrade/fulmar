@@ -1,0 +1,23 @@
+[package]
+name = "parts"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+aws = ["fulmar-tls/tls-aws-lc-rs"]
+ring = ["fulmar-tls/tls-ring"]
+
+[dependencies]
+fulmar-h1 = { path = "../../fulmar-h1" }
+fulmar-h2 = { path = "../../fulmar-h2" }
+fulmar-proto = { path = "../../fulmar-proto" }
+fulmar-tls = { path = "../../fulmar-tls" }
+libc = "0.2"
+rcgen = "0.14"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
