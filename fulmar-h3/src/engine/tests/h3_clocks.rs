@@ -7383,6 +7383,18 @@ fn write_clock_planted_faults_are_caught() {
     never_err.is_err(),
     "never excusing must turn waiting_for_a_turn_is_no_fault red"
   );
+
+  let crit_err = run_critical_stream_excuse(
+    Duration::from_secs(60),
+    PlantedMistakes {
+      write_ignore_critical_givers: true,
+      ..Default::default()
+    },
+  );
+  assert!(
+    crit_err.is_err(),
+    "ignoring critical-stream givers must turn critical_stream_progress_excuses_connection_blocked_request red"
+  );
 }
 
 #[test]
@@ -8512,4 +8524,780 @@ fn lowering_max_body_after_reset_discards_kept_bytes() {
     client.release(net.now(), key);
     assert_clean_engine(&mut client, &[cid]);
   }
+}
+
+fn run_critical_stream_excuse(duration: Duration, faults: PlantedMistakes) -> Result<(), String> {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(275);
+
+  let c_limits = default_test_limits(false)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+  client.test_set_faults(faults);
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.receive_window(VarInt::from_u32(8 * 1024));
+  t.stream_receive_window(VarInt::from_u32(64 * 1024));
+  let mut net = SimNet::new(9501, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, p, _| {
+      c.get(cid).is_some_and(|conn| conn.peer_settings_received)
+        && p.opened_uni.len() >= 3
+        && p
+          .opened_uni
+          .iter()
+          .any(|id| p.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    },
+  );
+  let enc_uni = *peer
+    .opened_uni
+    .iter()
+    .find(|id| peer.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    .ok_or_else(|| "missing client QPACK encoder stream".to_string())?;
+  let enc_before = peer.streams[&enc_uni].recv.len();
+
+  // Saturate the 8 KiB connection window with a single request whose own 64 KiB stream window
+  // remains wide open, then queue QPACK encoder stream bytes ahead of the first MAX_DATA grant.
+  peer.auto_read = false;
+  let k_req = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/wait-behind-qpack"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_req, Bytes::from(vec![b'r'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_req = *peer
+    .opened_bi
+    .front()
+    .ok_or_else(|| "request stream was not opened on peer".to_string())?;
+  let _ = client.send(net.now(), k_req, Bytes::from(vec![b'r'; 8 * 1024]));
+
+  // Preload the QPACK encoder stream and release the initial 8 KiB grant from `b_req` so every
+  // subsequent 8 KiB connection grant is taken by the QPACK encoder stream.
+  {
+    let conn = client.get_mut(cid).unwrap();
+    conn.critical[1].push(&[0x3f; 16 * 1024]);
+  }
+  peer.drain_stream(b_req);
+  let req_initial = peer.streams[&b_req].recv.len();
+
+  let t0 = net.now();
+  let end_time = t0 + duration;
+  evs.clear();
+  while net.now() < end_time {
+    {
+      let conn = client.get_mut(cid).unwrap();
+      if conn.critical[1].queued < 16 * 1024 {
+        conn.critical[1].push(&[0x3f; 12 * 1024]);
+      }
+    }
+    peer.drain_stream(enc_uni);
+    let target = (net.now() + Duration::from_secs(10)).min(end_time);
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      target,
+      &mut evs,
+      |c, _, e| {
+        e.iter()
+          .any(|ev| matches!(ev, Event::Failed(k) if *k == k_req))
+          || c.stage(cid) != Stage::Open
+      },
+    );
+    if evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_req))
+    {
+      let kind = client.failure(k_req).map(|f| f.error().kind());
+      return Err(format!(
+        "connection-blocked request reset at {:?} (kind={kind:?}) while QPACK encoder made progress",
+        net.now().saturating_duration_since(t0)
+      ));
+    }
+    if client.stage(cid) != Stage::Open {
+      return Err(format!(
+        "connection left Open ({:?}) at {:?}",
+        client.stage(cid),
+        net.now().saturating_duration_since(t0)
+      ));
+    }
+  }
+
+  peer.drain_stream(enc_uni);
+  peer.drain_stream(b_req);
+  let enc_grew = peer.streams[&enc_uni].recv.len().saturating_sub(enc_before);
+  let min_expected = usize::try_from(duration.as_secs() / 10).unwrap_or(1) * 4 * 1024;
+  if enc_grew < min_expected {
+    return Err(format!(
+      "QPACK encoder wrote only {enc_grew} bytes over {duration:?} (expected >= {min_expected})"
+    ));
+  }
+  let req_after = peer.streams[&b_req].recv.len();
+  if req_after > req_initial {
+    return Err(format!(
+      "request advanced from {req_initial} to {req_after} instead of staying blocked behind QPACK encoder"
+    ));
+  }
+
+  client.release(net.now(), k_req);
+  Ok(())
+}
+
+#[test]
+fn critical_stream_progress_excuses_connection_blocked_request() {
+  run_critical_stream_excuse(Duration::from_secs(3600), PlantedMistakes::default()).unwrap();
+}
+
+#[test]
+fn critical_stream_small_instructions_do_not_excuse_shut_request() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(276);
+
+  let c_limits = default_test_limits(false)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.receive_window(VarInt::from_u32(512 * 1024));
+  t.stream_receive_window(VarInt::from_u32(8 * 1024));
+  let mut net = SimNet::new(9502, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let (peer_ctrl, _, _) = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, p, _| {
+      c.get(cid).is_some_and(|conn| conn.peer_settings_received)
+        && p.opened_uni.len() >= 3
+        && p
+          .opened_uni
+          .iter()
+          .any(|id| p.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    },
+  );
+  let enc_uni = *peer
+    .opened_uni
+    .iter()
+    .find(|id| peer.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    .expect("client QPACK encoder stream");
+  let enc_before = peer.streams[&enc_uni].recv.len();
+
+  // Fill `k_shut`'s own 8 KiB stream window while leaving ~500 KiB of connection credit free.
+  peer.auto_read = false;
+  let k_shut = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/shut-beside-small-qpack"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_shut, Bytes::from(vec![b's'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let t0 = net.now();
+  evs.clear();
+
+  // Every 8 s, emit a small 64-byte QPACK encoder instruction that empties without blocking
+  // (`room = true`), triggered by a benign GREASE frame on the peer control stream.
+  for _ in 0..5 {
+    {
+      let conn = client.get_mut(cid).unwrap();
+      conn.critical[1].push(&[0x3f; 64]);
+    }
+    peer.write(peer_ctrl, &encode_frame(0x21, &[])).unwrap();
+    peer.drain_stream(enc_uni);
+    let target = net.now() + Duration::from_secs(8);
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      target,
+      &mut evs,
+      |_, _, e| {
+        e.iter()
+          .any(|ev| matches!(ev, Event::Failed(k) if *k == k_shut))
+      },
+    );
+    if evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_shut))
+    {
+      break;
+    }
+  }
+
+  let fail = client
+    .failure(k_shut)
+    .expect("shut-window request must time out despite small QPACK encoder writes");
+  assert_eq!(fail.error().kind(), ErrorKind::Timeout(Phase::Write));
+  let elapsed = net.now().saturating_duration_since(t0);
+  assert!(
+    elapsed >= Duration::from_secs(29) && elapsed <= Duration::from_secs(34),
+    "expected write timeout near 30 s, got {elapsed:?}"
+  );
+  peer.drain_stream(enc_uni);
+  assert!(
+    peer.streams[&enc_uni].recv.len() >= enc_before + 192,
+    "expected >= 3 small QPACK encoder writes before timeout"
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+  client.release(net.now(), k_shut);
+}
+
+/// When a same-urgency sibling consumes an exact 16 KiB (`STREAM_CHUNK_LIMIT`) connection grant
+/// returning `Offer::More`, a refused sibling sees `before_room == true`, and the giver then hits
+/// `Offer::Refused` in the same pass (`room = false`), the refused sibling must still be excused.
+#[test]
+fn exact_chunk_turn_still_excuses_connection_blocked_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(277);
+
+  let c_limits = default_test_limits(false)
+    .with_stream_window(128 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  // 16 KiB connection window matches one `STREAM_CHUNK_LIMIT` turn; stream windows stay wide open.
+  t.receive_window(VarInt::from_u32(16 * 1024));
+  t.stream_receive_window(VarInt::from_u32(128 * 1024));
+  let mut net = SimNet::new(9503, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  peer.auto_read = false;
+  let prio = http_semantics::priority::Priority::new(3, true).unwrap();
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/exact-chunk-a"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_a, Bytes::from(vec![b'a'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_a = peer.opened_bi[0];
+  while matches!(
+    client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+    Ok(true)
+  ) {}
+
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/exact-chunk-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  while matches!(
+    client.send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  let t0 = net.now();
+  evs.clear();
+
+  // Advance to `t0 + 15 s` and release exactly one 16 KiB `MAX_DATA` grant by draining `b_a`.
+  // `k_a` consumes all 16 KiB (`Offer::More`), `k_b` is refused, and `k_a` then hits `Blocked`
+  // (`room = false`) in the same pass, extending `k_b`'s write deadline to `t0 + 45 s`.
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(15),
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_a);
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(35),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} despite exact-16KiB turn by same-urgency giver",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Release credit again at `t0 + 35 s` and verify `k_b` now makes progress cleanly.
+  peer.auto_read = true;
+  peer.drain_stream(b_a);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.len() >= 2,
+  );
+  let b_b = peer.opened_bi[1];
+  peer.drain_stream(b_b);
+  assert!(
+    !peer.streams[&b_b].recv.is_empty(),
+    "excused sibling must write once next credit grant arrives"
+  );
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
+}
+
+/// When the QPACK encoder stream is blocked on its own window (`hold == true`) and a higher-urgency
+/// stream writes body octets exhausting connection credit before stopping at a held trailer
+/// (`Offer::Held { wrote: true }`), a connection-blocked sibling must still be excused.
+#[test]
+fn held_trailer_after_body_write_still_excuses_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(278);
+
+  let c_limits = default_test_limits(false)
+    .with_qpack(65_536, 4)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client().with_idle(None).with_total(None),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  // Stream window 16 KiB, connection window 32 KiB: after an initial 2 KiB write on `k_a` is
+  // drained (below the 16 KiB `MAX_DATA` threshold), QPACK encoder fills its own 16 KiB stream
+  // window (`hold == true`) and `k_a` consumes the remaining ~14 KiB. Draining `b_a` then crosses
+  // half of `receive_window` (16 KiB), releasing ~16 KiB `MAX_DATA` in one grant.
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.stream_receive_window(VarInt::from_u32(16 * 1024));
+  t.receive_window(VarInt::from_u32(32 * 1024));
+  let mut net = SimNet::new(9504, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, p, _| {
+      c.get(cid).is_some_and(|conn| conn.peer_settings_received)
+        && p.opened_uni.len() >= 3
+        && p
+          .opened_uni
+          .iter()
+          .any(|id| p.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    },
+  );
+  let enc_uni = *peer
+    .opened_uni
+    .iter()
+    .find(|id| peer.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
+    .expect("client QPACK encoder stream");
+
+  // Open `k_a` (u=1) and `k_b` (u=3) and prime `k_a` with 2 KiB while `auto_read = true`.
+  let hi = http_semantics::priority::Priority::new(1, true).unwrap();
+  let lo = http_semantics::priority::Priority::new(3, true).unwrap();
+  let prime_len = 2 * 1024;
+  let rest_len = 29 * 1024 + 512;
+  let body_a_len = prime_len + rest_len;
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/held-trailer-a"),
+      BodyLength::Exact(body_a_len as u64),
+      false,
+      RequestSettings::default().with_priority(Some(hi)),
+    )
+    .unwrap();
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/held-trailer-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default()
+        .with_priority(Some(lo))
+        .with_limit_for(fulmar_proto::Wait::Write, Some(Duration::from_secs(10))),
+    )
+    .unwrap();
+  client
+    .send(net.now(), k_a, Bytes::from(vec![b'p'; prime_len]))
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_a = peer.opened_bi[0];
+  let b_b = peer.opened_bi[1];
+
+  peer.auto_read = false;
+
+  // Fill `enc_uni`'s 16 KiB stream window (leaving 4 KiB queued -> `hold == true`), and send
+  // `rest_len` + trailers on `k_a` so `k_a` consumes the remaining ~14 KiB of connection credit
+  // and keeps ~15.9 KiB of body followed by a held trailer.
+  {
+    let conn = client.get_mut(cid).unwrap();
+    conn.critical[1].push(&[0x3f; 20 * 1024]);
+  }
+  client
+    .send(net.now(), k_a, Bytes::from(vec![b'a'; rest_len]))
+    .unwrap();
+  let mut trailers = fulmar_proto::Fields::new();
+  trailers.append("x-tr", "held").unwrap();
+  client.finish(net.now(), k_a, Some(trailers)).unwrap();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  assert!(
+    client.get(cid).unwrap().critical[1].queued > 0,
+    "QPACK encoder must remain blocked on its own stream window (hold == true)"
+  );
+
+  // Queue body on `k_b` while connection credit is 0 and `k_b`'s own stream window is open.
+  client
+    .send(net.now(), k_b, Bytes::from(vec![b'b'; 16 * 1024]))
+    .unwrap();
+  let t0 = net.now();
+  evs.clear();
+
+  // At `t0 + 6 s`, draining `b_a` releases ~8 KiB of connection credit. `k_a` writes its remaining
+  // ~8 KiB body, stops at the held trailer (`Offer::Held { wrote: true }`), and `k_b` is refused
+  // solely by connection credit — extending `k_b`'s 10 s write deadline to `t0 + 16 s`.
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(6),
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_a);
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(13),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} after giver stopped on held trailer",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Unblock `enc_uni` and `b_a` and confirm `k_b` finishes writing cleanly.
+  peer.auto_read = true;
+  peer.drain_stream(enc_uni);
+  peer.drain_stream(b_a);
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.drain_stream(b_b);
+  assert!(peer.streams[&b_b].recv.len() > 100);
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
+}
+
+/// With two backlogged equal-urgency writers and repeated `16_385`-byte connection grants, stream A
+/// writes 16 KiB (`Offer::More`), stream B writes 1 byte (`< 1 KiB` progress threshold) and hits
+/// `Offer::Refused`, and stream A then hits `Offer::Refused` with zero bytes. Stream B must still
+/// be excused rather than timing out at its original write deadline.
+#[test]
+fn partial_write_after_full_chunk_turn_excuses_sibling() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(279);
+
+  let c_limits = default_test_limits(false)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      c_limits,
+      Timeouts::client()
+        .with_idle(None)
+        .with_total(None)
+        .with_write(Some(Duration::from_secs(30))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.receive_window(VarInt::from_u32(16 * 1024 + 1));
+  t.stream_receive_window(VarInt::from_u32(128 * 1024));
+  let mut net = SimNet::new(9505, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_uni.len() >= 3,
+  );
+
+  peer.auto_read = false;
+  let prio = http_semantics::priority::Priority::new(3, true).unwrap();
+  let k_a = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/partial-a"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  let _ = client.send(net.now(), k_a, Bytes::from(vec![b'a'; 16 * 1024]));
+  let dl = net.now() + Duration::from_millis(200);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, _| false,
+  );
+  let b_a = peer.opened_bi[0];
+  while matches!(
+    client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+    Ok(true)
+  ) {}
+
+  let k_b = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/partial-b"),
+      BodyLength::Exact(1024 * 1024),
+      false,
+      RequestSettings::default().with_priority(Some(prio)),
+    )
+    .unwrap();
+  while matches!(
+    client.send(net.now(), k_b, Bytes::from(vec![b'b'; 8 * 1024])),
+    Ok(true)
+  ) {}
+  let t0 = net.now();
+  evs.clear();
+
+  // Grant 16,385 bytes at `t0 + 10 s` and again at `t0 + 25 s`. Each grant gives `k_a` 16 KiB
+  // (`Offer::More`) and `k_b` 1 byte (`Offer::Refused`, below 1 KiB progress), rotating both back
+  // to `[k_a, k_b]`. `k_b` must still be alive past `t0 + 35 s`.
+  for step_s in [10u64, 25u64] {
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      t0 + Duration::from_secs(step_s),
+      &mut evs,
+      |_, _, _| false,
+    );
+    while matches!(
+      client.send(net.now(), k_a, Bytes::from(vec![b'a'; 8 * 1024])),
+      Ok(true)
+    ) {}
+    peer.drain_stream(b_a);
+    if let Some(&b_b) = peer.opened_bi.get(1) {
+      peer.drain_stream(b_b);
+    }
+    let step_end = net.now() + Duration::from_millis(200);
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      step_end,
+      &mut evs,
+      |_, _, _| false,
+    );
+  }
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(35),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b))
+    },
+  );
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == k_b)),
+    "connection-blocked sibling timed out at {:?} after 16385-byte partial-write turns",
+    net.now().saturating_duration_since(t0)
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  client.release(net.now(), k_a);
+  client.release(net.now(), k_b);
 }
