@@ -1,0 +1,16 @@
+[package]
+name = "sockets-client-common"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+count = ["dep:stats_alloc"]
+
+[dependencies]
+futures-util = "=0.3.34"
+nix = { version = "=0.32.0", features = ["resource"] }
+stats_alloc = { version = "=0.1.10", optional = true }
+tokio = { version = "=1.55.0", features = ["rt", "time", "net", "sync"] }

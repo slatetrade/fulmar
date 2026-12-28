@@ -72,6 +72,8 @@ static FIXTURE: LazyLock<(Arc<RustlsClientConfig>, Arc<ServerConfig>)> = LazyLoc
           .with_max_connections(4)
           .with_max_handshakes(4)
           .with_max_request_streams(MAX_REQ_STREAMS)
+          .with_stream_window(64 * 1024)
+          .with_connection_window(512 * 1024)
           .with_qpack(4_096, 4),
       )
       .isolate_panics(false),
