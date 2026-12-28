@@ -8088,7 +8088,7 @@ fn early_final_response_ends_suppressed_upload_and_clocks() {
     Some(Code::REQUEST_CANCELLED.get())
   );
   let resp = client.take_response(key).unwrap();
-  assert_eq!(resp.head().status().as_u16(), 413);
+  assert_eq!(resp.head().status(), StatusCode::CONTENT_TOO_LARGE);
   let mut body = Vec::new();
   assert_eq!(
     client
