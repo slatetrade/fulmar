@@ -8,8 +8,7 @@
 use core::num::NonZeroUsize;
 
 use super::{
-  FIELD_LINE_OVERHEAD, MAX_DECODED_FIELD_LINES, MAX_DECODED_FIELD_SECTION_BYTES, QpackError,
-  huffman, int::decode_int, static_table,
+  FIELD_LINE_OVERHEAD, QpackError, SectionLimits, huffman, int::decode_int, static_table,
 };
 use crate::error::TruncatedDetail;
 
@@ -200,8 +199,8 @@ impl SectionCache {
     Self { inner: None }
   }
 
-  /// Drops any cached state; called before new HEADERS bytes overwrite `hdr_acc`
-  /// or `scratch`.
+  /// Drops any cached state; called before another section or its Huffman strings take the
+  /// place of the cached one.
   #[inline]
   pub(crate) fn clear(&mut self) {
     self.inner = None;
@@ -214,7 +213,7 @@ impl SectionCache {
     self.inner.is_none()
   }
 
-  /// Whether cached lines are ready for `hdr_acc[..acc_end]`.
+  /// Whether cached lines are ready for the section of `acc_end` octets.
   #[inline]
   pub(crate) fn has_lines_for(&self, acc_end: usize) -> bool {
     self
@@ -223,8 +222,8 @@ impl SectionCache {
       .is_some_and(|section| section.acc_end.get() == acc_end)
   }
 
-  /// Returns the cached line slice when this cache holds validated lines for
-  /// `hdr_acc[..acc_end]`.
+  /// Returns the cached line slice when this cache holds validated lines for the section
+  /// of `acc_end` octets.
   #[inline]
   pub(crate) fn lines_for(&self, acc_end: usize) -> Option<&[CachedLine]> {
     match &self.inner {
@@ -955,12 +954,14 @@ const fn huffman_upper_bound(name_src: CachedSrc, value_src: CachedSrc) -> usize
 /// [`huffman_upper_bound`] against the remaining tail so cumulative exhaustion
 /// transitions directly to streaming validation against the full `scratch` with
 /// zero speculative tail overflow or redundant `validate_overflow` rescan. Wire
-/// QPACK errors always supersede local limits across the entire section.
+/// QPACK errors always supersede local limits, those of `limits` too, across the entire
+/// section.
 #[inline(never)]
 pub(crate) fn decode_and_cache(
   input: &[u8],
   scratch: &mut [u8],
   cache: &mut SectionCache,
+  limits: SectionLimits,
 ) -> Result<(), DecodeSectionError> {
   cache.clear();
   let pos = read_prefix(input).map_err(DecodeSectionError::Protocol)?;
@@ -970,7 +971,7 @@ pub(crate) fn decode_and_cache(
     )));
   };
   let slot = cache.inner.insert(CachedSection::empty(acc_end));
-  match decode_into_slot(input, pos, scratch, slot) {
+  match decode_into_slot(input, pos, scratch, slot, limits) {
     Ok(true) => Ok(()),
     Ok(false) => {
       cache.clear();
@@ -992,6 +993,7 @@ fn decode_into_slot(
   mut pos: usize,
   scratch: &mut [u8],
   slot: &mut CachedSection,
+  limits: SectionLimits,
 ) -> Result<bool, DecodeSectionError> {
   let mut scratch_used: usize = 0;
   let mut line_count: usize = 0;
@@ -1004,7 +1006,7 @@ fn decode_into_slot(
     let (name_src, value_src, never_index) =
       parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
     total_lines = total_lines.saturating_add(1);
-    if total_lines > MAX_DECODED_FIELD_LINES {
+    if total_lines > limits.lines {
       stream_err.get_or_insert(DecodeSectionError::LocalLimit);
       caching = false;
     }
@@ -1021,7 +1023,7 @@ fn decode_into_slot(
         ) {
           Ok((cached_line, new_used, cost)) => {
             decoded_bytes = decoded_bytes.saturating_add(cost);
-            if decoded_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+            if decoded_bytes > limits.bytes {
               stream_err.get_or_insert(DecodeSectionError::LocalLimit);
               caching = false;
               continue;
@@ -1066,7 +1068,7 @@ fn decode_into_slot(
           .saturating_add(v.len())
           .saturating_add(FIELD_LINE_OVERHEAD);
         decoded_bytes = decoded_bytes.saturating_add(cost);
-        if decoded_bytes > MAX_DECODED_FIELD_SECTION_BYTES {
+        if decoded_bytes > limits.bytes {
           stream_err.get_or_insert(DecodeSectionError::LocalLimit);
         }
       }
