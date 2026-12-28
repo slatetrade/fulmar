@@ -5,8 +5,16 @@ use crate::quic::{
   tls::{HandshakeData, PeerCertificates},
 };
 use core::{fmt, time::Duration};
-use fulmar_proto::{Bytes, Error, TlsInfo, TlsVersion};
-use std::net::{IpAddr, SocketAddr};
+use fulmar_proto::{
+  Bytes, Error, ErrorKind, RequestHead, RequestOptions, ResponseHead, RetryClass, TlsInfo,
+  TlsVersion, pool::Lane,
+};
+use http_semantics::priority::Priority;
+use std::{
+  error::Error as StdError,
+  net::{IpAddr, SocketAddr},
+  time::Instant,
+};
 
 /// Generational handle identifying one connection inside an [`Engine`](crate::engine::Engine).
 ///
@@ -20,6 +28,345 @@ pub struct ConnId {
 impl fmt::Debug for ConnId {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("ConnId(..)")
+  }
+}
+
+/// Generational handle identifying one HTTP/3 exchange inside an
+/// [`Engine`](crate::engine::Engine).
+///
+/// It stays unique after the exchange ends: an old key yields an error or `None`, never another
+/// stream.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamKey {
+  pub(crate) conn: ConnId,
+  pub(crate) index: u32,
+  pub(crate) generation: u32,
+}
+
+impl StreamKey {
+  /// Returns the [`ConnId`] of the connection that owns this exchange.
+  pub const fn conn(self) -> ConnId {
+    self.conn
+  }
+}
+
+impl fmt::Debug for StreamKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("StreamKey(..)")
+  }
+}
+
+/// Outcome of [`Engine::read_body`](crate::engine::Engine::read_body) or
+/// [`Engine::read_body_into`](crate::engine::Engine::read_body_into).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyRead {
+  /// No further body octets are currently available; [`Event::Readable`] will follow.
+  Wait,
+  /// More body octets remain in QUIC beyond the caller's `room`.
+  More,
+  /// The message body has ended cleanly.
+  End,
+}
+
+/// Whether a response carries a message body (RFC 9110 §6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyRule {
+  /// Body chunks and trailers are encoded and sent on the wire.
+  Send,
+  /// This answer has no body (`HEAD`, `204`, `304`); subsequent chunks are accepted and discarded.
+  Omit,
+}
+
+/// Reason an outbound HTTP/3 send operation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendRefused {
+  /// The exchange has failed, or the local send half has already ended.
+  Gone,
+  /// Call is out of order (for example, a second final head or a body chunk before the head).
+  NotNow,
+  /// The protocol core rejected the supplied head or fields; nothing changed and another answer
+  /// may be given.
+  Invalid,
+}
+
+impl From<SendRefused> for Error {
+  fn from(reason: SendRefused) -> Self {
+    let kind = match reason {
+      SendRefused::Gone => ErrorKind::Closed,
+      SendRefused::NotNow | SendRefused::Invalid => ErrorKind::InvalidMessage,
+    };
+    Self::new(kind, RetryClass::Unknown)
+  }
+}
+
+/// Why an outbound head cannot be sent, attached as the source of an
+/// [`ErrorKind::InvalidMessage`] error.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidHead {
+  /// A reserved transport/framing field (`content-length`, `transfer-encoding`, `expect`, or
+  /// `upgrade`) was supplied directly in the field list.
+  Reserved,
+  /// Invalid `host` field: duplicate, empty, or present on a non-extended `CONNECT`.
+  Host,
+  /// `:protocol` was specified with a method other than `CONNECT`.
+  Protocol,
+  /// The HTTP/3 core rejected the field section.
+  Core(h3_proto::Error),
+}
+
+impl fmt::Display for InvalidHead {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Reserved => f.write_str("reserved framing field in request headers"),
+      Self::Host => f.write_str("invalid host header"),
+      Self::Protocol => f.write_str("protocol is only valid on CONNECT"),
+      Self::Core(err) => fmt::Display::fmt(err, f),
+    }
+  }
+}
+
+impl StdError for InvalidHead {
+  fn source(&self) -> Option<&(dyn StdError + 'static)> {
+    match self {
+      Self::Core(err) => Some(err),
+      Self::Reserved | Self::Host | Self::Protocol => None,
+    }
+  }
+}
+
+/// Per-request scheduling and framing settings passed to
+/// [`Engine::request`](crate::engine::Engine::request).
+#[derive(Debug, Clone)]
+pub struct RequestSettings {
+  lane: Lane,
+  priority: Option<Priority>,
+  expects_continue: bool,
+  after_refusal: bool,
+  deadline: Option<Instant>,
+}
+
+impl Default for RequestSettings {
+  fn default() -> Self {
+    Self {
+      lane: Lane::Normal,
+      priority: None,
+      expects_continue: false,
+      after_refusal: false,
+      deadline: None,
+    }
+  }
+}
+
+impl RequestSettings {
+  /// Creates default request settings.
+  pub const fn new() -> Self {
+    Self {
+      lane: Lane::Normal,
+      priority: None,
+      expects_continue: false,
+      after_refusal: false,
+      deadline: None,
+    }
+  }
+
+  /// Sets the scheduling [`Lane`].
+  #[must_use]
+  pub const fn with_lane(mut self, lane: Lane) -> Self {
+    self.lane = lane;
+    self
+  }
+
+  /// Sets the RFC 9218 [`Priority`].
+  #[must_use]
+  pub const fn with_priority(mut self, priority: Option<Priority>) -> Self {
+    self.priority = priority;
+    self
+  }
+
+  /// Sets whether to send `expect: 100-continue` and hold the request body until a `100` arrives.
+  #[must_use]
+  pub const fn with_expects_continue(mut self, yes: bool) -> Self {
+    self.expects_continue = yes;
+    self
+  }
+
+  /// Marks this request as retrying after a stream refusal (`H3_REQUEST_REJECTED`).
+  #[must_use]
+  pub const fn with_after_refusal(mut self, yes: bool) -> Self {
+    self.after_refusal = yes;
+    self
+  }
+
+  /// Sets the total exchange deadline after which a queued request is never opened.
+  #[must_use]
+  pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+    self.deadline = Some(deadline);
+    self
+  }
+
+  /// Returns the scheduling [`Lane`].
+  pub const fn lane(&self) -> Lane {
+    self.lane
+  }
+
+  /// Returns the configured [`Priority`], if any.
+  pub const fn priority(&self) -> Option<Priority> {
+    self.priority
+  }
+
+  /// Returns whether the request waits for a `100 Continue` before sending its body.
+  pub const fn expects_continue(&self) -> bool {
+    self.expects_continue
+  }
+
+  /// Returns whether this request is marked `after_refusal`.
+  pub const fn after_refusal(&self) -> bool {
+    self.after_refusal
+  }
+
+  /// Returns the total deadline, if set.
+  pub const fn deadline(&self) -> Option<Instant> {
+    self.deadline
+  }
+}
+
+impl From<&RequestOptions> for RequestSettings {
+  fn from(options: &RequestOptions) -> Self {
+    Self {
+      lane: options.lane(),
+      priority: options.priority(),
+      expects_continue: options.expects_continue(),
+      after_refusal: options.after_refusal(),
+      deadline: None,
+    }
+  }
+}
+
+/// Refusal returned by [`Engine::request`](crate::engine::Engine::request), returning ownership of
+/// the unsent [`RequestHead`].
+#[derive(Debug)]
+pub struct OpenRefused {
+  inner: Box<(Error, RequestHead)>,
+}
+
+impl OpenRefused {
+  pub(crate) fn new(error: Error, head: RequestHead) -> Self {
+    Self {
+      inner: Box::new((error, head)),
+    }
+  }
+
+  /// Returns the error describing why the request was refused.
+  pub fn error(&self) -> &Error {
+    &self.inner.0
+  }
+
+  /// Consumes the refusal and returns `(error, head)`.
+  pub fn into_parts(self) -> (Error, RequestHead) {
+    *self.inner
+  }
+}
+
+/// Failure details returned by [`Engine::failure`](crate::engine::Engine::failure) after
+/// [`Event::Failed`].
+#[derive(Debug)]
+pub struct StreamFailure {
+  error: Error,
+  head: Option<RequestHead>,
+}
+
+impl StreamFailure {
+  pub(crate) const fn new(error: Error, head: Option<RequestHead>) -> Self {
+    Self { error, head }
+  }
+
+  /// Returns the exchange error.
+  pub const fn error(&self) -> &Error {
+    &self.error
+  }
+
+  /// Takes back the client's [`RequestHead`], if retained for retry.
+  pub fn take_head(&mut self) -> Option<RequestHead> {
+    self.head.take()
+  }
+}
+
+/// Decoded inbound HTTP/3 request returned by
+/// [`Engine::take_request`](crate::engine::Engine::take_request).
+#[derive(Debug)]
+pub struct InboundRequest {
+  head: RequestHead,
+  expects_continue: bool,
+  is_end: bool,
+}
+
+impl InboundRequest {
+  pub(crate) const fn new(head: RequestHead, expects_continue: bool, is_end: bool) -> Self {
+    Self {
+      head,
+      expects_continue,
+      is_end,
+    }
+  }
+
+  /// Borrows the decoded [`RequestHead`].
+  pub const fn head(&self) -> &RequestHead {
+    &self.head
+  }
+
+  /// Consumes the wrapper and returns the [`RequestHead`].
+  pub fn into_head(self) -> RequestHead {
+    self.head
+  }
+
+  /// Whether the request carried `expect: 100-continue`.
+  pub const fn expects_continue(&self) -> bool {
+    self.expects_continue
+  }
+
+  /// Whether the request stream has already ended with no body following.
+  pub const fn is_end(&self) -> bool {
+    self.is_end
+  }
+}
+
+/// Decoded inbound HTTP/3 response (interim `1xx` or final) returned by
+/// [`Engine::take_response`](crate::engine::Engine::take_response).
+#[derive(Debug)]
+pub struct InboundResponse {
+  head: ResponseHead,
+  is_interim: bool,
+  is_end: bool,
+}
+
+impl InboundResponse {
+  pub(crate) const fn new(head: ResponseHead, is_interim: bool, is_end: bool) -> Self {
+    Self {
+      head,
+      is_interim,
+      is_end,
+    }
+  }
+
+  /// Borrows the decoded [`ResponseHead`].
+  pub const fn head(&self) -> &ResponseHead {
+    &self.head
+  }
+
+  /// Consumes the wrapper and returns the [`ResponseHead`].
+  pub fn into_head(self) -> ResponseHead {
+    self.head
+  }
+
+  /// Whether this is an interim `1xx` response head.
+  pub const fn is_interim(&self) -> bool {
+    self.is_interim
+  }
+
+  /// Whether the response stream has already ended with no body following.
+  pub const fn is_end(&self) -> bool {
+    self.is_end
   }
 }
 
@@ -323,6 +670,13 @@ pub struct Stats {
   pub(crate) endpoint_panics: u64,
   pub(crate) unreachable: u64,
   pub(crate) resets_withheld: u64,
+  pub(crate) streams: u64,
+  pub(crate) opened: u64,
+  pub(crate) failed: u64,
+  pub(crate) queued: u64,
+  pub(crate) body_in: u64,
+  pub(crate) body_out: u64,
+  pub(crate) surprises: u64,
 }
 
 impl Stats {
@@ -410,6 +764,41 @@ impl Stats {
   pub const fn resets_withheld(&self) -> u64 {
     self.resets_withheld
   }
+
+  /// Number of HTTP/3 request streams currently open.
+  pub const fn streams(&self) -> u64 {
+    self.streams
+  }
+
+  /// Total HTTP/3 request streams opened or accepted.
+  pub const fn opened(&self) -> u64 {
+    self.opened
+  }
+
+  /// Total HTTP/3 exchanges that ended in failure.
+  pub const fn failed(&self) -> u64 {
+    self.failed
+  }
+
+  /// Number of client requests currently waiting in queues for a stream ID.
+  pub const fn queued(&self) -> u64 {
+    self.queued
+  }
+
+  /// Total inbound HTTP/3 body octets decoded.
+  pub const fn body_in(&self) -> u64 {
+    self.body_in
+  }
+
+  /// Total outbound HTTP/3 body octets queued for transmission.
+  pub const fn body_out(&self) -> u64 {
+    self.body_out
+  }
+
+  /// Unexpected QUIC or HTTP/3 core state transitions caught defensively.
+  pub const fn surprises(&self) -> u64 {
+    self.surprises
+  }
 }
 
 /// HTTP/3 application error code (RFC 9114 §8.1).
@@ -463,12 +852,24 @@ impl Code {
   }
 }
 
-/// Lifecycle event emitted by [`Engine::poll_event`](crate::engine::Engine::poll_event).
+/// Lifecycle and stream event emitted by [`Engine::poll_event`](crate::engine::Engine::poll_event).
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Event {
-  /// The QUIC and TLS handshake completed.
+  /// The QUIC and TLS handshake completed and the three critical HTTP/3 streams are open.
   Connected(ConnId),
-  /// The connection is gone, and why. The [`ConnId`] names nothing from now on.
+  /// The connection is gone, and why. The [`ConnId`] and all of its keys name nothing from now on.
   Closed(ConnId, Error),
+  /// A request head (on a server) or interim/final response head (on a client) is ready to take.
+  Head(StreamKey),
+  /// Body octets, stream completion, or a read error are ready from `read_body`.
+  Readable(StreamKey),
+  /// Outbound queued bytes fell below 32 KiB after `send` returned `false`.
+  Writable(StreamKey),
+  /// The peer acknowledged our outbound half of the exchange.
+  Sent(StreamKey),
+  /// On a client, the peer wants no more of the request body; the response may still arrive.
+  Stopped(StreamKey),
+  /// The exchange failed; inspect [`Engine::failure`](crate::engine::Engine::failure).
+  Failed(StreamKey),
 }

@@ -1,5 +1,10 @@
 //! Unit and property tests for [`crate::engine`].
 
+mod h3_behavior;
+mod h3_rows;
+mod peer;
+mod seam;
+
 use super::*;
 use crate::{
   ClientOptions, Limits, ServerOptions,
@@ -7,6 +12,7 @@ use crate::{
   testing::epoch,
 };
 use core::time::Duration;
+use fulmar_proto::{BodyLength, Bytes, Method, RequestHead, ResponseHead, StatusCode};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
   client::Resumption,
@@ -18,6 +24,7 @@ use fulmar_tls::rustls::{
   pki_types::{CertificateDer, PrivateKeyDer},
   server::{ServerSessionMemoryCache, WebPkiClientVerifier},
 };
+use http_semantics::priority::Priority;
 use proptest::prelude::*;
 use quic_sim::{Plan, SimNet};
 use rcgen::{
@@ -25,7 +32,7 @@ use rcgen::{
   PKCS_ED25519,
 };
 use std::{
-  collections::{BTreeMap, HashSet},
+  collections::{BTreeMap, HashSet, VecDeque},
   error::Error as StdError,
   net::SocketAddr,
   sync::{
@@ -283,6 +290,245 @@ fn make_pair(
   (certs, client, server)
 }
 
+/// Builds a [`RequestHead`] via `fulmar_proto::Request::new` (since `RequestHead::new` is
+/// crate-private in `fulmar-proto`).
+pub(super) fn make_req(method: Method, uri: &str) -> RequestHead {
+  fulmar_proto::Request::new(method, uri)
+    .expect("valid request")
+    .into_parts()
+    .0
+}
+
+/// Builds a [`RequestHead`] via `HeadBuilder` so tests can supply CONNECT, `:protocol`, or raw
+/// fields directly.
+pub(super) fn make_raw_req(
+  method: &[u8],
+  scheme: Option<&[u8]>,
+  authority: &[u8],
+  path: Option<&[u8]>,
+  protocol: Option<&[u8]>,
+) -> RequestHead {
+  let mut b = HeadBuilder::new(Version::H3);
+  b.method(method);
+  if let Some(s) = scheme {
+    b.scheme(s);
+  }
+  b.authority(authority);
+  if let Some(p) = path {
+    b.path(p);
+  }
+  if let Some(proto) = protocol {
+    b.protocol(proto);
+  }
+  b.take_request().expect("valid raw request head")
+}
+
+/// Public-API HTTP/3 POST echo server state used by endpoint tests.
+#[derive(Default)]
+struct EchoServer {
+  bodies: BTreeMap<StreamKey, Vec<u8>>,
+}
+
+impl EchoServer {
+  fn handle_event(&mut self, server: &mut Engine<Server>, now: Instant, ev: &Event) {
+    match *ev {
+      Event::Head(key) => {
+        if let Some(req) = server.take_request(key) {
+          let mut body = Vec::new();
+          let res = if req.is_end() {
+            Ok(BodyRead::End)
+          } else {
+            server.read_body_into(now, key, 64 * 1024, &mut body)
+          };
+          match res {
+            Ok(BodyRead::End) => self.reply_and_release(server, now, key, body),
+            Ok(BodyRead::More | BodyRead::Wait) => {
+              self.bodies.insert(key, body);
+            }
+            Err(_) => {
+              server.release(now, key);
+            }
+          }
+        }
+      }
+      Event::Readable(key) => {
+        if let Some(mut body) = self.bodies.remove(&key) {
+          loop {
+            match server.read_body_into(now, key, 64 * 1024, &mut body) {
+              Ok(BodyRead::End) => {
+                self.reply_and_release(server, now, key, body);
+                break;
+              }
+              Ok(BodyRead::More) => continue,
+              Ok(BodyRead::Wait) => {
+                self.bodies.insert(key, body);
+                break;
+              }
+              Err(_) => {
+                server.release(now, key);
+                break;
+              }
+            }
+          }
+        }
+      }
+      Event::Failed(key) => {
+        self.bodies.remove(&key);
+        server.release(now, key);
+      }
+      _ => {}
+    }
+  }
+
+  fn reply_and_release(
+    &mut self,
+    server: &mut Engine<Server>,
+    now: Instant,
+    key: StreamKey,
+    body: Vec<u8>,
+  ) {
+    let head = ResponseHead::new(StatusCode::OK);
+    let len = body.len();
+    if server
+      .respond(now, key, &head, BodyLength::Exact(len as u64), len == 0)
+      .is_ok()
+      && len > 0
+    {
+      let _ = server.send(now, key, Bytes::from(body));
+      let _ = server.finish(now, key, None);
+    }
+    server.release(now, key);
+  }
+}
+
+/// Public-API HTTP/3 POST echo client tracker used by endpoint tests.
+#[derive(Default)]
+struct EchoClient {
+  bodies: BTreeMap<StreamKey, Vec<u8>>,
+  done: BTreeMap<StreamKey, Vec<u8>>,
+}
+
+impl EchoClient {
+  fn start_post(
+    &mut self,
+    client: &mut Engine<Client>,
+    now: Instant,
+    cid: ConnId,
+    payload: &[u8],
+  ) -> StreamKey {
+    let head = make_req(Method::POST, "https://localhost/echo");
+    let end = payload.is_empty();
+    let key = client
+      .request(
+        now,
+        cid,
+        head,
+        BodyLength::Exact(payload.len() as u64),
+        end,
+        RequestSettings::default(),
+      )
+      .expect("echo request queued");
+    if !end {
+      let _ = client.send(now, key, Bytes::from(payload.to_vec()));
+      let _ = client.finish(now, key, None);
+    }
+    self.bodies.insert(key, Vec::new());
+    key
+  }
+
+  fn handle_event(&mut self, client: &mut Engine<Client>, now: Instant, ev: &Event) {
+    match *ev {
+      Event::Head(key) => {
+        while let Some(resp) = client.take_response(key) {
+          if !resp.is_interim() {
+            self.drain_body(client, now, key);
+          }
+        }
+      }
+      Event::Readable(key) => {
+        self.drain_body(client, now, key);
+      }
+      Event::Failed(key) => {
+        self.bodies.remove(&key);
+        client.release(now, key);
+      }
+      _ => {}
+    }
+  }
+
+  fn drain_body(&mut self, client: &mut Engine<Client>, now: Instant, key: StreamKey) {
+    let Some(mut buf) = self.bodies.remove(&key) else {
+      return;
+    };
+    loop {
+      match client.read_body_into(now, key, 64 * 1024, &mut buf) {
+        Ok(BodyRead::End) => {
+          self.done.insert(key, buf);
+          client.release(now, key);
+          break;
+        }
+        Ok(BodyRead::More) => continue,
+        Ok(BodyRead::Wait) => {
+          self.bodies.insert(key, buf);
+          break;
+        }
+        Err(_) => {
+          client.release(now, key);
+          break;
+        }
+      }
+    }
+  }
+}
+
+fn send_h3_echo_pair(
+  net: &mut SimNet,
+  (client, ca, cid): (&mut Engine<Client>, SocketAddr, ConnId),
+  (server, sa): (&mut Engine<Server>, SocketAddr),
+  payload: &[u8],
+  timeout: Duration,
+) -> Vec<u8> {
+  let mut ec = EchoClient::default();
+  let mut es = EchoServer::default();
+  let key = ec.start_post(client, net.now(), cid, payload);
+  let deadline = net.now() + timeout;
+  let mut buf = Vec::with_capacity(16_384);
+  loop {
+    let now = net.now();
+    flush_engine(client, ca, net, 10, &mut buf);
+    flush_engine(server, sa, net, 10, &mut buf);
+    while let Some(ev) = client.poll_event() {
+      ec.handle_event(client, now, &ev);
+    }
+    while let Some(ev) = server.poll_event() {
+      es.handle_event(server, now, &ev);
+    }
+    if let Some(got) = ec.done.remove(&key) {
+      return got;
+    }
+    let next_at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+      .expect("echo stalled");
+    assert!(next_at <= deadline, "echo timed out");
+    let arrivals = net.advance(next_at);
+    for a in &arrivals {
+      if a.to() == ca {
+        deliver_arrival(client, next_at, a);
+      } else if a.to() == sa {
+        deliver_arrival(server, next_at, a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= next_at) {
+      client.handle_timeout(next_at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= next_at) {
+      server.handle_timeout(next_at);
+    }
+  }
+}
+
 fn connect_pair(
   net: &mut SimNet,
   client: &mut Engine<Client>,
@@ -422,6 +668,7 @@ fn two_thousand_handshakes_at_20_percent_loss() {
             }
             slot.closed = true;
           }
+          _ => {}
         }
       }
     }
@@ -431,6 +678,7 @@ fn two_thousand_handshakes_at_20_percent_loss() {
       match ev {
         Event::Connected(_) => server_connected += 1,
         Event::Closed(_, _) => server_closed += 1,
+        _ => {}
       }
     }
 
@@ -1331,13 +1579,14 @@ fn a_panic_stays_in_its_connection() {
 
     // Trigger the panic at the exact named site on connection 0.
     let victim_cid = clients[0].1;
+    let mut victim_echo = EchoClient::default();
     match site {
       PanicAt::Poll => {
-        // Send a bidi stream message from client 0 so server's turn runs `poll()`.
-        clients[0].0.test_send_bidi(victim_cid, b"trigger");
+        // Send an HTTP/3 POST from client 0 so server's turn runs `poll()`.
+        let _ = victim_echo.start_post(&mut clients[0].0, net.now(), victim_cid, b"trigger");
       }
       PanicAt::PollTransmit => {
-        clients[0].0.test_send_bidi(victim_cid, b"trigger");
+        let _ = victim_echo.start_post(&mut clients[0].0, net.now(), victim_cid, b"trigger");
       }
       PanicAt::HandleTimeout => {
         // Set victim's `next` deadline to fire immediately so `handle_timeout` serves victim.
@@ -1348,7 +1597,7 @@ fn a_panic_stays_in_its_connection() {
       }
       PanicAt::HandleEvent => {
         // Deliver a packet from client 0 to server so `one()` runs `conn.quic.handle_event`.
-        clients[0].0.test_send_bidi(victim_cid, b"trigger");
+        let _ = victim_echo.start_post(&mut clients[0].0, net.now(), victim_cid, b"trigger");
       }
       PanicAt::Drop => {
         // Abort victim so QUIC closes & drains it, triggering `gone(victim)` -> `drop(conn)`.
@@ -1356,31 +1605,43 @@ fn a_panic_stays_in_its_connection() {
       }
     }
 
-    // Queue an echo message on all other 99 connections!
+    // Queue an HTTP/3 POST echo message on all other 99 connections!
     let msg = b"echo-survives-panic";
+    let mut survivor_clients: Vec<(EchoClient, StreamKey)> = Vec::with_capacity(99);
     for (c, cid, _, _) in &mut clients[1..] {
-      c.test_send_bidi(*cid, msg);
+      let mut ec = EchoClient::default();
+      let key = ec.start_post(c, net.now(), *cid, msg);
+      survivor_clients.push((ec, key));
     }
+    let mut echo_server = EchoServer::default();
 
     // Drive until victim is Closed on server AND all 99 survivors received their echoed payload!
     let mut victim_closed = None;
     let deadline = net.now() + Duration::from_secs(10);
     loop {
-      for (c, _, ca, _) in &mut clients {
+      let now = net.now();
+      for (idx, (c, _, ca, _)) in clients.iter_mut().enumerate() {
         flush_engine(c, *ca, &mut net, 10, &mut buf);
-        while c.poll_event().is_some() {}
+        while let Some(ev) = c.poll_event() {
+          if idx > 0 {
+            survivor_clients[idx - 1].0.handle_event(c, now, &ev);
+          }
+        }
       }
       flush_engine(&mut server, sa, &mut net, 10, &mut buf);
       while let Some(ev) = server.poll_event() {
-        if let Event::Closed(sid, err) = ev
-          && sid == victim_sid
-        {
-          victim_closed = Some(err);
+        match ev {
+          Event::Closed(sid, err) if sid == victim_sid => {
+            victim_closed = Some(err);
+          }
+          other => {
+            echo_server.handle_event(&mut server, now, &other);
+          }
         }
       }
-      let all_echoed = clients[1..]
+      let all_echoed = survivor_clients
         .iter()
-        .all(|(c, cid, _, _)| c.get(*cid).is_some_and(|conn| conn.echo.received == msg));
+        .all(|(ec, key)| ec.done.get(key).is_some_and(|got| got == msg));
       if victim_closed.is_some() && all_echoed {
         break;
       }
@@ -1424,8 +1685,8 @@ fn a_panic_stays_in_its_connection() {
     }
     assert_eq!(server.stats().panics(), 1, "site {site:?}");
     assert_eq!(server.stats().connections(), 99, "site {site:?}");
-    for (c, cid, _, _) in &mut clients[1..] {
-      assert_eq!(c.test_take_received(*cid), msg);
+    for (ec, key) in &survivor_clients {
+      assert_eq!(ec.done.get(key).map(Vec::as_slice), Some(msg.as_slice()));
     }
   }
 }
@@ -1490,21 +1751,14 @@ fn three_panics_in_the_endpoint() {
   assert_eq!(server.stats().refused(), 1);
 
   // Meanwhile the existing open connection continues echoing normally.
-  open_client.test_send_bidi(open_cid, b"still-alive");
-  let (mut ce, mut se) = (Vec::new(), Vec::new());
-  let deadline = net.now() + Duration::from_secs(2);
-  drive_pair(
+  let echoed = send_h3_echo_pair(
     &mut net,
-    (&mut open_client, open_addr),
+    (&mut open_client, open_addr, open_cid),
     (&mut server, sa),
-    deadline,
-    (&mut ce, &mut se),
-    |c, _, _, _| {
-      c.get(open_cid)
-        .is_some_and(|conn| conn.echo.received == b"still-alive")
-    },
+    b"still-alive",
+    Duration::from_secs(2),
   );
-  assert_eq!(open_client.test_take_received(open_cid), b"still-alive");
+  assert_eq!(echoed, b"still-alive");
 }
 
 // ============================================================================
@@ -1544,7 +1798,8 @@ fn shards_pass_on_what_is_not_theirs() {
     let mut client = Engine::<Client>::new(c_cfg.clone(), false, net.now()).unwrap();
     let ca = client_addr(s);
     let (cid, _) = connect_pair(&mut net, &mut client, ca, shard, sa);
-    client.test_send_bidi(cid, b"shard-ping");
+    let mut ec = EchoClient::default();
+    let _ = ec.start_post(&mut client, net.now(), cid, b"shard-ping");
     let mut pkt = Vec::new();
     let tx = client.poll_transmit(net.now(), 1, &mut pkt).unwrap();
     assert_eq!(pkt.len(), tx.size());
@@ -1671,7 +1926,13 @@ fn the_next_process_knows_the_ids() {
   let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server1, sa);
 
   // Client sends a 1-RTT packet belonging to the old server1 connection.
-  client.test_send_bidi(cid, b"after-restart-probe-payload-padded-for-reset-min-len");
+  let mut ec = EchoClient::default();
+  let req_key = ec.start_post(
+    &mut client,
+    net.now(),
+    cid,
+    b"after-restart-probe-payload-padded-for-reset-min-len",
+  );
   let mut pkt = Vec::new();
   assert!(client.poll_transmit(net.now(), 1, &mut pkt).is_some());
 
@@ -1719,15 +1980,28 @@ fn the_next_process_knows_the_ids() {
 
   client.handle_datagrams(net.now(), &RecvMeta::new(sa), &out);
   let mut closed = None;
-  for _ in 0..10 {
-    if let Some(Event::Closed(_, err)) = client.poll_event() {
-      closed = Some(err);
+  let mut failed_req = false;
+  for _ in 0..16 {
+    while let Some(ev) = client.poll_event() {
+      match ev {
+        Event::Failed(k) if k == req_key => {
+          failed_req = true;
+          client.release(net.now(), k);
+        }
+        Event::Closed(_, err) => {
+          closed = Some(err);
+        }
+        _ => {}
+      }
+    }
+    if closed.is_some() {
       break;
     }
     if let Some(next) = client.poll_timeout() {
       client.handle_timeout(next);
     }
   }
+  assert!(failed_req, "in-flight request must fail on stateless reset");
   let err = closed.expect("client must accept stateless reset and close");
   assert_eq!(err.kind(), ErrorKind::Closed);
   assert_eq!(err.retry_class(), RetryClass::Unknown);
@@ -1779,10 +2053,75 @@ fn the_order_of_sending_is_fair() {
     clients.push((c, cid, ca, sid));
   }
 
-  // Queue 1 MiB to send from the server on each of the 50 connections simultaneously.
-  let payload = vec![0x5au8; 1024 * 1024];
-  for (_, _, _, sid) in &clients {
-    assert!(server.test_send_bidi(*sid, &payload).is_some());
+  // Each client sends a GET, then the server queues a 1 MiB response on all 50 connections at once.
+  let mut server_keys = Vec::with_capacity(50);
+  for (c, cid, ca, _sid) in &mut clients {
+    let head = make_req(Method::GET, "https://localhost/dl");
+    let _ = c
+      .request(
+        net.now(),
+        *cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut skey = None;
+    let deadline = net.now() + Duration::from_secs(2);
+    loop {
+      flush_engine(c, *ca, &mut net, 10, &mut buf);
+      flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+      while c.poll_event().is_some() {}
+      while let Some(ev) = server.poll_event() {
+        if let Event::Head(k) = ev {
+          let _ = server.take_request(k);
+          skey = Some(k);
+        }
+      }
+      if skey.is_some() {
+        break;
+      }
+      let next_at = [net.next(), c.poll_timeout(), server.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap();
+      assert!(next_at <= deadline);
+      for a in net.advance(next_at) {
+        if a.to() == *ca {
+          deliver_arrival(c, next_at, &a);
+        } else if a.to() == sa {
+          deliver_arrival(&mut server, next_at, &a);
+        }
+      }
+      if c.poll_timeout().is_some_and(|t| t <= next_at) {
+        c.handle_timeout(next_at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= next_at) {
+        server.handle_timeout(next_at);
+      }
+    }
+    server_keys.push(skey.unwrap());
+  }
+
+  let payload = Bytes::from(vec![0x5au8; 1024 * 1024]);
+  let resp_head = ResponseHead::new(StatusCode::OK);
+  for &skey in &server_keys {
+    assert_eq!(
+      server
+        .respond(
+          net.now(),
+          skey,
+          &resp_head,
+          BodyLength::Exact(payload.len() as u64),
+          false,
+        )
+        .unwrap(),
+      BodyRule::Send
+    );
+    let _ = server.send(net.now(), skey, payload.clone()).unwrap();
+    server.finish(net.now(), skey, None).unwrap();
   }
 
   // Poll 50 transmits at a time (without pacing exhaustion blocking fairness — check the first
@@ -1841,12 +2180,59 @@ fn answers_and_connections_take_turns() {
   let mut client = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
   let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
   let mut net = SimNet::new(1001, start);
-  let (_, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+  let (cid, _sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  // Client opens one GET so server can queue a 512 KiB HTTP/3 response before stopping acceptance.
+  let req = make_req(Method::GET, "https://localhost/turns");
+  let _ = client
+    .request(
+      net.now(),
+      cid,
+      req,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut skey = None;
+  let mut ce = Vec::new();
+  let mut se = Vec::new();
+  let until = net.now() + Duration::from_secs(2);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    until,
+    (&mut ce, &mut se),
+    |_, srv, _, se_ev| {
+      for ev in se_ev {
+        if let Event::Head(k) = *ev
+          && skey.is_none()
+        {
+          let _ = srv.take_request(k);
+          skey = Some(k);
+        }
+      }
+      skey.is_some()
+    },
+  );
+  let skey = skey.unwrap();
 
   // Stop accepting new clients so each incoming Initial enqueues a Refuse answer.
   server.stop_accepting();
-  let payload = vec![0x3cu8; 512 * 1024];
-  assert!(server.test_send_bidi(sid, &payload).is_some());
+  let payload = Bytes::from(vec![0x3cu8; 512 * 1024]);
+  let resp = ResponseHead::new(StatusCode::OK);
+  server
+    .respond(
+      net.now(),
+      skey,
+      &resp,
+      BodyLength::Exact(payload.len() as u64),
+      false,
+    )
+    .unwrap();
+  let _ = server.send(net.now(), skey, payload).unwrap();
+  server.finish(net.now(), skey, None).unwrap();
 
   let mut next_probe = 0usize;
   let mut make_refusal_initial = |now: Instant| -> (SocketAddr, Vec<u8>) {
@@ -2459,7 +2845,8 @@ fn gro_and_gso() {
   let (cid, _sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
 
   // Queue data on client and test max_segments = 0, 1, 10 (0 counts as 1 and never panics).
-  client.test_send_bidi(cid, &[0x33u8; 64 * 1024]);
+  let mut ec = EchoClient::default();
+  let _ = ec.start_post(&mut client, net.now(), cid, &[0x33u8; 64 * 1024]);
   let mut out = Vec::new();
   assert!(client.poll_transmit(net.now(), 0, &mut out).is_some());
   assert!(client.poll_transmit(net.now(), 1, &mut out).is_some());
@@ -2592,7 +2979,9 @@ fn the_mtu_is_probed_if_it_may() {
 
     let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
     // Send enough data to trigger MTU probing after handshake.
-    client.test_send_bidi(cid, &[0x77u8; 32 * 1024]);
+    let mut ec = EchoClient::default();
+    let mut es = EchoServer::default();
+    let key = ec.start_post(&mut client, net.now(), cid, &[0x77u8; 32 * 1024]);
 
     let mut max_dgram = 0usize;
     let mut buf = Vec::with_capacity(16_384);
@@ -2619,13 +3008,14 @@ fn the_mtu_is_probed_if_it_may() {
           &buf,
         );
       }
-      while client.poll_event().is_some() {}
-      while server.poll_event().is_some() {}
+      while let Some(ev) = client.poll_event() {
+        ec.handle_event(&mut client, now, &ev);
+      }
+      while let Some(ev) = server.poll_event() {
+        es.handle_event(&mut server, now, &ev);
+      }
 
-      if client
-        .get(cid)
-        .is_some_and(|c| c.echo.received.len() == 32 * 1024)
-      {
+      if ec.done.get(&key).is_some_and(|b| b.len() == 32 * 1024) {
         break;
       }
       let next_at = [net.next(), client.poll_timeout(), server.poll_timeout()]
@@ -2748,27 +3138,22 @@ fn early_data_is_off() {
   let mut client1 = Engine::<Client>::new(c_cfg.clone(), false, start).unwrap();
   let (cid1, _) = connect_pair(&mut net, &mut client1, ca1, &mut server, sa);
   // Exchange one message so NewSessionTicket arrives on client1.
-  client1.test_send_bidi(cid1, b"ticket");
-  let (mut ce, mut se) = (Vec::new(), Vec::new());
-  let deadline = net.now() + Duration::from_secs(1);
-  drive_pair(
+  let echoed = send_h3_echo_pair(
     &mut net,
-    (&mut client1, ca1),
+    (&mut client1, ca1, cid1),
     (&mut server, sa),
-    deadline,
-    (&mut ce, &mut se),
-    |c, _, _, _| {
-      c.get(cid1)
-        .is_some_and(|conn| conn.echo.received == b"ticket")
-    },
+    b"ticket",
+    Duration::from_secs(2),
   );
+  assert_eq!(echoed, b"ticket");
 
   // Second connection resumes using the shared ClientConfig's ticket cache.
   // Inspect EVERY datagram emitted by client2 for any 0-RTT packet at front or behind Initial.
   let mut client2 = Engine::<Client>::new(c_cfg, false, net.now()).unwrap();
   let cid2 = client2.connect(net.now(), sa, SERVER_NAME).unwrap();
-  // Try writing data immediately during handshake (if 0-RTT were enabled, this would send 0-RTT).
-  let _ = client2.test_send_bidi(cid2, b"early-attempt");
+  // Queue a request immediately during handshake (if 0-RTT were enabled, this would send 0-RTT).
+  let mut ec2 = EchoClient::default();
+  let _ = ec2.start_post(&mut client2, net.now(), cid2, b"early-attempt");
 
   let mut buf = Vec::with_capacity(16_384);
   let mut sid2 = None;
@@ -2833,7 +3218,7 @@ proptest! {
   #[test]
   fn random_calls(
     ops in proptest::collection::vec(
-      (0u8..10, 0usize..8, 0u64..500, proptest::collection::vec(any::<u8>(), 0..64)),
+      (0u8..20, 0usize..8, 0u64..500, proptest::collection::vec(any::<u8>(), 0..64)),
       5..60
     )
   ) {
@@ -2861,12 +3246,18 @@ proptest! {
     let mut now = start;
     let mut c_ids = vec![ConnId { index: 0, generation: 99 }];
     let mut s_ids = vec![ConnId { index: 0, generation: 99 }];
+    let mut c_keys = vec![StreamKey { conn: c_ids[0], index: 0, generation: 7 }];
+    let mut s_keys = vec![StreamKey { conn: s_ids[0], index: 0, generation: 7 }];
     let mut out = Vec::new();
+    let mut body_q = VecDeque::new();
+    let mut body_v = Vec::new();
 
     for (op, idx, dt, data) in ops {
       now += Duration::from_millis(dt);
       let cid = c_ids[idx % c_ids.len()];
       let sid = s_ids[idx % s_ids.len()];
+      let ckey = c_keys[idx % c_keys.len()];
+      let skey = s_keys[idx % s_keys.len()];
       match op {
         0 => {
           if let Ok(id) = client.connect(now, addr("192.0.2.2:443"), SERVER_NAME) {
@@ -2896,10 +3287,16 @@ proptest! {
           server.handle_timeout(now);
         }
         6 => {
-          if let Some(Event::Connected(id)) = server.poll_event() {
-            s_ids.push(id);
+          if let Some(ev) = server.poll_event() {
+            match ev {
+              Event::Connected(id) => s_ids.push(id),
+              Event::Head(k) => s_keys.push(k),
+              _ => {}
+            }
           }
-          let _ = client.poll_event();
+          if let Some(Event::Head(k)) = client.poll_event() {
+            c_keys.push(k);
+          }
         }
         7 => {
           client.abort(now, cid, Code::new(idx as u64));
@@ -2908,37 +3305,114 @@ proptest! {
         8 => {
           let _ = client.stage(cid);
           let _ = client.info(cid);
+          let _ = client.free_streams(cid);
+          let _ = client.queued(cid);
           let _ = server.stage(sid);
           let _ = server.info(sid);
         }
-        _ => {
+        9 => {
           let _ = server.poll_foreign();
           if idx == 7 {
             server.stop_accepting();
           }
         }
+        10 => {
+          let head = make_req(Method::POST, "https://localhost/rnd");
+          if let Ok(k) = client.request(
+            now,
+            cid,
+            head,
+            BodyLength::Unknown,
+            idx % 2 == 0,
+            RequestSettings::default(),
+          ) {
+            c_keys.push(k);
+          }
+        }
+        11 => {
+          let _ = client.send(now, ckey, Bytes::from(data.clone()));
+          let _ = server.send(now, skey, Bytes::from(data));
+        }
+        12 => {
+          let _ = client.finish(now, ckey, None);
+          let _ = server.finish(now, skey, None);
+        }
+        13 => {
+          body_q.clear();
+          let _ = client.read_body(now, ckey, idx * 64, &mut body_q);
+          let _ = server.read_body(now, skey, idx * 64, &mut body_q);
+        }
+        14 => {
+          body_v.clear();
+          let _ = client.read_body_into(now, ckey, idx * 64, &mut body_v);
+          let _ = server.read_body_into(now, skey, idx * 64, &mut body_v);
+        }
+        15 => {
+          let _ = client.take_response(ckey);
+          let _ = server.take_request(skey);
+          let _ = client.take_trailers(ckey);
+          let _ = server.take_trailers(skey);
+        }
+        16 => {
+          let h = ResponseHead::new(if idx % 2 == 0 { StatusCode::OK } else { StatusCode::EARLY_HINTS });
+          let _ = server.inform(now, skey, &h);
+          let _ = server.respond(now, skey, &h, BodyLength::Unknown, idx % 3 == 0);
+          server.set_date(*b"Sun, 06 Nov 1994 08:49:37 GMT");
+        }
+        17 => {
+          client.stop_reading(now, ckey);
+          server.stop_reading(now, skey);
+          let p = Priority::new((idx as u8) % 8, idx % 2 == 0).unwrap();
+          client.set_priority(now, ckey, p);
+          server.set_priority(now, skey, p);
+        }
+        18 => {
+          client.reset(now, ckey, Code::new(idx as u64));
+          server.reset(now, skey, Code::new(idx as u64));
+          let _ = client.failure(ckey);
+          let _ = server.failure(skey);
+        }
+        _ => {
+          client.release(now, ckey);
+          server.release(now, skey);
+        }
       }
 
+      prop_assert_eq!(client.stats().surprises(), 0);
+      prop_assert_eq!(server.stats().surprises(), 0);
       prop_assert!(client.stats().connections() <= c_limits.max_connections() as u64);
       prop_assert!(server.stats().connections() <= s_limits.max_connections() as u64);
       prop_assert!(client.handshakes <= c_limits.max_handshakes());
       prop_assert!(server.handshakes <= s_limits.max_handshakes());
     }
 
-    // Afterwards each engine has an event, a packet, a deadline, or is empty.
+    // Afterwards each engine has an event, a packet, a deadline, unreleased leaving streams,
+    // or is empty.
     for has_work_or_empty in [
       client.poll_timeout().is_some()
         || client.poll_transmit(now, 1, &mut out).is_some()
         || client.poll_event().is_some()
+        || !client.leaving.is_empty()
         || client.is_empty(),
       server.poll_timeout().is_some()
         || server.poll_transmit(now, 1, &mut out).is_some()
         || server.poll_event().is_some()
         || server.poll_foreign().is_some()
+        || !server.leaving.is_empty()
         || server.is_empty(),
     ] {
       prop_assert!(has_work_or_empty);
     }
+
+    // Releasing every key held by the caller must clear any leaving connection waiting on keys.
+    for k in c_keys {
+      client.release(now, k);
+    }
+    for k in s_keys {
+      server.release(now, k);
+    }
+    prop_assert!(client.leaving.is_empty());
+    prop_assert!(server.leaving.is_empty());
   }
 }
 
@@ -3056,20 +3530,14 @@ fn the_same_seed_the_same_run() {
     );
     let (ca, sa) = (addr("192.0.2.1:50020"), addr("192.0.2.2:443"));
     let (cid, _) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
-    client.test_send_bidi(cid, b"deterministic-payload");
-    let (mut ce, mut se) = (Vec::new(), Vec::new());
-    let deadline = net.now() + Duration::from_secs(5);
-    drive_pair(
+    let echoed = send_h3_echo_pair(
       &mut net,
-      (&mut client, ca),
+      (&mut client, ca, cid),
       (&mut server, sa),
-      deadline,
-      (&mut ce, &mut se),
-      |c, _, _, _| {
-        c.get(cid)
-          .is_some_and(|conn| conn.echo.received == b"deterministic-payload")
-      },
+      b"deterministic-payload",
+      Duration::from_secs(5),
     );
+    assert_eq!(echoed, b"deterministic-payload");
     assert!(net.report().delivered() > 0);
     net.report().fingerprint()
   };
@@ -3091,7 +3559,7 @@ fn the_options_are_checked() {
   let huge_idle = Duration::from_secs(u64::MAX);
 
   // Client option refusals by exact name.
-  let c_cases: [(&str, ClientOptions); 7] = [
+  let c_cases: [(&str, ClientOptions); 12] = [
     (
       "max_connections",
       ClientOptions::new(Arc::new(certs.client.clone()))
@@ -3101,6 +3569,41 @@ fn the_options_are_checked() {
       "max_handshakes",
       ClientOptions::new(Arc::new(certs.client.clone()))
         .with_limits(Limits::client().with_max_handshakes(0)),
+    ),
+    (
+      "qpack_table",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_qpack(65_537, 0)),
+    ),
+    (
+      "qpack_blocked",
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(Limits::client().with_qpack(4_096, 257)),
+    ),
+    (
+      "connection_window",
+      ClientOptions::new(Arc::new(certs.client.clone())).with_limits(
+        Limits::client()
+          .with_qpack(4_096, 16)
+          .with_stream_window(512 * 1024)
+          .with_connection_window(8 * 1024 * 1024),
+      ),
+    ),
+    (
+      "max_fields",
+      ClientOptions::new(Arc::new(certs.client.clone())).with_limits(
+        Limits::client().with_common(fulmar_proto::Limits::client().with_max_fields(4_092)),
+      ),
+    ),
+    (
+      "max_head_bytes",
+      ClientOptions::new(Arc::new(certs.client.clone())).with_limits(
+        Limits::client().with_common(
+          fulmar_proto::Limits::client()
+            .with_max_fields(100)
+            .with_max_head_bytes(1_048_576),
+        ),
+      ),
     ),
     (
       "stream_window",
@@ -3134,7 +3637,7 @@ fn the_options_are_checked() {
   }
 
   // Server option refusals by exact name.
-  let s_cases: [(&str, ServerOptions); 7] = [
+  let s_cases: [(&str, ServerOptions); 12] = [
     (
       "max_connections",
       ServerOptions::new(Arc::new(certs.server.clone()))
@@ -3144,6 +3647,41 @@ fn the_options_are_checked() {
       "max_handshakes",
       ServerOptions::new(Arc::new(certs.server.clone()))
         .with_limits(Limits::server().with_max_handshakes(0)),
+    ),
+    (
+      "qpack_table",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_qpack(65_537, 0)),
+    ),
+    (
+      "qpack_blocked",
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(Limits::server().with_qpack(4_096, 257)),
+    ),
+    (
+      "connection_window",
+      ServerOptions::new(Arc::new(certs.server.clone())).with_limits(
+        Limits::server()
+          .with_qpack(4_096, 4)
+          .with_stream_window(512 * 1024)
+          .with_connection_window(2 * 1024 * 1024),
+      ),
+    ),
+    (
+      "max_fields",
+      ServerOptions::new(Arc::new(certs.server.clone())).with_limits(
+        Limits::server().with_common(fulmar_proto::Limits::server().with_max_fields(4_092)),
+      ),
+    ),
+    (
+      "max_head_bytes",
+      ServerOptions::new(Arc::new(certs.server.clone())).with_limits(
+        Limits::server().with_common(
+          fulmar_proto::Limits::server()
+            .with_max_fields(100)
+            .with_max_head_bytes(1_048_576),
+        ),
+      ),
     ),
     (
       "stream_window",
@@ -3258,6 +3796,9 @@ fn the_defaults_are_the_table() {
   assert_eq!(c.stream_window(), 4 * 1024 * 1024);
   assert_eq!(c.connection_window(), 16 * 1024 * 1024);
   assert_eq!(c.send_window(), 8 * 1024 * 1024);
+  assert_eq!(c.max_queued(), 1_024);
+  assert_eq!(c.qpack_table(), 0);
+  assert_eq!(c.qpack_blocked(), 0);
 
   let s = Limits::server();
   assert_eq!(s.common(), fulmar_proto::Limits::server());
@@ -3268,6 +3809,9 @@ fn the_defaults_are_the_table() {
   assert_eq!(s.stream_window(), 512 * 1024);
   assert_eq!(s.connection_window(), 2 * 1024 * 1024);
   assert_eq!(s.send_window(), 4 * 1024 * 1024);
+  assert_eq!(s.max_queued(), 0);
+  assert_eq!(s.qpack_table(), 0);
+  assert_eq!(s.qpack_blocked(), 0);
 }
 
 // ============================================================================

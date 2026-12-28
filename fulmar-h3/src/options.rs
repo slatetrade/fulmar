@@ -24,6 +24,8 @@ pub struct ClientOptions {
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(test)]
+  pub(crate) max_core_events: Option<usize>,
 }
 
 impl ClientOptions {
@@ -35,6 +37,8 @@ impl ClientOptions {
       timeouts: Timeouts::client(),
       rng_seed: None,
       isolate_panics: true,
+      #[cfg(test)]
+      max_core_events: None,
     }
   }
 
@@ -107,6 +111,8 @@ pub struct ServerOptions {
   pub(crate) stateless_resets: Option<bool>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(test)]
+  pub(crate) max_core_events: Option<usize>,
 }
 
 impl ServerOptions {
@@ -121,6 +127,8 @@ impl ServerOptions {
       stateless_resets: None,
       rng_seed: None,
       isolate_panics: true,
+      #[cfg(test)]
+      max_core_events: None,
     }
   }
 
@@ -208,6 +216,13 @@ impl ServerOptions {
     self.isolate_panics = isolate;
     self
   }
+
+  #[cfg(test)]
+  #[must_use]
+  pub(crate) fn test_max_core_events(mut self, places: usize) -> Self {
+    self.max_core_events = Some(places);
+    self
+  }
 }
 
 impl fmt::Debug for ServerOptions {
@@ -233,6 +248,9 @@ pub struct Limits {
   stream_window: u64,
   connection_window: u64,
   send_window: u64,
+  max_queued: usize,
+  qpack_table: usize,
+  qpack_blocked: u64,
 }
 
 impl Limits {
@@ -247,6 +265,9 @@ impl Limits {
       stream_window: 4_194_304,
       connection_window: 16_777_216,
       send_window: 8_388_608,
+      max_queued: 1_024,
+      qpack_table: 0,
+      qpack_blocked: 0,
     }
   }
 
@@ -261,6 +282,9 @@ impl Limits {
       stream_window: 524_288,
       connection_window: 2_097_152,
       send_window: 4_194_304,
+      max_queued: 0,
+      qpack_table: 0,
+      qpack_blocked: 0,
     }
   }
 
@@ -360,6 +384,37 @@ impl Limits {
   pub const fn with_send_window(mut self, value: u64) -> Self {
     self.send_window = value;
     self
+  }
+
+  /// Maximum queued client requests waiting for a bidirectional stream ID on one connection.
+  pub const fn max_queued(&self) -> usize {
+    self.max_queued
+  }
+
+  /// Sets [`max_queued`](Self::max_queued).
+  #[must_use]
+  pub const fn with_max_queued(mut self, value: usize) -> Self {
+    self.max_queued = value;
+    self
+  }
+
+  /// Configures QPACK dynamic table capacity (at most 65,536 octets) and maximum blocked streams
+  /// (at most 256). Both default to `0` (dynamic table disabled).
+  #[must_use]
+  pub const fn with_qpack(mut self, table: usize, blocked: u64) -> Self {
+    self.qpack_table = table;
+    self.qpack_blocked = blocked;
+    self
+  }
+
+  /// QPACK dynamic table capacity in octets.
+  pub const fn qpack_table(&self) -> usize {
+    self.qpack_table
+  }
+
+  /// Maximum QPACK blocked streams advertised to the peer.
+  pub const fn qpack_blocked(&self) -> u64 {
+    self.qpack_blocked
   }
 }
 

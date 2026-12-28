@@ -24,6 +24,9 @@
 /// Sans-I/O HTTP/3 protocol core re-exported from [`h3_proto`].
 pub use h3_proto as proto;
 
+/// RFC 9218 extensible HTTP priority parameters.
+pub use http_semantics::priority::Priority;
+
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
 pub mod engine;
