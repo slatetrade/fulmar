@@ -4,8 +4,8 @@
 mod common;
 
 use jsonrpc_proto::{
-  EncodeError, ErrorCode, Inbound, JsonCodec, Limits, Message, RpcMethod, classify, encode_call,
-  encode_error_response, encode_notification,
+  EncodeError, ErrorCode, Id, Inbound, JsonCodec, Limits, Message, Outcome, RpcMethod,
+  begin_success_response, classify, encode_call, encode_error_response, encode_notification,
 };
 use serde::{Serialize, Serializer, ser::Error as _};
 
@@ -187,4 +187,146 @@ fn control_bytes_exact() {
   expected.extend_from_slice("\u{00e9}".as_bytes());
   expected.extend_from_slice(br#""}}"#);
   assert_eq!(out, expected);
+}
+
+#[test]
+fn a_success_response_echoes_every_kind_of_id() {
+  let result_json = br#"{"sum":42,"items":[1,true,"ok"]}"#;
+  for (raw_req, expected_prefix) in [
+    (
+      br#"{"jsonrpc":"2.0","id":null,"method":"m"}"#.as_slice(),
+      br#"{"jsonrpc":"2.0","id":null,"result":"#.as_slice(),
+    ),
+    (
+      br#"{"jsonrpc":"2.0","id":1,"method":"m"}"#.as_slice(),
+      br#"{"jsonrpc":"2.0","id":1,"result":"#.as_slice(),
+    ),
+    (
+      br#"{"jsonrpc":"2.0","id":-7,"method":"m"}"#.as_slice(),
+      br#"{"jsonrpc":"2.0","id":-7,"result":"#.as_slice(),
+    ),
+    (
+      br#"{"jsonrpc":"2.0","id":1e3,"method":"m"}"#.as_slice(),
+      br#"{"jsonrpc":"2.0","id":1e3,"result":"#.as_slice(),
+    ),
+    (
+      br#"{"jsonrpc":"2.0","id":"a\/b\n\"c","method":"m"}"#.as_slice(),
+      br#"{"jsonrpc":"2.0","id":"a\/b\n\"c","result":"#.as_slice(),
+    ),
+  ] {
+    let id = match classify(raw_req, &Limits::new()).expect("valid request") {
+      Inbound::Single(Message::Request { id, .. }) => id,
+      other => panic!("unexpected classification: {other:?}"),
+    };
+
+    let mut out = Vec::new();
+    let mut resp = begin_success_response(&id, &mut out);
+    resp.buffer().extend_from_slice(result_json);
+    resp.finish();
+
+    let mut expected = expected_prefix.to_vec();
+    expected.extend_from_slice(result_json);
+    expected.push(b'}');
+    assert_eq!(out, expected);
+
+    let (echoed_id, echoed_result) = match classify(&out, &Limits::new()).expect("valid response") {
+      Inbound::Single(Message::Response {
+        id,
+        outcome: Outcome::Result(raw),
+      }) => (id, raw),
+      other => panic!("unexpected response classification: {other:?}"),
+    };
+    match (&id, &echoed_id) {
+      (Id::Null, Id::Null) => {}
+      (Id::Number(a), Id::Number(b)) => assert_eq!(a.as_bytes(), b.as_bytes()),
+      (Id::Str(a), Id::Str(b)) => assert_eq!(a.as_bytes(), b.as_bytes()),
+      _ => panic!("echoed id variant mismatch: expected {id:?}, got {echoed_id:?}"),
+    }
+    assert_eq!(echoed_result.as_bytes(), result_json);
+  }
+}
+
+#[test]
+fn a_result_is_written_behind_what_is_there() {
+  let mut out = Vec::with_capacity(128);
+  out.extend_from_slice(b"existing-prefix:");
+  let ptr_before = out.as_ptr();
+
+  let mut resp = begin_success_response(&Id::Null, &mut out);
+  assert_eq!(resp.buffer().as_ptr(), ptr_before);
+  resp.buffer().extend_from_slice(b"\"SECRET-PAYLOAD\"");
+  assert_eq!(resp.buffer().as_ptr(), ptr_before);
+
+  let compact = format!("{resp:?}");
+  let pretty = format!("{resp:#?}");
+  assert!(!compact.contains("SECRET-PAYLOAD"));
+  assert!(!pretty.contains("SECRET-PAYLOAD"));
+
+  resp.finish();
+  assert_eq!(out.as_ptr(), ptr_before);
+  assert_eq!(
+    out,
+    br#"existing-prefix:{"jsonrpc":"2.0","id":null,"result":"SECRET-PAYLOAD"}"#
+  );
+}
+
+#[test]
+fn a_response_that_is_not_finished_leaves_nothing() {
+  fn encode_failing(out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let mut resp = begin_success_response(&Id::Null, out);
+    resp.buffer().extend_from_slice(br#"{"partial":"#);
+    Err("serializer error")?;
+    resp.finish();
+    Ok(())
+  }
+
+  let mut out = b"keep-me:".to_vec();
+  assert!(encode_failing(&mut out).is_err());
+  assert_eq!(out, b"keep-me:");
+
+  {
+    let mut fut = core::pin::pin!(async {
+      let mut resp = begin_success_response(&Id::Null, &mut out);
+      resp.buffer().extend_from_slice(b"[1,2,");
+      core::future::pending::<()>().await;
+      resp.finish();
+    });
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    assert!(core::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+  }
+  assert_eq!(out, b"keep-me:");
+
+  let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut resp = begin_success_response(&Id::Null, &mut out);
+    resp.buffer().extend_from_slice(b"{\"unwound\":");
+    panic!("abort mid-response");
+  }));
+  assert!(caught.is_err());
+  assert_eq!(out, b"keep-me:");
+}
+
+#[test]
+fn an_empty_result_is_null() {
+  let req = br#"{"jsonrpc":"2.0","id":1,"method":"m"}"#;
+  let id = match classify(req, &Limits::new()).expect("valid request") {
+    Inbound::Single(Message::Request { id, .. }) => id,
+    other => panic!("unexpected classification: {other:?}"),
+  };
+
+  for filler in [b"".as_slice(), b"   ".as_slice(), b" \t\r\n ".as_slice()] {
+    let mut out = b"head:".to_vec();
+    let mut resp = begin_success_response(&id, &mut out);
+    resp.buffer().extend_from_slice(filler);
+    resp.finish();
+    assert_eq!(out, br#"head:{"jsonrpc":"2.0","id":1,"result":null}"#);
+
+    let frame = &out[b"head:".len()..];
+    match classify(frame, &Limits::new()).expect("valid null response") {
+      Inbound::Single(Message::Response {
+        outcome: Outcome::Result(raw),
+        ..
+      }) => assert!(raw.is_null()),
+      other => panic!("unexpected response classification: {other:?}"),
+    }
+  }
 }
