@@ -8994,12 +8994,14 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
   )
   .unwrap();
 
-  // Stream window 16 KiB, connection window 24 KiB: QPACK encoder fills its own 16 KiB stream
-  // window (leaving 4 KiB queued -> `hold == true`), while `k_a` fills the remaining 8 KiB.
+  // Stream window 16 KiB, connection window 32 KiB: after an initial 2 KiB write on `k_a` is
+  // drained (below the 16 KiB `MAX_DATA` threshold), QPACK encoder fills its own 16 KiB stream
+  // window (`hold == true`) and `k_a` consumes the remaining ~14 KiB. Draining `b_a` then crosses
+  // half of `receive_window` (16 KiB), releasing ~16 KiB `MAX_DATA` in one grant.
   let mut t = BarePeer::transport_from_limits(Limits::server());
   t.max_idle_timeout(None);
   t.stream_receive_window(VarInt::from_u32(16 * 1024));
-  t.receive_window(VarInt::from_u32(24 * 1024));
+  t.receive_window(VarInt::from_u32(32 * 1024));
   let mut net = SimNet::new(9504, start);
   let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
   let _ = peer.open_h3_critical(&[(0x01, 65_536), (0x07, 16)]);
@@ -9026,13 +9028,12 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
     .find(|id| peer.streams.get(id).and_then(|s| s.recv.first()) == Some(&0x02))
     .expect("client QPACK encoder stream");
 
-  peer.auto_read = false;
-
-  // Open `k_a` (u=1) and `k_b` (u=3) before blocking the QPACK encoder so both heads are sent
-  // cleanly, then push 20 KiB onto the QPACK encoder stream to block it on its 16 KiB window.
+  // Open `k_a` (u=1) and `k_b` (u=3) and prime `k_a` with 2 KiB while `auto_read = true`.
   let hi = http_semantics::priority::Priority::new(1, true).unwrap();
   let lo = http_semantics::priority::Priority::new(3, true).unwrap();
-  let body_a_len = 16 * 1024 - 160;
+  let prime_len = 2 * 1024;
+  let rest_len = 29 * 1024 + 512;
+  let body_a_len = prime_len + rest_len;
   let k_a = client
     .request(
       net.now(),
@@ -9053,6 +9054,9 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
       RequestSettings::default().with_priority(Some(lo)),
     )
     .unwrap();
+  client
+    .send(net.now(), k_a, Bytes::from(vec![b'p'; prime_len]))
+    .unwrap();
   let dl = net.now() + Duration::from_millis(200);
   drive_with_peer(
     &mut net,
@@ -9060,20 +9064,22 @@ fn held_trailer_after_body_write_still_excuses_sibling() {
     &mut peer,
     dl,
     &mut evs,
-    |_, p, _| p.opened_bi.len() >= 2,
+    |_, _, _| false,
   );
   let b_a = peer.opened_bi[0];
   let b_b = peer.opened_bi[1];
 
+  peer.auto_read = false;
+
   // Fill `enc_uni`'s 16 KiB stream window (leaving 4 KiB queued -> `hold == true`), and send
-  // `body_a_len` + trailers on `k_a` so `k_a` consumes the remaining ~8 KiB of connection credit
-  // and keeps the rest of its body followed by a held trailer.
+  // `rest_len` + trailers on `k_a` so `k_a` consumes the remaining ~14 KiB of connection credit
+  // and keeps ~15.9 KiB of body followed by a held trailer.
   {
     let conn = client.get_mut(cid).unwrap();
     conn.critical[1].push(&[0x3f; 20 * 1024]);
   }
   client
-    .send(net.now(), k_a, Bytes::from(vec![b'a'; body_a_len]))
+    .send(net.now(), k_a, Bytes::from(vec![b'a'; rest_len]))
     .unwrap();
   let mut trailers = fulmar_proto::Fields::new();
   trailers.append("x-tr", "held").unwrap();

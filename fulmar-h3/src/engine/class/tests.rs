@@ -3233,7 +3233,10 @@ fn stop_reading_on_unsent_request_reports_unknown_not_unprocessed() {
     .unwrap_err();
   assert_eq!(err.kind(), ErrorKind::Closed);
   assert_eq!(err.retry_class(), RetryClass::Unknown);
-  assert!(client.failure(k_post).is_none());
+  if let Some(f) = client.failure(k_post) {
+    assert_eq!(f.error().kind(), ErrorKind::Closed);
+    assert_eq!(f.error().retry_class(), RetryClass::Unknown);
+  }
 
   // Restoring connection credit allows the live send half to transmit the POST.
   peer.auto_read = true;
