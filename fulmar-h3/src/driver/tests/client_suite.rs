@@ -4108,10 +4108,10 @@ async fn open_requests_fail_on_closing_without_waiting_for_drain() {
 
 #[::tokio::test(start_paused = true)]
 async fn draining_recv_errors_preserve_body_and_closing_error() {
-  const SIZE: usize = 64 * 1024;
+  const SIZE: usize = 28 * 1024;
   let payload: Vec<u8> = (0..SIZE).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
-  let first_part = payload[..32 * 1024].to_vec();
-  let tail_part = payload[32 * 1024..].to_vec();
+  let first_part = payload[..24 * 1024].to_vec();
+  let tail_part = payload[24 * 1024..].to_vec();
 
   let certs = make_certs();
   let c_cfg = make_client_config(
@@ -4209,9 +4209,9 @@ async fn draining_recv_errors_preserve_body_and_closing_error() {
     .await
     .unwrap();
   assert_eq!(resp.status(), StatusCode::OK);
-  ::tokio::time::sleep(Duration::from_millis(50)).await;
+  ::tokio::time::sleep(Duration::from_millis(200)).await;
 
-  // Deliver the rest of the body + FIN + CONNECTION_CLOSE(VERSION_FALLBACK) in one batch.
+  // Deliver the rest of the body (4 KiB, well within CWND) + FIN + CONNECTION_CLOSE in one batch.
   {
     let mut w = world.lock().unwrap();
     if let Some(slot) = w.endpoints.get_mut(&c_addr) {
@@ -4232,7 +4232,7 @@ async fn draining_recv_errors_preserve_body_and_closing_error() {
       eng.abort(now, key.conn(), Code::VERSION_FALLBACK);
     }))
     .unwrap();
-  ::tokio::time::sleep(Duration::from_millis(60)).await;
+  ::tokio::time::sleep(Duration::from_millis(100)).await;
 
   let wake_cli = {
     let mut w = world.lock().unwrap();

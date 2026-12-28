@@ -9673,8 +9673,11 @@ fn run_over_ending_release(
   );
   let bidi = peer.opened_bi.pop_front().unwrap();
 
-  // Peer resets its response half while the client upload is still queued in Ending.
-  peer.reset(bidi, Code::REQUEST_REJECTED.get());
+  // Peer sends response headers without FIN while the client upload is still queued in Ending,
+  // then the client stops reading so the stream enters (RxState::Over, TxState::Ending).
+  peer
+    .write(bidi, &encode_response_headers(b"200", None))
+    .unwrap();
   let dl = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
@@ -9682,11 +9685,10 @@ fn run_over_ending_release(
     &mut peer,
     dl,
     &mut evs,
-    |_, _, e| {
-      e.iter()
-        .any(|ev| matches!(ev, Event::Failed(k) if *k == key))
-    },
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
   );
+  let _ = client.take_response(key).unwrap();
+  client.stop_reading(net.now(), key);
   let st = client
     .get(cid)
     .unwrap()
