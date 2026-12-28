@@ -14,6 +14,9 @@ SERVE = Path("fulmar-http/src/server/serve.rs")
 ADAPTER = Path("ecosystem-bench/bench-sockets")
 VARIANTS = ("base", "16", "32", "64")
 LIMIT = re.compile(r"(?m)^const H2_READY_LIMIT: usize = (\d+);$")
+A_FILES = {SERVE.as_posix(), "fulmar-proto/src/mux.rs", "fulmar-proto/src/mux/tests.rs",
+           "fulmar-proto/tests/loom_mux.rs"}
+B_FILES = re.compile(r"fulmar-h1/src/driver/server/(?:core\.rs|futures\.rs|tests\.rs|tests/[^/]+\.rs)")
 
 
 def digest(data):
@@ -55,6 +58,92 @@ def copy_checkout(source, destination):
     def ignore(directory, names):
         return {".git"} if Path(directory) == source and ".git" in names else set()
     shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+
+
+def tree_digest(root):
+    hasher = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda value: value.relative_to(root).as_posix()):
+        if path.is_symlink():
+            raise ValueError("benchmark overlay must not contain symlinks")
+        if path.is_file():
+            hasher.update(path.relative_to(root).as_posix().encode() + b"\0")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def changed_allowed(comparison, changed):
+    if not changed or len(changed) != len(set(changed)):
+        return False
+    if comparison == "A":
+        return SERVE.as_posix() in changed and set(changed) <= A_FILES
+    if comparison == "B":
+        return (all(B_FILES.fullmatch(name) and "loom" not in name.lower() for name in changed)
+                and any(name.endswith(("/core.rs", "/futures.rs")) for name in changed))
+    return False
+
+
+def file_digest(root, name):
+    path = root / name
+    if path.is_symlink():
+        raise ValueError(f"changed source is a symlink: {name}")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError(f"changed source is not a file: {name}")
+    return digest(path.read_bytes())
+
+
+def prepare_pinned(baseline, candidate, harness, destination, base_sha, candidate_sha, comparison):
+    baseline, candidate, harness = (path.resolve(strict=True) for path in (baseline, candidate, harness))
+    destination = destination.resolve()
+    if any(not re.fullmatch(r"[0-9a-f]{40}", value) for value in (base_sha, candidate_sha)):
+        raise ValueError("base and candidate must be full lowercase commit SHAs")
+    if base_sha == candidate_sha or comparison not in ("A", "B"):
+        raise ValueError("an A or B comparison needs distinct commits")
+    if destination.exists() or any(destination.is_relative_to(source) or source.is_relative_to(destination)
+                                   for source in (baseline, candidate, harness)):
+        raise ValueError("destination must be new and separate from the checkouts")
+    if git(baseline, "rev-parse", "HEAD") != base_sha or git(candidate, "rev-parse", "HEAD") != candidate_sha:
+        raise ValueError("checkout SHA does not match the requested commits")
+    changed = git(candidate, "diff", "--name-only", "--no-renames", base_sha, candidate_sha, "--").splitlines()
+    if not changed_allowed(comparison, changed):
+        raise ValueError(f"candidate changes files outside comparison {comparison}")
+    for checkout in (baseline, candidate, harness):
+        if git(checkout, "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError("checkout has tracked or untracked modifications")
+    if comparison == "A":
+        source = (candidate / SERVE).read_text()
+        matches = list(LIMIT.finditer(source))
+        if len(matches) != 1 or int(matches[0].group(1)) != 32:
+            raise ValueError("comparison A requires the exact 32-limit candidate")
+    label = "32" if comparison == "A" else "h1"
+    changed_hashes = {name: {"base_sha256": file_digest(baseline, name),
+                             "candidate_sha256": file_digest(candidate, name)} for name in sorted(changed)}
+    adapter = adapter_digest(harness)
+    overlay = tree_digest(harness / ADAPTER)
+    destination.mkdir(parents=True)
+    manifest = {"comparison": comparison, "base_sha": base_sha, "candidate_sha": candidate_sha,
+                "harness_sha": git(harness, "rev-parse", "HEAD"), "adapter_sha256": adapter,
+                "harness_sha256": overlay, "changed_files": changed_hashes, "variants": {}}
+    for variant, checkout in (("base", baseline), (label, candidate)):
+        target = destination / variant
+        copy_checkout(checkout, target)
+        bench = target / ADAPTER
+        if bench.is_symlink() or (bench.exists() and not bench.is_dir()):
+            raise ValueError("benchmark overlay destination is not a directory")
+        if bench.exists():
+            shutil.rmtree(bench)
+        shutil.copytree(harness / ADAPTER, bench)
+        if adapter_digest(target) != adapter or tree_digest(bench) != overlay:
+            raise ValueError("benchmark harness differs between source copies")
+        hashes = {name: file_digest(target, name) for name in changed_hashes}
+        side = "base_sha256" if variant == "base" else "candidate_sha256"
+        if any(hashes[name] != changed_hashes[name][side] for name in changed_hashes):
+            raise ValueError("prepared source differs from its pinned checkout")
+        manifest["variants"][variant] = {"changed_files": hashes, "adapter_sha256": adapter,
+                                         "harness_sha256": overlay}
+    return manifest
 
 
 def prepare(baseline, candidate, harness, destination, candidate_sha):
@@ -106,9 +195,17 @@ def main():
     parser.add_argument("--harness", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--candidate-sha", required=True)
+    parser.add_argument("--base-sha", default=BASE)
+    parser.add_argument("--comparison", choices=("legacy", "A", "B"), default="legacy")
     parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args()
-    result = prepare(args.baseline, args.candidate, args.harness, args.destination, args.candidate_sha)
+    if args.comparison == "legacy":
+        if args.base_sha != BASE:
+            parser.error("the legacy screen requires its original base")
+        result = prepare(args.baseline, args.candidate, args.harness, args.destination, args.candidate_sha)
+    else:
+        result = prepare_pinned(args.baseline, args.candidate, args.harness, args.destination,
+                                args.base_sha, args.candidate_sha, args.comparison)
     args.manifest.parent.mkdir(parents=True, exist_ok=True)
     args.manifest.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
 

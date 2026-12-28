@@ -70,6 +70,16 @@ on:
         required: false
         default: ''
         type: string
+      first_poll_base_sha:
+        description: 'Exact full commit SHA of the paired baseline'
+        required: false
+        default: ''
+        type: string
+      first_poll_comparison:
+        description: 'Paired comparison (A, B, or legacy screen)'
+        required: false
+        default: 'legacy'
+        type: string
       first_poll_build_run:
         description: 'Completed paired build workflow run ID'
         required: false
@@ -78,7 +88,7 @@ on:
       first_poll_limit:
         description: 'Candidate handler limit for the full comparison (16, 32 or 64)'
         required: false
-        default: '16'
+        default: '32'
         type: string
       first_poll_cases:
         description: 'Optional comma-separated paired case IDs or patterns'
@@ -1338,17 +1348,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - name: Validate candidate SHA
+      - name: Validate paired commits and comparison
         env:
           CANDIDATE_SHA: ${{ inputs.first_poll_candidate_sha }}
-        run: '[[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+          BASE_SHA: ${{ inputs.first_poll_base_sha }}
+          COMPARISON: ${{ inputs.first_poll_comparison }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$COMPARISON" in
+            legacy) [[ -z "$BASE_SHA" || "$BASE_SHA" = abfe0f1c1789193b18430cb884c6c454615c8f1e ]] ;;
+            A|B) [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/checkout@v7
         with:
           path: harness
       - uses: actions/checkout@v7
         with:
           path: baseline
-          ref: abfe0f1c1789193b18430cb884c6c454615c8f1e
+          ref: ${{ inputs.first_poll_base_sha || 'abfe0f1c1789193b18430cb884c6c454615c8f1e' }}
           fetch-depth: 0
       - uses: actions/checkout@v7
         with:
@@ -1363,13 +1382,16 @@ jobs:
       - name: Prepare and build identical adapters
         env:
           CANDIDATE_SHA: ${{ inputs.first_poll_candidate_sha }}
+          BASE_SHA: ${{ inputs.first_poll_base_sha }}
+          COMPARISON: ${{ inputs.first_poll_comparison }}
         run: |
           set -euo pipefail
           mkdir -p paired-artifact/provenance
           python3 harness/ecosystem-bench/bench-sockets/paired-build.py \
             --baseline "$GITHUB_WORKSPACE/baseline" --candidate "$GITHUB_WORKSPACE/candidate" \
             --harness "$GITHUB_WORKSPACE/harness" --destination "$RUNNER_TEMP/paired-sources" \
-            --candidate-sha "$CANDIDATE_SHA" --manifest "$GITHUB_WORKSPACE/paired-artifact/provenance/source.json"
+            --base-sha "${BASE_SHA:-abfe0f1c1789193b18430cb884c6c454615c8f1e}" --candidate-sha "$CANDIDATE_SHA" \
+            --comparison "$COMPARISON" --manifest "$GITHUB_WORKSPACE/paired-artifact/provenance/source.json"
           bash harness/ecosystem-bench/bench-sockets/paired-build.sh "$RUNNER_TEMP/paired-sources" "$GITHUB_WORKSPACE/paired-artifact"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
