@@ -39,8 +39,8 @@ Key components:
 - QUIC variable-length integer codec (RFC 9000 §16).
 - HTTP/3 frame header codec — type + length varints (RFC 9114 §7.1).
 - QPACK codec (RFC 9204): zero-alloc static-table encode/decode on all tiers
-  (with a 4-bit Huffman DFA table adding 7,168 bytes of static flash across
-  every tier), plus optional dynamic table, encoder/decoder streams,
+  (using the Huffman code that `http-semantics` shares with HPACK), plus
+  optional dynamic table, encoder/decoder streams,
   never-indexed markings (including automatic never-indexed encoding for `authorization`,
   `proxy-authorization`, `cookie`, and `set-cookie`), and bounded blocked-stream
   support with a heap. Field values are raw `&[u8]` slices (`HeaderField` and
