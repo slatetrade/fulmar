@@ -742,6 +742,21 @@ impl Stream {
     base.checked_add(lim)
   }
 
+  /// Current deadline of the per-stream `body` clock (suppressed while bytes wait to be read).
+  pub(crate) fn body_deadline(&self) -> Option<Instant> {
+    if self.rx != RxState::Body || !self.holds() || self.waits || !self.kept.is_empty() {
+      return None;
+    }
+    self.clk_body?.checked_add(self.limit_body?)
+  }
+
+  /// Clears the body clock, one-shot latch, and any pending `BodyLate` event.
+  pub(crate) fn clear_body_clock(&mut self) {
+    self.clk_body = None;
+    self.body_late_sent = false;
+    self.events &= !EV_BODY_LATE;
+  }
+
   /// Whether the slot is completely finished and ready to be reclaimed.
   pub(crate) const fn can_free(&self) -> bool {
     matches!(self.rx, RxState::End | RxState::Over)

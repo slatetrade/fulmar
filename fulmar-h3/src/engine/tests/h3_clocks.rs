@@ -6952,6 +6952,18 @@ fn peer_goaway_cancels_excluded_stream_with_live_send_half() {
   let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
   let (ctrl, _, _) = peer.open_h3_critical(&[]);
 
+  // Open a kept stream (ID 0) first so the client stays in Draining when GOAWAY(bidi) arrives
+  // and transmits RESET_STREAM(H3_REQUEST_CANCELLED) on `bidi` rather than closing immediately.
+  let k_keep = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/goaway-keep"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
   let key = client
     .request(
       net.now(),
@@ -6970,8 +6982,9 @@ fn peer_goaway_cancels_excluded_stream_with_live_send_half() {
     &mut peer,
     dl,
     &mut evs,
-    |_, p, _| !p.opened_bi.is_empty(),
+    |_, p, _| p.opened_bi.len() >= 2,
   );
+  let _bidi_keep = peer.opened_bi.pop_front().unwrap();
   let bidi = peer.opened_bi.pop_front().unwrap();
   // Peer finishes the response half early while client's upload remains open.
   peer
@@ -6995,7 +7008,7 @@ fn peer_goaway_cancels_excluded_stream_with_live_send_half() {
   );
   evs.clear();
 
-  // Now peer sends GOAWAY excluding this stream ID.
+  // Now peer sends GOAWAY excluding `bidi` while `k_keep` remains open.
   peer.write(ctrl, &encode_goaway(u64::from(bidi))).unwrap();
   let dl = net.now() + Duration::from_secs(1);
   drive_with_peer(
@@ -7019,7 +7032,7 @@ fn peer_goaway_cancels_excluded_stream_with_live_send_half() {
     peer.streams.get(&bidi).and_then(|ps| ps.reset_code),
     Some(Code::REQUEST_CANCELLED.get())
   );
-  // Prior RxState::End is preserved, and releasing lets the draining connection close cleanly.
+  // Prior RxState::End is preserved, and releasing both streams lets the draining connection close.
   assert_eq!(
     client
       .get(cid)
@@ -7031,6 +7044,7 @@ fn peer_goaway_cancels_excluded_stream_with_live_send_half() {
     RxState::End
   );
   client.release(net.now(), key);
+  client.release(net.now(), k_keep);
   let dl = net.now() + Duration::from_secs(1);
   drive_with_peer(
     &mut net,
@@ -7368,4 +7382,481 @@ fn write_clock_planted_faults_are_caught() {
     never_err.is_err(),
     "never excusing must turn waiting_for_a_turn_is_no_fault red"
   );
+}
+
+#[test]
+fn framing_only_reads_do_not_postpone_first_body_late() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(270);
+
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      default_test_limits(false),
+      Timeouts::client()
+        .with_idle(None)
+        .with_body(Some(Duration::from_secs(10))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  let mut net = SimNet::new(9401, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/empty-data-body-late"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let bidi = peer.opened_bi.pop_front().unwrap();
+  peer
+    .write(bidi, &encode_response_headers(b"200", None))
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
+  );
+  let _ = client.take_response(key).unwrap();
+  let mut buf = Vec::new();
+  assert_eq!(
+    client.read_body_into(net.now(), key, 64, &mut buf).unwrap(),
+    BodyRead::Wait
+  );
+  evs.clear();
+
+  // Send an empty DATA frame (0 payload bytes) at +6 s and read immediately: must NOT postpone
+  // the first BodyLate past the original 10 s deadline.
+  let t0 = net.now();
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(6),
+    &mut evs,
+    |_, _, _| false,
+  );
+  peer.write(bidi, &[0x00, 0x00]).unwrap();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Readable(k) if *k == key))
+    },
+  );
+  assert_eq!(
+    client.read_body_into(net.now(), key, 64, &mut buf).unwrap(),
+    BodyRead::Wait
+  );
+  assert!(buf.is_empty());
+
+  drive_to_time_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    t0 + Duration::from_secs(11),
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::BodyLate(k) if *k == key))
+    },
+  );
+  assert_eq!(
+    evs
+      .iter()
+      .filter(|ev| matches!(ev, Event::BodyLate(k) if *k == key))
+      .count(),
+    1,
+    "empty DATA frame must not postpone first BodyLate"
+  );
+  client.release(net.now(), key);
+  assert_clean_engine(&mut client, &[cid]);
+}
+
+#[test]
+fn sequential_follower_is_excused_while_predecessor_streams() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(271);
+
+  let s_limits = default_test_limits(true)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(128 * 1024)
+    .with_send_window(32 * 1024);
+  let mut server = Engine::<Server>::new(
+    make_server_cfg(&certs, s_limits, Timeouts::server().with_idle(None)),
+    ShardId::new(0),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut t = BarePeer::transport_from_limits(Limits::client());
+  t.max_idle_timeout(None);
+  t.stream_receive_window(VarInt::from_u32(64 * 1024));
+  t.receive_window(VarInt::from_u32(64 * 1024));
+  let mut net = SimNet::new(9402, start);
+  let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
+  peer.auto_read = false;
+  let _ = peer.open_h3_critical(&[]);
+
+  // Two non-incremental requests at the same urgency (u=3, non-incremental -> seq[3]).
+  let b0 = peer.open_bi().unwrap();
+  let b1 = peer.open_bi().unwrap();
+  for (b, path) in [(b0, b"/seq0".as_slice()), (b1, b"/seq1".as_slice())] {
+    let hdr = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":method", b"GET"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", path),
+      (b"priority", b"u=3"),
+    ]));
+    peer.write(b, &hdr).unwrap();
+    peer.finish(b);
+  }
+
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().filter(|ev| matches!(ev, Event::Head(_))).count() == 2,
+  );
+  let mut k0 = None;
+  let mut k1 = None;
+  for ev in &evs {
+    if let Event::Head(k) = *ev {
+      let req = server.take_request(k).unwrap();
+      if req.head().path() == "/seq0" {
+        k0 = Some(k);
+      } else {
+        k1 = Some(k);
+      }
+    }
+  }
+  let (k0, k1) = (k0.unwrap(), k1.unwrap());
+  let chunk = Bytes::from(vec![0x77u8; 16 * 1024]);
+  for k in [k0, k1] {
+    server
+      .respond(
+        net.now(),
+        k,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Unknown,
+        false,
+      )
+      .unwrap();
+    while server.send(net.now(), k, chunk.clone()).unwrap() {}
+  }
+  evs.clear();
+
+  // Stream b0 for 45 s (> 30 s write timeout) while b1 waits behind it in seq[3].
+  let end_at = net.now() + Duration::from_secs(45);
+  while net.now() < end_at {
+    let next_step = (net.now() + Duration::from_secs(2)).min(end_at);
+    peer.drain_stream(b0);
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      next_step,
+      &mut evs,
+      |_, _, _| false,
+    );
+    for ev in evs.drain(..) {
+      match ev {
+        Event::Writable(k) if k == k0 => {
+          while server.send(net.now(), k0, chunk.clone()).unwrap() {}
+        }
+        Event::Failed(k) => {
+          panic!("sequential follower must not expire while predecessor streams: {k:?}");
+        }
+        _ => {}
+      }
+    }
+  }
+
+  // Finish both and confirm b1 completes cleanly.
+  server.finish(net.now(), k0, None).unwrap();
+  server.finish(net.now(), k1, None).unwrap();
+  peer.auto_read = true;
+  peer.drain_stream(b0);
+  peer.drain_stream(b1);
+  let dl = net.now() + Duration::from_secs(5);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| {
+      p.streams.get(&b0).is_some_and(|s| s.fin) && p.streams.get(&b1).is_some_and(|s| s.fin)
+    },
+  );
+  assert!(peer.streams.get(&b1).unwrap().fin);
+  server.release(net.now(), k0);
+  server.release(net.now(), k1);
+  assert_clean_engine(&mut server, &[sid]);
+}
+
+#[test]
+fn abort_clears_queued_body_late_before_failed() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(272);
+
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      default_test_limits(false),
+      Timeouts::client()
+        .with_idle(None)
+        .with_body(Some(Duration::from_secs(10))),
+      None,
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  let mut net = SimNet::new(9403, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/abort-body-late"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| !p.opened_bi.is_empty(),
+  );
+  let bidi = peer.opened_bi.pop_front().unwrap();
+  peer
+    .write(bidi, &encode_response_headers(b"200", None))
+    .unwrap();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(k) if *k == key)),
+  );
+  let _ = client.take_response(key).unwrap();
+  let mut buf = Vec::new();
+  assert_eq!(
+    client.read_body_into(net.now(), key, 64, &mut buf).unwrap(),
+    BodyRead::Wait
+  );
+  while client.poll_event().is_some() {}
+
+  // Trigger BodyLate via handle_timeout, then abort BEFORE polling events.
+  let fire_at = net.now() + Duration::from_secs(11);
+  client.handle_timeout(fire_at);
+  client.abort(fire_at, cid, Code::NO_ERROR);
+
+  let mut after = Vec::new();
+  while let Some(ev) = client.poll_event() {
+    after.push(ev);
+  }
+  assert!(
+    !after
+      .iter()
+      .any(|ev| matches!(ev, Event::BodyLate(k) if *k == key)),
+    "abort must clear stale queued BodyLate before delivering Failed (got {after:?})"
+  );
+  assert!(
+    after
+      .iter()
+      .any(|ev| matches!(ev, Event::Failed(k) if *k == key))
+  );
+  client.release(fire_at, key);
+}
+
+#[test]
+fn lowering_max_body_after_fin_does_not_promote_extra_retry() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let ca = client_addr(273);
+
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(&certs, default_test_limits(false), Timeouts::client(), None),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut t = BarePeer::transport_from_limits(Limits::server());
+  t.max_idle_timeout(None);
+  t.max_concurrent_bidi_streams(VarInt::from_u32(2));
+  let mut net = SimNet::new(9404, start);
+  let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+  let _ = peer.open_h3_critical(&[]);
+
+  // Open k1 and k2 (consuming both stream slots).
+  let k1 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/retry-k1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let k2 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/retry-k2"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.opened_bi.len() >= 2,
+  );
+  let b1 = peer.opened_bi.pop_front().unwrap();
+  let b2 = peer.opened_bi.pop_front().unwrap();
+
+  // Queue two after_refusal retries (r1, r2) behind k1 and k2.
+  let r1 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/retry-r1"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .unwrap();
+  let r2 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/retry-r2"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default().with_after_refusal(true),
+    )
+    .unwrap();
+  assert_eq!(client.get(cid).unwrap().wait_queue.len(), 2);
+
+  // Complete b1 with a 10-byte body + FIN: `one_may_go` promotes r1 (r2 remains after_refusal).
+  peer
+    .write(b1, &encode_response_headers(b"200", Some(10)))
+    .unwrap();
+  peer.write(b1, &encode_data(b"0123456789")).unwrap();
+  peer.finish(b1);
+  let dl = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    dl,
+    &mut evs,
+    |c, _, _| {
+      c.get(cid)
+        .and_then(|conn| conn.streams.get_checked(k1.index, k1.generation))
+        .is_some_and(|s| s.rx == RxState::End)
+    },
+  );
+  let _ = client.take_response(k1).unwrap();
+  let mut body = Vec::new();
+  assert_eq!(
+    client.read_body_into(net.now(), k1, 64, &mut body).unwrap(),
+    BodyRead::End
+  );
+  assert_eq!(body.len(), 10);
+  // Exactly one after_refusal entry (r2) must remain unpromoted before set_max_body.
+  let after_refusal_before = client
+    .get(cid)
+    .unwrap()
+    .wait_queue
+    .entries()
+    .iter()
+    .filter(|e| e.after_refusal)
+    .count();
+  assert_eq!(after_refusal_before, 1);
+
+  // Retroactively lower max_body below 10 on the already-completed stream k1: must transition
+  // k1 to Over WITHOUT promoting r2 a second time!
+  client.set_max_body(net.now(), k1, Some(5));
+  let after_refusal_after = client
+    .get(cid)
+    .unwrap()
+    .wait_queue
+    .entries()
+    .iter()
+    .filter(|e| e.after_refusal)
+    .count();
+  assert_eq!(
+    after_refusal_after, 1,
+    "lowering max_body after FIN must not promote a second retry"
+  );
+  let _ = (b2, r1, r2);
+  client.release(net.now(), k1);
+  client.release(net.now(), k2);
+  client.release(net.now(), r1);
+  client.release(net.now(), r2);
+  assert_clean_engine(&mut client, &[cid]);
 }

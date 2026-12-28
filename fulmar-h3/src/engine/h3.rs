@@ -504,18 +504,18 @@ impl<Ro: Role> Conn<Ro> {
       s.clk_response_head = None;
     }
 
-    // body: while `s.rx` is `Body`, somebody holds the exchange, and nothing waits to be read.
-    if s.rx == RxState::Body && s.holds() && !s.waits && s.kept.is_empty() {
-      if s.clk_body.is_none() && !s.body_late_sent {
-        s.clk_body = Some(now);
-        note(s.limit_body.and_then(|d| now.checked_add(d)));
+    // body: tracks elapsed wait while `s.rx` is `Body` and held; expiry is suppressed while bytes
+    // wait to be read (`s.waits || !s.kept.is_empty()`), and the interval only restarts on actual
+    // body octets or `wait_longer`.
+    if s.rx == RxState::Body && s.holds() {
+      if !s.waits && s.kept.is_empty() {
+        if s.clk_body.is_none() && !s.body_late_sent {
+          s.clk_body = Some(now);
+        }
+        note(s.body_deadline());
       }
     } else {
-      s.clk_body = None;
-      if s.rx != RxState::Body || !s.holds() {
-        s.body_late_sent = false;
-        s.events &= !EV_BODY_LATE;
-      }
+      s.clear_body_clock();
     }
 
     // write: while octets or the FIN wait in `s.queue` (a head too), not body held for a 100.
@@ -581,7 +581,7 @@ impl<Ro: Role> Conn<Ro> {
       s.body_late_sent = false;
       s.events &= !EV_BODY_LATE;
       s.clk_body = Some(from);
-      s.limit_body.and_then(|d| from.checked_add(d))
+      s.body_deadline()
     };
     self.note_next_opt(next_end);
   }
@@ -601,7 +601,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         Wait::Body => {
           s.limit_body = limit;
-          s.clk_body.zip(limit).and_then(|(st, d)| st.checked_add(d))
+          s.body_deadline()
         }
         Wait::Write => {
           s.limit_write = limit;
@@ -953,8 +953,7 @@ impl<Ro: Role> Conn<Ro> {
         clk_response_head,
         limit_response_head,
         write_dl,
-        clk_body,
-        limit_body,
+        body_dl,
       )) = self.streams.get(slot).map(|s| {
         (
           s.rx,
@@ -967,8 +966,7 @@ impl<Ro: Role> Conn<Ro> {
           s.clk_response_head,
           s.limit_response_head,
           s.write_deadline(),
-          s.clk_body,
-          s.limit_body,
+          s.body_deadline(),
         )
       })
       else {
@@ -1044,10 +1042,7 @@ impl<Ro: Role> Conn<Ro> {
       }
 
       // body
-      if let Some(start) = clk_body
-        && let Some(lim) = limit_body
-        && start.checked_add(lim).is_some_and(|dl| dl <= sc.now)
-      {
+      if body_dl.is_some_and(|dl| dl <= sc.now) {
         if let Some(s) = self.streams.get_mut(slot) {
           s.clk_body = None;
           s.body_late_sent = true;
@@ -1129,11 +1124,7 @@ impl<Ro: Role> Conn<Ro> {
           .zip(s.limit_response_head)
           .and_then(|(st, d)| st.checked_add(d)),
       );
-      note(
-        s.clk_body
-          .zip(s.limit_body)
-          .and_then(|(st, d)| st.checked_add(d)),
-      );
+      note(s.body_deadline());
       note(s.write_deadline());
     }
     self.next = earliest;
@@ -1462,6 +1453,7 @@ impl<Ro: Role> Conn<Ro> {
             Ok(()) => {
               if let Some(s) = self.streams.get_mut(slot) {
                 s.rx = RxState::End;
+                s.clear_body_clock();
               }
               self.look(slot, sc.now, sc.timeouts);
               self.mark_stream(slot, EV_READABLE);
@@ -1472,6 +1464,7 @@ impl<Ro: Role> Conn<Ro> {
             Err(_) if fin_blind => {
               if let Some(s) = self.streams.get_mut(slot) {
                 s.rx = RxState::End;
+                s.clear_body_clock();
               }
               self.look(slot, sc.now, sc.timeouts);
               self.mark_stream(slot, EV_READABLE);
@@ -2074,10 +2067,11 @@ impl<Ro: Role> Conn<Ro> {
       None
     };
 
-    let (had_stream, server_rejected, already_over) = match self.streams.get_mut(slot) {
+    let (had_stream, server_rejected, rx_already_ended) = match self.streams.get_mut(slot) {
       Some(s) => {
-        let already = matches!(s.rx, RxState::Over);
+        let already = matches!(s.rx, RxState::End | RxState::Over);
         s.rx = RxState::Over;
+        s.clear_body_clock();
         s.blocked = false;
         s.rest = QuicBytes::new();
         if s.end_reason.is_none() {
@@ -2108,7 +2102,7 @@ impl<Ro: Role> Conn<Ro> {
     if Ro::IS_CLIENT && !by_application {
       self.mark_failed_once(slot, sc);
     }
-    if !already_over && Ro::IS_CLIENT && had_stream {
+    if !rx_already_ended && Ro::IS_CLIENT && had_stream {
       #[cfg(test)]
       let trigger_on_refused = sc.faults.refused_triggers_one_may_go;
       #[cfg(not(test))]
@@ -2148,13 +2142,24 @@ impl<Ro: Role> Conn<Ro> {
     sc: &mut Scratch<'_>,
   ) -> Result<BodyRead, Error> {
     // First drain `s.kept` (body bytes that arrived with the head).
+    let mut drained_kept = 0usize;
     while let Some(chunk) = self.streams.get_mut(slot).and_then(|s| s.kept.pop_front()) {
       let len = chunk.len();
+      drained_kept = drained_kept.saturating_add(len);
       if let Some(s) = self.streams.get_mut(slot) {
         s.kept_bytes = s.kept_bytes.saturating_sub(len);
       }
       room = room.saturating_sub(len);
       sink.push_kept(chunk);
+    }
+    if drained_kept > 0
+      && let Some(s) = self.streams.get_mut(slot)
+    {
+      s.body_late_sent = false;
+      s.events &= !EV_BODY_LATE;
+      if s.clk_body.is_some() {
+        s.clk_body = Some(sc.now);
+      }
     }
 
     if self
@@ -2876,6 +2881,17 @@ impl<Ro: Role> Conn<Ro> {
             s.excused_at = Some(sc.now);
           }
         }
+        // Sequential followers behind the active head of `seq[u]` are withheld by the scheduler
+        // rather than refused by QUIC; excuse them while the connection moves.
+        for seq in &self.sched.seq {
+          for &slot in seq.iter().skip(1) {
+            if let Some(s) = self.streams.get_mut(slot)
+              && s.clk_write.is_some()
+            {
+              s.excused_at = Some(sc.now);
+            }
+          }
+        }
       }
       for (slot, noted_given, noted_room) in refused_slots {
         let own_window_shut = self.given > noted_given || (noted_room && !excuse_despite_room);
@@ -3236,6 +3252,9 @@ impl<Ro: Role> Conn<Ro> {
 
     let indices = self.streams.all_indices();
     for slot in indices {
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.clear_body_clock();
+      }
       let Some((rx, tx, place)) = self.streams.get(slot).map(|s| (s.rx, s.tx, s.sched)) else {
         continue;
       };
@@ -3298,6 +3317,9 @@ impl<Ro: Role> Conn<Ro> {
 
     let indices = self.streams.all_indices();
     for slot in indices {
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.clear_body_clock();
+      }
       let Some((rx, tx, blocked, handed, place)) = self
         .streams
         .get(slot)
@@ -3351,12 +3373,13 @@ impl<Ro: Role> Conn<Ro> {
     };
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
-      if matches!(rx, RxState::Head | RxState::Body)
-        && let Some(s) = self.streams.get_mut(slot)
-      {
-        s.rx = RxState::Over;
-        s.blocked = false;
-        s.rest = QuicBytes::new();
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.clear_body_clock();
+        if matches!(rx, RxState::Head | RxState::Body) {
+          s.rx = RxState::Over;
+          s.blocked = false;
+          s.rest = QuicBytes::new();
+        }
       }
       self.free(slot, sc);
       self.reclaim_freed();
