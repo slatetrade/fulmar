@@ -1546,7 +1546,8 @@ impl<S: Sharing> ServerPorts<S> {
           port.peer_failed = true;
           port.received_in_call = 0;
           port.needs_stop_reading = false;
-          if !port.recv_ended {
+          // A body that nobody has begun to read goes with its stream, even if it has come whole.
+          if !port.recv_ended || !port.begun {
             port.clear_arrived();
             port.recv_ended = true;
             port.end = Some(Err(err));
