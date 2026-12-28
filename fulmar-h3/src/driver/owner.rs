@@ -673,6 +673,9 @@ const FLAG_SHUTDOWN_SENT_FOR_HANDLES: u8 = 1 << 5;
 const FLAG_FINISHED: u8 = 1 << 6;
 const FLAG_WRITE_BACKOFF: u8 = 1 << 7;
 
+/// Heap-allocated overflow queue for commands deferred across owner rounds, kept `None` while idle.
+struct CommandQueue<Ro: Role, S: Sharing>(VecDeque<Command<Ro, S>>);
+
 /// Single-task owner driving an [`Engine`], its UDP socket, timer, ports, and handle [`Inbox`].
 pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   engine: Engine<Ro>,
@@ -680,7 +683,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   io: Option<U::Socket>,
   timer: LazyTimer<U::Runtime>,
   hub: S::Ref<Hub<Ro, S>>,
-  commands: Option<Box<VecDeque<Command<Ro, S>>>>,
+  commands: Option<Box<CommandQueue<Ro, S>>>,
   staged: Option<Box<StagedPacket>>,
   closed: Option<Error>,
   ports: Option<Box<Ports<S>>>,
@@ -952,25 +955,25 @@ where
     // Unexecuted commands remain in `self.commands` at every moment so unwinding in `Drop`
     // answers all remaining `Open` and `Collect` commands.
     if let Some(cmds) = self.commands.as_mut() {
-      if cmds.is_empty() {
-        let mut buf = Vec::from(core::mem::take(&mut **cmds));
+      if cmds.0.is_empty() {
+        let mut buf = Vec::from(core::mem::take(&mut cmds.0));
         self.hub.inbox.take(&mut buf);
-        **cmds = VecDeque::from(buf);
+        cmds.0 = VecDeque::from(buf);
       } else {
         let mut incoming = Vec::new();
         self.hub.inbox.take(&mut incoming);
-        cmds.extend(incoming);
+        cmds.0.extend(incoming);
       }
     } else {
       let mut incoming = Vec::new();
       self.hub.inbox.take(&mut incoming);
       if !incoming.is_empty() {
-        self.commands = Some(Box::new(VecDeque::from(incoming)));
+        self.commands = Some(Box::new(CommandQueue(VecDeque::from(incoming))));
       }
     }
     let mut carried = 0usize;
     while carried < MAX_COMMANDS_PER_ROUND {
-      let Some(cmd) = self.commands.as_mut().and_then(|cmds| cmds.pop_front()) else {
+      let Some(cmd) = self.commands.as_mut().and_then(|cmds| cmds.0.pop_front()) else {
         break;
       };
       carried = carried.saturating_add(1);
@@ -978,10 +981,10 @@ where
       self.handle_command(cmd, now, lease);
     }
     if let Some(cmds) = self.commands.as_mut() {
-      if cmds.is_empty() && cmds.capacity() > MIN_TABLE_SHRINK {
-        cmds.shrink_to(MIN_TABLE_SHRINK);
+      if cmds.0.is_empty() && cmds.0.capacity() > MIN_TABLE_SHRINK {
+        cmds.0.shrink_to(MIN_TABLE_SHRINK);
       }
-      if !cmds.is_empty() {
+      if !cmds.0.is_empty() {
         did = true;
       }
     }
@@ -1986,7 +1989,7 @@ where
       let refusal_err = self.hub.load_refusal_or_closed();
       let stream_window = self.client_stream_window();
       let mut drain = match queued {
-        Some(cmds) => *cmds,
+        Some(cmds) => cmds.0,
         None => VecDeque::new(),
       };
       drain.extend(rest);

@@ -3343,14 +3343,10 @@ async fn quiet_and_gone() {
         "row 5: must close at 28 s after last_heard_at (not cancel time)"
       );
 
-      // Unhold RX so QUIC close finishes cleanly and check server saw 0x0100.
-      world
-        .lock()
-        .unwrap()
-        .endpoints
-        .get_mut(&c_addr)
-        .unwrap()
-        .hold_rx = false;
+      // Unhold RX if the socket is still present, then check server saw 0x0100.
+      if let Some(slot) = world.lock().unwrap().endpoints.get_mut(&c_addr) {
+        slot.hold_rx = false;
+      }
       step_paused(200, 20).await;
       assert!(
         closed
