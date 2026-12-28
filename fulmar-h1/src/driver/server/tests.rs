@@ -5,6 +5,9 @@
 mod loom;
 
 #[cfg(all(feature = "tokio", not(fulmar_loom)))]
+mod drive;
+
+#[cfg(all(feature = "tokio", not(fulmar_loom)))]
 mod idle {
   use super::super::{
     BodyWriter, Exchange, Responder, ServerConnection, ServerOptions, UpgradeError,
