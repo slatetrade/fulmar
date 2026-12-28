@@ -4,7 +4,10 @@ use crate::{engine::keys::Secret, quic::Incoming};
 use core::{fmt, time::Duration};
 use fulmar_proto::Timeouts;
 use fulmar_tls::rustls;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+  net::{IpAddr, SocketAddr},
+  sync::Arc,
+};
 
 /// Placeholder printed by [`ServerOptions`]'s [`fmt::Debug`] so secret material never appears.
 struct Redacted;
@@ -23,6 +26,7 @@ pub struct ClientOptions {
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
   pub(crate) keep_alive: Option<Duration>,
+  pub(crate) local_address: Option<IpAddr>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -37,6 +41,7 @@ impl ClientOptions {
       limits: Limits::client(),
       timeouts: Timeouts::client(),
       keep_alive: Some(Duration::from_secs(15)),
+      local_address: None,
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -66,6 +71,13 @@ impl ClientOptions {
     self
   }
 
+  /// Sets the local IP address that the client UDP socket binds to.
+  #[must_use]
+  pub fn with_local_address(mut self, address: IpAddr) -> Self {
+    self.local_address = Some(address);
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -79,6 +91,11 @@ impl ClientOptions {
   /// Returns the active keep-alive `PING` interval, if enabled.
   pub const fn keep_alive(&self) -> Option<Duration> {
     self.keep_alive
+  }
+
+  /// Returns the configured local bind IP address, if any.
+  pub const fn local_address(&self) -> Option<IpAddr> {
+    self.local_address
   }
 
   /// Returns the TLS client configuration.
@@ -111,6 +128,7 @@ impl fmt::Debug for ClientOptions {
       .field("limits", &self.limits)
       .field("timeouts", &self.timeouts)
       .field("keep_alive", &self.keep_alive)
+      .field("local_address", &self.local_address)
       .finish_non_exhaustive()
   }
 }
@@ -171,8 +189,8 @@ impl ServerOptions {
 
   /// Sets the 32-byte secret used to derive connection-ID signing and stateless-reset keys.
   ///
-  /// RFC 9000 §21.11: "servers MUST NOT generate a stateless reset if a connection with the
-  /// corresponding connection ID could be active on any endpoint using the same static key."
+  /// Per RFC 9000 §21.11, servers must not generate a stateless reset while a connection with the
+  /// corresponding connection ID could still be active on any endpoint using the same static key.
   ///
   /// When a secret is configured with this method, stateless resets are disabled by default so
   /// that rolling restarts sharing a secret do not terminate live connections on an older process.
