@@ -60,7 +60,10 @@ cfg_alloc! {
   };
   pub use classify::{ErrorObject, Inbound, Member, Message, Outcome, Refusal, classify};
   pub use codec::{Category, CodecError, DecodeError, EncodeError, JsonCodec, SerdeJson};
-  pub use encode::{encode_call, encode_error_response, encode_notification};
+  pub use encode::{
+    SuccessResponse, begin_success_response, encode_call, encode_error_response,
+    encode_notification,
+  };
   pub use http::{
     Reply, ResponseError, decode_http_response, decode_notification_reply, decode_response,
   };
