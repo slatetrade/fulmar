@@ -1507,6 +1507,21 @@ impl<Ro: Role> Conn<Ro> {
           let fin_blind = sc.faults.fin_blind;
           #[cfg(not(test))]
           let fin_blind = false;
+          #[cfg(test)]
+          let fin_flush_late = sc.faults.fin_flush_after_match;
+          #[cfg(not(test))]
+          let fin_flush_late = false;
+
+          if !fin_flush_late {
+            self.flush(sc);
+            if self
+              .streams
+              .get(slot)
+              .is_none_or(|s| matches!(s.rx, RxState::End | RxState::Over))
+            {
+              return;
+            }
+          }
 
           match fin_res {
             Ok(()) => {
@@ -1543,7 +1558,9 @@ impl<Ro: Role> Conn<Ro> {
               self.surprise(slot, sc);
             }
           }
-          self.flush(sc);
+          if fin_flush_late {
+            self.flush(sc);
+          }
           if Ro::IS_CLIENT
             && self.streams.get(slot).is_some_and(|s| {
               s.rx == RxState::Over && matches!(s.tx, TxState::Open | TxState::Ending)
@@ -2348,6 +2365,17 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
+  /// Closes the connection if `self.core` has failed, returning whether the core is failed.
+  fn core_is_over(&mut self, sc: &mut Scratch<'_>) -> bool {
+    if !self.core.is_failed() {
+      return false;
+    }
+    if !matches!(self.stage, Stage::Closing | Stage::Closed) {
+      self.core_events(sc);
+    }
+    true
+  }
+
   /// Drains `h3-proto` events.
   ///
   /// Returns whether at least one event was drained.
@@ -2355,12 +2383,14 @@ impl<Ro: Role> Conn<Ro> {
     let mut saw_any = false;
     while let Some(event) = self.core.poll_event() {
       saw_any = true;
-      if self.stage == Stage::Closing {
+      if matches!(self.stage, Stage::Closing | Stage::Closed) {
         continue;
       }
       match event {
         H3Event::StreamUnblocked(id) => {
-          self.unblocked(id, sc);
+          if !self.core.is_failed() {
+            self.unblocked(id, sc);
+          }
         }
         H3Event::ConnError(h3_err) => {
           let code = Code::new(h3_err.code());
@@ -2451,6 +2481,15 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
       self.core.consume_transmit(len);
+    }
+
+    #[cfg(test)]
+    let check_core_over = !sc.faults.skip_flush_core_over;
+    #[cfg(not(test))]
+    let check_core_over = true;
+
+    if check_core_over && self.core_is_over(sc) {
+      return;
     }
 
     if self.stage == Stage::Closing {

@@ -41,7 +41,7 @@ pub(in crate::engine) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8
 }
 
 /// Encodes an HTTP/3 `DATA` frame (type `0x00`).
-pub(in crate::engine) fn encode_data(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_data(payload: &[u8]) -> Vec<u8> {
   encode_frame(0x00, payload)
 }
 
@@ -191,10 +191,7 @@ pub(in crate::engine) fn encode_post_headers(path: &[u8], content_length: Option
 }
 
 /// Standard minimal response `HEADERS` frame (`:status`, optional `content-length`).
-pub(in crate::engine) fn encode_response_headers(
-  status: &[u8],
-  content_length: Option<u64>,
-) -> Vec<u8> {
+pub(crate) fn encode_response_headers(status: &[u8], content_length: Option<u64>) -> Vec<u8> {
   let cl_str = content_length.map(|n| n.to_string());
   let mut fields: Vec<(&[u8], &[u8])> = vec![(b":status", status)];
   if let Some(ref s) = cl_str {
@@ -205,25 +202,25 @@ pub(in crate::engine) fn encode_response_headers(
 
 /// Stream state recorded on [`BarePeer`] for test assertions.
 #[derive(Default, Debug)]
-pub(in crate::engine) struct PeerStream {
-  pub(in crate::engine) recv: Vec<u8>,
-  pub(in crate::engine) fin: bool,
+pub(crate) struct PeerStream {
+  pub(crate) recv: Vec<u8>,
+  pub(crate) fin: bool,
   pub(in crate::engine) reset_code: Option<u64>,
   pub(in crate::engine) stopped_code: Option<u64>,
 }
 
 /// Bare `quinn-proto` endpoint + single connection used as a controllable test peer.
-pub(in crate::engine) struct BarePeer {
+pub(crate) struct BarePeer {
   pub(in crate::engine) endpoint: Endpoint,
   pub(in crate::engine) handle: Option<ConnectionHandle>,
-  pub(in crate::engine) conn: Option<Connection>,
+  pub(crate) conn: Option<Connection>,
   pub(in crate::engine) local: SocketAddr,
-  pub(in crate::engine) connected: bool,
+  pub(crate) connected: bool,
   pub(in crate::engine) lost: Option<ConnectionError>,
   pub(in crate::engine) drained: bool,
-  pub(in crate::engine) opened_bi: VecDeque<StreamId>,
+  pub(crate) opened_bi: VecDeque<StreamId>,
   pub(in crate::engine) opened_uni: VecDeque<StreamId>,
-  pub(in crate::engine) streams: BTreeMap<StreamId, PeerStream>,
+  pub(crate) streams: BTreeMap<StreamId, PeerStream>,
   pub(in crate::engine) auto_read: bool,
   buf: Vec<u8>,
 }
@@ -275,7 +272,16 @@ impl BarePeer {
     local: SocketAddr,
     transport: TransportConfig,
   ) -> Self {
-    let tls = ServerTls::new(Arc::new(certs.server.clone())).unwrap();
+    Self::server_with_tls(Arc::new(certs.server.clone()), local, transport)
+  }
+
+  /// Builds a bare server peer using an explicit rustls `ServerConfig` and custom `transport`.
+  pub(crate) fn server_with_tls(
+    server_tls: Arc<fulmar_tls::rustls::ServerConfig>,
+    local: SocketAddr,
+    transport: TransportConfig,
+  ) -> Self {
+    let tls = ServerTls::new(server_tls).unwrap();
     let mut scfg = QuicServerConfig::with_crypto(tls);
     scfg.transport_config(Arc::new(transport));
     Self::from_server_config(local, scfg)
@@ -316,7 +322,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn transport_from_limits(limits: Limits) -> TransportConfig {
+  pub(crate) fn transport_from_limits(limits: Limits) -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(limits.max_request_streams()))
       .max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams()))
@@ -327,7 +333,7 @@ impl BarePeer {
   }
 
   /// Feeds one arrived datagram into the bare peer and processes events.
-  pub(in crate::engine) fn handle_datagram(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
+  pub(crate) fn handle_datagram(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
     self.buf.clear();
     let dgram = QuicBuffer::from(data);
     if let Some(ev) = self
@@ -353,14 +359,14 @@ impl BarePeer {
     self.poll_all();
   }
 
-  pub(in crate::engine) fn handle_timeout(&mut self, now: Instant) {
+  pub(crate) fn handle_timeout(&mut self, now: Instant) {
     if let Some(conn) = self.conn.as_mut() {
       conn.handle_timeout(now);
     }
     self.poll_all();
   }
 
-  pub(in crate::engine) fn poll_timeout(&mut self) -> Option<Instant> {
+  pub(crate) fn poll_timeout(&mut self) -> Option<Instant> {
     self.conn.as_mut().and_then(Connection::poll_timeout)
   }
 
@@ -384,7 +390,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn poll_all(&mut self) {
+  pub(crate) fn poll_all(&mut self) {
     for _ in 0..16 {
       let mut progressed = false;
       while let Some(ev) = self.conn.as_mut().and_then(Connection::poll) {
@@ -496,11 +502,7 @@ impl BarePeer {
   }
 
   /// Writes as much of `data` as QUIC accepts immediately, returning bytes written.
-  pub(in crate::engine) fn write(
-    &mut self,
-    id: StreamId,
-    data: &[u8],
-  ) -> Result<usize, WriteError> {
+  pub(crate) fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError> {
     let conn = self.conn.as_mut().expect("no conn");
     let mut written_total = 0;
     let mut rem = QuicBytes::copy_from_slice(data);
@@ -521,7 +523,7 @@ impl BarePeer {
     Ok(written_total)
   }
 
-  pub(in crate::engine) fn finish(&mut self, id: StreamId) {
+  pub(crate) fn finish(&mut self, id: StreamId) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn.send_stream(id).finish();
     }
@@ -555,7 +557,7 @@ impl BarePeer {
 
   /// Opens the three standard peer critical streams (control + empty SETTINGS, QPACK encoder,
   /// QPACK decoder) and returns `(control_id, enc_id, dec_id)`.
-  pub(in crate::engine) fn open_h3_critical(
+  pub(crate) fn open_h3_critical(
     &mut self,
     settings: &[(u64, u64)],
   ) -> (StreamId, StreamId, StreamId) {

@@ -1236,3 +1236,128 @@ fn verify_server_allocations(t0: Instant) {
     );
   }
 }
+
+#[test]
+fn server_request_capacity_tracks_last_request() {
+  let t0 = Instant::now();
+  let options = Options::server();
+  let mut srv = Engine::<Server, &'static [u8]>::new(&options, t0).expect("srv");
+  let mut cli = ClientPeer::new();
+  let mut exp = 0u64;
+
+  let hs = cli.take_tx();
+  srv.receive(t0, &hs, |_| {}).expect("hs");
+  drain_server_to_client(&mut srv, &mut cli, t0, &mut exp);
+  let hs_ack = cli.take_tx();
+  if !hs_ack.is_empty() {
+    srv.receive(t0, &hs_ack, |_| {}).expect("ack");
+  }
+  drain_server_to_client(&mut srv, &mut cli, t0, &mut exp);
+
+  let mut srv_wire = Vec::with_capacity(256);
+  let mut exchange = |headers: &[(&str, &str)]| -> (usize, RequestHead) {
+    let _ = cli.send_get("/track", headers);
+    let req_wire = cli.take_tx();
+    srv_wire.clear();
+    let (blocks, head) = common::allocations(|| {
+      let mut key = None;
+      let mut head = None;
+      srv
+        .receive(t0, &req_wire, |item| {
+          if let Inbound::Request(mut r) = item {
+            head = r.take_head();
+            key = Some(r.key());
+          }
+        })
+        .expect("recv");
+      let key = key.expect("key");
+      let _ = srv
+        .respond(
+          t0,
+          key,
+          ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .expect("resp");
+      srv.release(t0, key);
+      loop {
+        srv.fill(t0);
+        if srv.outbound().is_empty() {
+          break;
+        }
+        let mut slices = [IoSlice::new(&[]); 64];
+        let n = srv.outbound().slices(&mut slices);
+        let mut chunk_len = 0usize;
+        for s in &slices[..n] {
+          srv_wire.extend_from_slice(s);
+          chunk_len += s.len();
+        }
+        srv.taken(chunk_len).expect("taken");
+        exp += chunk_len as u64;
+        srv.written(t0, exp, exp);
+      }
+      head.expect("head")
+    });
+    cli.feed(&srv_wire).expect("cli feed");
+    let _ = cli.take_tx();
+    (blocks, head)
+  };
+
+  let two = [("x-one", "alpha"), ("x-two", "beta")];
+  let owned_thirty: Vec<(String, String)> = (0..30)
+    .map(|i| (format!("x-f{i:02}"), format!("value-number-{i:02}")))
+    .collect();
+  let thirty: Vec<(&str, &str)> = owned_thirty
+    .iter()
+    .map(|(k, v)| (k.as_str(), v.as_str()))
+    .collect();
+
+  // Warm up with a 2-field request; the next 2-field request fits in 3 blocks (no reallocs).
+  let (_, head1) = exchange(&two);
+  assert_eq!(head1.fields().len(), 2);
+  let (blocks_two, head2) = exchange(&two);
+  assert_eq!(head2.fields().len(), 2);
+  assert_eq!(
+    blocks_two, 3,
+    "steady 2-field request must allocate 3 blocks"
+  );
+
+  // A 30-field request behind a 2-field request grows past the small initial room and stays intact.
+  let (blocks_grow, head30) = exchange(&thirty);
+  assert!(
+    blocks_grow > 3,
+    "30-field request behind 2-field request must grow from small room (got {blocks_grow})"
+  );
+  assert_eq!(head30.fields().len(), 30);
+  for (name, value) in &thirty {
+    assert_eq!(head30.fields().get(name), Some(value.as_bytes()));
+  }
+
+  // A second 30-field request uses the updated room and needs only 3 blocks (no reallocs).
+  let (blocks_thirty_steady, head30_b) = exchange(&thirty);
+  assert_eq!(head30_b.fields().len(), 30);
+  assert_eq!(
+    blocks_thirty_steady, 3,
+    "steady 30-field request must fit in 3 blocks once sized from the last request"
+  );
+
+  // A 2-field request behind 30 fields scales the connection room back down.
+  let (_, head_back_two) = exchange(&two);
+  assert_eq!(head_back_two.fields().len(), 2);
+  let (blocks_regrow, head30_c) = exchange(&thirty);
+  assert!(
+    blocks_regrow > 3,
+    "30-field request after scaling back down to 2 fields must grow again (got {blocks_regrow})"
+  );
+  assert_eq!(head30_c.fields().len(), 30);
+
+  // A 0-field request behind 2 fields allocates only the target block (0 blocks for Fields).
+  let (_, _) = exchange(&two);
+  let (blocks_zero_fields, head0) = exchange(&[]);
+  assert!(head0.fields().is_empty());
+  assert_eq!(
+    blocks_zero_fields, 1,
+    "0-field request must allocate only the target block"
+  );
+}

@@ -95,3 +95,64 @@ fn three_allocations() {
   drop(client);
   server.join().unwrap();
 }
+
+#[cfg(feature = "h2")]
+#[test]
+fn h2_exchange_into_parts_does_not_allocate() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_http::{
+    AcceptorOptions, Response, Version,
+    tokio::{ServerConnection, ServerOptions},
+  };
+  use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+
+  rt.block_on(async {
+    let listener =
+      agnostic_net::tokio::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let client_opts = ClientOptions::new()
+      .with_versions(&[Version::H2])
+      .with_h2_prior_knowledge(true);
+    let client = ClientHandle::new(client_opts).unwrap();
+    let url = format!("http://{addr}/unboxed");
+
+    let client_task = tokio::spawn(async move {
+      let resp = client
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      resp.into_body().collect(1024).await.unwrap()
+    });
+
+    let (tcp, _) = listener.accept().await.unwrap();
+    let server_opts = ServerOptions::new(AcceptorOptions::new()).unwrap();
+    let mut conn = ServerConnection::accept(tcp, &server_opts).await.unwrap();
+    assert_eq!(conn.version(), Version::H2);
+
+    let exchange = conn.next_request().await.unwrap().unwrap();
+    let (blocks, (request, responder)) = common::allocations(|| exchange.into_parts());
+    assert_eq!(request.head().path(), "/unboxed");
+    assert_eq!(
+      blocks, 0,
+      "HTTP/2 Exchange::into_parts must not allocate a boxed responder (got {blocks})"
+    );
+
+    conn
+      .drive_with(responder.respond(Response::new(StatusCode::OK).with_body("ok")))
+      .await
+      .unwrap();
+    conn.shutdown();
+    while conn.next_request().await.unwrap().is_some() {}
+
+    assert_eq!(client_task.await.unwrap(), b"ok");
+  });
+}

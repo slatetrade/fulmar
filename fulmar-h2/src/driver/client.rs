@@ -558,6 +558,10 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.len()
   }
 
+  fn maybe_shrink(ports: &mut Self::Ports) {
+    ports.maybe_shrink();
+  }
+
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,

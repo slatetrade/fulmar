@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "server-fulmar"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+count = ["socket-server-common/count"]
+
+[dependencies]
+socket-server-common = { path = "../server-common" }
+fulmar-http = { path = "../../../fulmar-http", features = ["h2", "tls-aws-lc-rs"] }
+fulmar-tls = { path = "../../../fulmar-tls", features = ["tls-aws-lc-rs"] }
+agnostic-net = { version = "=0.4.3", features = ["tokio"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

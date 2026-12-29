@@ -4526,3 +4526,301 @@ async fn panic_after_head_answer_still_wakes_caller() {
   pair.server_task.abort();
   pair.pump_task.abort();
 }
+
+// ============================================================================
+// 26. core_failure_ends_both_streamed_bodies_through_driver
+// ============================================================================
+
+async fn run_truncating_bare_server(
+  mut peer: crate::engine::tests::peer::BarePeer,
+  io: SimSocket,
+  stop: Arc<AtomicBool>,
+  mut send_trunc_a: ::tokio::sync::oneshot::Receiver<()>,
+) {
+  use crate::engine::tests::peer::{encode_data, encode_response_headers};
+  use std::io::IoSliceMut;
+
+  const B_BODY_LEN: usize = 128 * 1024;
+  let mut critical_opened = false;
+  let mut id_a: Option<crate::quic::StreamId> = None;
+  let mut id_b: Option<crate::quic::StreamId> = None;
+  let mut a_head_sent = false;
+  let mut b_wire: Option<Vec<u8>> = None;
+  let mut b_pos = 0usize;
+  let mut b_finished = false;
+  let mut a_trunc_sent = false;
+  let mut trunc_triggered = false;
+
+  let mut rx_bufs = vec![vec![0u8; 4096]; 8];
+  let mut rx_metas = [quinn_udp::RecvMeta::default(); 8];
+  let mut tx_buf = Vec::with_capacity(16_384);
+  let mut sleep: Option<Pin<Box<::tokio::time::Sleep>>> = None;
+  let mut sleep_at: Option<Instant> = None;
+
+  let flush_peer = |peer: &mut crate::engine::tests::peer::BarePeer,
+                    io: &SimSocket,
+                    tx_buf: &mut Vec<u8>,
+                    now: Instant| {
+    peer.poll_all();
+    while let Some(conn) = peer.conn.as_mut() {
+      tx_buf.clear();
+      let Some(tx) = conn.poll_transmit(now, 10, tx_buf) else {
+        break;
+      };
+      let qtx = quinn_udp::Transmit {
+        destination: tx.destination,
+        ecn: None,
+        contents: tx_buf,
+        segment_size: tx.segment_size,
+        src_ip: None,
+      };
+      let _ = io.try_send(&qtx);
+      peer.poll_all();
+    }
+  };
+
+  while !stop.load(Ordering::Acquire) {
+    let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    peer.poll_all();
+
+    if peer.connected && !critical_opened {
+      let _ = peer.open_h3_critical(&[]);
+      critical_opened = true;
+    }
+
+    while let Some(bid) = peer.opened_bi.pop_front() {
+      if id_a.is_none() {
+        id_a = Some(bid);
+      } else if id_b.is_none() {
+        id_b = Some(bid);
+      }
+    }
+
+    if let Some(sa) = id_a
+      && !a_head_sent
+      && peer.streams.get(&sa).is_some_and(|s| s.fin)
+    {
+      let mut a_init = encode_response_headers(b"200", Some(64 * 1024));
+      a_init.extend_from_slice(&encode_data(&[b'a'; 1_024]));
+      let _ = peer.write(sa, &a_init);
+      a_head_sent = true;
+    }
+
+    if let Some(sb) = id_b
+      && b_wire.is_none()
+      && peer.streams.get(&sb).is_some_and(|s| s.fin)
+    {
+      let mut bw = encode_response_headers(b"200", Some(B_BODY_LEN as u64));
+      let b_payload = vec![b'b'; B_BODY_LEN];
+      bw.extend_from_slice(&encode_data(&b_payload));
+      b_wire = Some(bw);
+    }
+
+    if let (Some(sb), Some(bw)) = (id_b, b_wire.as_ref())
+      && !b_finished
+    {
+      if b_pos < bw.len()
+        && let Ok(n) = peer.write(sb, &bw[b_pos..])
+      {
+        b_pos += n;
+      }
+      if b_pos == bw.len() {
+        peer.finish(sb);
+        b_finished = true;
+      }
+    }
+
+    if trunc_triggered
+      && !a_trunc_sent
+      && let Some(sa) = id_a
+    {
+      let mut trunc = encode_data(&[b'x'; 4_096]);
+      trunc.truncate(trunc.len() - 1_024);
+      let _ = peer.write(sa, &trunc);
+      peer.finish(sa);
+      a_trunc_sent = true;
+    }
+
+    flush_peer(&mut peer, &io, &mut tx_buf, now);
+
+    let timeout_at = peer.poll_timeout();
+    let woke = core::future::poll_fn(|cx| {
+      if stop.load(Ordering::Acquire) {
+        return Poll::Ready(0usize);
+      }
+      let mut slices: Vec<IoSliceMut<'_>> = rx_bufs
+        .iter_mut()
+        .map(|b| IoSliceMut::new(b.as_mut_slice()))
+        .collect();
+      if let Poll::Ready(Ok(n)) = io.poll_recv(cx, &mut slices, &mut rx_metas) {
+        return Poll::Ready(n);
+      }
+      if !trunc_triggered && let Poll::Ready(res) = Pin::new(&mut send_trunc_a).poll(cx) {
+        if res.is_ok() {
+          trunc_triggered = true;
+        }
+        return Poll::Ready(0);
+      }
+      if let Some(target) = timeout_at {
+        match (&mut sleep, sleep_at) {
+          (Some(sl), Some(prev)) if prev == target => {
+            if sl.as_mut().poll(cx).is_ready() {
+              sleep_at = None;
+              return Poll::Ready(0);
+            }
+          }
+          (Some(sl), _) => {
+            sl.as_mut().reset(target.into());
+            sleep_at = Some(target);
+            if sl.as_mut().poll(cx).is_ready() {
+              sleep_at = None;
+              return Poll::Ready(0);
+            }
+          }
+          (None, _) => {
+            let mut sl = Box::pin(::tokio::time::sleep_until(target.into()));
+            sleep_at = Some(target);
+            if sl.as_mut().poll(cx).is_ready() {
+              sleep_at = None;
+              return Poll::Ready(0);
+            }
+            sleep = Some(sl);
+          }
+        }
+      }
+      Poll::Pending
+    })
+    .await;
+
+    let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    for (buf, meta) in rx_bufs.iter().zip(rx_metas.iter()).take(woke) {
+      peer.handle_datagram(now, meta.addr, &buf[..meta.len]);
+    }
+    if peer.poll_timeout().is_some_and(|t| t <= now) {
+      peer.handle_timeout(now);
+    }
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn core_failure_ends_both_streamed_bodies_through_driver() {
+  use crate::engine::tests::peer::BarePeer;
+  use std::error::Error as StdError;
+
+  fn source_code(err: &Error) -> Option<u64> {
+    err
+      .source()
+      .and_then(|s| s.downcast_ref::<Error>())
+      .and_then(Error::code)
+  }
+
+  let certs = make_certs();
+  let c_limits = Limits::client()
+    .with_body_buffer(16 * 1024)
+    .with_stream_window(256 * 1024)
+    .with_connection_window(512 * 1024);
+  let c_cfg = make_client_config(&certs, c_limits, Timeouts::client(), None);
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(2601, start);
+  let s_addr = sim_addr(80, 443);
+  let c_addr = sim_addr(81, 22601);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let srv_io = SimSocket::bind(world.clone(), s_addr);
+  let peer = BarePeer::server_with_tls(
+    certs.server.clone(),
+    s_addr,
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8)),
+  );
+  let (trunc_tx, trunc_rx) = ::tokio::sync::oneshot::channel();
+  let srv_stop = Arc::new(AtomicBool::new(false));
+  let srv_task = ::tokio::spawn(run_truncating_bare_server(
+    peer,
+    srv_io,
+    srv_stop.clone(),
+    trunc_rx,
+  ));
+
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let (conn, driver) = bounded(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ))
+  .await
+  .expect("handshake succeeds");
+  let driver_task = ::tokio::spawn(driver);
+
+  // Open A first so stream ordering between A and B is deterministic, and start reading A's body.
+  let resp_a = bounded(conn.send_request(Request::get("https://localhost/a").unwrap()))
+    .await
+    .expect("A response head succeeds");
+  let mut body_a = resp_a.into_body();
+  let first_a = bounded(body_a.data())
+    .await
+    .expect("A yields initial chunk")
+    .expect("A initial chunk is Ok");
+  assert_eq!(first_a.len(), 1_024);
+
+  // Open B (whole 128 KiB response + FIN), read one chunk so B is half read while the rest sits
+  // in QUIC behind the 16 KiB body_buffer.
+  let resp_b = bounded(conn.send_request(Request::get("https://localhost/b").unwrap()))
+    .await
+    .expect("B response head succeeds");
+  let mut body_b = resp_b.into_body();
+  let first_b = bounded(body_b.data())
+    .await
+    .expect("B yields initial chunk")
+    .expect("B initial chunk is Ok");
+  let mut read_b = first_b.len();
+  assert!(read_b > 0 && read_b < 128 * 1024);
+
+  // Let the rest of B's 128 KiB response + FIN arrive in client QUIC before truncating A.
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+  trunc_tx.send(()).unwrap();
+
+  let err_a = loop {
+    match bounded(body_a.data()).await {
+      Some(Ok(_)) => {}
+      Some(Err(err)) => break err,
+      None => panic!("truncated stream A ended cleanly"),
+    }
+  };
+  assert_eq!(err_a.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    source_code(&err_a),
+    Some(Code::FRAME_ERROR.get()),
+    "stream A must carry H3_FRAME_ERROR: {err_a:?}"
+  );
+
+  let err_b = loop {
+    match bounded(body_b.data()).await {
+      Some(Ok(chunk)) => read_b += chunk.len(),
+      Some(Err(err)) => break err,
+      None => panic!("sibling stream B ended cleanly after {read_b} bytes"),
+    }
+  };
+  assert!(read_b < 128 * 1024, "B must not complete after core error");
+  assert_eq!(err_b.kind(), ErrorKind::Protocol);
+  assert_eq!(
+    source_code(&err_b),
+    Some(Code::FRAME_ERROR.get()),
+    "stream B must carry H3_FRAME_ERROR: {err_b:?}"
+  );
+
+  drop(body_a);
+  drop(body_b);
+  drop(conn);
+  let drv_err = bounded(driver_task)
+    .await
+    .unwrap()
+    .expect_err("driver must finish with connection protocol error");
+  assert_eq!(drv_err.kind(), ErrorKind::Protocol);
+  assert_eq!(drv_err.code(), Some(Code::FRAME_ERROR.get()));
+
+  srv_stop.store(true, Ordering::Release);
+  pump_stop.store(true, Ordering::Release);
+  srv_task.abort();
+  pump_task.abort();
+}
