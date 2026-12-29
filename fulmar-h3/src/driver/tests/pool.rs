@@ -258,7 +258,9 @@ impl SimSocketPool {
   }
 }
 
-type ServerHub = Arc<Hub<Server, fulmar_proto::mux::Threads>>;
+type ServerHub = <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
+  Hub<Server, fulmar_proto::mux::Threads>,
+>;
 
 type PathEchoServer = (
   Arc<Mutex<Vec<String>>>,
