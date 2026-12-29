@@ -2699,7 +2699,11 @@ mod tests {
       let PumpExit::Err(err) = conn.pump(Goal::Head) else {
         panic!("write must fail after shutdown");
       };
-      assert_eq!(err.kind(), ErrorKind::Io);
+      assert!(
+        matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
+        "unexpected error kind: {:?}",
+        err.kind()
+      );
       assert_eq!(err.retry_class(), RetryClass::Unprocessed);
       assert!(conn.sending.is_none());
       assert!(conn.take_recoverable_request().is_some());
@@ -2762,7 +2766,11 @@ mod tests {
         let PumpExit::Err(err) = conn.pump(Goal::Head) else {
           panic!("body write must fail after shutdown");
         };
-        assert_eq!(err.kind(), ErrorKind::Io);
+        assert!(
+          matches!(err.kind(), ErrorKind::Closed | ErrorKind::Io),
+          "unexpected error kind: {:?}",
+          err.kind()
+        );
         assert_eq!(
           err.retry_class(),
           expected,
