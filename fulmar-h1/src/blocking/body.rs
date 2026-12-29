@@ -40,6 +40,9 @@ pub enum SendBody {
   /// In-memory body (empty, full bytes, or full bytes with trailers).
   Known(Body),
   /// Synchronous reader streamed during the exchange with the declared [`BodyLength`].
+  ///
+  /// With [`BodyLength::Exact`], the reader is asked for at most the remaining bytes and is not
+  /// read again once that many have been taken.
   Reader(Box<dyn io::Read + Send>, BodyLength),
 }
 

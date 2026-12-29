@@ -22173,9 +22173,9 @@ mod qpack_loop_properties {
       }
     }
 
-    fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> bool {
+    fn feed_server_request(&mut self, sid_u64: u64, chunk: &[u8]) -> usize {
       let sid = StreamId::new(sid_u64);
-      let consumed = match self.server.handle_stream(sid, chunk, &mut self.sc) {
+      let taken = match self.server.handle_stream(sid, chunk, &mut self.sc) {
         Ok(mut frames) => {
           while let Some(frame) = frames.next().expect("server request frame must decode") {
             match frame {
@@ -22197,16 +22197,19 @@ mod qpack_loop_properties {
               _ => panic!("unexpected frame variant on server request stream"),
             }
           }
-          true
+          frames.taken()
         }
         Err(Error::Blocked) => {
           self.server_blocked.insert(sid_u64);
-          false
+          0
         }
         Err(e) => panic!("unexpected server handle_stream error on stream {sid_u64}: {e:?}"),
       };
+      if self.server.is_stream_blocked(sid) {
+        self.server_blocked.insert(sid_u64);
+      }
       self.drain_server_events();
-      consumed
+      taken
     }
 
     fn poll_client(&mut self, partial: Option<u8>) -> bool {
@@ -22397,10 +22400,11 @@ mod qpack_loop_properties {
                 .take(k)
                 .copied()
                 .collect();
-              if self.feed_server_request(sid_u64, &chunk)
+              let taken = self.feed_server_request(sid_u64, &chunk);
+              if taken > 0
                 && let Some(q) = self.net_c_req.get_mut(&sid_u64)
               {
-                q.drain(..k);
+                q.drain(..taken);
               }
             } else if let Some(&sid_u64) = self.net_c_fin.iter().find(|&&id| {
               !self.dead.contains(&id)
@@ -22504,9 +22508,10 @@ mod qpack_loop_properties {
           if chunk.is_empty() {
             continue;
           }
-          if self.feed_server_request(sid_u64, &chunk) {
+          let taken = self.feed_server_request(sid_u64, &chunk);
+          if taken > 0 {
             if let Some(q) = self.net_c_req.get_mut(&sid_u64) {
-              q.clear();
+              q.drain(..taken);
             }
             progress = true;
           }
@@ -22671,7 +22676,7 @@ mod qpack_loop_properties {
   }
 
   proptest! {
-    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 32 }))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 256 }))]
 
     #[test]
     fn qpack_encoder_decoder_connection_loop(

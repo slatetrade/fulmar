@@ -46,7 +46,9 @@ pub trait BodySource: Send {
   /// and [`Body::length`] gives the last answer.
   ///
   /// Nobody counts whether that many come. A source whose peer has ended too early says so with an
-  /// error, and never with the end.
+  /// error, and never with the end. Over HTTP/1.1, a sender stops asking a source with
+  /// [`BodyLength::Exact`] once that many bytes have been taken; a piece longer than what is left,
+  /// or an earlier end, is an error.
   fn length(&self) -> BodyLength {
     BodyLength::Unknown
   }
