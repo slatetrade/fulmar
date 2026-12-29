@@ -3540,5 +3540,127 @@ fn hq_is_the_same_engine() {
       panic!("hq client seam failed on seed {seed}: {}", finding.0);
     }
   }
-  eprintln!("hq seam: {seeds} server + {seeds} client seeds passed");
+  verify_hq_shutdown_cutoff(&certs);
+  eprintln!("hq seam: {seeds} server + {seeds} client seeds + shutdown cutoff passed");
+}
+
+/// Verifies that holding one `Hq` transfer open across server shutdown's final `goaway()` cutoff
+/// rejects later requests without `Event::Head` while allowing the open transfer to complete.
+#[cfg(feature = "interop")]
+fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
+  let start = epoch();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(0x4851_0009, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(9));
+  let mut peer_transport = BarePeer::transport_from_limits(Limits::client());
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let (mut peer, sid) =
+    connect_peer_to_server(&mut net, certs, peer_transport, &mut server, sa, ca);
+
+  // Open first request and deliver it to the application without responding yet.
+  let s1 = peer.open_bi().unwrap();
+  peer.write(s1, b"GET /open\r\n").unwrap();
+  peer.finish(s1);
+  let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    drive_until,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  let k1 = evs
+    .iter()
+    .find_map(|e| match *e {
+      Event::Head(k) => Some(k),
+      _ => None,
+    })
+    .expect("first hq request must produce Head");
+  let req1 = server.take_request(k1).expect("first hq request missing");
+  assert_eq!(req1.head().path(), "/open");
+
+  // Begin graceful shutdown and advance past the first `last_call` so `core.goaway()` fires.
+  server.shutdown(net.now(), sid);
+  evs.clear();
+  let cutoff_until = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    cutoff_until,
+    &mut evs,
+    |s, _, _| {
+      s.get(sid).is_some_and(|c| {
+        matches!(
+          c.goaway_step,
+          crate::engine::stream::GoAwayStep::Final
+            | crate::engine::stream::GoAwayStep::ReadyToClose
+        )
+      })
+    },
+  );
+
+  // A new request after the cutoff must be rejected with REQUEST_REJECTED and no Event::Head.
+  let s2 = peer.open_bi().unwrap();
+  peer.write(s2, b"GET /late\r\n").unwrap();
+  peer.finish(s2);
+  evs.clear();
+  let rej_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    rej_until,
+    &mut evs,
+    |_, p, _| p.streams.get(&s2).and_then(|ps| ps.reset_code).is_some(),
+  );
+  assert!(
+    !evs.iter().any(|ev| matches!(ev, Event::Head(_))),
+    "late hq request after goaway cutoff must not produce Head"
+  );
+  assert_eq!(
+    peer.streams.get(&s2).and_then(|ps| ps.reset_code),
+    Some(Code::REQUEST_REJECTED.get()),
+    "late hq request must be reset with REQUEST_REJECTED"
+  );
+
+  // Original open request still completes cleanly.
+  server
+    .respond(
+      net.now(),
+      k1,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(2),
+      false,
+    )
+    .unwrap();
+  let _ = server.send(net.now(), k1, Bytes::from(b"ok".to_vec()));
+  server.finish(net.now(), k1, None).unwrap();
+  server.release(net.now(), k1);
+  let done_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    done_until,
+    &mut evs,
+    |_, p, _| p.streams.get(&s1).is_some_and(|ps| ps.fin),
+  );
+  let ps1 = peer.streams.get(&s1).unwrap();
+  assert!(ps1.fin);
+  assert_eq!(ps1.recv, b"ok");
+  assert!(
+    server
+      .get(sid)
+      .is_none_or(|c| c.streams.is_empty() && c.core.hq_stream_count() == 0),
+    "hq server connection must have zero leaked streams after shutdown"
+  );
 }

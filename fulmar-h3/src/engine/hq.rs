@@ -128,6 +128,8 @@ fn is_valid_path(path: &[u8]) -> bool {
 /// Sans-I/O HTTP/0.9 (`hq-interop`) connection core implementing the `H3Core` call surface.
 pub(crate) struct Hq {
   is_client: bool,
+  highest_req_id: Option<u64>,
+  goaway_cutoff: Option<u64>,
   streams: HashMap<u64, HqStream>,
   transmits: VecDeque<StreamKind>,
   encoded: Vec<u8>,
@@ -137,6 +139,8 @@ impl Hq {
   pub(crate) fn new_client() -> Self {
     Self {
       is_client: true,
+      highest_req_id: None,
+      goaway_cutoff: None,
       streams: HashMap::new(),
       transmits: VecDeque::new(),
       encoded: Vec::new(),
@@ -146,6 +150,8 @@ impl Hq {
   pub(crate) fn new_server() -> Self {
     Self {
       is_client: false,
+      highest_req_id: None,
+      goaway_cutoff: None,
       streams: HashMap::new(),
       transmits: VecDeque::new(),
       encoded: Vec::new(),
@@ -200,7 +206,12 @@ impl Hq {
 
   pub(crate) fn provide_stream(&mut self, role: StreamRole, id: H3StreamId) -> Provided {
     if !self.is_client && role == StreamRole::Request {
-      let _ = self.streams.entry(id.get()).or_insert_with(|| HqStream {
+      let raw_id = id.get();
+      if self.goaway_cutoff.is_some_and(|cut| raw_id >= cut) {
+        return Provided::Rejected;
+      }
+      self.highest_req_id = Some(self.highest_req_id.map_or(raw_id, |prev| prev.max(raw_id)));
+      let _ = self.streams.entry(raw_id).or_insert_with(|| HqStream {
         rx: HqRx::RequestLine(Vec::new()),
         tx_open: false,
         tx_done: false,
@@ -527,7 +538,13 @@ impl Hq {
     Ok(())
   }
 
-  pub(crate) const fn goaway(&mut self) -> Result<Option<u64>, H3ProtoError> {
-    Ok(None)
+  pub(crate) fn goaway(&mut self) -> Result<Option<u64>, H3ProtoError> {
+    if self.is_client {
+      return Ok(None);
+    }
+    let cutoff = *self
+      .goaway_cutoff
+      .get_or_insert_with(|| self.highest_req_id.map_or(0, |id| id.saturating_add(4)));
+    Ok(Some(cutoff))
   }
 }
