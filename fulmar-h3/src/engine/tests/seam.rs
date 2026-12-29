@@ -3080,7 +3080,7 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
   let mut ended_ok: BTreeMap<usize, bool> = BTreeMap::new();
   let mut buf = Vec::with_capacity(16_384);
 
-  for _step in 0..400 {
+  for _step in 0..800 {
     if !scripts.is_empty() {
       let idx = rng.range(scripts.len());
       let sc = &mut scripts[idx];
@@ -3091,7 +3091,8 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
           sc.reset_sent = true;
           peer.reset(sc.id, Code::REQUEST_CANCELLED.get());
         } else if sc.pos < sc.wire.len() {
-          let take = (1 + rng.range(8)).min(sc.wire.len() - sc.pos);
+          let chunk_max = if sc.wire.len() > 128 { 512 } else { 8 };
+          let take = (1 + rng.range(chunk_max)).min(sc.wire.len() - sc.pos);
           if let Ok(n) = peer.write(sc.id, &sc.wire[sc.pos..sc.pos + take]) {
             sc.pos += n;
           }
@@ -3197,8 +3198,15 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
 
     check_server_invariants(&server, sid, max_req as usize, &peer, &active)?;
 
-    if scripts.iter().all(|s| s.finished || s.reset_sent)
-      && active.is_empty()
+    if scripts.iter().all(|s| {
+      s.finished
+        || s.reset_sent
+        || peer
+          .streams
+          .get(&s.id)
+          .and_then(|ps| ps.reset_code)
+          .is_some()
+    }) && active.is_empty()
       && server.get(sid).is_some_and(|c| c.streams.is_empty())
     {
       break;
@@ -3218,6 +3226,8 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
         && scripts.iter().all(|sc| {
           if sc.whole {
             p.streams.get(&sc.id).is_some_and(|ps| ps.fin)
+          } else if sc.bad {
+            p.streams.get(&sc.id).and_then(|ps| ps.reset_code).is_some()
           } else {
             true
           }
