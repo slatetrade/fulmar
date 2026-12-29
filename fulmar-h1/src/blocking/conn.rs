@@ -2291,21 +2291,6 @@ mod tests {
     assert!(parked.lock().unwrap().is_none());
   }
 
-  struct ReusedHome {
-    parked: Arc<Mutex<Option<H1Connection<Self>>>>,
-    reused: bool,
-  }
-
-  impl Parking<H1Connection<Self>> for ReusedHome {
-    fn park(self, connection: H1Connection<Self>, _hint: Option<Duration>) {
-      *self.parked.lock().unwrap() = Some(connection);
-    }
-
-    fn is_reused(&self) -> bool {
-      self.reused
-    }
-  }
-
   fn read_exact_request(sock: &mut TcpStream, buf: &mut Vec<u8>) -> Vec<u8> {
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -2656,7 +2641,11 @@ mod tests {
   /// flushed preserves `retry_class` for both blocking `Known` and blocking `Reader`.
   #[test]
   fn blocking_known_and_reader_retry_class_after_last_byte_before_flush() {
-    use std::{io::Cursor, net::Shutdown, sync::atomic::AtomicUsize};
+    use std::{
+      io::{Cursor, Write as _},
+      net::Shutdown,
+      sync::atomic::AtomicUsize,
+    };
 
     struct CountingReader {
       inner: Cursor<Vec<u8>>,
@@ -2674,9 +2663,18 @@ mod tests {
     for reused in [false, true] {
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let addr = listener.local_addr().unwrap();
+      let (done_tx, done_rx) = mpsc::channel::<()>();
       let srv = thread::spawn(move || {
-        let (_sock, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_millis(50));
+        let (mut sock, _) = listener.accept().unwrap();
+        if reused {
+          let mut buf = Vec::new();
+          let _ = read_exact_request(&mut sock, &mut buf);
+          sock
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
+          sock.flush().unwrap();
+        }
+        let _ = done_rx.recv();
       });
 
       let tcp = TcpStream::connect(addr).unwrap();
@@ -2685,14 +2683,33 @@ mod tests {
       let opts =
         ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(256));
       let parked = Arc::new(Mutex::new(None));
-      let home = ReusedHome {
-        parked: Arc::clone(&parked),
-        reused,
-      };
+      let mut h1 = H1Connection::new(stream, &opts);
+      if reused {
+        let warm = h1
+          .send_request(
+            RecordingHome {
+              parked: Arc::clone(&parked),
+            },
+            Request::get(&format!("http://{addr}/warm"))
+              .unwrap()
+              .map_body(|_| SendBody::default()),
+            None,
+          )
+          .unwrap();
+        assert!(warm.into_body().collect(64).unwrap().is_empty());
+        h1 = parked.lock().unwrap().take().expect("warm conn parked");
+      }
+
       let req = Request::post(&format!("http://{addr}/die-unexposed"))
         .unwrap()
         .map_body(|_| SendBody::Known(Body::full(vec![b'k'; 256])));
-      let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req, None) else {
+      let Ok(mut conn) = h1.inner.begin(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req,
+        None,
+      ) else {
         panic!("request must stage");
       };
       killer.shutdown(Shutdown::Write).unwrap();
@@ -2708,6 +2725,7 @@ mod tests {
       assert!(conn.sending.is_none());
       assert!(conn.take_recoverable_request().is_some());
       drop(conn);
+      let _ = done_tx.send(());
       srv.join().unwrap();
     }
 
@@ -2718,7 +2736,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let srv = thread::spawn(move || {
-          let (_sock, _) = listener.accept().unwrap();
+          let (mut sock, _) = listener.accept().unwrap();
+          if reused {
+            let mut buf = Vec::new();
+            let _ = read_exact_request(&mut sock, &mut buf);
+            sock
+              .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+              .unwrap();
+            sock.flush().unwrap();
+          }
           let _ = done_rx.recv();
         });
 
@@ -2728,10 +2754,23 @@ mod tests {
         let opts =
           ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(0));
         let parked = Arc::new(Mutex::new(None));
-        let home = ReusedHome {
-          parked: Arc::clone(&parked),
-          reused,
-        };
+        let mut h1 = H1Connection::new(stream, &opts);
+        if reused {
+          let warm = h1
+            .send_request(
+              RecordingHome {
+                parked: Arc::clone(&parked),
+              },
+              Request::get(&format!("http://{addr}/warm"))
+                .unwrap()
+                .map_body(|_| SendBody::default()),
+              None,
+            )
+            .unwrap();
+          assert!(warm.into_body().collect(64).unwrap().is_empty());
+          h1 = parked.lock().unwrap().take().expect("warm conn parked");
+        }
+
         let reads = Arc::new(AtomicUsize::new(0));
         let req = if is_reader {
           let r = CountingReader {
@@ -2746,7 +2785,13 @@ mod tests {
             .unwrap()
             .map_body(|_| SendBody::Known(Body::from("hello")))
         };
-        let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req, None) else {
+        let Ok(mut conn) = h1.inner.begin(
+          RecordingHome {
+            parked: Arc::clone(&parked),
+          },
+          req,
+          None,
+        ) else {
           panic!("request must stage");
         };
         // Flush only the request head so the request is exposed while body bytes remain unstaged.
