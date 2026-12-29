@@ -3662,7 +3662,9 @@ fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
     &mut peer,
     done_until,
     &mut evs,
-    |_, p, _| p.streams.get(&s1).is_some_and(|ps| ps.fin),
+    |s, p, _| {
+      s.get(sid).is_none_or(|c| c.streams.is_empty()) && p.streams.get(&s1).is_some_and(|ps| ps.fin)
+    },
   );
   let ps1 = peer.streams.get(&s1).unwrap();
   assert!(ps1.fin);
