@@ -714,8 +714,15 @@ impl ClientConnection {
     self.inner.shutdown();
   }
 
-  /// Initiates at most one QUIC 1-RTT key update on this connection once handshake confirmation
-  /// has been received. For interop testing only.
+  /// Initiates at most one QUIC 1-RTT key update on this connection once established and
+  /// handshake confirmation (`HANDSHAKE_DONE`) has been received (RFC 9001 §4.1.2, §6.1),
+  /// queuing a `PING` frame so the new key phase is sent in an ACK-eliciting packet.
+  ///
+  /// Requests processed before handshake confirmation are ignored, and subsequent calls on the
+  /// same connection are no-ops because `quinn-proto` does not expose key-phase or per-phase ACK
+  /// confirmation state. Callers must only invoke this on controlled interop connections that have
+  /// not undergone any prior peer-initiated or automatic key update through command dispatch. For
+  /// interop testing only.
   #[cfg(feature = "interop")]
   #[doc(hidden)]
   pub fn force_key_update(&self) {

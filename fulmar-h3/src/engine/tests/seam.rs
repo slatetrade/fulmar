@@ -3879,6 +3879,7 @@ fn force_key_update_advances_1rtt_keys() {
     .is_some()
   {}
   assert_eq!(client.test_send_len(), 0);
+  let pings_before_second = client.get(cid).unwrap().quic.stats().frame_tx.ping;
   client.force_key_update(cid);
   assert_eq!(
     client.test_send_len(),
@@ -3887,7 +3888,7 @@ fn force_key_update_advances_1rtt_keys() {
   );
   assert_eq!(
     client.get(cid).unwrap().quic.stats().frame_tx.ping,
-    pings_after_first
+    pings_before_second
   );
 
   assert_eq!(client.stage(cid), Stage::Open);
