@@ -442,6 +442,7 @@ pub struct ServerConnection {
   state: State,
   rx: RxState,
   tx: TxState,
+  response_body_left: Option<u64>,
   owed: OwedOutput,
   eof: Option<InputEnd>,
   req_version: Version,
@@ -499,6 +500,7 @@ impl ServerConnection {
       state: State::Idle,
       rx: RxState::Ended,
       tx: TxState::Owed,
+      response_body_left: None,
       owed: OwedOutput::None,
       eof: None,
       req_version: Version::Http11,
@@ -831,6 +833,7 @@ impl ServerConnection {
     self.reader_waiting = false;
     self.expect_100_owed = false;
     self.takes_body_flag = false;
+    self.response_body_left = None;
     self.finished_at_respond = false;
     self.can_stage_from_now = false;
   }
@@ -1111,6 +1114,7 @@ impl ServerConnection {
       self.close_after_answer = true;
       self.takes_body_flag = false;
       self.tx_chunked = false;
+      self.response_body_left = Some(0);
       self.finished_at_respond = true;
       self.expect_100_owed = false;
       if matches!(self.owed, OwedOutput::Continue) {
@@ -1213,6 +1217,11 @@ impl ServerConnection {
     self.close_after_answer = close;
     self.takes_body_flag = takes_body;
     self.tx_chunked = matches!(plan, BodyPlan::Chunked);
+    self.response_body_left = match plan {
+      BodyPlan::ContentLength(len) => Some(len),
+      BodyPlan::None => Some(0),
+      BodyPlan::Chunked | BodyPlan::CloseDelimited => None,
+    };
     self.finished_at_respond = !takes_body;
     self.expect_100_owed = false;
     if matches!(self.owed, OwedOutput::Continue) {
@@ -1240,6 +1249,15 @@ impl ServerConnection {
     self.takes_body_flag
   }
 
+  /// Whether every byte of a counted outbound response body has been framed.
+  ///
+  /// Returns `false` for chunked or close-delimited responses, while counted
+  /// bytes remain, and when no response is in flight.
+  #[inline]
+  pub const fn body_is_full(&self) -> bool {
+    matches!(self.response_body_left, Some(0))
+  }
+
   /// Writes framing prefix bytes for `len` response payload octets into `out`
   /// and returns the [`PayloadFraming`] describing prefix length and suffix.
   ///
@@ -1254,6 +1272,9 @@ impl ServerConnection {
       .core
       .send_body_framing(len, out)
       .map_err(map_out_error)?;
+    if let Some(left) = self.response_body_left.as_mut() {
+      *left = left.saturating_sub(len);
+    }
     if len > 0 || framing.prefix > 0 {
       self.output_waiting = true;
     }
@@ -1275,6 +1296,7 @@ impl ServerConnection {
   ) -> Result<usize, OutError> {
     if self.finished_at_respond {
       self.finished_at_respond = false;
+      self.response_body_left = None;
       return Ok(0);
     }
     if !matches!(self.state, State::Open) || !matches!(self.tx, TxState::Sending) {
@@ -1294,6 +1316,7 @@ impl ServerConnection {
     self.tx = TxState::Sent;
     self.takes_body_flag = false;
     self.tx_chunked = false;
+    self.response_body_left = None;
     if written > 0 {
       self.output_waiting = true;
       self.write_started.get_or_insert(now);
@@ -1327,10 +1350,12 @@ impl ServerConnection {
         };
         self.expect_100_owed = false;
         self.takes_body_flag = false;
+        self.response_body_left = None;
         self.finished_at_respond = false;
         self.enter_staged(now);
       }
       TxState::Sending => {
+        self.response_body_left = None;
         self.enter_abort();
       }
       TxState::Sent => {}
@@ -1365,6 +1390,7 @@ impl ServerConnection {
         self.expect_100_owed = false;
         self.takes_body_flag = false;
         self.tx_chunked = false;
+        self.response_body_left = None;
         self.finished_at_respond = false;
         self.can_stage_from_now = false;
         Ok(done)
@@ -1640,6 +1666,7 @@ impl ServerConnection {
     self.close_after_answer = false;
     self.takes_body_flag = false;
     self.tx_chunked = false;
+    self.response_body_left = None;
     self.finished_at_respond = false;
     self.drain_exceeded = false;
     self.can_stage_from_now = false;
@@ -1937,6 +1964,7 @@ impl ServerConnection {
     self.expect_100_owed = false;
     self.takes_body_flag = false;
     self.tx_chunked = false;
+    self.response_body_left = None;
     self.finished_at_respond = false;
     self.can_stage_from_now = false;
   }

@@ -121,9 +121,15 @@ enum Sending {
   Streamed {
     body: Body,
     has_trailers: bool,
-    expected_zero: bool,
     used: bool,
   },
+}
+
+/// Marks a finished `Body` complete without polling its source again.
+fn complete_body(body: Body) {
+  if let BodyParts::Source(source) = body.into_parts() {
+    source.complete();
+  }
 }
 
 /// Saved request components for returning an unconsumed request inside [`SendError`].
@@ -405,15 +411,13 @@ impl<N: Net, H> Conn<N, H> {
         *unflushed = false;
       } else if !defer_outbound && sending.is_some() && failed.is_none() {
         if *final_head && !engine.may_send_body() {
-          let expected_zero = matches!(
-            sending,
-            Some(Sending::Streamed {
-              expected_zero: true,
-              ..
-            })
-          );
-          *sending = None;
-          if !expected_zero {
+          let full = engine.body_is_full();
+          if let Some(Sending::Streamed { body, .. }) = sending.take()
+            && full
+          {
+            complete_body(body);
+          }
+          if !full {
             output.clear();
           }
           moved = true;
@@ -436,6 +440,16 @@ impl<N: Net, H> Conn<N, H> {
                     break;
                   }
                   moved = true;
+                  if engine.body_is_full() {
+                    if let Err(err) =
+                      output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                    {
+                      result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
+                      break;
+                    }
+                    *sending = None;
+                    break;
+                  }
                 } else {
                   let list = req_trailers
                     .as_ref()
@@ -453,46 +467,18 @@ impl<N: Net, H> Conn<N, H> {
             Some(Sending::Streamed {
               body,
               has_trailers,
-              expected_zero,
               used,
             }) => {
-              if *expected_zero {
-                match body.poll_data(&mut wcx) {
-                  Poll::Pending => {}
-                  Poll::Ready(Some(Err(err))) => {
-                    *used = true;
-                    result = Some(PumpExit::Err(
-                      Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
-                    ));
+              if engine.body_is_full() {
+                if let Err(err) =
+                  output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                {
+                  result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
+                } else {
+                  if let Some(Sending::Streamed { body, .. }) = sending.take() {
+                    complete_body(body);
                   }
-                  Poll::Ready(Some(Ok(piece))) => {
-                    *used = true;
-                    let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                    if let Err(err) = output
-                      .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
-                    {
-                      result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
-                    }
-                  }
-                  Poll::Ready(None) => {
-                    *used = true;
-                    if let Some(dropped) = body.trailers()
-                      && !dropped.is_empty()
-                    {
-                      fulmar_trace::warn!(
-                        trailers = dropped.len(),
-                        "dropping trailers from counted HTTP/1.1 request body"
-                      );
-                    }
-                    if let Err(err) =
-                      output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
-                    {
-                      result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
-                    } else {
-                      *sending = None;
-                      moved = true;
-                    }
-                  }
+                  moved = true;
                 }
               } else {
                 while engine.may_send_body() && output.len() < *send_high_water {
@@ -513,6 +499,18 @@ impl<N: Net, H> Conn<N, H> {
                         .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
                       {
                         result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
+                        break;
+                      }
+                      if engine.body_is_full() {
+                        if let Err(err) =
+                          output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                        {
+                          result = Some(PumpExit::Err(stage_body_error(err, engine.retry_class())));
+                          break;
+                        }
+                        if let Some(Sending::Streamed { body, .. }) = sending.take() {
+                          complete_body(body);
+                        }
                         break;
                       }
                     }
@@ -691,15 +689,13 @@ impl<N: Net, H> Conn<N, H> {
             output.clear();
             *unflushed = false;
           } else if !engine.may_send_body() && sending.is_some() {
-            let expected_zero = matches!(
-              sending,
-              Some(Sending::Streamed {
-                expected_zero: true,
-                ..
-              })
-            );
-            *sending = None;
-            if !expected_zero {
+            let full = engine.body_is_full();
+            if let Some(Sending::Streamed { body, .. }) = sending.take()
+              && full
+            {
+              complete_body(body);
+            }
+            if !full {
               output.clear();
             }
           }
@@ -1135,12 +1131,10 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
         let body = Body::from(other);
         let len = body.length();
         let has_t = matches!(len, BodyLength::Unknown);
-        let expected_zero = matches!(len, BodyLength::Exact(0));
         let saved = SavedRequest::Streamed { head, options };
         let sending = Some(Sending::Streamed {
           body,
           has_trailers: has_t,
-          expected_zero,
           used: false,
         });
         (len, has_t, sending, saved)
