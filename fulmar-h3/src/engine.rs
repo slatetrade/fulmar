@@ -312,7 +312,7 @@ pub struct Engine<Ro: Role> {
   endpoint_panic_next: bool,
   #[cfg(test)]
   faults: stream::PlantedMistakes,
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio"))]
   turned_conns: Vec<ConnId>,
 }
 
@@ -429,7 +429,7 @@ impl Engine<Client> {
       endpoint_panic_next: false,
       #[cfg(test)]
       faults: stream::PlantedMistakes::default(),
-      #[cfg(test)]
+      #[cfg(all(test, feature = "tokio"))]
       turned_conns: Vec::new(),
     })
   }
@@ -597,7 +597,7 @@ impl Engine<Client> {
 
   /// Notes that the client UDP socket was read empty (`Poll::Pending`), allowing any packet held
   /// behind a refused send to leave and later inbound packets to clear suspicion or doubt.
-  #[cfg(any(test, feature = "tokio"))]
+  #[cfg(feature = "tokio")]
   pub(crate) fn socket_is_empty(&mut self, conn: ConnId) {
     let touched = if let Some(c) = self.get_mut(conn)
       && let Some(d) = c.doubt.as_mut()
@@ -614,7 +614,7 @@ impl Engine<Client> {
   }
 
   /// Sends a QUIC PING on `conn` to elicit a transmit in tests.
-  #[cfg(test)]
+  #[cfg(all(test, feature = "tokio"))]
   pub(crate) fn test_ping(&mut self, conn: ConnId) {
     if let Some(c) = self.get_mut(conn) {
       c.quic.ping();
@@ -788,7 +788,7 @@ impl Engine<Server> {
       endpoint_panic_next: false,
       #[cfg(test)]
       faults: stream::PlantedMistakes::default(),
-      #[cfg(test)]
+      #[cfg(all(test, feature = "tokio"))]
       turned_conns: Vec::new(),
     })
   }
@@ -2212,7 +2212,7 @@ impl<Ro: Role> Engine<Ro> {
       return;
     };
     conn.on_work = false;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     self.turned_conns.push(id);
 
     // Step 0 (client): check whether any QUIC frame other than CONNECTION_CLOSE arrived since
@@ -3055,6 +3055,7 @@ impl<Ro: Role> Engine<Ro> {
     Some((remote_bi, send))
   }
 
+  #[cfg(feature = "tokio")]
   pub(crate) fn test_take_turned_conns(&mut self) -> Vec<ConnId> {
     mem::take(&mut self.turned_conns)
   }
