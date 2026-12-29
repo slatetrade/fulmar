@@ -3694,8 +3694,71 @@ fn force_key_update_advances_1rtt_keys() {
   let mut peer_transport =
     BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8));
   peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
-  let (mut peer, cid) =
-    connect_client_to_peer(&mut net, &certs, peer_transport, &mut client, ca, sa);
+  let mut peer = BarePeer::server(&certs, sa, peer_transport);
+  let cid = client.connect(net.now(), sa, super::SERVER_NAME).unwrap();
+
+  // Drive until client emits Event::Connected, BEFORE server's HANDSHAKE_DONE arrives.
+  let mut evs = Vec::new();
+  let connect_until = net.now() + Duration::from_secs(10);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    connect_until,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Connected(id) if *id == cid))
+    },
+  );
+  assert_eq!(
+    client
+      .get(cid)
+      .unwrap()
+      .quic
+      .stats()
+      .frame_rx
+      .handshake_done,
+    0,
+    "client must reach Connected before HANDSHAKE_DONE arrives"
+  );
+  let mut drain_buf = Vec::with_capacity(4096);
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
+
+  // Calling force_key_update before handshake confirmation must be ignored (RFC 9001 §6.1).
+  client.force_key_update(cid);
+  assert!(client.poll_event().is_none());
+  assert_eq!(
+    client.test_send_len(),
+    0,
+    "pre-confirmation force_key_update must be a no-op"
+  );
+
+  // Now complete handshake confirmation (HANDSHAKE_DONE from server).
+  let confirm_until = net.now() + Duration::from_secs(10);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    confirm_until,
+    &mut evs,
+    |c, p, _| p.connected && c.get(cid).unwrap().quic.stats().frame_rx.handshake_done != 0,
+  );
+  assert_ne!(
+    client
+      .get(cid)
+      .unwrap()
+      .quic
+      .stats()
+      .frame_rx
+      .handshake_done,
+    0,
+    "HANDSHAKE_DONE must arrive"
+  );
 
   let run_one = |client: &mut Engine<Client>,
                  peer: &mut BarePeer,
@@ -3783,7 +3846,18 @@ fn force_key_update_advances_1rtt_keys() {
   };
 
   run_one(&mut client, &mut peer, &mut net, "/before", b"phase-zero");
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
   client.force_key_update(cid);
+  assert!(client.poll_event().is_none());
+  assert_eq!(
+    client.test_send_len(),
+    1,
+    "post-confirmation force_key_update must schedule connection turn"
+  );
   // A redundant second force_key_update while the first update is unacked must be ignored safely.
   client.force_key_update(cid);
   run_one(&mut client, &mut peer, &mut net, "/after", b"phase-one");

@@ -634,7 +634,8 @@ impl Engine<Client> {
     }
   }
 
-  /// Initiates a QUIC 1-RTT key update on `conn`. For interop testing only.
+  /// Initiates a QUIC 1-RTT key update on `conn` once handshake confirmation (`HANDSHAKE_DONE`)
+  /// has been received (RFC 9001 §4.1.2, §6.1). For interop testing only.
   #[cfg(feature = "interop")]
   #[doc(hidden)]
   pub fn force_key_update(&mut self, conn: ConnId) {
@@ -644,14 +645,19 @@ impl Engine<Client> {
         return;
       };
       wall(isolate, || {
-        c.quic.force_key_update();
+        if c.quic.stats().frame_rx.handshake_done != 0 {
+          c.quic.force_key_update();
+          true
+        } else {
+          false
+        }
       })
     };
-    if updated.is_err() {
-      self.fell(conn, "force_key_update");
-      return;
+    match updated {
+      Ok(true) => self.touch(conn),
+      Ok(false) => {}
+      Err(Fell) => self.fell(conn, "force_key_update"),
     }
-    self.touch(conn);
   }
 
   /// Returns a lower bound on how many requests could open immediately on `conn`.
