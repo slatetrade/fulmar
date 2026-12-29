@@ -1531,23 +1531,33 @@ fn readers() {
   assert_eq!(err.kind(), ErrorKind::InvalidMessage);
   assert_place_free(&client, "too short");
 
-  // 4. Too long (declared 100, reader yields 200; and declared 0, reader yields 10).
+  // 4. Longer reader is cut at its declared length (100 of 200; 0 of 10 without reading).
   let req = Request::post(&url).unwrap().map_body(|_| {
     SendBody::Reader(
       Box::new(Cursor::new(vec![b'l'; 200])),
       BodyLength::Exact(100),
     )
   });
-  let err = client.send_request(req).unwrap_err();
-  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
-  assert_place_free(&client, "too long");
+  let got = client
+    .send_request(req)
+    .unwrap()
+    .into_body()
+    .collect(1024)
+    .unwrap();
+  assert_eq!(got, vec![b'l'; 100]);
+  assert_place_free(&client, "capped at declared length");
 
   let req = Request::post(&url)
     .unwrap()
     .map_body(|_| SendBody::Reader(Box::new(Cursor::new(vec![b'z'; 10])), BodyLength::Exact(0)));
-  let err = client.send_request(req).unwrap_err();
-  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
-  assert_place_free(&client, "exact zero too long");
+  let got = client
+    .send_request(req)
+    .unwrap()
+    .into_body()
+    .collect(1024)
+    .unwrap();
+  assert!(got.is_empty());
+  assert_place_free(&client, "exact zero capped");
 
   // 5. Failing reader -> ErrorKind::BodySource.
   struct FailingReader;

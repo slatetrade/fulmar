@@ -3080,3 +3080,115 @@ fn proxy_authorization_is_last_line_and_redacted() {
     b"GET http://h/a%2fb?q HTTP/1.1\r\nhost: h\r\nx-a: 1\r\nx-b: 2\r\nproxy-authorization: Basic s3cret\r\n\r\n"
   );
 }
+
+#[test]
+fn counted_body_finishes_at_last_byte_and_reuses_connection() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // 1. Exact(5): body_is_full flips at the last framed byte; finish writes 0 bytes; after flushing
+  //    and receiving the answer while the source stays silent, the next request reuses the engine.
+  {
+    let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+    assert!(!conn.body_is_full());
+
+    let start = RequestStart::new(
+      "POST",
+      Target::Origin {
+        path_and_query: "/1",
+      },
+    )
+    .with_host("example.com")
+    .with_body(BodyLength::Exact(5));
+    let head_len = conn.send_request(t0, start, &mut out).unwrap();
+    assert!(!conn.body_is_full());
+
+    let f1 = conn.frame_data(2, &mut out).unwrap();
+    assert_eq!(f1.prefix, 0);
+    assert!(!conn.body_is_full());
+
+    let f2 = conn.frame_data(3, &mut out).unwrap();
+    assert_eq!(f2.prefix, 0);
+    assert!(conn.body_is_full());
+
+    // Finish immediately before flushing: writes nothing on the wire for a counted body.
+    assert_eq!(conn.finish(t0, FieldList::default(), &mut out).unwrap(), 0);
+    assert!(!conn.may_send_body());
+
+    // Flush the head and body bytes, then receive a complete answer.
+    conn.handle_sent(t0, head_len + 5, 0, true);
+    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    let step1 = conn.handle(t0, reply).unwrap();
+    let c1 = step1.consumed();
+    assert!(matches!(step1.into_event(), Some(ClientEvent::Response(_))));
+    conn.want_body(t0);
+    let step2 = conn.handle(t0, &reply[c1..]).unwrap();
+    let c2 = step2.consumed();
+    assert!(matches!(step2.into_event(), Some(ClientEvent::Data(b"ok"))));
+    let step3 = conn.handle(t0, &reply[c1 + c2..]).unwrap();
+    assert!(matches!(step3.into_event(), Some(ClientEvent::End)));
+
+    assert!(conn.is_reusable());
+    assert!(!conn.body_is_full());
+
+    // Second request goes out on the same engine.
+    let start2 = RequestStart::new(
+      "GET",
+      Target::Origin {
+        path_and_query: "/2",
+      },
+    )
+    .with_host("example.com");
+    let head2 = conn.send_request(t0, start2, &mut out).unwrap();
+    assert!(head2 > 0);
+    assert!(conn.body_is_full());
+  }
+
+  // 2. Chunked bodies (Unknown or trailers=true) never report body_is_full.
+  for (body, trailers) in [(BodyLength::Unknown, false), (BodyLength::Exact(5), true)] {
+    let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+    let start = RequestStart::new(
+      "POST",
+      Target::Origin {
+        path_and_query: "/c",
+      },
+    )
+    .with_host("example.com")
+    .with_body(body)
+    .with_trailers(trailers);
+    let _ = conn.send_request(t0, start, &mut out).unwrap();
+    assert!(!conn.body_is_full());
+    let _ = conn.frame_data(5, &mut out).unwrap();
+    assert!(!conn.body_is_full());
+  }
+
+  // 3. Transport death after last byte framed + finish and before flush keeps retry_class intact.
+  for (reused, exposed, expected) in [
+    (false, false, RetryClass::Unprocessed),
+    (true, false, RetryClass::Unprocessed),
+    (false, true, RetryClass::Unknown),
+    (true, true, RetryClass::IdleClosed),
+  ] {
+    let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+    if reused {
+      conn.mark_reused();
+    }
+    let start = RequestStart::new(
+      "POST",
+      Target::Origin {
+        path_and_query: "/die",
+      },
+    )
+    .with_host("example.com")
+    .with_body(BodyLength::Exact(5));
+    let head_len = conn.send_request(t0, start, &mut out).unwrap();
+    if exposed {
+      conn.handle_sent(t0, head_len, 0, true);
+    }
+    let _ = conn.frame_data(5, &mut out).unwrap();
+    assert!(conn.body_is_full());
+    assert_eq!(conn.finish(t0, FieldList::default(), &mut out).unwrap(), 0);
+    conn.handle_failed(t0, exposed);
+    assert_eq!(conn.retry_class(), expected);
+  }
+}
