@@ -416,10 +416,10 @@ impl<H> Conn<H> {
             }
             Some(Sending::Reader {
               reader,
-              length: _,
+              length,
               used,
             }) => {
-              if engine.body_is_full() {
+              if matches!(length, BodyLength::Exact(0)) {
                 if let Err(err) =
                   output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
                 {
