@@ -115,7 +115,7 @@ impl ClientOptions {
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
-  #[cfg(any(test, feature = "test-harness"))]
+  #[cfg(any(test, feature = "__test-harness"))]
   #[doc(hidden)]
   #[must_use]
   pub fn rng_seed(mut self, seed: [u8; 32]) -> Self {
@@ -124,7 +124,7 @@ impl ClientOptions {
   }
 
   /// Controls whether panics in QUIC calls are isolated per connection. For tests and fuzzing.
-  #[cfg(any(test, feature = "test-harness"))]
+  #[cfg(any(test, feature = "__test-harness"))]
   #[doc(hidden)]
   #[must_use]
   pub fn isolate_panics(mut self, isolate: bool) -> Self {
@@ -268,7 +268,7 @@ impl ServerOptions {
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
-  #[cfg(any(test, feature = "test-harness"))]
+  #[cfg(any(test, feature = "__test-harness"))]
   #[doc(hidden)]
   #[must_use]
   pub fn rng_seed(mut self, seed: [u8; 32]) -> Self {
@@ -277,7 +277,7 @@ impl ServerOptions {
   }
 
   /// Controls whether panics in QUIC calls are isolated per connection. For tests and fuzzing.
-  #[cfg(any(test, feature = "test-harness"))]
+  #[cfg(any(test, feature = "__test-harness"))]
   #[doc(hidden)]
   #[must_use]
   pub fn isolate_panics(mut self, isolate: bool) -> Self {

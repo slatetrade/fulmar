@@ -1,6 +1,6 @@
 //! Validated endpoint configurations shared across connections and server shards.
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "__test-harness"))]
 use crate::quic::{FixedTimeSource, SeededTokenKey};
 use crate::{
   Admission, ClientOptions, Limits, ServerOptions,
@@ -25,7 +25,7 @@ pub struct ClientConfig {
   pub(crate) local_address: Option<IpAddr>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   pub(crate) use_hq: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
@@ -46,7 +46,7 @@ impl ClientConfig {
       return Err(OptionsError::new("keep_alive"));
     }
     let mut tls_config = options.tls.ok_or_else(|| OptionsError::new("tls"))?;
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "__interop")]
     let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
     if tls_config.enable_early_data {
       Arc::make_mut(&mut tls_config).enable_early_data = false;
@@ -62,7 +62,7 @@ impl ClientConfig {
       local_address: options.local_address,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       use_hq,
       #[cfg(test)]
       max_core_events: options.max_core_events,
@@ -122,7 +122,7 @@ pub struct ServerConfig {
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   pub(crate) use_hq: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
@@ -143,7 +143,7 @@ impl ServerConfig {
       return Err(OptionsError::new("session_memory"));
     }
     let mut tls_config = options.tls;
-    #[cfg(feature = "interop")]
+    #[cfg(feature = "__interop")]
     let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
     let needs_early_off = tls_config.max_early_data_size != 0;
     let replace_sessions = options
@@ -170,7 +170,7 @@ impl ServerConfig {
     let cid_key = Arc::new(CidKey::new(&secret, tls.hkdf()));
     let reset_key = Arc::new(ResetKey::new(&secret, tls.hkdf()));
 
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "__test-harness"))]
     let mut quic = match options.rng_seed {
       Some(seed) => {
         let token_key = Arc::new(SeededTokenKey::new(seed, tls.hkdf()));
@@ -180,7 +180,7 @@ impl ServerConfig {
       }
       None => QuicServerConfig::with_crypto(tls.clone()),
     };
-    #[cfg(not(any(test, feature = "test-harness")))]
+    #[cfg(not(any(test, feature = "__test-harness")))]
     let mut quic = QuicServerConfig::with_crypto(tls.clone());
     quic.transport_config(transport);
     #[cfg(test)]
@@ -197,7 +197,7 @@ impl ServerConfig {
       timeouts: options.timeouts,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       use_hq,
       #[cfg(test)]
       max_core_events: options.max_core_events,
@@ -243,7 +243,7 @@ const MAX_QPACK_TABLE: usize = 65_536;
 
 /// Selects HTTP/0.9 (`hq-interop`) when `hq-interop` is the sole configured ALPN.
 /// Refuses configurations that mix `hq-interop` with any other ALPN protocol.
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 fn select_hq_alpn(
   alpns: &[fulmar_tls::rustls::enums::ApplicationProtocol<'_>],
 ) -> Result<bool, OptionsError> {

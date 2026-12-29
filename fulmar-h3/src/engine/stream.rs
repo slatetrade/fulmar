@@ -28,20 +28,20 @@ pub(crate) enum H3Core {
   Server(Box<H3Connection<Server, General>>),
 }
 
-/// Active protocol core inside `Conn`: HTTP/3, or HTTP/0.9 (`hq-interop`) when `interop` is
+/// Active protocol core inside `Conn`: HTTP/3, or HTTP/0.9 (`hq-interop`) when `__interop` is
 /// enabled and negotiated by ALPN.
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 pub(crate) enum Core {
   H3(H3Core),
   Hq(Box<crate::engine::hq::Hq>),
 }
 
-#[cfg(not(feature = "interop"))]
+#[cfg(not(feature = "__interop"))]
 pub(crate) type Core = H3Core;
 
 pub(crate) enum CoreDataStart {
   H3(DataStart),
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   Empty,
 }
 
@@ -49,7 +49,7 @@ impl CoreDataStart {
   pub(crate) fn header(&self) -> &[u8] {
     match self {
       Self::H3(d) => d.header(),
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       Self::Empty => &[],
     }
   }
@@ -58,7 +58,7 @@ impl CoreDataStart {
 pub(crate) enum CoreFrames<'a> {
   Client(Frames<'a, Client>),
   Server(Frames<'a, Server>),
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   Hq(crate::engine::hq::HqFrames<'a>),
 }
 
@@ -67,7 +67,7 @@ impl CoreFrames<'_> {
     match self {
       Self::Client(f) => f.next(),
       Self::Server(f) => f.next(),
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       Self::Hq(f) => f.next(),
     }
   }
@@ -76,7 +76,7 @@ impl CoreFrames<'_> {
     match self {
       Self::Client(f) => f.taken(),
       Self::Server(f) => f.taken(),
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       Self::Hq(f) => f.taken(),
     }
   }
@@ -277,7 +277,7 @@ impl H3Core {
   }
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 impl Core {
   pub(crate) fn new_client(limits: H3Limits) -> Self {
     Self::H3(H3Core::new_client(limits))

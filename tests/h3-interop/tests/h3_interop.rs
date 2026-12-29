@@ -1,4 +1,4 @@
-//! Integration checks for the `h3-interop` endpoint and hidden `interop` feature boundary.
+//! Integration checks for the `h3-interop` endpoint and hidden `__interop` feature boundary.
 #![forbid(unsafe_code)]
 
 use std::{path::Path, process::Command};
@@ -110,8 +110,13 @@ fn hq_is_not_in_a_release() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-      !stdout.contains("fulmar-h3 feature \"interop\""),
-      "cargo {:?} unexpectedly enabled fulmar-h3/interop:\n{stdout}",
+      !stdout.contains("fulmar-h3 feature \"__interop\""),
+      "cargo {:?} unexpectedly enabled fulmar-h3/__interop:\n{stdout}",
+      args
+    );
+    assert!(
+      !stdout.contains("fulmar-h3 feature \"__test-harness\""),
+      "cargo {:?} unexpectedly enabled fulmar-h3/__test-harness:\n{stdout}",
       args
     );
   }

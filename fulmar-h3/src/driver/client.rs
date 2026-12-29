@@ -367,7 +367,7 @@ impl<S: Sharing> Handle<S> {
     let _ = self.hub.inbox.push(Command::Shutdown, None);
   }
 
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   pub(crate) fn force_key_update(&self) {
     let _ = self.hub.inbox.push(Command::ForceKeyUpdate, None);
   }
@@ -723,7 +723,7 @@ impl ClientConnection {
   /// confirmation state. Callers must only invoke this on controlled interop connections that have
   /// not undergone any prior peer-initiated or automatic key update through command dispatch. For
   /// interop testing only.
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   #[doc(hidden)]
   pub fn force_key_update(&self) {
     self.inner.force_key_update();

@@ -4825,7 +4825,7 @@ async fn core_failure_ends_both_streamed_bodies_through_driver() {
   pump_task.abort();
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 #[::tokio::test(start_paused = true)]
 async fn force_key_update_through_driver() {
   let pair = spawn_sim_pair(

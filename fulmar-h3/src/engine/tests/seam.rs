@@ -2945,7 +2945,7 @@ fn planted_core_failure_rules() {
   );
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 fn hq_certs() -> Ed25519Certs {
   let mut certs = Ed25519Certs::new(fast_provider());
   let alpn = fulmar_tls::rustls::enums::ApplicationProtocol::from(b"hq-interop".as_slice());
@@ -2956,7 +2956,7 @@ fn hq_certs() -> Ed25519Certs {
 
 /// Runs one randomized server-role HTTP/0.9 (`hq-interop`) seam seed over `Engine<Server>` +
 /// `BarePeer` + `SimNet`, checking the same invariants as `credit_is_what_was_read_server`.
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFinding> {
   let mut rng = SplitMix64::new(seed ^ 0x4851_0001);
   let start = epoch();
@@ -3274,7 +3274,7 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
 
 /// Runs one randomized client-role HTTP/0.9 (`hq-interop`) seam seed over `Engine<Client>` +
 /// `BarePeer` + `SimNet`, including 0-byte empty FIN responses, resets, stops, and early drops.
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFinding> {
   let mut rng = SplitMix64::new(seed ^ 0x4851_c11e);
   let start = epoch();
@@ -3517,7 +3517,7 @@ fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
   Ok(())
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 #[test]
 fn hq_is_the_same_engine() {
   use fulmar_tls::rustls::enums::ApplicationProtocol;
@@ -3556,7 +3556,7 @@ fn hq_is_the_same_engine() {
 
 /// Verifies that holding one `Hq` transfer open across server shutdown's final `goaway()` cutoff
 /// rejects later requests without `Event::Head` while allowing the open transfer to complete.
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
   let start = epoch();
   let s_cfg = ServerConfig::new(
@@ -3677,7 +3677,7 @@ fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
   );
 }
 
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 #[test]
 fn force_key_update_advances_1rtt_keys() {
   let start = epoch();

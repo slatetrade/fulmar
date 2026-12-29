@@ -8,7 +8,7 @@ mod config;
 mod facts;
 mod h3;
 mod headers;
-#[cfg(feature = "interop")]
+#[cfg(feature = "__interop")]
 mod hq;
 pub(crate) mod keys;
 mod prng;
@@ -206,7 +206,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) why: Option<Error>,
   on_work: bool,
   on_send: bool,
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   forced_key_update: bool,
   role: PhantomData<fn() -> Ro>,
   #[cfg(test)]
@@ -278,14 +278,14 @@ impl RoleState {
   fn new_core(&self) -> Core {
     match self {
       Self::Client { config, .. } => {
-        #[cfg(feature = "interop")]
+        #[cfg(feature = "__interop")]
         if config.use_hq {
           return Core::new_hq_client();
         }
         Core::new_client(config.h3_limits())
       }
       Self::Server { config, .. } => {
-        #[cfg(feature = "interop")]
+        #[cfg(feature = "__interop")]
         if config.use_hq {
           return Core::new_hq_server();
         }
@@ -643,7 +643,7 @@ impl Engine<Client> {
   /// Subsequent calls on the same connection are no-ops because `quinn-proto` does not expose
   /// key-phase or per-phase ACK confirmation state; callers must only invoke this on interop
   /// connections that have not already undergone a key update. For interop testing only.
-  #[cfg(feature = "interop")]
+  #[cfg(feature = "__interop")]
   #[doc(hidden)]
   pub fn force_key_update(&mut self, conn: ConnId) {
     let isolate = self.state.isolate_panics();
@@ -2196,7 +2196,7 @@ impl<Ro: Role> Engine<Ro> {
       why: None,
       on_work: false,
       on_send: false,
-      #[cfg(feature = "interop")]
+      #[cfg(feature = "__interop")]
       forced_key_update: false,
       role: PhantomData,
       #[cfg(test)]

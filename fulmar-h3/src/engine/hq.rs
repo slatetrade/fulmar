@@ -1,6 +1,6 @@
 //! Minimal HTTP/0.9 (`hq-interop`) protocol core for `quic-interop-runner`.
 //!
-//! Hidden behind the `interop` feature so `Engine` and `Conn` run the exact same QUIC, pump,
+//! Hidden behind the `__interop` feature so `Engine` and `Conn` run the exact same QUIC, pump,
 //! scheduling, and driver paths over HTTP/0.9 when TLS negotiates ALPN `hq-interop`.
 
 use crate::engine::stream::CoreDataStart;
