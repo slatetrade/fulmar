@@ -1,0 +1,17 @@
+[package]
+name = "h3-interop"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "QUIC and HTTP/3 interoperability endpoint for quic-interop-runner."
+
+[dependencies]
+fulmar-h3 = { path = "../../fulmar-h3", features = ["tokio", "tls-aws-lc-rs", "interop"] }
+fulmar-proto = { workspace = true }
+fulmar-tls = { workspace = true, features = ["std", "rustls", "tls-aws-lc-rs"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

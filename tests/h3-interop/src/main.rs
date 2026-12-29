@@ -1,0 +1,541 @@
+//! QUIC and HTTP/3 interoperability endpoint for `quic-interop-runner`.
+//!
+//! Selected by `ROLE=client` or `ROLE=server` and `TESTCASE`. Unsupported test cases exit with
+//! status code `127`.
+#![forbid(unsafe_code)]
+
+use core::time::Duration;
+use fulmar_h3::{
+  ClientOptions, Exchange, Limits, ServerEndpoint, ServerOptions,
+  engine::ClientConfig,
+  tokio::{Connecting, TokioUdp},
+};
+use fulmar_proto::{BodyLength, Bytes, Method, Request, Response, StatusCode, Timeouts};
+use fulmar_tls::rustls::{
+  ClientConfig as RustlsClientConfig, KeyLogFile, RootCertStore,
+  ServerConfig as RustlsServerConfig,
+  crypto::Identity,
+  enums::ApplicationProtocol,
+  pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use std::{
+  env,
+  net::SocketAddr,
+  path::{Component, Path, PathBuf},
+  process::ExitCode,
+  sync::Arc,
+};
+use tokio::{
+  fs,
+  io::{AsyncReadExt, AsyncWriteExt},
+  net::lookup_host,
+  task::JoinSet,
+};
+
+const EXIT_UNSUPPORTED: u8 = 127;
+const FILE_CHUNK_BYTES: usize = 64 * 1024;
+const TRANSFER_STREAM_WINDOW: u64 = 64 * 1024;
+const TRANSFER_CONN_WINDOW: u64 = 128 * 1024;
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+  Client,
+  Server,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestCase {
+  Handshake,
+  Transfer,
+  Http3,
+}
+
+impl TestCase {
+  fn parse(name: &str) -> Option<Self> {
+    match name {
+      "handshake" => Some(Self::Handshake),
+      "transfer" => Some(Self::Transfer),
+      "http3" => Some(Self::Http3),
+      _ => None,
+    }
+  }
+
+  fn alpn(self) -> ApplicationProtocol<'static> {
+    match self {
+      Self::Http3 => ApplicationProtocol::Http3,
+      Self::Handshake | Self::Transfer => ApplicationProtocol::from(b"hq-interop".as_slice()),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+  host: String,
+  port: u16,
+  path: String,
+  raw: String,
+}
+
+fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
+  let rest = raw
+    .strip_prefix("https://")
+    .ok_or_else(|| format!("expected https:// URL, got {raw:?}"))?;
+  let (authority, path) = match rest.find('/') {
+    Some(idx) => (&rest[..idx], &rest[idx..]),
+    None => (rest, "/"),
+  };
+  let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let close = after_open
+      .find(']')
+      .ok_or_else(|| format!("unclosed IPv6 literal in {raw:?}"))?;
+    let host = &after_open[..close];
+    let tail = &after_open[close + 1..];
+    let port = if tail.is_empty() {
+      443
+    } else if let Some(p) = tail.strip_prefix(':') {
+      p.parse::<u16>()
+        .map_err(|e| format!("invalid port in {raw:?}: {e}"))?
+    } else {
+      return Err(format!("invalid authority in {raw:?}"));
+    };
+    (host.to_owned(), port)
+  } else if let Some((h, p)) = authority.rsplit_once(':') {
+    let port = p
+      .parse::<u16>()
+      .map_err(|e| format!("invalid port in {raw:?}: {e}"))?;
+    (h.to_owned(), port)
+  } else {
+    (authority.to_owned(), 443)
+  };
+  if host.is_empty() {
+    return Err(format!("empty host in {raw:?}"));
+  }
+  Ok(ParsedUrl {
+    host,
+    port,
+    path: path.to_owned(),
+    raw: raw.to_owned(),
+  })
+}
+
+fn sanitize_rel_path(url_path: &str) -> Result<PathBuf, String> {
+  let without_query = url_path.split('?').next().unwrap_or(url_path);
+  let trimmed = without_query.trim_start_matches('/');
+  if trimmed.is_empty() {
+    return Err(String::from("empty request path"));
+  }
+  let mut rel = PathBuf::new();
+  for comp in Path::new(trimmed).components() {
+    match comp {
+      Component::Normal(seg) => rel.push(seg),
+      _ => return Err(format!("invalid path component in {url_path:?}")),
+    }
+  }
+  if rel.as_os_str().is_empty() {
+    return Err(format!("empty relative path in {url_path:?}"));
+  }
+  Ok(rel)
+}
+
+fn load_server_tls(
+  cert_path: &Path,
+  key_path: &Path,
+  case: TestCase,
+) -> Result<Arc<RustlsServerConfig>, String> {
+  let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+    .map_err(|e| format!("open {}: {e}", cert_path.display()))?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| format!("parse {}: {e}", cert_path.display()))?;
+  let key = PrivateKeyDer::from_pem_file(key_path)
+    .map_err(|e| format!("parse {}: {e}", key_path.display()))?;
+  let identity =
+    Arc::new(Identity::from_cert_chain(certs).map_err(|e| format!("invalid cert chain: {e}"))?);
+  let base = fulmar_tls::server_config_builder()
+    .with_no_client_auth()
+    .with_single_cert(identity, key)
+    .map_err(|e| format!("build server TLS config: {e}"))?;
+  let mut cfg = fulmar_tls::quic_server_config(&base);
+  cfg.alpn_protocols = vec![case.alpn()];
+  cfg.key_log = Arc::new(KeyLogFile::new());
+  Ok(Arc::new(cfg))
+}
+
+fn load_client_tls(ca_path: &Path, case: TestCase) -> Result<Arc<RustlsClientConfig>, String> {
+  let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
+    .map_err(|e| format!("open {}: {e}", ca_path.display()))?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| format!("parse {}: {e}", ca_path.display()))?;
+  let mut roots = RootCertStore::empty();
+  for cert in certs {
+    roots
+      .add(cert)
+      .map_err(|e| format!("add root cert from {}: {e}", ca_path.display()))?;
+  }
+  let base = RustlsClientConfig::builder_with_details(
+    fulmar_tls::default_provider(),
+    Arc::new(fulmar_tls::SystemClock),
+  )
+  .with_root_certificates(Arc::new(roots))
+  .with_no_client_auth()
+  .map_err(|e| format!("build client TLS config: {e}"))?;
+  let mut cfg = fulmar_tls::quic_client_config(&base);
+  cfg.alpn_protocols = vec![case.alpn()];
+  cfg.key_log = Arc::new(KeyLogFile::new());
+  Ok(Arc::new(cfg))
+}
+
+fn bind_server_socket() -> Result<std::net::UdpSocket, String> {
+  match std::net::UdpSocket::bind("[::]:443") {
+    Ok(sock) => Ok(sock),
+    Err(v6_err) => std::net::UdpSocket::bind("0.0.0.0:443")
+      .map_err(|v4_err| format!("bind [::]:443 ({v6_err}) and 0.0.0.0:443 ({v4_err}) failed")),
+  }
+}
+
+async fn serve_exchange(exchange: Exchange, www_dir: Arc<PathBuf>) {
+  let (req, responder) = exchange.into_parts();
+  let path = req.head().path().to_owned();
+  let mut req_body = req.into_body();
+  while let Some(item) = req_body.data().await {
+    if item.is_err() {
+      return;
+    }
+  }
+
+  let Ok(rel) = sanitize_rel_path(&path) else {
+    let _ = responder
+      .respond(Response::new(StatusCode::NOT_FOUND))
+      .await;
+    return;
+  };
+  let full_path = www_dir.join(rel);
+  let mut file = match fs::File::open(&full_path).await {
+    Ok(f) => f,
+    Err(err) => {
+      eprintln!("server: open {} failed: {err}", full_path.display());
+      let _ = responder
+        .respond(Response::new(StatusCode::NOT_FOUND))
+        .await;
+      return;
+    }
+  };
+  let len = match file.metadata().await {
+    Ok(meta) => meta.len(),
+    Err(err) => {
+      eprintln!("server: stat {} failed: {err}", full_path.display());
+      let _ = responder
+        .respond(Response::new(StatusCode::INTERNAL_SERVER_ERROR))
+        .await;
+      return;
+    }
+  };
+
+  if len == 0 {
+    let _ = responder.respond(Response::new(StatusCode::OK)).await;
+    return;
+  }
+
+  let head = Response::new(StatusCode::OK).map_body(|_| ());
+  let Ok(mut writer) = responder.start(head, BodyLength::Exact(len)).await else {
+    return;
+  };
+
+  let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+  loop {
+    match file.read(&mut buf).await {
+      Ok(0) => break,
+      Ok(n) => {
+        if writer
+          .send(Bytes::copy_from_slice(&buf[..n]))
+          .await
+          .is_err()
+        {
+          return;
+        }
+      }
+      Err(err) => {
+        eprintln!("server: read {} failed: {err}", full_path.display());
+        return;
+      }
+    }
+  }
+  let _ = writer.finish(None).await;
+}
+
+async fn run_server(case: TestCase) -> Result<(), String> {
+  let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
+  let www_dir = Arc::new(PathBuf::from(
+    env::var("WWW_DIR").unwrap_or_else(|_| String::from("/www")),
+  ));
+  let tls = load_server_tls(&cert_dir.join("cert.pem"), &cert_dir.join("priv.key"), case)?;
+  let socket = bind_server_socket()?;
+  let options = ServerOptions::new(tls).with_limits(Limits::server());
+  let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options)
+    .map_err(|e| format!("create ServerEndpoint: {e}"))?;
+  let local_addr = endpoint.local_addr();
+  let handle = endpoint.handle();
+  eprintln!("server: listening on {local_addr} for testcase {case:?}");
+
+  let mut driver_tasks = Vec::with_capacity(drivers.len());
+  for driver in drivers {
+    driver_tasks.push(tokio::spawn(driver));
+  }
+
+  let accept_loop = async {
+    while let Some(mut conn) = endpoint.accept().await {
+      let www = Arc::clone(&www_dir);
+      tokio::spawn(async move {
+        while let Ok(Some(exchange)) = conn.next_request().await {
+          let www = Arc::clone(&www);
+          tokio::spawn(serve_exchange(exchange, www));
+        }
+      });
+    }
+  };
+
+  tokio::select! {
+    () = accept_loop => {}
+    _ = tokio::signal::ctrl_c() => {
+      let _ = handle.shutdown(Some(Duration::from_secs(2))).await;
+    }
+  }
+
+  drop(endpoint);
+  for task in driver_tasks {
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+  }
+  Ok(())
+}
+
+async fn download_one(
+  conn: fulmar_h3::ClientConnection,
+  url: ParsedUrl,
+  downloads_dir: Arc<PathBuf>,
+) -> Result<(), String> {
+  let rel = sanitize_rel_path(&url.path)?;
+  let req = Request::new(Method::GET, &url.raw)
+    .map_err(|e| format!("build request for {}: {e}", url.raw))?;
+  let resp = conn
+    .send_request(req)
+    .await
+    .map_err(|e| format!("request {} failed: {e}", url.raw))?;
+  let status = resp.head().status();
+  if status != StatusCode::OK {
+    return Err(format!("request {} returned status {status}", url.raw));
+  }
+
+  let dest = downloads_dir.join(rel);
+  if let Some(parent) = dest.parent() {
+    fs::create_dir_all(parent)
+      .await
+      .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+  }
+  let mut file = fs::File::create(&dest)
+    .await
+    .map_err(|e| format!("create {}: {e}", dest.display()))?;
+  let mut body = resp.into_body();
+  while let Some(item) = body.data().await {
+    let chunk = item.map_err(|e| format!("read body for {}: {e}", url.raw))?;
+    file
+      .write_all(&chunk)
+      .await
+      .map_err(|e| format!("write {}: {e}", dest.display()))?;
+  }
+  file
+    .flush()
+    .await
+    .map_err(|e| format!("flush {}: {e}", dest.display()))?;
+  Ok(())
+}
+
+async fn run_client(case: TestCase) -> Result<(), String> {
+  let requests_raw = env::var("REQUESTS").unwrap_or_default();
+  let urls: Vec<ParsedUrl> = requests_raw
+    .split_whitespace()
+    .map(parse_url)
+    .collect::<Result<Vec<_>, _>>()?;
+  if urls.is_empty() {
+    eprintln!("client: REQUESTS is empty");
+    return Ok(());
+  }
+
+  let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
+  let downloads_dir = Arc::new(PathBuf::from(
+    env::var("DOWNLOADS_DIR").unwrap_or_else(|_| String::from("/downloads")),
+  ));
+  let tls = load_client_tls(&cert_dir.join("ca.pem"), case)?;
+
+  let mut limits = Limits::client();
+  if case == TestCase::Transfer {
+    limits = limits
+      .with_qpack(0, 0)
+      .with_stream_window(TRANSFER_STREAM_WINDOW)
+      .with_connection_window(TRANSFER_CONN_WINDOW);
+  }
+  let client_cfg = ClientConfig::new(
+    ClientOptions::new(tls)
+      .with_limits(limits)
+      .with_timeouts(Timeouts::client()),
+  )
+  .map_err(|e| format!("build ClientConfig: {e}"))?;
+
+  let Some(first) = urls.first() else {
+    return Ok(());
+  };
+  let addr: SocketAddr = lookup_host((first.host.as_str(), first.port))
+    .await
+    .map_err(|e| format!("resolve {}:{}: {e}", first.host, first.port))?
+    .next()
+    .ok_or_else(|| format!("no addresses for {}:{}", first.host, first.port))?;
+  eprintln!(
+    "client: connecting to {addr} (sni={}) for testcase {case:?}, {} request(s)",
+    first.host,
+    urls.len()
+  );
+
+  let (conn, driver) = tokio::time::timeout(
+    CLIENT_CONNECT_TIMEOUT,
+    Connecting::new(addr, &first.host, client_cfg),
+  )
+  .await
+  .map_err(|_| format!("connect to {addr} timed out after {CLIENT_CONNECT_TIMEOUT:?}"))?
+  .map_err(|e| format!("connect to {addr} failed: {e}"))?;
+  let driver_task = tokio::spawn(driver);
+
+  let mut set = JoinSet::new();
+  for url in urls {
+    let conn = conn.clone();
+    let dir = Arc::clone(&downloads_dir);
+    set.spawn(download_one(conn, url, dir));
+  }
+
+  let mut first_err: Option<String> = None;
+  let drain_result = tokio::time::timeout(CLIENT_TRANSFER_TIMEOUT, async {
+    while let Some(joined) = set.join_next().await {
+      match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
+        }
+        Err(err) => {
+          if first_err.is_none() {
+            first_err = Some(format!("download task panicked: {err}"));
+          }
+        }
+      }
+    }
+  })
+  .await;
+  if drain_result.is_err() {
+    set.abort_all();
+    if first_err.is_none() {
+      first_err = Some(format!(
+        "transfers timed out after {CLIENT_TRANSFER_TIMEOUT:?}"
+      ));
+    }
+  }
+
+  conn.shutdown();
+  drop(conn);
+  let _ = tokio::time::timeout(Duration::from_secs(5), driver_task).await;
+
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
+fn parse_role() -> Result<Role, String> {
+  match env::var("ROLE").as_deref() {
+    Ok("client") => Ok(Role::Client),
+    Ok("server") => Ok(Role::Server),
+    Ok(other) => Err(format!("unknown ROLE={other:?}")),
+    Err(_) => Err(String::from("ROLE environment variable is not set")),
+  }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+  let check_only = env::args().any(|arg| arg == "--check-case");
+  let testcase_raw = env::var("TESTCASE").unwrap_or_default();
+  let Some(case) = TestCase::parse(&testcase_raw) else {
+    eprintln!("unsupported TESTCASE={testcase_raw:?}");
+    return ExitCode::from(EXIT_UNSUPPORTED);
+  };
+  if check_only {
+    return ExitCode::SUCCESS;
+  }
+
+  let role = match parse_role() {
+    Ok(role) => role,
+    Err(err) => {
+      eprintln!("{err}");
+      return ExitCode::FAILURE;
+    }
+  };
+
+  let res = match role {
+    Role::Client => run_client(case).await,
+    Role::Server => run_server(case).await,
+  };
+  match res {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(err) => {
+      eprintln!("error: {err}");
+      ExitCode::FAILURE
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_urls_ipv4_host_and_ipv6() {
+    let u = parse_url("https://server4:443/abc123").unwrap();
+    assert_eq!(u.host, "server4");
+    assert_eq!(u.port, 443);
+    assert_eq!(u.path, "/abc123");
+
+    let u = parse_url("https://server/a/b").unwrap();
+    assert_eq!(u.host, "server");
+    assert_eq!(u.port, 443);
+    assert_eq!(u.path, "/a/b");
+
+    let u = parse_url("https://[fd00:cafe:cafe:100::100]:443/f").unwrap();
+    assert_eq!(u.host, "fd00:cafe:cafe:100::100");
+    assert_eq!(u.port, 443);
+    assert_eq!(u.path, "/f");
+  }
+
+  #[test]
+  fn sanitize_rejects_traversal_and_empty() {
+    assert_eq!(
+      sanitize_rel_path("/abc.bin").unwrap(),
+      PathBuf::from("abc.bin")
+    );
+    assert_eq!(
+      sanitize_rel_path("/dir/file.bin?x=1").unwrap(),
+      PathBuf::from("dir/file.bin")
+    );
+    assert!(sanitize_rel_path("/").is_err());
+    assert!(sanitize_rel_path("/../etc/passwd").is_err());
+    assert!(sanitize_rel_path("/a/../b").is_err());
+  }
+
+  #[test]
+  fn testcase_classification() {
+    assert_eq!(TestCase::parse("handshake"), Some(TestCase::Handshake));
+    assert_eq!(TestCase::parse("transfer"), Some(TestCase::Transfer));
+    assert_eq!(TestCase::parse("http3"), Some(TestCase::Http3));
+    assert_eq!(TestCase::parse("v2"), None);
+    assert_eq!(TestCase::parse("connectionmigration"), None);
+    assert_eq!(TestCase::parse("zerortt"), None);
+    assert_eq!(TestCase::parse("unknown-slug"), None);
+  }
+}
