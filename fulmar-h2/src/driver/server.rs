@@ -395,6 +395,11 @@ impl<S: Sharing> ServerPorts<S> {
     self.live == 0
   }
 
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) fn slots_capacity(&self) -> usize {
+    self.slots.capacity()
+  }
+
   #[inline]
   pub(crate) fn has_ready(&self) -> bool {
     self.ready.iter().any(|&key| {
@@ -443,7 +448,7 @@ impl<S: Sharing> ServerPorts<S> {
       }
       self.live = self.live.saturating_sub(1);
       if self.live == 0 {
-        self.maybe_shrink();
+        self.slots.clear();
       }
       port
     } else {
@@ -612,7 +617,7 @@ impl<S: Sharing> ServerPorts<S> {
       if port.is_connect {
         let cell = InboundCell::<S>::new(usize::MAX, hub.clock);
         #[cfg(feature = "websocket")]
-        let connect_head = head.protocol().is_some().then(|| head.clone());
+        let connect_head = head.protocol().is_some().then(|| Box::new(head.clone()));
         port.cell = Some(cell.clone());
         port.reads = true;
         port.responder_held = true;
@@ -1218,7 +1223,9 @@ impl<S: Sharing> ServerPorts<S> {
     } = collect;
 
     let stream_window = self.stream_window;
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    // Without a cell the body has been given up, because the answer was whole before this reader
+    // had begun. It looked into the cell just before the end was put there.
+    let Some(port) = Self::slot_mut(&mut self.slots, key).filter(|port| port.cell.is_some()) else {
       let err = Error::new(ErrorKind::Closed, RetryClass::Unknown);
       if let Some(waker) = reply.put(Err(err)) {
         wake.push(waker);
@@ -1546,7 +1553,8 @@ impl<S: Sharing> ServerPorts<S> {
           port.peer_failed = true;
           port.received_in_call = 0;
           port.needs_stop_reading = false;
-          if !port.recv_ended {
+          // A body that nobody has begun to read goes with its stream, even if it has come whole.
+          if !port.recv_ended || !port.begun {
             port.clear_arrived();
             port.recv_ended = true;
             port.end = Some(Err(err));
@@ -1677,9 +1685,6 @@ impl<S: Sharing> ServerPorts<S> {
       engine.reset(now, key, Reason::RefusedStream);
       engine.release(now, key);
       did_work = true;
-    }
-    if self.live == 0 && self.refused_keys.capacity() > RETAIN_PORTS {
-      self.refused_keys.shrink_to_fit();
     }
 
     let mut keys = mem::take(&mut self.news_keys);
@@ -1862,9 +1867,6 @@ impl<S: Sharing> ServerPorts<S> {
     }
 
     keys.extend(retry_keys);
-    if self.live == 0 && keys.capacity() > RETAIN_PORTS {
-      keys.shrink_to_fit();
-    }
     self.news_keys = keys;
 
     if engine.stage() != Stage::Closed {
@@ -1923,19 +1925,13 @@ impl<S: Sharing> ServerPorts<S> {
         .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown))
     };
 
-    let Some(port) = Self::slot_mut(&mut self.slots, key) else {
+    let port = Self::slot_mut(&mut self.slots, key);
+    let Some(port) = port.filter(|port| port.begun && port.cell.is_some()) else {
       if let Some(waker) = reply.put(Err(fallback_err())) {
         wake.push(waker);
       }
       return;
     };
-
-    if !port.begun {
-      if let Some(waker) = reply.put(Err(fallback_err())) {
-        wake.push(waker);
-      }
-      return;
-    }
 
     let mut cell_chunks = VecDeque::new();
     let mut cell_end = None;
@@ -2084,7 +2080,10 @@ impl<S: Sharing> ServerPorts<S> {
     slots.get_mut(idx)?.as_mut().filter(|port| port.key == key)
   }
 
-  fn maybe_shrink(&mut self) {
+  pub(crate) fn maybe_shrink(&mut self) {
+    if self.live > 0 {
+      return;
+    }
     empty(&mut self.slots);
     empty(&mut self.news_keys);
     if self.refused_keys.is_empty() {
@@ -2350,6 +2349,10 @@ impl<S: Sharing> DriverRole<S> for Server {
 
   fn ports_len(ports: &Self::Ports) -> usize {
     ports.len()
+  }
+
+  fn maybe_shrink(ports: &mut Self::Ports) {
+    ports.maybe_shrink();
   }
 
   fn finish_remaining(
@@ -2782,7 +2785,7 @@ pub(crate) struct ServerResponder<S: Sharing> {
   tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
   tell_at: usize,
   #[cfg(feature = "websocket")]
-  connect_head: Option<RequestHead>,
+  connect_head: Option<Box<RequestHead>>,
 }
 
 impl<S: Sharing> ServerResponder<S> {
@@ -2812,7 +2815,7 @@ impl<S: Sharing> ServerResponder<S> {
     max_interim: u32,
     inbound: S::Ref<InboundCell<S>>,
     tell_at: usize,
-    #[cfg(feature = "websocket")] connect_head: Option<RequestHead>,
+    #[cfg(feature = "websocket")] connect_head: Option<Box<RequestHead>>,
   ) -> Self {
     Self {
       hub,
@@ -2835,8 +2838,8 @@ impl<S: Sharing> ServerResponder<S> {
 
   #[cfg(feature = "websocket")]
   #[inline]
-  pub(crate) const fn connect_head(&self) -> Option<&RequestHead> {
-    self.connect_head.as_ref()
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.connect_head.as_deref()
   }
 
   pub(crate) async fn respond(mut self, response: Response) -> Result<(), Error> {

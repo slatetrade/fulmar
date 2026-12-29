@@ -1,0 +1,21 @@
+[package]
+name = "client-fulmar-blocking"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+count = ["dep:stats_alloc", "sockets-client-common/count"]
+
+[dependencies]
+fulmar-http = { path = "../../../fulmar-http", default-features = false, features = ["blocking", "tls-aws-lc-rs"] }
+fulmar-tls = { path = "../../../fulmar-tls", features = ["tls-aws-lc-rs"] }
+sockets-client-common = { path = "../client-common" }
+stats_alloc = { version = "=0.1.10", optional = true }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

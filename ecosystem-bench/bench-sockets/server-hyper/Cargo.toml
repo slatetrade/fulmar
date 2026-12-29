@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "server-hyper"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+count = ["socket-server-common/count"]
+
+[dependencies]
+socket-server-common = { path = "../server-common" }
+bytes = "=1.12.2"
+http-body = "=1.1.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

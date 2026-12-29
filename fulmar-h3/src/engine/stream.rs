@@ -88,6 +88,13 @@ impl H3Core {
     }
   }
 
+  pub(crate) fn is_failed(&self) -> bool {
+    match self {
+      Self::Client(c) => c.is_failed(),
+      Self::Server(c) => c.is_failed(),
+    }
+  }
+
   pub(crate) fn is_stream_blocked(&self, id: H3StreamId) -> bool {
     match self {
       Self::Client(c) => c.is_stream_blocked(id),
@@ -1230,4 +1237,8 @@ pub(crate) struct PlantedMistakes {
   pub(crate) write_never_excuse: bool,
   /// 18. Do not count critical streams as givers in `serve`.
   pub(crate) write_ignore_critical_givers: bool,
+  /// 19. Skip closing the connection in `flush` when the core has failed.
+  pub(crate) skip_flush_core_over: bool,
+  /// 20. Flush `handle_stream_fin` only after matching its error in `Read::End`.
+  pub(crate) fin_flush_after_match: bool,
 }

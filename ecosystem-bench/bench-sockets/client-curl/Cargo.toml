@@ -1,0 +1,21 @@
+[package]
+name = "client-curl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+count = []
+
+[dependencies]
+curl = { version = "=0.4.51", features = ["http2", "poll_7_68_0"] }
+sockets-client-common = { path = "../client-common" }
+sockets-client-curl = { path = "../client-curl-common" }
+tokio = { version = "=1.55.0", features = ["sync"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

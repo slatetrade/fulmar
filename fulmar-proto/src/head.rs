@@ -323,6 +323,9 @@ pub struct HeadBuilder<A: Allocator = Global> {
   has_status: bool,
   /// How many bytes and how many lines the fields get room for before the first line comes.
   room: (usize, usize),
+  /// How many bytes the request target (authority, path, and protocol) gets room for before the
+  /// first part comes.
+  target_room: usize,
   /// How many lines of `cookie` are to become one.
   cookies: usize,
   /// The first part that could not be taken. It stays until `clear`.
@@ -347,6 +350,7 @@ impl<A: Allocator + Clone> HeadBuilder<A> {
       has_scheme: false,
       has_status: false,
       room: (0, 0),
+      target_room: USUAL_TARGET,
       cookies: 0,
       fault: None,
     }
@@ -409,6 +413,18 @@ impl<A: Allocator> HeadBuilder<A> {
     self.room = (bytes, fields);
     self.fields_in_place().make_room(bytes, fields);
     self
+  }
+
+  /// Sets the room that the next head's fields ask for when the builder has none left, without
+  /// allocating now.
+  pub const fn set_capacity(&mut self, bytes: usize, fields: usize) {
+    self.room = (bytes, fields);
+  }
+
+  /// Sets the room that the next request's target asks for when the builder has none left,
+  /// without allocating now.
+  pub const fn set_target_capacity(&mut self, bytes: usize) {
+    self.target_room = bytes;
   }
 
   /// The method. One of more than 23 bytes is refused, which no registered method has: RFC 9112 §3
@@ -565,9 +581,9 @@ impl<A: Allocator> HeadBuilder<A> {
     kind: InvalidRequestKind,
     set: fn(&mut RequestHead<A>, &str) -> Result<(), NoMemory>,
   ) {
-    if self.request.text.capacity() == 0 {
+    if self.request.text.capacity() == 0 && self.target_room > 0 {
       // Without memory for so much the part itself may still fit.
-      let _ = self.request.text.try_reserve_exact(USUAL_TARGET);
+      let _ = self.request.text.try_reserve_exact(self.target_room);
     }
     let written = match str::from_utf8(value) {
       Ok(part) => set(&mut self.request, part).map_err(InvalidRequest::from),

@@ -363,6 +363,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
 
     loop {
       let mut did = false;
+      let mut refused = false;
       hub.inbox.take(&mut commands);
       let drained = core::mem::take(&mut commands);
       for cmd in drained {
@@ -422,7 +423,6 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
 
       ports.take_news(&mut news_keys);
       let mut wake = Vec::new();
-      let mut retry = false;
       for &k in &news_keys {
         if let Some(port) = ports.get_mut(k) {
           port.news = false;
@@ -432,7 +432,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
             }
             FillOutcome::Retry => {
               did = true;
-              retry = true;
+              refused = true;
               ports.mark_news(k);
             }
             FillOutcome::Cut => {
@@ -445,12 +445,15 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
       for w in wake {
         w.wake();
       }
-      if retry {
-        thread::yield_now();
-      }
 
       if ports.is_empty() {
         break;
+      }
+
+      if refused {
+        // Yield when `InboundCell::push` was refused so the reader holding the lock can finish.
+        thread::yield_now();
+        continue;
       }
 
       if !did {
