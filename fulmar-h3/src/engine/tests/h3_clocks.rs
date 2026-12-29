@@ -9778,3 +9778,160 @@ fn released_ending_planted_faults() {
   );
   assert_clean_engine(&mut client, &[cid]);
 }
+
+#[test]
+fn keep_alive_does_not_starve_backed_off_pto() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let sa = addr("192.0.2.2:443");
+  let start = epoch();
+  let normal_delay = Duration::from_millis(200);
+  let normal_plan = Plan::new().with_delay(normal_delay..normal_delay);
+
+  let c_timeouts = Timeouts::client()
+    .with_idle(Some(Duration::from_secs(60)))
+    .with_response_head(Some(Duration::from_secs(60)));
+  let s_timeouts = Timeouts::server().with_idle(Some(Duration::from_secs(60)));
+  let mut client = Engine::<Client>::new(
+    make_client_cfg(
+      &certs,
+      default_test_limits(false),
+      c_timeouts,
+      Some(Duration::from_secs(3)),
+    ),
+    false,
+    start,
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(
+    make_server_cfg(&certs, default_test_limits(true), s_timeouts),
+    ShardId::new(0),
+    false,
+    start,
+  )
+  .unwrap();
+
+  let mut net = SimNet::new(9107, start);
+  net.set_plan(normal_plan.clone());
+  let ca = client_addr(242);
+  let (cid, _sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  // Let handshake confirmation and initial PMTUD probes settle before starting the blackout.
+  let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let settled_at = net.now() + Duration::from_secs(3);
+  drive_to_time_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    settled_at,
+    (&mut ce, &mut se),
+    |_, _, _, _| false,
+  );
+  ce.clear();
+  se.clear();
+
+  let pings_before = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+
+  // Drop every datagram while the client opens a request; PTO backs off past the 3 s keep-alive.
+  net.set_plan(Plan::new().with_loss(1000));
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/after-blackout"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+
+  // Drive past the first several PTOs so PTO duration exceeds the 3 s keep-alive interval.
+  let backoff_mark = net.now() + Duration::from_secs(6);
+  drive_to_time_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    backoff_mark,
+    (&mut ce, &mut se),
+    |_, _, _, _| false,
+  );
+  let streams_at_6s = client.get(cid).unwrap().quic.stats().frame_tx.stream;
+
+  // Keep the link down across multiple keep-alive intervals (6 s..16 s). Without deferral, bare
+  // keep-alive PINGs every 3 s reset RFC 9002's last-ack-eliciting timestamp and starve PTO #4.
+  let restore_at = backoff_mark + Duration::from_secs(10);
+  drive_to_time_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    restore_at,
+    (&mut ce, &mut se),
+    |_, _, _, _| false,
+  );
+  let stats_at_restore = client.get(cid).unwrap().quic.stats();
+  assert_eq!(
+    stats_at_restore.frame_tx.ping, pings_before,
+    "keep-alive must defer while QUIC LossDetection PTO is armed before idle"
+  );
+  assert!(
+    stats_at_restore.frame_tx.stream > streams_at_6s,
+    "backed-off PTO must still retransmit STREAM frames during blackout"
+  );
+
+  // Restore the link before the idle timeout: the next scheduled PTO delivers the request cleanly.
+  net.set_plan(normal_plan);
+  let deliver_dl = net.now() + Duration::from_secs(30);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    deliver_dl,
+    (&mut ce, &mut se),
+    |_, _, _, s_ev| s_ev.iter().any(|e| matches!(e, Event::Head(_))),
+  );
+  let skey = se
+    .iter()
+    .find_map(|e| match *e {
+      Event::Head(k) => Some(k),
+      _ => None,
+    })
+    .expect("PTO retransmission must deliver request after blackout");
+  let _ = server.take_request(skey).unwrap();
+  server
+    .respond(
+      net.now(),
+      skey,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(9),
+      false,
+    )
+    .unwrap();
+  let _ = server
+    .send(net.now(), skey, Bytes::from(b"recovered".to_vec()))
+    .unwrap();
+  server.finish(net.now(), skey, None).unwrap();
+  server.release(net.now(), skey);
+
+  let resp_dl = net.now() + Duration::from_secs(3);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    resp_dl,
+    (&mut ce, &mut se),
+    |_, _, c_ev, _| {
+      c_ev
+        .iter()
+        .any(|e| matches!(e, Event::Head(k) if *k == key))
+    },
+  );
+  let _ = client.take_response(key).unwrap();
+  let mut body = Vec::new();
+  assert_eq!(
+    client
+      .read_body_into(net.now(), key, 64, &mut body)
+      .unwrap(),
+    BodyRead::End
+  );
+  assert_eq!(body, b"recovered");
+  client.release(net.now(), key);
+}

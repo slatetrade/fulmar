@@ -362,6 +362,7 @@ impl<Ro: Role> Conn<Ro> {
     self.clk_last_call = None;
     self.goaway_target_sent = None;
     self.clk_keep_alive = None;
+    self.clk_keep_alive_defer = None;
     self.clk_quiet = None;
   }
 
@@ -373,13 +374,30 @@ impl<Ro: Role> Conn<Ro> {
       && !self.doubt.is_some_and(|d| d.twice)
   }
 
+  /// Effective QUIC idle timeout duration: `min(our_idle, peer_idle)` (RFC 9000 §10.1).
+  fn effective_idle(&self, our_idle: Option<Duration>) -> Option<Duration> {
+    match (our_idle, self.peer_idle_timeout) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (Some(a), None) | (None, Some(a)) => Some(a),
+      (None, None) => None,
+    }
+  }
+
+  /// Next deadline at which the client keep-alive clock should wake.
+  fn keep_alive_deadline(&self, keep_alive: Option<Duration>) -> Option<Instant> {
+    let base = self
+      .clk_keep_alive
+      .zip(keep_alive)
+      .and_then(|(s, d)| s.checked_add(d))?;
+    Some(match self.clk_keep_alive_defer {
+      Some((defer, _)) => base.max(defer),
+      None => base,
+    })
+  }
+
   /// Effective `quiet` deadline duration: `min(our_idle, peer_idle)` minus `min(2 s, half)`.
   pub(crate) fn quiet_limit(&self, our_idle: Option<Duration>) -> Option<Duration> {
-    let effective = match (our_idle, self.peer_idle_timeout) {
-      (Some(a), Some(b)) => a.min(b),
-      (Some(a), None) | (None, Some(a)) => a,
-      (None, None) => return None,
-    };
+    let effective = self.effective_idle(our_idle)?;
     let half = effective.checked_div(2).unwrap_or(Duration::ZERO);
     let margin = Duration::from_secs(2).min(half);
     Some(effective.saturating_sub(margin))
@@ -393,6 +411,7 @@ impl<Ro: Role> Conn<Ro> {
       self.last_heard_at = Some(now);
       if self.clk_keep_alive.is_some() {
         self.clk_keep_alive = Some(now);
+        self.clk_keep_alive_defer = None;
       }
       if self.clk_quiet.is_some() {
         self.clk_quiet = Some(now);
@@ -572,6 +591,7 @@ impl<Ro: Role> Conn<Ro> {
       || self.drained_from_quic
     {
       self.clk_keep_alive = None;
+      self.clk_keep_alive_defer = None;
       self.clk_quiet = None;
       return;
     }
@@ -580,13 +600,16 @@ impl<Ro: Role> Conn<Ro> {
       if active {
         if self.clk_keep_alive.is_none() {
           self.clk_keep_alive = Some(now);
+          self.clk_keep_alive_defer = None;
           self.note_next_opt(now.checked_add(every));
         }
       } else {
         self.clk_keep_alive = None;
+        self.clk_keep_alive_defer = None;
       }
     } else {
       self.clk_keep_alive = None;
+      self.clk_keep_alive_defer = None;
     }
 
     // A client ends a quiet connection itself, shortly before the server forgets it.
@@ -974,15 +997,49 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     if Ro::IS_CLIENT
-      && let Some(start) = self.clk_keep_alive
-      && let Some(every) = sc.keep_alive
-      && start.checked_add(every).is_some_and(|dl| dl <= sc.now)
+      && self
+        .keep_alive_deadline(sc.keep_alive)
+        .is_some_and(|dl| dl <= sc.now)
     {
       if self.has_active_exchange() {
-        self.quic.ping();
-        self.clk_keep_alive = Some(sc.now);
+        let tx_now = self.quic.stats().udp_tx.datagrams;
+        if self
+          .clk_keep_alive_defer
+          .is_some_and(|(_, tx_before)| tx_now > tx_before)
+        {
+          // QUIC transmitted a packet (such as a PTO probe) while keep-alive was deferred,
+          // so start a fresh keep-alive interval instead of piling a redundant PING on top.
+          self.clk_keep_alive = Some(sc.now);
+          self.clk_keep_alive_defer = None;
+        } else {
+          // Defer keep-alive when QUIC already has an earlier transport timer (such as a
+          // backed-off LossDetection PTO) strictly before `last_heard_at + effective_idle`,
+          // which is a lower bound on QUIC's Idle timer. Sending a bare PING in that state
+          // resets RFC 9002's last-ack-eliciting timestamp without retransmitting lost data
+          // and can starve PTO whenever `PTO > keep_alive`.
+          let defer_until = match (
+            self.quic.poll_timeout(),
+            self.effective_idle(sc.timeouts.idle()),
+          ) {
+            (Some(q_dl), Some(idle)) => {
+              let idle_floor = self.last_heard_at.and_then(|heard| heard.checked_add(idle));
+              idle_floor.filter(|&floor| q_dl < floor).map(|_| q_dl)
+            }
+            (Some(q_dl), None) => Some(q_dl),
+            (None, _) => None,
+          };
+          if let Some(q_dl) = defer_until {
+            let tx_mark = self.clk_keep_alive_defer.map_or(tx_now, |(_, prev)| prev);
+            self.clk_keep_alive_defer = Some((q_dl, tx_mark));
+          } else {
+            self.quic.ping();
+            self.clk_keep_alive = Some(sc.now);
+            self.clk_keep_alive_defer = None;
+          }
+        }
       } else {
         self.clk_keep_alive = None;
+        self.clk_keep_alive_defer = None;
       }
     }
 
@@ -1159,12 +1216,7 @@ impl<Ro: Role> Conn<Ro> {
         .and_then(|(s, d)| s.checked_add(d)),
     );
     note(self.clk_last_call);
-    note(
-      self
-        .clk_keep_alive
-        .zip(keep_alive)
-        .and_then(|(s, d)| s.checked_add(d)),
-    );
+    note(self.keep_alive_deadline(keep_alive));
     note(
       self
         .clk_quiet
