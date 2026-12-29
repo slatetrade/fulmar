@@ -27,6 +27,10 @@ enum HqRx {
   /// Server: buffering `GET <path>\r\n` until CRLF arrives.
   RequestLine(Vec<u8>),
   /// Server: request line decoded; any further byte before FIN is an error.
+  ///
+  /// `Frame::Request` is emitted on CRLF because `Core::handle_stream_fin` cannot yield frames
+  /// without changing `Conn::pump_in`; trailing bytes in the same read are rejected immediately,
+  /// and split trailing bytes are rejected when the request stream is read to FIN.
   RequestDone,
   /// Client: waiting for the first response byte or FIN to synthesize `200 OK`.
   AwaitHead,
@@ -34,8 +38,6 @@ enum HqRx {
   Body,
   /// Inbound half closed cleanly.
   Closed,
-  /// Inbound half aborted by protocol error.
-  Failed,
 }
 
 struct HqStream {
@@ -46,7 +48,7 @@ struct HqStream {
 
 impl HqStream {
   fn is_done(&self) -> bool {
-    self.tx_done && matches!(self.rx, HqRx::Closed | HqRx::Failed)
+    self.tx_done && matches!(self.rx, HqRx::Closed)
   }
 }
 
@@ -165,19 +167,25 @@ impl Hq {
     Ok(())
   }
 
-  fn abort_stream(&mut self, id: H3StreamId) -> H3ProtoError {
-    if let Some(st) = self.streams.get_mut(&id.get()) {
-      st.rx = HqRx::Failed;
-      st.tx_done = true;
-    }
+  fn abort_stream(&mut self, id: H3StreamId, stop_recv: bool) -> H3ProtoError {
+    let send_open = self.streams.remove(&id.get()).is_none_or(|st| !st.tx_done);
     let code = H3Error::MessageError.code();
-    self
-      .transmits
-      .push_back(StreamKind::ResetStream { id, code });
-    self
-      .transmits
-      .push_back(StreamKind::StopSending { id, code });
+    if send_open {
+      self
+        .transmits
+        .push_back(StreamKind::ResetStream { id, code });
+    }
+    if stop_recv {
+      self
+        .transmits
+        .push_back(StreamKind::StopSending { id, code });
+    }
     H3ProtoError::Protocol(H3Error::MessageError)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn stream_count(&self) -> usize {
+    self.streams.len()
   }
 
   fn prune_if_done(&mut self, id: u64) {
@@ -219,7 +227,7 @@ impl Hq {
             true
           }
           HqRx::Body => false,
-          HqRx::Closed | HqRx::Failed | HqRx::RequestLine(_) | HqRx::RequestDone => {
+          HqRx::Closed | HqRx::RequestLine(_) | HqRx::RequestDone => {
             return Ok(HqFrames::empty(scratch, bytes.len()));
           }
         },
@@ -229,7 +237,7 @@ impl Hq {
       if need_head {
         let fields: [(&str, &[u8]); 1] = [(":status", b"200")];
         if self.encode_into(&fields, 16).is_err() || self.encoded.len() > scratch.len() {
-          return Err(self.abort_stream(id));
+          return Err(self.abort_stream(id, true));
         }
         return Ok(HqFrames::head(
           &self.encoded,
@@ -279,14 +287,14 @@ impl Hq {
           }
           None
         }
-        HqRx::Closed | HqRx::Failed | HqRx::AwaitHead | HqRx::Body => {
+        HqRx::Closed | HqRx::AwaitHead | HqRx::Body => {
           return Ok(HqFrames::empty(scratch, bytes.len()));
         }
       }
     };
 
     let Some((raw, lf_pos)) = parsed_line else {
-      return Err(self.abort_stream(id));
+      return Err(self.abort_stream(id, true));
     };
     let Some(path) = raw
       .get(..lf_pos)
@@ -294,7 +302,7 @@ impl Hq {
       .and_then(|s| s.strip_prefix(b"GET "))
       .filter(|p| is_valid_path(p))
     else {
-      return Err(self.abort_stream(id));
+      return Err(self.abort_stream(id, true));
     };
 
     let fields: [(&str, &[u8]); 4] = [
@@ -305,7 +313,7 @@ impl Hq {
     ];
     let hint = path.len().saturating_add(AUTHORITY.len());
     if self.encode_into(&fields, hint).is_err() || self.encoded.len() > scratch.len() {
-      return Err(self.abort_stream(id));
+      return Err(self.abort_stream(id, true));
     }
 
     Ok(HqFrames::head(
@@ -336,7 +344,7 @@ impl Hq {
               st.rx = HqRx::Closed;
               Ok(())
             }
-            HqRx::AwaitHead | HqRx::Failed | HqRx::RequestLine(_) | HqRx::RequestDone => {
+            HqRx::AwaitHead | HqRx::RequestLine(_) | HqRx::RequestDone => {
               Err(H3Error::MessageError)
             }
           }
@@ -347,26 +355,37 @@ impl Hq {
               Ok(())
             }
             HqRx::Closed => Ok(()),
-            HqRx::RequestLine(_) | HqRx::Failed | HqRx::AwaitHead | HqRx::Body => {
-              Err(H3Error::MessageError)
-            }
+            HqRx::RequestLine(_) | HqRx::AwaitHead | HqRx::Body => Err(H3Error::MessageError),
           }
         }
       }
     };
     if res.is_err() {
-      return Err(self.abort_stream(id));
+      return Err(self.abort_stream(id, false));
     }
     self.prune_if_done(key);
     Ok(())
   }
 
-  pub(crate) fn handle_stream_reset(&mut self, id: H3StreamId, _code: u64) {
+  pub(crate) fn handle_stream_reset(&mut self, id: H3StreamId, code: u64) {
     let key = id.get();
-    if let Some(st) = self.streams.get_mut(&key) {
+    let Some(st) = self.streams.get_mut(&key) else {
+      return;
+    };
+    if !self.is_client && code == H3Error::NoError.code() && !matches!(st.rx, HqRx::RequestLine(_))
+    {
       st.rx = HqRx::Closed;
+      self.prune_if_done(key);
+      return;
     }
-    self.prune_if_done(key);
+    let send_open = !st.tx_done;
+    let _ = self.streams.remove(&key);
+    if send_open {
+      self.transmits.push_back(StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestCancelled.code(),
+      });
+    }
   }
 
   pub(crate) fn handle_stop_sending(&mut self, id: H3StreamId) {

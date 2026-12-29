@@ -302,6 +302,14 @@ impl Core {
     }
   }
 
+  #[cfg(test)]
+  pub(crate) fn hq_stream_count(&self) -> usize {
+    match self {
+      Self::H3(_) => 0,
+      Self::Hq(c) => c.stream_count(),
+    }
+  }
+
   pub(crate) fn start(&mut self) -> Result<(), H3ProtoError> {
     match self {
       Self::H3(c) => c.start(),

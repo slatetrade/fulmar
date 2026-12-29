@@ -242,19 +242,19 @@ impl fmt::Debug for ServerConfig {
 const MAX_QPACK_TABLE: usize = 65_536;
 
 /// Selects HTTP/0.9 (`hq-interop`) when `hq-interop` is the sole configured ALPN.
-/// Refuses configurations that offer both `h3` and `hq-interop`.
+/// Refuses configurations that mix `hq-interop` with any other ALPN protocol.
 #[cfg(feature = "interop")]
 fn select_hq_alpn(
   alpns: &[fulmar_tls::rustls::enums::ApplicationProtocol<'_>],
 ) -> Result<bool, OptionsError> {
-  use fulmar_tls::rustls::enums::ApplicationProtocol;
-
   let has_hq = alpns.iter().any(|p| p.as_ref() == crate::engine::hq::ALPN);
-  let has_h3 = alpns.contains(&ApplicationProtocol::Http3);
-  if has_hq && has_h3 {
-    return Err(OptionsError::new("tls"));
+  if has_hq {
+    if alpns.len() != 1 {
+      return Err(OptionsError::new("tls"));
+    }
+    return Ok(true);
   }
-  Ok(alpns.len() == 1 && has_hq)
+  Ok(false)
 }
 const MAX_QPACK_BLOCKED: u64 = 256;
 const MAX_FIELD_SECTION_BYTES: usize = 1_048_576;

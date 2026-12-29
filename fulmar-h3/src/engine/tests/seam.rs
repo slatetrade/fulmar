@@ -3253,6 +3253,12 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
   if server.get(sid).is_some_and(|c| !c.streams.is_empty()) {
     return Err(SeamFinding("leaked hq server slots".into()));
   }
+  if server
+    .get(sid)
+    .is_some_and(|c| c.core.hq_stream_count() != 0)
+  {
+    return Err(SeamFinding("leaked hq server core entries".into()));
+  }
   Ok(())
 }
 
@@ -3280,7 +3286,7 @@ fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
   .unwrap();
   let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
 
-  let mut net = SimNet::new(seed ^ 0x4851_99, start);
+  let mut net = SimNet::new(seed ^ 0x0048_5199, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr((seed % 40_000) as usize));
   let mut peer_transport = BarePeer::transport_from_limits(Limits::server());
   peer_transport.max_idle_timeout(None);
@@ -3479,20 +3485,24 @@ fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
         "0-byte empty FIN on hq client unexpectedly produced a head or clean end".into(),
       ));
     }
-    if r.whole {
-      if !r.got_head || !r.ended_clean || r.got_body != r.expected_resp {
-        return Err(SeamFinding(format!(
-          "hq client req {i} mismatch: head={} end={} got={} exp={}",
-          r.got_head,
-          r.ended_clean,
-          r.got_body.len(),
-          r.expected_resp.len()
-        )));
-      }
+    if r.whole && (!r.got_head || !r.ended_clean || r.got_body != r.expected_resp) {
+      return Err(SeamFinding(format!(
+        "hq client req {i} mismatch: head={} end={} got={} exp={}",
+        r.got_head,
+        r.ended_clean,
+        r.got_body.len(),
+        r.expected_resp.len()
+      )));
     }
   }
   if client.get(cid).is_some_and(|c| !c.streams.is_empty()) {
     return Err(SeamFinding("leaked hq client slots".into()));
+  }
+  if client
+    .get(cid)
+    .is_some_and(|c| c.core.hq_stream_count() != 0)
+  {
+    return Err(SeamFinding("leaked hq client core entries".into()));
   }
   Ok(())
 }
@@ -3502,16 +3512,23 @@ fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
 fn hq_is_the_same_engine() {
   use fulmar_tls::rustls::enums::ApplicationProtocol;
 
-  // A TLS config offering both `h3` and `hq-interop` must be refused on both roles.
-  let mut both_certs = Ed25519Certs::new(fast_provider());
-  let both = vec![
-    ApplicationProtocol::Http3,
-    ApplicationProtocol::from(b"hq-interop".as_slice()),
-  ];
-  both_certs.client.alpn_protocols = both.clone();
-  both_certs.server.alpn_protocols = both;
-  assert!(ClientConfig::new(ClientOptions::new(Arc::new(both_certs.client))).is_err());
-  assert!(ServerConfig::new(ServerOptions::new(Arc::new(both_certs.server))).is_err());
+  // A TLS config mixing `hq-interop` with `h3` or any other ALPN must be refused on both roles.
+  for mixed in [
+    vec![
+      ApplicationProtocol::Http3,
+      ApplicationProtocol::from(b"hq-interop".as_slice()),
+    ],
+    vec![
+      ApplicationProtocol::from(b"hq-interop".as_slice()),
+      ApplicationProtocol::from(b"custom-proto".as_slice()),
+    ],
+  ] {
+    let mut mixed_certs = Ed25519Certs::new(fast_provider());
+    mixed_certs.client.alpn_protocols = mixed.clone();
+    mixed_certs.server.alpn_protocols = mixed;
+    assert!(ClientConfig::new(ClientOptions::new(Arc::new(mixed_certs.client))).is_err());
+    assert!(ServerConfig::new(ServerOptions::new(Arc::new(mixed_certs.server))).is_err());
+  }
 
   let seeds = seam_seeds().min(64);
   let certs = hq_certs();
