@@ -22,8 +22,8 @@ use fulmar_tls::rustls::{
     WebPkiServerVerifier,
     danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput},
   },
-  crypto::{CryptoProvider, Identity, VerifiedIdentity},
-  enums::{ApplicationProtocol, CertificateType, SignatureScheme},
+  crypto::{CryptoProvider, Identity, SignatureScheme, VerifiedIdentity},
+  enums::{ApplicationProtocol, CertificateType},
   error::{CertificateError, Error as RustlsError},
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
