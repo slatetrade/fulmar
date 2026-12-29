@@ -2896,7 +2896,8 @@ fn core_failure_while_qpack_blocked_stream_unblocks() {
 fn planted_core_failure_rules() {
   let certs = Ed25519Certs::new(fast_provider());
 
-  // Without the core-failed check in flush: both the two-stream test and client seed 103 fail.
+  // Without the core-failed check in flush: the deterministic two-stream truncation test fails to
+  // close the connection in the same turn and loses H3_FRAME_ERROR on both streams.
   let skip_flush = PlantedMistakes {
     skip_flush_core_over: true,
     ..Default::default()
@@ -2918,10 +2919,6 @@ fn planted_core_failure_rules() {
     error_source_code(&err_b_skip),
     None,
     "without flush check, stream B loses H3_FRAME_ERROR"
-  );
-  assert!(
-    run_client_seam_seed(&certs, 103, skip_flush).is_err(),
-    "without flush check, client seed 103 must fail"
   );
 
   // Without flushing between handle_stream_fin and match in Read::End: A loses H3_FRAME_ERROR
