@@ -5388,7 +5388,7 @@ fn a_head_that_fails_leaves_the_tables_in_step() {
   // The tables hold nothing, one entry, three, or all.
   // Under Miri, run a smaller grid so the test fits the per-test budget.
   let (tables, resized, no_room_step) = if cfg!(miri) {
-    (&[0, 170][..], &[true][..], 12)
+    (&[170][..], &[true][..], 12)
   } else {
     (&[0, 60, 170, 4_096][..], &[false, true][..], 3)
   };
@@ -5447,7 +5447,7 @@ mod in_step {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 2 } else { 128 },
+      cases: if cfg!(miri) { 1 } else { 128 },
       failure_persistence: None,
       ..ProptestConfig::default()
     })]

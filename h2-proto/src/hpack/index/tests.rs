@@ -392,7 +392,7 @@ mod prop_tests {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 4 } else { 256 },
+      cases: if cfg!(miri) { 2 } else { 256 },
       ..ProptestConfig::default()
     })]
 

@@ -6,7 +6,7 @@
 //!
 //! The strings of a head are short: most have between 4 and 40 octets. So what comes
 //! before and behind the loop counts as much as the loop, and the tables are small:
-//! 16 KiB for [`decode`] and 2 KiB for [`encode`]. Larger ones save look-ups, and take
+//! 16 KiB for [`decode()`] and 2 KiB for [`encode()`]. Larger ones save look-ups, and take
 //! the cache from everything around them.
 
 mod codes;
