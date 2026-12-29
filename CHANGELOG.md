@@ -1,11 +1,16 @@
 # UNRELEASED
 
-## `fulmar-h3` — QUIC and HTTP/3 interoperability endpoint
+## `fulmar-h3` — QUIC and HTTP/3 interoperability matrix
 
 ### Added
 
-- Hidden `interop` feature on `fulmar-h3` (never enabled by default or in umbrella crates) providing an HTTP/0.9 (`hq-interop`) protocol core behind the same engine, pump, scheduling, and UDP driver paths.
-- `tests/h3-interop` (`publish = false`) endpoint binary, `Dockerfile`, `run_endpoint.sh`, and `.github/workflows/h3-interop.yml` running `quic-interop-runner` against `quic-go` in both directions for `handshake`, `transfer`, and `http3`.
+- Hidden `__interop` feature on `fulmar-h3` (never enabled by default or in umbrella crates) providing an HTTP/0.9 (`hq-interop`) protocol core and one-shot client `force_key_update` hook behind the same engine, pump, scheduling, and UDP driver paths.
+- `tests/h3-interop` (`publish = false`) endpoint binary (`quic-interop-runner` client/server plus pure HTTP/3 server/client suite modes), `Dockerfile`, `run_endpoint.sh`, and `.github/workflows/h3-interop.yml` running a fast PR subset against `quic-go`, a full pinned nightly/manual matrix across `quic-go`, `ngtcp2`, `quiche`, `quinn`, `nginx`, `haproxy`, `curl` (`ngtcp2` + `nghttp3`), `Caddy`, and `h3spec`, plus a weekly report-only latest-image probe.
+- Full-engine `SimNet` ports of the QPACK `qifs` cross-encoder corpus and `h3spec` HTTP/3 conformance matrix in `fulmar-h3`.
+
+### Changed
+
+- Renamed internal `fulmar-h3` features `interop` and `test-harness` to `__interop` and `__test-harness`.
 
 ## `fulmar-h3` — HTTP/3 server on one socket
 
