@@ -1,0 +1,142 @@
+name: HTTP/3 Interoperability
+
+on:
+  pull_request:
+    paths:
+      - 'fulmar-h3/**'
+      - 'h3-proto/**'
+      - 'fulmar-tls/**'
+      - 'tests/h3-interop/**'
+      - '.github/workflows/h3-interop.yml'
+  schedule:
+    # Nightly run on main at 04:00 UTC.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUNNER_REPO: https://github.com/quic-interop/quic-interop-runner
+  RUNNER_COMMIT: 1458e18e271c55dae8acc972ee54714296b60c8f
+  SIM_IMAGE: martenseemann/quic-network-simulator@sha256:9ad1d3a2eb9e02957c6750fd92dc27378622f8a04c2c982d876d169ebbdfa2e1
+  QUIC_GO_IMAGE: martenseemann/quic-go-interop@sha256:383475a69fec715e64696e7927cb84a7f0286df020bccbce0da63d255579772d
+
+jobs:
+  quic-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Build h3-interop endpoint and run unit checks
+        run: |
+          set -euo pipefail
+          cargo test -p h3-interop
+          cargo build -p h3-interop --release
+
+      - name: Build fulmar-h3-interop Docker image
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp target/release/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build -t fulmar-h3-interop:local "$stage"
+          rm -rf "$stage"
+
+      - name: Pull pinned simulator and quic-go images
+        run: |
+          set -euo pipefail
+          docker pull "$SIM_IMAGE"
+          docker tag "$SIM_IMAGE" martenseemann/quic-network-simulator:latest
+          docker pull "$QUIC_GO_IMAGE"
+
+      - name: Set up quic-interop-runner and tshark
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          mkdir -p runner
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          data["quic-go"]["image"] = os.environ["QUIC_GO_IMAGE"]
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:local",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Run quic-go interoperability matrix (handshake, transfer, http3)
+        run: |
+          set -euo pipefail
+          cd runner
+          mkdir -p logs
+          python3 run.py -d -p quic -s quic-go -c fulmar \
+            -t handshake,transfer,http3 \
+            --log-dir logs/quic-go_fulmar \
+            --json results_quic-go_fulmar.json || true
+          python3 run.py -d -p quic -s fulmar -c quic-go \
+            -t handshake,transfer,http3 \
+            --log-dir logs/fulmar_quic-go \
+            --json results_fulmar_quic-go.json || true
+          python3 - <<'PY'
+          import json, pathlib, sys
+          expected = {"handshake", "transfer", "http3"}
+          failed = []
+          for fname in ["results_quic-go_fulmar.json", "results_fulmar_quic-go.json"]:
+              path = pathlib.Path(fname)
+              if not path.exists():
+                  failed.append((fname, "missing", "no output"))
+                  continue
+              data = json.loads(path.read_text())
+              seen = set()
+              for row in data.get("results", []):
+                  for cell in row:
+                      res = cell.get("result")
+                      name = cell.get("name")
+                      seen.add(name)
+                      print(f"{fname}: {name} -> {res}")
+                      if res != "succeeded":
+                          failed.append((fname, name, res))
+              missing = expected - seen
+              for name in sorted(missing):
+                  failed.append((fname, name, "missing"))
+          if failed:
+              print("FAILED CELLS:", failed, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload traces, keys, and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-quic-go-logs
+          path: |
+            runner/logs/**
+            runner/results_*.json
+          if-no-files-found: ignore

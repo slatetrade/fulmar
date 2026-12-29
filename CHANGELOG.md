@@ -1,5 +1,12 @@
 # UNRELEASED
 
+## `fulmar-h3` — QUIC and HTTP/3 interoperability endpoint
+
+### Added
+
+- Hidden `interop` feature on `fulmar-h3` (never enabled by default or in umbrella crates) providing an HTTP/0.9 (`hq-interop`) protocol core behind the same engine, pump, scheduling, and UDP driver paths.
+- `tests/h3-interop` (`publish = false`) endpoint binary, `Dockerfile`, `run_endpoint.sh`, and `.github/workflows/h3-interop.yml` running `quic-interop-runner` against `quic-go` in both directions for `handshake`, `transfer`, and `http3`.
+
 ## `fulmar-h3` — HTTP/3 server on one socket
 
 ### Added
