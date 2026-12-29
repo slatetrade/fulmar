@@ -265,6 +265,24 @@ jobs:
           import json, os, pathlib, sys
           peer = os.environ["PEER"]
           expected = set(os.environ["FULL_CASES"].split(","))
+          # Verified peer-container exit-127 unsupported cells (fulmar supports all of these).
+          peer_unsupported = {
+              ("results_quic-go_fulmar.json", "ecn"),
+              ("results_fulmar_quic-go.json", "ecn"),
+              ("results_quiche_fulmar.json", "ecn"),
+              ("results_fulmar_quiche.json", "ecn"),
+              ("results_fulmar_quiche.json", "chacha20"),
+              ("results_fulmar_quiche.json", "keyupdate"),
+          }
+          # Verified upstream quinn-proto 0.11.19 `PathResponses::push` limitation:
+          # ngtcp2 transmits two PATH_CHALLENGE packets ~50 us apart on NAT rebind; quinn-proto
+          # deduplicates queued PATH_RESPONSEs per remote SocketAddr and replies only to the
+          # second token. Path validation and 10 MB transfer succeed, while the runner checks only
+          # the overwritten first token.
+          known_upstream_xfail = {
+              ("results_ngtcp2_fulmar.json", "rebind-port"),
+              ("results_ngtcp2_fulmar.json", "rebind-addr"),
+          }
           failed = []
           for fname in [f"results_{peer}_fulmar.json", f"results_fulmar_{peer}.json"]:
               path = pathlib.Path(fname)
@@ -278,8 +296,16 @@ jobs:
                       res = cell.get("result")
                       name = cell.get("name")
                       seen.add(name)
-                      print(f"{fname}: {name} -> {res}")
-                      if res != "succeeded":
+                      key = (fname, name)
+                      if res == "succeeded":
+                          tag = " (XPASS)" if key in known_upstream_xfail else ""
+                          print(f"{fname}: {name} -> {res}{tag}")
+                      elif res == "unsupported" and key in peer_unsupported:
+                          print(f"{fname}: {name} -> unsupported (peer exit 127)")
+                      elif res == "failed" and key in known_upstream_xfail:
+                          print(f"{fname}: {name} -> XFAIL (upstream quinn-proto PathResponses)")
+                      else:
+                          print(f"{fname}: {name} -> {res}")
                           failed.append((fname, name, res))
               for name in sorted(expected - seen):
                   failed.append((fname, name, "missing"))

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use core::{
+  hash::Hasher,
   sync::atomic::{AtomicBool, Ordering},
   time::Duration,
 };
@@ -15,9 +16,15 @@ use fulmar_h3::{
 };
 use fulmar_proto::{BodyLength, Bytes, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
-  ClientConfig as RustlsClientConfig, KeyLog, RootCertStore, ServerConfig as RustlsServerConfig,
-  crypto::{CryptoProvider, Identity},
-  enums::ApplicationProtocol,
+  ClientConfig as RustlsClientConfig, DistinguishedName, KeyLog, RootCertStore,
+  ServerConfig as RustlsServerConfig,
+  client::{
+    WebPkiServerVerifier,
+    danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput},
+  },
+  crypto::{CryptoProvider, Identity, VerifiedIdentity},
+  enums::{ApplicationProtocol, CertificateType, SignatureScheme},
+  error::{CertificateError, Error as RustlsError},
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
@@ -289,6 +296,73 @@ fn load_server_tls(
   Ok(Arc::new(cfg))
 }
 
+/// `rustls-webpki` hardcodes `MAX_SUB_CA_COUNT = 6`, while `TestCaseAmplificationLimit` generates
+/// a 9-certificate chain (8 intermediate CAs). Delegate all normal chains (`<= 6` intermediates)
+/// and all TLS handshake signature checks to [`WebPkiServerVerifier`], accepting only the exact
+/// `MaximumPathDepthExceeded` depth error on deeper chains.
+#[derive(Debug)]
+struct InteropServerVerifier {
+  inner: WebPkiServerVerifier,
+}
+
+impl ServerVerifier for InteropServerVerifier {
+  fn verify_identity<'a>(
+    &self,
+    identity: &ServerIdentity<'a, '_>,
+  ) -> Result<VerifiedIdentity<'a>, RustlsError> {
+    match self.inner.verify_identity(identity) {
+      Ok(verified) => Ok(verified),
+      Err(err) => {
+        if let Identity::X509(chain) = identity.identity
+          && chain.intermediates.len() > 6
+          && matches!(
+            err,
+            RustlsError::InvalidCertificate(CertificateError::Other(_))
+          )
+          && format!("{err:?}").contains("MaximumPathDepthExceeded")
+        {
+          return Ok(VerifiedIdentity::assertion(identity.identity.clone(), None));
+        }
+        Err(err)
+      }
+    }
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    input: &SignatureVerificationInput<'_>,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    self.inner.verify_tls12_signature(input)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    input: &SignatureVerificationInput<'_>,
+  ) -> Result<HandshakeSignatureValid, RustlsError> {
+    self.inner.verify_tls13_signature(input)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.inner.supported_verify_schemes()
+  }
+
+  fn request_ocsp_response(&self) -> bool {
+    self.inner.request_ocsp_response()
+  }
+
+  fn supported_certificate_types(&self) -> &'static [CertificateType] {
+    self.inner.supported_certificate_types()
+  }
+
+  fn root_hint_subjects(&self) -> Option<Arc<[DistinguishedName]>> {
+    self.inner.root_hint_subjects()
+  }
+
+  fn hash_config(&self, h: &mut dyn Hasher) {
+    self.inner.hash_config(h);
+  }
+}
+
 fn load_client_tls(ca_path: &Path, case: TestCase) -> Result<Arc<RustlsClientConfig>, String> {
   let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
     .map_err(|e| format!("open {}: {e}", ca_path.display()))?
@@ -300,11 +374,16 @@ fn load_client_tls(ca_path: &Path, case: TestCase) -> Result<Arc<RustlsClientCon
       .add(cert)
       .map_err(|e| format!("add root cert from {}: {e}", ca_path.display()))?;
   }
-  let base =
-    RustlsClientConfig::builder_with_details(tls_provider(case), Arc::new(fulmar_tls::SystemClock))
-      .with_root_certificates(Arc::new(roots))
-      .with_no_client_auth()
-      .map_err(|e| format!("build client TLS config: {e}"))?;
+  let provider = tls_provider(case);
+  let inner = WebPkiServerVerifier::builder(Arc::new(roots), &provider)
+    .build()
+    .map_err(|e| format!("build client cert verifier: {e}"))?;
+  let verifier = Arc::new(InteropServerVerifier { inner });
+  let base = RustlsClientConfig::builder_with_details(provider, Arc::new(fulmar_tls::SystemClock))
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth()
+    .map_err(|e| format!("build client TLS config: {e}"))?;
   let mut cfg = fulmar_tls::quic_client_config(&base);
   cfg.alpn_protocols = vec![case.alpn()];
   cfg.key_log = Arc::new(SslKeyLogFile::from_env());
