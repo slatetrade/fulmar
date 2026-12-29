@@ -12,18 +12,19 @@ use fulmar_h3::{
 };
 use fulmar_proto::{BodyLength, Bytes, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
-  ClientConfig as RustlsClientConfig, KeyLogFile, RootCertStore,
-  ServerConfig as RustlsServerConfig,
+  ClientConfig as RustlsClientConfig, KeyLog, RootCertStore, ServerConfig as RustlsServerConfig,
   crypto::Identity,
   enums::ApplicationProtocol,
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
   env,
+  fs::OpenOptions,
+  io::Write as _,
   net::SocketAddr,
   path::{Component, Path, PathBuf},
   process::ExitCode,
-  sync::Arc,
+  sync::{Arc, Mutex},
 };
 use tokio::{
   fs,
@@ -139,6 +140,69 @@ fn sanitize_rel_path(url_path: &str) -> Result<PathBuf, String> {
   Ok(rel)
 }
 
+#[derive(Debug)]
+struct SslKeyLogFile {
+  file: Option<Mutex<std::fs::File>>,
+}
+
+impl SslKeyLogFile {
+  fn from_env() -> Self {
+    let file = env::var_os("SSLKEYLOGFILE").and_then(|path| {
+      if path.is_empty() {
+        return None;
+      }
+      match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => Some(Mutex::new(f)),
+        Err(err) => {
+          eprintln!(
+            "failed to open SSLKEYLOGFILE {}: {err}",
+            Path::new(&path).display()
+          );
+          None
+        }
+      }
+    });
+    Self { file }
+  }
+}
+
+fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  for &b in bytes {
+    out.push(HEX[usize::from(b >> 4)]);
+    out.push(HEX[usize::from(b & 0x0f)]);
+  }
+}
+
+fn format_keylog_line(label: &str, client_random: &[u8], secret: &[u8]) -> Vec<u8> {
+  let mut line =
+    Vec::with_capacity(label.len() + 2 + client_random.len() * 2 + secret.len() * 2 + 1);
+  line.extend_from_slice(label.as_bytes());
+  line.push(b' ');
+  push_hex(&mut line, client_random);
+  line.push(b' ');
+  push_hex(&mut line, secret);
+  line.push(b'\n');
+  line
+}
+
+impl KeyLog for SslKeyLogFile {
+  fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+    let Some(mutex) = self.file.as_ref() else {
+      return;
+    };
+    let line = format_keylog_line(label, client_random, secret);
+    if let Ok(mut guard) = mutex.lock() {
+      let _ = guard.write_all(&line);
+      let _ = guard.flush();
+    }
+  }
+
+  fn will_log(&self, _label: &str) -> bool {
+    self.file.is_some()
+  }
+}
+
 fn load_server_tls(
   cert_path: &Path,
   key_path: &Path,
@@ -158,7 +222,7 @@ fn load_server_tls(
     .map_err(|e| format!("build server TLS config: {e}"))?;
   let mut cfg = fulmar_tls::quic_server_config(&base);
   cfg.alpn_protocols = vec![case.alpn()];
-  cfg.key_log = Arc::new(KeyLogFile::new());
+  cfg.key_log = Arc::new(SslKeyLogFile::from_env());
   Ok(Arc::new(cfg))
 }
 
@@ -182,7 +246,7 @@ fn load_client_tls(ca_path: &Path, case: TestCase) -> Result<Arc<RustlsClientCon
   .map_err(|e| format!("build client TLS config: {e}"))?;
   let mut cfg = fulmar_tls::quic_client_config(&base);
   cfg.alpn_protocols = vec![case.alpn()];
-  cfg.key_log = Arc::new(KeyLogFile::new());
+  cfg.key_log = Arc::new(SslKeyLogFile::from_env());
   Ok(Arc::new(cfg))
 }
 
@@ -356,10 +420,10 @@ async fn run_client(case: TestCase) -> Result<(), String> {
     .split_whitespace()
     .map(parse_url)
     .collect::<Result<Vec<_>, _>>()?;
-  if urls.is_empty() {
+  let Some(first) = urls.first() else {
     eprintln!("client: REQUESTS is empty");
     return Ok(());
-  }
+  };
 
   let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
   let downloads_dir = Arc::new(PathBuf::from(
@@ -380,10 +444,6 @@ async fn run_client(case: TestCase) -> Result<(), String> {
       .with_timeouts(Timeouts::client()),
   )
   .map_err(|e| format!("build ClientConfig: {e}"))?;
-
-  let Some(first) = urls.first() else {
-    return Ok(());
-  };
   let addr: SocketAddr = lookup_host((first.host.as_str(), first.port))
     .await
     .map_err(|e| format!("resolve {}:{}: {e}", first.host, first.port))?
@@ -537,5 +597,11 @@ mod tests {
     assert_eq!(TestCase::parse("connectionmigration"), None);
     assert_eq!(TestCase::parse("zerortt"), None);
     assert_eq!(TestCase::parse("unknown-slug"), None);
+  }
+
+  #[test]
+  fn keylog_line_formatting() {
+    let line = format_keylog_line("CLIENT_TRAFFIC_SECRET_0", &[0x0a, 0xbc], &[0x01, 0xff]);
+    assert_eq!(line, b"CLIENT_TRAFFIC_SECRET_0 0abc 01ff\n");
   }
 }

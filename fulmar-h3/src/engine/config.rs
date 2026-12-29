@@ -250,7 +250,7 @@ fn select_hq_alpn(
   use fulmar_tls::rustls::enums::ApplicationProtocol;
 
   let has_hq = alpns.iter().any(|p| p.as_ref() == crate::engine::hq::ALPN);
-  let has_h3 = alpns.iter().any(|p| *p == ApplicationProtocol::Http3);
+  let has_h3 = alpns.contains(&ApplicationProtocol::Http3);
   if has_hq && has_h3 {
     return Err(OptionsError::new("tls"));
   }
