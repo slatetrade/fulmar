@@ -14,7 +14,7 @@ use fulmar_h3::{
   engine::ClientConfig,
   tokio::{Connecting, TokioUdp},
 };
-use fulmar_proto::{BodyLength, Bytes, Method, Request, Response, StatusCode, Timeouts};
+use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, DistinguishedName, KeyLog, RootCertStore,
   ServerConfig as RustlsServerConfig,
@@ -865,6 +865,426 @@ async fn run_client(case: TestCase) -> Result<(), String> {
   }
 }
 
+const MAX_SIZE_ENDPOINT_BYTES: usize = 64 * 1024 * 1024;
+const CADDY_POST_BYTES: usize = 64 * 1024;
+const H3_SERVER_MAX_STREAMS: u32 = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliMode {
+  Runner {
+    check_only: bool,
+  },
+  H3Server {
+    bind_addr: String,
+  },
+  H3Client {
+    ca_path: PathBuf,
+    addr: String,
+    sni: String,
+    suite: String,
+  },
+}
+
+fn parse_cli_mode(args: &[String]) -> Result<CliMode, String> {
+  if args.iter().any(|a| a == "--h3-server") {
+    let idx = args
+      .iter()
+      .position(|a| a == "--h3-server")
+      .expect("--h3-server present");
+    let bind_addr = args
+      .get(idx + 1)
+      .cloned()
+      .unwrap_or_else(|| String::from("127.0.0.1:4433"));
+    return Ok(CliMode::H3Server { bind_addr });
+  }
+  if args.iter().any(|a| a == "--h3-client") {
+    let mut ca_path: Option<PathBuf> = None;
+    let mut addr: Option<String> = None;
+    let mut sni = String::from("localhost");
+    let mut suite = String::from("caddy");
+    let mut i = 1usize;
+    while i < args.len() {
+      match args[i].as_str() {
+        "--h3-client" => i += 1,
+        "--ca" => {
+          let val = args.get(i + 1).ok_or("--ca requires a path")?;
+          ca_path = Some(PathBuf::from(val));
+          i += 2;
+        }
+        "--addr" => {
+          let val = args.get(i + 1).ok_or("--addr requires host:port")?;
+          addr = Some(val.clone());
+          i += 2;
+        }
+        "--sni" => {
+          let val = args.get(i + 1).ok_or("--sni requires a server name")?;
+          sni = val.clone();
+          i += 2;
+        }
+        "--suite" => {
+          let val = args.get(i + 1).ok_or("--suite requires a suite name")?;
+          suite = val.clone();
+          i += 2;
+        }
+        other => return Err(format!("unknown --h3-client argument {other:?}")),
+      }
+    }
+    return Ok(CliMode::H3Client {
+      ca_path: ca_path.ok_or("--h3-client requires --ca <path>")?,
+      addr: addr.ok_or("--h3-client requires --addr <host:port>")?,
+      sni,
+      suite,
+    });
+  }
+  let check_only = args.iter().any(|a| a == "--check-case");
+  Ok(CliMode::Runner { check_only })
+}
+
+async fn serve_h3_suite_exchange(mut exchange: Exchange, www_dir: Arc<PathBuf>) {
+  let method = exchange.request().head().method().clone();
+  let path = exchange.request().head().path().to_owned();
+
+  if method == Method::POST && path == "/echo" {
+    exchange.set_max_body(None);
+    let (req, responder) = exchange.into_parts();
+    let mut body = req.into_body();
+    let first = match body.data().await {
+      Some(Ok(chunk)) => Some(chunk),
+      Some(Err(err)) => {
+        eprintln!("h3-server: /echo read first chunk failed: {err}");
+        return;
+      }
+      None => None,
+    };
+
+    let head = match Response::new(StatusCode::OK).with_field("trailer", "x-bytes") {
+      Ok(r) => r.map_body(|_| ()),
+      Err(_) => return,
+    };
+    let Ok(mut writer) = responder.start(head, BodyLength::Unknown).await else {
+      return;
+    };
+
+    let mut total: u64 = 0;
+    if let Some(chunk) = first {
+      total = total.saturating_add(chunk.len() as u64);
+      if writer.send(chunk).await.is_err() {
+        return;
+      }
+      while let Some(item) = body.data().await {
+        let Ok(chunk) = item else {
+          return;
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if writer.send(chunk).await.is_err() {
+          return;
+        }
+      }
+    }
+
+    let mut trailers = Fields::new();
+    if trailers.append("x-bytes", total.to_string()).is_ok() {
+      let _ = writer.finish(Some(&trailers)).await;
+    } else {
+      let _ = writer.finish(None).await;
+    }
+    return;
+  }
+
+  if path == "/trailers" {
+    let (req, responder) = exchange.into_parts();
+    let mut body = req.into_body();
+    while let Some(item) = body.data().await {
+      if item.is_err() {
+        return;
+      }
+    }
+    let payload = b"trailers-body\n";
+    let head = match Response::new(StatusCode::OK)
+      .with_field("content-type", "text/plain")
+      .and_then(|r| r.with_field("trailer", "x-trailer, x-body-len"))
+    {
+      Ok(r) => r.map_body(|_| ()),
+      Err(_) => return,
+    };
+    let Ok(mut writer) = responder
+      .start(head, BodyLength::Exact(payload.len() as u64))
+      .await
+    else {
+      return;
+    };
+    if writer.send(Bytes::from(payload.to_vec())).await.is_err() {
+      return;
+    }
+    let mut trailers = Fields::new();
+    let _ = trailers.append("x-trailer", "fulmar-ok");
+    let _ = trailers.append("x-body-len", payload.len().to_string());
+    let _ = writer.finish(Some(&trailers)).await;
+    return;
+  }
+
+  if let Some(size_str) = path.strip_prefix("/size/")
+    && let Ok(n) = size_str.parse::<usize>()
+    && n <= MAX_SIZE_ENDPOINT_BYTES
+  {
+    let (req, responder) = exchange.into_parts();
+    let mut body = req.into_body();
+    while let Some(item) = body.data().await {
+      if item.is_err() {
+        return;
+      }
+    }
+    if method == Method::HEAD {
+      let resp = Response::new(StatusCode::OK)
+        .with_field("content-length", n.to_string())
+        .unwrap_or_else(|_| Response::new(StatusCode::OK));
+      let _ = responder.respond(resp).await;
+      return;
+    }
+    if n == 0 {
+      let _ = responder.respond(Response::new(StatusCode::OK)).await;
+      return;
+    }
+    let head = Response::new(StatusCode::OK).map_body(|_| ());
+    let Ok(mut writer) = responder.start(head, BodyLength::Exact(n as u64)).await else {
+      return;
+    };
+    let chunk = Bytes::from(vec![b'a'; FILE_CHUNK_BYTES]);
+    let mut rem = n;
+    while rem > 0 {
+      let take = rem.min(FILE_CHUNK_BYTES);
+      let piece = if take == FILE_CHUNK_BYTES {
+        chunk.clone()
+      } else {
+        Bytes::from(vec![b'a'; take])
+      };
+      if writer.send(piece).await.is_err() {
+        return;
+      }
+      rem -= take;
+    }
+    let _ = writer.finish(None).await;
+    return;
+  }
+
+  if path == "/" || path == "/hello" {
+    exchange.set_max_body(None);
+    let (req, responder) = exchange.into_parts();
+    let mut body = req.into_body();
+    while let Some(item) = body.data().await {
+      if item.is_err() {
+        return;
+      }
+    }
+    let payload = b"hello from fulmar-h3\n";
+    let resp = if method == Method::HEAD {
+      Response::new(StatusCode::OK)
+        .with_field("content-type", "text/plain")
+        .and_then(|r| r.with_field("content-length", payload.len().to_string()))
+        .unwrap_or_else(|_| Response::new(StatusCode::OK))
+    } else {
+      Response::new(StatusCode::OK)
+        .with_field("content-type", "text/plain")
+        .unwrap_or_else(|_| Response::new(StatusCode::OK))
+        .with_body(Bytes::from(payload.to_vec()))
+    };
+    let _ = responder.respond(resp).await;
+    return;
+  }
+
+  serve_exchange(exchange, www_dir).await;
+}
+
+async fn run_h3_suite_server(bind_addr: &str) -> Result<(), String> {
+  let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
+  let www_dir = Arc::new(PathBuf::from(
+    env::var("WWW_DIR").unwrap_or_else(|_| String::from("/www")),
+  ));
+  let tls = load_server_tls(
+    &cert_dir.join("cert.pem"),
+    &cert_dir.join("priv.key"),
+    TestCase::Http3,
+  )?;
+  let socket =
+    std::net::UdpSocket::bind(bind_addr).map_err(|e| format!("bind {bind_addr} failed: {e}"))?;
+  let limits = Limits::server().with_max_request_streams(H3_SERVER_MAX_STREAMS);
+  let timeouts = Timeouts::server().with_connect(Some(DEFAULT_CONNECT_TIMEOUT));
+  let options = ServerOptions::new(tls)
+    .with_limits(limits)
+    .with_timeouts(timeouts);
+  let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options)
+    .map_err(|e| format!("create ServerEndpoint: {e}"))?;
+  let local_addr = endpoint.local_addr();
+  let handle = endpoint.handle();
+  eprintln!("h3-server: listening on {local_addr}");
+
+  let mut driver_tasks = Vec::with_capacity(drivers.len());
+  for driver in drivers {
+    driver_tasks.push(tokio::spawn(driver));
+  }
+
+  let accept_loop = async {
+    while let Some(mut conn) = endpoint.accept().await {
+      let www = Arc::clone(&www_dir);
+      tokio::spawn(async move {
+        while let Ok(Some(exchange)) = conn.next_request().await {
+          let www = Arc::clone(&www);
+          tokio::spawn(serve_h3_suite_exchange(exchange, www));
+        }
+      });
+    }
+  };
+
+  tokio::select! {
+    () = accept_loop => {}
+    _ = tokio::signal::ctrl_c() => {
+      let _ = handle.shutdown(Some(Duration::from_secs(2))).await;
+    }
+  }
+
+  drop(endpoint);
+  for task in driver_tasks {
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+  }
+  Ok(())
+}
+
+async fn run_h3_suite_client(
+  ca_path: &Path,
+  addr_str: &str,
+  sni: &str,
+  suite: &str,
+) -> Result<(), String> {
+  if suite != "caddy" {
+    return Err(format!("unknown --h3-client suite {suite:?}"));
+  }
+  let tls = load_client_tls(ca_path, TestCase::Http3)?;
+  let client_cfg = ClientConfig::new(
+    ClientOptions::new(tls)
+      .with_limits(Limits::client())
+      .with_timeouts(Timeouts::client().with_connect(Some(DEFAULT_CONNECT_TIMEOUT))),
+  )
+  .map_err(|e| format!("build ClientConfig: {e}"))?;
+  let addr: SocketAddr = lookup_host(addr_str)
+    .await
+    .map_err(|e| format!("resolve {addr_str}: {e}"))?
+    .next()
+    .ok_or_else(|| format!("no addresses for {addr_str}"))?;
+  let port = addr.port();
+
+  let (conn, driver) = tokio::time::timeout(
+    DEFAULT_CONNECT_TIMEOUT,
+    Connecting::new(addr, sni, client_cfg),
+  )
+  .await
+  .map_err(|_| format!("connect to {addr} timed out"))?
+  .map_err(|e| format!("connect to {addr} failed: {e}"))?;
+  let driver_task = tokio::spawn(driver);
+
+  let run_checks = async {
+    // 1. GET
+    let get_url = format!("https://{sni}:{port}/get");
+    let get_req =
+      Request::new(Method::GET, &get_url).map_err(|e| format!("build GET request: {e}"))?;
+    let get_resp = conn
+      .send_request(get_req)
+      .await
+      .map_err(|e| format!("GET {get_url} failed: {e}"))?;
+    if get_resp.head().status() != StatusCode::OK {
+      return Err(format!("GET {get_url} status {}", get_resp.head().status()));
+    }
+    let get_body = get_resp
+      .into_body()
+      .collect(1024 * 1024)
+      .await
+      .map_err(|e| format!("GET {get_url} read body failed: {e}"))?;
+    if get_body != b"caddy-get-ok\n" {
+      return Err(format!(
+        "GET {get_url} unexpected body {:?}",
+        String::from_utf8_lossy(&get_body)
+      ));
+    }
+
+    // 2. POST (64 KiB deterministic payload echoed back verbatim)
+    let post_url = format!("https://{sni}:{port}/echo");
+    let payload: Vec<u8> = (0..CADDY_POST_BYTES as u32)
+      .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+      .collect();
+    let post_req = Request::new(Method::POST, &post_url)
+      .map_err(|e| format!("build POST request: {e}"))?
+      .with_body(Bytes::from(payload.clone()));
+    let post_resp = conn
+      .send_request(post_req)
+      .await
+      .map_err(|e| format!("POST {post_url} failed: {e}"))?;
+    if post_resp.head().status() != StatusCode::OK {
+      return Err(format!(
+        "POST {post_url} status {}",
+        post_resp.head().status()
+      ));
+    }
+    let post_body = post_resp
+      .into_body()
+      .collect(1024 * 1024)
+      .await
+      .map_err(|e| format!("POST {post_url} read body failed: {e}"))?;
+    if post_body != payload {
+      return Err(format!(
+        "POST {post_url} echo mismatch: got {} bytes, expected {}",
+        post_body.len(),
+        payload.len()
+      ));
+    }
+
+    // 3. GET with HTTP/3 response trailers
+    let tr_url = format!("https://{sni}:{port}/trailers");
+    let tr_req =
+      Request::new(Method::GET, &tr_url).map_err(|e| format!("build trailers request: {e}"))?;
+    let tr_resp = conn
+      .send_request(tr_req)
+      .await
+      .map_err(|e| format!("GET {tr_url} failed: {e}"))?;
+    if tr_resp.head().status() != StatusCode::OK {
+      return Err(format!("GET {tr_url} status {}", tr_resp.head().status()));
+    }
+    let mut tr_body = tr_resp.into_body();
+    let mut received = Vec::new();
+    while let Some(item) = tr_body.data().await {
+      let chunk = item.map_err(|e| format!("GET {tr_url} read chunk failed: {e}"))?;
+      received.extend_from_slice(&chunk);
+    }
+    if received != b"caddy-trailers-body\n" {
+      return Err(format!(
+        "GET {tr_url} unexpected body {:?}",
+        String::from_utf8_lossy(&received)
+      ));
+    }
+    let trailers = tr_body
+      .trailers()
+      .ok_or_else(|| String::from("GET /trailers returned no HTTP/3 response trailers"))?;
+    let got_val = trailers.get("x-trailer");
+    if got_val != Some(b"caddy-h3-ok".as_slice()) {
+      return Err(format!(
+        "GET /trailers unexpected x-trailer value: {got_val:?}"
+      ));
+    }
+    Ok::<(), String>(())
+  };
+
+  let res = tokio::time::timeout(DEFAULT_TRANSFER_TIMEOUT, run_checks)
+    .await
+    .map_err(|_| String::from("caddy client checks timed out"))
+    .and_then(|r| r);
+
+  conn.shutdown();
+  drop(conn);
+  let _ = tokio::time::timeout(Duration::from_secs(5), driver_task).await;
+  if res.is_ok() {
+    eprintln!("h3-client: caddy suite passed (GET, POST 64 KiB echo, trailers)");
+  }
+  res
+}
+
 fn parse_role() -> Result<Role, String> {
   match env::var("ROLE").as_deref() {
     Ok("client") => Ok(Role::Client),
@@ -876,33 +1296,64 @@ fn parse_role() -> Result<Role, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-  let check_only = env::args().any(|arg| arg == "--check-case");
-  let testcase_raw = env::var("TESTCASE").unwrap_or_default();
-  let Some(case) = TestCase::parse(&testcase_raw) else {
-    eprintln!("unsupported TESTCASE={testcase_raw:?}");
-    return ExitCode::from(EXIT_UNSUPPORTED);
-  };
-  if check_only {
-    return ExitCode::SUCCESS;
-  }
-
-  let role = match parse_role() {
-    Ok(role) => role,
+  let args: Vec<String> = env::args().collect();
+  let mode = match parse_cli_mode(&args) {
+    Ok(mode) => mode,
     Err(err) => {
-      eprintln!("{err}");
+      eprintln!("error: {err}");
       return ExitCode::FAILURE;
     }
   };
 
-  let res = match role {
-    Role::Client => run_client(case).await,
-    Role::Server => run_server(case).await,
-  };
-  match res {
-    Ok(()) => ExitCode::SUCCESS,
-    Err(err) => {
-      eprintln!("error: {err}");
-      ExitCode::FAILURE
+  match mode {
+    CliMode::H3Server { bind_addr } => match run_h3_suite_server(&bind_addr).await {
+      Ok(()) => ExitCode::SUCCESS,
+      Err(err) => {
+        eprintln!("error: {err}");
+        ExitCode::FAILURE
+      }
+    },
+    CliMode::H3Client {
+      ca_path,
+      addr,
+      sni,
+      suite,
+    } => match run_h3_suite_client(&ca_path, &addr, &sni, &suite).await {
+      Ok(()) => ExitCode::SUCCESS,
+      Err(err) => {
+        eprintln!("error: {err}");
+        ExitCode::FAILURE
+      }
+    },
+    CliMode::Runner { check_only } => {
+      let testcase_raw = env::var("TESTCASE").unwrap_or_default();
+      let Some(case) = TestCase::parse(&testcase_raw) else {
+        eprintln!("unsupported TESTCASE={testcase_raw:?}");
+        return ExitCode::from(EXIT_UNSUPPORTED);
+      };
+      if check_only {
+        return ExitCode::SUCCESS;
+      }
+
+      let role = match parse_role() {
+        Ok(role) => role,
+        Err(err) => {
+          eprintln!("{err}");
+          return ExitCode::FAILURE;
+        }
+      };
+
+      let res = match role {
+        Role::Client => run_client(case).await,
+        Role::Server => run_server(case).await,
+      };
+      match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+          eprintln!("error: {err}");
+          ExitCode::FAILURE
+        }
+      }
     }
   }
 }
@@ -969,5 +1420,54 @@ mod tests {
   fn keylog_line_formatting() {
     let line = format_keylog_line("CLIENT_TRAFFIC_SECRET_0", &[0x0a, 0xbc], &[0x01, 0xff]);
     assert_eq!(line, b"CLIENT_TRAFFIC_SECRET_0 0abc 01ff\n");
+  }
+
+  #[test]
+  fn cli_mode_parsing() {
+    let runner: Vec<String> = vec!["h3-interop".into()];
+    assert_eq!(
+      parse_cli_mode(&runner).unwrap(),
+      CliMode::Runner { check_only: false }
+    );
+
+    let check: Vec<String> = vec!["h3-interop".into(), "--check-case".into()];
+    assert_eq!(
+      parse_cli_mode(&check).unwrap(),
+      CliMode::Runner { check_only: true }
+    );
+
+    let srv: Vec<String> = vec![
+      "h3-interop".into(),
+      "--h3-server".into(),
+      "127.0.0.1:4433".into(),
+    ];
+    assert_eq!(
+      parse_cli_mode(&srv).unwrap(),
+      CliMode::H3Server {
+        bind_addr: String::from("127.0.0.1:4433")
+      }
+    );
+
+    let cli: Vec<String> = vec![
+      "h3-interop".into(),
+      "--h3-client".into(),
+      "--ca".into(),
+      "/tmp/ca.pem".into(),
+      "--addr".into(),
+      "127.0.0.1:8443".into(),
+      "--sni".into(),
+      "localhost".into(),
+      "--suite".into(),
+      "caddy".into(),
+    ];
+    assert_eq!(
+      parse_cli_mode(&cli).unwrap(),
+      CliMode::H3Client {
+        ca_path: PathBuf::from("/tmp/ca.pem"),
+        addr: String::from("127.0.0.1:8443"),
+        sni: String::from("localhost"),
+        suite: String::from("caddy"),
+      }
+    );
   }
 }
