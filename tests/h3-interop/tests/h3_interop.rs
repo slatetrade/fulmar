@@ -11,6 +11,7 @@ fn every_case_has_an_answer() {
     "v2",
     "connectionmigration",
     "zerortt",
+    "versionnegotiation",
     "totally-unknown-case",
     "",
   ];
@@ -40,7 +41,17 @@ fn every_case_has_an_answer() {
       );
     }
 
-    for supported in ["handshake", "transfer", "http3"] {
+    for supported in [
+      "handshake",
+      "transfer",
+      "retry",
+      "resumption",
+      "chacha20",
+      "keyupdate",
+      "http3",
+      "multiconnect",
+      "ecn",
+    ] {
       let check_status = Command::new(BIN)
         .arg("--check-case")
         .env("ROLE", role)

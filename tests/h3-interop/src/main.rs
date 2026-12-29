@@ -4,20 +4,24 @@
 //! status code `127`.
 #![forbid(unsafe_code)]
 
-use core::time::Duration;
+use core::{
+  sync::atomic::{AtomicBool, Ordering},
+  time::Duration,
+};
 use fulmar_h3::{
-  ClientOptions, Exchange, Limits, ServerEndpoint, ServerOptions,
+  Admit, Attempt, ClientOptions, Exchange, Limits, ServerEndpoint, ServerOptions,
   engine::ClientConfig,
   tokio::{Connecting, TokioUdp},
 };
 use fulmar_proto::{BodyLength, Bytes, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, KeyLog, RootCertStore, ServerConfig as RustlsServerConfig,
-  crypto::Identity,
+  crypto::{CryptoProvider, Identity},
   enums::ApplicationProtocol,
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
+  borrow::Cow,
   env,
   fs::OpenOptions,
   io::Write as _,
@@ -30,6 +34,7 @@ use tokio::{
   fs,
   io::{AsyncReadExt, AsyncWriteExt},
   net::lookup_host,
+  sync::Semaphore,
   task::JoinSet,
 };
 
@@ -37,8 +42,14 @@ const EXIT_UNSUPPORTED: u8 = 127;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
 const TRANSFER_STREAM_WINDOW: u64 = 64 * 1024;
 const TRANSFER_CONN_WINDOW: u64 = 128 * 1024;
-const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const CLIENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+const KEY_UPDATE_AFTER_BYTES: usize = 32 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 256;
+const MAX_CONCURRENT_MULTICONNECT: usize = 8;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MULTICONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(58);
+const MULTICONNECT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(280);
+const RESUMPTION_TICKET_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -50,7 +61,13 @@ enum Role {
 enum TestCase {
   Handshake,
   Transfer,
+  Retry,
+  Resumption,
+  ChaCha20,
+  KeyUpdate,
   Http3,
+  Multiconnect,
+  Ecn,
 }
 
 impl TestCase {
@@ -58,7 +75,13 @@ impl TestCase {
     match name {
       "handshake" => Some(Self::Handshake),
       "transfer" => Some(Self::Transfer),
+      "retry" => Some(Self::Retry),
+      "resumption" => Some(Self::Resumption),
+      "chacha20" => Some(Self::ChaCha20),
+      "keyupdate" => Some(Self::KeyUpdate),
       "http3" => Some(Self::Http3),
+      "multiconnect" => Some(Self::Multiconnect),
+      "ecn" => Some(Self::Ecn),
       _ => None,
     }
   }
@@ -66,7 +89,28 @@ impl TestCase {
   fn alpn(self) -> ApplicationProtocol<'static> {
     match self {
       Self::Http3 => ApplicationProtocol::Http3,
-      Self::Handshake | Self::Transfer => ApplicationProtocol::from(b"hq-interop".as_slice()),
+      Self::Handshake
+      | Self::Transfer
+      | Self::Retry
+      | Self::Resumption
+      | Self::ChaCha20
+      | Self::KeyUpdate
+      | Self::Multiconnect
+      | Self::Ecn => ApplicationProtocol::from(b"hq-interop".as_slice()),
+    }
+  }
+
+  const fn connect_timeout(self) -> Duration {
+    match self {
+      Self::Multiconnect => MULTICONNECT_CONNECT_TIMEOUT,
+      _ => DEFAULT_CONNECT_TIMEOUT,
+    }
+  }
+
+  const fn transfer_timeout(self) -> Duration {
+    match self {
+      Self::Multiconnect => MULTICONNECT_TRANSFER_TIMEOUT,
+      _ => DEFAULT_TRANSFER_TIMEOUT,
     }
   }
 }
@@ -203,6 +247,24 @@ impl KeyLog for SslKeyLogFile {
   }
 }
 
+/// Selects the TLS crypto provider for `case`.
+///
+/// For `chacha20`, ChaCha20-Poly1305 is placed first while keeping AES-128-GCM present because
+/// rustls 0.24 requires `TLS13_AES_128_GCM_SHA256` in `tls13_cipher_suites` to derive RFC 9001
+/// Initial packet protection keys.
+fn tls_provider(case: TestCase) -> Arc<CryptoProvider> {
+  if case != TestCase::ChaCha20 {
+    return fulmar_tls::default_provider();
+  }
+  let mut provider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+  provider.tls12_cipher_suites = Cow::Borrowed(&[]);
+  provider.tls13_cipher_suites = Cow::Borrowed(&[
+    fulmar_tls::rustls_aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    fulmar_tls::rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+  ]);
+  Arc::new(provider)
+}
+
 fn load_server_tls(
   cert_path: &Path,
   key_path: &Path,
@@ -216,10 +278,11 @@ fn load_server_tls(
     .map_err(|e| format!("parse {}: {e}", key_path.display()))?;
   let identity =
     Arc::new(Identity::from_cert_chain(certs).map_err(|e| format!("invalid cert chain: {e}"))?);
-  let base = fulmar_tls::server_config_builder()
-    .with_no_client_auth()
-    .with_single_cert(identity, key)
-    .map_err(|e| format!("build server TLS config: {e}"))?;
+  let base =
+    RustlsServerConfig::builder_with_details(tls_provider(case), Arc::new(fulmar_tls::SystemClock))
+      .with_no_client_auth()
+      .with_single_cert(identity, key)
+      .map_err(|e| format!("build server TLS config: {e}"))?;
   let mut cfg = fulmar_tls::quic_server_config(&base);
   cfg.alpn_protocols = vec![case.alpn()];
   cfg.key_log = Arc::new(SslKeyLogFile::from_env());
@@ -237,13 +300,11 @@ fn load_client_tls(ca_path: &Path, case: TestCase) -> Result<Arc<RustlsClientCon
       .add(cert)
       .map_err(|e| format!("add root cert from {}: {e}", ca_path.display()))?;
   }
-  let base = RustlsClientConfig::builder_with_details(
-    fulmar_tls::default_provider(),
-    Arc::new(fulmar_tls::SystemClock),
-  )
-  .with_root_certificates(Arc::new(roots))
-  .with_no_client_auth()
-  .map_err(|e| format!("build client TLS config: {e}"))?;
+  let base =
+    RustlsClientConfig::builder_with_details(tls_provider(case), Arc::new(fulmar_tls::SystemClock))
+      .with_root_certificates(Arc::new(roots))
+      .with_no_client_auth()
+      .map_err(|e| format!("build client TLS config: {e}"))?;
   let mut cfg = fulmar_tls::quic_client_config(&base);
   cfg.alpn_protocols = vec![case.alpn()];
   cfg.key_log = Arc::new(SslKeyLogFile::from_env());
@@ -335,7 +396,19 @@ async fn run_server(case: TestCase) -> Result<(), String> {
   ));
   let tls = load_server_tls(&cert_dir.join("cert.pem"), &cert_dir.join("priv.key"), case)?;
   let socket = bind_server_socket()?;
-  let options = ServerOptions::new(tls).with_limits(Limits::server());
+  let timeouts = Timeouts::server().with_connect(Some(case.connect_timeout()));
+  let mut options = ServerOptions::new(tls)
+    .with_limits(Limits::server())
+    .with_timeouts(timeouts);
+  if case == TestCase::Retry {
+    options = options.with_admission(|attempt: &Attempt<'_>| {
+      if attempt.is_validated() {
+        Admit::Accept
+      } else {
+        Admit::Retry
+      }
+    });
+  }
   let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options)
     .map_err(|e| format!("create ServerEndpoint: {e}"))?;
   let local_addr = endpoint.local_addr();
@@ -377,6 +450,7 @@ async fn download_one(
   conn: fulmar_h3::ClientConnection,
   url: ParsedUrl,
   downloads_dir: Arc<PathBuf>,
+  key_update: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
   let rel = sanitize_rel_path(&url.path)?;
   let req = Request::new(Method::GET, &url.raw)
@@ -400,12 +474,27 @@ async fn download_one(
     .await
     .map_err(|e| format!("create {}: {e}", dest.display()))?;
   let mut body = resp.into_body();
+  let mut written = 0usize;
   while let Some(item) = body.data().await {
     let chunk = item.map_err(|e| format!("read body for {}: {e}", url.raw))?;
     file
       .write_all(&chunk)
       .await
       .map_err(|e| format!("write {}: {e}", dest.display()))?;
+    written = written.saturating_add(chunk.len());
+    if let Some(flag) = key_update.as_ref()
+      && written >= KEY_UPDATE_AFTER_BYTES
+      && !flag.swap(true, Ordering::AcqRel)
+    {
+      conn.force_key_update();
+      eprintln!("client: initiated key update after {written} bytes");
+    }
+  }
+  if let Some(flag) = key_update.as_ref()
+    && !flag.swap(true, Ordering::AcqRel)
+  {
+    conn.force_key_update();
+    eprintln!("client: initiated key update after {written} bytes (end of stream)");
   }
   file
     .flush()
@@ -414,65 +503,39 @@ async fn download_one(
   Ok(())
 }
 
-async fn run_client(case: TestCase) -> Result<(), String> {
-  let requests_raw = env::var("REQUESTS").unwrap_or_default();
-  let urls: Vec<ParsedUrl> = requests_raw
-    .split_whitespace()
-    .map(parse_url)
-    .collect::<Result<Vec<_>, _>>()?;
-  let Some(first) = urls.first() else {
-    eprintln!("client: REQUESTS is empty");
-    return Ok(());
-  };
-
-  let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
-  let downloads_dir = Arc::new(PathBuf::from(
-    env::var("DOWNLOADS_DIR").unwrap_or_else(|_| String::from("/downloads")),
-  ));
-  let tls = load_client_tls(&cert_dir.join("ca.pem"), case)?;
-
-  let mut limits = Limits::client();
-  if case == TestCase::Transfer {
-    limits = limits
-      .with_qpack(0, 0)
-      .with_stream_window(TRANSFER_STREAM_WINDOW)
-      .with_connection_window(TRANSFER_CONN_WINDOW);
-  }
-  let client_cfg = ClientConfig::new(
-    ClientOptions::new(tls)
-      .with_limits(limits)
-      .with_timeouts(Timeouts::client()),
-  )
-  .map_err(|e| format!("build ClientConfig: {e}"))?;
-  let addr: SocketAddr = lookup_host((first.host.as_str(), first.port))
+async fn resolve_url(url: &ParsedUrl) -> Result<SocketAddr, String> {
+  lookup_host((url.host.as_str(), url.port))
     .await
-    .map_err(|e| format!("resolve {}:{}: {e}", first.host, first.port))?
+    .map_err(|e| format!("resolve {}:{}: {e}", url.host, url.port))?
     .next()
-    .ok_or_else(|| format!("no addresses for {}:{}", first.host, first.port))?;
-  eprintln!(
-    "client: connecting to {addr} (sni={}) for testcase {case:?}, {} request(s)",
-    first.host,
-    urls.len()
-  );
+    .ok_or_else(|| format!("no addresses for {}:{}", url.host, url.port))
+}
 
-  let (conn, driver) = tokio::time::timeout(
-    CLIENT_CONNECT_TIMEOUT,
-    Connecting::new(addr, &first.host, client_cfg),
-  )
-  .await
-  .map_err(|_| format!("connect to {addr} timed out after {CLIENT_CONNECT_TIMEOUT:?}"))?
-  .map_err(|e| format!("connect to {addr} failed: {e}"))?;
-  let driver_task = tokio::spawn(driver);
-
+async fn download_batch(
+  conn: fulmar_h3::ClientConnection,
+  urls: Vec<ParsedUrl>,
+  downloads_dir: Arc<PathBuf>,
+  transfer_timeout: Duration,
+  key_update: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+  let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
   let mut set = JoinSet::new();
   for url in urls {
     let conn = conn.clone();
     let dir = Arc::clone(&downloads_dir);
-    set.spawn(download_one(conn, url, dir));
+    let sem = Arc::clone(&sem);
+    let ku = key_update.clone();
+    set.spawn(async move {
+      let _permit = sem
+        .acquire_owned()
+        .await
+        .map_err(|_| String::from("concurrency semaphore closed"))?;
+      download_one(conn, url, dir, ku).await
+    });
   }
 
   let mut first_err: Option<String> = None;
-  let drain_result = tokio::time::timeout(CLIENT_TRANSFER_TIMEOUT, async {
+  let drain_result = tokio::time::timeout(transfer_timeout, async {
     while let Some(joined) = set.join_next().await {
       match joined {
         Ok(Ok(())) => {}
@@ -493,19 +556,233 @@ async fn run_client(case: TestCase) -> Result<(), String> {
   if drain_result.is_err() {
     set.abort_all();
     if first_err.is_none() {
-      first_err = Some(format!(
-        "transfers timed out after {CLIENT_TRANSFER_TIMEOUT:?}"
-      ));
+      first_err = Some(format!("transfers timed out after {transfer_timeout:?}"));
     }
+  }
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
+async fn run_client_single_conn(
+  addr: SocketAddr,
+  server_name: &str,
+  client_cfg: Arc<ClientConfig>,
+  urls: Vec<ParsedUrl>,
+  downloads_dir: Arc<PathBuf>,
+  case: TestCase,
+  post_download_grace: Option<Duration>,
+) -> Result<(), String> {
+  let connect_timeout = case.connect_timeout();
+  let (conn, driver) = tokio::time::timeout(
+    connect_timeout,
+    Connecting::new(addr, server_name, client_cfg),
+  )
+  .await
+  .map_err(|_| format!("connect to {addr} timed out after {connect_timeout:?}"))?
+  .map_err(|e| format!("connect to {addr} failed: {e}"))?;
+  if let Some(tls) = conn.info().tls() {
+    eprintln!(
+      "client: connected to {addr} suite=0x{:04x} resumed={}",
+      tls.suite(),
+      tls.is_resumed()
+    );
+  }
+  let driver_task = tokio::spawn(driver);
+
+  let key_update = (case == TestCase::KeyUpdate).then(|| Arc::new(AtomicBool::new(false)));
+  let res = download_batch(
+    conn.clone(),
+    urls,
+    downloads_dir,
+    case.transfer_timeout(),
+    key_update,
+  )
+  .await;
+
+  if res.is_ok()
+    && let Some(grace) = post_download_grace
+  {
+    tokio::time::sleep(grace).await;
   }
 
   conn.shutdown();
   drop(conn);
   let _ = tokio::time::timeout(Duration::from_secs(5), driver_task).await;
+  res
+}
 
+async fn run_client_multiconnect(
+  default_addr: SocketAddr,
+  default_host: &str,
+  default_port: u16,
+  client_cfg: Arc<ClientConfig>,
+  urls: Vec<ParsedUrl>,
+  downloads_dir: Arc<PathBuf>,
+) -> Result<(), String> {
+  let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MULTICONNECT));
+  let mut set = JoinSet::new();
+  for url in urls {
+    let cfg = Arc::clone(&client_cfg);
+    let dir = Arc::clone(&downloads_dir);
+    let sem = Arc::clone(&sem);
+    let addr_hint = (url.host == default_host && url.port == default_port).then_some(default_addr);
+    set.spawn(async move {
+      let _permit = sem
+        .acquire_owned()
+        .await
+        .map_err(|_| String::from("multiconnect semaphore closed"))?;
+      let addr = match addr_hint {
+        Some(addr) => addr,
+        None => resolve_url(&url).await?,
+      };
+      let (conn, driver) = tokio::time::timeout(
+        MULTICONNECT_CONNECT_TIMEOUT,
+        Connecting::new(addr, &url.host, cfg),
+      )
+      .await
+      .map_err(|_| {
+        format!(
+          "connect to {addr} for {} timed out after {MULTICONNECT_CONNECT_TIMEOUT:?}",
+          url.raw
+        )
+      })?
+      .map_err(|e| format!("connect to {addr} for {} failed: {e}", url.raw))?;
+      let driver_task = tokio::spawn(driver);
+      let res = download_one(conn.clone(), url, dir, None).await;
+      conn.shutdown();
+      drop(conn);
+      let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
+      res
+    });
+  }
+
+  let mut first_err: Option<String> = None;
+  let drain_result = tokio::time::timeout(MULTICONNECT_TRANSFER_TIMEOUT, async {
+    while let Some(joined) = set.join_next().await {
+      match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
+        }
+        Err(err) => {
+          if first_err.is_none() {
+            first_err = Some(format!("multiconnect task panicked: {err}"));
+          }
+        }
+      }
+    }
+  })
+  .await;
+  if drain_result.is_err() {
+    set.abort_all();
+    if first_err.is_none() {
+      first_err = Some(format!(
+        "multiconnect timed out after {MULTICONNECT_TRANSFER_TIMEOUT:?}"
+      ));
+    }
+  }
   match first_err {
     Some(err) => Err(err),
     None => Ok(()),
+  }
+}
+
+async fn run_client(case: TestCase) -> Result<(), String> {
+  let requests_raw = env::var("REQUESTS").unwrap_or_default();
+  let urls: Vec<ParsedUrl> = requests_raw
+    .split_whitespace()
+    .map(parse_url)
+    .collect::<Result<Vec<_>, _>>()?;
+  let Some(first) = urls.first().cloned() else {
+    eprintln!("client: REQUESTS is empty");
+    return Ok(());
+  };
+
+  let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
+  let downloads_dir = Arc::new(PathBuf::from(
+    env::var("DOWNLOADS_DIR").unwrap_or_else(|_| String::from("/downloads")),
+  ));
+  let tls = load_client_tls(&cert_dir.join("ca.pem"), case)?;
+
+  let mut limits = Limits::client();
+  if case == TestCase::Transfer {
+    limits = limits
+      .with_qpack(0, 0)
+      .with_stream_window(TRANSFER_STREAM_WINDOW)
+      .with_connection_window(TRANSFER_CONN_WINDOW);
+  }
+  let timeouts = Timeouts::client().with_connect(Some(case.connect_timeout()));
+  let client_cfg = ClientConfig::new(
+    ClientOptions::new(tls)
+      .with_limits(limits)
+      .with_timeouts(timeouts),
+  )
+  .map_err(|e| format!("build ClientConfig: {e}"))?;
+  let addr = resolve_url(&first).await?;
+  eprintln!(
+    "client: connecting to {addr} (sni={}) for testcase {case:?}, {} request(s)",
+    first.host,
+    urls.len()
+  );
+
+  match case {
+    TestCase::Multiconnect => {
+      run_client_multiconnect(
+        addr,
+        &first.host,
+        first.port,
+        client_cfg,
+        urls,
+        downloads_dir,
+      )
+      .await
+    }
+    TestCase::Resumption => {
+      let mut iter = urls.into_iter();
+      let Some(first_url) = iter.next() else {
+        return Ok(());
+      };
+      let rest: Vec<ParsedUrl> = iter.collect();
+      run_client_single_conn(
+        addr,
+        &first.host,
+        Arc::clone(&client_cfg),
+        vec![first_url],
+        Arc::clone(&downloads_dir),
+        case,
+        Some(RESUMPTION_TICKET_GRACE),
+      )
+      .await?;
+      if !rest.is_empty() {
+        run_client_single_conn(
+          addr,
+          &first.host,
+          client_cfg,
+          rest,
+          downloads_dir,
+          case,
+          None,
+        )
+        .await?;
+      }
+      Ok(())
+    }
+    _ => {
+      run_client_single_conn(
+        addr,
+        &first.host,
+        client_cfg,
+        urls,
+        downloads_dir,
+        case,
+        None,
+      )
+      .await
+    }
   }
 }
 
@@ -592,10 +869,20 @@ mod tests {
   fn testcase_classification() {
     assert_eq!(TestCase::parse("handshake"), Some(TestCase::Handshake));
     assert_eq!(TestCase::parse("transfer"), Some(TestCase::Transfer));
+    assert_eq!(TestCase::parse("retry"), Some(TestCase::Retry));
+    assert_eq!(TestCase::parse("resumption"), Some(TestCase::Resumption));
+    assert_eq!(TestCase::parse("chacha20"), Some(TestCase::ChaCha20));
+    assert_eq!(TestCase::parse("keyupdate"), Some(TestCase::KeyUpdate));
     assert_eq!(TestCase::parse("http3"), Some(TestCase::Http3));
+    assert_eq!(
+      TestCase::parse("multiconnect"),
+      Some(TestCase::Multiconnect)
+    );
+    assert_eq!(TestCase::parse("ecn"), Some(TestCase::Ecn));
     assert_eq!(TestCase::parse("v2"), None);
     assert_eq!(TestCase::parse("connectionmigration"), None);
     assert_eq!(TestCase::parse("zerortt"), None);
+    assert_eq!(TestCase::parse("versionnegotiation"), None);
     assert_eq!(TestCase::parse("unknown-slug"), None);
   }
 
