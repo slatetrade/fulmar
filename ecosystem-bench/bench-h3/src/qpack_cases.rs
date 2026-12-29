@@ -9,7 +9,9 @@ use bench_common::h2_h3::{
 };
 use bench_common::{BenchCase, CaseMeta};
 use bytes::{Bytes, BytesMut};
-use h3_proto::{Client, Connection, Frame, General, Server, StreamId, StreamKind, StreamRole};
+use h3_proto::{
+  Client, Connection, Frame, General, Limits, Server, StreamId, StreamKind, StreamRole,
+};
 use quiche::h3::NameValue as _;
 
 use crate::c_ffi::{
@@ -717,8 +719,8 @@ impl h3_proto::Headers for OwnedSliceHeaders<'_> {
 
 /// Reusable in-memory client+server `h3_proto::Connection<_, General>` pair.
 pub struct FulmarH3Pair {
-  pub client: Connection<'static, 'static, 'static, 'static, 'static, Client, General>,
-  pub server: Connection<'static, 'static, 'static, 'static, 'static, Server, General>,
+  pub client: Connection<Client, General>,
+  pub server: Connection<Server, General>,
   client_next_uni: u64,
   server_next_uni: u64,
   next_bidi: u64,
@@ -728,16 +730,9 @@ pub struct FulmarH3Pair {
 
 impl FulmarH3Pair {
   pub fn new(qpack_cap: usize, qpack_blocked: u64) -> Self {
-    let mut client = Connection::<Client, General>::new();
-    let mut server = Connection::<Server, General>::new();
-    if qpack_cap > 0 {
-      client
-        .configure_qpack(qpack_cap, qpack_blocked, qpack_cap)
-        .expect("client configure_qpack");
-      server
-        .configure_qpack(qpack_cap, qpack_blocked, qpack_cap)
-        .expect("server configure_qpack");
-    }
+    let limits = Limits::new().with_qpack(qpack_cap, qpack_blocked, qpack_cap);
+    let mut client = Connection::<Client, General>::new(limits);
+    let mut server = Connection::<Server, General>::new(limits);
     client.start().expect("client start");
     server.start().expect("server start");
     let mut pair = Self {
@@ -813,6 +808,7 @@ impl FulmarH3Pair {
               }
             }
             Frame::Data(d) => {
+              let d = d.payload();
               acc = acc.wrapping_add(d.len() as u64);
               if record {
                 rec_body.extend_from_slice(d);
@@ -879,6 +875,7 @@ impl FulmarH3Pair {
               }
             }
             Frame::Data(d) => {
+              let d = d.payload();
               if !d.is_empty() {
                 acc = acc.wrapping_add(d[0] as u64 + d.len() as u64);
               }

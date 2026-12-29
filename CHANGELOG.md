@@ -22,6 +22,12 @@
 
 - Pre-handshake QUIC `no_application_protocol` (`0x0178`) errors are now classified as `ErrorKind::OtherVersion` (`RetryClass::Unprocessed`) instead of `ErrorKind::Tls`.
 
+## `jsonrpc-proto` — success response encoder
+
+### Added
+
+- `begin_success_response` and `SuccessResponse` for streaming JSON-RPC 2.0 success responses directly into a caller-provided buffer, rolling back on drop before `finish` and writing `null` for an empty or whitespace-only result.
+
 ## `fulmar-h3` — client requests and streamed bodies
 
 ### Added

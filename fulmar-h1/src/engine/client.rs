@@ -428,6 +428,7 @@ pub struct ClientConnection {
   core: Connection<Client, General>,
   state: State,
   request_body: RequestBody,
+  request_body_left: Option<u64>,
   response_body: ResponseBody,
   eof: Option<InputEnd>,
   failure_cause: FailureCause,
@@ -470,6 +471,7 @@ impl ClientConnection {
       core: Connection::<Client, General>::with_limits(core_limits),
       state: State::Ready,
       request_body: RequestBody::Done,
+      request_body_left: None,
       response_body: ResponseBody::None,
       eof: None,
       failure_cause: FailureCause::Other,
@@ -518,11 +520,12 @@ impl ClientConnection {
     }
 
     let mut len_buf = [0u8; 20];
-    let (plan, framing, has_body) = match (start.trailers, start.body) {
+    let (plan, framing, has_body, body_left) = match (start.trailers, start.body) {
       (true, _) | (_, BodyLength::Unknown) => (
         BodyPlan::Chunked,
         Some(("transfer-encoding", b"chunked".as_slice())),
         true,
+        None,
       ),
       (false, BodyLength::Exact(0)) => {
         let framing = if matches!(start.method, "POST" | "PUT" | "PATCH") {
@@ -530,12 +533,13 @@ impl ClientConnection {
         } else {
           None
         };
-        (BodyPlan::None, framing, false)
+        (BodyPlan::None, framing, false, Some(0))
       }
       (false, BodyLength::Exact(len)) => (
         BodyPlan::ContentLength(len),
         Some(("content-length", format_u64(len, &mut len_buf))),
         true,
+        Some(len),
       ),
     };
 
@@ -564,6 +568,7 @@ impl ClientConnection {
     } else {
       RequestBody::Open
     };
+    self.request_body_left = body_left;
     self.response_body = ResponseBody::None;
     self.eof = None;
     self.failure_cause = FailureCause::Other;
@@ -612,6 +617,23 @@ impl ClientConnection {
     matches!(self.request_body, RequestBody::AwaitingContinue)
   }
 
+  /// Whether every byte of a counted outbound request body has been framed.
+  ///
+  /// Returns `false` for chunked bodies, while counted bytes remain, and when no
+  /// exchange is active.
+  #[inline]
+  pub const fn body_is_full(&self) -> bool {
+    matches!(self.request_body_left, Some(0))
+  }
+
+  /// Remaining bytes of a counted outbound request body, or `None` when chunked
+  /// or no exchange is active.
+  #[cfg(feature = "blocking")]
+  #[inline]
+  pub(crate) const fn body_left(&self) -> Option<u64> {
+    self.request_body_left
+  }
+
   /// Writes framing prefix bytes for `len` payload octets into `out` and
   /// returns the [`PayloadFraming`] describing the prefix length and suffix.
   ///
@@ -624,6 +646,9 @@ impl ClientConnection {
       .core
       .send_body_framing(len, out)
       .map_err(map_out_error)?;
+    if let Some(left) = self.request_body_left.as_mut() {
+      *left = left.saturating_sub(len);
+    }
     if len > 0 || framing.prefix > 0 {
       self.output_waiting = true;
     }
@@ -882,6 +907,7 @@ impl ClientConnection {
         Ok(Some(Item::Switched { head, .. })) => {
           self.state = State::HandedOver;
           self.request_body = RequestBody::Done;
+          self.request_body_left = None;
           self.response_body = ResponseBody::None;
           self.output_waiting = false;
           self.reader_waiting = false;
@@ -1277,6 +1303,7 @@ impl ClientConnection {
     self.reader_waiting = false;
     self.ever_wanted_body = false;
     self.body_limit_applied = false;
+    self.request_body_left = None;
     self.response_body = ResponseBody::None;
 
     if reusable {
@@ -1371,6 +1398,7 @@ impl ClientConnection {
     self.state = State::Failed(kind);
     self.failure_cause = cause;
     self.request_body = RequestBody::Cancelled;
+    self.request_body_left = None;
     self.response_body = ResponseBody::None;
     self.output_waiting = false;
     self.reader_waiting = false;

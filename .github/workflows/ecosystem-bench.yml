@@ -4,8 +4,9 @@ name: ecosystem-bench
 # decoders. They are outside the root workspace, so the competitors reach neither its lockfile
 # nor its CI.
 #
-# A pull request that touches them builds them and runs each row once, checking what came out.
-# Measuring is by hand only (`workflow_dispatch`), on six x86-64 and two aarch64 runners.
+# A pull request that touches them or any crate they depend on builds them and runs each row once,
+# checking what came out. Measuring is by hand only (`workflow_dispatch`), on six x86-64 and two
+# aarch64 runners.
 
 on:
   pull_request:
@@ -13,6 +14,11 @@ on:
       - 'ecosystem-bench/**'
       - 'ci/ecosystem_bench.py'
       - '.github/workflows/ecosystem-bench.yml'
+      - 'h1-proto/**'
+      - 'h2-proto/**'
+      - 'h3-proto/**'
+      - 'http-semantics/**'
+      - 'uri-proto/**'
   workflow_dispatch:
     inputs:
       rounds:

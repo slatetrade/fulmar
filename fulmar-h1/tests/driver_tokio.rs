@@ -4590,3 +4590,445 @@ async fn a_source_that_fails_does_not_touch_a_whole_answer() {
   assert_eq!(&chunk[..], b"hello");
   assert!(answer.data().await.is_none());
 }
+
+/// In-memory duplex stream that answers immediately inside `poll_write` the moment the final body
+/// byte of a counted request is written.
+struct InstantAnswerStream {
+  written: Vec<u8>,
+  readable: VecDeque<u8>,
+  answers: VecDeque<Vec<u8>>,
+}
+
+impl InstantAnswerStream {
+  fn new(answers: Vec<Vec<u8>>) -> Self {
+    Self {
+      written: Vec::new(),
+      readable: VecDeque::new(),
+      answers: answers.into(),
+    }
+  }
+
+  fn check_requests(&mut self) {
+    while let Some(pos) = self.written.windows(4).position(|w| w == b"\r\n\r\n") {
+      let head_end = pos + 4;
+      let head_str = std::str::from_utf8(&self.written[..head_end]).unwrap();
+      let cl: usize = head_str
+        .lines()
+        .find_map(|line| {
+          let (k, v) = line.split_once(':')?;
+          k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+      if self.written.len() < head_end + cl {
+        break;
+      }
+      self.written.drain(..head_end + cl);
+      if let Some(reply) = self.answers.pop_front() {
+        self.readable.extend(reply);
+      }
+    }
+  }
+}
+
+impl AsyncRead for InstantAnswerStream {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    if this.readable.is_empty() {
+      return Poll::Pending;
+    }
+    let n = buf.len().min(this.readable.len());
+    for slot in &mut buf[..n] {
+      *slot = this.readable.pop_front().unwrap();
+    }
+    Poll::Ready(Ok(n))
+  }
+}
+
+impl AsyncWrite for InstantAnswerStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    this.written.extend_from_slice(buf);
+    this.check_requests();
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+/// Async `Known` with `send_high_water(0)`: when the peer answers the instant the last byte is
+/// written, `engine.finish` has already run in the same step so the connection parks and serves
+/// the next request.
+#[tokio::test(start_paused = true)]
+async fn async_known_counted_finishes_at_last_byte_and_reuses() {
+  let wire = InstantAnswerStream::new(vec![
+    response_counted(200, "", b""),
+    response_counted(200, "", b"ok"),
+  ]);
+  let opts = ClientOptions::new().with_limits(Limits::client().with_send_high_water(0));
+  let rec = HomeRecord::new();
+  let conn =
+    H1Connection::<TokioNet, _>::new(NetStream::boxed(wire, ConnectInfo::new(None)), &opts);
+
+  let resp1 = conn
+    .send_request(
+      rec.home(),
+      Request::post("http://example.com/k1")
+        .unwrap()
+        .with_body("hello"),
+      None,
+    )
+    .await
+    .unwrap();
+  assert!(resp1.into_body().collect(64).await.unwrap().is_empty());
+  assert_eq!(
+    rec.parked(),
+    1,
+    "async Known must park connection for reuse"
+  );
+
+  let conn2 = rec.take().expect("parked connection");
+  let resp2 = conn2
+    .send_request(
+      rec.home(),
+      Request::post("http://example.com/k2")
+        .unwrap()
+        .with_body("second"),
+      None,
+    )
+    .await
+    .unwrap();
+  assert_eq!(resp2.into_body().collect(64).await.unwrap(), b"ok");
+  assert_eq!(rec.parked(), 2);
+}
+
+/// Async `Streamed` with `Exact(n)`: a peer that answers at the last byte and a source that panics
+/// if asked again succeed, `complete` runs once (never `abandon`), and the connection parks for
+/// reuse under both default and zero `send_high_water`. `Exact(0)` is never polled.
+#[tokio::test(start_paused = true)]
+async fn async_streamed_counted_finishes_at_last_byte_without_reasking() {
+  struct PanicAfterLastSource {
+    chunks: VecDeque<Bytes>,
+    length: BodyLength,
+    completes: Arc<AtomicUsize>,
+    abandons: Arc<AtomicUsize>,
+  }
+
+  impl BodySource for PanicAfterLastSource {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      match self.chunks.pop_front() {
+        Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+        None => panic!("counted async BodySource must not be polled again after its last byte"),
+      }
+    }
+
+    fn length(&self) -> BodyLength {
+      self.length
+    }
+
+    fn complete(self: Box<Self>) {
+      self.completes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn abandon(self: Box<Self>) {
+      self.abandons.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  for high_water in [0usize, 64 * 1024] {
+    let wire = InstantAnswerStream::new(vec![
+      response_counted(200, "", b""),
+      response_counted(200, "", b"zero"),
+      response_counted(200, "", b"two"),
+    ]);
+    let opts = ClientOptions::new().with_limits(Limits::client().with_send_high_water(high_water));
+    let rec = HomeRecord::new();
+    let conn =
+      H1Connection::<TokioNet, _>::new(NetStream::boxed(wire, ConnectInfo::new(None)), &opts);
+
+    // 1. Multi-piece Exact(5) body whose source panics if polled after the 5th byte.
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let a1 = Arc::new(AtomicUsize::new(0));
+    let src1 = PanicAfterLastSource {
+      chunks: vec![
+        Bytes::copy_from_slice(b"he"),
+        Bytes::copy_from_slice(b"llo"),
+      ]
+      .into(),
+      length: BodyLength::Exact(5),
+      completes: Arc::clone(&c1),
+      abandons: Arc::clone(&a1),
+    };
+    let resp1 = conn
+      .send_request(
+        rec.home(),
+        Request::post("http://example.com/s1")
+          .unwrap()
+          .with_body(Body::from_source(Box::new(src1))),
+        None,
+      )
+      .await
+      .unwrap();
+    assert!(resp1.into_body().collect(64).await.unwrap().is_empty());
+    assert_eq!(c1.load(Ordering::SeqCst), 1);
+    assert_eq!(a1.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.parked(), 1);
+
+    // 2. Exact(0) source that panics if polled even once.
+    let c2 = Arc::new(AtomicUsize::new(0));
+    let a2 = Arc::new(AtomicUsize::new(0));
+    let src2 = PanicAfterLastSource {
+      chunks: VecDeque::new(),
+      length: BodyLength::Exact(0),
+      completes: Arc::clone(&c2),
+      abandons: Arc::clone(&a2),
+    };
+    let conn2 = rec.take().expect("parked after s1");
+    let resp2 = conn2
+      .send_request(
+        rec.home(),
+        Request::post("http://example.com/s2")
+          .unwrap()
+          .with_body(Body::from_source(Box::new(src2))),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp2.into_body().collect(64).await.unwrap(), b"zero");
+    assert_eq!(c2.load(Ordering::SeqCst), 1);
+    assert_eq!(a2.load(Ordering::SeqCst), 0);
+    assert_eq!(rec.parked(), 2);
+
+    // 3. Follow-up request on the same reused connection.
+    let conn3 = rec.take().expect("parked after s2");
+    let resp3 = conn3
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/s3").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp3.into_body().collect(64).await.unwrap(), b"two");
+    assert_eq!(rec.parked(), 3);
+  }
+}
+
+/// Connection death after the last byte is framed (and `engine.finish` runs) and before it is
+/// flushed preserves `retry_class` for both async `Known` and async `Streamed`.
+#[tokio::test(start_paused = true)]
+async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
+  #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+  enum DeathMode {
+    /// Transport cannot accept bytes (`Pending`) and peer closes -> 0 bytes exposed -> Unprocessed.
+    PeerClosedUnexposed,
+    /// Head is written (exposed), then the following body write fails with `BrokenPipe`.
+    WriteFailedAfterHead,
+    /// First `poll_write` fails with `BrokenPipe` (boxed stream conservatively marks bytes exposed).
+    WriteFailedImmediately,
+  }
+
+  struct DieBeforeFlushWire {
+    mode: DeathMode,
+    warm_head_done: bool,
+    head_seen: Vec<u8>,
+    head_done: bool,
+    dead: bool,
+    readable: VecDeque<u8>,
+  }
+
+  impl AsyncRead for DieBeforeFlushWire {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.readable.is_empty() {
+        let n = buf.len().min(this.readable.len());
+        for slot in &mut buf[..n] {
+          *slot = this.readable.pop_front().unwrap();
+        }
+        return Poll::Ready(Ok(n));
+      }
+      if this.warm_head_done && this.mode == DeathMode::PeerClosedUnexposed {
+        return Poll::Ready(Ok(0));
+      }
+      if this.dead {
+        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer died")));
+      }
+      Poll::Pending
+    }
+  }
+
+  impl AsyncWrite for DieBeforeFlushWire {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if !this.warm_head_done {
+        this.head_seen.extend_from_slice(buf);
+        if let Some(pos) = this.head_seen.windows(4).position(|w| w == b"\r\n\r\n") {
+          this.head_seen.drain(..pos + 4);
+          this.warm_head_done = true;
+          this.readable.extend(response_counted(200, "", b""));
+        }
+        return Poll::Ready(Ok(buf.len()));
+      }
+      match this.mode {
+        DeathMode::PeerClosedUnexposed => Poll::Pending,
+        DeathMode::WriteFailedImmediately => {
+          this.dead = true;
+          Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "died before body flush",
+          )))
+        }
+        DeathMode::WriteFailedAfterHead => {
+          if this.head_done {
+            this.dead = true;
+            return Poll::Ready(Err(io::Error::new(
+              io::ErrorKind::BrokenPipe,
+              "died before body flush",
+            )));
+          }
+          // Accept bytes only up to the end of the request head so the head is exposed and the
+          // following body write dies after being framed and finished.
+          for (i, &b) in buf.iter().enumerate() {
+            this.head_seen.push(b);
+            if this.head_seen.ends_with(b"\r\n\r\n") {
+              this.head_done = true;
+              return Poll::Ready(Ok(i + 1));
+            }
+          }
+          Poll::Ready(Ok(buf.len()))
+        }
+      }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.dead {
+        return Poll::Ready(Err(io::Error::new(
+          io::ErrorKind::BrokenPipe,
+          "died on flush",
+        )));
+      }
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  for is_streamed in [false, true] {
+    for (reused, mode, expected) in [
+      (
+        false,
+        DeathMode::PeerClosedUnexposed,
+        RetryClass::Unprocessed,
+      ),
+      (
+        true,
+        DeathMode::PeerClosedUnexposed,
+        RetryClass::Unprocessed,
+      ),
+      (false, DeathMode::WriteFailedAfterHead, RetryClass::Unknown),
+      (
+        true,
+        DeathMode::WriteFailedAfterHead,
+        RetryClass::IdleClosed,
+      ),
+      (
+        false,
+        DeathMode::WriteFailedImmediately,
+        RetryClass::Unknown,
+      ),
+      (
+        true,
+        DeathMode::WriteFailedImmediately,
+        RetryClass::IdleClosed,
+      ),
+    ] {
+      let wire = DieBeforeFlushWire {
+        mode,
+        warm_head_done: !reused,
+        head_seen: Vec::new(),
+        head_done: false,
+        dead: false,
+        readable: VecDeque::new(),
+      };
+      // Use send_high_water(256) when failing before the head flushes so head + 5-byte body are
+      // framed and finished BEFORE poll_write; use send_high_water(0) for WriteFailedAfterHead so
+      // the head flushes first (exposed) and the 5-byte body is framed + finished before dying.
+      let high_water = match mode {
+        DeathMode::WriteFailedAfterHead => 0,
+        DeathMode::PeerClosedUnexposed | DeathMode::WriteFailedImmediately => 256,
+      };
+      let opts =
+        ClientOptions::new().with_limits(Limits::client().with_send_high_water(high_water));
+      let rec = HomeRecord::new();
+      let mut conn =
+        H1Connection::<TokioNet, _>::new(NetStream::boxed(wire, ConnectInfo::new(None)), &opts);
+
+      if reused {
+        let warm = conn
+          .send_request(
+            rec.home(),
+            Request::get("http://example.com/warm").unwrap(),
+            None,
+          )
+          .await
+          .unwrap();
+        assert!(warm.into_body().collect(64).await.unwrap().is_empty());
+        conn = rec.take().expect("warm connection parked");
+      }
+
+      let body = if is_streamed {
+        let (src, _) = TrackedSource::new(
+          BodyLength::Exact(5),
+          vec![SourceStep::Chunk(Bytes::copy_from_slice(b"hello"))],
+          None,
+        );
+        Body::from_source(Box::new(src))
+      } else {
+        Body::from("hello")
+      };
+
+      let err = conn
+        .send_request(
+          rec.home(),
+          Request::post("http://example.com/die")
+            .unwrap()
+            .with_body(body),
+          None,
+        )
+        .await
+        .expect_err("connection must fail before body flush");
+      assert_eq!(
+        err.error().retry_class(),
+        expected,
+        "is_streamed={is_streamed}, reused={reused}, mode={mode:?}"
+      );
+      if !is_streamed && mode == DeathMode::PeerClosedUnexposed {
+        assert!(err.into_parts().1.is_some());
+      }
+    }
+  }
+}

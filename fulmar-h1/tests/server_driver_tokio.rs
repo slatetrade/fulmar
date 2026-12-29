@@ -1841,8 +1841,8 @@ async fn lengths_are_kept() {
     assert!(conn.next_request().await.unwrap().is_none());
   }
 
-  // Way 2: Streamed `respond` overflow and underflow.
-  for (seed, actual, declared) in [(15_003, 12usize, 8u64), (15_004, 4, 8), (15_005, 3, 0)] {
+  // Way 2: Streamed `respond` overflow (a piece crossing the declared length) and underflow.
+  for (seed, actual, piece, declared) in [(15_003, 12usize, 5usize, 8u64), (15_004, 4, 4, 8)] {
     let (client, server) = link(seed, Plan::new());
     let mut caller = Caller::new(client);
     let mut conn = boxed_server(server, &ServerOptions::new());
@@ -1852,7 +1852,7 @@ async fn lengths_are_kept() {
       .unwrap();
     let ex = conn.next_request().await.unwrap().unwrap();
     let (_r, resp) = ex.into_parts();
-    let src = AlwaysReadySource::new(actual, 4, BodyLength::Exact(declared), b'z');
+    let src = AlwaysReadySource::new(actual, piece, BodyLength::Exact(declared), b'z');
     let err = resp
       .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
       .await
@@ -3364,4 +3364,133 @@ async fn dropped_without_a_runtime() {
 #[tokio::test]
 async fn against_hyper() {
   server_common::run_against_hyper::<TokioNet>().await;
+}
+
+/// A counted streamed server response ends at its last byte without polling the source again,
+/// marks the source complete once, and returns the connection turn so the next request is read
+/// immediately under both default and zero `send_high_water`.
+#[tokio::test(start_paused = true)]
+async fn server_streamed_counted_finishes_at_last_byte_without_reasking() {
+  use std::collections::VecDeque;
+
+  struct PanicAfterLastSource {
+    chunks: VecDeque<Bytes>,
+    length: BodyLength,
+    completes: Arc<AtomicUsize>,
+    abandons: Arc<AtomicUsize>,
+  }
+
+  impl BodySource for PanicAfterLastSource {
+    fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+      match self.chunks.pop_front() {
+        Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+        None => panic!("counted server response source must not be asked again"),
+      }
+    }
+
+    fn length(&self) -> BodyLength {
+      self.length
+    }
+
+    fn complete(self: Box<Self>) {
+      self.completes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn abandon(self: Box<Self>) {
+      self.abandons.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  for (idx, high_water) in [0usize, 64 * 1024].into_iter().enumerate() {
+    let (client, server) = link(23_000 + idx as u64, Plan::new());
+    let mut caller = Caller::new(client);
+    let opts = ServerOptions::new().with_limits(Limits::server().with_send_high_water(high_water));
+    let mut conn = boxed_server(server, &opts);
+
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let a1 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::new(AtomicUsize::new(0));
+    let a2 = Arc::new(AtomicUsize::new(0));
+    let c1_s = Arc::clone(&c1);
+    let a1_s = Arc::clone(&a1);
+    let c2_s = Arc::clone(&c2);
+    let a2_s = Arc::clone(&a2);
+
+    let srv = tokio::spawn(async move {
+      // Request 1: Exact(5) streamed response in two pieces.
+      let ex1 = conn.next_request().await.unwrap().unwrap();
+      let (_, resp1) = ex1.into_parts();
+      let src1 = PanicAfterLastSource {
+        chunks: vec![
+          Bytes::copy_from_slice(b"he"),
+          Bytes::copy_from_slice(b"llo"),
+        ]
+        .into(),
+        length: BodyLength::Exact(5),
+        completes: c1_s,
+        abandons: a1_s,
+      };
+      resp1
+        .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src1))))
+        .await
+        .unwrap();
+
+      // Request 2: Exact(0) streamed response whose source panics if polled even once.
+      let ex2 = conn.next_request().await.unwrap().unwrap();
+      let (_, resp2) = ex2.into_parts();
+      let src2 = PanicAfterLastSource {
+        chunks: VecDeque::new(),
+        length: BodyLength::Exact(0),
+        completes: c2_s,
+        abandons: a2_s,
+      };
+      resp2
+        .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src2))))
+        .await
+        .unwrap();
+
+      // Request 3 on the same keep-alive connection.
+      let ex3 = conn.next_request().await.unwrap().unwrap();
+      let (_, resp3) = ex3.into_parts();
+      resp3
+        .respond(Response::new(StatusCode::OK).with_body("third"))
+        .await
+        .unwrap();
+
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    caller
+      .send(b"GET /1 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans1 = caller.answer(false).await.unwrap();
+    assert_eq!(ans1.status(), 200);
+    assert_eq!(ans1.body(), b"hello");
+
+    caller
+      .send(b"GET /2 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans2 = caller.answer(false).await.unwrap();
+    assert_eq!(ans2.status(), 200);
+    assert!(ans2.body().is_empty());
+
+    caller
+      .send(b"GET /3 HTTP/1.1\r\nHost: h\r\n\r\n")
+      .await
+      .unwrap();
+    let ans3 = caller.answer(false).await.unwrap();
+    assert_eq!(ans3.status(), 200);
+    assert_eq!(ans3.body(), b"third");
+
+    caller.finish().await.unwrap();
+    assert_eq!(caller.end().await, Ending::Fin);
+    srv.await.unwrap();
+
+    assert_eq!(c1.load(Ordering::SeqCst), 1);
+    assert_eq!(a1.load(Ordering::SeqCst), 0);
+    assert_eq!(c2.load(Ordering::SeqCst), 1);
+    assert_eq!(a2.load(Ordering::SeqCst), 0);
+  }
 }
