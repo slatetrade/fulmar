@@ -43,8 +43,13 @@ on:
         required: false
         default: ''
         type: string
+      seam_seeds:
+        description: Number of seeds for the HTTP/3 seam test
+        required: false
+        default: '1000'
+        type: string
       fuzz_seconds:
-        description: Seconds per fuzz target (`-max_total_time`)
+        description: Duration in seconds per target for the fuzz job
         required: false
         default: '120'
         type: string
@@ -58,7 +63,7 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.seam_seeds }}-${{ inputs.fuzz_seconds }}
   cancel-in-progress: true
 
 jobs:
@@ -66,7 +71,7 @@ jobs:
     name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -149,6 +154,12 @@ jobs:
           CRATE: ${{ inputs.test }}
           RUSTFLAGS: ''
         run: cargo test -p "$CRATE" --all-features --no-fail-fast
+      - name: The seam between QUIC and HTTP/3
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        env:
+          H3_SEAM_SEEDS: ${{ inputs.seam_seeds }}
+          RUSTFLAGS: ''
+        run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - name: Its models under loom
         if: ${{ !cancelled() && inputs.test }}
         env:
@@ -160,8 +171,32 @@ jobs:
             fulmar-net) cargo test -p fulmar-net --lib --release loom ;;
             fulmar-h1) LOOM_MAX_PREEMPTIONS=2 ci/loom_h1.sh ;;
             fulmar-h2) LOOM_MAX_PREEMPTIONS=2 cargo test -p fulmar-h2 --features net --lib --release loom -- --nocapture ;;
+            fulmar-h3) LOOM_MAX_PREEMPTIONS=3 cargo test -p fulmar-h3 --lib --release loom -- --nocapture ;;
             *) echo "$CRATE has no model" ;;
           esac
+      - uses: dtolnay/rust-toolchain@nightly
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+      - uses: taiki-e/install-action@v2
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        with:
+          tool: cargo-fuzz
+      - name: Its fuzz targets (10 seconds each)
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        working-directory: fulmar-h3
+        env:
+          RUSTFLAGS: ''
+        run: |
+          failed=0
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            inputs=("fuzz/corpus/$target")
+            mkdir -p "${inputs[0]}"
+            if [ -d "fuzz/seeds/$target" ]; then inputs+=("fuzz/seeds/$target"); fi
+            cargo fuzz run "$target" "${inputs[@]}" --target x86_64-unknown-linux-gnu -- -max_total_time=10 ||
+              { echo "::error::$target"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"
 
   fuzz:
     name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}

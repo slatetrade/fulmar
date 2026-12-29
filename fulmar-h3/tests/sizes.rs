@@ -304,12 +304,19 @@ fn sizes() {
     "sizes: client = {client_per_conn} B/conn ({client_total} B for {N}), server = {server_per_conn} B/conn ({server_total} B for {N})"
   );
 
-  // Measured idle memory on Linux x86_64:
-  // - client = 107,203 B/conn (includes 100 pre-opened bidi QUIC streams + HTTP/3 state),
-  // - server = 27,431 B/conn (HTTP/3 state + 3 critical uni streams).
-  // Hold each role within +-10% of the measured baseline.
-  const CLIENT_BASELINE: usize = 107_203;
-  const SERVER_BASELINE: usize = 27_431;
+  // Measured idle memory on Linux x86_64 per TLS provider (ring stores larger key state than
+  // aws-lc-rs):
+  // - aws-lc-rs: client = 107,411 B/conn, server = 27,639 B/conn
+  // - ring:      client = 110,499 B/conn, server = 30,238 B/conn
+  // Hold each role within +-10% of its provider's measured baseline.
+  #[cfg(feature = "tls-aws-lc-rs")]
+  const CLIENT_BASELINE: usize = 107_411;
+  #[cfg(feature = "tls-aws-lc-rs")]
+  const SERVER_BASELINE: usize = 27_639;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  const CLIENT_BASELINE: usize = 110_499;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  const SERVER_BASELINE: usize = 30_238;
   let client_min = CLIENT_BASELINE * 9 / 10;
   let client_max = CLIENT_BASELINE * 11 / 10;
   let server_min = SERVER_BASELINE * 9 / 10;

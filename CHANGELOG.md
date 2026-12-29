@@ -44,6 +44,12 @@
 - What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
   neither is what they leave after an error.
 
+## `jsonrpc-proto` — success response encoder
+
+### Added
+
+- `begin_success_response` and `SuccessResponse` for streaming JSON-RPC 2.0 success responses directly into a caller-provided buffer, rolling back on drop before `finish` and writing `null` for an empty or whitespace-only result.
+
 ## `fulmar-h3` — client requests and streamed bodies
 
 ### Added

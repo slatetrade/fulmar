@@ -213,3 +213,61 @@ async fn a_first_read_behind_a_reset_fails() {
     );
   }
 }
+
+/// Tables stay warm across a short pause between bursts and shrink once a connection has had no
+/// open stream for one second.
+#[tokio::test(start_paused = true)]
+async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
+  use std::time::Duration;
+
+  let (mut server, mut client) = connect(73_005, &Options::server());
+  assert!(server.inner.owner.engine.tables_shrunk);
+
+  let run_burst = |server: &mut ServerConnection<TokioNet>, client: &mut H2Client| {
+    let sids: Vec<_> = (0..20).map(|_| request(client, "GET")).collect();
+    step_client(client);
+    let mut responders = Vec::with_capacity(sids.len());
+    for _ in 0..sids.len() {
+      let (_, responder) = pull(server, client).into_parts();
+      responders.push(responder);
+    }
+    for responder in responders {
+      server
+        .respond(responder, Response::new(StatusCode::OK).with_body("ok"))
+        .unwrap();
+    }
+    pump(server, client);
+    for sid in sids {
+      let stream = client.stream(sid).expect("burst reply");
+      assert_eq!(stream.status(), Some("200"));
+      assert_eq!(stream.data, b"ok");
+      assert!(stream.end_stream);
+    }
+  };
+
+  run_burst(&mut server, &mut client);
+  assert!(!server.inner.owner.engine.tables_shrunk);
+  assert!(server.inner.owner.ports().slots_capacity() >= 20);
+  assert!(server.inner.owner.engine.streams.capacities().0 >= 20);
+
+  // Short pause (< 1 s): tables remain warm.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  pump(&mut server, &mut client);
+  assert!(!server.inner.owner.engine.tables_shrunk);
+  assert!(server.inner.owner.ports().slots_capacity() >= 20);
+  assert!(server.inner.owner.engine.streams.capacities().0 >= 20);
+
+  // Second burst runs on the warm tables and resets the idle timer.
+  run_burst(&mut server, &mut client);
+  tokio::time::advance(Duration::from_millis(900)).await;
+  pump(&mut server, &mut client);
+  assert!(!server.inner.owner.engine.tables_shrunk);
+  assert!(server.inner.owner.ports().slots_capacity() >= 20);
+
+  // Reaching 1 second without open streams shrinks both engine and port tables.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  pump(&mut server, &mut client);
+  assert!(server.inner.owner.engine.tables_shrunk);
+  assert_eq!(server.inner.owner.ports().slots_capacity(), 0);
+  assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
+}

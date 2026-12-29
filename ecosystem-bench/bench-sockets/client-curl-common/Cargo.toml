@@ -1,0 +1,11 @@
+[package]
+name = "sockets-client-curl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+curl = { version = "=0.4.51", features = ["http2", "poll_7_68_0"] }
+sockets-client-common = { path = "../client-common" }
