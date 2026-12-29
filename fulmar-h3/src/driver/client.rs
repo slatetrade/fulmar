@@ -367,6 +367,11 @@ impl<S: Sharing> Handle<S> {
     let _ = self.hub.inbox.push(Command::Shutdown, None);
   }
 
+  #[cfg(feature = "interop")]
+  pub(crate) fn force_key_update(&self) {
+    let _ = self.hub.inbox.push(Command::ForceKeyUpdate, None);
+  }
+
   pub(crate) fn stats(&self) -> engine::Stats {
     self.hub.load_stats()
   }
@@ -707,6 +712,13 @@ impl ClientConnection {
   /// Requests graceful connection shutdown.
   pub fn shutdown(&self) {
     self.inner.shutdown();
+  }
+
+  /// Initiates a QUIC 1-RTT key update on this connection. For interop testing only.
+  #[cfg(feature = "interop")]
+  #[doc(hidden)]
+  pub fn force_key_update(&self) {
+    self.inner.force_key_update();
   }
 
   /// Returns connection statistics as last published by the owner before parking.

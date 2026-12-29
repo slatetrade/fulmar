@@ -634,6 +634,26 @@ impl Engine<Client> {
     }
   }
 
+  /// Initiates a QUIC 1-RTT key update on `conn`. For interop testing only.
+  #[cfg(feature = "interop")]
+  #[doc(hidden)]
+  pub fn force_key_update(&mut self, conn: ConnId) {
+    let isolate = self.state.isolate_panics();
+    let updated = {
+      let Some(c) = self.get_mut(conn) else {
+        return;
+      };
+      wall(isolate, || {
+        c.quic.force_key_update();
+      })
+    };
+    if updated.is_err() {
+      self.fell(conn, "force_key_update");
+      return;
+    }
+    self.touch(conn);
+  }
+
   /// Returns a lower bound on how many requests could open immediately on `conn`.
   pub fn free_streams(&self, conn: ConnId) -> usize {
     let Some(c) = self.get(conn) else {

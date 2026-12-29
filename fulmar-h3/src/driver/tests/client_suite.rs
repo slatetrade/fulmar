@@ -4824,3 +4824,68 @@ async fn core_failure_ends_both_streamed_bodies_through_driver() {
   srv_task.abort();
   pump_task.abort();
 }
+
+#[cfg(feature = "interop")]
+#[::tokio::test(start_paused = true)]
+async fn force_key_update_through_driver() {
+  let pair = spawn_sim_pair(
+    2701,
+    Limits::client(),
+    Timeouts::client(),
+    Limits::server(),
+    Timeouts::server(),
+    false,
+    |_eng, _key, req, _now| {
+      let body = req.head().path().as_bytes().to_vec();
+      ServerAction::Respond {
+        status: StatusCode::OK,
+        content_length: BodyLength::Exact(body.len() as u64),
+        chunks: vec![Bytes::from(body)],
+        trailers: None,
+        stop_reading: false,
+        close_conn_after: None,
+      }
+    },
+  )
+  .await;
+
+  let r1 = bounded(
+    pair
+      .conn
+      .send_request(Request::get("https://localhost/before-ku").unwrap()),
+  )
+  .await
+  .expect("request before key update succeeds");
+  assert_eq!(r1.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(r1.into_body().collect(1024)).await.unwrap(),
+    b"/before-ku"
+  );
+
+  pair.conn.force_key_update();
+
+  let r2 = bounded(
+    pair
+      .conn
+      .send_request(Request::get("https://localhost/after-ku").unwrap()),
+  )
+  .await
+  .expect("request after key update succeeds");
+  assert_eq!(r2.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(r2.into_body().collect(1024)).await.unwrap(),
+    b"/after-ku"
+  );
+
+  pair.conn.shutdown();
+  drop(pair.conn);
+  bounded(pair.driver_task)
+    .await
+    .unwrap()
+    .expect("driver closes cleanly after key update");
+
+  pair.server_stop.store(true, Ordering::Release);
+  pair.pump_stop.store(true, Ordering::Release);
+  pair.server_task.abort();
+  pair.pump_task.abort();
+}

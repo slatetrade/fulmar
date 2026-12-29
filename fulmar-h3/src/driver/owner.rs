@@ -94,6 +94,9 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Released(StreamKey, HowRead),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
+  /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
+  #[cfg(feature = "interop")]
+  ForceKeyUpdate,
   /// The last client handle dropped; initiate graceful shutdown once no exchange remains open.
   HandlesGone,
   /// Send a server response head and body or streaming channel receiver.
@@ -1659,6 +1662,10 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       },
       Command::Shutdown => {
         self.engine.shutdown(now, self.conn);
+      }
+      #[cfg(feature = "interop")]
+      Command::ForceKeyUpdate => {
+        self.engine.force_key_update(self.conn);
       }
       Command::HandlesGone => {
         self.set_flag(FLAG_HANDLES_GONE, true);

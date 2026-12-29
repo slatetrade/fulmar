@@ -3676,3 +3676,120 @@ fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
     "hq server connection must have zero leaked streams after shutdown"
   );
 }
+
+#[cfg(feature = "interop")]
+#[test]
+fn force_key_update_advances_1rtt_keys() {
+  let start = epoch();
+  let certs = hq_certs();
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut net = SimNet::new(0x4b45_5955, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(11));
+  let mut peer_transport =
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8));
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let (mut peer, cid) =
+    connect_client_to_peer(&mut net, &certs, peer_transport, &mut client, ca, sa);
+
+  let run_one = |client: &mut Engine<Client>,
+                 peer: &mut BarePeer,
+                 net: &mut SimNet,
+                 path: &str,
+                 payload: &[u8]| {
+    let head = make_req(Method::GET, &format!("https://localhost{path}"));
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let mut responded = false;
+    let mut got_head = false;
+    let mut got_body = Vec::new();
+    let mut ended = false;
+    let mut buf = Vec::with_capacity(16_384);
+    for _ in 0..400 {
+      super::flush_engine(client, ca, net, 10, &mut buf);
+      peer.flush(net);
+      if let Some(at) = [net.next(), client.poll_timeout(), peer.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+      {
+        let arrivals = net.advance(at);
+        for a in &arrivals {
+          if a.to() == ca {
+            super::deliver_arrival(client, at, a);
+          } else if a.to() == peer.local {
+            peer.handle_datagram(at, a.from(), a.data());
+          }
+        }
+        if client.poll_timeout().is_some_and(|t| t <= at) {
+          client.handle_timeout(at);
+        }
+        if peer.poll_timeout().is_some_and(|t| t <= at) {
+          peer.handle_timeout(at);
+        }
+      }
+      if !responded
+        && let Some(sid) = peer.opened_bi.iter().copied().find(|id| {
+          peer
+            .streams
+            .get(id)
+            .is_some_and(|ps| ps.fin && ps.recv == format!("GET {path}\r\n").as_bytes())
+        })
+      {
+        let _ = peer.write(sid, payload);
+        peer.finish(sid);
+        responded = true;
+      }
+      while let Some(ev) = client.poll_event() {
+        evs.push(ev);
+      }
+      for ev in evs.drain(..) {
+        if let Event::Head(k) = ev
+          && k == key
+          && let Some(resp) = client.take_response(k)
+        {
+          assert_eq!(resp.head().status(), StatusCode::OK);
+          got_head = true;
+        }
+      }
+      if got_head && !ended {
+        match client.read_body_into(net.now(), key, 4096, &mut got_body) {
+          Ok(BodyRead::End) => {
+            ended = true;
+            client.release(net.now(), key);
+            break;
+          }
+          Ok(BodyRead::More | BodyRead::Wait) => {}
+          Err(err) => panic!("unexpected read error on {path}: {err:?}"),
+        }
+      }
+    }
+    assert!(ended, "request {path} did not complete");
+    assert_eq!(got_body, payload);
+  };
+
+  run_one(&mut client, &mut peer, &mut net, "/before", b"phase-zero");
+  client.force_key_update(cid);
+  // A redundant second force_key_update while the first update is unacked must be ignored safely.
+  client.force_key_update(cid);
+  run_one(&mut client, &mut peer, &mut net, "/after", b"phase-one");
+
+  assert_eq!(client.stage(cid), Stage::Open);
+  assert_eq!(client.stats().surprises(), 0);
+  assert_eq!(crate::quic::tls::failed_seals(), 0);
+  assert_eq!(crate::quic::tls::dropped_keys(), 0);
+}
