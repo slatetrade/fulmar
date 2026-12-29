@@ -4962,7 +4962,7 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
         );
         Body::from_source(Box::new(src))
       } else {
-        Body::full("hello")
+        Body::from("hello")
       };
 
       let err = conn

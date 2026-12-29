@@ -2393,7 +2393,7 @@ mod tests {
     };
     let req1 = Request::post(&format!("http://{addr}/k1"))
       .unwrap()
-      .map_body(|_| SendBody::Known(Body::full("x")));
+      .map_body(|_| SendBody::Known(Body::from("x")));
     let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req1, None) else {
       panic!("request 1 must stage");
     };
@@ -2433,7 +2433,7 @@ mod tests {
     };
     let req2 = Request::post(&format!("http://{addr}/k2"))
       .unwrap()
-      .map_body(|_| SendBody::Known(Body::full("second")));
+      .map_body(|_| SendBody::Known(Body::from("second")));
     let resp2 = conn2.send_request(home2, req2, None).unwrap();
     assert_eq!(resp2.into_body().collect(64).unwrap(), b"ok");
     drop(parked.lock().unwrap().take());
@@ -2740,7 +2740,7 @@ mod tests {
         } else {
           Request::post(&format!("http://{addr}/die-known"))
             .unwrap()
-            .map_body(|_| SendBody::Known(Body::full("hello")))
+            .map_body(|_| SendBody::Known(Body::from("hello")))
         };
         let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req, None) else {
           panic!("request must stage");
