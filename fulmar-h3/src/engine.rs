@@ -8,6 +8,8 @@ mod config;
 mod facts;
 mod h3;
 mod headers;
+#[cfg(feature = "interop")]
+mod hq;
 pub(crate) mod keys;
 mod prng;
 mod stream;
@@ -29,9 +31,7 @@ use crate::{
     h3::{BodySink, Scratch},
     keys::{CidKey, ResetKey, Secret},
     prng::{Prng, SeededClientCidGen, ServerCidGen, derive_seed},
-    stream::{
-      CriticalOut, EV_HEAD, GoAwayStep, H3Core, RxState, SchedLists, StreamSlab, WaitQueue,
-    },
+    stream::{Core, CriticalOut, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab, WaitQueue},
   },
   quic::{
     ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
@@ -155,7 +155,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) id: ConnId,
   pub(crate) quic: Connection,
   pub(crate) handle: ConnectionHandle,
-  pub(crate) core: H3Core,
+  pub(crate) core: Core,
   pub(crate) core_started: bool,
   pub(crate) stage: Stage,
   pub(crate) in_handshakes: bool,
@@ -273,10 +273,22 @@ impl RoleState {
     }
   }
 
-  fn new_core(&self) -> H3Core {
+  fn new_core(&self) -> Core {
     match self {
-      Self::Client { config, .. } => H3Core::new_client(config.h3_limits()),
-      Self::Server { config, .. } => H3Core::new_server(config.h3_limits()),
+      Self::Client { config, .. } => {
+        #[cfg(feature = "interop")]
+        if config.use_hq {
+          return Core::new_hq_client();
+        }
+        Core::new_client(config.h3_limits())
+      }
+      Self::Server { config, .. } => {
+        #[cfg(feature = "interop")]
+        if config.use_hq {
+          return Core::new_hq_server();
+        }
+        Core::new_server(config.h3_limits())
+      }
     }
   }
 }

@@ -25,6 +25,8 @@ pub struct ClientConfig {
   pub(crate) local_address: Option<IpAddr>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(feature = "interop")]
+  pub(crate) use_hq: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
 }
@@ -44,6 +46,8 @@ impl ClientConfig {
       return Err(OptionsError::new("keep_alive"));
     }
     let mut tls_config = options.tls.ok_or_else(|| OptionsError::new("tls"))?;
+    #[cfg(feature = "interop")]
+    let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
     if tls_config.enable_early_data {
       Arc::make_mut(&mut tls_config).enable_early_data = false;
     }
@@ -58,6 +62,8 @@ impl ClientConfig {
       local_address: options.local_address,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
+      #[cfg(feature = "interop")]
+      use_hq,
       #[cfg(test)]
       max_core_events: options.max_core_events,
     }))
@@ -116,6 +122,8 @@ pub struct ServerConfig {
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(feature = "interop")]
+  pub(crate) use_hq: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
 }
@@ -135,6 +143,8 @@ impl ServerConfig {
       return Err(OptionsError::new("session_memory"));
     }
     let mut tls_config = options.tls;
+    #[cfg(feature = "interop")]
+    let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
     let needs_early_off = tls_config.max_early_data_size != 0;
     let replace_sessions = options
       .session_memory
@@ -187,6 +197,8 @@ impl ServerConfig {
       timeouts: options.timeouts,
       rng_seed: options.rng_seed,
       isolate_panics: options.isolate_panics,
+      #[cfg(feature = "interop")]
+      use_hq,
       #[cfg(test)]
       max_core_events: options.max_core_events,
     }))
@@ -228,6 +240,22 @@ impl fmt::Debug for ServerConfig {
 }
 
 const MAX_QPACK_TABLE: usize = 65_536;
+
+/// Selects HTTP/0.9 (`hq-interop`) when `hq-interop` is the sole configured ALPN.
+/// Refuses configurations that offer both `h3` and `hq-interop`.
+#[cfg(feature = "interop")]
+fn select_hq_alpn(
+  alpns: &[fulmar_tls::rustls::enums::ApplicationProtocol<'_>],
+) -> Result<bool, OptionsError> {
+  use fulmar_tls::rustls::enums::ApplicationProtocol;
+
+  let has_hq = alpns.iter().any(|p| p.as_ref() == crate::engine::hq::ALPN);
+  let has_h3 = alpns.iter().any(|p| *p == ApplicationProtocol::Http3);
+  if has_hq && has_h3 {
+    return Err(OptionsError::new("tls"));
+  }
+  Ok(alpns.len() == 1 && has_hq)
+}
 const MAX_QPACK_BLOCKED: u64 = 256;
 const MAX_FIELD_SECTION_BYTES: usize = 1_048_576;
 const MAX_COMMON_FIELDS: usize = 4_091;

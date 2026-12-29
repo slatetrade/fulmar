@@ -277,13 +277,13 @@ impl<Ro: Role> Conn<Ro> {
     self.open_critical(sc);
   }
 
-  /// Tries to open any of the three critical unidirectional streams not yet open.
+  /// Tries to open any of the critical unidirectional streams not yet open.
   pub(crate) fn open_critical(&mut self, sc: &mut Scratch<'_>) -> bool {
     if !self.core_started || self.stage == Stage::Closing || self.drained_from_quic {
       return false;
     }
     let mut moved = false;
-    for idx in 0..3 {
+    for idx in 0..self.core.critical_streams() {
       let already_open = self.critical.get(idx).is_some_and(|c| c.id.is_some());
       if already_open {
         continue;
@@ -306,9 +306,12 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Transitions `Handshake` -> `Open` (or `Draining` if a peer GOAWAY arrived early) once QUIC
-  /// is connected and all three critical streams are open.
+  /// is connected and all required critical streams are open.
   pub(crate) fn maybe_finish_setup(&mut self, sc: &mut Scratch<'_>) {
-    if self.setup && self.stage == Stage::Handshake && self.critical_open_count == 3 {
+    if self.setup
+      && self.stage == Stage::Handshake
+      && usize::from(self.critical_open_count) == self.core.critical_streams()
+    {
       self.stage = if self.peer_goaway_id.is_some() {
         Stage::Draining
       } else {

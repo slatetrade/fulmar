@@ -28,9 +28,38 @@ pub(crate) enum H3Core {
   Server(Box<H3Connection<Server, General>>),
 }
 
+/// Active protocol core inside `Conn`: HTTP/3, or HTTP/0.9 (`hq-interop`) when `interop` is
+/// enabled and negotiated by ALPN.
+#[cfg(feature = "interop")]
+pub(crate) enum Core {
+  H3(H3Core),
+  Hq(Box<crate::engine::hq::Hq>),
+}
+
+#[cfg(not(feature = "interop"))]
+pub(crate) type Core = H3Core;
+
+pub(crate) enum CoreDataStart {
+  H3(DataStart),
+  #[cfg(feature = "interop")]
+  Empty,
+}
+
+impl CoreDataStart {
+  pub(crate) fn header(&self) -> &[u8] {
+    match self {
+      Self::H3(d) => d.header(),
+      #[cfg(feature = "interop")]
+      Self::Empty => &[],
+    }
+  }
+}
+
 pub(crate) enum CoreFrames<'a> {
   Client(Frames<'a, Client>),
   Server(Frames<'a, Server>),
+  #[cfg(feature = "interop")]
+  Hq(crate::engine::hq::HqFrames<'a>),
 }
 
 impl CoreFrames<'_> {
@@ -38,6 +67,8 @@ impl CoreFrames<'_> {
     match self {
       Self::Client(f) => f.next(),
       Self::Server(f) => f.next(),
+      #[cfg(feature = "interop")]
+      Self::Hq(f) => f.next(),
     }
   }
 
@@ -45,6 +76,8 @@ impl CoreFrames<'_> {
     match self {
       Self::Client(f) => f.taken(),
       Self::Server(f) => f.taken(),
+      #[cfg(feature = "interop")]
+      Self::Hq(f) => f.taken(),
     }
   }
 }
@@ -60,6 +93,10 @@ impl H3Core {
     let mut conn = Box::new(H3Connection::<Server, General>::new(limits));
     let _ = conn.set_extended_connect(false);
     Self::Server(conn)
+  }
+
+  pub(crate) const fn critical_streams(&self) -> usize {
+    3
   }
 
   pub(crate) fn start(&mut self) -> Result<(), H3ProtoError> {
@@ -172,10 +209,10 @@ impl H3Core {
     id: H3StreamId,
     len: usize,
     end_stream: bool,
-  ) -> Result<DataStart, H3ProtoError> {
+  ) -> Result<CoreDataStart, H3ProtoError> {
     match self {
-      Self::Client(c) => c.start_data(id, len, end_stream),
-      Self::Server(c) => c.start_data(id, len, end_stream),
+      Self::Client(c) => c.start_data(id, len, end_stream).map(CoreDataStart::H3),
+      Self::Server(c) => c.start_data(id, len, end_stream).map(CoreDataStart::H3),
     }
   }
 
@@ -236,6 +273,209 @@ impl H3Core {
     match self {
       Self::Client(c) => c.goaway(),
       Self::Server(c) => c.goaway(),
+    }
+  }
+}
+
+#[cfg(feature = "interop")]
+impl Core {
+  pub(crate) fn new_client(limits: H3Limits) -> Self {
+    Self::H3(H3Core::new_client(limits))
+  }
+
+  pub(crate) fn new_server(limits: H3Limits) -> Self {
+    Self::H3(H3Core::new_server(limits))
+  }
+
+  pub(crate) fn new_hq_client() -> Self {
+    Self::Hq(Box::new(crate::engine::hq::Hq::new_client()))
+  }
+
+  pub(crate) fn new_hq_server() -> Self {
+    Self::Hq(Box::new(crate::engine::hq::Hq::new_server()))
+  }
+
+  pub(crate) const fn critical_streams(&self) -> usize {
+    match self {
+      Self::H3(c) => c.critical_streams(),
+      Self::Hq(_) => 0,
+    }
+  }
+
+  pub(crate) fn start(&mut self) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.start(),
+      Self::Hq(c) => c.start(),
+    }
+  }
+
+  pub(crate) fn provide_stream(&mut self, role: StreamRole, id: H3StreamId) -> Provided {
+    match self {
+      Self::H3(c) => c.provide_stream(role, id),
+      Self::Hq(c) => c.provide_stream(role, id),
+    }
+  }
+
+  pub(crate) fn handle_stream<'a>(
+    &'a mut self,
+    id: H3StreamId,
+    bytes: &'a [u8],
+    scratch: &'a mut [u8],
+  ) -> Result<CoreFrames<'a>, H3ProtoError> {
+    match self {
+      Self::H3(c) => c.handle_stream(id, bytes, scratch),
+      Self::Hq(c) => c.handle_stream(id, bytes, scratch).map(CoreFrames::Hq),
+    }
+  }
+
+  pub(crate) fn is_failed(&self) -> bool {
+    match self {
+      Self::H3(c) => c.is_failed(),
+      Self::Hq(c) => c.is_failed(),
+    }
+  }
+
+  pub(crate) fn is_stream_blocked(&self, id: H3StreamId) -> bool {
+    match self {
+      Self::H3(c) => c.is_stream_blocked(id),
+      Self::Hq(c) => c.is_stream_blocked(id),
+    }
+  }
+
+  pub(crate) fn handle_stream_fin(&mut self, id: H3StreamId) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.handle_stream_fin(id),
+      Self::Hq(c) => c.handle_stream_fin(id),
+    }
+  }
+
+  pub(crate) fn handle_stream_reset(&mut self, id: H3StreamId, code: u64) {
+    match self {
+      Self::H3(c) => c.handle_stream_reset(id, code),
+      Self::Hq(c) => c.handle_stream_reset(id, code),
+    }
+  }
+
+  pub(crate) fn handle_stop_sending(&mut self, id: H3StreamId) {
+    match self {
+      Self::H3(c) => c.handle_stop_sending(id),
+      Self::Hq(c) => c.handle_stop_sending(id),
+    }
+  }
+
+  pub(crate) fn stop_receiving(&mut self, id: H3StreamId, code: u64) {
+    match self {
+      Self::H3(c) => c.stop_receiving(id, code),
+      Self::Hq(c) => c.stop_receiving(id, code),
+    }
+  }
+
+  pub(crate) fn open_request_into<H: Headers + ?Sized>(
+    &mut self,
+    id: H3StreamId,
+    headers: &H,
+    out: &mut Vec<u8>,
+  ) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.open_request_into(id, headers, out),
+      Self::Hq(c) => c.open_request_into(id, headers, out),
+    }
+  }
+
+  pub(crate) fn send_response_into<H: Headers + ?Sized>(
+    &mut self,
+    id: H3StreamId,
+    headers: &H,
+    last: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.send_response_into(id, headers, last, out),
+      Self::Hq(c) => c.send_response_into(id, headers, last, out),
+    }
+  }
+
+  pub(crate) fn send_trailers_into<H: Headers + ?Sized>(
+    &mut self,
+    id: H3StreamId,
+    headers: &H,
+    out: &mut Vec<u8>,
+  ) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.send_trailers_into(id, headers, out),
+      Self::Hq(c) => c.send_trailers_into(id, headers, out),
+    }
+  }
+
+  pub(crate) fn start_data(
+    &mut self,
+    id: H3StreamId,
+    len: usize,
+    end_stream: bool,
+  ) -> Result<CoreDataStart, H3ProtoError> {
+    match self {
+      Self::H3(c) => c.start_data(id, len, end_stream),
+      Self::Hq(c) => c.start_data(id, len, end_stream),
+    }
+  }
+
+  pub(crate) fn reset_stream(&mut self, id: H3StreamId, code: u64) {
+    match self {
+      Self::H3(c) => c.reset_stream(id, code),
+      Self::Hq(c) => c.reset_stream(id, code),
+    }
+  }
+
+  pub(crate) fn stream_priority(&self, id: H3StreamId) -> Option<Priority> {
+    match self {
+      Self::H3(c) => c.stream_priority(id),
+      Self::Hq(c) => c.stream_priority(id),
+    }
+  }
+
+  pub(crate) fn send_priority_update(
+    &mut self,
+    target: PriorityTarget,
+    priority: Priority,
+  ) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.send_priority_update(target, priority),
+      Self::Hq(c) => c.send_priority_update(target, priority),
+    }
+  }
+
+  pub(crate) fn poll_transmit(&mut self) -> Option<H3Transmit<'_>> {
+    match self {
+      Self::H3(c) => c.poll_transmit(),
+      Self::Hq(c) => c.poll_transmit(),
+    }
+  }
+
+  pub(crate) fn consume_transmit(&mut self, n: usize) {
+    match self {
+      Self::H3(c) => c.consume_transmit(n),
+      Self::Hq(c) => c.consume_transmit(n),
+    }
+  }
+
+  pub(crate) fn poll_event(&mut self) -> Option<H3Event> {
+    match self {
+      Self::H3(c) => c.poll_event(),
+      Self::Hq(c) => c.poll_event(),
+    }
+  }
+
+  pub(crate) fn announce_goaway(&mut self) -> Result<(), H3ProtoError> {
+    match self {
+      Self::H3(c) => c.announce_goaway(),
+      Self::Hq(c) => c.announce_goaway(),
+    }
+  }
+
+  pub(crate) fn goaway(&mut self) -> Result<Option<u64>, H3ProtoError> {
+    match self {
+      Self::H3(c) => c.goaway(),
+      Self::Hq(c) => c.goaway(),
     }
   }
 }
