@@ -4379,3 +4379,67 @@ fn small_max_head_bytes_refuses_immediately() {
     );
   }
 }
+
+#[test]
+fn counted_response_body_is_full_at_last_byte() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // 1. Exact(5): body_is_full becomes true at the last framed byte; finish writes 0 bytes and
+  //    returns the engine to InputFor::Head once flushed so the next request can be read.
+  {
+    let mut conn = default_server(t0);
+    assert!(!conn.body_is_full());
+    let step = conn
+      .handle(t0, b"GET /1 HTTP/1.1\r\nhost: h\r\n\r\n")
+      .unwrap();
+    assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+
+    let head_len = conn
+      .respond(
+        t0,
+        ResponseStart::new(StatusCode::OK)
+          .with_body(BodyLength::Exact(5))
+          .with_date(DATE),
+        &mut out,
+      )
+      .unwrap();
+    assert!(!conn.body_is_full());
+
+    let _ = conn.frame_data(2, &mut out).unwrap();
+    assert!(!conn.body_is_full());
+
+    let _ = conn.frame_data(3, &mut out).unwrap();
+    assert!(conn.body_is_full());
+
+    assert_eq!(conn.finish(t0, FieldList::default(), &mut out).unwrap(), 0);
+    assert!(!conn.body_is_full());
+    conn.handle_sent(t0, head_len + 5, 0);
+    assert_eq!(conn.input_for(), InputFor::Head);
+
+    let step2 = conn
+      .handle(t0, b"GET /2 HTTP/1.1\r\nhost: h\r\n\r\n")
+      .unwrap();
+    assert!(matches!(step2.into_event(), Some(ServerEvent::Request(_))));
+  }
+
+  // 2. Chunked response never reports body_is_full.
+  {
+    let mut conn = default_server(t0);
+    let _ = conn
+      .handle(t0, b"GET /c HTTP/1.1\r\nhost: h\r\n\r\n")
+      .unwrap();
+    let _ = conn
+      .respond(
+        t0,
+        ResponseStart::new(StatusCode::OK)
+          .with_body(BodyLength::Unknown)
+          .with_date(DATE),
+        &mut out,
+      )
+      .unwrap();
+    assert!(!conn.body_is_full());
+    let _ = conn.frame_data(5, &mut out).unwrap();
+    assert!(!conn.body_is_full());
+  }
+}
