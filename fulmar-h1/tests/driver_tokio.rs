@@ -4609,10 +4609,7 @@ impl InstantAnswerStream {
   }
 
   fn check_requests(&mut self) {
-    loop {
-      let Some(pos) = self.written.windows(4).position(|w| w == b"\r\n\r\n") else {
-        break;
-      };
+    while let Some(pos) = self.written.windows(4).position(|w| w == b"\r\n\r\n") {
       let head_end = pos + 4;
       let head_str = std::str::from_utf8(&self.written[..head_end]).unwrap();
       let cl: usize = head_str
@@ -4835,9 +4832,18 @@ async fn async_streamed_counted_finishes_at_last_byte_without_reasking() {
 /// flushed preserves `retry_class` for both async `Known` and async `Streamed`.
 #[tokio::test(start_paused = true)]
 async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
-  /// Fails writes either immediately (0 bytes exposed) or immediately after the request head ends.
+  #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+  enum DeathMode {
+    /// Transport cannot accept bytes (`Pending`) and peer closes -> 0 bytes exposed -> Unprocessed.
+    PeerClosedUnexposed,
+    /// Head is written (exposed), then the following body write fails with `BrokenPipe`.
+    WriteFailedAfterHead,
+    /// First `poll_write` fails with `BrokenPipe` (boxed stream conservatively marks bytes exposed).
+    WriteFailedImmediately,
+  }
+
   struct DieBeforeFlushWire {
-    fail_immediately: bool,
+    mode: DeathMode,
     warm_head_done: bool,
     head_seen: Vec<u8>,
     head_done: bool,
@@ -4858,6 +4864,9 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
           *slot = this.readable.pop_front().unwrap();
         }
         return Poll::Ready(Ok(n));
+      }
+      if this.warm_head_done && this.mode == DeathMode::PeerClosedUnexposed {
+        return Poll::Ready(Ok(0));
       }
       if this.dead {
         return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer died")));
@@ -4882,23 +4891,35 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
         }
         return Poll::Ready(Ok(buf.len()));
       }
-      if this.fail_immediately || this.head_done {
-        this.dead = true;
-        return Poll::Ready(Err(io::Error::new(
-          io::ErrorKind::BrokenPipe,
-          "died before body flush",
-        )));
-      }
-      // Accept bytes only up to the end of the request head so the head is exposed and the
-      // following body write dies after being framed and finished.
-      for (i, &b) in buf.iter().enumerate() {
-        this.head_seen.push(b);
-        if this.head_seen.ends_with(b"\r\n\r\n") {
-          this.head_done = true;
-          return Poll::Ready(Ok(i + 1));
+      match this.mode {
+        DeathMode::PeerClosedUnexposed => Poll::Pending,
+        DeathMode::WriteFailedImmediately => {
+          this.dead = true;
+          Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "died before body flush",
+          )))
+        }
+        DeathMode::WriteFailedAfterHead => {
+          if this.head_done {
+            this.dead = true;
+            return Poll::Ready(Err(io::Error::new(
+              io::ErrorKind::BrokenPipe,
+              "died before body flush",
+            )));
+          }
+          // Accept bytes only up to the end of the request head so the head is exposed and the
+          // following body write dies after being framed and finished.
+          for (i, &b) in buf.iter().enumerate() {
+            this.head_seen.push(b);
+            if this.head_seen.ends_with(b"\r\n\r\n") {
+              this.head_done = true;
+              return Poll::Ready(Ok(i + 1));
+            }
+          }
+          Poll::Ready(Ok(buf.len()))
         }
       }
-      Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -4917,24 +4938,49 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
   }
 
   for is_streamed in [false, true] {
-    for (reused, fail_immediately, expected) in [
-      (false, true, RetryClass::Unprocessed),
-      (true, true, RetryClass::Unprocessed),
-      (false, false, RetryClass::Unknown),
-      (true, false, RetryClass::IdleClosed),
+    for (reused, mode, expected) in [
+      (
+        false,
+        DeathMode::PeerClosedUnexposed,
+        RetryClass::Unprocessed,
+      ),
+      (
+        true,
+        DeathMode::PeerClosedUnexposed,
+        RetryClass::Unprocessed,
+      ),
+      (false, DeathMode::WriteFailedAfterHead, RetryClass::Unknown),
+      (
+        true,
+        DeathMode::WriteFailedAfterHead,
+        RetryClass::IdleClosed,
+      ),
+      (
+        false,
+        DeathMode::WriteFailedImmediately,
+        RetryClass::Unknown,
+      ),
+      (
+        true,
+        DeathMode::WriteFailedImmediately,
+        RetryClass::IdleClosed,
+      ),
     ] {
       let wire = DieBeforeFlushWire {
-        fail_immediately,
+        mode,
         warm_head_done: !reused,
         head_seen: Vec::new(),
         head_done: false,
         dead: false,
         readable: VecDeque::new(),
       };
-      // Use send_high_water(256) when fail_immediately so head + 5-byte body are framed and
-      // finished BEFORE the first poll_write (0 bytes exposed); use send_high_water(0) otherwise
-      // so the head flushes first (exposed) and the 5-byte body is framed + finished before dying.
-      let high_water = if fail_immediately { 256 } else { 0 };
+      // Use send_high_water(256) when failing before the head flushes so head + 5-byte body are
+      // framed and finished BEFORE poll_write; use send_high_water(0) for WriteFailedAfterHead so
+      // the head flushes first (exposed) and the 5-byte body is framed + finished before dying.
+      let high_water = match mode {
+        DeathMode::WriteFailedAfterHead => 0,
+        DeathMode::PeerClosedUnexposed | DeathMode::WriteFailedImmediately => 256,
+      };
       let opts =
         ClientOptions::new().with_limits(Limits::client().with_send_high_water(high_water));
       let rec = HomeRecord::new();
@@ -4978,9 +5024,9 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
       assert_eq!(
         err.error().retry_class(),
         expected,
-        "is_streamed={is_streamed}, reused={reused}, fail_immediately={fail_immediately}"
+        "is_streamed={is_streamed}, reused={reused}, mode={mode:?}"
       );
-      if !is_streamed && fail_immediately {
+      if !is_streamed && mode == DeathMode::PeerClosedUnexposed {
         assert!(err.into_parts().1.is_some());
       }
     }
