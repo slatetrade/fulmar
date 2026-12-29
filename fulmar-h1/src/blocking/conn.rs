@@ -388,6 +388,16 @@ impl<H> Conn<H> {
                     stage_err = Some(stage_body_error(err, engine.retry_class()));
                     break;
                   }
+                  if engine.body_is_full() {
+                    if let Err(err) =
+                      output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                    {
+                      stage_err = Some(stage_body_error(err, engine.retry_class()));
+                      break;
+                    }
+                    *sending = None;
+                    break;
+                  }
                 } else {
                   let list = req_trailers
                     .as_ref()
@@ -406,35 +416,56 @@ impl<H> Conn<H> {
             }
             Some(Sending::Reader {
               reader,
-              length,
+              length: _,
               used,
             }) => {
-              // A reader without bytes is asked once, at the very beginning, to show that it has
-              // none. The others are asked for one piece in a round.
-              let is_all_out = output.is_empty() && io.waiting() == 0 && !*unflushed;
-              if matches!(length, BodyLength::Exact(0)) || (is_all_out && engine.may_send_body()) {
-                *used = true;
-                match read_reader_chunk(reader.as_mut()) {
-                  Err(err) => {
-                    break PumpExit::Err(
-                      Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
-                    );
-                  }
-                  Ok(Some(piece)) => {
-                    let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                    if let Err(err) = output
-                      .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
-                    {
-                      break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+              if engine.body_is_full() {
+                if let Err(err) =
+                  output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                {
+                  break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                }
+                *sending = None;
+              } else {
+                let is_all_out = output.is_empty() && io.waiting() == 0 && !*unflushed;
+                if is_all_out && engine.may_send_body() {
+                  *used = true;
+                  let max_read = match engine.body_left() {
+                    Some(left) => usize::try_from(left)
+                      .unwrap_or(READER_CHUNK)
+                      .min(READER_CHUNK),
+                    None => READER_CHUNK,
+                  };
+                  match read_reader_chunk(reader.as_mut(), max_read) {
+                    Err(err) => {
+                      break PumpExit::Err(
+                        Error::new(ErrorKind::BodySource, engine.retry_class()).with_source(err),
+                      );
                     }
-                  }
-                  Ok(None) => {
-                    if let Err(err) =
-                      output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
-                    {
-                      break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                    Ok(Some(piece)) => {
+                      let piece_len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
+                      if let Err(err) = output
+                        .frame_and_push(piece, coalesce, |buf| engine.frame_data(piece_len, buf))
+                      {
+                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                      }
+                      if engine.body_is_full() {
+                        if let Err(err) =
+                          output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                        {
+                          break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                        }
+                        *sending = None;
+                      }
                     }
-                    *sending = None;
+                    Ok(None) => {
+                      if let Err(err) =
+                        output.write_with(|buf| engine.finish(now, FieldList::default(), buf))
+                      {
+                        break PumpExit::Err(stage_body_error(err, engine.retry_class()));
+                      }
+                      *sending = None;
+                    }
                   }
                 }
               }
@@ -1237,16 +1268,18 @@ fn fill_without_rcvtimeo(io: &mut NetStream, deadline: Instant) -> Result<Option
   }
 }
 
-/// Reads up to 16 KiB from `reader`, retrying on `Interrupted`. Returns `Ok(None)` at EOF.
-fn read_reader_chunk(reader: &mut dyn io::Read) -> io::Result<Option<Bytes>> {
+/// Reads up to `max_bytes` (capped at 16 KiB) from `reader`, retrying on `Interrupted`. Returns
+/// `Ok(None)` at EOF.
+fn read_reader_chunk(reader: &mut dyn io::Read, max_bytes: usize) -> io::Result<Option<Bytes>> {
+  let limit = max_bytes.min(READER_CHUNK);
   let mut buf = Vec::new();
-  buf.try_reserve_exact(READER_CHUNK).map_err(|_| {
+  buf.try_reserve_exact(limit).map_err(|_| {
     io::Error::new(
       io::ErrorKind::OutOfMemory,
       "failed to allocate reader chunk",
     )
   })?;
-  buf.resize(READER_CHUNK, 0);
+  buf.resize(limit, 0);
   loop {
     match reader.read(&mut buf) {
       Ok(0) => return Ok(None),
@@ -2256,5 +2289,493 @@ mod tests {
 
     assert_eq!(srv.join().unwrap(), Some(InputEnd::Clean));
     assert!(parked.lock().unwrap().is_none());
+  }
+
+  struct ReusedHome {
+    parked: Arc<Mutex<Option<H1Connection<Self>>>>,
+    reused: bool,
+  }
+
+  impl Parking<H1Connection<Self>> for ReusedHome {
+    fn park(self, connection: H1Connection<Self>, _hint: Option<Duration>) {
+      *self.parked.lock().unwrap() = Some(connection);
+    }
+
+    fn is_reused(&self) -> bool {
+      self.reused
+    }
+  }
+
+  fn read_exact_request(sock: &mut TcpStream, buf: &mut Vec<u8>) -> Vec<u8> {
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+      if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        break pos + 4;
+      }
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0, "unexpected EOF waiting for request head");
+      buf.extend_from_slice(&tmp[..n]);
+    };
+    let head_str = std::str::from_utf8(&buf[..head_end]).unwrap();
+    let cl: usize = head_str
+      .lines()
+      .find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+          .then(|| v.trim().parse::<usize>().unwrap())
+      })
+      .unwrap_or(0);
+    while buf.len() < head_end + cl {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0, "unexpected EOF waiting for request body");
+      buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[head_end..head_end + cl].to_vec();
+    buf.drain(..head_end + cl);
+    body
+  }
+
+  /// Blocking `Known` with `send_high_water(0)`: the last byte triggers `engine.finish` in the
+  /// same step so an answer that arrives immediately parks and reuses the connection.
+  #[test]
+  fn blocking_known_counted_finishes_at_last_byte_and_reuses() {
+    use std::io::Write as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      sock.set_nodelay(true).unwrap();
+
+      // Request 1: read the request head, send the `200 OK` answer immediately so it is already
+      // in the client's receive buffer when the 1-byte body is staged, then read that 1 byte.
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 256];
+      let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          break pos + 4;
+        }
+        let n = sock.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+      };
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        .unwrap();
+      sock.flush().unwrap();
+      while buf.len() < head_end + 1 {
+        let n = sock.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+      }
+      assert_eq!(&buf[head_end..head_end + 1], b"x");
+      buf.drain(..head_end + 1);
+
+      // Request 2 on the same connection.
+      let body2 = read_exact_request(&mut sock, &mut buf);
+      assert_eq!(body2, b"second");
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        .unwrap();
+      sock.flush().unwrap();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let opts =
+      ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(0));
+
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req1 = Request::post(&format!("http://{addr}/k1"))
+      .unwrap()
+      .map_body(|_| SendBody::Known(Body::full("x")));
+    let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req1, None) else {
+      panic!("request 1 must stage");
+    };
+
+    // Flush ONLY the request head so `output` is empty while `sending` still holds `Known("x")`.
+    write_out(&mut conn);
+    // Pull the server's `200 OK` into the receive window before `pump(Goal::Head)` runs so step 2
+    // of iteration 1 deterministically completes the response right after step 0 stages `"x"`.
+    while !conn.io.as_mut().unwrap().filled().ends_with(b"\r\n\r\n") {
+      assert!(
+        conn
+          .io
+          .as_mut()
+          .unwrap()
+          .fill(usize::MAX, None)
+          .unwrap()
+          .unwrap()
+          > 0
+      );
+    }
+
+    let PumpExit::Response(head1) = conn.pump(Goal::Head) else {
+      panic!("expected 200 response head");
+    };
+    let resp1 = conn.finish_response_head(head1).unwrap();
+    assert_eq!(resp1.status(), fulmar_proto::StatusCode::OK);
+    assert!(resp1.into_body().collect(64).unwrap().is_empty());
+
+    // Connection MUST have parked for reuse; send request 2 on it.
+    let conn2 = parked
+      .lock()
+      .unwrap()
+      .take()
+      .expect("blocking Known must park connection for reuse at last byte");
+    let home2 = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req2 = Request::post(&format!("http://{addr}/k2"))
+      .unwrap()
+      .map_body(|_| SendBody::Known(Body::full("second")));
+    let resp2 = conn2.send_request(home2, req2, None).unwrap();
+    assert_eq!(resp2.into_body().collect(64).unwrap(), b"ok");
+    drop(parked.lock().unwrap().take());
+    srv.join().unwrap();
+  }
+
+  /// Blocking `Reader` with `Exact(n)`: a peer that answers at the last byte and a reader that
+  /// panics if asked again succeed, and the connection is reused for the next request.
+  #[test]
+  fn blocking_reader_counted_finishes_at_last_byte_without_reasking() {
+    use std::io::Write as _;
+
+    struct OnceOrPanicReader {
+      payload: &'static [u8],
+      calls: usize,
+    }
+
+    impl io::Read for OnceOrPanicReader {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        assert_eq!(self.calls, 1, "counted reader must not be asked again");
+        assert!(
+          buf.len() <= self.payload.len(),
+          "reader must be asked for at most remaining bytes, got {}",
+          buf.len()
+        );
+        let n = buf.len().min(self.payload.len());
+        buf[..n].copy_from_slice(&self.payload[..n]);
+        Ok(n)
+      }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      sock.set_nodelay(true).unwrap();
+      let mut buf = Vec::new();
+      for expected in [b"hello".as_slice(), b"world".as_slice()] {
+        let got = read_exact_request(&mut sock, &mut buf);
+        assert_eq!(got, expected);
+        let reply = format!(
+          "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+          expected.len()
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+        sock.write_all(expected).unwrap();
+        sock.flush().unwrap();
+      }
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let opts =
+      ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(0));
+    let conn = H1Connection::new(stream, &opts);
+
+    let parked = Arc::new(Mutex::new(None));
+    let req1 = Request::post(&format!("http://{addr}/r1"))
+      .unwrap()
+      .map_body(|_| {
+        SendBody::Reader(
+          Box::new(OnceOrPanicReader {
+            payload: b"hello",
+            calls: 0,
+          }),
+          BodyLength::Exact(5),
+        )
+      });
+    let resp1 = conn
+      .send_request(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req1,
+        None,
+      )
+      .unwrap();
+    assert_eq!(resp1.into_body().collect(64).unwrap(), b"hello");
+
+    let conn2 = parked
+      .lock()
+      .unwrap()
+      .take()
+      .expect("blocking Reader must park connection for reuse at last byte");
+    let req2 = Request::post(&format!("http://{addr}/r2"))
+      .unwrap()
+      .map_body(|_| {
+        SendBody::Reader(
+          Box::new(OnceOrPanicReader {
+            payload: b"world",
+            calls: 0,
+          }),
+          BodyLength::Exact(5),
+        )
+      });
+    let resp2 = conn2
+      .send_request(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req2,
+        None,
+      )
+      .unwrap();
+    assert_eq!(resp2.into_body().collect(64).unwrap(), b"world");
+    drop(parked.lock().unwrap().take());
+    srv.join().unwrap();
+  }
+
+  /// Blocking `Reader` asks for no more than what is left: a growing/oversized reader is cut at its
+  /// declared length, `Exact(0)` never asks its reader, and a short reader remains `InvalidMessage`.
+  #[test]
+  fn blocking_reader_caps_reads_to_declared_length() {
+    use std::io::{Cursor, Write as _};
+
+    struct NeverAskReader;
+    impl io::Read for NeverAskReader {
+      fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        panic!("Exact(0) reader must not be read");
+      }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      sock.set_nodelay(true).unwrap();
+      let mut buf = Vec::new();
+      // Request 1: Exact(100) from a 200-byte reader -> 100 bytes on the wire.
+      let b1 = read_exact_request(&mut sock, &mut buf);
+      assert_eq!(b1, vec![b'g'; 100]);
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n100")
+        .unwrap();
+      sock.flush().unwrap();
+
+      // Request 2: Exact(0) with a panicking reader -> 0 bytes on the wire.
+      let b2 = read_exact_request(&mut sock, &mut buf);
+      assert!(b2.is_empty());
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n0")
+        .unwrap();
+      sock.flush().unwrap();
+
+      // Request 3 (on a second connection): short reader aborts before completing.
+      let (mut sock2, _) = listener.accept().unwrap();
+      let mut sink = Vec::new();
+      let _ = sock2.read_to_end(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let conn = H1Connection::new(stream, &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+
+    let req1 = Request::post(&format!("http://{addr}/grow"))
+      .unwrap()
+      .map_body(|_| {
+        SendBody::Reader(
+          Box::new(Cursor::new(vec![b'g'; 200])),
+          BodyLength::Exact(100),
+        )
+      });
+    let resp1 = conn
+      .send_request(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req1,
+        None,
+      )
+      .unwrap();
+    assert_eq!(resp1.into_body().collect(64).unwrap(), b"100");
+
+    let conn2 = parked.lock().unwrap().take().unwrap();
+    let req2 = Request::post(&format!("http://{addr}/zero"))
+      .unwrap()
+      .map_body(|_| SendBody::Reader(Box::new(NeverAskReader), BodyLength::Exact(0)));
+    let resp2 = conn2
+      .send_request(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req2,
+        None,
+      )
+      .unwrap();
+    assert_eq!(resp2.into_body().collect(64).unwrap(), b"0");
+    drop(parked.lock().unwrap().take());
+
+    let tcp3 = TcpStream::connect(addr).unwrap();
+    let stream3 = NetStream::plain(tcp3, ConnectInfo::new(Some(addr)));
+    let conn3 = H1Connection::new(stream3, &ClientOptions::new());
+    let req3 = Request::post(&format!("http://{addr}/short"))
+      .unwrap()
+      .map_body(|_| {
+        SendBody::Reader(
+          Box::new(Cursor::new(vec![b's'; 40])),
+          BodyLength::Exact(100),
+        )
+      });
+    let (err, _) = conn3
+      .send_request(
+        RecordingHome {
+          parked: Arc::clone(&parked),
+        },
+        req3,
+        None,
+      )
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    srv.join().unwrap();
+  }
+
+  /// Connection death after the last byte is framed (and `engine.finish` runs) and before it is
+  /// flushed preserves `retry_class` for both blocking `Known` and blocking `Reader`.
+  #[test]
+  fn blocking_known_and_reader_retry_class_after_last_byte_before_flush() {
+    use std::{io::Cursor, net::Shutdown, sync::atomic::AtomicUsize};
+
+    struct CountingReader {
+      inner: Cursor<Vec<u8>>,
+      reads: Arc<AtomicUsize>,
+    }
+
+    impl io::Read for CountingReader {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read(buf)
+      }
+    }
+
+    // 1. Blocking Known, unexposed (0 bytes written before death) -> Unprocessed + recoverable.
+    for reused in [false, true] {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let addr = listener.local_addr().unwrap();
+      let srv = thread::spawn(move || {
+        let (_sock, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(50));
+      });
+
+      let tcp = TcpStream::connect(addr).unwrap();
+      let killer = tcp.try_clone().unwrap();
+      let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+      let opts =
+        ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(256));
+      let parked = Arc::new(Mutex::new(None));
+      let home = ReusedHome {
+        parked: Arc::clone(&parked),
+        reused,
+      };
+      let req = Request::post(&format!("http://{addr}/die-unexposed"))
+        .unwrap()
+        .map_body(|_| SendBody::Known(Body::full(vec![b'k'; 256])));
+      let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req, None) else {
+        panic!("request must stage");
+      };
+      killer.shutdown(Shutdown::Write).unwrap();
+      let PumpExit::Err(err) = conn.pump(Goal::Head) else {
+        panic!("write must fail after shutdown");
+      };
+      assert_eq!(err.kind(), ErrorKind::Io);
+      assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+      assert!(conn.sending.is_none());
+      assert!(conn.take_recoverable_request().is_some());
+      drop(conn);
+      srv.join().unwrap();
+    }
+
+    // 2. Blocking Known & Reader, head already exposed -> Unknown on fresh, IdleClosed on reused.
+    for is_reader in [false, true] {
+      for (reused, expected) in [(false, RetryClass::Unknown), (true, RetryClass::IdleClosed)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+          let (_sock, _) = listener.accept().unwrap();
+          let _ = done_rx.recv();
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let killer = tcp.try_clone().unwrap();
+        let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+        let opts =
+          ClientOptions::new().with_limits(fulmar_proto::Limits::client().with_send_high_water(0));
+        let parked = Arc::new(Mutex::new(None));
+        let home = ReusedHome {
+          parked: Arc::clone(&parked),
+          reused,
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let req = if is_reader {
+          let r = CountingReader {
+            inner: Cursor::new(b"hello".to_vec()),
+            reads: Arc::clone(&reads),
+          };
+          Request::post(&format!("http://{addr}/die-reader"))
+            .unwrap()
+            .map_body(|_| SendBody::Reader(Box::new(r), BodyLength::Exact(5)))
+        } else {
+          Request::post(&format!("http://{addr}/die-known"))
+            .unwrap()
+            .map_body(|_| SendBody::Known(Body::full("hello")))
+        };
+        let Ok(mut conn) = Box::new(Conn::new(stream, &opts)).begin(home, req, None) else {
+          panic!("request must stage");
+        };
+        // Flush only the request head so the request is exposed while body bytes remain unstaged.
+        {
+          let Conn { io, output, .. } = &mut *conn;
+          let io = io.as_mut().unwrap();
+          while !output.is_empty() {
+            output.write_blocking(io, None).unwrap();
+          }
+          io.flush(None).unwrap();
+        }
+        let exposed_now = conn.io.as_ref().unwrap().progress().exposed() > conn.mark;
+        assert!(exposed_now);
+        conn.engine.handle_sent(Instant::now(), 1, 0, true);
+
+        killer.shutdown(Shutdown::Write).unwrap();
+        let PumpExit::Err(err) = conn.pump(Goal::Head) else {
+          panic!("body write must fail after shutdown");
+        };
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(
+          err.retry_class(),
+          expected,
+          "is_reader={is_reader}, reused={reused}"
+        );
+        assert!(conn.sending.is_none());
+        if is_reader {
+          assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+        drop(conn);
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+      }
+    }
   }
 }
