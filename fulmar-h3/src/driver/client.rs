@@ -714,7 +714,8 @@ impl ClientConnection {
     self.inner.shutdown();
   }
 
-  /// Initiates a QUIC 1-RTT key update on this connection. For interop testing only.
+  /// Initiates at most one QUIC 1-RTT key update on this connection once handshake confirmation
+  /// has been received. For interop testing only.
   #[cfg(feature = "interop")]
   #[doc(hidden)]
   pub fn force_key_update(&self) {

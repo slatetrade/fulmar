@@ -3851,6 +3851,7 @@ fn force_key_update_advances_1rtt_keys() {
     .is_some()
   {}
   assert_eq!(client.test_send_len(), 0);
+  let pings_before = client.get(cid).unwrap().quic.stats().frame_tx.ping;
   client.force_key_update(cid);
   assert!(client.poll_event().is_none());
   assert_eq!(
@@ -3858,9 +3859,36 @@ fn force_key_update_advances_1rtt_keys() {
     1,
     "post-confirmation force_key_update must schedule connection turn"
   );
-  // A redundant second force_key_update while the first update is unacked must be ignored safely.
+  // A second force_key_update on the same connection must be a no-op.
   client.force_key_update(cid);
   run_one(&mut client, &mut peer, &mut net, "/after", b"phase-one");
+  let pings_after_first = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+  assert!(
+    pings_after_first > pings_before,
+    "forced key update must elicit an ACK via PING"
+  );
+
+  // Even after waiting past 3 PTOs so previous keys are discarded, a repeated force_key_update
+  // must remain a no-op.
+  let later = net.now() + Duration::from_secs(2);
+  let _ = net.advance(later);
+  client.handle_timeout(later);
+  peer.handle_timeout(later);
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
+  client.force_key_update(cid);
+  assert_eq!(
+    client.test_send_len(),
+    0,
+    "repeated force_key_update must remain a no-op after key discard"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().quic.stats().frame_tx.ping,
+    pings_after_first
+  );
 
   assert_eq!(client.stage(cid), Stage::Open);
   assert_eq!(client.stats().surprises(), 0);

@@ -206,6 +206,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) why: Option<Error>,
   on_work: bool,
   on_send: bool,
+  #[cfg(feature = "interop")]
+  forced_key_update: bool,
   role: PhantomData<fn() -> Ro>,
   #[cfg(test)]
   panic_at: Option<PanicAt>,
@@ -634,8 +636,13 @@ impl Engine<Client> {
     }
   }
 
-  /// Initiates a QUIC 1-RTT key update on `conn` once handshake confirmation (`HANDSHAKE_DONE`)
-  /// has been received (RFC 9001 §4.1.2, §6.1). For interop testing only.
+  /// Initiates at most one QUIC 1-RTT key update on `conn` once the connection is established and
+  /// handshake confirmation (`HANDSHAKE_DONE`) has been received (RFC 9001 §4.1.2, §6.1), queuing
+  /// a `PING` frame so the new key phase is sent in an ACK-eliciting packet.
+  ///
+  /// Subsequent calls on the same connection are no-ops because `quinn-proto` does not expose
+  /// key-phase or per-phase ACK confirmation state; callers must only invoke this on interop
+  /// connections that have not already undergone a key update. For interop testing only.
   #[cfg(feature = "interop")]
   #[doc(hidden)]
   pub fn force_key_update(&mut self, conn: ConnId) {
@@ -645,8 +652,14 @@ impl Engine<Client> {
         return;
       };
       wall(isolate, || {
-        if c.quic.stats().frame_rx.handshake_done != 0 {
+        if !c.forced_key_update
+          && !c.quic.is_handshaking()
+          && !c.quic.is_closed()
+          && c.quic.stats().frame_rx.handshake_done != 0
+        {
+          c.forced_key_update = true;
           c.quic.force_key_update();
+          c.quic.ping();
           true
         } else {
           false
@@ -2183,6 +2196,8 @@ impl<Ro: Role> Engine<Ro> {
       why: None,
       on_work: false,
       on_send: false,
+      #[cfg(feature = "interop")]
+      forced_key_update: false,
       role: PhantomData,
       #[cfg(test)]
       panic_at: None,
