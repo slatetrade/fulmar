@@ -100,6 +100,60 @@ pub(crate) fn frame_rx_heard(conn: &Connection) -> u64 {
     .saturating_add(stream)
 }
 
+/// Sums all outbound ACK-eliciting QUIC frame counters (RFC 9000 §13.2.1: all frames other than
+/// `ACK`, `PADDING`, and `CONNECTION_CLOSE`).
+pub(crate) fn frame_tx_ack_eliciting(conn: &Connection) -> u64 {
+  let quinn_proto::FrameStats {
+    acks: _,
+    ack_frequency,
+    connection_close: _,
+    crypto,
+    data_blocked,
+    datagram,
+    handshake_done,
+    immediate_ack,
+    max_data,
+    max_stream_data,
+    max_streams_bidi,
+    max_streams_uni,
+    new_connection_id,
+    new_token,
+    path_challenge,
+    path_response,
+    ping,
+    reset_stream,
+    retire_connection_id,
+    stream_data_blocked,
+    streams_blocked_bidi,
+    streams_blocked_uni,
+    stop_sending,
+    stream,
+    ..
+  } = conn.stats().frame_tx;
+  ack_frequency
+    .saturating_add(crypto)
+    .saturating_add(data_blocked)
+    .saturating_add(datagram)
+    .saturating_add(u64::from(handshake_done))
+    .saturating_add(immediate_ack)
+    .saturating_add(max_data)
+    .saturating_add(max_stream_data)
+    .saturating_add(max_streams_bidi)
+    .saturating_add(max_streams_uni)
+    .saturating_add(new_connection_id)
+    .saturating_add(new_token)
+    .saturating_add(path_challenge)
+    .saturating_add(path_response)
+    .saturating_add(ping)
+    .saturating_add(reset_stream)
+    .saturating_add(retire_connection_id)
+    .saturating_add(stream_data_blocked)
+    .saturating_add(streams_blocked_bidi)
+    .saturating_add(streams_blocked_uni)
+    .saturating_add(stop_sending)
+    .saturating_add(stream)
+}
+
 #[cfg(any(test, feature = "test-harness"))]
 pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
 

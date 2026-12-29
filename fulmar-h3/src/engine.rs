@@ -193,6 +193,13 @@ pub(crate) struct Conn<Ro> {
   pub(crate) closed_end: Option<End>,
   pub(crate) last_heard_sum: u64,
   pub(crate) last_heard_at: Option<Instant>,
+  /// Mirrors QUIC's idle-timer anchor: updated on inbound frames and on the first tracked
+  /// ACK-eliciting transmit after each receipt (RFC 9000 §10.1).
+  pub(crate) idle_base: Option<Instant>,
+  pub(crate) idle_reset_armed: bool,
+  pub(crate) last_tx_ack_eliciting: u64,
+  pub(crate) last_tx_packets: u64,
+  pub(crate) tx_ack_eliciting: u64,
   pub(crate) given: u64,
   /// Server: number of held streams whose send half QUIC already received (`given && holds()`).
   pub(crate) kept: u32,
@@ -1252,13 +1259,16 @@ impl<Ro: Role> Engine<Ro> {
       };
       match polled {
         Ok(Some(qt)) => {
-          if let Some(conn) = self.get_mut(id)
-            && let Some(d) = conn.doubt.as_mut()
-          {
-            if d.given.is_none() {
-              d.given = Some(now);
-            } else {
-              d.more = true;
+          if let Some(conn) = self.get_mut(id) {
+            if Ro::IS_CLIENT {
+              conn.note_sent(now);
+            }
+            if let Some(d) = conn.doubt.as_mut() {
+              if d.given.is_none() {
+                d.given = Some(now);
+              } else {
+                d.more = true;
+              }
             }
           }
           self.send.push_back(id);
@@ -2187,6 +2197,11 @@ impl<Ro: Role> Engine<Ro> {
       closed_end: None,
       last_heard_sum: 0,
       last_heard_at: None,
+      idle_base: None,
+      idle_reset_armed: false,
+      last_tx_ack_eliciting: 0,
+      last_tx_packets: 0,
+      tx_ack_eliciting: 0,
       given: 0,
       kept: 0,
       max_request_streams: self.state.limits().max_request_streams(),
@@ -2811,6 +2826,10 @@ fn on_event_inner<Ro: Role>(
           .and_then(|d| d.idle_timeout());
         if conn.last_heard_at.is_none() {
           conn.last_heard_at = Some(sc.now);
+        }
+        if conn.idle_base.is_none() {
+          conn.idle_base = conn.last_heard_at;
+          conn.idle_reset_armed = true;
         }
         conn.start_core(sc);
       } else {

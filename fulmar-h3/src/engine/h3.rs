@@ -374,9 +374,16 @@ impl<Ro: Role> Conn<Ro> {
       && !self.doubt.is_some_and(|d| d.twice)
   }
 
-  /// Effective QUIC idle timeout duration: `min(our_idle, peer_idle)` (RFC 9000 §10.1).
+  /// Effective QUIC idle timeout duration: `min(our_idle, peer_idle)` (RFC 9000 §10.1), with
+  /// `our_idle` truncated to whole milliseconds to match `quinn-proto`'s `IdleTimeout` encoding.
   fn effective_idle(&self, our_idle: Option<Duration>) -> Option<Duration> {
-    match (our_idle, self.peer_idle_timeout) {
+    let local_idle = our_idle.and_then(|d| {
+      u64::try_from(d.as_millis())
+        .ok()
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+    });
+    match (local_idle, self.peer_idle_timeout) {
       (Some(a), Some(b)) => Some(a.min(b)),
       (Some(a), None) | (None, Some(a)) => Some(a),
       (None, None) => None,
@@ -409,6 +416,8 @@ impl<Ro: Role> Conn<Ro> {
     if heard_sum > self.last_heard_sum {
       self.last_heard_sum = heard_sum;
       self.last_heard_at = Some(now);
+      self.idle_base = Some(now);
+      self.idle_reset_armed = true;
       if self.clk_keep_alive.is_some() {
         self.clk_keep_alive = Some(now);
         self.clk_keep_alive_defer = None;
@@ -428,6 +437,24 @@ impl<Ro: Role> Conn<Ro> {
             self.doubt = None;
           }
         }
+      }
+    }
+  }
+
+  /// Observes a completed `poll_transmit` on a client connection so tracked ACK-eliciting packets
+  /// advance the idle-timer lower bound (RFC 9000 §10.1) and satisfy deferred keep-alives while
+  /// pure ACK-only or untracked off-path packets do not.
+  pub(crate) fn note_sent(&mut self, now: Instant) {
+    let tx_ae = crate::quic::frame_tx_ack_eliciting(&self.quic);
+    let sent_pkts = self.quic.stats().path.sent_packets;
+    let sent_ack_eliciting = tx_ae > self.last_tx_ack_eliciting && sent_pkts > self.last_tx_packets;
+    self.last_tx_ack_eliciting = tx_ae;
+    self.last_tx_packets = sent_pkts;
+    if sent_ack_eliciting {
+      self.tx_ack_eliciting = self.tx_ack_eliciting.saturating_add(1);
+      if self.idle_reset_armed {
+        self.idle_base = Some(now);
+        self.idle_reset_armed = false;
       }
     }
   }
@@ -601,8 +628,8 @@ impl<Ro: Role> Conn<Ro> {
         if self.clk_keep_alive.is_none() {
           self.clk_keep_alive = Some(now);
           self.clk_keep_alive_defer = None;
-          self.note_next_opt(now.checked_add(every));
         }
+        self.note_next_opt(self.keep_alive_deadline(Some(every)));
       } else {
         self.clk_keep_alive = None;
         self.clk_keep_alive_defer = None;
@@ -1002,27 +1029,27 @@ impl<Ro: Role> Conn<Ro> {
         .is_some_and(|dl| dl <= sc.now)
     {
       if self.has_active_exchange() {
-        let tx_now = self.quic.stats().udp_tx.datagrams;
+        let tx_now = self.tx_ack_eliciting;
         if self
           .clk_keep_alive_defer
           .is_some_and(|(_, tx_before)| tx_now > tx_before)
         {
-          // QUIC transmitted a packet (such as a PTO probe) while keep-alive was deferred,
-          // so start a fresh keep-alive interval instead of piling a redundant PING on top.
+          // QUIC transmitted a tracked ACK-eliciting packet (such as a PTO probe) while
+          // keep-alive was deferred, so start a fresh interval instead of piling a PING on top.
           self.clk_keep_alive = Some(sc.now);
           self.clk_keep_alive_defer = None;
         } else {
           // Defer keep-alive when QUIC already has an earlier transport timer (such as a
-          // backed-off LossDetection PTO) strictly before `last_heard_at + effective_idle`,
-          // which is a lower bound on QUIC's Idle timer. Sending a bare PING in that state
-          // resets RFC 9002's last-ack-eliciting timestamp without retransmitting lost data
-          // and can starve PTO whenever `PTO > keep_alive`.
+          // backed-off LossDetection PTO) strictly before `idle_base + effective_idle`, which is
+          // a lower bound on QUIC's Idle timer. Sending a bare PING in that state resets
+          // RFC 9002's last-ack-eliciting timestamp without letting PTO fire and can starve PTO
+          // whenever `PTO > keep_alive`.
           let defer_until = match (
             self.quic.poll_timeout(),
             self.effective_idle(sc.timeouts.idle()),
           ) {
             (Some(q_dl), Some(idle)) => {
-              let idle_floor = self.last_heard_at.and_then(|heard| heard.checked_add(idle));
+              let idle_floor = self.idle_base.and_then(|base| base.checked_add(idle));
               idle_floor.filter(|&floor| q_dl < floor).map(|_| q_dl)
             }
             (Some(q_dl), None) => Some(q_dl),
