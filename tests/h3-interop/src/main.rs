@@ -258,7 +258,7 @@ fn tls_provider(case: TestCase) -> Arc<CryptoProvider> {
   }
   let mut provider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
   provider.tls12_cipher_suites = Cow::Borrowed(&[]);
-  provider.tls13_cipher_suites = Cow::Borrowed(&[
+  provider.tls13_cipher_suites = Cow::Owned(vec![
     fulmar_tls::rustls_aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     fulmar_tls::rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
   ]);
