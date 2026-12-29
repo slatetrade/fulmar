@@ -9,7 +9,7 @@ use bench_common::h2_h3::{request_oracle, verify_fields};
 use bench_common::{BenchCase, CaseMeta};
 use bytes::{Buf, Bytes};
 use h3_proto::{
-  Frame, Stream, StreamId, StreamItem, StreamRole,
+  Frame, StreamId, StreamRole,
   frame::{FrameType, encode_header},
 };
 
@@ -98,97 +98,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
   let input_bytes = wire.len();
   let mut out = Vec::new();
 
-  // 1. fulmar h3-proto::Stream (reused accumulator buffer, 1,200 B chunks)
-  {
-    let wire_chk = wire.clone();
-    let wire_run = wire.clone();
-    let orc = req_oracle.clone();
-    let exp_body = expected_body.clone();
-    let mut hdr_acc = vec![0u8; h3_proto::stream::HDR_CAP];
-    let mut scratch = vec![0u8; 4096];
-    out.push(BenchCase {
-      meta: CaseMeta {
-        suite_id: "suite7",
-        workload_id: "7d_stream_frames",
-        workload_label: "H3 stream framing (HEADERS + 4x4 KiB DATA in 1,200 B pieces)",
-        operation_group: "h3_stream_frames",
-        contender_id: "fulmar",
-        input_bytes,
-        implementation: "h3-proto::Stream::with_buffer",
-        is_fulmar: true,
-        fulmar_variant: "default",
-        is_reference_floor: false,
-        scope_note: "inbound stream FSM with caller-owned accumulator + Huffman scratch",
-      },
-      check: Box::new(move || {
-        let mut acc_buf = vec![0u8; h3_proto::stream::HDR_CAP];
-        let mut scr = vec![0u8; 4096];
-        let mut s = Stream::with_buffer(acc_buf.as_mut_slice());
-        let mut got_hdrs = Vec::new();
-        let mut got_body = Vec::new();
-        for piece in wire_chk.chunks(CHUNK_SIZE) {
-          let mut items = s.handle(piece, &mut scr);
-          while let Some(item) = items
-            .next()
-            .map_err(|e| format!("h3-proto Stream next failed: {e:?}"))?
-          {
-            match item {
-              StreamItem::Headers { mut headers, .. } => {
-                while let Some(p) = headers
-                  .next()
-                  .map_err(|e| format!("h3-proto header next failed: {e:?}"))?
-                {
-                  got_hdrs.push((p.name().as_bytes().to_vec(), p.value().to_vec()));
-                }
-              }
-              StreamItem::Data(d) => got_body.extend_from_slice(d),
-              _ => {}
-            }
-          }
-        }
-        s.fin()
-          .map_err(|e| format!("h3-proto Stream fin failed: {e:?}"))?;
-        verify_recorded(&got_hdrs, &orc)?;
-        if got_body != exp_body {
-          return Err(format!(
-            "body mismatch: got {} bytes, expected {}",
-            got_body.len(),
-            exp_body.len()
-          ));
-        }
-        Ok(())
-      }),
-      run: Box::new(move || {
-        let mut s = Stream::with_buffer(hdr_acc.as_mut_slice());
-        let mut acc = 0u64;
-        for piece in black_box(&wire_run).chunks(CHUNK_SIZE) {
-          let mut items = s.handle(piece, &mut scratch);
-          while let Some(item) = items.next().expect("h3-proto Stream next") {
-            match item {
-              StreamItem::Headers { mut headers, .. } => {
-                while let Some(p) = headers.next().expect("h3-proto header next") {
-                  acc = acc.wrapping_add(
-                    black_box(p.name().as_bytes()).len() as u64 + black_box(p.value()).len() as u64,
-                  );
-                }
-              }
-              StreamItem::Data(d) => {
-                let d = black_box(d);
-                if !d.is_empty() {
-                  acc = acc.wrapping_add(d[0] as u64 + d.len() as u64);
-                }
-              }
-              _ => {}
-            }
-          }
-        }
-        s.fin().expect("h3-proto Stream fin");
-        acc
-      }),
-    });
-  }
-
-  // 2. fulmar h3-proto::Connection::handle_stream (full connection + HTTP validation, comparable to nghttp3_conn)
+  // 1. fulmar h3-proto::Connection::handle_stream (full connection + HTTP validation, comparable to nghttp3_conn)
   {
     let wire_chk = wire.clone();
     let wire_run = wire.clone();
@@ -207,7 +117,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
         input_bytes,
         implementation: "h3-proto::Connection::handle_stream",
         is_fulmar: true,
-        fulmar_variant: "conn",
+        fulmar_variant: "default",
         is_reference_floor: false,
         scope_note: "full server Connection with RFC 9114 semantic validation (matches nghttp3_conn)",
       },
@@ -236,7 +146,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
                   got_hdrs.push((pair.name().as_bytes().to_vec(), pair.value().to_vec()));
                 }
               }
-              Frame::Data(d) => got_body.extend_from_slice(d),
+              Frame::Data(d) => got_body.extend_from_slice(d.payload()),
               _ => {}
             }
           }
@@ -275,7 +185,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
                 }
               }
               Frame::Data(d) => {
-                let d = black_box(d);
+                let d = black_box(d.payload());
                 if !d.is_empty() {
                   acc = acc.wrapping_add(d[0] as u64 + d.len() as u64);
                 }
@@ -297,7 +207,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
     });
   }
 
-  // 3. nghttp3_conn_read_stream (C)
+  // 2. nghttp3_conn_read_stream (C)
   {
     let wire_chk = wire.clone();
     let wire_run = wire.clone();
@@ -337,7 +247,7 @@ pub fn build_stream_cases(track_alloc: bool) -> Vec<BenchCase> {
     });
   }
 
-  // 4. h3::frame::FrameStream + h3::qpack::decode_stateless (separate async-trait group)
+  // 3. h3::frame::FrameStream + h3::qpack::decode_stateless (separate async-trait group)
   {
     let pieces: Vec<Bytes> = wire
       .chunks(CHUNK_SIZE)
