@@ -746,6 +746,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
               // Drop the application's body source outside the lock.
               drop(body.take());
               stage = StreamStage::Flushing;
+            } else if !takes_body {
+              if let Some(done) = body.take() {
+                complete_body(done);
+              }
+              stage = StreamStage::Flushing;
             } else {
               stage = StreamStage::Streaming {
                 takes_body,
@@ -842,6 +847,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
                   }
                   batch_bytes = batch_bytes.saturating_add(piece.len());
                   batch.push(piece);
+                  if let BodyLength::Exact(max) = expected
+                    && projected == max
+                  {
+                    source_done = true;
+                    break;
+                  }
                   if batch_bytes >= budget {
                     source_more = true;
                     break;
@@ -936,7 +947,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
               }
             }
 
-            if source_done {
+            if source_done || core.engine.body_is_full() {
               let list = trailers
                 .as_ref()
                 .map_or(FieldList::default(), FieldList::from);
@@ -995,7 +1006,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
               return Poll::Ready(Err(err));
             }
             Poll::Ready(BatchStep::GoFlushing) => {
-              drop(body.take());
+              if let Some(done) = body.take() {
+                complete_body(done);
+              }
               transitioned_to_flushing = true;
               break;
             }
@@ -1856,6 +1869,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> fmt::Debug for BodyWriterInner<T, C> 
       .field("sent", &self.sent)
       .field("armed", &self.armed)
       .finish_non_exhaustive()
+  }
+}
+
+/// Marks a finished `Body` complete without polling its source again.
+fn complete_body(body: Body) {
+  if let BodyParts::Source(source) = body.into_parts() {
+    source.complete();
   }
 }
 
