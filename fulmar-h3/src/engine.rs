@@ -36,7 +36,7 @@ use crate::{
   quic::{
     ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
     EndpointConfig, EndpointEvent, Incoming, QuicBuffer, QuicBytes, QuicClientConfig, QuicEvent,
-    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt, frame_rx_heard,
+    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt,
     tls::{ClientAttempt, ServerAttempt},
   },
 };
@@ -142,6 +142,15 @@ impl Drop for DropBomb {
   }
 }
 
+/// What a refused send has left behind on an open client connection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Doubt {
+  pub(crate) twice: bool,
+  pub(crate) empty: bool,
+  pub(crate) given: Option<Instant>,
+  pub(crate) more: bool,
+}
+
 pub(crate) struct Conn<Ro> {
   pub(crate) id: ConnId,
   pub(crate) quic: Connection,
@@ -174,6 +183,9 @@ pub(crate) struct Conn<Ro> {
   pub(crate) clk_last_call: Option<Instant>,
   pub(crate) goaway_target_sent: Option<u64>,
   pub(crate) clk_keep_alive: Option<Instant>,
+  pub(crate) clk_quiet: Option<Instant>,
+  pub(crate) peer_idle_timeout: Option<Duration>,
+  pub(crate) doubt: Option<Doubt>,
   pub(crate) goaway_step: GoAwayStep,
   pub(crate) local_shutdown: bool,
   pub(crate) peer_goaway_id: Option<u64>,
@@ -560,12 +572,46 @@ impl Engine<Client> {
     Some(InboundResponse::new(resp.into_head(), is_interim, is_end))
   }
 
+  /// Returns `true` while `conn` takes new requests: its stage is [`Stage::Open`] and its path is
+  /// not in doubt.
+  pub fn is_open(&self, conn: ConnId) -> bool {
+    // A connection takes requests while its stage is Open and its path is not in doubt.
+    self.get(conn).is_some_and(|c| c.is_open())
+  }
+
+  /// Notes that the client UDP socket was read empty (`Poll::Pending`), allowing any packet held
+  /// behind a refused send to leave and later inbound packets to clear suspicion or doubt.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn socket_is_empty(&mut self, conn: ConnId) {
+    let touched = if let Some(c) = self.get_mut(conn)
+      && let Some(d) = c.doubt.as_mut()
+      && !d.empty
+    {
+      d.empty = true;
+      true
+    } else {
+      false
+    };
+    if touched {
+      self.touch(conn);
+    }
+  }
+
+  /// Sends a QUIC PING on `conn` to elicit a transmit in tests.
+  #[cfg(all(test, feature = "tokio"))]
+  pub(crate) fn test_ping(&mut self, conn: ConnId) {
+    if let Some(c) = self.get_mut(conn) {
+      c.quic.ping();
+      self.touch(conn);
+    }
+  }
+
   /// Returns a lower bound on how many requests could open immediately on `conn`.
   pub fn free_streams(&self, conn: ConnId) -> usize {
     let Some(c) = self.get(conn) else {
       return 0;
     };
-    if c.stage != Stage::Open || c.lost.is_some() || c.ended_local {
+    if !c.is_open() {
       return 0;
     }
     let queue_room = self
@@ -840,8 +886,9 @@ impl<Ro: Role> Engine<Ro> {
   /// Reports an ICMP or local routing unreachable error for `remote`.
   ///
   /// On a client, connections still in [`Stage::Handshake`] to `remote` fail immediately with
-  /// [`ErrorKind::Connect`]. Open connections and servers do not react beyond counting the signal.
-  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, _who: Unreachable) {
+  /// [`ErrorKind::Connect`]. On an open client connection, [`Unreachable::Local`] feeds path doubt
+  /// tracking while [`Unreachable::Icmp`] changes nothing. Servers only count the signal.
+  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, who: Unreachable) {
     self.now = now;
     self.stats.unreachable = self.stats.unreachable.saturating_add(1);
     if !Ro::IS_CLIENT {
@@ -849,15 +896,20 @@ impl<Ro: Role> Engine<Ro> {
     }
     self.run();
     let mut matching = Vec::new();
+    let mut open_matching = Vec::new();
     for (index, (generation, slot)) in self.conns.iter().enumerate() {
       if let Some(conn) = slot.as_ref()
-        && conn.stage == Stage::Handshake
         && conn.quic.remote_address() == remote
       {
-        matching.push(ConnId {
+        let id = ConnId {
           index,
           generation: *generation,
-        });
+        };
+        if conn.stage == Stage::Handshake {
+          matching.push(id);
+        } else if conn.stage == Stage::Open && who == Unreachable::Local {
+          open_matching.push(id);
+        }
       }
     }
     for id in matching {
@@ -902,6 +954,98 @@ impl<Ro: Role> Engine<Ro> {
       }
       self.gone(id);
     }
+    for id in open_matching {
+      self.refused(id, now);
+    }
+  }
+
+  /// Records a locally refused send on an open client connection.
+  fn refused(&mut self, id: ConnId, now: Instant) {
+    // One send that the system refuses is a suspicion, and a second one is a doubt.
+    let isolate = self.state.isolate_panics();
+    let limits = self.state.limits();
+    let timeouts = self.state.timeouts();
+    let keep_alive = self.state.keep_alive();
+    let scratch_len = scratch_bytes(limits);
+
+    let res = {
+      let Some(conn) = conn_mut(&mut self.conns, id) else {
+        return;
+      };
+      if conn.stage != Stage::Open
+        || conn.lost.is_some()
+        || conn.ended_local
+        || conn.drained_from_quic
+      {
+        return;
+      }
+      let mut sc = Scratch {
+        head_builder: &mut self.head_builder,
+        scratch: &mut self.scratch,
+        scratch_len,
+        out_buf: &mut self.out_buf,
+        date: self.date,
+        limits,
+        timeouts,
+        keep_alive,
+        now,
+        stats: &mut self.stats,
+        events: &mut self.events,
+        #[cfg(test)]
+        faults: self.faults,
+      };
+      wall(isolate, || {
+        let was_twice = conn.doubt.is_some_and(|d| d.twice);
+        if !was_twice {
+          conn.quic.ping();
+        }
+        match conn.doubt {
+          None => {
+            conn.doubt = Some(Doubt {
+              twice: false,
+              empty: false,
+              given: None,
+              more: false,
+            });
+          }
+          Some(d)
+            if !d.twice
+              && d.more
+              && d
+                .given
+                .and_then(|at| at.checked_add(conn.quic.stats().path.min_rtt))
+                .is_some_and(|until| now < until) => {}
+          _ => {
+            if !was_twice {
+              let waiting = conn.wait_queue.drain_all();
+              for slot in waiting {
+                conn.fail_waiting_end(slot, End::Transport, None, &mut sc);
+              }
+              conn.reclaim_freed();
+            }
+            conn.doubt = Some(Doubt {
+              twice: true,
+              empty: false,
+              given: None,
+              more: false,
+            });
+          }
+        }
+      })
+    };
+
+    if res.is_err() {
+      self.fell(id, "refused");
+      return;
+    }
+    if let Some(conn) = conn_mut(&mut self.conns, id)
+      && conn.has_told_events()
+      && !conn.on_told_conn
+    {
+      conn.on_told_conn = true;
+      self.told_conns.push_back(id);
+    }
+    self.touch(id);
   }
 
   /// Clears `out`, and writes one datagram or several of one length into it. `max_segments`: how
@@ -956,6 +1100,15 @@ impl<Ro: Role> Engine<Ro> {
       if self.get(id).is_none() {
         continue;
       }
+      if self
+        .get(id)
+        .is_some_and(|c| c.stage == Stage::Open && c.doubt.is_some_and(|d| !d.empty))
+      {
+        if let Some(conn) = self.get_mut(id) {
+          conn.on_send = false;
+        }
+        continue;
+      }
       out.clear();
       let polled = {
         let Some(conn) = self.get_mut(id) else {
@@ -969,6 +1122,15 @@ impl<Ro: Role> Engine<Ro> {
       };
       match polled {
         Ok(Some(qt)) => {
+          if let Some(conn) = self.get_mut(id)
+            && let Some(d) = conn.doubt.as_mut()
+          {
+            if d.given.is_none() {
+              d.given = Some(now);
+            } else {
+              d.more = true;
+            }
+          }
           self.send.push_back(id);
           self.rearm(id);
           self.answered = false;
@@ -1687,14 +1849,7 @@ impl<Ro: Role> Engine<Ro> {
         if Ro::IS_CLIENT
           && let Some(conn) = self.get_mut(id)
         {
-          let heard_sum = frame_rx_heard(&conn.quic);
-          if heard_sum > conn.last_heard_sum {
-            conn.last_heard_sum = heard_sum;
-            conn.last_heard_at = Some(now);
-            if conn.clk_keep_alive.is_some() {
-              conn.clk_keep_alive = Some(now);
-            }
-          }
+          conn.note_heard(now);
         }
         self.touch(id);
       }
@@ -1867,6 +2022,9 @@ impl<Ro: Role> Engine<Ro> {
       clk_last_call: None,
       goaway_target_sent: None,
       clk_keep_alive: None,
+      clk_quiet: None,
+      peer_idle_timeout: None,
+      doubt: None,
       goaway_step: GoAwayStep::None,
       local_shutdown: false,
       peer_goaway_id: None,
@@ -1951,14 +2109,7 @@ impl<Ro: Role> Engine<Ro> {
     // Step 0 (client): check whether any QUIC frame other than CONNECTION_CLOSE arrived since
     // the previous turn, BEFORE polling QUIC events.
     if Ro::IS_CLIENT {
-      let heard_sum = frame_rx_heard(&conn.quic);
-      if heard_sum > conn.last_heard_sum {
-        conn.last_heard_sum = heard_sum;
-        conn.last_heard_at = Some(now);
-        if conn.clk_keep_alive.is_some() {
-          conn.clk_keep_alive = Some(now);
-        }
-      }
+      conn.note_heard(now);
     }
 
     for _ in 0..8 {
@@ -2193,7 +2344,7 @@ impl<Ro: Role> Engine<Ro> {
         faults: self.faults,
       };
       wall(isolate, || {
-        conn.sync_keep_alive(sc.now, sc.keep_alive);
+        conn.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
         conn.end_if_done(&mut sc);
       })
     };
@@ -2482,6 +2633,15 @@ fn on_event_inner<Ro: Role>(
       }
       conn.setup = true;
       if Ro::IS_CLIENT {
+        conn.peer_idle_timeout = conn
+          .quic
+          .crypto_session()
+          .handshake_data()
+          .and_then(|d| d.downcast::<crate::quic::tls::HandshakeData>().ok())
+          .and_then(|d| d.idle_timeout());
+        if conn.last_heard_at.is_none() {
+          conn.last_heard_at = Some(sc.now);
+        }
         conn.start_core(sc);
       } else {
         conn.open_critical(sc);
@@ -2624,7 +2784,9 @@ fn classify_lost(
   let (kind, app_code) = match &reason {
     ConnectionError::TransportError(err) => {
       let code = u64::from(err.code);
-      if (0x0100..=0x01ff).contains(&code) {
+      if code == 0x0178 && !was_connected {
+        (ErrorKind::OtherVersion, None)
+      } else if (0x0100..=0x01ff).contains(&code) {
         (ErrorKind::Tls, None)
       } else if was_connected {
         (ErrorKind::Protocol, None)
@@ -2634,7 +2796,9 @@ fn classify_lost(
     }
     ConnectionError::ConnectionClosed(close) => {
       let code = u64::from(close.error_code);
-      if (0x0100..=0x01ff).contains(&code) {
+      if code == 0x0178 && !was_connected {
+        (ErrorKind::OtherVersion, None)
+      } else if (0x0100..=0x01ff).contains(&code) {
         (ErrorKind::Tls, None)
       } else if code == 0 && was_connected {
         (ErrorKind::Closed, None)

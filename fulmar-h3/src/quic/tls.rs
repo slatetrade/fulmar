@@ -926,7 +926,6 @@ impl HandshakeData {
   }
 
   /// How long the peer keeps a connection on which nothing comes. `None`: it has set no limit.
-  #[allow(dead_code)] // for the clocks of a client
   pub(crate) fn idle_timeout(&self) -> Option<Duration> {
     self.idle_timeout
   }

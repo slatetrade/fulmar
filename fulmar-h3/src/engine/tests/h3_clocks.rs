@@ -3515,7 +3515,7 @@ fn ping_only_while_a_request_is_open() {
       &mut net,
       (&mut client, ca),
       (&mut server, sa),
-      connected_at + Duration::from_secs(19),
+      connected_at + Duration::from_secs(17),
       (&mut ce, &mut se),
       |_, _, _, _| false,
     );
@@ -9337,7 +9337,12 @@ fn setup_released_end_ending(
 ) -> ReleasedEndingSetup {
   let start = epoch();
   let mut client = Engine::<Client>::new(
-    make_client_cfg(certs, default_test_limits(false), Timeouts::client(), None),
+    make_client_cfg(
+      certs,
+      default_test_limits(false),
+      Timeouts::client().with_idle(Some(Duration::from_secs(60))),
+      None,
+    ),
     false,
     start,
   )
@@ -9628,7 +9633,12 @@ fn run_over_ending_release(
 ) -> Option<u64> {
   let start = epoch();
   let mut client = Engine::<Client>::new(
-    make_client_cfg(certs, default_test_limits(false), Timeouts::client(), None),
+    make_client_cfg(
+      certs,
+      default_test_limits(false),
+      Timeouts::client().with_idle(Some(Duration::from_secs(60))),
+      None,
+    ),
     false,
     start,
   )
