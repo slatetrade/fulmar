@@ -6,7 +6,8 @@ use crate::{
   ClientOptions, Limits,
   driver::{
     body::{BodyReader, HowRead, LoomFault, Received, set_loom_fault},
-    owner::{Command, Hub},
+    client::Handle,
+    owner::{Command, Hub, Published, answer_reply},
     ports::{
       FillOutcome, Open, OpenBody, OwnerAnswer, Port, PortBody, Ports, carry_collect, cut_port,
       fill_port, finish_ports_with, settle_port,
@@ -14,10 +15,11 @@ use crate::{
   },
   engine::{BodyRead, Client, ClientConfig, ConnId, Stats, StreamKey},
 };
+use fulmar_net::Change;
 use fulmar_proto::{
-  BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, Request, RequestHead, RequestOptions,
-  RetryClass, SendError,
-  mux::{InboundCell, Reply, Threads},
+  BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, Request, RequestHead,
+  RequestOptions, RetryClass, SendError,
+  mux::{Flag, InboundCell, Reply, Threads},
 };
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, crypto::kx::NamedGroup,
@@ -724,5 +726,76 @@ fn loom_each_rule_is_needed() {
   eprintln!(
     "loom_each_rule_is_needed all 7 rules caught in {:.3}s",
     total_start.elapsed().as_secs_f64()
+  );
+}
+
+#[test]
+fn loom_answer() {
+  set_loom_fault(LoomFault::None);
+  let cfg = dummy_client_config();
+  let start = Instant::now();
+  let mut builder = loom::model::Builder::new();
+  builder.preemption_bound = Some(2);
+  builder.check(move || {
+    let hub = Arc::new(Hub::<Client, Threads>::new(
+      Stats::default(),
+      loom_clock,
+      cfg.clone(),
+    ));
+    hub.free.store(4, Ordering::Release);
+    hub.queued.store(2, Ordering::Release);
+    let reply = Reply::<OwnerAnswer<Threads>, Threads>::new();
+
+    let caller_hub = hub.clone();
+    let caller_reply = reply.clone();
+    let caller = thread::spawn(move || {
+      let ans = block_on(poll_fn(|cx| caller_reply.poll_take(cx)));
+      assert!(matches!(ans, OwnerAnswer::Err(_)));
+      assert!(
+        !caller_hub.open.get(),
+        "caller must observe is_open == false before receiving answer"
+      );
+      assert_eq!(caller_hub.free.load(Ordering::Acquire), 0);
+      assert_eq!(caller_hub.queued.load(Ordering::Acquire), 0);
+    });
+
+    let janitor_handle =
+      Handle::<Threads>::from_owner_hub(hub.clone(), std::sync::Arc::new(ConnectInfo::new(None)));
+    let janitor = thread::spawn(move || {
+      let change = block_on(poll_fn(|cx| janitor_handle.poll_change(cx)));
+      assert_eq!(change, Change::NotOpen);
+      assert!(
+        !janitor_handle.is_open(),
+        "janitor must observe is_open == false when poll_change reports NotOpen"
+      );
+      assert_eq!(janitor_handle.free_streams(), 0);
+      assert_eq!(janitor_handle.queued(), 0);
+    });
+
+    let mut published = Published::new();
+    let err = SendError::new(Error::new(ErrorKind::Closed, RetryClass::Unprocessed), None);
+    let (w1, w2) = answer_reply(
+      &hub,
+      &mut published,
+      false,
+      false,
+      0,
+      0,
+      &reply,
+      OwnerAnswer::Err(err),
+    );
+    if let Some(w) = w1 {
+      w.wake();
+    }
+    if let Some(w) = w2 {
+      w.wake();
+    }
+
+    caller.join().expect("caller thread failed");
+    janitor.join().expect("janitor thread failed");
+  });
+  eprintln!(
+    "loom_answer ok in {:.3}s (preemption_bound=2)",
+    start.elapsed().as_secs_f64()
   );
 }
