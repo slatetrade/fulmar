@@ -4753,6 +4753,77 @@ fn a_head_larger_than_the_send_queue_leaves_no_trace() {
   assert_eq!(cap.headers[0].fields, cap.headers[1].fields);
 }
 
+/// What the table of the client's encoder has, from the newest entry on.
+fn known_to(client: &Driven<Client>) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let encoder = &client.core.hpack_encoder;
+  (0..encoder.table_len())
+    .filter_map(|index| encoder.table_entry(index))
+    .map(|(name, value)| (name.to_vec(), value.to_vec()))
+    .collect()
+}
+
+/// Sends trailers without a field while the queue has room for `left` octets. Their block
+/// is `update` alone, since the server has allowed tables of these `sizes`, one after the
+/// other.
+fn send_empty_trailers(sizes: &[u32], update: &[u8], left: usize) {
+  let ours = Limits::for_client().with_max_outbound_octets(200);
+  let (mut client, mut server) = handshake_pair(ours, Limits::for_server(), 4096);
+  let head = get_with(&[("x-one", "1111 1111 1111"), ("x-two", "2222 2222 2222")]);
+  arrives(&mut client, &mut server, &head);
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  for &size in sizes {
+    resize(&mut client, &mut server, size);
+  }
+  let known = known_to(&client);
+  assert_eq!(known.is_empty(), sizes.contains(&0));
+
+  let none: [(&str, &str); 0] = [];
+  let needed = FRAME_HEADER_LEN + update.len();
+  fill_send_queue(&mut client, left + 1);
+  let waiting = client.core.tx.queued_octets();
+  let mut answer = client.send_trailers(sid, &none);
+  if left < needed {
+    assert_eq!(
+      answer,
+      Err(Error::WouldBlock),
+      "{needed} octets, room for {left}"
+    );
+    assert_eq!(client.core.tx.queued_octets(), waiting);
+    assert_eq!(known_to(&client), known);
+    let _ = drain_tx(&mut client, usize::MAX);
+    answer = client.send_trailers(sid, &none);
+  }
+  assert_eq!(answer, Ok(()), "{needed} octets, room for {left}");
+
+  // What has filled the queue is no real frame, and stays here.
+  let mut out = drain_tx(&mut client, usize::MAX);
+  let frame = out.split_off(out.len() - needed);
+  assert_eq!(frame[FRAME_HEADER_LEN..], *update);
+  let mut cap = Captured::default();
+  let taken = server.handle_bytes(&frame, |item| cap.push_item(item));
+  assert_eq!(taken, Ok(needed));
+  assert!(cap.headers[0].is_trailers && cap.headers[0].fields.is_empty());
+  arrives(&mut client, &mut server, &head);
+}
+
+#[test]
+fn empty_trailers_need_room_for_the_header_of_their_frame() {
+  for left in 8..=10 {
+    send_empty_trailers(&[], &[], left);
+  }
+}
+
+#[test]
+fn empty_trailers_need_room_for_an_update_of_the_tables_size() {
+  for left in 8..=12 {
+    send_empty_trailers(&[0], &[0x20], left);
+    send_empty_trailers(&[120], &[0x3f, 89], left);
+    send_empty_trailers(&[0, 120], &[0x20, 0x3f, 89], left);
+  }
+}
+
 #[test]
 fn a_full_event_queue_stops_in_front_of_the_next_frame() {
   // Three places. Frames that leave no event pass while they are taken, and so
