@@ -4944,3 +4944,94 @@ async fn server_tunnel_peer_reset_cancels_open_send_half() {
   bounded(drv_task).await.unwrap();
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn client_tunnel_delivers_octets_before_same_batch_connection_close() {
+  let certs = make_certs();
+  let start = LazyTimer::<TokioRuntime>::now();
+  let world = SimWorld::new(13_200, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(ONE_WAY..ONE_WAY));
+  let s_addr = sim_addr(1, 443);
+  let c_addr = sim_addr(2, 40_200);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let mut bare = SimBarePeer::server(world.clone(), s_addr, &certs, Limits::server());
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let mut cfut = pin!(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ));
+  let (cli, cli_drv) = loop {
+    bare.step();
+    let mut cx = Context::from_waker(Waker::noop());
+    if let Poll::Ready(res) = cfut.as_mut().poll(&mut cx) {
+      break res.unwrap();
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  };
+  let cli_drv_task = ::tokio::spawn(cli_drv);
+  bare.peer.open_h3_critical(&[(0x08, 1)]);
+  bare.pump_for(Duration::from_millis(100)).await;
+
+  let req = Request::get("https://localhost/same-batch")
+    .unwrap()
+    .with_upgrade("raw")
+    .unwrap();
+  let open_task = ::tokio::spawn(async move {
+    let sw = cli.open_tunnel(req).await;
+    (cli, sw)
+  });
+
+  // Wait until the peer server receives the CONNECT request HEADERS.
+  bare
+    .pump_until(Duration::from_secs(5), |p| {
+      p.opened_bi.front().is_some_and(|sid| {
+        p.streams
+          .get(sid)
+          .is_some_and(|st| decode_h3_stream(&st.recv).0)
+      })
+    })
+    .await;
+  let sid = bare.peer.opened_bi.pop_front().expect("CONNECT stream");
+
+  // Send 200 OK HEADERS + DATA frame and CONNECTION_CLOSE at the exact same simulated instant so
+  // both datagrams arrive in the same client `poll_recv` batch.
+  let payload = b"first-frame-before-close";
+  let mut frame = encode_response_headers(200);
+  frame.extend_from_slice(&encode_data(payload));
+  bare.peer.write(sid, &frame).unwrap();
+  bare.step();
+  let now = LazyTimer::<TokioRuntime>::now();
+  bare.peer.close_app(now, Code::NO_ERROR.get());
+  bare.step();
+
+  let (cli, sw) = bare.pump_join(open_task, Duration::from_secs(5)).await;
+  let Switch::Switched(head, mut tun) = sw.expect("open_tunnel must switch on 200") else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  let mut got = vec![0u8; payload.len()];
+  bounded(tun.read_exact(&mut got))
+    .await
+    .expect("first frame arriving with 2xx + CONNECTION_CLOSE must be delivered");
+  assert_eq!(got.as_slice(), payload);
+
+  let mut tail = [0u8; 8];
+  let err = bounded(tun.read(&mut tail))
+    .await
+    .expect_err("connection close error must follow initial frame");
+  assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+  drop(tun);
+  drop(cli);
+  let _ = bounded(cli_drv_task).await;
+  pump_stop.store(true, Ordering::Release);
+  pump_task.abort();
+}
