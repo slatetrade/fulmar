@@ -73,17 +73,24 @@ const fn ms(ms: u64) -> Duration {
   Duration::from_millis(ms)
 }
 
+/// The clocks of a client. The last one is there to end a test, and nobody hears of it.
+const fn clocks() -> Timeouts {
+  Timeouts::client().with_total(Some(Duration::from_secs(20)))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The servers
 // ---------------------------------------------------------------------------------------------
 
-/// One thing that the server over HTTP/3 does with a request that it has whole. One that expects a
-/// 100 is not waited for.
+/// One thing that the server over HTTP/3 does with a request that it has whole. The first one comes
+/// before that if the request expects a 100.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+  /// Sends the 100 that the request expects. Its body follows when the client has read that.
+  Continue,
   /// Sends an interim answer.
   Interim,
-  /// Does nothing until the client has seen what went before.
+  /// Does nothing for a moment, in which the client reads what went before unless it is busy.
   Pause,
   /// Does nothing until [`Book::let_go`].
   Hold,
@@ -105,6 +112,8 @@ type Steps = &'static [Step];
 
 const ANSWER: Steps = &[Step::Answer(200)];
 const SILENCE: Steps = &[];
+/// For a request that expects a 100: a refusal behind an interim answer that the client has read.
+const REJECTED_BEHIND_INTERIM: Steps = &[Step::Continue, Step::Reset(REJECTED)];
 
 /// A request, for the script.
 struct Asked {
@@ -118,7 +127,11 @@ type Script = Arc<dyn Fn(&Asked) -> Steps + Send + Sync>;
 
 /// The first copy of each request gets `steps`. Every other one is answered.
 fn first_copy(steps: Steps) -> Script {
-  Arc::new(move |asked| if asked.copies == 0 { steps } else { ANSWER })
+  Arc::new(move |asked| match (asked.copies, asked.expects_continue) {
+    (0, _) => steps,
+    (_, false) => ANSWER,
+    (_, true) => &[Step::Continue, Step::Answer(200)],
+  })
 }
 
 /// A request that a server has had whole.
@@ -371,7 +384,10 @@ struct Open {
   /// Not before this moment.
   at: Instant,
   is_whole: bool,
+  /// The next step is not to wait for the rest of the request.
   expects_continue: bool,
+  /// An interim answer has been sent.
+  has_begun: bool,
 }
 
 struct QuicPeer {
@@ -469,6 +485,7 @@ impl QuicPeer {
             at: now,
             is_whole: false,
             expects_continue: asked.expects_continue,
+            has_begun: false,
           };
           self.open.insert(key, open);
           self.read(key);
@@ -501,7 +518,7 @@ impl QuicPeer {
               number: open.number,
               over: Version::H3,
               from: open.from,
-              refused: matches!(open.steps, [Step::Reset(REJECTED), ..]),
+              refused: matches!(open.steps, [Step::Reset(REJECTED), ..]) && !open.has_begun,
             });
           }
           return;
@@ -534,9 +551,17 @@ impl QuicPeer {
       return false;
     }
     open.steps = rest;
+    open.expects_continue = false;
     let text = open.number.to_string();
     let is_over = match *step {
+      Step::Continue => {
+        open.has_begun = true;
+        let head = ResponseHead::new(StatusCode::CONTINUE);
+        let _ = self.engine.inform(now, key, &head);
+        false
+      }
       Step::Interim => {
+        open.has_begun = true;
         let head = ResponseHead::new(StatusCode::EARLY_HINTS);
         let _ = self.engine.inform(now, key, &head);
         false
@@ -914,7 +939,9 @@ impl World {
 
   /// A client that knows of no HTTP/3.
   fn tcp_options(&self) -> ClientOptions {
-    let options = ClientOptions::new().with_dial(DialOptions::new().with_tls(self.trust.client()));
+    let options = ClientOptions::new()
+      .with_dial(DialOptions::new().with_tls(self.trust.client()))
+      .with_timeouts(clocks());
     #[cfg(feature = "decompress")]
     let options = options.with_decompress(false);
     options
@@ -1119,61 +1146,96 @@ mod every_row {
   async fn h1_the_handle_finds_the_connection_closed() {
     for code in [Some(FALLBACK), Some(Code::INTERNAL_ERROR), None] {
       for mark in MARKS {
-        let world = World::new(Setup::default());
-        // Without a code: our own side closes a connection that is idle for half of this.
-        let idle = Timeouts::client().with_idle(Some(Duration::from_secs(1)));
-        let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
-        // The first one dials, and the second one waits for the end of that.
-        let (first, second) = (world.number(), world.number());
-        let mut dials = pin!(client.send_request(world.order(first, Mark::Order)));
-        let mut waits = pin!(client.send_request(world.order(second, mark)));
-        assert!(poll_once(dials.as_mut(), Waker::noop()).is_pending());
-        assert!(poll_once(waits.as_mut(), Waker::noop()).is_pending());
-        let over = match hear(first, dials.await).await {
-          Heard::Answer(200, over) => over,
-          other => panic!("the first one: {other:?}"),
-        };
-        if over != Version::H3 {
-          // TCP was first on a busy machine: the second one has another connection.
-          continue;
-        }
-        if let Some(code) = code {
-          world.quic().order(Order::Close(code));
-        }
-        eventually("the connection is closed", || {
-          client.stats() == PoolStats::default()
-        })
-        .await;
-
-        let heard = hear(second, waits.await).await;
-        let copies = world.book.versions(second);
-        let label = format!("{code:?}, {mark:?}");
-        match (code, mark) {
-          (Some(FALLBACK), Mark::Order | Mark::Marked) => {
-            assert_eq!(heard, answer(200, Version::H2), "{label}");
-            assert_eq!(copies, [Version::H2], "{label}");
-          }
-          (Some(FALLBACK), Mark::NoRepeat) => {
-            let expected = failed(ErrorKind::OtherVersion, RetryClass::Unprocessed, FALLBACK);
-            assert_eq!(heard, expected, "{label}");
-            assert_eq!(copies, [], "{label}");
-          }
-          (Some(_), Mark::Order | Mark::Marked) => {
-            assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
-            assert_eq!(copies.len(), 1, "{label}");
-          }
-          // Without a code it goes to a fresh connection only if this one was in the pool before.
-          (Some(_), Mark::NoRepeat) | (None, _) => {
-            let expected = failed(ErrorKind::Closed, RetryClass::Unprocessed, code);
-            assert_eq!(heard, expected, "{label}");
-            assert_eq!(copies, [], "{label}");
-          }
-        }
-        if code == Some(FALLBACK) {
-          world.next_goes_over_tcp(&client).await;
+        let mut runs = 1;
+        while !finds_it_closed(code, mark).await {
+          runs += 1;
+          assert!(runs <= 20, "HTTP/3 is never first");
         }
       }
     }
+  }
+
+  /// `code` is what the server closes it with. Without one our own side does. `false` if TCP was
+  /// first, on a busy machine: then there is no such connection.
+  async fn finds_it_closed(code: Option<Code>, mark: Mark) -> bool {
+    let world = World::new(Setup::default());
+    // A connection that has been idle for half of this is closed.
+    let idle = clocks().with_idle(Some(Duration::from_secs(1)));
+    let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
+    // The first one dials, and the second one waits for the end of that.
+    let (first, second) = (world.number(), world.number());
+    let mut dials = pin!(client.send_request(world.order(first, Mark::Order)));
+    let mut waits = pin!(client.send_request(world.order(second, mark)));
+    assert!(poll_once(dials.as_mut(), Waker::noop()).is_pending());
+    assert!(poll_once(waits.as_mut(), Waker::noop()).is_pending());
+    if hear(first, dials.await).await != answer(200, Version::H3) {
+      return false;
+    }
+    if let Some(code) = code {
+      world.quic().order(Order::Close(code));
+    }
+    eventually("the connection is closed", || {
+      client.stats() == PoolStats::default()
+    })
+    .await;
+
+    let heard = hear(second, waits.await).await;
+    let copies = world.book.versions(second);
+    let label = format!("{code:?}, {mark:?}");
+    match (code, mark) {
+      (Some(FALLBACK), Mark::Order | Mark::Marked) => {
+        assert_eq!(heard, answer(200, Version::H2), "{label}");
+        assert_eq!(copies, [Version::H2], "{label}");
+      }
+      (Some(FALLBACK), Mark::NoRepeat) => {
+        let expected = failed(ErrorKind::OtherVersion, RetryClass::Unprocessed, FALLBACK);
+        assert_eq!(heard, expected, "{label}");
+        assert_eq!(copies, [], "{label}");
+      }
+      (Some(_), Mark::Order | Mark::Marked) => {
+        assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
+        assert_eq!(copies.len(), 1, "{label}");
+      }
+      // Without a code it goes to a fresh connection only if this one was in the pool before.
+      (Some(_), Mark::NoRepeat) | (None, _) => {
+        let expected = failed(ErrorKind::Closed, RetryClass::Unprocessed, code);
+        assert_eq!(heard, expected, "{label}");
+        assert_eq!(copies, [], "{label}");
+      }
+    }
+    if code == Some(FALLBACK) {
+      world.next_goes_over_tcp(&client).await;
+    }
+    true
+  }
+
+  /// It lies in the inbox of the connection when whoever runs that is gone, here with its runtime.
+  #[test]
+  fn h1_the_owner_ends_and_it_lies_in_the_inbox() {
+    let world = World::new(Setup::default());
+    let client = world.client();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    runtime.block_on(world.warm(&client));
+
+    let number = world.number();
+    let mut order = pin!(client.send_request(world.order(number, Mark::NoRepeat)));
+    let in_runtime = runtime.enter();
+    assert!(poll_once(order.as_mut(), Waker::noop()).is_pending());
+    drop(in_runtime);
+    drop(runtime);
+
+    let Poll::Ready(result) = poll_once(order.as_mut(), Waker::noop()) else {
+      panic!("nobody has answered it");
+    };
+    let (error, request) = result.unwrap_err().into_parts();
+    let heard = (error.kind(), error.retry_class(), error.code());
+    assert_eq!(heard, (ErrorKind::Closed, RetryClass::Unprocessed, None));
+    assert!(request.is_some(), "it comes back");
+    thread::sleep(ms(100));
+    assert_eq!(world.book.versions(number), []);
   }
 
   /// One order has the only stream, and the next one waits for it when the connection ends. None of
@@ -1195,7 +1257,7 @@ mod every_row {
           }),
           ..Setup::default()
         });
-        let idle = Timeouts::client().with_idle(Some(ms(1_500)));
+        let idle = clocks().with_idle(Some(ms(1_500)));
         let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
         world.warm(&client).await;
 
@@ -1207,7 +1269,7 @@ mod every_row {
             world.book.versions(first).len() == 1
           })
           .await;
-          // The other one was begun with it. It has been in the queue for longer than this.
+          // The other one was begun with it, and is in the queue by then.
           sleep(ms(50)).await;
           match order {
             Some(order) => world.quic().order(order),
@@ -1280,7 +1342,7 @@ mod every_row {
         });
         let mut options = world.options();
         if matches!(limit, Limit::PoolWait) {
-          options = options.with_timeouts(Timeouts::client().with_pool_wait(Some(ms(300))));
+          options = options.with_timeouts(clocks().with_pool_wait(Some(ms(300))));
         }
         if matches!(limit, Limit::Queue) {
           options = options.with_pool(PoolLimits::default().with_max_waiters_per_origin(1));
@@ -1431,12 +1493,20 @@ mod every_row {
   #[tokio::test]
   async fn h7_a_refusal_behind_an_interim_answer() {
     for mark in MARKS {
-      let steps = &[Step::Interim, Step::Pause, Step::Reset(REJECTED)];
-      let ran = Ran::new(steps, mark).await;
-      ran.is(
-        failed(ErrorKind::Reset, RetryClass::Unknown, REJECTED),
-        &[Version::H3],
-      );
+      let world = World::new(Setup {
+        script: first_copy(REJECTED_BEHIND_INTERIM),
+        ..Setup::default()
+      });
+      // So the body goes out for the 100 alone.
+      let patient = clocks().with_continue_wait(None);
+      let client = ClientHandle::new(world.options().with_timeouts(patient)).unwrap();
+      world.warm(&client).await;
+      let number = world.number();
+      let order = world.order(number, mark).with_expect_continue(true);
+      let heard = hear(number, client.send_request(order).await).await;
+      let expected = failed(ErrorKind::Reset, RetryClass::Unknown, REJECTED);
+      assert_eq!(heard, expected, "{mark:?}");
+      assert_eq!(world.book.versions(number), [Version::H3], "{mark:?}");
     }
   }
 
@@ -1470,7 +1540,7 @@ mod every_row {
       MARKS.map(|mark| async move {
         let world = World::new(Setup::default());
         // Our own side closes a connection that has been idle for half of it.
-        let idle = Timeouts::client().with_idle(Some(Duration::from_secs(4)));
+        let idle = clocks().with_idle(Some(Duration::from_secs(4)));
         let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
         world.warm(&client).await;
         sleep(ms(1_200)).await;
@@ -1544,7 +1614,7 @@ mod every_row {
         ..Setup::default()
       };
       let ran = Ran::with(silent(), mark, |options| {
-        options.with_timeouts(Timeouts::client().with_response_head(Some(ms(300))))
+        options.with_timeouts(clocks().with_response_head(Some(ms(300))))
       })
       .await;
       let clock = ErrorKind::Timeout(Phase::ResponseHead);
@@ -1889,9 +1959,9 @@ async fn late_and_nobody_there() {
 /// The error is the one that there would have been without HTTP/3, and nothing is learned.
 #[tokio::test]
 async fn both_fail() {
-  let limits = Timeouts::client()
-    .with_connect(Some(ms(400)))
-    .with_tls(Some(ms(400)));
+  // Windows asks three times before it says that nobody listens on a TCP port.
+  let connect = if cfg!(windows) { ms(4_000) } else { ms(400) };
+  let limits = clocks().with_connect(Some(connect)).with_tls(Some(ms(400)));
   let refused: &[OverUdp] = if cfg!(target_os = "linux") {
     &[OverUdp::Closed]
   } else {
@@ -1913,9 +1983,7 @@ async fn both_fail() {
         // All is lost on the way.
         world.path.set_budget(0);
       }
-      // The last limit is there to end the test, and nobody hears of it.
-      let options = world.options().with_timeouts(limits);
-      let client = ClientHandle::new(options.with_total_timeout(ms(10_000))).unwrap();
+      let client = ClientHandle::new(world.options().with_timeouts(limits)).unwrap();
       for attempts in [1, 2] {
         let number = world.number();
         let heard = hear(
@@ -2019,7 +2087,7 @@ async fn icmp_marks_nothing() {
 
   let world = World::new(http1);
   world.path.set_budget(0);
-  let limits = Timeouts::client().with_connect(Some(ms(400)));
+  let limits = clocks().with_connect(Some(ms(400)));
   let client = ClientHandle::new(world.options().with_timeouts(limits)).unwrap();
   let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
   assert_eq!(heard, answer(200, Version::Http11));
@@ -2191,8 +2259,8 @@ fn is_answered(fault: Fault, tcp: OverTcp) -> Option<bool> {
   })
 }
 
-/// One order and five others at once, over a connection that has one stream, or ten requests that may
-/// arrive twice, one after the other.
+/// One order and five others at once, over a connection that has one stream, or one request that may
+/// arrive twice.
 async fn no_post_twice_in(fault: Fault, tcp: OverTcp, mark: Mark) -> usize {
   let setup = Setup {
     udp: match fault {
@@ -2213,11 +2281,12 @@ async fn no_post_twice_in(fault: Fault, tcp: OverTcp, mark: Mark) -> usize {
     Fault::Script(_) => ms(1_500),
     _ => ms(300),
   };
-  let limits = Timeouts::client()
+  let limits = clocks()
     .with_connect(Some(patience * 2))
     .with_tls(Some(patience * 2))
     .with_response_head(Some(patience))
     .with_body(Some(patience))
+    .with_continue_wait(None)
     .with_idle(Some(ms(1_000)))
     .with_pool_wait(Some(ms(1_500)));
   let options = world.options().with_timeouts(limits);
@@ -2230,24 +2299,30 @@ async fn no_post_twice_in(fault: Fault, tcp: OverTcp, mark: Mark) -> usize {
   }
 
   let label = format!("{fault:?}, TCP {tcp:?}, {mark:?}");
+  let expects_continue = matches!(fault, Fault::Script([Step::Continue, ..]));
   let numbers: Vec<u64> = (0..6).map(|_| world.number()).collect();
   let mut heard = Vec::new();
   if mark == Mark::Order {
     let orders = numbers.iter().map(|&number| {
-      let order = client.send_request(world.order(number, mark));
+      let order = world.order(number, mark);
+      let order = client.send_request(order.with_expect_continue(expects_continue));
       async move { hear(number, order.await).await }
     });
     heard = join_all(orders).await;
   } else {
-    // A GET is marked by itself, and one is enough where the server decides.
-    for &number in &numbers[..1] {
-      let result = client.send_request(world.get(number)).await;
-      heard.push(hear(number, result).await);
-    }
+    // A GET is marked by itself. It has no body, and so it cannot ask before that.
+    let number = numbers[0];
+    let request = if expects_continue {
+      world.order(number, mark).with_expect_continue(true)
+    } else {
+      world.get(number)
+    };
+    let one = hear(number, client.send_request(request).await).await;
     if let Some(is_answered) = is_answered(fault, tcp) {
-      let was = matches!(heard[0], Heard::Answer(200, _));
-      assert_eq!(was, is_answered, "{label}: {:?}", heard[0]);
+      let was = matches!(one, Heard::Answer(200, _));
+      assert_eq!(was, is_answered, "{label}: {one:?}");
     }
+    heard.push(one);
   }
 
   // Whatever is still on its way arrives.
@@ -2279,7 +2354,7 @@ async fn no_post_twice() {
     &[Step::Reset(REJECTED)],
     &[Step::Reset(FALLBACK)],
     &[Step::Reset(Code::REQUEST_CANCELLED)],
-    &[Step::Interim, Step::Pause, Step::Reset(REJECTED)],
+    REJECTED_BEHIND_INTERIM,
     &[Step::Interim, Step::Pause, Step::Reset(FALLBACK)],
     &[Step::Close(Code::NO_ERROR)],
     &[Step::Close(FALLBACK)],
