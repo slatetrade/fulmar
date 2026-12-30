@@ -1,5 +1,5 @@
 [workspace]
-members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-http", "fulmar-net", "fulmar-proto", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "perf", "xtask", "tests/*"]
+members = ["fulmar", "websocket-proto", "fulmar-trace", "fulmar-compio", "fulmar-reactor", "fulmar-h1", "fulmar-h2", "fulmar-h3", "fulmar-http", "fulmar-net", "fulmar-proto", "fulmar-tls", "http-semantics", "formdata-proto", "jsonrpc-proto", "uri-proto", "fulmar-jsonrpc", "h1-proto", "h2-proto", "h3-proto", "quic-proto", "perf", "xtask", "tests/*"]
 exclude = [
   "tests/h3-tls-diff",
   "tests/h3-oracle",
@@ -29,6 +29,7 @@ uri-proto = { version = "0.0.1", path = "uri-proto", default-features = false }
 h1-proto = { version = "0.0.1", path = "h1-proto", default-features = false }
 h2-proto = { version = "0.0.1", path = "h2-proto", default-features = false }
 h3-proto = { version = "0.0.1", path = "h3-proto", default-features = false }
+quic-proto = { version = "0.0.0", path = "quic-proto", default-features = false }
 fulmar-trace = { version = "0.0.1", path = "fulmar-trace", default-features = false }
 fulmar-proto = { version = "0.0.0", path = "fulmar-proto", default-features = false }
 fulmar-net = { version = "0.0.0", path = "fulmar-net", default-features = false }

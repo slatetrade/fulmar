@@ -1,0 +1,64 @@
+#![doc = include_str!("../README.md")]
+#![doc(
+  html_logo_url = "https://raw.githubusercontent.com/slatetrade/fulmar/main/art/logo-slate.png"
+)]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, allow(unused_attributes))]
+#![cfg_attr(
+  not(test),
+  deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::string_slice
+  )
+)]
+
+// Kept in the workspace's independent tier form so `std` and `alloc` remain
+// decoupled as heap-backed state is layered on top; the wire codec itself
+// allocates nothing.
+#[cfg(all(not(feature = "std"), not(test), feature = "alloc"))]
+#[allow(unused_extern_crates)]
+extern crate alloc as std;
+
+#[cfg(any(feature = "std", test))]
+#[allow(unused_extern_crates)]
+extern crate std;
+
+/// Cross-cutting error building blocks and RFC 9000 §20.1 transport error codes.
+pub mod error;
+pub use error::{BufferTooSmallDetail, TransportError, TruncatedDetail};
+
+/// QUIC variable-length integer codec (RFC 9000 §16).
+pub mod varint;
+
+/// Inline QUIC v1 connection identifiers (up to 20 octets, RFC 9000 §17.2).
+pub mod cid;
+pub use cid::{CidTooLong, ConnectionId, MAX_CID_LEN};
+
+/// Packet number truncation and recovery (RFC 9000 §17.1, Appendix A.2 and A.3).
+pub mod packet_number;
+pub use packet_number::{
+  EncodedPacketNumber, MAX_PACKET_NUMBER, PacketNumberError, PacketNumberLen,
+};
+
+/// Two-step QUIC packet header codec and coalesced datagram iterator
+/// (RFC 9000 §12.2 and §17, RFC 8999 §5–§6).
+pub mod packet;
+pub use packet::{
+  DatagramIter, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, InitialHeader, LongHeader, LongHeaderKind,
+  PacketError, PacketType, ProtectedInitial, ProtectedLong, ProtectedPacket, ProtectedShort,
+  RETRY_INTEGRITY_TAG_LEN, RetryHeader, RetryPacket, ShortHeader, SupportedVersions,
+  UnknownVersionPacket, UnprotectedHeader, VERSION_1, VERSION_NEGOTIATION,
+  VersionNegotiationHeader, VersionNegotiationPacket, WrittenHeader,
+};

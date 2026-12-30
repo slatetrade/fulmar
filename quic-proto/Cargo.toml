@@ -1,0 +1,37 @@
+[package]
+name = "quic-proto"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Sans-I/O QUIC wire codec: packet headers, frames, transport parameters, and error codes (RFC 9000/8999/9221; no_std, no_alloc capable, panic-free)."
+repository.workspace = true
+keywords = ["quic", "no-std", "sans-io", "wire"]
+categories = ["network-programming", "no-std", "embedded", "encoding"]
+
+[features]
+default = ["std"]
+std = ["thiserror/default"]
+alloc = []
+# Internal: compiles `tests/no_panic.rs`. Implies `std`.
+test-no-panic = ["std"]
+# Internal, and MUST-FAIL by design: adds one `#[no_panic]` shim to
+# `tests/no_panic.rs` whose body contains a reachable panic, so building that
+# test in release with fat LTO must fail to link. CI asserts the failure.
+test-no-panic-lie = ["test-no-panic"]
+
+[dependencies]
+thiserror.workspace = true
+derive_more.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+no-panic = "0.1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
