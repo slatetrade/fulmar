@@ -274,17 +274,13 @@ fn validate_with(
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
-  let mut authority_mark: Option<usize> = None;
-  let mut host_mark: Option<usize> = None;
+  let start_cursor = headers.cursor();
+  let mut authority_line: usize = 0;
+  let mut host_line: usize = 0;
   let mut stream_err: Option<H3Error> = None;
   let mut line_count: usize = 0;
   let mut decoded_bytes: usize = 0;
   loop {
-    let line_mark = if kind == MessageKind::Request {
-      headers.mark()
-    } else {
-      0
-    };
     match headers.next() {
       Ok(None) => break,
       Ok(Some(pair)) => {
@@ -314,10 +310,11 @@ fn validate_with(
             continue;
           }
           scan.any_pseudo = true;
-          if kind == MessageKind::Request && pseudo == "authority" {
-            authority_mark = Some(line_mark);
-          }
+          let had_authority = scan.authority;
           record_pseudo(&mut scan, pseudo, value);
+          if !had_authority && scan.authority {
+            authority_line = line_count;
+          }
         } else {
           // A regular field: enforce the §4.2 field rules inline.
           if let Err(e) = check_field(name, value) {
@@ -327,9 +324,9 @@ fn validate_with(
           if crate::capsule::is_forbidden_capsule_header(name) {
             scan.forbidden_capsule_hdr = true;
           }
-          if kind == MessageKind::Request && name == "host" {
+          if name == "host" {
             record_host(&mut scan, value);
-            host_mark = Some(line_mark);
+            host_line = line_count;
           }
           if name == "content-length" {
             // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
@@ -371,11 +368,16 @@ fn validate_with(
   if let Some(err) = stream_err {
     return Err(err);
   }
-  if kind == MessageKind::Request
+  if host_line != 0
+    && authority_line != 0
+    && kind == MessageKind::Request
     && scan.scheme_requires_authority
     && scan.method != Some(MethodKind::Connect)
-    && let (Some(auth_m), Some(host_m)) = (authority_mark, host_mark)
-    && !headers.values_equal(auth_m, host_m)
+    && !headers.values_equal_at(
+      start_cursor,
+      authority_line.saturating_sub(1),
+      host_line.saturating_sub(1),
+    )
   {
     scan.host_mismatch = true;
   }
@@ -569,6 +571,7 @@ impl OutboundScan {
   /// observed in Pass 1, then—only when an `http`/`https` request carried both
   /// `:authority` and `host`—compares their octets directly across 64-octet
   /// stack windows via `headers.for_each`.
+  #[inline]
   pub(crate) fn finish_headers<H: crate::Headers + ?Sized>(
     &self,
     headers: &H,
@@ -701,6 +704,7 @@ fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
 /// unrecognized name sets `unknown_pseudo` (rejected by the per-kind rules). The
 /// `:method`/`:status` *values* are stored as their classification so no borrow
 /// into the section is retained.
+#[inline]
 fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
   match name {
     "method" => {
@@ -842,6 +846,7 @@ pub(crate) fn status_is_2xx_bytes(value: &[u8]) -> bool {
 /// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
 /// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
 /// connection-specific field, and `TE` restricted to `trailers`.
+#[inline]
 fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
   // RFC 9114 §4.2 / RFC 9110 §5.6.2: field names MUST be lowercase tokens.
   if !http_semantics::grammar::is_token(name.as_bytes())
