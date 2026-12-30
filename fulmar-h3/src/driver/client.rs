@@ -3,7 +3,7 @@
 use crate::{
   driver::{
     body::{Pump, Received, known_body, make_pump},
-    owner::{Command, Hub, Owner, OwnerDone, PollMode},
+    owner::{Command, Hub, Owner, OwnerDone, PollMode, park_waker},
     ports::{Open, OpenBody, OwnerAnswer},
     socket::bind_client_socket,
     udp::{
@@ -21,10 +21,12 @@ use core::{
   sync::atomic::Ordering,
   task::{Context, Poll},
 };
-use fulmar_net::LazyTimer;
+use fulmar_net::{Change, LazyTimer, SharedConnection};
 use fulmar_proto::{
   Body, BodyParts, ConnectInfo, Error, ErrorKind, Request, Response, RetryClass, SendError,
-  mux::{PushError, Reply, Sharing, Threads},
+  Version,
+  mux::{Flag, Lock, PushError, Reply, Sharing, Threads},
+  pool::Shared,
 };
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
@@ -35,6 +37,7 @@ use std::{net::SocketAddr, sync::Arc, time::Instant};
 /// [`ErrorKind::Tls`].
 pub struct Connecting<U: Udp> {
   state: ConnectingState<U>,
+  heard: bool,
 }
 
 enum ConnectingState<U: Udp> {
@@ -42,15 +45,19 @@ enum ConnectingState<U: Udp> {
     to: SocketAddr,
     server_name: String,
     config: Arc<ClientConfig>,
+    peer_certificates: bool,
     #[cfg(test)]
     socket: Option<U::Socket>,
     #[cfg(test)]
     wait_for_closed_on_connect: bool,
   },
+  #[cfg(test)]
+  Failing(Option<Error>),
   Running {
     owner: Box<Owner<Client, U, Threads>>,
     local_addr: SocketAddr,
     peer: SocketAddr,
+    peer_certificates: bool,
   },
   Done,
 }
@@ -59,11 +66,14 @@ impl<U: Udp> fmt::Debug for Connecting<U> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let stage = match &self.state {
       ConnectingState::Init { .. } => "init",
+      #[cfg(test)]
+      ConnectingState::Failing(_) => "failing",
       ConnectingState::Running { .. } => "running",
       ConnectingState::Done => "done",
     };
     f.debug_struct("Connecting")
       .field("stage", &stage)
+      .field("heard", &self.heard)
       .finish_non_exhaustive()
   }
 }
@@ -74,17 +84,35 @@ impl<U: Udp> Connecting<U> {
   /// `config` is made once and shared by all connections of a client. Socket creation and dialing
   /// happen on the first poll, so any failure is returned from the future.
   pub fn new(to: SocketAddr, server_name: &str, config: Arc<ClientConfig>) -> Self {
+    Self::for_pool(to, server_name, config, true)
+  }
+
+  /// Begins a client connection attempt while selecting whether `ConnectInfo` keeps the server's
+  /// certificates.
+  pub(crate) fn for_pool(
+    to: SocketAddr,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    peer_certificates: bool,
+  ) -> Self {
     Self {
       state: ConnectingState::Init {
         to,
         server_name: server_name.to_owned(),
         config,
+        peer_certificates,
         #[cfg(test)]
         socket: None,
         #[cfg(test)]
         wait_for_closed_on_connect: false,
       },
+      heard: false,
     }
+  }
+
+  /// Whether at least one UDP datagram has arrived on this attempt as of its last poll.
+  pub(crate) fn heard(&self) -> bool {
+    self.heard
   }
 
   #[cfg(test)]
@@ -94,14 +122,35 @@ impl<U: Udp> Connecting<U> {
     config: Arc<ClientConfig>,
     socket: U::Socket,
   ) -> Self {
+    Self::with_socket_and_certs(to, server_name, config, socket, true)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn with_socket_and_certs(
+    to: SocketAddr,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    socket: U::Socket,
+    peer_certificates: bool,
+  ) -> Self {
     Self {
       state: ConnectingState::Init {
         to,
         server_name: server_name.to_owned(),
         config,
+        peer_certificates,
         socket: Some(socket),
         wait_for_closed_on_connect: false,
       },
+      heard: false,
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn failing(err: Error) -> Self {
+    Self {
+      state: ConnectingState::Failing(Some(err)),
+      heard: false,
     }
   }
 
@@ -113,7 +162,7 @@ impl<U: Udp> Connecting<U> {
         ..
       } => *wait_for_closed_on_connect = true,
       ConnectingState::Running { owner, .. } => owner.test_wait_for_closed_on_connect(),
-      ConnectingState::Done => {}
+      ConnectingState::Failing(_) | ConnectingState::Done => {}
     }
   }
 
@@ -123,6 +172,7 @@ impl<U: Udp> Connecting<U> {
       to,
       server_name,
       config,
+      peer_certificates,
       #[cfg(test)]
       socket,
       #[cfg(test)]
@@ -170,6 +220,7 @@ impl<U: Udp> Connecting<U> {
       owner,
       local_addr,
       peer: to,
+      peer_certificates,
     };
     Ok(())
   }
@@ -180,6 +231,14 @@ impl<U: Udp> Future for Connecting<U> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
+    #[cfg(test)]
+    if let ConnectingState::Failing(err) = &mut this.state {
+      let err = err
+        .take()
+        .unwrap_or_else(|| Error::new(ErrorKind::Connect, RetryClass::Unprocessed));
+      this.state = ConnectingState::Done;
+      return Poll::Ready(Err(err));
+    }
     if matches!(this.state, ConnectingState::Init { .. })
       && let Err(err) = this.start()
     {
@@ -191,6 +250,7 @@ impl<U: Udp> Future for Connecting<U> {
       owner,
       local_addr,
       peer,
+      peer_certificates,
     } = &mut this.state
     else {
       return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
@@ -199,8 +259,13 @@ impl<U: Udp> Future for Connecting<U> {
     let mode = PollMode::Connecting {
       local_addr: *local_addr,
       peer: *peer,
+      peer_certificates: *peer_certificates,
     };
-    match owner.poll(cx, mode) {
+    let polled = owner.poll(cx, mode);
+    if owner.datagrams_in() > 0 {
+      this.heard = true;
+    }
+    match polled {
       Poll::Pending => Poll::Pending,
       Poll::Ready(OwnerDone::Connected(info)) => {
         let ConnectingState::Running { owner, .. } =
@@ -304,6 +369,35 @@ impl<S: Sharing> Handle<S> {
 
   pub(crate) fn stats(&self) -> engine::Stats {
     self.hub.load_stats()
+  }
+
+  #[inline]
+  pub(crate) fn is_open(&self) -> bool {
+    self.hub.open.get()
+  }
+
+  #[inline]
+  pub(crate) fn free_streams(&self) -> usize {
+    self.hub.free.load(Ordering::Acquire)
+  }
+
+  #[inline]
+  pub(crate) fn queued(&self) -> usize {
+    self.hub.queued.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn poll_change(&self, cx: &mut Context<'_>) -> Poll<Change> {
+    let (res, replaced) = self.hub.change.with(|told| {
+      if told.state != told.reported {
+        told.reported = told.state;
+        let _ = told.waker.take();
+        (Poll::Ready(told.state), None)
+      } else {
+        (Poll::Pending, park_waker(&mut told.waker, cx.waker()))
+      }
+    });
+    drop(replaced);
+    res
   }
 
   pub(crate) fn send_request(&self, request: Request) -> SendRequest<S>
@@ -655,8 +749,35 @@ impl ClientConnection {
 impl fmt::Debug for ClientConnection {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ClientConnection")
+      .field("open", &self.inner.is_open())
+      .field("free_streams", &self.inner.free_streams())
+      .field("queued", &self.inner.queued())
       .field("info", self.inner.info())
       .field("stats", &self.stats())
       .finish_non_exhaustive()
+  }
+}
+
+impl Shared for ClientConnection {
+  fn version(&self) -> Version {
+    Version::H3
+  }
+
+  fn is_open(&self) -> bool {
+    self.inner.is_open()
+  }
+
+  fn free_streams(&self) -> usize {
+    self.inner.free_streams()
+  }
+
+  fn queued(&self) -> usize {
+    self.inner.queued()
+  }
+}
+
+impl SharedConnection for ClientConnection {
+  fn poll_change(&self, cx: &mut Context<'_>) -> Poll<Change> {
+    self.inner.poll_change(cx)
   }
 }

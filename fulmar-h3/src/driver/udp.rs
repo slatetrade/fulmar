@@ -24,6 +24,8 @@ pub(crate) mod sealed {
   pub trait Udp: Send + Sync + 'static {
     /// Async runtime providing the clock and timers.
     type Runtime: RuntimeLite;
+    /// Network implementation providing the system resolver.
+    type Net: agnostic_net::Net<Runtime = Self::Runtime>;
     /// Non-blocking UDP socket implementation.
     type Socket: UdpIo;
   }
@@ -70,6 +72,7 @@ pub enum TokioUdp {}
 
 impl sealed::Udp for TokioUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
+  type Net = agnostic_net::tokio::Net;
   type Socket = TokioSocket;
 }
 
