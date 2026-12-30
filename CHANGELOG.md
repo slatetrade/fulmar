@@ -8,8 +8,11 @@
   over or because it was dropped, the pool ended its dial, and the next request began a new one. So a server that is
   further away than a request may take was never reached, however many of them came, and one lost packet could have the
   same effect. The dial goes on now for the pool, for 10 s at most, and what it brings is for the requests behind it.
-  There are at most two such dials for each origin and highest version, and only where the limits leave room for another
-  one. `PoolStats::dialing` counts them. The blocking client dials on the thread of its caller, and stays as it was.
+  There are at most two such dials for each origin and highest version, and `PoolStats::dialing` counts them. The
+  blocking client dials on the thread of its caller, and stays as it was.
+- **A dial still ends with its request where the limits leave no room for another one,** as over HTTP/1.1 with fewer
+  places for an origin than callers at once. On tokio it also does on every runtime but that of the pool's first
+  checkout.
 
 ### Added
 

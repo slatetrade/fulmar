@@ -237,7 +237,7 @@ async fn how_many_dials_go_on() {
       vec![any, http1, any, http1, http1, any],
       vec![true, true, true, true, false, false],
     ),
-    // One place has to be left, and so nothing changes for a limit of one connection.
+    // One place has to be left for another dial.
     (places(1), vec![any], vec![false]),
     (places(2), vec![any, any], vec![true, false]),
     // And one permit, for whatever origin.

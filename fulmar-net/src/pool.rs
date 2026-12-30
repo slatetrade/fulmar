@@ -132,6 +132,11 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
   /// nothing. If it was making a connection the pool goes on with that, for 10 s at most, so that
   /// callers who all wait for less than a connection takes get one in the end.
   ///
+  /// A task of the pool does that. The first checkout starts it on its own runtime, and when that
+  /// has ended the next one does. On any other runtime of tokio a connection that is being made
+  /// ends with its request. Where only `block_on` drives the runtime, nobody drives the task
+  /// between two calls of it, and the connection keeps its place until the next one.
+  ///
   /// # Errors
   ///
   /// Returns [`ErrorKind::PoolFull`](fulmar_proto::ErrorKind::PoolFull),
