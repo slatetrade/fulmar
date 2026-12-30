@@ -391,12 +391,9 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if at_most == Version::H3
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, has_start)) = h3.dial(to)
+      && let Some(quic) = h3.dial(to)
     {
-      let mut race = Race::<N::Runtime, _, _, _>::new(quic, move || tcp);
-      if !has_start {
-        race = race.without_start();
-      }
+      let race = Race::<N::Runtime, _, _, _>::new(quic, move || tcp);
       let (h3, to) = (Arc::clone(h3), to.clone());
       return Box::pin(async move {
         let (connection, other) = match race.await? {

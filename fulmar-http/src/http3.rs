@@ -9,7 +9,7 @@ use fulmar_net::{DialOptions, LazyTimer};
 use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass};
 use std::{
   any::TypeId,
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   future::{Future, poll_fn},
   pin::Pin,
   sync::{
@@ -86,16 +86,18 @@ impl Http3 {
     let _ = self.offer.set(Box::new(offer));
   }
 
-  /// Begins a dial to an https origin that no proxy stands before, and says whether HTTP/3 has a
-  /// start. `None` if HTTP/3 is not to be tried there, or is being tried.
-  pub(crate) fn dial(&self, to: &Origin) -> Option<(Attempted, bool)> {
+  /// Begins a dial to an https origin that no proxy stands before. `None` if HTTP/3 is not to be
+  /// tried there, or is being tried.
+  pub(crate) fn dial(&self, to: &Origin) -> Option<Attempted> {
     if !self.known.speaks(to) {
       return None;
     }
-    let (attempt, has_start) = self.attempts.begin(to)?;
+    let attempt = self.attempts.begin(to)?;
     let dial = self.dialer.dial(to);
-    let attempted: Attempted = Box::pin(WithAttempt { dial, attempt });
-    Some((attempted, has_start))
+    Some(Box::pin(WithAttempt {
+      dial,
+      _attempt: attempt,
+    }))
   }
 
   /// HTTP/3 has failed at this origin. It is not tried there again.
@@ -198,71 +200,48 @@ impl Known {
   }
 }
 
-/// The origins with an attempt that has not ended.
+/// The origins with an attempt under way.
 #[derive(Clone, Default)]
-struct Attempts(Arc<Mutex<HashMap<Origin, Unended>>>);
-
-/// What became of an attempt that has not ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unended {
-  UnderWay,
-  /// Its caller has given up. The start of HTTP/3 belongs to the origin and not to the dial: until an
-  /// attempt has ended there, TCP begins at once. If each dial gave HTTP/3 a start of its own, TCP
-  /// would never begin for callers who all give up before that.
-  Dropped,
-}
+struct Attempts(Arc<Mutex<HashSet<Origin>>>);
 
 impl Attempts {
-  /// Also says whether HTTP/3 has a start. `None` if an attempt is under way.
-  fn begin(&self, to: &Origin) -> Option<(Attempt, bool)> {
-    let last = self.lock().insert(to.clone(), Unended::UnderWay);
-    if last == Some(Unended::UnderWay) {
-      return None;
-    }
-    let attempt = Attempt {
+  /// `None` if there is one.
+  fn begin(&self, to: &Origin) -> Option<Attempt> {
+    let is_first = self.lock().insert(to.clone());
+    is_first.then(|| Attempt {
       attempts: self.clone(),
       to: to.clone(),
-      has_ended: false,
-    };
-    Some((attempt, last.is_none()))
+    })
   }
 
-  fn lock(&self) -> MutexGuard<'_, HashMap<Origin, Unended>> {
+  fn lock(&self) -> MutexGuard<'_, HashSet<Origin>> {
     self.0.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }
 
-/// An entry in [`Attempts`]. Its drop takes the origin out if the dial has ended, well or badly.
+/// An entry in [`Attempts`]. Its drop takes the origin out.
 struct Attempt {
   attempts: Attempts,
   to: Origin,
-  has_ended: bool,
 }
 
 impl Drop for Attempt {
   fn drop(&mut self) {
-    let mut attempts = self.attempts.lock();
-    if self.has_ended {
-      attempts.remove(&self.to);
-    } else if let Some(attempt) = attempts.get_mut(&self.to) {
-      *attempt = Unended::Dropped;
-    }
+    self.attempts.lock().remove(&self.to);
   }
 }
 
-/// A dial, and its entry, which goes with it: also if it was never polled.
+/// A dial, and its entry, which ends with it: also if it was never polled.
 struct WithAttempt {
   dial: Pin<Box<dyn QuicDial<ClientConnection>>>,
-  attempt: Attempt,
+  _attempt: Attempt,
 }
 
 impl Future for WithAttempt {
   type Output = Result<ClientConnection, Error>;
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let end = self.dial.as_mut().poll(cx);
-    self.attempt.has_ended = end.is_ready();
-    end
+    self.dial.as_mut().poll(cx)
   }
 }
 

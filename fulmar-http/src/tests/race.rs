@@ -21,7 +21,7 @@ use std::{
   pin::{Pin, pin},
   rc::Rc,
   sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
   },
   task::{Context, Poll, Waker, ready},
@@ -200,19 +200,15 @@ impl Line {
 ///
 /// - TCP begins when HTTP/3 fails, after 100 ms if no packet has come back by then, or after 200 ms.
 ///   A packet at 100 ms has come back. If HTTP/3 is ready by then, or in that moment, TCP does not
-///   begin at all. Where HTTP/3 has no start, TCP begins with it.
+///   begin at all.
 /// - The first that is ready is the result, and HTTP/3 if both are ready in one moment.
 /// - One that fails waits for the other. If both have failed the error is that of TCP, at the moment of
 ///   the later failure.
 /// - HTTP/3 has failed at this origin if TCP was ready and HTTP/3 was not in the end, but for a failure
 ///   of the kind `Connect` before anything was heard.
-fn expected(has_start: bool, quic: End, heard: Option<u64>, tcp: End) -> Line {
+fn expected(quic: End, heard: Option<u64>, tcp: End) -> Line {
   let heard_by = |at: u64| heard.is_some_and(|heard| heard <= at);
-  let alone = match has_start {
-    true if heard_by(100) => 200,
-    true => 100,
-    false => 0,
-  };
+  let alone = if heard_by(100) { 200 } else { 100 };
   let tcp_begun = match quic {
     End::Ready(at) if at <= alone => None,
     End::Fails(at, _) => Some(at.min(alone)),
@@ -274,7 +270,7 @@ fn expected(has_start: bool, quic: End, heard: Option<u64>, tcp: End) -> Line {
 }
 
 /// What the race does.
-async fn seen(has_start: bool, quic: End, heard: Option<u64>, over_tcp: End) -> Line {
+async fn seen(quic: End, heard: Option<u64>, over_tcp: End) -> Line {
   let since = Instant::now();
   let elapsed = || since.elapsed().as_millis() as u64;
   let tcp_begun = Rc::new(Cell::new(None));
@@ -286,10 +282,7 @@ async fn seen(has_start: bool, quic: End, heard: Option<u64>, over_tcp: End) -> 
       tcp(over_tcp, token)
     }
   };
-  let mut race = Race::<TokioRuntime, (), (), _>::new(Box::pin(Quic::new(quic, heard)), start);
-  if !has_start {
-    race = race.without_start();
-  }
+  let race = Race::<TokioRuntime, (), (), _>::new(Box::pin(Quic::new(quic, heard)), start);
   let mut race = pin!(race);
   let result = timeout(LONG, race.as_mut()).await;
   let moment = result.is_ok().then(elapsed);
@@ -325,9 +318,12 @@ async fn seen(has_start: bool, quic: End, heard: Option<u64>, over_tcp: End) -> 
   }
 }
 
-/// Runs every order in which the two sides can end, and the first packet can come back. Gives the
-/// number of the lines, and a digest of what the rules say.
-async fn whole_table(has_start: bool) -> (usize, u64) {
+/// Every order in which the two sides can end, and the first packet can come back.
+#[tokio::test(start_paused = true)]
+async fn every_order() {
+  /// Of the whole table, as it was written from the rules alone.
+  const DIGEST: u64 = 0xf6b4_e20d_e324_d53e;
+
   let ready = MOMENTS.map(End::Ready);
   let fails = |kind| MOMENTS.map(|ms| End::Fails(ms, kind));
   let timed_out = ErrorKind::Timeout(Phase::Connect);
@@ -346,9 +342,9 @@ async fn whole_table(has_start: bool) -> (usize, u64) {
   for &quic in &quic {
     for &heard in &heard {
       for &tcp in &tcp {
-        let line = expected(has_start, quic, heard, tcp);
+        let line = expected(quic, heard, tcp);
         assert_eq!(
-          seen(has_start, quic, heard, tcp).await,
+          seen(quic, heard, tcp).await,
           line,
           "HTTP/3 {quic:?}, heard {heard:?}, TCP {tcp:?}"
         );
@@ -360,24 +356,8 @@ async fn whole_table(has_start: bool) -> (usize, u64) {
       }
     }
   }
-  (lines, digest)
-}
-
-#[tokio::test(start_paused = true)]
-async fn every_order() {
-  /// Of the whole table, as it was written from the rules alone.
-  const DIGEST: u64 = 0xf6b4_e20d_e324_d53e;
-
-  let (lines, digest) = whole_table(true).await;
   assert_eq!(lines, 12_025);
   assert_eq!(digest, DIGEST, "the table itself has changed: {digest:#x}");
-}
-
-/// The same where HTTP/3 has had its start already.
-#[tokio::test(start_paused = true)]
-async fn every_order_without_a_start() {
-  let (lines, _) = whole_table(false).await;
-  assert_eq!(lines, 12_025);
 }
 
 /// What can be said by anybody on the path, or by our own system, says nothing about an origin.
@@ -400,7 +380,7 @@ fn counts_is_for_the_origin() {
 
 /// Dials over HTTP/3 to which nothing ever comes back. They never end, or fail.
 struct StuckDialer {
-  end: Mutex<End>,
+  end: End,
   dials: AtomicUsize,
   /// Each dial has a clone of it.
   token: Arc<()>,
@@ -409,15 +389,10 @@ struct StuckDialer {
 impl StuckDialer {
   fn new(end: End) -> Arc<Self> {
     Arc::new(Self {
-      end: Mutex::new(end),
+      end,
       dials: AtomicUsize::new(0),
       token: Arc::new(()),
     })
-  }
-
-  /// How the dials from now on end.
-  fn set(&self, end: End) {
-    *self.end.lock().unwrap() = end;
   }
 
   fn dials(&self) -> usize {
@@ -454,7 +429,7 @@ impl QuicDialer for StuckDialer {
   fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
     self.dials.fetch_add(1, Ordering::Relaxed);
     Box::pin(Stuck {
-      dial: Quic::new(*self.end.lock().unwrap(), None),
+      dial: Quic::new(self.end, None),
       _token: Arc::clone(&self.token),
     })
   }
@@ -480,14 +455,14 @@ async fn one_attempt() {
 
   // It was never polled.
   drop(first);
-  let (mut second, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let mut second = h3.dial(&one).expect("the entry is gone with the dial");
   assert!(poll_once(second.as_mut()).is_pending());
   assert!(h3.dial(&one).is_none());
   drop(second);
 
   // A race holds it, and is dropped under way.
   let start = || -> Dial<()> { Box::pin(pending()) };
-  let (quic, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let quic = h3.dial(&one).expect("the entry is gone with the dial");
   let mut race = Box::pin(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
   assert!(h3.dial(&one).is_none());
@@ -498,10 +473,10 @@ async fn one_attempt() {
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
   let h3 = Arc::new(Http3::over(fails, at(), None));
-  let (quic, _) = h3.dial(&one).unwrap();
+  let quic = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  let (late, _) = h3.dial(&one).expect("the entry is gone with the failure");
+  let late = h3.dial(&one).expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
   let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone()));
@@ -511,48 +486,6 @@ async fn one_attempt() {
   assert!(h3.has_failed(&one) && !h3.has_failed(&two));
   assert!(h3.dial(&one).is_none());
   assert!(h3.dial(&two).is_some());
-}
-
-/// The start belongs to the origin. An attempt whose caller has given up leaves none for the next
-/// one, until an attempt has ended there.
-#[tokio::test(start_paused = true)]
-async fn one_start() {
-  let one = Origin::parse("https://one.example").unwrap();
-  let two = Origin::parse("https://two.example").unwrap();
-  let quic = StuckDialer::new(End::Never);
-  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()], None);
-  let h3 = Arc::new(h3);
-
-  // The first one is never polled.
-  let (attempt, has_start) = h3.dial(&one).unwrap();
-  assert!(has_start);
-  drop(attempt);
-  for _ in 0..2 {
-    let (mut attempt, has_start) = h3.dial(&one).unwrap();
-    assert!(!has_start, "nobody has waited for the end");
-    assert!(poll_once(attempt.as_mut()).is_pending());
-  }
-  let (_, has_start) = h3.dial(&two).unwrap();
-  assert!(has_start, "it is another origin");
-
-  // This failure says nothing about the origin, and still it is an end.
-  quic.set(End::Fails(0, ErrorKind::Connect));
-  let (mut attempt, has_start) = h3.dial(&one).unwrap();
-  assert!(!has_start, "nobody has waited for the end");
-  assert!(poll_once(attempt.as_mut()).is_ready());
-  drop(attempt);
-
-  // One that goes on behind TCP has not been given up.
-  quic.set(End::Fails(50, ErrorKind::Connect));
-  let (attempt, has_start) = h3.dial(&one).unwrap();
-  assert!(has_start, "an attempt has ended");
-  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone());
-  let late = tokio::spawn(late);
-  sleep(ms(49)).await;
-  assert!(h3.dial(&one).is_none(), "it is under way");
-  late.await.unwrap();
-  let (_, has_start) = h3.dial(&one).unwrap();
-  assert!(has_start, "the late one has ended");
 }
 
 const URL: &str = "https://one.example/";
@@ -580,17 +513,23 @@ fn client(
 }
 
 /// UDP is dropped without a word, and each caller gives up before HTTP/3 has had its start and TCP
-/// is ready behind it. The first one has waited in vain. The second one has TCP at once, and all
-/// the others with it.
+/// is ready behind it. The race goes on without the one that has begun it, and who dials meanwhile
+/// has TCP at once. So only the first few go without an answer.
 #[tokio::test(start_paused = true)]
 async fn callers_who_give_up() {
-  // How long a caller waits, how long TCP takes, and how long it is until the next caller comes.
-  for (total, tcp, gap) in [
-    (80, 5, 500),
-    (80, 5, 20),
-    (50, 2, 10),
-    (100, 5, 100),
-    (120, 30, 40),
+  // How long a caller waits, how long TCP takes, how long it is until the next caller comes, and how
+  // many go without an answer.
+  for (total, tcp, gap, lost) in [
+    (80, 5, 500, 1),
+    (80, 5, 20, 1),
+    (50, 2, 10, 1),
+    (100, 5, 100, 1),
+    (120, 30, 40, 1),
+    // The next one comes before TCP is ready.
+    (80, 5, 4, 3),
+    (80, 5, 2, 4),
+    (120, 30, 20, 2),
+    (150, 60, 30, 2),
   ] {
     let label = format!("total {total}, TCP {tcp}, one each {gap} ms");
     let quic = StuckDialer::new(End::Never);
@@ -604,15 +543,21 @@ async fn callers_who_give_up() {
         client.send_request(request).await
       }
     });
-    let mut heard = join_all(callers).await.into_iter();
-    let first = heard.next().unwrap().unwrap_err();
-    let kind = first.error().kind();
-    assert_eq!(kind, ErrorKind::Timeout(Phase::Total), "{label}");
-    for (caller, answer) in (1..).zip(heard) {
-      let status = answer.map(|answer| answer.status());
-      assert_eq!(status.ok(), Some(StatusCode::OK), "{label}: {caller}");
+    let answers = join_all(callers).await;
+    for (caller, answer) in answers.into_iter().enumerate() {
+      match answer {
+        Ok(answer) => {
+          assert_eq!(answer.status(), StatusCode::OK, "{label}: {caller}");
+          assert!(caller >= lost, "{label}: {caller}");
+        }
+        Err(failed) => {
+          assert!(caller < lost, "{label}: {caller}, {failed:?}");
+          let kind = failed.error().kind();
+          assert_eq!(kind, ErrorKind::Timeout(Phase::Total), "{label}: {caller}");
+        }
+      }
     }
-    assert_eq!(quic.dials(), 2, "{label}: HTTP/3 is still tried beside TCP");
+    assert_eq!(quic.dials(), 1, "{label}: one attempt for all of them");
   }
 }
 

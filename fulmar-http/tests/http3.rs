@@ -1921,33 +1921,6 @@ async fn dropped_at_every_pending() {
   }
 }
 
-/// Whoever gives up on HTTP/3 leaves no start for it, so the next one has TCP at once beside it.
-/// When that attempt has ended, HTTP/3 has a start again.
-#[tokio::test]
-async fn the_start_is_for_the_origin() {
-  // TCP begins, and is never ready. So each answer comes over HTTP/3.
-  let world = World::new(Setup {
-    tcp: OverTcp::Silent,
-    ..Setup::default()
-  });
-  let client = world.client();
-  for round in 0..3 {
-    let given_up = client.send_request(world.get(WARM));
-    assert!(polled(1, given_up).await.is_none());
-    let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
-    assert_eq!(heard, answer(200, Version::H3));
-    eventually("it is closed", || {
-      if client.stats().shared() > 0 {
-        world.quic().order(Order::Close(Code::NO_ERROR));
-      }
-      client.stats() == PoolStats::default()
-    })
-    .await;
-    // The second one has made it. The first one was gone before the start was over.
-    assert_eq!(world.silent_connections(), 1, "round {round}");
-  }
-}
-
 /// HTTP/3 is ready behind TCP. The first request does not wait for it, and the next one has it.
 #[tokio::test]
 async fn late_and_offered() {
