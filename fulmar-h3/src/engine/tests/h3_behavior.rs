@@ -2571,7 +2571,7 @@ fn what_goes_out_is_what_was_given() {
     assert_eq!(validate_request_head(&h), Err(InvalidHead::Reserved));
   }
 
-  // Row 11: two host lines, empty host, host on plain CONNECT -> InvalidHead::Host
+  // Row 11: two host lines, empty host, missing authority+host, host on plain CONNECT -> InvalidHead::Host
   {
     let mut two = make_req(Method::GET, "https://a.example/p?q=%2f");
     two.fields_mut().append("host", "a").unwrap();
@@ -2581,6 +2581,22 @@ fn what_goes_out_is_what_was_given() {
     let mut empty = make_req(Method::GET, "https://a.example/p?q=%2f");
     empty.fields_mut().append("host", "").unwrap();
     assert_eq!(validate_request_head(&empty), Err(InvalidHead::Host));
+
+    let no_auth = make_raw_req(b"GET", Some(b"https"), b"", Some(b"/"), None);
+    let err = validate_request_head(&no_auth).unwrap_err();
+    assert_eq!(err, InvalidHead::Host);
+    let msg = err.to_string();
+    assert!(
+      msg.contains("missing") && msg.contains("authority") && msg.contains("host"),
+      "InvalidHead::Host Display must name missing authority/host, got: {msg}"
+    );
+
+    let mut host_only = make_raw_req(b"GET", Some(b"https"), b"", Some(b"/"), None);
+    host_only.fields_mut().append("host", "a.example").unwrap();
+    assert_eq!(
+      validate_request_head(&host_only),
+      Ok(Some(b"a.example".as_slice()))
+    );
 
     let mut plain_c = make_raw_req(b"CONNECT", Some(b"https"), b"a.example:443", None, None);
     plain_c
@@ -3900,6 +3916,31 @@ fn the_order_in_which_a_request_is_refused() {
   assert_eq!(
     e1.source().and_then(|s| s.downcast_ref::<InvalidHead>()),
     Some(&InvalidHead::Reserved)
+  );
+
+  // Missing authority + no host header -> InvalidMessage (Unprocessed) with InvalidHead::Host before sending.
+  let no_auth_head = make_raw_req(b"GET", Some(b"https"), b"", Some(b"/no-auth"), None);
+  let ref_auth = client
+    .request(
+      start,
+      cid,
+      no_auth_head,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap_err();
+  let (e_auth, h_auth) = ref_auth.into_parts();
+  assert_eq!(
+    (e_auth.kind(), e_auth.retry_class()),
+    (ErrorKind::InvalidMessage, RetryClass::Unprocessed)
+  );
+  assert_eq!(h_auth.path(), "/no-auth");
+  assert_eq!(
+    e_auth
+      .source()
+      .and_then(|s| s.downcast_ref::<InvalidHead>()),
+    Some(&InvalidHead::Host)
   );
 
   // Without bad head: past deadline + full queue -> Timeout(Total) (Unprocessed, head returned)!
