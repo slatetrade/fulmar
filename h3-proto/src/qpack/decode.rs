@@ -84,6 +84,7 @@ impl CachedStr {
     ))
   }
 
+  #[inline]
   fn span(self) -> (usize, usize) {
     let start = u16::try_from(self.0.wrapping_shr(START_SHIFT) & SPAN_MASK).unwrap_or(u16::MAX);
     let len = u16::try_from(self.0 & SPAN_MASK).unwrap_or(u16::MAX);
@@ -117,6 +118,7 @@ impl CachedStr {
     }
   }
 
+  #[inline(always)]
   fn resolve_value<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a [u8], QpackError> {
     match self.0.wrapping_shr(TAG_SHIFT) {
       TAG_STATIC_NAME => {
@@ -403,13 +405,13 @@ impl FieldLines<'_> {
       } => {
         let Some(a) = lines
           .get(a_mark)
-          .and_then(|line| line.value.resolve_value(*input, *scratch).ok())
+          .and_then(|line| line.value.resolve_value(input, scratch).ok())
         else {
           return false;
         };
         let Some(b) = lines
           .get(b_mark)
-          .and_then(|line| line.value.resolve_value(*input, *scratch).ok())
+          .and_then(|line| line.value.resolve_value(input, scratch).ok())
         else {
           return false;
         };
@@ -424,8 +426,8 @@ impl FieldLines<'_> {
       }
       FieldLinesInner::Stream { input, scratch, .. } => {
         let (Some(a), Some(b)) = (
-          stream_value_at(*input, a_mark),
-          stream_value_at(*input, b_mark),
+          stream_value_at(input, a_mark),
+          stream_value_at(input, b_mark),
         ) else {
           return false;
         };
@@ -568,6 +570,7 @@ fn next_cached<'a>(
 /// returning index-based descriptors for the name, value, and RFC 9204 §7.1.3
 /// never-indexed (`N`) flag. This phase only reads `input` and writes `*pos`
 /// (it materializes no borrows).
+#[inline(always)]
 fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackError> {
   let &b = input
     .get(*pos)
@@ -620,6 +623,7 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackEr
 }
 
 /// Parses a value string: H is bit 7, the length uses a 7-bit prefix.
+#[inline]
 fn parse_value(input: &[u8], pos: &mut usize) -> Result<Src, QpackError> {
   let &b = input
     .get(*pos)
@@ -636,6 +640,7 @@ fn parse_value(input: &[u8], pos: &mut usize) -> Result<Src, QpackError> {
 /// Bounds-checks the `[start, start + len)` span of `input`, returning the bytes
 /// or [`QpackError::Truncated`] if it runs off the end (or `start + len`
 /// overflows).
+#[inline]
 fn checked_span(input: &[u8], start: usize, len: usize) -> Result<&[u8], QpackError> {
   let end = start
     .checked_add(len)
@@ -647,6 +652,7 @@ fn checked_span(input: &[u8], start: usize, len: usize) -> Result<&[u8], QpackEr
 
 /// Records a string span of `len` bytes at `*pos`, advancing `*pos` past it.
 /// Bounds-checks the span (truncated input → [`QpackError::Truncated`]).
+#[inline]
 fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Src, QpackError> {
   let len = usize::try_from(len).map_err(|_| QpackError::BadInteger)?;
   let start = *pos;
@@ -660,6 +666,7 @@ fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Sr
 }
 
 /// Looks up a static-table entry, rejecting out-of-range indices.
+#[inline]
 fn static_pair(index: u64) -> Result<(&'static str, &'static str), QpackError> {
   let index = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
   static_table::entry(index).ok_or(QpackError::BadStaticIndex)

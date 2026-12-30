@@ -280,7 +280,11 @@ fn validate_with(
   let mut line_count: usize = 0;
   let mut decoded_bytes: usize = 0;
   loop {
-    let line_mark = headers.mark();
+    let line_mark = if kind == MessageKind::Request {
+      headers.mark()
+    } else {
+      0
+    };
     match headers.next() {
       Ok(None) => break,
       Ok(Some(pair)) => {
@@ -310,7 +314,7 @@ fn validate_with(
             continue;
           }
           scan.any_pseudo = true;
-          if pseudo == "authority" {
+          if kind == MessageKind::Request && pseudo == "authority" {
             authority_mark = Some(line_mark);
           }
           record_pseudo(&mut scan, pseudo, value);
@@ -323,7 +327,7 @@ fn validate_with(
           if crate::capsule::is_forbidden_capsule_header(name) {
             scan.forbidden_capsule_hdr = true;
           }
-          if name == "host" {
+          if kind == MessageKind::Request && name == "host" {
             record_host(&mut scan, value);
             host_mark = Some(line_mark);
           }
