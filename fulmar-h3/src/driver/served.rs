@@ -551,6 +551,7 @@ pub(crate) fn whole<S: Sharing, E: ServerEngine>(
     && port.cell.is_some()
   {
     port.arrived.clear();
+    port.end = None;
     if let Some(cell) = port.cell.take()
       && !port.cell_ended
     {
