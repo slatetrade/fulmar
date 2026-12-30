@@ -11,6 +11,7 @@ use crate::{
   Limits,
   engine::{
     Conn, class, closed_error,
+    datagrams::is_datagram_protocol,
     facts::{End, Facts},
     headers::{
       AutoResponseHeaders, DecodeHeadError, RequestHeaders, ResponseHeaders, TrailerHeaders,
@@ -18,10 +19,10 @@ use crate::{
       response_priority_override, validate_request_head,
     },
     stream::{
-      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT,
-      EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece, RxState,
-      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TUNNEL_END_TIMEOUT,
-      TxState, WRITE_PROGRESS_THRESHOLD,
+      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_DATAGRAM, EV_FAILED, EV_HEAD, EV_READABLE,
+      EV_SENT, EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece,
+      RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream,
+      TUNNEL_END_TIMEOUT, TxState, WRITE_PROGRESS_THRESHOLD,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -1424,6 +1425,8 @@ impl<Ro: Role> Conn<Ro> {
         (EV_STOPPED, Event::Stopped(key))
       } else if (mask & EV_BODY_LATE) != 0 {
         (EV_BODY_LATE, Event::BodyLate(key))
+      } else if (mask & EV_DATAGRAM) != 0 {
+        (EV_DATAGRAM, Event::Datagram(key))
       } else {
         (EV_FAILED, Event::Failed(key))
       };
@@ -1951,6 +1954,7 @@ impl<Ro: Role> Conn<Ro> {
       if let Some((req_head, expects_continue, prio_override)) = decoded_req {
         s.req_is_head = req_head.method() == &Method::HEAD;
         s.connect = req_head.method() == &Method::CONNECT;
+        s.takes_datagrams = s.connect && is_datagram_protocol(req_head.protocol());
         if s.connect {
           s.max_body = None;
         }
@@ -3331,6 +3335,7 @@ impl<Ro: Role> Conn<Ro> {
       s.raw.trailers = None;
       s.raw.end = false;
     }
+    self.drop_out_datagrams(slot, sc);
     self.remove_from_sched(slot, place);
 
     #[cfg(test)]
@@ -3425,6 +3430,7 @@ impl<Ro: Role> Conn<Ro> {
         s.blocked = false;
         s.rest = QuicBytes::new();
       }
+      self.drop_out_datagrams(slot, sc);
       self.look(slot, sc.now, sc.timeouts);
       self.free(slot, sc);
       return;
@@ -3486,6 +3492,7 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
         if tx != TxState::Done {
+          self.drop_out_datagrams(slot, sc);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3562,6 +3569,7 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
         if tx != TxState::Done {
+          self.drop_out_datagrams(slot, sc);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3596,6 +3604,11 @@ impl<Ro: Role> Conn<Ro> {
     }) else {
       return;
     };
+    self.drop_in_datagrams(slot, sc);
+    self.drop_out_datagrams(slot, sc);
+    if let Some(s) = self.streams.get_mut(slot) {
+      s.datagrams = None;
+    }
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
       if let Some(s) = self.streams.get_mut(slot) {
@@ -4205,6 +4218,7 @@ impl<Ro: Role> Conn<Ro> {
         s.raw.end = true;
         s.raw.trailers = trailers;
       }
+      self.drop_out_datagrams(slot, sc);
       return Ok(());
     }
 
@@ -4244,6 +4258,7 @@ impl<Ro: Role> Conn<Ro> {
         if let Some(s) = self.streams.get_mut(slot) {
           s.tx = TxState::Ending;
         }
+        self.drop_out_datagrams(slot, sc);
         self.ensure_listed(slot);
         self.look(slot, sc.now, sc.timeouts);
         self.fresh = true;

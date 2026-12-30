@@ -1,0 +1,446 @@
+//! Engine-side RFC 9297 HTTP/3 datagram state, bounded per-stream queues, round-robin
+//! scheduling, and QUIC/HTTP/3 counter synchronization.
+
+use crate::{
+  engine::{
+    Conn,
+    h3::Scratch,
+    stream::{EV_DATAGRAM, TxState},
+    types::{DatagramError, Stage, Stats},
+  },
+  quic::{QuicBytes, SendDatagramError, h3_stream_id},
+};
+use fulmar_proto::Bytes;
+use h3_proto::{Error as H3ProtoError, Role};
+use std::collections::VecDeque;
+
+/// Fixed per-entry accounting overhead added to each queued datagram payload length.
+pub(crate) const ENTRY_OVERHEAD: usize = 64;
+
+/// Returns whether `:protocol` names an HTTP/3 datagram-capable Extended CONNECT protocol
+/// (`"connect-udp"` or `"connect-ip"`, ASCII case-insensitive).
+#[inline]
+pub(crate) fn is_datagram_protocol(protocol: Option<&str>) -> bool {
+  protocol
+    .is_some_and(|p| p.eq_ignore_ascii_case("connect-udp") || p.eq_ignore_ascii_case("connect-ip"))
+}
+
+/// Immediate datagram sendability for one stream, distinguishing "not known yet" from "never".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaySend {
+  Max(usize),
+  NotYet,
+  Never,
+  Closed,
+}
+
+/// Per-connection HTTP/3 datagram scheduler and counter sync state, allocated only when
+/// `Limits::datagram_buffer` is nonzero.
+pub(crate) struct ConnDatagrams {
+  pub(crate) ring: VecDeque<u32>,
+  pub(crate) arrived: bool,
+  pub(crate) blocked: bool,
+  pub(crate) max: Option<usize>,
+  pub(crate) agreed: bool,
+  pub(crate) peer_settings_seen: bool,
+  pub(crate) rx_seen: u64,
+  pub(crate) tx_seen: u64,
+  pub(crate) rx_taken: u64,
+}
+
+impl ConnDatagrams {
+  pub(crate) fn new() -> Self {
+    Self {
+      ring: VecDeque::new(),
+      arrived: false,
+      blocked: false,
+      max: None,
+      agreed: false,
+      peer_settings_seen: false,
+      rx_seen: 0,
+      tx_seen: 0,
+      rx_taken: 0,
+    }
+  }
+}
+
+/// Per-stream inbound and outbound datagram queues, allocated lazily on first datagram.
+#[derive(Default)]
+pub(crate) struct StreamDatagrams {
+  pub(crate) out: VecDeque<Bytes>,
+  pub(crate) out_bytes: usize,
+  pub(crate) in_q: VecDeque<Bytes>,
+  pub(crate) in_bytes: usize,
+  pub(crate) on_ring: bool,
+}
+
+impl StreamDatagrams {
+  fn pop_out(&mut self) -> (Option<Bytes>, bool) {
+    let item = self.out.pop_front();
+    if let Some(ref b) = item {
+      self.out_bytes = self
+        .out_bytes
+        .saturating_sub(b.len().saturating_add(ENTRY_OVERHEAD));
+    }
+    let more = !self.out.is_empty();
+    self.on_ring = more;
+    (item, more)
+  }
+}
+
+/// Appends `payload` to `queue` bounded by `limit` (each entry counts as `len + 64`),
+/// evicting the oldest entries first and returning how many entries were dropped.
+fn push_bounded(
+  queue: &mut VecDeque<Bytes>,
+  used: &mut usize,
+  payload: Bytes,
+  limit: usize,
+) -> u64 {
+  let weight = payload.len().saturating_add(ENTRY_OVERHEAD);
+  let mut dropped = 0u64;
+  while !queue.is_empty() && used.saturating_add(weight) > limit {
+    if let Some(old) = queue.pop_front() {
+      *used = used.saturating_sub(old.len().saturating_add(ENTRY_OVERHEAD));
+      dropped = dropped.saturating_add(1);
+    }
+  }
+  if used.saturating_add(weight) <= limit {
+    *used = used.saturating_add(weight);
+    queue.push_back(payload);
+  } else {
+    dropped = dropped.saturating_add(1);
+  }
+  dropped
+}
+
+impl<Ro: Role> Conn<Ro> {
+  pub(crate) fn may_send_datagram(&self, slot: u32) -> MaySend {
+    let Some(s) = self.streams.get(slot) else {
+      return MaySend::Closed;
+    };
+    if self.datagrams.is_none() || !s.takes_datagrams {
+      return MaySend::Never;
+    }
+    if matches!(self.stage, Stage::Closing | Stage::Closed)
+      || self.lost.is_some()
+      || self.ended_local
+      || self.drained_from_quic
+      || s.raw.end
+      || matches!(
+        s.tx,
+        TxState::Idle | TxState::Ending | TxState::Sent | TxState::Done | TxState::Held(_)
+      )
+    {
+      return MaySend::Closed;
+    }
+    let Some(id) = s.id else {
+      return MaySend::NotYet;
+    };
+    let h3_id = h3_stream_id(id);
+    match self.core.start_datagram(h3_id, 0) {
+      Ok(_) => self
+        .core
+        .max_datagram_payload_size(h3_id)
+        .map_or(MaySend::Closed, MaySend::Max),
+      Err(H3ProtoError::WouldBlock) => MaySend::NotYet,
+      Err(H3ProtoError::DatagramUnsupported | H3ProtoError::DatagramTooLarge) => MaySend::Never,
+      Err(_) => MaySend::Closed,
+    }
+  }
+
+  pub(crate) fn send_datagram(
+    &mut self,
+    slot: u32,
+    payload: Bytes,
+    sc: &mut Scratch<'_>,
+  ) -> Result<(), DatagramError> {
+    // Sending never waits. What does not go out now lies in the queue of its tunnel, and when
+    // that is full its oldest one goes.
+    match self.may_send_datagram(slot) {
+      MaySend::Never => return Err(DatagramError::Unsupported),
+      MaySend::Closed => return Err(DatagramError::Closed),
+      MaySend::Max(limit) if payload.len() > limit => return Err(DatagramError::TooLarge),
+      MaySend::Max(_) | MaySend::NotYet => {}
+    }
+    let limit = sc.limits.datagram_buffer();
+    let Some(s) = self.streams.get_mut(slot) else {
+      return Err(DatagramError::Closed);
+    };
+    let sdg = s
+      .datagrams
+      .get_or_insert_with(|| Box::new(StreamDatagrams::default()));
+    let dropped = push_bounded(&mut sdg.out, &mut sdg.out_bytes, payload, limit);
+    sc.stats.http_datagrams_dropped_out =
+      sc.stats.http_datagrams_dropped_out.saturating_add(dropped);
+    if !sdg.on_ring {
+      sdg.on_ring = true;
+      if let Some(cdg) = self.datagrams.as_deref_mut() {
+        cdg.ring.push_back(slot);
+      }
+    }
+    self.fresh = true;
+    Ok(())
+  }
+
+  pub(crate) fn take_datagram(&mut self, slot: u32) -> Option<Bytes> {
+    let sdg = self.streams.get_mut(slot)?.datagrams.as_deref_mut()?;
+    let payload = sdg.in_q.pop_front()?;
+    sdg.in_bytes = sdg
+      .in_bytes
+      .saturating_sub(payload.len().saturating_add(ENTRY_OVERHEAD));
+    Some(payload)
+  }
+
+  pub(crate) fn sync_datagrams(&mut self, sc: &mut Scratch<'_>) {
+    // How long one may be is looked at in every turn, and every tunnel hears when it changes.
+    let Some(cdg) = self.datagrams.as_deref_mut() else {
+      return;
+    };
+    let q = self.quic.stats();
+    let (rx, tx) = (q.frame_rx.datagram, q.frame_tx.datagram);
+    sc.stats.http_datagrams_in = sc
+      .stats
+      .http_datagrams_in
+      .saturating_add(rx.saturating_sub(cdg.rx_seen));
+    sc.stats.http_datagrams_out = sc
+      .stats
+      .http_datagrams_out
+      .saturating_add(tx.saturating_sub(cdg.tx_seen));
+    cdg.rx_seen = rx;
+    cdg.tx_seen = tx;
+
+    let max = self.quic.datagrams().max_size();
+    let mut changed = false;
+    if max != cdg.max {
+      cdg.max = max;
+      self
+        .core
+        .set_peer_max_datagram_size(max.map(|n| n.saturating_add(1)));
+      changed = true;
+    }
+    let agreed = self.core.can_send_datagrams();
+    if agreed != cdg.agreed {
+      cdg.agreed = agreed;
+      changed = true;
+    }
+    if self.peer_settings_received && !cdg.peer_settings_seen {
+      cdg.peer_settings_seen = true;
+      changed = true;
+    }
+    if changed {
+      if !cdg.ring.is_empty() {
+        self.fresh = true;
+      }
+      for slot in self.streams.all_indices() {
+        if self.streams.get(slot).is_some_and(|s| s.takes_datagrams) {
+          self.mark_stream(slot, EV_DATAGRAM);
+        }
+      }
+    }
+  }
+
+  pub(crate) fn sync_datagrams_out(&mut self, stats: &mut Stats) {
+    if let Some(cdg) = self.datagrams.as_deref_mut() {
+      let tx = self.quic.stats().frame_tx.datagram;
+      stats.http_datagrams_out = stats
+        .http_datagrams_out
+        .saturating_add(tx.saturating_sub(cdg.tx_seen));
+      cdg.tx_seen = tx;
+    }
+  }
+
+  pub(crate) fn read_datagrams(&mut self, sc: &mut Scratch<'_>) -> bool {
+    let arrived = self
+      .datagrams
+      .as_deref_mut()
+      .is_some_and(|cdg| core::mem::replace(&mut cdg.arrived, false));
+    if !arrived || matches!(self.stage, Stage::Closing | Stage::Closed) {
+      return false;
+    }
+    let limit = sc.limits.datagram_buffer();
+    let mut did = false;
+    let mut failed = false;
+    while let Some(frame) = self.quic.datagrams().recv() {
+      did = true;
+      if let Some(cdg) = self.datagrams.as_deref_mut() {
+        cdg.rx_taken = cdg.rx_taken.saturating_add(1);
+      }
+      match self.core.handle_datagram(&frame) {
+        Ok(Some(d)) => {
+          let sid = d.stream_id().get();
+          let payload = Bytes::from(d.payload().to_vec());
+          if let Some(slot) = self.streams.slot_of_id(sid)
+            && let Some(s) = self.streams.get_mut(slot)
+          {
+            let sdg = s
+              .datagrams
+              .get_or_insert_with(|| Box::new(StreamDatagrams::default()));
+            let dropped = push_bounded(&mut sdg.in_q, &mut sdg.in_bytes, payload, limit);
+            sc.stats.http_datagrams_dropped_in =
+              sc.stats.http_datagrams_dropped_in.saturating_add(dropped);
+            self.mark_stream(slot, EV_DATAGRAM);
+          } else {
+            sc.stats.http_datagrams_dropped_in =
+              sc.stats.http_datagrams_dropped_in.saturating_add(1);
+          }
+        }
+        Ok(None) => {
+          sc.stats.http_datagrams_dropped_in = sc.stats.http_datagrams_dropped_in.saturating_add(1);
+        }
+        Err(_) => {
+          failed = true;
+          break;
+        }
+      }
+    }
+    self.flush(sc);
+    // What arrived or was handed over, and was thrown away here, is counted once, wherever that
+    // happened.
+    if !failed && let Some(cdg) = self.datagrams.as_deref_mut() {
+      let quic_dropped = self
+        .quic
+        .stats()
+        .frame_rx
+        .datagram
+        .saturating_sub(cdg.rx_taken);
+      cdg.rx_taken = cdg.rx_taken.saturating_add(quic_dropped);
+      sc.stats.http_datagrams_dropped_in = sc
+        .stats
+        .http_datagrams_dropped_in
+        .saturating_add(quic_dropped);
+    }
+    did
+  }
+
+  fn finish_front_out(&mut self, slot: u32, count_dropped: bool, sc: &mut Scratch<'_>) {
+    let (dropped, more) = self
+      .streams
+      .get_mut(slot)
+      .and_then(|s| s.datagrams.as_deref_mut())
+      .map_or((false, false), |sdg| {
+        let (item, more) = sdg.pop_out();
+        (item.is_some(), more)
+      });
+    if count_dropped && dropped {
+      sc.stats.http_datagrams_dropped_out = sc.stats.http_datagrams_dropped_out.saturating_add(1);
+    }
+    if more && let Some(cdg) = self.datagrams.as_deref_mut() {
+      cdg.ring.push_back(slot);
+    }
+  }
+
+  pub(crate) fn serve_datagrams(&mut self, sc: &mut Scratch<'_>) -> bool {
+    // The engine's queues are the only ones that decide who is next: one datagram for each tunnel
+    // that has some, in turn. In QUIC's own queue, which all tunnels share, there lie 16 KiB at
+    // most. So a tunnel that floods costs its own datagrams and nobody else's.
+    if self
+      .datagrams
+      .as_deref()
+      .is_none_or(|cdg| cdg.blocked || cdg.ring.is_empty())
+    {
+      return false;
+    }
+    let mut moved = false;
+    let mut deferred = Vec::new();
+    while let Some(slot) = self
+      .datagrams
+      .as_deref_mut()
+      .and_then(|cdg| cdg.ring.pop_front())
+    {
+      let Some((id, payload_len)) = self.streams.get(slot).and_then(|s| {
+        let len = s.datagrams.as_deref()?.out.front()?.len();
+        Some((s.id, len))
+      }) else {
+        if let Some(sdg) = self
+          .streams
+          .get_mut(slot)
+          .and_then(|s| s.datagrams.as_deref_mut())
+        {
+          sdg.on_ring = false;
+        }
+        continue;
+      };
+      let Some(id) = id else {
+        deferred.push(slot);
+        continue;
+      };
+      match self.core.start_datagram(h3_stream_id(id), payload_len) {
+        Ok(start) => {
+          let hdr = start.header();
+          let Some(payload) = self
+            .streams
+            .get(slot)
+            .and_then(|s| s.datagrams.as_deref()?.out.front().cloned())
+          else {
+            continue;
+          };
+          let mut buf = Vec::with_capacity(hdr.len().saturating_add(payload.len()));
+          buf.extend_from_slice(hdr);
+          buf.extend_from_slice(&payload);
+          match self.quic.datagrams().send(QuicBytes::from(buf), false) {
+            Ok(()) => {
+              moved = true;
+              self.finish_front_out(slot, false, sc);
+            }
+            Err(SendDatagramError::Blocked(_)) => {
+              if let Some(cdg) = self.datagrams.as_deref_mut() {
+                cdg.blocked = true;
+                cdg.ring.push_front(slot);
+              }
+              break;
+            }
+            Err(_) => self.finish_front_out(slot, true, sc),
+          }
+        }
+        Err(H3ProtoError::WouldBlock) => {
+          if let Some(cdg) = self.datagrams.as_deref_mut() {
+            cdg.ring.push_front(slot);
+          }
+          break;
+        }
+        Err(H3ProtoError::DatagramTooLarge) => self.finish_front_out(slot, true, sc),
+        Err(_) => {
+          self.drop_out_datagrams(slot, sc);
+          self.mark_stream(slot, EV_DATAGRAM);
+        }
+      }
+    }
+    if let Some(cdg) = self.datagrams.as_deref_mut() {
+      cdg.ring.extend(deferred);
+    }
+    moved
+  }
+
+  pub(crate) fn drop_out_datagrams(&mut self, slot: u32, sc: &mut Scratch<'_>) {
+    let dropped = self
+      .streams
+      .get_mut(slot)
+      .and_then(|s| s.datagrams.as_deref_mut())
+      .map_or(0u64, |sdg| {
+        let n = sdg.out.len() as u64;
+        sdg.out.clear();
+        sdg.out_bytes = 0;
+        sdg.on_ring = false;
+        n
+      });
+    if let Some(cdg) = self.datagrams.as_deref_mut() {
+      cdg.ring.retain(|&entry| entry != slot);
+    }
+    sc.stats.http_datagrams_dropped_out =
+      sc.stats.http_datagrams_dropped_out.saturating_add(dropped);
+  }
+
+  pub(crate) fn drop_in_datagrams(&mut self, slot: u32, sc: &mut Scratch<'_>) {
+    let dropped = self
+      .streams
+      .get_mut(slot)
+      .and_then(|s| s.datagrams.as_deref_mut())
+      .map_or(0u64, |sdg| {
+        let n = sdg.in_q.len() as u64;
+        sdg.in_q.clear();
+        sdg.in_bytes = 0;
+        n
+      });
+    sc.stats.http_datagrams_dropped_in = sc.stats.http_datagrams_dropped_in.saturating_add(dropped);
+  }
+}

@@ -13,7 +13,7 @@ pub(crate) use quinn_proto::{
   ClientConfig as QuicClientConfig, ClosedStream, ConnectError, Connection, ConnectionError,
   ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, Dir, EcnCodepoint,
   Endpoint, EndpointConfig, EndpointEvent, Event as QuicEvent, FinishError, IdleTimeout, Incoming,
-  InvalidCid, RandomConnectionIdGenerator, ReadError, ReadableError,
+  InvalidCid, RandomConnectionIdGenerator, ReadError, ReadableError, SendDatagramError,
   ServerConfig as QuicServerConfig, StreamEvent, StreamId, Transmit as QuicTransmit,
   TransportConfig, VarInt, WriteError, Written,
 };

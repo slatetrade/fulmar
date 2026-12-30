@@ -155,7 +155,7 @@ const _: () = {
 
 /// Atomic [`Stats`] storage backed by role-sized counters.
 pub(crate) trait HubStatsOps: Send + Sync {
-  fn new(stats: Stats) -> Self;
+  fn new(stats: Stats, datagrams: bool) -> Self;
   fn publish(&self, next: &Stats);
   fn load(&self) -> Stats;
 }
@@ -249,6 +249,45 @@ impl<S: Sharing> DriverRole<S> for Server {
   }
 }
 
+/// Atomically published HTTP datagram counters, allocated on a client hub only when
+/// `Limits::datagram_buffer` is nonzero.
+struct HttpDatagramHubStats([AtomicU64; 4]);
+
+impl HttpDatagramHubStats {
+  fn new(s: &Stats) -> Self {
+    Self([
+      AtomicU64::new(s.http_datagrams_in),
+      AtomicU64::new(s.http_datagrams_out),
+      AtomicU64::new(s.http_datagrams_dropped_in),
+      AtomicU64::new(s.http_datagrams_dropped_out),
+    ])
+  }
+
+  fn publish(&self, s: &Stats) {
+    let vals = [
+      s.http_datagrams_in,
+      s.http_datagrams_out,
+      s.http_datagrams_dropped_in,
+      s.http_datagrams_dropped_out,
+    ];
+    for (slot, val) in self.0.iter().zip(vals) {
+      if slot.load(Ordering::Relaxed) != val {
+        slot.store(val, Ordering::Relaxed);
+      }
+    }
+  }
+
+  fn load(&self) -> (u64, u64, u64, u64) {
+    let [in_c, out_c, drop_in, drop_out] = &self.0;
+    (
+      in_c.load(Ordering::Relaxed),
+      out_c.load(Ordering::Relaxed),
+      drop_in.load(Ordering::Relaxed),
+      drop_out.load(Ordering::Relaxed),
+    )
+  }
+}
+
 /// Compact atomically published [`Stats`] for a single-connection client hub.
 pub(crate) struct ClientHubStats {
   datagrams_in: AtomicU64,
@@ -267,10 +306,11 @@ pub(crate) struct ClientHubStats {
   handshakes_failed: AtomicU8,
   panics: AtomicU8,
   endpoint_panics: AtomicU8,
+  http_datagrams: Option<Box<HttpDatagramHubStats>>,
 }
 
 impl HubStatsOps for ClientHubStats {
-  fn new(stats: Stats) -> Self {
+  fn new(stats: Stats, datagrams: bool) -> Self {
     Self {
       datagrams_in: AtomicU64::new(stats.datagrams_in),
       datagrams_out: AtomicU64::new(stats.datagrams_out),
@@ -288,6 +328,7 @@ impl HubStatsOps for ClientHubStats {
       handshakes_failed: AtomicU8::new(u8::try_from(stats.handshakes_failed).unwrap_or(u8::MAX)),
       panics: AtomicU8::new(u8::try_from(stats.panics).unwrap_or(u8::MAX)),
       endpoint_panics: AtomicU8::new(u8::try_from(stats.endpoint_panics).unwrap_or(u8::MAX)),
+      http_datagrams: datagrams.then(|| Box::new(HttpDatagramHubStats::new(&stats))),
     }
   }
 
@@ -331,9 +372,21 @@ impl HubStatsOps for ClientHubStats {
     update_u8!(handshakes_failed);
     update_u8!(panics);
     update_u8!(endpoint_panics);
+    if let Some(dg) = self.http_datagrams.as_deref() {
+      dg.publish(next);
+    }
   }
 
   fn load(&self) -> Stats {
+    let (
+      http_datagrams_in,
+      http_datagrams_out,
+      http_datagrams_dropped_in,
+      http_datagrams_dropped_out,
+    ) = self
+      .http_datagrams
+      .as_deref()
+      .map_or((0, 0, 0, 0), HttpDatagramHubStats::load);
     Stats {
       datagrams_in: self.datagrams_in.load(Ordering::Relaxed),
       datagrams_out: self.datagrams_out.load(Ordering::Relaxed),
@@ -359,6 +412,10 @@ impl HubStatsOps for ClientHubStats {
       body_in: self.body_in.load(Ordering::Relaxed),
       body_out: self.body_out.load(Ordering::Relaxed),
       surprises: u64::from(self.surprises.load(Ordering::Relaxed)),
+      http_datagrams_in,
+      http_datagrams_out,
+      http_datagrams_dropped_in,
+      http_datagrams_dropped_out,
     }
   }
 }
@@ -389,10 +446,14 @@ pub(crate) struct ServerHubStats {
   body_in: AtomicU64,
   body_out: AtomicU64,
   surprises: AtomicU64,
+  http_datagrams_in: AtomicU64,
+  http_datagrams_out: AtomicU64,
+  http_datagrams_dropped_in: AtomicU64,
+  http_datagrams_dropped_out: AtomicU64,
 }
 
 impl HubStatsOps for ServerHubStats {
-  fn new(stats: Stats) -> Self {
+  fn new(stats: Stats, _datagrams: bool) -> Self {
     Self {
       datagrams_in: AtomicU64::new(stats.datagrams_in),
       datagrams_out: AtomicU64::new(stats.datagrams_out),
@@ -418,6 +479,10 @@ impl HubStatsOps for ServerHubStats {
       body_in: AtomicU64::new(stats.body_in),
       body_out: AtomicU64::new(stats.body_out),
       surprises: AtomicU64::new(stats.surprises),
+      http_datagrams_in: AtomicU64::new(stats.http_datagrams_in),
+      http_datagrams_out: AtomicU64::new(stats.http_datagrams_out),
+      http_datagrams_dropped_in: AtomicU64::new(stats.http_datagrams_dropped_in),
+      http_datagrams_dropped_out: AtomicU64::new(stats.http_datagrams_dropped_out),
     }
   }
 
@@ -453,6 +518,10 @@ impl HubStatsOps for ServerHubStats {
     update!(body_in);
     update!(body_out);
     update!(surprises);
+    update!(http_datagrams_in);
+    update!(http_datagrams_out);
+    update!(http_datagrams_dropped_in);
+    update!(http_datagrams_dropped_out);
   }
 
   fn load(&self) -> Stats {
@@ -481,6 +550,10 @@ impl HubStatsOps for ServerHubStats {
       body_in: self.body_in.load(Ordering::Relaxed),
       body_out: self.body_out.load(Ordering::Relaxed),
       surprises: self.surprises.load(Ordering::Relaxed),
+      http_datagrams_in: self.http_datagrams_in.load(Ordering::Relaxed),
+      http_datagrams_out: self.http_datagrams_out.load(Ordering::Relaxed),
+      http_datagrams_dropped_in: self.http_datagrams_dropped_in.load(Ordering::Relaxed),
+      http_datagrams_dropped_out: self.http_datagrams_dropped_out.load(Ordering::Relaxed),
     }
   }
 }
@@ -616,9 +689,10 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
 
 impl<S: Sharing> Hub<Client, S> {
   pub(crate) fn new(stats: Stats, clock: fn() -> Instant, config: Arc<ClientConfig>) -> Self {
+    let datagrams = config.limits().datagram_buffer() != 0;
     Self {
       inbox: Inbox::new(),
-      stats: ClientHubStats::new(stats),
+      stats: ClientHubStats::new(stats, datagrams),
       open: Flag::new(true),
       free: AtomicUsize::new(0),
       queued: AtomicUsize::new(0),
@@ -639,7 +713,7 @@ impl<S: Sharing> Hub<Server, S> {
   pub(crate) fn new_server(stats: Stats, clock: fn() -> Instant, extra: ServerHubExtra<S>) -> Self {
     Self {
       inbox: Inbox::new(),
-      stats: ServerHubStats::new(stats),
+      stats: ServerHubStats::new(stats, true),
       open: Flag::new(true),
       free: AtomicUsize::new(0),
       queued: AtomicUsize::new(0),
@@ -1876,7 +1950,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         self.handle_client_failed(*key, now, lease);
       }
-      Event::Sent(_) => {}
+      Event::Sent(_) | Event::Datagram(_) => {}
     }
     #[cfg(test)]
     if let Some(mut cb) = self.on_event.take() {
@@ -3394,7 +3468,7 @@ where
             });
           }
         }
-        Event::Sent(_) | Event::Stopped(_) => {}
+        Event::Sent(_) | Event::Stopped(_) | Event::Datagram(_) => {}
       }
     }
     #[cfg(test)]

@@ -9593,6 +9593,7 @@ fn event_key(ev: &Event) -> Option<StreamKey> {
     | Event::Sent(k)
     | Event::Stopped(k)
     | Event::BodyLate(k)
+    | Event::Datagram(k)
     | Event::Failed(k) => Some(k),
     _ => None,
   }
