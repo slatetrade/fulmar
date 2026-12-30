@@ -488,4 +488,19 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
       }),
     }
   }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn other_version(&self, to: &Origin) {
+    if let Some(h3) = &self.h3 {
+      h3.failed(to);
+    }
+  }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn highest(&self, to: &Origin) -> Version {
+    match &self.h3 {
+      Some(h3) if h3.has_failed(to) => Version::H2,
+      _ => Version::H3,
+    }
+  }
 }
