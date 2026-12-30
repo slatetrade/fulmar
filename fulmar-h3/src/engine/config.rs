@@ -43,7 +43,7 @@ impl ClientConfig {
     if options.keep_alive.is_some_and(|d| d.is_zero()) {
       return Err(OptionsError::new("keep_alive"));
     }
-    let mut tls_config = options.tls;
+    let mut tls_config = options.tls.ok_or_else(|| OptionsError::new("tls"))?;
     if tls_config.enable_early_data {
       Arc::make_mut(&mut tls_config).enable_early_data = false;
     }
