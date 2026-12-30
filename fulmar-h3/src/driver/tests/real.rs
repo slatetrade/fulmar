@@ -534,11 +534,18 @@ async fn run_the_port_is_free<R: RealRuntime>() {
       let h = handle.clone();
       async move { h.shutdown(Some(Duration::from_secs(5))).await }
     });
-    // Its first poll tells the owner, who looks into his inbox before he reads the socket. So a dial
-    // that begins behind it is refused.
     let first = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     let stop_task = R::spawn(stop);
+    // The owner may be in the middle of a round, and take a datagram before the order. That he has
+    // stopped is seen by the connection that is there: it takes no new requests any more.
+    R::timeout(Duration::from_secs(5), async {
+      while cli1.is_open() {
+        R::sleep(Duration::from_millis(1)).await;
+      }
+    })
+    .await
+    .expect("the stop reaches the connections");
 
     let t0 = Instant::now();
     let dial = R::timeout(
