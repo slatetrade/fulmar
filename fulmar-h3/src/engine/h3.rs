@@ -569,7 +569,7 @@ impl<Ro: Role> Conn<Ro> {
     // streams by one for every held stream whose send half QUIC already received.
     if !Ro::IS_CLIENT {
       let update = self.streams.get_mut(slot).and_then(|s| {
-        let should_count = s.given && s.holds();
+        let should_count = s.given && s.holds() && s.rx != RxState::Body;
         if should_count != s.counted_kept {
           s.counted_kept = should_count;
           Some(should_count)

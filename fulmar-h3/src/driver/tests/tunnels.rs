@@ -5035,3 +5035,103 @@ async fn client_tunnel_delivers_octets_before_same_batch_connection_close() {
   pump_stop.store(true, Ordering::Release);
   pump_task.abort();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn server_half_closed_tunnel_counts_as_one_place() {
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_300, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone())
+        .with_extended_connect(true)
+        .with_limits(Limits::server().with_max_request_streams(2))
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (closed_tx, closed_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let mut closed_tx = Some(closed_tx);
+    let mut tun_tasks = Vec::new();
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (req, responder) = ex.into_parts();
+      if req.head().method() == &Method::CONNECT {
+        let mut tun = responder
+          .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+          .await
+          .expect("upgrade");
+        // Close the server send half while keeping the tunnel open for reads.
+        tun.close().await.expect("half-close server tunnel");
+        if let Some(tx) = closed_tx.take() {
+          let _ = tx.send(());
+        }
+        tun_tasks.push(::tokio::spawn(async move {
+          let mut buf = [0u8; 64];
+          let n = tun.read(&mut buf).await.expect("read client EOF");
+          assert_eq!(n, 0);
+        }));
+      } else {
+        let path = req.head().path().to_owned();
+        let body = if path == "/first" {
+          "first-ok"
+        } else {
+          "second-ok"
+        };
+        responder
+          .respond(Response::new(StatusCode::OK).with_body(body))
+          .await
+          .expect("respond GET");
+      }
+    }
+    for t in tun_tasks {
+      t.await.unwrap();
+    }
+  });
+
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+
+  // Stream 0: open a tunnel whose server send half immediately closes while client keeps sending open.
+  let req = Request::get("https://localhost/half")
+    .unwrap()
+    .with_upgrade("raw")
+    .unwrap();
+  let Switch::Switched(head, mut ctun) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+  bounded(closed_rx).await.unwrap();
+  let mut eof = [0u8; 8];
+  assert_eq!(bounded(ctun.read(&mut eof)).await.unwrap(), 0);
+
+  // Stream 4: consume and release the second initial bidi stream slot.
+  let r1 = bounded(cli.send_request(Request::get("https://localhost/first").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(r1.status(), StatusCode::OK);
+  assert_eq!(r1.into_body().collect(64).await.unwrap(), b"first-ok");
+  ::tokio::time::sleep(Duration::from_millis(100)).await;
+
+  // Stream 8: requires `MAX_STREAMS(3)` from the server. If the half-closed tunnel counted as two
+  // places (`kept == 1` plus QUIC's open recv half), `max_concurrent_streams` would shrink to 1
+  // and this request would stall waiting for a stream.
+  let r2 = ::tokio::time::timeout(
+    Duration::from_secs(2),
+    cli.send_request(Request::get("https://localhost/second").unwrap()),
+  )
+  .await
+  .expect("second GET must not stall behind a half-closed tunnel holding one place")
+  .unwrap();
+  assert_eq!(r2.status(), StatusCode::OK);
+  assert_eq!(r2.into_body().collect(64).await.unwrap(), b"second-ok");
+
+  bounded(ctun.close()).await.unwrap();
+  drop(ctun);
+  cli.shutdown();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(bounded(handle.shutdown(None)).await, 0);
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
