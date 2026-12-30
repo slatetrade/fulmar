@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-http` — serve HTTP/3 beside HTTP/2 and HTTP/1.1
+
+### Added
+
+- Opt-in `h3` feature on `fulmar-http` (and `fulmar-http?/h3` forwarding from `fulmar/h3`), adding HTTP/3 server support behind the existing `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `UpgradeError`, and `Upgraded` types without changing HTTP/1.1 or HTTP/2 builds when `h3` is off.
+- `serve_with_http3` to serve TCP (HTTP/1.1 and HTTP/2) and HTTP/3 side by side with one handler, one `stop`, one connection count (`max_connections` and `max_per_address`), and one `drain`, plus `From<fulmar_h3::ServerConnection> for ServerConnection<N>` for direct accept loops.
+- `ServerOptions::with_alt_svc` and `ServerOptions::alt_svc` to append `alt-svc: h3=":<port>"; ma=<seconds>` to HTTP/1.1 and HTTP/2 `respond`/`start` answers when not already present (omitted over HTTP/3, in `upgrade`/`inform`, and when port is `0`).
+- HTTP/3 endpoint support in `examples/http-serve.rs` and an `--alt-svc` upgrade check (`HTTP/2` -> `HTTP/3`) against `http-serve` in the `curl-h3` interoperability job.
+
 ## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
 
 ### Added

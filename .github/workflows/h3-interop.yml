@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'fulmar-h3/**'
+      - 'fulmar-http/**'
       - 'h3-proto/**'
       - 'fulmar-tls/**'
       - 'tests/h3-interop/**'
@@ -176,12 +177,20 @@ jobs:
           set -euo pipefail
           cargo test -p h3-interop
           cargo build -p h3-interop --release
+          cargo build -p fulmar-http --example http-serve --features tokio,tls-aws-lc-rs,h3 --release
 
       - name: Upload h3-interop binary
         uses: actions/upload-artifact@v7
         with:
           name: h3-interop-bin
           path: target/release/h3-interop
+          retention-days: 1
+
+      - name: Upload http-serve binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: http-serve-bin
+          path: target/release/examples/http-serve
           retention-days: 1
 
   interop:
@@ -213,6 +222,12 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
+          path: bin
+
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
           path: bin
 
       - name: Build fulmar-h3-interop Docker image
@@ -407,6 +422,12 @@ jobs:
           name: h3-interop-bin
           path: bin
 
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
+          path: bin
+
       - name: Build fulmar-h3-interop Docker image (smol)
         run: |
           set -euo pipefail
@@ -575,6 +596,12 @@ jobs:
           name: h3-interop-bin
           path: bin
 
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
+          path: bin
+
       - name: Build fulmar-h3-interop Docker image
         run: |
           set -euo pipefail
@@ -739,6 +766,12 @@ jobs:
           name: h3-interop-bin
           path: bin
 
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
+          path: bin
+
       - name: Pull pinned curl-http3 image and verify ngtcp2 + nghttp3
         id: curl_meta
         run: |
@@ -788,12 +821,19 @@ jobs:
 
           sudo tcpdump -i lo udp port 4433 -w "$work/logs/curl-h3.pcap" 2>/dev/null &
           TCPDUMP_PID=$!
+          HTTP_SRV_PID=""
           CERTS_DIR="$work/certs" WWW_DIR="$work/www" SSLKEYLOGFILE="$work/logs/keys.log" \
             ./bin/h3-interop --h3-server 127.0.0.1:4433 > "$work/logs/server.log" 2>&1 &
           SRV_PID=$!
           cleanup() {
+            if [ -n "$HTTP_SRV_PID" ]; then
+              kill "$HTTP_SRV_PID" 2>/dev/null || true
+            fi
             kill "$SRV_PID" 2>/dev/null || true
             sudo kill "$TCPDUMP_PID" 2>/dev/null || true
+            if [ -n "$HTTP_SRV_PID" ]; then
+              wait "$HTTP_SRV_PID" 2>/dev/null || true
+            fi
             wait "$SRV_PID" 2>/dev/null || true
             wait "$TCPDUMP_PID" 2>/dev/null || true
           }
@@ -870,6 +910,38 @@ jobs:
           print("curl 100 concurrent requests: ok")
           PY
 
+          # 6. fulmar-http serve_with_http3 over TCP and UDP on one port with --alt-svc
+          chmod +x bin/http-serve
+          ./bin/http-serve 4434 "$work/certs/cert.pem" "$work/certs/priv.key" > "$work/logs/http-serve.log" 2>&1 &
+          HTTP_SRV_PID=$!
+          for _ in $(seq 1 30); do
+            if ss -tln | grep -q ':4434 ' && ss -uln | grep -q ':4434 '; then
+              break
+            fi
+            sleep 0.2
+          done
+          rm -f "$work/out/alt.txt"
+
+          run_curl_altsvc() {
+            if [ -n "$CURL_CMD" ]; then
+              docker run --rm --network host -v "$work:/work" "$CURL_IMAGE" "$CURL_CMD" \
+                --alt-svc /work/out/alt.txt --cacert /work/certs/ca.pem \
+                --resolve localhost:4434:127.0.0.1 "$@"
+            else
+              docker run --rm --network host -v "$work:/work" "$CURL_IMAGE" \
+                --alt-svc /work/out/alt.txt --cacert /work/certs/ca.pem \
+                --resolve localhost:4434:127.0.0.1 "$@"
+            fi
+          }
+
+          v1="$(run_curl_altsvc --fail-with-body -sS -o /work/out/altsvc1.body -w '%{http_version}' https://localhost:4434/hello)"
+          echo "curl http-serve --alt-svc call 1: http_version=$v1"
+          test "$v1" = "2"
+          test -s "$work/out/alt.txt"
+          v2="$(run_curl_altsvc --fail-with-body -sS -o /work/out/altsvc2.body -w '%{http_version}' https://localhost:4434/hello)"
+          echo "curl http-serve --alt-svc call 2: http_version=$v2"
+          test "$v2" = "3"
+
       - name: Upload traces, keys, and logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -879,6 +951,7 @@ jobs:
             curl-work/logs/**
             curl-work/out/*.hdr
             curl-work/out/*.verbose
+            curl-work/out/alt.txt
           if-no-files-found: ignore
 
   h3spec:
@@ -891,6 +964,12 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
+          path: bin
+
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
           path: bin
 
       - name: Download and verify pinned h3spec v0.1.15
@@ -996,6 +1075,12 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
+          path: bin
+
+      - name: Download http-serve binary
+        uses: actions/download-artifact@v7
+        with:
+          name: http-serve-bin
           path: bin
 
       - name: Pull pinned Caddy image
