@@ -279,7 +279,8 @@ fn spawn_sim_server_hub(
   let io = SimSocket::bind(world, addr);
   let now = LazyTimer::<TokioRuntime>::now();
   let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
-  let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(engine, io, on_event);
+  let owner =
+    Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_test_server(engine, io, on_event);
   let hub = owner.hub().clone();
   let stop = Arc::new(AtomicBool::new(false));
   let task = ::tokio::spawn(ServerTask::new(owner, Arc::clone(&stop)));
@@ -3859,7 +3860,7 @@ async fn one_address_is_dead() {
       .drop_outgoing_after = Some(0);
     let s1_eng =
       Engine::<Server>::new(s1_cfg.clone(), ShardId::new(0), s1_io.may_fragment(), start).unwrap();
-    let s1_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
+    let s1_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_test_server(
       s1_eng,
       s1_io,
       |_eng, _ev, _now| {},

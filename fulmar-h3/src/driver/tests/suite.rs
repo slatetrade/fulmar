@@ -264,7 +264,7 @@ fn setup_sim_server(
   let now = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
   let engine = Engine::<Server>::new(s_cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
   let (mut handler, closed_events, connected_count) = EchoHandler::new();
-  let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
+  let owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_test_server(
     engine,
     io,
     move |eng, ev, t| handler.on_event(eng, ev, t),
@@ -1320,7 +1320,7 @@ async fn the_socket_goes_first() {
   let srv_io = SimSocket::bind(world.clone(), server_addr);
   let srv_engine =
     Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
-  let srv_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_server(
+  let srv_owner = Owner::<Server, SimUdp, fulmar_proto::mux::Threads>::new_test_server(
     srv_engine,
     srv_io,
     move |eng, ev, now| {
