@@ -16,15 +16,25 @@ publish = false
 [features]
 default = ["tls-aws-lc-rs", "tokio"]
 # The driver on tokio. Requires 64-bit atomics.
-tokio = ["dep:tokio", "dep:quinn-udp", "dep:agnostic-lite", "dep:fulmar-net", "agnostic-lite/tokio", "fulmar-net/tokio"]
+tokio = [
+  "dep:tokio",
+  "dep:quinn-udp",
+  "dep:agnostic-lite",
+  "dep:agnostic-net",
+  "dep:fulmar-net",
+  "agnostic-lite/tokio",
+  "agnostic-net/tokio",
+  "fulmar-net/tokio",
+]
 # A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins, but not
 # inside of quinn-proto: it seals the tokens that prove a client's address with ring.
-tls-ring = ["fulmar-tls/tls-ring", "quinn-proto/ring"]
-tls-aws-lc-rs = ["fulmar-tls/tls-aws-lc-rs", "quinn-proto/aws-lc-rs"]
+tls-ring = ["fulmar-tls/tls-ring", "fulmar-net?/tls-ring", "quinn-proto/ring"]
+tls-aws-lc-rs = ["fulmar-tls/tls-aws-lc-rs", "fulmar-net?/tls-aws-lc-rs", "quinn-proto/aws-lc-rs"]
 tls = ["tls-aws-lc-rs"]
-# Not `fulmar-tls/tracing`: that turns on the trace of rustls, which prints whole session
-# tickets at its level TRACE.
-tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing"]
+platform-roots = ["fulmar-net?/platform-roots"]
+# `fulmar-tls` leaves the trace of rustls off (which prints whole session tickets at TRACE),
+# so forwarding `fulmar-net?/tracing` does not enable rustls tracing.
+tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
 # For `tests/h3-tls-diff` and the fuzz target alone.
 test-harness = []
 
@@ -38,6 +48,7 @@ quinn-proto.workspace = true
 quinn-udp = { workspace = true, optional = true }
 fulmar-net = { workspace = true, optional = true }
 agnostic-lite = { workspace = true, features = ["std", "time"], optional = true }
+agnostic-net = { workspace = true, features = ["std"], optional = true }
 tokio = { version = "1", default-features = false, features = ["net"], optional = true }
 bytes.workspace = true
 zeroize = { version = "1.8", default-features = false }
@@ -49,6 +60,10 @@ rcgen.workspace = true
 # Listens to the trace, for the test that it holds no secret.
 tracing = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
+
+[[example]]
+name = "pooled"
+required-features = ["tokio", "tls-aws-lc-rs"]
 
 [target.'cfg(fulmar_loom)'.dev-dependencies]
 loom = { version = "0.7", features = ["futures"] }

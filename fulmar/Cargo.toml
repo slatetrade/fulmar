@@ -100,6 +100,7 @@ tokio = [
   "fulmar-http?/tokio",
   "fulmar-h1?/tokio",
   "fulmar-h2?/tokio",
+  "fulmar-h3?/tokio",
 ]
 smol = [
   "reactor",
@@ -136,10 +137,11 @@ tls-aws-lc-rs = [
   "fulmar-reactor?/tls-aws-lc-rs",
   "fulmar-compio?/tls-aws-lc-rs",
 ]
-# The system's trust anchors, for the clients of `fulmar-net`, `fulmar-http`, and `fulmar-reactor`.
+# The system's trust anchors, for the clients of `fulmar-net`, `fulmar-http`, `fulmar-h3`, and `fulmar-reactor`.
 platform-roots = [
   "fulmar-net?/platform-roots",
   "fulmar-http?/platform-roots",
+  "fulmar-h3?/platform-roots",
   "fulmar-reactor?/platform-roots",
 ]
 deflate = [
