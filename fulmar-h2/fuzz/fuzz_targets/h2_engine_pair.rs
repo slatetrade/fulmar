@@ -32,6 +32,23 @@ struct Pipe {
   wire: u64,
 }
 
+impl Pipe {
+  /// What the other side can have by now.
+  ///
+  /// An engine relies on it that its peer has read no octet behind `exposed`: the transport still
+  /// holds those, for example in a TLS record that is not complete.
+  fn readable(&self) -> usize {
+    let held = usize::try_from(self.total_taken - self.exposed).expect("the pipe is in memory");
+    self.bytes.len() - held
+  }
+
+  /// The transport is gone, and with it the octets that it still held.
+  fn cut(&mut self) {
+    self.bytes.truncate(self.readable());
+    self.total_taken = self.exposed;
+  }
+}
+
 struct ClientTrack {
   req_id: u32,
   req_sent: Vec<u8>,
@@ -158,6 +175,10 @@ fuzz_target!(|data: &[u8]| {
     let Ok(op) = u.int_in_range(0u8..=21) else {
       break;
     };
+    let was_closed = (
+      client.stage() == Stage::Closed,
+      server.stage() == Stage::Closed,
+    );
     match op {
       0 | 1 => {
         let kind = u.int_in_range(0u8..=2).unwrap_or(0);
@@ -307,10 +328,9 @@ fuzz_target!(|data: &[u8]| {
         take_chunk(&mut client, now, take_limit, expose, &mut c_to_s);
       }
       10 | 11 => {
-        if !c_to_s.bytes.is_empty() && !matches!(server.stage(), Stage::Closing | Stage::Closed) {
-          let n = u
-            .int_in_range(1usize..=c_to_s.bytes.len())
-            .unwrap_or(c_to_s.bytes.len());
+        let readable = c_to_s.readable();
+        if readable > 0 && !matches!(server.stage(), Stage::Closing | Stage::Closed) {
+          let n = u.int_in_range(1usize..=readable).unwrap_or(readable);
           let chunk: Vec<u8> = c_to_s.bytes.drain(..n).collect();
           let mut consumed_keys: Vec<(StreamKey, usize)> = Vec::new();
           let res = server.receive(now, &chunk, |item| match item {
@@ -398,10 +418,9 @@ fuzz_target!(|data: &[u8]| {
         take_chunk(&mut server, now, take_limit, expose, &mut s_to_c);
       }
       14 | 15 => {
-        if !s_to_c.bytes.is_empty() && !matches!(client.stage(), Stage::Closing | Stage::Closed) {
-          let n = u
-            .int_in_range(1usize..=s_to_c.bytes.len())
-            .unwrap_or(s_to_c.bytes.len());
+        let readable = s_to_c.readable();
+        if readable > 0 && !matches!(client.stage(), Stage::Closing | Stage::Closed) {
+          let n = u.int_in_range(1usize..=readable).unwrap_or(readable);
           let chunk: Vec<u8> = s_to_c.bytes.drain(..n).collect();
           let mut consumed_keys: Vec<(StreamKey, usize)> = Vec::new();
           let res = client.receive(now, &chunk, |item| match item {
@@ -616,6 +635,17 @@ fuzz_target!(|data: &[u8]| {
             }
           });
         }
+      }
+    }
+
+    // Only a clock or the end of the transport closes an engine in one of the steps above. One that
+    // ends in order is closed by `written`, when everything is out.
+    if matches!(op, 18 | 21) {
+      if !was_closed.0 && client.stage() == Stage::Closed {
+        c_to_s.cut();
+      }
+      if !was_closed.1 && server.stage() == Stage::Closed {
+        s_to_c.cut();
       }
     }
 

@@ -1,7 +1,7 @@
 //! Suite 6: HTTP/2 HPACK, Huffman, framing, and connection cores (`h2-proto`
 //! vs Rust and C libraries).
 
-mod c_ffi;
+pub mod c_ffi;
 mod conn_cases;
 mod frame_cases;
 mod hpack_cases;

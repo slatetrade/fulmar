@@ -121,18 +121,22 @@ struct FuzzLoop {
   decoded_req: BTreeMap<u64, ExpectedFields>,
   decoded_trl: BTreeMap<u64, ExpectedFields>,
   next_sid: u64,
-  client_unpolled_resets: usize,
-  server_unpolled_resets: usize,
   sc: [u8; 4096],
 }
 
 impl FuzzLoop {
   fn new(table_cap: usize, max_blocked: u64, enc_cap: usize) -> Self {
     let mut sc = [0u8; 4096];
-    let mut client =
-      Connection::<Client, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
-    let mut server =
-      Connection::<Server, General>::new(Limits::new().with_qpack(table_cap, max_blocked, enc_cap));
+    let mut client = Connection::<Client, General>::new(
+      Limits::new()
+        .with_qpack(table_cap, max_blocked, enc_cap)
+        .with_max_aborts(1 << 16),
+    );
+    let mut server = Connection::<Server, General>::new(
+      Limits::new()
+        .with_qpack(table_cap, max_blocked, enc_cap)
+        .with_max_aborts(1 << 16),
+    );
     client.start().expect("client start");
     server.start().expect("server start");
 
@@ -191,8 +195,6 @@ impl FuzzLoop {
       decoded_req: BTreeMap::new(),
       decoded_trl: BTreeMap::new(),
       next_sid: 0,
-      client_unpolled_resets: 0,
-      server_unpolled_resets: 0,
       sc,
     }
   }
@@ -299,7 +301,6 @@ impl FuzzLoop {
         }
       }
       StreamKind::ResetStream { id, code } => {
-        self.client_unpolled_resets = self.client_unpolled_resets.saturating_sub(1);
         let id_u64 = id.get();
         self.dead.insert(id_u64);
         self.net_c_req.remove(&id_u64);
@@ -347,7 +348,6 @@ impl FuzzLoop {
         }
       }
       StreamKind::ResetStream { id, code } => {
-        self.server_unpolled_resets = self.server_unpolled_resets.saturating_sub(1);
         self.dead.insert(id.get());
         self.client_open_send.remove(&id.get());
         self.client.handle_stream_reset(id, code);
@@ -468,32 +468,28 @@ impl FuzzLoop {
         }
       }
       _ => {
-        if self.client_unpolled_resets + self.server_unpolled_resets < 2 {
-          if (b & 1) == 0 && !self.client_open_send.is_empty() {
-            let idx = usize::from(a) % self.client_open_send.len();
-            let sid_u64 = *self.client_open_send.iter().nth(idx).unwrap();
-            self.client_open_send.remove(&sid_u64);
-            self.dead.insert(sid_u64);
-            self
-              .client
-              .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
-            self.client_unpolled_resets += 1;
-            self.drain_client_events();
-          } else if !self.server_live.is_empty() {
-            let idx = usize::from(a) % self.server_live.len();
-            let sid_u64 = *self.server_live.iter().nth(idx).unwrap();
-            self.server_live.remove(&sid_u64);
-            self.server_blocked.remove(&sid_u64);
-            self.client_open_send.remove(&sid_u64);
-            self.net_c_req.remove(&sid_u64);
-            self.net_c_fin.remove(&sid_u64);
-            self.dead.insert(sid_u64);
-            self
-              .server
-              .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
-            self.server_unpolled_resets += 1;
-            self.drain_server_events();
-          }
+        if (b & 1) == 0 && !self.client_open_send.is_empty() {
+          let idx = usize::from(a) % self.client_open_send.len();
+          let sid_u64 = *self.client_open_send.iter().nth(idx).unwrap();
+          self.client_open_send.remove(&sid_u64);
+          self.dead.insert(sid_u64);
+          self
+            .client
+            .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
+          self.drain_client_events();
+        } else if !self.server_live.is_empty() {
+          let idx = usize::from(a) % self.server_live.len();
+          let sid_u64 = *self.server_live.iter().nth(idx).unwrap();
+          self.server_live.remove(&sid_u64);
+          self.server_blocked.remove(&sid_u64);
+          self.client_open_send.remove(&sid_u64);
+          self.net_c_req.remove(&sid_u64);
+          self.net_c_fin.remove(&sid_u64);
+          self.dead.insert(sid_u64);
+          self
+            .server
+            .reset_stream(StreamId::new(sid_u64), H3Error::RequestCancelled.code());
+          self.drain_server_events();
         }
       }
     }
