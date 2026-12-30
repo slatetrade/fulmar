@@ -49,6 +49,7 @@ pub mod conditional;
 pub mod date;
 pub mod forwarding;
 pub mod grammar;
+pub mod huffman;
 pub mod media;
 pub mod method;
 pub mod multipart;

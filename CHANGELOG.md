@@ -1,5 +1,20 @@
 # UNRELEASED
 
+## `http-semantics` and `h2-proto` — one Huffman code
+
+### Added
+
+- **`http_semantics::huffman`,** the code of RFC 7541 for HPACK and QPACK: `decode`, `decoded_len`, `encode`,
+  `encoded_len`. The decoder looks up 12 bits at a time for one octet or two, and the encoder takes eight octets with
+  one store. Their tables have 16 KiB and 2 KiB.
+
+### Changed
+
+- `h2_proto::hpack` codes with it. `Encoder` writes a string in Huffman code once, and no longer counts it twice before.
+- What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
+  neither is what they leave after an error. `Encoder::encode_field` may change what lies behind its octets too, but
+  leaves all of the slice as it was on `HpackError::Buffer`.
+
 ## `fulmar-h3` — HTTP/3 server on one socket
 
 ### Added
