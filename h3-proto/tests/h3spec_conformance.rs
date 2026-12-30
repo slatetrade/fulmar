@@ -365,7 +365,13 @@ fn h3spec_pseudo_header_and_connection_specific_field_validation() {
   let mut conn = server_with_peer_settings(0, 0);
   feed_and_expect_stream_message_error(&mut conn, StreamId::new(0), &late_pseudo);
 
-  // 4. Missing mandatory pseudo-headers (:method, :scheme, :path, or CONNECT without :authority) [HTTP/3 4.3.1]
+  // 4. Missing mandatory pseudo-headers (:method, :scheme, :path, http(s) missing :authority/host,
+  // empty :authority/host, mismatched :authority+host, or CONNECT without :authority) [HTTP/3 4.3.1]
+  let mut missing_authority_raw = Vec::new();
+  push_frame(&mut missing_authority_raw, 0x01, b"\x00\x00\xd1\xd7\xc1");
+  let mut conn = server_with_peer_settings(0, 0);
+  feed_and_expect_stream_message_error(&mut conn, StreamId::new(0), &missing_authority_raw);
+
   let missing_cases: &[&[(&str, &str)]] = &[
     &[
       (":scheme", "https"),
@@ -381,6 +387,27 @@ fn h3spec_pseudo_header_and_connection_specific_field_validation() {
       (":method", "GET"),
       (":scheme", "https"),
       (":authority", "127.0.0.1"),
+    ],
+    &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+    &[(":method", "GET"), (":scheme", "HTTPS"), (":path", "/")],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", ""),
+      (":path", "/"),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      ("host", ""),
+    ],
+    &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "a.example"),
+      (":path", "/"),
+      ("host", "b.example"),
     ],
     &[(":method", "CONNECT")],
   ];

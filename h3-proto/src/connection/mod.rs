@@ -9769,8 +9769,13 @@ impl<'a, H: Headers + ?Sized> OutboundValidator<'a, H> {
   ) -> Result<(), Error> {
     let scan = self.scan.take();
     let res = scan.finish_outbound(kind, capsule_rules, response_to_connect);
+    let check_host = res.is_ok() && scan.needs_authority_host_match(kind);
     self.scan.set(scan);
-    res.map_err(Error::Protocol)
+    res.map_err(Error::Protocol)?;
+    if check_host {
+      validate::verify_outbound_authority_host(self.inner)?;
+    }
+    Ok(())
   }
 
   /// Whether `:method` observed during the encode pass was `CONNECT`.

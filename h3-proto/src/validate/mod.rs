@@ -60,10 +60,23 @@ struct Scan {
   method: Option<MethodKind>,
   /// `:scheme` was present.
   scheme: bool,
+  /// `:scheme` was ASCII case-insensitively `http` or `https` (mandatory authority
+  /// component per RFC 9114 §4.3.1).
+  scheme_requires_authority: bool,
   /// `:path` was present.
   path: bool,
   /// `:authority` was present.
   authority: bool,
+  /// `:authority` was present with an empty value.
+  authority_empty: bool,
+  /// A regular `host` header field was present.
+  saw_host: bool,
+  /// More than one `host` header field was present.
+  dup_host: bool,
+  /// A `host` header field was present with an empty value.
+  host_empty: bool,
+  /// A `host` header field did not match `:authority`.
+  host_mismatch: bool,
   /// `:status` class and three-digit code, if a `:status` was present.
   status: Option<StatusClass>,
   /// `:protocol` classification, if present (Extended CONNECT, RFC 8441/9220).
@@ -106,8 +119,14 @@ impl Scan {
       any_pseudo: false,
       method: None,
       scheme: false,
+      scheme_requires_authority: false,
       path: false,
       authority: false,
+      authority_empty: false,
+      saw_host: false,
+      dup_host: false,
+      host_empty: false,
+      host_mismatch: false,
       status: None,
       protocol: None,
       forbidden_capsule_hdr: false,
@@ -197,15 +216,22 @@ pub(crate) fn parse_content_length(bytes: &[u8]) -> Option<u64> {
 /// - pseudo-headers precede regular fields; no unknown/misplaced pseudo-headers;
 ///   no duplicate single-valued pseudo-headers;
 /// - **Request:** `:method` required; non-CONNECT methods require `:scheme` +
-///   `:path` (`:authority` optional); **CONNECT** = only `:method` + `:authority`
-///   (no `:scheme`/`:path`); **Extended CONNECT** (`:method`=CONNECT +
-///   `:protocol`) = `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220);
+///   `:path` (and for `http`/`https`, a non-empty `:authority` or `host`, equal
+///   if both are present); **CONNECT** = only `:method` + `:authority` (no
+///   `:scheme`/`:path`); **Extended CONNECT** (`:method`=CONNECT + `:protocol`) =
+///   `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220, following the
+///   same `http`/`https` authority and `host` rules);
 /// - **Response/Interim:** `:status` required (exactly three ASCII digits in the
 ///   `1xx`–`5xx` classes); an interim status is `1xx`; a final status is `2xx`–`5xx`;
 /// - **Field rules (§4.2):** reject `Connection`/`Keep-Alive`/`Proxy-Connection`/
 ///   `Transfer-Encoding`/`Upgrade`; `TE` may only be `trailers`; field names must
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
+///
+/// When a decoded `http`/`https` request carries both `:authority` and `host`,
+/// `:authority` values longer than 264 octets cannot be verified equal and are
+/// rejected with [`H3Error::MessageError`]; without a `host` field, longer
+/// `:authority` values remain accepted.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
   validate_with(
     kind,
@@ -245,6 +271,11 @@ pub(crate) fn validate_connection(
   )
 }
 
+/// Maximum `:authority` length copied onto the stack for direct octet
+/// comparison against `host` in a decoded field section (253-octet DNS name,
+/// optional trailing dot, and `:65535`, rounded up).
+const MAX_AUTHORITY_COMPARE: usize = 264;
+
 fn validate_with(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
@@ -254,6 +285,9 @@ fn validate_with(
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
+  let mut auth_buf = [0u8; MAX_AUTHORITY_COMPARE];
+  let mut auth_len: usize = 0;
+  let mut auth_overlong = false;
   let mut stream_err: Option<H3Error> = None;
   let mut line_count: usize = 0;
   let mut decoded_bytes: usize = 0;
@@ -287,7 +321,16 @@ fn validate_with(
             continue;
           }
           scan.any_pseudo = true;
+          let had_authority = scan.authority;
           record_pseudo(&mut scan, pseudo, value);
+          if !had_authority && scan.authority {
+            if let Some(dst) = auth_buf.get_mut(..value.len()) {
+              dst.copy_from_slice(value);
+              auth_len = value.len();
+            } else {
+              auth_overlong = true;
+            }
+          }
         } else {
           // A regular field: enforce the §4.2 field rules inline.
           if let Err(e) = check_field(name, value) {
@@ -296,6 +339,12 @@ fn validate_with(
           }
           if crate::capsule::is_forbidden_capsule_header(name) {
             scan.forbidden_capsule_hdr = true;
+          }
+          if name == "host" {
+            record_host(&mut scan, value);
+            if scan.authority && (auth_overlong || auth_buf.get(..auth_len) != Some(value)) {
+              scan.host_mismatch = true;
+            }
           }
           if name == "content-length" {
             // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
@@ -417,6 +466,9 @@ impl OutboundScan {
       if crate::capsule::is_forbidden_capsule_header(name) {
         self.scan.forbidden_capsule_hdr = true;
       }
+      if name == "host" {
+        record_host(&mut self.scan, value);
+      }
       if name == "content-length" {
         if self.scan.saw_content_length {
           self.scan.dup_content_length = true;
@@ -519,6 +571,122 @@ impl OutboundScan {
     }
     finish_with_capsule(&self.scan, kind, capsule_rules)
   }
+
+  /// Whether this completed scan requires an exact octet comparison between
+  /// `:authority` and `host` via [`verify_outbound_authority_host`].
+  #[inline]
+  pub(crate) const fn needs_authority_host_match(&self, kind: MessageKind) -> bool {
+    matches!(kind, MessageKind::Request)
+      && (!matches!(self.scan.method, Some(MethodKind::Connect)) || self.scan.protocol.is_some())
+      && self.scan.scheme_requires_authority
+      && self.scan.authority
+      && self.scan.saw_host
+  }
+}
+
+/// Stack window size for comparing outbound `:authority` against `host`
+/// without heap allocation when both fields are present.
+const OUTBOUND_AUTHORITY_WINDOW: usize = 64;
+
+/// Verifies exact octet equality between `:authority` and `host` on an
+/// outbound [`Headers`](crate::Headers) supplier that Pass 1 already observed
+/// to carry both non-empty fields in order (no duplicates).
+///
+/// Pass 0 checks lengths first and compares the leading 64 octets; if both
+/// values exceed 64 octets, subsequent passes compare 64-octet windows on the
+/// stack until every octet has been verified.
+#[cold]
+#[inline(never)]
+pub(crate) fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
+  headers: &H,
+) -> Result<(), crate::Error> {
+  let mut total_len: Option<usize> = None;
+  let mut offset: usize = 0;
+
+  loop {
+    let mut auth_buf = [0u8; OUTBOUND_AUTHORITY_WINDOW];
+    let mut chunk_len: usize = 0;
+    let mut saw_auth = false;
+    let mut saw_host = false;
+    let mut mismatch = false;
+
+    headers.for_each(&mut |field| {
+      if mismatch {
+        return;
+      }
+      let name = field.name();
+      let value = field.value();
+      if name == ":authority" {
+        if saw_auth {
+          mismatch = true;
+          return;
+        }
+        saw_auth = true;
+        let expected_len = match total_len {
+          Some(len) => {
+            if value.len() != len {
+              mismatch = true;
+              return;
+            }
+            len
+          }
+          None => {
+            total_len = Some(value.len());
+            value.len()
+          }
+        };
+        let end = offset
+          .saturating_add(OUTBOUND_AUTHORITY_WINDOW)
+          .min(expected_len);
+        let Some(src) = value.get(offset..end) else {
+          mismatch = true;
+          return;
+        };
+        let Some(dst) = auth_buf.get_mut(..src.len()) else {
+          mismatch = true;
+          return;
+        };
+        dst.copy_from_slice(src);
+        chunk_len = src.len();
+      } else if name == "host" {
+        if !saw_auth || saw_host {
+          mismatch = true;
+          return;
+        }
+        saw_host = true;
+        let Some(expected_len) = total_len else {
+          mismatch = true;
+          return;
+        };
+        if value.len() != expected_len {
+          mismatch = true;
+          return;
+        }
+        let end = offset.saturating_add(chunk_len);
+        let (Some(host_slice), Some(auth_slice)) =
+          (value.get(offset..end), auth_buf.get(..chunk_len))
+        else {
+          mismatch = true;
+          return;
+        };
+        if host_slice != auth_slice {
+          mismatch = true;
+        }
+      }
+    })?;
+
+    if mismatch || !saw_auth || !saw_host {
+      return Err(crate::Error::Protocol(H3Error::MessageError));
+    }
+    let Some(expected_len) = total_len else {
+      return Err(crate::Error::Protocol(H3Error::MessageError));
+    };
+    let next_offset = offset.saturating_add(chunk_len);
+    if next_offset >= expected_len || chunk_len == 0 {
+      return Ok(());
+    }
+    offset = next_offset;
+  }
 }
 
 /// Records one pseudo-header (`name` is the part after the leading `:`) into the
@@ -538,9 +706,19 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
       };
       set_once_value(&mut scan.method, kind, &mut scan.dup_pseudo);
     }
-    "scheme" => set_once(&mut scan.scheme, &mut scan.dup_pseudo),
+    "scheme" => {
+      set_once(&mut scan.scheme, &mut scan.dup_pseudo);
+      if value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https") {
+        scan.scheme_requires_authority = true;
+      }
+    }
     "path" => set_once(&mut scan.path, &mut scan.dup_pseudo),
-    "authority" => set_once(&mut scan.authority, &mut scan.dup_pseudo),
+    "authority" => {
+      set_once(&mut scan.authority, &mut scan.dup_pseudo);
+      if value.is_empty() {
+        scan.authority_empty = true;
+      }
+    }
     "status" => {
       set_once_value(
         &mut scan.status,
@@ -571,6 +749,18 @@ fn set_once(flag: &mut bool, dup: &mut bool) {
     *dup = true;
   }
   *flag = true;
+}
+
+/// Records presence, duplication, and emptiness of a regular `host` header
+/// field for RFC 9114 §4.3.1 authority validation.
+fn record_host(scan: &mut Scan, value: &[u8]) {
+  if scan.saw_host {
+    scan.dup_host = true;
+  }
+  scan.saw_host = true;
+  if value.is_empty() {
+    scan.host_empty = true;
+  }
 }
 
 /// Stores a derived value for an at-most-once pseudo-header (`:method` CONNECT
@@ -641,15 +831,84 @@ pub(crate) fn status_is_2xx_bytes(value: &[u8]) -> bool {
   matches!(classify_status_bytes(value), StatusClass::Final2xx(_))
 }
 
+/// Evaluates whether `b` is an RFC 9110 §5.6.2 `tchar` excluding ASCII
+/// uppercase letters (RFC 9114 §4.2 field-name grammar).
+const fn lower_tchar_bit(b: u8) -> bool {
+  matches!(
+    b,
+    b'!'
+      | b'#'
+      | b'$'
+      | b'%'
+      | b'&'
+      | b'\''
+      | b'*'
+      | b'+'
+      | b'-'
+      | b'.'
+      | b'^'
+      | b'_'
+      | b'`'
+      | b'|'
+      | b'~'
+      | b'0'..=b'9'
+      | b'a'..=b'z'
+  )
+}
+
+/// 256-entry lookup table for lowercase RFC 9110 §5.6.2 `tchar`.
+#[rustfmt::skip]
+const LOWER_TCHAR: [bool; 256] = [
+  lower_tchar_bit(0x00), lower_tchar_bit(0x01), lower_tchar_bit(0x02), lower_tchar_bit(0x03), lower_tchar_bit(0x04), lower_tchar_bit(0x05), lower_tchar_bit(0x06), lower_tchar_bit(0x07), lower_tchar_bit(0x08), lower_tchar_bit(0x09), lower_tchar_bit(0x0a), lower_tchar_bit(0x0b), lower_tchar_bit(0x0c), lower_tchar_bit(0x0d), lower_tchar_bit(0x0e), lower_tchar_bit(0x0f),
+  lower_tchar_bit(0x10), lower_tchar_bit(0x11), lower_tchar_bit(0x12), lower_tchar_bit(0x13), lower_tchar_bit(0x14), lower_tchar_bit(0x15), lower_tchar_bit(0x16), lower_tchar_bit(0x17), lower_tchar_bit(0x18), lower_tchar_bit(0x19), lower_tchar_bit(0x1a), lower_tchar_bit(0x1b), lower_tchar_bit(0x1c), lower_tchar_bit(0x1d), lower_tchar_bit(0x1e), lower_tchar_bit(0x1f),
+  lower_tchar_bit(0x20), lower_tchar_bit(0x21), lower_tchar_bit(0x22), lower_tchar_bit(0x23), lower_tchar_bit(0x24), lower_tchar_bit(0x25), lower_tchar_bit(0x26), lower_tchar_bit(0x27), lower_tchar_bit(0x28), lower_tchar_bit(0x29), lower_tchar_bit(0x2a), lower_tchar_bit(0x2b), lower_tchar_bit(0x2c), lower_tchar_bit(0x2d), lower_tchar_bit(0x2e), lower_tchar_bit(0x2f),
+  lower_tchar_bit(0x30), lower_tchar_bit(0x31), lower_tchar_bit(0x32), lower_tchar_bit(0x33), lower_tchar_bit(0x34), lower_tchar_bit(0x35), lower_tchar_bit(0x36), lower_tchar_bit(0x37), lower_tchar_bit(0x38), lower_tchar_bit(0x39), lower_tchar_bit(0x3a), lower_tchar_bit(0x3b), lower_tchar_bit(0x3c), lower_tchar_bit(0x3d), lower_tchar_bit(0x3e), lower_tchar_bit(0x3f),
+  lower_tchar_bit(0x40), lower_tchar_bit(0x41), lower_tchar_bit(0x42), lower_tchar_bit(0x43), lower_tchar_bit(0x44), lower_tchar_bit(0x45), lower_tchar_bit(0x46), lower_tchar_bit(0x47), lower_tchar_bit(0x48), lower_tchar_bit(0x49), lower_tchar_bit(0x4a), lower_tchar_bit(0x4b), lower_tchar_bit(0x4c), lower_tchar_bit(0x4d), lower_tchar_bit(0x4e), lower_tchar_bit(0x4f),
+  lower_tchar_bit(0x50), lower_tchar_bit(0x51), lower_tchar_bit(0x52), lower_tchar_bit(0x53), lower_tchar_bit(0x54), lower_tchar_bit(0x55), lower_tchar_bit(0x56), lower_tchar_bit(0x57), lower_tchar_bit(0x58), lower_tchar_bit(0x59), lower_tchar_bit(0x5a), lower_tchar_bit(0x5b), lower_tchar_bit(0x5c), lower_tchar_bit(0x5d), lower_tchar_bit(0x5e), lower_tchar_bit(0x5f),
+  lower_tchar_bit(0x60), lower_tchar_bit(0x61), lower_tchar_bit(0x62), lower_tchar_bit(0x63), lower_tchar_bit(0x64), lower_tchar_bit(0x65), lower_tchar_bit(0x66), lower_tchar_bit(0x67), lower_tchar_bit(0x68), lower_tchar_bit(0x69), lower_tchar_bit(0x6a), lower_tchar_bit(0x6b), lower_tchar_bit(0x6c), lower_tchar_bit(0x6d), lower_tchar_bit(0x6e), lower_tchar_bit(0x6f),
+  lower_tchar_bit(0x70), lower_tchar_bit(0x71), lower_tchar_bit(0x72), lower_tchar_bit(0x73), lower_tchar_bit(0x74), lower_tchar_bit(0x75), lower_tchar_bit(0x76), lower_tchar_bit(0x77), lower_tchar_bit(0x78), lower_tchar_bit(0x79), lower_tchar_bit(0x7a), lower_tchar_bit(0x7b), lower_tchar_bit(0x7c), lower_tchar_bit(0x7d), lower_tchar_bit(0x7e), lower_tchar_bit(0x7f),
+  lower_tchar_bit(0x80), lower_tchar_bit(0x81), lower_tchar_bit(0x82), lower_tchar_bit(0x83), lower_tchar_bit(0x84), lower_tchar_bit(0x85), lower_tchar_bit(0x86), lower_tchar_bit(0x87), lower_tchar_bit(0x88), lower_tchar_bit(0x89), lower_tchar_bit(0x8a), lower_tchar_bit(0x8b), lower_tchar_bit(0x8c), lower_tchar_bit(0x8d), lower_tchar_bit(0x8e), lower_tchar_bit(0x8f),
+  lower_tchar_bit(0x90), lower_tchar_bit(0x91), lower_tchar_bit(0x92), lower_tchar_bit(0x93), lower_tchar_bit(0x94), lower_tchar_bit(0x95), lower_tchar_bit(0x96), lower_tchar_bit(0x97), lower_tchar_bit(0x98), lower_tchar_bit(0x99), lower_tchar_bit(0x9a), lower_tchar_bit(0x9b), lower_tchar_bit(0x9c), lower_tchar_bit(0x9d), lower_tchar_bit(0x9e), lower_tchar_bit(0x9f),
+  lower_tchar_bit(0xa0), lower_tchar_bit(0xa1), lower_tchar_bit(0xa2), lower_tchar_bit(0xa3), lower_tchar_bit(0xa4), lower_tchar_bit(0xa5), lower_tchar_bit(0xa6), lower_tchar_bit(0xa7), lower_tchar_bit(0xa8), lower_tchar_bit(0xa9), lower_tchar_bit(0xaa), lower_tchar_bit(0xab), lower_tchar_bit(0xac), lower_tchar_bit(0xad), lower_tchar_bit(0xae), lower_tchar_bit(0xaf),
+  lower_tchar_bit(0xb0), lower_tchar_bit(0xb1), lower_tchar_bit(0xb2), lower_tchar_bit(0xb3), lower_tchar_bit(0xb4), lower_tchar_bit(0xb5), lower_tchar_bit(0xb6), lower_tchar_bit(0xb7), lower_tchar_bit(0xb8), lower_tchar_bit(0xb9), lower_tchar_bit(0xba), lower_tchar_bit(0xbb), lower_tchar_bit(0xbc), lower_tchar_bit(0xbd), lower_tchar_bit(0xbe), lower_tchar_bit(0xbf),
+  lower_tchar_bit(0xc0), lower_tchar_bit(0xc1), lower_tchar_bit(0xc2), lower_tchar_bit(0xc3), lower_tchar_bit(0xc4), lower_tchar_bit(0xc5), lower_tchar_bit(0xc6), lower_tchar_bit(0xc7), lower_tchar_bit(0xc8), lower_tchar_bit(0xc9), lower_tchar_bit(0xca), lower_tchar_bit(0xcb), lower_tchar_bit(0xcc), lower_tchar_bit(0xcd), lower_tchar_bit(0xce), lower_tchar_bit(0xcf),
+  lower_tchar_bit(0xd0), lower_tchar_bit(0xd1), lower_tchar_bit(0xd2), lower_tchar_bit(0xd3), lower_tchar_bit(0xd4), lower_tchar_bit(0xd5), lower_tchar_bit(0xd6), lower_tchar_bit(0xd7), lower_tchar_bit(0xd8), lower_tchar_bit(0xd9), lower_tchar_bit(0xda), lower_tchar_bit(0xdb), lower_tchar_bit(0xdc), lower_tchar_bit(0xdd), lower_tchar_bit(0xde), lower_tchar_bit(0xdf),
+  lower_tchar_bit(0xe0), lower_tchar_bit(0xe1), lower_tchar_bit(0xe2), lower_tchar_bit(0xe3), lower_tchar_bit(0xe4), lower_tchar_bit(0xe5), lower_tchar_bit(0xe6), lower_tchar_bit(0xe7), lower_tchar_bit(0xe8), lower_tchar_bit(0xe9), lower_tchar_bit(0xea), lower_tchar_bit(0xeb), lower_tchar_bit(0xec), lower_tchar_bit(0xed), lower_tchar_bit(0xee), lower_tchar_bit(0xef),
+  lower_tchar_bit(0xf0), lower_tchar_bit(0xf1), lower_tchar_bit(0xf2), lower_tchar_bit(0xf3), lower_tchar_bit(0xf4), lower_tchar_bit(0xf5), lower_tchar_bit(0xf6), lower_tchar_bit(0xf7), lower_tchar_bit(0xf8), lower_tchar_bit(0xf9), lower_tchar_bit(0xfa), lower_tchar_bit(0xfb), lower_tchar_bit(0xfc), lower_tchar_bit(0xfd), lower_tchar_bit(0xfe), lower_tchar_bit(0xff),
+];
+
+#[inline]
+fn is_lower_tchar(b: u8) -> bool {
+  LOWER_TCHAR.get(usize::from(b)).copied().unwrap_or(false)
+}
+
+/// Whether `s` is a non-empty lowercase RFC 9110 §5.6.2 token, checked in one pass.
+#[inline]
+fn is_lowercase_field_name(s: &[u8]) -> bool {
+  if s.is_empty() {
+    return false;
+  }
+  let (quads, rem) = s.as_chunks::<4>();
+  for &[a, b, c, d] in quads {
+    if !(is_lower_tchar(a) & is_lower_tchar(b) & is_lower_tchar(c) & is_lower_tchar(d)) {
+      return false;
+    }
+  }
+  for &b in rem {
+    if !is_lower_tchar(b) {
+      return false;
+    }
+  }
+  true
+}
+
 /// Enforces the RFC 9114 §4.2 / RFC 9110 §5.5–§5.6.2 field rules on one regular
 /// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
 /// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
 /// connection-specific field, and `TE` restricted to `trailers`.
 fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
   // RFC 9114 §4.2 / RFC 9110 §5.6.2: field names MUST be lowercase tokens.
-  if !http_semantics::grammar::is_token(name.as_bytes())
-    || name.bytes().any(|b| b.is_ascii_uppercase())
-  {
+  if !is_lowercase_field_name(name.as_bytes()) {
     return Err(H3Error::MessageError);
   }
   // RFC 9110 §5.5 / RFC 9114 §4.2: reject CTLs (including NUL, CR, LF) and
@@ -692,16 +951,22 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
       // request takes the normal-method origin form (:scheme + :path +
       // :authority). For Capsule Protocol tokens (`connect-udp`, `connect-ip`),
       // RFC 9297 §3.2 additionally forbids `content-length`, `content-type`,
-      // and `transfer-encoding`.
-      if scan.scheme
+      // and `transfer-encoding`. For `http` and `https` (RFC 8441 §4),
+      // `:authority` must be non-empty, `host` must not be empty or repeated,
+      // and if `host` is present it must match `:authority`.
+      if !(scan.scheme
         && scan.path
         && scan.authority
-        && !(matches!(proto, ProtocolKind::Datagram) && scan.forbidden_capsule_hdr)
+        && !(matches!(proto, ProtocolKind::Datagram) && scan.forbidden_capsule_hdr))
       {
-        Ok(())
-      } else {
-        Err(H3Error::MessageError)
+        return Err(H3Error::MessageError);
       }
+      if scan.scheme_requires_authority
+        && (scan.authority_empty || scan.host_empty || scan.dup_host || scan.host_mismatch)
+      {
+        return Err(H3Error::MessageError);
+      }
+      Ok(())
     } else {
       // Plain CONNECT (RFC 9114 §4.3.1): exactly :method + :authority — no
       // :scheme, no :path.
@@ -712,13 +977,25 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
       }
     }
   } else {
-    // A normal method: :scheme + :path required; :authority is optional; a stray
-    // :protocol (only valid with CONNECT) is rejected.
-    if scan.scheme && scan.path && scan.protocol.is_none() {
-      Ok(())
-    } else {
-      Err(H3Error::MessageError)
+    // A normal method: :scheme + :path required; a stray :protocol (only valid with
+    // CONNECT) is rejected. For `http` and `https` (RFC 9114 §4.3.1), either
+    // `:authority` or `host` MUST be present, whichever is present MUST be non-empty,
+    // and if both are present they MUST carry the same value.
+    if !(scan.scheme && scan.path && scan.protocol.is_none()) {
+      return Err(H3Error::MessageError);
     }
+    if scan.scheme_requires_authority {
+      let has_target = scan.authority || scan.saw_host;
+      if !has_target
+        || scan.authority_empty
+        || scan.host_empty
+        || scan.dup_host
+        || scan.host_mismatch
+      {
+        return Err(H3Error::MessageError);
+      }
+    }
+    Ok(())
   }
 }
 
@@ -1106,6 +1383,7 @@ pub(crate) fn validate_push_promise_connection(
           if name == "content-length" {
             has_cl = true;
           } else if name == "host" {
+            record_host(&mut scan, value);
             if saw_host || !authority_ok || FieldFingerprint::of_bytes(value) != authority_fp {
               target_err = true;
             }
@@ -1229,6 +1507,7 @@ impl OutboundPushScan {
       if name == "content-length" {
         self.has_cl = true;
       } else if name == "host" {
+        record_host(&mut self.scan, value);
         if self.saw_host
           || !self.authority_ok
           || FieldFingerprint::of_bytes(value) != self.authority_fp

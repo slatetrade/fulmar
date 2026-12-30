@@ -1,5 +1,8 @@
 use super::*;
-use crate::qpack::{decode_field_section_into, encode_field_section_from};
+use crate::{
+  Headers,
+  qpack::{decode_field_section_into, encode_field_section_from},
+};
 
 /// QPACK-encodes `pairs` into a fresh section buffer (static-only encoder; literal
 /// names emitted verbatim, so uppercase names survive for the validator to reject).
@@ -8,6 +11,23 @@ fn section(pairs: &[(&str, &str)]) -> std::vec::Vec<u8> {
   let (n, _) = encode_field_section_from(pairs, buf.as_mut_slice(), None).expect("encode");
   buf.truncate(n);
   buf
+}
+
+/// Runs outbound request validation the same way production `OutboundValidator`
+/// does: `OutboundScan::finish` followed by `verify_outbound_authority_host`
+/// when `needs_authority_host_match` asks for it.
+fn finish_outbound_request<H: Headers + ?Sized>(
+  out: &OutboundScan,
+  headers: &H,
+) -> Result<(), H3Error> {
+  out.finish(MessageKind::Request)?;
+  if out.needs_authority_host_match(MessageKind::Request) {
+    verify_outbound_authority_host(headers).map_err(|e| match e {
+      crate::Error::Protocol(h3) => h3,
+      other => panic!("unexpected outbound error: {other:?}"),
+    })?;
+  }
+  Ok(())
 }
 
 /// Encodes, decodes, then validates `pairs` under `kind`.
@@ -37,15 +57,170 @@ fn valid_get_request_ok() {
 }
 
 #[test]
-fn get_request_without_authority_ok() {
-  // :authority is optional for a normal method.
-  assert!(
-    check(
-      MessageKind::Request,
-      &[(":method", "GET"), (":scheme", "https"), (":path", "/")]
-    )
-    .is_ok()
-  );
+fn non_http_scheme_without_authority_ok() {
+  // Non-http(s) schemes keep optional :authority (RFC 9114 §4.3.1).
+  for scheme in ["urn", "mailto"] {
+    let pairs = [(":method", "GET"), (":scheme", scheme), (":path", "/")];
+    assert!(check(MessageKind::Request, &pairs).is_ok());
+    let mut out = OutboundScan::new();
+    for &(k, v) in &pairs {
+      out.observe(k, v.as_bytes());
+    }
+    assert!(out.finish(MessageKind::Request).is_ok());
+  }
+}
+
+#[test]
+fn http_and_https_authority_and_host_rules() {
+  let check_both = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, Result<(), H3Error>) {
+    let inbound = check(MessageKind::Request, pairs);
+    let mut out = OutboundScan::new();
+    for &(k, v) in pairs {
+      out.observe(k, v.as_bytes());
+    }
+    let outbound = finish_outbound_request(&out, pairs);
+    (inbound, outbound)
+  };
+
+  let bad_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "https neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+    ),
+    (
+      "http neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "http"), (":path", "/")],
+    ),
+    (
+      "uppercase HTTPS neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "HTTPS"), (":path", "/")],
+    ),
+    (
+      "uppercase HTTP neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "HTTP"), (":path", "/")],
+    ),
+    (
+      "empty :authority alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "empty :authority with non-empty host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "empty host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "empty host with non-empty :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "mismatched :authority and host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", "/"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "duplicate host headers",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "a.example"),
+        ("host", "a.example"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in bad_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Err(H3Error::MessageError), Err(H3Error::MessageError)),
+      "{label} must fail with H3_MESSAGE_ERROR on both inbound and outbound"
+    );
+  }
+
+  let good_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "host alone on https",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "host alone on http",
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("host", "example.com:8080"),
+      ],
+    ),
+    (
+      "both :authority and host alike",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "uppercase HTTPS with :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":authority", "example.com"),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "uppercase HTTPS with host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in good_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Ok(()), Ok(())),
+      "{label} must succeed on both inbound and outbound"
+    );
+  }
 }
 
 #[test]
@@ -97,6 +272,7 @@ fn request_with_status_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":status", "200")
       ]
@@ -114,6 +290,7 @@ fn request_with_unknown_pseudo_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":bogus", "x")
       ]
@@ -132,6 +309,7 @@ fn normal_method_with_protocol_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":protocol", "websocket")
       ]
@@ -252,6 +430,7 @@ fn pseudo_after_regular_is_error() {
         ("x-foo", "bar"),
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/")
       ]
     )
@@ -269,6 +448,7 @@ fn duplicate_method_is_error() {
         (":method", "GET"),
         (":method", "POST"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/")
       ]
     )
@@ -286,6 +466,7 @@ fn request_with_regular_field_ok() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("user-agent", "x")
       ]
@@ -304,6 +485,7 @@ fn connection_specific_field_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("connection", "keep-alive")
       ]
@@ -321,6 +503,7 @@ fn transfer_encoding_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("transfer-encoding", "chunked")
       ]
@@ -338,6 +521,7 @@ fn te_must_be_trailers() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "gzip")
       ]
@@ -351,6 +535,7 @@ fn te_must_be_trailers() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "trailers")
       ]
@@ -367,6 +552,7 @@ fn uppercase_field_name_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("X-Foo", "bar")
       ]
@@ -584,6 +770,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "trailers"),
       ]
@@ -619,6 +806,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
         &[
           (":method", "GET"),
           (":scheme", "https"),
+          (":authority", "x"),
           (":path", "/"),
           (name, value),
         ]
@@ -642,6 +830,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
         &[
           (":method", "GET"),
           (":scheme", "https"),
+          (":authority", "x"),
           (":path", "/"),
           (forbidden, "x"),
         ]
@@ -707,7 +896,7 @@ fn outbound_scan_matches_inbound_exclusions() {
     scan.finish(kind)
   };
 
-  // Accepted exclusions: te=trailers, normal method without :authority, plain CONNECT,
+  // Accepted exclusions: te=trailers, non-http scheme without :authority, plain CONNECT,
   // Extended CONNECT, empty trailers.
   assert!(
     run_outbound(
@@ -715,9 +904,17 @@ fn outbound_scan_matches_inbound_exclusions() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
         ("te", "trailers"),
       ]
+    )
+    .is_ok()
+  );
+  assert!(
+    run_outbound(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "urn"), (":path", "/")]
     )
     .is_ok()
   );
@@ -760,6 +957,7 @@ fn outbound_scan_matches_inbound_exclusions() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
         ("te", "gzip"),
       ]
@@ -773,6 +971,7 @@ fn outbound_scan_matches_inbound_exclusions() {
         ("x-first", "1"),
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
       ]
     ),
@@ -818,4 +1017,518 @@ fn response_is_interim_connection_early_return_and_local_err_drain_exclusions() 
   let status_then_obs_val = [0x00, 0x00, 0xd9, 0x21, b'x', 0x02, 0x80, 0xff];
   let mut hs2 = decode_field_section_into(&status_then_obs_val, &mut scratch).unwrap();
   assert_eq!(validate(MessageKind::Response, &mut hs2), Ok(()));
+}
+
+/// Encodes a string of ASCII `'0'` (5-bit code `00000`) and `'1'` (5-bit code
+/// `00001`) using canonical RFC 7541 Appendix B Huffman codes.
+fn huff_encode_01(raw: &[u8]) -> std::vec::Vec<u8> {
+  let mut out = std::vec::Vec::new();
+  let mut acc: u32 = 0;
+  let mut nbits: u32 = 0;
+  for &b in raw {
+    let code = match b {
+      b'0' => 0u32,
+      b'1' => 1u32,
+      other => panic!("unsupported byte for 0/1 Huffman helper: {other}"),
+    };
+    acc = (acc << 5) | code;
+    nbits += 5;
+    while nbits >= 8 {
+      nbits -= 8;
+      out.push(((acc >> nbits) & 0xff) as u8);
+      acc &= (1u32 << nbits) - 1;
+    }
+  }
+  if nbits > 0 {
+    let pad = 8 - nbits;
+    out.push((((acc << pad) | ((1u32 << pad) - 1)) & 0xff) as u8);
+  }
+  out
+}
+
+/// Appends a QPACK literal field line with static name reference and a
+/// Huffman-coded value (RFC 9204 §4.5.4).
+fn push_huff_static_name_line(out: &mut std::vec::Vec<u8>, name_idx: u8, raw_value: &[u8]) {
+  // 0 1 N=0 T=1 name_idx(4+): static `:authority` = 0, `host` is literal name.
+  if name_idx < 15 {
+    out.push(0x50 | name_idx);
+  } else {
+    out.push(0x5f);
+    let mut rem = usize::from(name_idx - 15);
+    while rem >= 128 {
+      out.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    out.push(rem as u8);
+  }
+  let enc = huff_encode_01(raw_value);
+  // Value string: H=1 + 7-bit prefix length.
+  if enc.len() < 127 {
+    out.push(0x80 | (enc.len() as u8));
+  } else {
+    out.push(0xff);
+    let mut rem = enc.len() - 127;
+    while rem >= 128 {
+      out.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    out.push(rem as u8);
+  }
+  out.extend_from_slice(&enc);
+}
+
+/// Builds a QPACK request section where `:authority` and `host` are both
+/// Huffman-encoded, exercising streaming `ValueRef::Huffman` comparison when
+/// later lines overwrite the streaming scratch buffer.
+fn huffman_request_section(auth: &str, host: &str) -> std::vec::Vec<u8> {
+  // Prefix [0x00, 0x00], `:method: GET` (static 17 -> 0xd1),
+  // `:scheme: https` (static 23 -> 0xd7), `:path: /` (static 1 -> 0xc1).
+  let mut wire = std::vec![0x00, 0x00, 0xd1, 0xd7, 0xc1];
+  // Static index 0 is `:authority`.
+  push_huff_static_name_line(&mut wire, 0, auth.as_bytes());
+  // Literal name `host` (0 0 1 N=0 H=0 len=4 -> 0x24) + Huffman value.
+  wire.push(0x24);
+  wire.extend_from_slice(b"host");
+  let enc = huff_encode_01(host.as_bytes());
+  if enc.len() < 127 {
+    wire.push(0x80 | (enc.len() as u8));
+  } else {
+    wire.push(0xff);
+    let mut rem = enc.len() - 127;
+    while rem >= 128 {
+      wire.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    wire.push(rem as u8);
+  }
+  wire.extend_from_slice(&enc);
+  wire
+}
+
+struct CountingHeaders<'a> {
+  pairs: &'a [(&'a str, &'a str)],
+  passes: core::cell::Cell<usize>,
+}
+
+impl crate::Headers for CountingHeaders<'_> {
+  fn for_each(&self, f: &mut dyn FnMut(crate::HeaderField<'_>)) -> Result<(), crate::Error> {
+    self.passes.set(self.passes.get() + 1);
+    self.pairs.for_each(f)
+  }
+}
+
+#[test]
+fn authority_host_octet_comparison_boundaries_both_directions() {
+  let check_outbound = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, usize) {
+    let counting = CountingHeaders {
+      pairs,
+      passes: core::cell::Cell::new(0),
+    };
+    let mut out = OutboundScan::new();
+    counting
+      .for_each(&mut |field| out.observe(field.name(), field.value()))
+      .unwrap();
+    let res = finish_outbound_request(&out, &counting);
+    (res, counting.passes.get())
+  };
+
+  let check_huffman_inbound = |auth: &str, host: &str| -> Result<(), H3Error> {
+    let wire = huffman_request_section(auth, host);
+    let mut scratch = std::vec![0u8; 4096];
+    let mut hs = decode_field_section_into(&wire, scratch.as_mut_slice()).expect("decode");
+    validate(MessageKind::Request, &mut hs)
+  };
+
+  // Without a `host` header, outbound validation never takes a second pass.
+  let no_host = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+  ];
+  assert_eq!(check_outbound(&no_host), (Ok(()), 1));
+
+  for len in [63usize, 64, 65, 200] {
+    let equal = "0".repeat(len);
+    let mut diff_last = "0".repeat(len - 1);
+    diff_last.push('1');
+
+    // Equal at 63, 64, 65, and 200 octets: accepted in both directions (raw, Huffman, outbound).
+    let eq_pairs = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", equal.as_str()),
+      (":path", "/"),
+      ("host", equal.as_str()),
+    ];
+    assert_eq!(
+      check(MessageKind::Request, &eq_pairs),
+      Ok(()),
+      "inbound raw equal len={len} must succeed"
+    );
+    assert_eq!(
+      check_huffman_inbound(&equal, &equal),
+      Ok(()),
+      "inbound Huffman equal len={len} must succeed"
+    );
+    let (out_res, passes) = check_outbound(&eq_pairs);
+    assert_eq!(out_res, Ok(()), "outbound equal len={len} must succeed");
+    let expected_passes = 1 + len.div_ceil(OUTBOUND_AUTHORITY_WINDOW);
+    assert_eq!(
+      passes, expected_passes,
+      "outbound pass count at len={len} should be 1 + ceil(len/64)"
+    );
+
+    // Same length, differing only in the last octet: rejected in both directions.
+    let diff_pairs = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", equal.as_str()),
+      (":path", "/"),
+      ("host", diff_last.as_str()),
+    ];
+    assert_eq!(
+      check(MessageKind::Request, &diff_pairs),
+      Err(H3Error::MessageError),
+      "inbound raw last-octet mismatch len={len} must fail"
+    );
+    assert_eq!(
+      check_huffman_inbound(&equal, &diff_last),
+      Err(H3Error::MessageError),
+      "inbound Huffman last-octet mismatch len={len} must fail"
+    );
+    assert_eq!(
+      check_outbound(&diff_pairs).0,
+      Err(H3Error::MessageError),
+      "outbound last-octet mismatch len={len} must fail"
+    );
+
+    // One a prefix of the other (both directions of containment) at every boundary.
+    let shorter = "0".repeat(len - 1);
+    for (label, auth, host) in [
+      ("authority prefix of host", shorter.as_str(), equal.as_str()),
+      ("host prefix of authority", equal.as_str(), shorter.as_str()),
+    ] {
+      let prefix_pairs = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", auth),
+        (":path", "/"),
+        ("host", host),
+      ];
+      assert_eq!(
+        check(MessageKind::Request, &prefix_pairs),
+        Err(H3Error::MessageError),
+        "inbound raw {label} (len={len}) must fail"
+      );
+      assert_eq!(
+        check_huffman_inbound(auth, host),
+        Err(H3Error::MessageError),
+        "inbound Huffman {label} (len={len}) must fail"
+      );
+      let (out_res, passes) = check_outbound(&prefix_pairs);
+      assert_eq!(
+        out_res,
+        Err(H3Error::MessageError),
+        "outbound {label} (len={len}) must fail"
+      );
+      assert_eq!(
+        passes, 2,
+        "outbound length mismatch ({label}, len={len}) must reject on pass 0"
+      );
+    }
+  }
+}
+
+#[test]
+fn authority_host_264_and_265_octet_boundary() {
+  let check_outbound = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, usize) {
+    let counting = CountingHeaders {
+      pairs,
+      passes: core::cell::Cell::new(0),
+    };
+    let mut out = OutboundScan::new();
+    counting
+      .for_each(&mut |field| out.observe(field.name(), field.value()))
+      .unwrap();
+    let res = finish_outbound_request(&out, &counting);
+    (res, counting.passes.get())
+  };
+
+  let check_huffman_inbound = |auth: &str, host: &str| -> Result<(), H3Error> {
+    let wire = huffman_request_section(auth, host);
+    let mut scratch = std::vec![0u8; 4096];
+    let mut hs = decode_field_section_into(&wire, scratch.as_mut_slice()).expect("decode");
+    validate(MessageKind::Request, &mut hs)
+  };
+
+  // 264 octets: exact stack buffer limit — equal accepted, last-octet diff rejected.
+  let eq_264 = "0".repeat(264);
+  let mut diff_264 = "0".repeat(263);
+  diff_264.push('1');
+  let eq_264_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_264.as_str()),
+    (":path", "/"),
+    ("host", eq_264.as_str()),
+  ];
+  assert_eq!(check(MessageKind::Request, &eq_264_pairs), Ok(()));
+  assert_eq!(check_huffman_inbound(&eq_264, &eq_264), Ok(()));
+  assert_eq!(check_outbound(&eq_264_pairs).0, Ok(()));
+
+  let diff_264_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_264.as_str()),
+    (":path", "/"),
+    ("host", diff_264.as_str()),
+  ];
+  assert_eq!(
+    check(MessageKind::Request, &diff_264_pairs),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_huffman_inbound(&eq_264, &diff_264),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_outbound(&diff_264_pairs).0,
+    Err(H3Error::MessageError)
+  );
+
+  // 265 octets with an equal `host`: decoded section refuses with H3_MESSAGE_ERROR,
+  // while outbound window comparison still accepts equal octets.
+  let eq_265 = "0".repeat(265);
+  let eq_265_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_265.as_str()),
+    (":path", "/"),
+    ("host", eq_265.as_str()),
+  ];
+  assert_eq!(
+    check(MessageKind::Request, &eq_265_pairs),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_huffman_inbound(&eq_265, &eq_265),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(check_outbound(&eq_265_pairs).0, Ok(()));
+
+  // 265 octets without `host`: accepted in both directions (and single-pass outbound).
+  let no_host_265 = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_265.as_str()),
+    (":path", "/"),
+  ];
+  assert_eq!(check(MessageKind::Request, &no_host_265), Ok(()));
+  assert_eq!(check_outbound(&no_host_265), (Ok(()), 1));
+}
+
+#[test]
+fn extended_connect_authority_and_host_rules() {
+  let check_both = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, Result<(), H3Error>) {
+    let inbound = check(MessageKind::Request, pairs);
+    let mut out = OutboundScan::new();
+    for &(k, v) in pairs {
+      out.observe(k, v.as_bytes());
+    }
+    let outbound = finish_outbound_request(&out, pairs);
+    (inbound, outbound)
+  };
+
+  let auth_264 = "a".repeat(264);
+  let auth_265 = "a".repeat(265);
+
+  let good_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "websocket https with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "websocket http with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":path", "/chat"),
+        (":authority", "example.com:8080"),
+        ("host", "example.com:8080"),
+      ],
+    ),
+    (
+      "connect-udp https with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+        (":authority", "proxy.example"),
+        ("host", "proxy.example"),
+      ],
+    ),
+    (
+      "websocket https with 264-octet equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", auth_264.as_str()),
+        ("host", auth_264.as_str()),
+      ],
+    ),
+    (
+      "websocket https with 265-octet authority and no host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", auth_265.as_str()),
+      ],
+    ),
+    (
+      "plain CONNECT unchanged",
+      &[
+        (":method", "CONNECT"),
+        (":authority", "example.com:443"),
+        ("host", "other.example:443"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in good_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Ok(()), Ok(())),
+      "{label} must succeed on both inbound and outbound"
+    );
+  }
+
+  let bad_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "websocket https with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "websocket HTTP uppercase with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "HTTP"),
+        (":path", "/chat"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "connect-udp https with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "websocket https with empty host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "websocket https with duplicate host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", "example.com"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "websocket https with empty authority",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", ""),
+      ],
+    ),
+    (
+      "websocket https with empty authority and non-empty host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", ""),
+        ("host", "example.com"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in bad_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Err(H3Error::MessageError), Err(H3Error::MessageError)),
+      "{label} must fail with H3_MESSAGE_ERROR on both inbound and outbound"
+    );
+  }
+
+  // Extended CONNECT with 265-octet `:authority` and equal `host`: inbound refuses,
+  // outbound window comparison accepts.
+  let ext_265_eq = [
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":path", "/chat"),
+    (":authority", auth_265.as_str()),
+    ("host", auth_265.as_str()),
+  ];
+  assert_eq!(
+    check_both(&ext_265_eq),
+    (Err(H3Error::MessageError), Ok(()))
+  );
+}
+
+#[test]
+fn lowercase_field_name_table_matches_tchar_without_uppercase() {
+  for b in 0u8..=255 {
+    let expected = http_semantics::grammar::is_token(&[b]) && !b.is_ascii_uppercase();
+    assert_eq!(
+      is_lower_tchar(b),
+      expected,
+      "LOWER_TCHAR mismatch at byte 0x{b:02x}"
+    );
+  }
+  assert!(!is_lowercase_field_name(b""));
+  assert!(is_lowercase_field_name(b"content-length"));
+  assert!(!is_lowercase_field_name(b"Content-Length"));
 }
