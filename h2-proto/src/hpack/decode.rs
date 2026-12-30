@@ -284,7 +284,8 @@ cfg_heap! {
           max_header_list_size,
         );
       }
-      FixedScratch(self.as_mut().get_mut(..end).unwrap_or(&mut [])).decode_huffman_at(
+      // What is behind `end` makes the last octets faster, and says nothing.
+      FixedScratch(self.as_mut()).decode_huffman_at(
         offset,
         raw,
         decoded_list_size,
@@ -308,7 +309,7 @@ fn classify_unwritten_huffman(
   already_field_bytes: usize,
   max_header_list_size: Option<usize>,
 ) -> Result<HuffOutcome, HpackError> {
-  let decoded_len = measure_huffman_len(raw)?;
+  let decoded_len = huffman::decoded_len(raw)?;
   if field_size_exceeds(
     decoded_list_size,
     already_field_bytes,
@@ -763,22 +764,13 @@ fn lookup_pair<M: Memory>(table: &Table<M>, index: usize) -> Result<(&[u8], &[u8
 }
 
 #[inline]
-fn measure_huffman_len(raw: &[u8]) -> Result<usize, HpackError> {
-  match huffman::decode(raw, &mut []) {
-    Ok(n) => Ok(n),
-    Err(HpackError::Buffer(detail)) => Ok(detail.needed()),
-    Err(err) => Err(err),
-  }
-}
-
-#[inline]
 fn parse_over_budget_val<'b>(rest: &mut &'b [u8]) -> Result<OverBudgetVal<'b>, HpackError> {
   let (val_huff, raw_val, consumed) = split_wire_string(rest)?;
   *rest = rest
     .get(consumed..)
     .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
   if val_huff {
-    let n = measure_huffman_len(raw_val)?;
+    let n = huffman::decoded_len(raw_val)?;
     Ok(OverBudgetVal::Huffman(raw_val, n))
   } else {
     Ok(OverBudgetVal::Raw(raw_val))
@@ -985,7 +977,7 @@ impl DecoderState {
               .get(str_consumed..)
               .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
             if is_huff {
-              let n = measure_huffman_len(raw_name)?;
+              let n = huffman::decoded_len(raw_name)?;
               OverBudgetName::Huffman(raw_name, n)
             } else {
               OverBudgetName::Raw(raw_name)
