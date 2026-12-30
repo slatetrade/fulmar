@@ -8,6 +8,9 @@ use crate::{
       BodyReader, Collect, HowRead, Received, SMALL_BODY_LIMIT, make_pull_waker,
       parse_content_length, yield_now,
     },
+    datagrams::{
+      TunnelDatagrams, drain_engine_datagrams, end_engine_datagrams, flush_outbound_datagrams,
+    },
     ports::{
       ClientPort, FillOutcome, Open, OpenBody, OwnerAnswer, Port, PortBody, PortRoleFill, Ports,
       ServerPort, carry_collect, cut_port, fill_port, finish_ports_with, settle_port,
@@ -100,6 +103,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Released(StreamKey, HowRead),
   /// Tunnel writer buffered bytes, flushed, or closed its outbound half.
   Wrote(StreamKey),
+  /// Tunnel queued one or more outbound HTTP datagrams.
+  Datagrams(StreamKey),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
   /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
@@ -1620,20 +1625,40 @@ where
       ports.take_news(&mut news_keys);
     }
     for &key in &news_keys {
-      let outcome = {
+      let (outcome, cell_just_ended) = {
         let Some(ports) = self.ports.as_mut() else {
           break;
         };
         let Some(port) = ports.get_mut(key) else {
           continue;
         };
+        let was_ended = port.cell_ended;
         port.news = false;
         let mut reader = EngineBodyReader {
           engine: &mut self.engine,
           now,
         };
-        with_wake(lease, |wake| fill_port(key, port, &mut reader, wake))
+        let outcome = with_wake(lease, |wake| fill_port(key, port, &mut reader, wake));
+        (
+          outcome,
+          !was_ended && port.cell_ended && port.datagrams.is_some(),
+        )
       };
+      if cell_just_ended {
+        if let Some(dg) = self
+          .ports
+          .as_ref()
+          .and_then(|p| p.get(key))
+          .and_then(|p| p.datagrams.clone())
+        {
+          with_wake(lease, |wake| {
+            drain_engine_datagrams(key, &dg, &mut self.engine, wake);
+            if let Some(w) = dg.end_in() {
+              wake.push(w);
+            }
+          });
+        }
+      }
       match outcome {
         FillOutcome::Done => self.on_fill_done(key, now),
         FillOutcome::Retry => {
@@ -1762,6 +1787,16 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         self.hub.wrote_commands.fetch_add(1, Ordering::AcqRel);
         let _ = self.feed_client_port(key, now, lease);
       }
+      Command::Datagrams(key) => {
+        if let Some(dg) = self
+          .ports
+          .as_ref()
+          .and_then(|p| p.get(key))
+          .and_then(|p| p.datagrams.clone())
+        {
+          flush_outbound_datagrams(key, &dg, &mut self.engine, now);
+        }
+      }
       Command::Reset(key, code) => {
         let had_tunnel = self
           .ports
@@ -1780,6 +1815,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                 lease,
                 cell.end(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown))),
               );
+            }
+            if let Some(dg) = port.datagrams.take() {
+              let (dropped, w) = dg.end_both();
+              self.engine.note_datagrams_dropped_out(dropped);
+              push_or_wake(lease, w);
             }
             port.reads = false;
           }
@@ -1807,6 +1847,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                 let _ = self.engine.send(now, key, Bytes::from(taken.data));
               }
               let _ = self.engine.finish(now, key, None);
+            }
+            if let Some(dg) = port.datagrams.take() {
+              let (dropped, w) = dg.end_both();
+              self.engine.note_datagrams_dropped_out(dropped);
+              push_or_wake(lease, w);
             }
             port.reads = false;
             self.engine.release(now, key);
@@ -1930,10 +1975,12 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         self.handle_client_body_late(*key, now, lease);
       }
       Event::Stopped(key) => {
+        let mut end_dg = None;
         if let Some(ports) = self.ports.as_mut() {
           if let Some(port) = ports.get_mut(*key) {
             if let Some(out) = port.out.take() {
               push_or_wake(lease, out.fail());
+              end_dg = port.datagrams.take();
             } else if matches!(port.role.body, PortBody::Tunnel { .. }) {
               // Peer stopped our send half before the 2xx arrived; remember so the tunnel's
               // outbound cell starts failed once created.
@@ -1942,7 +1989,24 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           }
           ports.drop_receiver(*key);
         }
+        if let Some(dg) = end_dg {
+          with_wake(lease, |wake| {
+            end_engine_datagrams(*key, &dg, &mut self.engine, wake);
+          });
+        }
         self.settle_client_port(*key, now);
+      }
+      Event::Datagram(key) => {
+        if let Some(dg) = self
+          .ports
+          .as_ref()
+          .and_then(|p| p.get(*key))
+          .and_then(|p| p.datagrams.clone())
+        {
+          with_wake(lease, |wake| {
+            drain_engine_datagrams(*key, &dg, &mut self.engine, wake);
+          });
+        }
       }
       Event::Failed(key) => {
         if matches!(self.engine.stage(self.conn), Stage::Closing | Stage::Closed) {
@@ -1950,7 +2014,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         self.handle_client_failed(*key, now, lease);
       }
-      Event::Sent(_) | Event::Datagram(_) => {}
+      Event::Sent(_) => {}
     }
     #[cfg(test)]
     if let Some(mut cb) = self.on_event.take() {
@@ -2316,6 +2380,15 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                 {
                   wake.push(w);
                 }
+                if let Some(dg) = port.datagrams.take() {
+                  let (dropped, w) = dg.end_both();
+                  if !panicking {
+                    self.engine.note_datagrams_dropped_out(dropped);
+                  }
+                  if let Some(w) = w {
+                    wake.push(w);
+                  }
+                }
               }
               if !panicking {
                 let mut reader = EngineBodyReader {
@@ -2349,6 +2422,10 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     if !ran_step4 {
       self.finish_step4_ports(panicking, now, &mut wake);
     }
+    if !panicking {
+      let current = self.engine.stats();
+      self.hub.stats.publish(&current);
+    }
 
     // Step 5: wake everyone outside any lock.
     for w in wake {
@@ -2381,6 +2458,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     if panicking {
       finish_ports_with::<S, EngineBodyReader<'_, Client>>(&mut ports, None, &fallback, wake);
     } else {
+      for key in ports.datagram_keys(None) {
+        if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
+          end_engine_datagrams(key, &dg, &mut self.engine, wake);
+        }
+      }
       let mut reader = EngineBodyReader {
         engine: &mut self.engine,
         now,
@@ -2434,13 +2516,17 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             }
           }
           Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
-            if let Some(out) = self
-              .ports
-              .as_mut()
-              .and_then(|p| p.get_mut(key))
-              .and_then(|p| p.out.take())
-            {
-              push_or_wake(lease, out.fail());
+            let mut end_dg = None;
+            if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+              if let Some(out) = port.out.take() {
+                push_or_wake(lease, out.fail());
+              }
+              end_dg = port.datagrams.take();
+            }
+            if let Some(dg) = end_dg {
+              with_wake(lease, |wake| {
+                end_engine_datagrams(key, &dg, &mut self.engine, wake);
+              });
             }
             return true;
           }
@@ -2448,8 +2534,16 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       }
       if taken.ended {
         did = true;
-        if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
-          port.out = None;
+        let out_dg = self
+          .ports
+          .as_mut()
+          .and_then(|p| p.get_mut(key))
+          .and_then(|port| {
+            port.out = None;
+            port.datagrams.clone()
+          });
+        if let Some(dg) = out_dg {
+          self.engine.note_datagrams_dropped_out(dg.end_out());
         }
         let _ = self.engine.finish(now, key, None);
       }
@@ -2685,9 +2779,14 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     }
 
     // Drop the request receiver so `BodySender::closed` resolves, and fail any tunnel writer.
-    if let Some(out) = ports.get_mut(key).and_then(|p| p.out.take()) {
-      push_or_wake(lease, out.fail());
-    }
+    let end_dg = if let Some(port) = ports.get_mut(key) {
+      if let Some(out) = port.out.take() {
+        push_or_wake(lease, out.fail());
+      }
+      port.datagrams.take()
+    } else {
+      None
+    };
     ports.drop_receiver(key);
 
     if let Some(port) = ports.get_mut(key) {
@@ -2703,6 +2802,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         port.is_stopped = false;
         ports.mark_news(key);
       }
+    }
+    if let Some(dg) = end_dg {
+      with_wake(lease, |wake| {
+        end_engine_datagrams(key, &dg, &mut self.engine, wake);
+      });
     }
     self.settle_client_port(key, now);
   }
@@ -2786,12 +2890,14 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           }
           OpenBody::Tunnel {
             extended,
+            takes_datagrams,
             orig_head,
           } => {
             let port = Port::new(
               reply,
               PortBody::Tunnel {
                 extended,
+                takes_datagrams,
                 orig_head,
               },
               None,
@@ -2848,10 +2954,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
               }
               PortBody::Tunnel {
                 extended,
+                takes_datagrams,
                 orig_head,
               } => {
                 *orig_head = None;
-                Some(*extended)
+                Some((*extended, *takes_datagrams))
               }
               PortBody::Channel | PortBody::Pumped => None,
             };
@@ -2861,16 +2968,22 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         continue;
       };
 
-      if let Some(extended) = tunnel_mode {
+      if let Some((extended, takes_datagrams)) = tunnel_mode {
         if head.status().is_success() {
           let body_buffer = self.hub.config.limits().body_buffer();
+          let datagram_buffer = self.hub.config.limits().datagram_buffer();
           let inbound = InboundCell::<S>::new(body_buffer, self.hub.clock);
           let outbound = OutboundCell::<S>::new();
+          let datagrams = (takes_datagrams && datagram_buffer != 0)
+            .then(|| TunnelDatagrams::<S>::new(datagram_buffer));
+          let mut stopped_early = false;
           if let Some(ports) = self.ports.as_mut() {
             if let Some(port) = ports.get_mut(key) {
               if port.wants {
                 port.out = Some(outbound.clone());
+                port.datagrams = datagrams.clone();
               } else {
+                stopped_early = true;
                 push_or_wake(lease, outbound.fail());
               }
               port.cell = Some(inbound.clone());
@@ -2880,11 +2993,24 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             }
             ports.mark_news(key);
           }
+          if let Some(dg) = datagrams.as_deref() {
+            with_wake(lease, |wake| {
+              drain_engine_datagrams(key, dg, &mut self.engine, wake);
+              if stopped_early {
+                let (dropped, w) = dg.end_both();
+                self.engine.note_datagrams_dropped_out(dropped);
+                if let Some(w) = w {
+                  wake.push(w);
+                }
+              }
+            });
+          }
           let tunnel = Box::new(TunnelInner::new_client(
             self.hub.clone(),
             key,
             inbound,
             outbound,
+            datagrams,
           ));
           self.answer(reply, OwnerAnswer::Tunnel(head, tunnel), lease);
           continue;
@@ -3172,6 +3298,11 @@ where
           with_wake(lease, |wake| served::upgrade(*cmd, ports, &mut ops, wake));
         } else {
           push_or_wake(lease, cmd.out.fail());
+          if let Some(dg) = cmd.datagrams {
+            let (dropped, w) = dg.end_both();
+            self.engine.note_datagrams_dropped_out(dropped);
+            push_or_wake(lease, w);
+          }
         }
       }
       Command::Wrote(key) => {
@@ -3181,6 +3312,16 @@ where
             now,
           };
           let _ = with_wake(lease, |wake| served::feed(key, ports, &mut ops, wake));
+        }
+      }
+      Command::Datagrams(key) => {
+        if let Some(dg) = self
+          .ports
+          .as_ref()
+          .and_then(|p| p.get(key))
+          .and_then(|p| p.datagrams.clone())
+        {
+          flush_outbound_datagrams(key, &dg, &mut self.engine, now);
         }
       }
       Command::WriterReleased(key) => {
@@ -3451,6 +3592,18 @@ where
             });
           }
         }
+        Event::Datagram(key) => {
+          if let Some(dg) = self
+            .ports
+            .as_ref()
+            .and_then(|p| p.get(*key))
+            .and_then(|p| p.datagrams.clone())
+          {
+            with_wake(lease, |wake| {
+              drain_engine_datagrams(*key, &dg, &mut self.engine, wake);
+            });
+          }
+        }
         Event::Failed(key) => {
           if let Some(ports) = self.ports.as_mut() {
             let mut ops = EngineServerOps {
@@ -3461,6 +3614,15 @@ where
           }
         }
         Event::Closed(conn, err) => {
+          if let Some(ports) = self.ports.as_mut() {
+            for key in ports.datagram_keys(Some(*conn)) {
+              if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
+                with_wake(lease, |wake| {
+                  end_engine_datagrams(key, &dg, &mut self.engine, wake);
+                });
+              }
+            }
+          }
           if let Some(state) = self.extra.as_mut() {
             let ports = self.ports.as_deref_mut();
             with_wake(lease, |wake| {
@@ -3468,7 +3630,7 @@ where
             });
           }
         }
-        Event::Sent(_) | Event::Stopped(_) | Event::Datagram(_) => {}
+        Event::Sent(_) | Event::Stopped(_) => {}
       }
     }
     #[cfg(test)]
@@ -3730,6 +3892,15 @@ where
           if let Some(w) = up.out.fail() {
             wake.push(w);
           }
+          if let Some(dg) = up.datagrams {
+            let (dropped, w) = dg.end_both();
+            if !panicking {
+              self.engine.note_datagrams_dropped_out(dropped);
+            }
+            if let Some(w) = w {
+              wake.push(w);
+            }
+          }
         }
         _ => {}
       }
@@ -3737,6 +3908,13 @@ where
 
     // Step 4: part every connection, end `accepts`, and answer all `stops`.
     let mut ports = self.ports.take();
+    if !panicking && let Some(ports) = ports.as_mut() {
+      for key in ports.datagram_keys(None) {
+        if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
+          end_engine_datagrams(key, &dg, &mut self.engine, &mut wake);
+        }
+      }
+    }
     if let Some(state) = self.extra.as_mut() {
       for (conn_id, conn) in state.conns.drain_all() {
         served::part_conn(
@@ -3762,6 +3940,13 @@ where
           wake.push(w);
         }
       }
+    }
+    if !panicking {
+      let mut final_stats = self.engine.stats();
+      final_stats.connections = 0;
+      final_stats.streams = 0;
+      final_stats.queued = 0;
+      self.hub.stats.publish(&final_stats);
     }
 
     // Step 5: call all collected wakers outside any lock.

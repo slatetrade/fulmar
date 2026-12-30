@@ -12,7 +12,7 @@ use crate::{
       sealed::{Udp as SealedUdp, UdpIo},
     },
   },
-  engine::{self, Client, ClientConfig, Engine},
+  engine::{self, Client, ClientConfig, Engine, is_datagram_protocol},
 };
 use core::{
   fmt,
@@ -841,12 +841,14 @@ where
       }
 
       let max_queued = this.hub.config.limits().max_queued();
+      let takes_datagrams = is_datagram_protocol(head.protocol());
       let reply = Reply::<OwnerAnswer<S>, S>::waiting(cx.waker());
       let cmd = Command::Open(Box::new(Open {
         head,
         length: BodyLength::Unknown,
         body: OpenBody::Tunnel {
           extended: true,
+          takes_datagrams,
           orig_head: Some(Box::new(orig_head)),
         },
         options,
@@ -951,6 +953,7 @@ impl<S: Sharing> Future for ConnectTo<S> {
         length: BodyLength::Unknown,
         body: OpenBody::Tunnel {
           extended: false,
+          takes_datagrams: false,
           orig_head: None,
         },
         options: RequestOptions::default(),

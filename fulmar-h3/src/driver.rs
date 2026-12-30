@@ -2,6 +2,7 @@
 
 pub(crate) mod body;
 pub(crate) mod client;
+pub(crate) mod datagrams;
 pub(crate) mod owner;
 pub(crate) mod pooled;
 pub(crate) mod ports;
