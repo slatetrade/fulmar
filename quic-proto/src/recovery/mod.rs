@@ -454,6 +454,23 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion.ssthresh()
   }
 
+  #[cfg(test)]
+  pub(crate) fn debug_in_flight_sum(&self) -> u64 {
+    let mut sum = 0u64;
+    for sp in &self.spaces {
+      for idx in 0..sp.packets.len() {
+        if let Some(&pkt) = sp.packets.get(idx)
+          && !pkt.has(FLAG_SETTLED)
+          && pkt.has(FLAG_IN_FLIGHT)
+          && pkt.has(FLAG_CURRENT_PATH)
+        {
+          sum = sum.saturating_add(u64::from(pkt.size));
+        }
+      }
+    }
+    sum
+  }
+
   /// Updates the maximum datagram payload size in octets.
   pub(crate) fn set_datagram(&mut self, datagram: u64) {
     let clamped = datagram.clamp(1, u64::from(u16::MAX));
@@ -1260,3 +1277,6 @@ fn check_quiet_range(
     }
   }
 }
+
+#[cfg(test)]
+mod tests;
