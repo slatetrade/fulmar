@@ -167,6 +167,14 @@ impl Bench {
     self.call(|pool, now, tell| pool.gave_up(now, want, tell));
   }
 
+  fn goes_on(&mut self, want: Want) -> bool {
+    self.call(|pool, now, tell| pool.goes_on(now, want, tell))
+  }
+
+  fn late_dialed(&mut self, want: Want, outcome: Dialed<u32, Line>) -> Option<Line> {
+    self.call(|pool, now, tell| pool.late_dialed(now, want, outcome, tell))
+  }
+
   fn park(&mut self, connection: u32, hint: Option<Duration>) -> Option<u32> {
     self.call(|pool, now, tell| pool.park(now, connection, hint, tell))
   }
@@ -544,6 +552,85 @@ fn row_p9a() {
 }
 
 #[test]
+fn row_p9b() {
+  let mut bench = Bench::new(places(9));
+  assert_eq!(bench.request(1, Want::new()), DIALS);
+  for number in 2..5 {
+    assert_eq!(bench.request(number, Want::new()), WAITS_FOR_A_DIAL);
+  }
+  // Request 1 goes, and its dial goes on. Request 2 dials beside it, and the others wait for that.
+  assert!(bench.goes_on(Want::new()));
+  assert_eq!(bench.told(), [(2, Go::Dial)]);
+  assert_eq!(bench.counts(), [2, 0, 0, 0, 0, 2]);
+  // The same once more, and then two are late. The third dial ends with its request, as in P9a.
+  assert!(bench.goes_on(Want::new()));
+  assert_eq!(bench.told(), [(3, Go::Dial)]);
+  assert!(!bench.goes_on(Want::new()));
+  assert!(bench.told().is_empty());
+  assert_eq!(bench.counts(), [3, 0, 0, 0, 0, 1]);
+  bench.gave_up(Want::new());
+  assert_eq!(bench.told(), [(4, Go::Dial)]);
+
+  // None of the late ones is under way: with the last request gone the next one dials, and does not
+  // wait for them.
+  bench.gave_up(Want::new());
+  assert_eq!(bench.counts(), [2, 0, 0, 0, 0, 0]);
+  assert_eq!(bench.request(5, Want::new()), DIALS);
+
+  // Each kind has two of its own, and an urgent request makes no other kind.
+  for version in [Version::H2, Version::Http11] {
+    for goes_on in [true, true, false] {
+      assert_eq!(bench.request(6, at_most(version)), DIALS);
+      bench.pool.cancel(6);
+      assert_eq!(bench.goes_on(at_most(version)), goes_on, "{version:?}");
+    }
+    bench.gave_up(at_most(version));
+  }
+  assert!(!bench.goes_on(urgent()));
+}
+
+#[test]
+fn a_late_dial_leaves_room_for_another_one() {
+  // One connection at a time. It is P9a, as if there were no late dials.
+  let mut bench = Bench::new(places(1));
+  assert_eq!(bench.request(1, Want::new()), DIALS);
+  assert_eq!(bench.request(2, Want::new()), WAITS_FOR_A_DIAL);
+  assert!(!bench.goes_on(Want::new()));
+  assert!(bench.told().is_empty());
+  assert_eq!(bench.counts(), [1, 0, 0, 0, 0, 1]);
+  bench.gave_up(Want::new());
+  assert_eq!(bench.told(), [(2, Go::Dial)]);
+
+  // Places count, whoever has them: a late dial too, until it ends.
+  let mut bench = Bench::exclusive(places(3));
+  bench.busy(1);
+  assert_eq!(bench.checkout(), DIALS);
+  assert!(bench.goes_on(Want::new()));
+  assert_eq!(bench.request(2, Want::new()), DIALS);
+  assert_eq!(bench.request(3, Want::new()), WAITS_FOR_A_PLACE);
+  assert!(!bench.goes_on(Want::new()));
+  bench.late_dialed(Want::new(), Dialed::Failed);
+  assert_eq!(bench.told(), [(3, Go::Dial)]);
+
+  // The last place is kept for the urgent ones, also if it is one of them that goes.
+  let mut bench = Bench::exclusive(places(3).with_urgent_reserve(1));
+  bench.busy(1);
+  assert_eq!(bench.checkout(), DIALS);
+  assert!(!bench.goes_on(Want::new()));
+  bench.gave_up(Want::new());
+  assert_eq!(bench.request(2, urgent()), DIALS);
+  bench.pool.cancel(2);
+  assert!(!bench.goes_on(urgent()));
+
+  // No other dial is allowed while too many are draining.
+  let mut bench = Bench::new(places(9).with_max_draining_per_origin(1));
+  assert_eq!(bench.checkout(), DIALS);
+  let line = bench.line(Version::H2, 1);
+  bench.set_open(&line, false);
+  assert!(!bench.goes_on(Want::new()));
+}
+
+#[test]
 fn row_p10() {
   let mut bench = Bench::new(places(4));
   bench.busy(1);
@@ -645,6 +732,80 @@ fn row_p10b() {
   assert!(bench.told().is_empty());
   bench.dialed(Want::new(), None, Dialed::Failed);
   assert_eq!(bench.told(), [(3, Go::Fail)]);
+}
+
+#[test]
+fn row_p10c() {
+  /// Request 1 has gone and left its dial behind. Request 2 dials, and 3 waits for that.
+  fn left(limits: PoolLimits) -> Bench {
+    let mut bench = Bench::new(limits);
+    assert_eq!(bench.request(1, Want::new()), DIALS);
+    assert_eq!(bench.request(2, Want::new()), WAITS_FOR_A_DIAL);
+    assert_eq!(bench.request(3, Want::new()), WAITS_FOR_A_DIAL);
+    assert!(bench.goes_on(Want::new()));
+    assert_eq!(bench.told(), [(2, Go::Dial)]);
+    bench
+  }
+
+  // It fails, and nobody hears of it or learns from it. If the dial of request 2 fails too, that is
+  // P10b.
+  let mut bench = left(places(9));
+  assert!(bench.late_dialed(Want::new(), Dialed::Failed).is_none());
+  assert!(bench.told().is_empty());
+  assert!(!bench.pool.is_exclusive(Want::new()));
+  assert_eq!(bench.counts(), [1, 0, 0, 0, 0, 1]);
+  bench.dialed(Want::new(), Some(2), Dialed::Failed);
+  assert_eq!(bench.told(), [(3, Go::Fail)]);
+
+  // But its place is free. Request 5 waits for one, because it asks for something else.
+  let mut bench = left(places(3));
+  assert_eq!(bench.request(4, at_most(Version::H2)), DIALS);
+  let http1 = at_most(Version::Http11);
+  assert_eq!(bench.request(5, http1), WAITS_FOR_A_PLACE);
+  assert!(bench.late_dialed(Want::new(), Dialed::Failed).is_none());
+  assert_eq!(bench.told(), [(5, Go::Dial)]);
+
+  // A shared connection is for everybody who waits.
+  let mut bench = left(places(9));
+  let line = Line::new(Version::H2, 9);
+  let made = Dialed::Shared(line.clone());
+  assert!(bench.late_dialed(Want::new(), made).is_none());
+  assert_eq!(bench.told(), [(3, Go::Share(line.clone()))]);
+  assert_eq!(bench.counts(), [1, 0, 0, 1, 0, 0]);
+  // The one of request 2 is one too many then, and that is P14.
+  let made = Dialed::Shared(Line::new(Version::H2, 9));
+  let (next, surplus) = bench.dialed(Want::new(), Some(2), made);
+  assert_eq!(next, Some(shares(&line)));
+  assert!(surplus.is_some());
+
+  // It can be the late one as well.
+  let mut bench = left(places(9));
+  let line = bench.line(Version::H2, 9);
+  assert_eq!(bench.told(), [(3, Go::Share(line))]);
+  let new = Line::new(Version::H2, 9);
+  let surplus = bench.late_dialed(Want::new(), Dialed::Shared(new.clone()));
+  assert!(surplus == Some(new));
+  assert!(bench.told().is_empty());
+
+  // An exclusive one is for the first who waits. The origin is known as exclusive now, and so
+  // request 3 waits for no dial any more.
+  let mut bench = left(places(9));
+  assert_eq!(bench.request(4, Want::new()), WAITS_FOR_A_DIAL);
+  let made = Dialed::Exclusive(7);
+  assert!(bench.late_dialed(Want::new(), made).is_none());
+  assert_eq!(bench.told(), [(3, Go::Take(7)), (4, Go::Dial)]);
+  assert!(bench.pool.is_exclusive(Want::new()));
+  assert_eq!(bench.counts(), [2, 1, 0, 0, 0, 0]);
+
+  // And if nobody waits it is idle.
+  let mut bench = Bench::new(places(9));
+  assert_eq!(bench.checkout(), DIALS);
+  assert!(bench.goes_on(Want::new()));
+  assert!(!bench.pool.is_empty());
+  let made = Dialed::Exclusive(7);
+  assert!(bench.late_dialed(Want::new(), made).is_none());
+  assert_eq!(bench.counts(), [0, 0, 1, 0, 0, 0]);
+  assert_eq!(bench.checkout(), takes(7));
 }
 
 #[test]
@@ -1022,6 +1183,7 @@ fn wrong_calls_do_no_harm() {
   bench.pool.cancel(1);
   assert!(bench.ended(&Line::new(Version::H2, 1)).is_none());
   assert!(bench.offer(&Line::new(Version::Http11, 1)).is_some());
+  assert!(bench.late_dialed(Want::new(), Dialed::Failed).is_none());
   assert!(bench.pool.is_empty());
 
   // It is a checkout like any other.

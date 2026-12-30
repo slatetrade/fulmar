@@ -47,6 +47,8 @@
 //!   many: HTTP/2 and HTTP/3.
 //! - **A dial** makes a connection. Two of them are alike if the requests that they are for have
 //!   the same [`at_most`](Want::at_most), where HTTP/1.0 counts as HTTP/1.1.
+//! - **A late dial** goes on for the pool, because its request has gone. It takes a place until it
+//!   ends, and that is all it counts for: it is not under way, and nobody waits for it.
 //! - **A place** is taken by a dial and by an exclusive connection, busy or idle. A shared
 //!   connection takes none. There are
 //!   [`max_connections_per_origin`](PoolLimits::max_connections_per_origin), and a request that is
@@ -91,9 +93,11 @@
 //! | P8 | [`park`](Pool::park), and nobody waits | the connection is idle, for as long as it may be |
 //! | P9 | [`closed`](Pool::closed), and after most of the other calls | those who wait for a place check out again, until one of them has to wait for a place once more |
 //! | P9a | [`gave_up`](Pool::gave_up), while others wait for that dial and no other one like it is under way | the first of them dials, and the others go on waiting. If there is nobody: P9 |
+//! | P9b | [`goes_on`](Pool::goes_on), fewer than two dials like it are late, and a dial for a request that is not urgent is allowed beside it | the dial is late from now on. The first of those who wait for it dials as well: P9a. A dial that hangs keeps nobody |
 //! | P10 | [`dialed`](Pool::dialed) or [`offer`](Pool::offer) with a shared connection | the request that dialled gets it, and so does everybody who waits and may use it. Then P9 |
 //! | P10a | [`dialed`](Pool::dialed) with an exclusive connection | the request that dialled gets it. If that is gone: P7 or P8. Those who waited for this dial check out again |
 //! | P10b | [`dialed`](Pool::dialed) with a failure | it is that of the request that dialled, and of those who waited for this dial unless another one like it is under way. Whoever may use an open shared connection goes into it, and the others get [`Go::Fail`]. Then P9 |
+//! | P10c | [`late_dialed`](Pool::late_dialed) | a connection goes where one goes whose request has gone: P10, P10a or P14. A failure is told to nobody. Its place is free: P9 |
 //! | P11 | [`cancel`](Pool::cancel) | the waiter leaves the queue |
 //! | P12 | [`expire`](Pool::expire), [`look`](Pool::look) or [`take_oldest_idle`](Pool::take_oldest_idle) takes an idle connection out | its place is free: P9 |
 //! | P12a | [`again`](Pool::again) | the request checks out again, before those who wait. Then P9 |
@@ -117,7 +121,8 @@
 //!   order to dial with [`gave_up`](Pool::gave_up). With [`Go::Replace`] it closes the old
 //!   connection too.
 //! - **Each order to dial is ended once,** by [`dialed`](Pool::dialed) or
-//!   [`gave_up`](Pool::gave_up), and **each connection that was taken once,** by
+//!   [`gave_up`](Pool::gave_up), or by [`late_dialed`](Pool::late_dialed) if
+//!   [`goes_on`](Pool::goes_on) has said yes, and **each connection that was taken once,** by
 //!   [`park`](Pool::park), [`closed`](Pool::closed) or [`again`](Pool::again). Until then it takes
 //!   its place.
 //! - **A connection is closed after the lock is free.** The machine gives back what is to be
