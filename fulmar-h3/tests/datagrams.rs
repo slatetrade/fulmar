@@ -41,7 +41,7 @@ use std::{
 
 trait TestRuntime: Send + Sync + 'static {
   type Udp: Udp;
-  type ProxySock: udp_proxy::ProxyUdp + Send + 'static;
+  type ProxySock: udp_proxy::ProxyUdp + Send + Sync + 'static;
   type Join<T: Send + 'static>: Future<Output = T> + Send + 'static;
   const NAME: &'static str;
 
@@ -149,16 +149,17 @@ impl TestRuntime for SmolRt {
     F::Output: Send + 'static,
   {
     Box::pin(async move {
-      futures_util::future::select(
+      match futures_util::future::select(
         Box::pin(fut),
         Box::pin(async move {
           let _ = smol::Timer::after(dur).await;
         }),
       )
       .await
-      .factor_first()
-      .0
-      .left()
+      {
+        futures_util::future::Either::Left((out, _)) => Some(out),
+        futures_util::future::Either::Right(_) => None,
+      }
     })
   }
 }
@@ -372,7 +373,7 @@ fn run_through_our_proxy<R: TestRuntime>() {
       "client outbound count cannot exceed handed over"
     );
     assert!(
-      u64::from(received) + 1 <= cs.http_datagrams_in(),
+      u64::from(received) < cs.http_datagrams_in(),
       "client received cannot exceed QUIC datagrams arrived"
     );
     assert!(
@@ -380,7 +381,7 @@ fn run_through_our_proxy<R: TestRuntime>() {
       "echoed count cannot exceed server datagrams arrived"
     );
     assert!(
-      u64::from(received) + 1 <= echoed,
+      u64::from(received) < echoed,
       "client replies cannot exceed packets echoed"
     );
 

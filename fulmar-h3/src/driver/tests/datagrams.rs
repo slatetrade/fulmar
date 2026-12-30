@@ -164,9 +164,9 @@ async fn open_raw_tunnel_pair(
     // Keep server connection alive until test ends.
     let conn_task =
       ::tokio::spawn(async move { while let Ok(Some(_)) = conn.next_request().await {} });
-    conn_task
+    ((), conn_task)
   };
-  let (sw, conn_task) = bounded(futures_util::future::join(cli_fut, srv_fut)).await;
+  let (sw, ((), conn_task)) = bounded(futures_util::future::join(cli_fut, srv_fut)).await;
   let Switch::Switched(head, ctun) = sw.unwrap() else {
     panic!("expected Switched");
   };
@@ -1028,7 +1028,6 @@ async fn every_future_can_be_dropped() {
     let mut fut = pin!(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
-    drop(fut);
   }
   let _ = release_tx.send(());
   ::tokio::time::sleep(Duration::from_millis(100)).await;
