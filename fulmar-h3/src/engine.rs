@@ -617,10 +617,13 @@ impl Engine<Client> {
     self.get(conn).is_some_and(|c| c.is_open())
   }
 
-  /// Notes that the client UDP socket was read empty (`Poll::Pending`), allowing any packet held
-  /// behind a refused send to leave and later inbound packets to clear suspicion or doubt.
-  #[cfg(feature = "tokio")]
-  pub(crate) fn socket_is_empty(&mut self, conn: ConnId) {
+  /// Reports that the client UDP socket was read empty (`WouldBlock` / `Poll::Pending`).
+  ///
+  /// After [`handle_unreachable`](Self::handle_unreachable) is called with [`Unreachable::Local`]
+  /// on an open connection, nothing leaves that connection until the caller reports that it has
+  /// read its socket empty through this method. Once called, held packets may leave again and
+  /// later inbound packets can clear suspicion or doubt.
+  pub fn socket_is_empty(&mut self, conn: ConnId) {
     let touched = if let Some(c) = self.get_mut(conn)
       && let Some(d) = c.doubt.as_mut()
       && !d.empty
@@ -1053,7 +1056,9 @@ impl<Ro: Role> Engine<Ro> {
   ///
   /// On a client, connections still in [`Stage::Handshake`] to `remote` fail immediately with
   /// [`ErrorKind::Connect`]. On an open client connection, [`Unreachable::Local`] feeds path doubt
-  /// tracking while [`Unreachable::Icmp`] changes nothing. Servers only count the signal.
+  /// tracking and holds back all further transmits on that connection until the caller reports
+  /// that it has read its socket empty via [`Engine::socket_is_empty`], while
+  /// [`Unreachable::Icmp`] changes nothing. Servers only count the signal.
   pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, who: Unreachable) {
     self.now = now;
     self.stats.unreachable = self.stats.unreachable.saturating_add(1);
