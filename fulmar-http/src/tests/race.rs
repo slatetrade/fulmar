@@ -2,8 +2,8 @@
 
 use super::h2_sim::{SimConnector, boxed_with_version, make_client_with, spawn_h2_echo_server};
 use crate::{
-  ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, Request, RetryClass, StatusCode,
-  Timeouts, Version,
+  ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, PoolLimits, Request, RetryClass,
+  StatusCode, Timeouts, Version,
   client::Client,
   http1::{Connector, Http},
   http3::{Http3, QuicDialer},
@@ -21,13 +21,16 @@ use std::{
   pin::{Pin, pin},
   rc::Rc,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
   task::{Context, Poll, Waker, ready},
   time::Duration,
 };
-use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
+use tokio::{
+  runtime::{Builder, Runtime},
+  time::{Instant, Sleep, sleep, sleep_until, timeout},
+};
 
 /// The moments at which something happens, in milliseconds.
 const MOMENTS: [u64; 12] = [0, 1, 50, 99, 100, 101, 150, 199, 200, 201, 300, 5_000];
@@ -200,15 +203,19 @@ impl Line {
 ///
 /// - TCP begins when HTTP/3 fails, after 100 ms if no packet has come back by then, or after 200 ms.
 ///   A packet at 100 ms has come back. If HTTP/3 is ready by then, or in that moment, TCP does not
-///   begin at all.
+///   begin at all. Where HTTP/3 has no start, TCP begins with it.
 /// - The first that is ready is the result, and HTTP/3 if both are ready in one moment.
 /// - One that fails waits for the other. If both have failed the error is that of TCP, at the moment of
 ///   the later failure.
 /// - HTTP/3 has failed at this origin if TCP was ready and HTTP/3 was not in the end, but for a failure
 ///   of the kind `Connect` before anything was heard.
-fn expected(quic: End, heard: Option<u64>, tcp: End) -> Line {
+fn expected(has_start: bool, quic: End, heard: Option<u64>, tcp: End) -> Line {
   let heard_by = |at: u64| heard.is_some_and(|heard| heard <= at);
-  let alone = if heard_by(100) { 200 } else { 100 };
+  let alone = match has_start {
+    true if heard_by(100) => 200,
+    true => 100,
+    false => 0,
+  };
   let tcp_begun = match quic {
     End::Ready(at) if at <= alone => None,
     End::Fails(at, _) => Some(at.min(alone)),
@@ -270,7 +277,7 @@ fn expected(quic: End, heard: Option<u64>, tcp: End) -> Line {
 }
 
 /// What the race does.
-async fn seen(quic: End, heard: Option<u64>, over_tcp: End) -> Line {
+async fn seen(has_start: bool, quic: End, heard: Option<u64>, over_tcp: End) -> Line {
   let since = Instant::now();
   let elapsed = || since.elapsed().as_millis() as u64;
   let tcp_begun = Rc::new(Cell::new(None));
@@ -282,7 +289,10 @@ async fn seen(quic: End, heard: Option<u64>, over_tcp: End) -> Line {
       tcp(over_tcp, token)
     }
   };
-  let race = Race::<TokioRuntime, (), (), _>::new(Box::pin(Quic::new(quic, heard)), start);
+  let mut race = Race::<TokioRuntime, (), (), _>::new(Box::pin(Quic::new(quic, heard)), start);
+  if !has_start {
+    race = race.without_start();
+  }
   let mut race = pin!(race);
   let result = timeout(LONG, race.as_mut()).await;
   let moment = result.is_ok().then(elapsed);
@@ -318,12 +328,9 @@ async fn seen(quic: End, heard: Option<u64>, over_tcp: End) -> Line {
   }
 }
 
-/// Every order in which the two sides can end, and the first packet can come back.
-#[tokio::test(start_paused = true)]
-async fn every_order() {
-  /// Of the whole table, as it was written from the rules alone.
-  const DIGEST: u64 = 0xf6b4_e20d_e324_d53e;
-
+/// Runs every order in which the two sides can end, and the first packet can come back. Gives the
+/// number of the lines, and a digest of what the rules say.
+async fn whole_table(has_start: bool) -> (usize, u64) {
   let ready = MOMENTS.map(End::Ready);
   let fails = |kind| MOMENTS.map(|ms| End::Fails(ms, kind));
   let timed_out = ErrorKind::Timeout(Phase::Connect);
@@ -342,9 +349,9 @@ async fn every_order() {
   for &quic in &quic {
     for &heard in &heard {
       for &tcp in &tcp {
-        let line = expected(quic, heard, tcp);
+        let line = expected(has_start, quic, heard, tcp);
         assert_eq!(
-          seen(quic, heard, tcp).await,
+          seen(has_start, quic, heard, tcp).await,
           line,
           "HTTP/3 {quic:?}, heard {heard:?}, TCP {tcp:?}"
         );
@@ -356,8 +363,24 @@ async fn every_order() {
       }
     }
   }
+  (lines, digest)
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_order() {
+  /// Of the whole table, as it was written from the rules alone.
+  const DIGEST: u64 = 0xf6b4_e20d_e324_d53e;
+
+  let (lines, digest) = whole_table(true).await;
   assert_eq!(lines, 12_025);
   assert_eq!(digest, DIGEST, "the table itself has changed: {digest:#x}");
+}
+
+/// The same where HTTP/3 has had its start already.
+#[tokio::test(start_paused = true)]
+async fn every_order_without_a_start() {
+  let (lines, _) = whole_table(false).await;
+  assert_eq!(lines, 12_025);
 }
 
 /// What can be said by anybody on the path, or by our own system, says nothing about an origin.
@@ -380,7 +403,7 @@ fn counts_is_for_the_origin() {
 
 /// Dials over HTTP/3 to which nothing ever comes back. They never end, or fail.
 struct StuckDialer {
-  end: End,
+  end: Mutex<End>,
   dials: AtomicUsize,
   /// Each dial has a clone of it.
   token: Arc<()>,
@@ -389,10 +412,15 @@ struct StuckDialer {
 impl StuckDialer {
   fn new(end: End) -> Arc<Self> {
     Arc::new(Self {
-      end,
+      end: Mutex::new(end),
       dials: AtomicUsize::new(0),
       token: Arc::new(()),
     })
+  }
+
+  /// How the dials from now on end.
+  fn set(&self, end: End) {
+    *self.end.lock().unwrap() = end;
   }
 
   fn dials(&self) -> usize {
@@ -429,7 +457,7 @@ impl QuicDialer for StuckDialer {
   fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
     self.dials.fetch_add(1, Ordering::Relaxed);
     Box::pin(Stuck {
-      dial: Quic::new(self.end, None),
+      dial: Quic::new(*self.end.lock().unwrap(), None),
       _token: Arc::clone(&self.token),
     })
   }
@@ -455,14 +483,14 @@ async fn one_attempt() {
 
   // It was never polled.
   drop(first);
-  let mut second = h3.dial(&one).expect("the entry is gone with the dial");
+  let (mut second, _) = h3.dial(&one).expect("the entry is gone with the dial");
   assert!(poll_once(second.as_mut()).is_pending());
   assert!(h3.dial(&one).is_none());
   drop(second);
 
   // A race holds it, and is dropped under way.
   let start = || -> Dial<()> { Box::pin(pending()) };
-  let quic = h3.dial(&one).expect("the entry is gone with the dial");
+  let (quic, _) = h3.dial(&one).expect("the entry is gone with the dial");
   let mut race = Box::pin(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
   assert!(h3.dial(&one).is_none());
@@ -473,10 +501,10 @@ async fn one_attempt() {
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
   let h3 = Arc::new(Http3::over(fails, at(), None));
-  let quic = h3.dial(&one).unwrap();
+  let (quic, _) = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  let late = h3.dial(&one).expect("the entry is gone with the failure");
+  let (late, _) = h3.dial(&one).expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
   let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone()));
@@ -488,7 +516,51 @@ async fn one_attempt() {
   assert!(h3.dial(&two).is_some());
 }
 
+/// The start belongs to the origin. An attempt whose caller has given up leaves none for the next
+/// one, until an attempt has ended there.
+#[tokio::test(start_paused = true)]
+async fn one_start() {
+  let one = Origin::parse("https://one.example").unwrap();
+  let two = Origin::parse("https://two.example").unwrap();
+  let quic = StuckDialer::new(End::Never);
+  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()], None);
+  let h3 = Arc::new(h3);
+
+  // The first one is never polled.
+  let (attempt, has_start) = h3.dial(&one).unwrap();
+  assert!(has_start);
+  drop(attempt);
+  for _ in 0..2 {
+    let (mut attempt, has_start) = h3.dial(&one).unwrap();
+    assert!(!has_start, "nobody has waited for the end");
+    assert!(poll_once(attempt.as_mut()).is_pending());
+  }
+  let (_, has_start) = h3.dial(&two).unwrap();
+  assert!(has_start, "it is another origin");
+
+  // This failure says nothing about the origin, and still it is an end.
+  quic.set(End::Fails(0, ErrorKind::Connect));
+  let (mut attempt, has_start) = h3.dial(&one).unwrap();
+  assert!(!has_start, "nobody has waited for the end");
+  assert!(poll_once(attempt.as_mut()).is_ready());
+  drop(attempt);
+
+  // One that goes on behind TCP has not been given up.
+  quic.set(End::Fails(50, ErrorKind::Connect));
+  let (attempt, has_start) = h3.dial(&one).unwrap();
+  assert!(has_start, "an attempt has ended");
+  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone());
+  let late = tokio::spawn(late);
+  sleep(ms(49)).await;
+  assert!(h3.dial(&one).is_none(), "it is under way");
+  late.await.unwrap();
+  let (_, has_start) = h3.dial(&one).unwrap();
+  assert!(has_start, "the late one has ended");
+}
+
 const URL: &str = "https://one.example/";
+
+type SimClient = Client<Http<TokioNet, SimConnector>>;
 
 /// A client that knows that `URL` speaks HTTP/3. A connection over TCP takes `tcp`, and speaks
 /// HTTP/2.
@@ -496,10 +568,7 @@ fn client(
   options: ClientOptions,
   quic: &Arc<StuckDialer>,
   tcp: Duration,
-) -> (Client<Http<TokioNet, SimConnector>>, Arc<Http3>) {
-  let origins = vec![Origin::parse(URL).unwrap()];
-  let h3 = Http3::over(quic.clone(), origins, options.timeouts().connect());
-  let h3 = Arc::new(h3);
+) -> (SimClient, Arc<Http3>) {
   let connector = SimConnector::new(move |_to, _alpn| {
     Box::pin(async move {
       sleep(tcp).await;
@@ -508,8 +577,31 @@ fn client(
       Ok(boxed_with_version(client, Some(Version::H2)))
     })
   });
+  client_over(connector, options, quic)
+}
+
+/// The same, over any connector.
+fn client_over(
+  connector: SimConnector,
+  options: ClientOptions,
+  quic: &Arc<StuckDialer>,
+) -> (SimClient, Arc<Http3>) {
+  let origins = vec![Origin::parse(URL).unwrap()];
+  let h3 = Http3::over(quic.clone(), origins, options.timeouts().connect());
+  let h3 = Arc::new(h3);
   let (client, _) = make_client_with(connector, options, |http| http.with_h3(Some(h3.clone())));
   (client, h3)
+}
+
+/// What each of 100 callers hears. One comes every `gap` milliseconds.
+async fn what_callers_hear(client: &SimClient, gap: u64) -> Vec<Result<StatusCode, ErrorKind>> {
+  let callers = (0..100).map(|caller| async move {
+    sleep(ms(caller * gap)).await;
+    let answer = client.send_request(Request::get(URL).unwrap()).await;
+    let status = answer.map(|answer| answer.status());
+    status.map_err(|failed| failed.error().kind())
+  });
+  join_all(callers).await
 }
 
 /// UDP is dropped without a word, and each caller gives up before HTTP/3 has had its start and TCP
@@ -535,29 +627,98 @@ async fn callers_who_give_up() {
     let quic = StuckDialer::new(End::Never);
     let options = ClientOptions::new().with_total_timeout(ms(total));
     let (client, _) = client(options, &quic, ms(tcp));
-    let callers = (0..100).map(|caller| {
-      let request = Request::get(URL).unwrap();
-      let client = &client;
-      async move {
-        sleep(ms(caller * gap)).await;
-        client.send_request(request).await
-      }
-    });
-    let answers = join_all(callers).await;
-    for (caller, answer) in answers.into_iter().enumerate() {
-      match answer {
-        Ok(answer) => {
-          assert_eq!(answer.status(), StatusCode::OK, "{label}: {caller}");
-          assert!(caller >= lost, "{label}: {caller}");
-        }
-        Err(failed) => {
-          assert!(caller < lost, "{label}: {caller}, {failed:?}");
-          let kind = failed.error().kind();
-          assert_eq!(kind, ErrorKind::Timeout(Phase::Total), "{label}: {caller}");
-        }
-      }
+    let heard = what_callers_hear(&client, gap).await;
+    for (caller, heard) in heard.into_iter().enumerate() {
+      let expected = if caller < lost {
+        Err(ErrorKind::Timeout(Phase::Total))
+      } else {
+        Ok(StatusCode::OK)
+      };
+      assert_eq!(heard, expected, "{label}: {caller}");
     }
     assert_eq!(quic.dials(), 1, "{label}: one attempt for all of them");
+  }
+}
+
+/// A runtime with a paused clock of its own.
+fn paused() -> Runtime {
+  let mut builder = Builder::new_current_thread();
+  builder.enable_all().start_paused(true).build().unwrap()
+}
+
+/// The pool cannot go on with a dial on another runtime of tokio than that of its task, and not
+/// without a permit or a place for another one. Such a dial ends with its caller. The first caller
+/// has waited in vain. The second one has TCP at once, and all the others with it.
+#[test]
+fn callers_who_give_up_with_their_dials() {
+  let limits = PoolLimits::default();
+  for (why, limits, is_elsewhere) in [
+    ("another runtime", limits, true),
+    // The connection to another origin has one of the two, and is never closed.
+    ("no permit", limits.with_max_connections(2), false),
+    ("no place", limits.with_max_connections_per_origin(1), false),
+  ] {
+    // As above.
+    for (total, tcp, gap) in [(80, 5, 500), (80, 5, 20), (120, 30, 40)] {
+      let label = format!("{why}: total {total}, TCP {tcp}, one each {gap} ms");
+      let quic = StuckDialer::new(End::Never);
+      let timeouts = Timeouts::client()
+        .with_total(Some(ms(total)))
+        .with_idle(None);
+      let options = ClientOptions::new()
+        .with_timeouts(timeouts)
+        .with_pool(limits);
+      let (first, second) = (paused(), paused());
+      // The task of the pool begins on the first one.
+      let client = first.block_on(async {
+        let (client, _) = client(options, &quic, ms(tcp));
+        let request = Request::get("https://two.example/").unwrap();
+        let answer = client.send_request(request).await;
+        assert_eq!(answer.unwrap().status(), StatusCode::OK, "{label}");
+        client
+      });
+      let runtime = if is_elsewhere { &second } else { &first };
+      let heard = runtime.block_on(what_callers_hear(&client, gap));
+      let answered = heard.iter().filter(|heard| heard.is_ok()).count();
+      assert_eq!(answered, 99, "{label}");
+      assert_eq!(quic.dials(), 2, "{label}: one attempt beside TCP");
+    }
+  }
+}
+
+/// If the pool goes on with a dial, HTTP/3 ends its attempt, and has a start again the next time.
+/// If the dial has ended with its caller, it has none.
+#[tokio::test(start_paused = true)]
+async fn the_start_after_a_caller_who_gave_up() {
+  // With one place the pool cannot go on. Then how long HTTP/3 is alone the second time.
+  for (places, alone) in [(2, 100), (1, 0)] {
+    // Neither side brings a connection, and that says nothing about the origin.
+    let quic = StuckDialer::new(End::Fails(150, ErrorKind::Connect));
+    let tcp_begun = Arc::new(Mutex::new(None));
+    let begins = Arc::clone(&tcp_begun);
+    let connector = SimConnector::new(move |_to, _alpn| {
+      *begins.lock().unwrap() = Some(Instant::now());
+      Box::pin(async { Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed)) })
+    });
+    let limits = PoolLimits::default().with_max_connections_per_origin(places);
+    let options = ClientOptions::new()
+      .with_total_timeout(ms(80))
+      .with_pool(limits);
+    let (client, _) = client_over(connector, options, &quic);
+    let give_up = async || {
+      let since = Instant::now();
+      let answer = client.send_request(Request::get(URL).unwrap()).await;
+      let kind = answer.unwrap_err().error().kind();
+      assert_eq!(kind, ErrorKind::Timeout(Phase::Total), "{places} places");
+      // Behind the end of every dial.
+      sleep(ms(500)).await;
+      since
+    };
+    give_up().await;
+    let since = give_up().await;
+    let tcp_begun = tcp_begun.lock().unwrap().map(|at| (at - since).as_millis());
+    assert_eq!(tcp_begun, Some(alone), "{places} places");
+    assert_eq!(quic.dials(), 2, "{places} places");
   }
 }
 
