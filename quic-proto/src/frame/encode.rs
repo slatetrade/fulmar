@@ -275,9 +275,10 @@ pub(crate) fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, F
   let mut pos = 0usize;
   match frame {
     Frame::Padding(n) => {
+      let have = out.len();
       let dst = out
         .get_mut(..*n)
-        .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(*n, out.len())))?;
+        .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(*n, have)))?;
       dst.fill(0);
       Ok(*n)
     }

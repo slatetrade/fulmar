@@ -1252,84 +1252,97 @@ fn transport_params_theirs_decoded_by_ours() {
   let mut rng = Rng::new(0x9988_7766_5544_3322);
 
   for _ in 0..100 {
-    let mut ctp = ClientTransportParameters::default();
-    ctp.max_idle_timeout = MaxIdleTimeout::new(s2n_varint(rng.varint())).unwrap();
-    ctp.max_udp_payload_size =
-      MaxUdpPayloadSize::new(s2n_varint(1200 + rng.next_u64() % (65_527 - 1200 + 1))).unwrap();
-    ctp.initial_max_data = InitialMaxData::new(s2n_varint(rng.varint())).unwrap();
-    ctp.initial_max_stream_data_bidi_local =
-      InitialMaxStreamDataBidiLocal::new(s2n_varint(rng.varint())).unwrap();
-    ctp.initial_max_stream_data_bidi_remote =
-      InitialMaxStreamDataBidiRemote::new(s2n_varint(rng.varint())).unwrap();
-    ctp.initial_max_stream_data_uni =
-      InitialMaxStreamDataUni::new(s2n_varint(rng.varint())).unwrap();
-    ctp.initial_max_streams_bidi =
-      InitialMaxStreamsBidi::new(s2n_varint(rng.varint().min(MAX_STREAMS_LIMIT))).unwrap();
-    ctp.initial_max_streams_uni =
-      InitialMaxStreamsUni::new(s2n_varint(rng.varint().min(MAX_STREAMS_LIMIT))).unwrap();
-    ctp.ack_delay_exponent = AckDelayExponent::new((rng.next_u64() % 21) as u8).unwrap();
-    ctp.max_ack_delay = MaxAckDelay::new(s2n_varint(rng.next_u64() % 16_384)).unwrap();
-    ctp.migration_support = if rng.bool() {
-      MigrationSupport::Disabled
-    } else {
-      MigrationSupport::Enabled
+    let ctp = ClientTransportParameters {
+      max_idle_timeout: MaxIdleTimeout::new(s2n_varint(rng.varint())).unwrap(),
+      max_udp_payload_size: MaxUdpPayloadSize::new(s2n_varint(
+        1200 + rng.next_u64() % (65_527 - 1200 + 1),
+      ))
+      .unwrap(),
+      initial_max_data: InitialMaxData::new(s2n_varint(rng.varint())).unwrap(),
+      initial_max_stream_data_bidi_local: InitialMaxStreamDataBidiLocal::new(s2n_varint(
+        rng.varint(),
+      ))
+      .unwrap(),
+      initial_max_stream_data_bidi_remote: InitialMaxStreamDataBidiRemote::new(s2n_varint(
+        rng.varint(),
+      ))
+      .unwrap(),
+      initial_max_stream_data_uni: InitialMaxStreamDataUni::new(s2n_varint(rng.varint())).unwrap(),
+      initial_max_streams_bidi: InitialMaxStreamsBidi::new(s2n_varint(
+        rng.varint().min(MAX_STREAMS_LIMIT),
+      ))
+      .unwrap(),
+      initial_max_streams_uni: InitialMaxStreamsUni::new(s2n_varint(
+        rng.varint().min(MAX_STREAMS_LIMIT),
+      ))
+      .unwrap(),
+      ack_delay_exponent: AckDelayExponent::new((rng.next_u64() % 21) as u8).unwrap(),
+      max_ack_delay: MaxAckDelay::new(s2n_varint(rng.next_u64() % 16_384)).unwrap(),
+      migration_support: if rng.bool() {
+        MigrationSupport::Disabled
+      } else {
+        MigrationSupport::Enabled
+      },
+      active_connection_id_limit: ActiveConnectionIdLimit::new(s2n_varint(2 + rng.next_u64() % 64))
+        .unwrap(),
+      initial_source_connection_id: rng.bool().then(|| {
+        let bytes = rng.bytes(1 + rng.range(20));
+        InitialSourceConnectionId::new(UnboundedId::try_from_bytes(&bytes).unwrap()).unwrap()
+      }),
+      max_datagram_frame_size: MaxDatagramFrameSize::new(s2n_varint(rng.varint())).unwrap(),
+      ..Default::default()
     };
-    ctp.active_connection_id_limit =
-      ActiveConnectionIdLimit::new(s2n_varint(2 + rng.next_u64() % 64)).unwrap();
-    ctp.initial_source_connection_id = rng.bool().then(|| {
-      let bytes = rng.bytes(1 + rng.range(20));
-      InitialSourceConnectionId::new(UnboundedId::try_from_bytes(&bytes).unwrap()).unwrap()
-    });
-    ctp.max_datagram_frame_size = MaxDatagramFrameSize::new(s2n_varint(rng.varint())).unwrap();
 
     let wire = ctp.encode_to_vec();
     let ours = transport_params::decode(&wire, EndpointRole::Client).expect("our client TP");
     assert_client_tp_match(&ours, &ctp);
 
     // Server role
-    let mut stp = ServerTransportParameters::default();
-    stp.max_idle_timeout = ctp.max_idle_timeout;
-    stp.max_udp_payload_size = ctp.max_udp_payload_size;
-    stp.initial_max_data = ctp.initial_max_data;
-    stp.initial_max_stream_data_bidi_local = ctp.initial_max_stream_data_bidi_local;
-    stp.initial_max_stream_data_bidi_remote = ctp.initial_max_stream_data_bidi_remote;
-    stp.initial_max_stream_data_uni = ctp.initial_max_stream_data_uni;
-    stp.initial_max_streams_bidi = ctp.initial_max_streams_bidi;
-    stp.initial_max_streams_uni = ctp.initial_max_streams_uni;
-    stp.ack_delay_exponent = ctp.ack_delay_exponent;
-    stp.max_ack_delay = ctp.max_ack_delay;
-    stp.migration_support = ctp.migration_support;
-    stp.active_connection_id_limit = ctp.active_connection_id_limit;
-    stp.initial_source_connection_id = ctp.initial_source_connection_id;
-    stp.max_datagram_frame_size = ctp.max_datagram_frame_size;
-    stp.original_destination_connection_id = rng.bool().then(|| {
-      let bytes = rng.bytes(8 + rng.range(13));
-      OriginalDestinationConnectionId::new(InitialId::try_from_bytes(&bytes).unwrap()).unwrap()
-    });
-    stp.stateless_reset_token = rng.bool().then(|| S2nResetToken::from(rng.array::<16>()));
-    stp.retry_source_connection_id = rng.bool().then(|| {
-      let bytes = rng.bytes(rng.range(21));
-      RetrySourceConnectionId::new(LocalId::try_from_bytes(&bytes).unwrap()).unwrap()
-    });
-    stp.preferred_address = rng.bool().then(|| {
-      let v4 = SocketAddrV4::new(
-        Ipv4Addr::from(rng.array::<4>()),
-        1 + (rng.next_u64() as u16 % 60_000),
-      );
-      let v6 = SocketAddrV6::new(
-        Ipv6Addr::from(rng.array::<16>()),
-        1 + (rng.next_u64() as u16 % 60_000),
-        0,
-        0,
-      );
-      let cid_bytes = rng.bytes(1 + rng.range(20));
-      S2nPreferredAddress {
-        ipv4_address: Some(S2nV4::from(v4)),
-        ipv6_address: Some(S2nV6::from(v6)),
-        connection_id: UnboundedId::try_from_bytes(&cid_bytes).unwrap(),
-        stateless_reset_token: S2nResetToken::from(rng.array::<16>()),
-      }
-    });
+    let stp = ServerTransportParameters {
+      max_idle_timeout: ctp.max_idle_timeout,
+      max_udp_payload_size: ctp.max_udp_payload_size,
+      initial_max_data: ctp.initial_max_data,
+      initial_max_stream_data_bidi_local: ctp.initial_max_stream_data_bidi_local,
+      initial_max_stream_data_bidi_remote: ctp.initial_max_stream_data_bidi_remote,
+      initial_max_stream_data_uni: ctp.initial_max_stream_data_uni,
+      initial_max_streams_bidi: ctp.initial_max_streams_bidi,
+      initial_max_streams_uni: ctp.initial_max_streams_uni,
+      ack_delay_exponent: ctp.ack_delay_exponent,
+      max_ack_delay: ctp.max_ack_delay,
+      migration_support: ctp.migration_support,
+      active_connection_id_limit: ctp.active_connection_id_limit,
+      initial_source_connection_id: ctp.initial_source_connection_id,
+      max_datagram_frame_size: ctp.max_datagram_frame_size,
+      original_destination_connection_id: rng.bool().then(|| {
+        let bytes = rng.bytes(8 + rng.range(13));
+        OriginalDestinationConnectionId::new(InitialId::try_from_bytes(&bytes).unwrap()).unwrap()
+      }),
+      stateless_reset_token: rng.bool().then(|| S2nResetToken::from(rng.array::<16>())),
+      retry_source_connection_id: rng.bool().then(|| {
+        let bytes = rng.bytes(rng.range(21));
+        RetrySourceConnectionId::new(LocalId::try_from_bytes(&bytes).unwrap()).unwrap()
+      }),
+      preferred_address: rng.bool().then(|| {
+        let v4 = SocketAddrV4::new(
+          Ipv4Addr::from(rng.array::<4>()),
+          1 + (rng.next_u64() as u16 % 60_000),
+        );
+        let v6 = SocketAddrV6::new(
+          Ipv6Addr::from(rng.array::<16>()),
+          1 + (rng.next_u64() as u16 % 60_000),
+          0,
+          0,
+        );
+        let cid_bytes = rng.bytes(1 + rng.range(20));
+        S2nPreferredAddress {
+          ipv4_address: Some(S2nV4::from(v4)),
+          ipv6_address: Some(S2nV6::from(v6)),
+          connection_id: UnboundedId::try_from_bytes(&cid_bytes).unwrap(),
+          stateless_reset_token: S2nResetToken::from(rng.array::<16>()),
+        }
+      }),
+      ..Default::default()
+    };
 
     let wire = stp.encode_to_vec();
     let ours = transport_params::decode(&wire, EndpointRole::Server).expect("our server TP");
