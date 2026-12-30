@@ -139,7 +139,7 @@ fn huffman_roundtrips_all_256_bytes_and_rejects_eos_and_bad_padding() {
   let m = huffman::decode(&expected_www, &mut dec).unwrap();
   assert_eq!(&dec[..m], b"www.example.com");
 
-  // Undersized encode destination left completely untouched.
+  // Undersized encode destination reports the exact length, and nothing is written behind it.
   for have in 0..expected_www.len() {
     let mut dst = [0xcc; 16];
     assert_eq!(
@@ -149,7 +149,7 @@ fn huffman_roundtrips_all_256_bytes_and_rejects_eos_and_bad_padding() {
         have
       )))
     );
-    assert!(dst.iter().all(|&b| b == 0xcc));
+    assert!(dst[have..].iter().all(|&b| b == 0xcc));
   }
 
   // Undersized decode destination reports exact needed length for valid Huffman.

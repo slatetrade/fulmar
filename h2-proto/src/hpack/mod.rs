@@ -3,8 +3,7 @@
 //! Provides complete RFC 7541 compression and decompression across all
 //! capability tiers (`std`, `alloc`, and bare zero-alloc `no_std`):
 //! - [`int`]: RFC 7541 §5.1 prefixed integer codec (`1..=8`-bit prefix).
-//! - [`huffman`]: RFC 7541 Appendix B 4-bit nibble DFA Huffman decoder and
-//!   canonical MSB-first encoder.
+//! - [`huffman`]: RFC 7541 Appendix B Huffman code, which HPACK shares with QPACK.
 //! - [`static_table`]: 1-indexed 61-entry RFC 7541 Appendix A static table.
 //! - [`DynamicTable`]: FIFO ring dynamic table with 32-octet entry overhead
 //!   supporting bare caller-supplied buffers, disabled zero-size mode, and

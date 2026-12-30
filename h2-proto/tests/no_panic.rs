@@ -107,7 +107,7 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over HPACK Huffman nibble-DFA decode and canonical encode.
+  /// Shim over the Huffman code in both directions.
   fn shim_hpack_huffman(input: &[u8], encoded: &[u8], out: &mut [u8]) -> usize {
     hpack_huffman_roundtrip(input, encoded, out)
   }
