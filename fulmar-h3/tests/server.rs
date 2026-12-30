@@ -1,17 +1,19 @@
-//! Real-socket loopback tests for the HTTP/3 server (`ServerEndpoint`, `Driver<TokioUdp>`).
+//! Real-socket loopback tests for the HTTP/3 server (`ServerEndpoint`, `Driver<U>`) on both
+//! `tokio` and `smol`.
 #![cfg(all(
-  feature = "tokio",
+  any(feature = "tokio", feature = "smol"),
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
 use core::{
+  future::Future,
+  pin::Pin,
   task::{Context, Poll},
   time::Duration,
 };
 use fulmar_h3::{
-  ClientOptions, Exchange, Limits, ServerEndpoint, ServerOptions,
+  ClientOptions, Connecting, Exchange, Limits, ServerEndpoint, ServerOptions, Udp,
   engine::ClientConfig,
-  tokio::{Connecting, TokioUdp},
 };
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, Error, Fields, Method, Request, Response, StatusCode,
@@ -27,8 +29,148 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair,
 use std::{
   collections::VecDeque,
   net::{Ipv4Addr, SocketAddr},
-  sync::Arc,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
 };
+
+trait TestRuntime: Send + Sync + 'static {
+  type Udp: Udp;
+  type Join<T: Send + 'static>: Future<Output = T> + Send + 'static;
+
+  fn block_on<F: Future>(fut: F) -> F::Output;
+  fn block_on_single_thread<F: Future>(fut: F) -> F::Output;
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static;
+  fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+}
+
+#[cfg(feature = "tokio")]
+struct TokioJoin<T>(tokio::task::JoinHandle<T>);
+
+#[cfg(feature = "tokio")]
+impl<T> Future for TokioJoin<T> {
+  type Output = T;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(&mut self.0).poll(cx).map(Result::unwrap)
+  }
+}
+
+#[cfg(feature = "tokio")]
+enum TokioRt {}
+
+#[cfg(feature = "tokio")]
+impl TestRuntime for TokioRt {
+  type Udp = fulmar_h3::tokio::TokioUdp;
+  type Join<T: Send + 'static> = TokioJoin<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(4)
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(fut)
+  }
+
+  fn block_on_single_thread<F: Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    TokioJoin(tokio::spawn(fut))
+  }
+
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    drop(tokio::spawn(fut));
+  }
+
+  fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(tokio::time::sleep(dur))
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move { tokio::time::timeout(dur, fut).await.ok() })
+  }
+}
+
+#[cfg(feature = "smol")]
+enum SmolRt {}
+
+#[cfg(feature = "smol")]
+impl TestRuntime for SmolRt {
+  type Udp = fulmar_h3::smol::SmolUdp;
+  type Join<T: Send + 'static> = smol::Task<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    smol::block_on(fut)
+  }
+
+  fn block_on_single_thread<F: Future>(fut: F) -> F::Output {
+    smol::block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    smol::spawn(fut)
+  }
+
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    smol::spawn(fut).detach();
+  }
+
+  fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+      let _ = smol::Timer::after(dur).await;
+    })
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move {
+      smol::future::or(async move { Some(fut.await) }, async move {
+        smol::Timer::after(dur).await;
+        None
+      })
+      .await
+    })
+  }
+}
 
 struct VecSource {
   chunks: VecDeque<Bytes>,
@@ -110,7 +252,7 @@ fn make_tls(provider: Arc<CryptoProvider>) -> (Arc<RustlsClientConfig>, Arc<Rust
   (Arc::new(client), Arc::new(server))
 }
 
-async fn handle_shape(exchange: Exchange) {
+async fn handle_shape<R: TestRuntime>(exchange: Exchange) {
   let (req, responder) = exchange.into_parts();
   let method = req.head().method().clone();
   let path = req.head().path().to_owned();
@@ -150,7 +292,7 @@ async fn handle_shape(exchange: Exchange) {
   } else if path == "/channel" {
     let (mut tx, body) = Body::channel(16 * 1024);
     let payload = got;
-    tokio::spawn(async move {
+    R::spawn_detached(async move {
       for piece in payload.chunks(4096) {
         if tx.send(Bytes::copy_from_slice(piece)).await.is_err() {
           return;
@@ -192,26 +334,29 @@ async fn handle_shape(exchange: Exchange) {
   }
 }
 
-async fn run_provider_thousand(provider: Arc<CryptoProvider>, spawn_handlers: bool) {
+async fn run_provider_thousand<R: TestRuntime>(
+  provider: Arc<CryptoProvider>,
+  spawn_handlers: bool,
+) {
   let (client_tls, server_tls) = make_tls(provider);
   let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-  let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(
+  let (mut endpoint, drivers) = ServerEndpoint::new::<R::Udp>(
     vec![sock],
     ServerOptions::new(server_tls).with_limits(Limits::server().with_max_request_streams(100)),
   )
   .unwrap();
   let addr = endpoint.local_addr();
   let handle = endpoint.handle();
-  let driver_tasks: Vec<_> = drivers.into_iter().map(tokio::spawn).collect();
+  let driver_tasks: Vec<_> = drivers.into_iter().map(R::spawn).collect();
 
-  let accept_task = tokio::spawn(async move {
+  let accept_task = R::spawn(async move {
     while let Some(mut conn) = endpoint.accept().await {
-      tokio::spawn(async move {
+      R::spawn_detached(async move {
         while let Ok(Some(ex)) = conn.next_request().await {
           if spawn_handlers {
-            tokio::spawn(handle_shape(ex));
+            R::spawn_detached(handle_shape::<R>(ex));
           } else {
-            handle_shape(ex).await;
+            handle_shape::<R>(ex).await;
           }
         }
       });
@@ -224,14 +369,14 @@ async fn run_provider_thousand(provider: Arc<CryptoProvider>, spawn_handlers: bo
       .with_timeouts(Timeouts::client()),
   )
   .unwrap();
-  let (conn, cli_drv) = tokio::time::timeout(
+  let (conn, cli_drv) = R::timeout(
     Duration::from_secs(10),
-    Connecting::new(addr, "localhost", c_cfg),
+    Connecting::<R::Udp>::new(addr, "localhost", c_cfg),
   )
   .await
   .unwrap()
   .unwrap();
-  let cli_drv_task = tokio::spawn(cli_drv);
+  let cli_drv_task = R::spawn(cli_drv);
 
   let mut tasks = Vec::new();
   for i in 0..500usize {
@@ -335,49 +480,32 @@ async fn run_provider_thousand(provider: Arc<CryptoProvider>, spawn_handlers: bo
       }
     };
     if spawn_handlers {
-      tasks.push(tokio::spawn(fut));
+      tasks.push(R::spawn(fut));
     } else {
       fut.await;
     }
   }
   for t in tasks {
-    t.await.unwrap();
+    t.await;
   }
 
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(10), cli_drv_task)
+  let _ = R::timeout(Duration::from_secs(10), cli_drv_task)
     .await
     .unwrap();
-  let left = tokio::time::timeout(Duration::from_secs(10), handle.shutdown(None))
-    .await
-    .unwrap();
+  let left = R::timeout(Duration::from_secs(10), async move {
+    handle.shutdown(None).await
+  })
+  .await
+  .unwrap();
   assert_eq!(left, 0);
-  accept_task.await.unwrap();
+  accept_task.await;
   for t in driver_tasks {
-    t.await.unwrap();
+    t.await;
   }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_thousand_exchanges() {
-  #[cfg(feature = "tls-aws-lc-rs")]
-  {
-    let p = Arc::new(fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER.clone());
-    run_provider_thousand(p.clone(), true).await;
-    run_provider_thousand(p, false).await;
-  }
-  #[cfg(feature = "tls-ring")]
-  {
-    let p = Arc::new(fulmar_tls::rustls_ring::DEFAULT_PROVIDER.clone());
-    run_provider_thousand(p.clone(), true).await;
-    run_provider_thousand(p, false).await;
-  }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() {
-  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+async fn run_endless_head_writer<R: TestRuntime>() {
   #[cfg(feature = "tls-aws-lc-rs")]
   let provider = Arc::new(fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER.clone());
   #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
@@ -386,35 +514,31 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() 
   let (cli_tls, srv_tls) = make_tls(provider);
   let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
   let (mut ep, drivers) =
-    ServerEndpoint::new::<TokioUdp>(vec![sock], ServerOptions::new(srv_tls)).unwrap();
+    ServerEndpoint::new::<R::Udp>(vec![sock], ServerOptions::new(srv_tls)).unwrap();
   let addr = ep.local_addr();
   let handle = ep.handle();
-  let driver_tasks: Vec<_> = drivers.into_iter().map(tokio::spawn).collect();
+  let driver_tasks: Vec<_> = drivers.into_iter().map(R::spawn).collect();
 
   let stop_writer = Arc::new(AtomicBool::new(false));
   let sent_chunks = Arc::new(AtomicUsize::new(0));
-  let writer_thread = Arc::new(std::sync::Mutex::new(None));
+  let writer_thread = Arc::new(Mutex::new(None));
 
   let stop_for_srv = stop_writer.clone();
   let sent_for_srv = sent_chunks.clone();
   let wt_for_srv = writer_thread.clone();
-  let accept_task = tokio::spawn(async move {
+  let accept_task = R::spawn(async move {
     while let Some(mut conn) = ep.accept().await {
       let stop = stop_for_srv.clone();
       let sent = sent_for_srv.clone();
       let wt = wt_for_srv.clone();
-      tokio::spawn(async move {
+      R::spawn_detached(async move {
         while let Ok(Some(ex)) = conn.next_request().await {
           let (req, responder) = ex.into_parts();
           if req.head().method() == &Method::HEAD {
             let stop = stop.clone();
             let sent = sent.clone();
             let join = std::thread::spawn(move || {
-              let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-              rt.block_on(async move {
+              R::block_on_single_thread(async move {
                 let head = Response::new(StatusCode::OK).map_body(|_| ());
                 let Ok(mut writer) = responder.start(head, BodyLength::Unknown).await else {
                   return;
@@ -446,12 +570,14 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() 
   )
   .unwrap();
 
-  let (cli1, drv1) = Connecting::new(addr, "localhost", c_cfg.clone())
+  let (cli1, drv1) = Connecting::<R::Udp>::new(addr, "localhost", c_cfg.clone())
     .await
     .unwrap();
-  let drv1_task = tokio::spawn(drv1);
-  let (cli2, drv2) = Connecting::new(addr, "localhost", c_cfg).await.unwrap();
-  let drv2_task = tokio::spawn(drv2);
+  let drv1_task = R::spawn(drv1);
+  let (cli2, drv2) = Connecting::<R::Udp>::new(addr, "localhost", c_cfg)
+    .await
+    .unwrap();
+  let drv2_task = R::spawn(drv2);
 
   // Measure baseline latency of 10 requests on connection 2 without the endless HEAD writer.
   let baseline_start = std::time::Instant::now();
@@ -487,16 +613,17 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() 
       std::time::Instant::now() < spin_deadline,
       "HEAD writer thread never made progress"
     );
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    R::sleep(Duration::from_millis(5)).await;
   }
 
   // Connection 2 must still be answered promptly while the HEAD writer runs continuously.
   let under_load_start = std::time::Instant::now();
   for _ in 0..20 {
-    let r = tokio::time::timeout(
-      Duration::from_secs(2),
-      cli2.send_request(Request::get("https://localhost/ping").unwrap()),
-    )
+    let c2 = cli2.clone();
+    let r = R::timeout(Duration::from_secs(2), async move {
+      c2.send_request(Request::get("https://localhost/ping").unwrap())
+        .await
+    })
     .await
     .expect("second connection starved by endless HEAD writer")
     .unwrap();
@@ -516,21 +643,51 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() 
   }
   drop(cli1);
   drop(cli2);
-  let _ = tokio::time::timeout(Duration::from_secs(5), drv1_task)
-    .await
-    .unwrap();
-  let _ = tokio::time::timeout(Duration::from_secs(5), drv2_task)
-    .await
-    .unwrap();
-  let left = tokio::time::timeout(
-    Duration::from_secs(5),
-    handle.shutdown(Some(Duration::from_secs(5))),
-  )
+  let _ = R::timeout(Duration::from_secs(5), drv1_task).await.unwrap();
+  let _ = R::timeout(Duration::from_secs(5), drv2_task).await.unwrap();
+  let left = R::timeout(Duration::from_secs(5), async move {
+    handle.shutdown(Some(Duration::from_secs(5))).await
+  })
   .await
   .unwrap();
   assert_eq!(left, 0);
-  accept_task.await.unwrap();
+  accept_task.await;
   for t in driver_tasks {
-    t.await.unwrap();
+    t.await;
   }
 }
+
+macro_rules! server_runtime_tests {
+  ($mod_name:ident, $cfg_feat:literal, $rt:ty) => {
+    #[cfg(feature = $cfg_feat)]
+    mod $mod_name {
+      use super::*;
+
+      #[test]
+      fn a_thousand_exchanges() {
+        <$rt>::block_on(async {
+          #[cfg(feature = "tls-aws-lc-rs")]
+          {
+            let p = Arc::new(fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER.clone());
+            run_provider_thousand::<$rt>(p.clone(), true).await;
+            run_provider_thousand::<$rt>(p, false).await;
+          }
+          #[cfg(feature = "tls-ring")]
+          {
+            let p = Arc::new(fulmar_tls::rustls_ring::DEFAULT_PROVIDER.clone());
+            run_provider_thousand::<$rt>(p.clone(), true).await;
+            run_provider_thousand::<$rt>(p, false).await;
+          }
+        });
+      }
+
+      #[test]
+      fn endless_head_writer_on_other_thread_does_not_starve_other_connection() {
+        <$rt>::block_on(run_endless_head_writer::<$rt>());
+      }
+    }
+  };
+}
+
+server_runtime_tests!(tokio_rt, "tokio", TokioRt);
+server_runtime_tests!(smol_rt, "smol", SmolRt);

@@ -1,20 +1,20 @@
 //! Real-socket loopback tests for `fulmar_h3::H3` with `fulmar_net::ClientPool` across TLS
-//! providers and `examples/pooled.rs`.
+//! providers and runtimes (`tokio` and `smol`), plus `examples/pooled.rs`.
 #![cfg(all(
-  feature = "tokio",
+  any(feature = "tokio", feature = "smol"),
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 
 // The example binary also defines `main` and `run`, while this integration test invokes `run_with`.
+#[cfg(feature = "tokio")]
 #[allow(dead_code)]
 #[path = "../examples/pooled.rs"]
 mod pooled_example;
 
-use core::time::Duration;
+use core::{future::Future, pin::Pin, time::Duration};
 use fulmar_h3::{
-  ClientOptions, Limits, ServerOptions,
+  ClientOptions, H3, Limits, ServerOptions, Udp,
   engine::{BodyRead, Engine, Event, RecvMeta, Server, ServerConfig, ShardId, StreamKey},
-  tokio::H3,
 };
 use fulmar_net::{ClientPool, DialOptions, Lease, Resolve, TlsClient};
 use fulmar_proto::{
@@ -36,6 +36,7 @@ use std::{
     Arc,
     atomic::{AtomicBool, Ordering},
   },
+  thread,
   time::Instant,
 };
 
@@ -46,10 +47,111 @@ impl Resolve for StaticResolver {
     &self,
     _host: &str,
     _port: u16,
-  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>
-  {
+  ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>> {
     let addr = self.0;
     Box::pin(std::future::ready(Ok(vec![addr])))
+  }
+}
+
+trait TestRuntime: Send + Sync + 'static {
+  type Udp: Udp;
+  type PoolRt: agnostic_lite::RuntimeLite;
+  type Join<T: Send + 'static>: Future<Output = T> + Send + 'static;
+
+  fn block_on<F: Future>(fut: F) -> F::Output;
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+}
+
+#[cfg(feature = "tokio")]
+struct TokioJoin<T>(tokio::task::JoinHandle<T>);
+
+#[cfg(feature = "tokio")]
+impl<T> Future for TokioJoin<T> {
+  type Output = T;
+
+  fn poll(
+    mut self: Pin<&mut Self>,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Self::Output> {
+    Pin::new(&mut self.0).poll(cx).map(Result::unwrap)
+  }
+}
+
+#[cfg(feature = "tokio")]
+enum TokioRt {}
+
+#[cfg(feature = "tokio")]
+impl TestRuntime for TokioRt {
+  type Udp = fulmar_h3::tokio::TokioUdp;
+  type PoolRt = agnostic_lite::tokio::TokioRuntime;
+  type Join<T: Send + 'static> = TokioJoin<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(2)
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    TokioJoin(tokio::spawn(fut))
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move { tokio::time::timeout(dur, fut).await.ok() })
+  }
+}
+
+#[cfg(feature = "smol")]
+enum SmolRt {}
+
+#[cfg(feature = "smol")]
+impl TestRuntime for SmolRt {
+  type Udp = fulmar_h3::smol::SmolUdp;
+  type PoolRt = agnostic_lite::smol::SmolRuntime;
+  type Join<T: Send + 'static> = smol::Task<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    smol::block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    smol::spawn(fut)
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move {
+      smol::future::or(async move { Some(fut.await) }, async move {
+        smol::Timer::after(dur).await;
+        None
+      })
+      .await
+    })
   }
 }
 
@@ -62,11 +164,12 @@ struct EchoStream {
 
 fn spawn_echo_server(
   server_tls: Arc<RustlsServerConfig>,
-) -> (SocketAddr, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-  let std_sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-  std_sock.set_nonblocking(true).unwrap();
-  let addr = std_sock.local_addr().unwrap();
-  let sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
+) -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>) {
+  let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  sock
+    .set_read_timeout(Some(Duration::from_millis(5)))
+    .unwrap();
+  let addr = sock.local_addr().unwrap();
 
   let s_cfg = ServerConfig::new(
     ServerOptions::new(server_tls)
@@ -84,7 +187,7 @@ fn spawn_echo_server(
   let stop = Arc::new(AtomicBool::new(false));
   let stop_bg = Arc::clone(&stop);
 
-  let task = tokio::spawn(async move {
+  let task = thread::spawn(move || {
     let mut engine = Engine::<Server>::new(s_cfg, ShardId::new(0), true, Instant::now()).unwrap();
     let mut streams: BTreeMap<StreamKey, EchoStream> = BTreeMap::new();
     let mut rx_buf = vec![0u8; 65_535];
@@ -201,23 +304,14 @@ fn spawn_echo_server(
         }
       }
       while let Some(tx) = engine.poll_transmit(Instant::now(), 1, &mut tx_buf) {
-        let _ = sock.send_to(&tx_buf, tx.destination()).await;
+        let _ = sock.send_to(&tx_buf, tx.destination());
       }
-      let wait = engine
-        .poll_timeout()
-        .map(|t| t.saturating_duration_since(Instant::now()))
-        .unwrap_or(Duration::from_millis(25))
-        .min(Duration::from_millis(25));
-      match tokio::time::timeout(wait, sock.recv_from(&mut rx_buf)).await {
-        Ok(Ok((n, from))) => {
+      match sock.recv_from(&mut rx_buf) {
+        Ok((n, from)) => {
           let meta = RecvMeta::new(from);
           engine.handle_datagrams(Instant::now(), &meta, &rx_buf[..n]);
-          while let Ok((n2, from2)) = sock.try_recv_from(&mut rx_buf) {
-            let meta2 = RecvMeta::new(from2);
-            engine.handle_datagrams(Instant::now(), &meta2, &rx_buf[..n2]);
-          }
         }
-        Ok(Err(_)) | Err(_) => {
+        Err(_) => {
           engine.handle_timeout(Instant::now());
         }
       }
@@ -268,7 +362,7 @@ fn make_tls(base: &CryptoProvider) -> (Arc<RustlsClientConfig>, Arc<RustlsServer
   (Arc::new(client), Arc::new(server), leaf_der)
 }
 
-async fn run_https_with_provider(base: &CryptoProvider) {
+async fn run_https_with_provider<R: TestRuntime>(base: &CryptoProvider) {
   let (client_tls, server_tls, leaf_der) = make_tls(base);
   let (addr, stop, srv_task) = spawn_echo_server(server_tls);
 
@@ -276,12 +370,9 @@ async fn run_https_with_provider(base: &CryptoProvider) {
     .with_tls(TlsClient::from_config(client_tls))
     .with_peer_certificates(true)
     .with_resolver(Arc::new(StaticResolver(addr)));
-  let h3 = H3::new(dial, ClientOptions::default()).unwrap();
-  let pool = ClientPool::<agnostic_lite::tokio::TokioRuntime, H3>::new(
-    h3,
-    PoolLimits::default(),
-    &Timeouts::client(),
-  );
+  let h3 = H3::<R::Udp>::new(dial, ClientOptions::default()).unwrap();
+  let pool =
+    ClientPool::<R::PoolRt, H3<R::Udp>>::new(h3, PoolLimits::default(), &Timeouts::client());
   let origin = Origin::parse(&format!("https://localhost:{}", addr.port())).unwrap();
 
   // 100 concurrent requests.
@@ -290,7 +381,7 @@ async fn run_https_with_provider(base: &CryptoProvider) {
     let pool = pool.clone();
     let origin = origin.clone();
     let leaf_der = leaf_der.clone();
-    tasks.push(tokio::spawn(async move {
+    tasks.push(R::spawn(async move {
       let Lease::Shared { connection, .. } =
         pool.checkout(&origin, Want::new()).await.expect("checkout");
       let info = connection.info();
@@ -312,7 +403,7 @@ async fn run_https_with_provider(base: &CryptoProvider) {
     }));
   }
   for t in tasks {
-    t.await.unwrap();
+    t.await;
   }
   assert_eq!(pool.stats().shared(), 1);
 
@@ -326,15 +417,16 @@ async fn run_https_with_provider(base: &CryptoProvider) {
     let req = Request::post(&format!("https://localhost:{}/big", origin.port()))
       .unwrap()
       .with_body(Body::from(big.clone()));
-    let resp = tokio::time::timeout(Duration::from_secs(30), connection.send_request(req))
-      .await
-      .unwrap()
-      .unwrap();
+    let resp = R::timeout(Duration::from_secs(30), async move {
+      connection.send_request(req).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let got = tokio::time::timeout(
-      Duration::from_secs(30),
-      resp.into_body().collect(2 * 1024 * 1024),
-    )
+    let got = R::timeout(Duration::from_secs(30), async move {
+      resp.into_body().collect(2 * 1024 * 1024).await
+    })
     .await
     .unwrap()
     .unwrap();
@@ -343,29 +435,48 @@ async fn run_https_with_provider(base: &CryptoProvider) {
 
   drop(pool);
   stop.store(true, Ordering::Release);
-  let _ = srv_task.await;
+  srv_task.join().unwrap();
 }
 
-#[cfg(feature = "tls-aws-lc-rs")]
-#[tokio::test]
-async fn https_aws_lc_rs() {
-  run_https_with_provider(&fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER).await;
+macro_rules! pooled_runtime_tests {
+  ($mod_name:ident, $cfg_feat:literal, $rt:ty) => {
+    #[cfg(feature = $cfg_feat)]
+    mod $mod_name {
+      use super::*;
+
+      #[cfg(feature = "tls-aws-lc-rs")]
+      #[test]
+      fn https_aws_lc_rs() {
+        <$rt>::block_on(run_https_with_provider::<$rt>(
+          &fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER,
+        ));
+      }
+
+      #[cfg(feature = "tls-ring")]
+      #[test]
+      fn https_ring() {
+        <$rt>::block_on(run_https_with_provider::<$rt>(
+          &fulmar_tls::rustls_ring::DEFAULT_PROVIDER,
+        ));
+      }
+
+      #[test]
+      fn https() {
+        <$rt>::block_on(async {
+          #[cfg(feature = "tls-aws-lc-rs")]
+          run_https_with_provider::<$rt>(&fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER).await;
+          #[cfg(feature = "tls-ring")]
+          run_https_with_provider::<$rt>(&fulmar_tls::rustls_ring::DEFAULT_PROVIDER).await;
+        });
+      }
+    }
+  };
 }
 
-#[cfg(feature = "tls-ring")]
-#[tokio::test]
-async fn https_ring() {
-  run_https_with_provider(&fulmar_tls::rustls_ring::DEFAULT_PROVIDER).await;
-}
+pooled_runtime_tests!(tokio_rt, "tokio", TokioRt);
+pooled_runtime_tests!(smol_rt, "smol", SmolRt);
 
-#[tokio::test]
-async fn https() {
-  #[cfg(feature = "tls-aws-lc-rs")]
-  run_https_with_provider(&fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER).await;
-  #[cfg(feature = "tls-ring")]
-  run_https_with_provider(&fulmar_tls::rustls_ring::DEFAULT_PROVIDER).await;
-}
-
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn the_example() {
   #[cfg(feature = "tls-aws-lc-rs")]
@@ -386,5 +497,5 @@ async fn the_example() {
   assert_eq!(answers, 51);
 
   stop.store(true, Ordering::Release);
-  let _ = srv_task.await;
+  srv_task.join().unwrap();
 }
