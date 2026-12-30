@@ -192,14 +192,16 @@ fn cubic_matches_rfc9438_float_model_over_10_000_histories() {
       let sent_ns = now_ns.saturating_sub(rtt_ns);
       let roll = rng.range(100);
       if roll < 76 {
-        let bytes = datagram * (1 + rng.range(3));
-        int_cc.on_ack(
-          bytes,
-          Time::from_nanos(sent_ns),
-          Time::from_nanos(now_ns),
-          rtt,
-        );
-        flt_cc.on_ack(bytes, sent_ns, now_ns, rtt_ns);
+        let pkts = 1 + rng.range(3);
+        for _ in 0..pkts {
+          int_cc.on_ack(
+            datagram,
+            Time::from_nanos(sent_ns),
+            Time::from_nanos(now_ns),
+            rtt,
+          );
+          flt_cc.on_ack(datagram, sent_ns, now_ns, rtt_ns);
+        }
       } else if roll < 86 {
         int_cc.on_congestion_event(Time::from_nanos(sent_ns), Time::from_nanos(now_ns));
         flt_cc.on_congestion_event(sent_ns, now_ns);

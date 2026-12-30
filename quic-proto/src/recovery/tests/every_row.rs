@@ -729,10 +729,12 @@ fn sec3_point5_congestion_event_precedes_persistent_congestion() {
       |_, _| {},
     )
     .unwrap();
-  // Window collapsed to 2*d, while ssthresh came from pre-outage w_before / 2 (NOT 2*d!).
-  assert_eq!(rec.window(), 2 * INITIAL_DATAGRAM);
+  // Window collapsed to 2*d in Point 5, then grew by pn 24 (1200 B) in slow
+  // start during Point 6 because ssthresh came from pre-outage w_before / 2
+  // (NOT 2*d!).
   assert_eq!(rec.ssthresh(), w_before / 2);
-  assert!(rec.ssthresh() > rec.window());
+  assert!(rec.ssthresh() > 2 * INITIAL_DATAGRAM);
+  assert_eq!(rec.window(), 2 * INITIAL_DATAGRAM + 1200);
 }
 
 #[test]
@@ -987,9 +989,11 @@ fn sec4_row1_loss_at_precedes_everything_even_when_may_send_false() {
 
   let mut view = base_view(false, true);
   view.may_send = false;
-  // loss_at = 50ms + 45ms = 95ms, returned even with may_send == false!
+  // ACKing pn 2 (sent at 55ms, acked at 70ms -> latest=15ms) updates smoothed
+  // from 40ms to (7*40 + 15)/8 = 36.875ms; loss_delay = 9/8 * 36.875ms = 41.484375ms.
+  // pn 1 sent at 50ms -> loss_at = 91.484375ms, returned even with may_send == false!
   let due = rec.deadline(&view).unwrap();
-  assert_eq!(due, ms(95));
+  assert_eq!(due, Time::from_nanos(91_484_375));
   let mut log = Vec::new();
   let owed = rec.handle_deadline(due, &view, collect_fates(&mut log));
   assert_eq!(owed, Owed::NONE);
@@ -1130,9 +1134,13 @@ fn sec5_room_reserves_two_datagrams_for_handshake_and_ack_only_never_blocked() {
 
 #[test]
 fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
-  let mut rec = new_rec(true, Limits::new());
-  // Establish 500 us RTT (< 2 ms) and grow window above 10 datagrams so pace triggers before Window.
-  for i in 0..15u64 {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(512)
+    .with_max_items(1024);
+  let mut rec = new_rec(true, limits);
+  // Establish 500 us RTT (< 2 ms) and grow window past 256 datagrams so the
+  // pacer's 256-datagram burst cap triggers before the congestion window.
+  for i in 0..270u64 {
     let t = Time::from_nanos(i * 1_000_000);
     let _ = rec.sent(t, Space::Data, pkt(1200, true));
     let b = encode_ack_buf(&[(i, i)], None);
@@ -1148,11 +1156,11 @@ fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
       .unwrap();
   }
   assert!(rec.rtt() < Duration::from_millis(2));
-  assert!(rec.window() > 20 * INITIAL_DATAGRAM);
+  assert!(rec.window() > 260 * INITIAL_DATAGRAM);
 
-  let now = ms(100);
-  // Drain the 10-datagram bucket with a burst at `now`.
-  for _ in 0..10 {
+  let now = ms(500);
+  // Drain the 256-datagram max burst bucket at `now`.
+  for _ in 0..256 {
     assert!(matches!(rec.room(now, Space::Data, true), Room::Octets(_)));
     let _ = rec.sent(now, Space::Data, pkt(1200, true));
   }
