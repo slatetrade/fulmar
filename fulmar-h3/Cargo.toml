@@ -15,16 +15,28 @@ publish = false
 
 [features]
 default = ["tls-aws-lc-rs", "tokio"]
-# The driver on tokio. Requires 64-bit atomics.
-tokio = [
-  "dep:tokio",
+# Internal feature enabling the runtime-agnostic driver without selecting a runtime.
+net = [
   "dep:quinn-udp",
   "dep:agnostic-lite",
   "dep:agnostic-net",
   "dep:fulmar-net",
+]
+# The driver on tokio. Requires 64-bit atomics.
+tokio = [
+  "net",
+  "dep:tokio",
   "agnostic-lite/tokio",
   "agnostic-net/tokio",
   "fulmar-net/tokio",
+]
+# The driver on smol. Requires 64-bit atomics.
+smol = [
+  "net",
+  "dep:async-io",
+  "agnostic-lite/smol",
+  "agnostic-net/smol",
+  "fulmar-net/smol",
 ]
 # A crypto provider. QUIC cannot run without one. With both on, aws-lc-rs wins, but not
 # inside of quinn-proto: it seals the tokens that prove a client's address with ring.
@@ -52,6 +64,7 @@ fulmar-net = { workspace = true, optional = true }
 agnostic-lite = { workspace = true, features = ["std", "time"], optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
 tokio = { version = "1", default-features = false, features = ["net"], optional = true }
+async-io = { version = "2", optional = true }
 bytes.workspace = true
 zeroize = { version = "1.8", default-features = false }
 
@@ -62,6 +75,7 @@ rcgen.workspace = true
 # Listens to the trace, for the test that it holds no secret.
 tracing = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "test-util", "time"] }
+smol = "2"
 
 [[example]]
 name = "pooled"
