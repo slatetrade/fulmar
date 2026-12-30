@@ -1002,10 +1002,10 @@ fn frames_random_bytes_differential() {
         //     (DcStatelessResetTokens, MtuProbingComplete); RFC 9000 §12.4
         //     classifies unnegotiated frame types as FRAME_ENCODING_ERROR.
         let known = matches!(
-          tf,
+          &tf,
           S2nFrame::NewToken(nt) if nt.token.is_empty()
         ) || matches!(
-          tf,
+          &tf,
           S2nFrame::DcStatelessResetTokens(_) | S2nFrame::MtuProbingComplete(_)
         );
         assert!(
@@ -1636,7 +1636,9 @@ fn document_rfc_settled_discrepancies() {
   // RFC 9000 §18.2 forbids a server with a zero-length connection ID from
   // advertising a preferred_address (TRANSPORT_PARAMETER_ERROR).
   let mut pref_and_zero_scid = vec![0x0d, 42];
-  pref_and_zero_scid.extend_from_slice(&[0u8; 24]);
+  pref_and_zero_scid.extend_from_slice(&[192, 0, 2, 1]);
+  pref_and_zero_scid.extend_from_slice(&443u16.to_be_bytes());
+  pref_and_zero_scid.extend_from_slice(&[0u8; 18]);
   pref_and_zero_scid.push(1);
   pref_and_zero_scid.push(0xaa);
   pref_and_zero_scid.extend_from_slice(&[0xbb; 16]);
