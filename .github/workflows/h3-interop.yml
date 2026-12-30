@@ -185,7 +185,6 @@ jobs:
           retention-days: 1
 
   interop:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -386,7 +385,6 @@ jobs:
           if-no-files-found: ignore
 
   interop-servers:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -394,6 +392,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - peer: nginx
+            image: ghcr.io/nginx/nginx-quic-qns@sha256:834b72250f10fca76288dbed38848f28f05056ea66e6aca85a8248d35b749048
           - peer: haproxy
             image: haproxytech/haproxy-qns@sha256:7beb6d3fe7cbf5dc206b53076502954002d4970c522f3c6f9c4026eab0a485ca
     env:
@@ -564,7 +564,6 @@ jobs:
           if-no-files-found: ignore
 
   curl-h3:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -821,7 +820,6 @@ jobs:
           if-no-files-found: ignore
 
   caddy-h3:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
