@@ -885,7 +885,7 @@ async fn a_shard_that_ends() {
                   let _ = tx.send(());
                 }
                 ::tokio::spawn(async move {
-                  responder.closed().await;
+                  responder.peer_closed().await;
                 });
               } else {
                 let _ = responder

@@ -507,7 +507,7 @@ mod linux_runtime {
             .collect(256 * 1024)
             .await
             .map_err(|e| format!("worker {worker} seq {seq} collect: {e:?}"))?;
-          if echoed.as_ref() != payload.as_ref() {
+          if echoed.as_slice() != payload.as_ref() {
             return Err(format!(
               "worker {worker} seq {seq} body mismatch: got {} bytes",
               echoed.len()
