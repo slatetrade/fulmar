@@ -1982,11 +1982,12 @@ fn shard_out_of_range_is_handled_locally_and_stop_ignores_foreign() {
     assert_eq!(server.stats().accepted(), 1);
 
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let limit = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
       (&mut client, ca),
       (&mut server, sa),
-      net.now() + Duration::from_secs(5),
+      limit,
       (&mut ce, &mut se),
       |_, _, ce, se| {
         ce.iter().any(|e| matches!(e, Event::Connected(_)))
@@ -2002,11 +2003,12 @@ fn shard_out_of_range_is_handled_locally_and_stop_ignores_foreign() {
       .expect("single-shard server must open the connection");
     server.stop(net.now());
     // Drive the graceful close to completion; stop ends at once once the connection drains.
+    let limit = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
       (&mut client, ca),
       (&mut server, sa),
-      net.now() + Duration::from_secs(10),
+      limit,
       (&mut ce, &mut se),
       |_, s, _, _| s.is_empty(),
     );
@@ -2057,11 +2059,12 @@ fn shard_out_of_range_is_handled_locally_and_stop_ignores_foreign() {
     assert_eq!(shard1.stats().accepted(), 1);
 
     let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let limit = net.now() + Duration::from_secs(5);
     drive_pair(
       &mut net,
       (&mut client, ca),
       (&mut shard1, sa),
-      net.now() + Duration::from_secs(5),
+      limit,
       (&mut ce, &mut se),
       |_, _, ce, se| {
         ce.iter().any(|e| matches!(e, Event::Connected(_)))
@@ -2069,11 +2072,12 @@ fn shard_out_of_range_is_handled_locally_and_stop_ignores_foreign() {
       },
     );
     shard1.stop(net.now());
+    let limit = net.now() + Duration::from_secs(10);
     drive_pair(
       &mut net,
       (&mut client, ca),
       (&mut shard1, sa),
-      net.now() + Duration::from_secs(10),
+      limit,
       (&mut ce, &mut se),
       |_, s, _, _| s.is_empty(),
     );

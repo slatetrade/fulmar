@@ -1952,6 +1952,7 @@ impl<Ro: Role> Engine<Ro> {
       config,
       shard,
       foreign,
+      ..
     } = &mut self.state
       && !meta.is_forwarded()
       && let Some(cid) = destination(&datagram)
