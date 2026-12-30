@@ -582,27 +582,6 @@ impl OutboundScan {
       && self.scan.authority
       && self.scan.saw_host
   }
-
-  /// Finalizes an outbound [`Headers`](crate::Headers) section whose fields were
-  /// observed in Pass 1, then—only when an `http`/`https` request carried both
-  /// `:authority` and `host`—compares their octets directly across 64-octet
-  /// stack windows via `headers.for_each`.
-  #[cfg(test)]
-  pub(crate) fn finish_headers<H: crate::Headers + ?Sized>(
-    &self,
-    headers: &H,
-    kind: MessageKind,
-    capsule_rules: bool,
-    response_to_connect: bool,
-  ) -> Result<(), crate::Error> {
-    self
-      .finish_outbound(kind, capsule_rules, response_to_connect)
-      .map_err(crate::Error::Protocol)?;
-    if self.needs_authority_host_match(kind) {
-      verify_outbound_authority_host(headers)?;
-    }
-    Ok(())
-  }
 }
 
 /// Stack window size for comparing outbound `:authority` against `host`
@@ -852,15 +831,84 @@ pub(crate) fn status_is_2xx_bytes(value: &[u8]) -> bool {
   matches!(classify_status_bytes(value), StatusClass::Final2xx(_))
 }
 
+/// Evaluates whether `b` is an RFC 9110 §5.6.2 `tchar` excluding ASCII
+/// uppercase letters (RFC 9114 §4.2 field-name grammar).
+const fn lower_tchar_bit(b: u8) -> bool {
+  matches!(
+    b,
+    b'!'
+      | b'#'
+      | b'$'
+      | b'%'
+      | b'&'
+      | b'\''
+      | b'*'
+      | b'+'
+      | b'-'
+      | b'.'
+      | b'^'
+      | b'_'
+      | b'`'
+      | b'|'
+      | b'~'
+      | b'0'..=b'9'
+      | b'a'..=b'z'
+  )
+}
+
+/// 256-entry lookup table for lowercase RFC 9110 §5.6.2 `tchar`.
+#[rustfmt::skip]
+const LOWER_TCHAR: [bool; 256] = [
+  lower_tchar_bit(0x00), lower_tchar_bit(0x01), lower_tchar_bit(0x02), lower_tchar_bit(0x03), lower_tchar_bit(0x04), lower_tchar_bit(0x05), lower_tchar_bit(0x06), lower_tchar_bit(0x07), lower_tchar_bit(0x08), lower_tchar_bit(0x09), lower_tchar_bit(0x0a), lower_tchar_bit(0x0b), lower_tchar_bit(0x0c), lower_tchar_bit(0x0d), lower_tchar_bit(0x0e), lower_tchar_bit(0x0f),
+  lower_tchar_bit(0x10), lower_tchar_bit(0x11), lower_tchar_bit(0x12), lower_tchar_bit(0x13), lower_tchar_bit(0x14), lower_tchar_bit(0x15), lower_tchar_bit(0x16), lower_tchar_bit(0x17), lower_tchar_bit(0x18), lower_tchar_bit(0x19), lower_tchar_bit(0x1a), lower_tchar_bit(0x1b), lower_tchar_bit(0x1c), lower_tchar_bit(0x1d), lower_tchar_bit(0x1e), lower_tchar_bit(0x1f),
+  lower_tchar_bit(0x20), lower_tchar_bit(0x21), lower_tchar_bit(0x22), lower_tchar_bit(0x23), lower_tchar_bit(0x24), lower_tchar_bit(0x25), lower_tchar_bit(0x26), lower_tchar_bit(0x27), lower_tchar_bit(0x28), lower_tchar_bit(0x29), lower_tchar_bit(0x2a), lower_tchar_bit(0x2b), lower_tchar_bit(0x2c), lower_tchar_bit(0x2d), lower_tchar_bit(0x2e), lower_tchar_bit(0x2f),
+  lower_tchar_bit(0x30), lower_tchar_bit(0x31), lower_tchar_bit(0x32), lower_tchar_bit(0x33), lower_tchar_bit(0x34), lower_tchar_bit(0x35), lower_tchar_bit(0x36), lower_tchar_bit(0x37), lower_tchar_bit(0x38), lower_tchar_bit(0x39), lower_tchar_bit(0x3a), lower_tchar_bit(0x3b), lower_tchar_bit(0x3c), lower_tchar_bit(0x3d), lower_tchar_bit(0x3e), lower_tchar_bit(0x3f),
+  lower_tchar_bit(0x40), lower_tchar_bit(0x41), lower_tchar_bit(0x42), lower_tchar_bit(0x43), lower_tchar_bit(0x44), lower_tchar_bit(0x45), lower_tchar_bit(0x46), lower_tchar_bit(0x47), lower_tchar_bit(0x48), lower_tchar_bit(0x49), lower_tchar_bit(0x4a), lower_tchar_bit(0x4b), lower_tchar_bit(0x4c), lower_tchar_bit(0x4d), lower_tchar_bit(0x4e), lower_tchar_bit(0x4f),
+  lower_tchar_bit(0x50), lower_tchar_bit(0x51), lower_tchar_bit(0x52), lower_tchar_bit(0x53), lower_tchar_bit(0x54), lower_tchar_bit(0x55), lower_tchar_bit(0x56), lower_tchar_bit(0x57), lower_tchar_bit(0x58), lower_tchar_bit(0x59), lower_tchar_bit(0x5a), lower_tchar_bit(0x5b), lower_tchar_bit(0x5c), lower_tchar_bit(0x5d), lower_tchar_bit(0x5e), lower_tchar_bit(0x5f),
+  lower_tchar_bit(0x60), lower_tchar_bit(0x61), lower_tchar_bit(0x62), lower_tchar_bit(0x63), lower_tchar_bit(0x64), lower_tchar_bit(0x65), lower_tchar_bit(0x66), lower_tchar_bit(0x67), lower_tchar_bit(0x68), lower_tchar_bit(0x69), lower_tchar_bit(0x6a), lower_tchar_bit(0x6b), lower_tchar_bit(0x6c), lower_tchar_bit(0x6d), lower_tchar_bit(0x6e), lower_tchar_bit(0x6f),
+  lower_tchar_bit(0x70), lower_tchar_bit(0x71), lower_tchar_bit(0x72), lower_tchar_bit(0x73), lower_tchar_bit(0x74), lower_tchar_bit(0x75), lower_tchar_bit(0x76), lower_tchar_bit(0x77), lower_tchar_bit(0x78), lower_tchar_bit(0x79), lower_tchar_bit(0x7a), lower_tchar_bit(0x7b), lower_tchar_bit(0x7c), lower_tchar_bit(0x7d), lower_tchar_bit(0x7e), lower_tchar_bit(0x7f),
+  lower_tchar_bit(0x80), lower_tchar_bit(0x81), lower_tchar_bit(0x82), lower_tchar_bit(0x83), lower_tchar_bit(0x84), lower_tchar_bit(0x85), lower_tchar_bit(0x86), lower_tchar_bit(0x87), lower_tchar_bit(0x88), lower_tchar_bit(0x89), lower_tchar_bit(0x8a), lower_tchar_bit(0x8b), lower_tchar_bit(0x8c), lower_tchar_bit(0x8d), lower_tchar_bit(0x8e), lower_tchar_bit(0x8f),
+  lower_tchar_bit(0x90), lower_tchar_bit(0x91), lower_tchar_bit(0x92), lower_tchar_bit(0x93), lower_tchar_bit(0x94), lower_tchar_bit(0x95), lower_tchar_bit(0x96), lower_tchar_bit(0x97), lower_tchar_bit(0x98), lower_tchar_bit(0x99), lower_tchar_bit(0x9a), lower_tchar_bit(0x9b), lower_tchar_bit(0x9c), lower_tchar_bit(0x9d), lower_tchar_bit(0x9e), lower_tchar_bit(0x9f),
+  lower_tchar_bit(0xa0), lower_tchar_bit(0xa1), lower_tchar_bit(0xa2), lower_tchar_bit(0xa3), lower_tchar_bit(0xa4), lower_tchar_bit(0xa5), lower_tchar_bit(0xa6), lower_tchar_bit(0xa7), lower_tchar_bit(0xa8), lower_tchar_bit(0xa9), lower_tchar_bit(0xaa), lower_tchar_bit(0xab), lower_tchar_bit(0xac), lower_tchar_bit(0xad), lower_tchar_bit(0xae), lower_tchar_bit(0xaf),
+  lower_tchar_bit(0xb0), lower_tchar_bit(0xb1), lower_tchar_bit(0xb2), lower_tchar_bit(0xb3), lower_tchar_bit(0xb4), lower_tchar_bit(0xb5), lower_tchar_bit(0xb6), lower_tchar_bit(0xb7), lower_tchar_bit(0xb8), lower_tchar_bit(0xb9), lower_tchar_bit(0xba), lower_tchar_bit(0xbb), lower_tchar_bit(0xbc), lower_tchar_bit(0xbd), lower_tchar_bit(0xbe), lower_tchar_bit(0xbf),
+  lower_tchar_bit(0xc0), lower_tchar_bit(0xc1), lower_tchar_bit(0xc2), lower_tchar_bit(0xc3), lower_tchar_bit(0xc4), lower_tchar_bit(0xc5), lower_tchar_bit(0xc6), lower_tchar_bit(0xc7), lower_tchar_bit(0xc8), lower_tchar_bit(0xc9), lower_tchar_bit(0xca), lower_tchar_bit(0xcb), lower_tchar_bit(0xcc), lower_tchar_bit(0xcd), lower_tchar_bit(0xce), lower_tchar_bit(0xcf),
+  lower_tchar_bit(0xd0), lower_tchar_bit(0xd1), lower_tchar_bit(0xd2), lower_tchar_bit(0xd3), lower_tchar_bit(0xd4), lower_tchar_bit(0xd5), lower_tchar_bit(0xd6), lower_tchar_bit(0xd7), lower_tchar_bit(0xd8), lower_tchar_bit(0xd9), lower_tchar_bit(0xda), lower_tchar_bit(0xdb), lower_tchar_bit(0xdc), lower_tchar_bit(0xdd), lower_tchar_bit(0xde), lower_tchar_bit(0xdf),
+  lower_tchar_bit(0xe0), lower_tchar_bit(0xe1), lower_tchar_bit(0xe2), lower_tchar_bit(0xe3), lower_tchar_bit(0xe4), lower_tchar_bit(0xe5), lower_tchar_bit(0xe6), lower_tchar_bit(0xe7), lower_tchar_bit(0xe8), lower_tchar_bit(0xe9), lower_tchar_bit(0xea), lower_tchar_bit(0xeb), lower_tchar_bit(0xec), lower_tchar_bit(0xed), lower_tchar_bit(0xee), lower_tchar_bit(0xef),
+  lower_tchar_bit(0xf0), lower_tchar_bit(0xf1), lower_tchar_bit(0xf2), lower_tchar_bit(0xf3), lower_tchar_bit(0xf4), lower_tchar_bit(0xf5), lower_tchar_bit(0xf6), lower_tchar_bit(0xf7), lower_tchar_bit(0xf8), lower_tchar_bit(0xf9), lower_tchar_bit(0xfa), lower_tchar_bit(0xfb), lower_tchar_bit(0xfc), lower_tchar_bit(0xfd), lower_tchar_bit(0xfe), lower_tchar_bit(0xff),
+];
+
+#[inline]
+fn is_lower_tchar(b: u8) -> bool {
+  LOWER_TCHAR.get(usize::from(b)).copied().unwrap_or(false)
+}
+
+/// Whether `s` is a non-empty lowercase RFC 9110 §5.6.2 token, checked in one pass.
+#[inline]
+fn is_lowercase_field_name(s: &[u8]) -> bool {
+  if s.is_empty() {
+    return false;
+  }
+  let (quads, rem) = s.as_chunks::<4>();
+  for &[a, b, c, d] in quads {
+    if !(is_lower_tchar(a) & is_lower_tchar(b) & is_lower_tchar(c) & is_lower_tchar(d)) {
+      return false;
+    }
+  }
+  for &b in rem {
+    if !is_lower_tchar(b) {
+      return false;
+    }
+  }
+  true
+}
+
 /// Enforces the RFC 9114 §4.2 / RFC 9110 §5.5–§5.6.2 field rules on one regular
 /// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
 /// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
 /// connection-specific field, and `TE` restricted to `trailers`.
 fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
   // RFC 9114 §4.2 / RFC 9110 §5.6.2: field names MUST be lowercase tokens.
-  if !http_semantics::grammar::is_token(name.as_bytes())
-    || name.bytes().any(|b| b.is_ascii_uppercase())
-  {
+  if !is_lowercase_field_name(name.as_bytes()) {
     return Err(H3Error::MessageError);
   }
   // RFC 9110 §5.5 / RFC 9114 §4.2: reject CTLs (including NUL, CR, LF) and

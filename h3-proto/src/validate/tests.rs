@@ -13,6 +13,23 @@ fn section(pairs: &[(&str, &str)]) -> std::vec::Vec<u8> {
   buf
 }
 
+/// Runs outbound request validation the same way production `OutboundValidator`
+/// does: `OutboundScan::finish` followed by `verify_outbound_authority_host`
+/// when `needs_authority_host_match` asks for it.
+fn finish_outbound_request<H: Headers + ?Sized>(
+  out: &OutboundScan,
+  headers: &H,
+) -> Result<(), H3Error> {
+  out.finish(MessageKind::Request)?;
+  if out.needs_authority_host_match(MessageKind::Request) {
+    verify_outbound_authority_host(headers).map_err(|e| match e {
+      crate::Error::Protocol(h3) => h3,
+      other => panic!("unexpected outbound error: {other:?}"),
+    })?;
+  }
+  Ok(())
+}
+
 /// Encodes, decodes, then validates `pairs` under `kind`.
 fn check(kind: MessageKind, pairs: &[(&str, &str)]) -> Result<(), H3Error> {
   let bytes = section(pairs);
@@ -61,12 +78,7 @@ fn http_and_https_authority_and_host_rules() {
     for &(k, v) in pairs {
       out.observe(k, v.as_bytes());
     }
-    let outbound = out
-      .finish_headers(pairs, MessageKind::Request, false, false)
-      .map_err(|e| match e {
-        crate::Error::Protocol(h3) => h3,
-        other => panic!("unexpected outbound error: {other:?}"),
-      });
+    let outbound = finish_outbound_request(&out, pairs);
     (inbound, outbound)
   };
 
@@ -1116,12 +1128,7 @@ fn authority_host_octet_comparison_boundaries_both_directions() {
     counting
       .for_each(&mut |field| out.observe(field.name(), field.value()))
       .unwrap();
-    let res = out
-      .finish_headers(&counting, MessageKind::Request, false, false)
-      .map_err(|e| match e {
-        crate::Error::Protocol(h3) => h3,
-        other => panic!("unexpected outbound error: {other:?}"),
-      });
+    let res = finish_outbound_request(&out, &counting);
     (res, counting.passes.get())
   };
 
@@ -1244,12 +1251,7 @@ fn authority_host_264_and_265_octet_boundary() {
     counting
       .for_each(&mut |field| out.observe(field.name(), field.value()))
       .unwrap();
-    let res = out
-      .finish_headers(&counting, MessageKind::Request, false, false)
-      .map_err(|e| match e {
-        crate::Error::Protocol(h3) => h3,
-        other => panic!("unexpected outbound error: {other:?}"),
-      });
+    let res = finish_outbound_request(&out, &counting);
     (res, counting.passes.get())
   };
 
@@ -1334,12 +1336,7 @@ fn extended_connect_authority_and_host_rules() {
     for &(k, v) in pairs {
       out.observe(k, v.as_bytes());
     }
-    let outbound = out
-      .finish_headers(pairs, MessageKind::Request, false, false)
-      .map_err(|e| match e {
-        crate::Error::Protocol(h3) => h3,
-        other => panic!("unexpected outbound error: {other:?}"),
-      });
+    let outbound = finish_outbound_request(&out, pairs);
     (inbound, outbound)
   };
 
@@ -1519,4 +1516,19 @@ fn extended_connect_authority_and_host_rules() {
     check_both(&ext_265_eq),
     (Err(H3Error::MessageError), Ok(()))
   );
+}
+
+#[test]
+fn lowercase_field_name_table_matches_tchar_without_uppercase() {
+  for b in 0u8..=255 {
+    let expected = http_semantics::grammar::is_token(&[b]) && !b.is_ascii_uppercase();
+    assert_eq!(
+      is_lower_tchar(b),
+      expected,
+      "LOWER_TCHAR mismatch at byte 0x{b:02x}"
+    );
+  }
+  assert!(!is_lowercase_field_name(b""));
+  assert!(is_lowercase_field_name(b"content-length"));
+  assert!(!is_lowercase_field_name(b"Content-Length"));
 }
