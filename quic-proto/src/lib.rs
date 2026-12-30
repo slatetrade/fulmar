@@ -66,6 +66,10 @@ pub use limits::{CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_
 #[allow(dead_code)]
 pub(crate) mod received;
 
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod recovery;
+
 /// QUIC variable-length integer codec (RFC 9000 §16).
 pub mod varint;
 
