@@ -48,6 +48,8 @@ use fulmar_proto::{
 use fulmar_tls::rustls;
 use h3_proto::StreamRole;
 use http_semantics::priority::Priority;
+#[cfg(feature = "tokio")]
+use std::collections::BTreeSet;
 use std::{
   collections::{BTreeMap, BinaryHeap, VecDeque},
   error::Error as StdError,
@@ -161,6 +163,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) in_handshakes: bool,
   pub(crate) setup: bool,
   pub(crate) was_connected: bool,
+  #[cfg(feature = "tokio")]
+  accepted_by_driver: bool,
   pub(crate) lost: Option<(Error, End)>,
   pub(crate) ended_local: bool,
   pub(crate) drained_from_quic: bool,
@@ -193,6 +197,13 @@ pub(crate) struct Conn<Ro> {
   pub(crate) last_heard_sum: u64,
   pub(crate) last_heard_at: Option<Instant>,
   pub(crate) given: u64,
+  /// Server: number of held streams whose send half QUIC already received (`given && holds()`).
+  pub(crate) kept: u32,
+  /// Server: initial `max_request_streams` limit mirrored for `set_max_concurrent_streams`.
+  pub(crate) max_request_streams: u32,
+  /// Contributions of this connection currently summed into `Engine::live_streams` and `queued_streams`.
+  stats_streams: usize,
+  stats_queued: usize,
   attempt: TlsAttempt,
   pub(crate) next: Option<Instant>,
   armed: Option<Instant>,
@@ -227,6 +238,10 @@ enum RoleState {
     config: Arc<ServerConfig>,
     shard: ShardId,
     foreign: VecDeque<(ShardId, RecvMeta, Vec<u8>)>,
+    #[cfg(feature = "tokio")]
+    track_unaccepted: bool,
+    #[cfg(feature = "tokio")]
+    unaccepted_closed: BTreeSet<ConnId>,
   },
 }
 
@@ -282,6 +297,8 @@ pub struct Engine<Ro: Role> {
   leaving: BTreeMap<ConnId, Box<Conn<Ro>>>,
   open: usize,
   handshakes: usize,
+  live_streams: usize,
+  queued_streams: usize,
   work: VecDeque<ConnId>,
   send: VecDeque<ConnId>,
   told_conns: VecDeque<ConnId>,
@@ -303,6 +320,8 @@ pub struct Engine<Ro: Role> {
   endpoint_panic_next: bool,
   #[cfg(test)]
   faults: stream::PlantedMistakes,
+  #[cfg(all(test, feature = "tokio"))]
+  turned_conns: Vec<ConnId>,
 }
 
 impl<Ro: Role> Drop for Engine<Ro> {
@@ -392,6 +411,8 @@ impl Engine<Client> {
       leaving: BTreeMap::new(),
       open: 0,
       handshakes: 0,
+      live_streams: 0,
+      queued_streams: 0,
       work: VecDeque::new(),
       send: VecDeque::new(),
       told_conns: VecDeque::new(),
@@ -416,6 +437,8 @@ impl Engine<Client> {
       endpoint_panic_next: false,
       #[cfg(test)]
       faults: stream::PlantedMistakes::default(),
+      #[cfg(all(test, feature = "tokio"))]
+      turned_conns: Vec::new(),
     })
   }
 
@@ -548,6 +571,7 @@ impl Engine<Client> {
     };
     let res = c.request(head, length, end, settings, &mut sc);
     if res.is_ok() {
+      self.sync_conn_counts(conn);
       self.touch(conn);
     }
     res
@@ -745,6 +769,8 @@ impl Engine<Server> {
       leaving: BTreeMap::new(),
       open: 0,
       handshakes: 0,
+      live_streams: 0,
+      queued_streams: 0,
       work: VecDeque::new(),
       send: VecDeque::new(),
       told_conns: VecDeque::new(),
@@ -764,13 +790,45 @@ impl Engine<Server> {
         config,
         shard,
         foreign: VecDeque::new(),
+        #[cfg(feature = "tokio")]
+        track_unaccepted: false,
+        #[cfg(feature = "tokio")]
+        unaccepted_closed: BTreeSet::new(),
       },
       role: PhantomData,
       #[cfg(test)]
       endpoint_panic_next: false,
       #[cfg(test)]
       faults: stream::PlantedMistakes::default(),
+      #[cfg(all(test, feature = "tokio"))]
+      turned_conns: Vec::new(),
     })
+  }
+
+  /// Enables holding `max_connections` slots for ended connections until the driver marks them
+  /// accepted or dropped via [`mark_conn_accepted`](Self::mark_conn_accepted).
+  #[cfg(feature = "tokio")]
+  pub(crate) fn track_unaccepted_conns(&mut self) {
+    if let RoleState::Server {
+      track_unaccepted, ..
+    } = &mut self.state
+    {
+      *track_unaccepted = true;
+    }
+  }
+
+  /// Marks `id` as taken or dropped from the server's accept queue, releasing its slot if the
+  /// connection already ended.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn mark_conn_accepted(&mut self, id: ConnId) {
+    if let Some(conn) = self.conn_any_mut(id) {
+      conn.accepted_by_driver = true;
+    } else if let RoleState::Server {
+      unaccepted_closed, ..
+    } = &mut self.state
+    {
+      unaccepted_closed.remove(&id);
+    }
   }
 
   /// Returns a datagram destined for another shard. Drain until `None` after every
@@ -787,6 +845,63 @@ impl Engine<Server> {
   /// connections continue normally.
   pub fn stop_accepting(&mut self) {
     self.stopping = true;
+  }
+
+  /// Returns whether this server has stopped accepting new connections.
+  pub const fn is_stopping(&self) -> bool {
+    self.stopping
+  }
+
+  /// Stops accepting new connections and begins graceful shutdown on every live connection,
+  /// clearing per-connection `drain` clocks so the driver's stop deadline governs them alone.
+  pub fn stop(&mut self, now: Instant) {
+    self.now = now;
+    self.stop_accepting();
+    // Complete any pending datagram turns first so a handshake whose final flight has already been
+    // delivered enters `Stage::Open` and queues `Event::Connected` before `stop` walks `conns`.
+    self.run();
+    let ids: Vec<ConnId> = self
+      .conns
+      .iter()
+      .enumerate()
+      .filter_map(|(index, (generation, slot))| {
+        slot.as_ref().map(|_| ConnId {
+          index,
+          generation: *generation,
+        })
+      })
+      .collect();
+    for id in ids {
+      self.shutdown(now, id);
+      if let Some(conn) = conn_mut(&mut self.conns, id)
+        && conn.clk_drain.take().is_some()
+      {
+        conn.recompute_next(self.state.timeouts(), self.state.keep_alive());
+        self.rearm(id);
+      }
+    }
+  }
+
+  /// Stops accepting new connections and aborts every live connection (including handshakes) with
+  /// `code`.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn abort_all(&mut self, now: Instant, code: Code) {
+    self.now = now;
+    self.stop_accepting();
+    let ids: Vec<ConnId> = self
+      .conns
+      .iter()
+      .enumerate()
+      .filter_map(|(index, (generation, slot))| {
+        slot.as_ref().map(|_| ConnId {
+          index,
+          generation: *generation,
+        })
+      })
+      .collect();
+    for id in ids {
+      self.abort(now, id, code);
+    }
   }
 
   /// Takes the decoded inbound request head after [`Event::Head`].
@@ -1045,6 +1160,7 @@ impl<Ro: Role> Engine<Ro> {
       conn.on_told_conn = true;
       self.told_conns.push_back(id);
     }
+    self.sync_conn_counts(id);
     self.touch(id);
   }
 
@@ -1600,39 +1716,87 @@ impl<Ro: Role> Engine<Ro> {
     })
   }
 
-  /// Returns a snapshot of this engine's counters.
+  /// Returns a snapshot of this engine's counters in O(1) without walking connections.
   pub fn stats(&self) -> Stats {
     let mut stats = self.stats;
     stats.connections = self.open as u64;
-    let mut streams: usize = 0;
-    let mut queued: usize = 0;
-    for (_, slot) in &self.conns {
-      if let Some(c) = slot.as_deref() {
-        streams = streams.saturating_add(c.streams.live());
-        queued = queued.saturating_add(c.wait_queue.len());
-      }
-    }
-    for c in self.leaving.values() {
-      streams = streams.saturating_add(c.streams.live());
-    }
-    stats.streams = streams as u64;
-    stats.queued = queued as u64;
+    stats.streams = self.live_streams as u64;
+    stats.queued = self.queued_streams as u64;
     stats
   }
 
+  fn sync_conn_counts_ref(
+    live_streams: &mut usize,
+    queued_streams: &mut usize,
+    conn: &mut Conn<Ro>,
+  ) {
+    let cur_streams = conn.streams.live();
+    let cur_queued = conn.wait_queue.len();
+    *live_streams = live_streams
+      .saturating_sub(conn.stats_streams)
+      .saturating_add(cur_streams);
+    *queued_streams = queued_streams
+      .saturating_sub(conn.stats_queued)
+      .saturating_add(cur_queued);
+    conn.stats_streams = cur_streams;
+    conn.stats_queued = cur_queued;
+  }
+
+  fn sync_conn_counts(&mut self, id: ConnId) {
+    if let Some(conn) = conn_mut(&mut self.conns, id) {
+      Self::sync_conn_counts_ref(&mut self.live_streams, &mut self.queued_streams, conn);
+    } else if let Some(conn) = self.leaving.get_mut(&id).map(Box::as_mut) {
+      Self::sync_conn_counts_ref(&mut self.live_streams, &mut self.queued_streams, conn);
+    }
+  }
+
+  fn subtract_conn_counts(&mut self, conn: &mut Conn<Ro>) {
+    self.live_streams = self.live_streams.saturating_sub(conn.stats_streams);
+    self.queued_streams = self.queued_streams.saturating_sub(conn.stats_queued);
+    conn.stats_streams = 0;
+    conn.stats_queued = 0;
+  }
+
   /// Returns `true` when there are no live connections, no queued events, and nothing waiting to
-  /// be sent or forwarded.
+  /// be sent. Foreign datagrams belong to another shard and do not hold back shutdown.
   pub fn is_empty(&self) -> bool {
-    let foreign_empty = match &self.state {
-      RoleState::Client { .. } => true,
-      RoleState::Server { foreign, .. } => foreign.is_empty(),
-    };
     self.open == 0
       && self.leaving.is_empty()
       && self.events.is_empty()
       && self.told_conns.is_empty()
       && self.answers.is_empty()
-      && foreign_empty
+  }
+
+  fn unaccepted_closed_count(&self) -> usize {
+    #[cfg(feature = "tokio")]
+    {
+      match &self.state {
+        RoleState::Server {
+          unaccepted_closed, ..
+        } => unaccepted_closed.len(),
+        RoleState::Client { .. } => 0,
+      }
+    }
+    #[cfg(not(feature = "tokio"))]
+    {
+      0
+    }
+  }
+
+  fn retire_unaccepted(&mut self, id: ConnId, conn: &Conn<Ro>) {
+    #[cfg(feature = "tokio")]
+    if conn.was_connected
+      && !conn.accepted_by_driver
+      && let RoleState::Server {
+        track_unaccepted: true,
+        unaccepted_closed,
+        ..
+      } = &mut self.state
+    {
+      unaccepted_closed.insert(id);
+    }
+    #[cfg(not(feature = "tokio"))]
+    let _ = (id, conn);
   }
 
   fn conn_any_mut(&mut self, id: ConnId) -> Option<&mut Conn<Ro>> {
@@ -1688,10 +1852,13 @@ impl<Ro: Role> Engine<Ro> {
     match result {
       Ok(val) => {
         if in_leaving {
+          self.sync_conn_counts(id);
           let empty_now = self.leaving.get(&id).is_some_and(|c| c.streams.is_empty());
           if empty_now {
             if let Some(mut conn) = self.leaving.remove(&id) {
+              self.subtract_conn_counts(&mut conn);
               self.open = self.open.saturating_sub(1);
+              self.retire_unaccepted(id, &conn);
               let why = conn
                 .why
                 .take()
@@ -1710,6 +1877,7 @@ impl<Ro: Role> Engine<Ro> {
             self.told_conns.push_back(id);
           }
         } else {
+          self.sync_conn_counts(id);
           if let Some(conn) = conn_mut(&mut self.conns, id)
             && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
             && conn.has_told_events()
@@ -1728,8 +1896,10 @@ impl<Ro: Role> Engine<Ro> {
         if in_leaving {
           fulmar_trace::error!(place, "QUIC connection panicked");
           self.stats.panics = self.stats.panics.saturating_add(1);
-          if let Some(conn) = self.leaving.remove(&id) {
+          if let Some(mut conn) = self.leaving.remove(&id) {
+            self.subtract_conn_counts(&mut conn);
             self.open = self.open.saturating_sub(1);
+            self.retire_unaccepted(id, &conn);
             if wall(isolate, || drop(conn)).is_err() {
               fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
               self.stats.panics = self.stats.panics.saturating_add(1);
@@ -1782,10 +1952,12 @@ impl<Ro: Role> Engine<Ro> {
       config,
       shard,
       foreign,
+      ..
     } = &mut self.state
       && !meta.is_forwarded()
       && let Some(cid) = destination(&datagram)
       && let Some(target) = config.cid_key.shard(cid)
+      && usize::from(target) < config.shards
       && target != shard.get()
     {
       if foreign.len() < MAX_FOREIGN {
@@ -1869,7 +2041,8 @@ impl<Ro: Role> Engine<Ro> {
     let isolate = self.state.isolate_panics();
     let half_handshakes = limits.max_handshakes().checked_div(2).unwrap_or(0);
 
-    let decision = if self.stopping || self.open >= limits.max_connections() {
+    let taken = self.open.saturating_add(self.unaccepted_closed_count());
+    let decision = if self.stopping || taken >= limits.max_connections() {
       Admit::Refuse
     } else if self.handshakes >= limits.max_handshakes() {
       Admit::Ignore
@@ -1882,7 +2055,7 @@ impl<Ro: Role> Engine<Ro> {
       };
       match admission {
         Some(admission) => {
-          let attempt = Attempt::new(&incoming, self.handshakes, self.open);
+          let attempt = Attempt::new(&incoming, self.handshakes, taken);
           match wall(isolate, || admission.decide(&attempt)) {
             Ok(decision) => decision,
             Err(Fell) => {
@@ -1996,6 +2169,8 @@ impl<Ro: Role> Engine<Ro> {
       in_handshakes: true,
       setup: false,
       was_connected: false,
+      #[cfg(feature = "tokio")]
+      accepted_by_driver: false,
       lost: None,
       ended_local: false,
       drained_from_quic: false,
@@ -2032,6 +2207,10 @@ impl<Ro: Role> Engine<Ro> {
       last_heard_sum: 0,
       last_heard_at: None,
       given: 0,
+      kept: 0,
+      max_request_streams: self.state.limits().max_request_streams(),
+      stats_streams: 0,
+      stats_queued: 0,
       attempt,
       next,
       armed: None,
@@ -2105,6 +2284,8 @@ impl<Ro: Role> Engine<Ro> {
       return;
     };
     conn.on_work = false;
+    #[cfg(all(test, feature = "tokio"))]
+    self.turned_conns.push(id);
 
     // Step 0 (client): check whether any QUIC frame other than CONNECTION_CLOSE arrived since
     // the previous turn, BEFORE polling QUIC events.
@@ -2368,6 +2549,8 @@ impl<Ro: Role> Engine<Ro> {
       }
     }
 
+    self.sync_conn_counts(id);
+
     if more {
       self.touch(id);
     }
@@ -2425,6 +2608,7 @@ impl<Ro: Role> Engine<Ro> {
     let drop_streams = false;
 
     if !conn.streams.is_empty() && !drop_streams {
+      Self::sync_conn_counts_ref(&mut self.live_streams, &mut self.queued_streams, &mut conn);
       // Keep counting against `max_connections` while application keys remain unreleased.
       self.open = self.open.saturating_add(1);
       conn.drained_from_quic = true;
@@ -2439,6 +2623,8 @@ impl<Ro: Role> Engine<Ro> {
       return;
     }
 
+    self.subtract_conn_counts(&mut conn);
+    self.retire_unaccepted(id, &conn);
     let why = conn
       .why
       .take()
@@ -2460,6 +2646,8 @@ impl<Ro: Role> Engine<Ro> {
     } else {
       return;
     };
+    self.subtract_conn_counts(&mut conn);
+    self.retire_unaccepted(id, &conn);
     if conn.in_handshakes {
       conn.in_handshakes = false;
       self.handshakes = self.handshakes.saturating_sub(1);
@@ -2549,6 +2737,7 @@ impl<Ro: Role> Engine<Ro> {
       conn.on_told_conn = true;
       self.told_conns.push_back(id);
     }
+    self.sync_conn_counts(id);
     self.touch(id);
   }
 
@@ -2938,6 +3127,11 @@ impl<Ro: Role> Engine<Ro> {
       .remote_open_streams(crate::quic::Dir::Bi);
     let send = conn.quic.streams().send_streams();
     Some((remote_bi, send))
+  }
+
+  #[cfg(feature = "tokio")]
+  pub(crate) fn test_take_turned_conns(&mut self) -> Vec<ConnId> {
+    mem::take(&mut self.turned_conns)
   }
 }
 
