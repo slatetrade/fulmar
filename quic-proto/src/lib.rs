@@ -62,3 +62,14 @@ pub use packet::{
   UnknownVersionPacket, UnprotectedHeader, VERSION_1, VERSION_NEGOTIATION,
   VersionNegotiationHeader, VersionNegotiationPacket, WrittenHeader,
 };
+
+/// QUIC frame codec, payload iterator, and frame classification
+/// (RFC 9000 §9.1, §12.4, §13.2, §19; RFC 9221 §4–§5).
+pub mod frame;
+pub use frame::{
+  AckFrame, AckRange, AckRanges, ConnectionCloseFrame, CryptoFrame, DataBlockedFrame,
+  DatagramFrame, EcnCounts, Frame, FrameError, FrameIter, MAX_STREAMS_LIMIT, MaxDataFrame,
+  MaxStreamDataFrame, MaxStreamsFrame, NewConnectionIdFrame, NewTokenFrame, PathChallengeFrame,
+  PathResponseFrame, ResetStreamFrame, RetireConnectionIdFrame, StopSendingFrame,
+  StreamDataBlockedFrame, StreamDir, StreamFrame, StreamsBlockedFrame,
+};
