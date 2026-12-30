@@ -1,6 +1,8 @@
 //! Client configuration, option validation, and conversion into dial options.
 
 use fulmar_net::DialOptions;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use fulmar_proto::Origin;
 use fulmar_proto::{
   Fields, InvalidField, Limits, OptionsError, Timeouts, Version, pool::PoolLimits,
 };
@@ -89,6 +91,10 @@ pub struct ClientOptions {
   h2_prior_knowledge: bool,
   #[cfg(feature = "h2")]
   h2: fulmar_h2::Options,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  http3_at: Vec<Origin>,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  h3: fulmar_h3::ClientOptions,
 }
 
 impl ClientOptions {
@@ -110,6 +116,10 @@ impl ClientOptions {
       h2_prior_knowledge: false,
       #[cfg(feature = "h2")]
       h2: fulmar_h2::Options::client(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      http3_at: Vec::new(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      h3: fulmar_h3::ClientOptions::default(),
     }
   }
 
@@ -179,6 +189,26 @@ impl ClientOptions {
   #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
   pub const fn h2(&self) -> &fulmar_h2::Options {
     &self.h2
+  }
+
+  /// The origins that this client tries over HTTP/3 (default: none).
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  pub fn http3_at(&self) -> &[Origin] {
+    &self.http3_at
+  }
+
+  /// Configured HTTP/3-specific connection options.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  pub const fn h3(&self) -> &fulmar_h3::ClientOptions {
+    &self.h3
   }
 
   /// Sets dial options (TLS, resolver, TCP socket options, address family).
@@ -313,6 +343,44 @@ impl ClientOptions {
     self
   }
 
+  /// Origins that speak HTTP/3, on the UDP port of the same number. Nobody has to wait for a first
+  /// answer over TCP there.
+  ///
+  /// None by default, and then this client sends no UDP packet. An origin where HTTP/3 has failed is
+  /// left alone from then on.
+  ///
+  /// A connection is made over HTTP/3 first, and over TCP beside it if that has failed or takes too
+  /// long. [`with_versions`](Self::with_versions) says what is spoken over TCP, and does not name
+  /// HTTP/3. Nothing goes over UDP to an origin behind a proxy.
+  ///
+  /// [`ClientHandle::new`](crate::ClientHandle::new) refuses an origin that is not https, and any on
+  /// a network without HTTP/3. The blocking client has no HTTP/3, and does not look at them.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  #[must_use]
+  pub fn with_http3_at(mut self, origins: impl IntoIterator<Item = Origin>) -> Self {
+    self.http3_at = origins.into_iter().collect();
+    self
+  }
+
+  /// What only HTTP/3 has: windows, keep-alive, the local address.
+  ///
+  /// The limits on messages, the timeouts and `max_queued` are those of this client. TLS too, unless
+  /// `options` has one.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  #[must_use]
+  pub fn with_h3(mut self, options: fulmar_h3::ClientOptions) -> Self {
+    self.h3 = options;
+    self
+  }
+
   /// Validates all client options and decomposes them into dial, pool, protocol, and client config.
   pub(crate) fn validate_and_split(self) -> Result<SplitClientOptions, OptionsError> {
     validate_timeouts(&self.timeouts)?;
@@ -374,6 +442,15 @@ impl ClientOptions {
     };
     #[cfg(not(feature = "h2"))]
     let versions = SmallVersions::http11_only();
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let h3 = {
+      let limits = self
+        .h3
+        .limits()
+        .with_common(self.limits)
+        .with_max_queued(self.pool.max_waiters_per_origin().max(1));
+      self.h3.with_limits(limits).with_timeouts(self.timeouts)
+    };
 
     let dial = self.dial.with_timeouts(self.timeouts);
     let config = ClientConfig {
@@ -397,6 +474,10 @@ impl ClientOptions {
       h2,
       #[cfg(feature = "h2")]
       h2_prior_knowledge: self.h2_prior_knowledge,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      http3_at: self.http3_at,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      h3,
     })
   }
 }
@@ -423,6 +504,9 @@ impl fmt::Debug for ClientOptions {
     s.field("versions", &self.versions)
       .field("h2_prior_knowledge", &self.h2_prior_knowledge)
       .field("h2", &self.h2);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    s.field("http3_at", &self.http3_at.len())
+      .field("h3", &self.h3);
     s.finish()
   }
 }
@@ -438,6 +522,10 @@ pub(crate) struct SplitClientOptions {
   pub(crate) h2: fulmar_h2::Options,
   #[cfg(feature = "h2")]
   pub(crate) h2_prior_knowledge: bool,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  pub(crate) http3_at: Vec<Origin>,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  pub(crate) h3: fulmar_h3::ClientOptions,
 }
 
 /// Validated, immutable client settings kept inside the shared [`Client`](crate::client::Client).

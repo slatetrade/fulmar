@@ -32,6 +32,15 @@ pub mod blocking;
 pub mod h2 {
   pub use fulmar_h2::{KeepAlive, Options, Scheduling, tcp_options};
 }
+/// HTTP/3-specific options of a client, for [`ClientOptions::with_h3`].
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+pub mod h3 {
+  pub use fulmar_h3::{ClientOptions, Limits};
+}
 mod client;
 #[cfg(feature = "decompress")]
 mod decode;
@@ -102,7 +111,9 @@ impl<N: Net> ClientHandle<N> {
   /// Returns [`OptionsError`] naming the invalid option if any timeout is zero,
   /// `max_connections_per_origin` or `max_connections` is 0, `urgent_reserve` leaves no place for
   /// normal requests, `max_expansion` is 0, `default_fields` contains a reserved request field,
-  /// `versions` or `h2` options are invalid, or the underlying dial options are invalid.
+  /// `versions` or `h2` options are invalid, or the underlying dial options are invalid. With
+  /// `http3_at`: if one of these origins is not `https`, if there is no HTTP/3 on this network, or
+  /// if the `h3` options are invalid.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
     let split = options.validate_and_split()?;
     #[cfg(feature = "h2")]
@@ -140,7 +151,7 @@ impl<N: Net> ClientHandle<N> {
   /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
   /// [`BodySource`] runs the application's code, so it moves only while the caller polls
   /// `send_request` or the response's body; over HTTP/1.1 that is true for a channel too because
-  /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself.
+  /// the caller drives the connection, whereas over HTTP/2 and HTTP/3 a channel moves by itself.
   ///
   /// Over HTTP/1.1 a final response can come before the request is completely sent. With
   /// `Connection: close` it discards the remaining request body at once. Otherwise the upload goes

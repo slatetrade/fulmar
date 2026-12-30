@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
+
+### Added
+
+- **The feature `h3`,** which is not in `default` and brings `h2`. `ClientOptions::with_http3_at` names the origins that
+  speak HTTP/3, and `with_h3` has what only HTTP/3 has, from the module `fulmar_http::h3`. The umbrella crate's `h3`
+  turns it on. Without an origin the client sends no UDP packet.
+- **A connection to such an origin is made over HTTP/3 first.** TCP begins when that has failed, after 100 ms if nothing
+  has come back, or after 200 ms. The request goes over the one that is ready first. If that is TCP, HTTP/3 goes on
+  without a request, and its connection is for the next one.
+- **One attempt over HTTP/3 at a time for each origin.** An origin where HTTP/3 has failed is left alone from then on, and
+  so is one whose server says `H3_VERSION_FALLBACK`.
+
 ## `fulmar-h3` — the driver on smol
 
 ### Added
