@@ -432,3 +432,212 @@ fn plain_flush_returns_ready_even_with_past_deadline() {
   stream.close();
   server.join().unwrap();
 }
+
+#[test]
+fn blocking_dial_names_ignores_names_on_plain_http() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = thread::spawn(move || {
+    let (_sock, _) = listener.accept().unwrap();
+  });
+
+  let dialer = Dialer::new(DialOptions::new()).unwrap();
+  let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+  let stream = dialer.dial_names(&origin, &[b""], None).unwrap();
+  assert_eq!(stream.info().version(), None);
+  assert!(stream.info().tls().is_none());
+  drop(stream);
+  server.join().unwrap();
+}
+
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[test]
+fn blocking_dial_names_over_real_socket() {
+  use crate::{TlsClient, TlsServer};
+  use fulmar_proto::Version;
+  use fulmar_tls::{
+    RecordIo, RxEvent, SystemClock, VecRx,
+    rustls::{
+      ClientConfig, RootCertStore,
+      crypto::Identity,
+      pki_types::{CertificateDer, PrivateKeyDer},
+    },
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "blocking alpn CA");
+  let ca_key = KeyPair::generate().unwrap();
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+  let leaf_params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+  let leaf_key = KeyPair::generate().unwrap();
+  let leaf_cert: CertificateDer<'static> =
+    leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+  let leaf_key_der = leaf_key.serialize_der();
+
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+  let client_cfg =
+    ClientConfig::builder_with_details(fulmar_tls::default_provider(), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+  let client_tls = TlsClient::from_config(Arc::new(client_cfg));
+  let dialer = Dialer::new(DialOptions::new().with_tls(client_tls.clone())).unwrap();
+
+  type Case<'a> = (
+    &'a [&'a [u8]],
+    &'a [&'a [u8]],
+    Result<(Option<&'a [u8]>, Option<Version>), ()>,
+  );
+
+  let cases: [Case<'_>; 5] = [
+    (&[b"echo/1"], &[b"echo/1"], Ok((Some(b"echo/1"), None))),
+    (
+      &[b"echo/1", b"h2"],
+      &[b"echo/1", b"h2"],
+      Ok((Some(b"echo/1"), None)),
+    ),
+    (
+      &[b"echo/1", b"h2"],
+      &[b"h2"],
+      Ok((Some(b"h2"), Some(Version::H2))),
+    ),
+    (&[b"echo/1", b"h2"], &[b"http/1.1"], Err(())),
+    (&[], &[b"echo/1", b"h2"], Ok((None, None))),
+  ];
+
+  for (offer, server_names, expected) in cases {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let id = Identity::from_cert_chain(vec![leaf_cert.clone()]).unwrap();
+    let key = PrivateKeyDer::try_from(leaf_key_der.clone()).unwrap();
+    let server_cfg = fulmar_tls::server_config_builder()
+      .with_no_client_auth()
+      .with_single_cert(Arc::new(id), key)
+      .unwrap();
+    let tls_server = TlsServer::from_config_names(server_cfg, server_names).unwrap();
+    let expect_echo = matches!(expected, Ok((Some(p), _)) if p == b"echo/1");
+    let expected_proto = expected.ok().and_then(|(p, _)| p.map(|s| s.to_vec()));
+
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let mut io = RecordIo::server(tls_server.config()).unwrap();
+      let mut rx = VecRx::new();
+      let mut out = Vec::new();
+      let mut established = false;
+      loop {
+        match io.process(&mut rx, &mut out) {
+          Ok(RxEvent::Established) => {
+            if !out.is_empty() {
+              sock.write_all(&out).unwrap();
+              sock.flush().unwrap();
+              out.clear();
+            }
+            established = true;
+            assert_eq!(io.alpn(), expected_proto.as_deref());
+            if !expect_echo {
+              break;
+            }
+          }
+          Ok(RxEvent::Plaintext) => {
+            let plain = io.plaintext_mut(&mut rx).to_vec();
+            let len = plain.len();
+            io.consume(&mut rx, len).unwrap();
+            if expect_echo && plain == b"ping" {
+              let _ = io.seal(&[b"pong"], &mut out).unwrap();
+              sock.write_all(&out).unwrap();
+              sock.flush().unwrap();
+              out.clear();
+              break;
+            }
+          }
+          Ok(RxEvent::NeedInput(_)) => {
+            if !out.is_empty() {
+              sock.write_all(&out).unwrap();
+              sock.flush().unwrap();
+              out.clear();
+            }
+            if rx.fill_from(&mut sock).unwrap() == 0 {
+              break;
+            }
+          }
+          Ok(RxEvent::Eof(_)) => break,
+          Err(_) => {
+            if !out.is_empty() {
+              let _ = sock.write_all(&out);
+              let _ = sock.flush();
+            }
+            break;
+          }
+          Ok(_) => {}
+        }
+      }
+      established
+    });
+
+    let origin = Origin::parse(&format!("https://{addr}")).unwrap();
+    let res = dialer.dial_names(
+      &origin,
+      offer,
+      Some(Instant::now() + Duration::from_secs(5)),
+    );
+    match expected {
+      Ok((proto, ver)) => {
+        let mut stream = res.unwrap();
+        assert_eq!(stream.info().version(), ver);
+        assert_eq!(stream.info().tls().unwrap().protocol(), proto);
+        if expect_echo {
+          let deadline = Some(Instant::now() + Duration::from_secs(5));
+          assert_eq!(
+            stream.write(&[IoSlice::new(b"ping")], deadline).unwrap(),
+            Some(4)
+          );
+          assert_eq!(stream.flush(deadline).unwrap(), Some(()));
+          let mut buf = [0u8; 4];
+          assert_eq!(stream.read(&mut buf, deadline).unwrap(), Some(4));
+          assert_eq!(&buf, b"pong");
+        }
+        stream.close();
+        assert!(srv.join().unwrap());
+      }
+      Err(()) => {
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OtherVersion);
+        assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+        assert!(!srv.join().unwrap());
+      }
+    }
+  }
+
+  // Invalid ALPN names fail before resolving.
+  struct PanicResolve;
+  impl BlockingResolve for PanicResolve {
+    fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<SocketAddr>> {
+      panic!("blocking resolver must not run for invalid ALPN names")
+    }
+  }
+  struct PanicOpen;
+  impl BlockingOpen for PanicOpen {
+    fn open(&self, _addr: SocketAddr, _timeout: Option<Duration>) -> io::Result<TcpStream> {
+      panic!("blocking opener must not run for invalid ALPN names")
+    }
+  }
+  let strict = Dialer::with_seams(
+    DialOptions::new().with_tls(client_tls),
+    Arc::new(PanicResolve),
+    Arc::new(PanicOpen),
+  )
+  .unwrap();
+  let origin = Origin::parse("https://never-resolved.example").unwrap();
+  let too_long = [b'z'; 256];
+  for bad in [b"".as_slice(), &too_long[..]] {
+    let err = strict.dial_names(&origin, &[bad], None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  }
+}

@@ -91,6 +91,7 @@ fn nothing_secret_is_printed() {
 
   let tls = TlsInfo::new(TlsVersion::Tls13, 0x1301)
     .with_server_name("s3cret.example")
+    .with_protocol(MARKER.as_bytes())
     .with_peer_certificates([Bytes::copy_from_slice(MARKER.as_bytes())]);
   debug_is_silent(&tls);
   let info = ConnectInfo::new(None).with_tls(tls);
