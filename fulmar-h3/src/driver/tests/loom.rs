@@ -1701,3 +1701,105 @@ fn loom_the_last_shard_ends_the_queue() {
     start.elapsed().as_secs_f64()
   );
 }
+
+#[test]
+fn loom_the_list() {
+  use crate::driver::datagrams::DatagramList;
+  use core::sync::atomic::AtomicUsize;
+
+  let start = std::time::Instant::now();
+
+  // Part 1: writer pushing against an owner that takes on notification — no wakeup is lost.
+  loom::model(|| {
+    let list = Arc::new(DatagramList::<Threads>::new(4_096));
+    let inbox = Arc::new(Inbox::<(), Threads>::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let max = Arc::new(AtomicUsize::new(1_200));
+
+    let w_list = list.clone();
+    let w_inbox = inbox.clone();
+    let w_done = done.clone();
+    let w_max = max.clone();
+    let writer = thread::spawn(move || {
+      for b in [b"a".as_slice(), b"b".as_slice()] {
+        if w_list.push_out(Bytes::copy_from_slice(b), &w_max).unwrap() {
+          let _ = w_inbox.push((), None);
+        }
+      }
+      w_done.store(true, Ordering::Release);
+      let _ = w_inbox.push((), None);
+    });
+
+    let mut received = Vec::new();
+    let mut scratch = VecDeque::new();
+    let mut notes = Vec::new();
+    block_on(poll_fn(|cx| {
+      loop {
+        inbox.take(&mut notes);
+        notes.clear();
+        let _ = list.take_all(&mut scratch);
+        while let Some(d) = scratch.pop_front() {
+          received.push(d);
+        }
+        if done.load(Ordering::Acquire) {
+          let _ = list.take_all(&mut scratch);
+          while let Some(d) = scratch.pop_front() {
+            received.push(d);
+          }
+          return Poll::Ready(());
+        }
+        if inbox.poll_park(cx).is_pending() {
+          return Poll::Pending;
+        }
+      }
+    }));
+
+    writer.join().expect("writer panicked");
+    assert_eq!(
+      received.len(),
+      2,
+      "owner must never lose a datagram or wakeup"
+    );
+    assert_eq!(received[0].as_ref(), b"a");
+    assert_eq!(received[1].as_ref(), b"b");
+  });
+
+  // Part 2: owner putting and ending against a reader that parks — no wakeup is lost, and the end
+  // is always the last thing.
+  loom::model(|| {
+    let list = Arc::new(DatagramList::<Threads>::new(4_096));
+
+    let o_list = list.clone();
+    let owner = thread::spawn(move || {
+      for b in [b"x".as_slice(), b"y".as_slice()] {
+        let mut batch = VecDeque::from([Bytes::copy_from_slice(b)]);
+        let (dropped, w) = o_list.push_in(&mut batch);
+        assert_eq!(dropped, 0);
+        if let Some(w) = w {
+          w.wake();
+        }
+      }
+      if let Some(w) = o_list.end_in() {
+        w.wake();
+      }
+    });
+
+    let mut got = Vec::new();
+    let end_err = block_on(async {
+      loop {
+        match poll_fn(|cx| list.poll_pop(cx)).await {
+          Ok(d) => got.push(d),
+          Err(err) => break err,
+        }
+      }
+    });
+
+    owner.join().expect("owner panicked");
+    assert_eq!(end_err.kind(), ErrorKind::Closed);
+    assert_eq!(got.len(), 2, "reader must see every datagram before Closed");
+    assert_eq!(got[0].as_ref(), b"x");
+    assert_eq!(got[1].as_ref(), b"y");
+  });
+
+  eprintln!("loom_the_list ok in {:.3}s", start.elapsed().as_secs_f64());
+}

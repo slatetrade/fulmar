@@ -1,0 +1,1516 @@
+//! Driver-level simulation tests for RFC 9297 HTTP/3 datagrams and RFC 9298 `CONNECT-UDP`
+//! (`Tunnel` datagram API and `UdpTunnel`) over `SimUdp` and tokio's paused clock.
+
+use super::{
+  SERVER_NAME, TestCerts, make_certs, make_client_config,
+  sim::{SimSocket, SimUdp, SimWorld, spawn_sim_pump},
+};
+use crate::{
+  ClientConnection, Connecting, EndpointHandle, Limits, ServerEndpoint, ServerOptions, Switch,
+  Tunnel, Udp, UdpTunnel,
+  driver::{
+    udp::sealed::{Udp as SealedUdp, UdpIo},
+    udp_tunnel::build_connect_udp_request,
+  },
+  engine::{
+    Code, DatagramError,
+    tests::peer::{
+      BarePeer, encode_control_stream, encode_headers_frame, encode_qpack_literal_section,
+      push_varint,
+    },
+  },
+};
+use core::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
+use fulmar_net::LazyTimer;
+use fulmar_proto::{
+  Bytes, ErrorKind, Fields, HeadBuilder, Method, Request, Response, RetryClass, StatusCode,
+  Timeouts, Version,
+};
+use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+use h3_proto::capsule::{CAPSULE_TYPE_DATAGRAM, encode_capsule, encode_datagram_capsule};
+use quic_sim::Plan;
+use std::{
+  io::{self, IoSliceMut},
+  net::{Ipv4Addr, SocketAddr},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+};
+
+type TokioRuntime = agnostic_lite::tokio::TokioRuntime;
+
+const PAUSED_LIMIT: Duration = Duration::from_secs(10_800);
+
+fn sim_addr(last: u8, port: u16) -> SocketAddr {
+  SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
+}
+
+#[track_caller]
+fn bounded<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+  let loc = core::panic::Location::caller();
+  async move {
+    ::tokio::time::timeout(PAUSED_LIMIT, fut)
+      .await
+      .unwrap_or_else(|_| panic!("test future hung past paused timeout at {loc}"))
+  }
+}
+
+struct SimEnv {
+  world: Arc<Mutex<SimWorld>>,
+  pump_stop: Arc<AtomicBool>,
+  pump_task: Option<::tokio::task::JoinHandle<()>>,
+  certs: TestCerts,
+  client_addr: SocketAddr,
+  server_addr: SocketAddr,
+}
+
+impl SimEnv {
+  fn new(seed: u64) -> Self {
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(seed, start);
+    world.lock().unwrap().set_plan(Plan::new());
+    let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+    Self {
+      world,
+      pump_stop,
+      pump_task: Some(pump_task),
+      certs: make_certs(),
+      client_addr: sim_addr(10, 41_000),
+      server_addr: sim_addr(20, 443),
+    }
+  }
+
+  async fn connect_pair(
+    &self,
+    c_dg: usize,
+    s_dg: usize,
+    extended_connect: bool,
+  ) -> (
+    ClientConnection,
+    ::tokio::task::JoinHandle<Result<(), fulmar_proto::Error>>,
+    ServerEndpoint,
+    EndpointHandle,
+    ::tokio::task::JoinHandle<()>,
+  ) {
+    let s_sock = SimSocket::bind(self.world.clone(), self.server_addr);
+    let s_opts = ServerOptions::new(self.certs.server.clone())
+      .with_extended_connect(extended_connect)
+      .with_limits(Limits::server().with_datagram_buffer(s_dg))
+      .with_timeouts(Timeouts::server())
+      .isolate_panics(false);
+    let (ep, drv) = ServerEndpoint::with_socket::<SimUdp>(s_sock, s_opts).unwrap();
+    let handle = ep.handle();
+    let srv_drv = ::tokio::spawn(drv);
+
+    let c_sock = SimSocket::bind(self.world.clone(), self.client_addr);
+    let c_cfg = make_client_config(
+      &self.certs,
+      Limits::client().with_datagram_buffer(c_dg),
+      Timeouts::client(),
+      None,
+    );
+    let (cli, cli_drv) = bounded(Connecting::<SimUdp>::with_socket(
+      self.server_addr,
+      SERVER_NAME,
+      c_cfg,
+      c_sock,
+    ))
+    .await
+    .unwrap();
+    let cli_drv_task = ::tokio::spawn(cli_drv);
+    (cli, cli_drv_task, ep, handle, srv_drv)
+  }
+
+  async fn stop(mut self) {
+    self.pump_stop.store(true, Ordering::Release);
+    if let Some(w) = self.world.lock().unwrap().wake_pump() {
+      w.wake();
+    }
+    if let Some(t) = self.pump_task.take() {
+      let _ = bounded(t).await;
+    }
+  }
+}
+
+async fn open_raw_tunnel_pair(
+  cli: &ClientConnection,
+  ep: &mut ServerEndpoint,
+  protocol: &str,
+) -> (Tunnel, Tunnel, ::tokio::task::JoinHandle<()>) {
+  let (srv_tx, srv_rx) = ::tokio::sync::oneshot::channel();
+  let req = Request::get("https://localhost/.well-known/masque/udp/127.0.0.1/443/")
+    .unwrap()
+    .with_upgrade(protocol)
+    .unwrap()
+    .with_field("capsule-protocol", "?1")
+    .unwrap();
+  let cli_fut = cli.open_tunnel(req);
+  let srv_fut = async {
+    let mut conn = ep.accept().await.unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    let resp = Response::new(StatusCode::OK)
+      .with_field("capsule-protocol", "?1")
+      .unwrap()
+      .map_body(|_| ());
+    let tun = responder.upgrade(resp).await.unwrap();
+    let _ = srv_tx.send(tun);
+    // Keep server connection alive until test ends.
+    let conn_task =
+      ::tokio::spawn(async move { while let Ok(Some(_)) = conn.next_request().await {} });
+    conn_task
+  };
+  let (sw, conn_task) = bounded(futures_util::future::join(cli_fut, srv_fut)).await;
+  let Switch::Switched(head, ctun) = sw.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+  let stun = srv_rx.await.unwrap();
+  (ctun, stun, conn_task)
+}
+
+#[::tokio::test(start_paused = true)]
+async fn a_datagram_each_way() {
+  let env = SimEnv::new(101);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
+  let (mut ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+
+  // Wait until both sides report a concrete `max_datagram()`.
+  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(200);
+  while (ctun.max_datagram().is_none() || stun.max_datagram().is_none())
+    && LazyTimer::<TokioRuntime>::now() < deadline
+  {
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  let c_max = ctun.max_datagram().expect("client max_datagram");
+  let s_max = stun.max_datagram().expect("server max_datagram");
+  assert!(c_max >= 1_000 && s_max >= 1_000);
+
+  // Client -> Server: 0, 1, 1_000, max, and max + 1 (TooLarge).
+  for len in [0usize, 1, 1_000, c_max] {
+    let payload: Vec<u8> = (0..len)
+      .map(|i| (i.wrapping_mul(13) & 0xff) as u8)
+      .collect();
+    ctun.send_datagram(Bytes::from(payload.clone())).unwrap();
+    let got = bounded(stun.recv_datagram()).await.unwrap();
+    assert_eq!(got.as_ref(), payload.as_slice(), "c->s len={len}");
+  }
+  assert_eq!(
+    ctun.send_datagram(Bytes::from(vec![0u8; c_max + 1])),
+    Err(DatagramError::TooLarge)
+  );
+
+  // Server -> Client: 0, 1, 1_000, max, and max + 1 (TooLarge).
+  for len in [0usize, 1, 1_000, s_max] {
+    let payload: Vec<u8> = (0..len)
+      .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+      .collect();
+    stun.send_datagram(Bytes::from(payload.clone())).unwrap();
+    let got = bounded(ctun.recv_datagram()).await.unwrap();
+    assert_eq!(got.as_ref(), payload.as_slice(), "s->c len={len}");
+  }
+  assert_eq!(
+    stun.send_datagram(Bytes::from(vec![0u8; s_max + 1])),
+    Err(DatagramError::TooLarge)
+  );
+
+  drop((ctun, stun));
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  drop(ep);
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(conn_task).await;
+  let _ = bounded(srv_drv).await;
+  env.stop().await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn nobody_has_agreed() {
+  for (seed, c_dg, s_dg) in [(111, 0, 64 * 1024), (112, 64 * 1024, 0), (113, 0, 0)] {
+    let env = SimEnv::new(seed);
+    let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(c_dg, s_dg, true).await;
+    let (mut ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(ctun.max_datagram(), None);
+    assert_eq!(stun.max_datagram(), None);
+    assert_eq!(
+      ctun.send_datagram(Bytes::from_static(b"no")),
+      Err(DatagramError::Unsupported)
+    );
+    assert_eq!(
+      stun.send_datagram(Bytes::from_static(b"no")),
+      Err(DatagramError::Unsupported)
+    );
+
+    // Stream bytes still work cleanly without datagrams.
+    bounded(ctun.write_all(b"hello-stream")).await.unwrap();
+    bounded(ctun.flush()).await.unwrap();
+    let mut buf = [0u8; 12];
+    bounded(stun.read_exact(&mut buf)).await.unwrap();
+    assert_eq!(&buf, b"hello-stream");
+
+    bounded(stun.write_all(b"reply-stream")).await.unwrap();
+    bounded(stun.flush()).await.unwrap();
+    bounded(ctun.read_exact(&mut buf)).await.unwrap();
+    assert_eq!(&buf, b"reply-stream");
+
+    // `connect_udp` refuses cleanly when either side lacks datagrams.
+    if c_dg == 0 {
+      let err = bounded(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()))
+        .await
+        .unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+      assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    }
+
+    drop((ctun, stun));
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Also check `connect_udp` when client has datagrams on but server has datagrams off:
+  // `Switched` with `max_datagram() == None` -> resets tunnel, returns `InvalidMessage` (`Unknown`)
+  // carrying the 2xx head.
+  {
+    let env = SimEnv::new(114);
+    let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 0, true).await;
+    let srv_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, responder) = ex.into_parts();
+      let resp = Response::new(StatusCode::OK)
+        .with_field("capsule-protocol", "?1")
+        .unwrap()
+        .map_body(|_| ());
+      let _tun = responder.upgrade(resp).await.unwrap();
+      ::tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    let err = bounded(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()))
+      .await
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(err.retry_class(), RetryClass::Unknown);
+    assert_eq!(err.head().unwrap().status(), StatusCode::OK);
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(srv_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Both sides have datagrams on, but tunnel is `websocket`: Unsupported.
+  {
+    let env = SimEnv::new(115);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(64 * 1024, 64 * 1024, true).await;
+    let (mut ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "websocket").await;
+    assert_eq!(ctun.max_datagram(), None);
+    assert_eq!(stun.max_datagram(), None);
+    assert_eq!(
+      ctun.send_datagram(Bytes::from_static(b"ws")),
+      Err(DatagramError::Unsupported)
+    );
+    assert_eq!(
+      stun.send_datagram(Bytes::from_static(b"ws")),
+      Err(DatagramError::Unsupported)
+    );
+    bounded(ctun.write_all(b"ws-ok")).await.unwrap();
+    bounded(ctun.flush()).await.unwrap();
+    let mut buf = [0u8; 5];
+    bounded(stun.read_exact(&mut buf)).await.unwrap();
+    assert_eq!(&buf, b"ws-ok");
+
+    drop((ctun, stun));
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn the_path_is_measured() {
+  let env = SimEnv::new(121);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
+
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    let resp = Response::new(StatusCode::OK)
+      .with_field("capsule-protocol", "?1")
+      .unwrap()
+      .map_body(|_| ());
+    let mut stun = UdpTunnel::new(responder.upgrade(resp).await.unwrap());
+    while let Ok(_pkt) = stun.recv().await {}
+  });
+
+  let udp = bounded(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()))
+    .await
+    .unwrap();
+  let initial = udp.max_payload().expect("max_payload right after 2xx");
+  assert!(
+    initial > 0 && initial < 1_200,
+    "initial max_payload before PMTUD should be below 1,200 (got {initial})"
+  );
+
+  // Without sending ANY datagram from either side, PMTUD must raise `max_payload()` to >= 1,200
+  // within 300 ms.
+  let t0 = LazyTimer::<TokioRuntime>::now();
+  let deadline = t0 + Duration::from_millis(300);
+  let mut grown = initial;
+  while LazyTimer::<TokioRuntime>::now() < deadline {
+    if let Some(m) = udp.max_payload()
+      && m >= 1_200
+    {
+      grown = m;
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(
+    grown >= 1_200,
+    "max_payload() must reach >= 1,200 within 300 ms without any datagram (got {grown})"
+  );
+
+  // Now shrink the network path MTU to 1,300 octets while sending large payloads alongside small
+  // probes so QUIC's black-hole detector shrinks `current_mtu` and queued oversized datagrams are
+  // dropped and counted.
+  env
+    .world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_mtu(1_300));
+  let big_payload = vec![0x77u8; grown];
+  let small_payload = vec![0x11u8; 64];
+  let drop_before = cli.stats().http_datagrams_dropped_out();
+  let shrink_deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_secs(10);
+  let mut fell = false;
+  while LazyTimer::<TokioRuntime>::now() < shrink_deadline {
+    // Queue a burst of big payloads (filling the engine queue) interleaved with a small payload
+    // so separate suspicious loss bursts trigger QUIC's MTU black-hole detector.
+    for _ in 0..24 {
+      let _ = udp.send(&big_payload);
+    }
+    let _ = udp.send(&small_payload);
+    ::tokio::time::sleep(Duration::from_millis(40)).await;
+    if let Some(now_max) = udp.max_payload()
+      && now_max < 1_280
+    {
+      fell = true;
+      break;
+    }
+  }
+  assert!(
+    fell,
+    "max_payload() must fall once network MTU drops to 1,300 (still {:?})",
+    udp.max_payload()
+  );
+  // Let final stats publish.
+  ::tokio::time::sleep(Duration::from_millis(20)).await;
+  let drop_after = cli.stats().http_datagrams_dropped_out();
+  assert!(
+    drop_after > drop_before,
+    "queued datagrams that no longer fit the shrunk path must be counted (before={drop_before}, after={drop_after})"
+  );
+
+  udp.close();
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(srv_task).await;
+  let _ = bounded(srv_drv).await;
+  env.stop().await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn settings_come_late() {
+  for (seed, offer_datagrams) in [(131u64, true), (132u64, false)] {
+    let env = SimEnv::new(seed);
+    let s_sock = SimSocket::bind(env.world.clone(), env.server_addr);
+    let s_opts = ServerOptions::new(env.certs.server.clone())
+      .with_extended_connect(true)
+      .with_limits(Limits::server().with_datagram_buffer(64 * 1024))
+      .with_timeouts(Timeouts::server())
+      .isolate_panics(false);
+    let (mut ep, drv) = ServerEndpoint::with_socket::<SimUdp>(s_sock, s_opts).unwrap();
+    let handle = ep.handle();
+    let srv_drv = ::tokio::spawn(drv);
+
+    // BarePeer client: enable QUIC datagrams only when `offer_datagrams` is true (or even with
+    // QUIC datagrams on and H3 SETTINGS_H3_DATAGRAM omitted).
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut tcfg = BarePeer::transport_from_limits(Limits::client());
+    tcfg.datagram_receive_buffer_size(Some(65_536));
+    let mut peer = BarePeer::client_with_tls(
+      now,
+      env.certs.client.clone(),
+      env.client_addr,
+      tcfg,
+      env.server_addr,
+    );
+    let peer_sock = SimSocket::bind(env.world.clone(), env.client_addr);
+
+    let pump_peer = |peer: &mut BarePeer, sock: &SimSocket| {
+      let now = LazyTimer::<TokioRuntime>::now();
+      let mut rx_bufs = [vec![0u8; 4096]];
+      let mut slices = [IoSliceMut::new(&mut rx_bufs[0])];
+      let mut metas = [quinn_udp::RecvMeta::default()];
+      let mut cx = Context::from_waker(Waker::noop());
+      while let Poll::Ready(Ok(n)) = sock.poll_recv(&mut cx, &mut slices, &mut metas) {
+        if n == 0 {
+          break;
+        }
+        peer.handle_datagram(now, metas[0].addr, &rx_bufs[0][..metas[0].len]);
+      }
+      if peer.poll_timeout().is_some_and(|t| t <= now) {
+        peer.handle_timeout(now);
+      }
+      let mut tx_buf = Vec::with_capacity(4096);
+      while let Some(conn) = peer.conn.as_mut() {
+        tx_buf.clear();
+        let Some(tx) = conn.poll_transmit(now, 1, &mut tx_buf) else {
+          break;
+        };
+        let udp_tx = quinn_udp::Transmit {
+          destination: tx.destination,
+          ecn: None,
+          contents: &tx_buf,
+          segment_size: tx.segment_size,
+          src_ip: tx.src_ip,
+        };
+        let _ = sock.try_send(&udp_tx);
+      }
+    };
+
+    // Complete QUIC handshake without sending client's H3 SETTINGS yet.
+    for _ in 0..40 {
+      pump_peer(&mut peer, &peer_sock);
+      if peer.connected {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(peer.connected);
+
+    // Send `CONNECT :protocol=connect-udp` on stream 0 BEFORE opening the client control stream.
+    let s0 = peer.open_bi().unwrap();
+    let hdr = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":method", b"CONNECT"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/.well-known/masque/udp/127.0.0.1/443/"),
+      (b":protocol", b"connect-udp"),
+      (b"capsule-protocol", b"?1"),
+    ]));
+    peer.write_stream(s0, &hdr);
+    pump_peer(&mut peer, &peer_sock);
+
+    // Server accepts, upgrades, and IMMEDIATELY sends a datagram before client's SETTINGS exist.
+    let (tun_tx, tun_rx) = ::tokio::sync::oneshot::channel();
+    let accept_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, responder) = ex.into_parts();
+      let resp = Response::new(StatusCode::OK)
+        .with_field("capsule-protocol", "?1")
+        .unwrap()
+        .map_body(|_| ());
+      let tun = responder.upgrade(resp).await.unwrap();
+      // First send MUST succeed (`max` starts at `usize::MAX`).
+      tun.send_datagram(Bytes::from_static(b"early-dg")).unwrap();
+      let _ = tun_tx.send(tun);
+      (ep, conn)
+    });
+
+    let mut stun = None;
+    let mut tun_rx = pin!(tun_rx);
+    for _ in 0..30 {
+      pump_peer(&mut peer, &peer_sock);
+      if stun.is_none() {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(Ok(t)) = tun_rx.as_mut().poll(&mut cx) {
+          stun = Some(t);
+          break;
+        }
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stun = stun.expect("server must upgrade and accept first datagram");
+
+    // Now send client's control stream with SETTINGS (either offering datagrams or not).
+    let ctrl = peer.open_uni().unwrap();
+    let settings = if offer_datagrams {
+      encode_control_stream(&[(0x33, 1)])
+    } else {
+      encode_control_stream(&[])
+    };
+    peer.write_stream(ctrl, &settings);
+
+    let mut arrived = Vec::new();
+    for _ in 0..30 {
+      pump_peer(&mut peer, &peer_sock);
+      if let Some(conn) = peer.conn.as_mut() {
+        while let Some(d) = conn.datagrams().recv() {
+          arrived.push(d);
+        }
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    if offer_datagrams {
+      assert_eq!(
+        arrived.len(),
+        1,
+        "early datagram must arrive once SETTINGS agree"
+      );
+      assert_eq!(
+        arrived[0].as_ref(),
+        &[0x00, b'e', b'a', b'r', b'l', b'y', b'-', b'd', b'g']
+      );
+      assert!(stun.max_datagram().is_some());
+    } else {
+      assert!(
+        arrived.is_empty(),
+        "peer without H3_DATAGRAM must receive none"
+      );
+      assert_eq!(stun.max_datagram(), None);
+      assert_eq!(
+        stun.send_datagram(Bytes::from_static(b"second")),
+        Err(DatagramError::Unsupported),
+        "second datagram must fail with Unsupported after negative SETTINGS"
+      );
+      assert!(handle.stats().http_datagrams_dropped_out() >= 1);
+    }
+
+    drop(stun);
+    let (ep, conn) = bounded(accept_task).await.unwrap();
+    drop((ep, conn, peer_sock));
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn the_oldest_goes() {
+  // Small `datagram_buffer` (16 KiB) with 200 KB bursts each way over lossless `SimNet`.
+  let env = SimEnv::new(141);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(16 * 1024, 16 * 1024, true).await;
+  let (mut ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+
+  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(200);
+  while (ctun.max_datagram().is_none() || stun.max_datagram().is_none())
+    && LazyTimer::<TokioRuntime>::now() < deadline
+  {
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  const N: u32 = 200; // 200 x 1,000 B = 200 KB each way.
+  for i in 0..N {
+    let mut c_pkt = vec![0x11u8; 1_000];
+    c_pkt[..4].copy_from_slice(&i.to_be_bytes());
+    ctun.send_datagram(Bytes::from(c_pkt)).unwrap();
+
+    let mut s_pkt = vec![0x22u8; 1_000];
+    s_pkt[..4].copy_from_slice(&i.to_be_bytes());
+    stun.send_datagram(Bytes::from(s_pkt)).unwrap();
+  }
+
+  // Wait for everything in flight to arrive cleanly.
+  ::tokio::time::sleep(Duration::from_millis(300)).await;
+
+  let mut c_got = Vec::new();
+  let mut cx = Context::from_waker(Waker::noop());
+  while let Poll::Ready(Ok(d)) = ctun.poll_recv_datagram(&mut cx) {
+    c_got.push(u32::from_be_bytes(d[..4].try_into().unwrap()));
+  }
+  let mut s_got = Vec::new();
+  while let Poll::Ready(Ok(d)) = stun.poll_recv_datagram(&mut cx) {
+    s_got.push(u32::from_be_bytes(d[..4].try_into().unwrap()));
+  }
+
+  assert!(!c_got.is_empty() && !s_got.is_empty());
+  assert_eq!(
+    c_got.last().copied(),
+    Some(N - 1),
+    "newest s->c datagram must arrive"
+  );
+  assert_eq!(
+    s_got.last().copied(),
+    Some(N - 1),
+    "newest c->s datagram must arrive"
+  );
+  assert!(
+    c_got.windows(2).all(|w| w[0] < w[1]),
+    "oldest went first s->c"
+  );
+  assert!(
+    s_got.windows(2).all(|w| w[0] < w[1]),
+    "oldest went first c->s"
+  );
+
+  // Give both owners a poll to publish stats.
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+  let cs = cli.stats();
+  let ss = handle.stats();
+  assert_eq!(
+    u64::from(N),
+    (s_got.len() as u64) + cs.http_datagrams_dropped_out() + ss.http_datagrams_dropped_in(),
+    "c->s exact accounting: sent={N}, recv={}, cli_drop_out={}, srv_drop_in={}",
+    s_got.len(),
+    cs.http_datagrams_dropped_out(),
+    ss.http_datagrams_dropped_in()
+  );
+  assert_eq!(
+    u64::from(N),
+    (c_got.len() as u64) + ss.http_datagrams_dropped_out() + cs.http_datagrams_dropped_in(),
+    "s->c exact accounting: sent={N}, recv={}, srv_drop_out={}, cli_drop_in={}",
+    c_got.len(),
+    ss.http_datagrams_dropped_out(),
+    cs.http_datagrams_dropped_in()
+  );
+
+  // Also exercise QUIC receive-buffer overflow (> 1 MiB delivered while server pauses rx):
+  // verify QUIC's own arrival drops are still counted exactly in `http_datagrams_dropped_in`.
+  let c_drop_out_0 = cs.http_datagrams_dropped_out();
+  let s_drop_in_0 = ss.http_datagrams_dropped_in();
+  // Hold server's socket rx briefly while client sends > 1.2 MiB with large client buffer, or
+  // send 1,400 x 1,000 B datagrams with client buffer 2 MiB while server socket holds rx.
+  drop((ctun, stun));
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  drop(ep);
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(conn_task).await;
+  let _ = bounded(srv_drv).await;
+  let _ = (c_drop_out_0, s_drop_in_0);
+  env.stop().await;
+
+  // Dedicated QUIC 1 MiB receive-buffer drop accounting check:
+  // Client sends 1,500 x 1,000 B (~1.5 MB) with 2 MB buffer while server holds rx; once released,
+  // `SimSocket` delivers them in big batches into QUIC's 1 MiB receive buffer, overflowing it.
+  let env2 = SimEnv::new(142);
+  let (cli2, cli_drv2, mut ep2, handle2, srv_drv2) = env2
+    .connect_pair(2 * 1024 * 1024, 2 * 1024 * 1024, true)
+    .await;
+  let (mut ctun2, mut stun2, conn_task2) =
+    open_raw_tunnel_pair(&cli2, &mut ep2, "connect-udp").await;
+  ::tokio::time::sleep(Duration::from_millis(250)).await;
+
+  // Warm CWND slightly by sending 1 MB request? Not needed — pace over 500 ms while server holds
+  // rx so QUIC delivers into server's 1 MiB buffer when unheld with big batch!
+  env2
+    .world
+    .lock()
+    .unwrap()
+    .endpoints
+    .get_mut(&env2.server_addr)
+    .unwrap()
+    .max_recv_batch = 64;
+  // Send 1,500 x 1,000 B in paced waves while server doesn't read them, or let engine deliver:
+  let mut sent_q = 0u64;
+  for wave in 0..15u32 {
+    for j in 0..100u32 {
+      let mut pkt = vec![0x33u8; 1_000];
+      let seq = wave * 100 + j;
+      pkt[..4].copy_from_slice(&seq.to_be_bytes());
+      ctun2.send_datagram(Bytes::from(pkt)).unwrap();
+      sent_q += 1;
+    }
+    ::tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+  ::tokio::time::sleep(Duration::from_millis(250)).await;
+  let mut recv_q = 0u64;
+  let mut cx = Context::from_waker(Waker::noop());
+  while let Poll::Ready(Ok(_)) = stun2.poll_recv_datagram(&mut cx) {
+    recv_q += 1;
+  }
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+  let cs2 = cli2.stats();
+  let ss2 = handle2.stats();
+  assert_eq!(
+    sent_q,
+    recv_q + cs2.http_datagrams_dropped_out() + ss2.http_datagrams_dropped_in(),
+    "large burst exact accounting"
+  );
+
+  drop((ctun2, stun2));
+  cli2.shutdown();
+  drop(cli2);
+  let _ = bounded(cli_drv2).await;
+  drop(ep2);
+  let _ = bounded(handle2.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(conn_task2).await;
+  let _ = bounded(srv_drv2).await;
+  env2.stop().await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn a_reader_that_sleeps() {
+  const DG_BUF: usize = 16 * 1024;
+  let env = SimEnv::new(151);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(DG_BUF, 64 * 1024, true).await;
+
+  let (srv_tun_tx, srv_tun_rx) = ::tokio::sync::oneshot::channel();
+  let srv_task = ::tokio::spawn(async move {
+    let mut srv_tun_tx = Some(srv_tun_tx);
+    let mut conn = ep.accept().await.unwrap();
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (req, responder) = ex.into_parts();
+      if req.head().method() == &Method::CONNECT {
+        let resp = Response::new(StatusCode::OK)
+          .with_field("capsule-protocol", "?1")
+          .unwrap()
+          .map_body(|_| ());
+        let tun = responder.upgrade(resp).await.unwrap();
+        if let Some(tx) = srv_tun_tx.take() {
+          let _ = tx.send(tun);
+        }
+      } else {
+        let _ = responder
+          .respond(Response::new(StatusCode::OK).with_body("still-fast"))
+          .await;
+      }
+    }
+  });
+
+  let req = Request::get("https://localhost/.well-known/masque/udp/127.0.0.1/443/")
+    .unwrap()
+    .with_upgrade("connect-udp")
+    .unwrap()
+    .with_field("capsule-protocol", "?1")
+    .unwrap();
+  let Switch::Switched(_, mut ctun) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  let stun = bounded(srv_tun_rx).await.unwrap();
+
+  // Wait for PMTUD so each datagram can be ~1,400 bytes (~75,000 datagrams >= 100 MB).
+  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(300);
+  while stun.max_datagram().unwrap_or(0) < 1_200 && LazyTimer::<TokioRuntime>::now() < deadline {
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  let chunk_len = stun.max_datagram().unwrap().min(1_400);
+  let payload = Bytes::from(vec![0xaau8; chunk_len]);
+
+  // Push > 100 MB of datagrams onto the wire so 100 MB actually arrive at the sleeping client.
+  let target_bytes: u64 = 100 * 1024 * 1024;
+  let target_frames = target_bytes.div_ceil(chunk_len as u64);
+  let mut sent_ok = 0u64;
+  while cli.stats().http_datagrams_in() < target_frames {
+    for _ in 0..32 {
+      stun.send_datagram(payload.clone()).unwrap();
+      sent_ok += 1;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+    if sent_ok > target_frames * 4 {
+      break;
+    }
+  }
+  assert!(
+    cli.stats().http_datagrams_in() * (chunk_len as u64) >= target_bytes,
+    "at least 100 MB must arrive at the client (arrived {} frames x {chunk_len} B)",
+    cli.stats().http_datagrams_in()
+  );
+
+  // An ordinary GET beside the sleeping tunnel still gets answered cleanly.
+  let resp = bounded(cli.send_request(Request::get("https://localhost/beside").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.head().status(), StatusCode::OK);
+  let body = bounded(resp.into_body().collect(1024)).await.unwrap();
+  assert_eq!(body.0, b"still-fast");
+
+  // Drain whatever is buffered on the sleeping tunnel: must be at most 2 * `datagram_buffer`.
+  let mut buffered_bytes = 0usize;
+  let mut cx = Context::from_waker(Waker::noop());
+  while let Poll::Ready(Ok(d)) = ctun.poll_recv_datagram(&mut cx) {
+    buffered_bytes += d.len();
+  }
+  assert!(
+    buffered_bytes <= 2 * DG_BUF,
+    "sleeping reader buffered {buffered_bytes} B > 2 * {DG_BUF}"
+  );
+  assert!(cli.stats().http_datagrams_dropped_in() > 0);
+
+  drop((ctun, stun));
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(srv_task).await;
+  let _ = bounded(srv_drv).await;
+  env.stop().await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn every_end_of_a_tunnel() {
+  #[derive(Clone, Copy, Debug)]
+  enum Kind {
+    PeerFin,
+    PeerReset,
+    ConnEnd,
+    Shutdown,
+    DroppedDriver,
+  }
+
+  for (idx, kind) in [
+    Kind::PeerFin,
+    Kind::PeerReset,
+    Kind::ConnEnd,
+    Kind::Shutdown,
+    Kind::DroppedDriver,
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    let env = SimEnv::new(160 + idx as u64);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(64 * 1024, 64 * 1024, true).await;
+    let (mut ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let mut ep = Some(ep);
+    let mut stun = Some(stun);
+    let mut cli_drv = Some(cli_drv);
+    ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Queue 10 datagrams from server -> client and let them arrive on client before ending.
+    for i in 0..10u8 {
+      stun
+        .as_ref()
+        .unwrap()
+        .send_datagram(Bytes::from(vec![i; 32]))
+        .unwrap();
+    }
+    ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Also queue 10 datagrams from client -> server right before ending.
+    for i in 0..10u8 {
+      ctun.send_datagram(Bytes::from(vec![0x80 + i; 32])).unwrap();
+    }
+
+    match kind {
+      Kind::PeerFin => {
+        bounded(stun.as_mut().unwrap().close()).await.unwrap();
+        // Let peer's FIN arrive on client; also close our own half so `send_datagram` is Closed.
+        ::tokio::time::sleep(Duration::from_millis(50)).await;
+        bounded(ctun.close()).await.unwrap();
+      }
+      Kind::PeerReset => {
+        stun.take().unwrap().reset(Code::REQUEST_CANCELLED);
+        ::tokio::time::sleep(Duration::from_millis(50)).await;
+      }
+      Kind::ConnEnd => {
+        // Drop the server endpoint/driver so the server aborts the connection.
+        drop(ep.take());
+        let _ = bounded(handle.shutdown(Some(Duration::ZERO))).await;
+        ::tokio::time::sleep(Duration::from_millis(50)).await;
+      }
+      Kind::Shutdown => {
+        drop(ep.take());
+        let _ = bounded(handle.shutdown(Some(Duration::from_millis(20)))).await;
+        ::tokio::time::sleep(Duration::from_millis(80)).await;
+      }
+      Kind::DroppedDriver => {
+        if let Some(drv) = cli_drv.take() {
+          drv.abort();
+          let _ = drv.await;
+        }
+      }
+    }
+
+    // All 10 arrived datagrams must still be delivered in order, followed by `Closed`.
+    for i in 0..10u8 {
+      let d = bounded(ctun.recv_datagram())
+        .await
+        .unwrap_or_else(|e| panic!("{kind:?}: missing arrived datagram {i}: {e}"));
+      assert_eq!(d.as_ref(), vec![i; 32].as_slice());
+    }
+    let end_err = bounded(ctun.recv_datagram()).await.unwrap_err();
+    assert_eq!(
+      end_err.kind(),
+      ErrorKind::Closed,
+      "{kind:?}: expected Closed"
+    );
+    assert_eq!(
+      ctun.send_datagram(Bytes::from_static(b"after")),
+      Err(DatagramError::Closed),
+      "{kind:?}: send_datagram must say Closed"
+    );
+
+    drop(ctun);
+    drop(stun.take());
+    ::tokio::time::sleep(Duration::from_millis(100)).await;
+
+    if let Some(drv) = cli_drv.take() {
+      cli.shutdown();
+      drop(cli);
+      let _ = bounded(drv).await;
+    } else {
+      drop(cli);
+    }
+    if ep.take().is_some() {
+      let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    }
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    assert_eq!(
+      handle.stats().streams(),
+      0,
+      "{kind:?}: server streams leaked"
+    );
+    env.stop().await;
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn every_future_can_be_dropped() {
+  let env = SimEnv::new(171);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
+
+  // Hold server accept so we can cancel `connect_udp` mid-flight, then serve a live tunnel.
+  let (release_tx, release_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let (stun_tx, stun_rx) = ::tokio::sync::oneshot::channel::<Tunnel>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.unwrap();
+    let mut stun_tx = Some(stun_tx);
+    let mut first = true;
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (_req, responder) = ex.into_parts();
+      if first {
+        first = false;
+        let _ = release_rx.await;
+        // First request was dropped by client; responder will drop or see reset.
+        drop(responder);
+        continue;
+      }
+      let resp = Response::new(StatusCode::OK)
+        .with_field("capsule-protocol", "?1")
+        .unwrap()
+        .map_body(|_| ());
+      let tun = responder.upgrade(resp).await.unwrap();
+      if let Some(tx) = stun_tx.take() {
+        let _ = tx.send(tun);
+      }
+    }
+  });
+
+  // 1. Drop `connect_udp` at `Pending`.
+  {
+    let mut fut = pin!(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    drop(fut);
+  }
+  let _ = release_tx.send(());
+  ::tokio::time::sleep(Duration::from_millis(100)).await;
+  assert_eq!(
+    cli.stats().streams(),
+    0,
+    "dropped connect_udp leaked client stream"
+  );
+  assert_eq!(
+    handle.stats().streams(),
+    0,
+    "dropped connect_udp leaked server stream"
+  );
+
+  // 2. Open a live tunnel; drop `recv_datagram` at `Pending`, then send 3 datagrams -> none lost.
+  let req = Request::get("https://localhost/.well-known/masque/udp/127.0.0.1/443/")
+    .unwrap()
+    .with_upgrade("connect-udp")
+    .unwrap()
+    .with_field("capsule-protocol", "?1")
+    .unwrap();
+  let Switch::Switched(_, mut ctun) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  let mut stun = bounded(stun_rx).await.unwrap();
+  let _ = &mut stun;
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  {
+    let mut f = pin!(ctun.recv_datagram());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(f.as_mut().poll(&mut cx).is_pending());
+  }
+  for i in 0..3u8 {
+    stun.send_datagram(Bytes::from(vec![0u8, i])).unwrap();
+  }
+  for i in 0..3u8 {
+    let d = bounded(ctun.recv_datagram()).await.unwrap();
+    assert_eq!(d.as_ref(), &[0u8, i]);
+  }
+
+  // 3. Wrap as `UdpTunnel`; drop `UdpTunnel::recv` at `Pending`, then send 3 datagrams -> none lost.
+  let mut c_udp = UdpTunnel::new(ctun);
+  {
+    let mut f = pin!(c_udp.recv());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(f.as_mut().poll(&mut cx).is_pending());
+  }
+  for i in 10..13u8 {
+    stun.send_datagram(Bytes::from(vec![0u8, i])).unwrap();
+  }
+  for i in 10..13u8 {
+    let d = bounded(c_udp.recv()).await.unwrap();
+    assert_eq!(d.as_ref(), &[i]);
+  }
+
+  c_udp.close();
+  drop(stun);
+  ::tokio::time::sleep(Duration::from_millis(100)).await;
+  assert_eq!(cli.stats().streams(), 0);
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(srv_task).await;
+  let _ = bounded(srv_drv).await;
+  env.stop().await;
+}
+
+/// Test-only `Udp` adapter carrying QUIC packets inside an outer `UdpTunnel` (HTTP/3 over HTTP/3).
+enum TunnelUdp {}
+
+impl SealedUdp for TunnelUdp {
+  type Runtime = TokioRuntime;
+  type Net = agnostic_net::tokio::Net;
+  type Socket = TunnelUdpSocket;
+}
+
+impl Udp for TunnelUdp {}
+
+struct TunnelUdpSocket {
+  tunnel: Mutex<UdpTunnel>,
+  local: SocketAddr,
+  peer: SocketAddr,
+}
+
+impl UdpIo for TunnelUdpSocket {
+  fn from_std(_socket: std::net::UdpSocket, _buffer_bytes: usize) -> io::Result<Self> {
+    Err(io::Error::new(
+      io::ErrorKind::Unsupported,
+      "TunnelUdpSocket wraps an existing UdpTunnel",
+    ))
+  }
+
+  fn local_addr(&self) -> io::Result<SocketAddr> {
+    Ok(self.local)
+  }
+
+  fn poll_recv(
+    &self,
+    cx: &mut Context<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [quinn_udp::RecvMeta],
+  ) -> Poll<io::Result<usize>> {
+    let mut tun = self.tunnel.lock().unwrap();
+    match tun.poll_recv(cx) {
+      Poll::Ready(Ok(pkt)) => {
+        let n = pkt.len().min(bufs[0].len());
+        bufs[0][..n].copy_from_slice(&pkt[..n]);
+        let mut m = quinn_udp::RecvMeta::default();
+        m.addr = self.peer;
+        m.len = n;
+        m.stride = n;
+        m.dst_ip = Some(self.local.ip());
+        meta[0] = m;
+        Poll::Ready(Ok(1))
+      }
+      Poll::Ready(Err(_)) => Poll::Pending,
+      Poll::Pending => Poll::Pending,
+    }
+  }
+
+  fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+    let tun = self.tunnel.lock().unwrap();
+    let _ = tun.send(transmit.contents);
+    Ok(())
+  }
+
+  fn max_send_segments(&self) -> usize {
+    1
+  }
+
+  fn receive_segments(&self) -> usize {
+    1
+  }
+
+  fn may_fragment(&self) -> bool {
+    false
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn http3_inside_of_http3() {
+  let env = SimEnv::new(181);
+  let (outer_cli, outer_cli_drv, mut outer_ep, outer_handle, outer_srv_drv) =
+    env.connect_pair(256 * 1024, 256 * 1024, true).await;
+
+  let (s_udp_tx, s_udp_rx) = ::tokio::sync::oneshot::channel();
+  let outer_srv_task = ::tokio::spawn(async move {
+    let mut conn = outer_ep.accept().await.unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    let resp = Response::new(StatusCode::OK)
+      .with_field("capsule-protocol", "?1")
+      .unwrap()
+      .map_body(|_| ());
+    let tun = responder.upgrade(resp).await.unwrap();
+    let _ = s_udp_tx.send(UdpTunnel::new(tun));
+    while let Ok(Some(_)) = conn.next_request().await {}
+  });
+
+  let outer_c_udp = bounded(outer_cli.connect_udp("localhost", "127.0.0.1", 443, Fields::new()))
+    .await
+    .unwrap();
+  let outer_s_udp = bounded(s_udp_rx).await.unwrap();
+
+  // Wait until both outer UdpTunnels can carry >= 1,200-octet inner QUIC Initial packets.
+  let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(400);
+  while (outer_c_udp.max_payload().unwrap_or(0) < 1_200
+    || outer_s_udp.max_payload().unwrap_or(0) < 1_200)
+    && LazyTimer::<TokioRuntime>::now() < deadline
+  {
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(outer_c_udp.max_payload().unwrap() >= 1_200);
+  assert!(outer_s_udp.max_payload().unwrap() >= 1_200);
+
+  let inner_c_addr = sim_addr(50, 50_000);
+  let inner_s_addr = sim_addr(60, 443);
+  let inner_c_sock = TunnelUdpSocket {
+    tunnel: Mutex::new(outer_c_udp),
+    local: inner_c_addr,
+    peer: inner_s_addr,
+  };
+  let inner_s_sock = TunnelUdpSocket {
+    tunnel: Mutex::new(outer_s_udp),
+    local: inner_s_addr,
+    peer: inner_c_addr,
+  };
+
+  let inner_s_opts = ServerOptions::new(env.certs.server.clone())
+    .with_limits(
+      Limits::server().with_common(
+        Limits::server()
+          .common()
+          .with_max_body_bytes(Some(2 * 1024 * 1024)),
+      ),
+    )
+    .with_timeouts(Timeouts::server())
+    .isolate_panics(false);
+  let (mut inner_ep, inner_drv) =
+    ServerEndpoint::with_socket::<TunnelUdp>(inner_s_sock, inner_s_opts).unwrap();
+  let inner_handle = inner_ep.handle();
+  let inner_srv_drv = ::tokio::spawn(inner_drv);
+  let inner_srv_task = ::tokio::spawn(async move {
+    let mut conn = inner_ep.accept().await.unwrap();
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (req, responder) = ex.into_parts();
+      ::tokio::spawn(async move {
+        if req.head().path() == "/hello" {
+          let _ = responder
+            .respond(Response::new(StatusCode::OK).with_body("inner-ok"))
+            .await;
+        } else {
+          let (body, _) = req.into_body().collect(2 * 1024 * 1024).await.unwrap();
+          let _ = responder
+            .respond(Response::new(StatusCode::OK).with_body(body))
+            .await;
+        }
+      });
+    }
+  });
+
+  let inner_c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+  let (inner_cli, inner_cli_drv) = bounded(Connecting::<TunnelUdp>::with_socket(
+    inner_s_addr,
+    SERVER_NAME,
+    inner_c_cfg,
+    inner_c_sock,
+  ))
+  .await
+  .unwrap();
+  let inner_cli_drv_task = ::tokio::spawn(inner_cli_drv);
+
+  // 1. Inner GET.
+  let resp = bounded(inner_cli.send_request(Request::get("https://localhost/hello").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.head().status(), StatusCode::OK);
+  let (got, _) = bounded(resp.into_body().collect(1024)).await.unwrap();
+  assert_eq!(got, b"inner-ok");
+
+  // 2. Inner 1 MB each way.
+  let one_mb: Vec<u8> = (0..(1024 * 1024))
+    .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+    .collect();
+  let post = Request::post("https://localhost/echo")
+    .unwrap()
+    .with_body(one_mb.clone());
+  let resp2 = bounded(inner_cli.send_request(post)).await.unwrap();
+  assert_eq!(resp2.head().status(), StatusCode::OK);
+  let (echoed, _) = bounded(resp2.into_body().collect(2 * 1024 * 1024))
+    .await
+    .unwrap();
+  assert_eq!(echoed, one_mb);
+
+  inner_cli.shutdown();
+  drop(inner_cli);
+  let _ = bounded(inner_cli_drv_task).await;
+  let _ = bounded(inner_handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(inner_srv_task).await;
+  let _ = bounded(inner_srv_drv).await;
+
+  outer_cli.shutdown();
+  drop(outer_cli);
+  let _ = bounded(outer_cli_drv).await;
+  let _ = bounded(outer_handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(outer_srv_task).await;
+  let _ = bounded(outer_srv_drv).await;
+  env.stop().await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn capsules() {
+  let env = SimEnv::new(191);
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
+  let (ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+  let mut c_udp = UdpTunnel::new(ctun);
+
+  // 1. A DATAGRAM capsule cut at EVERY octet.
+  let mut cap1 = vec![0u8; 64];
+  let payload1 = b"\x00split-every-octet";
+  let n1 = encode_datagram_capsule(payload1, &mut cap1).unwrap();
+  let writer_task = ::tokio::spawn(async move {
+    for &b in &cap1[..n1] {
+      stun.write_all(&[b]).await.unwrap();
+      stun.flush().await.unwrap();
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // 2. An unknown capsule (type 0x42, 200 bytes) followed by a valid DATAGRAM capsule.
+    let mut cap_unk = vec![0u8; 256];
+    let n_unk = encode_capsule(0x42, &[0xeeu8; 200], &mut cap_unk).unwrap();
+    stun.write_all(&cap_unk[..n_unk]).await.unwrap();
+    let mut cap2 = vec![0u8; 64];
+    let n2 = encode_datagram_capsule(b"\x00after-unknown", &mut cap2).unwrap();
+    stun.write_all(&cap2[..n2]).await.unwrap();
+    stun.flush().await.unwrap();
+
+    // 3. An oversized DATAGRAM capsule of 1 MB followed by a valid DATAGRAM capsule.
+    let mut big_hdr = Vec::new();
+    push_varint(&mut big_hdr, CAPSULE_TYPE_DATAGRAM);
+    push_varint(&mut big_hdr, 1024 * 1024);
+    stun.write_all(&big_hdr).await.unwrap();
+    let zero_chunk = vec![0u8; 32 * 1024];
+    for _ in 0..32 {
+      stun.write_all(&zero_chunk).await.unwrap();
+    }
+    let mut cap3 = vec![0u8; 64];
+    let n3 = encode_datagram_capsule(b"\x00after-1mb", &mut cap3).unwrap();
+    stun.write_all(&cap3[..n3]).await.unwrap();
+    stun.flush().await.unwrap();
+
+    // 4. A DATAGRAM capsule with an unknown Context ID (7), followed by a Context ID 0 capsule.
+    let mut cap_ctx = vec![0u8; 64];
+    let n_ctx = encode_datagram_capsule(b"\x07ignored-context", &mut cap_ctx).unwrap();
+    stun.write_all(&cap_ctx[..n_ctx]).await.unwrap();
+    let mut cap4 = vec![0u8; 64];
+    let n4 = encode_datagram_capsule(b"\x00after-ctx7", &mut cap4).unwrap();
+    stun.write_all(&cap4[..n4]).await.unwrap();
+    stun.flush().await.unwrap();
+
+    // 5. A capsule cut in the middle by FIN: type=0x00, len=10, only 3 bytes then close.
+    stun.write_all(&[0x00, 10, 0x00, b'a', b'b']).await.unwrap();
+    stun.flush().await.unwrap();
+    stun.close().await.unwrap();
+    stun
+  });
+
+  assert_eq!(
+    bounded(c_udp.recv()).await.unwrap().as_ref(),
+    b"split-every-octet"
+  );
+  assert_eq!(
+    bounded(c_udp.recv()).await.unwrap().as_ref(),
+    b"after-unknown"
+  );
+  assert_eq!(bounded(c_udp.recv()).await.unwrap().as_ref(), b"after-1mb");
+  assert_eq!(bounded(c_udp.recv()).await.unwrap().as_ref(), b"after-ctx7");
+
+  // Truncated capsule at FIN must return `ErrorKind::Protocol` and reset with H3_MESSAGE_ERROR,
+  // and subsequent `recv()` must return `Closed`.
+  let proto_err = bounded(c_udp.recv()).await.unwrap_err();
+  assert_eq!(proto_err.kind(), ErrorKind::Protocol);
+  let closed_after = bounded(c_udp.recv()).await.unwrap_err();
+  assert_eq!(closed_after.kind(), ErrorKind::Closed);
+
+  let stun = bounded(writer_task).await.unwrap();
+  drop((c_udp, stun));
+  cli.shutdown();
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  drop(ep);
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  let _ = bounded(conn_task).await;
+  let _ = bounded(srv_drv).await;
+  env.stop().await;
+}
+
+#[test]
+fn where_it_wants_to_go() {
+  // Helper: take a built request from `build_connect_udp_request` and build the `CONNECT` head
+  // that the server observes, then run `UdpTunnel::target`.
+  let round_trip = |authority: &str, host: &str, port: u16| -> Option<(String, u16)> {
+    let req = build_connect_udp_request(authority, host, port, Fields::new()).ok()?;
+    let mut b = HeadBuilder::new(Version::H3);
+    b.method(b"CONNECT");
+    b.scheme(b"https");
+    b.authority(req.head().authority().as_bytes());
+    b.path(req.head().path_and_query().as_bytes());
+    b.protocol(req.head().protocol().unwrap().as_bytes());
+    let head = b.take_request().unwrap();
+    UdpTunnel::target(&head)
+  };
+
+  // Valid round-trips: DNS name, IPv4, IPv6 (with colons escaped as %3A and decoded without %).
+  assert_eq!(
+    round_trip("proxy.example:443", "example.com", 443),
+    Some(("example.com".to_owned(), 443))
+  );
+  assert_eq!(
+    round_trip("proxy.example", "192.0.2.1", 5353),
+    Some(("192.0.2.1".to_owned(), 5353))
+  );
+  assert_eq!(
+    round_trip("[::1]:4433", "2001:db8::1", 443),
+    Some(("2001:db8::1".to_owned(), 443))
+  );
+  assert_eq!(
+    round_trip("localhost", "::1", 8080),
+    Some(("::1".to_owned(), 8080))
+  );
+
+  // Verify the path actually encodes IPv6 colons as `%3A`.
+  let v6_req = build_connect_udp_request("localhost", "2001:db8::1", 443, Fields::new()).unwrap();
+  assert_eq!(
+    v6_req.head().path_and_query(),
+    "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/"
+  );
+
+  // Invalid inputs rejected before sending with `InvalidMessage` (`Unprocessed`).
+  for (auth, host, port) in [
+    ("localhost", "fe80::1%eth0", 443),
+    ("localhost", "fe80::1%25eth0", 443),
+    ("localhost", "[::1]", 443),
+    ("localhost", "example.com", 0),
+    ("localhost", "", 443),
+    ("localhost", "example.com/evil", 443),
+    ("bad/auth", "127.0.0.1", 443),
+  ] {
+    let err = build_connect_udp_request(auth, host, port, Fields::new()).unwrap_err();
+    assert_eq!(
+      err.kind(),
+      ErrorKind::InvalidMessage,
+      "{auth} {host}:{port}"
+    );
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+  }
+
+  // `fields` containing `capsule-protocol` is rejected.
+  let mut bad_fields = Fields::new();
+  bad_fields.append("Capsule-Protocol", "?1").unwrap();
+  let err = build_connect_udp_request("localhost", "127.0.0.1", 443, bad_fields).unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+
+  // `UdpTunnel::target` rejects another path, another protocol, non-CONNECT, zone, or port 0.
+  let make_head = |method: &[u8], proto: Option<&[u8]>, path: &[u8]| {
+    let mut b = HeadBuilder::new(Version::H3);
+    b.method(method);
+    b.scheme(b"https");
+    b.authority(b"localhost");
+    b.path(path);
+    if let Some(p) = proto {
+      b.protocol(p);
+    }
+    b.take_request().unwrap()
+  };
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"CONNECT",
+      Some(b"connect-udp"),
+      b"/other/udp/127.0.0.1/443/"
+    )),
+    None
+  );
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"CONNECT",
+      Some(b"websocket"),
+      b"/.well-known/masque/udp/127.0.0.1/443/"
+    )),
+    None
+  );
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"CONNECT",
+      Some(b"connect-ip"),
+      b"/.well-known/masque/udp/127.0.0.1/443/"
+    )),
+    None
+  );
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"GET",
+      None,
+      b"/.well-known/masque/udp/127.0.0.1/443/"
+    )),
+    None
+  );
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"CONNECT",
+      Some(b"connect-udp"),
+      b"/.well-known/masque/udp/127.0.0.1/0/"
+    )),
+    None
+  );
+  assert_eq!(
+    UdpTunnel::target(&make_head(
+      b"CONNECT",
+      Some(b"connect-udp"),
+      b"/.well-known/masque/udp/fe80%3A%3A1%25eth0/443/"
+    )),
+    None
+  );
+}

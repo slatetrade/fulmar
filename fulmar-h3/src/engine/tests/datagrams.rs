@@ -1,0 +1,1076 @@
+//! Engine-level unit tests for RFC 9297 HTTP/3 datagrams.
+
+use super::{
+  Ed25519Certs, SERVER_NAME, addr, deliver_arrival, ecn_to_bits, fast_provider, flush_engine,
+  peer::{
+    BarePeer, encode_control_stream, encode_get_headers, encode_headers_frame,
+    encode_qpack_literal_section, push_varint,
+  },
+};
+use crate::{
+  ClientOptions, Limits, ServerOptions,
+  engine::{
+    BodyRead, Client, ClientConfig, Code, ConnId, DatagramError, Engine, Event, RequestSettings,
+    Server, ServerConfig, ShardId, StreamKey,
+  },
+  quic::{QuicBuffer, QuicBytes, QuicClientConfig, TransportConfig, crypto, tls::ClientTls},
+  testing::epoch,
+};
+use core::time::Duration;
+use fulmar_proto::{BodyLength, Bytes, ErrorKind, Method, Request, ResponseHead, StatusCode};
+use quic_sim::{Plan, SimNet};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
+
+const CA: &str = "192.0.2.10:40000";
+const SA: &str = "192.0.2.20:443";
+
+fn make_pair(
+  client_dg: usize,
+  server_dg: usize,
+) -> (
+  Engine<Client>,
+  Engine<Server>,
+  SimNet,
+  ConnId,
+  SocketAddr,
+  SocketAddr,
+) {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(Limits::client().with_datagram_buffer(client_dg))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_extended_connect(true)
+      .with_limits(Limits::server().with_datagram_buffer(server_dg))
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(12, start);
+  let ca = addr(CA);
+  let sa = addr(SA);
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+
+  let mut c_ok = false;
+  let mut s_ok = false;
+  for _ in 0..40 {
+    let now = net.now();
+    flush_engine(&mut client, now, ca, &mut net);
+    flush_engine(&mut server, now, sa, &mut net);
+    while let Some(ev) = client.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        c_ok = true;
+      }
+    }
+    while let Some(ev) = server.poll_event() {
+      if matches!(ev, Event::Connected(_)) {
+        s_ok = true;
+      }
+    }
+    if c_ok && s_ok && client.get(cid).is_some_and(|c| c.peer_settings_received) {
+      break;
+    }
+    let at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+      .unwrap();
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, at, &a);
+      } else {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+  }
+  assert!(c_ok && s_ok, "handshake must finish");
+  (client, server, net, cid, ca, sa)
+}
+
+fn step_both(
+  client: &mut Engine<Client>,
+  server: &mut Engine<Server>,
+  net: &mut SimNet,
+  ca: SocketAddr,
+  sa: SocketAddr,
+  until: Instant,
+) -> (Vec<Event>, Vec<Event>) {
+  let mut c_evs = Vec::new();
+  let mut s_evs = Vec::new();
+  loop {
+    let now = net.now();
+    flush_engine(client, now, ca, net);
+    flush_engine(server, now, sa, net);
+    while let Some(e) = client.poll_event() {
+      c_evs.push(e);
+    }
+    while let Some(e) = server.poll_event() {
+      s_evs.push(e);
+    }
+    let next = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min();
+    let Some(at) = next.filter(|&t| t <= until) else {
+      break;
+    };
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(client, at, &a);
+      } else {
+        deliver_arrival(server, at, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+  }
+  let now = net.now();
+  flush_engine(client, now, ca, net);
+  flush_engine(server, now, sa, net);
+  while let Some(e) = client.poll_event() {
+    c_evs.push(e);
+  }
+  while let Some(e) = server.poll_event() {
+    s_evs.push(e);
+  }
+  (c_evs, s_evs)
+}
+
+fn connect_head(protocol: &str) -> fulmar_proto::RequestHead {
+  let mut b = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+  b.method(b"CONNECT");
+  b.scheme(b"https");
+  b.authority(b"localhost");
+  b.path(b"/.well-known/masque/udp/127.0.0.1/443/");
+  b.protocol(protocol.as_bytes());
+  b.field(b"capsule-protocol", b"?1", false);
+  b.take_request().unwrap()
+}
+
+fn open_tunnel_pair(
+  client: &mut Engine<Client>,
+  server: &mut Engine<Server>,
+  net: &mut SimNet,
+  cid: ConnId,
+  ca: SocketAddr,
+  sa: SocketAddr,
+  protocol: &str,
+) -> (StreamKey, StreamKey) {
+  let now = net.now();
+  let ck = client
+    .request(
+      now,
+      cid,
+      connect_head(protocol),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut sk_opt = None;
+  let mut c_got_200 = false;
+  for _ in 0..20 {
+    let until = net.now() + Duration::from_millis(25);
+    let (ce, se) = step_both(client, server, net, ca, sa, until);
+    for ev in se {
+      if let Event::Head(sk) = ev
+        && server.take_request(sk).is_some()
+      {
+        let mut resp = ResponseHead::new(StatusCode::OK);
+        resp.fields_mut().append("capsule-protocol", "?1").unwrap();
+        server
+          .respond(net.now(), sk, &resp, BodyLength::Unknown, false)
+          .unwrap();
+        sk_opt = Some(sk);
+      }
+    }
+    for ev in ce {
+      if let Event::Head(k) = ev
+        && k == ck
+        && let Some(r) = client.take_response(k)
+        && r.head().status() == StatusCode::OK
+      {
+        c_got_200 = true;
+      }
+    }
+    if sk_opt.is_some() && c_got_200 {
+      break;
+    }
+  }
+  (ck, sk_opt.expect("server must accept tunnel"))
+}
+
+fn warm_cwnd_1mb(
+  client: &mut Engine<Client>,
+  server: &mut Engine<Server>,
+  net: &mut SimNet,
+  cid: ConnId,
+  ca: SocketAddr,
+  sa: SocketAddr,
+) {
+  let payload = Bytes::from(vec![0xabu8; 1024 * 1024]);
+  let head = Request::new(Method::POST, "https://localhost/warm")
+    .unwrap()
+    .into_parts()
+    .0;
+  let ck = client
+    .request(
+      net.now(),
+      cid,
+      head,
+      BodyLength::Exact(payload.len() as u64),
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut off = 0usize;
+  let mut writable = true;
+  let mut sk_opt: Option<StreamKey> = None;
+  let mut s_rx = 0usize;
+  let mut done = false;
+  let mut buf = Vec::new();
+  let limit = net.now() + Duration::from_secs(10);
+  while !done && net.now() < limit {
+    while writable && off < payload.len() {
+      let end = (off + 32 * 1024).min(payload.len());
+      let chunk = Bytes::copy_from_slice(&payload[off..end]);
+      writable = client.send(net.now(), ck, chunk).unwrap();
+      off = end;
+      if off == payload.len() {
+        client.finish(net.now(), ck, None).unwrap();
+      }
+    }
+    let until = net.now() + Duration::from_millis(20);
+    let (ce, se) = step_both(client, server, net, ca, sa, until);
+    for ev in se {
+      match ev {
+        Event::Head(sk) if server.take_request(sk).is_some() => {
+          sk_opt = Some(sk);
+        }
+        Event::Readable(sk) if Some(sk) == sk_opt => loop {
+          buf.clear();
+          match server.read_body_into(net.now(), sk, 64 * 1024, &mut buf) {
+            Ok(BodyRead::More) => s_rx += buf.len(),
+            Ok(BodyRead::Wait) => {
+              s_rx += buf.len();
+              break;
+            }
+            Ok(BodyRead::End) => {
+              s_rx += buf.len();
+              server
+                .respond(
+                  net.now(),
+                  sk,
+                  &ResponseHead::new(StatusCode::OK),
+                  BodyLength::Exact(0),
+                  true,
+                )
+                .unwrap();
+              server.release(net.now(), sk);
+              break;
+            }
+            Err(e) => panic!("warm server read error: {e}"),
+          }
+        },
+        _ => {}
+      }
+    }
+    for ev in ce {
+      match ev {
+        Event::Writable(k) if k == ck => writable = true,
+        Event::Head(k) if k == ck => {
+          if client.take_response(k).is_some() {
+            buf.clear();
+            if matches!(
+              client.read_body_into(net.now(), k, 64, &mut buf),
+              Ok(BodyRead::End)
+            ) {
+              client.release(net.now(), k);
+              done = true;
+            }
+          }
+        }
+        Event::Readable(k) if k == ck => {
+          buf.clear();
+          if matches!(
+            client.read_body_into(net.now(), k, 64, &mut buf),
+            Ok(BodyRead::End)
+          ) {
+            client.release(net.now(), k);
+            done = true;
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  assert!(done && s_rx == payload.len(), "1 MB warmup must finish");
+}
+
+#[test]
+fn it_goes_out_when_there_is_room() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(256 * 1024, 256 * 1024);
+  warm_cwnd_1mb(&mut client, &mut server, &mut net, cid, ca, sa);
+  let (ck, sk) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+
+  // Settle any pending ACKs before starting the silent-peer burst.
+  let settle_until = net.now() + Duration::from_millis(50);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle_until);
+
+  let t0 = net.now();
+  let deadline = t0 + Duration::from_millis(20);
+  let out_before = client.stats().http_datagrams_out();
+
+  // Queue 100 datagrams of 1,000 octets at once. QUIC's 16 KiB send buffer fills immediately;
+  // Rule 3 (`touch` behind `poll_transmit`) must drain the rest without any packet from the peer.
+  for i in 0..100u32 {
+    let mut payload = vec![0x55u8; 1_000];
+    payload[..4].copy_from_slice(&i.to_be_bytes());
+    client.send_datagram(t0, ck, Bytes::from(payload)).unwrap();
+  }
+
+  let mut tx_buf = Vec::with_capacity(16_384);
+  let mut cur = t0;
+  let mut emitted: Vec<(Instant, Vec<u8>)> = Vec::new();
+  loop {
+    while let Some(tx) = client.poll_transmit(cur, 1, &mut tx_buf) {
+      let _ = tx;
+      emitted.push((cur, tx_buf.clone()));
+    }
+    if client.stats().http_datagrams_out() - out_before == 100 {
+      break;
+    }
+    let Some(next_to) = client.poll_timeout() else {
+      break;
+    };
+    if next_to > deadline {
+      break;
+    }
+    cur = next_to.max(cur);
+    client.handle_timeout(cur);
+  }
+
+  let sent = client.stats().http_datagrams_out() - out_before;
+  assert_eq!(
+    sent,
+    100,
+    "all 100 datagrams must leave within 20 ms by poll_transmit and handle_timeout alone (left={sent}, elapsed={:?})",
+    cur.saturating_duration_since(t0)
+  );
+  assert!(cur <= deadline);
+  assert_eq!(client.stats().http_datagrams_dropped_out(), 0);
+
+  // Deliver emitted packets to the server and verify every payload arrived intact.
+  let mut got = Vec::new();
+  for (at, pkt) in emitted {
+    let arrival_at = at + Duration::from_millis(10);
+    server.handle_datagrams(arrival_at, &crate::engine::RecvMeta::new(ca), &pkt);
+    while server.poll_event().is_some() {}
+    while let Some(d) = server.take_datagram(sk) {
+      got.push(u32::from_be_bytes(d[..4].try_into().unwrap()));
+    }
+  }
+  assert_eq!(got.len(), 100);
+  assert_eq!(got, (0..100u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_head_and_its_datagrams() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  let now = net.now();
+  let ck = client
+    .request(
+      now,
+      cid,
+      connect_head("connect-udp"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+
+  // Send 10 datagrams right behind the request head, before the server has seen or answered it.
+  for i in 0..10u32 {
+    let mut payload = vec![0x42u8; 64];
+    payload[..4].copy_from_slice(&i.to_be_bytes());
+    client.send_datagram(now, ck, Bytes::from(payload)).unwrap();
+  }
+
+  // Emit all client packets and deliver every single one to the server before its next turn.
+  flush_engine(&mut client, now, ca, &mut net);
+  let arrive_at = net.now() + Duration::from_millis(20);
+  let arrivals = net.advance(arrive_at);
+  assert!(!arrivals.is_empty());
+  for a in &arrivals {
+    assert_eq!(a.to(), sa);
+    deliver_arrival(&mut server, arrive_at, a);
+  }
+
+  let mut sk_opt = None;
+  while let Some(ev) = server.poll_event() {
+    if let Event::Head(sk) = ev
+      && server.take_request(sk).is_some()
+    {
+      sk_opt = Some(sk);
+    }
+  }
+  let sk = sk_opt.expect("server must decode request head");
+
+  // Answer 100 ms later; all ten datagrams must still be waiting on the stream.
+  let answer_at = arrive_at + Duration::from_millis(100);
+  server.handle_timeout(answer_at);
+  let mut resp = ResponseHead::new(StatusCode::OK);
+  resp.fields_mut().append("capsule-protocol", "?1").unwrap();
+  server
+    .respond(answer_at, sk, &resp, BodyLength::Unknown, false)
+    .unwrap();
+
+  let mut received = Vec::new();
+  while let Some(d) = server.take_datagram(sk) {
+    received.push(u32::from_be_bytes(d[..4].try_into().unwrap()));
+  }
+  assert_eq!(
+    received,
+    (0..10u32).collect::<Vec<_>>(),
+    "all ten datagrams that arrived with the request head must be preserved"
+  );
+  assert_eq!(server.stats().http_datagrams_dropped_in(), 0);
+}
+
+/// Test-only crypto session wrapper that injects a fake `max_datagram_frame_size` transport
+/// parameter into the peer's parameters so a bare `quinn-proto` client can transmit a QUIC
+/// `DATAGRAM` frame even when the server disabled datagrams.
+struct InjectPeerDatagramClientTls {
+  inner: Arc<dyn crypto::ClientConfig>,
+}
+
+struct InjectPeerDatagramSession {
+  inner: Box<dyn crypto::Session>,
+}
+
+impl crypto::ClientConfig for InjectPeerDatagramClientTls {
+  fn start_session(
+    self: Arc<Self>,
+    version: u32,
+    server_name: &str,
+    params: &quinn_proto::transport_parameters::TransportParameters,
+  ) -> Result<Box<dyn crypto::Session>, quinn_proto::ConnectError> {
+    Ok(Box::new(InjectPeerDatagramSession {
+      inner: self
+        .inner
+        .clone()
+        .start_session(version, server_name, params)?,
+    }))
+  }
+}
+
+impl crypto::Session for InjectPeerDatagramSession {
+  fn initial_keys(
+    &self,
+    dst_cid: &quinn_proto::ConnectionId,
+    side: quinn_proto::Side,
+  ) -> crypto::Keys {
+    self.inner.initial_keys(dst_cid, side)
+  }
+
+  fn handshake_data(&self) -> Option<Box<dyn core::any::Any>> {
+    self.inner.handshake_data()
+  }
+
+  fn peer_identity(&self) -> Option<Box<dyn core::any::Any>> {
+    self.inner.peer_identity()
+  }
+
+  fn early_crypto(&self) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
+    self.inner.early_crypto()
+  }
+
+  fn early_data_accepted(&self) -> Option<bool> {
+    self.inner.early_data_accepted()
+  }
+
+  fn is_handshaking(&self) -> bool {
+    self.inner.is_handshaking()
+  }
+
+  fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+    self.inner.read_handshake(buf)
+  }
+
+  fn transport_parameters(
+    &self,
+  ) -> Result<
+    Option<quinn_proto::transport_parameters::TransportParameters>,
+    quinn_proto::TransportError,
+  > {
+    let mut tp = self.inner.transport_parameters()?;
+    if let Some(params) = tp.as_mut() {
+      let mut raw = Vec::new();
+      params.write(&mut raw);
+      // Inject RFC 9221 `max_datagram_frame_size` (0x20) = 65_535.
+      let mut val = Vec::new();
+      push_varint(&mut val, 65_535);
+      push_varint(&mut raw, 0x20);
+      push_varint(&mut raw, val.len() as u64);
+      raw.extend_from_slice(&val);
+      let mut slice = raw.as_slice();
+      *params = quinn_proto::transport_parameters::TransportParameters::read(
+        quinn_proto::Side::Client,
+        &mut slice,
+      )
+      .unwrap();
+    }
+    Ok(tp)
+  }
+
+  fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<crypto::Keys> {
+    self.inner.write_handshake(buf)
+  }
+
+  fn next_1rtt_keys(&mut self) -> Option<crypto::KeyPair<Box<dyn crypto::PacketKey>>> {
+    self.inner.next_1rtt_keys()
+  }
+
+  fn is_valid_retry(
+    &self,
+    orig_dst_cid: &quinn_proto::ConnectionId,
+    header: &[u8],
+    payload: &[u8],
+  ) -> bool {
+    self.inner.is_valid_retry(orig_dst_cid, header, payload)
+  }
+
+  fn export_keying_material(
+    &self,
+    output: &mut [u8],
+    label: &[u8],
+    context: &[u8],
+  ) -> Result<(), crypto::ExportKeyingMaterialError> {
+    self.inner.export_keying_material(output, label, context)
+  }
+}
+
+#[test]
+fn nobody_has_agreed() {
+  // 1. Off on client, off on server, off on both: Unsupported, tunnel stream still works.
+  for (c_dg, s_dg) in [(0, 64 * 1024), (64 * 1024, 0), (0, 0)] {
+    let (mut client, mut server, mut net, cid, ca, sa) = make_pair(c_dg, s_dg);
+    let (ck, sk) = open_tunnel_pair(
+      &mut client,
+      &mut server,
+      &mut net,
+      cid,
+      ca,
+      sa,
+      "connect-udp",
+    );
+    assert_eq!(client.max_datagram(ck), None);
+    assert_eq!(server.max_datagram(sk), None);
+    assert_eq!(
+      client.send_datagram(net.now(), ck, Bytes::from_static(b"x")),
+      Err(DatagramError::Unsupported)
+    );
+    assert_eq!(
+      server.send_datagram(net.now(), sk, Bytes::from_static(b"y")),
+      Err(DatagramError::Unsupported)
+    );
+    // Stream bytes still travel cleanly.
+    client
+      .send(net.now(), ck, Bytes::from_static(b"stream-ok"))
+      .unwrap();
+    let until = net.now() + Duration::from_millis(50);
+    let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    let mut got = Vec::new();
+    let _ = server.read_body_into(net.now(), sk, 64, &mut got).unwrap();
+    assert_eq!(got, b"stream-ok");
+  }
+
+  // 2. Both have datagrams on, but tunnel protocol is `websocket`: Unsupported.
+  {
+    let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+    let (ck, sk) = open_tunnel_pair(&mut client, &mut server, &mut net, cid, ca, sa, "websocket");
+    assert_eq!(client.max_datagram(ck), None);
+    assert_eq!(server.max_datagram(sk), None);
+    assert_eq!(
+      client.send_datagram(net.now(), ck, Bytes::from_static(b"ws")),
+      Err(DatagramError::Unsupported)
+    );
+    assert_eq!(
+      server.send_datagram(net.now(), sk, Bytes::from_static(b"ws")),
+      Err(DatagramError::Unsupported)
+    );
+  }
+
+  // 3. A QUIC DATAGRAM frame sent to a server with datagram_buffer == 0 ends the connection.
+  {
+    let start = epoch();
+    let certs = Ed25519Certs::new(fast_provider());
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_extended_connect(true)
+        .with_limits(Limits::server().with_datagram_buffer(0))
+        .isolate_panics(false),
+    )
+    .unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+    let mut net = SimNet::new(77, start);
+    let ca = addr(CA);
+    let sa = addr(SA);
+
+    let mut ep = quinn_proto::Endpoint::new(
+      Arc::new(quinn_proto::EndpointConfig::default()),
+      None,
+      true,
+      None,
+    );
+    let inner_tls = ClientTls::new(Arc::new(certs.client)).unwrap().attempt();
+    let fake_tls = Arc::new(InjectPeerDatagramClientTls { inner: inner_tls });
+    let mut qcfg = QuicClientConfig::new(fake_tls);
+    let mut tcfg = TransportConfig::default();
+    tcfg.datagram_receive_buffer_size(Some(65_536));
+    qcfg.transport_config(Arc::new(tcfg));
+    let (handle, mut conn) = ep.connect(start, qcfg, sa, SERVER_NAME).unwrap();
+
+    let mut server_connected = false;
+    let mut tx_buf = Vec::new();
+    for _ in 0..20 {
+      let now = net.now();
+      while conn.poll().is_some() {}
+      while let Some(ee) = conn.poll_endpoint_events() {
+        if let Some(ce) = ep.handle_event(handle, ee) {
+          conn.handle_event(ce);
+        }
+      }
+      while let Some(tx) = conn.poll_transmit(now, 4, &mut tx_buf) {
+        net.send(ca, tx.destination, 0, tx.segment_size, &tx_buf);
+        tx_buf.clear();
+      }
+      flush_engine(&mut server, now, sa, &mut net);
+      while let Some(ev) = server.poll_event() {
+        if matches!(ev, Event::Connected(_)) {
+          server_connected = true;
+        }
+      }
+      if server_connected {
+        break;
+      }
+      let at = net.next().unwrap();
+      for a in net.advance(at) {
+        if a.to() == sa {
+          deliver_arrival(&mut server, at, &a);
+        } else {
+          let mut resp = Vec::new();
+          if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) = ep.handle(
+            at,
+            a.from(),
+            None,
+            None,
+            QuicBuffer::from(a.data()),
+            &mut resp,
+          ) {
+            conn.handle_event(ce);
+          }
+        }
+      }
+    }
+    assert!(server_connected);
+
+    // Send a QUIC DATAGRAM frame despite server having disabled datagrams.
+    conn
+      .datagrams()
+      .send(QuicBytes::from_static(&[0x00, b'b', b'a', b'd']), false)
+      .unwrap();
+    let now = net.now();
+    tx_buf.clear();
+    while let Some(tx) = conn.poll_transmit(now, 4, &mut tx_buf) {
+      net.send(ca, tx.destination, 0, tx.segment_size, &tx_buf);
+      tx_buf.clear();
+    }
+    let at = net.next().unwrap();
+    let mut closed_err = None;
+    for a in net.advance(at) {
+      if a.to() == sa {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    let at2 = at + Duration::from_millis(50);
+    server.handle_timeout(at2);
+    while let Some(ev) = server.poll_event() {
+      if let Event::Closed(_, err) = ev {
+        closed_err = Some(err);
+      }
+    }
+    let err = closed_err.expect("unsolicited DATAGRAM frame must close the connection");
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+  }
+}
+
+#[test]
+fn a_flood_costs_only_itself() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  warm_cwnd_1mb(&mut client, &mut server, &mut net, cid, ca, sa);
+  let (ck_flood, sk_flood) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+  let (ck_steady, sk_steady) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+
+  let settle = net.now() + Duration::from_millis(50);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle);
+
+  let t_start = net.now();
+  let mut tx_buf = Vec::with_capacity(4_096);
+  let mut sent_times: Vec<Instant> = Vec::with_capacity(1_000);
+  let mut steady_received: Vec<(u32, Duration)> = Vec::with_capacity(1_000);
+  let flood_payload = Bytes::from(vec![0xffu8; 1_000]);
+
+  for ms in 0..10_000u64 {
+    let now = t_start + Duration::from_millis(ms);
+
+    // Keep the flooding tunnel continuously backlogged.
+    for _ in 0..4 {
+      let _ = client.send_datagram(now, ck_flood, flood_payload.clone());
+    }
+
+    // Send one 1,000-octet datagram on the steady tunnel every 10 ms.
+    if ms % 10 == 0 {
+      let seq = (ms / 10) as u32;
+      let mut p = vec![0x11u8; 1_000];
+      p[..4].copy_from_slice(&seq.to_be_bytes());
+      client
+        .send_datagram(now, ck_steady, Bytes::from(p))
+        .unwrap();
+      sent_times.push(now);
+    }
+
+    // Advance network to `now`, deliver packets both ways.
+    for a in net.advance(now) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, now, &a);
+      } else {
+        deliver_arrival(&mut server, now, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= now) {
+      client.handle_timeout(now);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= now) {
+      server.handle_timeout(now);
+    }
+
+    // Take AT MOST ONE packet per millisecond from the client.
+    if let Some(tx) = client.poll_transmit(now, 1, &mut tx_buf) {
+      net.send(
+        ca,
+        tx.destination(),
+        ecn_to_bits(tx.ecn()),
+        tx.segment_size(),
+        &tx_buf,
+      );
+    }
+    // Server transmits ACKs freely.
+    flush_engine(&mut server, now, sa, &mut net);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    while server.take_datagram(sk_flood).is_some() {}
+    while let Some(d) = server.take_datagram(sk_steady) {
+      let seq = u32::from_be_bytes(d[..4].try_into().unwrap());
+      let left_at = now.saturating_sub(Duration::from_millis(10));
+      let wait = left_at.saturating_duration_since(sent_times[seq as usize]);
+      steady_received.push((seq, wait));
+    }
+  }
+
+  // Drain the last 50 ms for the final steady datagram sent at 9,990 ms.
+  for ms in 10_000..10_050u64 {
+    let now = t_start + Duration::from_millis(ms);
+    for a in net.advance(now) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, now, &a);
+      } else {
+        deliver_arrival(&mut server, now, &a);
+      }
+    }
+    if let Some(tx) = client.poll_transmit(now, 1, &mut tx_buf) {
+      net.send(
+        ca,
+        tx.destination(),
+        ecn_to_bits(tx.ecn()),
+        tx.segment_size(),
+        &tx_buf,
+      );
+    }
+    flush_engine(&mut server, now, sa, &mut net);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    while server.take_datagram(sk_flood).is_some() {}
+    while let Some(d) = server.take_datagram(sk_steady) {
+      let seq = u32::from_be_bytes(d[..4].try_into().unwrap());
+      let left_at = now.saturating_sub(Duration::from_millis(10));
+      let wait = left_at.saturating_duration_since(sent_times[seq as usize]);
+      steady_received.push((seq, wait));
+    }
+  }
+
+  assert_eq!(
+    steady_received.len(),
+    1_000,
+    "all 1,000 steady datagrams must leave without being dropped by the flood"
+  );
+  let max_wait = steady_received
+    .iter()
+    .map(|&(_, w)| w)
+    .max()
+    .unwrap_or_default();
+  assert!(
+    max_wait <= Duration::from_millis(30),
+    "steady datagram waited {max_wait:?} > 30 ms behind flood"
+  );
+  assert!(
+    client.stats().http_datagrams_dropped_out() > 0,
+    "flood tunnel must drop its own excess datagrams"
+  );
+}
+
+#[test]
+fn datagrams_for_nobody() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_extended_connect(true)
+      .with_limits(Limits::server().with_datagram_buffer(64 * 1024))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(91, start);
+  net.set_plan(Plan::new());
+  let ca = addr(CA);
+  let sa = addr(SA);
+
+  let mut peer = BarePeer::client(&certs, ca);
+  let mut tcfg = BarePeer::transport_from_limits(Limits::client());
+  tcfg.datagram_receive_buffer_size(Some(65_536));
+  peer.start_connect(start, &certs, tcfg, sa);
+
+  let step_peer = |peer: &mut BarePeer, server: &mut Engine<Server>, net: &mut SimNet| {
+    let mut evs = Vec::new();
+    for _ in 0..8 {
+      let now = net.now();
+      peer.flush(net);
+      flush_engine(server, now, sa, net);
+      while let Some(e) = server.poll_event() {
+        evs.push(e);
+      }
+      let Some(at) = net.next() else {
+        break;
+      };
+      for a in net.advance(at) {
+        if a.to() == sa {
+          deliver_arrival(server, at, &a);
+        } else {
+          peer.handle_datagram(at, a.from(), a.data());
+        }
+      }
+      while let Some(e) = server.poll_event() {
+        evs.push(e);
+      }
+    }
+    evs
+  };
+
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+  assert!(peer.connected);
+
+  // Send control stream with SETTINGS_H3_DATAGRAM = 1 (0x33 = 1).
+  let ctrl = peer.open_uni().unwrap();
+  peer.write_stream(ctrl, &encode_control_stream(&[(0x33, 1)]));
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+
+  // 1. Unknown stream (stream ID 100 -> qsid 25): dropped, connection stays open.
+  let dropped_0 = server.stats().http_datagrams_dropped_in();
+  peer
+    .conn
+    .as_mut()
+    .unwrap()
+    .datagrams()
+    .send(QuicBytes::from_static(&[25, b'u']), false)
+    .unwrap();
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
+  assert_eq!(server.stats().http_datagrams_dropped_in(), dropped_0 + 1);
+
+  // 2. Ended stream (stream 0 GET -> 200 OK + release -> send datagram for qsid 0): dropped.
+  let s0 = peer.open_bi().unwrap();
+  assert_eq!(u64::from(s0), 0);
+  peer.write_stream(s0, &encode_get_headers(b"/ended"));
+  peer.finish_stream(s0);
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  for ev in evs {
+    if let Event::Head(sk) = ev
+      && server.take_request(sk).is_some()
+    {
+      server
+        .respond(
+          net.now(),
+          sk,
+          &ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .unwrap();
+      server.release(net.now(), sk);
+    }
+  }
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+  let dropped_1 = server.stats().http_datagrams_dropped_in();
+  peer
+    .conn
+    .as_mut()
+    .unwrap()
+    .datagrams()
+    .send(QuicBytes::from_static(&[0, b'e']), false)
+    .unwrap();
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
+  assert_eq!(server.stats().http_datagrams_dropped_in(), dropped_1 + 1);
+
+  // 3. Stream with no head yet (stream 4, partial HEADERS frame -> qsid 1): dropped.
+  let s4 = peer.open_bi().unwrap();
+  assert_eq!(u64::from(s4), 4);
+  peer.write_stream(s4, &[0x01, 0x20]); // HEADERS frame type + length 32, no payload yet
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+  let dropped_2 = server.stats().http_datagrams_dropped_in();
+  peer
+    .conn
+    .as_mut()
+    .unwrap()
+    .datagrams()
+    .send(QuicBytes::from_static(&[1, b'n']), false)
+    .unwrap();
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
+  assert_eq!(server.stats().http_datagrams_dropped_in(), dropped_2 + 1);
+  peer.reset_stream(s4, Code::REQUEST_CANCELLED.get());
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+
+  // 4. Open GET stream (stream 8, no FIN -> qsid 2): stream 8 is reset with H3_DATAGRAM_ERROR,
+  // connection stays alive.
+  let s8 = peer.open_bi().unwrap();
+  assert_eq!(u64::from(s8), 8);
+  let get_hdr = encode_headers_frame(&encode_qpack_literal_section(&[
+    (b":method", b"GET"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost"),
+    (b":path", b"/get-dg"),
+  ]));
+  peer.write_stream(s8, &get_hdr);
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  let mut s8_key = None;
+  for ev in evs {
+    if let Event::Head(sk) = ev
+      && server.take_request(sk).is_some()
+    {
+      s8_key = Some(sk);
+    }
+  }
+  let s8_key = s8_key.expect("server must see GET head");
+  peer
+    .conn
+    .as_mut()
+    .unwrap()
+    .datagrams()
+    .send(QuicBytes::from_static(&[2, b'g']), false)
+    .unwrap();
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
+  let st8 = peer.streams.get(&s8).expect("stream 8 tracked on peer");
+  assert_eq!(
+    st8.reset_code,
+    Some(h3_proto::H3Error::DatagramError.code()),
+    "GET stream receiving datagram must be reset with H3_DATAGRAM_ERROR"
+  );
+  server.release(net.now(), s8_key);
+
+  // Verify the connection is still alive with a normal GET on stream 12.
+  let s12 = peer.open_bi().unwrap();
+  peer.write_stream(s12, &encode_get_headers(b"/alive"));
+  peer.finish_stream(s12);
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  let mut alive_ok = false;
+  for ev in evs {
+    if let Event::Head(sk) = ev
+      && server.take_request(sk).is_some()
+    {
+      server
+        .respond(
+          net.now(),
+          sk,
+          &ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(0),
+          true,
+        )
+        .unwrap();
+      server.release(net.now(), sk);
+      alive_ok = true;
+    }
+  }
+  assert!(alive_ok, "connection must stay open after GET stream reset");
+  let _ = step_peer(&mut peer, &mut server, &mut net);
+
+  // 5. Malformed datagram (truncated 2-byte Quarter Stream ID varint 0x40): connection ends with
+  // H3_DATAGRAM_ERROR (0x33).
+  peer
+    .conn
+    .as_mut()
+    .unwrap()
+    .datagrams()
+    .send(QuicBytes::from_static(&[0x40]), false)
+    .unwrap();
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  let closed = evs.into_iter().find_map(|ev| match ev {
+    Event::Closed(_, err) => Some(err),
+    _ => None,
+  });
+  let err = closed.expect("malformed datagram must end connection");
+  assert_eq!(err.code(), Some(h3_proto::H3Error::DatagramError.code()));
+}
