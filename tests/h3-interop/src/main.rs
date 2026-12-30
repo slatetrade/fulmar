@@ -195,7 +195,7 @@ impl InteropRuntime for TokioRt {
   where
     F: Future<Output = ()> + Send + 'static,
   {
-    let _ = tokio::spawn(fut);
+    drop(tokio::spawn(fut));
   }
 
   fn sleep(dur: Duration) -> BoxFuture<()> {

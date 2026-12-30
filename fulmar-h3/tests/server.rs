@@ -104,7 +104,7 @@ impl TestRuntime for TokioRt {
   where
     F: Future<Output = ()> + Send + 'static,
   {
-    let _ = tokio::spawn(fut);
+    drop(tokio::spawn(fut));
   }
 
   fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {

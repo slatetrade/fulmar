@@ -680,7 +680,7 @@ async fn run_blocked_sender_resumes_when_writable<R: RealRuntime>() {
     let saw_pending = Arc::new(AtomicBool::new(false));
     let saw_pending_bg = Arc::clone(&saw_pending);
     let io_wait = Arc::clone(&io);
-    let waited = R::timeout(Duration::from_secs(3), async move {
+    R::timeout(Duration::from_secs(3), async move {
       let mut first = true;
       poll_fn(|cx| {
         let poll = io_wait.poll_writable(cx);
@@ -695,7 +695,6 @@ async fn run_blocked_sender_resumes_when_writable<R: RealRuntime>() {
     .await
     .expect("poll_writable must wake once peer drains socket")
     .expect("poll_writable returned I/O error");
-    let _ = waited;
 
     let drained = drain_task.await;
     if hit_would_block {
