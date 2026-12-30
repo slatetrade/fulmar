@@ -125,6 +125,8 @@
 //!   [`goes_on`](Pool::goes_on) has said yes, and **each connection that was taken once,** by
 //!   [`park`](Pool::park), [`closed`](Pool::closed) or [`again`](Pool::again). Until then it takes
 //!   its place.
+//! - **A late dial needs a clock,** because nobody waits for it, and somebody who runs it. If there is
+//!   nobody any more, it has failed.
 //! - **A connection is closed after the lock is free.** The machine gives back what is to be
 //!   closed, and drops none itself.
 //! - **A pool that [is empty](Pool::is_empty) can be thrown away,** but a request may have looked

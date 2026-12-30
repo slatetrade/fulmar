@@ -358,6 +358,9 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
   ///
   /// `true`: it goes on as a late one, and [`late_dialed`](Self::late_dialed) is called in the end.
   /// `false`: it may not. Nothing has changed, and it is to be [given up](Self::gave_up).
+  ///
+  /// There has to be room for another dial beside it. The machine looks for a place, and whoever
+  /// counts the connections to all origins looks before whether one more is allowed.
   #[must_use = "a dial that may not go on is to be given up"]
   pub fn goes_on(&mut self, now: Instant, want: Want, tell: impl FnMut(W, Go<X, S>)) -> bool {
     // P9b. The dial beside it can be for anybody, so it does not count with a place that is kept for
