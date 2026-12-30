@@ -1,0 +1,1108 @@
+name: HTTP/3 Interoperability
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'fulmar-h3/**'
+      - 'h3-proto/**'
+      - 'fulmar-tls/**'
+      - 'tests/h3-interop/**'
+      - '.github/workflows/h3-interop.yml'
+  schedule:
+    # Nightly full pinned matrix on main at 04:00 UTC.
+    - cron: '0 4 * * *'
+    # Weekly report-only run against newest (:latest) peer images on Sunday at 06:00 UTC.
+    - cron: '0 6 * * 0'
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: 'Run report-only latest-image probe instead of pinned matrix'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && 'full' || github.event.schedule || 'default' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUNNER_REPO: https://github.com/quic-interop/quic-interop-runner
+  RUNNER_COMMIT: 1458e18e271c55dae8acc972ee54714296b60c8f
+  SIM_IMAGE: martenseemann/quic-network-simulator@sha256:9ad1d3a2eb9e02957c6750fd92dc27378622f8a04c2c982d876d169ebbdfa2e1
+  QUIC_GO_IMAGE: martenseemann/quic-go-interop@sha256:383475a69fec715e64696e7927cb84a7f0286df020bccbce0da63d255579772d
+  CURL_IMAGE: ghcr.io/unasuke/curl-http3@sha256:1255be25fbfec0ac626a0f0281e47c575effa05259331f9daec5beae8a385677
+  CADDY_IMAGE: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+  H3SPEC_URL: https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64
+  H3SPEC_SHA256: c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
+  PR_CASES: handshake,transfer,retry,http3,transferloss
+  FULL_CASES: handshake,transfer,multiplexing,retry,resumption,chacha20,keyupdate,http3,rebind-port,rebind-addr,ipv6,longrtt,ecn,amplificationlimit,blackhole,handshakeloss,transferloss,handshakecorruption,transfercorruption
+
+jobs:
+  quic-go:
+    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Build h3-interop endpoint and run unit checks
+        run: |
+          set -euo pipefail
+          cargo test -p h3-interop
+          cargo build -p h3-interop --release
+
+      - name: Build fulmar-h3-interop Docker image
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp target/release/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build -t fulmar-h3-interop:local "$stage"
+          rm -rf "$stage"
+
+      - name: Pull pinned simulator and quic-go images
+        run: |
+          set -euo pipefail
+          docker pull "$SIM_IMAGE"
+          docker tag "$SIM_IMAGE" martenseemann/quic-network-simulator:latest
+          docker pull "$QUIC_GO_IMAGE"
+
+      - name: Set up quic-interop-runner and tshark
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          mkdir -p runner
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          data["quic-go"]["image"] = os.environ["QUIC_GO_IMAGE"]
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:local",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Run quic-go PR interoperability subset
+        run: |
+          set -euo pipefail
+          cd runner
+          mkdir -p logs
+          python3 run.py -d -p quic -s quic-go -c fulmar \
+            -t "$PR_CASES" \
+            --log-dir logs/quic-go_fulmar \
+            --json results_quic-go_fulmar.json || true
+          python3 run.py -d -p quic -s fulmar -c quic-go \
+            -t "$PR_CASES" \
+            --log-dir logs/fulmar_quic-go \
+            --json results_fulmar_quic-go.json || true
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          expected = set(os.environ["PR_CASES"].split(","))
+          failed = []
+          for fname in ["results_quic-go_fulmar.json", "results_fulmar_quic-go.json"]:
+              path = pathlib.Path(fname)
+              if not path.exists():
+                  failed.append((fname, "missing", "no output"))
+                  continue
+              data = json.loads(path.read_text())
+              seen = set()
+              for row in data.get("results", []):
+                  for cell in row:
+                      res = cell.get("result")
+                      name = cell.get("name")
+                      seen.add(name)
+                      print(f"{fname}: {name} -> {res}")
+                      if res != "succeeded":
+                          failed.append((fname, name, res))
+              for name in sorted(expected - seen):
+                  failed.append((fname, name, "missing"))
+          if failed:
+              print("FAILED CELLS:", failed, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload traces, keys, and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-quic-go-pr-logs
+          path: |
+            runner/logs/**
+            runner/results_*.json
+          if-no-files-found: ignore
+
+  build-full:
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && !inputs.latest) ||
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'run-full-interop')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build h3-interop endpoint and run unit checks
+        run: |
+          set -euo pipefail
+          cargo test -p h3-interop
+          cargo build -p h3-interop --release
+
+      - name: Upload h3-interop binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: target/release/h3-interop
+          retention-days: 1
+
+  interop:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - peer: quic-go
+            image: martenseemann/quic-go-interop@sha256:383475a69fec715e64696e7927cb84a7f0286df020bccbce0da63d255579772d
+          - peer: ngtcp2
+            image: ghcr.io/ngtcp2/ngtcp2-interop@sha256:c04c3f56a0719e70de3aba2d70345fdb701a640c5fa978c82366af235777f021
+          - peer: quiche
+            image: cloudflare/quiche-qns@sha256:6bc7ff18111401af5a4207eeb1c009ae68a66066e50d395ed86cb1059674f923
+          - peer: quinn
+            image: stammw/quinn-interop@sha256:5205c84e200ef1a999be602ed6eeec9a216f25ce27d5eac690fa1540ec73f355
+    env:
+      PEER: ${{ matrix.peer }}
+      PEER_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Build fulmar-h3-interop Docker image
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp bin/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build -t fulmar-h3-interop:local "$stage"
+          rm -rf "$stage"
+
+      - name: Pull pinned simulator and peer images
+        run: |
+          set -euo pipefail
+          docker pull "$SIM_IMAGE"
+          docker tag "$SIM_IMAGE" martenseemann/quic-network-simulator:latest
+          docker pull "$PEER_IMAGE"
+
+      - name: Set up quic-interop-runner and tshark
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          mkdir -p runner
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          peer = os.environ["PEER"]
+          data[peer]["image"] = os.environ["PEER_IMAGE"]
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:local",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Run full 19-case interoperability matrix against ${{ matrix.peer }}
+        id: matrix
+        run: |
+          set -euo pipefail
+          cd runner
+          mkdir -p logs logs_retry
+          python3 run.py -d -p quic -s "$PEER" -c fulmar \
+            -t "$FULL_CASES" \
+            --log-dir "logs/${PEER}_fulmar" \
+            --json "results_${PEER}_fulmar.json" || true
+          python3 run.py -d -p quic -s fulmar -c "$PEER" \
+            -t "$FULL_CASES" \
+            --log-dir "logs/fulmar_${PEER}" \
+            --json "results_fulmar_${PEER}.json" || true
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          peer = os.environ["PEER"]
+          expected = set(os.environ["FULL_CASES"].split(","))
+          # Verified peer-container exit-127 unsupported cells (fulmar supports all of these).
+          peer_unsupported = {
+              ("results_quic-go_fulmar.json", "ecn"),
+              ("results_fulmar_quic-go.json", "ecn"),
+              ("results_quiche_fulmar.json", "ecn"),
+              ("results_fulmar_quiche.json", "ecn"),
+              ("results_fulmar_quiche.json", "chacha20"),
+              ("results_fulmar_quiche.json", "keyupdate"),
+          }
+          # Verified upstream quinn-proto 0.11.19 limitations (listed only where confirmed by
+          # packet traces):
+          # - rebind-port / rebind-addr: quinn-proto answers only the newest of several path
+          #   challenges.
+          # - quinn-rs/quinn#3091: under heavy Initial loss/corruption with a split PQ
+          #   ServerHello, a quinn-proto server can stall retransmitting the lost Initial fragment.
+          known_upstream_xfail = {
+              ("results_ngtcp2_fulmar.json", "rebind-port"): "quinn-proto answers only the newest of several path challenges",
+              ("results_ngtcp2_fulmar.json", "rebind-addr"): "quinn-proto answers only the newest of several path challenges",
+              ("results_fulmar_quiche.json", "handshakeloss"): "upstream quinn-rs/quinn#3091",
+              ("results_fulmar_quiche.json", "handshakecorruption"): "upstream quinn-rs/quinn#3091",
+              ("results_fulmar_quic-go.json", "handshakeloss"): "upstream quinn-rs/quinn#3091",
+              ("results_fulmar_quic-go.json", "handshakecorruption"): "upstream quinn-rs/quinn#3091",
+          }
+          # Stochastic loss/corruption cases rerun once on failure in nightly/manual runs while
+          # preserving the first run's logs and traces.
+          retry_once = {
+              "handshakeloss",
+              "handshakecorruption",
+              "transferloss",
+              "transfercorruption",
+          }
+          directions = [
+              (peer, "fulmar", f"results_{peer}_fulmar.json"),
+              ("fulmar", peer, f"results_fulmar_{peer}.json"),
+          ]
+          failed = []
+          has_flaky = False
+          for srv, cli, fname in directions:
+              path = pathlib.Path(fname)
+              if not path.exists():
+                  failed.append((fname, "missing", "no output"))
+                  continue
+              data = json.loads(path.read_text())
+              seen = set()
+              for row in data.get("results", []):
+                  for cell in row:
+                      res = cell.get("result")
+                      name = cell.get("name")
+                      seen.add(name)
+                      key = (fname, name)
+                      if res == "succeeded":
+                          tag = f" (XPASS: {known_upstream_xfail[key]})" if key in known_upstream_xfail else ""
+                          print(f"{fname}: {name} -> {res}{tag}")
+                      elif res == "unsupported" and key in peer_unsupported:
+                          print(f"{fname}: {name} -> unsupported (peer exit 127)")
+                      elif res == "failed" and key in known_upstream_xfail:
+                          print(f"{fname}: {name} -> XFAIL ({known_upstream_xfail[key]})")
+                      elif res == "failed" and name in retry_once:
+                          retry_log = f"logs_retry/{srv}_{cli}_{name}"
+                          retry_json = pathlib.Path(f"results_retry_{srv}_{cli}_{name}.json")
+                          subprocess.run(
+                              [
+                                  "python3", "run.py", "-d", "-p", "quic",
+                                  "-s", srv, "-c", cli, "-t", name,
+                                  "--log-dir", retry_log,
+                                  "--json", str(retry_json),
+                              ],
+                              check=False,
+                          )
+                          retry_res = "missing"
+                          if retry_json.exists():
+                              rdata = json.loads(retry_json.read_text())
+                              for rrow in rdata.get("results", []):
+                                  for rcell in rrow:
+                                      if rcell.get("name") == name:
+                                          retry_res = rcell.get("result", "missing")
+                          if retry_res == "succeeded":
+                              has_flaky = True
+                              print(f"{fname}: {name} -> FLAKY (failed first run, succeeded on retry; first-run logs preserved)")
+                          else:
+                              print(f"{fname}: {name} -> failed (retry: {retry_res})")
+                              failed.append((fname, name, f"failed twice (retry: {retry_res})"))
+                      else:
+                          print(f"{fname}: {name} -> {res}")
+                          failed.append((fname, name, res))
+              for name in sorted(expected - seen):
+                  failed.append((fname, name, "missing"))
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_flaky={'true' if has_flaky else 'false'}\n")
+          if failed:
+              print("FAILED CELLS:", failed, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload traces, keys, and logs on failure or retry
+        if: failure() || steps.matrix.outputs.has_flaky == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-${{ matrix.peer }}-logs
+          path: |
+            runner/logs/**
+            runner/logs_retry/**
+            runner/results_*.json
+          if-no-files-found: ignore
+
+  interop-servers:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - peer: nginx
+            image: ghcr.io/nginx/nginx-quic-qns@sha256:834b72250f10fca76288dbed38848f28f05056ea66e6aca85a8248d35b749048
+          - peer: haproxy
+            image: haproxytech/haproxy-qns@sha256:7beb6d3fe7cbf5dc206b53076502954002d4970c522f3c6f9c4026eab0a485ca
+    env:
+      PEER: ${{ matrix.peer }}
+      PEER_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Build fulmar-h3-interop Docker image
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp bin/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build -t fulmar-h3-interop:local "$stage"
+          rm -rf "$stage"
+
+      - name: Pull pinned simulator and ${{ matrix.peer }} image
+        run: |
+          set -euo pipefail
+          docker pull "$SIM_IMAGE"
+          docker tag "$SIM_IMAGE" martenseemann/quic-network-simulator:latest
+          docker pull "$PEER_IMAGE"
+
+      - name: Set up quic-interop-runner and tshark
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          mkdir -p runner
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          peer = os.environ["PEER"]
+          data[peer]["image"] = os.environ["PEER_IMAGE"]
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:local",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Run fulmar client against ${{ matrix.peer }} server
+        id: matrix
+        run: |
+          set -euo pipefail
+          cd runner
+          mkdir -p logs logs_retry
+          python3 run.py -d -p quic -s "$PEER" -c fulmar \
+            -t "$FULL_CASES" \
+            --log-dir "logs/${PEER}_fulmar" \
+            --json "results_${PEER}_fulmar.json" || true
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          peer = os.environ["PEER"]
+          expected = set(os.environ["FULL_CASES"].split(","))
+          # Verified peer-server exit-127 unsupported cells (fulmar supports all of these).
+          peer_unsupported = {
+              ("results_nginx_fulmar.json", "ecn"),
+              ("results_haproxy_fulmar.json", "ecn"),
+          }
+          # Verified peer-server limitations (listed only where confirmed by packet traces):
+          # - nginx rebind-port / rebind-addr: nginx exhausts active_connection_id_limit=2
+          #   without retiring prior CIDs on NAT rebind.
+          # - haproxy rebind-port / rebind-addr: haproxy drops packets on NAT rebind when
+          #   disable_active_migration is set.
+          known_peer_xfail = {
+              ("results_nginx_fulmar.json", "rebind-port"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
+              ("results_nginx_fulmar.json", "rebind-addr"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
+              ("results_haproxy_fulmar.json", "rebind-port"): "haproxy drops packets on NAT rebind when disable_active_migration is set",
+              ("results_haproxy_fulmar.json", "rebind-addr"): "haproxy drops packets on NAT rebind when disable_active_migration is set",
+          }
+          retry_once = {
+              "handshakeloss",
+              "handshakecorruption",
+              "transferloss",
+              "transfercorruption",
+          }
+          fname = f"results_{peer}_fulmar.json"
+          path = pathlib.Path(fname)
+          failed = []
+          has_flaky = False
+          if not path.exists():
+              failed.append((fname, "missing", "no output"))
+          else:
+              data = json.loads(path.read_text())
+              seen = set()
+              for row in data.get("results", []):
+                  for cell in row:
+                      res = cell.get("result")
+                      name = cell.get("name")
+                      seen.add(name)
+                      key = (fname, name)
+                      if res == "succeeded":
+                          tag = f" (XPASS: {known_peer_xfail[key]})" if key in known_peer_xfail else ""
+                          print(f"{fname}: {name} -> {res}{tag}")
+                      elif res == "unsupported" and key in peer_unsupported:
+                          print(f"{fname}: {name} -> unsupported (server exit 127)")
+                      elif res == "failed" and key in known_peer_xfail:
+                          print(f"{fname}: {name} -> XFAIL ({known_peer_xfail[key]})")
+                      elif res == "failed" and name in retry_once:
+                          retry_log = f"logs_retry/{peer}_fulmar_{name}"
+                          retry_json = pathlib.Path(f"results_retry_{peer}_fulmar_{name}.json")
+                          subprocess.run(
+                              [
+                                  "python3", "run.py", "-d", "-p", "quic",
+                                  "-s", peer, "-c", "fulmar", "-t", name,
+                                  "--log-dir", retry_log,
+                                  "--json", str(retry_json),
+                              ],
+                              check=False,
+                          )
+                          retry_res = "missing"
+                          if retry_json.exists():
+                              rdata = json.loads(retry_json.read_text())
+                              for rrow in rdata.get("results", []):
+                                  for rcell in rrow:
+                                      if rcell.get("name") == name:
+                                          retry_res = rcell.get("result", "missing")
+                          if retry_res == "succeeded":
+                              has_flaky = True
+                              print(f"{fname}: {name} -> FLAKY (failed first run, succeeded on retry; first-run logs preserved)")
+                          else:
+                              print(f"{fname}: {name} -> failed (retry: {retry_res})")
+                              failed.append((fname, name, f"failed twice (retry: {retry_res})"))
+                      else:
+                          print(f"{fname}: {name} -> {res}")
+                          failed.append((fname, name, res))
+              for name in sorted(expected - seen):
+                  failed.append((fname, name, "missing"))
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_flaky={'true' if has_flaky else 'false'}\n")
+          if failed:
+              print("FAILED CELLS:", failed, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload traces, keys, and logs on failure or retry
+        if: failure() || steps.matrix.outputs.has_flaky == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-${{ matrix.peer }}-logs
+          path: |
+            runner/logs/**
+            runner/logs_retry/**
+            runner/results_*.json
+          if-no-files-found: ignore
+
+  curl-h3:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Pull pinned curl-http3 image and verify ngtcp2 + nghttp3
+        id: curl_meta
+        run: |
+          set -euo pipefail
+          docker pull "$CURL_IMAGE"
+          ep="$(docker inspect --format '{{json .Config.Entrypoint}}' "$CURL_IMAGE")"
+          echo "entrypoint=$ep"
+          if grep -q "curl" <<<"$ep"; then
+            echo "cmd=" >> "$GITHUB_OUTPUT"
+            ver="$(docker run --rm "$CURL_IMAGE" --version)"
+          else
+            echo "cmd=curl" >> "$GITHUB_OUTPUT"
+            ver="$(docker run --rm "$CURL_IMAGE" curl --version)"
+          fi
+          echo "$ver"
+          grep -q "ngtcp2" <<<"$ver"
+          grep -q "nghttp3" <<<"$ver"
+          grep -q "HTTP3" <<<"$ver"
+
+      - name: Run curl HTTP/3 checks against fulmar server
+        env:
+          CURL_CMD: ${{ steps.curl_meta.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          chmod +x bin/h3-interop
+          work="$PWD/curl-work"
+          mkdir -p "$work/certs" "$work/www" "$work/in" "$work/out" "$work/logs"
+          chmod 777 "$work/out"
+          openssl req -x509 -newkey ed25519 -nodes -days 2 \
+            -subj "/CN=fulmar-h3-test-ca" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$work/certs/ca.key" -out "$work/certs/ca.pem"
+          openssl req -new -newkey ed25519 -nodes \
+            -subj "/CN=localhost" \
+            -keyout "$work/certs/priv.key" -out "$work/certs/leaf.csr"
+          cat <<'EXT' > "$work/certs/leaf.ext"
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EXT
+          openssl x509 -req -in "$work/certs/leaf.csr" \
+            -CA "$work/certs/ca.pem" -CAkey "$work/certs/ca.key" -CAcreateserial \
+            -days 2 -extfile "$work/certs/leaf.ext" -out "$work/certs/cert.pem"
+          chmod 644 "$work/certs/ca.pem" "$work/certs/cert.pem"
+
+          sudo tcpdump -i lo udp port 4433 -w "$work/logs/curl-h3.pcap" 2>/dev/null &
+          TCPDUMP_PID=$!
+          CERTS_DIR="$work/certs" WWW_DIR="$work/www" SSLKEYLOGFILE="$work/logs/keys.log" \
+            ./bin/h3-interop --h3-server 127.0.0.1:4433 > "$work/logs/server.log" 2>&1 &
+          SRV_PID=$!
+          cleanup() {
+            kill "$SRV_PID" 2>/dev/null || true
+            sudo kill "$TCPDUMP_PID" 2>/dev/null || true
+            wait "$SRV_PID" 2>/dev/null || true
+            wait "$TCPDUMP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if ss -uln | grep -q ':4433 '; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          run_curl() {
+            if [ -n "$CURL_CMD" ]; then
+              docker run --rm --network host -v "$work:/work" "$CURL_IMAGE" "$CURL_CMD" \
+                --http3-only --cacert /work/certs/ca.pem --resolve localhost:4433:127.0.0.1 "$@"
+            else
+              docker run --rm --network host -v "$work:/work" "$CURL_IMAGE" \
+                --http3-only --cacert /work/certs/ca.pem --resolve localhost:4433:127.0.0.1 "$@"
+            fi
+          }
+
+          # 1. GET
+          run_curl --fail-with-body -sS -o /work/out/get.txt https://localhost:4433/hello
+          test "$(cat "$work/out/get.txt")" = "hello from fulmar-h3"
+          echo "curl GET: ok"
+
+          # 2. HEAD
+          dl_size="$(run_curl --fail -sS --head -D /work/out/head.hdr -o /dev/null -w '%{size_download}' https://localhost:4433/size/1048576)"
+          grep -qi "^HTTP/3 200" "$work/out/head.hdr"
+          grep -qi "^content-length: 1048576" "$work/out/head.hdr"
+          test "$dl_size" = "0"
+          echo "curl HEAD: ok"
+
+          # 3. POST 5 MB echo
+          dd if=/dev/urandom of="$work/in/5mb.bin" bs=1048576 count=5 status=none
+          chmod 644 "$work/in/5mb.bin"
+          run_curl --fail-with-body -sS -v -X POST --data-binary @/work/in/5mb.bin \
+            -D /work/out/post.hdr -o /work/out/post.bin https://localhost:4433/echo \
+            2> "$work/out/post.verbose"
+          cmp -s "$work/in/5mb.bin" "$work/out/post.bin"
+          grep -qi "x-bytes: 5242880" "$work/out/post.hdr" "$work/out/post.verbose"
+          echo "curl POST 5 MB + x-bytes trailer: ok"
+
+          # 4. GET trailers
+          run_curl --fail-with-body -sS -v -D /work/out/trailers.hdr -o /work/out/trailers.body \
+            https://localhost:4433/trailers 2> "$work/out/trailers.verbose"
+          test "$(cat "$work/out/trailers.body")" = "trailers-body"
+          grep -qi "x-trailer: fulmar-ok" "$work/out/trailers.hdr" "$work/out/trailers.verbose"
+          echo "curl GET trailers: ok"
+
+          # 5. 100 concurrent requests (repeat per-URL options in each `next` block)
+          python3 - <<'PY'
+          lines = []
+          for i in range(100):
+              if i > 0:
+                  lines.append("next")
+              lines.append('url = "https://localhost:4433/size/4096"')
+              lines.append(f'output = "/work/out/p_{i}.bin"')
+              lines.append("http3-only")
+              lines.append('cacert = "/work/certs/ca.pem"')
+              lines.append('resolve = "localhost:4433:127.0.0.1"')
+              lines.append("fail")
+          with open("curl-work/in/parallel100.cfg", "w") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+          chmod 644 "$work/in/parallel100.cfg"
+          run_curl -sS --parallel --parallel-immediate --parallel-max 100 -K /work/in/parallel100.cfg
+          python3 - <<'PY'
+          import pathlib
+          want = b"a" * 4096
+          for i in range(100):
+              got = pathlib.Path(f"curl-work/out/p_{i}.bin").read_bytes()
+              assert got == want, f"parallel request {i} mismatch: len={len(got)}"
+          print("curl 100 concurrent requests: ok")
+          PY
+
+      - name: Upload traces, keys, and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-curl-logs
+          path: |
+            curl-work/logs/**
+            curl-work/out/*.hdr
+            curl-work/out/*.verbose
+          if-no-files-found: ignore
+
+  h3spec:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Download and verify pinned h3spec v0.1.15
+        run: |
+          set -euo pipefail
+          curl -fsSL "$H3SPEC_URL" -o h3spec
+          echo "$H3SPEC_SHA256  h3spec" | sha256sum -c -
+          chmod +x h3spec
+          ./h3spec --version || true
+
+      - name: Run full h3spec conformance suite against fulmar server
+        run: |
+          set -euo pipefail
+          chmod +x bin/h3-interop
+          work="$PWD/h3spec-work"
+          mkdir -p "$work/certs" "$work/www" "$work/logs"
+          openssl req -x509 -newkey ed25519 -nodes -days 2 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout "$work/certs/priv.key" -out "$work/certs/cert.pem"
+
+          sudo tcpdump -i lo udp port 4433 -w "$work/logs/h3spec.pcap" 2>/dev/null &
+          TCPDUMP_PID=$!
+          CERTS_DIR="$work/certs" WWW_DIR="$work/www" SSLKEYLOGFILE="$work/logs/keys.log" \
+            ./bin/h3-interop --h3-server 127.0.0.1:4433 > "$work/logs/server.log" 2>&1 &
+          SRV_PID=$!
+          cleanup() {
+            kill "$SRV_PID" 2>/dev/null || true
+            sudo kill "$TCPDUMP_PID" 2>/dev/null || true
+            wait "$SRV_PID" 2>/dev/null || true
+            wait "$TCPDUMP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if ss -uln | grep -q ':4433 '; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          # Excluded h3spec v0.1.15 checks (5 of 86; all other 81 must pass):
+          # 1. KeyUpdate in Handshake [TLS 6]: bytes behind ClientFinished in Handshake space are PROTOCOL_VIOLATION (RFC 9001 §4.1.3).
+          # 2. CRYPTO in 0-RTT [TLS 8.3]: waits for early data.
+          # 3. repeated setting identifier [HTTP/3 7.2.4]: unknown setting identifiers are ignored (RFC 9114 §7.2.4 receiver MAY).
+          # 4. over-long frame on a control stream [HTTP/3 7.1]: over-long GOAWAY is rejected immediately as H3_FRAME_ERROR without buffering (RFC 9114 §7.1 / §7.2.6).
+          # 5. encoder stream ends inside an instruction [QPACK 4.2]: with QPACK capacity 0, 0x3f already exceeds capacity and triggers QPACK_ENCODER_STREAM_ERROR (RFC 9204 §4.3.1).
+          ./h3spec -n -l "$work/logs/h3spec-keys.log" \
+            -s "MUST send unexpected_message TLS alert if KeyUpdate in Handshake is received [TLS 6]" \
+            -s "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]" \
+            -s "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]" \
+            -s "MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]" \
+            -s "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction [QPACK 4.2]" \
+            127.0.0.1 4433 | tee "$work/logs/h3spec.log"
+          python3 - "$work/logs/h3spec.log" <<'PY'
+          import pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          clean = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+          excluded = [
+              "MUST send unexpected_message TLS alert if KeyUpdate in Handshake is received [TLS 6]",
+              "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]",
+              "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]",
+              "MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]",
+              "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction [QPACK 4.2]",
+          ]
+          passed = [
+              m.group(1).strip()
+              for m in re.finditer(r"^\s+(.+?)\s+\[✔\]\s*$", clean, re.MULTILINE)
+          ]
+          summary = re.search(r"(\d+)\s+examples?,\s+(\d+)\s+failures?(?:,\s+(\d+)\s+pending)?", clean)
+          assert summary, "missing h3spec summary line"
+          total, failures, pending = int(summary.group(1)), int(summary.group(2)), int(summary.group(3) or 0)
+          assert failures == 0, f"h3spec reported {failures} failure(s)"
+          assert pending == 0, f"h3spec reported {pending} pending check(s)"
+          assert total == 81 and len(passed) == 81, (
+              f"expected exactly 81 passed examples (86 total minus 5 excluded), "
+              f"got summary={total} passed_lines={len(passed)}"
+          )
+          for title in excluded:
+              assert title not in passed, f"excluded check unexpectedly ran: {title}"
+          mandatory_pseudo = "MUST send H3_MESSAGE_ERROR if mandatory pseudo-header fields are absent [HTTP/3 4.3.1]"
+          assert mandatory_pseudo in passed, f"missing expected pass: {mandatory_pseudo}"
+          print(f"h3spec verified: {total}/86 passed, exactly {len(excluded)} excluded, 0 failures, 0 pending")
+          PY
+
+      - name: Upload traces, keys, and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-h3spec-logs
+          path: h3spec-work/logs/**
+          if-no-files-found: ignore
+
+  caddy-h3:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Pull pinned Caddy image
+        run: |
+          set -euo pipefail
+          docker pull "$CADDY_IMAGE"
+          docker run --rm "$CADDY_IMAGE" caddy version
+
+      - name: Run fulmar HTTP/3 client against Caddy (GET, POST, trailers)
+        run: |
+          set -euo pipefail
+          chmod +x bin/h3-interop
+          work="$PWD/caddy-work"
+          mkdir -p "$work/certs" "$work/logs"
+          openssl req -x509 -newkey ed25519 -nodes -days 2 \
+            -subj "/CN=fulmar-caddy-test-ca" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$work/certs/ca.key" -out "$work/certs/ca.pem"
+          openssl req -new -newkey ed25519 -nodes \
+            -subj "/CN=localhost" \
+            -keyout "$work/certs/priv.key" -out "$work/certs/leaf.csr"
+          cat <<'EXT' > "$work/certs/leaf.ext"
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EXT
+          openssl x509 -req -in "$work/certs/leaf.csr" \
+            -CA "$work/certs/ca.pem" -CAkey "$work/certs/ca.key" -CAcreateserial \
+            -days 2 -extfile "$work/certs/leaf.ext" -out "$work/certs/cert.pem"
+          chmod 644 "$work/certs/ca.pem" "$work/certs/cert.pem" "$work/certs/priv.key"
+
+          cat <<'CADDY' > "$work/Caddyfile"
+          {
+            admin off
+            auto_https disable_redirects
+            servers {
+              protocols h1 h2 h3
+            }
+          }
+
+          https://localhost:8443 {
+            tls /work/certs/cert.pem /work/certs/priv.key
+            reverse_proxy http://127.0.0.1:18080
+          }
+          CADDY
+
+          cat <<'PY' > "$work/backend.py"
+          import socketserver
+
+          class Handler(socketserver.StreamRequestHandler):
+              def handle(self):
+                  req_line = self.rfile.readline(4096)
+                  if not req_line:
+                      return
+                  parts = req_line.decode("ascii", "replace").strip().split()
+                  if len(parts) < 2:
+                      return
+                  method, path = parts[0], parts[1]
+                  headers = {}
+                  while True:
+                      line = self.rfile.readline(4096)
+                      if not line or line in (b"\r\n", b"\n"):
+                          break
+                      if b":" in line:
+                          k, v = line.split(b":", 1)
+                          headers[k.decode("ascii", "replace").strip().lower()] = v.decode("ascii", "replace").strip()
+
+                  body = bytearray()
+                  if headers.get("transfer-encoding", "").lower() == "chunked":
+                      while True:
+                          sz_line = self.rfile.readline(1024).strip()
+                          sz = int(sz_line.split(b";", 1)[0], 16)
+                          if sz == 0:
+                              while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                                  pass
+                              break
+                          body.extend(self.rfile.read(sz))
+                          self.rfile.read(2)
+                  elif "content-length" in headers:
+                      cl = int(headers["content-length"])
+                      if cl > 0:
+                          body.extend(self.rfile.read(cl))
+
+                  if path == "/get":
+                      payload = b"caddy-get-ok\n"
+                      resp = (
+                          b"HTTP/1.1 200 OK\r\n"
+                          b"Content-Type: text/plain\r\n"
+                          + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                          + b"Connection: close\r\n\r\n"
+                          + payload
+                      )
+                      self.wfile.write(resp)
+                  elif method == "POST" and path == "/echo":
+                      resp = (
+                          b"HTTP/1.1 200 OK\r\n"
+                          b"Content-Type: application/octet-stream\r\n"
+                          + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                          + b"Connection: close\r\n\r\n"
+                          + bytes(body)
+                      )
+                      self.wfile.write(resp)
+                  elif path == "/trailers":
+                      payload = b"caddy-trailers-body\n"
+                      resp = (
+                          b"HTTP/1.1 200 OK\r\n"
+                          b"Content-Type: text/plain\r\n"
+                          b"Transfer-Encoding: chunked\r\n"
+                          b"Trailer: X-Trailer\r\n"
+                          b"Connection: close\r\n\r\n"
+                          + f"{len(payload):x}\r\n".encode("ascii")
+                          + payload
+                          + b"\r\n0\r\nX-Trailer: caddy-h3-ok\r\n\r\n"
+                      )
+                      self.wfile.write(resp)
+                  else:
+                      self.wfile.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                  self.wfile.flush()
+
+          class Server(socketserver.ThreadingTCPServer):
+              allow_reuse_address = True
+
+          with Server(("127.0.0.1", 18080), Handler) as srv:
+              print("backend listening on 127.0.0.1:18080", flush=True)
+              srv.serve_forever()
+          PY
+
+          sudo tcpdump -i lo udp port 8443 -w "$work/logs/caddy-h3.pcap" 2>/dev/null &
+          TCPDUMP_PID=$!
+          python3 -u "$work/backend.py" > "$work/logs/backend.log" 2>&1 &
+          BACKEND_PID=$!
+          CADDY_PID=""
+          cleanup() {
+            docker rm -f caddy-h3-test >/dev/null 2>&1 || true
+            [ -n "$CADDY_PID" ] && kill "$CADDY_PID" 2>/dev/null || true
+            kill "$BACKEND_PID" 2>/dev/null || true
+            sudo kill "$TCPDUMP_PID" 2>/dev/null || true
+            wait "$BACKEND_PID" 2>/dev/null || true
+            wait "$TCPDUMP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          backend_ready=0
+          for _ in $(seq 1 30); do
+            if ss -tln | grep -q ':18080 '; then
+              backend_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$backend_ready" -ne 1 ]; then
+            echo "backend did not bind 127.0.0.1:18080" >&2
+            cat "$work/logs/backend.log" >&2 || true
+            exit 1
+          fi
+
+          docker run --rm --name caddy-h3-test --network host -v "$work:/work" "$CADDY_IMAGE" \
+            caddy run --config /work/Caddyfile --adapter caddyfile > "$work/logs/caddy.log" 2>&1 &
+          CADDY_PID=$!
+
+          caddy_ready=0
+          for _ in $(seq 1 30); do
+            if ss -uln | grep -q ':8443 '; then
+              caddy_ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$caddy_ready" -ne 1 ]; then
+            echo "caddy did not bind udp/8443" >&2
+            cat "$work/logs/caddy.log" >&2 || true
+            exit 1
+          fi
+
+          SSLKEYLOGFILE="$work/logs/keys.log" \
+            ./bin/h3-interop --h3-client \
+              --ca "$work/certs/ca.pem" \
+              --addr 127.0.0.1:8443 \
+              --sni localhost \
+              --suite caddy
+
+      - name: Upload traces, keys, and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-caddy-logs
+          path: caddy-work/logs/**
+          if-no-files-found: ignore
+
+  weekly-latest:
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 0') ||
+      (github.event_name == 'workflow_dispatch' && inputs.latest)
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Build fulmar-h3-interop Docker image
+        run: |
+          set -euo pipefail
+          cargo build -p h3-interop --release
+          stage="$(mktemp -d)"
+          cp target/release/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build -t fulmar-h3-interop:local "$stage"
+          rm -rf "$stage"
+
+      - name: Probe latest peer images (report-only)
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          docker pull martenseemann/quic-network-simulator:latest
+          mkdir -p runner latest-report
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:local",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+          cd runner
+          mkdir -p logs
+          for peer in quic-go ngtcp2 quiche quinn; do
+            python3 run.py -d -p quic -s "$peer" -c fulmar -t "handshake,transfer,http3" \
+              --log-dir "logs/${peer}_fulmar" --json "../latest-report/results_${peer}_fulmar.json" || true
+            python3 run.py -d -p quic -s fulmar -c "$peer" -t "handshake,transfer,http3" \
+              --log-dir "logs/fulmar_${peer}" --json "../latest-report/results_fulmar_${peer}.json" || true
+          done
+          for peer in nginx haproxy; do
+            python3 run.py -d -p quic -s "$peer" -c fulmar -t "handshake,transfer,http3" \
+              --log-dir "logs/${peer}_fulmar" --json "../latest-report/results_${peer}_fulmar.json" || true
+          done
+          python3 - <<'PY' | tee ../latest-report/summary.txt
+          import json, pathlib
+          for p in sorted(pathlib.Path("../latest-report").glob("results_*.json")):
+              data = json.loads(p.read_text())
+              for row in data.get("results", []):
+                  for cell in row:
+                      print(f"{p.name}: {cell.get('name')} -> {cell.get('result')}")
+          PY
+
+      - name: Upload weekly latest-image report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-weekly-latest-report
+          path: |
+            latest-report/**
+            runner/logs/**
+          if-no-files-found: ignore
