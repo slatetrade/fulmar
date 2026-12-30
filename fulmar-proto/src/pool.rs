@@ -279,6 +279,10 @@ impl PoolLimits {
   settings! {
     /// The connections to one origin that carry one request at a time, with those that are being
     /// made: 100. A request that finds no place waits.
+    ///
+    /// A dial goes on without its request only if a place is left for another one. So over
+    /// HTTP/1.1, where every caller dials, it ends with its request if there are fewer places than
+    /// callers at once.
     max_connections_per_origin, with_max_connections_per_origin: usize;
 
     /// The connections to one origin that many requests share, for each version: 1. A request that
@@ -304,6 +308,9 @@ impl PoolLimits {
     /// (such as HTTP/2) do not currently evict under this limit, and
     /// [`ErrorKind::PoolFull`](crate::ErrorKind::PoolFull) follows if no exclusive connection is
     /// idle.
+    ///
+    /// A dial that goes on without its request counts for up to 10 s more. A small limit feels
+    /// that: a request to another origin can get `PoolFull` meanwhile.
     max_connections, with_max_connections: usize;
 
     /// The idle connections to all origins together: 256. One more closes the one that has been

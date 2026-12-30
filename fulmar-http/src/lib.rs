@@ -157,7 +157,8 @@ impl<N: Net> ClientHandle<N> {
   ///
   /// Nothing is sent before the first poll. Dropping the future gives up on the request: if a
   /// connection had not yet started the exchange it returns to the pool, otherwise it closes. One
-  /// that is still being made goes on for the next request, for 10 s at most.
+  /// that is still being made goes on for the next request, for 10 s at most. On tokio it does so
+  /// only on the runtime of the client's first request, and ends on any other one.
   ///
   /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
   /// [`BodySource`] runs the application's code, so it moves only while the caller polls

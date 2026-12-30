@@ -20,8 +20,6 @@ use fulmar_proto::{
   pool::{PoolLimits, PoolStats, Want},
 };
 use state::{Mark, Permit};
-#[cfg(feature = "tokio")]
-use std::any::TypeId;
 use std::{
   any::Any,
   fmt,
@@ -91,12 +89,14 @@ impl<R: RuntimeLite> Tasks for RuntimeTasks<R> {
   }
 
   fn runtime() -> Option<RuntimeId> {
-    // A sleep of tokio panics when it is polled after the end of its runtime.
+    // A sleep of tokio panics when it is polled after the end of its runtime. `R` does not say
+    // whether it stands on tokio: an application can have one of its own.
     #[cfg(feature = "tokio")]
-    if TypeId::of::<R>() == TypeId::of::<agnostic_lite::tokio::TokioRuntime>() {
+    {
       let current = tokio::runtime::Handle::try_current();
-      return current.ok().map(|handle| handle.id());
+      current.ok().map(|handle| handle.id())
     }
+    #[cfg(not(feature = "tokio"))]
     None
   }
 }
@@ -131,6 +131,11 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
   /// The returned future is `Send` and must be polled inside the runtime `R`. Dropping it loses
   /// nothing. If it was making a connection the pool goes on with that, for 10 s at most, so that
   /// callers who all wait for less than a connection takes get one in the end.
+  ///
+  /// A task of the pool does that. The first checkout starts it on its own runtime, and when that
+  /// has ended the next one does. On any other runtime of tokio a connection that is being made
+  /// ends with its request. Where only `block_on` drives the runtime, nobody drives the task
+  /// between two calls of it, and the connection keeps its place until the next one.
   ///
   /// # Errors
   ///
