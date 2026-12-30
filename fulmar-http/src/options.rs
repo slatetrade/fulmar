@@ -351,9 +351,9 @@ impl ClientOptions {
   /// that says so, and each dial asks the port again.
   ///
   /// A connection is made over HTTP/3 first, and over TCP beside it if that has failed or takes too
-  /// long. If TCP is ready first, HTTP/3 goes on for as long as `connect` allows, or for 10 s if that
-  /// has no limit, and is there for the next request. Nothing goes over UDP to an origin behind a
-  /// proxy.
+  /// long. Both begin at once if the dial before ended with its request. If TCP is ready first,
+  /// HTTP/3 goes on for as long as `connect` allows, or for 10 s if that has no limit, and is there
+  /// for the next request. Nothing goes over UDP to an origin behind a proxy.
   ///
   /// [`with_versions`](Self::with_versions) says what is spoken over TCP, and does not name HTTP/3.
   ///
