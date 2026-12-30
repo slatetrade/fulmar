@@ -2312,6 +2312,15 @@ impl<Ro: Role> Conn<Ro> {
       // even while encoded frames still sit in `s.queue` (`TxState::Ending`). Drop the queue and
       // reset the send half here so a request reported `Unprocessed` can never be written later.
       self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+    } else if !Ro::IS_CLIENT
+      && self
+        .streams
+        .get(slot)
+        .is_some_and(|s| s.tunnel && s.tx == TxState::Open)
+    {
+      // RFC 9114 §4.4: cancelling a tunnel's read half with a code outside the client-abort set
+      // still ends an open server send half, while an `Ending` send half finishes cleanly.
+      self.cancel_with_end(slot, Code::REQUEST_CANCELLED, end, sc);
     }
     self.free(slot, sc);
   }
