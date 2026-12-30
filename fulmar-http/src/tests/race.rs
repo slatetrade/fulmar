@@ -1,18 +1,24 @@
 //! The race between HTTP/3 and TCP on tokio's paused clock, with dials that end when the test says so.
 
 use crate::{
-  Error, ErrorKind, Origin, Phase, RetryClass,
+  ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, RetryClass, Version,
+  http1::{Connector, Http},
   http3::{Http3, QuicDialer},
   race::{Dial, Other, QuicDial, Race, Won, counts},
 };
 use agnostic_lite::tokio::TokioRuntime;
+use fulmar_h2::H2;
 use fulmar_h3::ClientConnection;
+use fulmar_net::{Dialer, Forward, NetStream, Protocol as _};
 use std::{
   cell::Cell,
   future::{Future, pending},
   pin::{Pin, pin},
   rc::Rc,
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
   task::{Context, Poll, Waker},
   time::Duration,
 };
@@ -363,9 +369,11 @@ fn counts_is_for_the_origin() {
   }
 }
 
-/// Dials that never end, or fail at once.
-struct Dialer {
+/// Dials over HTTP/3 that never end, or fail at once.
+#[derive(Default)]
+struct StuckDialer {
   fails: bool,
+  dials: AtomicUsize,
 }
 
 struct Stuck {
@@ -389,8 +397,9 @@ impl QuicDial<ClientConnection> for Stuck {
   }
 }
 
-impl QuicDialer for Dialer {
+impl QuicDialer for StuckDialer {
   fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
+    self.dials.fetch_add(1, Ordering::Relaxed);
     Box::pin(Stuck { fails: self.fails })
   }
 }
@@ -406,7 +415,7 @@ async fn one_attempt() {
   let two = Origin::parse("https://two.example").unwrap();
   let unknown = Origin::parse("https://one.example:8443").unwrap();
   let at = || vec![one.clone(), two.clone()];
-  let h3 = Http3::over(Arc::new(Dialer { fails: false }), at());
+  let h3 = Http3::over(Arc::new(StuckDialer::default()), at());
 
   let first = h3.dial(&one).unwrap();
   assert!(h3.dial(&one).is_none(), "one is under way");
@@ -431,7 +440,11 @@ async fn one_attempt() {
   drop((other, last));
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
-  let h3 = Arc::new(Http3::over(Arc::new(Dialer { fails: true }), at()));
+  let fails = StuckDialer {
+    fails: true,
+    ..StuckDialer::default()
+  };
+  let h3 = Arc::new(Http3::over(Arc::new(fails), at()));
   let quic = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
@@ -445,4 +458,73 @@ async fn one_attempt() {
   assert!(h3.has_failed(&one) && !h3.has_failed(&two));
   assert!(h3.dial(&one).is_none());
   assert!(h3.dial(&two).is_some());
+}
+
+type TokioNet = agnostic_net::tokio::Net;
+type TokioTcp = <TokioNet as agnostic_net::Net>::TcpStream;
+
+/// Dials over TCP that never end, behind a proxy or not.
+#[derive(Clone)]
+struct StuckTcp {
+  is_proxied: bool,
+}
+
+impl Connector<TokioNet> for StuckTcp {
+  async fn dial(&self, _to: &Origin, _alpn: &[Version]) -> Result<NetStream<TokioTcp>, Error> {
+    pending().await
+  }
+
+  async fn dial_forward(&self, _to: &Origin) -> Result<Option<Forward<TokioNet>>, Error> {
+    pending().await
+  }
+
+  fn is_proxied(&self, _to: &Origin) -> bool {
+    self.is_proxied
+  }
+}
+
+/// A dial tries HTTP/3 at an https origin that somebody has named, without a proxy, and if the
+/// request may go over HTTP/3. A repeat over a lower version may not, also where HTTP/3 is known to
+/// work: HTTP/2 can say that it wants HTTP/1.1.
+#[tokio::test]
+async fn who_may_race() {
+  let named = Origin::parse("https://one.example").unwrap();
+  let origins = [
+    named.clone(),
+    Origin::parse("https://two.example").unwrap(),
+    Origin::parse("http://one.example:443").unwrap(),
+  ];
+  for versions in [&[Version::H2, Version::Http11][..], &[Version::Http11]] {
+    for is_proxied in [false, true] {
+      for to in &origins {
+        for at_most in [Version::Http11, Version::H2, Version::H3] {
+          let options = ClientOptions::new().with_versions(versions);
+          let split = options.validate_and_split().unwrap();
+          let dialer = Dialer::<TokioNet>::new(DialOptions::new()).unwrap();
+          let http = Http::with_connector(
+            StuckTcp { is_proxied },
+            H2::new(dialer, split.h2).unwrap(),
+            split.limits,
+            split.timeouts,
+            split.config.versions,
+            split.h2_prior_knowledge,
+          );
+          let quic = Arc::new(StuckDialer::default());
+          let h3 = Http3::over(quic.clone(), vec![named.clone()]);
+          let http = http.with_h3(Some(Arc::new(h3)));
+
+          let mut connect = http.connect(to, at_most);
+          assert!(poll_once(connect.as_mut()).is_pending());
+          let races = *to == named && !is_proxied && at_most == Version::H3;
+          let label = format!("{to}, at most {at_most:?}, {versions:?}, proxy: {is_proxied}");
+          let dials = quic.dials.load(Ordering::Relaxed);
+          assert_eq!(dials, usize::from(races), "{label}");
+
+          // HTTP/3 brings a shared connection, whatever TCP does.
+          let may_share = to.is_tls() && (!is_proxied || versions.contains(&Version::H2));
+          assert_eq!(http.only_exclusive(to), !may_share, "{label}");
+        }
+      }
+    }
+  }
 }

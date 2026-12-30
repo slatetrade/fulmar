@@ -1,0 +1,2335 @@
+//! HTTP/3 beside TCP over loopback: which connection has a request, how often a server has it, and
+//! what its caller hears.
+//!
+//! Each test has a [`World`] of its own: `serve` over TCP, and an engine with a script over UDP, on
+//! ports of the same number. Both write down each request that they have whole, under the number in
+//! its path.
+
+#![cfg(all(
+  feature = "tokio",
+  feature = "h3",
+  any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+))]
+
+use fulmar_h3::{
+  ServerOptions as QuicOptions,
+  engine::{
+    BodyRead, Code, ConnId, Engine, Event, RecvMeta, Server, ServerConfig as QuicConfig, ShardId,
+    StreamKey,
+  },
+};
+use fulmar_http::{
+  AcceptorOptions, BodyLength, Bytes, ClientOptions, DialOptions, ErrorKind, Exchange, Limits,
+  Origin, Phase, PoolLimits, PoolStats, ProxyOptions, Request, Response, ResponseHead, RetryClass,
+  SendError, ServeOptions, ServerOptions, StatusCode, Timeouts, TlsClient, TlsServer, Version, h3,
+  serve, tokio::ClientHandle,
+};
+#[cfg(feature = "tls-aws-lc-rs")]
+use fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+#[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+use fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+use fulmar_tls::{
+  SystemClock,
+  rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    crypto::Identity,
+    pki_types::{CertificateDer, PrivateKeyDer},
+  },
+};
+use futures_util::future::join_all;
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use std::{
+  collections::{BTreeMap, HashMap, VecDeque},
+  future::{Future, poll_fn},
+  io::Write as _,
+  net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  pin::{Pin, pin},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc,
+  },
+  task::{Context, Poll, Wake, Waker},
+  thread,
+  time::{Duration, Instant},
+};
+use tokio::{
+  io::{AsyncReadExt as _, AsyncWriteExt as _},
+  sync::{Notify, Semaphore, oneshot},
+  task::{JoinHandle, JoinSet},
+  time::sleep,
+};
+
+type TokioNet = agnostic_net::tokio::Net;
+
+const REJECTED: Code = Code::REQUEST_REJECTED;
+const FALLBACK: Code = Code::VERSION_FALLBACK;
+
+/// The number of the requests that only make a connection. Every server answers them, and nobody
+/// counts them.
+const WARM: u64 = 0;
+
+const fn ms(ms: u64) -> Duration {
+  Duration::from_millis(ms)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The servers
+// ---------------------------------------------------------------------------------------------
+
+/// One thing that the server over HTTP/3 does with a request that it has whole. One that expects a
+/// 100 is not waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+  /// Sends an interim answer.
+  Interim,
+  /// Does nothing until the client has seen what went before.
+  Pause,
+  /// Does nothing until [`Book::let_go`].
+  Hold,
+  /// Answers with the number of the request.
+  Answer(u16),
+  /// Begins an answer that has no end before `End`.
+  Begin,
+  End,
+  /// Answers that the other request is meant.
+  MovedTo(u64),
+  Reset(Code),
+  /// Closes the connection.
+  Close(Code),
+  /// Takes no new request on the connection.
+  GoAway,
+}
+
+type Steps = &'static [Step];
+
+const ANSWER: Steps = &[Step::Answer(200)];
+const SILENCE: Steps = &[];
+
+/// A request, for the script.
+struct Asked {
+  number: u64,
+  /// How many copies of it have come over HTTP/3 before this one.
+  copies: usize,
+  expects_continue: bool,
+}
+
+type Script = Arc<dyn Fn(&Asked) -> Steps + Send + Sync>;
+
+/// The first copy of each request gets `steps`. Every other one is answered.
+fn first_copy(steps: Steps) -> Script {
+  Arc::new(move |asked| if asked.copies == 0 { steps } else { ANSWER })
+}
+
+/// A request that a server has had whole.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+  number: u64,
+  over: Version,
+  /// The port of the client. It tells the connections apart.
+  from: u16,
+  /// The server goes on to say that it has done nothing with it, and that is so.
+  refused: bool,
+}
+
+/// What the servers of a world have seen.
+#[derive(Default)]
+struct Book {
+  /// In the order of time.
+  whole: Mutex<Vec<Entry>>,
+  /// The number of each request whose head has come over HTTP/3.
+  heads: Mutex<Vec<u64>>,
+  /// Handshakes over HTTP/3 that are done, and connections that are closed.
+  connected: AtomicUsize,
+  closed: AtomicUsize,
+  let_go: AtomicBool,
+}
+
+impl Book {
+  fn entries(&self, number: u64) -> Vec<Entry> {
+    let whole = self.whole.lock().unwrap();
+    whole
+      .iter()
+      .copied()
+      .filter(|entry| entry.number == number)
+      .collect()
+  }
+
+  /// The version of each copy.
+  fn versions(&self, number: u64) -> Vec<Version> {
+    let entries = self.entries(number);
+    entries.into_iter().map(|entry| entry.over).collect()
+  }
+
+  /// How many copies may have been acted on.
+  fn acted(&self, number: u64) -> usize {
+    let entries = self.entries(number);
+    entries.into_iter().filter(|entry| !entry.refused).count()
+  }
+
+  fn heads(&self, number: u64) -> usize {
+    let heads = self.heads.lock().unwrap();
+    heads.iter().filter(|&&head| head == number).count()
+  }
+
+  fn connected(&self) -> usize {
+    self.connected.load(Ordering::Acquire)
+  }
+
+  fn closed(&self) -> usize {
+    self.closed.load(Ordering::Acquire)
+  }
+
+  fn let_go(&self) {
+    self.let_go.store(true, Ordering::Release);
+  }
+}
+
+/// When the path to the server over HTTP/3 begins to pass on what a client sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+  Open,
+  /// So long after the first datagram of each client.
+  After(Duration),
+  /// Not before it is opened. Nothing is lost.
+  Shut,
+}
+
+/// One end of the path: a UDP socket of a client. Each attempt has its own.
+#[derive(Clone, Copy)]
+struct Client {
+  since: Instant,
+  /// Nothing that it sends arrives any more. What is sent to it does.
+  is_mute: bool,
+}
+
+/// The path between the clients and the server over HTTP/3. It stands before the engine, and has the
+/// port.
+struct Path {
+  gate: Mutex<Gate>,
+  clients: Mutex<HashMap<SocketAddr, Client>>,
+  /// How many datagrams have come to the port, lost or not.
+  arrived: AtomicUsize,
+  /// How many more may pass, both ways together. The rest is lost.
+  budget: AtomicUsize,
+}
+
+impl Path {
+  fn new() -> Arc<Self> {
+    Arc::new(Self {
+      gate: Mutex::new(Gate::Open),
+      clients: Mutex::new(HashMap::new()),
+      arrived: AtomicUsize::new(0),
+      budget: AtomicUsize::new(usize::MAX),
+    })
+  }
+
+  fn set_gate(&self, gate: Gate) {
+    *self.gate.lock().unwrap() = gate;
+  }
+
+  /// From now on only so many datagrams pass.
+  fn set_budget(&self, datagrams: usize) {
+    self.budget.store(datagrams, Ordering::Release);
+  }
+
+  fn arrived(&self) -> usize {
+    self.arrived.load(Ordering::Acquire)
+  }
+
+  /// How many attempts there have been.
+  fn attempts(&self) -> usize {
+    self.clients.lock().unwrap().len()
+  }
+
+  /// Nothing arrives any more from the clients that are there now.
+  fn mute(&self) {
+    for client in self.clients.lock().unwrap().values_mut() {
+      client.is_mute = true;
+    }
+  }
+
+  fn arrive(&self, from: SocketAddr) {
+    self.arrived.fetch_add(1, Ordering::AcqRel);
+    let mut clients = self.clients.lock().unwrap();
+    clients.entry(from).or_insert(Client {
+      since: Instant::now(),
+      is_mute: false,
+    });
+  }
+
+  fn is_open_for(&self, from: SocketAddr) -> bool {
+    match *self.gate.lock().unwrap() {
+      Gate::Open => true,
+      Gate::After(delay) => {
+        let clients = self.clients.lock().unwrap();
+        clients
+          .get(&from)
+          .is_none_or(|client| client.since.elapsed() >= delay)
+      }
+      Gate::Shut => false,
+    }
+  }
+
+  /// Whether one more datagram passes. The thread of the server alone asks.
+  fn passes(&self) -> bool {
+    let passes = self.budget.load(Ordering::Acquire) > 0;
+    if passes {
+      self.budget.fetch_sub(1, Ordering::AcqRel);
+    }
+    passes
+  }
+
+  fn passes_from(&self, from: SocketAddr) -> bool {
+    let is_mute = self
+      .clients
+      .lock()
+      .unwrap()
+      .get(&from)
+      .is_some_and(|client| client.is_mute);
+    !is_mute && self.passes()
+  }
+}
+
+/// What the test tells the server over HTTP/3 to do at once, with all of its connections.
+#[derive(Clone, Copy, Debug)]
+enum Order {
+  Close(Code),
+  GoAway,
+  /// Forgets them. Whoever goes on gets a stateless reset.
+  Forget,
+}
+
+/// The server over HTTP/3: a bare engine on a thread of its own.
+struct Quic {
+  orders: mpsc::Sender<(Order, mpsc::Sender<()>)>,
+  stop: Arc<AtomicBool>,
+  thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Quic {
+  fn start(
+    socket: UdpSocket,
+    config: Arc<QuicConfig>,
+    script: Script,
+    path: Arc<Path>,
+    book: Arc<Book>,
+  ) -> Self {
+    let (orders, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    socket.set_read_timeout(Some(ms(1))).unwrap();
+    let engine = QuicPeer::engine(&config);
+    let mut peer = QuicPeer {
+      socket,
+      config,
+      engine,
+      script,
+      path,
+      book,
+      conns: Vec::new(),
+      open: BTreeMap::new(),
+      held: VecDeque::new(),
+    };
+    let is_over = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
+      while !is_over.load(Ordering::Acquire) {
+        peer.turn(&rx);
+      }
+    });
+    Self {
+      orders,
+      stop,
+      thread: Some(thread),
+    }
+  }
+
+  /// Comes back when it is done and what it has to say is sent. Until then nothing else runs on this
+  /// thread, and so no client on a runtime of one thread sees anything of it.
+  fn order(&self, order: Order) {
+    let (done, is_done) = mpsc::channel();
+    self.orders.send((order, done)).unwrap();
+    is_done.recv_timeout(Duration::from_secs(20)).unwrap();
+  }
+}
+
+impl Drop for Quic {
+  fn drop(&mut self) {
+    self.stop.store(true, Ordering::Release);
+    if let Some(thread) = self.thread.take() {
+      let ended = thread.join();
+      assert!(ended.is_ok() || thread::panicking(), "the server panicked");
+    }
+  }
+}
+
+/// A request on the server over HTTP/3.
+struct Open {
+  number: u64,
+  from: u16,
+  /// What is still to be done.
+  steps: Steps,
+  /// Not before this moment.
+  at: Instant,
+  is_whole: bool,
+  expects_continue: bool,
+}
+
+struct QuicPeer {
+  socket: UdpSocket,
+  config: Arc<QuicConfig>,
+  engine: Engine<Server>,
+  script: Script,
+  path: Arc<Path>,
+  book: Arc<Book>,
+  conns: Vec<ConnId>,
+  open: BTreeMap<StreamKey, Open>,
+  held: VecDeque<(SocketAddr, Vec<u8>)>,
+}
+
+impl QuicPeer {
+  fn engine(config: &Arc<QuicConfig>) -> Engine<Server> {
+    Engine::<Server>::new(Arc::clone(config), ShardId::new(0), true, Instant::now()).unwrap()
+  }
+
+  fn turn(&mut self, orders: &mpsc::Receiver<(Order, mpsc::Sender<()>)>) {
+    let mut done = Vec::new();
+    while let Ok((order, reply)) = orders.try_recv() {
+      self.obey(order);
+      done.push(reply);
+    }
+    let now = Instant::now();
+    if self.engine.poll_timeout().is_some_and(|at| at <= now) {
+      self.engine.handle_timeout(now);
+    }
+    self.events();
+    self.steps();
+    self.transmit();
+    for reply in done {
+      let _ = reply.send(());
+    }
+    self.receive();
+  }
+
+  fn obey(&mut self, order: Order) {
+    let now = Instant::now();
+    match order {
+      Order::Close(code) => {
+        for &conn in &self.conns {
+          self.engine.abort(now, conn, code);
+        }
+      }
+      Order::GoAway => {
+        for &conn in &self.conns {
+          self.engine.shutdown(now, conn);
+        }
+      }
+      Order::Forget => {
+        self.engine = Self::engine(&self.config);
+        self.conns.clear();
+        self.open.clear();
+      }
+    }
+  }
+
+  fn events(&mut self) {
+    while let Some(event) = self.engine.poll_event() {
+      let now = Instant::now();
+      match event {
+        Event::Connected(conn) => {
+          self.conns.push(conn);
+          self.book.connected.fetch_add(1, Ordering::AcqRel);
+        }
+        Event::Closed(conn, _) => {
+          self.conns.retain(|&open| open != conn);
+          self.book.closed.fetch_add(1, Ordering::AcqRel);
+        }
+        Event::Head(key) => {
+          let Some(request) = self.engine.take_request(key) else {
+            continue;
+          };
+          let number = number_in(request.head().path());
+          let asked = Asked {
+            number,
+            copies: self.book.heads(number),
+            expects_continue: request.expects_continue(),
+          };
+          self.book.heads.lock().unwrap().push(number);
+          let steps = match number {
+            WARM => ANSWER,
+            _ => (self.script)(&asked),
+          };
+          let from = self
+            .engine
+            .info(key.conn())
+            .map_or(0, |conn| conn.remote().port());
+          let open = Open {
+            number,
+            from,
+            steps,
+            at: now,
+            is_whole: false,
+            expects_continue: asked.expects_continue,
+          };
+          self.open.insert(key, open);
+          self.read(key);
+        }
+        Event::Readable(key) => self.read(key),
+        Event::Failed(key) => {
+          let _ = self.engine.failure(key);
+          self.engine.release(now, key);
+          self.open.remove(&key);
+        }
+        _ => {}
+      }
+    }
+  }
+
+  fn read(&mut self, key: StreamKey) {
+    let Some(open) = self.open.get_mut(&key) else {
+      return;
+    };
+    loop {
+      let mut chunks = VecDeque::new();
+      match self
+        .engine
+        .read_body(Instant::now(), key, 64 * 1024, &mut chunks)
+      {
+        Ok(BodyRead::End) => {
+          if !open.is_whole {
+            open.is_whole = true;
+            self.book.whole.lock().unwrap().push(Entry {
+              number: open.number,
+              over: Version::H3,
+              from: open.from,
+              refused: matches!(open.steps, [Step::Reset(REJECTED), ..]),
+            });
+          }
+          return;
+        }
+        Ok(BodyRead::More) => {}
+        Ok(BodyRead::Wait) | Err(_) => return,
+      }
+    }
+  }
+
+  fn steps(&mut self) {
+    let keys: Vec<StreamKey> = self.open.keys().copied().collect();
+    for key in keys {
+      while self.step(key) {}
+    }
+  }
+
+  /// Does the next thing with one request. `false` if there is none now.
+  fn step(&mut self, key: StreamKey) -> bool {
+    let now = Instant::now();
+    let Some(open) = self.open.get_mut(&key) else {
+      return false;
+    };
+    let Some((step, rest)) = open.steps.split_first() else {
+      return false;
+    };
+    let begins = open.is_whole || open.expects_continue;
+    let is_held = *step == Step::Hold && !self.book.let_go.load(Ordering::Acquire);
+    if !begins || now < open.at || is_held {
+      return false;
+    }
+    open.steps = rest;
+    let text = open.number.to_string();
+    let is_over = match *step {
+      Step::Interim => {
+        let head = ResponseHead::new(StatusCode::EARLY_HINTS);
+        let _ = self.engine.inform(now, key, &head);
+        false
+      }
+      Step::Pause => {
+        open.at = now + ms(50);
+        false
+      }
+      Step::Hold => false,
+      Step::Answer(status) => {
+        let head = ResponseHead::new(StatusCode::new(status).unwrap());
+        let length = BodyLength::Exact(text.len() as u64);
+        let _ = self.engine.respond(now, key, &head, length, false);
+        let _ = self.engine.send(now, key, Bytes::from(text.into_bytes()));
+        let _ = self.engine.finish(now, key, None);
+        true
+      }
+      Step::Begin => {
+        let head = ResponseHead::new(StatusCode::OK);
+        let _ = self
+          .engine
+          .respond(now, key, &head, BodyLength::Unknown, false);
+        let _ = self.engine.send(now, key, Bytes::from(b"begun".to_vec()));
+        false
+      }
+      Step::End => {
+        let _ = self.engine.send(now, key, Bytes::from(b", done".to_vec()));
+        let _ = self.engine.finish(now, key, None);
+        true
+      }
+      Step::MovedTo(number) => {
+        let mut head = ResponseHead::new(StatusCode::TEMPORARY_REDIRECT);
+        let to = format!("/{number}");
+        head.fields_mut().append("location", to).unwrap();
+        let _ = self
+          .engine
+          .respond(now, key, &head, BodyLength::Exact(0), true);
+        true
+      }
+      Step::Reset(code) => {
+        self.engine.reset(now, key, code);
+        true
+      }
+      Step::Close(code) => {
+        self.engine.abort(now, key.conn(), code);
+        true
+      }
+      Step::GoAway => {
+        self.engine.shutdown(now, key.conn());
+        false
+      }
+    };
+    if is_over {
+      self.engine.release(now, key);
+      self.open.remove(&key);
+    }
+    !is_over
+  }
+
+  fn transmit(&mut self) {
+    let mut datagram = Vec::new();
+    while let Some(transmit) = self.engine.poll_transmit(Instant::now(), 1, &mut datagram) {
+      if self.path.passes() {
+        let _ = self.socket.send_to(&datagram, transmit.destination());
+      }
+    }
+  }
+
+  fn receive(&mut self) {
+    let mut datagram = [0; 2_048];
+    if let Ok((length, from)) = self.socket.recv_from(&mut datagram) {
+      self.path.arrive(from);
+      self.held.push_back((from, datagram[..length].to_vec()));
+    }
+    for _ in 0..self.held.len() {
+      let Some((from, datagram)) = self.held.pop_front() else {
+        break;
+      };
+      if !self.path.is_open_for(from) {
+        self.held.push_back((from, datagram));
+      } else if self.path.passes_from(from) {
+        self
+          .engine
+          .handle_datagrams(Instant::now(), &RecvMeta::new(from), &datagram);
+      }
+    }
+  }
+}
+
+fn number_in(path: &str) -> u64 {
+  path.trim_start_matches('/').parse().unwrap()
+}
+
+/// The server over TCP: `serve`, on a runtime and a thread of its own.
+struct Tcp {
+  stop: Option<oneshot::Sender<()>>,
+  thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Tcp {
+  fn start(listener: TcpListener, setup: &Setup, tls: Option<TlsServer>, book: Arc<Book>) -> Self {
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (dies, delay, closes) = (setup.tcp == OverTcp::Dies, setup.tcp_delay, setup.closes);
+    let handler = {
+      let dead = Arc::new(Notify::new());
+      let is_dead = Arc::clone(&dead);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let (book, dead) = (Arc::clone(&book), Arc::clone(&dead));
+        async move {
+          let over = exchange.info().version().unwrap_or(Version::Http11);
+          let from = exchange.info().peer().unwrap().port();
+          let (request, responder) = exchange.into_parts();
+          let number = number_in(request.head().path());
+          if request.into_body().collect(1 << 20).await.is_err() {
+            return;
+          }
+          book.whole.lock().unwrap().push(Entry {
+            number,
+            over,
+            from,
+            refused: false,
+          });
+          if dies && number != WARM {
+            // Everything of this server ends here, with this handler.
+            dead.notify_one();
+            return std::future::pending().await;
+          }
+          sleep(delay).await;
+          let mut answer = Response::new(StatusCode::OK).with_body(number.to_string());
+          if closes {
+            answer = answer.with_field("connection", "close").unwrap();
+          }
+          let _ = responder.respond(answer).await;
+        }
+      };
+      (handler, is_dead)
+    };
+    let mut accept = AcceptorOptions::new();
+    if let Some(tls) = tls {
+      accept = accept.with_tls(tls);
+    }
+    let thread = thread::spawn(move || {
+      let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+      runtime.block_on(async move {
+        let (handler, is_dead) = handler;
+        listener.set_nonblocking(true).unwrap();
+        let listener = agnostic_net::tokio::TcpListener::try_from(listener).unwrap();
+        let options = ServeOptions::new(ServerOptions::new(accept).unwrap());
+        let never = std::future::pending();
+        tokio::select! {
+          _ = serve::<TokioNet, _, _, _>(listener, options, handler, never) => {}
+          _ = stopped => {}
+          () = is_dead.notified() => {}
+        }
+      });
+    });
+    Self {
+      stop: Some(stop),
+      thread: Some(thread),
+    }
+  }
+}
+
+impl Drop for Tcp {
+  fn drop(&mut self) {
+    drop(self.stop.take());
+    if let Some(thread) = self.thread.take() {
+      let ended = thread.join();
+      assert!(ended.is_ok() || thread::panicking(), "the server panicked");
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The world
+// ---------------------------------------------------------------------------------------------
+
+/// Whom a client trusts, and what a server shows.
+struct Trust {
+  roots: RootCertStore,
+  identity: Arc<Identity<'static>>,
+  key: Vec<u8>,
+}
+
+impl Trust {
+  fn new() -> Self {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+
+    let params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let certificate: CertificateDer<'static> = params.signed_by(&key, &issuer).unwrap().into();
+    Self {
+      roots,
+      identity: Arc::new(Identity::from_cert_chain(vec![certificate]).unwrap()),
+      key: key.serialize_der(),
+    }
+  }
+
+  fn client(&self) -> TlsClient {
+    let config =
+      ClientConfig::builder_with_details(Arc::new(DEFAULT_PROVIDER), Arc::new(SystemClock))
+        .with_root_certificates(self.roots.clone())
+        .with_no_client_auth()
+        .unwrap();
+    TlsClient::from_config(Arc::new(config))
+  }
+
+  fn server(&self, versions: &[Version]) -> TlsServer {
+    let config =
+      ServerConfig::builder_with_details(Arc::new(DEFAULT_PROVIDER), Arc::new(SystemClock))
+        .with_no_client_auth()
+        .with_single_cert(
+          Arc::clone(&self.identity),
+          PrivateKeyDer::Pkcs8(self.key.clone().into()),
+        )
+        .unwrap();
+    TlsServer::from_config(config, versions).unwrap()
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverTcp {
+  Answers,
+  /// Has a request whole, and is gone.
+  Dies,
+  /// Nobody listens.
+  Absent,
+  /// Takes a connection, and says nothing.
+  Silent,
+  /// Its certificate is of somebody else.
+  Untrusted,
+  /// Answers without TLS.
+  Plain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverUdp {
+  Served,
+  /// Nobody listens.
+  Closed,
+  /// Its certificate is of somebody else.
+  Untrusted,
+}
+
+#[derive(Clone)]
+struct Setup {
+  udp: OverUdp,
+  tcp: OverTcp,
+  /// What the server over TCP speaks.
+  versions: &'static [Version],
+  tcp_delay: Duration,
+  /// The server over TCP closes each connection behind one answer.
+  closes: bool,
+  /// How many requests may be open at once over HTTP/3.
+  streams: u32,
+  script: Script,
+}
+
+impl Default for Setup {
+  fn default() -> Self {
+    Self {
+      udp: OverUdp::Served,
+      tcp: OverTcp::Answers,
+      versions: &[Version::H2, Version::Http11],
+      tcp_delay: Duration::ZERO,
+      closes: false,
+      streams: 100,
+      script: Arc::new(|_| ANSWER),
+    }
+  }
+}
+
+/// An origin with its two servers. The numbers of its requests have two digits at least.
+struct World {
+  port: u16,
+  trust: Trust,
+  setup: Setup,
+  path: Arc<Path>,
+  book: Arc<Book>,
+  quic: Option<Quic>,
+  _tcp: Option<Tcp>,
+  /// These two hold the port of a server that is silent or not there.
+  silent: Option<TcpListener>,
+  _absent: Option<tokio::net::TcpSocket>,
+  last: AtomicU64,
+}
+
+impl World {
+  fn new(setup: Setup) -> Self {
+    let trust = Trust::new();
+    let others = Trust::new();
+    let (path, book) = (Path::new(), Arc::new(Book::default()));
+
+    // Both ports have the same number, so it has to be free twice.
+    let (udp, tcp, absent) = loop {
+      let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+      let addr = udp.local_addr().unwrap();
+      if setup.tcp == OverTcp::Absent {
+        let absent = tokio::net::TcpSocket::new_v4().unwrap();
+        if absent.bind(addr).is_ok() {
+          break (udp, None, Some(absent));
+        }
+      } else if let Ok(tcp) = TcpListener::bind(addr) {
+        break (udp, Some(tcp), None);
+      }
+    };
+    let port = udp.local_addr().unwrap().port();
+
+    let tls = match setup.tcp {
+      OverTcp::Plain => None,
+      OverTcp::Untrusted => Some(others.server(setup.versions)),
+      _ => Some(trust.server(setup.versions)),
+    };
+    let (tcp, silent) = match (tcp, setup.tcp) {
+      (Some(listener), OverTcp::Silent) => (None, Some(listener)),
+      (Some(listener), _) => (
+        Some(Tcp::start(listener, &setup, tls, Arc::clone(&book))),
+        None,
+      ),
+      (None, _) => (None, None),
+    };
+    let mut world = Self {
+      port,
+      trust,
+      setup,
+      path,
+      book,
+      quic: None,
+      _tcp: tcp,
+      silent,
+      _absent: absent,
+      last: AtomicU64::new(9),
+    };
+    match world.setup.udp {
+      OverUdp::Served => world.serve_quic(udp, None),
+      OverUdp::Untrusted => world.serve_quic(udp, Some(&others)),
+      OverUdp::Closed => drop(udp),
+    }
+    world
+  }
+
+  fn serve_quic(&mut self, socket: UdpSocket, trust: Option<&Trust>) {
+    let tls = trust.unwrap_or(&self.trust).server(&[Version::Http11]);
+    // Small heads, so that a test can send one that is too large.
+    let common = Limits::server()
+      .with_max_head_bytes(2_000)
+      .with_max_fields(20);
+    let limits = fulmar_h3::Limits::server()
+      .with_common(common)
+      .with_max_request_streams(self.setup.streams);
+    let options = QuicOptions::new(Arc::clone(tls.quic_config())).with_limits(limits);
+    self.quic = Some(Quic::start(
+      socket,
+      QuicConfig::new(options).unwrap(),
+      Arc::clone(&self.setup.script),
+      Arc::clone(&self.path),
+      Arc::clone(&self.book),
+    ));
+  }
+
+  fn quic(&self) -> &Quic {
+    self.quic.as_ref().unwrap()
+  }
+
+  fn origin(&self) -> Origin {
+    Origin::parse(&format!("https://127.0.0.1:{}", self.port)).unwrap()
+  }
+
+  /// A client that knows of no HTTP/3.
+  fn tcp_options(&self) -> ClientOptions {
+    let options = ClientOptions::new().with_dial(DialOptions::new().with_tls(self.trust.client()));
+    #[cfg(feature = "decompress")]
+    let options = options.with_decompress(false);
+    options
+  }
+
+  fn options(&self) -> ClientOptions {
+    self.tcp_options().with_http3_at([self.origin()])
+  }
+
+  fn client(&self) -> ClientHandle {
+    ClientHandle::new(self.options()).unwrap()
+  }
+
+  fn number(&self) -> u64 {
+    self.last.fetch_add(1, Ordering::Relaxed) + 1
+  }
+
+  fn url(&self, number: u64) -> String {
+    format!("https://127.0.0.1:{}/{number}", self.port)
+  }
+
+  fn get(&self, number: u64) -> Request {
+    Request::get(&self.url(number)).unwrap()
+  }
+
+  fn order(&self, number: u64, mark: Mark) -> Request {
+    let order = Request::post(&self.url(number))
+      .unwrap()
+      .with_body(format!("order {number}"));
+    match mark {
+      Mark::Order => order,
+      Mark::Marked => order.with_idempotent(true),
+      Mark::NoRepeat => order.with_idempotent(true).with_retry(false),
+    }
+  }
+
+  /// How many connections a silent server has got.
+  fn silent_connections(&self) -> usize {
+    let silent = self.silent.as_ref().unwrap();
+    silent.set_nonblocking(true).unwrap();
+    std::iter::from_fn(|| silent.accept().ok()).count()
+  }
+
+  /// Gives a client an open connection over HTTP/3, also on a machine that is so busy that TCP is
+  /// first.
+  async fn warm(&self, client: &ClientHandle) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while hear(WARM, client.send_request(self.get(WARM)).await).await != answer(200, Version::H3) {
+      assert!(Instant::now() < until, "no connection over HTTP/3");
+      sleep(ms(5)).await;
+    }
+  }
+
+  /// Asserts that an order that nobody has marked goes over TCP, and that nobody tries HTTP/3 for it.
+  async fn next_goes_over_tcp(&self, client: &ClientHandle) {
+    let (number, attempts) = (self.number(), self.path.attempts());
+    let heard = hear(
+      number,
+      client.send_request(self.order(number, Mark::Order)).await,
+    );
+    assert_eq!(heard.await, answer(200, Version::H2), "the next order");
+    assert_eq!(self.book.versions(number), [Version::H2]);
+    assert_eq!(self.path.attempts(), attempts, "HTTP/3 was tried again");
+  }
+}
+
+/// What the caller of a request has said about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+  /// Nothing.
+  Order,
+  /// It may arrive twice.
+  Marked,
+  /// It may, and the client is not to send it again by itself.
+  NoRepeat,
+}
+
+const MARKS: [Mark; 3] = [Mark::Order, Mark::Marked, Mark::NoRepeat];
+
+/// What the caller of a request hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+  Answer(u16, Version),
+  /// An answer whose body did not come to its end.
+  Cut,
+  /// The kind, the class and the code.
+  Failed(ErrorKind, RetryClass, Option<u64>),
+}
+
+const fn answer(status: u16, over: Version) -> Heard {
+  Heard::Answer(status, over)
+}
+
+fn failed(kind: ErrorKind, class: RetryClass, code: impl Into<Option<Code>>) -> Heard {
+  Heard::Failed(kind, class, code.into().map(Code::get))
+}
+
+async fn hear(number: u64, result: Result<Response, SendError>) -> Heard {
+  match result {
+    Ok(response) => {
+      let status = response.status().code();
+      let over = response.info().and_then(|info| info.version()).unwrap();
+      match response.into_body().collect(1_024).await {
+        Ok(body) => {
+          let expected = number.to_string().into_bytes();
+          assert_eq!(body, expected, "this is the answer to another request");
+          Heard::Answer(status, over)
+        }
+        Err(_) => Heard::Cut,
+      }
+    }
+    Err(failed) => {
+      let (error, request) = failed.into_parts();
+      if error.retry_class() == RetryClass::Unprocessed {
+        assert!(request.is_some(), "it comes back: {error:?}");
+      }
+      Heard::Failed(error.kind(), error.retry_class(), error.code())
+    }
+  }
+}
+
+/// Sends a request in a task of its own.
+fn begin(client: &ClientHandle, request: Request) -> JoinHandle<Result<Response, SendError>> {
+  let client = client.clone();
+  tokio::spawn(async move { client.send_request(request).await })
+}
+
+async fn eventually(what: &str, mut is_so: impl FnMut() -> bool) {
+  let until = Instant::now() + Duration::from_secs(20);
+  while !is_so() {
+    assert!(Instant::now() < until, "{what}");
+    sleep(ms(2)).await;
+  }
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+  future.poll(&mut Context::from_waker(waker))
+}
+
+/// The tasks on the runtime of the test. The servers are not on it.
+fn tasks() -> usize {
+  tokio::runtime::Handle::current()
+    .metrics()
+    .num_alive_tasks()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rows: what ends a request over HTTP/3, what its caller hears, and where the second copy goes
+// ---------------------------------------------------------------------------------------------
+
+mod every_row {
+  use super::*;
+
+  /// One order over an open connection, and what became of it.
+  struct Ran {
+    world: World,
+    client: ClientHandle,
+    mark: Mark,
+    number: u64,
+    heard: Heard,
+  }
+
+  impl Ran {
+    /// The first copy gets `steps`, and a second one is answered.
+    async fn new(steps: Steps, mark: Mark) -> Self {
+      let setup = Setup {
+        script: first_copy(steps),
+        ..Setup::default()
+      };
+      Self::with(setup, mark, |options| options).await
+    }
+
+    async fn with(
+      setup: Setup,
+      mark: Mark,
+      change: impl FnOnce(ClientOptions) -> ClientOptions,
+    ) -> Self {
+      let world = World::new(setup);
+      let client = ClientHandle::new(change(world.options())).unwrap();
+      world.warm(&client).await;
+      let number = world.number();
+      let heard = hear(number, client.send_request(world.order(number, mark)).await).await;
+      Self {
+        world,
+        client,
+        mark,
+        number,
+        heard,
+      }
+    }
+
+    /// Asserts what its caller has heard, and which servers have had it.
+    fn is(&self, heard: Heard, versions: &[Version]) {
+      let had = self.world.book.versions(self.number);
+      assert_eq!((self.heard, &had[..]), (heard, versions), "{:?}", self.mark);
+    }
+  }
+
+  /// The pool gives a connection to one that waits, and that looks at it only when it is closed. So
+  /// no octet of the request has left, whatever the connection has said.
+  #[tokio::test]
+  async fn h1_the_handle_finds_the_connection_closed() {
+    for code in [Some(FALLBACK), Some(Code::INTERNAL_ERROR), None] {
+      for mark in MARKS {
+        let world = World::new(Setup::default());
+        // Without a code: our own side closes a connection that is idle for half of this.
+        let idle = Timeouts::client().with_idle(Some(Duration::from_secs(1)));
+        let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
+        // The first one dials, and the second one waits for the end of that.
+        let (first, second) = (world.number(), world.number());
+        let mut dials = pin!(client.send_request(world.order(first, Mark::Order)));
+        let mut waits = pin!(client.send_request(world.order(second, mark)));
+        assert!(poll_once(dials.as_mut(), Waker::noop()).is_pending());
+        assert!(poll_once(waits.as_mut(), Waker::noop()).is_pending());
+        let over = match hear(first, dials.await).await {
+          Heard::Answer(200, over) => over,
+          other => panic!("the first one: {other:?}"),
+        };
+        if over != Version::H3 {
+          // TCP was first on a busy machine: the second one has another connection.
+          continue;
+        }
+        if let Some(code) = code {
+          world.quic().order(Order::Close(code));
+        }
+        eventually("the connection is closed", || {
+          client.stats() == PoolStats::default()
+        })
+        .await;
+
+        let heard = hear(second, waits.await).await;
+        let copies = world.book.versions(second);
+        let label = format!("{code:?}, {mark:?}");
+        match (code, mark) {
+          (Some(FALLBACK), Mark::Order | Mark::Marked) => {
+            assert_eq!(heard, answer(200, Version::H2), "{label}");
+            assert_eq!(copies, [Version::H2], "{label}");
+          }
+          (Some(FALLBACK), Mark::NoRepeat) => {
+            let expected = failed(ErrorKind::OtherVersion, RetryClass::Unprocessed, FALLBACK);
+            assert_eq!(heard, expected, "{label}");
+            assert_eq!(copies, [], "{label}");
+          }
+          (Some(_), Mark::Order | Mark::Marked) => {
+            assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
+            assert_eq!(copies.len(), 1, "{label}");
+          }
+          // Without a code it goes to a fresh connection only if this one was in the pool before.
+          (Some(_), Mark::NoRepeat) | (None, _) => {
+            let expected = failed(ErrorKind::Closed, RetryClass::Unprocessed, code);
+            assert_eq!(heard, expected, "{label}");
+            assert_eq!(copies, [], "{label}");
+          }
+        }
+        if code == Some(FALLBACK) {
+          world.next_goes_over_tcp(&client).await;
+        }
+      }
+    }
+  }
+
+  /// One order has the only stream, and the next one waits for it when the connection ends. None of
+  /// its octets has left. `None`: the path is dead.
+  #[tokio::test]
+  async fn h2_it_waits_for_a_stream() {
+    for order in [
+      Some(Order::Close(FALLBACK)),
+      Some(Order::Close(Code::INTERNAL_ERROR)),
+      Some(Order::GoAway),
+      None,
+    ] {
+      let runs = MARKS.map(|mark| async move {
+        let world = World::new(Setup {
+          streams: 1,
+          script: Arc::new(|asked| match asked.number {
+            10 => &[Step::Hold, Step::Answer(200)],
+            _ => ANSWER,
+          }),
+          ..Setup::default()
+        });
+        let idle = Timeouts::client().with_idle(Some(ms(1_500)));
+        let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
+        world.warm(&client).await;
+
+        let (first, second) = (world.number(), world.number());
+        let has_it = client.send_request(world.order(first, Mark::Order));
+        let waits = client.send_request(world.order(second, mark));
+        let ends = async {
+          eventually("the first one is there", || {
+            world.book.versions(first).len() == 1
+          })
+          .await;
+          // The other one was begun with it. It has been in the queue for longer than this.
+          sleep(ms(50)).await;
+          match order {
+            Some(order) => world.quic().order(order),
+            None => return world.path.mute(),
+          }
+          sleep(ms(200)).await;
+          world.book.let_go();
+        };
+        let (first, waits, ()) = tokio::join!(has_it, waits, ends);
+        let label = format!("{order:?}, {mark:?}");
+
+        // The one that has the stream is another row: H8, H10, and an exchange that goes on.
+        let heard = hear(10, first).await;
+        let expected = match order {
+          Some(Order::Close(FALLBACK)) => {
+            failed(ErrorKind::OtherVersion, RetryClass::Unknown, FALLBACK)
+          }
+          Some(Order::Close(code)) => failed(ErrorKind::Closed, RetryClass::Unknown, code),
+          Some(_) => answer(200, Version::H3),
+          None => failed(ErrorKind::Closed, RetryClass::Unknown, None),
+        };
+        assert_eq!(heard, expected, "{label}");
+
+        let heard = hear(second, waits).await;
+        let copies = world.book.versions(second);
+        if mark == Mark::NoRepeat {
+          let (kind, code) = match order {
+            Some(Order::Close(FALLBACK)) => (ErrorKind::OtherVersion, Some(FALLBACK)),
+            Some(Order::Close(code)) => (ErrorKind::Closed, Some(code)),
+            Some(_) => (ErrorKind::Closed, Some(Code::NO_ERROR)),
+            None => (ErrorKind::Closed, None),
+          };
+          assert_eq!(
+            heard,
+            failed(kind, RetryClass::Unprocessed, code),
+            "{label}"
+          );
+          assert_eq!(copies, [], "{label}");
+        } else if matches!(order, Some(Order::Close(FALLBACK))) {
+          assert_eq!(heard, answer(200, Version::H2), "{label}");
+          assert_eq!(copies, [Version::H2], "{label}");
+        } else {
+          assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
+          assert_eq!(copies.len(), 1, "{label}");
+        }
+      });
+      join_all(runs).await;
+    }
+  }
+
+  /// It waits, and a clock of ours or a limit ends that. Nobody sends it again.
+  #[tokio::test]
+  async fn h3_a_clock_or_a_limit_ends_the_wait() {
+    #[derive(Clone, Copy, Debug)]
+    enum Limit {
+      PoolWait,
+      Total,
+      Queue,
+      Head,
+    }
+    for limit in [Limit::PoolWait, Limit::Total, Limit::Queue, Limit::Head] {
+      for mark in MARKS {
+        let world = World::new(Setup {
+          streams: 1,
+          script: Arc::new(|asked| match asked.number {
+            10 => &[Step::Hold, Step::Answer(200)],
+            _ => ANSWER,
+          }),
+          ..Setup::default()
+        });
+        let mut options = world.options();
+        if matches!(limit, Limit::PoolWait) {
+          options = options.with_timeouts(Timeouts::client().with_pool_wait(Some(ms(300))));
+        }
+        if matches!(limit, Limit::Queue) {
+          options = options.with_pool(PoolLimits::default().with_max_waiters_per_origin(1));
+        }
+        let client = ClientHandle::new(options).unwrap();
+        world.warm(&client).await;
+
+        let holds = begin(&client, world.order(world.number(), Mark::Order));
+        eventually("the first one is there", || {
+          world.book.versions(10).len() == 1
+        })
+        .await;
+        let mut before = None;
+        if matches!(limit, Limit::Queue) {
+          let number = world.number();
+          let order = world.order(number, Mark::Order);
+          before = Some((number, begin(&client, order)));
+          sleep(ms(50)).await;
+        }
+        let number = world.number();
+        let mut order = world.order(number, mark);
+        let expected = match limit {
+          Limit::PoolWait => ErrorKind::Timeout(Phase::PoolWait),
+          Limit::Total => {
+            order = order.with_total_timeout(ms(300));
+            ErrorKind::Timeout(Phase::Total)
+          }
+          Limit::Queue => ErrorKind::PoolFull,
+          Limit::Head => {
+            // It is looked at when it gets a stream.
+            order = order.with_field("x-large", "x".repeat(4_000)).unwrap();
+            world.book.let_go();
+            ErrorKind::InvalidMessage
+          }
+        };
+        let heard = hear(number, client.send_request(order).await).await;
+        let label = format!("{limit:?}, {mark:?}");
+        let expected = failed(expected, RetryClass::Unprocessed, None);
+        assert_eq!(heard, expected, "{label}");
+        world.book.let_go();
+        let first = hear(10, holds.await.unwrap()).await;
+        assert_eq!(first, answer(200, Version::H3), "{label}");
+        if let Some((number, before)) = before {
+          let before = hear(number, before.await.unwrap()).await;
+          assert_eq!(before, answer(200, Version::H3), "{label}");
+        }
+        assert_eq!(world.book.versions(number), [], "{label}");
+      }
+    }
+  }
+
+  /// The order is on its way when the server says up to where it has taken requests.
+  #[tokio::test]
+  async fn h4_goaway_leaves_its_stream_out() {
+    for mark in MARKS {
+      let world = World::new(Setup::default());
+      let client = world.client();
+      world.warm(&client).await;
+      // What it sends from now on is lost, and what the server says arrives.
+      world.path.mute();
+      let (number, arrived) = (world.number(), world.path.arrived());
+      let order = begin(&client, world.order(number, mark));
+      eventually("the order has left", || world.path.arrived() > arrived).await;
+      world.quic().order(Order::GoAway);
+
+      let heard = hear(number, order.await.unwrap()).await;
+      let copies = world.book.versions(number);
+      if mark == Mark::NoRepeat {
+        let expected = failed(ErrorKind::Closed, RetryClass::Unprocessed, Code::NO_ERROR);
+        assert_eq!(heard, expected);
+        assert_eq!(copies, []);
+      } else {
+        assert!(
+          matches!(heard, Heard::Answer(200, _)),
+          "{mark:?}: {heard:?}"
+        );
+        assert_eq!(copies.len(), 1, "{mark:?}");
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn h5_the_stream_is_rejected() {
+    for mark in MARKS {
+      let ran = Ran::new(&[Step::Reset(REJECTED)], mark).await;
+      if mark == Mark::NoRepeat {
+        ran.is(
+          failed(ErrorKind::Reset, RetryClass::Unprocessed, REJECTED),
+          &[Version::H3],
+        );
+      } else {
+        ran.is(answer(200, Version::H3), &[Version::H3, Version::H3]);
+      }
+    }
+  }
+
+  /// The server has the order, and says that it does not serve it over HTTP/3. That is no word that
+  /// nothing was done. A download keeps the connection open, and it goes on, but nobody gets into it
+  /// any more.
+  #[tokio::test]
+  async fn h6_version_fallback_on_the_stream() {
+    const DOWNLOAD: u64 = 10;
+    let refusals: [Steps; 2] = [
+      &[Step::Reset(FALLBACK)],
+      &[Step::Interim, Step::Pause, Step::Reset(FALLBACK)],
+    ];
+    for refusal in refusals {
+      for redirects in [0, 3] {
+        for mark in MARKS {
+          let world = World::new(Setup {
+            script: Arc::new(move |asked| match asked.number {
+              DOWNLOAD => &[Step::Begin, Step::Hold, Step::End],
+              _ => refusal,
+            }),
+            ..Setup::default()
+          });
+          let client = ClientHandle::new(world.options().with_redirects(redirects)).unwrap();
+          world.warm(&client).await;
+          let download = client
+            .send_request(world.get(world.number()))
+            .await
+            .unwrap();
+          let (number, attempts) = (world.number(), world.path.attempts());
+
+          let heard = hear(number, client.send_request(world.order(number, mark)).await).await;
+          let copies = world.book.versions(number);
+          let label = format!("{refusal:?}, {mark:?}, redirects: {redirects}");
+          if mark == Mark::Marked {
+            assert_eq!(heard, answer(200, Version::H2), "{label}");
+            assert_eq!(copies, [Version::H3, Version::H2], "{label}");
+          } else {
+            let expected = failed(ErrorKind::OtherVersion, RetryClass::Unknown, FALLBACK);
+            assert_eq!(heard, expected, "{label}");
+            assert_eq!(copies, [Version::H3], "{label}");
+          }
+          assert_eq!(world.path.attempts(), attempts, "{label}: a repeat raced");
+
+          world.next_goes_over_tcp(&client).await;
+          world.book.let_go();
+          let body = download.into_body().collect(1_024).await.unwrap();
+          assert_eq!(body, b"begun, done", "{label}: what was open goes on");
+        }
+      }
+    }
+  }
+
+  /// A server that has begun to answer has read the request, whatever it says then.
+  #[tokio::test]
+  async fn h7_a_refusal_behind_an_interim_answer() {
+    for mark in MARKS {
+      let steps = &[Step::Interim, Step::Pause, Step::Reset(REJECTED)];
+      let ran = Ran::new(steps, mark).await;
+      ran.is(
+        failed(ErrorKind::Reset, RetryClass::Unknown, REJECTED),
+        &[Version::H3],
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn h8_version_fallback_on_the_connection() {
+    for redirects in [0, 3] {
+      for mark in MARKS {
+        let setup = Setup {
+          script: first_copy(&[Step::Close(FALLBACK)]),
+          ..Setup::default()
+        };
+        let ran = Ran::with(setup, mark, |options| options.with_redirects(redirects)).await;
+        if mark == Mark::Marked {
+          ran.is(answer(200, Version::H2), &[Version::H3, Version::H2]);
+        } else {
+          ran.is(
+            failed(ErrorKind::OtherVersion, RetryClass::Unknown, FALLBACK),
+            &[Version::H3],
+          );
+        }
+        ran.world.next_goes_over_tcp(&ran.client).await;
+      }
+    }
+  }
+
+  /// Nothing was heard for a second, then an order goes out, and the server does not know the
+  /// connection any more, or nothing comes back until QUIC gives up.
+  #[tokio::test]
+  async fn h9_an_idle_connection_has_been_forgotten() {
+    let runs = [true, false].into_iter().flat_map(|resets| {
+      MARKS.map(|mark| async move {
+        let world = World::new(Setup::default());
+        // Our own side closes a connection that has been idle for half of it.
+        let idle = Timeouts::client().with_idle(Some(Duration::from_secs(4)));
+        let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
+        world.warm(&client).await;
+        sleep(ms(1_200)).await;
+        if resets {
+          world.quic().order(Order::Forget);
+        } else {
+          world.path.mute();
+        }
+
+        let number = world.number();
+        let heard = hear(number, client.send_request(world.order(number, mark)).await).await;
+        let copies = world.book.versions(number);
+        let label = format!("{mark:?}, reset: {resets}");
+        if mark == Mark::Marked {
+          assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
+          assert_eq!(copies.len(), 1, "{label}");
+        } else {
+          let expected = failed(ErrorKind::Closed, RetryClass::IdleClosed, None);
+          assert_eq!(heard, expected, "{label}");
+          assert_eq!(copies, [], "{label}");
+        }
+      })
+    });
+    join_all(runs).await;
+  }
+
+  #[tokio::test]
+  async fn h10_the_connection_ends_in_another_way() {
+    let ends: [(Code, Steps); 2] = [
+      (Code::NO_ERROR, &[Step::Close(Code::NO_ERROR)]),
+      (Code::INTERNAL_ERROR, &[Step::Close(Code::INTERNAL_ERROR)]),
+    ];
+    for (code, steps) in ends {
+      for mark in MARKS {
+        let ran = Ran::new(steps, mark).await;
+        ran.is(
+          failed(ErrorKind::Closed, RetryClass::Unknown, code),
+          &[Version::H3],
+        );
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn h11_the_stream_is_reset_with_another_code() {
+    let ends: [(Code, Steps); 3] = [
+      (Code::NO_ERROR, &[Step::Reset(Code::NO_ERROR)]),
+      (Code::INTERNAL_ERROR, &[Step::Reset(Code::INTERNAL_ERROR)]),
+      (
+        Code::REQUEST_CANCELLED,
+        &[Step::Reset(Code::REQUEST_CANCELLED)],
+      ),
+    ];
+    for (code, steps) in ends {
+      for mark in MARKS {
+        let ran = Ran::new(steps, mark).await;
+        ran.is(
+          failed(ErrorKind::Reset, RetryClass::Unknown, code),
+          &[Version::H3],
+        );
+      }
+    }
+  }
+
+  /// The server has it, and one of our clocks is over, or its answer is not one.
+  #[tokio::test]
+  async fn h12_a_clock_or_a_fault_of_the_answer_ends_it() {
+    for mark in MARKS {
+      let silent = || Setup {
+        script: first_copy(SILENCE),
+        ..Setup::default()
+      };
+      let ran = Ran::with(silent(), mark, |options| {
+        options.with_timeouts(Timeouts::client().with_response_head(Some(ms(300))))
+      })
+      .await;
+      let clock = ErrorKind::Timeout(Phase::ResponseHead);
+      ran.is(failed(clock, RetryClass::Unknown, None), &[Version::H3]);
+
+      let ran = Ran::with(silent(), mark, |options| {
+        options.with_total_timeout(Duration::from_secs(1))
+      })
+      .await;
+      let clock = ErrorKind::Timeout(Phase::Total);
+      ran.is(failed(clock, RetryClass::Unknown, None), &[Version::H3]);
+
+      let interim = Setup {
+        script: first_copy(&[Step::Interim, Step::Interim, Step::Interim]),
+        ..Setup::default()
+      };
+      let ran = Ran::with(interim, mark, |options| {
+        options.with_limits(Limits::client().with_max_interim(2))
+      })
+      .await;
+      ran.is(
+        failed(ErrorKind::Protocol, RetryClass::Unknown, None),
+        &[Version::H3],
+      );
+    }
+  }
+
+  /// Whoever runs the connection panics, here in the waker of somebody else.
+  #[tokio::test]
+  async fn h13_the_owner_panics() {
+    struct Panics;
+    impl Wake for Panics {
+      fn wake(self: Arc<Self>) {
+        panic!("the panic of h13_the_owner_panics");
+      }
+    }
+
+    for mark in MARKS {
+      let world = World::new(Setup {
+        script: Arc::new(|asked| match asked.number {
+          10 => SILENCE,
+          _ => ANSWER,
+        }),
+        ..Setup::default()
+      });
+      let client = world.client();
+      world.warm(&client).await;
+      let number = world.number();
+      let order = begin(&client, world.order(number, mark));
+      eventually("the server has it", || {
+        world.book.versions(number).len() == 1
+      })
+      .await;
+
+      let other = world.number();
+      let mut other = pin!(client.send_request(world.order(other, Mark::Order)));
+      let waker = Waker::from(Arc::new(Panics));
+      assert!(poll_once(other.as_mut(), &waker).is_pending());
+      let failed = order.await.unwrap().unwrap_err();
+      let (error, request) = failed.into_parts();
+      let heard = (error.kind(), error.retry_class(), error.code());
+      assert_eq!(heard, (ErrorKind::Internal, RetryClass::Unknown, None));
+      assert!(request.is_none(), "nobody knows where it is");
+      assert_eq!(world.book.versions(number), [Version::H3]);
+    }
+  }
+
+  /// Whatever the status is, it is the answer. But for a 417 to a request that has asked before it
+  /// sent its body: that one goes out once more, and does not ask.
+  #[tokio::test]
+  async fn h14_an_answer_comes() {
+    let answers: [(u16, Steps); 5] = [
+      (200, ANSWER),
+      (404, &[Step::Answer(404)]),
+      (417, &[Step::Answer(417)]),
+      (421, &[Step::Answer(421)]),
+      (503, &[Step::Answer(503)]),
+    ];
+    for (status, steps) in answers {
+      for mark in MARKS {
+        let ran = Ran::new(steps, mark).await;
+        ran.is(answer(status, Version::H3), &[Version::H3]);
+      }
+    }
+    for mark in MARKS {
+      let world = World::new(Setup {
+        script: Arc::new(|asked| {
+          if asked.expects_continue {
+            &[Step::Answer(417)]
+          } else {
+            ANSWER
+          }
+        }),
+        ..Setup::default()
+      });
+      let client = world.client();
+      world.warm(&client).await;
+      let number = world.number();
+      let order = world.order(number, mark).with_expect_continue(true);
+      let heard = hear(number, client.send_request(order).await).await;
+      let (status, whole) = match mark {
+        Mark::NoRepeat => (417, 0),
+        Mark::Order | Mark::Marked => (200, 1),
+      };
+      assert_eq!(heard, answer(status, Version::H3), "{mark:?}");
+      assert_eq!(world.book.heads(number), whole + 1, "{mark:?}");
+      assert_eq!(world.book.versions(number).len(), whole, "{mark:?}");
+    }
+  }
+
+  /// The first copy may have been acted on, and the second one has not left. Its caller hears about
+  /// the first.
+  #[tokio::test]
+  async fn s2_the_class_is_the_worse_of_the_two() {
+    for redirects in [0, 3] {
+      let setup = Setup {
+        tcp: OverTcp::Absent,
+        script: first_copy(&[Step::Reset(FALLBACK)]),
+        ..Setup::default()
+      };
+      let ran = Ran::with(setup, Mark::Marked, |options| {
+        options.with_redirects(redirects)
+      })
+      .await;
+      ran.is(
+        failed(ErrorKind::Connect, RetryClass::Unknown, None),
+        &[Version::H3],
+      );
+
+      // The second copy is refused as well, over HTTP/3: reported, and the origin is known by it.
+      let setup = Setup {
+        script: Arc::new(|asked| match asked.copies {
+          0 => &[Step::Reset(REJECTED)],
+          _ => &[Step::Reset(FALLBACK)],
+        }),
+        ..Setup::default()
+      };
+      let ran = Ran::with(setup, Mark::Marked, |options| {
+        options.with_redirects(redirects)
+      })
+      .await;
+      ran.is(
+        failed(ErrorKind::OtherVersion, RetryClass::Unknown, FALLBACK),
+        &[Version::H3, Version::H3],
+      );
+      ran.world.next_goes_over_tcp(&ran.client).await;
+    }
+  }
+
+  /// The request that is made of a redirect has a first and a second time of its own.
+  #[tokio::test]
+  async fn s3_a_redirect_begins_anew() {
+    let world = World::new(Setup {
+      script: Arc::new(|asked| match (asked.number, asked.copies) {
+        (_, 0) => &[Step::Reset(REJECTED)],
+        (10, _) => &[Step::MovedTo(11)],
+        _ => ANSWER,
+      }),
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.options().with_redirects(1)).unwrap();
+    world.warm(&client).await;
+    let order = world.order(world.number(), Mark::Order);
+    let heard = hear(11, client.send_request(order).await).await;
+    assert_eq!(heard, answer(200, Version::H3));
+    assert_eq!(world.book.versions(10), [Version::H3, Version::H3]);
+    assert_eq!(world.book.versions(11), [Version::H3, Version::H3]);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pool and the race
+// ---------------------------------------------------------------------------------------------
+
+/// The origin is known as HTTP/1.1, so each request dials for itself. The first one that does tries
+/// HTTP/3 and waits for it, and a connection that another request is done with goes to it meanwhile.
+/// Its dial goes on without it.
+#[tokio::test]
+async fn given_meanwhile() {
+  let world = World::new(Setup {
+    versions: &[Version::Http11],
+    tcp_delay: ms(20),
+    ..Setup::default()
+  });
+  let client = world.client();
+  // TCP is first, and then HTTP/3 comes and is closed again. It has not failed.
+  world.path.set_gate(Gate::Shut);
+  let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+  assert_eq!(heard, answer(200, Version::Http11));
+  world.path.set_gate(Gate::Open);
+  eventually("a late connection", || {
+    client.stats().shared() == 1 && world.book.connected() == 1
+  })
+  .await;
+  world.quic().order(Order::Close(Code::NO_ERROR));
+  let parked = PoolStats::default().with_idle(1);
+  eventually("it is closed", || client.stats() == parked).await;
+
+  world.path.set_gate(Gate::Shut);
+  let numbers: Vec<u64> = (0..10).map(|_| world.number()).collect();
+  let answers = join_all(numbers.iter().map(|&number| {
+    let order = client.send_request(world.order(number, Mark::Order));
+    async move { hear(number, order.await).await }
+  }));
+  for (number, heard) in numbers.iter().zip(answers.await) {
+    assert_eq!(heard, answer(200, Version::Http11), "{number}");
+    assert_eq!(world.book.versions(*number), [Version::Http11], "{number}");
+  }
+  assert_eq!(world.path.attempts(), 2, "one of the ten has tried HTTP/3");
+
+  // The first one took the connection that was parked, and the second one began the race.
+  let whole = world.book.whole.lock().unwrap().clone();
+  let at = whole.iter().position(|entry| entry.number == numbers[1]);
+  let (before, racer) = whole.split_at(at.unwrap());
+  assert!(
+    before.iter().any(|entry| entry.from == racer[0].from),
+    "the one that dialled waited for its own dial"
+  );
+
+  // What its dial brings is for others.
+  world.path.set_gate(Gate::Open);
+  eventually("HTTP/3 of the dial", || client.stats().shared() == 1).await;
+  let number = world.number();
+  let heard = hear(
+    number,
+    client.send_request(world.order(number, Mark::Order)).await,
+  );
+  assert_eq!(heard.await, answer(200, Version::H3));
+}
+
+/// Polls `future` so many times, each time when somebody wakes it, and drops it then.
+async fn polled<F: Future>(mut times: usize, future: F) -> Option<F::Output> {
+  let mut future = pin!(future);
+  poll_fn(|cx| {
+    if times == 0 {
+      return Poll::Ready(None);
+    }
+    times -= 1;
+    match future.as_mut().poll(cx) {
+      Poll::Ready(output) => Poll::Ready(Some(output)),
+      // Nobody waits for the wake that would be answered with nothing.
+      Poll::Pending if times == 0 => Poll::Ready(None),
+      Poll::Pending => Poll::Pending,
+    }
+  })
+  .await
+}
+
+/// `send_request` is dropped after each number of polls, up to the answer.
+#[tokio::test]
+async fn dropped_at_every_pending() {
+  for gate in [Gate::Open, Gate::After(ms(130))] {
+    // TCP begins, and is never ready. So HTTP/3 is first, on every machine.
+    let world = World::new(Setup {
+      tcp: OverTcp::Silent,
+      ..Setup::default()
+    });
+    world.path.set_gate(gate);
+    for polls in 0.. {
+      let client = world.client();
+      let number = world.number();
+      let order = client.send_request(world.order(number, Mark::Order));
+      let is_over = match polled(polls, order).await {
+        Some(result) => {
+          let heard = hear(number, result).await;
+          assert_eq!(heard, answer(200, Version::H3));
+          true
+        }
+        None => false,
+      };
+
+      // Whatever it has left behind closes, and then the next dial tries HTTP/3 again.
+      let close = async || {
+        let label = format!("{gate:?}, {polls} polls");
+        eventually(&label, || {
+          if client.stats().shared() > 0 {
+            world.quic().order(Order::Close(Code::NO_ERROR));
+          }
+          client.stats() == PoolStats::default()
+        })
+        .await;
+      };
+      close().await;
+      let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+      assert_eq!(heard, answer(200, Version::H3), "{polls} polls");
+      close().await;
+
+      let copies = world.book.versions(number).len();
+      assert!(copies <= 1, "{polls} polls: {copies} copies");
+      if is_over {
+        assert_eq!(copies, 1);
+        assert!(polls > 2, "it was over after {polls} polls");
+        break;
+      }
+    }
+  }
+}
+
+/// HTTP/3 is ready behind TCP. The first request does not wait for it, and the next one has it.
+#[tokio::test]
+async fn late_and_offered() {
+  for versions in [&[Version::H2, Version::Http11][..], &[Version::Http11]] {
+    let world = World::new(Setup::default());
+    let client = ClientHandle::new(world.options().with_versions(versions)).unwrap();
+    world.path.set_gate(Gate::Shut);
+    let number = world.number();
+    let heard = hear(
+      number,
+      client.send_request(world.order(number, Mark::Order)).await,
+    );
+    assert_eq!(heard.await, answer(200, versions[0]));
+    assert_eq!(world.book.connected(), 0);
+
+    world.path.set_gate(Gate::Open);
+    let over_tcp = usize::from(versions[0] == Version::H2);
+    eventually("it is offered", || client.stats().shared() == over_tcp + 1).await;
+    let number = world.number();
+    let heard = hear(
+      number,
+      client.send_request(world.order(number, Mark::Order)).await,
+    );
+    assert_eq!(heard.await, answer(200, Version::H3));
+    assert_eq!(world.path.attempts(), 1);
+  }
+}
+
+/// The client is gone when HTTP/3 is ready. An attempt keeps no pool alive, and nothing is left of it.
+#[tokio::test]
+async fn late_and_nobody_there() {
+  let world = World::new(Setup::default());
+  let client = world.client();
+  world.path.set_gate(Gate::Shut);
+  let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+  assert_eq!(heard, answer(200, Version::H2));
+  drop(client);
+  world.path.set_gate(Gate::Open);
+  eventually("it is ready", || world.book.connected() == 1).await;
+  eventually("it is closed", || world.book.closed() == 1).await;
+  eventually("no task is left", || tasks() == 0).await;
+}
+
+/// The error is the one that there would have been without HTTP/3, and nothing is learned.
+#[tokio::test]
+async fn both_fail() {
+  let limits = Timeouts::client()
+    .with_connect(Some(ms(400)))
+    .with_tls(Some(ms(400)));
+  let refused: &[OverUdp] = if cfg!(target_os = "linux") {
+    &[OverUdp::Closed]
+  } else {
+    // Whether an ICMP message comes to a socket is a matter of the system.
+    &[]
+  };
+  for &udp in [OverUdp::Served, OverUdp::Untrusted].iter().chain(refused) {
+    for (tcp, kind) in [
+      (OverTcp::Absent, ErrorKind::Connect),
+      (OverTcp::Silent, ErrorKind::Timeout(Phase::Tls)),
+      (OverTcp::Untrusted, ErrorKind::Tls),
+    ] {
+      let world = World::new(Setup {
+        udp,
+        tcp,
+        ..Setup::default()
+      });
+      if udp == OverUdp::Served {
+        // All is lost on the way.
+        world.path.set_budget(0);
+      }
+      // The last limit is there to end the test, and nobody hears of it.
+      let options = world.options().with_timeouts(limits);
+      let client = ClientHandle::new(options.with_total_timeout(ms(10_000))).unwrap();
+      for attempts in [1, 2] {
+        let number = world.number();
+        let heard = hear(
+          number,
+          client.send_request(world.order(number, Mark::Order)).await,
+        )
+        .await;
+        let label = format!("{udp:?}, {tcp:?}");
+        let expected = failed(kind, RetryClass::Unprocessed, None);
+        assert_eq!(heard, expected, "{label}");
+        assert_eq!(world.book.versions(number), [], "{label}");
+        if udp != OverUdp::Closed {
+          assert_eq!(world.path.attempts(), attempts, "{label}");
+        }
+        assert_eq!(client.stats(), PoolStats::default(), "{label}");
+      }
+    }
+  }
+}
+
+/// However many requests dial, there is one attempt over HTTP/3, and nobody waits for it but the one
+/// that has begun it.
+#[tokio::test]
+async fn one_attempt_at_a_time() {
+  let ten = async |world: &World, client: &ClientHandle| {
+    let numbers: Vec<u64> = (0..10).map(|_| world.number()).collect();
+    let orders = numbers.iter().map(|&number| {
+      let order = client.send_request(world.order(number, Mark::Order));
+      async move { hear(number, order.await).await }
+    });
+    join_all(orders).await
+  };
+
+  // HTTP/3 is first, because TCP is never ready: all ten have the one connection, and wait for the
+  // one dial that makes it. On a busy machine that has begun TCP too.
+  for versions in [&[Version::H2, Version::Http11][..], &[Version::Http11]] {
+    let world = World::new(Setup {
+      tcp: OverTcp::Silent,
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.options().with_versions(versions)).unwrap();
+    assert_eq!(ten(&world, &client).await, [answer(200, Version::H3); 10]);
+    assert_eq!((world.path.attempts(), world.book.connected()), (1, 1));
+    assert!(world.silent_connections() <= 1, "{versions:?}");
+  }
+
+  // HTTP/3 is last. One request waits until TCP begins, and then nine more connections are needed.
+  // They are made and used while HTTP/3 is still under way.
+  let world = World::new(Setup {
+    versions: &[Version::Http11],
+    ..Setup::default()
+  });
+  let client = world.client();
+  world.path.set_gate(Gate::Shut);
+  assert_eq!(
+    ten(&world, &client).await,
+    [answer(200, Version::Http11); 10]
+  );
+  assert_eq!((world.path.attempts(), world.book.connected()), (1, 0));
+  world.path.set_gate(Gate::Open);
+  eventually("it is ready", || {
+    client.stats().shared() == 1 && world.book.connected() == 1
+  })
+  .await;
+  assert_eq!(world.path.attempts(), 1);
+}
+
+/// Nobody listens on the UDP port, and the system says so: that can be said by anybody, so the next
+/// dial asks the port again. If nothing comes back, HTTP/3 has failed there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn icmp_marks_nothing() {
+  let http1 = Setup {
+    versions: &[Version::Http11],
+    closes: true,
+    ..Setup::default()
+  };
+  let mut world = World::new(Setup {
+    udp: OverUdp::Closed,
+    ..http1.clone()
+  });
+  let client = world.client();
+  let mut fastest = Duration::MAX;
+  for _ in 0..10 {
+    let since = Instant::now();
+    let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+    assert_eq!(heard, answer(200, Version::Http11));
+    fastest = fastest.min(since.elapsed());
+  }
+  assert!(fastest < ms(100), "TCP waited for HTTP/3: {fastest:?}");
+  let mut socket = None;
+  eventually("the port is free", || {
+    socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, world.port)).ok();
+    socket.is_some()
+  })
+  .await;
+  world.serve_quic(socket.unwrap(), None);
+  world.warm(&client).await;
+  drop((client, world));
+  eventually("no task is left", || tasks() == 0).await;
+
+  let world = World::new(http1);
+  world.path.set_budget(0);
+  let limits = Timeouts::client().with_connect(Some(ms(400)));
+  let client = ClientHandle::new(world.options().with_timeouts(limits)).unwrap();
+  let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+  assert_eq!(heard, answer(200, Version::Http11));
+  assert_eq!(world.path.attempts(), 1);
+  // What is left then is the task of the pool.
+  eventually("the attempt is over", || tasks() <= 1).await;
+  world.path.set_budget(usize::MAX);
+  for _ in 0..3 {
+    let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+    assert_eq!(heard, answer(200, Version::Http11));
+  }
+  assert_eq!(world.path.attempts(), 1, "HTTP/3 was tried again");
+}
+
+/// A proxy that takes a CONNECT.
+async fn proxy() -> SocketAddr {
+  let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    .await
+    .unwrap();
+  let addr = listener.local_addr().unwrap();
+  tokio::spawn(async move {
+    while let Ok((mut from, _)) = listener.accept().await {
+      tokio::spawn(async move {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+          head.push(from.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let to = head.split(' ').nth(1).unwrap();
+        let mut to = tokio::net::TcpStream::connect(to).await.unwrap();
+        from.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+      });
+    }
+  });
+  addr
+}
+
+/// Without an origin that somebody has named, for one behind a proxy, and for http: not one packet.
+/// What a server says on a connection is in `every_row::h8_version_fallback_on_the_connection`.
+#[tokio::test]
+async fn only_where_it_is_known() {
+  let world = World::new(Setup::default());
+  let proxy = ProxyOptions::new(&format!("http://{}", proxy().await)).unwrap();
+  let dial = DialOptions::new().with_tls(world.trust.client());
+  let elsewhere = Origin::parse(&format!("https://localhost:{}", world.port)).unwrap();
+  for options in [
+    world.tcp_options(),
+    world.options().with_dial(dial.with_proxy(proxy)),
+    world.tcp_options().with_http3_at([elsewhere]),
+  ] {
+    let client = ClientHandle::new(options).unwrap();
+    let number = world.number();
+    let heard = hear(
+      number,
+      client.send_request(world.order(number, Mark::Order)).await,
+    );
+    assert_eq!(heard.await, answer(200, Version::H2));
+  }
+  sleep(ms(250)).await;
+  assert_eq!(world.path.arrived(), 0);
+
+  let world = World::new(Setup {
+    tcp: OverTcp::Plain,
+    ..Setup::default()
+  });
+  let client = world.client();
+  let uri = format!("http://127.0.0.1:{}/{WARM}", world.port);
+  let answer = client.send_request(Request::get(&uri).unwrap()).await;
+  assert_eq!(answer.unwrap().status(), StatusCode::OK);
+  sleep(ms(250)).await;
+  assert_eq!(world.path.arrived(), 0);
+}
+
+/// A network that is tokio's, but for its name.
+struct OtherNet;
+
+impl agnostic_net::Net for OtherNet {
+  type Runtime = <TokioNet as agnostic_net::Net>::Runtime;
+  type TcpListener = <TokioNet as agnostic_net::Net>::TcpListener;
+  type TcpStream = <TokioNet as agnostic_net::Net>::TcpStream;
+  type UdpSocket = <TokioNet as agnostic_net::Net>::UdpSocket;
+}
+
+#[test]
+fn the_options_are_checked() {
+  let origin = |uri| Origin::parse(uri).unwrap();
+  let https = || ClientOptions::new().with_http3_at([origin("https://one.example")]);
+  let refused = |options| ClientHandle::new(options).unwrap_err().option();
+  let other_net = fulmar_http::ClientHandle::<OtherNet>::new;
+
+  assert_eq!(ClientOptions::new().http3_at(), []);
+  assert_eq!(https().http3_at(), [origin("https://one.example")]);
+  assert!(ClientHandle::new(https()).is_ok());
+
+  let both = [origin("https://one.example"), origin("http://two.example")];
+  let http = ClientOptions::new().with_http3_at(both);
+  assert_eq!(refused(http.clone()), "http3_at");
+  assert_eq!(other_net(https()).unwrap_err().option(), "http3_at");
+  assert!(other_net(ClientOptions::new()).is_ok());
+
+  let keep_alive = h3::ClientOptions::default().with_keep_alive(Some(Duration::ZERO));
+  let windows = h3::Limits::client().with_connection_window(1);
+  let windows = h3::ClientOptions::default().with_limits(windows);
+  assert_eq!(refused(https().with_h3(keep_alive)), "keep_alive");
+  assert_eq!(refused(https().with_h3(windows)), "connection_window");
+  // It is the list for TCP.
+  let versions = https().with_versions(&[Version::H3, Version::H2]);
+  assert_eq!(refused(versions), "versions");
+
+  let limits = h3::Limits::client().with_stream_window(77_777);
+  let options = https().with_h3(h3::ClientOptions::default().with_limits(limits));
+  assert_eq!(options.h3().limits().stream_window(), 77_777);
+
+  #[cfg(feature = "blocking")]
+  assert!(fulmar_http::blocking::Client::new(http).is_ok());
+}
+
+/// The driver is the one of the client's network.
+#[cfg(feature = "smol")]
+#[test]
+fn on_smol_too() {
+  let world = World::new(Setup {
+    tcp: OverTcp::Silent,
+    ..Setup::default()
+  });
+  let client = fulmar_http::smol::ClientHandle::new(world.options()).unwrap();
+  let number = world.number();
+  let heard = smol::block_on(async {
+    let order = client.send_request(world.order(number, Mark::Order));
+    hear(number, order.await).await
+  });
+  assert_eq!(heard, answer(200, Version::H3));
+  assert_eq!(world.book.versions(number), [Version::H3]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// No order twice
+// ---------------------------------------------------------------------------------------------
+
+/// What a run does to its requests.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+  /// The path does this, and the server answers.
+  Gate(Gate),
+  /// Nobody listens on the UDP port.
+  Refused,
+  /// The path is dead from this datagram on, both ways counted together.
+  DeadFrom(usize),
+  /// The path is open, and the server does this with each first copy.
+  Script(Steps),
+}
+
+/// Whether a request that may arrive twice is answered, for the faults of which that is certain.
+fn is_answered(fault: Fault, tcp: OverTcp) -> Option<bool> {
+  let Fault::Script(steps) = fault else {
+    return None;
+  };
+  let over_tcp = tcp == OverTcp::Answers;
+  Some(match *steps {
+    // H14, and H5 with a second copy over the same connection.
+    [Step::Answer(_)] | [Step::GoAway, Step::Answer(_)] | [Step::Reset(REJECTED)] => true,
+    // H6 and H8.
+    [Step::Reset(FALLBACK)]
+    | [Step::Interim, Step::Pause, Step::Reset(FALLBACK)]
+    | [Step::Close(FALLBACK)] => over_tcp,
+    // H7, H10, H11 and H12.
+    _ => false,
+  })
+}
+
+/// One order and five others at once, over a connection that has one stream, or ten requests that may
+/// arrive twice, one after the other.
+async fn no_post_twice_in(fault: Fault, tcp: OverTcp, mark: Mark) -> usize {
+  let setup = Setup {
+    udp: match fault {
+      Fault::Refused => OverUdp::Closed,
+      _ => OverUdp::Served,
+    },
+    tcp,
+    streams: 1,
+    script: match fault {
+      Fault::Script(steps) => first_copy(steps),
+      _ => Arc::new(|_| ANSWER),
+    },
+    ..Setup::default()
+  };
+  let world = World::new(setup);
+  // Where a request has to be answered, a busy machine has to have the time for it.
+  let patience = match fault {
+    Fault::Script(_) => ms(1_500),
+    _ => ms(300),
+  };
+  let limits = Timeouts::client()
+    .with_connect(Some(patience * 2))
+    .with_tls(Some(patience * 2))
+    .with_response_head(Some(patience))
+    .with_body(Some(patience))
+    .with_idle(Some(ms(1_000)))
+    .with_pool_wait(Some(ms(1_500)));
+  let options = world.options().with_timeouts(limits);
+  let client = ClientHandle::new(options.with_total_timeout(ms(5_000))).unwrap();
+  match fault {
+    Fault::Gate(gate) => world.path.set_gate(gate),
+    Fault::DeadFrom(datagram) => world.path.set_budget(datagram),
+    Fault::Refused => {}
+    Fault::Script(_) => world.warm(&client).await,
+  }
+
+  let label = format!("{fault:?}, TCP {tcp:?}, {mark:?}");
+  let numbers: Vec<u64> = (0..6).map(|_| world.number()).collect();
+  let mut heard = Vec::new();
+  if mark == Mark::Order {
+    let orders = numbers.iter().map(|&number| {
+      let order = client.send_request(world.order(number, mark));
+      async move { hear(number, order.await).await }
+    });
+    heard = join_all(orders).await;
+  } else {
+    // A GET is marked by itself, and one is enough where the server decides.
+    for &number in &numbers[..1] {
+      let result = client.send_request(world.get(number)).await;
+      heard.push(hear(number, result).await);
+    }
+    if let Some(is_answered) = is_answered(fault, tcp) {
+      let was = matches!(heard[0], Heard::Answer(200, _));
+      assert_eq!(was, is_answered, "{label}: {:?}", heard[0]);
+    }
+  }
+
+  // Whatever is still on its way arrives.
+  drop(client);
+  world.path.set_gate(Gate::Open);
+  sleep(ms(100)).await;
+  let most = if mark == Mark::Order { 1 } else { 2 };
+  for (&number, &heard) in numbers.iter().zip(&heard) {
+    let had = world.book.acted(number);
+    let label = format!("{label}, {number}: {heard:?}, and the servers have it {had} times");
+    match heard {
+      Heard::Answer(..) => assert!((1..=most).contains(&had), "{label}"),
+      Heard::Failed(_, RetryClass::Unprocessed, _) => assert_eq!(had, 0, "{label}"),
+      Heard::Cut | Heard::Failed(..) => assert!(had <= most, "{label}"),
+    }
+  }
+  heard.len()
+}
+
+/// An answer, and the servers have it once. `Unprocessed`, and none has it. Anything else, and they
+/// have it once at most. Of a request that may arrive twice they have two at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_post_twice() {
+  const SCRIPTS: [Steps; 13] = [
+    ANSWER,
+    SILENCE,
+    &[Step::GoAway, Step::Answer(200)],
+    &[Step::GoAway],
+    &[Step::Reset(REJECTED)],
+    &[Step::Reset(FALLBACK)],
+    &[Step::Reset(Code::REQUEST_CANCELLED)],
+    &[Step::Interim, Step::Pause, Step::Reset(REJECTED)],
+    &[Step::Interim, Step::Pause, Step::Reset(FALLBACK)],
+    &[Step::Close(Code::NO_ERROR)],
+    &[Step::Close(FALLBACK)],
+    &[Step::Close(Code::INTERNAL_ERROR)],
+    &[Step::Close(REJECTED)],
+  ];
+
+  // How many datagrams a dial and an exchange have, both ways, when nothing goes wrong.
+  let world = World::new(Setup {
+    tcp: OverTcp::Silent,
+    ..Setup::default()
+  });
+  let client = world.client();
+  let budget = usize::MAX / 2;
+  world.path.set_budget(budget);
+  let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+  assert_eq!(heard, answer(200, Version::H3));
+  let datagrams = budget - world.path.budget.load(Ordering::Acquire);
+  drop((client, world));
+
+  let mut faults = vec![Fault::Refused, Fault::Gate(Gate::After(ms(300)))];
+  // From the first one on: UDP is dropped.
+  faults.extend((0..=datagrams + 4).map(Fault::DeadFrom));
+  faults.extend(SCRIPTS.map(Fault::Script));
+  let mut cases = Vec::new();
+  for tcp in [OverTcp::Answers, OverTcp::Dies, OverTcp::Absent] {
+    for &fault in &faults {
+      cases.extend([Mark::Order, Mark::Marked].map(|mark| (fault, tcp, mark)));
+    }
+  }
+
+  let at_once = Arc::new(Semaphore::new(24));
+  let mut runs = JoinSet::new();
+  for &(fault, tcp, mark) in &cases {
+    let at_once = Arc::clone(&at_once);
+    runs.spawn(async move {
+      let _turn = at_once.acquire().await.unwrap();
+      no_post_twice_in(fault, tcp, mark).await
+    });
+  }
+  let mut requests = 0;
+  while let Some(run) = runs.join_next().await {
+    requests += run.unwrap();
+  }
+  // Past the harness, so that it stands in the log of a run that is green too.
+  let mut log = std::io::stderr();
+  let _ = writeln!(
+    log,
+    "no_post_twice: {} cases, {requests} requests, dead from each of {} datagrams",
+    cases.len(),
+    datagrams + 5,
+  );
+}
