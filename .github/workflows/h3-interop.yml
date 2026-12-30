@@ -366,7 +366,7 @@ jobs:
                   failed.append((fname, name, "missing"))
           for srv, cli, fname in directions:
               for role in ("client", "server"):
-                  log_path = pathlib.Path(f"logs/{srv}_{cli}/transfer/{role}/log.txt")
+                  log_path = pathlib.Path(f"logs/{srv}_{cli}/{srv}_{cli}/transfer/{role}/log.txt")
                   if log_path.exists():
                       for line in log_path.read_text(errors="replace").splitlines():
                           if "completed testcase" in line or "server: sent " in line or "runtime=" in line:
@@ -518,7 +518,7 @@ jobs:
                           failed.append((fname, name, res))
               for name in sorted(expected - seen):
                   failed.append((fname, name, "missing"))
-              log_path = pathlib.Path(f"logs/{srv}_{cli}/transfer/{fulmar_role}/log.txt")
+              log_path = pathlib.Path(f"logs/{srv}_{cli}/{srv}_{cli}/transfer/{fulmar_role}/log.txt")
               if not log_path.exists():
                   failed.append((fname, "transfer", f"missing {fulmar_role} log"))
               else:
