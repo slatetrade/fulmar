@@ -1,0 +1,34 @@
+name: Smol stall probe
+
+on:
+  push:
+    branches:
+      - spike/smol-lost-wake
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smol-stall-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-test
+          save-if: false
+      - name: Run 50-iteration smol stall matrix with 2s diagnostic dumps
+        env:
+          PROBE_RUNS: '50'
+        run: cargo test -p fulmar-http --all-features --test smol_stall_probe -- --nocapture --test-threads=1

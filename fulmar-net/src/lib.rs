@@ -30,6 +30,7 @@ mod dial;
 mod eyeballs;
 mod options;
 mod pool;
+mod probe;
 mod protocol;
 mod proxy;
 mod resolve;
@@ -62,6 +63,12 @@ pub use timer::LazyTimer;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
 pub use tls::{TlsClient, TlsServer};
 pub use watch::Watch;
+
+/// Internal diagnostic probes for stall investigation.
+#[doc(hidden)]
+pub mod __probe {
+  pub use crate::probe::*;
+}
 
 /// Fuzzing hooks for the Sans-I/O `CONNECT` response parser.
 #[cfg(fuzzing)]

@@ -37,6 +37,11 @@ impl<R: RuntimeLite> LazyTimer<R> {
     R::now().into()
   }
 
+  /// Instant for which the internal sleep is currently armed, if any.
+  pub const fn armed_at(&self) -> Option<Instant> {
+    self.at
+  }
+
   /// Polls the timer for `deadline` at `now`.
   ///
   /// Returns `Poll::Ready(())` once `deadline` has passed, and `Poll::Pending` when `deadline` is

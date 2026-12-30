@@ -187,6 +187,25 @@ impl TcpOptions {
     }
   }
 
+  /// Applies the optional probe `SO_SNDBUF` override to a dialled client socket and records the
+  /// kernel-reported buffer size.
+  pub(crate) fn apply_client_probe_sndbuf<T: agnostic_net::TcpStream>(tcp: &T) {
+    #[cfg(any(unix, windows))]
+    {
+      let sock = socket2::SockRef::from(tcp);
+      if let Some(size) = crate::probe::so_sndbuf_override() {
+        let _ = sock.set_send_buffer_size(size);
+      }
+      if let Ok(actual) = sock.send_buffer_size() {
+        crate::probe::record_actual_so_sndbuf(actual);
+      }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = tcp;
+    }
+  }
+
   /// Applies the configured options to a blocking TCP stream, logging a warning on any refusal.
   #[cfg(feature = "blocking")]
   pub(crate) fn apply_std(&self, tcp: &std::net::TcpStream) {

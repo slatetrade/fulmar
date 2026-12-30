@@ -325,6 +325,11 @@ impl Layer {
     plaintext.get_mut(..self.filled).unwrap_or_default()
   }
 
+  /// Length of buffered plaintext without mutably borrowing the record layer.
+  pub(crate) const fn filled_len(&self) -> usize {
+    self.filled
+  }
+
   /// Drops the first `n` bytes of [`filled`](Self::filled). More than there are counts as all.
   pub(crate) fn consume(&mut self, n: usize) {
     let n = n.min(self.filled);

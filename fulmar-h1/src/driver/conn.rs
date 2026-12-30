@@ -15,7 +15,12 @@ use crate::{
   output::{Output, StageError},
 };
 use agnostic_net::Net;
-use fulmar_net::{Exclusive, LazyTimer, NetStream, Parking, Watch};
+use fulmar_net::{
+  __probe::{
+    ConnProbe, bump_timer_ready, bump_write_timeout, epoch_ms, register_conn, unregister_conn,
+  },
+  Exclusive, LazyTimer, NetStream, Parking, Watch,
+};
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySource, Bytes, ConnectInfo, DirectRead, Error, ErrorKind,
   Fields, InputEnd, Limit, Phase, Request, RequestHead, RequestOptions, Response, ResponseHead,
@@ -26,7 +31,7 @@ use std::{
   fmt,
   future::Future,
   pin::Pin,
-  sync::Arc,
+  sync::{Arc, atomic::Ordering},
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
@@ -171,6 +176,7 @@ struct Conn<N: Net, H> {
   output: Output,
   timer: LazyTimer<N::Runtime>,
   watch: Watch,
+  probe: Arc<ConnProbe>,
   info: Arc<ConnectInfo>,
   send_high_water: usize,
   max_drain: u64,
@@ -196,12 +202,17 @@ impl<N: Net, H> Conn<N, H> {
     let info = resolve_connect_info(stream.info());
     let limits = options.limits();
     let timeouts = options.timeouts();
+    let watch = Watch::new();
+    let local_port = info.local().map_or(0, |a| a.port());
+    let peer_port = info.peer().map_or(0, |a| a.port());
+    let probe = register_conn(watch.waker().data() as usize, local_port, peer_port);
     Self {
       engine: engine::ClientConnection::new(limits, timeouts),
       io: Some(stream),
       output: Output::new(),
       timer: LazyTimer::new(),
-      watch: Watch::new(),
+      watch,
+      probe,
       info,
       send_high_water: limits.send_high_water().max(1),
       max_drain: limits.max_drain_bytes(),
@@ -224,6 +235,7 @@ impl<N: Net, H> Conn<N, H> {
 
   /// Clears all per-exchange fields before parking this connection for reuse.
   fn clear_exchange(&mut self) {
+    self.probe.in_exchange.store(false, Ordering::Relaxed);
     self.sending = None;
     self.saved = None;
     self.mark = 0;
@@ -266,6 +278,11 @@ impl<N: Net, H> Conn<N, H> {
 
   /// Checks whether an idle connection has closed, failed, or received unsolicited bytes.
   fn poll_spoiled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    self.probe.spoiled_polls.fetch_add(1, Ordering::Relaxed);
+    self
+      .probe
+      .last_spoiled_ms
+      .store(epoch_ms(), Ordering::Relaxed);
     self.watch.register(cx.waker());
     let Self {
       engine, io, watch, ..
@@ -338,6 +355,7 @@ impl<N: Net, H> Conn<N, H> {
       output,
       timer,
       watch,
+      probe,
       send_high_water,
       sending,
       mark,
@@ -921,6 +939,11 @@ impl<N: Net, H> Conn<N, H> {
         && (d <= now || !round_moved)
         && timer.poll(&mut wcx, now, Some(d)).is_ready()
       {
+        probe.timer_ready_count.fetch_add(1, Ordering::Relaxed);
+        probe
+          .last_timer_ready_ms
+          .store(epoch_ms(), Ordering::Relaxed);
+        bump_timer_ready();
         let at = now.max(d);
         if let Some(total_at) = *total
           && total_at <= at
@@ -952,6 +975,10 @@ impl<N: Net, H> Conn<N, H> {
             continue;
           }
           Some(phase) => {
+            if phase == Phase::Write {
+              probe.write_timeout_count.fetch_add(1, Ordering::Relaxed);
+              bump_write_timeout();
+            }
             result = Some(PumpExit::Err(Error::new(
               ErrorKind::Timeout(phase),
               engine.retry_class(),
@@ -992,6 +1019,57 @@ impl<N: Net, H> Conn<N, H> {
     if !handed_out || io.filled().is_empty() {
       io.settle();
     }
+
+    let exit_tag = match &exit {
+      PumpExit::Pending => 1,
+      PumpExit::Response(_) => 2,
+      PumpExit::Switched(_) => 3,
+      PumpExit::Bytes(_) => 4,
+      PumpExit::Direct(_) => 5,
+      PumpExit::End => 6,
+      PumpExit::Err(_) => 7,
+    };
+    let send_rem = match sending {
+      Some(Sending::Known { data, .. }) => data.len(),
+      Some(Sending::Streamed { .. }) => usize::MAX,
+      None => 0,
+    };
+    let rel_ms = |inst: Option<Instant>| -> i64 {
+      let Some(inst) = inst else {
+        return i64::MIN;
+      };
+      if inst >= now {
+        i64::try_from(inst.saturating_duration_since(now).as_millis()).unwrap_or(i64::MAX)
+      } else {
+        let neg =
+          i64::try_from(now.saturating_duration_since(inst).as_millis()).unwrap_or(i64::MAX);
+        neg.saturating_neg()
+      }
+    };
+    probe.pump_polls.fetch_add(1, Ordering::Relaxed);
+    probe.last_pump_ms.store(epoch_ms(), Ordering::Relaxed);
+    probe.output_len.store(output.len(), Ordering::Relaxed);
+    probe
+      .unflushed
+      .store(u8::from(*unflushed), Ordering::Relaxed);
+    probe.io_waiting.store(io.waiting(), Ordering::Relaxed);
+    probe.sending_rem.store(send_rem, Ordering::Relaxed);
+    probe
+      .wants_read
+      .store(u8::from(engine.wants_read()), Ordering::Relaxed);
+    probe
+      .may_send_body
+      .store(u8::from(engine.may_send_body()), Ordering::Relaxed);
+    probe
+      .final_head
+      .store(u8::from(*final_head), Ordering::Relaxed);
+    probe.last_exit.store(exit_tag, Ordering::Relaxed);
+    probe
+      .deadline_rel_ms
+      .store(rel_ms(engine.deadline()), Ordering::Relaxed);
+    probe
+      .timer_at_rel_ms
+      .store(rel_ms(timer.armed_at()), Ordering::Relaxed);
 
     exit
   }
@@ -1143,6 +1221,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
 
     self.sending = sending;
     self.saved = Some(saved);
+    self.probe.in_exchange.store(true, Ordering::Relaxed);
 
     let stage_result = {
       let Self {
@@ -1258,6 +1337,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> Conn<N, H> {
 /// shutdown once with a no-op waker), drops the stream first, and then drops `home`.
 impl<N: Net, H> Drop for Conn<N, H> {
   fn drop(&mut self) {
+    unregister_conn(self.watch.waker().data() as usize);
     self.watch.clear();
     if let Some(mut io) = self.io.take() {
       if io.waiting() > 0 {

@@ -1,6 +1,9 @@
 //! Byte streams and output progress accounting.
 
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+use crate::probe::current_tls_caller;
+use crate::probe::{StreamProbe, register_stream, unregister_stream};
+#[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 use crate::tls::{Layer, agreed};
 use fulmar_proto::{ConnectInfo, Error, ErrorKind, InputEnd, RetryClass, buf::Window};
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
@@ -91,10 +94,16 @@ impl Progress {
   }
 }
 
-/// Underlying transport held by a [`NetStream`].
-enum Transport<T> {
+/// Underlying transport variant held by a [`NetStream`].
+enum TransportInner<T> {
   Tcp(T),
   Boxed(Box<dyn Duplex>),
+}
+
+/// Underlying transport and its live diagnostic probe.
+struct Transport<T> {
+  inner: TransportInner<T>,
+  probe: Arc<StreamProbe>,
 }
 
 /// What the record layer sees of the transport.
@@ -105,21 +114,27 @@ impl<T: agnostic_net::TcpStream> AsyncRead for Transport<T> {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<usize>> {
-    poll_transport_read(self.get_mut(), cx, buf)
+    let caller = current_tls_caller().max(3);
+    poll_transport_read(self.get_mut(), cx, buf, caller)
   }
 }
 
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
 impl<T: agnostic_net::TcpStream> AsyncWrite for Transport<T> {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    match self.get_mut() {
-      Self::Tcp(tcp) => AsyncWrite::poll_write(Pin::new(tcp), cx, buf),
-      Self::Boxed(stream) => AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, buf),
-    }
+    let this = self.get_mut();
+    let caller = current_tls_caller().max(4);
+    let res = match &mut this.inner {
+      TransportInner::Tcp(tcp) => AsyncWrite::poll_write(Pin::new(tcp), cx, buf),
+      TransportInner::Boxed(stream) => AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, buf),
+    };
+    this.probe.record_tx_write(caller, cx, &res);
+    res
   }
 
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    poll_transport_flush(self.get_mut(), cx)
+    let caller = current_tls_caller().max(5);
+    poll_transport_flush(self.get_mut(), cx, caller)
   }
 
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -156,10 +171,19 @@ pub struct NetStream<T> {
   progress: Progress,
 }
 
+impl<T> Drop for NetStream<T> {
+  fn drop(&mut self) {
+    unregister_stream(self.transport.probe.id);
+  }
+}
+
 impl<T> fmt::Debug for NetStream<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut f = f.debug_struct("NetStream");
-    f.field("is_boxed", &matches!(self.transport, Transport::Boxed(_)));
+    f.field(
+      "is_boxed",
+      &matches!(self.transport.inner, TransportInner::Boxed(_)),
+    );
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     if let Some(layer) = &self.tls {
       return f
@@ -183,17 +207,21 @@ impl<T> fmt::Debug for NetStream<T> {
 impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// Wraps a plain TCP stream with its connection facts.
   pub fn plain(tcp: T, info: ConnectInfo) -> Self {
-    Self::with_transport(Transport::Tcp(tcp), info)
+    Self::with_transport(TransportInner::Tcp(tcp), info)
   }
 
   /// Wraps any [`Duplex`] stream (unix sockets, tests, tunnels) with its connection facts.
   pub fn boxed(stream: impl Duplex, info: ConnectInfo) -> Self {
-    Self::with_transport(Transport::Boxed(Box::new(stream)), info)
+    Self::with_transport(TransportInner::Boxed(Box::new(stream)), info)
   }
 
-  fn with_transport(transport: Transport<T>, info: ConnectInfo) -> Self {
+  fn with_transport(inner: TransportInner<T>, info: ConnectInfo) -> Self {
+    let local_port = info.local().map_or(0, |a| a.port());
+    let peer_port = info.peer().map_or(0, |a| a.port());
+    let is_boxed = matches!(inner, TransportInner::Boxed(_));
+    let probe = register_stream(local_port, peer_port, is_boxed);
     Self {
-      transport,
+      transport: Transport { inner, probe },
       info: Arc::new(info),
       #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
       tls: None,
@@ -205,6 +233,30 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
       aborted: false,
       progress: Progress::zero(),
     }
+  }
+
+  fn sync_probe(&self) {
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if let Some(layer) = &self.tls {
+      let progress = layer.progress();
+      self.transport.probe.update_state(
+        true,
+        layer.unsent().len(),
+        layer.filled_len(),
+        progress.taken(),
+        progress.exposed(),
+        progress.wire(),
+      );
+      return;
+    }
+    self.transport.probe.update_state(
+      false,
+      0,
+      self.window.len(),
+      self.progress.taken(),
+      self.progress.exposed(),
+      self.progress.wire(),
+    );
   }
 
   /// What is known about this connection.
@@ -224,6 +276,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// Performs at most one read that brought plaintext. With TLS, after 4 reads that brought no
   /// plaintext it wakes the task and returns `Poll::Pending`.
   pub fn poll_fill(&mut self, cx: &mut Context<'_>, room: usize) -> Poll<Result<usize, Error>> {
+    let res = self.poll_fill_inner(cx, room);
+    self.sync_probe();
+    self.transport.probe.record_ns_fill(cx, &res);
+    res
+  }
+
+  fn poll_fill_inner(&mut self, cx: &mut Context<'_>, room: usize) -> Poll<Result<usize, Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
@@ -247,7 +306,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
       return Poll::Ready(Err(internal_error()));
     }
 
-    match poll_transport_read(&mut self.transport, cx, dst) {
+    match poll_transport_read(&mut self.transport, cx, dst, 1) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(0)) => {
         self.input_end = Some(InputEnd::Clean);
@@ -289,6 +348,17 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   ///
   /// An empty `into` returns `Ok(0)` without asking the stream and does not mark the end.
   pub fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut [u8]) -> Poll<Result<usize, Error>> {
+    let res = self.poll_read_inner(cx, into);
+    self.sync_probe();
+    self.transport.probe.record_ns_read(cx, &res);
+    res
+  }
+
+  fn poll_read_inner(
+    &mut self,
+    cx: &mut Context<'_>,
+    into: &mut [u8],
+  ) -> Poll<Result<usize, Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
@@ -316,7 +386,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
 
     let limit = into.len();
-    match poll_transport_read(&mut self.transport, cx, into) {
+    match poll_transport_read(&mut self.transport, cx, into, 2) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(0)) => {
         self.input_end = Some(InputEnd::Clean);
@@ -370,6 +440,17 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     cx: &mut Context<'_>,
     parts: &[IoSlice<'_>],
   ) -> Poll<Result<usize, Error>> {
+    let res = self.poll_write_inner(cx, parts);
+    self.sync_probe();
+    self.transport.probe.record_ns_write(cx, &res);
+    res
+  }
+
+  fn poll_write_inner(
+    &mut self,
+    cx: &mut Context<'_>,
+    parts: &[IoSlice<'_>],
+  ) -> Poll<Result<usize, Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
@@ -381,8 +462,8 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
     through_tls!(layer = &mut self.tls => layer.poll_write(&mut self.transport, cx, parts));
 
-    match &mut self.transport {
-      Transport::Tcp(tcp) if agnostic_net::TcpStream::is_write_vectored(tcp) => {
+    match &mut self.transport.inner {
+      TransportInner::Tcp(tcp) if agnostic_net::TcpStream::is_write_vectored(tcp) => {
         let mut bufs = [IoSlice::new(&[]); MAX_WRITE_PARTS];
         let mut count = 0usize;
         let mut total = 0usize;
@@ -401,7 +482,9 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
           return Poll::Ready(Ok(0));
         }
         let slice = bufs.get(..count).unwrap_or_default();
-        match AsyncWrite::poll_write_vectored(Pin::new(tcp), cx, slice) {
+        let res = AsyncWrite::poll_write_vectored(Pin::new(tcp), cx, slice);
+        self.transport.probe.record_tx_write(1, cx, &res);
+        match res {
           Poll::Pending => Poll::Pending,
           Poll::Ready(Ok(0)) => {
             let err = closed_error();
@@ -424,12 +507,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
           }
         }
       }
-      Transport::Tcp(tcp) => {
+      TransportInner::Tcp(tcp) => {
         let Some(first) = parts.iter().find(|part| !part.is_empty()) else {
           return Poll::Ready(Ok(0));
         };
         let offered = first.len();
-        match AsyncWrite::poll_write(Pin::new(tcp), cx, first) {
+        let res = AsyncWrite::poll_write(Pin::new(tcp), cx, first);
+        self.transport.probe.record_tx_write(2, cx, &res);
+        match res {
           Poll::Pending => Poll::Pending,
           Poll::Ready(Ok(0)) => {
             let err = closed_error();
@@ -452,12 +537,14 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
           }
         }
       }
-      Transport::Boxed(stream) => {
+      TransportInner::Boxed(stream) => {
         let Some(first) = parts.iter().find(|part| !part.is_empty()) else {
           return Poll::Ready(Ok(0));
         };
         let offered = first.len();
-        match AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, first) {
+        let res = AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, first);
+        self.transport.probe.record_tx_write(3, cx, &res);
+        match res {
           Poll::Pending => Poll::Pending,
           Poll::Ready(Ok(0)) => {
             let err = closed_error();
@@ -487,6 +574,13 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
 
   /// Flushes the stream. Ready means the socket has everything written so far.
   pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    let res = self.poll_flush_inner(cx);
+    self.sync_probe();
+    self.transport.probe.record_ns_flush(cx, &res);
+    res
+  }
+
+  fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
     }
@@ -498,7 +592,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
     through_tls!(layer = &mut self.tls => layer.poll_flush(&mut self.transport, cx));
 
-    match poll_transport_flush(&mut self.transport, cx) {
+    match poll_transport_flush(&mut self.transport, cx, 1) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
       Poll::Ready(Err(err)) => {
@@ -513,9 +607,9 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// underlying stream in one system call. Always `true` with TLS, `false` for a boxed stream.
   pub fn is_write_vectored(&self) -> bool {
     through_tls!(_layer = &self.tls => true);
-    match &self.transport {
-      Transport::Tcp(tcp) => agnostic_net::TcpStream::is_write_vectored(tcp),
-      Transport::Boxed(_) => false,
+    match &self.transport.inner {
+      TransportInner::Tcp(tcp) => agnostic_net::TcpStream::is_write_vectored(tcp),
+      TransportInner::Boxed(_) => false,
     }
   }
 
@@ -562,7 +656,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
       match self.write_end {
         WriteEnd::Open | WriteEnd::Flushing => {
           self.write_end = WriteEnd::Flushing;
-          match poll_transport_flush(&mut self.transport, cx) {
+          match poll_transport_flush(&mut self.transport, cx, 8) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(())) => self.write_end = WriteEnd::Closing,
             Poll::Ready(Err(err)) => {
@@ -633,7 +727,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
 
     let spare = self.window.spare();
     let limit = spare.len();
-    let result = poll_transport_read(&mut self.transport, cx, spare);
+    let result = poll_transport_read(&mut self.transport, cx, spare, 9);
     self.window.settle();
     match result {
       Poll::Pending => Poll::Pending,
@@ -684,7 +778,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
       self.window.consume(buffered);
     }
     self.window.settle();
-    if let Transport::Tcp(tcp) = &self.transport
+    if let TransportInner::Tcp(tcp) = &self.transport.inner
       && let Err(err) = agnostic_net::TcpStream::set_linger(tcp, Some(Duration::ZERO))
     {
       fulmar_trace::warn!(error = %err, "could not set SO_LINGER(0) on abort");
@@ -730,7 +824,7 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     }
 
     self.window.settle();
-    let loses_count = matches!(self.transport, Transport::Boxed(_));
+    let loses_count = matches!(self.transport.inner, TransportInner::Boxed(_));
     let layer = Layer::new(io, flight, self.progress, loses_count);
     self.tls = Some(Box::new(layer));
     poll_fn(|cx| match &mut self.tls {
@@ -827,30 +921,36 @@ fn poll_transport_read<T: agnostic_net::TcpStream>(
   transport: &mut Transport<T>,
   cx: &mut Context<'_>,
   dst: &mut [u8],
+  caller: u8,
 ) -> Poll<io::Result<usize>> {
-  match transport {
-    Transport::Tcp(tcp) => AsyncRead::poll_read(Pin::new(tcp), cx, dst),
-    Transport::Boxed(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, dst),
-  }
+  let res = match &mut transport.inner {
+    TransportInner::Tcp(tcp) => AsyncRead::poll_read(Pin::new(tcp), cx, dst),
+    TransportInner::Boxed(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, dst),
+  };
+  transport.probe.record_tx_read(caller, cx, &res);
+  res
 }
 
 fn poll_transport_flush<T: agnostic_net::TcpStream>(
   transport: &mut Transport<T>,
   cx: &mut Context<'_>,
+  caller: u8,
 ) -> Poll<io::Result<()>> {
-  match transport {
-    Transport::Tcp(tcp) => AsyncWrite::poll_flush(Pin::new(tcp), cx),
-    Transport::Boxed(stream) => AsyncWrite::poll_flush(Pin::new(stream.as_mut()), cx),
-  }
+  let res = match &mut transport.inner {
+    TransportInner::Tcp(tcp) => AsyncWrite::poll_flush(Pin::new(tcp), cx),
+    TransportInner::Boxed(stream) => AsyncWrite::poll_flush(Pin::new(stream.as_mut()), cx),
+  };
+  transport.probe.record_tx_flush(caller, cx, &res);
+  res
 }
 
 fn poll_transport_close<T: agnostic_net::TcpStream>(
   transport: &mut Transport<T>,
   cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
-  match transport {
-    Transport::Tcp(tcp) => AsyncWrite::poll_close(Pin::new(tcp), cx),
-    Transport::Boxed(stream) => AsyncWrite::poll_close(Pin::new(stream.as_mut()), cx),
+  match &mut transport.inner {
+    TransportInner::Tcp(tcp) => AsyncWrite::poll_close(Pin::new(tcp), cx),
+    TransportInner::Boxed(stream) => AsyncWrite::poll_close(Pin::new(stream.as_mut()), cx),
   }
 }
 

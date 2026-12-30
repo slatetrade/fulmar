@@ -277,6 +277,7 @@ impl<N: Net> Dialer<N> {
 
     let tcp = self.connect_addresses(addrs).await?;
     self.inner.tcp.apply(&tcp);
+    TcpOptions::apply_client_probe_sndbuf(&tcp);
     let info = connect_info(&tcp);
     Ok(NetStream::plain(tcp, info))
   }

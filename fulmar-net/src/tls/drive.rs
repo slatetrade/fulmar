@@ -29,6 +29,7 @@ impl Layer {
   where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(7);
     let handshake = self.poll_established(stream, cx);
     // Many handshakes can wait at a time, and nobody else gives the thread's memory back for them.
     self.settle();
@@ -121,6 +122,7 @@ impl Layer {
   where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(6);
     let mut reads = 0usize;
     loop {
       let next = self.open(room);
@@ -153,6 +155,7 @@ impl Layer {
   where
     S: AsyncRead + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(3);
     let spare = self.spare(len);
     if spare.is_empty() {
       return Poll::Ready(Err(self.error(ErrorKind::Internal)));
@@ -172,6 +175,7 @@ impl Layer {
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(4);
     if parts.iter().all(|part| part.is_empty()) {
       return Poll::Ready(Ok(0));
     }
@@ -193,6 +197,7 @@ impl Layer {
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(5);
     ready!(self.poll_send(stream, cx))?;
     let flushed = ready!(Pin::new(stream).poll_flush(cx));
     Poll::Ready(flushed.map_err(|error| self.send_failed(error)))
@@ -207,6 +212,7 @@ impl Layer {
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
+    let _caller = crate::probe::enter_tls_caller(8);
     self.close();
     ready!(self.poll_flush(stream, cx))?;
     let closed = ready!(Pin::new(stream).poll_close(cx));
