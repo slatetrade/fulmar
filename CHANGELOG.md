@@ -11,6 +11,7 @@
 
 - A socket that says it can be written to and then refuses the datagram is asked once in a
   millisecond after eight refusals in a row, instead of at once each time.
+
 ## `fulmar-net` and `fulmar-proto` — arbitrary ALPN protocol names
 
 ### Added
@@ -94,6 +95,7 @@
 - What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
   neither is what they leave after an error. `Encoder::encode_field` may change what lies behind its octets too, but
   leaves all of the slice as it was on `HpackError::Buffer`.
+
 ## `fulmar-net` — TLS reads preserve pending write readiness
 
 ### Fixed
@@ -108,6 +110,7 @@
 - `ServerOptions::with_session_memory` / `session_memory` (default `Some(10_240)`, leaving `NoServerSessionStorage` untouched) and `Engine<Server>::stop` / `is_stopping`.
 - Server stream-slot accounting (`kept`) in `Engine<Server>` so handlers holding completed streams (`HEAD`, `204`, `304`, or slow readers) keep their place until settled, plus O(1) maintained `Stats::streams` / `Stats::queued` counters.
 - `examples/server.rs` supporting `/size/<n>`, `/echo` (with `x-count` trailer), and graceful Ctrl-C shutdown.
+
 ## `fulmar-net` — a dial goes on when its request is gone
 
 ### Fixed
@@ -438,6 +441,7 @@ sent to origin servers.
   prefers `Dialer::dial_forward` for proxied `http://` origins (re-exporting `ProxyOptions`),
   plus the `connect_reply` fuzz target in `fulmar-net/fuzz` and the `h1-proxy` interoperability job
   in `.github/workflows/http-interop.yml` against `tinyproxy` and `squid`.
+
 ## `websocket-proto`, `fulmar-reactor`, `fulmar-compio` — one opening handshake with its buffers
 
 ### Added
@@ -979,6 +983,7 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
 ## `h2-proto` — memory from the caller
 
 ### Added
@@ -1587,6 +1592,7 @@ paths, and queries before dialing and redacting URL text from connection trace l
 | non-RFC 3986 host byte, such as `ws://a b/` | accepted; dial failed (`Io`) | `InvalidUrl(Syntax(Host))` before dialing | endpoint profile validates full URI up front |
 | connection trace line | logged raw URL text (including `?api-key=` / `?token=`) | logs the endpoint's redacted `Debug` summary | peer-bytes `Debug` redaction |
 | `fulmar-reactor`, host refused by `rustls` | `InvalidUrl("invalid TLS server name")` | `InvalidServerName` | `InvalidUrl` now carries `EndpointError` |
+
 ## `uri-proto` — PR 2 and PR 5 follow-up fixes, shims, and recomposition tests
 
 Follow-up fixes from the PR 2 and PR 5 post-merge reads covering parser first-segment resumption,
@@ -1647,6 +1653,7 @@ in the core API.
   (`DecodeUtf8Error`), reporting malformed `%` escapes via `DecodeError`, `DecodeErrorKind`
   (`Truncated`, `NotHex`), and `DecodeIntoError`, with redacted `Debug` output on `PercentEncode`,
   `PercentDecode`, and decode errors.
+
 ## `http-semantics` — `grammar` URI validators delegated to `uri-proto`, and `pub use uri_proto as uri`
 
 The three RFC 3986 / RFC 9110 request-target and authority validators now delegate directly to
