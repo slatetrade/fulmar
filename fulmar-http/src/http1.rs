@@ -406,7 +406,7 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
         match other {
           Other::Nothing => {}
           Other::Failed => h3.failed(&to),
-          Other::UnderWay(quic) => N::Runtime::spawn_detach(h3.late(quic, to)),
+          Other::UnderWay(quic) => N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to)),
         }
         Ok(connection)
       });

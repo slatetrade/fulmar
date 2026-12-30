@@ -3,7 +3,7 @@
 use super::h2_sim::{SimConnector, boxed_with_version, make_client_with, spawn_h2_echo_server};
 use crate::{
   ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, Request, RetryClass, StatusCode,
-  Version,
+  Timeouts, Version,
   client::Client,
   http1::{Connector, Http},
   http3::{Http3, QuicDialer},
@@ -471,7 +471,7 @@ async fn one_attempt() {
   let two = Origin::parse("https://two.example").unwrap();
   let unknown = Origin::parse("https://one.example:8443").unwrap();
   let at = || vec![one.clone(), two.clone()];
-  let h3 = Http3::over(StuckDialer::new(End::Never), at());
+  let h3 = Http3::over(StuckDialer::new(End::Never), at(), None);
 
   let first = h3.dial(&one).unwrap();
   assert!(h3.dial(&one).is_none(), "one is under way");
@@ -497,14 +497,14 @@ async fn one_attempt() {
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
-  let h3 = Arc::new(Http3::over(fails, at()));
+  let h3 = Arc::new(Http3::over(fails, at(), None));
   let (quic, _) = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
   let (late, _) = h3.dial(&one).expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
-  let mut late = pin!(Arc::clone(&h3).late(late, one.clone()));
+  let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone()));
   assert!(!h3.has_failed(&one));
   assert!(h3.dial(&one).is_none());
   assert!(poll_once(late.as_mut()).is_ready());
@@ -520,7 +520,7 @@ async fn one_start() {
   let one = Origin::parse("https://one.example").unwrap();
   let two = Origin::parse("https://two.example").unwrap();
   let quic = StuckDialer::new(End::Never);
-  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()]);
+  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()], None);
   let h3 = Arc::new(h3);
 
   // The first one is never polled.
@@ -546,7 +546,7 @@ async fn one_start() {
   quic.set(End::Fails(50, ErrorKind::Connect));
   let (attempt, has_start) = h3.dial(&one).unwrap();
   assert!(has_start, "an attempt has ended");
-  let late = Arc::clone(&h3).late(attempt, one.clone());
+  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone());
   let late = tokio::spawn(late);
   sleep(ms(49)).await;
   assert!(h3.dial(&one).is_none(), "it is under way");
@@ -565,7 +565,7 @@ fn client(
   tcp: Duration,
 ) -> (Client<Http<TokioNet, SimConnector>>, Arc<Http3>) {
   let origins = vec![Origin::parse(URL).unwrap()];
-  let h3 = Http3::over(quic.clone(), origins);
+  let h3 = Http3::over(quic.clone(), origins, options.timeouts().connect());
   let h3 = Arc::new(h3);
   let connector = SimConnector::new(move |_to, _alpn| {
     Box::pin(async move {
@@ -613,6 +613,29 @@ async fn callers_who_give_up() {
       assert_eq!(status.ok(), Some(StatusCode::OK), "{label}: {caller}");
     }
     assert_eq!(quic.dials(), 2, "{label}: HTTP/3 is still tried beside TCP");
+  }
+}
+
+/// An attempt that goes on behind TCP ends after `connect`, and after 10 s if that has no limit,
+/// also when its client is gone. HTTP/3 has failed at the origin then.
+#[tokio::test(start_paused = true)]
+async fn late_has_a_clock() {
+  let origin = Origin::parse(URL).unwrap();
+  for (connect, limit) in [(None, 10_000), (Some(ms(3_000)), 3_000)] {
+    let quic = StuckDialer::new(End::Never);
+    let timeouts = Timeouts::client().with_connect(connect).with_idle(None);
+    let options = ClientOptions::new().with_timeouts(timeouts);
+    let (client, h3) = client(options, &quic, ms(5));
+    let answer = client.send_request(Request::get(URL).unwrap()).await;
+    assert_eq!(answer.unwrap().status(), StatusCode::OK);
+    drop(client);
+
+    sleep(ms(limit - 1)).await;
+    assert_eq!(quic.under_way(), 1, "{connect:?}");
+    assert!(!h3.has_failed(&origin), "{connect:?}");
+    sleep(ms(2)).await;
+    assert_eq!(quic.under_way(), 0, "{connect:?}");
+    assert!(h3.has_failed(&origin), "{connect:?}");
   }
 }
 
@@ -666,7 +689,7 @@ async fn who_may_race() {
             split.h2_prior_knowledge,
           );
           let quic = StuckDialer::new(End::Never);
-          let h3 = Http3::over(quic.clone(), vec![named.clone()]);
+          let h3 = Http3::over(quic.clone(), vec![named.clone()], None);
           let http = http.with_h3(Some(Arc::new(h3)));
 
           let mut connect = http.connect(to, at_most);

@@ -2,21 +2,26 @@
 //! is ready behind TCP.
 
 use crate::race::{QuicDial, counts};
+use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 use fulmar_h3::{ClientConnection, ClientOptions, Dialing, H3, Udp};
-use fulmar_net::DialOptions;
-use fulmar_proto::{Error, OptionsError, Origin};
+use fulmar_net::{DialOptions, LazyTimer};
+use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass};
 use std::{
   any::TypeId,
   collections::HashMap,
-  future::Future,
+  future::{Future, poll_fn},
   pin::Pin,
   sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     atomic::{AtomicBool, Ordering},
   },
-  task::{Context, Poll},
+  task::{Context, Poll, ready},
+  time::Duration,
 };
+
+/// How long a dial goes on behind TCP if the client has no limit for a connection.
+const LATE: Duration = Duration::from_secs(10);
 
 /// A dial over HTTP/3 that has an entry in [`Attempts`].
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
@@ -31,6 +36,8 @@ pub(crate) struct Http3 {
   dialer: Arc<dyn QuicDialer>,
   known: Known,
   attempts: Attempts,
+  /// How long a dial goes on behind TCP.
+  late: Duration,
   /// Where a late connection goes. Set once, when the pool is there.
   offer: OnceLock<Offer>,
 }
@@ -54,16 +61,22 @@ impl Http3 {
       return Err(OptionsError::new("http3_at"));
     }
     let dialer = dialer::<N>(dial, options)?.ok_or(OptionsError::new("http3_at"))?;
-    Ok(Some(Arc::new(Self::over(dialer, origins))))
+    let connect = dial.timeouts().connect();
+    Ok(Some(Arc::new(Self::over(dialer, origins, connect))))
   }
 
-  /// Over any dialer.
-  pub(crate) fn over(dialer: Arc<dyn QuicDialer>, origins: Vec<Origin>) -> Self {
+  /// Over any dialer. `connect` is the client's limit for a connection.
+  pub(crate) fn over(
+    dialer: Arc<dyn QuicDialer>,
+    origins: Vec<Origin>,
+    connect: Option<Duration>,
+  ) -> Self {
     let known = origins.into_iter().map(|to| (to, AtomicBool::new(false)));
     Self {
       dialer,
       known: Known(known.collect()),
       attempts: Attempts::default(),
+      late: connect.unwrap_or(LATE),
       offer: OnceLock::new(),
     }
   }
@@ -95,9 +108,25 @@ impl Http3 {
     self.known.has_failed(to)
   }
 
-  /// Goes on with a dial when TCP was first. It has no request.
-  pub(crate) async fn late(self: Arc<Self>, mut quic: Attempted, to: Origin) {
-    match quic.as_mut().await {
+  /// Goes on with a dial when TCP was first. It has no request, and nobody waits for it. So it has a
+  /// clock of its own, or it could stay for ever.
+  pub(crate) async fn late<R: RuntimeLite>(self: Arc<Self>, mut quic: Attempted, to: Origin) {
+    let until = LazyTimer::<R>::now().checked_add(self.late);
+    let mut timer = LazyTimer::<R>::new();
+    let end = poll_fn(|cx| {
+      if let Poll::Ready(end) = quic.as_mut().poll(cx) {
+        return Poll::Ready(end);
+      }
+      ready!(timer.poll(cx, LazyTimer::<R>::now(), until));
+      Poll::Ready(Err(Error::new(
+        ErrorKind::Timeout(Phase::Connect),
+        RetryClass::Unprocessed,
+      )))
+    })
+    .await;
+    match end {
+      // HTTP/3 has failed there meanwhile, on another connection. Nobody would get this one.
+      Ok(connection) if self.has_failed(&to) => drop(connection),
       Ok(connection) => {
         if let Some(offer) = self.offer.get() {
           offer(&to, connection);

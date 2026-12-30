@@ -206,6 +206,8 @@ enum Gate {
   After(Duration),
   /// Not before it is opened. Nothing is lost.
   Shut,
+  /// The same, but only for a client that comes from this moment on.
+  ShutSince(Instant),
 }
 
 /// One end of the path: a UDP socket of a client. Each attempt has its own.
@@ -281,6 +283,12 @@ impl Path {
           .is_none_or(|client| client.since.elapsed() >= delay)
       }
       Gate::Shut => false,
+      Gate::ShutSince(moment) => {
+        let clients = self.clients.lock().unwrap();
+        clients
+          .get(&from)
+          .is_none_or(|client| client.since < moment)
+      }
     }
   }
 
@@ -1981,6 +1989,56 @@ async fn late_and_nobody_there() {
   eventually("it is ready", || world.book.connected() == 1).await;
   eventually("it is closed", || world.book.closed() == 1).await;
   eventually("no task is left", || tasks() == 0).await;
+}
+
+/// Nothing comes back over UDP, and neither `connect` nor `idle` has a limit. The attempt behind
+/// TCP ends by its own clock.
+#[tokio::test]
+async fn late_and_no_answer() {
+  let world = World::new(Setup::default());
+  world.path.set_budget(0);
+  let limits = clocks().with_connect(None).with_idle(None);
+  let client = ClientHandle::new(world.options().with_timeouts(limits)).unwrap();
+  let heard = hear(WARM, client.send_request(world.get(WARM)).await).await;
+  assert_eq!(heard, answer(200, Version::H2));
+  drop(client);
+  eventually("the attempt alone is left", || tasks() == 1).await;
+  eventually("no task is left", || tasks() == 0).await;
+}
+
+/// HTTP/3 is ready behind TCP, but meanwhile the server has refused it on the connection before.
+/// The new one is closed, and nobody gets it.
+#[tokio::test]
+async fn late_and_refused_meanwhile() {
+  let world = World::new(Setup {
+    versions: &[Version::Http11],
+    closes: true,
+    script: first_copy(&[Step::GoAway, Step::Hold, Step::Reset(FALLBACK)]),
+    ..Setup::default()
+  });
+  let client = world.client();
+  world.warm(&client).await;
+  let (connected, attempts) = (world.book.connected(), world.path.attempts());
+
+  // The first connection has an order, and takes no other. So the next one dials.
+  let first = world.number();
+  let order = begin(&client, world.order(first, Mark::Order));
+  eventually("the server goes away", || client.stats().draining() == 1).await;
+  world.path.set_gate(Gate::ShutSince(Instant::now()));
+  let next = world.number();
+  let heard = client.send_request(world.order(next, Mark::Order)).await;
+  assert_eq!(hear(next, heard).await, answer(200, Version::Http11));
+  assert_eq!(world.path.attempts(), attempts + 1);
+
+  world.book.let_go();
+  let heard = hear(first, order.await.unwrap()).await;
+  let refused = failed(ErrorKind::OtherVersion, RetryClass::Unknown, FALLBACK);
+  assert_eq!(heard, refused);
+
+  world.path.set_gate(Gate::Open);
+  eventually("it is ready", || world.book.connected() == connected + 1).await;
+  eventually("both are closed", || world.book.closed() == connected + 1).await;
+  assert_eq!(client.stats(), PoolStats::default());
 }
 
 /// The error is the one that there would have been without HTTP/3, and nothing is learned.
