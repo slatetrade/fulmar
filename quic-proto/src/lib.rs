@@ -35,9 +35,33 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+// Must precede any use of `cfg_heap!`.
+#[macro_use]
+mod macros;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod block;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod ring;
+
+cfg_heap! {
+  pub use block::Reserved;
+}
+
 /// Cross-cutting error building blocks and RFC 9000 §20.1 transport error codes.
 pub mod error;
-pub use error::{BufferTooSmallDetail, TransportError, TruncatedDetail};
+pub use error::{BufferTooSmallDetail, NoMemory, TransportError, TruncatedDetail};
+
+/// Monotonic driver-provided timestamps for QUIC recovery and timers.
+pub mod time;
+pub use time::Time;
+
+/// Resource limits and congestion-control selection.
+pub mod limits;
+pub use limits::{CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_FLIGHT, Limits};
 
 /// QUIC variable-length integer codec (RFC 9000 §16).
 pub mod varint;
