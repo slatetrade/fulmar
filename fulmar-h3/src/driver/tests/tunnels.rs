@@ -52,10 +52,14 @@ fn sim_addr(last: u8, port: u16) -> SocketAddr {
   SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
 }
 
-async fn bounded<F: Future>(fut: F) -> F::Output {
-  ::tokio::time::timeout(PAUSED_LIMIT, fut)
-    .await
-    .expect("test future hung past paused timeout")
+#[track_caller]
+fn bounded<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+  let loc = core::panic::Location::caller();
+  async move {
+    ::tokio::time::timeout(PAUSED_LIMIT, fut)
+      .await
+      .unwrap_or_else(|_| panic!("test future hung past paused timeout at {loc}"))
+  }
 }
 
 async fn yield_rounds(n: usize) {
@@ -1303,6 +1307,7 @@ async fn a_drop_is_a_reset() {
       .await
       .expect_err("peer read must fail after server tunnel drop");
     assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    drop(ctun);
 
     cli.shutdown();
     drop(cli);
