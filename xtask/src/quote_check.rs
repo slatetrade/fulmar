@@ -573,9 +573,7 @@ const FETCHED: &[u32] = &[
 /// and both counts.
 const UNTRIAGED: &[(&str, usize)] = &[
   ("CHANGELOG.md", 5),
-  ("fulmar-compio/src/handshake/mod.rs", 1),
   ("fulmar-compio/src/handshake/tests.rs", 1),
-  ("fulmar-reactor/src/handshake/mod.rs", 1),
   ("fulmar-reactor/src/handshake/tests.rs", 1),
   ("h1-proto/CHANGELOG.md", 1),
   ("h1-proto/src/body/encode.rs", 4),

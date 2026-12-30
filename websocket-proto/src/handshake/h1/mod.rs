@@ -25,3 +25,11 @@ pub use server::{
   Accept, AcceptRefused, PendingUpgrade, Rejection, RequestView, ServerHandshake,
   ServerHandshakeError, ServerProgress, UpgradeOffer, Upgraded,
 };
+
+cfg_heap! {
+  mod exchange;
+
+  pub use exchange::{
+    ClientExchange, ClientExchangeError, ClientStep, MAX_INTERIM_RESPONSES, ServerExchange,
+  };
+}

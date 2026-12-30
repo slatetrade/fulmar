@@ -25,6 +25,9 @@
 //! tunnel's encoder), and this harness runs without fat LTO (see below), so no
 //! shim here could see them whole. [`from_head_step`] and [`accept_step`] run
 //! both in release instead, in the [`handle_step`] pattern.
+//! `ClientExchange::handle` and `ServerExchange::handle` are likewise release
+//! smokes rather than link shims because their call trees cross into
+//! `h1-proto` (and reserve heap buffers) without fat LTO.
 //!
 //! # Every argument goes through `black_box`
 //!
@@ -149,7 +152,9 @@ use websocket_proto::{
   h1_proto,
   handshake::{
     ExtraHeaders,
-    h1::{Accept, ServerHandshakeError, UpgradeOffer},
+    h1::{
+      Accept, ClientExchange, ClientOptions, ServerExchange, ServerHandshakeError, UpgradeOffer,
+    },
   },
   negotiation::Negotiated,
   time::Instant,
@@ -1166,6 +1171,105 @@ fn upgrade_offer_accept_runs_clean() {
     black_box(UPGRADE_REQUEST),
     black_box(&mut out[..])
   ));
+}
+
+// ── buffered h1 exchanges (ClientExchange::handle, ServerExchange::handle) ───
+//
+// Like `UpgradeOffer::{from_head, accept}` and `Connection::handle` above,
+// both `ClientExchange::handle` and `ServerExchange::handle` cross into
+// `h1-proto` (and reserve heap buffers), and this harness runs without fat LTO,
+// so they run as release-mode opaque smokes rather than `no_panic_shim!`
+// entries; their panic-freedom is held by the crate-wide clippy lint wall.
+
+fn client_exchange_handle_step(ex: &mut ClientExchange, input: &[u8]) -> u8 {
+  match ex.handle(input) {
+    Ok(websocket_proto::handshake::h1::ClientStep::NeedMore) => 1,
+    Ok(websocket_proto::handshake::h1::ClientStep::Complete { .. }) => 2,
+    Ok(websocket_proto::handshake::h1::ClientStep::Refused { .. }) => 3,
+    Err(_) => 0,
+  }
+}
+
+fn server_exchange_handle_step(ex: &mut ServerExchange, input: &[u8]) -> u8 {
+  match ex.handle(input) {
+    Ok(websocket_proto::handshake::h1::ServerProgress::NeedMore) => 1,
+    Ok(websocket_proto::handshake::h1::ServerProgress::Upgrade(_)) => 2,
+    Ok(websocket_proto::handshake::h1::ServerProgress::Closed) => 3,
+    Ok(_) | Err(_) => 0,
+  }
+}
+
+#[test]
+fn client_exchange_handle_runs_clean() {
+  let mut ex = ClientExchange::new(
+    ClientOptions::new("server.example.com", "/chat"),
+    &mut ShimRng(7),
+  )
+  .expect("valid client exchange");
+  assert_eq!(
+    client_exchange_handle_step(black_box(&mut ex), black_box(b"HTTP/1.1 100 ".as_slice())),
+    1
+  );
+  assert_eq!(
+    client_exchange_handle_step(
+      black_box(&mut ex),
+      black_box(b"Continue\r\n\r\nHTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".as_slice()),
+    ),
+    3
+  );
+  let mut ok = ClientExchange::new(
+    ClientOptions::new("server.example.com", "/chat"),
+    &mut ShimRng(11),
+  )
+  .expect("valid client exchange");
+  let mut srv = ServerExchange::new();
+  match srv
+    .handle(ok.output())
+    .expect("server classifies client request")
+  {
+    websocket_proto::handshake::h1::ServerProgress::Upgrade(mut pending) => {
+      pending
+        .validate_accept(&Accept::new())
+        .expect("valid accept");
+    }
+    other => panic!("expected upgrade, got {other:?}"),
+  }
+  srv.accept(&ExtraHeaders::new()).expect("encode 101");
+  let resp = srv.output().to_vec();
+  assert_eq!(
+    client_exchange_handle_step(black_box(&mut ok), black_box(resp.as_slice())),
+    2
+  );
+  let mut bad = ClientExchange::new(
+    ClientOptions::new("server.example.com", "/chat"),
+    &mut ShimRng(9),
+  )
+  .expect("valid client exchange");
+  assert_eq!(
+    client_exchange_handle_step(
+      black_box(&mut bad),
+      black_box(b"GARBAGE\r\n\r\n".as_slice())
+    ),
+    0
+  );
+}
+
+#[test]
+fn server_exchange_handle_runs_clean() {
+  let mut ex = ServerExchange::new();
+  assert_eq!(
+    server_exchange_handle_step(black_box(&mut ex), black_box(&UPGRADE_REQUEST[..16])),
+    1
+  );
+  assert_eq!(
+    server_exchange_handle_step(black_box(&mut ex), black_box(&UPGRADE_REQUEST[16..])),
+    2
+  );
+  let mut bad = ServerExchange::new();
+  assert_eq!(
+    server_exchange_handle_step(black_box(&mut bad), black_box(VERSION_8_REQUEST)),
+    0
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

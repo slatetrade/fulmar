@@ -984,3 +984,231 @@ fn message_traits_need_no_extra_bounds_and_debug_matches_previous_format() {
     5 * core::mem::size_of::<usize>()
   );
 }
+
+// ---------------------------------------------------------------------------
+// 5. ClientExchange / ServerExchange OOM-at-every-allocation drop tests
+// ---------------------------------------------------------------------------
+
+struct SeqRng(u8);
+
+impl rand_core::TryRng for SeqRng {
+  type Error = core::convert::Infallible;
+
+  fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+    let mut b = [0u8; 4];
+    self.try_fill_bytes(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+  }
+
+  fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+    let mut b = [0u8; 8];
+    self.try_fill_bytes(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+  }
+
+  fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+    for d in dest {
+      *d = self.0;
+      self.0 = self.0.wrapping_add(1);
+    }
+    Ok(())
+  }
+}
+
+#[test]
+fn client_exchange_refuses_allocation_at_every_point_and_drops_cleanly() {
+  use websocket_proto::handshake::{
+    ExtraHeaders,
+    h1::{
+      Accept, ClientExchange, ClientExchangeError, ClientHandshakeError, ClientOptions, ClientStep,
+      ServerExchange, ServerProgress,
+    },
+  };
+
+  // Build one real 101 response with a glued interim and trailing leftover.
+  let mut probe_rng = SeqRng(9);
+  let subs = ["chat"];
+  let probe = ClientExchange::new(
+    ClientOptions::new("example.com", "/ws").with_subprotocols(&subs),
+    &mut probe_rng,
+  )
+  .expect("probe client");
+  let mut server = ServerExchange::new();
+  match server.handle(probe.output()).expect("server handle") {
+    ServerProgress::Upgrade(mut pending) => {
+      pending
+        .validate_accept(&Accept::new().with_subprotocol(Some("chat")))
+        .expect("accept");
+    }
+    other => panic!("expected upgrade, got {other:?}"),
+  }
+  server.accept(&ExtraHeaders::new()).expect("encode 101");
+  let mut resp_wire = b"HTTP/1.1 103 Early Hints\r\n\r\n".to_vec();
+  resp_wire.extend_from_slice(server.output());
+  resp_wire.extend_from_slice(b"LEFTOVER");
+
+  // Fail the n-th allocation for every n until the whole client exchange
+  // succeeds; every OOM returns NoMemory and drops with zero live blocks.
+  let mut succeeded_at = None;
+  for fail_at in 0..32 {
+    let alloc = FailingAlloc::failing_at(fail_at);
+    let mut rng = SeqRng(9);
+    let res = (|| -> Result<(), ClientExchangeError> {
+      let mut client = ClientExchange::new_in(
+        ClientOptions::new("example.com", "/ws").with_subprotocols(&subs),
+        &mut rng,
+        alloc.clone(),
+      )?;
+      let n = client.output().len();
+      client.wrote(n);
+      // Feed in two pieces so both initial alloc and growth / OwnedHead / leftover
+      // allocations are exercised.
+      let mid = resp_wire.len() / 2;
+      match client.handle(&resp_wire[..mid])? {
+        ClientStep::NeedMore => {}
+        other => panic!("expected NeedMore on half response, got {other:?}"),
+      }
+      match client.handle(&resp_wire[mid..])? {
+        ClientStep::Complete {
+          negotiated,
+          leftover,
+          head,
+        } => {
+          assert_eq!(negotiated.subprotocol(), Some("chat"));
+          assert_eq!(&*leftover, b"LEFTOVER");
+          assert_eq!(head.view().header("upgrade"), Some(b"websocket".as_slice()));
+        }
+        other => panic!("expected Complete, got {other:?}"),
+      }
+      Ok(())
+    })();
+
+    match res {
+      Ok(()) => {
+        assert_eq!(
+          alloc.live_blocks(),
+          0,
+          "all blocks freed on success at fail_at={fail_at}"
+        );
+        succeeded_at = Some(fail_at);
+        break;
+      }
+      Err(ClientExchangeError::Handshake(ClientHandshakeError::NoMemory)) => {
+        assert_eq!(
+          alloc.live_blocks(),
+          0,
+          "all blocks freed after OOM at fail_at={fail_at}"
+        );
+      }
+      Err(other) => panic!("expected NoMemory at fail_at={fail_at}, got {other:?}"),
+    }
+  }
+  let count = succeeded_at.expect("client exchange must succeed once fail_at exceeds alloc count");
+  assert!(
+    count >= 4,
+    "expected at least 4 distinct allocation sites (request, input, grow/head, leftover), saw {count}"
+  );
+}
+
+#[test]
+fn server_exchange_refuses_allocation_at_every_point_and_drops_cleanly() {
+  use websocket_proto::handshake::{
+    ExtraHeaders,
+    h1::{Accept, Rejection, ServerExchange, ServerHandshakeError, ServerProgress},
+  };
+
+  let req_wire: &[u8] = b"GET /ws HTTP/1.1\r\n\
+Host: example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Expect: 100-continue\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n\
+PIPE";
+  let mid = req_wire.len() / 2;
+
+  // Path 1: accept (including 100-continue + 101 multi-round output sizing).
+  let mut succeeded_at = None;
+  for fail_at in 0..32 {
+    let alloc = FailingAlloc::failing_at(fail_at);
+    let res = (|| -> Result<(), ServerHandshakeError> {
+      let mut server = ServerExchange::new_in(alloc.clone());
+      match server.handle(&req_wire[..mid])? {
+        ServerProgress::NeedMore => {}
+        other => panic!("expected NeedMore, got {other:?}"),
+      }
+      match server.handle(&req_wire[mid..])? {
+        ServerProgress::Upgrade(mut pending) => {
+          pending.validate_accept(&Accept::new())?;
+        }
+        other => panic!("expected Upgrade, got {other:?}"),
+      }
+      let leftover = server.take_leftover();
+      assert_eq!(&*leftover, b"PIPE");
+      let resp_extras = [("X-Server", "ok")];
+      let _neg = server.accept(&ExtraHeaders::from(resp_extras.as_slice()))?;
+      let out_len = server.output().len();
+      assert!(out_len > 0);
+      server.wrote(out_len);
+      Ok(())
+    })();
+
+    match res {
+      Ok(()) => {
+        assert_eq!(alloc.live_blocks(), 0, "accept live_blocks at {fail_at}");
+        succeeded_at = Some(fail_at);
+        break;
+      }
+      Err(ServerHandshakeError::NoMemory) => {
+        assert_eq!(
+          alloc.live_blocks(),
+          0,
+          "accept OOM leaked at fail_at={fail_at}"
+        );
+      }
+      Err(other) => panic!("expected NoMemory at fail_at={fail_at}, got {other:?}"),
+    }
+  }
+  let count = succeeded_at.expect("server accept must succeed past alloc count");
+  assert!(
+    count >= 3,
+    "expected at least 3 allocation sites on server accept, saw {count}"
+  );
+
+  // Path 2: reject.
+  let mut reject_ok = None;
+  for fail_at in 0..32 {
+    let alloc = FailingAlloc::failing_at(fail_at);
+    let res = (|| -> Result<(), ServerHandshakeError> {
+      let mut server = ServerExchange::new_in(alloc.clone());
+      match server.handle(req_wire)? {
+        ServerProgress::Upgrade(_) => {}
+        other => panic!("expected Upgrade, got {other:?}"),
+      }
+      server.reject(&Rejection::new(403, "Forbidden"))?;
+      assert!(!server.output().is_empty());
+      Ok(())
+    })();
+
+    match res {
+      Ok(()) => {
+        assert_eq!(alloc.live_blocks(), 0, "reject live_blocks at {fail_at}");
+        reject_ok = Some(fail_at);
+        break;
+      }
+      Err(ServerHandshakeError::NoMemory) => {
+        assert_eq!(
+          alloc.live_blocks(),
+          0,
+          "reject OOM leaked at fail_at={fail_at}"
+        );
+      }
+      Err(other) => panic!("expected NoMemory on reject at fail_at={fail_at}, got {other:?}"),
+    }
+  }
+  let rcount = reject_ok.expect("server reject must succeed past alloc count");
+  assert!(
+    rcount >= 2,
+    "expected at least 2 allocation sites on server reject, saw {rcount}"
+  );
+}
