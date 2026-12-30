@@ -18,11 +18,17 @@ use crate::{
 };
 use core::time::Duration;
 use fulmar_proto::{BodyLength, Bytes, ErrorKind, Method, Request, ResponseHead, StatusCode};
+use h3_proto::Role;
 use quic_sim::{Plan, SimNet};
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 const CA: &str = "192.0.2.10:40000";
 const SA: &str = "192.0.2.20:443";
+
+fn flush<Ro: Role>(engine: &mut Engine<Ro>, local: SocketAddr, net: &mut SimNet) {
+  let mut buf = Vec::with_capacity(16_384);
+  flush_engine(engine, local, net, 10, &mut buf);
+}
 
 fn make_pair(
   client_dg: usize,
@@ -61,9 +67,8 @@ fn make_pair(
   let mut c_ok = false;
   let mut s_ok = false;
   for _ in 0..40 {
-    let now = net.now();
-    flush_engine(&mut client, now, ca, &mut net);
-    flush_engine(&mut server, now, sa, &mut net);
+    flush(&mut client, ca, &mut net);
+    flush(&mut server, sa, &mut net);
     while let Some(ev) = client.poll_event() {
       if matches!(ev, Event::Connected(_)) {
         c_ok = true;
@@ -111,9 +116,8 @@ fn step_both(
   let mut c_evs = Vec::new();
   let mut s_evs = Vec::new();
   loop {
-    let now = net.now();
-    flush_engine(client, now, ca, net);
-    flush_engine(server, now, sa, net);
+    flush(client, ca, net);
+    flush(server, sa, net);
     while let Some(e) = client.poll_event() {
       c_evs.push(e);
     }
@@ -141,9 +145,8 @@ fn step_both(
       server.handle_timeout(at);
     }
   }
-  let now = net.now();
-  flush_engine(client, now, ca, net);
-  flush_engine(server, now, sa, net);
+  flush(client, ca, net);
+  flush(server, sa, net);
   while let Some(e) = client.poll_event() {
     c_evs.push(e);
   }
@@ -422,7 +425,7 @@ fn a_head_and_its_datagrams() {
   }
 
   // Emit all client packets and deliver every single one to the server before its next turn.
-  flush_engine(&mut client, now, ca, &mut net);
+  flush(&mut client, ca, &mut net);
   let arrive_at = net.now() + Duration::from_millis(20);
   let arrivals = net.advance(arrive_at);
   assert!(!arrivals.is_empty());
@@ -592,16 +595,16 @@ fn nobody_has_agreed() {
     assert_eq!(client.max_datagram(ck), None);
     assert_eq!(server.max_datagram(sk), None);
     assert_eq!(
-      client.send_datagram(net.now(), ck, Bytes::from_static(b"x")),
+      client.send_datagram(net.now(), ck, Bytes::from(b"x".to_vec())),
       Err(DatagramError::Unsupported)
     );
     assert_eq!(
-      server.send_datagram(net.now(), sk, Bytes::from_static(b"y")),
+      server.send_datagram(net.now(), sk, Bytes::from(b"y".to_vec())),
       Err(DatagramError::Unsupported)
     );
     // Stream bytes still travel cleanly.
     client
-      .send(net.now(), ck, Bytes::from_static(b"stream-ok"))
+      .send(net.now(), ck, Bytes::from(b"stream-ok".to_vec()))
       .unwrap();
     let until = net.now() + Duration::from_millis(50);
     let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
@@ -617,11 +620,11 @@ fn nobody_has_agreed() {
     assert_eq!(client.max_datagram(ck), None);
     assert_eq!(server.max_datagram(sk), None);
     assert_eq!(
-      client.send_datagram(net.now(), ck, Bytes::from_static(b"ws")),
+      client.send_datagram(net.now(), ck, Bytes::from(b"ws".to_vec())),
       Err(DatagramError::Unsupported)
     );
     assert_eq!(
-      server.send_datagram(net.now(), sk, Bytes::from_static(b"ws")),
+      server.send_datagram(net.now(), sk, Bytes::from(b"ws".to_vec())),
       Err(DatagramError::Unsupported)
     );
   }
@@ -670,7 +673,7 @@ fn nobody_has_agreed() {
         net.send(ca, tx.destination, 0, tx.segment_size, &tx_buf);
         tx_buf.clear();
       }
-      flush_engine(&mut server, now, sa, &mut net);
+      flush(&mut server, sa, &mut net);
       while let Some(ev) = server.poll_event() {
         if matches!(ev, Event::Connected(_)) {
           server_connected = true;
@@ -807,13 +810,13 @@ fn a_flood_costs_only_itself() {
       );
     }
     // Server transmits ACKs freely.
-    flush_engine(&mut server, now, sa, &mut net);
+    flush(&mut server, sa, &mut net);
     while client.poll_event().is_some() {}
     while server.poll_event().is_some() {}
     while server.take_datagram(sk_flood).is_some() {}
     while let Some(d) = server.take_datagram(sk_steady) {
       let seq = u32::from_be_bytes(d[..4].try_into().unwrap());
-      let left_at = now.saturating_sub(Duration::from_millis(10));
+      let left_at = now.checked_sub(Duration::from_millis(10)).unwrap();
       let wait = left_at.saturating_duration_since(sent_times[seq as usize]);
       steady_received.push((seq, wait));
     }
@@ -838,13 +841,13 @@ fn a_flood_costs_only_itself() {
         &tx_buf,
       );
     }
-    flush_engine(&mut server, now, sa, &mut net);
+    flush(&mut server, sa, &mut net);
     while client.poll_event().is_some() {}
     while server.poll_event().is_some() {}
     while server.take_datagram(sk_flood).is_some() {}
     while let Some(d) = server.take_datagram(sk_steady) {
       let seq = u32::from_be_bytes(d[..4].try_into().unwrap());
-      let left_at = now.saturating_sub(Duration::from_millis(10));
+      let left_at = now.checked_sub(Duration::from_millis(10)).unwrap();
       let wait = left_at.saturating_duration_since(sent_times[seq as usize]);
       steady_received.push((seq, wait));
     }
@@ -895,9 +898,8 @@ fn datagrams_for_nobody() {
   let step_peer = |peer: &mut BarePeer, server: &mut Engine<Server>, net: &mut SimNet| {
     let mut evs = Vec::new();
     for _ in 0..8 {
-      let now = net.now();
       peer.flush(net);
-      flush_engine(server, now, sa, net);
+      flush(server, sa, net);
       while let Some(e) = server.poll_event() {
         evs.push(e);
       }
@@ -923,7 +925,7 @@ fn datagrams_for_nobody() {
 
   // Send control stream with SETTINGS_H3_DATAGRAM = 1 (0x33 = 1).
   let ctrl = peer.open_uni().unwrap();
-  peer.write_stream(ctrl, &encode_control_stream(&[(0x33, 1)]));
+  let _ = peer.write(ctrl, &encode_control_stream(&[(0x33, 1)]));
   let _ = step_peer(&mut peer, &mut server, &mut net);
 
   // 1. Unknown stream (stream ID 100 -> qsid 25): dropped, connection stays open.
@@ -942,8 +944,8 @@ fn datagrams_for_nobody() {
   // 2. Ended stream (stream 0 GET -> 200 OK + release -> send datagram for qsid 0): dropped.
   let s0 = peer.open_bi().unwrap();
   assert_eq!(u64::from(s0), 0);
-  peer.write_stream(s0, &encode_get_headers(b"/ended"));
-  peer.finish_stream(s0);
+  let _ = peer.write(s0, &encode_get_headers(b"/ended"));
+  peer.finish(s0);
   let evs = step_peer(&mut peer, &mut server, &mut net);
   for ev in evs {
     if let Event::Head(sk) = ev
@@ -977,7 +979,7 @@ fn datagrams_for_nobody() {
   // 3. Stream with no head yet (stream 4, partial HEADERS frame -> qsid 1): dropped.
   let s4 = peer.open_bi().unwrap();
   assert_eq!(u64::from(s4), 4);
-  peer.write_stream(s4, &[0x01, 0x20]); // HEADERS frame type + length 32, no payload yet
+  let _ = peer.write(s4, &[0x01, 0x20]); // HEADERS frame type + length 32, no payload yet
   let _ = step_peer(&mut peer, &mut server, &mut net);
   let dropped_2 = server.stats().http_datagrams_dropped_in();
   peer
@@ -990,7 +992,7 @@ fn datagrams_for_nobody() {
   let evs = step_peer(&mut peer, &mut server, &mut net);
   assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
   assert_eq!(server.stats().http_datagrams_dropped_in(), dropped_2 + 1);
-  peer.reset_stream(s4, Code::REQUEST_CANCELLED.get());
+  peer.reset(s4, Code::REQUEST_CANCELLED.get());
   let _ = step_peer(&mut peer, &mut server, &mut net);
 
   // 4. Open GET stream (stream 8, no FIN -> qsid 2): stream 8 is reset with H3_DATAGRAM_ERROR,
@@ -1003,7 +1005,7 @@ fn datagrams_for_nobody() {
     (b":authority", b"localhost"),
     (b":path", b"/get-dg"),
   ]));
-  peer.write_stream(s8, &get_hdr);
+  let _ = peer.write(s8, &get_hdr);
   let evs = step_peer(&mut peer, &mut server, &mut net);
   let mut s8_key = None;
   for ev in evs {
@@ -1033,8 +1035,8 @@ fn datagrams_for_nobody() {
 
   // Verify the connection is still alive with a normal GET on stream 12.
   let s12 = peer.open_bi().unwrap();
-  peer.write_stream(s12, &encode_get_headers(b"/alive"));
-  peer.finish_stream(s12);
+  let _ = peer.write(s12, &encode_get_headers(b"/alive"));
+  peer.finish(s12);
   let evs = step_peer(&mut peer, &mut server, &mut net);
   let mut alive_ok = false;
   for ev in evs {

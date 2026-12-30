@@ -3,7 +3,7 @@
 pub(crate) mod tls;
 
 pub(crate) use bytes::{Bytes as QuicBytes, BytesMut as QuicBuffer};
-#[cfg(feature = "__test-harness")]
+#[cfg(any(test, feature = "__test-harness"))]
 pub(crate) use quinn_proto::crypto;
 #[cfg(test)]
 pub(crate) use quinn_proto::{

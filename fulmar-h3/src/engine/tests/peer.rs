@@ -537,7 +537,7 @@ impl BarePeer {
     Some(id)
   }
 
-  pub(in crate::engine) fn open_uni(&mut self) -> Option<StreamId> {
+  pub(crate) fn open_uni(&mut self) -> Option<StreamId> {
     let id = self.conn.as_mut()?.streams().open(Dir::Uni)?;
     self.streams.entry(id).or_default();
     Some(id)

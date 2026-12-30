@@ -242,11 +242,11 @@ async fn nobody_has_agreed() {
     assert_eq!(ctun.max_datagram(), None);
     assert_eq!(stun.max_datagram(), None);
     assert_eq!(
-      ctun.send_datagram(Bytes::from_static(b"no")),
+      ctun.send_datagram(Bytes::from(b"no".to_vec())),
       Err(DatagramError::Unsupported)
     );
     assert_eq!(
-      stun.send_datagram(Bytes::from_static(b"no")),
+      stun.send_datagram(Bytes::from(b"no".to_vec())),
       Err(DatagramError::Unsupported)
     );
 
@@ -323,11 +323,11 @@ async fn nobody_has_agreed() {
     assert_eq!(ctun.max_datagram(), None);
     assert_eq!(stun.max_datagram(), None);
     assert_eq!(
-      ctun.send_datagram(Bytes::from_static(b"ws")),
+      ctun.send_datagram(Bytes::from(b"ws".to_vec())),
       Err(DatagramError::Unsupported)
     );
     assert_eq!(
-      stun.send_datagram(Bytes::from_static(b"ws")),
+      stun.send_datagram(Bytes::from(b"ws".to_vec())),
       Err(DatagramError::Unsupported)
     );
     bounded(ctun.write_all(b"ws-ok")).await.unwrap();
@@ -524,7 +524,7 @@ async fn settings_come_late() {
       (b":protocol", b"connect-udp"),
       (b"capsule-protocol", b"?1"),
     ]));
-    peer.write_stream(s0, &hdr);
+    let _ = peer.write(s0, &hdr);
     pump_peer(&mut peer, &peer_sock);
 
     // Server accepts, upgrades, and IMMEDIATELY sends a datagram before client's SETTINGS exist.
@@ -539,7 +539,9 @@ async fn settings_come_late() {
         .map_body(|_| ());
       let tun = responder.upgrade(resp).await.unwrap();
       // First send MUST succeed (`max` starts at `usize::MAX`).
-      tun.send_datagram(Bytes::from_static(b"early-dg")).unwrap();
+      tun
+        .send_datagram(Bytes::from(b"early-dg".to_vec()))
+        .unwrap();
       let _ = tun_tx.send(tun);
       (ep, conn)
     });
@@ -566,7 +568,7 @@ async fn settings_come_late() {
     } else {
       encode_control_stream(&[])
     };
-    peer.write_stream(ctrl, &settings);
+    let _ = peer.write(ctrl, &settings);
 
     let mut arrived = Vec::new();
     for _ in 0..30 {
@@ -597,7 +599,7 @@ async fn settings_come_late() {
       );
       assert_eq!(stun.max_datagram(), None);
       assert_eq!(
-        stun.send_datagram(Bytes::from_static(b"second")),
+        stun.send_datagram(Bytes::from(b"second".to_vec())),
         Err(DatagramError::Unsupported),
         "second datagram must fail with Unsupported after negative SETTINGS"
       );
@@ -716,8 +718,7 @@ async fn the_oldest_goes() {
   let (cli2, cli_drv2, mut ep2, handle2, srv_drv2) = env2
     .connect_pair(2 * 1024 * 1024, 2 * 1024 * 1024, true)
     .await;
-  let (mut ctun2, mut stun2, conn_task2) =
-    open_raw_tunnel_pair(&cli2, &mut ep2, "connect-udp").await;
+  let (ctun2, mut stun2, conn_task2) = open_raw_tunnel_pair(&cli2, &mut ep2, "connect-udp").await;
   ::tokio::time::sleep(Duration::from_millis(250)).await;
 
   // Warm CWND slightly by sending 1 MB request? Not needed — pace over 500 ms while server holds
@@ -772,7 +773,7 @@ async fn the_oldest_goes() {
 async fn a_reader_that_sleeps() {
   const DG_BUF: usize = 16 * 1024;
   let env = SimEnv::new(151);
-  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(DG_BUF, 64 * 1024, true).await;
+  let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(DG_BUF, 256 * 1024, true).await;
 
   let (srv_tun_tx, srv_tun_rx) = ::tokio::sync::oneshot::channel();
   let srv_task = ::tokio::spawn(async move {
@@ -826,7 +827,7 @@ async fn a_reader_that_sleeps() {
       sent_ok += 1;
     }
     ::tokio::time::sleep(Duration::from_millis(5)).await;
-    if sent_ok > target_frames * 4 {
+    if sent_ok > target_frames * 20 {
       break;
     }
   }
@@ -842,7 +843,7 @@ async fn a_reader_that_sleeps() {
     .unwrap();
   assert_eq!(resp.head().status(), StatusCode::OK);
   let body = bounded(resp.into_body().collect(1024)).await.unwrap();
-  assert_eq!(body.0, b"still-fast");
+  assert_eq!(body, b"still-fast");
 
   // Drain whatever is buffered on the sleeping tunnel: must be at most 2 * `datagram_buffer`.
   let mut buffered_bytes = 0usize;
@@ -955,7 +956,7 @@ async fn every_end_of_a_tunnel() {
       "{kind:?}: expected Closed"
     );
     assert_eq!(
-      ctun.send_datagram(Bytes::from_static(b"after")),
+      ctun.send_datagram(Bytes::from(b"after".to_vec())),
       Err(DatagramError::Closed),
       "{kind:?}: send_datagram must say Closed"
     );
@@ -995,13 +996,12 @@ async fn every_future_can_be_dropped() {
   let (stun_tx, stun_rx) = ::tokio::sync::oneshot::channel::<Tunnel>();
   let srv_task = ::tokio::spawn(async move {
     let mut conn = ep.accept().await.unwrap();
+    let mut release_rx = Some(release_rx);
     let mut stun_tx = Some(stun_tx);
-    let mut first = true;
     while let Ok(Some(ex)) = conn.next_request().await {
       let (_req, responder) = ex.into_parts();
-      if first {
-        first = false;
-        let _ = release_rx.await;
+      if let Some(rx) = release_rx.take() {
+        let _ = rx.await;
         // First request was dropped by client; responder will drop or see reset.
         drop(responder);
         continue;
@@ -1241,7 +1241,7 @@ async fn http3_inside_of_http3() {
             .respond(Response::new(StatusCode::OK).with_body("inner-ok"))
             .await;
         } else {
-          let (body, _) = req.into_body().collect(2 * 1024 * 1024).await.unwrap();
+          let body = req.into_body().collect(2 * 1024 * 1024).await.unwrap();
           let _ = responder
             .respond(Response::new(StatusCode::OK).with_body(body))
             .await;
@@ -1266,11 +1266,11 @@ async fn http3_inside_of_http3() {
     .await
     .unwrap();
   assert_eq!(resp.head().status(), StatusCode::OK);
-  let (got, _) = bounded(resp.into_body().collect(1024)).await.unwrap();
+  let got = bounded(resp.into_body().collect(1024)).await.unwrap();
   assert_eq!(got, b"inner-ok");
 
   // 2. Inner 1 MB each way.
-  let one_mb: Vec<u8> = (0..(1024 * 1024))
+  let one_mb: Vec<u8> = (0usize..(1024 * 1024))
     .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
     .collect();
   let post = Request::post("https://localhost/echo")
@@ -1278,7 +1278,7 @@ async fn http3_inside_of_http3() {
     .with_body(one_mb.clone());
   let resp2 = bounded(inner_cli.send_request(post)).await.unwrap();
   assert_eq!(resp2.head().status(), StatusCode::OK);
-  let (echoed, _) = bounded(resp2.into_body().collect(2 * 1024 * 1024))
+  let echoed = bounded(resp2.into_body().collect(2 * 1024 * 1024))
     .await
     .unwrap();
   assert_eq!(echoed, one_mb);

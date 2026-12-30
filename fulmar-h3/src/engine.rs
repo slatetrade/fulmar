@@ -1311,7 +1311,7 @@ impl<Ro: Role> Engine<Ro> {
       };
       match polled {
         Ok(Some(qt)) => {
-          if let Some(conn) = self.get_mut(id) {
+          if let Some(conn) = conn_mut(&mut self.conns, id) {
             if let Some(d) = conn.doubt.as_mut() {
               if d.given.is_none() {
                 d.given = Some(now);
