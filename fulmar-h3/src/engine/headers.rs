@@ -44,6 +44,9 @@ pub(crate) fn validate_request_head(head: &RequestHead) -> Result<Option<&[u8]>,
       host_value = Some(field.value());
     }
   }
+  if host_value.is_none() && head.authority().is_empty() {
+    return Err(InvalidHead::Host);
+  }
   Ok(host_value)
 }
 

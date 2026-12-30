@@ -110,7 +110,8 @@ pub enum InvalidHead {
   /// A reserved transport/framing field (`content-length`, `transfer-encoding`, `expect`, or
   /// `upgrade`) was supplied directly in the field list.
   Reserved,
-  /// Invalid `host` field: duplicate, empty, or present on a non-extended `CONNECT`.
+  /// Missing or invalid authority / `host` field: absent, duplicate, empty, or present on a
+  /// non-extended `CONNECT`.
   Host,
   /// `:protocol` was specified with a method other than `CONNECT`.
   Protocol,
@@ -122,7 +123,7 @@ impl fmt::Display for InvalidHead {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Reserved => f.write_str("reserved framing field in request headers"),
-      Self::Host => f.write_str("invalid host header"),
+      Self::Host => f.write_str("missing or invalid authority or host header"),
       Self::Protocol => f.write_str("protocol is only valid on CONNECT"),
       Self::Core(err) => fmt::Display::fmt(err, f),
     }
