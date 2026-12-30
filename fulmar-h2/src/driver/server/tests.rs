@@ -271,3 +271,95 @@ async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
   assert_eq!(server.inner.owner.ports().slots_capacity(), 0);
   assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
 }
+
+/// Draining an omitted response body (`HEAD`, `204`, `304`) stops at 64 pieces or 32 KiB per
+/// stream per round and puts the stream key back into `hub.pulls` for the next round.
+#[tokio::test(start_paused = true)]
+async fn omit_feed_bounds_pieces_and_bytes_per_round_and_requeues_in_pulls() {
+  for (method, status, seed) in [
+    ("HEAD", StatusCode::OK, 73_006),
+    ("GET", StatusCode::NO_CONTENT, 73_007),
+    ("GET", StatusCode::NOT_MODIFIED, 73_008),
+  ] {
+    let (mut server, mut client) = connect(seed, &Options::server());
+    let _sid = request(&mut client, method);
+    let (_, responder) = pull(&mut server, &mut client).into_parts();
+    let key = responder.inner.key;
+
+    let (mut tx, body) = Body::channel(256 * 1024);
+    server
+      .respond(responder, Response::new(status).with_body(body))
+      .unwrap();
+
+    // Piece bound: 100 chunks of 16 octets -> first round drains 64 and requeues `key` in `pulls`,
+    // second round drains the remaining 36 and leaves `pulls` empty.
+    let small = Bytes::copy_from_slice(&[b'p'; 16]);
+    for _ in 0..100 {
+      tx.send(small.clone()).await.unwrap();
+    }
+    let mut pulled = Vec::new();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert!(
+      pulled.contains(&key),
+      "{method}/{status}: channel send must wake stream key in pulls"
+    );
+
+    let now = (server.inner.owner.hub().clock)();
+    {
+      let parts = server.inner.owner.parts_mut();
+      assert!(parts.ports.feed(key, now, parts.engine, parts.wake));
+    }
+    pulled.clear();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert_eq!(
+      pulled,
+      vec![key],
+      "{method}/{status}: hitting 64-piece limit must requeue key into hub.pulls"
+    );
+    {
+      let parts = server.inner.owner.parts_mut();
+      assert!(parts.ports.feed(key, now, parts.engine, parts.wake));
+    }
+    pulled.clear();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert!(
+      pulled.is_empty(),
+      "{method}/{status}: remaining 36 pieces must finish in the second round"
+    );
+
+    // Byte bound: 12 chunks of 4 KiB (48 KiB > 32 KiB, 12 < 64) -> first round drains 8 chunks
+    // (32 KiB) and requeues `key` in `pulls`, second round drains the remaining 4 chunks (16 KiB).
+    let four_k = Bytes::from(vec![b'b'; 4 * 1024]);
+    for _ in 0..12 {
+      tx.send(four_k.clone()).await.unwrap();
+    }
+    pulled.clear();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert!(pulled.contains(&key));
+
+    {
+      let parts = server.inner.owner.parts_mut();
+      assert!(parts.ports.feed(key, now, parts.engine, parts.wake));
+    }
+    pulled.clear();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert_eq!(
+      pulled,
+      vec![key],
+      "{method}/{status}: hitting 32 KiB limit must requeue key into hub.pulls"
+    );
+    {
+      let parts = server.inner.owner.parts_mut();
+      assert!(parts.ports.feed(key, now, parts.engine, parts.wake));
+    }
+    pulled.clear();
+    server.inner.owner.hub().pulls.take(&mut pulled);
+    assert!(
+      pulled.is_empty(),
+      "{method}/{status}: remaining 16 KiB must finish in the second round"
+    );
+
+    tx.finish(None);
+    pump(&mut server, &mut client);
+  }
+}
