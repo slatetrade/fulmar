@@ -232,6 +232,7 @@ pub(crate) struct ServerPort<S: Sharing> {
   pub(crate) ours: bool,
   pub(crate) omit: bool,
   pub(crate) begun: bool,
+  pub(crate) connect: bool,
   pub(crate) max_body: Option<u64>,
   pub(crate) expects: bool,
   pub(crate) broken: Option<fulmar_proto::StatusCode>,
@@ -240,11 +241,12 @@ pub(crate) struct ServerPort<S: Sharing> {
 }
 
 impl<S: Sharing> ServerPort<S> {
-  pub(crate) const fn new(max_body: Option<u64>, expects: bool) -> Self {
+  pub(crate) const fn new(max_body: Option<u64>, expects: bool, connect: bool) -> Self {
     Self {
       ours: true,
       omit: false,
       begun: false,
+      connect,
       max_body,
       expects,
       broken: None,
@@ -346,11 +348,12 @@ impl<S: Sharing> Port<S, ServerPort<S>> {
   pub(crate) fn new_server(
     max_body: Option<u64>,
     expects: bool,
+    connect: bool,
     content_length: Option<u64>,
     body_limit: Option<Duration>,
   ) -> Self {
     Self {
-      role: ServerPort::new(max_body, expects),
+      role: ServerPort::new(max_body, expects, connect),
       receiver: None,
       out: None,
       waker: None,

@@ -4663,3 +4663,124 @@ async fn a_thousand_tunnels() {
   bounded(drv_task).await.unwrap();
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn refused_connect_with_streamed_body_releases_stream() {
+  for (idx, (use_start, lose_connection)) in
+    [(true, false), (false, false), (true, true), (false, true)]
+      .into_iter()
+      .enumerate()
+  {
+    let (mut env, mut ep, srv_drv) = SimTunnelHarness::start(
+      13_000 + idx as u64,
+      Plan::new().with_delay(ONE_WAY..ONE_WAY),
+      |c| {
+        ServerOptions::new(c.server.clone())
+          .with_extended_connect(true)
+          .with_timeouts(Timeouts::server().with_idle(Some(Duration::from_millis(500))))
+      },
+    );
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(srv_drv);
+
+    let (started_tx, started_rx) = ::tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = ::tokio::sync::oneshot::channel::<()>();
+    let srv_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.expect("server accept");
+      let ex = conn
+        .next_request()
+        .await
+        .expect("accept request")
+        .expect("CONNECT request");
+      let (_req, responder) = ex.into_parts();
+      if use_start {
+        let mut writer = responder
+          .start(
+            Response::new(StatusCode::FORBIDDEN).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .expect("start streamed 403 refusal");
+        writer
+          .send(fulmar_proto::Bytes::from(vec![b'x'; 64]))
+          .await
+          .expect("send first refusal chunk");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        drop(writer);
+      } else {
+        let (mut tx, body) = fulmar_proto::Body::channel(4096);
+        responder
+          .respond(Response::new(StatusCode::FORBIDDEN).with_body(body))
+          .await
+          .expect("respond channel 403 refusal");
+        tx.send(fulmar_proto::Bytes::from(vec![b'x'; 64]))
+          .await
+          .expect("send first channel chunk");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        drop(tx);
+      }
+      // After client cancellation / connection loss, `next_request()` must end cleanly.
+      let _ = conn.next_request().await;
+    });
+
+    let (cli, cli_drv) = env
+      .connect_client(
+        Limits::client(),
+        Timeouts::client().with_idle(Some(Duration::from_secs(30))),
+      )
+      .await;
+    let req = Request::get("https://localhost/refuse")
+      .unwrap()
+      .with_upgrade("chat")
+      .unwrap();
+    let Switch::Refused(head, body) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+      panic!("expected 403 refusal (use_start={use_start}, lose_connection={lose_connection})");
+    };
+    assert_eq!(head.status(), StatusCode::FORBIDDEN);
+    bounded(started_rx).await.unwrap();
+
+    if lose_connection {
+      env
+        .world
+        .lock()
+        .unwrap()
+        .set_plan(Plan::new().with_loss(1000));
+      drop(body);
+      cli_drv.abort();
+      drop(cli);
+      // Let the server's 500 ms idle timeout declare the connection lost.
+      ::tokio::time::sleep(Duration::from_secs(2)).await;
+      let _ = release_tx.send(());
+    } else {
+      // Client drops the refusal body without reading it to the end -> sends STOP_SENDING.
+      drop(body);
+      ::tokio::time::sleep(Duration::from_millis(100)).await;
+      let _ = release_tx.send(());
+      ::tokio::time::sleep(Duration::from_millis(100)).await;
+      assert_eq!(
+        handle.stats().streams(),
+        0,
+        "streamed refusal leaked slot (use_start={use_start})"
+      );
+      cli.shutdown();
+      drop(cli);
+      bounded(cli_drv).await.unwrap().unwrap();
+    }
+
+    bounded(srv_task).await.unwrap();
+    assert_eq!(
+      handle.stats().streams(),
+      0,
+      "stream must be released (use_start={use_start}, lose_connection={lose_connection})"
+    );
+    assert_eq!(
+      bounded(handle.shutdown(None)).await,
+      0,
+      "shutdown(None) must return 0 (use_start={use_start}, lose_connection={lose_connection})"
+    );
+    bounded(drv_task).await.unwrap();
+    env.stop_pump();
+  }
+}
