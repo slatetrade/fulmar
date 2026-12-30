@@ -368,9 +368,13 @@ async fn tunnels_through_another_stack() {
         tokio::spawn(async move {
           let mut tx_done = tx_done;
           while let Ok(Some(ex)) = conn.next_request().await {
-            let tx_slot = tx_done.take();
+            let (req, responder) = ex.into_parts();
+            let tx_slot = if req.head().method() == &Method::CONNECT {
+              tx_done.take()
+            } else {
+              None
+            };
             tokio::spawn(async move {
-              let (req, responder) = ex.into_parts();
               if req.head().method() == &Method::CONNECT {
                 assert_eq!(req.head().protocol(), Some("connect-udp"));
                 let tunnel = responder

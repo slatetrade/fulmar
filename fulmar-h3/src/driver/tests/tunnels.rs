@@ -388,14 +388,14 @@ impl SimBarePeer {
 
 async fn duplex_random(
   mut tunnel: Tunnel,
-  tx_seed: u8,
-  rx_seed: u8,
+  seeds: (u8, u8),
   total: usize,
   rng_seed: u64,
   max_write: usize,
   max_read: usize,
   close_first: bool,
 ) {
+  let (tx_seed, rx_seed) = seeds;
   let mut rng = XorShift64(rng_seed);
   let mut tx_off = 0usize;
   let mut rx_off = 0usize;
@@ -525,8 +525,7 @@ fn an_echo() {
               .unwrap();
             duplex_random(
               tun,
-              0xA5,
-              0x5A,
+              (0xA5, 0x5A),
               TOTAL,
               seed ^ 0x55AA_1234,
               max_w,
@@ -553,8 +552,7 @@ fn an_echo() {
           assert_eq!(head.status(), StatusCode::OK);
           bounded(duplex_random(
             tun,
-            0x5A,
-            0xA5,
+            (0x5A, 0xA5),
             TOTAL,
             seed ^ 0xBEEF_9999,
             max_w,
