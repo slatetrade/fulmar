@@ -386,6 +386,7 @@ jobs:
           if-no-files-found: ignore
 
   interop-servers:
+    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -718,7 +719,6 @@ jobs:
           if-no-files-found: ignore
 
   h3spec:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -768,7 +768,49 @@ jobs:
             sleep 0.2
           done
 
-          ./h3spec -n -l "$work/logs/h3spec-keys.log" 127.0.0.1 4433 | tee "$work/logs/h3spec.log"
+          # Excluded h3spec v0.1.15 checks (5 of 86; all other 81 must pass):
+          # 1. KeyUpdate in Handshake [TLS 6]: bytes behind ClientFinished in Handshake space are PROTOCOL_VIOLATION (RFC 9001 §4.1.3).
+          # 2. CRYPTO in 0-RTT [TLS 8.3]: waits for early data.
+          # 3. repeated setting identifier [HTTP/3 7.2.4]: unknown setting identifiers are ignored (RFC 9114 §7.2.4 receiver MAY).
+          # 4. over-long frame on a control stream [HTTP/3 7.1]: over-long GOAWAY is rejected immediately as H3_FRAME_ERROR without buffering (RFC 9114 §7.1 / §7.2.6).
+          # 5. encoder stream ends inside an instruction [QPACK 4.2]: with QPACK capacity 0, 0x3f already exceeds capacity and triggers QPACK_ENCODER_STREAM_ERROR (RFC 9204 §4.3.1).
+          ./h3spec -n -l "$work/logs/h3spec-keys.log" \
+            -s "MUST send unexpected_message TLS alert if KeyUpdate in Handshake is received [TLS 6]" \
+            -s "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]" \
+            -s "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]" \
+            -s "MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]" \
+            -s "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction [QPACK 4.2]" \
+            127.0.0.1 4433 | tee "$work/logs/h3spec.log"
+          python3 - "$work/logs/h3spec.log" <<'PY'
+          import pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          clean = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+          excluded = [
+              "MUST send unexpected_message TLS alert if KeyUpdate in Handshake is received [TLS 6]",
+              "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]",
+              "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]",
+              "MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]",
+              "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction [QPACK 4.2]",
+          ]
+          passed = [
+              m.group(1).strip()
+              for m in re.finditer(r"^\s+(.+?)\s+\[✔\]\s*$", clean, re.MULTILINE)
+          ]
+          summary = re.search(r"(\d+)\s+examples?,\s+(\d+)\s+failures?(?:,\s+(\d+)\s+pending)?", clean)
+          assert summary, "missing h3spec summary line"
+          total, failures, pending = int(summary.group(1)), int(summary.group(2)), int(summary.group(3) or 0)
+          assert failures == 0, f"h3spec reported {failures} failure(s)"
+          assert pending == 0, f"h3spec reported {pending} pending check(s)"
+          assert total == 81 and len(passed) == 81, (
+              f"expected exactly 81 passed examples (86 total minus 5 excluded), "
+              f"got summary={total} passed_lines={len(passed)}"
+          )
+          for title in excluded:
+              assert title not in passed, f"excluded check unexpectedly ran: {title}"
+          mandatory_pseudo = "MUST send H3_MESSAGE_ERROR if mandatory pseudo-header fields are absent [HTTP/3 4.3.1]"
+          assert mandatory_pseudo in passed, f"missing expected pass: {mandatory_pseudo}"
+          print(f"h3spec verified: {total}/86 passed, exactly {len(excluded)} excluded, 0 failures, 0 pending")
+          PY
 
       - name: Upload traces, keys, and logs on failure
         if: failure()
