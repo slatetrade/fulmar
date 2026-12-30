@@ -14,7 +14,7 @@ use fulmar_h2::{
   proto::{H2Error, Limits as H2Limits, StreamId},
 };
 use fulmar_net::{ClientPool, Dialer, Forward, LazyTimer, NetStream};
-use futures_util::future::poll_fn;
+use futures_util::future::{join_all, poll_fn};
 use http_sim::{
   End, Plan, Side,
   h2::{H2Server, PeerEvent, ScriptControl, raw_goaway},
@@ -369,6 +369,76 @@ async fn one_dial_for_an_origin_that_nobody_knows() {
       task.await.unwrap();
     }
     assert_eq!(dials.load(Ordering::SeqCst), 1);
+  }
+}
+
+/// Every caller waits for 80 ms, and that is less than a connection takes. A dial outlives its
+/// request, so only the first few of 100 go without an answer.
+#[tokio::test(start_paused = true)]
+async fn callers_who_wait_for_less_than_a_connection_takes() {
+  const fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+  }
+  // How long a connection takes, whether the first dial hangs because its first packet is lost, how
+  // long it is until the next caller comes, and how many go without an answer.
+  for (takes, the_first_hangs, gap, lost) in [
+    (5, true, 4, 3),
+    // As across an ocean, and so that nothing else happens in the moment when it is there.
+    (102, false, 4, 7),
+    (102, false, 50, 2),
+    // The next one comes when the one before it has gone.
+    (102, false, 0, 2),
+  ] {
+    for version in [Version::Http11, Version::H2] {
+      let label = format!("{version:?}, {takes} ms, one each {gap} ms");
+      let begun = AtomicUsize::new(0);
+      let connector = SimConnector::new(move |_to, _alpn| {
+        let number = begun.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+          if the_first_hangs && number == 0 {
+            pending::<()>().await;
+          }
+          tokio::time::sleep(ms(takes)).await;
+          let (client, server) = link(number as u64, Plan::new());
+          drop(match version {
+            Version::H2 => spawn_h2_echo_server(server, 100),
+            _ => spawn_h1_echo_server(server, 100, false, None),
+          });
+          Ok(boxed_with_version(client, Some(version)))
+        })
+      });
+      let options = plain_options().with_total_timeout(ms(80));
+      let (client, _) = make_client(connector, options);
+      let call = || client.send_request(Request::get("https://far.example/").unwrap());
+      let answers = if gap == 0 {
+        let mut answers = Vec::new();
+        for _ in 0..100 {
+          answers.push(call().await);
+        }
+        answers
+      } else {
+        let callers = (0..100).map(|caller| {
+          let call = &call;
+          async move {
+            tokio::time::sleep(ms(caller * gap)).await;
+            call().await
+          }
+        });
+        join_all(callers).await
+      };
+      for (caller, answer) in answers.into_iter().enumerate() {
+        match answer {
+          Ok(answer) => assert!(caller >= lost, "{label}: {caller}, {}", answer.status()),
+          Err(failed) => {
+            assert!(caller < lost, "{label}: {caller}, {failed:?}");
+            let (error, request) = failed.into_parts();
+            assert_eq!(error.kind(), ErrorKind::Timeout(Phase::Total), "{label}");
+            assert_eq!(error.retry_class(), RetryClass::Unprocessed, "{label}");
+            assert!(request.is_some(), "{label}: nothing of it was sent");
+          }
+        }
+      }
+    }
   }
 }
 
