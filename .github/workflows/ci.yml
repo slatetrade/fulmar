@@ -297,6 +297,7 @@ jobs:
       # Ten features: all of their combinations take 22 minutes, all pairs two.
       - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
+      - run: cargo test -p fulmar-h3 --no-default-features --features smol,tls-ring
       # `tls` only turns on `tls-aws-lc-rs`, `default` only `tls-aws-lc-rs,tokio`, and
       # `platform-roots` only forwards to `fulmar-net`.
       - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default,platform-roots
@@ -475,6 +476,24 @@ jobs:
           [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
           ! grep -qwE 'tracing|log|logging' <<<"$features" \
             || { echo "::error::fulmar-h3/tracing turns on rustls with $features"; exit 1; }
+      - name: fulmar-h3 with smol brings async-io and no tokio
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features smol,tls-ring \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx async-io <<<"$names" \
+            || { echo "::error::fulmar-h3 with smol did not resolve async-io"; exit 1; }
+          found="$(grep -E '^tokio(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-h3 with smol depends on" $found; exit 1; }
+      - name: fulmar-h3 with tokio brings tokio and no async-io
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tokio,tls-ring \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx tokio <<<"$names" \
+            || { echo "::error::fulmar-h3 with tokio did not resolve tokio"; exit 1; }
+          found="$(grep -E '^(smol|async-io)(-|$)' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-h3 with tokio depends on" $found; exit 1; }
 
   test:
     strategy:

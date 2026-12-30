@@ -364,6 +364,13 @@ jobs:
                           failed.append((fname, name, res))
               for name in sorted(expected - seen):
                   failed.append((fname, name, "missing"))
+          for srv, cli, fname in directions:
+              for role in ("client", "server"):
+                  log_path = pathlib.Path(f"logs/{srv}_{cli}/{srv}_{cli}/transfer/{role}/log.txt")
+                  if log_path.exists():
+                      for line in log_path.read_text(errors="replace").splitlines():
+                          if "completed testcase" in line or "server: sent " in line or "runtime=" in line:
+                              print(f"transfer {srv}->{cli} ({role}): {line}")
           gh_out = os.environ.get("GITHUB_OUTPUT")
           if gh_out:
               with open(gh_out, "a", encoding="utf-8") as fh:
@@ -378,6 +385,163 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: h3-interop-${{ matrix.peer }}-logs
+          path: |
+            runner/logs/**
+            runner/logs_retry/**
+            runner/results_*.json
+          if-no-files-found: ignore
+
+  quic-go-smol:
+    needs: build-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download h3-interop binary
+        uses: actions/download-artifact@v7
+        with:
+          name: h3-interop-bin
+          path: bin
+
+      - name: Build fulmar-h3-interop Docker image (smol)
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          cp bin/h3-interop "$stage/h3-interop"
+          cp tests/h3-interop/run_endpoint.sh "$stage/run_endpoint.sh"
+          cp tests/h3-interop/Dockerfile "$stage/Dockerfile"
+          chmod +x "$stage/h3-interop" "$stage/run_endpoint.sh"
+          docker build --build-arg FULMAR_H3_RUNTIME=smol -t fulmar-h3-interop:smol "$stage"
+          rm -rf "$stage"
+
+      - name: Pull pinned simulator and quic-go images
+        run: |
+          set -euo pipefail
+          docker pull "$SIM_IMAGE"
+          docker tag "$SIM_IMAGE" martenseemann/quic-network-simulator:latest
+          docker pull "$QUIC_GO_IMAGE"
+
+      - name: Set up quic-interop-runner and tshark
+        run: |
+          set -euo pipefail
+          sudo modprobe ip6table_filter
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tshark
+          mkdir -p runner
+          git -C runner init -q
+          git -C runner remote add origin "$RUNNER_REPO"
+          git -C runner fetch --depth 1 origin "$RUNNER_COMMIT"
+          git -C runner checkout -q FETCH_HEAD
+          pip install -q -r runner/requirements.txt
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("runner/implementations_quic.json")
+          data = json.loads(p.read_text())
+          data["quic-go"]["image"] = os.environ["QUIC_GO_IMAGE"]
+          data["fulmar"] = {
+              "image": "fulmar-h3-interop:smol",
+              "url": "https://github.com/slatetrade/fulmar",
+              "role": "both",
+          }
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+      - name: Run quic-go interoperability subset on smol
+        id: matrix
+        run: |
+          set -euo pipefail
+          cd runner
+          mkdir -p logs logs_retry
+          python3 run.py -d -p quic -s quic-go -c fulmar \
+            -t "$PR_CASES" \
+            --log-dir logs/quic-go_fulmar \
+            --json results_quic-go_fulmar.json || true
+          python3 run.py -d -p quic -s fulmar -c quic-go \
+            -t "$PR_CASES" \
+            --log-dir logs/fulmar_quic-go \
+            --json results_fulmar_quic-go.json || true
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          expected = set(os.environ["PR_CASES"].split(","))
+          retry_once = {"transferloss"}
+          directions = [
+              ("quic-go", "fulmar", "results_quic-go_fulmar.json", "client"),
+              ("fulmar", "quic-go", "results_fulmar_quic-go.json", "server"),
+          ]
+          failed = []
+          has_flaky = False
+          for srv, cli, fname, fulmar_role in directions:
+              path = pathlib.Path(fname)
+              if not path.exists():
+                  failed.append((fname, "missing", "no output"))
+                  continue
+              data = json.loads(path.read_text())
+              seen = set()
+              for row in data.get("results", []):
+                  for cell in row:
+                      res = cell.get("result")
+                      name = cell.get("name")
+                      seen.add(name)
+                      if res == "succeeded":
+                          print(f"{fname}: {name} -> {res}")
+                      elif res == "failed" and name in retry_once:
+                          retry_log = f"logs_retry/{srv}_{cli}_{name}"
+                          retry_json = pathlib.Path(f"results_retry_{srv}_{cli}_{name}.json")
+                          subprocess.run(
+                              [
+                                  "python3", "run.py", "-d", "-p", "quic",
+                                  "-s", srv, "-c", cli, "-t", name,
+                                  "--log-dir", retry_log,
+                                  "--json", str(retry_json),
+                              ],
+                              check=False,
+                          )
+                          retry_res = "missing"
+                          if retry_json.exists():
+                              rdata = json.loads(retry_json.read_text())
+                              for rrow in rdata.get("results", []):
+                                  for rcell in rrow:
+                                      if rcell.get("name") == name:
+                                          retry_res = rcell.get("result", "missing")
+                          if retry_res == "succeeded":
+                              has_flaky = True
+                              print(f"{fname}: {name} -> FLAKY (succeeded on retry)")
+                          else:
+                              print(f"{fname}: {name} -> failed (retry: {retry_res})")
+                              failed.append((fname, name, f"failed twice (retry: {retry_res})"))
+                      else:
+                          print(f"{fname}: {name} -> {res}")
+                          failed.append((fname, name, res))
+              for name in sorted(expected - seen):
+                  failed.append((fname, name, "missing"))
+              log_path = pathlib.Path(f"logs/{srv}_{cli}/{srv}_{cli}/transfer/{fulmar_role}/log.txt")
+              if not log_path.exists():
+                  failed.append((fname, "transfer", f"missing {fulmar_role} log"))
+              else:
+                  text = log_path.read_text(errors="replace")
+                  if "runtime=smol" not in text:
+                      failed.append((fname, "transfer", f"fulmar {fulmar_role} did not run on smol"))
+                  for line in text.splitlines():
+                      if "completed testcase" in line or "server: sent " in line or "runtime=" in line:
+                          print(f"transfer {srv}->{cli} ({fulmar_role}): {line}")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_flaky={'true' if has_flaky else 'false'}\n")
+          if failed:
+              print("FAILED CELLS:", failed, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload traces, keys, and logs on failure or retry
+        if: failure() || steps.matrix.outputs.has_flaky == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: h3-interop-quic-go-smol-logs
           path: |
             runner/logs/**
             runner/logs_retry/**
