@@ -3,7 +3,7 @@
 pub(crate) mod tls;
 
 pub(crate) use bytes::{Bytes as QuicBytes, BytesMut as QuicBuffer};
-#[cfg(feature = "test-harness")]
+#[cfg(feature = "__test-harness")]
 pub(crate) use quinn_proto::crypto;
 #[cfg(test)]
 pub(crate) use quinn_proto::{
@@ -100,10 +100,10 @@ pub(crate) fn frame_rx_heard(conn: &Connection) -> u64 {
     .saturating_add(stream)
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "__test-harness"))]
 pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "__test-harness"))]
 mod seeded {
   use core::time::Duration;
   use fulmar_tls::rustls::crypto::{

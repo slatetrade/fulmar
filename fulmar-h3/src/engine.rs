@@ -8,6 +8,8 @@ mod config;
 mod facts;
 mod h3;
 mod headers;
+#[cfg(feature = "__interop")]
+mod hq;
 pub(crate) mod keys;
 mod prng;
 mod stream;
@@ -29,9 +31,7 @@ use crate::{
     h3::{BodySink, Scratch},
     keys::{CidKey, ResetKey, Secret},
     prng::{Prng, SeededClientCidGen, ServerCidGen, derive_seed},
-    stream::{
-      CriticalOut, EV_HEAD, GoAwayStep, H3Core, RxState, SchedLists, StreamSlab, WaitQueue,
-    },
+    stream::{Core, CriticalOut, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab, WaitQueue},
   },
   quic::{
     ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
@@ -157,7 +157,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) id: ConnId,
   pub(crate) quic: Connection,
   pub(crate) handle: ConnectionHandle,
-  pub(crate) core: H3Core,
+  pub(crate) core: Core,
   pub(crate) core_started: bool,
   pub(crate) stage: Stage,
   pub(crate) in_handshakes: bool,
@@ -210,6 +210,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) why: Option<Error>,
   on_work: bool,
   on_send: bool,
+  #[cfg(feature = "__interop")]
+  forced_key_update: bool,
   role: PhantomData<fn() -> Ro>,
   #[cfg(test)]
   panic_at: Option<PanicAt>,
@@ -281,10 +283,22 @@ impl RoleState {
     }
   }
 
-  fn new_core(&self) -> H3Core {
+  fn new_core(&self) -> Core {
     match self {
-      Self::Client { config, .. } => H3Core::new_client(config.h3_limits()),
-      Self::Server { config, .. } => H3Core::new_server(config.h3_limits()),
+      Self::Client { config, .. } => {
+        #[cfg(feature = "__interop")]
+        if config.use_hq {
+          return Core::new_hq_client();
+        }
+        Core::new_client(config.h3_limits())
+      }
+      Self::Server { config, .. } => {
+        #[cfg(feature = "__interop")]
+        if config.use_hq {
+          return Core::new_hq_server();
+        }
+        Core::new_server(config.h3_limits())
+      }
     }
   }
 }
@@ -627,6 +641,43 @@ impl Engine<Client> {
     if let Some(c) = self.get_mut(conn) {
       c.quic.ping();
       self.touch(conn);
+    }
+  }
+
+  /// Initiates at most one QUIC 1-RTT key update on `conn` once the connection is established and
+  /// handshake confirmation (`HANDSHAKE_DONE`) has been received (RFC 9001 §4.1.2, §6.1), queuing
+  /// a `PING` frame so the new key phase is sent in an ACK-eliciting packet.
+  ///
+  /// Subsequent calls on the same connection are no-ops because `quinn-proto` does not expose
+  /// key-phase or per-phase ACK confirmation state; callers must only invoke this on interop
+  /// connections that have not already undergone a key update. For interop testing only.
+  #[cfg(feature = "__interop")]
+  #[doc(hidden)]
+  pub fn force_key_update(&mut self, conn: ConnId) {
+    let isolate = self.state.isolate_panics();
+    let updated = {
+      let Some(c) = self.get_mut(conn) else {
+        return;
+      };
+      wall(isolate, || {
+        if !c.forced_key_update
+          && !c.quic.is_handshaking()
+          && !c.quic.is_closed()
+          && c.quic.stats().frame_rx.handshake_done != 0
+        {
+          c.forced_key_update = true;
+          c.quic.force_key_update();
+          c.quic.ping();
+          true
+        } else {
+          false
+        }
+      })
+    };
+    match updated {
+      Ok(true) => self.touch(conn),
+      Ok(false) => {}
+      Err(Fell) => self.fell(conn, "force_key_update"),
     }
   }
 
@@ -2217,6 +2268,8 @@ impl<Ro: Role> Engine<Ro> {
       why: None,
       on_work: false,
       on_send: false,
+      #[cfg(feature = "__interop")]
+      forced_key_update: false,
       role: PhantomData,
       #[cfg(test)]
       panic_at: None,
