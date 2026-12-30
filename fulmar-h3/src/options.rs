@@ -154,11 +154,15 @@ pub struct ServerOptions {
   pub(crate) admission: Option<Arc<dyn Admission>>,
   pub(crate) secret: Option<Arc<Secret>>,
   pub(crate) stateless_resets: Option<bool>,
+  pub(crate) session_memory: Option<usize>,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
 }
+
+/// Default number of TLS sessions remembered per server for resumption.
+const DEFAULT_SESSION_MEMORY: usize = 10_240;
 
 impl ServerOptions {
   /// Creates server options with `tls` and the default server [`Limits`] and [`Timeouts`].
@@ -170,6 +174,7 @@ impl ServerOptions {
       admission: None,
       secret: None,
       stateless_resets: None,
+      session_memory: Some(DEFAULT_SESSION_MEMORY),
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -224,6 +229,19 @@ impl ServerOptions {
     self
   }
 
+  /// How many TLS sessions are remembered, to be taken up again: `Some(10_240)` by default, in a
+  /// memory of this server alone, which takes the place of the one in the TLS configuration.
+  /// `None` leaves that one, for a store that several servers share.
+  ///
+  /// A configuration that keeps no sessions keeps none here either. `Some(0)` and values above
+  /// `1_048_576` are refused by [`engine::ServerConfig::new`](crate::engine::ServerConfig::new)
+  /// under the name `session_memory`.
+  #[must_use]
+  pub fn with_session_memory(mut self, sessions: Option<usize>) -> Self {
+    self.session_memory = sessions;
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -242,6 +260,11 @@ impl ServerOptions {
   /// Returns whether stateless resets will be emitted for unrecognized valid connection IDs.
   pub fn stateless_resets(&self) -> bool {
     self.stateless_resets.unwrap_or(self.secret.is_none())
+  }
+
+  /// Returns how many TLS sessions are remembered in this server's own session memory, if any.
+  pub const fn session_memory(&self) -> Option<usize> {
+    self.session_memory
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
@@ -278,6 +301,7 @@ impl fmt::Debug for ServerOptions {
       .field("has_admission", &self.admission.is_some())
       .field("secret", &Redacted)
       .field("stateless_resets", &self.stateless_resets())
+      .field("session_memory", &self.session_memory)
       .finish_non_exhaustive()
   }
 }
