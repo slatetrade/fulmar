@@ -110,7 +110,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
     let dt_ms: u64 = u.int_in_range(0..=5_000)?;
     now += Duration::from_millis(dt_ms);
 
-    match u.int_in_range(0..=11)? {
+    match u.int_in_range(0..=12)? {
       0 => {
         if let Ok(id) = client.connect(now, server_addr, NAME) {
           client_ids.push(id);
@@ -188,6 +188,11 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       }
       10 => {
         let _ = server.poll_foreign();
+      }
+      11 => {
+        for &id in &client_ids {
+          client.socket_is_empty(id);
+        }
       }
       _ => {
         if u.ratio(1, 8)? {
