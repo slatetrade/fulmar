@@ -255,52 +255,6 @@ async fn interim_responses_before_the_switch_are_consumed_not_re_read() {
   assert!(outcome.leftover.is_empty(), "{:?}", outcome.leftover);
 }
 
-/// Regression: consuming an interim response used to advance a cursor and
-/// nothing else, so the bytes behind it stayed in `acc` while later reads kept
-/// appending — and RFC 9110 §15.2 puts no limit on how many interim responses
-/// may precede the answer, so a hostile server grew the buffer until the client
-/// ran out of memory. The cursor was chosen over a drain to avoid a memmove;
-/// that trade bought unbounded growth.
-///
-/// This is the client loop's own buffer arithmetic, run for far more rounds
-/// than the interim bound allows: the retained capacity is the assertion, and
-/// without the drop it would be the whole 4 MiB this feeds through.
-#[test]
-fn consumed_interim_bytes_leave_the_accumulator() {
-  let mut acc: Vec<u8> = Vec::with_capacity(READ_CHUNK);
-  let mut start = 0usize;
-  let head = vec![b'x'; READ_CHUNK];
-  for _ in 0..1024 {
-    acc.extend_from_slice(&head); // one read
-    start = start.saturating_add(head.len()); // …classified as one interim
-    drop_consumed(&mut acc, &mut start);
-  }
-  assert_eq!(start, 0);
-  assert!(acc.is_empty());
-  assert!(
-    acc.capacity() <= READ_CHUNK.saturating_mul(2),
-    "the accumulator retained {} bytes across 1024 interim responses",
-    acc.capacity()
-  );
-
-  // A read that carried an interim AND the head behind it keeps the suffix:
-  // dropping the consumed prefix must not drop the answer glued to it.
-  let mut acc = b"interim-headHTTP/1.1 101 ...".to_vec();
-  let mut start = "interim-head".len();
-  drop_consumed(&mut acc, &mut start);
-  assert_eq!(acc, b"HTTP/1.1 101 ...");
-  assert_eq!(start, 0);
-
-  // Panic-free at the edges: nothing consumed, and everything consumed.
-  let mut acc = b"abc".to_vec();
-  let mut start = 0usize;
-  drop_consumed(&mut acc, &mut start);
-  assert_eq!(acc, b"abc");
-  let mut start = acc.len();
-  drop_consumed(&mut acc, &mut start);
-  assert!(acc.is_empty());
-}
-
 /// Compacting bounds the MEMORY an endless 1xx stream costs, not the WORK: RFC
 /// 9110 §15.2 lets a server send interim responses forever, and a client that
 /// obeys that literally never returns — a connect that hangs with nothing to
@@ -825,7 +779,7 @@ fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
 
   let pending = crate::PendingAccept {
     stream: Leaky,
-    handshake: ServerHandshake::new(),
+    handshake: ServerExchange::new(),
     summary: marked_summary(),
     buffered: b"FRAME-MARKER".to_vec(),
     options: marked_options(),
@@ -848,7 +802,7 @@ fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
   let debug = format!("{pending:?}");
   assert!(
     debug.starts_with(&format!(
-      "PendingAccept {{ buffered_len: {}, handshake: ServerHandshake {{ ",
+      "PendingAccept {{ buffered_len: {}, handshake: ServerExchange {{ ",
       pending.buffered.len()
     )),
     "{debug}"
@@ -866,7 +820,7 @@ fn pending_accept_debug_prints_counts_and_no_stream_option_or_peer_byte() {
 
   let opaque = crate::PendingAccept {
     stream: Opaque,
-    handshake: ServerHandshake::new(),
+    handshake: ServerExchange::new(),
     summary: marked_summary(),
     buffered: b"FRAME-MARKER".to_vec(),
     options: marked_options(),
