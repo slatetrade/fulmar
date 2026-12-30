@@ -1,21 +1,71 @@
-//! The background janitor task that monitors marked connections and enforces idle deadlines.
+//! The background janitor task that monitors marked connections, enforces idle deadlines, and runs
+//! the dials whose requests have gone.
 
 use super::{
-  Tasks,
+  RuntimeId, Tasks,
+  checkout::LateDial,
   state::{AfterLock, Inner, JanitorGuard, Mark, Slot, finish_cs, tell_waiter},
-  sync::Ordering,
+  sync::{self, Ordering},
 };
 use crate::{Change, Exclusive, Protocol, SharedConnection};
 use std::{
   future::Future,
   marker::PhantomData,
+  mem,
   pin::Pin,
   sync::{Arc, Weak},
   task::{Context, Poll, Waker},
   time::Instant,
 };
 
+/// The way of a dial `D` whose request has gone to the janitor. It is open as long as one runs.
+///
+/// A dial has the number of the janitor on whose runtime it was begun, and no other one takes it: on
+/// tokio a dial of a runtime that has ended panics when it is polled.
+pub(super) struct Handover<D> {
+  /// The number of the last janitor. The first one is 1.
+  janitor: u32,
+  runtime: Option<RuntimeId>,
+  is_open: bool,
+  dials: Vec<D>,
+}
+
+impl<D> Handover<D> {
+  pub(super) fn new() -> Self {
+    Self {
+      janitor: 0,
+      runtime: None,
+      is_open: false,
+      dials: Vec::new(),
+    }
+  }
+}
+
 impl<P: Protocol> Inner<P> {
+  /// The number of the janitor if one runs on this runtime, and 0 otherwise.
+  pub(super) fn janitor_here<T: Tasks>(&self) -> u32 {
+    let here = T::runtime();
+    let handover = sync::lock(&self.handover);
+    if handover.is_open && handover.runtime == here {
+      handover.janitor
+    } else {
+      0
+    }
+  }
+
+  /// Gives a dial to its janitor. If that one has ended meanwhile, the dial ends here.
+  pub(super) fn hand_over(&self, dial: LateDial<P>) {
+    let mut handover = sync::lock(&self.handover);
+    if handover.is_open && handover.janitor == dial.janitor() {
+      handover.dials.push(dial);
+      drop(handover);
+      self.janitor.wake();
+    } else {
+      drop(handover);
+      drop(dial);
+    }
+  }
+
   /// Starts the janitor task if none is running yet.
   pub(super) fn ensure_janitor<T: Tasks>(self: &Arc<Self>) {
     if !self.janitor.running.load(Ordering::Acquire)
@@ -26,21 +76,43 @@ impl<P: Protocol> Inner<P> {
         .is_ok()
     {
       let guard = JanitorGuard::new(Arc::clone(&self.janitor));
+      let here = T::runtime();
+      {
+        let mut handover = sync::lock(&self.handover);
+        handover.janitor = handover.janitor.wrapping_add(1).max(1);
+        handover.runtime = here;
+        handover.is_open = true;
+      }
       T::spawn(JanitorFuture::<T, P>::new(Arc::downgrade(self), guard));
     }
   }
 }
 
-/// Long-lived task that closes spoiled or expired idle connections and processes shared connection
-/// state transitions.
+/// Long-lived task that closes spoiled or expired idle connections, processes shared connection
+/// state transitions, and runs late dials.
 ///
 /// Holds the pool only weakly, upgrading for the duration of each sweep round so dropping the last
-/// pool handle immediately closes idle connections and ends this task.
+/// pool handle immediately closes idle connections and ends this task. The late dials end with it.
 pub(super) struct JanitorFuture<T: Tasks, P: Protocol> {
   pool: Weak<Inner<P>>,
   sleep: Option<(Instant, Pin<Box<T::Sleep>>)>,
+  late: Vec<LateDial<P>>,
   guard: JanitorGuard,
   _tasks: PhantomData<fn() -> T>,
+}
+
+impl<T: Tasks, P: Protocol> Drop for JanitorFuture<T, P> {
+  fn drop(&mut self) {
+    if let Some(inner) = self.pool.upgrade() {
+      // Before the next janitor can start: that needs the guard to be gone.
+      let left = {
+        let mut handover = sync::lock(&inner.handover);
+        handover.is_open = false;
+        mem::take(&mut handover.dials)
+      };
+      drop(left);
+    }
+  }
 }
 
 impl<T: Tasks, P: Protocol> JanitorFuture<T, P> {
@@ -50,9 +122,18 @@ impl<T: Tasks, P: Protocol> JanitorFuture<T, P> {
     Self {
       pool,
       sleep: None,
+      late: Vec::new(),
       guard,
       _tasks: PhantomData,
     }
+  }
+
+  /// Takes over the dials that have come, polls those that were woken, and ends those whose time is
+  /// over. Returns when the next one's is.
+  fn run_late(&mut self, inner: &Inner<P>, now: Instant) -> Option<Instant> {
+    self.late.append(&mut sync::lock(&inner.handover).dials);
+    self.late.retain_mut(|dial| !dial.poll(now));
+    self.late.iter().filter_map(LateDial::until).min()
   }
 
   /// Sweeps one origin slot: checks marked idle connections with `look`, expires overdue ones,
@@ -181,20 +262,19 @@ impl<T: Tasks, P: Protocol> Future for JanitorFuture<T, P> {
     loop {
       // Register the task waker and publish a wake-for-anything deadline before looking at any
       // slot, so a connection parked mid-round is never measured against a stale deadline.
-      let janitor = &this.guard.janitor;
-      janitor.waker.register_by_ref(cx.waker());
-      janitor.publish_any();
+      this.guard.janitor.waker.register_by_ref(cx.waker());
+      this.guard.janitor.publish_any();
 
       let Some(inner) = this.pool.upgrade() else {
         return Poll::Ready(());
       };
 
       #[cfg(all(test, not(fulmar_loom), any(feature = "tokio", feature = "smol")))]
-      janitor.note_round();
+      this.guard.janitor.note_round();
 
       let now = T::now();
+      let mut earliest = this.run_late(&inner, now);
       let slots = inner.snapshot_slots();
-      let mut earliest: Option<Instant> = None;
 
       for slot in slots {
         if let Some(at) = Self::sweep_slot(&slot, &inner, now) {
@@ -202,7 +282,7 @@ impl<T: Tasks, P: Protocol> Future for JanitorFuture<T, P> {
         }
       }
 
-      janitor.publish_sleeping(earliest);
+      this.guard.janitor.publish_sleeping(earliest);
       drop(inner);
 
       if this.pool.strong_count() == 0 {

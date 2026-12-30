@@ -1,5 +1,21 @@
 # UNRELEASED
 
+## `fulmar-net` — a dial goes on when its request is gone
+
+### Fixed
+
+- **Callers who all wait for less than a connection takes get one in the end.** When a request went, because its time was
+  over or because it was dropped, the pool ended its dial, and the next request began a new one. So a server that is
+  further away than a request may take was never reached, however many of them came, and one lost packet could have the
+  same effect. The dial goes on now for the pool, for 10 s at most, and what it brings is for the requests behind it.
+  There are at most two such dials for each origin and highest version, and only where the limits leave room for another
+  one. `PoolStats::dialing` counts them. The blocking client dials on the thread of its caller, and stays as it was.
+
+### Added
+
+- `fulmar_proto::pool::Pool::goes_on` and `Pool::late_dialed`, for whoever keeps a pool: the rows P9b and P10c of its
+  rules.
+
 ## `fulmar-h3` — HTTP/3 for `ClientPool` and path-doubt handling
 
 ### Added

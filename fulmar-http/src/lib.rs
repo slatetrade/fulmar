@@ -133,7 +133,8 @@ impl<N: Net> ClientHandle<N> {
   /// Sends `request` and resolves with the response's final head.
   ///
   /// Nothing is sent before the first poll. Dropping the future gives up on the request: if a
-  /// connection had not yet started the exchange it returns to the pool, otherwise it closes.
+  /// connection had not yet started the exchange it returns to the pool, otherwise it closes. One
+  /// that is still being made goes on for the next request, for 10 s at most.
   ///
   /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
   /// [`BodySource`] runs the application's code, so it moves only while the caller polls
