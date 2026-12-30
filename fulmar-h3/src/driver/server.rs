@@ -6,7 +6,8 @@ use crate::{
   driver::{
     body::pump_source_to_sender,
     owner::{Command, Hub, Owner, PollMode},
-    served::{Next, RespondBody, RespondCmd, ServerHubExtra, UpgradeCmd},
+    served::{Next, RespondBody, RespondCmd, ServerHubExtra, ServerState, Shards, UpgradeCmd},
+    socket::MAX_SERVER_SHARDS,
     tunnel::{OutboundCell, Tunnel, TunnelInner},
     udp::{
       SERVER_SOCKET_BUFFER_BYTES, Udp,
@@ -198,7 +199,7 @@ async fn wait_peer_closed<S: Sharing>(
 
 /// Generic internal server endpoint handle.
 pub(crate) struct ServerEp<S: Sharing> {
-  pub(crate) hub: S::Ref<Hub<Server, S>>,
+  pub(crate) shards: S::Ref<Shards<S>>,
   pub(crate) queue: Queue<ServerConn<S>, S>,
   pub(crate) local_addr: SocketAddr,
 }
@@ -206,12 +207,12 @@ pub(crate) struct ServerEp<S: Sharing> {
 impl<S: Sharing> ServerEp<S> {
   #[cfg(test)]
   pub(crate) fn from_parts(
-    hub: S::Ref<Hub<Server, S>>,
+    shards: S::Ref<Shards<S>>,
     accepts: S::Ref<Inbox<Next<ServerConn<S>>, S>>,
     local_addr: SocketAddr,
   ) -> Self {
     Self {
-      hub,
+      shards,
       queue: Queue::new(accepts),
       local_addr,
     }
@@ -223,7 +224,7 @@ impl<S: Sharing> ServerEp<S> {
       .ok()
       .flatten()?;
     conn.mark_accepted();
-    let _ = tell(&self.hub, Command::ConnAccepted(conn.conn));
+    let _ = tell(&conn.hub, Command::ConnAccepted(conn.conn));
     Some(conn)
   }
 }
@@ -232,19 +233,21 @@ impl<S: Sharing> Drop for ServerEp<S> {
   fn drop(&mut self) {
     self.queue.close_and_drop();
     let until = self
-      .hub
-      .extra
-      .drain
-      .and_then(|d| (self.hub.clock)().checked_add(d));
-    let _ = tell(&self.hub, Command::Stop(Box::new((until, None))));
+      .shards
+      .hubs
+      .first()
+      .and_then(|hub| hub.extra.drain.and_then(|d| (hub.clock)().checked_add(d)));
+    for hub in self.shards.hubs.iter() {
+      let _ = tell(hub, Command::Stop(Box::new((until, None))));
+    }
   }
 }
 
 /// Future returned by [`EndpointHandle::shutdown`].
 pub(crate) struct ShutdownFuture<S: Sharing> {
-  hub: S::Ref<Hub<Server, S>>,
+  shards: S::Ref<Shards<S>>,
   within: Option<Duration>,
-  reply: Option<S::Ref<Reply<(), S>>>,
+  replies: Vec<S::Ref<Reply<(), S>>>,
   started: bool,
 }
 
@@ -257,30 +260,48 @@ impl<S: Sharing> Future for ShutdownFuture<S> {
     let this = self.get_mut();
     if !this.started {
       this.started = true;
-      let until = this.within.and_then(|d| (this.hub.clock)().checked_add(d));
-      let reply = Reply::<(), S>::waiting(cx.waker());
-      if tell(
-        &this.hub,
-        Command::Stop(Box::new((until, Some(reply.clone())))),
-      )
-      .is_err()
-      {
-        return Poll::Ready(this.hub.extra.left.load(Ordering::Acquire));
+      let until = this.within.and_then(|d| {
+        this
+          .shards
+          .hubs
+          .first()
+          .and_then(|h| (h.clock)().checked_add(d))
+      });
+      for hub in this.shards.hubs.iter() {
+        let reply = Reply::<(), S>::waiting(cx.waker());
+        if tell(hub, Command::Stop(Box::new((until, Some(reply.clone()))))).is_ok() {
+          this.replies.push(reply);
+        }
       }
-      this.reply = Some(reply);
+      if !this.replies.is_empty() {
+        return Poll::Pending;
+      }
+    }
+    let mut i = 0;
+    while i < this.replies.len() {
+      if this
+        .replies
+        .get(i)
+        .is_some_and(|r| r.poll_take(cx).is_ready())
+      {
+        let _ = this.replies.swap_remove(i);
+      } else {
+        i = i.saturating_add(1);
+      }
+    }
+    if !this.replies.is_empty() {
       return Poll::Pending;
     }
-    if let Some(reply) = this.reply.as_ref() {
-      ready!(reply.poll_take(cx));
-      this.reply = None;
-    }
-    Poll::Ready(this.hub.extra.left.load(Ordering::Acquire))
+    let left = this.shards.hubs.iter().fold(0usize, |acc, hub| {
+      acc.saturating_add(hub.extra.left.load(Ordering::Acquire))
+    });
+    Poll::Ready(left)
   }
 }
 
 impl<S: Sharing> Drop for ShutdownFuture<S> {
   fn drop(&mut self) {
-    if let Some(reply) = self.reply.take() {
+    for reply in self.replies.drain(..) {
       let _ = reply.give_up();
     }
   }
@@ -776,6 +797,12 @@ impl<S: Sharing> Drop for ServerBodyWriter<S> {
   }
 }
 
+enum BoundSocket<U: Udp> {
+  Std(std::net::UdpSocket),
+  #[cfg(test)]
+  Test(U::Socket),
+}
+
 /// A server on UDP, bound by its caller.
 ///
 /// Keep it: when it is dropped the server stops, as by [`EndpointHandle::shutdown`] within
@@ -787,11 +814,11 @@ pub struct ServerEndpoint {
 
 impl ServerEndpoint {
   fn build<U: Udp>(
-    socket: Option<std::net::UdpSocket>,
-    #[cfg(test)] injected: Option<U::Socket>,
+    sockets: Vec<BoundSocket<U>>,
     local_addr: SocketAddr,
     options: ServerOptions,
-  ) -> Result<(Self, Driver<U>), ServerError> {
+  ) -> Result<(Self, Vec<Driver<U>>), ServerError> {
+    let count = sockets.len();
     let common = options.limits().common();
     let max_body = common.max_body_bytes();
     // The limit of a body is judged when somebody begins to read it, and not before, in the engine
@@ -800,69 +827,112 @@ impl ServerEndpoint {
       .limits()
       .with_common(common.with_max_body_bytes(None));
     let drain = options.timeouts().drain();
-    let config = ServerConfig::new(options.with_limits(engine_limits))?;
+    // All engines share one `Arc<engine::ServerConfig>`, made with `with_shards(options,
+    // sockets.len())`, and with it one secret, one key for Retry tokens and one memory of
+    // sessions. The number of a shard is its place in the vector.
+    let config = ServerConfig::with_shards(options.with_limits(engine_limits), count)?;
 
     let accepts = SharedRef::from(Inbox::new());
-    let hub = SharedRef::from(Hub::new_server(
-      engine::Stats::default(),
-      LazyTimer::<<U as SealedUdp>::Runtime>::now,
-      ServerHubExtra {
-        left: AtomicUsize::new(0),
-        max_interim: common.max_interim(),
-        send_high_water: common.send_high_water(),
-        drain,
-      },
-    ));
+    let mut hubs = Vec::with_capacity(count);
+    for idx in 0..count {
+      let shard_num =
+        u8::try_from(idx).map_err(|_| ServerError::Options(OptionsError::new("sockets")))?;
+      hubs.push(SharedRef::from(Hub::new_server(
+        engine::Stats::default(),
+        LazyTimer::<<U as SealedUdp>::Runtime>::now,
+        ServerHubExtra {
+          left: AtomicUsize::new(0),
+          max_interim: common.max_interim(),
+          send_high_water: common.send_high_water(),
+          drain,
+          shard: ShardId::new(shard_num),
+          foreign: Inbox::new(),
+        },
+      )));
+    }
+    let shards = Shards::new(hubs);
+
+    let mut drivers = Vec::with_capacity(count);
+    for (socket, hub) in sockets.into_iter().zip(shards.hubs.iter()) {
+      drivers.push(Driver {
+        state: DriverState::Init {
+          socket,
+          config: Arc::clone(&config),
+          hub: hub.clone(),
+          shards: shards.clone(),
+          accepts: accepts.clone(),
+          local_addr,
+          max_body,
+        },
+      });
+    }
     let endpoint = Self {
       inner: ServerEp {
-        hub: hub.clone(),
-        queue: Queue::new(accepts.clone()),
+        shards,
+        queue: Queue::new(accepts),
         local_addr,
       },
     };
-    let driver = Driver {
-      state: DriverState::Init {
-        socket,
-        config,
-        hub,
-        accepts,
-        local_addr,
-        max_body,
-        #[cfg(test)]
-        injected,
-      },
-    };
-    Ok((endpoint, driver))
+    Ok((endpoint, drivers))
   }
 
-  /// Creates a server endpoint and one [`Driver`] for each supplied socket.
+  /// Creates a server endpoint and one [`Driver`] for each supplied socket, in the same order.
   ///
-  /// Somebody has to run each driver: spawn it, or give it a thread of its own. For now it is
-  /// exactly one socket; any other number is refused by the name `sockets`.
+  /// Somebody has to run each driver: spawn it, or give it a thread of its own. Between `1` and
+  /// `256` sockets bound to the same local address are accepted (see [`bind_shards`](crate::bind_shards));
+  /// zero sockets, more than `256`, or sockets whose `local_addr()` differ are refused by the name
+  /// `sockets`.
   ///
   /// # Errors
   ///
-  /// Returns [`ServerError::Options`] if `sockets.len() != 1` or `options` fails validation, or
-  /// [`ServerError::Io`] if querying `local_addr` on the socket fails.
+  /// Returns [`ServerError::Options`] if `sockets` is empty, has more than `256` sockets, has
+  /// mismatched local addresses, or `options` fails validation; or [`ServerError::Io`] if querying
+  /// `local_addr` on a socket fails.
   pub fn new<U: Udp>(
     sockets: Vec<std::net::UdpSocket>,
     options: ServerOptions,
   ) -> Result<(Self, Vec<Driver<U>>), ServerError> {
-    if sockets.len() != 1 {
+    if sockets.is_empty() || sockets.len() > MAX_SERVER_SHARDS {
       return Err(ServerError::Options(OptionsError::new("sockets")));
     }
-    let Some(std_sock) = sockets.into_iter().next() else {
+    let mut local_addr: Option<SocketAddr> = None;
+    for sock in &sockets {
+      let addr = sock.local_addr()?;
+      match local_addr {
+        None => local_addr = Some(addr),
+        Some(first) if first == addr => {}
+        Some(_) => return Err(ServerError::Options(OptionsError::new("sockets"))),
+      }
+    }
+    let Some(local_addr) = local_addr else {
       return Err(ServerError::Options(OptionsError::new("sockets")));
     };
-    let local_addr = std_sock.local_addr()?;
-    let (ep, drv) = Self::build(
-      Some(std_sock),
-      #[cfg(test)]
-      None,
-      local_addr,
-      options,
-    )?;
-    Ok((ep, vec![drv]))
+    let bound = sockets.into_iter().map(BoundSocket::Std).collect();
+    Self::build(bound, local_addr, options)
+  }
+
+  #[cfg(test)]
+  pub(crate) fn with_sockets<U: Udp>(
+    sockets: Vec<U::Socket>,
+    options: ServerOptions,
+  ) -> Result<(Self, Vec<Driver<U>>), ServerError> {
+    if sockets.is_empty() || sockets.len() > MAX_SERVER_SHARDS {
+      return Err(ServerError::Options(OptionsError::new("sockets")));
+    }
+    let mut local_addr: Option<SocketAddr> = None;
+    for sock in &sockets {
+      let addr = sock.local_addr()?;
+      match local_addr {
+        None => local_addr = Some(addr),
+        Some(first) if first == addr => {}
+        Some(_) => return Err(ServerError::Options(OptionsError::new("sockets"))),
+      }
+    }
+    let Some(local_addr) = local_addr else {
+      return Err(ServerError::Options(OptionsError::new("sockets")));
+    };
+    let bound = sockets.into_iter().map(BoundSocket::Test).collect();
+    Self::build(bound, local_addr, options)
   }
 
   #[cfg(test)]
@@ -870,8 +940,11 @@ impl ServerEndpoint {
     socket: U::Socket,
     options: ServerOptions,
   ) -> Result<(Self, Driver<U>), ServerError> {
-    let local_addr = socket.local_addr()?;
-    Self::build(None, Some(socket), local_addr, options)
+    let (ep, mut drivers) = Self::with_sockets(vec![socket], options)?;
+    let Some(drv) = drivers.pop() else {
+      return Err(ServerError::Options(OptionsError::new("sockets")));
+    };
+    Ok((ep, drv))
   }
 
   /// The next connection, its handshake over. `None`: the server has stopped, and no other will
@@ -887,7 +960,7 @@ impl ServerEndpoint {
   /// Returns a cloneable [`EndpointHandle`] to stop this server or inspect its stats.
   pub fn handle(&self) -> EndpointHandle {
     EndpointHandle {
-      hub: self.inner.hub.clone(),
+      shards: self.inner.shards.clone(),
     }
   }
 
@@ -901,7 +974,7 @@ impl fmt::Debug for ServerEndpoint {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ServerEndpoint")
       .field("local_addr", &self.inner.local_addr)
-      .field("stats", &self.inner.hub.load_stats())
+      .field("stats", &self.handle().stats())
       .finish_non_exhaustive()
   }
 }
@@ -909,7 +982,7 @@ impl fmt::Debug for ServerEndpoint {
 /// Stops a server, from anywhere.
 #[derive(Clone)]
 pub struct EndpointHandle {
-  hub: SharedRef<Hub<Server, Threads>>,
+  shards: SharedRef<Shards<Threads>>,
 }
 
 impl EndpointHandle {
@@ -942,17 +1015,27 @@ impl EndpointHandle {
   /// ```
   pub async fn shutdown(&self, within: Option<Duration>) -> usize {
     ShutdownFuture::<Threads> {
-      hub: self.hub.clone(),
+      shards: self.shards.clone(),
       within,
-      reply: None,
+      replies: Vec::new(),
       started: false,
     }
     .await
   }
 
-  /// Returns server statistics as published by the driver at the end of its last poll.
+  /// Returns server statistics summed across all shards as published at the end of each driver's
+  /// last poll.
+  ///
+  /// A datagram forwarded across shards counts in `datagrams_in` and `bytes_in` of both the
+  /// receiving shard and the owning shard.
   pub fn stats(&self) -> engine::Stats {
-    self.hub.load_stats()
+    self
+      .shards
+      .hubs
+      .iter()
+      .fold(engine::Stats::default(), |acc, hub| {
+        acc.plus(hub.load_stats())
+      })
   }
 
   #[cfg(test)]
@@ -960,12 +1043,33 @@ impl EndpointHandle {
     &self,
     f: impl FnOnce(&mut Engine<Server>, ConnId, std::time::Instant) + Send + 'static,
   ) -> bool {
-    tell(&self.hub, Command::With(Box::new(f))).is_ok()
+    self
+      .shards
+      .hubs
+      .first()
+      .is_some_and(|hub| tell(hub, Command::With(Box::new(f))).is_ok())
+  }
+
+  #[cfg(test)]
+  pub(crate) fn with_engine_on(
+    &self,
+    shard: usize,
+    f: impl FnOnce(&mut Engine<Server>, ConnId, std::time::Instant) + Send + 'static,
+  ) -> bool {
+    self
+      .shards
+      .hubs
+      .get(shard)
+      .is_some_and(|hub| tell(hub, Command::With(Box::new(f))).is_ok())
   }
 
   #[cfg(test)]
   pub(crate) fn arm_panic_on_begin(&self) -> bool {
-    tell(&self.hub, Command::ArmPanicOnBegin).is_ok()
+    self
+      .shards
+      .hubs
+      .first()
+      .is_some_and(|hub| tell(hub, Command::ArmPanicOnBegin).is_ok())
   }
 }
 
@@ -979,14 +1083,13 @@ impl fmt::Debug for EndpointHandle {
 
 enum DriverState<U: Udp> {
   Init {
-    socket: Option<std::net::UdpSocket>,
+    socket: BoundSocket<U>,
     config: Arc<ServerConfig>,
     hub: SharedRef<Hub<Server, Threads>>,
+    shards: SharedRef<Shards<Threads>>,
     accepts: SharedRef<Inbox<Next<ServerConn<Threads>>, Threads>>,
     local_addr: SocketAddr,
     max_body: Option<u64>,
-    #[cfg(test)]
-    injected: Option<U::Socket>,
   },
   Running(Box<Owner<Server, U, Threads>>),
   Done,
@@ -995,16 +1098,23 @@ enum DriverState<U: Udp> {
 /// What moves a server: its socket and all its connections.
 ///
 /// It ends when the server has stopped. Dropped before that, it cuts off everybody. If the runtime
-/// refuses the socket it ends at once, and [`ServerEndpoint::accept`] says `None`.
+/// refuses the socket it ends at once, and [`ServerEndpoint::accept`] says `None` once no other
+/// shard can bring a connection.
 pub struct Driver<U: Udp> {
   state: DriverState<U>,
 }
 
 impl<U: Udp> Driver<U> {
-  fn finish_init(hub: &Hub<Server, Threads>, accepts: &Inbox<Next<ServerConn<Threads>>, Threads>) {
+  fn finish_init(
+    hub: &Hub<Server, Threads>,
+    accepts: &Inbox<Next<ServerConn<Threads>>, Threads>,
+    shards: &Shards<Threads>,
+  ) {
     hub.extra.left.store(0, Ordering::Release);
     let mut wake = Vec::new();
-    for cmd in hub.inbox.close() {
+    let cmds = hub.inbox.close();
+    drop(hub.extra.foreign.close());
+    for cmd in cmds {
       match cmd {
         Command::Stop(stop) => {
           if let Some(w) = stop.1.and_then(|r| r.put(())) {
@@ -1029,7 +1139,7 @@ impl<U: Udp> Driver<U> {
         _ => {}
       }
     }
-    let _ = accepts.push(Next::End(None), None);
+    shards.leave(accepts);
     wake.into_iter().for_each(std::task::Waker::wake);
   }
 
@@ -1038,52 +1148,50 @@ impl<U: Udp> Driver<U> {
       socket,
       config,
       hub,
+      shards,
       accepts,
       local_addr,
       max_body,
-      #[cfg(test)]
-      injected,
     } = mem::replace(&mut self.state, DriverState::Done)
     else {
       return false;
     };
 
-    #[cfg(test)]
-    let io_res = injected.map_or_else(
-      || {
-        socket
-          .ok_or_else(|| io::Error::other("missing server socket"))
-          .and_then(|s| U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES))
-      },
-      Ok,
-    );
-    #[cfg(not(test))]
-    let io_res = socket
-      .ok_or_else(|| io::Error::other("missing server socket"))
-      .and_then(|s| U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES));
+    let io_res = match socket {
+      BoundSocket::Std(s) => U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES),
+      #[cfg(test)]
+      BoundSocket::Test(io) => Ok(io),
+    };
 
     let io = match io_res {
       Ok(io) => io,
       Err(err) => {
         fulmar_trace::error!(kind = ?err.kind(), "failed to initialize server UDP socket");
-        Self::finish_init(&hub, &accepts);
+        Self::finish_init(&hub, &accepts, &shards);
         return false;
       }
     };
     let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
     let engine =
-      match Engine::<Server>::new(Arc::clone(&config), ShardId::new(0), io.may_fragment(), now) {
+      match Engine::<Server>::new(Arc::clone(&config), hub.extra.shard, io.may_fragment(), now) {
         Ok(engine) => engine,
         Err(err) => {
           drop(io);
           fulmar_trace::error!(kind = ?err.kind(), "failed to initialize HTTP/3 server engine");
-          Self::finish_init(&hub, &accepts);
+          Self::finish_init(&hub, &accepts, &shards);
           return false;
         }
       };
-    self.state = DriverState::Running(Box::new(Owner::new_server(
-      engine, io, hub, accepts, local_addr, config, max_body,
-    )));
+    let state = ServerState::new(
+      accepts,
+      shards,
+      local_addr,
+      max_body,
+      config.timeouts().body(),
+      config.limits().body_buffer(),
+      usize::try_from(config.limits().stream_window()).unwrap_or(usize::MAX),
+    );
+    self.state = DriverState::Running(Box::new(Owner::new_server(engine, io, hub, state)));
     true
   }
 }
@@ -1111,15 +1219,12 @@ impl<U: Udp> Drop for Driver<U> {
       DriverState::Init {
         socket,
         hub,
+        shards,
         accepts,
-        #[cfg(test)]
-        injected,
         ..
       } => {
         drop(socket);
-        #[cfg(test)]
-        drop(injected);
-        Self::finish_init(&hub, &accepts);
+        Self::finish_init(&hub, &accepts, &shards);
       }
       DriverState::Running(mut owner) => owner.abort_on_drop(true),
       DriverState::Done => {}
@@ -1183,6 +1288,14 @@ impl ServerConnection {
     let _ = tell(&self.inner.hub, Command::ShutdownConn(self.inner.conn));
   }
 
+  /// The shard that moves this connection: the place of its driver in the vector of
+  /// [`ServerEndpoint::new`]. It never changes.
+  // A connection never moves to another shard, and nothing balances. The kernel spreads by a hash
+  // of the addresses.
+  pub fn shard(&self) -> engine::ShardId {
+    self.inner.hub.extra.shard
+  }
+
   /// Connection metadata, including peer address, local address, [`Version::H3`](fulmar_proto::Version::H3),
   /// and TLS details with client certificates if presented.
   pub fn info(&self) -> &Arc<ConnectInfo> {
@@ -1198,6 +1311,7 @@ impl ServerConnection {
 impl fmt::Debug for ServerConnection {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ServerConnection")
+      .field("shard", &self.shard())
       .field("info", self.info())
       .finish_non_exhaustive()
   }

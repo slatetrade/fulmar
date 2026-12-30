@@ -10,7 +10,7 @@ use crate::{
   ServerError, ServerOptions,
   driver::{
     owner::{Hub, Owner, PollMode},
-    served::ServerHubExtra,
+    served::{ServerHubExtra, ServerState, Shards},
     server::ServerEp,
     udp::{TokioUdp, sealed::UdpIo},
   },
@@ -5303,18 +5303,23 @@ async fn a_small_exchange_counts() {
       max_interim: common.max_interim(),
       send_high_water: common.send_high_water(),
       drain: s_cfg.timeouts().drain(),
+      shard: ShardId::new(0),
+      foreign: Inbox::new(),
     },
   ));
-  let mut owner = Owner::<Server, SimUdp, ServerCountingSharing>::new_server(
-    srv_engine,
-    srv_io,
-    hub.clone(),
+  let shards = Shards::new(vec![hub.clone()]);
+  let state = ServerState::new(
     accepts.clone(),
+    shards.clone(),
     s_addr,
-    s_cfg,
     max_body,
+    s_cfg.timeouts().body(),
+    s_cfg.limits().body_buffer(),
+    usize::try_from(s_cfg.limits().stream_window()).unwrap_or(usize::MAX),
   );
-  let mut ep = ServerEp::<ServerCountingSharing>::from_parts(hub, accepts, s_addr);
+  let mut owner =
+    Owner::<Server, SimUdp, ServerCountingSharing>::new_server(srv_engine, srv_io, hub, state);
+  let mut ep = ServerEp::<ServerCountingSharing>::from_parts(shards, accepts, s_addr);
 
   let c_cfg = make_client_config(
     &certs,

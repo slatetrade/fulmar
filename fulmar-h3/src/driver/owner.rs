@@ -25,8 +25,7 @@ use crate::{
   },
   engine::{
     BodyRead, Client, ClientConfig, Code, ConnId, ConnView, Ecn, Engine, Event, RecvMeta,
-    RequestSettings, Role, SendRefused, Server, ServerConfig, Stage, Stats, StreamKey, Transmit,
-    Unreachable,
+    RequestSettings, Role, SendRefused, Server, Stage, Stats, StreamKey, Transmit, Unreachable,
   },
 };
 use core::{
@@ -39,7 +38,7 @@ use fulmar_net::{Change, LazyTimer};
 use fulmar_proto::{
   BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
   SendError, Version, Wait, date,
-  mux::{Flag, InboundCell, Inbox, Lock, Reply, Sharing},
+  mux::{Flag, InboundCell, Inbox, Lock, PushError, Reply, Sharing},
 };
 use std::{
   collections::VecDeque,
@@ -83,6 +82,9 @@ pub(crate) type EventObserver<Ro> =
 
 /// Duration for which a server pauses UDP receives after 16 consecutive non-ICMP receive errors.
 const SERVER_DEAF_DURATION: Duration = Duration::from_secs(1);
+
+/// Maximum number of forwarded foreign-shard datagrams buffered per target shard.
+const FOREIGN_INBOX_CAP: usize = 1_024;
 
 /// Commands delivered from connection handles and body readers to the owner through [`Hub::inbox`].
 pub(crate) enum Command<Ro: Role, S: Sharing> {
@@ -216,7 +218,7 @@ impl<S: Sharing> DriverRole<S> for Server {
   type ConnSlot = ();
   type Config = ();
   type PortRole = ServerPort<S>;
-  type HubExtra = ServerHubExtra;
+  type HubExtra = ServerHubExtra<S>;
   type OwnerExtra = Option<Box<ServerState<S>>>;
 
   fn conn_id(_: ()) -> Option<ConnId> {
@@ -634,7 +636,7 @@ impl<S: Sharing> Hub<Client, S> {
 }
 
 impl<S: Sharing> Hub<Server, S> {
-  pub(crate) fn new_server(stats: Stats, clock: fn() -> Instant, extra: ServerHubExtra) -> Self {
+  pub(crate) fn new_server(stats: Stats, clock: fn() -> Instant, extra: ServerHubExtra<S>) -> Self {
     Self {
       inbox: Inbox::new(),
       stats: ServerHubStats::new(stats),
@@ -863,20 +865,9 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
     mut engine: Engine<Server>,
     io: U::Socket,
     hub: S::Ref<Hub<Server, S>>,
-    accepts: S::Ref<Inbox<Next<ServerConn<S>>, S>>,
-    local_addr: SocketAddr,
-    config: Arc<ServerConfig>,
-    max_body: Option<u64>,
+    state: ServerState<S>,
   ) -> Self {
     engine.track_unaccepted_conns();
-    let state = ServerState::new(
-      accepts,
-      local_addr,
-      max_body,
-      config.timeouts().body(),
-      config.limits().body_buffer(),
-      usize::try_from(config.limits().stream_window()).unwrap_or(usize::MAX),
-    );
     Self {
       engine,
       conn: (),
@@ -916,6 +907,8 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
         max_interim: 0,
         send_high_water: 64 * 1024,
         drain: None,
+        shard: crate::engine::ShardId::new(0),
+        foreign: Inbox::new(),
       },
     ));
     Self {
@@ -1069,13 +1062,18 @@ where
         }
       }
 
-      // 3. Outbound channel pulls: parked before the inbox, ONLY while a receiver is open.
+      // 3. Outbound channel pulls (only while a receiver is open) and cross-shard foreign
+      // datagrams (only when running multiple shards), parked in front of the inbox.
       if !wake_again
         && let Some(ports) = self.ports.as_ref()
         && ports.open_receivers() > 0
         && let Some(pulls) = ports.pulls_ref()
         && pulls.poll_park(cx).is_ready()
       {
+        wake_again = true;
+      }
+
+      if !wake_again && self.poll_park_foreign(cx).is_ready() {
         wake_again = true;
       }
 
@@ -1153,6 +1151,12 @@ where
       ports.poll_take_pulls();
     }
     self.observe_stage_and_socket(lease);
+
+    // 1.5. Cross-shard foreign datagrams, when more than one shard runs.
+    if self.take_foreign(now) {
+      did = true;
+      self.observe_stage_and_socket(lease);
+    }
 
     // 2. Receive: one poll_recv call for up to `batch` messages.
     if let Some(scratch) = lease.get_mut()
@@ -1293,6 +1297,7 @@ where
           if let Some(octets) = buf.get(..meta.len) {
             let engine_meta = udp_meta_to_engine(*meta);
             self.engine.handle_datagrams(now, &engine_meta, octets);
+            self.pass_on(now);
           }
         }
         true
@@ -2915,6 +2920,9 @@ pub(crate) trait RoleOwnerOps<Ro: DriverRole<S>, S: Sharing> {
   fn feed_port_role(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) -> bool;
   fn observe_stage_and_socket(&mut self, lease: &mut ScratchLease);
   fn recv_allowed(&mut self, now: Instant) -> bool;
+  fn take_foreign(&mut self, now: Instant) -> bool;
+  fn pass_on(&mut self, now: Instant);
+  fn poll_park_foreign(&self, cx: &mut Context<'_>) -> Poll<()>;
   fn on_recv_error(&mut self, err: io::Error, now: Instant) -> bool;
   fn extra_deadline(&self) -> Option<Instant>;
   fn after_round(&mut self, now: Instant) -> bool;
@@ -2971,6 +2979,16 @@ impl<U: Udp, S: Sharing> RoleOwnerOps<Client, S> for Owner<Client, U, S> {
 
   fn recv_allowed(&mut self, _now: Instant) -> bool {
     true
+  }
+
+  fn take_foreign(&mut self, _now: Instant) -> bool {
+    false
+  }
+
+  fn pass_on(&mut self, _now: Instant) {}
+
+  fn poll_park_foreign(&self, _cx: &mut Context<'_>) -> Poll<()> {
+    Poll::Pending
   }
 
   fn on_recv_error(&mut self, err: io::Error, now: Instant) -> bool {
@@ -3434,6 +3452,72 @@ where
     true
   }
 
+  fn take_foreign(&mut self, now: Instant) -> bool {
+    let Some(state) = self.extra.as_mut() else {
+      return false;
+    };
+    if state.shards.len() <= 1 {
+      return false;
+    }
+    state.passed.clear();
+    self.hub.extra.foreign.take(&mut state.passed);
+    if state.passed.is_empty() {
+      return false;
+    }
+    for (meta, data) in state.passed.drain(..) {
+      self
+        .engine
+        .handle_datagrams(now, &meta.with_forwarded(true), &data);
+    }
+    true
+  }
+
+  // A datagram for another shard goes there once. Behind each `handle_datagrams` the driver takes
+  // what `poll_foreign` gives and pushes it into that shard's own queue for such datagrams, 1,024
+  // at most. The other one handles it with `with_forwarded(true)`.
+  fn pass_on(&mut self, now: Instant) {
+    let Some(state) = self.extra.as_ref() else {
+      return;
+    };
+    if state.shards.len() <= 1 {
+      return;
+    }
+    while let Some((shard, meta, data)) = self.engine.poll_foreign() {
+      let Some(target) = state.shards.hub(shard) else {
+        self.engine.foreign_lost();
+        continue;
+      };
+      // Full is not closed. If the queue is full, the shard is alive: the datagram is dropped and
+      // counted, and QUIC sends it again. It is never handled where it arrived: that engine does
+      // not know the ID, would answer with a stateless reset, and end a connection that lives. If
+      // the queue is closed the shard has ended, and then this is just what is wanted: its clients
+      // hear of it at once.
+      match target
+        .extra
+        .foreign
+        .push((meta, data), Some(FOREIGN_INBOX_CAP))
+      {
+        Ok(()) => {}
+        Err(PushError::Full(_)) => {
+          self.engine.foreign_lost();
+        }
+        Err(PushError::Closed((meta, data))) => {
+          self
+            .engine
+            .handle_datagrams(now, &meta.with_forwarded(true), &data);
+        }
+      }
+    }
+  }
+
+  fn poll_park_foreign(&self, cx: &mut Context<'_>) -> Poll<()> {
+    if self.extra.as_ref().is_some_and(|s| s.shards.len() > 1) {
+      self.hub.extra.foreign.poll_park(cx)
+    } else {
+      Poll::Pending
+    }
+  }
+
   fn on_recv_error(&mut self, err: io::Error, now: Instant) -> bool {
     if quinn_udp::is_msg_size_err(&err) {
       self.consecutive_recv_errors = 0;
@@ -3519,13 +3603,20 @@ where
     self.io = None;
     self.staged = None;
     self.set_flag(FLAG_WRITE_BACKOFF, false);
-    if !panicking {
-      let current = self.engine.stats();
-      self.hub.stats.publish(&current);
-    }
+    let mut final_stats = if !panicking {
+      self.engine.stats()
+    } else {
+      self.hub.load_stats()
+    };
+    final_stats.connections = 0;
+    final_stats.streams = 0;
+    final_stats.queued = 0;
+    self.hub.stats.publish(&final_stats);
 
-    // Step 2: close inbox after the socket is gone; anything left goes behind `self.commands`.
+    // Step 2: close inbox (and foreign forwarding queue) after the socket is gone; anything left
+    // goes behind `self.commands`.
     let rest = self.hub.inbox.close();
+    drop(self.hub.extra.foreign.close());
     let queued = self.commands.take();
 
     // Step 3: drain `self.commands` followed by `rest`.
@@ -3590,7 +3681,7 @@ where
       }
       if !state.accepts_ended {
         state.accepts_ended = true;
-        let _ = state.accepts.push(Next::End(None), None);
+        state.shards.leave(&state.accepts);
       }
       for reply in state.stops.drain(..) {
         if let Some(w) = reply.put(()) {

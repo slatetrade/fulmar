@@ -875,7 +875,7 @@ fn loom_first_read() {
   use crate::{
     driver::{
       ports::ServerPort,
-      served::{self, Conn, ServerEngine, ServerHubExtra, ServerState},
+      served::{self, Conn, ServerEngine, ServerHubExtra, ServerState, Shards},
       server::{ServerBodyWriter, ServerConn, ServerResponder},
     },
     engine::{BodyRule, Code, InboundRequest, SendRefused, Server},
@@ -1130,8 +1130,11 @@ fn loom_first_read() {
         max_interim: 4,
         send_high_water: 64 * 1024,
         drain: None,
+        shard: crate::engine::ShardId::new(0),
+        foreign: Inbox::new(),
       },
     ));
+    let shards = Shards::new(vec![hub.clone()]);
     let accepts = Arc::new(Inbox::new());
     let conn_id = ConnId {
       index: 0,
@@ -1147,6 +1150,7 @@ fn loom_first_read() {
     let mut conn_handle = ServerConn::new(hub.clone(), conn_id, queue_inbox.clone(), info.clone());
     let mut state = ServerState::new(
       accepts,
+      shards,
       "127.0.0.1:443".parse().unwrap(),
       max_body,
       None,

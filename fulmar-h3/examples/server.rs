@@ -1,6 +1,6 @@
 //! HTTP/3 server example over `fulmar_h3::ServerEndpoint` and `tokio`.
 //!
-//! Usage: `server [address]`
+//! Usage: `server [address] [shards]`
 //!
 //! - `/size/<n>`: answers with `n` octets.
 //! - `/echo`: echoes the request body and sends the trailer `x-count` with its octet count.
@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use core::time::Duration;
-use fulmar_h3::{Exchange, ServerEndpoint, ServerOptions, tokio::TokioUdp};
+use fulmar_h3::{Exchange, ServerEndpoint, ServerOptions, bind_shards, tokio::TokioUdp};
 use fulmar_proto::{BodyLength, Bytes, Fields, Response, StatusCode};
 use fulmar_tls::rustls::{
   crypto::Identity,
@@ -149,10 +149,17 @@ async fn main() {
     .parse()
     .expect("valid socket address");
 
-  let socket = std::net::UdpSocket::bind(addr).expect("bind server UDP socket");
+  let shards: usize = env::args()
+    .nth(2)
+    .as_deref()
+    .unwrap_or("1")
+    .parse()
+    .expect("valid shard count");
+
+  let sockets = bind_shards(addr, shards).expect("bind server UDP sockets");
   let options = ServerOptions::new(build_tls_server());
   let (mut endpoint, drivers) =
-    ServerEndpoint::new::<TokioUdp>(vec![socket], options).expect("create ServerEndpoint");
+    ServerEndpoint::new::<TokioUdp>(sockets, options).expect("create ServerEndpoint");
   let local_addr = endpoint.local_addr();
   let handle = endpoint.handle();
 
@@ -160,7 +167,7 @@ async fn main() {
     tokio::spawn(driver);
   }
 
-  eprintln!("fulmar-h3 example server listening on https://{local_addr}");
+  eprintln!("fulmar-h3 example server listening on https://{local_addr} ({shards} shard(s))");
 
   let shutdown_handle = handle.clone();
   let stopper = tokio::spawn(async move {

@@ -1,5 +1,18 @@
 # UNRELEASED
 
+## `fulmar-h3` — sharded HTTP/3 server on several sockets
+
+### Added
+
+- `bind_shards(address, n)` for binding `1..=256` UDP sockets on one address (using Linux `SO_REUSEPORT` behind an unshared probe bind for `n > 1`, returning `Unsupported` on other systems for `n > 1`, and `InvalidInput` for `0` or `> 256`).
+- `ServerConnection::shard(&self) -> engine::ShardId` reporting the owning driver shard, plus optional second shard-count argument in `examples/server.rs`.
+- Multi-shard `ServerEndpoint::new` (`1..=256` sockets on one local address sharing one `Arc<ServerConfig>`), bounded per-shard foreign-datagram forwarding inboxes (`1,024` slots, preserving stateless-reset suppression when full and handling locally when the target shard has closed), last-shard accept-queue closure, multi-shard `EndpointHandle::shutdown` / summed `stats()`, and `H3_SCALE=1` two-shard driver scaling measurement in `tests/shards.rs`.
+
+### Changed
+
+- `Engine::<Server>::new` now rejects `shard >= config.shards()` with `ErrorKind::Internal` (`RetryClass::Unprocessed`), and `Engine::one` drops foreign datagrams longer than the endpoint's `max_udp_payload_size` (counting them in `Stats::foreign_dropped`).
+- `h3_engine_datagrams` fuzz target runs with two server shards to exercise `poll_foreign` and forwarded datagrams.
+
 ## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
 
 ### Added
