@@ -567,11 +567,22 @@ impl OutboundScan {
     finish_with_capsule(&self.scan, kind, capsule_rules)
   }
 
+  /// Whether this completed scan requires an exact octet comparison between
+  /// `:authority` and `host` via [`verify_outbound_authority_host`].
+  #[inline]
+  pub(crate) const fn needs_authority_host_match(&self, kind: MessageKind) -> bool {
+    matches!(kind, MessageKind::Request)
+      && !matches!(self.scan.method, Some(MethodKind::Connect))
+      && self.scan.scheme_requires_authority
+      && self.scan.authority
+      && self.scan.saw_host
+  }
+
   /// Finalizes an outbound [`Headers`](crate::Headers) section whose fields were
   /// observed in Pass 1, then—only when an `http`/`https` request carried both
   /// `:authority` and `host`—compares their octets directly across 64-octet
   /// stack windows via `headers.for_each`.
-  #[inline]
+  #[cfg(test)]
   pub(crate) fn finish_headers<H: crate::Headers + ?Sized>(
     &self,
     headers: &H,
@@ -582,12 +593,7 @@ impl OutboundScan {
     self
       .finish_outbound(kind, capsule_rules, response_to_connect)
       .map_err(crate::Error::Protocol)?;
-    if kind == MessageKind::Request
-      && self.scan.method != Some(MethodKind::Connect)
-      && self.scan.scheme_requires_authority
-      && self.scan.authority
-      && self.scan.saw_host
-    {
+    if self.needs_authority_host_match(kind) {
       verify_outbound_authority_host(headers)?;
     }
     Ok(())
@@ -607,7 +613,7 @@ const OUTBOUND_AUTHORITY_WINDOW: usize = 64;
 /// stack until every octet has been verified.
 #[cold]
 #[inline(never)]
-fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
+pub(crate) fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
   headers: &H,
 ) -> Result<(), crate::Error> {
   let mut total_len: Option<usize> = None;
@@ -704,7 +710,6 @@ fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
 /// unrecognized name sets `unknown_pseudo` (rejected by the per-kind rules). The
 /// `:method`/`:status` *values* are stored as their classification so no borrow
 /// into the section is retained.
-#[inline]
 fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
   match name {
     "method" => {
@@ -846,7 +851,6 @@ pub(crate) fn status_is_2xx_bytes(value: &[u8]) -> bool {
 /// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
 /// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
 /// connection-specific field, and `TE` restricted to `trailers`.
-#[inline]
 fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
   // RFC 9114 §4.2 / RFC 9110 §5.6.2: field names MUST be lowercase tokens.
   if !http_semantics::grammar::is_token(name.as_bytes())

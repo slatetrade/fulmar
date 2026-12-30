@@ -84,7 +84,6 @@ impl CachedStr {
     ))
   }
 
-  #[inline]
   fn span(self) -> (usize, usize) {
     let start = u16::try_from(self.0.wrapping_shr(START_SHIFT) & SPAN_MASK).unwrap_or(u16::MAX);
     let len = u16::try_from(self.0 & SPAN_MASK).unwrap_or(u16::MAX);
@@ -118,7 +117,6 @@ impl CachedStr {
     }
   }
 
-  #[inline(always)]
   fn resolve_value<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a [u8], QpackError> {
     match self.0.wrapping_shr(TAG_SHIFT) {
       TAG_STATIC_NAME => {
@@ -418,13 +416,13 @@ impl FieldLines<'_> {
         };
         let Some(a) = lines
           .get(a_idx)
-          .and_then(|line| line.value.resolve_value(input, scratch).ok())
+          .and_then(|line| cold_resolve_cached_value(line.value, input, scratch))
         else {
           return false;
         };
         let Some(b) = lines
           .get(b_idx)
-          .and_then(|line| line.value.resolve_value(input, scratch).ok())
+          .and_then(|line| cold_resolve_cached_value(line.value, input, scratch))
         else {
           return false;
         };
@@ -467,21 +465,94 @@ impl FieldLines<'_> {
   }
 }
 
-/// Converts a parsed streaming [`Src`] into a [`StreamValue`] slice in `input`.
+/// Cold twin of [`CachedStr::resolve_value`] so `values_equal_at` adds no
+/// extra caller to the hot `next_cached` helpers.
 #[cold]
 #[inline(never)]
-fn src_to_stream_value(input: &[u8], src: Src) -> Option<StreamValue<'_>> {
-  match src {
-    Src::Static(s) => Some(StreamValue::Bytes(s.as_bytes())),
-    Src::Raw { start, len } => checked_span(input, start, len).ok().map(StreamValue::Bytes),
-    Src::Huff { start, len } => checked_span(input, start, len)
-      .ok()
-      .map(StreamValue::Huffman),
+fn cold_resolve_cached_value<'a>(
+  str_ref: CachedStr,
+  input: &'a [u8],
+  scratch: &'a [u8],
+) -> Option<&'a [u8]> {
+  let tag = str_ref.0.wrapping_shr(TAG_SHIFT);
+  match tag {
+    TAG_STATIC_NAME => {
+      let [idx, ..] = str_ref.0.to_le_bytes();
+      static_table::entry(usize::from(idx)).map(|(name, _)| name.as_bytes())
+    }
+    TAG_STATIC_VALUE => {
+      let [idx, ..] = str_ref.0.to_le_bytes();
+      static_table::entry(usize::from(idx)).map(|(_, value)| value.as_bytes())
+    }
+    _ => {
+      let start = usize::from(
+        u16::try_from(str_ref.0.wrapping_shr(START_SHIFT) & SPAN_MASK).unwrap_or(u16::MAX),
+      );
+      let len = usize::from(u16::try_from(str_ref.0 & SPAN_MASK).unwrap_or(u16::MAX));
+      let end = start.checked_add(len)?;
+      let buf = if tag == TAG_RAW { input } else { scratch };
+      buf.get(start..end)
+    }
   }
 }
 
-/// Re-walks already-decoded streaming field lines from `start_pos` to recover
-/// the immutable value locators at 0-based indices `a_off` and `b_off`.
+/// Cold string reader for [`cold_parse_line_value`], keeping hot `parse_line`
+/// single-caller for `next_stream`.
+#[cold]
+#[inline(never)]
+fn cold_read_str<'a>(
+  input: &'a [u8],
+  pos: &mut usize,
+  prefix_bits: u32,
+  huff_mask: u8,
+) -> Option<StreamValue<'a>> {
+  let &b = input.get(*pos)?;
+  let huff = (b & huff_mask) != 0;
+  let (consumed, len) = decode_int(input.get(*pos..)?, prefix_bits).ok()?;
+  *pos = pos.saturating_add(consumed);
+  let len = usize::try_from(len).ok()?;
+  let start = *pos;
+  let end = start.checked_add(len)?;
+  let slice = input.get(start..end)?;
+  *pos = end;
+  Some(if huff {
+    StreamValue::Huffman(slice)
+  } else {
+    StreamValue::Bytes(slice)
+  })
+}
+
+/// Cold single-line value extractor for streaming [`FieldLines::values_equal_at`].
+#[cold]
+#[inline(never)]
+fn cold_parse_line_value<'a>(input: &'a [u8], pos: &mut usize) -> Option<StreamValue<'a>> {
+  let &b = input.get(*pos)?;
+  if b & 0x80 != 0 {
+    if b & 0x40 == 0 {
+      return None;
+    }
+    let (consumed, index) = decode_int(input.get(*pos..)?, 6).ok()?;
+    *pos = pos.saturating_add(consumed);
+    let idx = usize::try_from(index).ok()?;
+    let (_, value) = static_table::entry(idx)?;
+    Some(StreamValue::Bytes(value.as_bytes()))
+  } else if b & 0x40 != 0 {
+    if b & 0x10 == 0 {
+      return None;
+    }
+    let (consumed, _) = decode_int(input.get(*pos..)?, 4).ok()?;
+    *pos = pos.saturating_add(consumed);
+    cold_read_str(input, pos, 7, 0x80)
+  } else if b & 0x20 != 0 {
+    let _ = cold_read_str(input, pos, 3, 0x08)?;
+    cold_read_str(input, pos, 7, 0x80)
+  } else {
+    None
+  }
+}
+
+/// Re-walks already-decoded streaming field lines from `pos` to recover the
+/// immutable value locators at 0-based indices `a_off` and `b_off`.
 #[cold]
 #[inline(never)]
 fn stream_values_at(
@@ -494,16 +565,16 @@ fn stream_values_at(
   let mut a = None;
   let mut b = None;
   for idx in 0..=last {
-    let Ok((_, value_src, _)) = parse_line(input, &mut pos) else {
+    let Some(val) = cold_parse_line_value(input, &mut pos) else {
       return (None, None);
     };
     if idx == a_off {
-      a = src_to_stream_value(input, value_src);
+      a = Some(val);
       if b_off == a_off {
         b = a;
       }
     } else if idx == b_off {
-      b = src_to_stream_value(input, value_src);
+      b = Some(val);
     }
   }
   (a, b)
@@ -590,7 +661,6 @@ fn next_stream<'a>(
   }))
 }
 
-#[inline]
 fn next_cached<'a>(
   input: &'a [u8],
   scratch: &'a [u8],
@@ -614,7 +684,6 @@ fn next_cached<'a>(
 /// returning index-based descriptors for the name, value, and RFC 9204 §7.1.3
 /// never-indexed (`N`) flag. This phase only reads `input` and writes `*pos`
 /// (it materializes no borrows).
-#[inline(always)]
 fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackError> {
   let &b = input
     .get(*pos)
@@ -667,7 +736,6 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackEr
 }
 
 /// Parses a value string: H is bit 7, the length uses a 7-bit prefix.
-#[inline]
 fn parse_value(input: &[u8], pos: &mut usize) -> Result<Src, QpackError> {
   let &b = input
     .get(*pos)
@@ -684,7 +752,6 @@ fn parse_value(input: &[u8], pos: &mut usize) -> Result<Src, QpackError> {
 /// Bounds-checks the `[start, start + len)` span of `input`, returning the bytes
 /// or [`QpackError::Truncated`] if it runs off the end (or `start + len`
 /// overflows).
-#[inline]
 fn checked_span(input: &[u8], start: usize, len: usize) -> Result<&[u8], QpackError> {
   let end = start
     .checked_add(len)
@@ -696,7 +763,6 @@ fn checked_span(input: &[u8], start: usize, len: usize) -> Result<&[u8], QpackEr
 
 /// Records a string span of `len` bytes at `*pos`, advancing `*pos` past it.
 /// Bounds-checks the span (truncated input → [`QpackError::Truncated`]).
-#[inline]
 fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Src, QpackError> {
   let len = usize::try_from(len).map_err(|_| QpackError::BadInteger)?;
   let start = *pos;
@@ -710,7 +776,6 @@ fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Sr
 }
 
 /// Looks up a static-table entry, rejecting out-of-range indices.
-#[inline]
 fn static_pair(index: u64) -> Result<(&'static str, &'static str), QpackError> {
   let index = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
   static_table::entry(index).ok_or(QpackError::BadStaticIndex)
