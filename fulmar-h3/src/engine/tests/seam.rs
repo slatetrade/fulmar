@@ -2944,3 +2944,955 @@ fn planted_core_failure_rules() {
     "stream B still receives H3_FRAME_ERROR from the late close"
   );
 }
+
+#[cfg(feature = "__interop")]
+fn hq_certs() -> Ed25519Certs {
+  let mut certs = Ed25519Certs::new(fast_provider());
+  let alpn = fulmar_tls::rustls::enums::ApplicationProtocol::from(b"hq-interop".as_slice());
+  certs.client.alpn_protocols = vec![alpn.clone()];
+  certs.server.alpn_protocols = vec![alpn];
+  certs
+}
+
+/// Runs one randomized server-role HTTP/0.9 (`hq-interop`) seam seed over `Engine<Server>` +
+/// `BarePeer` + `SimNet`, checking the same invariants as `credit_is_what_was_read_server`.
+#[cfg(feature = "__interop")]
+fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFinding> {
+  let mut rng = SplitMix64::new(seed ^ 0x4851_0001);
+  let start = epoch();
+  let max_req = 4u32;
+  let s_limits = default_test_limits(true)
+    .with_max_request_streams(max_req)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let s_timeouts = Timeouts::server()
+    .with_request_head(None)
+    .with_response_head(None)
+    .with_body(None)
+    .with_write(None)
+    .with_idle(None);
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(s_limits)
+      .with_timeouts(s_timeouts)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+
+  let mut net = SimNet::new(seed ^ 0x4851, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr((seed % 40_000) as usize));
+  let mut peer_transport = BarePeer::transport_from_limits(Limits::client());
+  peer_transport.max_idle_timeout(None);
+  // HTTP/0.9 has no unidirectional control/QPACK streams.
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let (mut peer, sid) =
+    connect_peer_to_server(&mut net, certs, peer_transport, &mut server, sa, ca);
+
+  struct Script {
+    id: crate::quic::StreamId,
+    wire: Vec<u8>,
+    pos: usize,
+    expected_path: String,
+    expected_resp: Vec<u8>,
+    whole: bool,
+    bad: bool,
+    trailing: bool,
+    send_fin: bool,
+    reset_at: Option<usize>,
+    finished: bool,
+    reset_sent: bool,
+  }
+
+  let num_streams = 2 + rng.range(4);
+  let mut scripts: Vec<Script> = Vec::new();
+  let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
+  for i in 0..num_streams {
+    let Some(id) = peer.open_bi() else {
+      break;
+    };
+    let path = format!("/hq{i}");
+    let resp_len = if i == 0 { 0 } else { rng.range(4_096) };
+    let resp: Vec<u8> = (0..resp_len)
+      .map(|k| ((seed as usize).wrapping_add(i * 17 + k) & 0xff) as u8)
+      .collect();
+    let mode = rng.range(6);
+    let mut wire = format!("GET {path}\r\n").into_bytes();
+    let mut whole = true;
+    let mut bad = false;
+    let mut trailing = false;
+    let mut send_fin = true;
+    let mut reset_at = None;
+
+    match mode {
+      1 => {
+        // Truncated before CRLF + FIN -> must reset.
+        wire.truncate(wire.len().saturating_sub(2));
+        whole = false;
+        bad = true;
+      }
+      2 => {
+        // Trailing bytes after CRLF -> must reset (either before Head or on trailing piece).
+        wire.extend_from_slice(b"extra");
+        whole = false;
+        bad = true;
+        trailing = true;
+      }
+      3 => {
+        // Bad method / oversized request line -> must reset.
+        if rng.chance(1, 2) {
+          wire = format!("POST {path}\r\n").into_bytes();
+        } else {
+          wire = vec![b'a'; 4_200];
+          wire[..5].copy_from_slice(b"GET /");
+          wire.extend_from_slice(b"\r\n");
+        }
+        whole = false;
+        bad = true;
+      }
+      4 => {
+        // Peer resets stream mid-line.
+        reset_at = Some(rng.range(wire.len().max(1)));
+        whole = false;
+        send_fin = false;
+      }
+      _ => {}
+    }
+
+    by_path.insert(path.clone(), scripts.len());
+    scripts.push(Script {
+      id,
+      wire,
+      pos: 0,
+      expected_path: path,
+      expected_resp: resp,
+      whole,
+      bad,
+      trailing,
+      send_fin,
+      reset_at,
+      finished: false,
+      reset_sent: false,
+    });
+  }
+
+  let mut active: BTreeMap<StreamKey, (crate::quic::StreamId, usize)> = BTreeMap::new();
+  let mut ended_ok: BTreeMap<usize, bool> = BTreeMap::new();
+  let mut buf = Vec::with_capacity(16_384);
+
+  for _step in 0..800 {
+    if !scripts.is_empty() {
+      let idx = rng.range(scripts.len());
+      let sc = &mut scripts[idx];
+      if !sc.finished && !sc.reset_sent {
+        if let Some(at) = sc.reset_at
+          && sc.pos >= at
+        {
+          sc.reset_sent = true;
+          peer.reset(sc.id, Code::REQUEST_CANCELLED.get());
+        } else if sc.pos < sc.wire.len() {
+          let chunk_max = if sc.wire.len() > 128 { 512 } else { 8 };
+          let take = (1 + rng.range(chunk_max)).min(sc.wire.len() - sc.pos);
+          if let Ok(n) = peer.write(sc.id, &sc.wire[sc.pos..sc.pos + take]) {
+            sc.pos += n;
+          }
+        } else if sc.send_fin && !sc.finished {
+          peer.finish(sc.id);
+          sc.finished = true;
+        }
+      }
+    }
+
+    super::flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+    peer.flush(&mut net);
+    if let Some(at) = [net.next(), server.poll_timeout(), peer.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    {
+      let arrivals = net.advance(at);
+      for a in &arrivals {
+        if a.to() == sa {
+          super::deliver_arrival(&mut server, at, a);
+        } else if a.to() == peer.local {
+          peer.handle_datagram(at, a.from(), a.data());
+        }
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+      if peer.poll_timeout().is_some_and(|t| t <= at) {
+        peer.handle_timeout(at);
+      }
+    }
+
+    while let Some(ev) = server.poll_event() {
+      match ev {
+        Event::Head(key) => {
+          if let Some(req) = server.take_request(key) {
+            if req.head().method() != &Method::GET {
+              return Err(SeamFinding("hq server head method != GET".into()));
+            }
+            if req.head().authority() != "localhost" {
+              return Err(SeamFinding(format!(
+                "hq server authority {:?} != \"localhost\"",
+                req.head().authority()
+              )));
+            }
+            let sidx = by_path[req.head().path()];
+            if scripts[sidx].bad && !scripts[sidx].trailing {
+              return Err(SeamFinding(format!(
+                "bad hq request {sidx} produced Event::Head"
+              )));
+            }
+            if req.head().path() != scripts[sidx].expected_path {
+              return Err(SeamFinding("hq path mismatch".into()));
+            }
+            active.insert(key, (scripts[sidx].id, sidx));
+          }
+        }
+        Event::Failed(key) => {
+          active.remove(&key);
+          server.release(net.now(), key);
+        }
+        _ => {}
+      }
+    }
+
+    let keys: Vec<StreamKey> = active.keys().copied().collect();
+    for key in keys {
+      let mut scratch_body = Vec::new();
+      match server.read_body_into(net.now(), key, 1024, &mut scratch_body) {
+        Ok(BodyRead::End) => {
+          let (_, sidx) = active.remove(&key).unwrap();
+          if scripts[sidx].bad {
+            return Err(SeamFinding(format!(
+              "bad hq request {sidx} reached BodyRead::End"
+            )));
+          }
+          if !scratch_body.is_empty() {
+            return Err(SeamFinding("hq GET unexpectedly had request body".into()));
+          }
+          ended_ok.insert(sidx, true);
+          let payload = scripts[sidx].expected_resp.clone();
+          let _ = server.respond(
+            net.now(),
+            key,
+            &ResponseHead::new(StatusCode::OK),
+            BodyLength::Exact(payload.len() as u64),
+            payload.is_empty(),
+          );
+          if !payload.is_empty() {
+            let _ = server.send(net.now(), key, Bytes::from(payload));
+            let _ = server.finish(net.now(), key, None);
+          }
+          server.release(net.now(), key);
+        }
+        Ok(BodyRead::More | BodyRead::Wait) => {}
+        Err(_) => {
+          active.remove(&key);
+          server.release(net.now(), key);
+        }
+      }
+    }
+
+    check_server_invariants(&server, sid, max_req as usize, &peer, &active)?;
+
+    if scripts.iter().all(|s| {
+      s.finished
+        || s.reset_sent
+        || peer
+          .streams
+          .get(&s.id)
+          .and_then(|ps| ps.reset_code)
+          .is_some()
+    }) && active.is_empty()
+      && server.get(sid).is_some_and(|c| c.streams.is_empty())
+    {
+      break;
+    }
+  }
+
+  let mut final_evs = Vec::new();
+  let drive_until = net.now() + Duration::from_millis(500);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    drive_until,
+    &mut final_evs,
+    |s, p, _| {
+      s.get(sid).is_some_and(|c| c.streams.is_empty())
+        && scripts.iter().all(|sc| {
+          if sc.whole {
+            p.streams.get(&sc.id).is_some_and(|ps| ps.fin)
+          } else if sc.bad {
+            p.streams.get(&sc.id).and_then(|ps| ps.reset_code).is_some()
+          } else {
+            true
+          }
+        })
+    },
+  );
+
+  for (i, sc) in scripts.iter().enumerate() {
+    if sc.whole {
+      if !ended_ok.contains_key(&i) {
+        return Err(SeamFinding(format!(
+          "whole hq server stream {i} did not end"
+        )));
+      }
+      let ps = peer.streams.get(&sc.id).expect("peer stream missing");
+      if !ps.fin || ps.recv != sc.expected_resp {
+        return Err(SeamFinding(format!(
+          "hq server stream {i} response mismatch: fin={} len={} expected={}",
+          ps.fin,
+          ps.recv.len(),
+          sc.expected_resp.len()
+        )));
+      }
+    } else if sc.bad {
+      let ps = peer.streams.get(&sc.id).expect("peer stream missing");
+      if ps.reset_code.is_none() {
+        return Err(SeamFinding(format!(
+          "bad hq server stream {i} was not reset"
+        )));
+      }
+    }
+  }
+  if server.get(sid).is_some_and(|c| !c.streams.is_empty()) {
+    return Err(SeamFinding("leaked hq server slots".into()));
+  }
+  if server
+    .get(sid)
+    .is_some_and(|c| c.core.hq_stream_count() != 0)
+  {
+    return Err(SeamFinding("leaked hq server core entries".into()));
+  }
+  Ok(())
+}
+
+/// Runs one randomized client-role HTTP/0.9 (`hq-interop`) seam seed over `Engine<Client>` +
+/// `BarePeer` + `SimNet`, including 0-byte empty FIN responses, resets, stops, and early drops.
+#[cfg(feature = "__interop")]
+fn run_hq_client_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFinding> {
+  let mut rng = SplitMix64::new(seed ^ 0x4851_c11e);
+  let start = epoch();
+  let c_limits = default_test_limits(false)
+    .with_stream_window(64 * 1024)
+    .with_connection_window(512 * 1024);
+  let c_timeouts = Timeouts::client()
+    .with_request_head(None)
+    .with_response_head(None)
+    .with_body(None)
+    .with_write(None)
+    .with_idle(None);
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(c_limits)
+      .with_timeouts(c_timeouts)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+
+  let mut net = SimNet::new(seed ^ 0x0048_5199, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr((seed % 40_000) as usize));
+  let mut peer_transport = BarePeer::transport_from_limits(Limits::server());
+  peer_transport.max_idle_timeout(None);
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let (mut peer, cid) =
+    connect_client_to_peer(&mut net, certs, peer_transport, &mut client, ca, sa);
+
+  struct ReqState {
+    key: StreamKey,
+    path: String,
+    expected_resp: Vec<u8>,
+    pos: usize,
+    whole: bool,
+    reset_at: Option<usize>,
+    drop_early: bool,
+    got_head: bool,
+    got_body: Vec<u8>,
+    ended_clean: bool,
+    done: bool,
+    peer_finished: bool,
+    peer_reset: bool,
+  }
+
+  let num_reqs = 3 + rng.range(4);
+  let mut reqs: Vec<ReqState> = Vec::new();
+  for i in 0..num_reqs {
+    let path = format!("/f{i}");
+    let head = make_req(Method::GET, &format!("https://localhost{path}"));
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    // Test both empty (0-byte -> must fail cleanly without a head) and non-empty responses.
+    let resp_len = if i == 0 { 0 } else { 1 + rng.range(4_096) };
+    let resp: Vec<u8> = (0..resp_len)
+      .map(|k| ((seed as usize).wrapping_add(i * 17 + k) & 0xff) as u8)
+      .collect();
+    let mode = if i == 0 { 99 } else { rng.range(4) };
+    let (whole, reset_at, drop_early) = match mode {
+      99 => (false, None, false),
+      1 => (false, Some(rng.range(resp.len().max(1))), false),
+      2 => (false, None, true),
+      _ => (true, None, false),
+    };
+    reqs.push(ReqState {
+      key,
+      path,
+      expected_resp: resp,
+      pos: 0,
+      whole,
+      reset_at,
+      drop_early,
+      got_head: false,
+      got_body: Vec::new(),
+      ended_clean: false,
+      done: false,
+      peer_finished: false,
+      peer_reset: false,
+    });
+  }
+
+  let mut buf = Vec::with_capacity(16_384);
+  for _step in 0..800 {
+    super::flush_engine(&mut client, ca, &mut net, 10, &mut buf);
+    peer.flush(&mut net);
+    if let Some(at) = [net.next(), client.poll_timeout(), peer.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    {
+      let arrivals = net.advance(at);
+      for a in &arrivals {
+        if a.to() == ca {
+          super::deliver_arrival(&mut client, at, a);
+        } else if a.to() == peer.local {
+          peer.handle_datagram(at, a.from(), a.data());
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if peer.poll_timeout().is_some_and(|t| t <= at) {
+        peer.handle_timeout(at);
+      }
+    }
+
+    // Peer responds on any stream whose `GET <path>\r\n` + FIN arrived.
+    let accepted: Vec<crate::quic::StreamId> = peer.opened_bi.iter().copied().collect();
+    for sid in accepted {
+      let Some(ps) = peer.streams.get(&sid) else {
+        continue;
+      };
+      if !ps.fin {
+        continue;
+      }
+      let expected_line = ps.recv.clone();
+      let Some(idx) = reqs
+        .iter()
+        .position(|r| format!("GET {}\r\n", r.path).as_bytes() == expected_line.as_slice())
+      else {
+        return Err(SeamFinding(format!(
+          "hq client sent unexpected request line: {:?}",
+          String::from_utf8_lossy(&expected_line)
+        )));
+      };
+      let r = &mut reqs[idx];
+      if r.peer_finished || r.peer_reset {
+        continue;
+      }
+      if let Some(at) = r.reset_at
+        && r.pos >= at
+      {
+        r.peer_reset = true;
+        peer.reset(sid, Code::REQUEST_CANCELLED.get());
+      } else if r.pos < r.expected_resp.len() {
+        let take = (1 + rng.range(512)).min(r.expected_resp.len() - r.pos);
+        if let Ok(n) = peer.write(sid, &r.expected_resp[r.pos..r.pos + take]) {
+          r.pos += n;
+        }
+      } else {
+        peer.finish(sid);
+        r.peer_finished = true;
+      }
+    }
+
+    while let Some(ev) = client.poll_event() {
+      match ev {
+        Event::Head(key) => {
+          if let Some(r) = reqs.iter_mut().find(|r| r.key == key)
+            && !r.done
+          {
+            while let Some(resp) = client.take_response(key) {
+              if resp.head().status() != StatusCode::OK {
+                return Err(SeamFinding("hq client head status != 200".into()));
+              }
+              r.got_head = true;
+            }
+          }
+        }
+        Event::Failed(key) => {
+          if let Some(r) = reqs.iter_mut().find(|r| r.key == key)
+            && !r.done
+          {
+            r.done = true;
+            client.release(net.now(), key);
+          }
+        }
+        _ => {}
+      }
+    }
+
+    for r in &mut reqs {
+      if r.done || !r.got_head {
+        continue;
+      }
+      if r.drop_early && (!r.got_body.is_empty() || rng.chance(1, 3)) {
+        r.done = true;
+        client.release(net.now(), r.key);
+        continue;
+      }
+      let room = 1 + rng.range(2048);
+      match client.read_body_into(net.now(), r.key, room, &mut r.got_body) {
+        Ok(BodyRead::End) => {
+          r.ended_clean = true;
+          r.done = true;
+          client.release(net.now(), r.key);
+        }
+        Ok(BodyRead::More | BodyRead::Wait) => {}
+        Err(_) => {
+          r.done = true;
+          client.release(net.now(), r.key);
+        }
+      }
+    }
+
+    if client.stats().surprises() != 0 {
+      return Err(SeamFinding("hq client surprises != 0".into()));
+    }
+    if reqs.iter().all(|r| r.done) && client.get(cid).is_some_and(|c| c.streams.is_empty()) {
+      break;
+    }
+  }
+
+  for (i, r) in reqs.iter().enumerate() {
+    if !r.done {
+      return Err(SeamFinding(format!("hq client req {i} stuck unfinished")));
+    }
+    if i == 0 && (r.got_head || r.ended_clean) {
+      return Err(SeamFinding(
+        "0-byte empty FIN on hq client unexpectedly produced a head or clean end".into(),
+      ));
+    }
+    if r.whole && (!r.got_head || !r.ended_clean || r.got_body != r.expected_resp) {
+      return Err(SeamFinding(format!(
+        "hq client req {i} mismatch: head={} end={} got={} exp={}",
+        r.got_head,
+        r.ended_clean,
+        r.got_body.len(),
+        r.expected_resp.len()
+      )));
+    }
+  }
+  if client.get(cid).is_some_and(|c| !c.streams.is_empty()) {
+    return Err(SeamFinding("leaked hq client slots".into()));
+  }
+  if client
+    .get(cid)
+    .is_some_and(|c| c.core.hq_stream_count() != 0)
+  {
+    return Err(SeamFinding("leaked hq client core entries".into()));
+  }
+  Ok(())
+}
+
+#[cfg(feature = "__interop")]
+#[test]
+fn hq_is_the_same_engine() {
+  use fulmar_tls::rustls::enums::ApplicationProtocol;
+
+  // A TLS config mixing `hq-interop` with `h3` or any other ALPN must be refused on both roles.
+  for mixed in [
+    vec![
+      ApplicationProtocol::Http3,
+      ApplicationProtocol::from(b"hq-interop".as_slice()),
+    ],
+    vec![
+      ApplicationProtocol::from(b"hq-interop".as_slice()),
+      ApplicationProtocol::from(b"custom-proto".as_slice()),
+    ],
+  ] {
+    let mut mixed_certs = Ed25519Certs::new(fast_provider());
+    mixed_certs.client.alpn_protocols = mixed.clone();
+    mixed_certs.server.alpn_protocols = mixed;
+    assert!(ClientConfig::new(ClientOptions::new(Arc::new(mixed_certs.client))).is_err());
+    assert!(ServerConfig::new(ServerOptions::new(Arc::new(mixed_certs.server))).is_err());
+  }
+
+  let seeds = seam_seeds().min(64);
+  let certs = hq_certs();
+  for seed in 0..seeds as u64 {
+    if let Err(finding) = run_hq_server_seam_seed(&certs, seed) {
+      panic!("hq server seam failed on seed {seed}: {}", finding.0);
+    }
+    if let Err(finding) = run_hq_client_seam_seed(&certs, seed) {
+      panic!("hq client seam failed on seed {seed}: {}", finding.0);
+    }
+  }
+  verify_hq_shutdown_cutoff(&certs);
+  eprintln!("hq seam: {seeds} server + {seeds} client seeds + shutdown cutoff passed");
+}
+
+/// Verifies that holding one `Hq` transfer open across server shutdown's final `goaway()` cutoff
+/// rejects later requests without `Event::Head` while allowing the open transfer to complete.
+#[cfg(feature = "__interop")]
+fn verify_hq_shutdown_cutoff(certs: &Ed25519Certs) {
+  let start = epoch();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(0x4851_0009, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(9));
+  let mut peer_transport = BarePeer::transport_from_limits(Limits::client());
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let (mut peer, sid) =
+    connect_peer_to_server(&mut net, certs, peer_transport, &mut server, sa, ca);
+
+  // Open first request and deliver it to the application without responding yet.
+  let s1 = peer.open_bi().unwrap();
+  peer.write(s1, b"GET /open\r\n").unwrap();
+  peer.finish(s1);
+  let mut evs = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    drive_until,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  let k1 = evs
+    .iter()
+    .find_map(|e| match *e {
+      Event::Head(k) => Some(k),
+      _ => None,
+    })
+    .expect("first hq request must produce Head");
+  let req1 = server.take_request(k1).expect("first hq request missing");
+  assert_eq!(req1.head().path(), "/open");
+
+  // Begin graceful shutdown and advance past the first `last_call` so `core.goaway()` fires.
+  server.shutdown(net.now(), sid);
+  evs.clear();
+  let cutoff_until = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    cutoff_until,
+    &mut evs,
+    |s, _, _| {
+      s.get(sid).is_some_and(|c| {
+        matches!(
+          c.goaway_step,
+          crate::engine::stream::GoAwayStep::Final
+            | crate::engine::stream::GoAwayStep::ReadyToClose
+        )
+      })
+    },
+  );
+
+  // A new request after the cutoff must be rejected with REQUEST_REJECTED and no Event::Head.
+  let s2 = peer.open_bi().unwrap();
+  peer.write(s2, b"GET /late\r\n").unwrap();
+  peer.finish(s2);
+  evs.clear();
+  let rej_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    rej_until,
+    &mut evs,
+    |_, p, _| p.streams.get(&s2).and_then(|ps| ps.reset_code).is_some(),
+  );
+  assert!(
+    !evs.iter().any(|ev| matches!(ev, Event::Head(_))),
+    "late hq request after goaway cutoff must not produce Head"
+  );
+  assert_eq!(
+    peer.streams.get(&s2).and_then(|ps| ps.reset_code),
+    Some(Code::REQUEST_REJECTED.get()),
+    "late hq request must be reset with REQUEST_REJECTED"
+  );
+
+  // Original open request still completes cleanly.
+  server
+    .respond(
+      net.now(),
+      k1,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(2),
+      false,
+    )
+    .unwrap();
+  let _ = server.send(net.now(), k1, Bytes::from(b"ok".to_vec()));
+  server.finish(net.now(), k1, None).unwrap();
+  server.release(net.now(), k1);
+  let done_until = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    done_until,
+    &mut evs,
+    |s, p, _| {
+      s.get(sid).is_none_or(|c| c.streams.is_empty()) && p.streams.get(&s1).is_some_and(|ps| ps.fin)
+    },
+  );
+  let ps1 = peer.streams.get(&s1).unwrap();
+  assert!(ps1.fin);
+  assert_eq!(ps1.recv, b"ok");
+  assert!(
+    server
+      .get(sid)
+      .is_none_or(|c| c.streams.is_empty() && c.core.hq_stream_count() == 0),
+    "hq server connection must have zero leaked streams after shutdown"
+  );
+}
+
+#[cfg(feature = "__interop")]
+#[test]
+fn force_key_update_advances_1rtt_keys() {
+  let start = epoch();
+  let certs = hq_certs();
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client.clone()))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut net = SimNet::new(0x4b45_5955, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(11));
+  let mut peer_transport =
+    BarePeer::transport_from_limits(Limits::server().with_max_request_streams(8));
+  peer_transport.max_concurrent_uni_streams(crate::quic::VarInt::from_u32(0));
+  let mut peer = BarePeer::server(&certs, sa, peer_transport);
+  let cid = client.connect(net.now(), sa, super::SERVER_NAME).unwrap();
+
+  // Drive until client emits Event::Connected, BEFORE server's HANDSHAKE_DONE arrives.
+  let mut evs = Vec::new();
+  let connect_until = net.now() + Duration::from_secs(10);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    connect_until,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Connected(id) if *id == cid))
+    },
+  );
+  assert_eq!(
+    client
+      .get(cid)
+      .unwrap()
+      .quic
+      .stats()
+      .frame_rx
+      .handshake_done,
+    0,
+    "client must reach Connected before HANDSHAKE_DONE arrives"
+  );
+  let mut drain_buf = Vec::with_capacity(4096);
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
+
+  // Calling force_key_update before handshake confirmation must be ignored (RFC 9001 §6.1).
+  client.force_key_update(cid);
+  assert!(client.poll_event().is_none());
+  assert_eq!(
+    client.test_send_len(),
+    0,
+    "pre-confirmation force_key_update must be a no-op"
+  );
+
+  // Now complete handshake confirmation (HANDSHAKE_DONE from server).
+  let confirm_until = net.now() + Duration::from_secs(10);
+  drive_with_peer(
+    &mut net,
+    (&mut client, ca),
+    &mut peer,
+    confirm_until,
+    &mut evs,
+    |c, p, _| p.connected && c.get(cid).unwrap().quic.stats().frame_rx.handshake_done != 0,
+  );
+  assert_ne!(
+    client
+      .get(cid)
+      .unwrap()
+      .quic
+      .stats()
+      .frame_rx
+      .handshake_done,
+    0,
+    "HANDSHAKE_DONE must arrive"
+  );
+
+  let run_one = |client: &mut Engine<Client>,
+                 peer: &mut BarePeer,
+                 net: &mut SimNet,
+                 path: &str,
+                 payload: &[u8]| {
+    let head = make_req(Method::GET, &format!("https://localhost{path}"));
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let mut responded = false;
+    let mut got_head = false;
+    let mut got_body = Vec::new();
+    let mut ended = false;
+    let mut buf = Vec::with_capacity(16_384);
+    for _ in 0..400 {
+      super::flush_engine(client, ca, net, 10, &mut buf);
+      peer.flush(net);
+      if let Some(at) = [net.next(), client.poll_timeout(), peer.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+      {
+        let arrivals = net.advance(at);
+        for a in &arrivals {
+          if a.to() == ca {
+            super::deliver_arrival(client, at, a);
+          } else if a.to() == peer.local {
+            peer.handle_datagram(at, a.from(), a.data());
+          }
+        }
+        if client.poll_timeout().is_some_and(|t| t <= at) {
+          client.handle_timeout(at);
+        }
+        if peer.poll_timeout().is_some_and(|t| t <= at) {
+          peer.handle_timeout(at);
+        }
+      }
+      if !responded
+        && let Some(sid) = peer.opened_bi.iter().copied().find(|id| {
+          peer
+            .streams
+            .get(id)
+            .is_some_and(|ps| ps.fin && ps.recv == format!("GET {path}\r\n").as_bytes())
+        })
+      {
+        let _ = peer.write(sid, payload);
+        peer.finish(sid);
+        responded = true;
+      }
+      while let Some(ev) = client.poll_event() {
+        evs.push(ev);
+      }
+      for ev in evs.drain(..) {
+        if let Event::Head(k) = ev
+          && k == key
+          && let Some(resp) = client.take_response(k)
+        {
+          assert_eq!(resp.head().status(), StatusCode::OK);
+          got_head = true;
+        }
+      }
+      if got_head && !ended {
+        match client.read_body_into(net.now(), key, 4096, &mut got_body) {
+          Ok(BodyRead::End) => {
+            ended = true;
+            client.release(net.now(), key);
+            break;
+          }
+          Ok(BodyRead::More | BodyRead::Wait) => {}
+          Err(err) => panic!("unexpected read error on {path}: {err:?}"),
+        }
+      }
+    }
+    assert!(ended, "request {path} did not complete");
+    assert_eq!(got_body, payload);
+  };
+
+  run_one(&mut client, &mut peer, &mut net, "/before", b"phase-zero");
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
+  let pings_before = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+  client.force_key_update(cid);
+  assert!(client.poll_event().is_none());
+  assert_eq!(
+    client.test_send_len(),
+    1,
+    "post-confirmation force_key_update must schedule connection turn"
+  );
+  // A second force_key_update on the same connection must be a no-op.
+  client.force_key_update(cid);
+  run_one(&mut client, &mut peer, &mut net, "/after", b"phase-one");
+  let pings_after_first = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+  assert!(
+    pings_after_first > pings_before,
+    "forced key update must elicit an ACK via PING"
+  );
+
+  // Even after waiting past 3 PTOs so previous keys are discarded, a repeated force_key_update
+  // must remain a no-op.
+  let later = net.now() + Duration::from_secs(2);
+  let _ = net.advance(later);
+  client.handle_timeout(later);
+  peer.handle_timeout(later);
+  while client
+    .poll_transmit(net.now(), 10, &mut drain_buf)
+    .is_some()
+  {}
+  assert_eq!(client.test_send_len(), 0);
+  let pings_before_second = client.get(cid).unwrap().quic.stats().frame_tx.ping;
+  client.force_key_update(cid);
+  assert_eq!(
+    client.test_send_len(),
+    0,
+    "repeated force_key_update must remain a no-op after key discard"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().quic.stats().frame_tx.ping,
+    pings_before_second
+  );
+
+  assert_eq!(client.stage(cid), Stage::Open);
+  assert_eq!(client.stats().surprises(), 0);
+  assert_eq!(crate::quic::tls::failed_seals(), 0);
+  assert_eq!(crate::quic::tls::dropped_keys(), 0);
+}
