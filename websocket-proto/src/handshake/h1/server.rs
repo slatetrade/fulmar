@@ -266,6 +266,10 @@ pub enum ServerHandshakeError {
   /// Retaining the negotiation result failed (bounded-tier storage).
   #[error("{0}")]
   Negotiation(#[from] NegotiationError),
+
+  /// The allocator refused memory for a handshake buffer.
+  #[error("allocator refused memory during handshake")]
+  NoMemory,
 }
 
 /// Turns a tunnel-layer fault into this layer's error, with `offset` bytes
