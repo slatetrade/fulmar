@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-h3` — HTTP/3 server on one socket
+
+### Added
+
+- `ServerEndpoint`, `EndpointHandle`, `Driver<U>` (`tokio::Driver`), `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, and `ServerError` for accepting and answering HTTP/3 connections on one UDP socket from any task.
+- `ServerOptions::with_session_memory` / `session_memory` (default `Some(10_240)`, leaving `NoServerSessionStorage` untouched) and `Engine<Server>::stop` / `is_stopping`.
+- Server stream-slot accounting (`kept`) in `Engine<Server>` so handlers holding completed streams (`HEAD`, `204`, `304`, or slow readers) keep their place until settled, plus O(1) maintained `Stats::streams` / `Stats::queued` counters.
+- `examples/server.rs` supporting `/size/<n>`, `/echo` (with `x-count` trailer), and graceful Ctrl-C shutdown.
+
 ## `fulmar-h3` — HTTP/3 for `ClientPool` and path-doubt handling
 
 ### Added

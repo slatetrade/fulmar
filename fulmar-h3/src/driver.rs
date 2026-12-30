@@ -1,15 +1,21 @@
-//! Async HTTP/3 driver: UDP socket abstraction, per-connection owner loop, and client handles.
+//! Async HTTP/3 driver: UDP socket abstraction, socket owner loop, client and server handles.
 
 pub(crate) mod body;
 pub(crate) mod client;
 pub(crate) mod owner;
 pub(crate) mod pooled;
 pub(crate) mod ports;
+pub(crate) mod served;
+pub(crate) mod server;
 pub(crate) mod socket;
 pub(crate) mod udp;
 
 pub use client::{ClientConnection, ClientDriver, Connecting};
 pub use pooled::{Dialing, H3, Never};
+pub use server::{
+  BodyWriter, Driver, EndpointHandle, Exchange, Responder, ServerConnection, ServerEndpoint,
+  ServerError,
+};
 pub use udp::Udp;
 
 #[cfg(test)]
