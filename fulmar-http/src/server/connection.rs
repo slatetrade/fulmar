@@ -3,7 +3,7 @@
 //! Each public struct wraps a private enum covering every HTTP version enabled in this build so
 //! applications accept, pull exchanges, and answer without branching on the negotiated protocol.
 
-use super::ServerOptions;
+use super::{ServerOptions, options::AltSvc};
 use agnostic_net::Net;
 #[cfg(feature = "h2")]
 use fulmar_net::LazyTimer;
@@ -137,6 +137,7 @@ enum ServerConnInner<N: Net> {
 pub struct ServerConnection<N: Net> {
   inner: ServerConnInner<N>,
   info: Arc<ConnectInfo>,
+  alt_svc: AltSvc,
 }
 
 impl<N: Net> ServerConnection<N> {
@@ -176,12 +177,14 @@ impl<N: Net> ServerConnection<N> {
           return Ok(Self {
             inner: ServerConnInner::H2(Box::new(conn)),
             info,
+            alt_svc: options.alt_svc_header(),
           });
         }
         None | Some(Version::Http11) => {
           return Ok(Self {
             inner: ServerConnInner::Http11(fulmar_h1::ServerConnection::new(stream, options.h1())),
             info,
+            alt_svc: options.alt_svc_header(),
           });
         }
         Some(version) => {
@@ -208,6 +211,7 @@ impl<N: Net> ServerConnection<N> {
         return Ok(Self {
           inner: ServerConnInner::H2(Box::new(conn)),
           info,
+          alt_svc: options.alt_svc_header(),
         });
       }
       (stream, accepted_at)
@@ -221,6 +225,7 @@ impl<N: Net> ServerConnection<N> {
     Ok(Self {
       inner: ServerConnInner::Http11(h1),
       info,
+      alt_svc: options.alt_svc_header(),
     })
   }
 
@@ -267,12 +272,14 @@ impl<N: Net> ServerConnection<N> {
     match &mut self.inner {
       ServerConnInner::Http11(conn) => {
         let next = conn.next_request().await?;
-        Ok(next.map(Exchange::from_h1))
+        Ok(next.map(|exchange| Exchange::from_h1(exchange, self.alt_svc.clone())))
       }
       #[cfg(feature = "h2")]
       ServerConnInner::H2(conn) => {
         let next = conn.next_request().await?;
-        Ok(next.map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info))))
+        Ok(next.map(|exchange| {
+          Exchange::from_h2(exchange, Arc::clone(&self.info), self.alt_svc.clone())
+        }))
       }
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ServerConnInner::H3(conn) => {
@@ -335,9 +342,10 @@ impl<N: Net> ServerConnection<N> {
     cx: &mut Context<'_>,
   ) -> Poll<Result<Option<Exchange<N>>, Error>> {
     match &mut self.inner {
-      ServerConnInner::H2(conn) => conn
-        .poll_next_request(cx)
-        .map_ok(|opt| opt.map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info)))),
+      ServerConnInner::H2(conn) => conn.poll_next_request(cx).map_ok(|opt| {
+        opt
+          .map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info), self.alt_svc.clone()))
+      }),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ServerConnInner::H3(conn) => conn
         .poll_next_request(cx)
@@ -360,6 +368,7 @@ impl<N: Net> From<fulmar_h3::ServerConnection> for ServerConnection<N> {
     Self {
       inner: ServerConnInner::H3(conn),
       info,
+      alt_svc: AltSvc::none(),
     }
   }
 }
@@ -412,19 +421,22 @@ enum ExchangeInner<N: Net> {
 /// continues.
 pub struct Exchange<N: Net> {
   inner: ExchangeInner<N>,
+  alt_svc: AltSvc,
 }
 
 impl<N: Net> Exchange<N> {
-  fn from_h1(inner: fulmar_h1::Exchange<N>) -> Self {
+  fn from_h1(inner: fulmar_h1::Exchange<N>, alt_svc: AltSvc) -> Self {
     Self {
       inner: ExchangeInner::Http11(inner),
+      alt_svc,
     }
   }
 
   #[cfg(feature = "h2")]
-  fn from_h2(exchange: fulmar_h2::Exchange, info: Arc<ConnectInfo>) -> Self {
+  fn from_h2(exchange: fulmar_h2::Exchange, info: Arc<ConnectInfo>, alt_svc: AltSvc) -> Self {
     Self {
       inner: ExchangeInner::H2 { exchange, info },
+      alt_svc,
     }
   }
 
@@ -432,6 +444,7 @@ impl<N: Net> Exchange<N> {
   fn from_h3(exchange: fulmar_h3::Exchange, info: Arc<ConnectInfo>) -> Self {
     Self {
       inner: ExchangeInner::H3 { exchange, info },
+      alt_svc: AltSvc::none(),
     }
   }
 
@@ -501,12 +514,15 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::Http11(exchange) => {
         let protocol = exchange.request().head().protocol().map(Box::<str>::from);
         let (request, responder) = exchange.into_parts();
-        (request, Responder::from_h1(responder, protocol))
+        (
+          request,
+          Responder::from_h1(responder, protocol, self.alt_svc),
+        )
       }
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, info } => {
         let (request, responder) = exchange.into_parts();
-        (request, Responder::from_h2(responder, info))
+        (request, Responder::from_h2(responder, info, self.alt_svc))
       }
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ExchangeInner::H3 { exchange, info } => {
@@ -552,22 +568,29 @@ enum ResponderInner<N: Net> {
 /// Over HTTP/1.1 the connection closes in stages; over HTTP/2 and HTTP/3 it continues.
 pub struct Responder<N: Net> {
   inner: ResponderInner<N>,
+  alt_svc: AltSvc,
 }
 
 impl<N: Net> Responder<N> {
-  fn from_h1(responder: fulmar_h1::Responder<N>, protocol: Option<Box<str>>) -> Self {
+  fn from_h1(
+    responder: fulmar_h1::Responder<N>,
+    protocol: Option<Box<str>>,
+    alt_svc: AltSvc,
+  ) -> Self {
     Self {
       inner: ResponderInner::Http11 {
         responder,
         protocol,
       },
+      alt_svc,
     }
   }
 
   #[cfg(feature = "h2")]
-  fn from_h2(responder: fulmar_h2::Responder, info: Arc<ConnectInfo>) -> Self {
+  fn from_h2(responder: fulmar_h2::Responder, info: Arc<ConnectInfo>, alt_svc: AltSvc) -> Self {
     Self {
       inner: ResponderInner::H2 { responder, info },
+      alt_svc,
     }
   }
 
@@ -575,6 +598,7 @@ impl<N: Net> Responder<N> {
   fn from_h3(responder: fulmar_h3::Responder, info: Arc<ConnectInfo>) -> Self {
     Self {
       inner: ResponderInner::H3 { responder, info },
+      alt_svc: AltSvc::none(),
     }
   }
 
@@ -587,11 +611,17 @@ impl<N: Net> Responder<N> {
   ///
   /// Returns an [`Error`] if the response is invalid, the body source fails, the write times out,
   /// or the connection closes.
-  pub async fn respond(self, response: Response) -> Result<(), Error> {
+  pub async fn respond(self, mut response: Response) -> Result<(), Error> {
     match self.inner {
-      ResponderInner::Http11 { responder, .. } => responder.respond(response).await,
+      ResponderInner::Http11 { responder, .. } => {
+        self.alt_svc.append_to(&mut response);
+        responder.respond(response).await
+      }
       #[cfg(feature = "h2")]
-      ResponderInner::H2 { responder, .. } => responder.respond(response).await,
+      ResponderInner::H2 { responder, .. } => {
+        self.alt_svc.append_to(&mut response);
+        responder.respond(response).await
+      }
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ResponderInner::H3 { responder, .. } => responder.respond(response).await,
     }
@@ -606,16 +636,18 @@ impl<N: Net> Responder<N> {
   /// closes.
   pub async fn start(
     self,
-    response: Response<()>,
+    mut response: Response<()>,
     length: BodyLength,
   ) -> Result<BodyWriter<N>, Error> {
     match self.inner {
       ResponderInner::Http11 { responder, .. } => {
+        self.alt_svc.append_to(&mut response);
         let writer = responder.start(response, length).await?;
         Ok(BodyWriter::from_h1(writer))
       }
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, .. } => {
+        self.alt_svc.append_to(&mut response);
         let writer = responder.start(response, length).await?;
         Ok(BodyWriter::from_h2(writer))
       }
@@ -675,6 +707,7 @@ impl<N: Net> Responder<N> {
   /// Returns [`UpgradeError`], which hands the [`Responder`] back via
   /// [`UpgradeError::into_responder`] whenever the exchange can still be answered normally.
   pub async fn upgrade(self, response: Response<()>) -> Result<Upgraded<N>, UpgradeError<N>> {
+    let alt_svc = self.alt_svc;
     match self.inner {
       ResponderInner::Http11 {
         responder,
@@ -690,7 +723,7 @@ impl<N: Net> Responder<N> {
           .upgrade(response)
           .await
           .map(Upgraded::from_h1)
-          .map_err(|error| UpgradeError::from_h1(error, protocol))
+          .map_err(|error| UpgradeError::from_h1(error, protocol, alt_svc))
       }
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, info } => {
@@ -699,7 +732,7 @@ impl<N: Net> Responder<N> {
           .upgrade(response)
           .await
           .map(|tunnel| Upgraded::from_h2(tunnel, Arc::clone(&info)))
-          .map_err(|error| UpgradeError::from_h2(error, info))
+          .map_err(|error| UpgradeError::from_h2(error, info, alt_svc))
       }
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ResponderInner::H3 { responder, info } => {
@@ -731,6 +764,7 @@ impl<N: Net> Responder<N> {
     fulmar_reactor::WebSocket<N::Runtime, fulmar_reactor::ServerRole, Upgraded<N>>,
     UpgradeError<N>,
   > {
+    let alt_svc = self.alt_svc;
     match self.inner {
       ResponderInner::Http11 {
         responder,
@@ -739,7 +773,7 @@ impl<N: Net> Responder<N> {
         let ws = responder
           .into_websocket(options)
           .await
-          .map_err(|error| UpgradeError::from_h1(error, protocol))?;
+          .map_err(|error| UpgradeError::from_h1(error, protocol, alt_svc))?;
         Ok(ws.map_stream(Upgraded::from_h1_stream))
       }
       #[cfg(feature = "h2")]
@@ -747,7 +781,7 @@ impl<N: Net> Responder<N> {
         let ws = responder
           .into_websocket::<N::Runtime>(options)
           .await
-          .map_err(|error| UpgradeError::from_h2(error, Arc::clone(&info)))?;
+          .map_err(|error| UpgradeError::from_h2(error, Arc::clone(&info), alt_svc))?;
         Ok(ws.map_stream(move |tunnel| Upgraded::from_h2(tunnel, info)))
       }
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -899,19 +933,26 @@ enum UpgradeErrorInner<N: Net> {
 /// be answered normally, or `None` if the connection failed after the switch committed.
 pub struct UpgradeError<N: Net> {
   inner: UpgradeErrorInner<N>,
+  alt_svc: AltSvc,
 }
 
 impl<N: Net> UpgradeError<N> {
-  fn from_h1(error: fulmar_h1::UpgradeError<N>, protocol: Option<Box<str>>) -> Self {
+  fn from_h1(
+    error: fulmar_h1::UpgradeError<N>,
+    protocol: Option<Box<str>>,
+    alt_svc: AltSvc,
+  ) -> Self {
     Self {
       inner: UpgradeErrorInner::Http11 { error, protocol },
+      alt_svc,
     }
   }
 
   #[cfg(feature = "h2")]
-  fn from_h2(error: fulmar_h2::UpgradeError, info: Arc<ConnectInfo>) -> Self {
+  fn from_h2(error: fulmar_h2::UpgradeError, info: Arc<ConnectInfo>, alt_svc: AltSvc) -> Self {
     Self {
       inner: UpgradeErrorInner::H2 { error, info },
+      alt_svc,
     }
   }
 
@@ -919,6 +960,7 @@ impl<N: Net> UpgradeError<N> {
   fn from_h3(error: fulmar_h3::UpgradeError, info: Arc<ConnectInfo>) -> Self {
     Self {
       inner: UpgradeErrorInner::H3 { error, info },
+      alt_svc: AltSvc::none(),
     }
   }
 
@@ -940,11 +982,11 @@ impl<N: Net> UpgradeError<N> {
     match self.inner {
       UpgradeErrorInner::Http11 { error, protocol } => error
         .into_responder()
-        .map(|responder| Responder::from_h1(responder, protocol)),
+        .map(|responder| Responder::from_h1(responder, protocol, self.alt_svc)),
       #[cfg(feature = "h2")]
       UpgradeErrorInner::H2 { error, info } => error
         .into_responder()
-        .map(|responder| Responder::from_h2(responder, info)),
+        .map(|responder| Responder::from_h2(responder, info, self.alt_svc)),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       UpgradeErrorInner::H3 { error, info } => error
         .into_responder()
