@@ -42,13 +42,17 @@ use fulmar_proto::{
   Bytes, ConnectInfo, Error, ErrorKind, RetryClass,
   mux::{Flag, Inbox, Lock, Sharing, Threads},
 };
+#[cfg(all(fulmar_loom, test))]
+use loom::sync::atomic::{AtomicBool as HubAtomicBool, AtomicUsize as HubAtomicUsize};
+#[cfg(not(all(fulmar_loom, test)))]
+use std::sync::atomic::{AtomicBool as HubAtomicBool, AtomicUsize as HubAtomicUsize};
 use std::{
   collections::VecDeque,
   fmt,
   io::IoSlice,
   sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
   },
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
@@ -194,9 +198,9 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) pulls: Arc<Inbox<StreamKey, Threads>>,
   /// Whether the peer has less than half of the connection receive window left.
   pub(crate) low: S::Flag,
-  pub(crate) open: AtomicBool,
-  pub(crate) free: AtomicUsize,
-  pub(crate) queued: AtomicUsize,
+  pub(crate) open: HubAtomicBool,
+  pub(crate) free: HubAtomicUsize,
+  pub(crate) queued: HubAtomicUsize,
   pub(crate) max_queued: usize,
   pub(crate) send_high_water: usize,
   pub(crate) stats: HubStats,
@@ -218,9 +222,9 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       inbox: Inbox::new(),
       pulls: Arc::new(Inbox::new()),
       low: Flag::new(false),
-      open: AtomicBool::new(published.open),
-      free: AtomicUsize::new(published.free),
-      queued: AtomicUsize::new(published.queued),
+      open: HubAtomicBool::new(published.open),
+      free: HubAtomicUsize::new(published.free),
+      queued: HubAtomicUsize::new(published.queued),
       max_queued,
       send_high_water,
       stats: HubStats::new(stats),
@@ -357,6 +361,53 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
     panicking: bool,
     wake: &mut Vec<Waker>,
   );
+}
+
+/// Step 5 of the owner turn loop: publish engine state before answers go out, hand over answers
+/// and body progress, start shutdown if all handles are gone with no open ports, then publish
+/// again in case handing over changed state.
+///
+/// Returns `(did_work, closed)`. When `closed` is `true`, the caller runs `on_closed` without
+/// draining `wake` yet so close-path publishing runs first.
+#[inline]
+#[allow(clippy::too_many_arguments)] // internal turn-loop step shared with the loom model
+pub(crate) fn step_hand_over<Ro: DriverRole<S>, S: Sharing>(
+  engine: &mut Engine<Ro, Bytes>,
+  ports: &mut Ro::Ports,
+  hub: &S::Ref<Hub<Ro, S>>,
+  published: &mut Published,
+  was_low: &mut bool,
+  handles_gone: bool,
+  now: Instant,
+  wake: &mut Vec<Waker>,
+) -> (bool, bool) {
+  let mut did_work = false;
+  Ro::publish_hub(engine, hub, published, wake);
+  if Ro::hand_over(ports, now, engine, hub, was_low, wake) {
+    did_work = true;
+  }
+  if engine.stage() == Stage::Closed {
+    return (did_work, true);
+  }
+  if handles_gone
+    && Ro::is_ports_empty(ports)
+    && matches!(engine.stage(), Stage::Handshake | Stage::Open)
+  {
+    fulmar_trace::debug!(
+      is_client = Ro::IS_CLIENT,
+      "last handle dropped with no open ports; shutting down"
+    );
+    engine.shutdown(now);
+    did_work = true;
+    if engine.stage() == Stage::Closed {
+      return (did_work, true);
+    }
+  }
+  Ro::publish_hub(engine, hub, published, wake);
+  for waker in wake.drain(..) {
+    waker.wake();
+  }
+  (did_work, false)
 }
 
 /// Replaces `slot` with a clone of `waker` unless it already wakes the same task.
@@ -762,36 +813,21 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       }
 
       // 5. hand over
-      if Ro::hand_over(
-        &mut self.ports,
-        now,
+      let (handed, closed) = step_hand_over(
         &mut self.engine,
+        &mut self.ports,
         &self.hub,
+        &mut self.published,
         &mut self.was_low,
+        self.handles_gone,
+        now,
         &mut self.wake,
-      ) {
+      );
+      if handed {
         did_work = true;
       }
-      if self.engine.stage() == Stage::Closed {
+      if closed {
         return self.on_closed(cx, now);
-      }
-      if self.handles_gone
-        && Ro::is_ports_empty(&self.ports)
-        && matches!(self.engine.stage(), Stage::Handshake | Stage::Open)
-      {
-        fulmar_trace::debug!(
-          is_client = Ro::IS_CLIENT,
-          "last handle dropped with no open ports; shutting down"
-        );
-        self.engine.shutdown(now);
-        did_work = true;
-        if self.engine.stage() == Stage::Closed {
-          return self.on_closed(cx, now);
-        }
-      }
-      Ro::publish_hub(&self.engine, &self.hub, &mut self.published, &mut self.wake);
-      for waker in self.wake.drain(..) {
-        waker.wake();
       }
 
       // 6. write: each time first what the transport has taken and not passed on, then a new batch

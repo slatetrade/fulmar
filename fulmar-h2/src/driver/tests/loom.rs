@@ -2,6 +2,7 @@
 //! [`Inbox`], shared low-window flag, and [`crate::driver::credit`] functions under `loom`.
 
 mod first_read;
+mod pool_client;
 
 use crate::{
   driver::{
