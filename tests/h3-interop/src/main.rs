@@ -5,14 +5,16 @@
 #![forbid(unsafe_code)]
 
 use core::{
+  future::Future,
   hash::Hasher,
+  pin::Pin,
   sync::atomic::{AtomicBool, Ordering},
+  task::{Context, Poll},
   time::Duration,
 };
 use fulmar_h3::{
-  Admit, Attempt, ClientOptions, Exchange, Limits, ServerEndpoint, ServerOptions,
-  engine::ClientConfig,
-  tokio::{Connecting, TokioUdp},
+  Admit, Attempt, ClientOptions, Connecting, EndpointHandle, Exchange, Limits, ServerEndpoint,
+  ServerOptions, Udp, engine::ClientConfig, smol::SmolUdp, tokio::TokioUdp,
 };
 use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
@@ -36,13 +38,7 @@ use std::{
   path::{Component, Path, PathBuf},
   process::ExitCode,
   sync::{Arc, Mutex},
-};
-use tokio::{
-  fs,
-  io::{AsyncReadExt, AsyncWriteExt},
-  net::lookup_host,
-  sync::Semaphore,
-  task::JoinSet,
+  time::Instant,
 };
 
 const EXIT_UNSUPPORTED: u8 = 127;
@@ -62,6 +58,301 @@ const RESUMPTION_TICKET_GRACE: Duration = Duration::from_millis(100);
 enum Role {
   Client,
   Server,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeKind {
+  Tokio,
+  Smol,
+}
+
+impl RuntimeKind {
+  fn parse(raw: &str) -> Result<Self, String> {
+    match raw {
+      "tokio" => Ok(Self::Tokio),
+      "smol" => Ok(Self::Smol),
+      other => Err(format!(
+        "unknown runtime {other:?} (expected tokio or smol)"
+      )),
+    }
+  }
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+enum ReadFile {
+  Tokio(tokio::fs::File),
+  Smol(smol::fs::File),
+}
+
+impl ReadFile {
+  async fn len(&self) -> std::io::Result<u64> {
+    match self {
+      Self::Tokio(f) => Ok(f.metadata().await?.len()),
+      Self::Smol(f) => Ok(f.metadata().await?.len()),
+    }
+  }
+
+  async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    match self {
+      Self::Tokio(f) => tokio::io::AsyncReadExt::read(f, buf).await,
+      Self::Smol(f) => smol::io::AsyncReadExt::read(f, buf).await,
+    }
+  }
+}
+
+enum WriteFile {
+  Tokio(tokio::fs::File),
+  Smol(smol::fs::File),
+}
+
+impl WriteFile {
+  async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+    match self {
+      Self::Tokio(f) => tokio::io::AsyncWriteExt::write_all(f, buf).await,
+      Self::Smol(f) => smol::io::AsyncWriteExt::write_all(f, buf).await,
+    }
+  }
+
+  async fn flush(&mut self) -> std::io::Result<()> {
+    match self {
+      Self::Tokio(f) => tokio::io::AsyncWriteExt::flush(f).await,
+      Self::Smol(f) => smol::io::AsyncWriteExt::flush(f).await,
+    }
+  }
+}
+
+trait InteropRuntime: Send + Sync + 'static {
+  const NAME: &'static str;
+  type Udp: Udp;
+  type Join<T: Send + 'static>: Future<Output = Result<T, String>> + Send + 'static;
+
+  fn block_on<F: Future>(fut: F) -> F::Output;
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static;
+  fn sleep(dur: Duration) -> BoxFuture<()>;
+  fn timeout<F>(dur: Duration, fut: F) -> BoxFuture<Option<F::Output>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static;
+  fn resolve_host(host: String, port: u16) -> BoxFuture<Result<SocketAddr, String>>;
+  fn resolve_addr(addr: String) -> BoxFuture<Result<SocketAddr, String>>;
+  fn open_read_file(path: PathBuf) -> BoxFuture<std::io::Result<ReadFile>>;
+  fn create_dir_all(path: PathBuf) -> BoxFuture<std::io::Result<()>>;
+  fn create_write_file(path: PathBuf) -> BoxFuture<std::io::Result<WriteFile>>;
+  fn run_until_stop<F>(fut: F, handle: EndpointHandle) -> BoxFuture<()>
+  where
+    F: Future<Output = ()> + Send + 'static;
+}
+
+struct TokioJoin<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for TokioJoin<T> {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
+
+impl<T> Future for TokioJoin<T> {
+  type Output = Result<T, String>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(&mut self.0)
+      .poll(cx)
+      .map(|res| res.map_err(|err| format!("task panicked: {err}")))
+  }
+}
+
+enum TokioRt {}
+
+impl InteropRuntime for TokioRt {
+  const NAME: &'static str = "tokio";
+  type Udp = TokioUdp;
+  type Join<T: Send + 'static> = TokioJoin<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread()
+      .enable_all()
+      .build()
+      .expect("build tokio runtime")
+      .block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    TokioJoin(tokio::spawn(fut))
+  }
+
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    let _ = tokio::spawn(fut);
+  }
+
+  fn sleep(dur: Duration) -> BoxFuture<()> {
+    Box::pin(tokio::time::sleep(dur))
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> BoxFuture<Option<F::Output>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move { tokio::time::timeout(dur, fut).await.ok() })
+  }
+
+  fn resolve_host(host: String, port: u16) -> BoxFuture<Result<SocketAddr, String>> {
+    Box::pin(async move {
+      tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no addresses for {host}:{port}"))
+    })
+  }
+
+  fn resolve_addr(addr: String) -> BoxFuture<Result<SocketAddr, String>> {
+    Box::pin(async move {
+      tokio::net::lookup_host(addr.as_str())
+        .await
+        .map_err(|e| format!("resolve {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no addresses for {addr}"))
+    })
+  }
+
+  fn open_read_file(path: PathBuf) -> BoxFuture<std::io::Result<ReadFile>> {
+    Box::pin(async move { tokio::fs::File::open(path).await.map(ReadFile::Tokio) })
+  }
+
+  fn create_dir_all(path: PathBuf) -> BoxFuture<std::io::Result<()>> {
+    Box::pin(tokio::fs::create_dir_all(path))
+  }
+
+  fn create_write_file(path: PathBuf) -> BoxFuture<std::io::Result<WriteFile>> {
+    Box::pin(async move { tokio::fs::File::create(path).await.map(WriteFile::Tokio) })
+  }
+
+  fn run_until_stop<F>(fut: F, handle: EndpointHandle) -> BoxFuture<()>
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    Box::pin(async move {
+      tokio::select! {
+        () = fut => {}
+        _ = tokio::signal::ctrl_c() => {
+          let _ = handle.shutdown(Some(Duration::from_secs(2))).await;
+        }
+      }
+    })
+  }
+}
+
+struct SmolJoin<T>(smol::Task<T>);
+
+impl<T> Future for SmolJoin<T> {
+  type Output = Result<T, String>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(&mut self.0).poll(cx).map(Ok)
+  }
+}
+
+enum SmolRt {}
+
+impl InteropRuntime for SmolRt {
+  const NAME: &'static str = "smol";
+  type Udp = SmolUdp;
+  type Join<T: Send + 'static> = SmolJoin<T>;
+
+  fn block_on<F: Future>(fut: F) -> F::Output {
+    smol::block_on(fut)
+  }
+
+  fn spawn<F>(fut: F) -> Self::Join<F::Output>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    SmolJoin(smol::spawn(fut))
+  }
+
+  fn spawn_detached<F>(fut: F)
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    smol::spawn(fut).detach();
+  }
+
+  fn sleep(dur: Duration) -> BoxFuture<()> {
+    Box::pin(async move {
+      let _ = smol::Timer::after(dur).await;
+    })
+  }
+
+  fn timeout<F>(dur: Duration, fut: F) -> BoxFuture<Option<F::Output>>
+  where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+  {
+    Box::pin(async move {
+      smol::future::or(async move { Some(fut.await) }, async move {
+        smol::Timer::after(dur).await;
+        None
+      })
+      .await
+    })
+  }
+
+  fn resolve_host(host: String, port: u16) -> BoxFuture<Result<SocketAddr, String>> {
+    Box::pin(async move {
+      smol::net::resolve((host.as_str(), port))
+        .await
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no addresses for {host}:{port}"))
+    })
+  }
+
+  fn resolve_addr(addr: String) -> BoxFuture<Result<SocketAddr, String>> {
+    Box::pin(async move {
+      smol::net::resolve(addr.as_str())
+        .await
+        .map_err(|e| format!("resolve {addr}: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no addresses for {addr}"))
+    })
+  }
+
+  fn open_read_file(path: PathBuf) -> BoxFuture<std::io::Result<ReadFile>> {
+    Box::pin(async move { smol::fs::File::open(path).await.map(ReadFile::Smol) })
+  }
+
+  fn create_dir_all(path: PathBuf) -> BoxFuture<std::io::Result<()>> {
+    Box::pin(smol::fs::create_dir_all(path))
+  }
+
+  fn create_write_file(path: PathBuf) -> BoxFuture<std::io::Result<WriteFile>> {
+    Box::pin(async move { smol::fs::File::create(path).await.map(WriteFile::Smol) })
+  }
+
+  fn run_until_stop<F>(fut: F, _handle: EndpointHandle) -> BoxFuture<()>
+  where
+    F: Future<Output = ()> + Send + 'static,
+  {
+    Box::pin(fut)
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,7 +689,8 @@ fn bind_server_socket() -> Result<std::net::UdpSocket, String> {
   }
 }
 
-async fn serve_exchange(exchange: Exchange, www_dir: Arc<PathBuf>) {
+async fn serve_exchange<R: InteropRuntime>(exchange: Exchange, www_dir: Arc<PathBuf>) {
+  let started = Instant::now();
   let (req, responder) = exchange.into_parts();
   let path = req.head().path().to_owned();
   let mut req_body = req.into_body();
@@ -415,7 +707,7 @@ async fn serve_exchange(exchange: Exchange, www_dir: Arc<PathBuf>) {
     return;
   };
   let full_path = www_dir.join(rel);
-  let mut file = match fs::File::open(&full_path).await {
+  let mut file = match R::open_read_file(full_path.clone()).await {
     Ok(f) => f,
     Err(err) => {
       eprintln!("server: open {} failed: {err}", full_path.display());
@@ -425,8 +717,8 @@ async fn serve_exchange(exchange: Exchange, www_dir: Arc<PathBuf>) {
       return;
     }
   };
-  let len = match file.metadata().await {
-    Ok(meta) => meta.len(),
+  let len = match file.len().await {
+    Ok(len) => len,
     Err(err) => {
       eprintln!("server: stat {} failed: {err}", full_path.display());
       let _ = responder
@@ -466,9 +758,16 @@ async fn serve_exchange(exchange: Exchange, www_dir: Arc<PathBuf>) {
     }
   }
   let _ = writer.finish(None).await;
+  if len >= 1024 * 1024 {
+    eprintln!(
+      "server: sent {len} bytes (runtime={}) in {} ms",
+      R::NAME,
+      started.elapsed().as_millis()
+    );
+  }
 }
 
-async fn run_server(case: TestCase) -> Result<(), String> {
+async fn run_server<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
   let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
   let www_dir = Arc::new(PathBuf::from(
     env::var("WWW_DIR").unwrap_or_else(|_| String::from("/www")),
@@ -488,44 +787,41 @@ async fn run_server(case: TestCase) -> Result<(), String> {
       }
     });
   }
-  let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options)
+  let (mut endpoint, drivers) = ServerEndpoint::new::<R::Udp>(vec![socket], options)
     .map_err(|e| format!("create ServerEndpoint: {e}"))?;
   let local_addr = endpoint.local_addr();
   let handle = endpoint.handle();
-  eprintln!("server: listening on {local_addr} for testcase {case:?}");
+  eprintln!(
+    "server: listening on {local_addr} for testcase {case:?} (runtime={})",
+    R::NAME
+  );
 
   let mut driver_tasks = Vec::with_capacity(drivers.len());
   for driver in drivers {
-    driver_tasks.push(tokio::spawn(driver));
+    driver_tasks.push(R::spawn(driver));
   }
 
-  let accept_loop = async {
+  let accept_loop = async move {
     while let Some(mut conn) = endpoint.accept().await {
       let www = Arc::clone(&www_dir);
-      tokio::spawn(async move {
+      R::spawn_detached(async move {
         while let Ok(Some(exchange)) = conn.next_request().await {
           let www = Arc::clone(&www);
-          tokio::spawn(serve_exchange(exchange, www));
+          R::spawn_detached(serve_exchange::<R>(exchange, www));
         }
       });
     }
   };
 
-  tokio::select! {
-    () = accept_loop => {}
-    _ = tokio::signal::ctrl_c() => {
-      let _ = handle.shutdown(Some(Duration::from_secs(2))).await;
-    }
-  }
+  R::run_until_stop(accept_loop, handle).await;
 
-  drop(endpoint);
   for task in driver_tasks {
-    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let _ = R::timeout(Duration::from_secs(2), task).await;
   }
   Ok(())
 }
 
-async fn download_one(
+async fn download_one<R: InteropRuntime>(
   conn: fulmar_h3::ClientConnection,
   url: ParsedUrl,
   downloads_dir: Arc<PathBuf>,
@@ -545,11 +841,11 @@ async fn download_one(
 
   let dest = downloads_dir.join(rel);
   if let Some(parent) = dest.parent() {
-    fs::create_dir_all(parent)
+    R::create_dir_all(parent.to_path_buf())
       .await
       .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
   }
-  let mut file = fs::File::create(&dest)
+  let mut file = R::create_write_file(dest.clone())
     .await
     .map_err(|e| format!("create {}: {e}", dest.display()))?;
   let mut body = resp.into_body();
@@ -582,41 +878,34 @@ async fn download_one(
   Ok(())
 }
 
-async fn resolve_url(url: &ParsedUrl) -> Result<SocketAddr, String> {
-  lookup_host((url.host.as_str(), url.port))
-    .await
-    .map_err(|e| format!("resolve {}:{}: {e}", url.host, url.port))?
-    .next()
-    .ok_or_else(|| format!("no addresses for {}:{}", url.host, url.port))
+async fn resolve_url<R: InteropRuntime>(url: &ParsedUrl) -> Result<SocketAddr, String> {
+  R::resolve_host(url.host.clone(), url.port).await
 }
 
-async fn download_batch(
+async fn download_batch<R: InteropRuntime>(
   conn: fulmar_h3::ClientConnection,
   urls: Vec<ParsedUrl>,
   downloads_dir: Arc<PathBuf>,
   transfer_timeout: Duration,
   key_update: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-  let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-  let mut set = JoinSet::new();
+  let sem = Arc::new(smol::lock::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+  let mut handles = Vec::with_capacity(urls.len());
   for url in urls {
     let conn = conn.clone();
     let dir = Arc::clone(&downloads_dir);
     let sem = Arc::clone(&sem);
     let ku = key_update.clone();
-    set.spawn(async move {
-      let _permit = sem
-        .acquire_owned()
-        .await
-        .map_err(|_| String::from("concurrency semaphore closed"))?;
-      download_one(conn, url, dir, ku).await
-    });
+    handles.push(R::spawn(async move {
+      let _permit = sem.acquire_arc().await;
+      download_one::<R>(conn, url, dir, ku).await
+    }));
   }
 
-  let mut first_err: Option<String> = None;
-  let drain_result = tokio::time::timeout(transfer_timeout, async {
-    while let Some(joined) = set.join_next().await {
-      match joined {
+  let drain_result = R::timeout(transfer_timeout, async move {
+    let mut first_err: Option<String> = None;
+    for handle in handles {
+      match handle.await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
           if first_err.is_none() {
@@ -625,26 +914,22 @@ async fn download_batch(
         }
         Err(err) => {
           if first_err.is_none() {
-            first_err = Some(format!("download task panicked: {err}"));
+            first_err = Some(format!("download {err}"));
           }
         }
       }
     }
+    first_err
   })
   .await;
-  if drain_result.is_err() {
-    set.abort_all();
-    if first_err.is_none() {
-      first_err = Some(format!("transfers timed out after {transfer_timeout:?}"));
-    }
-  }
-  match first_err {
-    Some(err) => Err(err),
-    None => Ok(()),
+  match drain_result {
+    Some(Some(err)) => Err(err),
+    Some(None) => Ok(()),
+    None => Err(format!("transfers timed out after {transfer_timeout:?}")),
   }
 }
 
-async fn run_client_single_conn(
+async fn run_client_single_conn<R: InteropRuntime>(
   addr: SocketAddr,
   server_name: &str,
   client_cfg: Arc<ClientConfig>,
@@ -654,24 +939,26 @@ async fn run_client_single_conn(
   post_download_grace: Option<Duration>,
 ) -> Result<(), String> {
   let connect_timeout = case.connect_timeout();
-  let (conn, driver) = tokio::time::timeout(
+  let (conn, driver) = R::timeout(
     connect_timeout,
-    Connecting::new(addr, server_name, client_cfg),
+    Connecting::<R::Udp>::new(addr, server_name, client_cfg),
   )
   .await
-  .map_err(|_| format!("connect to {addr} timed out after {connect_timeout:?}"))?
+  .ok_or_else(|| format!("connect to {addr} timed out after {connect_timeout:?}"))?
   .map_err(|e| format!("connect to {addr} failed: {e}"))?;
   if let Some(tls) = conn.info().tls() {
     eprintln!(
-      "client: connected to {addr} suite=0x{:04x} resumed={}",
+      "client: connected to {addr} suite=0x{:04x} resumed={} runtime={}",
       tls.suite(),
-      tls.is_resumed()
+      tls.is_resumed(),
+      R::NAME
     );
   }
-  let driver_task = tokio::spawn(driver);
+  let driver_task = R::spawn(driver);
 
   let key_update = (case == TestCase::KeyUpdate).then(|| Arc::new(AtomicBool::new(false)));
-  let res = download_batch(
+  let started = Instant::now();
+  let res = download_batch::<R>(
     conn.clone(),
     urls,
     downloads_dir,
@@ -679,20 +966,27 @@ async fn run_client_single_conn(
     key_update,
   )
   .await;
+  if res.is_ok() {
+    eprintln!(
+      "client: completed testcase {case:?} (runtime={}) in {} ms",
+      R::NAME,
+      started.elapsed().as_millis()
+    );
+  }
 
   if res.is_ok()
     && let Some(grace) = post_download_grace
   {
-    tokio::time::sleep(grace).await;
+    R::sleep(grace).await;
   }
 
   conn.shutdown();
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(5), driver_task).await;
+  let _ = R::timeout(Duration::from_secs(5), driver_task).await;
   res
 }
 
-async fn run_client_multiconnect(
+async fn run_client_multiconnect<R: InteropRuntime>(
   default_addr: SocketAddr,
   default_host: &str,
   default_port: u16,
@@ -700,47 +994,44 @@ async fn run_client_multiconnect(
   urls: Vec<ParsedUrl>,
   downloads_dir: Arc<PathBuf>,
 ) -> Result<(), String> {
-  let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MULTICONNECT));
-  let mut set = JoinSet::new();
+  let sem = Arc::new(smol::lock::Semaphore::new(MAX_CONCURRENT_MULTICONNECT));
+  let mut handles = Vec::with_capacity(urls.len());
   for url in urls {
     let cfg = Arc::clone(&client_cfg);
     let dir = Arc::clone(&downloads_dir);
     let sem = Arc::clone(&sem);
     let addr_hint = (url.host == default_host && url.port == default_port).then_some(default_addr);
-    set.spawn(async move {
-      let _permit = sem
-        .acquire_owned()
-        .await
-        .map_err(|_| String::from("multiconnect semaphore closed"))?;
+    handles.push(R::spawn(async move {
+      let _permit = sem.acquire_arc().await;
       let addr = match addr_hint {
         Some(addr) => addr,
-        None => resolve_url(&url).await?,
+        None => resolve_url::<R>(&url).await?,
       };
-      let (conn, driver) = tokio::time::timeout(
+      let (conn, driver) = R::timeout(
         MULTICONNECT_CONNECT_TIMEOUT,
-        Connecting::new(addr, &url.host, cfg),
+        Connecting::<R::Udp>::new(addr, &url.host, cfg),
       )
       .await
-      .map_err(|_| {
+      .ok_or_else(|| {
         format!(
           "connect to {addr} for {} timed out after {MULTICONNECT_CONNECT_TIMEOUT:?}",
           url.raw
         )
       })?
       .map_err(|e| format!("connect to {addr} for {} failed: {e}", url.raw))?;
-      let driver_task = tokio::spawn(driver);
-      let res = download_one(conn.clone(), url, dir, None).await;
+      let driver_task = R::spawn(driver);
+      let res = download_one::<R>(conn.clone(), url, dir, None).await;
       conn.shutdown();
       drop(conn);
-      let _ = tokio::time::timeout(Duration::from_secs(2), driver_task).await;
+      let _ = R::timeout(Duration::from_secs(2), driver_task).await;
       res
-    });
+    }));
   }
 
-  let mut first_err: Option<String> = None;
-  let drain_result = tokio::time::timeout(MULTICONNECT_TRANSFER_TIMEOUT, async {
-    while let Some(joined) = set.join_next().await {
-      match joined {
+  let drain_result = R::timeout(MULTICONNECT_TRANSFER_TIMEOUT, async move {
+    let mut first_err: Option<String> = None;
+    for handle in handles {
+      match handle.await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
           if first_err.is_none() {
@@ -749,28 +1040,24 @@ async fn run_client_multiconnect(
         }
         Err(err) => {
           if first_err.is_none() {
-            first_err = Some(format!("multiconnect task panicked: {err}"));
+            first_err = Some(format!("multiconnect {err}"));
           }
         }
       }
     }
+    first_err
   })
   .await;
-  if drain_result.is_err() {
-    set.abort_all();
-    if first_err.is_none() {
-      first_err = Some(format!(
-        "multiconnect timed out after {MULTICONNECT_TRANSFER_TIMEOUT:?}"
-      ));
-    }
-  }
-  match first_err {
-    Some(err) => Err(err),
-    None => Ok(()),
+  match drain_result {
+    Some(Some(err)) => Err(err),
+    Some(None) => Ok(()),
+    None => Err(format!(
+      "multiconnect timed out after {MULTICONNECT_TRANSFER_TIMEOUT:?}"
+    )),
   }
 }
 
-async fn run_client(case: TestCase) -> Result<(), String> {
+async fn run_client<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
   let requests_raw = env::var("REQUESTS").unwrap_or_default();
   let urls: Vec<ParsedUrl> = requests_raw
     .split_whitespace()
@@ -801,16 +1088,17 @@ async fn run_client(case: TestCase) -> Result<(), String> {
       .with_timeouts(timeouts),
   )
   .map_err(|e| format!("build ClientConfig: {e}"))?;
-  let addr = resolve_url(&first).await?;
+  let addr = resolve_url::<R>(&first).await?;
   eprintln!(
-    "client: connecting to {addr} (sni={}) for testcase {case:?}, {} request(s)",
+    "client: connecting to {addr} (sni={}) for testcase {case:?} (runtime={}), {} request(s)",
     first.host,
+    R::NAME,
     urls.len()
   );
 
   match case {
     TestCase::Multiconnect => {
-      run_client_multiconnect(
+      run_client_multiconnect::<R>(
         addr,
         &first.host,
         first.port,
@@ -826,7 +1114,7 @@ async fn run_client(case: TestCase) -> Result<(), String> {
         return Ok(());
       };
       let rest: Vec<ParsedUrl> = iter.collect();
-      run_client_single_conn(
+      run_client_single_conn::<R>(
         addr,
         &first.host,
         Arc::clone(&client_cfg),
@@ -837,7 +1125,7 @@ async fn run_client(case: TestCase) -> Result<(), String> {
       )
       .await?;
       if !rest.is_empty() {
-        run_client_single_conn(
+        run_client_single_conn::<R>(
           addr,
           &first.host,
           client_cfg,
@@ -851,7 +1139,7 @@ async fn run_client(case: TestCase) -> Result<(), String> {
       Ok(())
     }
     _ => {
-      run_client_single_conn(
+      run_client_single_conn::<R>(
         addr,
         &first.host,
         client_cfg,
@@ -883,6 +1171,37 @@ enum CliMode {
     sni: String,
     suite: String,
   },
+}
+
+fn parse_cli(args: &[String], env_runtime: Option<&str>) -> Result<(CliMode, RuntimeKind), String> {
+  let mut filtered = Vec::with_capacity(args.len());
+  let mut cli_runtime: Option<RuntimeKind> = None;
+  if let Some(first) = args.first() {
+    filtered.push(first.clone());
+  }
+  let mut i = 1usize;
+  while i < args.len() {
+    if args[i] == "--runtime" {
+      let val = args.get(i + 1).ok_or("--runtime requires tokio or smol")?;
+      cli_runtime = Some(RuntimeKind::parse(val)?);
+      i += 2;
+    } else if let Some(val) = args[i].strip_prefix("--runtime=") {
+      cli_runtime = Some(RuntimeKind::parse(val)?);
+      i += 1;
+    } else {
+      filtered.push(args[i].clone());
+      i += 1;
+    }
+  }
+  let runtime = match cli_runtime {
+    Some(rt) => rt,
+    None => match env_runtime {
+      Some(raw) if !raw.is_empty() => RuntimeKind::parse(raw)?,
+      _ => RuntimeKind::Tokio,
+    },
+  };
+  let mode = parse_cli_mode(&filtered)?;
+  Ok((mode, runtime))
 }
 
 fn parse_cli_mode(args: &[String]) -> Result<CliMode, String> {
@@ -940,7 +1259,7 @@ fn parse_cli_mode(args: &[String]) -> Result<CliMode, String> {
   Ok(CliMode::Runner { check_only })
 }
 
-async fn serve_h3_suite_exchange(mut exchange: Exchange, www_dir: Arc<PathBuf>) {
+async fn serve_h3_suite_exchange<R: InteropRuntime>(mut exchange: Exchange, www_dir: Arc<PathBuf>) {
   let method = exchange.request().head().method().clone();
   let path = exchange.request().head().path().to_owned();
 
@@ -1092,10 +1411,10 @@ async fn serve_h3_suite_exchange(mut exchange: Exchange, www_dir: Arc<PathBuf>) 
     return;
   }
 
-  serve_exchange(exchange, www_dir).await;
+  serve_exchange::<R>(exchange, www_dir).await;
 }
 
-async fn run_h3_suite_server(bind_addr: &str) -> Result<(), String> {
+async fn run_h3_suite_server<R: InteropRuntime>(bind_addr: &str) -> Result<(), String> {
   let cert_dir = PathBuf::from(env::var("CERTS_DIR").unwrap_or_else(|_| String::from("/certs")));
   let www_dir = Arc::new(PathBuf::from(
     env::var("WWW_DIR").unwrap_or_else(|_| String::from("/www")),
@@ -1112,44 +1431,38 @@ async fn run_h3_suite_server(bind_addr: &str) -> Result<(), String> {
   let options = ServerOptions::new(tls)
     .with_limits(limits)
     .with_timeouts(timeouts);
-  let (mut endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options)
+  let (mut endpoint, drivers) = ServerEndpoint::new::<R::Udp>(vec![socket], options)
     .map_err(|e| format!("create ServerEndpoint: {e}"))?;
   let local_addr = endpoint.local_addr();
   let handle = endpoint.handle();
-  eprintln!("h3-server: listening on {local_addr}");
+  eprintln!("h3-server: listening on {local_addr} (runtime={})", R::NAME);
 
   let mut driver_tasks = Vec::with_capacity(drivers.len());
   for driver in drivers {
-    driver_tasks.push(tokio::spawn(driver));
+    driver_tasks.push(R::spawn(driver));
   }
 
-  let accept_loop = async {
+  let accept_loop = async move {
     while let Some(mut conn) = endpoint.accept().await {
       let www = Arc::clone(&www_dir);
-      tokio::spawn(async move {
+      R::spawn_detached(async move {
         while let Ok(Some(exchange)) = conn.next_request().await {
           let www = Arc::clone(&www);
-          tokio::spawn(serve_h3_suite_exchange(exchange, www));
+          R::spawn_detached(serve_h3_suite_exchange::<R>(exchange, www));
         }
       });
     }
   };
 
-  tokio::select! {
-    () = accept_loop => {}
-    _ = tokio::signal::ctrl_c() => {
-      let _ = handle.shutdown(Some(Duration::from_secs(2))).await;
-    }
-  }
+  R::run_until_stop(accept_loop, handle).await;
 
-  drop(endpoint);
   for task in driver_tasks {
-    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let _ = R::timeout(Duration::from_secs(2), task).await;
   }
   Ok(())
 }
 
-async fn run_h3_suite_client(
+async fn run_h3_suite_client<R: InteropRuntime>(
   ca_path: &Path,
   addr_str: &str,
   sni: &str,
@@ -1165,28 +1478,26 @@ async fn run_h3_suite_client(
       .with_timeouts(Timeouts::client().with_connect(Some(DEFAULT_CONNECT_TIMEOUT))),
   )
   .map_err(|e| format!("build ClientConfig: {e}"))?;
-  let addr: SocketAddr = lookup_host(addr_str)
-    .await
-    .map_err(|e| format!("resolve {addr_str}: {e}"))?
-    .next()
-    .ok_or_else(|| format!("no addresses for {addr_str}"))?;
+  let addr = R::resolve_addr(addr_str.to_owned()).await?;
   let port = addr.port();
 
-  let (conn, driver) = tokio::time::timeout(
+  let (conn, driver) = R::timeout(
     DEFAULT_CONNECT_TIMEOUT,
-    Connecting::new(addr, sni, client_cfg),
+    Connecting::<R::Udp>::new(addr, sni, client_cfg),
   )
   .await
-  .map_err(|_| format!("connect to {addr} timed out"))?
+  .ok_or_else(|| format!("connect to {addr} timed out"))?
   .map_err(|e| format!("connect to {addr} failed: {e}"))?;
-  let driver_task = tokio::spawn(driver);
+  let driver_task = R::spawn(driver);
 
-  let run_checks = async {
+  let sni = sni.to_owned();
+  let run_conn = conn.clone();
+  let run_checks = async move {
     // 1. GET
     let get_url = format!("https://{sni}:{port}/get");
     let get_req =
       Request::new(Method::GET, &get_url).map_err(|e| format!("build GET request: {e}"))?;
-    let get_resp = conn
+    let get_resp = run_conn
       .send_request(get_req)
       .await
       .map_err(|e| format!("GET {get_url} failed: {e}"))?;
@@ -1213,7 +1524,7 @@ async fn run_h3_suite_client(
     let post_req = Request::new(Method::POST, &post_url)
       .map_err(|e| format!("build POST request: {e}"))?
       .with_body(Bytes::from(payload.clone()));
-    let post_resp = conn
+    let post_resp = run_conn
       .send_request(post_req)
       .await
       .map_err(|e| format!("POST {post_url} failed: {e}"))?;
@@ -1240,7 +1551,7 @@ async fn run_h3_suite_client(
     let tr_url = format!("https://{sni}:{port}/trailers");
     let tr_req =
       Request::new(Method::GET, &tr_url).map_err(|e| format!("build trailers request: {e}"))?;
-    let tr_resp = conn
+    let tr_resp = run_conn
       .send_request(tr_req)
       .await
       .map_err(|e| format!("GET {tr_url} failed: {e}"))?;
@@ -1271,16 +1582,19 @@ async fn run_h3_suite_client(
     Ok::<(), String>(())
   };
 
-  let res = tokio::time::timeout(DEFAULT_TRANSFER_TIMEOUT, run_checks)
+  let res = R::timeout(DEFAULT_TRANSFER_TIMEOUT, run_checks)
     .await
-    .map_err(|_| String::from("caddy client checks timed out"))
+    .ok_or_else(|| String::from("caddy client checks timed out"))
     .and_then(|r| r);
 
   conn.shutdown();
   drop(conn);
-  let _ = tokio::time::timeout(Duration::from_secs(5), driver_task).await;
+  let _ = R::timeout(Duration::from_secs(5), driver_task).await;
   if res.is_ok() {
-    eprintln!("h3-client: caddy suite passed (GET, POST 64 KiB echo, trailers)");
+    eprintln!(
+      "h3-client: caddy suite passed (GET, POST 64 KiB echo, trailers, runtime={})",
+      R::NAME
+    );
   }
   res
 }
@@ -1294,19 +1608,9 @@ fn parse_role() -> Result<Role, String> {
   }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-  let args: Vec<String> = env::args().collect();
-  let mode = match parse_cli_mode(&args) {
-    Ok(mode) => mode,
-    Err(err) => {
-      eprintln!("error: {err}");
-      return ExitCode::FAILURE;
-    }
-  };
-
+fn run_with_runtime<R: InteropRuntime>(mode: CliMode) -> ExitCode {
   match mode {
-    CliMode::H3Server { bind_addr } => match run_h3_suite_server(&bind_addr).await {
+    CliMode::H3Server { bind_addr } => match R::block_on(run_h3_suite_server::<R>(&bind_addr)) {
       Ok(()) => ExitCode::SUCCESS,
       Err(err) => {
         eprintln!("error: {err}");
@@ -1318,7 +1622,7 @@ async fn main() -> ExitCode {
       addr,
       sni,
       suite,
-    } => match run_h3_suite_client(&ca_path, &addr, &sni, &suite).await {
+    } => match R::block_on(run_h3_suite_client::<R>(&ca_path, &addr, &sni, &suite)) {
       Ok(()) => ExitCode::SUCCESS,
       Err(err) => {
         eprintln!("error: {err}");
@@ -1344,8 +1648,8 @@ async fn main() -> ExitCode {
       };
 
       let res = match role {
-        Role::Client => run_client(case).await,
-        Role::Server => run_server(case).await,
+        Role::Client => R::block_on(run_client::<R>(case)),
+        Role::Server => R::block_on(run_server::<R>(case)),
       };
       match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -1355,6 +1659,23 @@ async fn main() -> ExitCode {
         }
       }
     }
+  }
+}
+
+fn main() -> ExitCode {
+  let args: Vec<String> = env::args().collect();
+  let env_runtime = env::var("FULMAR_H3_RUNTIME").ok();
+  let (mode, runtime) = match parse_cli(&args, env_runtime.as_deref()) {
+    Ok(parsed) => parsed,
+    Err(err) => {
+      eprintln!("error: {err}");
+      return ExitCode::FAILURE;
+    }
+  };
+
+  match runtime {
+    RuntimeKind::Tokio => run_with_runtime::<TokioRt>(mode),
+    RuntimeKind::Smol => run_with_runtime::<SmolRt>(mode),
   }
 }
 
@@ -1469,5 +1790,35 @@ mod tests {
         suite: String::from("caddy"),
       }
     );
+  }
+
+  #[test]
+  fn cli_runtime_parsing() {
+    let base: Vec<String> = vec!["h3-interop".into()];
+    assert_eq!(
+      parse_cli(&base, None).unwrap(),
+      (CliMode::Runner { check_only: false }, RuntimeKind::Tokio)
+    );
+    assert_eq!(
+      parse_cli(&base, Some("smol")).unwrap(),
+      (CliMode::Runner { check_only: false }, RuntimeKind::Smol)
+    );
+    let flag: Vec<String> = vec!["h3-interop".into(), "--runtime".into(), "smol".into()];
+    assert_eq!(
+      parse_cli(&flag, Some("tokio")).unwrap(),
+      (CliMode::Runner { check_only: false }, RuntimeKind::Smol)
+    );
+    let eq_flag: Vec<String> = vec![
+      "h3-interop".into(),
+      "--runtime=tokio".into(),
+      "--check-case".into(),
+    ];
+    assert_eq!(
+      parse_cli(&eq_flag, Some("smol")).unwrap(),
+      (CliMode::Runner { check_only: true }, RuntimeKind::Tokio)
+    );
+    let bad: Vec<String> = vec!["h3-interop".into(), "--runtime".into(), "invalid".into()];
+    assert!(parse_cli(&bad, None).is_err());
+    assert!(parse_cli(&base, Some("invalid")).is_err());
   }
 }
