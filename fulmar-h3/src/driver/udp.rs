@@ -6,9 +6,11 @@ mod smol;
 mod tokio;
 
 #[cfg(feature = "smol")]
-pub use smol::{SmolSocket, SmolUdp};
+pub use smol::SmolUdp;
+#[cfg(all(test, feature = "tokio"))]
+pub(crate) use tokio::TokioSocket;
 #[cfg(feature = "tokio")]
-pub use tokio::{TokioSocket, TokioUdp};
+pub use tokio::TokioUdp;
 
 /// Requested kernel UDP send and receive socket buffer size for clients (1 MiB).
 pub(crate) const CLIENT_SOCKET_BUFFER_BYTES: usize = 1024 * 1024;

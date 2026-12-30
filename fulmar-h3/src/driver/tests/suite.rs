@@ -6,9 +6,11 @@ use super::{
   sim::{CountingWaker, SendFault, SimSocket, SimUdp, SimWorld, spawn_sim_pump},
 };
 use crate::{
-  ClientOptions, Connecting, Limits,
+  ClientConnection, ClientOptions, Connecting, Limits,
   driver::{owner::Owner, socket::bind_client_socket, udp::sealed::UdpIo},
-  engine::{ClientConfig, Code, Engine, Event, RequestSettings, Server, ShardId},
+  engine::{
+    BodyRead, ClientConfig, Code, Engine, Event, RequestSettings, Server, ShardId, StreamKey,
+  },
 };
 use core::{
   future::Future,
@@ -28,7 +30,6 @@ use std::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  time::Instant,
 };
 
 fn make_get(path: &str) -> fulmar_proto::RequestHead {
