@@ -18,15 +18,18 @@ fn defaults_and_builders() {
   assert_eq!(custom.max_packets_in_flight(), 128);
   assert_eq!(custom.max_items(), 512);
   assert_eq!(custom.congestion(), CongestionAlgorithm::NewReno);
-  assert_eq!(custom.handshake_packet_cap(), 64);
-  assert_eq!(custom.handshake_item_cap(), 256);
-  assert_eq!(custom.data_item_cap(), 1024);
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  {
+    assert_eq!(custom.handshake_packet_cap(), 64);
+    assert_eq!(custom.handshake_item_cap(), 256);
+    assert_eq!(custom.data_item_cap(), 1024);
 
-  let tiny = Limits::new()
-    .with_max_packets_in_flight(12)
-    .with_max_items(20);
-  assert_eq!(tiny.handshake_packet_cap(), 12);
-  assert_eq!(tiny.handshake_item_cap(), 40);
+    let tiny = Limits::new()
+      .with_max_packets_in_flight(12)
+      .with_max_items(20);
+    assert_eq!(tiny.handshake_packet_cap(), 12);
+    assert_eq!(tiny.handshake_item_cap(), 40);
+  }
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]

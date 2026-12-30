@@ -157,6 +157,7 @@ pub struct EcnCounts {
 }
 
 impl EcnCounts {
+  #[cfg(any(feature = "alloc", feature = "std"))]
   pub(crate) const ZERO: Self = Self {
     ect0: 0,
     ect1: 0,

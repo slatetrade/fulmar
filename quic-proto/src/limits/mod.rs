@@ -12,9 +12,11 @@ pub const DEFAULT_MAX_PACKETS_IN_FLIGHT: usize = 8_192;
 pub const DEFAULT_MAX_ITEMS: usize = 16_384;
 
 /// Fixed upper bound on packets tracked in flight in Initial or Handshake.
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) const HANDSHAKE_MAX_PACKETS: usize = 64;
 
 /// Fixed upper bound on items tracked in Initial or Handshake.
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) const HANDSHAKE_MAX_ITEMS: usize = 256;
 
 /// Size in octets of one tracked packet record in `recovery`.
@@ -106,6 +108,7 @@ impl Limits {
   }
 
   /// Packet-ring capacity for Initial or Handshake (at most 64).
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) const fn handshake_packet_cap(&self) -> usize {
     if self.max_packets_in_flight < HANDSHAKE_MAX_PACKETS {
@@ -116,6 +119,7 @@ impl Limits {
   }
 
   /// Item-ring capacity for Initial or Handshake (at most 256).
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) const fn handshake_item_cap(&self) -> usize {
     let double = self.data_item_cap();
@@ -127,6 +131,7 @@ impl Limits {
   }
 
   /// Item-ring capacity for Application Data (`2 * max_items`, saturating).
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) const fn data_item_cap(&self) -> usize {
     self.max_items.saturating_mul(2)

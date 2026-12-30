@@ -6,12 +6,11 @@ use core::time::Duration;
 
 use crate::{limits::CongestionAlgorithm, time::Time};
 
-/// Scaling constant for `K = cbrt((w_max - w) / (C * d))` in milliseconds:
-/// `1000^3 / (2/5) = 2_500_000_000`.
+/// Millisecond scaling factor for the CUBIC inflection time (`1000^3 / (2/5)`).
 const CUBIC_K_SCALE: u128 = 2_500_000_000;
 
-/// Divisor for `C * d * dt^3` with `C = 2/5` and `dt` in milliseconds:
-/// `4 * d * dt^3 / (10 * 1000^3) = 4 * d * dt^3 / 10^10`.
+/// Divisor converting scaled millisecond cubic increments (`4 * d * dt^3`) back
+/// to whole octets (`10 * 1000^3`).
 const CUBIC_TARGET_DIV: i128 = 10_000_000_000;
 
 /// Initial congestion window per RFC 9002 §7.2:
