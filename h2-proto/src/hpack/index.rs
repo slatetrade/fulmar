@@ -183,18 +183,55 @@ const fn place_of(hash: u64, len: usize) -> usize {
     .wrapping_shr(32) as usize
 }
 
+/// Test-only switches for planted mistakes in the encoder index.
+#[cfg(all(test, any(feature = "alloc", feature = "std")))]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub(super) struct Faults {
+  /// Trust a place whose number points to an entry that is already gone.
+  pub(super) stale_place: bool,
+  /// Trust a hash match in a place without comparing field octets.
+  pub(super) same_hash: bool,
+  /// Leave evicted entries addressable after the table has just become smaller.
+  pub(super) after_shrink: bool,
+}
+
 /// The table of an encoder, with the places that lead to its entries.
 ///
 /// `at` is a 0-based index here, and `0` the newest entry.
 pub(super) struct Indexed<'t, M, P> {
   table: &'t mut Table<M>,
   places: &'t mut P,
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  faults: Faults,
 }
 
 impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   #[inline]
   pub(super) const fn new(table: &'t mut Table<M>, places: &'t mut P) -> Self {
-    Self { table, places }
+    Self {
+      table,
+      places,
+      #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+      faults: Faults {
+        stale_place: false,
+        same_hash: false,
+        after_shrink: false,
+      },
+    }
+  }
+
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  #[inline]
+  pub(super) const fn with_faults(
+    table: &'t mut Table<M>,
+    places: &'t mut P,
+    faults: Faults,
+  ) -> Self {
+    Self {
+      table,
+      places,
+      faults,
+    }
   }
 
   #[inline]
@@ -218,6 +255,10 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     let mut numbers = *places.get(place_of(hash, places.len()))?;
     while numbers != 0 {
       let at = self.at(numbers as u16);
+      #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+      if self.faults.stale_place && at >= table.len() {
+        return Some((at, &EntryMeta::EMPTY));
+      }
       if let Some(entry) = is_it(table, at) {
         return Some((at, entry));
       }
@@ -246,6 +287,10 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     name: &[u8],
     value: &[u8],
   ) -> Option<(usize, &EntryMeta)> {
+    #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+    if self.faults.same_hash {
+      return self.find(key.field, |table, at| table.entry_for_test(at));
+    }
     self.find(key.field, |table, at| table.with_field(at, name, value))
   }
 
@@ -295,6 +340,10 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
 
   /// As [`Table::set_max_size`].
   pub(super) fn set_max_size(&mut self, new_max: u32) -> Result<(), HpackError> {
+    #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+    if self.faults.after_shrink && new_max < self.table.max_size() {
+      return self.table.set_max_size_without_evict_for_test(new_max);
+    }
     self.table.set_max_size(new_max)?;
     if self.table.len() == 0 {
       self.places.release();
