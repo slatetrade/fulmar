@@ -11,19 +11,12 @@ use crate::{error::Error, hpack::HeaderField};
 /// An outbound HTTP/2 field section supplied to the protocol core for
 /// semantic validation and HPACK encoding.
 ///
-/// The connection calls [`Headers::for_each`] more than once for a single
-/// outbound header block (first to validate and size the section, then to
-/// HPACK-encode it). Implementations MUST visit the exact same sequence of
-/// [`HeaderField`] entries — with identical names, values, and
-/// [`HeaderField::never_index`] flags — on every call, in transmission order
-/// (pseudo-headers first, followed by regular header fields, per RFC 9113
-/// §8.3). If two walks disagree, the connection fails before queueing anything.
-/// Returning `Err` aborts traversal immediately.
+/// The connection calls [`Headers::for_each`] once for each header block that it is
+/// asked to send, and checks and encodes the fields as they come. They come in
+/// transmission order: pseudo-headers first, followed by regular header fields
+/// (RFC 9113 §8.3). Returning `Err` aborts the traversal, and nothing is sent.
 pub trait Headers {
   /// Visits each [`HeaderField`] in transmission order.
-  ///
-  /// Must be repeatable: consecutive calls on the same `&self` must yield the
-  /// exact same sequence of fields.
   fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), Error>;
 }
 
