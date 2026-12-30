@@ -120,7 +120,7 @@ impl<A: Allocator> Headers for RequestHeaders<'_, A> {
     }
 
     // 3. expect: 100-continue.
-    if self.expects_continue && !self.end {
+    if self.expects_continue && !self.end && method != &Method::CONNECT {
       f(HeaderField::new(b"expect", b"100-continue"));
     }
 
