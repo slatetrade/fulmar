@@ -211,10 +211,7 @@ fn decode_string_bounded<'a>(
     return Ok(DecodedString::Borrowed(&[]));
   }
   let Some(budget) = max_bytes.filter(|&b| b > 0) else {
-    return match huffman::decode(raw, &mut []) {
-      Ok(_) | Err(QpackError::Buffer(_)) => Ok(DecodedString::OverBudget),
-      Err(err) => Err(err),
-    };
+    return huffman::decoded_len(raw).map(|_| DecodedString::OverBudget);
   };
   let est = raw
     .len()
