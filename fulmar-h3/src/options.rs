@@ -233,9 +233,9 @@ impl ServerOptions {
   /// memory of this server alone, which takes the place of the one in the TLS configuration.
   /// `None` leaves that one, for a store that several servers share.
   ///
-  /// A configuration that keeps no sessions keeps none here either. `Some(0)` is refused by
-  /// [`engine::ServerConfig::new`](crate::engine::ServerConfig::new) under the name
-  /// `session_memory`.
+  /// A configuration that keeps no sessions keeps none here either. `Some(0)` and values above
+  /// `1_048_576` are refused by [`engine::ServerConfig::new`](crate::engine::ServerConfig::new)
+  /// under the name `session_memory`.
   #[must_use]
   pub fn with_session_memory(mut self, sessions: Option<usize>) -> Self {
     self.session_memory = sessions;

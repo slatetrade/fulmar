@@ -5246,21 +5246,33 @@ async fn who_has_turned_resumption_off() {
     }
   }
 
-  // 1. `with_session_memory(Some(0))` is refused under `"session_memory"`.
+  // 1. `with_session_memory(Some(0))` and values above `1_048_576` are refused under `"session_memory"`,
+  //    while `Some(1_048_576)` is accepted.
   {
     let certs = make_certs();
-    let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    let err = match ServerEndpoint::new::<TokioUdp>(
-      vec![sock],
-      ServerOptions::new(certs.server).with_session_memory(Some(0)),
-    ) {
-      Ok(_) => panic!("session_memory = Some(0) must be rejected"),
-      Err(err) => err,
-    };
-    match err {
-      ServerError::Options(oe) => assert_eq!(oe.option(), "session_memory"),
-      other => panic!("expected ServerError::Options(\"session_memory\"), got {other:?}"),
+    for bad in [0usize, 1_048_576 + 1, usize::MAX] {
+      let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+      let err = match ServerEndpoint::new::<TokioUdp>(
+        vec![sock],
+        ServerOptions::new(certs.server.clone()).with_session_memory(Some(bad)),
+      ) {
+        Ok(_) => panic!("session_memory = Some({bad}) must be rejected"),
+        Err(err) => err,
+      };
+      match err {
+        ServerError::Options(oe) => assert_eq!(oe.option(), "session_memory"),
+        other => panic!("expected ServerError::Options(\"session_memory\"), got {other:?}"),
+      }
     }
+    let mut no_cache = (*certs.server).clone();
+    no_cache.session_storage = Arc::new(NoServerSessionStorage {});
+    assert!(
+      ServerConfig::new(
+        ServerOptions::new(Arc::new(no_cache)).with_session_memory(Some(1_048_576)),
+      )
+      .is_ok(),
+      "session_memory = Some(1_048_576) must be accepted"
+    );
   }
 
   async fn run_resumption_check(
@@ -6003,4 +6015,331 @@ async fn the_server_and_its_application() {
     pump_stop.store(true, Ordering::Release);
     pump_task.abort();
   }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn foreign_shard_datagram_does_not_stall_single_shard_shutdown() {
+  let secret = [0x33u8; 32];
+  let (mut env, ep, drv) = SimServerHarness::start(9_101, |c| {
+    ServerOptions::new(c.server.clone()).with_secret(secret)
+  });
+  let probe_cfg =
+    ServerConfig::new(ServerOptions::new(env.certs.server.clone()).with_secret(secret)).unwrap();
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+
+  // Send a short-header datagram whose 12-octet DCID carries the server's own key tag for shard 1.
+  let mut pkt = vec![0x40u8];
+  pkt.extend_from_slice(&probe_cfg.cid_key.make([0x11; 8], 1));
+  pkt.extend_from_slice(&[0u8; 32]);
+  let stranger = env.next_client_addr();
+  sim_send_raw(&env.world, stranger, env.server_addr, &pkt);
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  assert_eq!(handle.stats().foreign(), 0);
+  // `shutdown(None)` must complete at once with 0 remaining connections.
+  assert_eq!(bounded(handle.shutdown(None)).await, 0);
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
+
+#[test]
+fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
+  use crate::driver::{
+    body::BodyReader,
+    ports::{Port, Ports, ServerPort},
+    served::{self, ServerEngine},
+  };
+  use crate::engine::{BodyRead, BodyRule, InboundRequest, SendRefused, StreamKey};
+  use fulmar_proto::{RequestHead, ResponseHead, mux::Threads};
+
+  struct NoopEngine;
+  impl BodyReader for NoopEngine {
+    fn read_body(
+      &mut self,
+      _: StreamKey,
+      _: usize,
+      _: &mut VecDeque<Bytes>,
+    ) -> Result<BodyRead, Error> {
+      Ok(BodyRead::Wait)
+    }
+    fn read_body_into(
+      &mut self,
+      _: StreamKey,
+      _: usize,
+      _: &mut Vec<u8>,
+    ) -> Result<BodyRead, Error> {
+      Ok(BodyRead::Wait)
+    }
+    fn take_trailers(&mut self, _: StreamKey) -> Option<Fields> {
+      None
+    }
+    fn failure(&mut self, _: StreamKey) -> Option<(Error, Option<RequestHead>)> {
+      None
+    }
+    fn release(&mut self, _: StreamKey) {}
+  }
+  impl ServerEngine for NoopEngine {
+    fn take_request(&mut self, _: StreamKey) -> Option<InboundRequest> {
+      None
+    }
+    fn stop_reading(&mut self, _: StreamKey) {}
+    fn set_max_body(&mut self, _: StreamKey, _: Option<u64>) {}
+    fn inform(&mut self, _: StreamKey, _: &ResponseHead) -> Result<(), SendRefused> {
+      Ok(())
+    }
+    fn respond(
+      &mut self,
+      _: StreamKey,
+      _: &ResponseHead,
+      _: BodyLength,
+      _: bool,
+    ) -> Result<BodyRule, SendRefused> {
+      Ok(BodyRule::Omit)
+    }
+    fn send(&mut self, _: StreamKey, _: Bytes) -> Result<bool, SendRefused> {
+      Ok(true)
+    }
+    fn finish(&mut self, _: StreamKey, _: Option<Fields>) -> Result<(), SendRefused> {
+      Ok(())
+    }
+    fn reset(&mut self, _: StreamKey, _: Code) {}
+    fn wait_longer(&mut self, _: StreamKey, _: Instant) {}
+  }
+
+  let key = StreamKey {
+    conn: ConnId {
+      index: 0,
+      generation: 1,
+    },
+    index: 0,
+    generation: 1,
+  };
+
+  // Piece cap: 200 chunks of 16 octets -> one feed call discards 64 pieces and re-queues `key`.
+  {
+    let (mut sender, body) = fulmar_proto::Body::channel(128 * 1024);
+    let BodyParts::Channel(receiver) = body.into_parts() else {
+      panic!("expected channel body");
+    };
+    let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
+    let mut port = Port::new_server(None, false, None, None);
+    port.role.omit = true;
+    ports.insert(key, port);
+    ports.set_receiver(key, receiver);
+
+    for _ in 0..200 {
+      block_on_std(sender.send(Bytes::copy_from_slice(&[b'a'; 16]))).unwrap();
+    }
+    sender.finish(None);
+
+    let mut engine = NoopEngine;
+    let mut wake = Vec::new();
+    let mut rounds = 0usize;
+    while ports.open_receivers() > 0 {
+      rounds += 1;
+      assert!(served::feed(key, &mut ports, &mut engine, &mut wake));
+      if ports.open_receivers() > 0 {
+        ports.poll_take_pulls();
+        let pulls = ports.take_pulls_buf();
+        assert_eq!(
+          pulls,
+          vec![key],
+          "round {rounds} must re-queue stream in pulls when capped"
+        );
+      }
+      assert!(rounds <= 10);
+    }
+    // 200 pieces at 64/round takes 4 rounds (64 + 64 + 64 + 8 + EOF).
+    assert_eq!(rounds, 4);
+  }
+
+  // Byte cap: 4 chunks of 16 KiB -> one feed call discards 32 KiB (2 chunks) and re-queues `key`.
+  {
+    let (mut sender, body) = fulmar_proto::Body::channel(128 * 1024);
+    let BodyParts::Channel(receiver) = body.into_parts() else {
+      panic!("expected channel body");
+    };
+    let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
+    let mut port = Port::new_server(None, false, None, None);
+    port.role.omit = true;
+    ports.insert(key, port);
+    ports.set_receiver(key, receiver);
+
+    for _ in 0..4 {
+      block_on_std(sender.send(Bytes::from(vec![b'b'; 16 * 1024]))).unwrap();
+    }
+    sender.finish(None);
+
+    let mut engine = NoopEngine;
+    let mut wake = Vec::new();
+    let mut rounds = 0usize;
+    while ports.open_receivers() > 0 {
+      rounds += 1;
+      assert!(served::feed(key, &mut ports, &mut engine, &mut wake));
+      if ports.open_receivers() > 0 {
+        ports.poll_take_pulls();
+        let pulls = ports.take_pulls_buf();
+        assert_eq!(pulls, vec![key]);
+      }
+      assert!(rounds <= 10);
+    }
+    // 64 KiB in 16 KiB chunks at 32 KiB/round takes 3 rounds (32 KiB, 32 KiB, EOF).
+    assert_eq!(rounds, 3);
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn unaccepted_ended_connections_keep_their_max_connections_slots() {
+  const MAX_CONNS: usize = 8;
+  const TOTAL_CLIENTS: usize = 1_000;
+
+  let (mut env, mut ep, drv) = SimServerHarness::start(9_103, |c| {
+    ServerOptions::new(c.server.clone())
+      .with_limits(Limits::server().with_max_connections(MAX_CONNS))
+  });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+
+  // Never call `ep.accept()` while 1,000 clients connect and immediately leave.
+  let mut connected = 0usize;
+  let mut refused = 0usize;
+  for _ in 0..TOTAL_CLIENTS {
+    let c_addr = env.next_client_addr();
+    let cli_io = SimSocket::bind(env.world.clone(), c_addr);
+    match bounded(Connecting::<SimUdp>::with_socket(
+      env.server_addr,
+      SERVER_NAME,
+      c_cfg.clone(),
+      cli_io,
+    ))
+    .await
+    {
+      Ok((conn, cli_drv)) => {
+        connected += 1;
+        let t = ::tokio::spawn(cli_drv);
+        conn.shutdown();
+        drop(conn);
+        let _ = bounded(t).await;
+        // Let the server finish closing the connection before the next client arrives.
+        ::tokio::time::sleep(Duration::from_millis(120)).await;
+      }
+      Err(_) => {
+        refused += 1;
+      }
+    }
+  }
+
+  assert_eq!(
+    connected, MAX_CONNS,
+    "at most max_connections clients may connect while accept() is never called"
+  );
+  assert_eq!(connected + refused, TOTAL_CLIENTS);
+  assert_eq!(handle.stats().accepted(), MAX_CONNS as u64);
+  assert_eq!(handle.stats().connections(), 0);
+
+  // Now drain the accept queue: exactly `MAX_CONNS` ended handles were queued, and accepting them
+  // releases their slots so a new client can connect and complete an exchange.
+  for _ in 0..MAX_CONNS {
+    let mut sc = bounded(ep.accept())
+      .await
+      .expect("queued ended ServerConnection handle");
+    assert!(bounded(sc.next_request()).await.unwrap().is_none());
+    drop(sc);
+  }
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sc = bounded(ep.accept())
+    .await
+    .expect("new connection accepted once unaccepted handles were drained");
+  let srv_task = ::tokio::spawn(async move {
+    let ex = bounded(sc.next_request()).await.unwrap().unwrap();
+    let _ = ex
+      .into_parts()
+      .1
+      .respond(Response::new(StatusCode::OK).with_body("recovered"))
+      .await;
+  });
+  let resp = bounded(cli.send_request(Request::get("https://localhost/ok").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp.into_body().collect(64)).await.unwrap(),
+    b"recovered"
+  );
+  bounded(srv_task).await.unwrap();
+  drop(cli);
+  let _ = bounded(cli_drv_task).await;
+
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn stats_published_in_finish_report_zero_connections_for_both_roles() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_105, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let accept_task = ::tokio::spawn(async move {
+    while let Some(mut conn) = ep.accept().await {
+      ::tokio::spawn(async move {
+        while let Ok(Some(ex)) = conn.next_request().await {
+          let _ = ex
+            .into_parts()
+            .1
+            .respond(Response::new(StatusCode::OK).with_body("done"))
+            .await;
+        }
+      });
+    }
+  });
+
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let resp = bounded(cli.send_request(Request::get("https://localhost/stats").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp.into_body().collect(64)).await.unwrap(),
+    b"done"
+  );
+  assert_eq!(cli.stats().connections(), 1);
+  assert_eq!(handle.stats().connections(), 1);
+
+  // Close the client cleanly while keeping its handle so we can inspect stats after driver end.
+  cli.shutdown();
+  bounded(cli_drv_task).await.unwrap().unwrap();
+  assert_eq!(
+    cli.stats().connections(),
+    0,
+    "client stats must report 0 connections once finished"
+  );
+  drop(cli);
+
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  assert_eq!(
+    handle.stats().connections(),
+    0,
+    "server stats must report 0 connections once finished"
+  );
+  bounded(accept_task).await.unwrap();
+  env.stop_pump();
 }

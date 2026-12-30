@@ -48,6 +48,8 @@ use fulmar_proto::{
 use fulmar_tls::rustls;
 use h3_proto::StreamRole;
 use http_semantics::priority::Priority;
+#[cfg(feature = "tokio")]
+use std::collections::BTreeSet;
 use std::{
   collections::{BTreeMap, BinaryHeap, VecDeque},
   error::Error as StdError,
@@ -161,6 +163,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) in_handshakes: bool,
   pub(crate) setup: bool,
   pub(crate) was_connected: bool,
+  #[cfg(feature = "tokio")]
+  accepted_by_driver: bool,
   pub(crate) lost: Option<(Error, End)>,
   pub(crate) ended_local: bool,
   pub(crate) drained_from_quic: bool,
@@ -236,6 +240,10 @@ enum RoleState {
     config: Arc<ServerConfig>,
     shard: ShardId,
     foreign: VecDeque<(ShardId, RecvMeta, Vec<u8>)>,
+    #[cfg(feature = "tokio")]
+    track_unaccepted: bool,
+    #[cfg(feature = "tokio")]
+    unaccepted_closed: BTreeSet<ConnId>,
   },
 }
 
@@ -833,6 +841,10 @@ impl Engine<Server> {
         config,
         shard,
         foreign: VecDeque::new(),
+        #[cfg(feature = "tokio")]
+        track_unaccepted: false,
+        #[cfg(feature = "tokio")]
+        unaccepted_closed: BTreeSet::new(),
       },
       role: PhantomData,
       #[cfg(test)]
@@ -842,6 +854,32 @@ impl Engine<Server> {
       #[cfg(all(test, feature = "tokio"))]
       turned_conns: Vec::new(),
     })
+  }
+
+  /// Enables holding `max_connections` slots for ended connections until the driver marks them
+  /// accepted or dropped via [`mark_conn_accepted`](Self::mark_conn_accepted).
+  #[cfg(feature = "tokio")]
+  pub(crate) fn track_unaccepted_conns(&mut self) {
+    if let RoleState::Server {
+      track_unaccepted, ..
+    } = &mut self.state
+    {
+      *track_unaccepted = true;
+    }
+  }
+
+  /// Marks `id` as taken or dropped from the server's accept queue, releasing its slot if the
+  /// connection already ended.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn mark_conn_accepted(&mut self, id: ConnId) {
+    if let Some(conn) = self.conn_any_mut(id) {
+      conn.accepted_by_driver = true;
+    } else if let RoleState::Server {
+      unaccepted_closed, ..
+    } = &mut self.state
+    {
+      unaccepted_closed.remove(&id);
+    }
   }
 
   /// Returns a datagram destined for another shard. Drain until `None` after every
@@ -1771,18 +1809,45 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   /// Returns `true` when there are no live connections, no queued events, and nothing waiting to
-  /// be sent or forwarded.
+  /// be sent. Foreign datagrams belong to another shard and do not hold back shutdown.
   pub fn is_empty(&self) -> bool {
-    let foreign_empty = match &self.state {
-      RoleState::Client { .. } => true,
-      RoleState::Server { foreign, .. } => foreign.is_empty(),
-    };
     self.open == 0
       && self.leaving.is_empty()
       && self.events.is_empty()
       && self.told_conns.is_empty()
       && self.answers.is_empty()
-      && foreign_empty
+  }
+
+  fn unaccepted_closed_count(&self) -> usize {
+    #[cfg(feature = "tokio")]
+    {
+      match &self.state {
+        RoleState::Server {
+          unaccepted_closed, ..
+        } => unaccepted_closed.len(),
+        RoleState::Client { .. } => 0,
+      }
+    }
+    #[cfg(not(feature = "tokio"))]
+    {
+      0
+    }
+  }
+
+  fn retire_unaccepted(&mut self, id: ConnId, conn: &Conn<Ro>) {
+    #[cfg(feature = "tokio")]
+    if conn.was_connected
+      && !conn.accepted_by_driver
+      && let RoleState::Server {
+        track_unaccepted: true,
+        unaccepted_closed,
+        ..
+      } = &mut self.state
+    {
+      unaccepted_closed.insert(id);
+    }
+    #[cfg(not(feature = "tokio"))]
+    let _ = (id, conn);
   }
 
   fn conn_any_mut(&mut self, id: ConnId) -> Option<&mut Conn<Ro>> {
@@ -1844,6 +1909,7 @@ impl<Ro: Role> Engine<Ro> {
             if let Some(mut conn) = self.leaving.remove(&id) {
               self.subtract_conn_counts(&mut conn);
               self.open = self.open.saturating_sub(1);
+              self.retire_unaccepted(id, &conn);
               let why = conn
                 .why
                 .take()
@@ -1884,6 +1950,7 @@ impl<Ro: Role> Engine<Ro> {
           if let Some(mut conn) = self.leaving.remove(&id) {
             self.subtract_conn_counts(&mut conn);
             self.open = self.open.saturating_sub(1);
+            self.retire_unaccepted(id, &conn);
             if wall(isolate, || drop(conn)).is_err() {
               fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
               self.stats.panics = self.stats.panics.saturating_add(1);
@@ -1936,10 +2003,12 @@ impl<Ro: Role> Engine<Ro> {
       config,
       shard,
       foreign,
+      ..
     } = &mut self.state
       && !meta.is_forwarded()
       && let Some(cid) = destination(&datagram)
       && let Some(target) = config.cid_key.shard(cid)
+      && usize::from(target) < config.shards
       && target != shard.get()
     {
       if foreign.len() < MAX_FOREIGN {
@@ -2023,7 +2092,8 @@ impl<Ro: Role> Engine<Ro> {
     let isolate = self.state.isolate_panics();
     let half_handshakes = limits.max_handshakes().checked_div(2).unwrap_or(0);
 
-    let decision = if self.stopping || self.open >= limits.max_connections() {
+    let taken = self.open.saturating_add(self.unaccepted_closed_count());
+    let decision = if self.stopping || taken >= limits.max_connections() {
       Admit::Refuse
     } else if self.handshakes >= limits.max_handshakes() {
       Admit::Ignore
@@ -2036,7 +2106,7 @@ impl<Ro: Role> Engine<Ro> {
       };
       match admission {
         Some(admission) => {
-          let attempt = Attempt::new(&incoming, self.handshakes, self.open);
+          let attempt = Attempt::new(&incoming, self.handshakes, taken);
           match wall(isolate, || admission.decide(&attempt)) {
             Ok(decision) => decision,
             Err(Fell) => {
@@ -2150,6 +2220,8 @@ impl<Ro: Role> Engine<Ro> {
       in_handshakes: true,
       setup: false,
       was_connected: false,
+      #[cfg(feature = "tokio")]
+      accepted_by_driver: false,
       lost: None,
       ended_local: false,
       drained_from_quic: false,
@@ -2605,6 +2677,7 @@ impl<Ro: Role> Engine<Ro> {
     }
 
     self.subtract_conn_counts(&mut conn);
+    self.retire_unaccepted(id, &conn);
     let why = conn
       .why
       .take()
@@ -2627,6 +2700,7 @@ impl<Ro: Role> Engine<Ro> {
       return;
     };
     self.subtract_conn_counts(&mut conn);
+    self.retire_unaccepted(id, &conn);
     if conn.in_handshakes {
       conn.in_handshakes = false;
       self.handshakes = self.handshakes.saturating_sub(1);

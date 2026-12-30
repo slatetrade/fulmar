@@ -879,7 +879,9 @@ pub(crate) fn carry_collect<S: Sharing, P>(
     limit,
     reply,
   } = col;
-  let Some(port) = ports.get_mut(key) else {
+  // Without a cell the body has been given up (for example because the answer was whole before
+  // this reader began, after it looked into the cell just before the end was put there).
+  let Some(port) = ports.get_mut(key).filter(|port| port.cell.is_some()) else {
     #[cfg(fulmar_loom)]
     if loom_fault() == LoomFault::Order {
       return None;

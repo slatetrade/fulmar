@@ -215,7 +215,13 @@ impl<S: Sharing> ServerEp<S> {
   }
 
   pub(crate) async fn accept(&mut self) -> Option<ServerConn<S>> {
-    poll_fn(|cx| self.queue.poll_next(cx)).await.ok().flatten()
+    let mut conn = poll_fn(|cx| self.queue.poll_next(cx))
+      .await
+      .ok()
+      .flatten()?;
+    conn.mark_accepted();
+    let _ = tell(&self.hub, Command::ConnAccepted(conn.conn));
+    Some(conn)
   }
 }
 
@@ -283,6 +289,7 @@ pub(crate) struct ServerConn<S: Sharing> {
   conn: ConnId,
   queue: Queue<ServerExchange<S>, S>,
   info: Arc<ConnectInfo>,
+  accepted: bool,
 }
 
 impl<S: Sharing> ServerConn<S> {
@@ -297,7 +304,12 @@ impl<S: Sharing> ServerConn<S> {
       conn,
       queue: Queue::new(inbox),
       info,
+      accepted: false,
     }
+  }
+
+  pub(crate) fn mark_accepted(&mut self) {
+    self.accepted = true;
   }
 
   pub(crate) fn poll_next_request(
@@ -316,6 +328,10 @@ impl<S: Sharing> ServerConn<S> {
 impl<S: Sharing> Drop for ServerConn<S> {
   fn drop(&mut self) {
     self.queue.close_and_drop();
+    if !self.accepted {
+      self.accepted = true;
+      let _ = tell(&self.hub, Command::ConnAccepted(self.conn));
+    }
     let _ = tell(&self.hub, Command::ShutdownConn(self.conn));
   }
 }
@@ -830,13 +846,26 @@ impl EndpointHandle {
   /// been told.
   ///
   /// Gives the number of connections that were not over by then: 0 says that nobody was cut off.
-  /// One that has just closed still counts, for about three round trips. `None`: as long as it
-  /// takes.
+  /// One that has just closed still counts, for about three round trips. With `None`, "as long as
+  /// it takes" is as long as any one client likes: a peer that withholds an acknowledgement or
+  /// keeps a request open can hold the stop indefinitely. A server on the internet should always
+  /// give a timeout.
   ///
   /// The first poll begins it. Called twice, the earlier end counts. Dropped, it goes on, and only
   /// the waiting stops. Meanwhile go on calling [`ServerEndpoint::accept`] and
   /// [`ServerConnection::next_request`] until they say `None`, or drop what they belong to: what
   /// waits there holds it up, and so does a handler that waits for this.
+  ///
+  /// # Example
+  ///
+  /// ```no_run
+  /// use core::time::Duration;
+  /// use fulmar_h3::EndpointHandle;
+  ///
+  /// async fn stop(handle: EndpointHandle) -> usize {
+  ///   handle.shutdown(Some(Duration::from_secs(10))).await
+  /// }
+  /// ```
   pub async fn shutdown(&self, within: Option<Duration>) -> usize {
     ShutdownFuture::<Threads> {
       hub: self.hub.clone(),

@@ -1800,11 +1800,12 @@ fn shards_pass_on_what_is_not_theirs() {
       .isolate_panics(false),
   )
   .unwrap();
-  let s_cfg = ServerConfig::new(
+  let s_cfg = ServerConfig::with_shards(
     ServerOptions::new(Arc::new(certs.server))
       .with_limits(default_test_limits(true))
       .with_secret(secret)
       .isolate_panics(false),
+    4,
   )
   .unwrap();
 
@@ -1877,6 +1878,212 @@ fn shards_pass_on_what_is_not_theirs() {
     drained += 1;
   }
   assert_eq!(drained, 256);
+}
+
+#[test]
+fn shard_out_of_range_is_handled_locally_and_stop_ignores_foreign() {
+  let start = epoch();
+  let provider = fast_provider();
+  let certs = Ed25519Certs::new(provider);
+  let secret = [0x51u8; 32];
+  let seed = [0x62u8; 32];
+
+  // Bounds check on shard count (`0` and `257` rejected under `"shards"`, default is `1`).
+  assert_eq!(
+    ServerConfig::with_shards(ServerOptions::new(Arc::new(certs.server.clone())), 0)
+      .unwrap_err()
+      .option(),
+    "shards"
+  );
+  assert_eq!(
+    ServerConfig::with_shards(ServerOptions::new(Arc::new(certs.server.clone())), 257)
+      .unwrap_err()
+      .option(),
+    "shards"
+  );
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(default_test_limits(false))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let one_shard_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .rng_seed(seed)
+      .isolate_panics(false),
+  )
+  .unwrap();
+  assert_eq!(one_shard_cfg.shards(), 1);
+
+  let two_shard_cfg = ServerConfig::with_shards(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .rng_seed(seed)
+      .isolate_panics(false),
+    2,
+  )
+  .unwrap();
+  assert_eq!(two_shard_cfg.shards(), 2);
+
+  // Helper: use a Retry from shard 1 (same secret & seed) so a real client emits a valid
+  // Initial packet whose 12-byte DCID is signed by the server's own key for shard 1.
+  let sa = addr("192.0.2.2:443");
+  let retry_cfg = ServerConfig::with_shards(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_limits(default_test_limits(true))
+      .with_secret(secret)
+      .rng_seed(seed)
+      .with_admission(|_: &Attempt<'_>| Admit::Retry)
+      .isolate_panics(false),
+    2,
+  )
+  .unwrap();
+  let make_shard1_initial = |ca: SocketAddr, now: Instant| -> (Engine<Client>, ConnId, Vec<u8>) {
+    let mut issuer = Engine::<Server>::new(retry_cfg.clone(), ShardId::new(1), false, now).unwrap();
+    let mut client = Engine::<Client>::new(c_cfg.clone(), false, now).unwrap();
+    let cid = client.connect(now, sa, SERVER_NAME).unwrap();
+    let mut init1 = Vec::new();
+    let tx1 = client.poll_transmit(now, 1, &mut init1).unwrap();
+    assert_eq!(init1.len(), tx1.size());
+    issuer.handle_datagrams(now, &RecvMeta::new(ca), &init1);
+    let mut retry_pkt = Vec::new();
+    let tx_r = issuer.poll_transmit(now, 1, &mut retry_pkt).unwrap();
+    assert_eq!(retry_pkt.len(), tx_r.size());
+    client.handle_datagrams(now, &RecvMeta::new(sa), &retry_pkt);
+    let mut init2 = Vec::new();
+    let tx2 = client.poll_transmit(now, 1, &mut init2).unwrap();
+    assert_eq!(init2.len(), tx2.size());
+    let dcid = destination(&init2).expect("Initial packet carries a 12-octet DCID");
+    assert_eq!(
+      one_shard_cfg.cid_key.shard(dcid),
+      Some(1),
+      "client Initial DCID must carry the server's own key tag for shard 1"
+    );
+    (client, cid, init2)
+  };
+
+  // Case 1: 1 shard -> Initial naming shard 1 is handled locally, opens a connection, and stop
+  // finishes immediately without ever queueing a foreign datagram.
+  {
+    let mut net = SimNet::new(711, start);
+    let ca = client_addr(1);
+    let (mut client, _cid, init2) = make_shard1_initial(ca, net.now());
+    let mut server =
+      Engine::<Server>::new(one_shard_cfg.clone(), ShardId::new(0), false, net.now()).unwrap();
+    server.handle_datagrams(net.now(), &RecvMeta::new(ca), &init2);
+    assert!(
+      server.poll_foreign().is_none(),
+      "single-shard server must never queue foreign datagrams"
+    );
+    assert_eq!(server.stats().foreign(), 0);
+    assert_eq!(server.stats().accepted(), 1);
+
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let limit = net.now() + Duration::from_secs(5);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, _, ce, se| {
+        ce.iter().any(|e| matches!(e, Event::Connected(_)))
+          && se.iter().any(|e| matches!(e, Event::Connected(_)))
+      },
+    );
+    let srv_cid = se
+      .iter()
+      .find_map(|e| match e {
+        Event::Connected(id) => Some(*id),
+        _ => None,
+      })
+      .expect("single-shard server must open the connection");
+    server.stop(net.now());
+    // Drive the graceful close to completion; stop ends at once once the connection drains.
+    let limit = net.now() + Duration::from_secs(10);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, s, _, _| s.is_empty(),
+    );
+    assert!(
+      se.iter()
+        .any(|e| matches!(e, Event::Closed(id, _) if *id == srv_cid))
+    );
+    assert!(server.is_empty());
+
+    // A stray short-header packet with a valid shard-1 CID still leaves a 1-shard server empty.
+    let mut stray = vec![0x40u8];
+    stray.extend_from_slice(&one_shard_cfg.cid_key.make([0x77; 8], 1));
+    stray.extend_from_slice(&[0u8; 32]);
+    server.handle_datagrams(net.now(), &RecvMeta::new(ca), &stray);
+    assert!(server.poll_foreign().is_none());
+    let mut close_buf = Vec::new();
+    while server.poll_transmit(net.now(), 1, &mut close_buf).is_some() {}
+    assert!(server.is_empty());
+  }
+
+  // Case 2: 2 shards -> Initial naming shard 1 is handed over to shard 1, and stopping shard 0
+  // ends immediately even while foreign datagrams sit unpolled.
+  {
+    let mut net = SimNet::new(712, start);
+    let ca = client_addr(2);
+    let (mut client, _cid, init2) = make_shard1_initial(ca, net.now());
+    let mut shard0 =
+      Engine::<Server>::new(two_shard_cfg.clone(), ShardId::new(0), false, net.now()).unwrap();
+    let mut shard1 =
+      Engine::<Server>::new(two_shard_cfg.clone(), ShardId::new(1), false, net.now()).unwrap();
+
+    shard0.handle_datagrams(net.now(), &RecvMeta::new(ca), &init2);
+    assert_eq!(shard0.stats().foreign(), 1);
+    assert_eq!(shard0.stats().accepted(), 0);
+
+    // Stop shard 0 BEFORE polling foreign: `is_empty()` must already be true.
+    shard0.stop(net.now());
+    assert!(
+      shard0.is_empty(),
+      "unpolled foreign datagrams must not hold back stop"
+    );
+
+    let (target, meta, data) = shard0
+      .poll_foreign()
+      .expect("two-shard shard 0 must hand shard-1 packet over");
+    assert_eq!(target, ShardId::new(1));
+    shard1.handle_datagrams(net.now(), &meta.with_forwarded(true), &data);
+    assert_eq!(shard1.stats().accepted(), 1);
+
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let limit = net.now() + Duration::from_secs(5);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut shard1, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, _, ce, se| {
+        ce.iter().any(|e| matches!(e, Event::Connected(_)))
+          && se.iter().any(|e| matches!(e, Event::Connected(_)))
+      },
+    );
+    shard1.stop(net.now());
+    let limit = net.now() + Duration::from_secs(10);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut shard1, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, s, _, _| s.is_empty(),
+    );
+    assert!(shard1.is_empty());
+  }
 }
 
 // ============================================================================

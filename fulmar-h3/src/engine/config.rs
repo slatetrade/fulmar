@@ -118,6 +118,7 @@ pub struct ServerConfig {
   pub(crate) reset_key: Arc<ResetKey>,
   pub(crate) admission: Option<Arc<dyn Admission>>,
   pub(crate) stateless_resets: bool,
+  pub(crate) shards: usize,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
   pub(crate) rng_seed: Option<[u8; 32]>,
@@ -128,8 +129,14 @@ pub struct ServerConfig {
   pub(crate) max_core_events: Option<usize>,
 }
 
+/// Maximum number of server shards addressable by [`ShardId`](crate::engine::ShardId).
+const MAX_SHARDS: usize = 256;
+
+/// Maximum TLS session count accepted by [`ServerOptions::with_session_memory`].
+const MAX_SESSION_MEMORY: usize = 1_048_576;
+
 impl ServerConfig {
-  /// Validates `options` and constructs a shared server configuration.
+  /// Validates `options` and constructs a single-shard server configuration.
   ///
   /// Early data is always disabled on the validated TLS configuration.
   ///
@@ -138,8 +145,27 @@ impl ServerConfig {
   /// Returns [`OptionsError`] naming the rejected option if any limit, timeout, secret source, or
   /// TLS setting is invalid for QUIC.
   pub fn new(options: ServerOptions) -> Result<Arc<Self>, OptionsError> {
+    Self::with_shards(options, 1)
+  }
+
+  /// Validates `options` and `shards` (in `1..=256`) and constructs a shared server configuration.
+  ///
+  /// Datagrams naming a shard at or above `shards` are handled locally rather than queued for
+  /// forwarding. Early data is always disabled on the validated TLS configuration.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`OptionsError`] naming `"shards"` if `shards` is outside `1..=256`, or naming any
+  /// invalid limit, timeout, secret source, or TLS setting.
+  pub fn with_shards(options: ServerOptions, shards: usize) -> Result<Arc<Self>, OptionsError> {
+    if !(1..=MAX_SHARDS).contains(&shards) {
+      return Err(OptionsError::new("shards"));
+    }
     let transport = build_transport(options.limits, options.timeouts)?;
-    if options.session_memory == Some(0) {
+    if options
+      .session_memory
+      .is_some_and(|n| n == 0 || n > MAX_SESSION_MEMORY)
+    {
       return Err(OptionsError::new("session_memory"));
     }
     let mut tls_config = options.tls;
@@ -193,6 +219,7 @@ impl ServerConfig {
       reset_key,
       admission: options.admission,
       stateless_resets,
+      shards,
       limits: options.limits,
       timeouts: options.timeouts,
       rng_seed: options.rng_seed,
@@ -226,6 +253,11 @@ impl ServerConfig {
   pub const fn stateless_resets(&self) -> bool {
     self.stateless_resets
   }
+
+  /// Returns the number of shards sharing this configuration.
+  pub const fn shards(&self) -> usize {
+    self.shards
+  }
 }
 
 impl fmt::Debug for ServerConfig {
@@ -235,6 +267,7 @@ impl fmt::Debug for ServerConfig {
       .field("timeouts", &self.timeouts)
       .field("has_admission", &self.admission.is_some())
       .field("stateless_resets", &self.stateless_resets)
+      .field("shards", &self.shards)
       .finish_non_exhaustive()
   }
 }

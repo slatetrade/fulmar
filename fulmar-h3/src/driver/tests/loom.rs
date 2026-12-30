@@ -943,15 +943,15 @@ fn loom_first_read() {
   }
 
   impl FakeServerEngine {
-    fn new(known_with_head: bool) -> Self {
+    fn new(known_with_head: Option<&'static [u8]>) -> Self {
       let head = Request::new(Method::POST, "https://localhost/p")
         .unwrap()
         .into_parts()
         .0;
       let mut chunks = VecDeque::new();
       let mut rx_end = None;
-      if known_with_head {
-        chunks.push_back(Bytes::copy_from_slice(b"x"));
+      if let Some(bytes) = known_with_head {
+        chunks.push_back(Bytes::copy_from_slice(bytes));
         rx_end = Some(Ok(None));
       }
       Self {
@@ -1118,7 +1118,8 @@ fn loom_first_read() {
     answer: AnswerAct,
     client: ClientAct,
     at_once: bool,
-    known_with_head: bool,
+    known_with_head: Option<&'static [u8]>,
+    max_body: Option<u64>,
   ) -> Result<usize, ErrorKind> {
     let hub = Arc::new(Hub::<Server, Threads>::new_server(
       Stats::default(),
@@ -1146,7 +1147,7 @@ fn loom_first_read() {
     let mut state = ServerState::new(
       accepts,
       "127.0.0.1:443".parse().unwrap(),
-      None,
+      max_body,
       None,
       64 * 1024,
       512 * 1024,
@@ -1238,7 +1239,7 @@ fn loom_first_read() {
           ports.recycle_pulls_buf(pulls);
         }
 
-        if !known_with_head {
+        if known_with_head.is_none() {
           match (client, client_step) {
             (ClientAct::Sends, 0) => {
               client_step = 1;
@@ -1387,7 +1388,7 @@ fn loom_first_read() {
         builder.check({
           let (world, expected, seen) = (world.clone(), expected.clone(), StdArc::clone(&seen));
           move || {
-            let end = run_case(answer, client, at_once, false);
+            let end = run_case(answer, client, at_once, None, None);
             assert!(expected.contains(&end), "{world}: unexpected end {end:?}");
             let mut g = seen.lock().unwrap();
             g.0 += 1;
@@ -1414,8 +1415,46 @@ fn loom_first_read() {
       let mut builder = loom::model::Builder::new();
       builder.preemption_bound = Some(2);
       builder.check(move || {
-        assert_eq!(run_case(answer, ClientAct::Leaves, at_once, true), Ok(1));
+        assert_eq!(
+          run_case(answer, ClientAct::Leaves, at_once, Some(b"x"), None),
+          Ok(1)
+        );
       });
+    }
+  }
+
+  // Whole body arrived with head above `max_body`: stays in cell until first read so answering
+  // first closes the cell (`Closed`) and reading first judges the limit (`Refused(Body)`), never
+  // returning `Ok(0)`.
+  for answer in [AnswerAct::First, AnswerAct::Whole, AnswerAct::Cut] {
+    for at_once in [true, false] {
+      let mut expected = vec![Err(ErrorKind::Closed)];
+      if answer != AnswerAct::First {
+        expected.push(Err(ErrorKind::Refused(fulmar_proto::Limit::Body)));
+      }
+      let world = format!("over-limit whole body: {answer:?}, at_once={at_once}");
+      let seen = StdArc::new(StdMutex::new(Vec::new()));
+      let mut builder = loom::model::Builder::new();
+      builder.preemption_bound = Some(2);
+      builder.check({
+        let (world, expected, seen) = (world.clone(), expected.clone(), StdArc::clone(&seen));
+        move || {
+          let end = run_case(answer, ClientAct::Sends, at_once, Some(b"xx"), Some(1));
+          assert!(expected.contains(&end), "{world}: unexpected end {end:?}");
+          let mut g = seen.lock().unwrap();
+          if !g.contains(&end) {
+            g.push(end);
+          }
+        }
+      });
+      let g = seen.lock().unwrap();
+      assert_eq!(
+        g.len(),
+        expected.len(),
+        "{world}: saw {:?}, expected {:?}",
+        *g,
+        expected
+      );
     }
   }
   eprintln!(
