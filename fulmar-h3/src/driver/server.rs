@@ -215,7 +215,13 @@ impl<S: Sharing> ServerEp<S> {
   }
 
   pub(crate) async fn accept(&mut self) -> Option<ServerConn<S>> {
-    poll_fn(|cx| self.queue.poll_next(cx)).await.ok().flatten()
+    let mut conn = poll_fn(|cx| self.queue.poll_next(cx))
+      .await
+      .ok()
+      .flatten()?;
+    conn.mark_accepted();
+    let _ = tell(&self.hub, Command::ConnAccepted(conn.conn));
+    Some(conn)
   }
 }
 
@@ -283,6 +289,7 @@ pub(crate) struct ServerConn<S: Sharing> {
   conn: ConnId,
   queue: Queue<ServerExchange<S>, S>,
   info: Arc<ConnectInfo>,
+  accepted: bool,
 }
 
 impl<S: Sharing> ServerConn<S> {
@@ -297,7 +304,12 @@ impl<S: Sharing> ServerConn<S> {
       conn,
       queue: Queue::new(inbox),
       info,
+      accepted: false,
     }
+  }
+
+  pub(crate) fn mark_accepted(&mut self) {
+    self.accepted = true;
   }
 
   pub(crate) fn poll_next_request(
@@ -316,6 +328,10 @@ impl<S: Sharing> ServerConn<S> {
 impl<S: Sharing> Drop for ServerConn<S> {
   fn drop(&mut self) {
     self.queue.close_and_drop();
+    if !self.accepted {
+      self.accepted = true;
+      let _ = tell(&self.hub, Command::ConnAccepted(self.conn));
+    }
     let _ = tell(&self.hub, Command::ShutdownConn(self.conn));
   }
 }

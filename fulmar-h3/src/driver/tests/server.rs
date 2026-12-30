@@ -6177,3 +6177,99 @@ fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
     assert_eq!(rounds, 3);
   }
 }
+
+#[::tokio::test(start_paused = true)]
+async fn unaccepted_ended_connections_keep_their_max_connections_slots() {
+  const MAX_CONNS: usize = 8;
+  const TOTAL_CLIENTS: usize = 1_000;
+
+  let (mut env, mut ep, drv) = SimServerHarness::start(9_103, |c| {
+    ServerOptions::new(c.server.clone())
+      .with_limits(Limits::server().with_max_connections(MAX_CONNS))
+  });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+
+  // Never call `ep.accept()` while 1,000 clients connect and immediately leave.
+  let mut connected = 0usize;
+  let mut refused = 0usize;
+  for _ in 0..TOTAL_CLIENTS {
+    let c_addr = env.next_client_addr();
+    let cli_io = SimSocket::bind(env.world.clone(), c_addr);
+    match bounded(Connecting::<SimUdp>::with_socket(
+      env.server_addr,
+      SERVER_NAME,
+      c_cfg.clone(),
+      cli_io,
+    ))
+    .await
+    {
+      Ok((conn, cli_drv)) => {
+        connected += 1;
+        let t = ::tokio::spawn(cli_drv);
+        conn.shutdown();
+        drop(conn);
+        let _ = bounded(t).await;
+        // Let the server finish closing the connection before the next client arrives.
+        ::tokio::time::sleep(Duration::from_millis(120)).await;
+      }
+      Err(_) => {
+        refused += 1;
+      }
+    }
+  }
+
+  assert_eq!(
+    connected, MAX_CONNS,
+    "at most max_connections clients may connect while accept() is never called"
+  );
+  assert_eq!(connected + refused, TOTAL_CLIENTS);
+  assert_eq!(handle.stats().accepted(), MAX_CONNS as u64);
+  assert_eq!(handle.stats().connections(), 0);
+
+  // Now drain the accept queue: exactly `MAX_CONNS` ended handles were queued, and accepting them
+  // releases their slots so a new client can connect and complete an exchange.
+  for _ in 0..MAX_CONNS {
+    let mut sc = bounded(ep.accept())
+      .await
+      .expect("queued ended ServerConnection handle");
+    assert!(bounded(sc.next_request()).await.unwrap().is_none());
+    drop(sc);
+  }
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sc = bounded(ep.accept())
+    .await
+    .expect("new connection accepted once unaccepted handles were drained");
+  let srv_task = ::tokio::spawn(async move {
+    let ex = bounded(sc.next_request()).await.unwrap().unwrap();
+    let _ = ex
+      .into_parts()
+      .1
+      .respond(Response::new(StatusCode::OK).with_body("recovered"))
+      .await;
+  });
+  let resp = bounded(cli.send_request(Request::get("https://localhost/ok").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp.into_body().collect(64)).await.unwrap(),
+    b"recovered"
+  );
+  bounded(srv_task).await.unwrap();
+  drop(cli);
+  let _ = bounded(cli_drv_task).await;
+
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}

@@ -116,6 +116,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Watch(StreamKey, S::Ref<Reply<(), S>>),
   /// Graceful shutdown of one accepted server connection.
   ShutdownConn(ConnId),
+  /// A server connection was taken from `accept` or dropped before acceptance.
+  ConnAccepted(ConnId),
   /// Stop the server endpoint, tightening `until` and answering `reply` on finish.
   Stop(Box<StopCmd<S>>),
   /// Test-only escape hatch to inspect or drive the engine directly.
@@ -836,7 +838,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
 
 impl<U: Udp, S: Sharing> Owner<Server, U, S> {
   pub(crate) fn new_server(
-    engine: Engine<Server>,
+    mut engine: Engine<Server>,
     io: U::Socket,
     hub: S::Ref<Hub<Server, S>>,
     accepts: S::Ref<Inbox<Next<ServerConn<S>>, S>>,
@@ -844,6 +846,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
     config: Arc<ServerConfig>,
     max_body: Option<u64>,
   ) -> Self {
+    engine.track_unaccepted_conns();
     let state = ServerState::new(
       accepts,
       local_addr,
@@ -2995,6 +2998,9 @@ where
       Command::ShutdownConn(conn) => {
         self.engine.shutdown(now, conn);
       }
+      Command::ConnAccepted(conn) => {
+        self.engine.mark_conn_accepted(conn);
+      }
       Command::Stop(cmd) => {
         let (until, reply) = *cmd;
         if let Some(state) = self.extra.as_mut() {
@@ -3054,12 +3060,15 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
-            let conn_handle =
+            let mut conn_handle =
               ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info));
             state.conns.insert(*id, Conn { queue, info });
             if state.stopping {
+              conn_handle.mark_accepted();
+              self.engine.mark_conn_accepted(*id);
               drop(conn_handle);
             } else if let Err(err) = state.accepts.push(Next::One(conn_handle), None) {
+              self.engine.mark_conn_accepted(*id);
               drop(err);
             }
           }
