@@ -547,6 +547,7 @@ jobs:
           if-no-files-found: ignore
 
   curl-h3:
+    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -757,7 +758,6 @@ jobs:
           if-no-files-found: ignore
 
   caddy-h3:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -895,31 +895,56 @@ jobs:
               allow_reuse_address = True
 
           with Server(("127.0.0.1", 18080), Handler) as srv:
+              print("backend listening on 127.0.0.1:18080", flush=True)
               srv.serve_forever()
           PY
 
           sudo tcpdump -i lo udp port 8443 -w "$work/logs/caddy-h3.pcap" 2>/dev/null &
           TCPDUMP_PID=$!
-          python3 "$work/backend.py" > "$work/logs/backend.log" 2>&1 &
+          python3 -u "$work/backend.py" > "$work/logs/backend.log" 2>&1 &
           BACKEND_PID=$!
-          docker run --rm --name caddy-h3-test --network host -v "$work:/work" "$CADDY_IMAGE" \
-            caddy run --config /work/Caddyfile --adapter caddyfile > "$work/logs/caddy.log" 2>&1 &
-          CADDY_PID=$!
+          CADDY_PID=""
           cleanup() {
             docker rm -f caddy-h3-test >/dev/null 2>&1 || true
-            kill "$CADDY_PID" "$BACKEND_PID" 2>/dev/null || true
+            [ -n "$CADDY_PID" ] && kill "$CADDY_PID" 2>/dev/null || true
+            kill "$BACKEND_PID" 2>/dev/null || true
             sudo kill "$TCPDUMP_PID" 2>/dev/null || true
             wait "$BACKEND_PID" 2>/dev/null || true
             wait "$TCPDUMP_PID" 2>/dev/null || true
           }
           trap cleanup EXIT
 
+          backend_ready=0
+          for _ in $(seq 1 30); do
+            if ss -tln | grep -q ':18080 '; then
+              backend_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$backend_ready" -ne 1 ]; then
+            echo "backend did not bind 127.0.0.1:18080" >&2
+            cat "$work/logs/backend.log" >&2 || true
+            exit 1
+          fi
+
+          docker run --rm --name caddy-h3-test --network host -v "$work:/work" "$CADDY_IMAGE" \
+            caddy run --config /work/Caddyfile --adapter caddyfile > "$work/logs/caddy.log" 2>&1 &
+          CADDY_PID=$!
+
+          caddy_ready=0
           for _ in $(seq 1 30); do
             if ss -uln | grep -q ':8443 '; then
+              caddy_ready=1
               break
             fi
             sleep 0.5
           done
+          if [ "$caddy_ready" -ne 1 ]; then
+            echo "caddy did not bind udp/8443" >&2
+            cat "$work/logs/caddy.log" >&2 || true
+            exit 1
+          fi
 
           SSLKEYLOGFILE="$work/logs/keys.log" \
             ./bin/h3-interop --h3-client \
