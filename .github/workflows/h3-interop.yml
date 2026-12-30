@@ -224,12 +224,6 @@ jobs:
           name: h3-interop-bin
           path: bin
 
-      - name: Download http-serve binary
-        uses: actions/download-artifact@v7
-        with:
-          name: http-serve-bin
-          path: bin
-
       - name: Build fulmar-h3-interop Docker image
         run: |
           set -euo pipefail
@@ -422,12 +416,6 @@ jobs:
           name: h3-interop-bin
           path: bin
 
-      - name: Download http-serve binary
-        uses: actions/download-artifact@v7
-        with:
-          name: http-serve-bin
-          path: bin
-
       - name: Build fulmar-h3-interop Docker image (smol)
         run: |
           set -euo pipefail
@@ -594,12 +582,6 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
-          path: bin
-
-      - name: Download http-serve binary
-        uses: actions/download-artifact@v7
-        with:
-          name: http-serve-bin
           path: bin
 
       - name: Build fulmar-h3-interop Docker image
@@ -790,10 +772,16 @@ jobs:
           grep -q "ngtcp2" <<<"$ver"
           grep -q "nghttp3" <<<"$ver"
           grep -q "HTTP3" <<<"$ver"
+          if grep -q "HTTP2" <<<"$ver"; then
+            echo "has_h2=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_h2=0" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run curl HTTP/3 checks against fulmar server
         env:
           CURL_CMD: ${{ steps.curl_meta.outputs.cmd }}
+          CURL_HAS_H2: ${{ steps.curl_meta.outputs.has_h2 }}
         run: |
           set -euo pipefail
           chmod +x bin/h3-interop
@@ -936,11 +924,21 @@ jobs:
 
           v1="$(run_curl_altsvc --fail-with-body -sS -o /work/out/altsvc1.body -w '%{http_version}' https://localhost:4434/hello)"
           echo "curl http-serve --alt-svc call 1: http_version=$v1"
-          test "$v1" = "2"
+          if [ "$CURL_HAS_H2" = "1" ]; then
+            test "$v1" = "2"
+          else
+            test "$v1" = "1.1"
+          fi
           test -s "$work/out/alt.txt"
+          cat "$work/out/alt.txt"
+          grep -q 'h3 localhost 4434' "$work/out/alt.txt"
           v2="$(run_curl_altsvc --fail-with-body -sS -o /work/out/altsvc2.body -w '%{http_version}' https://localhost:4434/hello)"
           echo "curl http-serve --alt-svc call 2: http_version=$v2"
           test "$v2" = "3"
+          vh2="$(curl --http2 --cacert "$work/certs/ca.pem" --resolve localhost:4434:127.0.0.1 --fail-with-body -sS -D "$work/out/h2.hdr" -o /dev/null -w '%{http_version}' https://localhost:4434/hello)"
+          echo "host curl http-serve --http2: http_version=$vh2"
+          test "$vh2" = "2"
+          grep -qi '^alt-svc: h3=":4434"; ma=3600' "$work/out/h2.hdr"
 
       - name: Upload traces, keys, and logs on failure
         if: failure()
@@ -964,12 +962,6 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
-          path: bin
-
-      - name: Download http-serve binary
-        uses: actions/download-artifact@v7
-        with:
-          name: http-serve-bin
           path: bin
 
       - name: Download and verify pinned h3spec v0.1.15
@@ -1075,12 +1067,6 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: h3-interop-bin
-          path: bin
-
-      - name: Download http-serve binary
-        uses: actions/download-artifact@v7
-        with:
-          name: http-serve-bin
           path: bin
 
       - name: Pull pinned Caddy image
