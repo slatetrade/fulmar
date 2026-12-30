@@ -416,105 +416,108 @@ fn a_read_does_not_drain_waiting_writes() {
   }
 }
 
-/// A TLS 1.3 KeyUpdate reply is still flushed by reads on an idle write side (including across a
-/// slow transport), but never steals an active pending write or clears its write registration.
+/// A post-handshake warning alert (`HelloRequest` refusal under TLS 1.2) is still flushed by reads
+/// on an idle write side (including across a blocked transport), but never steals an active
+/// pending write or clears its write registration.
 #[test]
-fn a_key_update_waits_for_a_pending_write_and_flushes_when_idle() {
-  for suite in suites().into_iter().filter(|suite| suite.is_tls13) {
-    for role in ROLES {
-      // 1. Read-only / idle write side: a KeyUpdate reply queued on a blocked socket is flushed by
-      //    a later read poll once the socket unblocks.
-      {
-        let Connected {
-          mut stream,
-          link,
-          mut peer,
-        } = connected(role, &suite);
-        link.set_stuck(true);
-        link.deliver(&peer.refresh_keys());
-        assert!(poll_fill(&mut stream).is_pending());
-        assert!(stream.waiting() > 0);
-        assert!(link.has_write_waker());
+fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
+  for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
+    let asking = Suite {
+      provider: peer::with_encrypter(&suite.provider, |inner, _| {
+        Box::new(Asking { inner, seq: 0 })
+      }),
+      ..suite.clone()
+    };
+    let setup = || {
+      let link = Link::new();
+      let mut server = plain(Role::Client, &asking);
+      let mut stream = meet(handshake(Role::Client, &suite, &link), &link, &mut *server).unwrap();
+      link.deliver(&server.write(b"first"));
+      assert_eq!(done(poll_fill(&mut stream)), 5);
+      assert!(link.take_sent().is_empty());
+      (stream, link, server)
+    };
 
-        link.set_stuck(false);
-        assert!(poll_fill(&mut stream).is_pending());
-        assert_eq!(stream.waiting(), 0);
-        peer.read(&link.take_sent());
-        assert_eq!(peer.error(), None);
-      }
+    // 1. Read-only / idle write side: a warning alert queued on a blocked transport is flushed by
+    //    a later read poll once the transport unblocks.
+    {
+      let (mut stream, link, mut server) = setup();
+      link.set_stuck(true);
+      link.deliver(&server.write(b"second"));
+      assert_eq!(done(poll_fill(&mut stream)), 6);
+      assert!(stream.waiting() > 0);
+      assert!(link.has_write_waker());
 
-      // 2. Active pending caller write: a KeyUpdate reply is appended behind the waiting data and
-      //    left for the write side to drain without disturbing its write registration.
-      {
-        let Connected {
-          mut stream,
-          link,
-          mut peer,
-        } = connected(role, &suite);
-        let payload = data(2, 4_000);
-        link.set_stuck(true);
-        assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
-        let waiting_before = stream.waiting();
-        let (write_waker, _) = counting_waker();
-        let mut write_cx = Context::from_waker(&write_waker);
-        assert!(stream.poll_flush(&mut write_cx).is_pending());
-        assert!(link.has_write_waker());
-        link.take_write_lens();
+      link.set_stuck(false);
+      assert!(poll_fill(&mut stream).is_pending());
+      assert_eq!(stream.waiting(), 0);
+      server.read(&link.take_sent());
+      assert_eq!(server.error(), None);
+    }
 
-        link.deliver(&peer.refresh_keys());
-        link.set_stuck(false);
-        assert!(poll_fill(&mut stream).is_pending());
-        assert!(stream.waiting() > waiting_before);
-        assert!(link.take_write_lens().is_empty());
-        assert!(link.has_write_waker());
+    // 2. Active pending caller write: a warning alert is appended behind the waiting data and left
+    //    for the write side to drain without disturbing its write registration.
+    {
+      let (mut stream, link, mut server) = setup();
+      let payload = data(2, 4_000);
+      link.set_stuck(true);
+      assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+      let waiting_before = stream.waiting();
+      let (write_waker, _) = counting_waker();
+      let mut write_cx = Context::from_waker(&write_waker);
+      assert!(stream.poll_flush(&mut write_cx).is_pending());
+      assert!(link.has_write_waker());
+      link.take_write_lens();
 
-        done(stream.poll_flush(&mut write_cx));
-        assert_eq!(stream.waiting(), 0);
-        peer.read(&link.take_sent());
-        assert_eq!(peer.error(), None);
-        assert!(peer.opened() == payload);
-      }
+      link.deliver(&server.write(b"second"));
+      link.set_stuck(false);
+      assert_eq!(done(poll_fill(&mut stream)), 6);
+      assert!(stream.waiting() > waiting_before);
+      assert!(link.take_write_lens().is_empty());
+      assert!(link.has_write_waker());
 
-      // 3. KeyUpdate queued on a blocked socket, then the write side polls and blocks on it: once
-      //    the write side owns write readiness, a later read poll must not drain the KeyUpdate.
-      {
-        let Connected {
-          mut stream,
-          link,
-          mut peer,
-        } = connected(role, &suite);
-        link.set_stuck(true);
-        link.deliver(&peer.refresh_keys());
-        assert!(poll_fill(&mut stream).is_pending());
-        let key_update_len = stream.waiting();
-        assert!(key_update_len > 0);
+      done(stream.poll_flush(&mut write_cx));
+      assert_eq!(stream.waiting(), 0);
+      server.read(&link.take_sent());
+      assert_eq!(server.error(), None);
+      assert!(server.opened() == payload);
+    }
 
-        let (write_waker, _) = counting_waker();
-        let mut write_cx = Context::from_waker(&write_waker);
-        assert!(
-          stream
-            .poll_write(&mut write_cx, &[IoSlice::new(b"after")])
-            .is_pending()
-        );
-        assert!(link.has_write_waker());
-        link.take_write_lens();
+    // 3. Warning alert queued on a blocked transport, then the write side polls and blocks on it:
+    //    once the write side owns write readiness, a later read poll must not drain the alert.
+    {
+      let (mut stream, link, mut server) = setup();
+      link.set_stuck(true);
+      link.deliver(&server.write(b"second"));
+      assert_eq!(done(poll_fill(&mut stream)), 6);
+      let alert_len = stream.waiting();
+      assert!(alert_len > 0);
 
-        link.set_stuck(false);
-        assert!(poll_fill(&mut stream).is_pending());
-        assert_eq!(stream.waiting(), key_update_len);
-        assert!(link.take_write_lens().is_empty());
-        assert!(link.has_write_waker());
+      let (write_waker, _) = counting_waker();
+      let mut write_cx = Context::from_waker(&write_waker);
+      assert!(
+        stream
+          .poll_write(&mut write_cx, &[IoSlice::new(b"after")])
+          .is_pending()
+      );
+      assert!(link.has_write_waker());
+      link.take_write_lens();
 
-        assert_eq!(
-          done(stream.poll_write(&mut write_cx, &[IoSlice::new(b"after")])),
-          5
-        );
-        done(stream.poll_flush(&mut write_cx));
-        assert_eq!(stream.waiting(), 0);
-        peer.read(&link.take_sent());
-        assert_eq!(peer.error(), None);
-        assert_eq!(peer.opened(), b"after");
-      }
+      link.set_stuck(false);
+      assert!(poll_fill(&mut stream).is_pending());
+      assert_eq!(stream.waiting(), alert_len);
+      assert!(link.take_write_lens().is_empty());
+      assert!(link.has_write_waker());
+
+      assert_eq!(
+        done(stream.poll_write(&mut write_cx, &[IoSlice::new(b"after")])),
+        5
+      );
+      done(stream.poll_flush(&mut write_cx));
+      assert_eq!(stream.waiting(), 0);
+      server.read(&link.take_sent());
+      assert_eq!(server.error(), None);
+      assert_eq!(server.opened(), b"after");
     }
   }
 }
