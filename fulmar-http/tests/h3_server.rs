@@ -696,12 +696,12 @@ mod shared {
             .with_retry(false)
             .with_body(payload.clone());
           let res = if w < 16 {
-            c_h1.send_request(req).await.map_err(|e| e.into_error())
+            c_h1.send_request(req).await.map_err(Error::from)
           } else if w < 32 {
-            c_h2.send_request(req).await.map_err(|e| e.into_error())
+            c_h2.send_request(req).await.map_err(Error::from)
           } else {
             match R::checkout_h3(&h3_pool, &h3_origin).await {
-              Ok(conn) => conn.send_request(req).await.map_err(|e| e.into_error()),
+              Ok(conn) => conn.send_request(req).await.map_err(Error::from),
               Err(err) => Err(err),
             }
           };
@@ -828,7 +828,7 @@ mod shared {
       if let Some(ip) = local {
         opts = opts.with_local_address(ip);
       }
-      Arc::new(H3ClientConfig::new(opts).unwrap())
+      H3ClientConfig::new(opts).unwrap()
     };
     let cfg_default = make_h3_cfg(None);
 
@@ -1977,12 +1977,10 @@ mod shared {
       .with_stream_window(64 * 1024)
       .with_connection_window(128 * 1024)
       .with_send_window(128 * 1024);
-    let h3_cfg = Arc::new(
-      H3ClientConfig::new(
-        H3ClientOptions::new(Arc::clone(&tls.quic_client)).with_limits(client_h3_limits),
-      )
-      .unwrap(),
-    );
+    let h3_cfg = H3ClientConfig::new(
+      H3ClientOptions::new(Arc::clone(&tls.quic_client)).with_limits(client_h3_limits),
+    )
+    .unwrap();
 
     // Establish all 200 HTTP/3 connections BEFORE `serve_with_http3` begins so all 200 wait in
     // `endpoint`'s accept inbox.
