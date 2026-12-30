@@ -4,10 +4,12 @@ use super::{
   ClosedLog, EchoHandler, SERVER_NAME, ServerTask, TestCerts, make_certs, make_client_config,
   make_server_config, run_echo,
 };
+#[cfg(feature = "smol")]
+use crate::driver::owner::PollMode;
 use crate::{
   ClientConnection, ClientDriver, Connecting, Limits, ServerEndpoint, ServerOptions, Udp,
   driver::{
-    owner::{Owner, PollMode},
+    owner::Owner,
     socket::bind_client_socket,
     udp::{
       SERVER_SOCKET_BUFFER_BYTES,
@@ -528,11 +530,22 @@ async fn run_the_port_is_free<R: RealRuntime>() {
     .await
     .unwrap();
 
-    let stop_task = R::spawn({
+    let mut stop = Box::pin({
       let h = handle.clone();
       async move { h.shutdown(Some(Duration::from_secs(5))).await }
     });
-    R::sleep(Duration::from_millis(20)).await;
+    let first = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+    assert!(first.is_pending());
+    let stop_task = R::spawn(stop);
+    // The owner may be in the middle of a round, and take a datagram before the order. That he has
+    // stopped is seen by the connection that is there: it takes no new requests any more.
+    R::timeout(Duration::from_secs(5), async {
+      while cli1.is_open() {
+        R::sleep(Duration::from_millis(1)).await;
+      }
+    })
+    .await
+    .expect("the stop reaches the connections");
 
     let t0 = Instant::now();
     let dial = R::timeout(
