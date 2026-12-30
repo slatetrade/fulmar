@@ -151,7 +151,7 @@ impl Request {
   }
 
   /// Asks the server whether it wants the body before the body is sent (RFC 9110 §10.1.1). It has
-  /// no effect without a body.
+  /// no effect without a body or on `CONNECT` requests.
   #[must_use]
   pub fn with_expect_continue(mut self, yes: bool) -> Self {
     self.options.expects_continue = yes;
