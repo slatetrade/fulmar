@@ -37,15 +37,169 @@ fn valid_get_request_ok() {
 }
 
 #[test]
-fn get_request_without_authority_ok() {
-  // :authority is optional for a normal method.
-  assert!(
-    check(
-      MessageKind::Request,
-      &[(":method", "GET"), (":scheme", "https"), (":path", "/")]
-    )
-    .is_ok()
-  );
+fn non_http_scheme_without_authority_ok() {
+  // Non-http(s) schemes keep optional :authority (RFC 9114 §4.3.1).
+  for scheme in ["urn", "mailto"] {
+    let pairs = [(":method", "GET"), (":scheme", scheme), (":path", "/")];
+    assert!(check(MessageKind::Request, &pairs).is_ok());
+    let mut out = OutboundScan::new();
+    for &(k, v) in &pairs {
+      out.observe(k, v.as_bytes());
+    }
+    assert!(out.finish(MessageKind::Request).is_ok());
+  }
+}
+
+#[test]
+fn http_and_https_authority_and_host_rules() {
+  let check_both = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, Result<(), H3Error>) {
+    let inbound = check(MessageKind::Request, pairs);
+    let mut out = OutboundScan::new();
+    for &(k, v) in pairs {
+      out.observe(k, v.as_bytes());
+    }
+    (inbound, out.finish(MessageKind::Request))
+  };
+
+  let bad_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "https neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+    ),
+    (
+      "http neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "http"), (":path", "/")],
+    ),
+    (
+      "uppercase HTTPS neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "HTTPS"), (":path", "/")],
+    ),
+    (
+      "uppercase HTTP neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "HTTP"), (":path", "/")],
+    ),
+    (
+      "empty :authority alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "empty :authority with non-empty host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "empty host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "empty host with non-empty :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "mismatched :authority and host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", "/"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "duplicate host headers",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "a.example"),
+        ("host", "a.example"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in bad_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Err(H3Error::MessageError), Err(H3Error::MessageError)),
+      "{label} must fail with H3_MESSAGE_ERROR on both inbound and outbound"
+    );
+  }
+
+  let good_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "host alone on https",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "host alone on http",
+      &[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        ("host", "example.com:8080"),
+      ],
+    ),
+    (
+      "both :authority and host alike",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "uppercase HTTPS with :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":authority", "example.com"),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "uppercase HTTPS with host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in good_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Ok(()), Ok(())),
+      "{label} must succeed on both inbound and outbound"
+    );
+  }
 }
 
 #[test]
@@ -97,6 +251,7 @@ fn request_with_status_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":status", "200")
       ]
@@ -114,6 +269,7 @@ fn request_with_unknown_pseudo_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":bogus", "x")
       ]
@@ -132,6 +288,7 @@ fn normal_method_with_protocol_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         (":protocol", "websocket")
       ]
@@ -252,6 +409,7 @@ fn pseudo_after_regular_is_error() {
         ("x-foo", "bar"),
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/")
       ]
     )
@@ -269,6 +427,7 @@ fn duplicate_method_is_error() {
         (":method", "GET"),
         (":method", "POST"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/")
       ]
     )
@@ -286,6 +445,7 @@ fn request_with_regular_field_ok() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("user-agent", "x")
       ]
@@ -304,6 +464,7 @@ fn connection_specific_field_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("connection", "keep-alive")
       ]
@@ -321,6 +482,7 @@ fn transfer_encoding_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("transfer-encoding", "chunked")
       ]
@@ -338,6 +500,7 @@ fn te_must_be_trailers() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "gzip")
       ]
@@ -351,6 +514,7 @@ fn te_must_be_trailers() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "trailers")
       ]
@@ -367,6 +531,7 @@ fn uppercase_field_name_is_error() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("X-Foo", "bar")
       ]
@@ -584,6 +749,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("te", "trailers"),
       ]
@@ -619,6 +785,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
         &[
           (":method", "GET"),
           (":scheme", "https"),
+          (":authority", "x"),
           (":path", "/"),
           (name, value),
         ]
@@ -642,6 +809,7 @@ fn te_trailers_exclusion_and_all_forbidden_connection_fields_across_kinds() {
         &[
           (":method", "GET"),
           (":scheme", "https"),
+          (":authority", "x"),
           (":path", "/"),
           (forbidden, "x"),
         ]
@@ -707,7 +875,7 @@ fn outbound_scan_matches_inbound_exclusions() {
     scan.finish(kind)
   };
 
-  // Accepted exclusions: te=trailers, normal method without :authority, plain CONNECT,
+  // Accepted exclusions: te=trailers, non-http scheme without :authority, plain CONNECT,
   // Extended CONNECT, empty trailers.
   assert!(
     run_outbound(
@@ -715,9 +883,17 @@ fn outbound_scan_matches_inbound_exclusions() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
         ("te", "trailers"),
       ]
+    )
+    .is_ok()
+  );
+  assert!(
+    run_outbound(
+      MessageKind::Request,
+      &[(":method", "GET"), (":scheme", "urn"), (":path", "/")]
     )
     .is_ok()
   );
@@ -760,6 +936,7 @@ fn outbound_scan_matches_inbound_exclusions() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
         ("te", "gzip"),
       ]
@@ -773,6 +950,7 @@ fn outbound_scan_matches_inbound_exclusions() {
         ("x-first", "1"),
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "example.com"),
         (":path", "/"),
       ]
     ),

@@ -12,6 +12,10 @@
 
 - Renamed internal `fulmar-h3` features `interop` and `test-harness` to `__interop` and `__test-harness`.
 
+### Fixed
+
+- `h3-proto` and `fulmar-h3` now reject `http`/`https` requests that omit both `:authority` and `host`, carry an empty `:authority` or `host`, or carry mismatched `:authority` and `host` values with stream-scoped `H3_MESSAGE_ERROR` (RFC 9114 §4.3.1), and reject missing authority on outbound client requests before sending.
+
 ## `fulmar-h3` — HTTP/3 server on one socket
 
 ### Added

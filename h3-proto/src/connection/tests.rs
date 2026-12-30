@@ -5411,6 +5411,7 @@ fn open_request_with_malformed_section_is_rejected_and_rolls_back() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("connection", "keep-alive"),
       ],
@@ -5420,6 +5421,7 @@ fn open_request_with_malformed_section_is_rejected_and_rolls_back() {
       &[
         (":method", "GET"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
         ("X-Foo", "bar"),
       ],
@@ -5430,6 +5432,7 @@ fn open_request_with_malformed_section_is_rejected_and_rolls_back() {
         (":method", "GET"),
         (":method", "POST"),
         (":scheme", "https"),
+        (":authority", "x"),
         (":path", "/"),
       ],
     ),
@@ -19963,6 +19966,7 @@ fn unpushable_promise_cancels_push_and_keeps_request_while_missing_pseudo_refuse
     (":method", "GET"),
     (":scheme", "https"),
     (":path", "/no-authority"),
+    ("host", "example.com"),
   ];
   let resp_200 = [0x01u8, 0x03, 0x00, 0x00, 0xd9]; // HEADERS(:status=200)
   let mut wire = push_promise_frame(0, post_promise);
@@ -21616,6 +21620,7 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
       &[
         (":method", "POST"),
         (":scheme", "https"),
+        (":authority", "api.example"),
         (":path", "/"),
         ("content-length", "5"),
         ("content-length", "5"),
@@ -21629,6 +21634,7 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
       &[
         (":method", "POST"),
         (":scheme", "https"),
+        (":authority", "api.example"),
         (":path", "/"),
         ("content-length", "nope"),
       ][..]
@@ -23194,4 +23200,159 @@ fn promise_lent_out_when_peer_goaway_arrives_is_withdrawn_unwritten() {
   let cn = frame::encode_cancel_push(0, &mut cancel0).unwrap();
   assert!(bytes_contain(&ctrl, &cancel0[..cn]));
   assert!(!server.is_failed());
+}
+
+#[test]
+fn http_request_authority_and_host_enforced_on_server_and_client() {
+  let bad_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "https neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "https"), (":path", "/")],
+    ),
+    (
+      "http neither :authority nor host",
+      &[(":method", "GET"), (":scheme", "http"), (":path", "/")],
+    ),
+    (
+      "HTTPS uppercase neither",
+      &[(":method", "GET"), (":scheme", "HTTPS"), (":path", "/")],
+    ),
+    (
+      "empty :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "empty host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "mismatched :authority and host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", "/"),
+        ("host", "b.example"),
+      ],
+    ),
+  ];
+
+  // Outbound client refuses malformed requests before emitting any bytes.
+  for &(label, req) in bad_cases {
+    let mut h = Harness::<General>::new();
+    h.exchange_settings();
+    assert_eq!(
+      h.client.open_request(StreamId::new(0), req),
+      Err(Error::Protocol(H3Error::MessageError)),
+      "client open_request({label}) must fail with MessageError"
+    );
+    assert!(
+      h.client.poll_transmit().is_none(),
+      "client open_request({label}) must send nothing"
+    );
+    assert!(!h.client.is_failed());
+  }
+
+  // Inbound server resets ONLY the malformed stream with H3_MESSAGE_ERROR, keeping the connection open.
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let mut sc = [0u8; 1024];
+  let mut qbuf = [0u8; 512];
+  for (idx, &(label, req)) in bad_cases.iter().enumerate() {
+    let sid = StreamId::new((idx as u64) * 4);
+    let _ = h.server.provide_stream(StreamRole::Request, sid);
+    let n = crate::qpack::encode_field_section(req.iter().copied(), &mut qbuf).unwrap();
+    let mut frame = Vec::new();
+    let mut fhdr = [0u8; 16];
+    let hn = frame::encode_header(frame::FrameType::Headers, n as u64, &mut fhdr).unwrap();
+    frame.extend_from_slice(&fhdr[..hn]);
+    frame.extend_from_slice(&qbuf[..n]);
+    {
+      let mut frames = h.server.handle_stream(sid, &frame, &mut sc).unwrap();
+      assert_eq!(
+        frames.next().err(),
+        Some(H3Error::MessageError),
+        "server handle_stream({label}) must return H3_MESSAGE_ERROR"
+      );
+    }
+    assert!(!h.server.is_failed(), "{label} must not fail connection");
+    let mut saw_reset = false;
+    while let Some(tx) = h.server.poll_transmit() {
+      if tx.kind()
+        == (StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::MessageError.code(),
+        })
+      {
+        saw_reset = true;
+      }
+    }
+    assert!(saw_reset, "{label} must emit ResetStream(H3_MESSAGE_ERROR)");
+  }
+
+  // Valid shapes succeed on both client and server on the same live connection:
+  // host alone, both alike, uppercase HTTPS, and non-http scheme without authority.
+  let good_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "both alike",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "HTTPS uppercase with :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":authority", "example.com"),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "other scheme without authority",
+      &[(":method", "GET"), (":scheme", "urn"), (":path", "/")],
+    ),
+  ];
+  for (i, &(label, req)) in good_cases.iter().enumerate() {
+    let sid = StreamId::new(((bad_cases.len() + i) as u64) * 4);
+    h.client
+      .open_request(sid, req)
+      .unwrap_or_else(|e| panic!("client open_request({label}) failed: {e:?}"));
+    let mut wire = Vec::new();
+    while let Some(tx) = h.client.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(sid) {
+        wire.extend_from_slice(tx.bytes());
+      }
+    }
+    let _ = h.server.provide_stream(StreamRole::Request, sid);
+    let mut frames = h.server.handle_stream(sid, &wire, &mut sc).unwrap();
+    assert!(
+      matches!(frames.next(), Ok(Some(Frame::Request(_)))),
+      "server must accept {label}"
+    );
+    assert!(!h.server.is_failed());
+  }
 }

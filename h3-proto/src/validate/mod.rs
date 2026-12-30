@@ -60,10 +60,25 @@ struct Scan {
   method: Option<MethodKind>,
   /// `:scheme` was present.
   scheme: bool,
+  /// `:scheme` was ASCII case-insensitively `http` or `https` (mandatory authority
+  /// component per RFC 9114 §4.3.1).
+  scheme_requires_authority: bool,
   /// `:path` was present.
   path: bool,
   /// `:authority` was present.
   authority: bool,
+  /// `:authority` was present with an empty value.
+  authority_empty: bool,
+  /// 128-bit digest of `:authority` value for zero-allocation `host` matching.
+  authority_fp: FieldFingerprint,
+  /// A regular `host` header field was present.
+  saw_host: bool,
+  /// More than one `host` header field was present.
+  dup_host: bool,
+  /// A `host` header field was present with an empty value.
+  host_empty: bool,
+  /// A `host` header field did not match `:authority`.
+  host_mismatch: bool,
   /// `:status` class and three-digit code, if a `:status` was present.
   status: Option<StatusClass>,
   /// `:protocol` classification, if present (Extended CONNECT, RFC 8441/9220).
@@ -106,8 +121,15 @@ impl Scan {
       any_pseudo: false,
       method: None,
       scheme: false,
+      scheme_requires_authority: false,
       path: false,
       authority: false,
+      authority_empty: false,
+      authority_fp: FieldFingerprint::new(),
+      saw_host: false,
+      dup_host: false,
+      host_empty: false,
+      host_mismatch: false,
       status: None,
       protocol: None,
       forbidden_capsule_hdr: false,
@@ -197,9 +219,10 @@ pub(crate) fn parse_content_length(bytes: &[u8]) -> Option<u64> {
 /// - pseudo-headers precede regular fields; no unknown/misplaced pseudo-headers;
 ///   no duplicate single-valued pseudo-headers;
 /// - **Request:** `:method` required; non-CONNECT methods require `:scheme` +
-///   `:path` (`:authority` optional); **CONNECT** = only `:method` + `:authority`
-///   (no `:scheme`/`:path`); **Extended CONNECT** (`:method`=CONNECT +
-///   `:protocol`) = `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220);
+///   `:path` (and for `http`/`https`, a non-empty `:authority` or `host`, equal
+///   if both are present); **CONNECT** = only `:method` + `:authority` (no
+///   `:scheme`/`:path`); **Extended CONNECT** (`:method`=CONNECT + `:protocol`) =
+///   `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220);
 /// - **Response/Interim:** `:status` required (exactly three ASCII digits in the
 ///   `1xx`–`5xx` classes); an interim status is `1xx`; a final status is `2xx`–`5xx`;
 /// - **Field rules (§4.2):** reject `Connection`/`Keep-Alive`/`Proxy-Connection`/
@@ -296,6 +319,9 @@ fn validate_with(
           }
           if crate::capsule::is_forbidden_capsule_header(name) {
             scan.forbidden_capsule_hdr = true;
+          }
+          if name == "host" {
+            record_host(&mut scan, value);
           }
           if name == "content-length" {
             // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
@@ -416,6 +442,9 @@ impl OutboundScan {
       }
       if crate::capsule::is_forbidden_capsule_header(name) {
         self.scan.forbidden_capsule_hdr = true;
+      }
+      if name == "host" {
+        record_host(&mut self.scan, value);
       }
       if name == "content-length" {
         if self.scan.saw_content_length {
@@ -538,9 +567,20 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
       };
       set_once_value(&mut scan.method, kind, &mut scan.dup_pseudo);
     }
-    "scheme" => set_once(&mut scan.scheme, &mut scan.dup_pseudo),
+    "scheme" => {
+      set_once(&mut scan.scheme, &mut scan.dup_pseudo);
+      if value.eq_ignore_ascii_case(b"http") || value.eq_ignore_ascii_case(b"https") {
+        scan.scheme_requires_authority = true;
+      }
+    }
     "path" => set_once(&mut scan.path, &mut scan.dup_pseudo),
-    "authority" => set_once(&mut scan.authority, &mut scan.dup_pseudo),
+    "authority" => {
+      set_once(&mut scan.authority, &mut scan.dup_pseudo);
+      if value.is_empty() {
+        scan.authority_empty = true;
+      }
+      scan.authority_fp = FieldFingerprint::of_bytes(value);
+    }
     "status" => {
       set_once_value(
         &mut scan.status,
@@ -571,6 +611,23 @@ fn set_once(flag: &mut bool, dup: &mut bool) {
     *dup = true;
   }
   *flag = true;
+}
+
+/// Records a regular `host` header field for RFC 9114 §4.3.1 authority validation.
+///
+/// Pseudo-headers precede regular fields, so `scan.authority` and `scan.authority_fp`
+/// are already populated when this runs on any structurally ordered field section.
+fn record_host(scan: &mut Scan, value: &[u8]) {
+  if scan.saw_host {
+    scan.dup_host = true;
+  }
+  scan.saw_host = true;
+  if value.is_empty() {
+    scan.host_empty = true;
+  }
+  if scan.authority && FieldFingerprint::of_bytes(value) != scan.authority_fp {
+    scan.host_mismatch = true;
+  }
 }
 
 /// Stores a derived value for an at-most-once pseudo-header (`:method` CONNECT
@@ -712,13 +769,25 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
       }
     }
   } else {
-    // A normal method: :scheme + :path required; :authority is optional; a stray
-    // :protocol (only valid with CONNECT) is rejected.
-    if scan.scheme && scan.path && scan.protocol.is_none() {
-      Ok(())
-    } else {
-      Err(H3Error::MessageError)
+    // A normal method: :scheme + :path required; a stray :protocol (only valid with
+    // CONNECT) is rejected. For `http` and `https` (RFC 9114 §4.3.1), either
+    // `:authority` or `host` MUST be present, whichever is present MUST be non-empty,
+    // and if both are present they MUST carry the same value.
+    if !(scan.scheme && scan.path && scan.protocol.is_none()) {
+      return Err(H3Error::MessageError);
     }
+    if scan.scheme_requires_authority {
+      let has_target = scan.authority || scan.saw_host;
+      if !has_target
+        || scan.authority_empty
+        || scan.host_empty
+        || scan.dup_host
+        || scan.host_mismatch
+      {
+        return Err(H3Error::MessageError);
+      }
+    }
+    Ok(())
   }
 }
 
@@ -827,14 +896,18 @@ fn response_is_interim_with(
 ///
 /// RFC 9114 §7.2.5 asks a client to act on a mismatch it detects and does not
 /// oblige it to detect every possible difference.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct FieldFingerprint {
   lo: u64,
   hi: u64,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+impl Default for FieldFingerprint {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl FieldFingerprint {
   /// Initial digest state using two distinct 64-bit FNV-1a / golden-ratio seeds.
   pub(crate) const fn new() -> Self {
@@ -845,7 +918,7 @@ impl FieldFingerprint {
   }
 
   /// Digests a single byte slice (used for zero-allocation `:authority` vs
-  /// `Host` consistency verification in `PUSH_PROMISE` validation).
+  /// `Host` consistency verification).
   pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
     let mut fp = Self::new();
     fp.mix_len(bytes.len());
@@ -857,6 +930,7 @@ impl FieldFingerprint {
 
   /// Mixes one `(name, value)` header pair into the digest, length-delimiting
   /// both values so boundaries and field order remain unambiguous.
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn update(&mut self, name: &str, value: &[u8]) {
     self.mix_len(name.len());
     for &b in name.as_bytes() {
@@ -1106,6 +1180,7 @@ pub(crate) fn validate_push_promise_connection(
           if name == "content-length" {
             has_cl = true;
           } else if name == "host" {
+            record_host(&mut scan, value);
             if saw_host || !authority_ok || FieldFingerprint::of_bytes(value) != authority_fp {
               target_err = true;
             }
@@ -1229,6 +1304,7 @@ impl OutboundPushScan {
       if name == "content-length" {
         self.has_cl = true;
       } else if name == "host" {
+        record_host(&mut self.scan, value);
         if self.saw_host
           || !self.authority_ok
           || FieldFingerprint::of_bytes(value) != self.authority_fp

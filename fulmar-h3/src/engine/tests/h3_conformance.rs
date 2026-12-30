@@ -471,6 +471,7 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
 
   // 1. Exact h3spec raw QPACK wire payloads for pseudo-header violations.
   let raw_bad_headers: &[(&str, &[u8])] = &[
+    ("missing :authority and host", b"\x00\x00\xd1\xd7\xc1"),
     (
       "duplicated :method",
       b"\x00\x00\xd1\xd7\x50\x09127.0.0.1\xc1\xd1",
@@ -507,7 +508,7 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
     );
   }
 
-  // 2. Missing mandatory pseudo-headers.
+  // 2. Missing mandatory pseudo-headers and HTTP(S) authority/host rules.
   let missing_cases: &[(&str, &[(&str, &str)])] = &[
     (
       "missing :method",
@@ -531,6 +532,38 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
         (":method", "GET"),
         (":scheme", "https"),
         (":authority", "localhost"),
+      ],
+    ),
+    (
+      "HTTPS missing :authority and host",
+      &[(":method", "GET"), (":scheme", "HTTPS"), (":path", "/")],
+    ),
+    (
+      "empty :authority",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", ""),
+        (":path", "/"),
+      ],
+    ),
+    (
+      "empty host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "mismatched :authority and host",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", "/"),
+        ("host", "b.example"),
       ],
     ),
     ("CONNECT missing :authority", &[(":method", "CONNECT")]),
@@ -640,6 +673,67 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
       .expect("te: trailers must be accepted");
     let got = server.take_request(key).unwrap();
     assert_eq!(got.head().fields().get("te"), Some(b"trailers".as_slice()));
+    server.release(net.now(), key);
+    assert_clean_engine(&mut server, &[sid]);
+  }
+
+  // 4b. Valid HTTP(S) authority/host forms: `host` alone, matching `:authority` + `host`, and uppercase `HTTPS`.
+  for &(label, fields, expected_auth) in &[
+    (
+      "host alone",
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/host-only"),
+        ("host", "host-only.example"),
+      ][..],
+      "host-only.example",
+    ),
+    (
+      "matching :authority and host",
+      &[
+        (":method", "GET"),
+        (":scheme", "HTTPS"),
+        (":authority", "both.example"),
+        (":path", "/both"),
+        ("host", "both.example"),
+      ][..],
+      "both.example",
+    ),
+  ] {
+    seed += 1;
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
+    let req = peer.open_bi().unwrap();
+    peer
+      .write(req, &encode_static_headers_frame(fields))
+      .unwrap();
+    peer.finish(req);
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+    );
+    let key = evs
+      .iter()
+      .find_map(|e| match *e {
+        Event::Head(k) => Some(k),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("{label}: request must be accepted"));
+    let got = server.take_request(key).unwrap();
+    assert_eq!(got.head().authority(), expected_auth, "{label}");
     server.release(net.now(), key);
     assert_clean_engine(&mut server, &[sid]);
   }
