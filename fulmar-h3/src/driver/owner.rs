@@ -1644,20 +1644,19 @@ where
           !was_ended && port.cell_ended && port.datagrams.is_some(),
         )
       };
-      if cell_just_ended {
-        if let Some(dg) = self
+      if cell_just_ended
+        && let Some(dg) = self
           .ports
           .as_ref()
           .and_then(|p| p.get(key))
           .and_then(|p| p.datagrams.clone())
-        {
-          with_wake(lease, |wake| {
-            drain_engine_datagrams(key, &dg, &mut self.engine, wake);
-            if let Some(w) = dg.end_in() {
-              wake.push(w);
-            }
-          });
-        }
+      {
+        with_wake(lease, |wake| {
+          drain_engine_datagrams(key, &dg, &mut self.engine, wake);
+          if let Some(w) = dg.end_in() {
+            wake.push(w);
+          }
+        });
       }
       match outcome {
         FillOutcome::Done => self.on_fill_done(key, now),

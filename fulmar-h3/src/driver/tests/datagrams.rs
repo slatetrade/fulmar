@@ -474,15 +474,21 @@ async fn settings_come_late() {
 
     let pump_peer = |peer: &mut BarePeer, sock: &SimSocket| {
       let now = LazyTimer::<TokioRuntime>::now();
-      let mut rx_bufs = [vec![0u8; 4096]];
-      let mut slices = [IoSliceMut::new(&mut rx_bufs[0])];
+      let mut rx_buf = vec![0u8; 4096];
       let mut metas = [quinn_udp::RecvMeta::default()];
       let mut cx = Context::from_waker(Waker::noop());
-      while let Poll::Ready(Ok(n)) = sock.poll_recv(&mut cx, &mut slices, &mut metas) {
+      loop {
+        let n = {
+          let mut slices = [IoSliceMut::new(&mut rx_buf)];
+          match sock.poll_recv(&mut cx, &mut slices, &mut metas) {
+            Poll::Ready(Ok(n)) => n,
+            _ => break,
+          }
+        };
         if n == 0 {
           break;
         }
-        peer.handle_datagram(now, metas[0].addr, &rx_bufs[0][..metas[0].len]);
+        peer.handle_datagram(now, metas[0].addr, &rx_buf[..metas[0].len]);
       }
       if peer.poll_timeout().is_some_and(|t| t <= now) {
         peer.handle_timeout(now);
