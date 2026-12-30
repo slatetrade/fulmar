@@ -8,6 +8,7 @@ pub(crate) mod ports;
 pub(crate) mod served;
 pub(crate) mod server;
 pub(crate) mod socket;
+pub(crate) mod tunnel;
 pub(crate) mod udp;
 
 pub use client::{ClientConnection, ClientDriver, Connecting};
@@ -16,6 +17,7 @@ pub use server::{
   BodyWriter, Driver, EndpointHandle, Exchange, Responder, ServerConnection, ServerEndpoint,
   ServerError,
 };
+pub use tunnel::{Switch, Tunnel};
 pub use udp::Udp;
 
 #[cfg(test)]

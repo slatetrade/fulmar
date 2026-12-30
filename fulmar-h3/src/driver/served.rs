@@ -10,6 +10,7 @@ use crate::{
     owner::Hub,
     ports::{Port, Ports, ServerPort, Table},
     server::{ServerConn, ServerExchange, ServerResponder},
+    tunnel::OutboundCell,
   },
   engine::{
     BodyRead, BodyRule, Code, ConnId, Engine, InboundRequest, SendRefused, Server, StreamKey,
@@ -50,6 +51,13 @@ pub(crate) struct RespondCmd {
   pub(crate) length: BodyLength,
   pub(crate) body: RespondBody,
   pub(crate) stays: bool,
+}
+
+/// Boxed payload for `Command::Upgrade`.
+pub(crate) struct UpgradeCmd<S: Sharing> {
+  pub(crate) key: StreamKey,
+  pub(crate) head: ResponseHead,
+  pub(crate) out: S::Ref<OutboundCell<S>>,
 }
 
 pub(crate) type InformCmd = (StreamKey, ResponseHead);

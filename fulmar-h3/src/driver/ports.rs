@@ -3,9 +3,12 @@
 #[cfg(fulmar_loom)]
 use crate::driver::body::{LoomFault, loom_fault};
 use crate::{
-  driver::body::{
-    BodyReader, COLLECT_READ_CHUNK, Collect, CollectAnswer, Received, known_body, refused_collect,
-    yield_now,
+  driver::{
+    body::{
+      BodyReader, COLLECT_READ_CHUNK, Collect, CollectAnswer, Received, known_body,
+      refused_collect, yield_now,
+    },
+    tunnel::{OutboundCell, TunnelInner},
   },
   engine::{BodyRead, Client, ConnId, StreamKey},
 };
@@ -38,6 +41,11 @@ pub(crate) enum OpenBody {
   /// Channel backed by a caller-polled pump; cannot be reconstructed into a [`Request`] once the
   /// `Open` push has been accepted.
   Pumped(BodyReceiver),
+  /// Extended or plain `CONNECT` tunnel; cells are created once the server answers `2xx`.
+  Tunnel {
+    extended: bool,
+    orig_head: Option<Box<RequestHead>>,
+  },
 }
 
 /// Request queued from a client handle to the owner through `Hub::inbox`.
@@ -57,17 +65,31 @@ impl<S: Sharing> Open<S> {
       OpenBody::Known { data, trailers } => known_body(data, trailers),
       OpenBody::Channel(rx) => Body::from_source(BodyParts::Channel(rx).into_source()),
       OpenBody::Pumped(_) => return None,
+      OpenBody::Tunnel {
+        extended,
+        orig_head,
+      } => {
+        return if extended {
+          let head = orig_head.map_or(self.head, |h| *h);
+          Some(Request::from_parts(head, Body::empty(), self.options))
+        } else {
+          None
+        };
+      }
     };
     Some(Request::from_parts(self.head, body, self.options))
   }
 }
 
-/// Answer delivered from the owner to a waiting `SendRequest` future via its [`Reply`].
+/// Answer delivered from the owner to a waiting `SendRequest`, `OpenTunnel`, or `ConnectTo` future
+/// via its [`Reply`].
 pub(crate) enum OwnerAnswer<S: Sharing> {
   /// Complete response body of at most 16 KiB returned inline without an [`InboundCell`].
   Full(ResponseHead, Bytes, Option<Box<Fields>>),
   /// Streamed response backed by an [`InboundCell`] and [`Received`] body source.
   Streamed(ResponseHead, Box<Received<Client, S>>),
+  /// Accepted `CONNECT` tunnel backed by inbound and outbound cells.
+  Tunnel(ResponseHead, Box<TunnelInner<S>>),
   /// Request failed before a final response head arrived.
   Err(SendError),
 }
@@ -80,6 +102,10 @@ pub(crate) enum PortBody {
   },
   Channel,
   Pumped,
+  Tunnel {
+    extended: bool,
+    orig_head: Option<Box<RequestHead>>,
+  },
 }
 
 /// Active owner-side body collection state started by `Command::Collect`.
@@ -229,11 +255,16 @@ impl<S: Sharing> ServerPort<S> {
 }
 
 /// Owner-side state for one active HTTP/3 exchange (generic over role-specific `P`).
+// A tunnel is an exchange whose body never ends. It goes through the same ports, `fill_port`,
+// `settle` and commands, holds one of the `max_request_streams` places, keeps the connection from
+// being idle, and is cut when `drain`, or the time of a stop, is over.
 pub(crate) struct Port<S: Sharing, P = ClientPort<S>> {
   pub(crate) role: P,
   pub(crate) receiver: Option<BodyReceiver>,
+  pub(crate) out: Option<S::Ref<OutboundCell<S>>>,
   pub(crate) waker: Option<Waker>,
   pub(crate) wants: bool,
+  pub(crate) tunnel: bool,
   pub(crate) cell: Option<S::Ref<InboundCell<S>>>,
   pub(crate) arrived: VecDeque<Bytes>,
   pub(crate) end: Option<Result<Option<Fields>, Error>>,
@@ -262,8 +293,10 @@ impl<S: Sharing> Port<S, ClientPort<S>> {
         chunk_taken: false,
       },
       receiver,
+      out: None,
       waker: None,
       wants: true,
+      tunnel: false,
       cell: None,
       arrived: VecDeque::new(),
       end: None,
@@ -289,6 +322,21 @@ impl<S: Sharing> Port<S, ClientPort<S>> {
         Body::from_source(BodyParts::Channel(rx).into_source())
       }
       PortBody::Pumped => return None,
+      PortBody::Tunnel {
+        extended,
+        orig_head,
+      } => {
+        return if extended {
+          let ret_head = orig_head.map_or(head, |h| *h);
+          Some(Request::from_parts(
+            ret_head,
+            Body::empty(),
+            self.role.options,
+          ))
+        } else {
+          None
+        };
+      }
     };
     Some(Request::from_parts(head, body, self.role.options))
   }
@@ -304,8 +352,10 @@ impl<S: Sharing> Port<S, ServerPort<S>> {
     Self {
       role: ServerPort::new(max_body, expects),
       receiver: None,
+      out: None,
       waker: None,
       wants: true,
+      tunnel: false,
       cell: None,
       arrived: VecDeque::new(),
       end: None,
@@ -834,7 +884,11 @@ pub(crate) fn settle_port<S: Sharing, R: BodyReader>(
   reader: &mut R,
 ) -> bool {
   let can_remove = ports.get(key).is_some_and(|port| {
-    port.role.reply.is_none() && !port.reads && port.collecting.is_none() && port.receiver.is_none()
+    port.role.reply.is_none()
+      && !port.reads
+      && port.collecting.is_none()
+      && port.receiver.is_none()
+      && port.out.is_none()
   });
   if !can_remove {
     return false;
@@ -1072,7 +1126,13 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
       }
     }
 
-    // Dropping `receiver` wakes any blocked `BodySender::send` or `BodySender::closed`.
+    // Dropping `receiver` wakes any blocked `BodySender::send` or `BodySender::closed`; failing
+    // `out` wakes any blocked `Tunnel::poll_write`.
+    if let Some(out) = port.out.take()
+      && let Some(w) = out.fail()
+    {
+      wake.push(w);
+    }
     let _ = port.receiver.take();
     port.waker = None;
     if let Some(r) = reader.as_deref_mut() {

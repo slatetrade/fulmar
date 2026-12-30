@@ -91,6 +91,7 @@ reactor = [
   "std",
   "fulmar-h1?/websocket",
   "fulmar-h2?/websocket",
+  "fulmar-h3?/websocket",
   "fulmar-http?/websocket",
 ]
 tokio = [
@@ -148,6 +149,7 @@ platform-roots = [
 deflate = [
   "websocket-proto?/deflate",
   "fulmar-h2?/deflate",
+  "fulmar-h3?/deflate",
   "fulmar-reactor?/deflate",
   "fulmar-compio?/deflate",
 ]

@@ -271,7 +271,7 @@ fn run_finish_loom(
             HowRead::Whole => {
               let _ = settle_port(ports, k, reader);
             }
-            HowRead::Cut => {
+            HowRead::Cut | HowRead::Closed => {
               let _ = cut_port(ports, k, reader);
             }
           }
@@ -392,7 +392,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
               HowRead::Whole => {
                 let _ = settle_port(&mut ports, k, &mut fake);
               }
-              HowRead::Cut => {
+              HowRead::Cut | HowRead::Closed => {
                 let _ = cut_port(&mut ports, k, &mut fake);
               }
             }
@@ -586,7 +586,7 @@ fn run_owner_goes_case(kind: OwnerGoKind, stop_after_step: usize, bound: usize) 
               HowRead::Whole => {
                 let _ = settle_port(&mut ports, k, &mut fake);
               }
-              HowRead::Cut => {
+              HowRead::Cut | HowRead::Closed => {
                 let _ = cut_port(&mut ports, k, &mut fake);
               }
             }

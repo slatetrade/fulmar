@@ -44,7 +44,8 @@ mod driver;
 )]
 pub use driver::{
   BodyWriter, ClientConnection, ClientDriver, Connecting, Dialing, Driver, EndpointHandle,
-  Exchange, H3, Never, Responder, ServerConnection, ServerEndpoint, ServerError, Udp,
+  Exchange, H3, Never, Responder, ServerConnection, ServerEndpoint, ServerError, Switch, Tunnel,
+  Udp,
 };
 
 /// HTTP/3 driver bindings for the `tokio` runtime.
