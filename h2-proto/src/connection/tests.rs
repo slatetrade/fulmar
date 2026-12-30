@@ -5386,13 +5386,19 @@ fn a_head_that_fails_leaves_the_tables_in_step() {
     ("x-five", "5555 5555 5555"),
   ]);
   // The tables hold nothing, one entry, three, or all.
-  for table in [0, 60, 170, 4_096] {
-    for is_resized in [false, true] {
+  // Under Miri, run a smaller grid so the test fits the per-test budget.
+  let (tables, resized, no_room_step) = if cfg!(miri) {
+    (&[170][..], &[true][..], 12)
+  } else {
+    (&[0, 60, 170, 4_096][..], &[false, true][..], 3)
+  };
+  for &table in tables {
+    for &is_resized in resized {
       let places = failing.len();
       let faults = (0..=places)
         .flat_map(|at| [Fault::Wrong(at), Fault::Long(at)])
         // The block takes 71 octets at least.
-        .chain((0..70).step_by(3).map(Fault::NoRoom));
+        .chain((0..70).step_by(no_room_step).map(Fault::NoRoom));
       for fault in faults {
         let (mut client, mut server) = pair_with_tables(table);
         arrives(&mut client, &mut server, &first);
@@ -5441,7 +5447,7 @@ mod in_step {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 2 } else { 128 },
+      cases: if cfg!(miri) { 1 } else { 128 },
       failure_persistence: None,
       ..ProptestConfig::default()
     })]

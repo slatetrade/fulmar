@@ -95,7 +95,8 @@ mod heads {
 
   #[test]
   fn what_changes_with_each_request_goes_in_once() {
-    let heads: Vec<_> = (0..300u64)
+    let count = if cfg!(miri) { 150u64 } else { 300u64 };
+    let heads: Vec<_> = (0..count)
       .map(|i| {
         let token = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         vec![

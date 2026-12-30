@@ -35,6 +35,15 @@ pub struct EntryMeta {
 }
 
 impl EntryMeta {
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  pub(super) const EMPTY: Self = Self {
+    name_offset: 0,
+    name_len: 0,
+    value_len: 0,
+    tag: Tag::NONE,
+    seen: Seen::EMPTY,
+  };
+
   #[inline]
   pub(super) const fn tag(&self) -> Tag {
     self.tag
@@ -518,6 +527,13 @@ impl<M: Memory> Table<M> {
     entries.get(self.slot(rel_index, entries.len())?)
   }
 
+  /// Returns the live entry descriptor at `rel_index` without comparing octets.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  #[inline]
+  pub(super) fn entry_for_test(&self, rel_index: usize) -> Option<&EntryMeta> {
+    self.entry(rel_index)
+  }
+
   /// Where the entry lies in the ring, which has `cap` places.
   #[inline]
   fn slot(&self, rel_index: usize, cap: usize) -> Option<usize> {
@@ -699,6 +715,20 @@ impl<M: Memory> Table<M> {
       self.state.clear();
       self.memory.release();
     }
+    Ok(())
+  }
+
+  /// Planted-fault helper: lowers `max_size` without evicting entries that no
+  /// longer fit.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  pub(super) fn set_max_size_without_evict_for_test(
+    &mut self,
+    new_max: u32,
+  ) -> Result<(), HpackError> {
+    if new_max > self.memory.limit() {
+      return Err(HpackError::TableCapacityExceeded);
+    }
+    self.state.max_size = new_max;
     Ok(())
   }
 
