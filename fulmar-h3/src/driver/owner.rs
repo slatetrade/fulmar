@@ -3063,6 +3063,26 @@ where
           with_wake(lease, |wake| served::respond(*cmd, ports, &mut ops, wake));
         }
       }
+      Command::Upgrade(cmd) => {
+        if let Some(ports) = self.ports.as_mut() {
+          let mut ops = EngineServerOps {
+            engine: &mut self.engine,
+            now,
+          };
+          with_wake(lease, |wake| served::upgrade(*cmd, ports, &mut ops, wake));
+        } else {
+          push_or_wake(lease, cmd.out.fail());
+        }
+      }
+      Command::Wrote(key) => {
+        if let Some(ports) = self.ports.as_mut() {
+          let mut ops = EngineServerOps {
+            engine: &mut self.engine,
+            now,
+          };
+          let _ = with_wake(lease, |wake| served::feed(key, ports, &mut ops, wake));
+        }
+      }
       Command::WriterReleased(key) => {
         if let Some(ports) = self.ports.as_mut() {
           let mut ops = EngineServerOps {
@@ -3162,8 +3182,13 @@ where
               }
               served::settle(key, ports, &mut ops);
             }
-            HowRead::Cut | HowRead::Closed => {
+            HowRead::Cut => {
               served::stop_reading_port(key, ports, &mut ops);
+            }
+            HowRead::Closed => {
+              with_wake(lease, |wake| {
+                served::released_closed(key, ports, &mut ops, wake)
+              });
             }
           }
         }
@@ -3525,6 +3550,11 @@ where
         }
         Command::Collect(col) => {
           if let Some(w) = col.reply.put(Err(end_err.clone())) {
+            wake.push(w);
+          }
+        }
+        Command::Upgrade(up) => {
+          if let Some(w) = up.out.fail() {
             wake.push(w);
           }
         }

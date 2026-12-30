@@ -15,7 +15,7 @@ pub use client::{ClientConnection, ClientDriver, Connecting};
 pub use pooled::{Dialing, H3, Never};
 pub use server::{
   BodyWriter, Driver, EndpointHandle, Exchange, Responder, ServerConnection, ServerEndpoint,
-  ServerError,
+  ServerError, UpgradeError,
 };
 pub use tunnel::{Switch, Tunnel};
 pub use udp::Udp;

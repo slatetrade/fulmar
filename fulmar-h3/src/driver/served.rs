@@ -259,41 +259,65 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
   };
 
   let mut port = Port::new_server(state.max_body, expects, content_length, state.body_limit);
-  let body = if is_connect {
-    Body::empty()
-  } else if is_end {
-    known_body(Bytes::new(), engine.take_trailers(key))
+  let (body, responder) = if is_connect {
+    let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
+    #[cfg(feature = "websocket")]
+    let connect_head = req_head
+      .protocol()
+      .is_some()
+      .then(|| Box::new(req_head.clone()));
+    port.cell = Some(cell.clone());
+    port.reads = true;
+    (
+      Body::empty(),
+      ServerResponder::new_connect(
+        hub.clone(),
+        key,
+        hub.extra.max_interim,
+        cell,
+        #[cfg(feature = "websocket")]
+        connect_head,
+      ),
+    )
   } else {
-    let mut first = Vec::new();
-    match engine.read_body_into(key, SMALL_BODY_LIMIT, &mut first) {
-      Ok(BodyRead::End)
-        if first.len() <= SMALL_BODY_LIMIT
-          && state.max_body.is_none_or(|lim| {
-            (first.len() as u64) <= lim && content_length.is_none_or(|cl| cl <= lim)
-          }) =>
-      {
-        known_body(Bytes::from(first), engine.take_trailers(key))
-      }
-      other => {
-        let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
-        let length = content_length.map_or(BodyLength::Unknown, BodyLength::Exact);
-        if !first.is_empty() {
-          port.arrived.push_back(Bytes::from(first));
+    let body = if is_end {
+      known_body(Bytes::new(), engine.take_trailers(key))
+    } else {
+      let mut first = Vec::new();
+      match engine.read_body_into(key, SMALL_BODY_LIMIT, &mut first) {
+        Ok(BodyRead::End)
+          if first.len() <= SMALL_BODY_LIMIT
+            && state.max_body.is_none_or(|lim| {
+              (first.len() as u64) <= lim && content_length.is_none_or(|cl| cl <= lim)
+            }) =>
+        {
+          known_body(Bytes::from(first), engine.take_trailers(key))
         }
-        port.end = match other {
-          Ok(BodyRead::End) => Some(Ok(engine.take_trailers(key))),
-          Ok(BodyRead::More | BodyRead::Wait) => None,
-          Err(err) => Some(Err(err)),
-        };
-        port.cell = Some(cell.clone());
-        port.reads = true;
-        Body::from_source(Box::new(Received::new(hub.clone(), key, cell, length)))
+        other => {
+          let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
+          let length = content_length.map_or(BodyLength::Unknown, BodyLength::Exact);
+          if !first.is_empty() {
+            port.arrived.push_back(Bytes::from(first));
+          }
+          port.end = match other {
+            Ok(BodyRead::End) => Some(Ok(engine.take_trailers(key))),
+            Ok(BodyRead::More | BodyRead::Wait) => None,
+            Err(err) => Some(Err(err)),
+          };
+          port.cell = Some(cell.clone());
+          port.reads = true;
+          Body::from_source(Box::new(Received::new(hub.clone(), key, cell, length)))
+        }
       }
-    }
+    };
+    (
+      body,
+      ServerResponder::new(hub.clone(), key, hub.extra.max_interim, false, is_head),
+    )
   };
 
   let exchange = ServerExchange {
-    responder: ServerResponder::new(hub.clone(), key, hub.extra.max_interim, is_connect, is_head),
+    responder,
     request: Request::from_parts(req_head, body, RequestOptions::default()),
     info: Arc::clone(&conn.info),
   };
@@ -429,6 +453,56 @@ pub(crate) fn respond<S: Sharing, E: ServerEngine>(
   }
 }
 
+/// Processes `Command::Upgrade`: sends the `2xx` head, attaches the tunnel's outbound cell, and
+/// starts reading incoming tunnel bytes.
+pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
+  cmd: UpgradeCmd<S>,
+  ports: &mut Ports<S, ServerPort<S>>,
+  engine: &mut E,
+  wake: &mut Vec<Waker>,
+) {
+  let UpgradeCmd { key, head, out } = cmd;
+  let Some(port) = ports.get_mut(key) else {
+    if let Some(w) = out.fail() {
+      wake.push(w);
+    }
+    return;
+  };
+  port.role.ours = false;
+  port.role.watch = None;
+
+  match engine.respond(key, &head, BodyLength::Unknown, false) {
+    Ok(_) => {
+      port.role.begun = true;
+      port.tunnel = true;
+      port.body_limit = None;
+      port.out = Some(out);
+      port.wants = true;
+      ports.mark_news(key);
+      let _ = feed(key, ports, engine, wake);
+    }
+    Err(SendRefused::Gone) => {
+      port.role.begun = true;
+      port.tunnel = true;
+      port.body_limit = None;
+      if let Some(w) = out.fail() {
+        wake.push(w);
+      }
+      ports.mark_news(key);
+    }
+    Err(SendRefused::Invalid | SendRefused::NotNow) => {
+      fulmar_trace::warn!(
+        slot = key.index,
+        "invalid HTTP/3 upgrade response; answering 500"
+      );
+      if let Some(w) = out.fail() {
+        wake.push(w);
+      }
+      answer(key, StatusCode::INTERNAL_SERVER_ERROR, ports, engine, wake);
+    }
+  }
+}
+
 /// Sends an empty response with `status` and marks our answer whole.
 pub(crate) fn answer<S: Sharing, E: ServerEngine>(
   key: StreamKey,
@@ -446,13 +520,53 @@ const OMIT_ROUND_BYTES: usize = 32 * 1024;
 /// Maximum discarded chunks per stream in one round for bodyless answers (`HEAD`, `204`, `304`).
 const OMIT_ROUND_PIECES: usize = 64;
 
-/// Feeds outbound chunks from `key`'s channel receiver into `engine`, or discards them if `omit`.
+/// Feeds outbound chunks from `key`'s tunnel cell or channel receiver into `engine`, or discards
+/// them if `omit`.
 pub(crate) fn feed<S: Sharing, E: ServerEngine>(
   key: StreamKey,
   ports: &mut Ports<S, ServerPort<S>>,
   engine: &mut E,
   wake: &mut Vec<Waker>,
 ) -> bool {
+  if ports.get(key).is_some_and(|p| p.out.is_some()) {
+    let Some(taken) = ports
+      .get(key)
+      .and_then(|port| port.out.as_ref().and_then(|out| out.take(port.wants)))
+    else {
+      return false;
+    };
+    if let Some(w) = taken.waker {
+      wake.push(w);
+    }
+    let mut did = false;
+    if !taken.data.is_empty() {
+      did = true;
+      match engine.send(key, Bytes::from(taken.data)) {
+        Ok(more) => {
+          if let Some(port) = ports.get_mut(key) {
+            port.wants = more;
+          }
+        }
+        Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
+          if let Some(out) = ports.get_mut(key).and_then(|p| p.out.take())
+            && let Some(w) = out.fail()
+          {
+            wake.push(w);
+          }
+          return true;
+        }
+      }
+    }
+    if taken.ended {
+      did = true;
+      if let Some(port) = ports.get_mut(key) {
+        port.out = None;
+      }
+      let _ = engine.finish(key, None);
+    }
+    return did;
+  }
+
   let omit = ports.get(key).is_some_and(|p| p.role.omit);
   let mut did = false;
   let mut omitted_bytes: usize = 0;
@@ -610,10 +724,9 @@ pub(crate) fn settle<S: Sharing, E: BodyReader>(
   ports: &mut Ports<S, ServerPort<S>>,
   engine: &mut E,
 ) {
-  if ports
-    .get(key)
-    .is_some_and(|p| !p.role.ours && !p.reads && p.collecting.is_none() && p.receiver.is_none())
-  {
+  if ports.get(key).is_some_and(|p| {
+    !p.role.ours && !p.reads && p.collecting.is_none() && p.receiver.is_none() && p.out.is_none()
+  }) {
     let _ = ports.remove(key);
     engine.release(key);
   }
@@ -643,6 +756,25 @@ pub(crate) fn reset<S: Sharing, E: ServerEngine>(
   engine: &mut E,
   wake: &mut Vec<Waker>,
 ) {
+  if ports.get(key).is_some_and(|p| p.tunnel) {
+    if let Some(mut port) = ports.remove(key) {
+      if let Some(out) = port.out.take()
+        && let Some(w) = out.fail()
+      {
+        wake.push(w);
+      }
+      if let Some(cell) = port.cell.take()
+        && !port.cell_ended
+        && let Some(w) = cell.end(Err(closed_err()))
+      {
+        wake.push(w);
+      }
+      port.reads = false;
+    }
+    engine.reset(key, code);
+    engine.release(key);
+    return;
+  }
   engine.reset(key, code);
   ports.drop_receiver(key);
   if let Some(port) = ports.get_mut(key) {
@@ -651,6 +783,30 @@ pub(crate) fn reset<S: Sharing, E: ServerEngine>(
   }
   fail(key, closed_err(), ports, wake);
   whole(key, ports, engine, wake);
+}
+
+/// Handles `Command::Released(key, HowRead::Closed)` for a server tunnel dropped behind
+/// `poll_close`.
+pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
+  key: StreamKey,
+  ports: &mut Ports<S, ServerPort<S>>,
+  engine: &mut E,
+  wake: &mut Vec<Waker>,
+) {
+  if let Some(mut port) = ports.remove(key) {
+    if let Some(out) = port.out.take() {
+      let taken = out.drain_for_close();
+      if let Some(w) = taken.waker {
+        wake.push(w);
+      }
+      if !taken.data.is_empty() {
+        let _ = engine.send(key, Bytes::from(taken.data));
+      }
+      let _ = engine.finish(key, None);
+    }
+    port.reads = false;
+    engine.release(key);
+  }
 }
 
 /// Handles `Command::WriterReleased(key)`.
@@ -741,6 +897,11 @@ pub(crate) fn failed<S: Sharing, E: BodyReader>(
     if let Some(w) = port.role.watch.take().and_then(|r| r.put(())) {
       wake.push(w);
     }
+    if let Some(out) = port.out.take()
+      && let Some(w) = out.fail()
+    {
+      wake.push(w);
+    }
   }
   ports.drop_receiver(key);
   settle(key, ports, engine);
@@ -823,6 +984,11 @@ pub(crate) fn finish_one_port<S: Sharing>(
   wake: &mut Vec<Waker>,
 ) {
   if let Some(w) = port.role.watch.take().and_then(|r| r.put(())) {
+    wake.push(w);
+  }
+  if let Some(out) = port.out.take()
+    && let Some(w) = out.fail()
+  {
     wake.push(w);
   }
   port.receiver = None;

@@ -6,7 +6,8 @@ use crate::{
   driver::{
     body::pump_source_to_sender,
     owner::{Command, Hub, Owner, PollMode},
-    served::{Next, RespondBody, RespondCmd, ServerHubExtra},
+    served::{Next, RespondBody, RespondCmd, ServerHubExtra, UpgradeCmd},
+    tunnel::{OutboundCell, Tunnel, TunnelInner},
     udp::{
       SERVER_SOCKET_BUFFER_BYTES, Udp,
       sealed::{Udp as SealedUdp, UdpIo},
@@ -24,10 +25,12 @@ use core::{
   time::Duration,
 };
 use fulmar_net::LazyTimer;
+#[cfg(feature = "websocket")]
+use fulmar_proto::RequestHead;
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySender, Bytes, ConnectInfo, Error, ErrorKind, Fields,
   OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
-  mux::{Inbox, PushError, Reply, Sharing, Threads},
+  mux::{InboundCell, Inbox, PushError, Reply, Sharing, Threads},
 };
 use std::{error::Error as StdError, io, net::SocketAddr, sync::Arc};
 
@@ -356,6 +359,9 @@ pub(crate) struct ServerResponder<S: Sharing> {
   peer_gone: bool,
   is_connect: bool,
   is_head: bool,
+  tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
+  #[cfg(feature = "websocket")]
+  connect_head: Option<Box<RequestHead>>,
 }
 
 impl<S: Sharing> ServerResponder<S> {
@@ -377,9 +383,44 @@ impl<S: Sharing> ServerResponder<S> {
       peer_gone: false,
       is_connect,
       is_head,
+      tunnel_inbound: None,
+      #[cfg(feature = "websocket")]
+      connect_head: None,
     }
   }
 
+  pub(crate) fn new_connect(
+    hub: S::Ref<Hub<Server, S>>,
+    key: StreamKey,
+    max_interim: u32,
+    inbound: S::Ref<InboundCell<S>>,
+    #[cfg(feature = "websocket")] connect_head: Option<Box<RequestHead>>,
+  ) -> Self {
+    Self {
+      hub,
+      key,
+      seen: false,
+      answered: false,
+      interim_sent: 0,
+      max_interim,
+      watch: None,
+      peer_gone: false,
+      is_connect: true,
+      is_head: false,
+      tunnel_inbound: Some(inbound),
+      #[cfg(feature = "websocket")]
+      connect_head,
+    }
+  }
+
+  #[cfg(feature = "websocket")]
+  #[inline]
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.connect_head.as_deref()
+  }
+
+  // Only `upgrade` accepts a CONNECT. `respond` and `start` with a 2xx stay `InvalidMessage`, and
+  // the client gets a 500.
   fn reject_connect_2xx(&mut self, status: StatusCode) -> bool {
     if self.is_connect && status.is_success() {
       self.answered = true;
@@ -391,6 +432,39 @@ impl<S: Sharing> ServerResponder<S> {
     } else {
       false
     }
+  }
+
+  pub(crate) async fn upgrade(
+    mut self,
+    response: Response<()>,
+  ) -> Result<TunnelInner<S>, Box<(Error, Option<Self>)>> {
+    if !self.is_connect || !response.head().status().is_success() {
+      return Err(Box::new((invalid_err(), Some(self))));
+    }
+    let Some(inbound) = self.tunnel_inbound.take() else {
+      self.answered = true;
+      return Err(Box::new((closed_err(), None)));
+    };
+    let (head, (), _info) = response.into_parts();
+    let out = OutboundCell::<S>::new();
+    self.answered = true;
+    if let Some(reply) = self.watch.take() {
+      let _ = reply.give_up();
+    }
+    let cmd = Command::Upgrade(Box::new(UpgradeCmd {
+      key: self.key,
+      head,
+      out: out.clone(),
+    }));
+    if tell(&self.hub, cmd).is_err() {
+      return Err(Box::new((closed_err(), None)));
+    }
+    Ok(TunnelInner::new_server(
+      self.hub.clone(),
+      self.key,
+      inbound,
+      out,
+    ))
   }
 
   pub(crate) fn respond(self, response: Response) -> RespondFuture<S> {
@@ -947,6 +1021,11 @@ impl<U: Udp> Driver<U> {
             wake.push(w);
           }
         }
+        Command::Upgrade(up) => {
+          if let Some(w) = up.out.fail() {
+            wake.push(w);
+          }
+        }
         _ => {}
       }
     }
@@ -1201,6 +1280,37 @@ pub struct Responder {
 }
 
 impl Responder {
+  #[cfg(feature = "websocket")]
+  #[inline]
+  pub(crate) fn connect_head(&self) -> Option<&RequestHead> {
+    self.inner.connect_head()
+  }
+
+  /// Accepts a `CONNECT` request, with a `:protocol` or without, answering with a `2xx` head and
+  /// switching the stream into a bidirectional byte [`Tunnel`].
+  ///
+  /// The response is a `2xx` and carries no `content-length`. If the request is not a `CONNECT`
+  /// or `response` is not `2xx`, returns [`UpgradeError`] carrying this responder back so the
+  /// handler can still send a regular HTTP response.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`UpgradeError`] with [`ErrorKind::InvalidMessage`] and the responder still attached
+  /// when the request or response cannot be upgraded, or [`ErrorKind::Closed`] with `None` if the
+  /// server has ended.
+  pub async fn upgrade(self, response: Response<()>) -> Result<Tunnel, UpgradeError> {
+    match self.inner.upgrade(response).await {
+      Ok(inner) => Ok(Tunnel::from_inner(inner)),
+      Err(boxed) => {
+        let (error, inner) = *boxed;
+        Err(UpgradeError::from_upgrade(
+          error,
+          inner.map(|r| Self { inner: r }),
+        ))
+      }
+    }
+  }
+
   /// Sends the whole answer.
   ///
   /// Nothing happens before the first poll. Resolves when the driver has all of it; the socket may
@@ -1274,6 +1384,113 @@ impl Responder {
 impl fmt::Debug for Responder {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     self.inner.fmt(f)
+  }
+}
+
+#[cfg(feature = "websocket")]
+#[derive(Clone, Copy)]
+pub(crate) enum SuggestedStatus {
+  BadRequest,
+  BadVersion,
+  NotImplemented,
+}
+
+/// Boxed interior of [`UpgradeError`] so `Result<_, UpgradeError>` stays pointer-sized.
+struct UpgradeErrorInner {
+  error: Error,
+  responder: Option<Responder>,
+  #[cfg(feature = "websocket")]
+  suggested: SuggestedStatus,
+}
+
+/// Error returned by [`Responder::upgrade`] and, with the `websocket` feature,
+/// `Responder::into_websocket`.
+///
+/// When [`into_responder`](Self::into_responder) yields `Some`, the stream is still open and the
+/// handler may answer it with an ordinary HTTP response (such as `400 Bad Request` or
+/// `501 Not Implemented`). When it yields `None`, the stream or connection has already failed.
+pub struct UpgradeError(Box<UpgradeErrorInner>);
+
+impl UpgradeError {
+  pub(crate) fn from_upgrade(error: Error, responder: Option<Responder>) -> Self {
+    Self(Box::new(UpgradeErrorInner {
+      error,
+      responder,
+      #[cfg(feature = "websocket")]
+      suggested: SuggestedStatus::BadRequest,
+    }))
+  }
+
+  #[cfg(feature = "websocket")]
+  pub(crate) fn from_websocket(
+    error: Error,
+    responder: Option<Responder>,
+    suggested: SuggestedStatus,
+  ) -> Self {
+    Self(Box::new(UpgradeErrorInner {
+      error,
+      responder,
+      suggested,
+    }))
+  }
+
+  /// Why the upgrade failed.
+  pub fn error(&self) -> &Error {
+    &self.0.error
+  }
+
+  /// Returns the [`Responder`] if the request can still be answered, or `None` if the stream or
+  /// connection has failed.
+  pub fn into_responder(self) -> Option<Responder> {
+    self.0.responder
+  }
+
+  /// Builds a refusal response for a failed WebSocket upgrade: `501 Not Implemented` if the
+  /// `:protocol` is not `websocket` (RFC 9220 §3), otherwise `400 Bad Request` with
+  /// `sec-websocket-version: 13` when an unsupported or missing WebSocket version caused the
+  /// failure.
+  #[cfg(feature = "websocket")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
+  pub fn suggested_response(&self) -> Response {
+    match self.0.suggested {
+      SuggestedStatus::NotImplemented => Response::new(StatusCode::NOT_IMPLEMENTED),
+      SuggestedStatus::BadVersion => {
+        let mut response = Response::new(StatusCode::BAD_REQUEST);
+        let _ = response
+          .head_mut()
+          .fields_mut()
+          .append("sec-websocket-version", "13");
+        response
+      }
+      SuggestedStatus::BadRequest => Response::new(StatusCode::BAD_REQUEST),
+    }
+  }
+}
+
+impl From<UpgradeError> for Error {
+  fn from(err: UpgradeError) -> Self {
+    err.0.error
+  }
+}
+
+impl fmt::Display for UpgradeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&self.0.error, f)
+  }
+}
+
+impl fmt::Debug for UpgradeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UpgradeError")
+      .field("error", &self.0.error)
+      .field("has_responder", &self.0.responder.is_some())
+      .finish()
+  }
+}
+
+impl StdError for UpgradeError {
+  fn source(&self) -> Option<&(dyn StdError + 'static)> {
+    self.0.error.source()
   }
 }
 
