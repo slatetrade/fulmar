@@ -286,18 +286,15 @@ jobs:
               ("results_fulmar_quiche.json", "chacha20"),
               ("results_fulmar_quiche.json", "keyupdate"),
           }
-          # Verified upstream quinn-proto 0.11.19 limitations (listed only where a packet trace
-          # has confirmed them):
-          # - PathResponses::push: ngtcp2 sends two PATH_CHALLENGE packets ~50 us apart on NAT
-          #   rebind; quinn-proto deduplicates queued PATH_RESPONSEs per remote SocketAddr and
-          #   replies only to the second token. Path validation and 10 MB transfer succeed, while
-          #   the runner checks only the overwritten first token.
-          # - quinn-rs/quinn#3091: under heavy Initial loss/corruption with PQ X25519MLKEM768
-          #   ServerHello split across two Initial packets, quinn-proto server can stall
-          #   retransmitting the lost Initial fragment behind Handshake packets filling cwnd.
+          # Verified upstream quinn-proto 0.11.19 limitations (listed only where confirmed by
+          # packet traces):
+          # - rebind-port / rebind-addr: quinn-proto answers only the newest of several path
+          #   challenges.
+          # - quinn-rs/quinn#3091: under heavy Initial loss/corruption with a split PQ
+          #   ServerHello, a quinn-proto server can stall retransmitting the lost Initial fragment.
           known_upstream_xfail = {
-              ("results_ngtcp2_fulmar.json", "rebind-port"): "upstream quinn-proto PathResponses::push",
-              ("results_ngtcp2_fulmar.json", "rebind-addr"): "upstream quinn-proto PathResponses::push",
+              ("results_ngtcp2_fulmar.json", "rebind-port"): "quinn-proto answers only the newest of several path challenges",
+              ("results_ngtcp2_fulmar.json", "rebind-addr"): "quinn-proto answers only the newest of several path challenges",
               ("results_fulmar_quiche.json", "handshakeloss"): "upstream quinn-rs/quinn#3091",
               ("results_fulmar_quiche.json", "handshakecorruption"): "upstream quinn-rs/quinn#3091",
               ("results_fulmar_quic-go.json", "handshakeloss"): "upstream quinn-rs/quinn#3091",
