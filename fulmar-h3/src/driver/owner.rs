@@ -250,6 +250,7 @@ pub(crate) struct ClientHubStats {
   opened: AtomicU32,
   failed: AtomicU32,
   unreachable: AtomicU32,
+  answers_dropped: AtomicU32,
   streams: AtomicU32,
   surprises: AtomicU32,
   connections: AtomicU8,
@@ -270,6 +271,7 @@ impl HubStatsOps for ClientHubStats {
       opened: AtomicU32::new(u32::try_from(stats.opened).unwrap_or(u32::MAX)),
       failed: AtomicU32::new(u32::try_from(stats.failed).unwrap_or(u32::MAX)),
       unreachable: AtomicU32::new(u32::try_from(stats.unreachable).unwrap_or(u32::MAX)),
+      answers_dropped: AtomicU32::new(u32::try_from(stats.answers_dropped).unwrap_or(u32::MAX)),
       streams: AtomicU32::new(u32::try_from(stats.streams).unwrap_or(u32::MAX)),
       surprises: AtomicU32::new(u32::try_from(stats.surprises).unwrap_or(u32::MAX)),
       connections: AtomicU8::new(u8::try_from(stats.connections).unwrap_or(u8::MAX)),
@@ -312,6 +314,7 @@ impl HubStatsOps for ClientHubStats {
     update_u32!(opened);
     update_u32!(failed);
     update_u32!(unreachable);
+    update_u32!(answers_dropped);
     update_u32!(streams);
     update_u32!(surprises);
     update_u8!(connections);
@@ -334,7 +337,7 @@ impl HubStatsOps for ClientHubStats {
       handshakes_failed: u64::from(self.handshakes_failed.load(Ordering::Relaxed)),
       foreign: 0,
       foreign_dropped: 0,
-      answers_dropped: 0,
+      answers_dropped: u64::from(self.answers_dropped.load(Ordering::Relaxed)),
       panics: u64::from(self.panics.load(Ordering::Relaxed)),
       endpoint_panics: u64::from(self.endpoint_panics.load(Ordering::Relaxed)),
       unreachable: u64::from(self.unreachable.load(Ordering::Relaxed)),
