@@ -73,3 +73,12 @@ pub use frame::{
   PathResponseFrame, ResetStreamFrame, RetireConnectionIdFrame, StopSendingFrame,
   StreamDataBlockedFrame, StreamDir, StreamFrame, StreamsBlockedFrame,
 };
+
+/// QUIC transport parameters codec (RFC 9000 §7.4, §18; RFC 9221 §3).
+pub mod transport_params;
+pub use transport_params::{
+  DEFAULT_ACK_DELAY_EXPONENT, DEFAULT_ACTIVE_CONNECTION_ID_LIMIT, DEFAULT_MAX_ACK_DELAY,
+  DEFAULT_MAX_UDP_PAYLOAD_SIZE, EndpointRole, MAX_ACK_DELAY_EXPONENT, MAX_MAX_ACK_DELAY,
+  MIN_ACTIVE_CONNECTION_ID_LIMIT, MIN_MAX_UDP_PAYLOAD_SIZE, PreferredAddress, TransportParameters,
+  TransportParamsError,
+};
