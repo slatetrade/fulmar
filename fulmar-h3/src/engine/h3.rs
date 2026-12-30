@@ -511,9 +511,9 @@ impl<Ro: Role> Conn<Ro> {
 
     // body: tracks elapsed wait while `s.rx` is `Body` and held; expiry is suppressed while bytes
     // wait to be read (`s.waits || !s.kept.is_empty()`), and the interval only restarts on actual
-    // body octets or `wait_longer`.
+    // body octets or `wait_longer`. Tunnels have no body clock.
     let mut renotify_body_late = false;
-    if s.rx == RxState::Body && s.holds() {
+    if s.rx == RxState::Body && s.holds() && !s.tunnel {
       if !s.waits && s.kept.is_empty() {
         if s.clk_body.is_none() && !s.body_late_sent {
           s.clk_body = Some(now);
@@ -649,7 +649,7 @@ impl<Ro: Role> Conn<Ro> {
       let Some(s) = self.streams.get_mut(slot) else {
         return;
       };
-      if s.rx != RxState::Body || !s.holds() {
+      if s.rx != RxState::Body || !s.holds() || s.tunnel {
         return;
       }
       s.body_late_sent = false;

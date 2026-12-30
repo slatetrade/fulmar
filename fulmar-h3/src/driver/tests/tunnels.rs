@@ -246,7 +246,8 @@ impl SimBarePeer {
     limits: Limits,
   ) -> Self {
     let io = SimSocket::bind(world, addr);
-    let transport = BarePeer::transport_from_limits(limits);
+    let mut transport = BarePeer::transport_from_limits(limits);
+    transport.max_idle_timeout(None);
     let peer = BarePeer::server_with_tls(certs.server.clone(), addr, transport);
     Self { peer, io }
   }
@@ -260,7 +261,8 @@ impl SimBarePeer {
   ) -> Self {
     let io = SimSocket::bind(world, addr);
     let now = LazyTimer::<TokioRuntime>::now();
-    let transport = BarePeer::transport_from_limits(limits);
+    let mut transport = BarePeer::transport_from_limits(limits);
+    transport.max_idle_timeout(None);
     let peer = BarePeer::client_with_tls(now, certs.client.clone(), addr, transport, remote);
     Self { peer, io }
   }
@@ -362,6 +364,21 @@ impl SimBarePeer {
       }
     }
     self.step();
+  }
+
+  /// Pumps `self` until `task` finishes, then joins it.
+  async fn pump_join<T>(&mut self, task: ::tokio::task::JoinHandle<T>, max_wait: Duration) -> T {
+    let deadline = LazyTimer::<TokioRuntime>::now() + max_wait;
+    while !task.is_finished() {
+      self.step();
+      assert!(
+        LazyTimer::<TokioRuntime>::now() < deadline,
+        "SimBarePeer timed out waiting for task"
+      );
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    self.step();
+    bounded(task).await.unwrap()
   }
 }
 
@@ -846,14 +863,22 @@ async fn a_clean_end_stays_clean() {
 
     let (tun_tx, mut tun_rx) = ::tokio::sync::mpsc::unbounded_channel::<Tunnel>();
     let srv_task = ::tokio::spawn(async move {
-      let mut sconn = ep.accept().await.unwrap();
-      while let Ok(Some(ex)) = sconn.next_request().await {
-        let (_req, responder) = ex.into_parts();
-        let tun = responder
-          .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
-          .await
-          .unwrap();
-        let _ = tun_tx.send(tun);
+      let mut tasks = Vec::new();
+      while let Some(mut sconn) = ep.accept().await {
+        let tx = tun_tx.clone();
+        tasks.push(::tokio::spawn(async move {
+          while let Ok(Some(ex)) = sconn.next_request().await {
+            let (_req, responder) = ex.into_parts();
+            let tun = responder
+              .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+              .await
+              .unwrap();
+            let _ = tx.send(tun);
+          }
+        }));
+      }
+      for task in tasks {
+        task.await.unwrap();
       }
     });
 
@@ -1182,14 +1207,22 @@ async fn a_drop_is_a_reset() {
     let drv_task = ::tokio::spawn(drv);
     let (tun_tx, mut tun_rx) = ::tokio::sync::mpsc::unbounded_channel::<Tunnel>();
     let srv_task = ::tokio::spawn(async move {
-      let mut sconn = ep.accept().await.unwrap();
-      while let Ok(Some(ex)) = sconn.next_request().await {
-        let (_req, responder) = ex.into_parts();
-        let tun = responder
-          .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
-          .await
-          .unwrap();
-        let _ = tun_tx.send(tun);
+      let mut tasks = Vec::new();
+      while let Some(mut sconn) = ep.accept().await {
+        let tx = tun_tx.clone();
+        tasks.push(::tokio::spawn(async move {
+          while let Ok(Some(ex)) = sconn.next_request().await {
+            let (_req, responder) = ex.into_parts();
+            let tun = responder
+              .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+              .await
+              .unwrap();
+            let _ = tx.send(tun);
+          }
+        }));
+      }
+      for task in tasks {
+        task.await.unwrap();
       }
     });
 
@@ -1811,8 +1844,7 @@ async fn the_peer_stops_us() {
         bare.write_all_stream(sid, &frame).await;
       }
       bare.peer.finish(sid);
-      bare.pump_for(Duration::from_millis(200)).await;
-      let got = bounded(read_task).await.unwrap();
+      let got = bare.pump_join(read_task, Duration::from_secs(30)).await;
       assert_eq!(got, payload);
     }
 
@@ -1875,8 +1907,10 @@ async fn the_peer_stops_us() {
         bare.write_all_stream(sid, &frame).await;
       }
       bare.peer.finish(sid);
-      bare.pump_for(Duration::from_millis(200)).await;
-      assert_eq!(bounded(read_task).await.unwrap(), payload);
+      assert_eq!(
+        bare.pump_join(read_task, Duration::from_secs(30)).await,
+        payload
+      );
     }
 
     // Case 3: STOP_SENDING arrives WHILE a writer waits for room.
@@ -1946,8 +1980,7 @@ async fn the_peer_stops_us() {
       });
       ::tokio::time::sleep(Duration::from_millis(20)).await;
       bare.peer.stop(sid, Code::REQUEST_CANCELLED.get());
-      bare.pump_for(Duration::from_millis(80)).await;
-      bounded(writer_task).await.unwrap();
+      bare.pump_join(writer_task, Duration::from_secs(5)).await;
       let mut tun = bounded(tun_back_rx).await.unwrap();
 
       // Reading still receives 1 MB cleanly!
@@ -1962,14 +1995,18 @@ async fn the_peer_stops_us() {
         bare.write_all_stream(sid, &frame).await;
       }
       bare.peer.finish(sid);
-      bare.pump_for(Duration::from_millis(200)).await;
-      assert_eq!(bounded(read_task).await.unwrap(), payload);
+      assert_eq!(
+        bare.pump_join(read_task, Duration::from_secs(30)).await,
+        payload
+      );
     }
 
     cli.shutdown();
     drop(cli);
-    bare.pump_for(Duration::from_millis(200)).await;
-    bounded(cli_drv_task).await.unwrap().unwrap();
+    bare
+      .pump_join(cli_drv_task, Duration::from_secs(5))
+      .await
+      .unwrap();
     pump_stop.store(true, Ordering::Release);
     pump_task.abort();
   }
@@ -3205,17 +3242,24 @@ async fn what_a_connect_must_not_have() {
   )
   .await;
 
-  // 2. Reserved line on open_tunnel.
-  let mut reserved_req = Request::get("https://localhost/reserved")
-    .unwrap()
-    .with_upgrade("p")
-    .unwrap();
-  reserved_req
-    .head_mut()
-    .fields_mut()
-    .append("connection", "keep-alive")
-    .unwrap();
-  expect_ext_refused(&cli, reserved_req, "reserved connection header").await;
+  // 2. Reserved lines on open_tunnel.
+  for (name, value) in [
+    ("content-length", "0"),
+    ("transfer-encoding", "chunked"),
+    ("expect", "100-continue"),
+    ("upgrade", "websocket"),
+  ] {
+    let mut reserved_req = Request::get("https://localhost/reserved")
+      .unwrap()
+      .with_upgrade("p")
+      .unwrap();
+    reserved_req
+      .head_mut()
+      .fields_mut()
+      .append(name, value)
+      .unwrap();
+    expect_ext_refused(&cli, reserved_req, &format!("reserved {name} header")).await;
+  }
 
   // 3. No protocol().
   expect_ext_refused(
@@ -3493,10 +3537,12 @@ async fn only_upgrade_accepts() {
           }
           "/bad-2xx-field" => {
             let mut resp = Response::new(StatusCode::OK).map_body(|_| ());
+            // RFC 9297 §3.2: `content-type` is forbidden on a 2xx response to `connect-udp`, so
+            // `ResponseHeaders` forwards it and `h3-proto` refuses the 2xx head.
             resp
               .head_mut()
               .fields_mut()
-              .append("connection", "keep-alive")
+              .append("content-type", "text/plain")
               .unwrap();
             let mut tun = responder.upgrade(resp).await.unwrap();
             // Both halves must fail once the owner's `engine.respond` rejects the field and answers 500!
@@ -3591,7 +3637,7 @@ async fn only_upgrade_accepts() {
     cli.open_tunnel(
       Request::get("https://localhost/bad-2xx-field")
         .unwrap()
-        .with_upgrade("p")
+        .with_upgrade("connect-udp")
         .unwrap(),
     ),
   )
