@@ -3541,6 +3541,7 @@ mod tests {
         "h1-proto",
         "h2-proto",
         "h3-proto",
+        "quic-proto",
         "formdata-proto",
         "uri-proto",
         "fulmar-tls",
