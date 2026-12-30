@@ -3347,3 +3347,99 @@ async fn connect_2xx_at_59s_stands_two_hours_later() {
   drv.await.unwrap().unwrap();
   srv_task.await.unwrap();
 }
+
+// =========================================================================
+// 23. connect_ignores_expect_continue_and_transfers_100kb_both_ways
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn connect_ignores_expect_continue_and_transfers_100kb_both_ways() {
+  const SIZE: usize = 100 * 1024;
+
+  let mut c2s_payload = vec![0u8; SIZE];
+  common::ByteStream::new(0x11).fill(&mut c2s_payload);
+  let mut s2c_payload = vec![0u8; SIZE];
+  common::ByteStream::new(0x22).fill(&mut s2c_payload);
+
+  let (c_end, s_end) = link(1704, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let mut srv = H2Server::with_limits(
+    s_end,
+    CoreLimits::for_server().with_enable_connect_protocol(true),
+  );
+  let s2c_for_srv = s2c_payload.clone();
+  let c2s_for_srv = c2s_payload.clone();
+  let srv_task = tokio::spawn(async move {
+    let mut saw_headers = false;
+    let mut saw_end = false;
+    srv
+      .run_script(|peer, ev| match ev {
+        PeerEvent::Headers {
+          stream_id,
+          is_trailers: false,
+          ..
+        } => {
+          let st = peer.stream(stream_id).expect("connect stream");
+          assert_eq!(st.method(), Some("CONNECT"));
+          assert_eq!(st.protocol(), Some("echo"));
+          assert!(
+            st.header("expect").is_none(),
+            "CONNECT must not send an expect header on the wire: {:?}",
+            st.headers
+          );
+          saw_headers = true;
+          peer.send_response_head(stream_id, 200, &[], false).unwrap();
+          peer.push_data(stream_id, s2c_for_srv.clone(), true);
+          ScriptControl::Continue
+        }
+        PeerEvent::StreamEnded(stream_id) => {
+          assert_eq!(
+            peer.stream(stream_id).expect("stream").data,
+            c2s_for_srv,
+            "server must receive all 100 KB from client"
+          );
+          saw_end = true;
+          ScriptControl::FlushAndClose
+        }
+        _ => ScriptControl::Continue,
+      })
+      .await;
+    assert!(saw_headers, "server must observe CONNECT headers");
+    assert!(saw_end, "server must observe client END_STREAM");
+  });
+
+  let req = Request::get("http://sim.test/expect")
+    .unwrap()
+    .with_upgrade("echo")
+    .unwrap()
+    .with_expect_continue(true);
+  let Switch::Switched(head, tun) = conn.open_tunnel(req).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  let (mut reader, mut writer) = tun.split();
+  let write_side = async {
+    writer.write_all(&c2s_payload).await.unwrap();
+    writer.close().await.unwrap();
+  };
+  let read_side = async {
+    let mut got = Vec::with_capacity(SIZE);
+    reader.read_to_end(&mut got).await.unwrap();
+    got
+  };
+  let ((), got_from_srv) = tokio::join!(write_side, read_side);
+  assert_eq!(
+    got_from_srv, s2c_payload,
+    "client must receive all 100 KB from server"
+  );
+  drop((reader, writer));
+
+  conn.shutdown();
+  drop(conn);
+  srv_task.await.unwrap();
+  drv.await.unwrap().unwrap();
+}
