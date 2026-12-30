@@ -620,7 +620,9 @@ fn nothing_waits_for_a_turn() {
 
 #[derive(Default)]
 struct BlockedStats {
-  sends: AtomicUsize,
+  succeeded: AtomicUsize,
+  phase: AtomicUsize,
+  hold: AtomicBool,
   would_blocks: AtomicUsize,
   writable_polls: AtomicUsize,
   writable_pending: AtomicUsize,
@@ -668,20 +670,50 @@ impl<S: UdpIo> UdpIo for BlockedSocket<S> {
     if poll.is_pending() {
       self.stats.writable_pending.fetch_add(1, Ordering::Relaxed);
     }
+    self.stats.hold.store(false, Ordering::Release);
     poll
   }
 
   fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
-    let n = self.stats.sends.fetch_add(1, Ordering::Relaxed);
-    // Inject two WouldBlocks separated by successful sends: the first exercises initial reactor
-    // parking, and the second exercises re-arming `poll_writable` after a prior writable wakeup.
-    if n == 2 || n == 6 {
+    // Trigger two separate `WouldBlock` windows separated by successful sends, holding each
+    // window open until `Owner` actually calls `poll_writable` (so a `MAX_ROUNDS` yield cannot
+    // skip `poll_writable`).
+    let ok_so_far = self.stats.succeeded.load(Ordering::Relaxed);
+    if self.stats.hold.load(Ordering::Acquire) {
+      self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+      return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    if ok_so_far >= 2
+      && self
+        .stats
+        .phase
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+      self.stats.hold.store(true, Ordering::Release);
+      self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+      return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    if ok_so_far >= 6
+      && self
+        .stats
+        .phase
+        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+      self.stats.hold.store(true, Ordering::Release);
       self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
       return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
     let res = self.inner.try_send(transmit);
-    if matches!(&res, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
-      self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+    match &res {
+      Ok(()) => {
+        self.stats.succeeded.fetch_add(1, Ordering::Relaxed);
+      }
+      Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+        self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+      }
+      Err(_) => {}
     }
     res
   }
@@ -697,6 +729,149 @@ impl<S: UdpIo> UdpIo for BlockedSocket<S> {
   fn may_fragment(&self) -> bool {
     self.inner.may_fragment()
   }
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_repeated_writable_would_block_engages_backoff() {
+  struct TimedBlockStats {
+    succeeded: AtomicUsize,
+    blocked_until: Mutex<Option<Instant>>,
+    blocked_attempts: AtomicUsize,
+  }
+
+  enum TimedBlockUdp {}
+
+  impl SealedUdp for TimedBlockUdp {
+    type Runtime = <crate::smol::SmolUdp as SealedUdp>::Runtime;
+    type Net = <crate::smol::SmolUdp as SealedUdp>::Net;
+    type Socket = TimedBlockSocket;
+  }
+
+  impl Udp for TimedBlockUdp {}
+
+  struct TimedBlockSocket {
+    inner: <crate::smol::SmolUdp as SealedUdp>::Socket,
+    stats: Arc<TimedBlockStats>,
+  }
+
+  impl UdpIo for TimedBlockSocket {
+    fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
+      Ok(Self {
+        inner: <<crate::smol::SmolUdp as SealedUdp>::Socket as UdpIo>::from_std(
+          socket,
+          buffer_bytes,
+        )?,
+        stats: Arc::new(TimedBlockStats {
+          succeeded: AtomicUsize::new(0),
+          blocked_until: Mutex::new(None),
+          blocked_attempts: AtomicUsize::new(0),
+        }),
+      })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.inner.local_addr()
+    }
+
+    fn poll_recv(
+      &self,
+      cx: &mut Context<'_>,
+      bufs: &mut [IoSliceMut<'_>],
+      meta: &mut [quinn_udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+      self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      self.inner.poll_writable(cx)
+    }
+
+    fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+      if self.stats.succeeded.load(Ordering::Relaxed) >= 2 {
+        let now = Instant::now();
+        let mut guard = self.stats.blocked_until.lock().unwrap();
+        let until = *guard.get_or_insert_with(|| now + Duration::from_millis(30));
+        if now < until {
+          drop(guard);
+          self.stats.blocked_attempts.fetch_add(1, Ordering::Relaxed);
+          return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+      }
+      let res = self.inner.try_send(transmit);
+      if res.is_ok() {
+        self.stats.succeeded.fetch_add(1, Ordering::Relaxed);
+      }
+      res
+    }
+
+    fn max_send_segments(&self) -> usize {
+      self.inner.max_send_segments()
+    }
+
+    fn receive_segments(&self) -> usize {
+      self.inner.receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+      self.inner.may_fragment()
+    }
+  }
+
+  SmolRt::block_on(async {
+    let certs = make_certs();
+    let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+    let (server_addr, _closed, stop, srv_task) = spawn_echo_owner::<SmolRt, crate::smol::SmolUdp>(
+      SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+      s_cfg,
+    );
+
+    let std_sock = bind_client_socket(server_addr, None).unwrap();
+    let inner =
+      <<crate::smol::SmolUdp as SealedUdp>::Socket as UdpIo>::from_std(std_sock, 4_096).unwrap();
+    let stats = Arc::new(TimedBlockStats {
+      succeeded: AtomicUsize::new(0),
+      blocked_until: Mutex::new(None),
+      blocked_attempts: AtomicUsize::new(0),
+    });
+    let io = TimedBlockSocket {
+      inner,
+      stats: Arc::clone(&stats),
+    };
+
+    let (conn, driver) = SmolRt::timeout(
+      Duration::from_secs(10),
+      Connecting::<TimedBlockUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, io),
+    )
+    .await
+    .expect("connect must not hang under sustained WouldBlock")
+    .unwrap();
+    let driver_task = SmolRt::spawn(driver);
+
+    let echo_res = SmolRt::timeout(Duration::from_secs(10), async move {
+      run_echo(&conn, 64 * 1024).await;
+      conn.shutdown();
+    })
+    .await;
+    assert!(echo_res.is_some(), "echo must finish after backoff window");
+    assert!(
+      SmolRt::timeout(Duration::from_secs(5), driver_task)
+        .await
+        .expect("driver shutdown must not hang")
+        .is_ok()
+    );
+
+    let attempts = stats.blocked_attempts.load(Ordering::Relaxed);
+    assert!(
+      (2..=200).contains(&attempts),
+      "30 ms sustained WouldBlock with 1 ms owner backoff must stay bounded (got {attempts} retries)"
+    );
+
+    stop.store(true, Ordering::Release);
+    drop(srv_task);
+  });
 }
 
 async fn run_blocked_sender_resumes_when_writable<R: RealRuntime>() {

@@ -27,7 +27,7 @@ impl Udp for SmolUdp {}
 pub struct SmolSocket {
   io: async_io::Async<std::net::UdpSocket>,
   state: quinn_udp::UdpSocketState,
-  tried_send: AtomicBool,
+  sent_since_wait: AtomicBool,
 }
 
 impl sealed::UdpIo for SmolSocket {
@@ -37,7 +37,7 @@ impl sealed::UdpIo for SmolSocket {
     Ok(Self {
       io,
       state,
-      tried_send: AtomicBool::new(false),
+      sent_since_wait: AtomicBool::new(false),
     })
   }
 
@@ -62,22 +62,26 @@ impl sealed::UdpIo for SmolSocket {
 
   fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self.io.poll_writable(cx) {
-      Poll::Ready(Ok(())) if self.tried_send.swap(false, Ordering::Relaxed) => {
-        // Consume a writable tick left over from before the latest `try_send` `WouldBlock`, then
-        // arm the reactor for the new wait.
+      Poll::Ready(Ok(())) if self.sent_since_wait.swap(false, Ordering::Relaxed) => {
+        // Consume one stale writable tick left over from before a successful send burst, then
+        // arm the reactor for the new wait. If no send has succeeded since the last wait, return
+        // `Ready` so the owner's write backoff can engage on repeated `WouldBlock`.
         self.io.poll_writable(cx)
       }
       other => {
-        self.tried_send.store(false, Ordering::Relaxed);
+        self.sent_since_wait.store(false, Ordering::Relaxed);
         other
       }
     }
   }
 
   fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
-    self.tried_send.store(true, Ordering::Relaxed);
     // Never call `UdpSocketState::send`: it silently swallows non-WouldBlock I/O errors.
-    self.state.try_send(self.io.get_ref().into(), transmit)
+    let res = self.state.try_send(self.io.get_ref().into(), transmit);
+    if res.is_ok() {
+      self.sent_since_wait.store(true, Ordering::Relaxed);
+    }
+    res
   }
 
   fn max_send_segments(&self) -> usize {
