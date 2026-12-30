@@ -1,7 +1,7 @@
 //! Exhaustive concurrency models of the async pool under `loom`.
 
 use super::super::{
-  Lease, Tasks,
+  Lease, RuntimeId, Tasks,
   checkout::PoolCore,
   state::Faults,
   sync::{AtomicBool, AtomicWaker, Ordering},
@@ -60,6 +60,10 @@ impl Tasks for LoomTasks {
 
   fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     SPAWNED.with(|q| q.borrow_mut().push_back(Box::pin(task)));
+  }
+
+  fn runtime() -> Option<RuntimeId> {
+    None
   }
 }
 
@@ -283,8 +287,29 @@ impl SharedConnection for LoomShared {
   }
 }
 
+/// A dial that is ready when it is polled for the second time: by its request, or by somebody who
+/// goes on with it.
+struct Second {
+  was_polled: bool,
+  made: Option<Established<LoomProto>>,
+}
+
+impl Future for Second {
+  type Output = Result<Established<LoomProto>, Error>;
+
+  fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if !self.was_polled {
+      self.was_polled = true;
+      return Poll::Pending;
+    }
+    Poll::Ready(Ok(self.made.take().expect("polled after its end")))
+  }
+}
+
 enum LoomDialPlan {
   Exclusive(Arc<LoomExclusiveCtrl>),
+  /// The same, from the second poll on.
+  Second(Arc<LoomExclusiveCtrl>),
   Shared(Arc<LoomSharedCtrl>),
   Pending,
 }
@@ -321,6 +346,13 @@ impl Protocol for LoomProto {
         Box::pin(std::future::ready(Ok(Established::Exclusive(
           LoomExclusive { ctrl },
         ))))
+      }
+      Some(LoomDialPlan::Second(ctrl)) => {
+        self.counts.opened.fetch_add(1, StdOrdering::SeqCst);
+        Box::pin(Second {
+          was_polled: false,
+          made: Some(Established::Exclusive(LoomExclusive { ctrl })),
+        })
       }
       Some(LoomDialPlan::Shared(ctrl)) => {
         self.counts.opened.fetch_add(1, StdOrdering::SeqCst);
@@ -785,6 +817,124 @@ fn a_janitor_that_starts_again() {
     janitor2.join().unwrap();
     assert_eq!(permits.used(), 0);
     assert_eq!(counts.opened(), counts.closed());
+  });
+}
+
+/// A request that can go to another thread. It has begun its dial.
+fn begun(pool: &PoolCore<LoomTasks, LoomProto>, target: &Arc<Origin>) -> BoxTask {
+  let (pool, target) = (pool.clone(), Arc::clone(target));
+  let mut request: BoxTask = Box::pin(async move {
+    let _ = pool.checkout(&target, Want::new()).await;
+  });
+  let mut cx = Context::from_waker(Waker::noop());
+  assert!(request.as_mut().poll(&mut cx).is_pending());
+  request
+}
+
+/// A pool with room for four connections, whose dials are `plans`.
+fn late_dials(
+  only_exclusive: bool,
+  plans: impl Fn(&Arc<Counts>) -> Vec<LoomDialPlan>,
+) -> (PoolCore<LoomTasks, LoomProto>, Arc<Counts>, Arc<Origin>) {
+  let counts = Counts::new();
+  let plans = plans(&counts);
+  let proto = LoomProto::new(only_exclusive, Arc::clone(&counts), plans);
+  let limits = PoolLimits::default()
+    .with_max_connections_per_origin(4)
+    .with_max_connections(4);
+  let pool = PoolCore::<LoomTasks, LoomProto>::new(proto, limits, &no_timeouts());
+  (pool, counts, Arc::new(origin("late.example")))
+}
+
+#[test]
+fn a_dialler_goes_while_a_waiter_comes() {
+  check_model(|| {
+    let (pool, counts, target) = late_dials(false, |counts| {
+      let [first, second] = [(); 2].map(|()| LoomExclusiveCtrl::new(Arc::clone(counts)));
+      vec![LoomDialPlan::Second(first), LoomDialPlan::Exclusive(second)]
+    });
+    let permits = Arc::clone(&pool.inner.permits);
+    let request = begun(&pool, &target);
+    let janitor_task = pop_spawned().expect("janitor was spawned");
+    let janitor = thread::spawn(move || block_on(janitor_task));
+    let goes = thread::spawn(move || drop(request));
+
+    // It waits for the dial that is under way, and dials when that is late, or dials at once. In the
+    // end it has a connection, of whatever dial.
+    let lease = block_on(pool.checkout(&target, Want::new())).unwrap();
+    goes.join().unwrap();
+    drop(lease);
+
+    drop(pool);
+    janitor.join().unwrap();
+    assert_eq!(permits.used(), 0);
+    assert_eq!(counts.opened(), counts.closed());
+  });
+}
+
+#[test]
+fn a_dialler_goes_while_the_pool_ends() {
+  check_model(|| {
+    let (pool, counts, target) = late_dials(true, |counts| {
+      vec![LoomDialPlan::Second(LoomExclusiveCtrl::new(Arc::clone(
+        counts,
+      )))]
+    });
+    let permits = Arc::clone(&pool.inner.permits);
+    let request = begun(&pool, &target);
+    let janitor_task = pop_spawned().expect("janitor was spawned");
+    let janitor = thread::spawn(move || block_on(janitor_task));
+    let goes = thread::spawn(move || drop(request));
+    drop(pool);
+    goes.join().unwrap();
+    janitor.join().unwrap();
+    assert_eq!(permits.used(), 0);
+    assert_eq!(counts.opened(), counts.closed());
+  });
+}
+
+#[test]
+fn a_dialler_goes_while_a_late_dial_ends() {
+  check_model(|| {
+    let (pool, counts, target) = late_dials(true, |counts| {
+      let first = LoomExclusiveCtrl::new(Arc::clone(counts));
+      vec![LoomDialPlan::Second(first), LoomDialPlan::Pending]
+    });
+    let permits = Arc::clone(&pool.inner.permits);
+    let requests = [begun(&pool, &target), begun(&pool, &target)];
+    let janitor_task = pop_spawned().expect("janitor was spawned");
+    let [first, second] = requests;
+    drop(first);
+    // The janitor finds the connection of the first one, and at the same time the second one goes.
+    let janitor = thread::spawn(move || block_on(janitor_task));
+    let goes = thread::spawn(move || drop(second));
+    goes.join().unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.dialing() + stats.idle(), 2, "{stats:?}");
+    assert_eq!(stats.busy(), 0, "{stats:?}");
+    assert_eq!(permits.used(), 2);
+
+    drop(pool);
+    janitor.join().unwrap();
+    assert_eq!(permits.used(), 0);
+    assert_eq!(counts.opened(), counts.closed());
+  });
+}
+
+/// The runtime ends, and the janitor with it. No dial stays behind on the way to it.
+#[test]
+fn a_dialler_goes_while_the_janitor_ends() {
+  check_model(|| {
+    let (pool, counts, target) = late_dials(true, |_| vec![LoomDialPlan::Pending]);
+    let request = begun(&pool, &target);
+    let mut janitor = pop_spawned().expect("janitor was spawned");
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(janitor.as_mut().poll(&mut cx).is_pending());
+    let ends = thread::spawn(move || drop(janitor));
+    let goes = thread::spawn(move || drop(request));
+    ends.join().unwrap();
+    goes.join().unwrap();
+    assert_clean_stats(&pool, &counts, true);
   });
 }
 
