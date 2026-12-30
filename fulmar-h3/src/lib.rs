@@ -105,7 +105,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The TLS of this crate for bare quinn-proto endpoints. **For tests only:** it is
 /// no part of what the API promises, and changes without notice.
 #[cfg(all(
-  feature = "test-harness",
+  feature = "__test-harness",
   any(feature = "tls-ring", feature = "tls-aws-lc-rs")
 ))]
 #[doc(hidden)]

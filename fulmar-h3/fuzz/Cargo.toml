@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
-fulmar-h3 = { path = "..", default-features = false, features = ["test-harness", "tls-ring"] }
+fulmar-h3 = { path = "..", default-features = false, features = ["__test-harness", "tls-ring"] }
 fulmar-proto = { path = "../../fulmar-proto" }
 fulmar-tls = { path = "../../fulmar-tls", features = ["tls-ring"] }
 h3-proto = { path = "../../h3-proto" }

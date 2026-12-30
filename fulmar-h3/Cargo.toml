@@ -36,7 +36,9 @@ platform-roots = ["fulmar-net?/platform-roots"]
 # so forwarding `fulmar-net?/tracing` does not enable rustls tracing.
 tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
 # For `tests/h3-tls-diff` and the fuzz target alone.
-test-harness = []
+__test-harness = []
+# Hidden HTTP/0.9 (`hq-interop`) protocol core for `tests/h3-interop` alone.
+__interop = []
 
 [dependencies]
 h3-proto = { workspace = true, features = ["std"] }
