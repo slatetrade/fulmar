@@ -20,8 +20,6 @@ use fulmar_proto::{
   pool::{PoolLimits, PoolStats, Want},
 };
 use state::{Mark, Permit};
-#[cfg(feature = "tokio")]
-use std::any::TypeId;
 use std::{
   any::Any,
   fmt,
@@ -91,12 +89,14 @@ impl<R: RuntimeLite> Tasks for RuntimeTasks<R> {
   }
 
   fn runtime() -> Option<RuntimeId> {
-    // A sleep of tokio panics when it is polled after the end of its runtime.
+    // A sleep of tokio panics when it is polled after the end of its runtime. `R` does not say
+    // whether it stands on tokio: an application can have one of its own.
     #[cfg(feature = "tokio")]
-    if TypeId::of::<R>() == TypeId::of::<agnostic_lite::tokio::TokioRuntime>() {
+    {
       let current = tokio::runtime::Handle::try_current();
-      return current.ok().map(|handle| handle.id());
+      current.ok().map(|handle| handle.id())
     }
+    #[cfg(not(feature = "tokio"))]
     None
   }
 }

@@ -1,7 +1,7 @@
 //! What becomes of a dial when its request goes.
 
 use super::*;
-use crate::pool::checkout::LATE;
+use crate::{pool::checkout::LATE, testing::CountingRuntime};
 use fulmar_proto::pool::PoolStats;
 use tokio::{
   runtime::{Builder, Runtime},
@@ -387,12 +387,42 @@ fn a_request_goes_outside_of_its_runtime() {
   assert_eq!(counts.opened(), counts.closed());
 }
 
+/// tokio behind a [`RuntimeLite`] of the application's own, which tells the pool nothing of that.
+struct OwnTasks;
+
+impl Tasks for OwnTasks {
+  type Sleep = RuntimeSleep<TokioRuntime>;
+
+  fn now() -> Instant {
+    RuntimeTasks::<TokioRuntime>::now()
+  }
+
+  fn sleep_until(at: Instant) -> Self::Sleep {
+    RuntimeTasks::<TokioRuntime>::sleep_until(at)
+  }
+
+  fn spawn(task: impl Future<Output = ()> + Send + 'static) {
+    RuntimeTasks::<TokioRuntime>::spawn(task);
+  }
+
+  fn runtime() -> Option<RuntimeId> {
+    RuntimeTasks::<CountingRuntime>::runtime()
+  }
+}
+
 /// The clocks of a dial are those of the runtime that it was begun on, and tokio's panic when they
 /// are polled after its end. So the janitor of another runtime does not take it.
 #[test]
 fn a_dial_stays_on_its_runtime() {
+  stays_on_its_runtime::<RuntimeTasks<TokioRuntime>>();
+  stays_on_its_runtime::<OwnTasks>();
+}
+
+fn stays_on_its_runtime<T: Tasks>() {
   let (to, elsewhere) = (origin("late-one.example"), origin("late-two.example"));
-  let (pool, counts) = new_pool(PoolLimits::default(), true, &[]);
+  let counts = MockCounts::new();
+  let proto = MockProto::exclusive(Arc::clone(&counts));
+  let pool = PoolCore::<T, _>::new(proto, PoolLimits::default(), &Timeouts::client());
   let first = runtime();
   let lease = first.block_on(async {
     let lease = pool.checkout(&to, Want::new()).await.unwrap();
