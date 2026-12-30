@@ -6273,3 +6273,61 @@ async fn unaccepted_ended_connections_keep_their_max_connections_slots() {
   drop(ep);
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn stats_published_in_finish_report_zero_connections_for_both_roles() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_105, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let accept_task = ::tokio::spawn(async move {
+    while let Some(mut conn) = ep.accept().await {
+      ::tokio::spawn(async move {
+        while let Ok(Some(ex)) = conn.next_request().await {
+          let _ = ex
+            .into_parts()
+            .1
+            .respond(Response::new(StatusCode::OK).with_body("done"))
+            .await;
+        }
+      });
+    }
+  });
+
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let resp = bounded(cli.send_request(Request::get("https://localhost/stats").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp.into_body().collect(64)).await.unwrap(),
+    b"done"
+  );
+  assert_eq!(cli.stats().connections(), 1);
+  assert_eq!(handle.stats().connections(), 1);
+
+  // Close the client cleanly while keeping its handle so we can inspect stats after driver end.
+  cli.shutdown();
+  bounded(cli_drv_task).await.unwrap().unwrap();
+  assert_eq!(
+    cli.stats().connections(),
+    0,
+    "client stats must report 0 connections once finished"
+  );
+  drop(cli);
+
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  assert_eq!(
+    handle.stats().connections(),
+    0,
+    "server stats must report 0 connections once finished"
+  );
+  bounded(accept_task).await.unwrap();
+  env.stop_pump();
+}

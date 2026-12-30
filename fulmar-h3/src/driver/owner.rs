@@ -2057,6 +2057,10 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     if let Some(w) = self.show(panicking) {
       wake.push(w);
     }
+    if !panicking {
+      let current = self.engine.stats();
+      self.hub.stats.publish(&current);
+    }
 
     #[cfg(fulmar_loom)]
     if loom_fault() == LoomFault::Order {
@@ -3275,6 +3279,10 @@ where
     self.io = None;
     self.staged = None;
     self.set_flag(FLAG_WRITE_BACKOFF, false);
+    if !panicking {
+      let current = self.engine.stats();
+      self.hub.stats.publish(&current);
+    }
 
     // Step 2: close inbox after the socket is gone; anything left goes behind `self.commands`.
     let rest = self.hub.inbox.close();
