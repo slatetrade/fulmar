@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-h3` — HTTP datagrams, and UDP through a proxy
+
+### Added
+
+- `Limits::datagram_buffer` / `with_datagram_buffer` (default `0`, refusing `1..=2_047` under `datagram_buffer`), `engine::DatagramError`, `engine::Event::Datagram`, `Engine::{send_datagram, take_datagram, max_datagram}`, and `Stats::{http_datagrams_in, http_datagrams_out, http_datagrams_dropped_in, http_datagrams_dropped_out}` (summed in `Stats::plus`).
+- `Tunnel::{send_datagram, recv_datagram, poll_recv_datagram, max_datagram}` backed by bounded drop-oldest queues with exact drop accounting, fair round-robin per-tunnel engine scheduling ahead of a 16 KiB QUIC send buffer, post-`poll_transmit` unblock wakeup, post-stream inbound datagram delivery, and per-turn path MTU / peer negotiation updates.
+- `UdpTunnel` (`new`, `target`, `send`, `recv`, `poll_recv`, `max_payload`, `close`) and `ClientConnection::connect_udp` implementing RFC 9298 `CONNECT-UDP` over HTTP datagrams and incoming `DATAGRAM` capsules, plus loopback-only `examples/udp_proxy.rs`, `tests/datagrams.rs`, `loom_the_list`, `h3-oracle` datagram interop against `h3` 0.0.8 + `h3-datagram` 0.0.2, and datagram fuzzing in `h3_streams`.
+
 ## `fulmar-h3` — sharded HTTP/3 server on several sockets
 
 ### Added
