@@ -7,7 +7,7 @@ use super::{
 use crate::{
   ClientConnection, ClientDriver, Connecting, Limits, ServerEndpoint, ServerOptions, Udp,
   driver::{
-    owner::{Owner, PollMode},
+    owner::Owner,
     socket::bind_client_socket,
     udp::{
       SERVER_SOCKET_BUFFER_BYTES,
@@ -28,6 +28,8 @@ use fulmar_net::LazyTimer;
 use fulmar_proto::{
   Error, ErrorKind, Request, Response, RetryClass, StatusCode, Timeouts, Version,
 };
+#[cfg(feature = "smol")]
+use crate::driver::owner::PollMode;
 #[cfg(feature = "smol")]
 use std::task::Wake;
 use std::{
@@ -528,11 +530,15 @@ async fn run_the_port_is_free<R: RealRuntime>() {
     .await
     .unwrap();
 
-    let stop_task = R::spawn({
+    let mut stop = Box::pin({
       let h = handle.clone();
       async move { h.shutdown(Some(Duration::from_secs(5))).await }
     });
-    R::sleep(Duration::from_millis(20)).await;
+    // Its first poll tells the owner, who looks into his inbox before he reads the socket. So a dial
+    // that begins behind it is refused.
+    let first = poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await;
+    assert!(first.is_pending());
+    let stop_task = R::spawn(stop);
 
     let t0 = Instant::now();
     let dial = R::timeout(
