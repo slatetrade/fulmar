@@ -2,7 +2,7 @@
 //!
 //! [`ClientPool`] keeps one [`fulmar_proto::pool::Pool`] per [`Origin`], driving checkouts and
 //! dials directly on the caller's task and running a single background janitor task per pool to
-//! close spoiled or expired connections.
+//! close spoiled or expired connections, and to finish the dials whose callers have gone.
 
 mod checkout;
 mod janitor;
@@ -20,6 +20,8 @@ use fulmar_proto::{
   pool::{PoolLimits, PoolStats, Want},
 };
 use state::{Mark, Permit};
+#[cfg(feature = "tokio")]
+use std::any::TypeId;
 use std::{
   any::Any,
   fmt,
@@ -46,7 +48,18 @@ pub(crate) trait Tasks: Send + Sync + 'static {
 
   /// Spawns a detached background task.
   fn spawn(task: impl Future<Output = ()> + Send + 'static);
+
+  /// The runtime that this is called on, if what was made on it must not be polled once it is gone.
+  /// `None` if that does no harm.
+  fn runtime() -> Option<RuntimeId>;
 }
+
+/// Tells one runtime from another.
+#[cfg(feature = "tokio")]
+pub(crate) type RuntimeId = tokio::runtime::Id;
+/// No runtime needs one.
+#[cfg(not(feature = "tokio"))]
+pub(crate) type RuntimeId = std::convert::Infallible;
 
 /// Adapter implementing [`Tasks`] for any [`RuntimeLite`].
 pub(crate) struct RuntimeTasks<R>(PhantomData<fn() -> R>);
@@ -75,6 +88,16 @@ impl<R: RuntimeLite> Tasks for RuntimeTasks<R> {
 
   fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     R::spawn_detach(task);
+  }
+
+  fn runtime() -> Option<RuntimeId> {
+    // A sleep of tokio panics when it is polled after the end of its runtime.
+    #[cfg(feature = "tokio")]
+    if TypeId::of::<R>() == TypeId::of::<agnostic_lite::tokio::TokioRuntime>() {
+      let current = tokio::runtime::Handle::try_current();
+      return current.ok().map(|handle| handle.id());
+    }
+    None
   }
 }
 
@@ -106,7 +129,8 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
   /// Checks out a connection for `to`.
   ///
   /// The returned future is `Send` and must be polled inside the runtime `R`. Dropping it loses
-  /// nothing and leaves nothing behind.
+  /// nothing. If it was making a connection the pool goes on with that, for 10 s at most, so that
+  /// callers who all wait for less than a connection takes get one in the end.
   ///
   /// # Errors
   ///
