@@ -31,20 +31,14 @@ pub use http_semantics::priority::Priority;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
 pub mod engine;
 
-#[cfg(all(
-  feature = "tokio",
-  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
-))]
+#[cfg(all(feature = "net", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
 mod driver;
 
-#[cfg(all(
-  feature = "tokio",
-  any(feature = "tls-ring", feature = "tls-aws-lc-rs")
-))]
+#[cfg(all(feature = "net", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
 #[cfg_attr(
   docsrs,
   doc(cfg(all(
-    feature = "tokio",
+    any(feature = "tokio", feature = "smol"),
     any(feature = "tls-ring", feature = "tls-aws-lc-rs")
   )))
 )]
@@ -84,6 +78,33 @@ pub mod tokio {
 
   /// A server driver driven on [`TokioUdp`].
   pub type Driver = crate::Driver<TokioUdp>;
+}
+
+/// HTTP/3 driver bindings for the `smol` runtime.
+///
+/// The `smol` feature requires 64-bit atomics.
+#[cfg(all(feature = "smol", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "smol", any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))
+)]
+pub mod smol {
+  pub use crate::driver::udp::SmolUdp;
+
+  /// A connection attempt driven on [`SmolUdp`].
+  pub type Connecting = crate::Connecting<SmolUdp>;
+
+  /// A client connection owner driven on [`SmolUdp`].
+  pub type ClientDriver = crate::ClientDriver<SmolUdp>;
+
+  /// Pooled HTTP/3 protocol driver on [`SmolUdp`].
+  pub type H3 = crate::H3<SmolUdp>;
+
+  /// In-flight HTTP/3 dial driven on [`SmolUdp`].
+  pub type Dialing = crate::Dialing<SmolUdp>;
+
+  /// A server driver driven on [`SmolUdp`].
+  pub type Driver = crate::Driver<SmolUdp>;
 }
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
