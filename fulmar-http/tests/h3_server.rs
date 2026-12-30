@@ -284,10 +284,9 @@ mod shared {
     }
   }
 
-  /// 1. `one_program_three_versions`:
-  /// Runs ONE handler under Spawned, `drive_with`, and `serve_with_http3` across HTTP/1.1,
-  /// HTTP/2, and HTTP/3 doors: body in both directions, `Expect: 100-continue`, body too long
-  /// (413), dropped handler (500), and panicking handler (500 under `serve_with_http3`).
+  /// `one_program_three_versions`: runs ONE handler under Spawned, `drive_with`, and
+  /// `serve_with_http3` across HTTP/1.1, HTTP/2, and HTTP/3 doors (body in both directions,
+  /// `Expect: 100-continue`, body too long -> 413, dropped handler -> 500, and panicking handler).
   pub async fn run_one_program_three_versions<R: TestRt>() {
     async fn app_handler<N: Net>(exchange: Exchange<N>) {
       let (req, resp) = exchange.into_parts();
@@ -577,9 +576,9 @@ mod shared {
     }
   }
 
-  /// 2. `stopping_loses_no_answer_over_three`:
-  /// 16 HTTP/1.1 + 16 HTTP/2 + 16 HTTP/3 workers concurrently against `serve_with_http3`:
-  /// every request that entered the handler is answered, and `serve_with_http3` returns 0.
+  /// `stopping_loses_no_answer_over_three`: 16 HTTP/1.1 + 16 HTTP/2 + 16 HTTP/3 workers
+  /// concurrently against `serve_with_http3`; every request that entered the handler is answered,
+  /// and `serve_with_http3` returns 0.
   pub async fn run_stopping_loses_no_answer_over_three<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -779,10 +778,9 @@ mod shared {
     }
   }
 
-  /// 3. `one_count_for_all`:
-  /// `max_connections = 2`, `max_per_address = 1`: HTTP/3 and TCP share the same global and
-  /// per-address counts in both directions, and when a global place frees up TCP accepts even
-  /// after HTTP/3 was refused in between.
+  /// `one_count_for_all`: with `max_connections = 2` and `max_per_address = 1`, HTTP/3 and TCP
+  /// share the same global and per-address counts in both directions, and when a global place frees
+  /// up TCP accepts even after HTTP/3 was refused in between.
   pub async fn run_one_count_for_all<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -1193,9 +1191,8 @@ mod shared {
     h3_drv_done.wait().await;
   }
 
-  /// 4. `the_drain_ends_both`:
-  /// A handler that never answers in each of HTTP/1.1, HTTP/2, and HTTP/3: `serve_with_http3`
-  /// returns 3 after `drain`, and all three handlers are dropped.
+  /// `the_drain_ends_both`: a handler that never answers in each of HTTP/1.1, HTTP/2, and HTTP/3;
+  /// `serve_with_http3` returns 3 after `drain`, and all three handlers are dropped.
   pub async fn run_the_drain_ends_both<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -1293,10 +1290,9 @@ mod shared {
     assert_eq!(dropped.load(Ordering::SeqCst), 3);
   }
 
-  /// 5. `the_endpoint_ends_alone`:
-  /// (a) Dropping the HTTP/3 drivers while `serve_with_http3` runs leaves TCP working and `stop`
-  /// returns 0. (b) Keeping unpolled drivers alive with a 200 ms `drain` still lets
-  /// `serve_with_http3` return cleanly after `drain`.
+  /// `the_endpoint_ends_alone`: dropping the HTTP/3 drivers while `serve_with_http3` runs leaves
+  /// TCP working and `stop` returns 0; keeping unpolled drivers alive with a 200 ms `drain` still
+  /// lets `serve_with_http3` return cleanly after `drain`.
   pub async fn run_the_endpoint_ends_alone<R: TestRt>() {
     // Part (a): drivers dropped while `serve_with_http3` runs -> TCP continues and `stop` returns.
     {
@@ -1457,9 +1453,8 @@ mod shared {
     }
   }
 
-  /// 6. `serve_is_dropped`:
-  /// Dropping `serve_with_http3` before completion drops connections, handlers, and closes both
-  /// TCP and UDP sockets.
+  /// `serve_is_dropped`: dropping `serve_with_http3` before completion drops connections and
+  /// handlers and closes both TCP and UDP sockets.
   pub async fn run_serve_is_dropped<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -1608,9 +1603,8 @@ mod shared {
     );
   }
 
-  /// 7. `an_upgrade_in_every_version`:
-  /// `Responder::upgrade` (`Upgraded`, `info().version()`) and `Responder::into_websocket`
-  /// across HTTP/1.1, HTTP/2, and HTTP/3.
+  /// `an_upgrade_in_every_version`: exercises `Responder::upgrade` (`Upgraded`, `info().version()`)
+  /// and `Responder::into_websocket` across HTTP/1.1, HTTP/2, and HTTP/3.
   pub async fn run_an_upgrade_in_every_version<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -1839,10 +1833,10 @@ mod shared {
     );
   }
 
-  /// 8. `alt_svc_on_every_answer`:
-  /// Verifies `alt-svc: h3=":443"; ma=3600` on `respond`, `start`, 404, HEAD, 304, and 421 over
-  /// HTTP/1.1 and HTTP/2, never over HTTP/3, never in 101 upgrade, never duplicated when handler
-  /// already sets `alt-svc`, never on driver-generated 500, and disabled when port is 0.
+  /// `alt_svc_on_every_answer`: verifies `alt-svc: h3=":443"; ma=3600` on `respond`, `start`, 404,
+  /// HEAD, 304, and 421 over HTTP/1.1 and HTTP/2, never over HTTP/3, never in 101 upgrade, never
+  /// duplicated when handler already sets `alt-svc`, never on driver-generated 500, and disabled
+  /// when port is 0.
   pub async fn run_alt_svc_on_every_answer<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -2111,10 +2105,9 @@ mod shared {
     done0.wait().await;
   }
 
-  /// 9. `a_flood_of_connections`:
-  /// 200 HTTP/3 connections are already waiting in `endpoint.accept()` when `serve_with_http3`
-  /// begins, plus one over TCP, all on one thread: the TCP request is answered before the last
-  /// of the HTTP/3 connections finishes.
+  /// `a_flood_of_connections`: 200 HTTP/3 connections are already waiting in `endpoint.accept()`
+  /// when `serve_with_http3` begins, plus one over TCP, all on one thread: the TCP request is
+  /// answered before the last of the HTTP/3 connections finishes.
   pub async fn run_a_flood_of_connections<R: TestRt>() {
     const H3_FLOOD: usize = 200;
 
