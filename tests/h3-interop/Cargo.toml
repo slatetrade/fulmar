@@ -8,9 +8,10 @@ publish = false
 description = "QUIC and HTTP/3 interoperability endpoint for quic-interop-runner."
 
 [dependencies]
-fulmar-h3 = { path = "../../fulmar-h3", features = ["tokio", "tls-aws-lc-rs", "__interop"] }
+fulmar-h3 = { path = "../../fulmar-h3", features = ["tokio", "smol", "tls-aws-lc-rs", "__interop"] }
 fulmar-proto = { workspace = true }
 fulmar-tls = { workspace = true, features = ["std", "rustls", "tls-aws-lc-rs"] }
+smol = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]
