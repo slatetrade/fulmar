@@ -286,6 +286,42 @@ impl NgDeflater {
   }
 
   #[inline]
+  pub fn change_table_size(&mut self, max_table_size: usize) {
+    // SAFETY: Valid deflater handle.
+    let rc = unsafe { ng::nghttp2_hd_deflate_change_table_size(self.raw, max_table_size) };
+    assert_eq!(rc, 0, "nghttp2_hd_deflate_change_table_size failed: {rc}");
+  }
+
+  #[inline]
+  pub fn deflate_pairs(
+    &mut self,
+    fields: &[(&[u8], &[u8])],
+    no_index_cookie: bool,
+    dst: &mut [u8],
+  ) -> Result<usize, String> {
+    let base_flags = (ng::NGHTTP2_NV_FLAG_NO_COPY_NAME | ng::NGHTTP2_NV_FLAG_NO_COPY_VALUE) as u8;
+    let no_idx = ng::NGHTTP2_NV_FLAG_NO_INDEX as u8;
+    let nvs: Vec<ng::nghttp2_nv> = fields
+      .iter()
+      .map(|(n, v)| {
+        let flags = if no_index_cookie && *n == b"cookie" {
+          base_flags | no_idx
+        } else {
+          base_flags
+        };
+        ng::nghttp2_nv {
+          name: n.as_ptr() as *mut u8,
+          value: v.as_ptr() as *mut u8,
+          namelen: n.len(),
+          valuelen: v.len(),
+          flags,
+        }
+      })
+      .collect();
+    self.deflate_block(&nvs, dst)
+  }
+
+  #[inline]
   pub fn deflate_block(&mut self, nvs: &[ng::nghttp2_nv], dst: &mut [u8]) -> Result<usize, String> {
     // SAFETY: `self.raw`, `dst`, and `nvs` are valid.
     let rv = unsafe {
