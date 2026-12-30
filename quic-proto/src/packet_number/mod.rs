@@ -120,13 +120,36 @@ impl EncodedPacketNumber {
   pub fn encode_bytes(self, out: &mut [u8]) -> Result<usize, BufferTooSmallDetail> {
     let needed = self.byte_len();
     let have = out.len();
-    let dst = out
-      .get_mut(..needed)
-      .ok_or_else(|| BufferTooSmallDetail::new(needed, have))?;
-    let be = self.value.to_be_bytes();
-    let start = 4usize.saturating_sub(needed);
-    if let Some(src) = be.get(start..) {
-      dst.copy_from_slice(src);
+    let [b0, b1, b2, b3] = self.value.to_be_bytes();
+    match self.len {
+      PacketNumberLen::One => match out {
+        [d0, ..] => *d0 = b3,
+        _ => return Err(BufferTooSmallDetail::new(needed, have)),
+      },
+      PacketNumberLen::Two => match out {
+        [d0, d1, ..] => {
+          *d0 = b2;
+          *d1 = b3;
+        }
+        _ => return Err(BufferTooSmallDetail::new(needed, have)),
+      },
+      PacketNumberLen::Three => match out {
+        [d0, d1, d2, ..] => {
+          *d0 = b1;
+          *d1 = b2;
+          *d2 = b3;
+        }
+        _ => return Err(BufferTooSmallDetail::new(needed, have)),
+      },
+      PacketNumberLen::Four => match out {
+        [d0, d1, d2, d3, ..] => {
+          *d0 = b0;
+          *d1 = b1;
+          *d2 = b2;
+          *d3 = b3;
+        }
+        _ => return Err(BufferTooSmallDetail::new(needed, have)),
+      },
     }
     Ok(needed)
   }

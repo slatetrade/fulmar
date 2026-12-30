@@ -351,13 +351,24 @@ fn split_pn(protected_part: &[u8], pn_len: PacketNumberLen) -> Result<(u32, &[u8
       width.saturating_sub(protected_part.len()),
     )));
   }
-  let pn_bytes = protected_part.get(..width).ok_or(TruncatedDetail::new(1))?;
-  let mut padded = [0u8; 4];
-  let start = 4usize.saturating_sub(width);
-  if let Some(dst) = padded.get_mut(start..) {
-    dst.copy_from_slice(pn_bytes);
-  }
-  let truncated_pn = u32::from_be_bytes(padded);
+  let truncated_pn = match pn_len {
+    PacketNumberLen::One => match protected_part {
+      [b0, ..] => u32::from(*b0),
+      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+    },
+    PacketNumberLen::Two => match protected_part {
+      [b0, b1, ..] => u32::from_be_bytes([0, 0, *b0, *b1]),
+      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+    },
+    PacketNumberLen::Three => match protected_part {
+      [b0, b1, b2, ..] => u32::from_be_bytes([0, *b0, *b1, *b2]),
+      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+    },
+    PacketNumberLen::Four => match protected_part {
+      [b0, b1, b2, b3, ..] => u32::from_be_bytes([*b0, *b1, *b2, *b3]),
+      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+    },
+  };
   let payload = protected_part.get(width..).unwrap_or(&[]);
   Ok((truncated_pn, payload))
 }

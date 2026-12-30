@@ -183,7 +183,7 @@ impl EcnCounts {
 /// Decoded `ACK` frame (`0x02` or `0x03`, RFC 9000 §19.3).
 ///
 /// All ranges are validated during decoding so [`AckFrame::ranges`] cannot fail.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone)]
 pub struct AckFrame<'a> {
   largest_acked: u64,
   ack_delay: u64,
@@ -192,6 +192,20 @@ pub struct AckFrame<'a> {
   raw_ranges: &'a [u8],
   ecn: Option<EcnCounts>,
 }
+
+impl PartialEq for AckFrame<'_> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.largest_acked == other.largest_acked
+      && self.ack_delay == other.ack_delay
+      && self.first_ack_range == other.first_ack_range
+      && self.additional_ranges == other.additional_ranges
+      && self.ecn == other.ecn
+      && (self.raw_ranges == other.raw_ranges || self.ranges().eq(other.ranges()))
+  }
+}
+
+impl Eq for AckFrame<'_> {}
 
 impl<'a> AckFrame<'a> {
   /// Returns the largest packet number acknowledged by this frame.

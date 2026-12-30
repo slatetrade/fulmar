@@ -451,7 +451,8 @@ fn write_slice(out: &mut [u8], pos: usize, src: &[u8]) -> Result<usize, FrameErr
     .ok_or(FrameError::OffsetOverflow)?;
   let have = out.len();
   let dst = out
-    .get_mut(pos..end)
+    .get_mut(pos..)
+    .and_then(|rest| rest.get_mut(..src.len()))
     .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(end, have)))?;
   dst.copy_from_slice(src);
   Ok(end)
