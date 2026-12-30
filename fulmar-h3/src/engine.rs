@@ -48,7 +48,7 @@ use fulmar_proto::{
 use fulmar_tls::rustls;
 use h3_proto::StreamRole;
 use http_semantics::priority::Priority;
-#[cfg(feature = "tokio")]
+#[cfg(feature = "net")]
 use std::collections::BTreeSet;
 use std::{
   collections::{BTreeMap, BinaryHeap, VecDeque},
@@ -163,7 +163,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) in_handshakes: bool,
   pub(crate) setup: bool,
   pub(crate) was_connected: bool,
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   accepted_by_driver: bool,
   pub(crate) lost: Option<(Error, End)>,
   pub(crate) ended_local: bool,
@@ -240,9 +240,9 @@ enum RoleState {
     config: Arc<ServerConfig>,
     shard: ShardId,
     foreign: VecDeque<(ShardId, RecvMeta, Vec<u8>)>,
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "net")]
     track_unaccepted: bool,
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "net")]
     unaccepted_closed: BTreeSet<ConnId>,
   },
 }
@@ -728,7 +728,7 @@ impl Engine<Client> {
 
   /// Returns the error with which [`request`](Self::request) would refuse a new request on `conn`,
   /// or `None` while `conn` still accepts requests.
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   pub(crate) fn refusal(&self, conn: ConnId) -> Option<Error> {
     let Some(c) = self
       .get(conn)
@@ -844,9 +844,9 @@ impl Engine<Server> {
         config,
         shard,
         foreign: VecDeque::new(),
-        #[cfg(feature = "tokio")]
+        #[cfg(feature = "net")]
         track_unaccepted: false,
-        #[cfg(feature = "tokio")]
+        #[cfg(feature = "net")]
         unaccepted_closed: BTreeSet::new(),
       },
       role: PhantomData,
@@ -861,7 +861,7 @@ impl Engine<Server> {
 
   /// Enables holding `max_connections` slots for ended connections until the driver marks them
   /// accepted or dropped via [`mark_conn_accepted`](Self::mark_conn_accepted).
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   pub(crate) fn track_unaccepted_conns(&mut self) {
     if let RoleState::Server {
       track_unaccepted, ..
@@ -873,7 +873,7 @@ impl Engine<Server> {
 
   /// Marks `id` as taken or dropped from the server's accept queue, releasing its slot if the
   /// connection already ended.
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   pub(crate) fn mark_conn_accepted(&mut self, id: ConnId) {
     if let Some(conn) = self.conn_any_mut(id) {
       conn.accepted_by_driver = true;
@@ -938,7 +938,7 @@ impl Engine<Server> {
 
   /// Stops accepting new connections and aborts every live connection (including handshakes) with
   /// `code`.
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   pub(crate) fn abort_all(&mut self, now: Instant, code: Code) {
     self.now = now;
     self.stop_accepting();
@@ -1752,7 +1752,7 @@ impl<Ro: Role> Engine<Ro> {
 
   /// Returns the error recorded when `conn` entered [`Stage::Closing`], matching the error
   /// [`Event::Closed`] carries once draining finishes.
-  #[cfg(feature = "tokio")]
+  #[cfg(feature = "net")]
   pub(crate) fn closing_error(&self, conn: ConnId) -> Option<&Error> {
     self.get(conn).and_then(|c| {
       if c.stage == Stage::Closing {
@@ -1824,7 +1824,7 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   fn unaccepted_closed_count(&self) -> usize {
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "net")]
     {
       match &self.state {
         RoleState::Server {
@@ -1833,14 +1833,14 @@ impl<Ro: Role> Engine<Ro> {
         RoleState::Client { .. } => 0,
       }
     }
-    #[cfg(not(feature = "tokio"))]
+    #[cfg(not(feature = "net"))]
     {
       0
     }
   }
 
   fn retire_unaccepted(&mut self, id: ConnId, conn: &Conn<Ro>) {
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "net")]
     if conn.was_connected
       && !conn.accepted_by_driver
       && let RoleState::Server {
@@ -1851,7 +1851,7 @@ impl<Ro: Role> Engine<Ro> {
     {
       unaccepted_closed.insert(id);
     }
-    #[cfg(not(feature = "tokio"))]
+    #[cfg(not(feature = "net"))]
     let _ = (id, conn);
   }
 
@@ -2225,7 +2225,7 @@ impl<Ro: Role> Engine<Ro> {
       in_handshakes: true,
       setup: false,
       was_connected: false,
-      #[cfg(feature = "tokio")]
+      #[cfg(feature = "net")]
       accepted_by_driver: false,
       lost: None,
       ended_local: false,
