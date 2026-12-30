@@ -10,7 +10,11 @@ use agnostic_net::Net;
 use fulmar_net::NetStream;
 #[cfg(feature = "h2")]
 use fulmar_proto::Version;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use futures_util::future::join;
 use futures_util::future::{Either, select};
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "h2")]
 use std::sync::{Mutex, PoisonError};
 use std::{
@@ -136,6 +140,43 @@ where
   serve_with::<N, _, H, F, S>(TcpListenerSource(listener), options, handler, stop).await
 }
 
+/// [`serve`] over TCP and over HTTP/3 at once: one handler, one `stop`, one count and one drain
+/// for both.
+///
+/// Whoever has made `endpoint` runs its drivers until this returns. Its options hold for HTTP/3:
+/// limits, timeouts, TLS. Of `options` HTTP/3 knows the two limits on connections and `drain`.
+/// **No client finds HTTP/3 without [`ServerOptions::with_alt_svc`].**
+///
+/// If nobody runs the drivers of `endpoint`, shutdown waits until `drain` expires (and does not
+/// return when `drain` is `None`). Dropping this future drops `endpoint`, which stops it.
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+pub async fn serve_with_http3<N, H, F, S>(
+  listener: N::TcpListener,
+  endpoint: fulmar_h3::ServerEndpoint,
+  options: ServeOptions<N>,
+  handler: H,
+  stop: S,
+) -> usize
+where
+  N: Net,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+  S: Future<Output = ()> + Send,
+{
+  serve_with_endpoint::<N, _, H, F, S>(
+    TcpListenerSource(listener),
+    Some(endpoint),
+    options,
+    handler,
+    stop,
+  )
+  .await
+}
+
 pub(crate) async fn serve_with<N, A, H, F, S>(
   listener: A,
   options: ServeOptions<N>,
@@ -149,11 +190,29 @@ where
   F: Future<Output = ()> + Send + 'static,
   S: Future<Output = ()> + Send,
 {
-  let drain_timeout = options.server().timeouts().drain();
-  let server_options = options.server().clone();
-  let state = ServeState::new(options.max_connections(), options.max_per_address());
-  let _drop_guard = ServeDropGuard::new(Arc::clone(&state));
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  {
+    serve_with_endpoint::<N, A, H, F, S>(listener, None, options, handler, stop).await
+  }
+  #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  {
+    serve_with_endpoint::<N, A, H, F, S>(listener, options, handler, stop).await
+  }
+}
 
+async fn run_tcp_accept_loop<N, A, H, F, S>(
+  listener: A,
+  server_options: ServerOptions<N>,
+  handler: H,
+  state: Arc<ServeState>,
+  stop: S,
+) where
+  N: Net,
+  A: AcceptSource<N>,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+  S: Future<Output = ()> + Send,
+{
   let mut stop = pin!(stop);
   let mut listener = Some(listener);
   let mut ready_streak: usize = 0;
@@ -284,21 +343,196 @@ where
   // Stop accepting immediately by dropping the listener before notifying active connections.
   drop(listener);
   state.set_phase(Phase::Stopping);
+}
 
-  if state.active_count() == 0 {
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+async fn accept_h3_until_stopping<N, H, F>(
+  mut endpoint: fulmar_h3::ServerEndpoint,
+  handler: H,
+  state: Arc<ServeState>,
+) -> Option<fulmar_h3::ServerEndpoint>
+where
+  N: Net,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+{
+  let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
+  let mut ready_streak: usize = 0;
+
+  loop {
+    if state.phase() >= Phase::Stopping {
+      return Some(endpoint);
+    }
+
+    let (accepted, was_immediate) = {
+      let mut accept_fut = pin!(endpoint.accept());
+      let mut polled_pending = false;
+      let outcome = poll_fn(|cx| {
+        if let Some(phase) = wait_sig.check_ready() {
+          return Poll::Ready(Either::Right(phase));
+        }
+        match accept_fut.as_mut().poll(cx) {
+          Poll::Ready(opt) => return Poll::Ready(Either::Left(opt)),
+          Poll::Pending => polled_pending = true,
+        }
+        if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+          return Poll::Ready(Either::Right(phase));
+        }
+        Poll::Pending
+      })
+      .await;
+      match outcome {
+        Either::Left(opt) => (opt, !polled_pending),
+        Either::Right(_) => return Some(endpoint),
+      }
+    };
+
+    ready_streak = if was_immediate {
+      ready_streak.saturating_add(1)
+    } else {
+      0
+    };
+
+    let Some(conn) = accepted else {
+      fulmar_trace::warn!("HTTP/3 server endpoint ended before stop");
+      return None;
+    };
+
+    let peer_ip = conn
+      .info()
+      .peer()
+      .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |addr| addr.ip());
+    if let Some(guard) = state.try_acquire(peer_ip) {
+      match catch_unwind(AssertUnwindSafe(|| handler.clone())) {
+        Ok(handler) => {
+          let task_state = Arc::clone(&state);
+          N::Runtime::spawn_detach(ConnectionTask::new(
+            async move {
+              if task_state.phase() == Phase::Over {
+                return;
+              }
+              let wait_sig = pin!(task_state.wait_for(Phase::Stopping));
+              run_shared_connection(ServerConnection::from(conn), handler, &task_state, wait_sig)
+                .await;
+            },
+            guard,
+          ));
+        }
+        Err(_) => {
+          fulmar_trace::warn!("server handler clone panicked; dropping connection");
+          drop(conn);
+          drop(guard);
+        }
+      }
+    } else {
+      drop(conn);
+    }
+
+    if ready_streak >= MAX_ACCEPT_READY_STREAK {
+      ready_streak = 0;
+      let yield_fut = pin!(YieldOnce { yielded: false });
+      if matches!(
+        race_signal(yield_fut, wait_sig.as_mut()).await,
+        Either::Right(_)
+      ) {
+        return Some(endpoint);
+      }
+    }
+  }
+}
+
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+async fn shutdown_h3_endpoint(mut endpoint: fulmar_h3::ServerEndpoint, drain: Option<Duration>) {
+  let handle = endpoint.handle();
+  let shutdown = pin!(handle.shutdown(drain));
+  let drain_accepts = pin!(async move {
+    let mut count: usize = 0;
+    while let Some(conn) = endpoint.accept().await {
+      drop(conn);
+      count = count.saturating_add(1);
+      if count >= MAX_ACCEPT_READY_STREAK {
+        count = 0;
+        YieldOnce { yielded: false }.await;
+      }
+    }
+  });
+  if let Either::Right(((), shutdown)) = select(shutdown, drain_accepts).await {
+    let _ = shutdown.await;
+  }
+}
+
+async fn serve_with_endpoint<N, A, H, F, S>(
+  listener: A,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  endpoint: Option<fulmar_h3::ServerEndpoint>,
+  options: ServeOptions<N>,
+  handler: H,
+  stop: S,
+) -> usize
+where
+  N: Net,
+  A: AcceptSource<N>,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+  S: Future<Output = ()> + Send,
+{
+  let drain_timeout = options.server().timeouts().drain();
+  let server_options = options.server().clone();
+  let state = ServeState::new(options.max_connections(), options.max_per_address());
+  let _drop_guard = ServeDropGuard::new(Arc::clone(&state));
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  let h3_endpoint = match endpoint {
+    Some(endpoint) => {
+      join(
+        run_tcp_accept_loop(
+          listener,
+          server_options,
+          handler.clone(),
+          Arc::clone(&state),
+          stop,
+        ),
+        accept_h3_until_stopping::<N, H, F>(endpoint, handler, Arc::clone(&state)),
+      )
+      .await
+      .1
+    }
+    None => {
+      run_tcp_accept_loop(listener, server_options, handler, Arc::clone(&state), stop).await;
+      None
+    }
+  };
+  #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  run_tcp_accept_loop(listener, server_options, handler, Arc::clone(&state), stop).await;
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  let has_h3 = h3_endpoint.is_some();
+  #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+  let has_h3 = false;
+
+  if !has_h3 && state.active_count() == 0 {
     return 0;
   }
 
+  let wait_done = async {
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    if let Some(endpoint) = h3_endpoint {
+      let _ = join(
+        state.wait_empty(),
+        shutdown_h3_endpoint(endpoint, drain_timeout),
+      )
+      .await;
+      return;
+    }
+    state.wait_empty().await;
+  };
+
   match drain_timeout {
     Some(limit) => {
-      let drained = {
-        let empty_fut = pin!(state.wait_empty());
-        let deadline_fut = pin!(sleep_for::<N::Runtime>(limit));
-        match select(empty_fut, deadline_fut).await {
-          Either::Left(((), _)) => true,
-          Either::Right(((), _)) => false,
-        }
-      };
+      let drained = matches!(
+        select(pin!(wait_done), pin!(sleep_for::<N::Runtime>(limit))).await,
+        Either::Left(_)
+      );
       if drained {
         0
       } else {
@@ -308,7 +542,7 @@ where
       }
     }
     None => {
-      state.wait_empty().await;
+      wait_done.await;
       0
     }
   }
