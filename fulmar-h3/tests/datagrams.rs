@@ -53,10 +53,13 @@ trait TestRuntime: Send + Sync + 'static {
   fn spawn_detached<F>(fut: F)
   where
     F: Future<Output = ()> + Send + 'static;
-  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  fn timeout<'a, F>(
+    dur: Duration,
+    fut: F,
+  ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
   where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static;
+    F: Future + Send + 'a,
+    F::Output: Send + 'a;
 }
 
 #[cfg(feature = "tokio")]
@@ -105,10 +108,13 @@ impl TestRuntime for TokioRt {
     drop(tokio::spawn(fut));
   }
 
-  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  fn timeout<'a, F>(
+    dur: Duration,
+    fut: F,
+  ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
   where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future + Send + 'a,
+    F::Output: Send + 'a,
   {
     Box::pin(async move { tokio::time::timeout(dur, fut).await.ok() })
   }
@@ -143,10 +149,13 @@ impl TestRuntime for SmolRt {
     smol::spawn(fut).detach();
   }
 
-  fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+  fn timeout<'a, F>(
+    dur: Duration,
+    fut: F,
+  ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
   where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future + Send + 'a,
+    F::Output: Send + 'a,
   {
     Box::pin(async move {
       match futures_util::future::select(
