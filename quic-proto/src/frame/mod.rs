@@ -502,7 +502,8 @@ pub struct StreamFrame<'a> {
 }
 
 impl<'a> StreamFrame<'a> {
-  /// Creates a `STREAM` frame with an explicit `Length` field (`LEN = 1`).
+  /// Creates a `STREAM` frame with an explicit `Length` field (the `LEN` bit
+  /// set).
   ///
   /// Checks `stream_id <= 2^62 - 1` and `offset + data.len() <= 2^62 - 1`.
   #[inline]
@@ -510,8 +511,8 @@ impl<'a> StreamFrame<'a> {
     Self::build(stream_id, offset, data, fin, true)
   }
 
-  /// Creates a `STREAM` frame without a `Length` field (`LEN = 0`), intended
-  /// as the final frame of a packet (RFC 9000 §19.8).
+  /// Creates a `STREAM` frame without a `Length` field (the `LEN` bit clear),
+  /// intended as the final frame of a packet (RFC 9000 §19.8).
   #[inline]
   pub fn without_length(
     stream_id: u64,
