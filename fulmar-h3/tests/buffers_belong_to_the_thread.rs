@@ -320,7 +320,11 @@ fn buffers_belong_to_the_thread() {
   // Tokio's Windows UDP socket registration (IOCP) retains slightly more per-connection state.
   #[cfg(windows)]
   const MAX_EXTRA_PER_CONN: usize = 1_280;
-  #[cfg(not(windows))]
+  // On macOS, std::sync::Mutex boxes a 64-byte pthread_mutex_t on first lock (hub.inbox and
+  // Tokio's ScheduledIo::waiters, 128 B) plus 16 B of Apple-only quinn-udp socket state.
+  #[cfg(target_os = "macos")]
+  const MAX_EXTRA_PER_CONN: usize = 1_280;
+  #[cfg(not(any(windows, target_os = "macos")))]
   const MAX_EXTRA_PER_CONN: usize = 1_024;
   assert!(
     driver_bytes <= bare_bytes + N * MAX_EXTRA_PER_CONN,
