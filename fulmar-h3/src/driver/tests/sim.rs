@@ -264,7 +264,7 @@ fn bits_to_ecn(bits: u8) -> Option<quinn_udp::EcnCodepoint> {
 }
 
 impl UdpIo for SimSocket {
-  fn from_std(_socket: std::net::UdpSocket) -> io::Result<Self> {
+  fn from_std(_socket: std::net::UdpSocket, _buffer_bytes: usize) -> io::Result<Self> {
     Err(io::Error::new(
       io::ErrorKind::Unsupported,
       "SimSocket must be constructed via SimSocket::bind",

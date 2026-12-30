@@ -519,7 +519,7 @@ async fn spawn_sim_pair(
     Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
   let (mut handler, active_streams, received_bodies) = ScriptedServer::new(on_request);
   let srv_owner =
-    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |eng, ev, now| {
+    Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |eng, ev, now| {
       handler.on_event(eng, ev, now)
     });
   let server_stop = Arc::new(AtomicBool::new(false));
@@ -1072,7 +1072,7 @@ async fn everybody_is_answered() {
       Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
     let (mut h, _, _) = ScriptedServer::new(|_, _, _, _| ServerAction::Hold { read_body: true });
     let srv_owner =
-      Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+      Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |e, ev, t| {
         h.on_event(e, ev, t)
       });
     let srv_stop = Arc::new(AtomicBool::new(false));
@@ -1619,7 +1619,7 @@ async fn everybody_is_answered() {
         Engine::<Server>::new(s_cfg, ShardId::new(0), srv_io.may_fragment(), start).unwrap();
       let (mut h, _, _) = ScriptedServer::new(|_, _, _, _| ServerAction::Hold { read_body: true });
       let srv_owner =
-        Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+        Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |e, ev, t| {
           h.on_event(e, ev, t)
         });
       let srv_stop = Arc::new(AtomicBool::new(false));
@@ -1693,7 +1693,7 @@ async fn a_reader_that_takes_between_two_steps() {
       close_conn_after: None,
     });
   let srv_owner =
-    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+    Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |e, ev, t| {
       handler.on_event(e, ev, t)
     });
   let srv_stop = Arc::new(AtomicBool::new(false));
@@ -2706,7 +2706,7 @@ async fn last_handle_drops_behind_finish_with_trailers() {
   let recv_srv = received_bodies.clone();
   let mut req_recorded = false;
   let srv_owner =
-    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |eng, ev, now| {
+    Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |eng, ev, now| {
       handler.on_event(eng, ev, now);
       if !req_recorded
         && recv_srv
@@ -3245,7 +3245,7 @@ async fn a_held_cell() {
     }
   });
   let srv_owner =
-    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |eng, ev, now| {
+    Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |eng, ev, now| {
       handler.on_event(eng, ev, now);
       if send_held_rest_srv.swap(false, Ordering::AcqRel)
         && let Some(k) = *held_key_slot.lock().unwrap()
@@ -3754,7 +3754,7 @@ async fn the_last_handle_goes() {
       close_conn_after: None,
     });
     let srv_owner =
-      Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+      Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |e, ev, t| {
         h.on_event(e, ev, t)
       });
     let srv_stop = Arc::new(AtomicBool::new(false));
@@ -4346,7 +4346,7 @@ async fn panic_in_command_batch_answers_remaining_commands() {
     }
   });
   let srv_owner =
-    Owner::<Server, SimUdp, Threads>::new_server(srv_engine, srv_io, move |e, ev, t| {
+    Owner::<Server, SimUdp, Threads>::new_test_server(srv_engine, srv_io, move |e, ev, t| {
       handler.on_event(e, ev, t)
     });
   let srv_stop = Arc::new(AtomicBool::new(false));

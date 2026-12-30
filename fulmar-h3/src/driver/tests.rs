@@ -4,6 +4,7 @@ mod client_suite;
 #[cfg(fulmar_loom)]
 mod loom;
 mod pool;
+mod server;
 mod sim;
 mod suite;
 
@@ -68,7 +69,7 @@ pub(super) struct NoOffloadSocket {
 }
 
 impl UdpIo for NoOffloadSocket {
-  fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
+  fn from_std(socket: std::net::UdpSocket, _buffer_bytes: usize) -> io::Result<Self> {
     let connected = socket.peer_addr().is_ok();
     socket.set_nonblocking(true)?;
     let io = ::tokio::net::UdpSocket::from_std(socket)?;
@@ -152,11 +153,14 @@ pub(super) enum EnvSocket {
 }
 
 impl UdpIo for EnvSocket {
-  fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
+  fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
     if no_offload_env() {
-      Ok(Self::Plain(NoOffloadSocket::from_std(socket)?))
+      Ok(Self::Plain(NoOffloadSocket::from_std(
+        socket,
+        buffer_bytes,
+      )?))
     } else {
-      Ok(Self::Offload(TokioSocket::from_std(socket)?))
+      Ok(Self::Offload(TokioSocket::from_std(socket, buffer_bytes)?))
     }
   }
 
@@ -508,15 +512,16 @@ pub(super) fn spawn_loopback_server<U: Udp>(
   ::tokio::task::JoinHandle<()>,
 ) {
   let std_sock = std::net::UdpSocket::bind(bind_addr).unwrap();
-  let io = U::Socket::from_std(std_sock).unwrap();
+  let io = U::Socket::from_std(std_sock, crate::driver::udp::SERVER_SOCKET_BUFFER_BYTES).unwrap();
   let addr = io.local_addr().unwrap();
   let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
   let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
   let (mut handler, closed_events, _connected) = EchoHandler::new();
-  let owner =
-    Owner::<Server, U, fulmar_proto::mux::Threads>::new_server(engine, io, move |eng, ev, t| {
-      handler.on_event(eng, ev, t)
-    });
+  let owner = Owner::<Server, U, fulmar_proto::mux::Threads>::new_test_server(
+    engine,
+    io,
+    move |eng, ev, t| handler.on_event(eng, ev, t),
+  );
   let stop = Arc::new(AtomicBool::new(false));
   let task = ::tokio::spawn(ServerTask::new(owner, stop.clone()));
   (addr, closed_events, stop, task)
