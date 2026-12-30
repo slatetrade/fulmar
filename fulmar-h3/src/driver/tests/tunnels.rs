@@ -4735,9 +4735,10 @@ async fn refused_connect_with_streamed_body_releases_stream() {
       .unwrap()
       .with_upgrade("chat")
       .unwrap();
-    let Switch::Refused(head, body) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+    let Switch::Refused(resp) = bounded(cli.open_tunnel(req)).await.unwrap() else {
       panic!("expected 403 refusal (use_start={use_start}, lose_connection={lose_connection})");
     };
+    let (head, body) = resp.into_parts();
     assert_eq!(head.status(), StatusCode::FORBIDDEN);
     bounded(started_rx).await.unwrap();
 
@@ -4938,7 +4939,7 @@ async fn server_tunnel_peer_reset_cancels_open_send_half() {
     assert_eq!(handle.stats().streams(), 0);
   }
 
-  let shut = ::tokio::spawn(handle.shutdown(Some(Duration::from_secs(2))));
+  let shut = ::tokio::spawn(async move { handle.shutdown(Some(Duration::from_secs(2))).await });
   assert_eq!(bare.pump_join(shut, Duration::from_secs(5)).await, 0);
   bounded(srv_task).await.unwrap();
   bounded(drv_task).await.unwrap();
@@ -5003,7 +5004,7 @@ async fn client_tunnel_delivers_octets_before_same_batch_connection_close() {
   // Send 200 OK HEADERS + DATA frame and CONNECTION_CLOSE at the exact same simulated instant so
   // both datagrams arrive in the same client `poll_recv` batch.
   let payload = b"first-frame-before-close";
-  let mut frame = encode_response_headers(200);
+  let mut frame = encode_response_headers(b"200", None);
   frame.extend_from_slice(&encode_data(payload));
   bare.peer.write(sid, &frame).unwrap();
   bare.step();
