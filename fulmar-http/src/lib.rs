@@ -45,6 +45,8 @@ mod client;
 #[cfg(feature = "decompress")]
 mod decode;
 mod http1;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+mod http3;
 mod options;
 mod prepare;
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -61,6 +63,8 @@ use agnostic_net::Net;
 use client::Client;
 use fulmar_net::{ClientPool, Dialer};
 use http1::Http;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use http3::Http3;
 use std::{fmt, future::Future, sync::Arc};
 
 pub use fulmar_net::{
@@ -125,6 +129,8 @@ impl<N: Net> ClientHandle<N> {
     };
     #[cfg(not(feature = "h2"))]
     let dial = split.dial;
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let h3 = Http3::new::<N>(split.http3_at, &dial, split.h3)?;
     let dialer = Dialer::<N>::new(dial)?;
     #[cfg(feature = "h2")]
     let protocol = Http::new(
@@ -137,7 +143,11 @@ impl<N: Net> ClientHandle<N> {
     )?;
     #[cfg(not(feature = "h2"))]
     let protocol = Http::new(dialer, split.limits, split.timeouts);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let protocol = protocol.with_h3(h3);
     let pool = ClientPool::new(protocol, split.pool, &split.timeouts);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    http1::offer_late_to(&pool);
     Ok(Self {
       inner: Arc::new(Client::new(pool, split.config)),
     })

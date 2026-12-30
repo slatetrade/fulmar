@@ -78,6 +78,11 @@ impl Connector<TokioNet> for SimConnector {
   async fn dial_forward(&self, _origin: &Origin) -> Result<Option<Forward<TokioNet>>, Error> {
     Ok(None)
   }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn is_proxied(&self, _to: &Origin) -> bool {
+    false
+  }
 }
 
 fn plain_options() -> ClientOptions {

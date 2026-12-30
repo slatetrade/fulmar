@@ -1,17 +1,19 @@
 //! The race between HTTP/3 and TCP on tokio's paused clock, with dials that end when the test says so.
 
 use crate::{
-  Error, ErrorKind, Phase, RetryClass,
+  Error, ErrorKind, Origin, Phase, RetryClass,
+  http3::{Http3, QuicDialer},
   race::{Dial, Other, QuicDial, Race, Won, counts},
 };
 use agnostic_lite::tokio::TokioRuntime;
+use fulmar_h3::ClientConnection;
 use std::{
   cell::Cell,
-  future::Future,
+  future::{Future, pending},
   pin::{Pin, pin},
   rc::Rc,
   sync::Arc,
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
@@ -359,4 +361,88 @@ fn counts_is_for_the_origin() {
       assert!(counts(heard, &error(kind)), "{kind:?}, heard: {heard}");
     }
   }
+}
+
+/// Dials that never end, or fail at once.
+struct Dialer {
+  fails: bool,
+}
+
+struct Stuck {
+  fails: bool,
+}
+
+impl Future for Stuck {
+  type Output = Result<ClientConnection, Error>;
+
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if self.fails {
+      return Poll::Ready(Err(Error::new(ErrorKind::Tls, RetryClass::Unprocessed)));
+    }
+    Poll::Pending
+  }
+}
+
+impl QuicDial<ClientConnection> for Stuck {
+  fn heard(&self) -> bool {
+    false
+  }
+}
+
+impl QuicDialer for Dialer {
+  fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
+    Box::pin(Stuck { fails: self.fails })
+  }
+}
+
+fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+  future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// An origin has one attempt at a time, and its entry is gone when the dial is, however that ends.
+#[tokio::test]
+async fn one_attempt() {
+  let one = Origin::parse("https://one.example").unwrap();
+  let two = Origin::parse("https://two.example").unwrap();
+  let unknown = Origin::parse("https://one.example:8443").unwrap();
+  let at = || vec![one.clone(), two.clone()];
+  let h3 = Http3::over(Arc::new(Dialer { fails: false }), at());
+
+  let first = h3.dial(&one).unwrap();
+  assert!(h3.dial(&one).is_none(), "one is under way");
+  let other = h3.dial(&two).expect("another origin has its own");
+  assert!(h3.dial(&unknown).is_none(), "nobody has named it");
+
+  // It was never polled.
+  drop(first);
+  let mut second = h3.dial(&one).expect("the entry is gone with the dial");
+  assert!(poll_once(second.as_mut()).is_pending());
+  assert!(h3.dial(&one).is_none());
+  drop(second);
+
+  // A race holds it, and is dropped under way.
+  let start = || -> Dial<()> { Box::pin(pending()) };
+  let quic = h3.dial(&one).expect("the entry is gone with the dial");
+  let mut race = Box::pin(Race::<TokioRuntime, _, _, _>::new(quic, start));
+  assert!(poll_once(race.as_mut()).is_pending());
+  assert!(h3.dial(&one).is_none());
+  drop(race);
+  let last = h3.dial(&one).expect("the entry is gone with the race");
+  drop((other, last));
+
+  // One that has failed ends its entry when the race drops it, and TCP goes on.
+  let h3 = Arc::new(Http3::over(Arc::new(Dialer { fails: true }), at()));
+  let quic = h3.dial(&one).unwrap();
+  let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
+  assert!(poll_once(race.as_mut()).is_pending());
+  let late = h3.dial(&one).expect("the entry is gone with the failure");
+
+  // A late one has it until it is known what became of it. From then on nobody tries there.
+  let mut late = pin!(Arc::clone(&h3).late(late, one.clone()));
+  assert!(!h3.has_failed(&one));
+  assert!(h3.dial(&one).is_none());
+  assert!(poll_once(late.as_mut()).is_ready());
+  assert!(h3.has_failed(&one) && !h3.has_failed(&two));
+  assert!(h3.dial(&one).is_none());
+  assert!(h3.dial(&two).is_some());
 }
