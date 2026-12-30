@@ -304,6 +304,7 @@ mod linux_runtime {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     moves_done: Arc<AtomicBool>,
+    moves_count: Arc<AtomicUsize>,
     join: Option<std::thread::JoinHandle<()>>,
   }
 
@@ -315,8 +316,10 @@ mod linux_runtime {
 
       let stop = Arc::new(AtomicBool::new(false));
       let moves_done = Arc::new(AtomicBool::new(false));
+      let moves_count = Arc::new(AtomicUsize::new(0));
       let stop_bg = Arc::clone(&stop);
       let done_bg = Arc::clone(&moves_done);
+      let count_bg = Arc::clone(&moves_count);
 
       let join = std::thread::spawn(move || {
         let mut server_side = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
@@ -335,6 +338,7 @@ mod linux_runtime {
             fresh.set_nonblocking(true).unwrap();
             server_side = fresh;
             moves += 1;
+            count_bg.store(moves, Ordering::Release);
             if moves >= total_moves {
               done_bg.store(true, Ordering::Release);
             } else {
@@ -379,6 +383,7 @@ mod linux_runtime {
         listen_addr,
         stop,
         moves_done,
+        moves_count,
         join: Some(join),
       }
     }
@@ -411,19 +416,48 @@ mod linux_runtime {
     let handle = ep.handle();
     let drv_tasks: Vec<_> = drivers.into_iter().map(R::spawn).collect();
 
+    let server_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let server_err_bg = Arc::clone(&server_err);
     let accept_task = R::spawn(async move {
       while let Some(mut conn) = ep.accept().await {
+        let err_slot = Arc::clone(&server_err_bg);
         R::spawn_detached(async move {
-          while let Ok(Some(ex)) = conn.next_request().await {
-            R::spawn_detached(async move {
-              let (req, responder) = ex.into_parts();
-              let Ok(got) = req.into_body().collect(256 * 1024).await else {
-                return;
-              };
-              let _ = responder
-                .respond(Response::new(StatusCode::OK).with_body(Bytes::from(got)))
-                .await;
-            });
+          loop {
+            match conn.next_request().await {
+              Ok(Some(ex)) => {
+                let err_slot = Arc::clone(&err_slot);
+                R::spawn_detached(async move {
+                  let (req, responder) = ex.into_parts();
+                  let got = match req.into_body().collect(256 * 1024).await {
+                    Ok(got) => got,
+                    Err(e) => {
+                      let mut guard = err_slot.lock().unwrap();
+                      if guard.is_none() {
+                        *guard = Some(format!("server collect error: {e:?}"));
+                      }
+                      return;
+                    }
+                  };
+                  if let Err(e) = responder
+                    .respond(Response::new(StatusCode::OK).with_body(Bytes::from(got)))
+                    .await
+                  {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                      *guard = Some(format!("server respond error: {e:?}"));
+                    }
+                  }
+                });
+              }
+              Ok(None) => break,
+              Err(e) => {
+                let mut guard = err_slot.lock().unwrap();
+                if guard.is_none() {
+                  *guard = Some(format!("server next_request error: {e:?}"));
+                }
+                break;
+              }
+            }
           }
         });
       }
@@ -441,8 +475,8 @@ mod linux_runtime {
       Connecting::<R::Udp>::new(relay.listen_addr, "localhost", c_cfg),
     )
     .await
-    .unwrap()
-    .unwrap();
+    .expect("connect timed out")
+    .expect("connect failed");
     let cli_drv_task = R::spawn(cli_drv);
 
     let moves_done = Arc::clone(&relay.moves_done);
@@ -455,25 +489,64 @@ mod linux_runtime {
         while !done.load(Ordering::Acquire) || seq == 0 {
           let tag = ((worker * 19 + seq * 7) & 0xff) as u8;
           let payload = pattern(tag, BODY_LEN);
+          let req = Request::post(&format!("https://localhost/r/{worker}/{seq}"))
+            .map_err(|e| format!("worker {worker} seq {seq} request build: {e:?}"))?
+            .with_body(payload.clone());
           let resp = cli
-            .send_request(
-              Request::post(&format!("https://localhost/r/{worker}/{seq}"))
-                .unwrap()
-                .with_body(payload.clone()),
-            )
+            .send_request(req)
             .await
-            .expect("real-socket echo failed across port rebind");
-          assert_eq!(resp.status(), StatusCode::OK);
-          let echoed = resp.into_body().collect(256 * 1024).await.unwrap();
-          assert_eq!(echoed, payload.as_ref());
+            .map_err(|e| format!("worker {worker} seq {seq} send_request: {e:?}"))?;
+          if resp.status() != StatusCode::OK {
+            return Err(format!(
+              "worker {worker} seq {seq} status: {:?}",
+              resp.status()
+            ));
+          }
+          let echoed = resp
+            .into_body()
+            .collect(256 * 1024)
+            .await
+            .map_err(|e| format!("worker {worker} seq {seq} collect: {e:?}"))?;
+          if echoed.as_ref() != payload.as_ref() {
+            return Err(format!(
+              "worker {worker} seq {seq} body mismatch: got {} bytes",
+              echoed.len()
+            ));
+          }
           seq += 1;
         }
+        Ok::<(), String>(())
       }));
     }
+    let mut first_err: Option<String> = None;
     for w in workers {
-      R::timeout(Duration::from_secs(30), w)
-        .await
-        .expect("worker timed out");
+      match R::timeout(Duration::from_secs(30), w).await {
+        Some(Ok(())) => {}
+        Some(Err(msg)) => {
+          if first_err.is_none() {
+            first_err = Some(msg);
+          }
+        }
+        None => {
+          if first_err.is_none() {
+            first_err = Some("worker timed out".to_owned());
+          }
+        }
+      }
+    }
+    if let Some(err) = first_err {
+      let moves_so_far = relay.moves_count.load(Ordering::Acquire);
+      let cli_stats = cli.stats();
+      let srv_stats = handle.stats();
+      let srv_err = server_err.lock().unwrap().clone();
+      cli.shutdown();
+      drop(cli);
+      let cli_drv_res = R::timeout(Duration::from_secs(2), cli_drv_task).await;
+      relay.shutdown();
+      panic!(
+        "real-socket echo failed across port rebind: {err}; moves={moves_so_far}; \
+         srv_err={srv_err:?}; cli_drv={cli_drv_res:?}; cli_stats={cli_stats:?}; srv_stats={srv_stats:?}"
+      );
     }
 
     cli.shutdown();

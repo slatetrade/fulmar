@@ -37,7 +37,6 @@ fn sim_addr(last: u8, port: u16) -> SocketAddr {
   SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
 }
 
-#[track_caller]
 async fn bounded<F: Future>(fut: F) -> F::Output {
   ::tokio::time::timeout(PAUSED_LIMIT, fut)
     .await
@@ -871,29 +870,59 @@ async fn a_shard_that_ends() {
     let drv2_task = ::tokio::spawn(drv2);
     let drv3_task = ::tokio::spawn(drv3);
 
-    let accept_task = ::tokio::spawn(async move {
-      while let Some(mut conn) = ep.accept().await {
-        ::tokio::spawn(async move {
-          while let Ok(Some(ex)) = conn.next_request().await {
-            let _ = ex
-              .into_parts()
-              .1
-              .respond(Response::new(StatusCode::OK).with_body("ok"))
-              .await;
-          }
-        });
+    let (arrived_tx, arrived_rx) = ::tokio::sync::oneshot::channel::<()>();
+    let arrived_tx = Arc::new(Mutex::new(Some(arrived_tx)));
+    let accept_task = ::tokio::spawn({
+      let arrived_tx = Arc::clone(&arrived_tx);
+      async move {
+        while let Some(mut conn) = ep.accept().await {
+          let arrived_tx = Arc::clone(&arrived_tx);
+          ::tokio::spawn(async move {
+            while let Ok(Some(ex)) = conn.next_request().await {
+              let (req, mut responder) = ex.into_parts();
+              if req.head().path() == "/hold" {
+                if let Some(tx) = arrived_tx.lock().unwrap().take() {
+                  let _ = tx.send(());
+                }
+                ::tokio::spawn(async move {
+                  responder.closed().await;
+                });
+              } else {
+                let _ = responder
+                  .respond(Response::new(StatusCode::OK).with_body("ok"))
+                  .await;
+              }
+            }
+          });
+        }
       }
     });
 
     let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
     let (cli, cli_drv) = env.connect_at(sim_addr(34, 25_001), c_cfg).await;
-    ::tokio::time::sleep(Duration::from_millis(50)).await;
+    let held_req = ::tokio::spawn({
+      let cli = cli.clone();
+      async move {
+        cli
+          .send_request(Request::get("https://localhost/hold").unwrap())
+          .await
+      }
+    });
+    bounded(arrived_rx).await.unwrap();
     assert_eq!(handle.stats().connections(), 1);
 
     let t0 = ::tokio::time::Instant::now();
     let _ = drop1_tx.send(());
     bounded(drv1_task).await.unwrap();
     assert_eq!(handle.stats().connections(), 0);
+
+    let req_err = bounded(held_req)
+      .await
+      .unwrap()
+      .expect_err("dropped shard must close in-flight request with CONNECTION_CLOSE");
+    assert!(t0.elapsed() <= Duration::from_millis(100));
+    assert_eq!(req_err.error().kind(), ErrorKind::Closed);
+    assert_eq!(req_err.error().code(), Some(Code::NO_ERROR.get()));
 
     let drv_err = bounded(cli_drv)
       .await
