@@ -1069,7 +1069,7 @@ fn generate_hpack_static_table(
   ));
 
   out.push_str(
-    "#[rustfmt::skip]\n#[inline]\npub(super) fn entry(index: usize) -> Option<(&'static [u8], &'static [u8])> {\n  match index {\n",
+    "#[rustfmt::skip]\n#[inline]\npub(super) const fn entry(index: usize) -> Option<(&'static [u8], &'static [u8])> {\n  match index {\n",
   );
   for (offset, &(name, value)) in entries.iter().enumerate() {
     let idx = offset + 1;

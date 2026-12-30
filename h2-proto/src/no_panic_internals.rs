@@ -191,7 +191,7 @@ pub fn hpack_encode_field_bare(
     return 0;
   };
   enc
-    .encode_field(name, value, IndexingPolicy::Index, out)
+    .encode_field(name, value, IndexingPolicy::Auto, out)
     .unwrap_or(0)
 }
 

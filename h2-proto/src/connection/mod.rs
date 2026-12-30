@@ -4240,22 +4240,17 @@ fn encode_next<A: Allocator>(
       return Err(err);
     }
   };
-  let policy = outbound_indexing_policy(field);
+  let policy = if field.never_index() {
+    IndexingPolicy::NeverIndex
+  } else {
+    IndexingPolicy::Auto
+  };
   let check = |tag| validator.observe(name, value, tag);
   match encoder.encode_field(name, value, policy, out, check) {
     Err(HpackError::Buffer(detail)) => {
       Err(tx.no_header_block_room(room, at.saturating_add(detail.needed())))
     }
     other => other.map_err(hpack_encode_err),
-  }
-}
-
-#[inline]
-fn outbound_indexing_policy(field: HeaderField<'_>) -> IndexingPolicy {
-  if field.never_index() || matches!(field.name(), b"authorization" | b"proxy-authorization") {
-    IndexingPolicy::NeverIndex
-  } else {
-    IndexingPolicy::Index
   }
 }
 

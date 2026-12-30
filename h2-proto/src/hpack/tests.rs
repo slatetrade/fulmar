@@ -233,6 +233,35 @@ fn static_table_matches_rfc7541_appendix_a() {
 }
 
 #[test]
+fn an_entry_of_the_static_table_is_found_by_its_name_and_then_its_value() {
+  for index in 1..=static_table::STATIC_TABLE_LEN {
+    let (name, _) = static_table::entry(index).unwrap();
+    let first = static_table::find_name(name).unwrap();
+    let lowest = (1..).find(|&index| static_table::entry(index).unwrap().0 == name);
+    assert_eq!(Some(first), lowest);
+    // Another name with the same length, and one that is shorter.
+    let mut other = [0u8; 32];
+    let other = &mut other[..name.len()];
+    other.copy_from_slice(name);
+    for at in 0..other.len() {
+      other[at] ^= 0x80;
+      assert_eq!(static_table::find_name(other), None);
+      other[at] ^= 0x80;
+      let shorter = &name[..at];
+      assert!(shorter == b"accept" || static_table::find_name(shorter).is_none());
+    }
+    for other in 1..=static_table::STATIC_TABLE_LEN {
+      let (_, value) = static_table::entry(other).unwrap();
+      assert_eq!(
+        static_table::with_value(first, value),
+        static_table::find_name_value(name, value)
+      );
+    }
+    assert_eq!(static_table::with_value(first, b"another"), None);
+  }
+}
+
+#[test]
 fn bare_dynamic_table_fifo_eviction_wrap_and_capacity_checks() {
   // Insufficient backing slices rejected at construction.
   let mut small_bytes = [0u8; 63];
