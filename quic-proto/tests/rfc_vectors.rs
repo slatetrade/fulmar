@@ -12,10 +12,12 @@ fn decode_hex(s: &str) -> Vec<u8> {
   let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
   assert_eq!(clean.len() % 2, 0);
   clean
-    .chunks_exact(2)
-    .map(|pair| {
-      let hi = (pair[0] as char).to_digit(16).expect("hex digit") as u8;
-      let lo = (pair[1] as char).to_digit(16).expect("hex digit") as u8;
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|&[hi_b, lo_b]| {
+      let hi = (hi_b as char).to_digit(16).expect("hex digit") as u8;
+      let lo = (lo_b as char).to_digit(16).expect("hex digit") as u8;
       (hi << 4) | lo
     })
     .collect()

@@ -90,6 +90,11 @@ impl Rng {
     (0..len).map(|_| self.next_u64() as u8).collect()
   }
 
+  fn bytes_in(&mut self, min_len: usize, span: usize) -> Vec<u8> {
+    let len = min_len + self.range(span);
+    self.bytes(len)
+  }
+
   fn cid(&mut self, min_len: usize, max_len: usize) -> ConnectionId {
     let len = min_len + self.range(max_len - min_len + 1);
     let raw = self.bytes(len);
@@ -138,13 +143,14 @@ impl HandshakeHeaderKey for ZeroHeaderKey {}
 impl ZeroRttHeaderKey for ZeroHeaderKey {}
 impl OneRttHeaderKey for ZeroHeaderKey {}
 
+#[derive(Debug)]
 struct SliceAckRanges<'a>(&'a [RangeInclusive<S2nVarInt>]);
 
 impl<'a> AckRanges for SliceAckRanges<'a> {
-  type Iter = core::iter::Copied<core::slice::Iter<'a, RangeInclusive<S2nVarInt>>>;
+  type Iter = core::iter::Cloned<core::slice::Iter<'a, RangeInclusive<S2nVarInt>>>;
 
   fn ack_ranges(&self) -> Self::Iter {
-    self.0.iter().copied()
+    self.0.iter().cloned()
   }
 }
 
@@ -213,7 +219,7 @@ fn packets_ours_decoded_by_theirs() {
   for i in 0..200 {
     let dcid = rng.cid(0, 20);
     let scid = rng.cid(0, 20);
-    let payload = rng.bytes(24 + rng.range(64));
+    let payload = rng.bytes_in(24, 64);
     let largest = rng.next_u64() & 0xffff;
     let pn_val = largest + 1 + (rng.next_u64() % 100);
     let enc_pn = packet_number::encode(pn_val, Some(largest)).unwrap();
@@ -221,7 +227,7 @@ fn packets_ours_decoded_by_theirs() {
     match i % 6 {
       // Initial
       0 => {
-        let token = rng.bytes(rng.range(32));
+        let token = rng.bytes_in(0, 32);
         let hdr = InitialHeader::new(dcid, scid, &token, payload.len(), enc_pn);
         let mut wire = vec![0u8; hdr.encoded_len().unwrap() + payload.len()];
         let w = hdr.encode(&mut wire).unwrap();
@@ -313,7 +319,7 @@ fn packets_ours_decoded_by_theirs() {
       }
       // Retry
       4 => {
-        let token = rng.bytes(1 + rng.range(32));
+        let token = rng.bytes_in(1, 32);
         let tag = rng.array::<16>();
         let unused = (rng.next_u64() & 0x0f) as u8;
         let hdr = RetryHeader::new(dcid, scid, &token, tag).with_unused_bits(unused);
@@ -336,8 +342,8 @@ fn packets_ours_decoded_by_theirs() {
       }
       // Version Negotiation
       _ => {
-        let vn_dcid = rng.bytes(rng.range(40));
-        let vn_scid = rng.bytes(rng.range(40));
+        let vn_dcid = rng.bytes_in(0, 40);
+        let vn_scid = rng.bytes_in(0, 40);
         let vcount = 1 + rng.range(6);
         let versions: Vec<u32> = (0..vcount)
           .map(|_| {
@@ -370,15 +376,15 @@ fn packets_theirs_decoded_by_ours() {
   let mut rng = Rng::new(0x5555_6666_7777_8888);
 
   for i in 0..200 {
-    let dcid = rng.bytes(rng.range(21));
-    let scid = rng.bytes(rng.range(21));
-    let payload = rng.bytes(24 + rng.range(64));
+    let dcid = rng.bytes_in(0, 21);
+    let scid = rng.bytes_in(0, 21);
+    let payload = rng.bytes_in(24, 64);
     let largest = rng.next_u64() & 0xffff;
     let pn_val = largest + 1 + (rng.next_u64() % 100);
 
     match i % 6 {
       0 => {
-        let token = rng.bytes(rng.range(32));
+        let token = rng.bytes_in(0, 32);
         let s2n_largest = S2nSpace::Initial.new_packet_number(s2n_varint(largest));
         let s2n_pn = S2nSpace::Initial
           .new_packet_number(s2n_varint(pn_val))
@@ -508,7 +514,7 @@ fn packets_theirs_decoded_by_ours() {
         assert_eq!(unprot.payload(), payload.as_slice());
       }
       4 => {
-        let token = rng.bytes(1 + rng.range(32));
+        let token = rng.bytes_in(1, 32);
         let tag = rng.array::<16>();
         let wire = S2nRetry {
           tag: 0xf0 | ((rng.next_u64() & 0x0f) as u8),
@@ -531,8 +537,8 @@ fn packets_theirs_decoded_by_ours() {
         assert_eq!(retry.integrity_tag(), &tag);
       }
       _ => {
-        let vn_dcid = rng.bytes(rng.range(40));
-        let vn_scid = rng.bytes(rng.range(40));
+        let vn_dcid = rng.bytes_in(0, 40);
+        let vn_scid = rng.bytes_in(0, 40);
         let vcount = 1 + rng.range(6);
         let versions: Vec<u32> = (0..vcount)
           .map(|_| {
@@ -731,8 +737,8 @@ fn frames_ours_decoded_by_theirs() {
     };
     let fin = rng.bool();
     let has_len = rng.bool();
-    let data = rng.bytes(rng.range(48));
-    let nonempty = rng.bytes(1 + rng.range(48));
+    let data = rng.bytes_in(0, 48);
+    let nonempty = rng.bytes_in(1, 48);
     let cid = rng.cid(1, 20);
     let tok16 = rng.array::<16>();
     let path8 = rng.array::<8>();
@@ -818,9 +824,9 @@ fn frames_theirs_decoded_by_ours() {
     } else {
       S2nStreamType::Unidirectional
     };
-    let data = rng.bytes(rng.range(48));
-    let nonempty = rng.bytes(1 + rng.range(48));
-    let cid = rng.bytes(1 + rng.range(20));
+    let data = rng.bytes_in(0, 48);
+    let nonempty = rng.bytes_in(1, 48);
+    let cid = rng.bytes_in(1, 20);
     let tok16 = rng.array::<16>();
     let path8 = rng.array::<8>();
     let slim = v1.min(MAX_STREAMS_LIMIT);
@@ -1286,7 +1292,7 @@ fn transport_params_theirs_decoded_by_ours() {
       active_connection_id_limit: ActiveConnectionIdLimit::new(s2n_varint(2 + rng.next_u64() % 64))
         .unwrap(),
       initial_source_connection_id: rng.bool().then(|| {
-        let bytes = rng.bytes(1 + rng.range(20));
+        let bytes = rng.bytes_in(1, 20);
         InitialSourceConnectionId::new(UnboundedId::try_from_bytes(&bytes).unwrap()).unwrap()
       }),
       max_datagram_frame_size: MaxDatagramFrameSize::new(s2n_varint(rng.varint())).unwrap(),
@@ -1314,12 +1320,12 @@ fn transport_params_theirs_decoded_by_ours() {
       initial_source_connection_id: ctp.initial_source_connection_id,
       max_datagram_frame_size: ctp.max_datagram_frame_size,
       original_destination_connection_id: rng.bool().then(|| {
-        let bytes = rng.bytes(8 + rng.range(13));
+        let bytes = rng.bytes_in(8, 13);
         OriginalDestinationConnectionId::new(InitialId::try_from_bytes(&bytes).unwrap()).unwrap()
       }),
       stateless_reset_token: rng.bool().then(|| S2nResetToken::from(rng.array::<16>())),
       retry_source_connection_id: rng.bool().then(|| {
-        let bytes = rng.bytes(rng.range(21));
+        let bytes = rng.bytes_in(0, 21);
         RetrySourceConnectionId::new(LocalId::try_from_bytes(&bytes).unwrap()).unwrap()
       }),
       preferred_address: rng.bool().then(|| {
@@ -1333,7 +1339,7 @@ fn transport_params_theirs_decoded_by_ours() {
           0,
           0,
         );
-        let cid_bytes = rng.bytes(1 + rng.range(20));
+        let cid_bytes = rng.bytes_in(1, 20);
         S2nPreferredAddress {
           ipv4_address: Some(S2nV4::from(v4)),
           ipv6_address: Some(S2nV6::from(v6)),
