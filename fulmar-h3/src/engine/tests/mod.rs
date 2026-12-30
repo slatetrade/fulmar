@@ -4191,3 +4191,234 @@ fn a_shard_that_does_not_exist() {
     ServerConfig::with_shards(ServerOptions::new(Arc::clone(&server_tls)), 256).unwrap();
   assert!(Engine::<Server>::new(cfg_256, ShardId::new(255), false, epoch()).is_ok());
 }
+
+#[test]
+fn what_is_due_comes_before_migration() {
+  let start = epoch();
+  let (_, mut client, mut server) = make_pair(fast_provider(), start);
+  let mut net = SimNet::new(7_001, start);
+  let ca1 = addr("192.0.2.1:50701");
+  let ca2 = addr("192.0.2.1:50702");
+  let sa = addr("192.0.2.2:443");
+
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+  let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca1),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, ce, se| {
+      ce.iter().any(|e| matches!(e, Event::Connected(_)))
+        && se.iter().any(|e| matches!(e, Event::Connected(_)))
+    },
+  );
+  let sid = se
+    .iter()
+    .find_map(|e| match e {
+      Event::Connected(id) => Some(*id),
+      _ => None,
+    })
+    .expect("server connected");
+
+  // Complete one exchange so the handshake is confirmed before the migration probe test.
+  let ck1 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/warm"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  ce.clear();
+  se.clear();
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca1),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, _, se| se.iter().any(|e| matches!(e, Event::Head(_))),
+  );
+  let sk1 = se
+    .iter()
+    .find_map(|e| match e {
+      Event::Head(k) => Some(*k),
+      _ => None,
+    })
+    .expect("warmup request");
+  assert!(server.take_request(sk1).is_some());
+  server
+    .respond(
+      net.now(),
+      sk1,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), sk1);
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca1),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, ce, _| ce.iter().any(|e| matches!(e, Event::Head(k) if *k == ck1)),
+  );
+  assert_eq!(
+    client
+      .take_response(ck1)
+      .expect("warmup response")
+      .head()
+      .status(),
+    StatusCode::OK
+  );
+  client.release(net.now(), ck1);
+
+  // Send a second request, respond on the server, and drop the server's response packets so the
+  // server holds an ack-eliciting packet in flight with its loss-detection probe clock armed.
+  let ck2 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/in-flight"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  ce.clear();
+  se.clear();
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca1),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, _, se| se.iter().any(|e| matches!(e, Event::Head(_))),
+  );
+  let sk2 = se
+    .iter()
+    .find_map(|e| match e {
+      Event::Head(k) => Some(*k),
+      _ => None,
+    })
+    .expect("second request");
+  assert!(server.take_request(sk2).is_some());
+  server
+    .respond(
+      net.now(),
+      sk2,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), sk2);
+
+  let mut buf = Vec::with_capacity(16_384);
+  let mut dropped = 0usize;
+  while server.poll_transmit(net.now(), 10, &mut buf).is_some() {
+    dropped += 1;
+  }
+  assert!(dropped > 0, "server must put its response packet in flight");
+
+  let pto_at = server
+    .poll_timeout()
+    .expect("server probe clock must be armed");
+  assert!(
+    pto_at < net.now() + Duration::from_secs(5),
+    "next server deadline must be the loss-detection probe clock"
+  );
+  assert_eq!(
+    server.get_mut(sid).unwrap().quic.poll_timeout(),
+    Some(pto_at),
+    "probe deadline must belong to the QUIC connection"
+  );
+  assert_eq!(server.get(sid).unwrap().quic.remote_address(), ca1);
+
+  // Advance simulated time to the exact probe deadline without delivering old-path packets.
+  let _ = net.advance(pto_at);
+
+  // Produce a fresh 1-RTT client packet and deliver it to the server from a different client port
+  // in the same turn as `handle_timeout(pto_at)`.
+  let ck3 = client
+    .request(
+      pto_at,
+      cid,
+      make_req(Method::GET, "https://localhost/after-migration"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut migrated = Vec::new();
+  while client.poll_transmit(pto_at, 1, &mut buf).is_some() {
+    migrated.push(buf.clone());
+  }
+  assert!(!migrated.is_empty(), "client must emit a 1-RTT datagram");
+
+  for d in &migrated {
+    server.handle_datagrams(pto_at, &RecvMeta::new(ca2), d);
+  }
+  server.handle_timeout(pto_at);
+
+  assert_eq!(server.stats().panics(), 0);
+  assert_eq!(server.stage(sid), Stage::Open);
+  assert_eq!(server.get(sid).unwrap().quic.remote_address(), ca2);
+
+  // The migrated connection must keep serving on the new client address.
+  se.clear();
+  while let Some(ev) = server.poll_event() {
+    se.push(ev);
+  }
+  let sk3 = se
+    .iter()
+    .find_map(|e| match e {
+      Event::Head(k) => Some(*k),
+      _ => None,
+    })
+    .expect("server must decode the migrated request");
+  assert!(server.take_request(sk3).is_some());
+  server
+    .respond(
+      pto_at,
+      sk3,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(pto_at, sk3);
+
+  ce.clear();
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca2),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, ce, _| ce.iter().any(|e| matches!(e, Event::Head(k) if *k == ck3)),
+  );
+  assert_eq!(
+    client
+      .take_response(ck3)
+      .expect("migrated response")
+      .head()
+      .status(),
+    StatusCode::OK
+  );
+  client.release(net.now(), ck2);
+  client.release(net.now(), ck3);
+  assert_eq!(server.stats().panics(), 0);
+  assert_eq!(client.stats().panics(), 0);
+}
