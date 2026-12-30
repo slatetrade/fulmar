@@ -1,51 +1,74 @@
 //! Tests for the HTTP/3 UDP driver and socket owner loop.
 
+#[cfg(feature = "tokio")]
 mod client_suite;
 #[cfg(fulmar_loom)]
 mod loom;
+#[cfg(feature = "tokio")]
 mod pool;
+#[cfg(any(feature = "tokio", feature = "smol"))]
+mod real;
+#[cfg(feature = "tokio")]
 mod server;
+#[cfg(feature = "tokio")]
 mod sim;
+#[cfg(feature = "tokio")]
 mod suite;
 
+#[cfg(feature = "tokio")]
+use crate::driver::udp::{
+  TokioSocket,
+  sealed::{Udp as SealedUdp, UdpIo},
+};
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::{
-  ClientOptions, Limits, ServerOptions,
+  ClientConnection, ClientOptions, Limits, ServerOptions,
   driver::{
     owner::{Owner, PollMode},
-    udp::{
-      TokioSocket, Udp,
-      sealed::{Udp as SealedUdp, UdpIo},
-    },
+    udp::Udp,
   },
-  engine::{BodyRead, ClientConfig, Engine, Event, Server, ServerConfig, ShardId, StreamKey},
+  engine::{
+    BodyRead, ClientConfig, Engine, Event, RequestSettings, Server, ServerConfig, StreamKey,
+  },
 };
+#[cfg(feature = "tokio")]
+use core::task::ready;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use core::{
   future::Future,
   pin::Pin,
-  task::{Context, Poll, ready},
+  task::{Context, Poll, Waker},
 };
-use fulmar_net::LazyTimer;
-use fulmar_proto::{BodyLength, Bytes, Error, ResponseHead, StatusCode, Timeouts};
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use fulmar_proto::{BodyLength, Bytes, Error, Method, Request, ResponseHead, StatusCode, Timeouts};
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
   crypto::{CryptoProvider, Identity, kx::NamedGroup},
   enums::ApplicationProtocol,
   pki_types::{CertificateDer, PrivateKeyDer},
 };
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ED25519};
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use std::{
   collections::{BTreeMap, VecDeque},
-  io::{self, IoSliceMut},
-  net::SocketAddr,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   },
   time::Instant,
 };
+#[cfg(feature = "tokio")]
+use std::{
+  io::{self, IoSliceMut},
+  net::SocketAddr,
+};
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) const SERVER_NAME: &str = "localhost";
 
+#[cfg(feature = "tokio")]
 pub(super) fn no_offload_env() -> bool {
   std::env::var_os("FULMAR_H3_NO_OFFLOAD").is_some_and(|v| !v.is_empty() && v != "0")
 }
@@ -53,21 +76,26 @@ pub(super) fn no_offload_env() -> bool {
 /// Plain `tokio::net::UdpSocket` implementation with both GSO and GRO completely disabled.
 ///
 /// Used by test support for `FULMAR_H3_NO_OFFLOAD=1` and `with_and_without_offload`.
+#[cfg(feature = "tokio")]
 pub(super) enum NoOffloadUdp {}
 
+#[cfg(feature = "tokio")]
 impl SealedUdp for NoOffloadUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
   type Net = agnostic_net::tokio::Net;
   type Socket = NoOffloadSocket;
 }
 
+#[cfg(feature = "tokio")]
 impl Udp for NoOffloadUdp {}
 
+#[cfg(feature = "tokio")]
 pub(super) struct NoOffloadSocket {
   io: ::tokio::net::UdpSocket,
   connected: bool,
 }
 
+#[cfg(feature = "tokio")]
 impl UdpIo for NoOffloadSocket {
   fn from_std(socket: std::net::UdpSocket, _buffer_bytes: usize) -> io::Result<Self> {
     let connected = socket.peer_addr().is_ok();
@@ -137,21 +165,26 @@ impl UdpIo for NoOffloadSocket {
 }
 
 /// Switches between [`TokioSocket`] and [`NoOffloadSocket`] depending on `FULMAR_H3_NO_OFFLOAD`.
+#[cfg(feature = "tokio")]
 pub(super) enum EnvUdp {}
 
+#[cfg(feature = "tokio")]
 impl SealedUdp for EnvUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
   type Net = agnostic_net::tokio::Net;
   type Socket = EnvSocket;
 }
 
+#[cfg(feature = "tokio")]
 impl Udp for EnvUdp {}
 
+#[cfg(feature = "tokio")]
 pub(super) enum EnvSocket {
   Offload(TokioSocket),
   Plain(NoOffloadSocket),
 }
 
+#[cfg(feature = "tokio")]
 impl UdpIo for EnvSocket {
   fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
     if no_offload_env() {
@@ -219,12 +252,14 @@ impl UdpIo for EnvSocket {
   }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) struct TestCerts {
   pub(super) client: Arc<RustlsClientConfig>,
   pub(super) server: Arc<RustlsServerConfig>,
   pub(super) server_leaf_der: Vec<u8>,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) fn fast_provider() -> Arc<CryptoProvider> {
   #[cfg(feature = "tls-aws-lc-rs")]
   let base = &fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
@@ -238,6 +273,7 @@ pub(super) fn fast_provider() -> Arc<CryptoProvider> {
   Arc::new(p)
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) fn make_certs() -> TestCerts {
   let provider = fast_provider();
   let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -277,6 +313,7 @@ pub(super) fn make_certs() -> TestCerts {
   }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) fn make_client_config(
   certs: &TestCerts,
   limits: Limits,
@@ -293,6 +330,7 @@ pub(super) fn make_client_config(
   .unwrap()
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) fn make_server_config(
   certs: &TestCerts,
   limits: Limits,
@@ -307,7 +345,190 @@ pub(super) fn make_server_config(
   .unwrap()
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
+pub(super) fn make_post(path: &str) -> fulmar_proto::RequestHead {
+  Request::new(Method::POST, &format!("https://localhost{path}"))
+    .unwrap()
+    .into_parts()
+    .0
+}
+
+/// Streams a `total_bytes` POST echo over an already-connected `ClientConnection`, verifying that
+/// every echoed byte matches the deterministic pattern.
+#[cfg(any(feature = "tokio", feature = "smol"))]
+pub(super) async fn run_echo(conn: &ClientConnection, total_bytes: usize) {
+  let chunk_size = 32 * 1024;
+  struct EchoClientState {
+    key: Option<StreamKey>,
+    sent: usize,
+    received: usize,
+    total: usize,
+    chunk_size: usize,
+    writable: bool,
+    mismatch: bool,
+    failed: Option<Error>,
+    done: bool,
+    done_waker: Option<Waker>,
+  }
+
+  impl EchoClientState {
+    fn byte_at(offset: usize) -> u8 {
+      ((offset.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8
+    }
+
+    fn feed(&mut self, engine: &mut Engine<crate::engine::Client>, now: Instant) {
+      let Some(key) = self.key else {
+        return;
+      };
+      while self.writable && self.sent < self.total {
+        let n = (self.total - self.sent).min(self.chunk_size);
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+          buf.push(Self::byte_at(self.sent + i));
+        }
+        match engine.send(now, key, Bytes::from(buf)) {
+          Ok(true) => {
+            self.sent += n;
+          }
+          Ok(false) => {
+            self.sent += n;
+            self.writable = false;
+          }
+          Err(_) => break,
+        }
+      }
+      if self.sent == self.total {
+        let _ = engine.finish(now, key, None);
+      }
+    }
+
+    fn drain(&mut self, engine: &mut Engine<crate::engine::Client>, now: Instant) {
+      let Some(key) = self.key else {
+        return;
+      };
+      let mut chunks = VecDeque::new();
+      loop {
+        chunks.clear();
+        match engine.read_body(now, key, 64 * 1024, &mut chunks) {
+          Ok(read) => {
+            for c in chunks.drain(..) {
+              for &b in c.as_ref() {
+                if b != Self::byte_at(self.received) {
+                  self.mismatch = true;
+                }
+                self.received += 1;
+              }
+            }
+            match read {
+              BodyRead::Wait => break,
+              BodyRead::More => {}
+              BodyRead::End => {
+                engine.release(now, key);
+                self.done = true;
+                if let Some(w) = self.done_waker.take() {
+                  w.wake();
+                }
+                break;
+              }
+            }
+          }
+          Err(err) => {
+            self.failed = Some(err);
+            engine.release(now, key);
+            self.done = true;
+            if let Some(w) = self.done_waker.take() {
+              w.wake();
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  let state = Arc::new(Mutex::new(EchoClientState {
+    key: None,
+    sent: 0,
+    received: 0,
+    total: total_bytes,
+    chunk_size,
+    writable: true,
+    mismatch: false,
+    failed: None,
+    done: false,
+    done_waker: None,
+  }));
+
+  let obs_state = state.clone();
+  assert!(conn.set_observer(move |engine, event, now| {
+    let mut st = obs_state.lock().unwrap();
+    let Some(key) = st.key else {
+      return;
+    };
+    match event {
+      Event::Head(k) if *k == key => {
+        while let Some(resp) = engine.take_response(key) {
+          if !resp.is_interim() {
+            assert_eq!(resp.head().status(), StatusCode::OK);
+          }
+        }
+        st.drain(engine, now);
+      }
+      Event::Readable(k) if *k == key => {
+        st.drain(engine, now);
+      }
+      Event::Writable(k) if *k == key => {
+        st.writable = true;
+        st.feed(engine, now);
+      }
+      Event::Failed(k) if *k == key => {
+        st.failed = engine.failure(key).map(|f| f.error().clone());
+        engine.release(now, key);
+        st.done = true;
+        if let Some(w) = st.done_waker.take() {
+          w.wake();
+        }
+      }
+      _ => {}
+    }
+  }));
+
+  let req_state = state.clone();
+  assert!(conn.with_engine(move |engine, cid, now| {
+    let mut st = req_state.lock().unwrap();
+    let key = engine
+      .request(
+        now,
+        cid,
+        make_post("/echo"),
+        BodyLength::Exact(total_bytes as u64),
+        total_bytes == 0,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    st.key = Some(key);
+    st.feed(engine, now);
+  }));
+
+  core::future::poll_fn(|cx| {
+    let mut st = state.lock().unwrap();
+    if st.done {
+      Poll::Ready(())
+    } else {
+      st.done_waker = Some(cx.waker().clone());
+      Poll::Pending
+    }
+  })
+  .await;
+
+  let st = state.lock().unwrap();
+  assert!(st.failed.is_none(), "echo failed: {:?}", st.failed);
+  assert!(!st.mismatch, "echo payload corrupted");
+  assert_eq!(st.received, total_bytes, "echo byte count mismatch");
+}
+
 /// Echo state for one server request stream driven inside `Owner<Server, U, Threads>`.
+#[cfg(any(feature = "tokio", feature = "smol"))]
 struct EchoStream {
   pending: VecDeque<Bytes>,
   rx_done: bool,
@@ -315,6 +536,7 @@ struct EchoStream {
   writable: bool,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 impl EchoStream {
   fn new() -> Self {
     Self {
@@ -327,19 +549,21 @@ impl EchoStream {
 }
 
 /// Per-event echo handler for a test `Owner<Server, U, Threads>`.
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) struct EchoHandler {
   streams: BTreeMap<StreamKey, EchoStream>,
-  pub(super) closed_events: Arc<std::sync::Mutex<Vec<Error>>>,
+  pub(super) closed_events: Arc<Mutex<Vec<Error>>>,
   pub(super) connected_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 impl EchoHandler {
   pub(super) fn new() -> (
     Self,
-    Arc<std::sync::Mutex<Vec<Error>>>,
+    Arc<Mutex<Vec<Error>>>,
     Arc<std::sync::atomic::AtomicUsize>,
   ) {
-    let closed_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closed_events = Arc::new(Mutex::new(Vec::new()));
     let connected_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
       Self {
@@ -468,11 +692,13 @@ impl EchoHandler {
 }
 
 /// Future wrapper running an `Owner<Server, U, Threads>` until `stop` is raised.
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) struct ServerTask<U: Udp> {
   owner: Owner<Server, U, fulmar_proto::mux::Threads>,
   stop: Arc<AtomicBool>,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 impl<U: Udp> ServerTask<U> {
   pub(super) fn new(
     owner: Owner<Server, U, fulmar_proto::mux::Threads>,
@@ -482,6 +708,7 @@ impl<U: Udp> ServerTask<U> {
   }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 impl<U: Udp> Future for ServerTask<U> {
   type Output = ();
 
@@ -499,30 +726,5 @@ impl<U: Udp> Future for ServerTask<U> {
   }
 }
 
-pub(super) type ClosedLog = Arc<std::sync::Mutex<Vec<Error>>>;
-
-/// Spawns a real-socket loopback echo server driven by `Owner<Server, U, Threads>`.
-pub(super) fn spawn_loopback_server<U: Udp>(
-  bind_addr: SocketAddr,
-  cfg: Arc<ServerConfig>,
-) -> (
-  SocketAddr,
-  ClosedLog,
-  Arc<AtomicBool>,
-  ::tokio::task::JoinHandle<()>,
-) {
-  let std_sock = std::net::UdpSocket::bind(bind_addr).unwrap();
-  let io = U::Socket::from_std(std_sock, crate::driver::udp::SERVER_SOCKET_BUFFER_BYTES).unwrap();
-  let addr = io.local_addr().unwrap();
-  let now = LazyTimer::<<U as SealedUdp>::Runtime>::now();
-  let engine = Engine::<Server>::new(cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
-  let (mut handler, closed_events, _connected) = EchoHandler::new();
-  let owner = Owner::<Server, U, fulmar_proto::mux::Threads>::new_test_server(
-    engine,
-    io,
-    move |eng, ev, t| handler.on_event(eng, ev, t),
-  );
-  let stop = Arc::new(AtomicBool::new(false));
-  let task = ::tokio::spawn(ServerTask::new(owner, stop.clone()));
-  (addr, closed_events, stop, task)
-}
+#[cfg(any(feature = "tokio", feature = "smol"))]
+pub(super) type ClosedLog = Arc<Mutex<Vec<Error>>>;

@@ -1,5 +1,8 @@
 //! Async HTTP/3 driver: UDP socket abstraction, socket owner loop, client and server handles.
 
+// Most of the driver's tests run on tokio. Without it, what the driver keeps for them has no user.
+#![cfg_attr(all(test, not(feature = "tokio")), allow(dead_code))]
+
 pub(crate) mod body;
 pub(crate) mod client;
 pub(crate) mod owner;

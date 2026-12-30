@@ -53,7 +53,9 @@ pub(super) struct EndpointSlot {
   pub(super) recv_batches: usize,
   pub(super) datagrams_delivered: usize,
   pub(super) spurious_writable: bool,
+  pub(super) wake_pending_writable: bool,
   pub(super) try_send_calls: usize,
+  pub(super) refused_sends: usize,
   pub(super) gso_disable_on_multi: bool,
   pub(super) block_after_gso_disable: Option<usize>,
   pub(super) block_after_sends: Option<usize>,
@@ -90,7 +92,9 @@ impl EndpointSlot {
       recv_batches: 0,
       datagrams_delivered: 0,
       spurious_writable: false,
+      wake_pending_writable: false,
       try_send_calls: 0,
+      refused_sends: 0,
       gso_disable_on_multi: false,
       block_after_gso_disable: None,
       block_after_sends: None,
@@ -159,6 +163,9 @@ impl SimWorld {
       {
         slot.drain_at = None;
         slot.writable = true;
+        if slot.room_opened_at.is_none() {
+          slot.room_opened_at = Some(now);
+        }
         if let Some(wk) = slot.write_waker.take() {
           slot.socket_wakes += 1;
           wakers.push(wk);
@@ -336,6 +343,9 @@ impl UdpIo for SimSocket {
     };
     if slot.writable || slot.spurious_writable {
       Poll::Ready(Ok(()))
+    } else if slot.wake_pending_writable {
+      cx.waker().wake_by_ref();
+      Poll::Pending
     } else {
       slot.write_waker = Some(cx.waker().clone());
       Poll::Pending
@@ -424,6 +434,7 @@ impl UdpIo for SimSocket {
       }
 
       if !slot.writable {
+        slot.refused_sends += 1;
         drop(w);
         for wk in wake_list {
           wk.wake();

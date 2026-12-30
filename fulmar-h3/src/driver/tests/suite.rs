@@ -1,33 +1,25 @@
 //! Unit and simulation tests for the HTTP/3 UDP driver and socket owner loop.
 
 use super::{
-  EchoHandler, EnvUdp, NoOffloadUdp, SERVER_NAME, ServerTask, TestCerts, make_certs,
-  make_client_config, make_server_config,
+  EchoHandler, SERVER_NAME, ServerTask, make_certs, make_client_config, make_post,
+  make_server_config, run_echo,
   sim::{CountingWaker, SendFault, SimSocket, SimUdp, SimWorld, spawn_sim_pump},
-  spawn_loopback_server,
 };
 use crate::{
-  ClientConnection, ClientDriver, ClientOptions, Connecting, Limits, Udp,
-  driver::{
-    owner::Owner,
-    socket::bind_client_socket,
-    udp::{TokioUdp, sealed::UdpIo},
-  },
+  ClientConnection, ClientOptions, Connecting, Limits,
+  driver::{owner::Owner, socket::bind_client_socket, udp::sealed::UdpIo},
   engine::{
     BodyRead, ClientConfig, Code, Engine, Event, RequestSettings, Server, ShardId, StreamKey,
   },
 };
 use core::{
-  fmt,
   future::Future,
   pin::Pin,
   task::{Context, Poll, Waker},
   time::Duration,
 };
 use fulmar_net::LazyTimer;
-use fulmar_proto::{
-  BodyLength, Bytes, Error, ErrorKind, Method, Request, ResponseHead, Timeouts, Version,
-};
+use fulmar_proto::{BodyLength, Bytes, Error, ErrorKind, Method, Request, ResponseHead, Timeouts};
 use quic_sim::Plan;
 use std::{
   collections::VecDeque,
@@ -38,15 +30,7 @@ use std::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  time::Instant,
 };
-
-fn make_post(path: &str) -> fulmar_proto::RequestHead {
-  Request::new(Method::POST, &format!("https://localhost{path}"))
-    .unwrap()
-    .into_parts()
-    .0
-}
 
 fn make_get(path: &str) -> fulmar_proto::RequestHead {
   Request::new(Method::GET, &format!("https://localhost{path}"))
@@ -76,179 +60,6 @@ fn msg_size_error() -> io::Error {
   err
 }
 
-/// Streams a `total_bytes` POST echo over an already-connected `ClientConnection`, verifying that
-/// every echoed byte matches the deterministic pattern.
-async fn run_echo(conn: &ClientConnection, total_bytes: usize) {
-  let chunk_size = 32 * 1024;
-  struct EchoClientState {
-    key: Option<StreamKey>,
-    sent: usize,
-    received: usize,
-    total: usize,
-    chunk_size: usize,
-    writable: bool,
-    mismatch: bool,
-    failed: Option<Error>,
-    done: bool,
-    done_waker: Option<Waker>,
-  }
-
-  impl EchoClientState {
-    fn byte_at(offset: usize) -> u8 {
-      ((offset.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8
-    }
-
-    fn feed(&mut self, engine: &mut Engine<crate::engine::Client>, now: Instant) {
-      let Some(key) = self.key else {
-        return;
-      };
-      while self.writable && self.sent < self.total {
-        let n = (self.total - self.sent).min(self.chunk_size);
-        let mut buf = Vec::with_capacity(n);
-        for i in 0..n {
-          buf.push(Self::byte_at(self.sent + i));
-        }
-        match engine.send(now, key, Bytes::from(buf)) {
-          Ok(true) => {
-            self.sent += n;
-          }
-          Ok(false) => {
-            self.sent += n;
-            self.writable = false;
-          }
-          Err(_) => break,
-        }
-      }
-      if self.sent == self.total {
-        let _ = engine.finish(now, key, None);
-      }
-    }
-
-    fn drain(&mut self, engine: &mut Engine<crate::engine::Client>, now: Instant) {
-      let Some(key) = self.key else {
-        return;
-      };
-      let mut chunks = VecDeque::new();
-      loop {
-        chunks.clear();
-        match engine.read_body(now, key, 64 * 1024, &mut chunks) {
-          Ok(read) => {
-            for c in chunks.drain(..) {
-              for &b in c.as_ref() {
-                if b != Self::byte_at(self.received) {
-                  self.mismatch = true;
-                }
-                self.received += 1;
-              }
-            }
-            match read {
-              BodyRead::Wait => break,
-              BodyRead::More => {}
-              BodyRead::End => {
-                engine.release(now, key);
-                self.done = true;
-                if let Some(w) = self.done_waker.take() {
-                  w.wake();
-                }
-                break;
-              }
-            }
-          }
-          Err(err) => {
-            self.failed = Some(err);
-            engine.release(now, key);
-            self.done = true;
-            if let Some(w) = self.done_waker.take() {
-              w.wake();
-            }
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  let state = Arc::new(Mutex::new(EchoClientState {
-    key: None,
-    sent: 0,
-    received: 0,
-    total: total_bytes,
-    chunk_size,
-    writable: true,
-    mismatch: false,
-    failed: None,
-    done: false,
-    done_waker: None,
-  }));
-
-  let obs_state = state.clone();
-  assert!(conn.set_observer(move |engine, event, now| {
-    let mut st = obs_state.lock().unwrap();
-    let Some(key) = st.key else {
-      return;
-    };
-    match event {
-      Event::Head(k) if *k == key => {
-        while let Some(resp) = engine.take_response(key) {
-          if !resp.is_interim() {
-            assert_eq!(resp.head().status(), fulmar_proto::StatusCode::OK);
-          }
-        }
-        st.drain(engine, now);
-      }
-      Event::Readable(k) if *k == key => {
-        st.drain(engine, now);
-      }
-      Event::Writable(k) if *k == key => {
-        st.writable = true;
-        st.feed(engine, now);
-      }
-      Event::Failed(k) if *k == key => {
-        st.failed = engine.failure(key).map(|f| f.error().clone());
-        engine.release(now, key);
-        st.done = true;
-        if let Some(w) = st.done_waker.take() {
-          w.wake();
-        }
-      }
-      _ => {}
-    }
-  }));
-
-  let req_state = state.clone();
-  assert!(conn.with_engine(move |engine, cid, now| {
-    let mut st = req_state.lock().unwrap();
-    let key = engine
-      .request(
-        now,
-        cid,
-        make_post("/echo"),
-        BodyLength::Exact(total_bytes as u64),
-        total_bytes == 0,
-        RequestSettings::default(),
-      )
-      .unwrap();
-    st.key = Some(key);
-    st.feed(engine, now);
-  }));
-
-  core::future::poll_fn(|cx| {
-    let mut st = state.lock().unwrap();
-    if st.done {
-      Poll::Ready(())
-    } else {
-      st.done_waker = Some(cx.waker().clone());
-      Poll::Pending
-    }
-  })
-  .await;
-
-  let st = state.lock().unwrap();
-  assert!(st.failed.is_none(), "echo failed: {:?}", st.failed);
-  assert!(!st.mismatch, "echo payload corrupted");
-  assert_eq!(st.received, total_bytes, "echo byte count mismatch");
-}
-
 /// Helper spawning a `SimUdp` echo server and pump on tokio's paused clock.
 fn setup_sim_server(
   world: Arc<Mutex<SimWorld>>,
@@ -272,69 +83,6 @@ fn setup_sim_server(
   let stop = Arc::new(AtomicBool::new(false));
   let task = ::tokio::spawn(ServerTask::new(owner, stop.clone()));
   (closed_events, connected_count, stop, task)
-}
-
-// ============================================================================
-// 1. dial_idle_close
-// ============================================================================
-
-#[::tokio::test]
-async fn dial_idle_close() {
-  let certs = make_certs();
-  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
-  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
-
-  let mut addrs: Vec<SocketAddr> = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
-  if std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok() {
-    addrs.push(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
-  }
-
-  for bind_addr in addrs {
-    let (server_addr, closed_events, stop, server_task) =
-      spawn_loopback_server::<EnvUdp>(bind_addr, s_cfg.clone());
-
-    let (conn, driver) = Connecting::<EnvUdp>::new(server_addr, SERVER_NAME, c_cfg.clone())
-      .await
-      .expect("handshake should succeed");
-
-    let info = conn.info();
-    assert_eq!(info.peer(), Some(server_addr));
-    assert!(info.local().is_some());
-    assert_eq!(info.local().unwrap().is_ipv6(), server_addr.is_ipv6());
-    assert_eq!(info.version(), Some(Version::H3));
-    let tls = info.tls().expect("TLS info present");
-    assert_eq!(tls.peer_certificates().len(), 1);
-    assert_eq!(
-      tls.peer_certificates()[0].as_ref(),
-      certs.server_leaf_der.as_slice()
-    );
-
-    let driver_task = ::tokio::spawn(driver);
-    ::tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(conn.stats().connections() >= 1);
-
-    conn.shutdown();
-    let res = driver_task.await.unwrap();
-    assert!(res.is_ok(), "clean shutdown should end driver Ok: {res:?}");
-
-    // Wait briefly for server to observe CONNECTION_CLOSE(0x0100).
-    for _ in 0..50 {
-      if !closed_events.lock().unwrap().is_empty() {
-        break;
-      }
-      ::tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let closed = closed_events.lock().unwrap();
-    assert!(
-      closed
-        .iter()
-        .any(|e| e.code() == Some(Code::NO_ERROR.get())),
-      "server must observe CONNECTION_CLOSE(0x0100), got {closed:?}"
-    );
-    drop(closed);
-    stop.store(true, Ordering::Release);
-    server_task.abort();
-  }
 }
 
 // ============================================================================
@@ -780,53 +528,6 @@ async fn a_busy_owner_lets_others_run() {
   stop_pump.store(true, Ordering::Release);
   srv_task.abort();
   pump_task.abort();
-}
-
-// ============================================================================
-// 7. nobody_listens
-// ============================================================================
-
-#[::tokio::test]
-async fn nobody_listens() {
-  let certs = make_certs();
-  let timeouts = Timeouts::client().with_connect(Some(Duration::from_secs(5)));
-  let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
-
-  let dead_addr = {
-    let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    sock.local_addr().unwrap()
-  };
-
-  let t0 = std::time::Instant::now();
-  let err = Connecting::<TokioUdp>::new(dead_addr, SERVER_NAME, c_cfg)
-    .await
-    .expect_err("dialing an unlistening port must fail");
-  let elapsed = t0.elapsed();
-
-  #[cfg(any(target_os = "linux", target_os = "android"))]
-  {
-    assert_eq!(
-      err.kind(),
-      ErrorKind::Connect,
-      "Linux connected UDP reports ICMP Connect"
-    );
-    // tokio's poll_recv_ready does not wake on Ready::ERROR (EPOLLERR alone), so Linux delivers
-    // ECONNREFUSED on the first QUIC PTO retransmit (~1 s), well before the 5 s connect timeout.
-    assert!(
-      elapsed < Duration::from_secs(2),
-      "expected ICMP failure before connect timeout on Linux, took {elapsed:?}"
-    );
-  }
-  #[cfg(not(any(target_os = "linux", target_os = "android")))]
-  {
-    assert!(
-      matches!(
-        err.kind(),
-        ErrorKind::Timeout(fulmar_proto::Phase::Connect) | ErrorKind::Connect
-      ),
-      "expected Connect or Timeout(Connect), got {err:?} in {elapsed:?}"
-    );
-  }
 }
 
 // ============================================================================
@@ -1444,52 +1145,6 @@ async fn the_socket_goes_first() {
 }
 
 // ============================================================================
-// 14. with_and_without_offload
-// ============================================================================
-
-async fn echo_50mb_over<U: Udp>(certs: &TestCerts) -> Duration {
-  let c_limits = Limits::client()
-    .with_stream_window(8 * 1024 * 1024)
-    .with_connection_window(16 * 1024 * 1024)
-    .with_send_window(8 * 1024 * 1024);
-  let s_limits = Limits::server()
-    .with_stream_window(8 * 1024 * 1024)
-    .with_connection_window(16 * 1024 * 1024)
-    .with_send_window(8 * 1024 * 1024)
-    .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(64 * 1024 * 1024)));
-  let c_cfg = make_client_config(certs, c_limits, Timeouts::client(), None);
-  let s_cfg = make_server_config(certs, s_limits, Timeouts::server());
-
-  let (server_addr, _closed, stop, srv_task) =
-    spawn_loopback_server::<U>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), s_cfg);
-
-  let (conn, driver) = Connecting::<U>::new(server_addr, SERVER_NAME, c_cfg)
-    .await
-    .unwrap();
-  let driver_task = ::tokio::spawn(driver);
-
-  let t0 = std::time::Instant::now();
-  run_echo(&conn, 50 * 1024 * 1024).await;
-  let elapsed = t0.elapsed();
-
-  conn.shutdown();
-  assert!(driver_task.await.unwrap().is_ok());
-  stop.store(true, Ordering::Release);
-  srv_task.abort();
-  elapsed
-}
-
-#[::tokio::test]
-async fn with_and_without_offload() {
-  let certs = make_certs();
-  let offload_time = echo_50mb_over::<TokioUdp>(&certs).await;
-  let plain_time = echo_50mb_over::<NoOffloadUdp>(&certs).await;
-  eprintln!(
-    "with_and_without_offload: 50MB echo offload={offload_time:?}, no_offload={plain_time:?}"
-  );
-}
-
-// ============================================================================
 // 15. there_is_one_clock
 // ============================================================================
 
@@ -1584,36 +1239,6 @@ async fn there_is_one_clock() {
       );
     }
   }
-}
-
-// ============================================================================
-// 16. send_and_sync
-// ============================================================================
-
-#[test]
-fn send_and_sync() {
-  fn assert_send<T: Send>() {}
-  fn assert_sync<T: Sync>() {}
-  fn assert_clone<T: Clone>() {}
-  fn assert_debug<T: fmt::Debug>() {}
-  fn assert_udp<T: Udp>() {}
-  fn assert_connecting<
-    T: Future<Output = Result<(ClientConnection, ClientDriver<TokioUdp>), Error>> + Send,
-  >() {
-  }
-  fn assert_driver<T: Future<Output = Result<(), Error>> + Send>() {}
-
-  assert_udp::<TokioUdp>();
-  assert_connecting::<Connecting<TokioUdp>>();
-  assert_connecting::<crate::tokio::Connecting>();
-  assert_driver::<ClientDriver<TokioUdp>>();
-  assert_driver::<crate::tokio::ClientDriver>();
-  assert_send::<ClientConnection>();
-  assert_sync::<ClientConnection>();
-  assert_clone::<ClientConnection>();
-  assert_debug::<ClientConnection>();
-  assert_debug::<Connecting<TokioUdp>>();
-  assert_debug::<ClientDriver<TokioUdp>>();
 }
 
 // ============================================================================
@@ -2298,68 +1923,6 @@ async fn connect_deadline_returns_without_waiting_for_drain() {
 // ============================================================================
 // 23. oversized_datagrams_do_not_starve_timer
 // ============================================================================
-
-#[::tokio::test]
-async fn oversized_datagrams_do_not_starve_timer() {
-  let certs = make_certs();
-  let connect_limit = Duration::from_millis(80);
-  let timeouts = Timeouts::client().with_connect(Some(connect_limit));
-  let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
-
-  let flooder = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-  flooder
-    .set_read_timeout(Some(Duration::from_secs(2)))
-    .unwrap();
-  let peer_addr = flooder.local_addr().unwrap();
-
-  let stop = Arc::new(AtomicBool::new(false));
-  let stop_bg = stop.clone();
-  let initial_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-  let initial_bg = initial_at.clone();
-  let sent_count = Arc::new(AtomicUsize::new(0));
-  let sent_bg = sent_count.clone();
-
-  let flood_thread = std::thread::spawn(move || {
-    let mut rx = [0u8; 2_048];
-    let Ok((_, client_addr)) = flooder.recv_from(&mut rx) else {
-      return;
-    };
-    *initial_bg.lock().unwrap() = Some(std::time::Instant::now());
-    let oversized = [0x42u8; 3_000];
-    while !stop_bg.load(Ordering::Acquire) {
-      if flooder.send_to(&oversized, client_addr).is_ok() {
-        sent_bg.fetch_add(1, Ordering::Relaxed);
-      }
-      std::thread::yield_now();
-    }
-  });
-
-  let err = Connecting::<TokioUdp>::new(peer_addr, SERVER_NAME, c_cfg)
-    .await
-    .expect_err("connect timer must fire under oversized datagram flood");
-  let done_at = std::time::Instant::now();
-  stop.store(true, Ordering::Release);
-  flood_thread.join().unwrap();
-
-  assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
-  assert!(
-    sent_count.load(Ordering::Relaxed) > 0,
-    "flooder must have sent 3,000-octet datagrams during the attempt"
-  );
-  let started = initial_at
-    .lock()
-    .unwrap()
-    .expect("flooder must receive Initial datagram");
-  let late = done_at
-    .saturating_duration_since(started)
-    .saturating_sub(connect_limit);
-  assert!(
-    late <= Duration::from_millis(20),
-    "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
-  );
-}
-
-// ============================================================================
 // 24. recv_errors_during_draining_preserve_closing_error
 // ============================================================================
 
@@ -2508,4 +2071,166 @@ async fn recv_errors_during_draining_preserve_closing_error() {
   stop_pump.store(true, Ordering::Release);
   srv_task.abort();
   pump_task.abort();
+}
+
+// ============================================================================
+// 26. pending_wake_poll_writable_backs_off
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn pending_wake_poll_writable_backs_off() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  // Part A: when `poll_writable` wakes the task yet returns `Pending` while `try_send` returns
+  // `WouldBlock`, eight consecutive refusals engage the 1 ms backoff so 100 ms of paused time
+  // takes at most 8 + 100 tries and the packet leaves as soon as the socket accepts it.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(26026, start);
+    let server_addr = sim_addr(26, 443);
+    let client_addr = sim_addr(27, 36026);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) =
+      setup_sim_server(world.clone(), server_addr, s_cfg.clone());
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock)
+        .await
+        .unwrap();
+
+    // Let handshake post-connect frames settle so incoming datagrams do not add extra polls
+    // during the 100 ms blocked window.
+    let settle_end =
+      LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() + Duration::from_secs(2);
+    {
+      let sleep = ::tokio::time::sleep_until(settle_end.into());
+      ::tokio::pin!(sleep);
+      core::future::poll_fn(|cx| {
+        assert!(Pin::new(&mut driver).poll(cx).is_pending());
+        if sleep.as_mut().poll(cx).is_ready() {
+          Poll::Ready(())
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
+    }
+
+    let blocked_at = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let pump_wake = {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.wake_pending_writable = true;
+      slot.try_send_calls = 0;
+      slot.refused_sends = 0;
+      slot.room_opened_at = None;
+      slot.sent_after_open_at = None;
+      slot.drain_at = Some(blocked_at + Duration::from_millis(100));
+      w.wake_pump()
+    };
+    if let Some(wk) = pump_wake {
+      wk.wake();
+    }
+    conn.shutdown();
+
+    let mut last_refused = 0usize;
+    let mut last_room_opened = None;
+    let mut last_sent_after_open = None;
+    let res = ::tokio::time::timeout(
+      Duration::from_secs(5),
+      core::future::poll_fn(|cx| {
+        let poll_res = Pin::new(&mut driver).poll(cx);
+        let w = world.lock().unwrap();
+        if let Some(slot) = w.endpoints.get(&client_addr) {
+          last_refused = slot.refused_sends;
+          last_room_opened = slot.room_opened_at;
+          last_sent_after_open = slot.sent_after_open_at;
+        }
+        poll_res
+      }),
+    )
+    .await
+    .expect("driver must finish promptly once socket accepts packets after 100 ms");
+    assert!(res.is_ok(), "clean shutdown after refusal backoff: {res:?}");
+
+    assert!(
+      (8..=108).contains(&last_refused),
+      "expected 8..=108 refused tries over 100 ms of paused time, got {last_refused}"
+    );
+    let opened = last_room_opened.expect("room_opened_at recorded when drain_at fired");
+    let sent = last_sent_after_open.expect("packet sent once socket accepted it");
+    let delay = sent.saturating_duration_since(opened);
+    assert!(
+      delay <= Duration::from_millis(2),
+      "packet must leave as soon as the socket accepts it, took {delay:?}"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+
+  // Part B (planted fault): with write backoff disabled, `poll_writable` waking and returning
+  // `Pending` spins without ever engaging backoff.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(26027, start);
+    let server_addr = sim_addr(26, 444);
+    let client_addr = sim_addr(27, 36027);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+        .await
+        .unwrap();
+
+    driver.test_disable_write_backoff();
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.wake_pending_writable = true;
+      slot.try_send_calls = 0;
+      slot.refused_sends = 0;
+    }
+    conn.shutdown();
+
+    let counting = CountingWaker::new();
+    let waker = Waker::from(counting.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut self_wakes = 0usize;
+    for _ in 0..25 {
+      let before = counting.count();
+      assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+      if counting.count() > before {
+        self_wakes += 1;
+      }
+    }
+    assert_eq!(
+      self_wakes, 25,
+      "without refusal backoff every poll spins and self-wakes immediately"
+    );
+    let refused = world.lock().unwrap().endpoints[&client_addr].refused_sends;
+    assert_eq!(refused, 25);
+
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.wake_pending_writable = false;
+      slot.writable = true;
+    }
+    assert!(driver.await.is_ok());
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
 }
