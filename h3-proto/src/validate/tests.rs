@@ -1,5 +1,8 @@
 use super::*;
-use crate::qpack::{decode_field_section_into, encode_field_section_from};
+use crate::{
+  Headers,
+  qpack::{decode_field_section_into, encode_field_section_from},
+};
 
 /// QPACK-encodes `pairs` into a fresh section buffer (static-only encoder; literal
 /// names emitted verbatim, so uppercase names survive for the validator to reject).
@@ -58,7 +61,13 @@ fn http_and_https_authority_and_host_rules() {
     for &(k, v) in pairs {
       out.observe(k, v.as_bytes());
     }
-    (inbound, out.finish(MessageKind::Request))
+    let outbound = out
+      .finish_headers(pairs, MessageKind::Request, false, false)
+      .map_err(|e| match e {
+        crate::Error::Protocol(h3) => h3,
+        other => panic!("unexpected outbound error: {other:?}"),
+      });
+    (inbound, outbound)
   };
 
   let bad_cases: &[(&str, &[(&str, &str)])] = &[
@@ -996,4 +1005,230 @@ fn response_is_interim_connection_early_return_and_local_err_drain_exclusions() 
   let status_then_obs_val = [0x00, 0x00, 0xd9, 0x21, b'x', 0x02, 0x80, 0xff];
   let mut hs2 = decode_field_section_into(&status_then_obs_val, &mut scratch).unwrap();
   assert_eq!(validate(MessageKind::Response, &mut hs2), Ok(()));
+}
+
+/// Encodes a string of ASCII `'0'` (5-bit code `00000`) and `'1'` (5-bit code
+/// `00001`) using canonical RFC 7541 Appendix B Huffman codes.
+fn huff_encode_01(raw: &[u8]) -> std::vec::Vec<u8> {
+  let mut out = std::vec::Vec::new();
+  let mut acc: u32 = 0;
+  let mut nbits: u32 = 0;
+  for &b in raw {
+    let code = match b {
+      b'0' => 0u32,
+      b'1' => 1u32,
+      other => panic!("unsupported byte for 0/1 Huffman helper: {other}"),
+    };
+    acc = (acc << 5) | code;
+    nbits += 5;
+    while nbits >= 8 {
+      nbits -= 8;
+      out.push(((acc >> nbits) & 0xff) as u8);
+      acc &= (1u32 << nbits) - 1;
+    }
+  }
+  if nbits > 0 {
+    let pad = 8 - nbits;
+    out.push((((acc << pad) | ((1u32 << pad) - 1)) & 0xff) as u8);
+  }
+  out
+}
+
+/// Appends a QPACK literal field line with static name reference and a
+/// Huffman-coded value (RFC 9204 §4.5.4).
+fn push_huff_static_name_line(out: &mut std::vec::Vec<u8>, name_idx: u8, raw_value: &[u8]) {
+  // 0 1 N=0 T=1 name_idx(4+): static `:authority` = 0, `host` is literal name.
+  if name_idx < 15 {
+    out.push(0x50 | name_idx);
+  } else {
+    out.push(0x5f);
+    let mut rem = usize::from(name_idx - 15);
+    while rem >= 128 {
+      out.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    out.push(rem as u8);
+  }
+  let enc = huff_encode_01(raw_value);
+  // Value string: H=1 + 7-bit prefix length.
+  if enc.len() < 127 {
+    out.push(0x80 | (enc.len() as u8));
+  } else {
+    out.push(0xff);
+    let mut rem = enc.len() - 127;
+    while rem >= 128 {
+      out.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    out.push(rem as u8);
+  }
+  out.extend_from_slice(&enc);
+}
+
+/// Builds a QPACK request section where `:authority` and `host` are both
+/// Huffman-encoded, exercising streaming `ValueRef::Huffman` comparison when
+/// later lines overwrite the streaming scratch buffer.
+fn huffman_request_section(auth: &str, host: &str) -> std::vec::Vec<u8> {
+  // Prefix [0x00, 0x00], `:method: GET` (static 17 -> 0xd1),
+  // `:scheme: https` (static 23 -> 0xd7), `:path: /` (static 1 -> 0xc1).
+  let mut wire = std::vec![0x00, 0x00, 0xd1, 0xd7, 0xc1];
+  // Static index 0 is `:authority`.
+  push_huff_static_name_line(&mut wire, 0, auth.as_bytes());
+  // Literal name `host` (0 0 1 N=0 H=0 len=4 -> 0x24) + Huffman value.
+  wire.push(0x24);
+  wire.extend_from_slice(b"host");
+  let enc = huff_encode_01(host.as_bytes());
+  if enc.len() < 127 {
+    wire.push(0x80 | (enc.len() as u8));
+  } else {
+    wire.push(0xff);
+    let mut rem = enc.len() - 127;
+    while rem >= 128 {
+      wire.push(((rem & 0x7f) as u8) | 0x80);
+      rem >>= 7;
+    }
+    wire.push(rem as u8);
+  }
+  wire.extend_from_slice(&enc);
+  wire
+}
+
+struct CountingHeaders<'a> {
+  pairs: &'a [(&'a str, &'a str)],
+  passes: core::cell::Cell<usize>,
+}
+
+impl crate::Headers for CountingHeaders<'_> {
+  fn for_each(&self, f: &mut dyn FnMut(crate::HeaderField<'_>)) -> Result<(), crate::Error> {
+    self.passes.set(self.passes.get() + 1);
+    self.pairs.for_each(f)
+  }
+}
+
+#[test]
+fn authority_host_octet_comparison_boundaries_both_directions() {
+  let check_outbound = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, usize) {
+    let counting = CountingHeaders {
+      pairs,
+      passes: core::cell::Cell::new(0),
+    };
+    let mut out = OutboundScan::new();
+    counting
+      .for_each(&mut |field| out.observe(field.name(), field.value()))
+      .unwrap();
+    let res = out
+      .finish_headers(&counting, MessageKind::Request, false, false)
+      .map_err(|e| match e {
+        crate::Error::Protocol(h3) => h3,
+        other => panic!("unexpected outbound error: {other:?}"),
+      });
+    (res, counting.passes.get())
+  };
+
+  let check_huffman_inbound = |auth: &str, host: &str| -> Result<(), H3Error> {
+    let wire = huffman_request_section(auth, host);
+    let mut scratch = std::vec![0u8; 4096];
+    let mut hs = decode_field_section_into(&wire, scratch.as_mut_slice()).expect("decode");
+    validate(MessageKind::Request, &mut hs)
+  };
+
+  // Without a `host` header, outbound validation never takes a second pass.
+  let no_host = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+  ];
+  assert_eq!(check_outbound(&no_host), (Ok(()), 1));
+
+  for len in [63usize, 64, 65, 200] {
+    let equal = "0".repeat(len);
+    let mut diff_last = "0".repeat(len - 1);
+    diff_last.push('1');
+
+    // Equal at 63, 64, 65, and 200 octets: accepted in both directions (raw, Huffman, outbound).
+    let eq_pairs = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", equal.as_str()),
+      (":path", "/"),
+      ("host", equal.as_str()),
+    ];
+    assert_eq!(
+      check(MessageKind::Request, &eq_pairs),
+      Ok(()),
+      "inbound raw equal len={len} must succeed"
+    );
+    assert_eq!(
+      check_huffman_inbound(&equal, &equal),
+      Ok(()),
+      "inbound Huffman equal len={len} must succeed"
+    );
+    let (out_res, passes) = check_outbound(&eq_pairs);
+    assert_eq!(out_res, Ok(()), "outbound equal len={len} must succeed");
+    let expected_passes = 1 + len.div_ceil(OUTBOUND_AUTHORITY_WINDOW);
+    assert_eq!(
+      passes, expected_passes,
+      "outbound pass count at len={len} should be 1 + ceil(len/64)"
+    );
+
+    // Same length, differing only in the last octet: rejected in both directions.
+    let diff_pairs = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", equal.as_str()),
+      (":path", "/"),
+      ("host", diff_last.as_str()),
+    ];
+    assert_eq!(
+      check(MessageKind::Request, &diff_pairs),
+      Err(H3Error::MessageError),
+      "inbound raw last-octet mismatch len={len} must fail"
+    );
+    assert_eq!(
+      check_huffman_inbound(&equal, &diff_last),
+      Err(H3Error::MessageError),
+      "inbound Huffman last-octet mismatch len={len} must fail"
+    );
+    assert_eq!(
+      check_outbound(&diff_pairs).0,
+      Err(H3Error::MessageError),
+      "outbound last-octet mismatch len={len} must fail"
+    );
+
+    // One a prefix of the other (both directions of containment) at every boundary.
+    let shorter = "0".repeat(len - 1);
+    for (label, auth, host) in [
+      ("authority prefix of host", shorter.as_str(), equal.as_str()),
+      ("host prefix of authority", equal.as_str(), shorter.as_str()),
+    ] {
+      let prefix_pairs = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", auth),
+        (":path", "/"),
+        ("host", host),
+      ];
+      assert_eq!(
+        check(MessageKind::Request, &prefix_pairs),
+        Err(H3Error::MessageError),
+        "inbound raw {label} (len={len}) must fail"
+      );
+      assert_eq!(
+        check_huffman_inbound(auth, host),
+        Err(H3Error::MessageError),
+        "inbound Huffman {label} (len={len}) must fail"
+      );
+      let (out_res, passes) = check_outbound(&prefix_pairs);
+      assert_eq!(
+        out_res,
+        Err(H3Error::MessageError),
+        "outbound {label} (len={len}) must fail"
+      );
+      assert_eq!(
+        passes, 2,
+        "outbound length mismatch ({label}, len={len}) must reject on pass 0"
+      );
+    }
+  }
 }

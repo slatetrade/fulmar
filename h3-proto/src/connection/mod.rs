@@ -9768,9 +9768,9 @@ impl<'a, H: Headers + ?Sized> OutboundValidator<'a, H> {
     response_to_connect: bool,
   ) -> Result<(), Error> {
     let scan = self.scan.take();
-    let res = scan.finish_outbound(kind, capsule_rules, response_to_connect);
+    let res = scan.finish_headers(self.inner, kind, capsule_rules, response_to_connect);
     self.scan.set(scan);
-    res.map_err(Error::Protocol)
+    res
   }
 
   /// Whether `:method` observed during the encode pass was `CONNECT`.

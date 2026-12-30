@@ -64,6 +64,32 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
   }
 }
 
+/// Returns `true` iff the valid Huffman-coded `encoded` string decodes to the
+/// exact octets in `expected`, without writing to any scratch buffer.
+#[cold]
+#[inline(never)]
+pub(crate) fn decoded_eq(encoded: &[u8], expected: &[u8]) -> bool {
+  let mut state = HUFFMAN_ROOT;
+  let mut pos: usize = 0;
+  for &byte in encoded {
+    for nibble in [byte.wrapping_shr(4), byte & 0x0f] {
+      let [lo, hi] = generated::step(state, nibble).to_le_bytes();
+      match i8::from_ne_bytes([hi]).cmp(&0) {
+        Ordering::Greater => {
+          if expected.get(pos).copied() != Some(lo) {
+            return false;
+          }
+          pos = pos.saturating_add(1);
+          state = hi;
+        }
+        Ordering::Equal => state = lo,
+        Ordering::Less => return false,
+      }
+    }
+  }
+  generated::is_accepting(state) && pos == expected.len()
+}
+
 /// Validates the full Huffman-coded `input` without writing output once `out` ran out
 /// of capacity, keeping the normal `decode` hot loop identical to the non-overflowing
 /// fast path while never masking a wire Huffman error behind `QpackError::Buffer`.

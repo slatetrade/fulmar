@@ -69,8 +69,6 @@ struct Scan {
   authority: bool,
   /// `:authority` was present with an empty value.
   authority_empty: bool,
-  /// 128-bit digest of `:authority` value for zero-allocation `host` matching.
-  authority_fp: FieldFingerprint,
   /// A regular `host` header field was present.
   saw_host: bool,
   /// More than one `host` header field was present.
@@ -125,7 +123,6 @@ impl Scan {
       path: false,
       authority: false,
       authority_empty: false,
-      authority_fp: FieldFingerprint::new(),
       saw_host: false,
       dup_host: false,
       host_empty: false,
@@ -277,10 +274,13 @@ fn validate_with(
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
+  let mut authority_mark: Option<usize> = None;
+  let mut host_mark: Option<usize> = None;
   let mut stream_err: Option<H3Error> = None;
   let mut line_count: usize = 0;
   let mut decoded_bytes: usize = 0;
   loop {
+    let line_mark = headers.mark();
     match headers.next() {
       Ok(None) => break,
       Ok(Some(pair)) => {
@@ -310,6 +310,9 @@ fn validate_with(
             continue;
           }
           scan.any_pseudo = true;
+          if pseudo == "authority" {
+            authority_mark = Some(line_mark);
+          }
           record_pseudo(&mut scan, pseudo, value);
         } else {
           // A regular field: enforce the §4.2 field rules inline.
@@ -322,6 +325,7 @@ fn validate_with(
           }
           if name == "host" {
             record_host(&mut scan, value);
+            host_mark = Some(line_mark);
           }
           if name == "content-length" {
             // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
@@ -362,6 +366,14 @@ fn validate_with(
   }
   if let Some(err) = stream_err {
     return Err(err);
+  }
+  if kind == MessageKind::Request
+    && scan.scheme_requires_authority
+    && scan.method != Some(MethodKind::Connect)
+    && let (Some(auth_m), Some(host_m)) = (authority_mark, host_mark)
+    && !headers.values_equal(auth_m, host_m)
+  {
+    scan.host_mismatch = true;
   }
   finish_with_capsule(&scan, kind, capsule_rules)?;
   let is_connect = scan.method == Some(MethodKind::Connect);
@@ -548,6 +560,136 @@ impl OutboundScan {
     }
     finish_with_capsule(&self.scan, kind, capsule_rules)
   }
+
+  /// Finalizes an outbound [`Headers`](crate::Headers) section whose fields were
+  /// observed in Pass 1, then—only when an `http`/`https` request carried both
+  /// `:authority` and `host`—compares their octets directly across 64-octet
+  /// stack windows via `headers.for_each`.
+  pub(crate) fn finish_headers<H: crate::Headers + ?Sized>(
+    &self,
+    headers: &H,
+    kind: MessageKind,
+    capsule_rules: bool,
+    response_to_connect: bool,
+  ) -> Result<(), crate::Error> {
+    self
+      .finish_outbound(kind, capsule_rules, response_to_connect)
+      .map_err(crate::Error::Protocol)?;
+    if kind == MessageKind::Request
+      && self.scan.method != Some(MethodKind::Connect)
+      && self.scan.scheme_requires_authority
+      && self.scan.authority
+      && self.scan.saw_host
+    {
+      verify_outbound_authority_host(headers)?;
+    }
+    Ok(())
+  }
+}
+
+/// Stack window size for comparing outbound `:authority` against `host`
+/// without heap allocation when both fields are present.
+const OUTBOUND_AUTHORITY_WINDOW: usize = 64;
+
+/// Verifies exact octet equality between `:authority` and `host` on an
+/// outbound [`Headers`](crate::Headers) supplier that Pass 1 already observed
+/// to carry both non-empty fields in order (no duplicates).
+///
+/// Pass 0 checks lengths first and compares the leading 64 octets; if both
+/// values exceed 64 octets, subsequent passes compare 64-octet windows on the
+/// stack until every octet has been verified.
+#[cold]
+#[inline(never)]
+fn verify_outbound_authority_host<H: crate::Headers + ?Sized>(
+  headers: &H,
+) -> Result<(), crate::Error> {
+  let mut total_len: Option<usize> = None;
+  let mut offset: usize = 0;
+
+  loop {
+    let mut auth_buf = [0u8; OUTBOUND_AUTHORITY_WINDOW];
+    let mut chunk_len: usize = 0;
+    let mut saw_auth = false;
+    let mut saw_host = false;
+    let mut mismatch = false;
+
+    headers.for_each(&mut |field| {
+      if mismatch {
+        return;
+      }
+      let name = field.name();
+      let value = field.value();
+      if name == ":authority" {
+        if saw_auth {
+          mismatch = true;
+          return;
+        }
+        saw_auth = true;
+        let expected_len = match total_len {
+          Some(len) => {
+            if value.len() != len {
+              mismatch = true;
+              return;
+            }
+            len
+          }
+          None => {
+            total_len = Some(value.len());
+            value.len()
+          }
+        };
+        let end = offset
+          .saturating_add(OUTBOUND_AUTHORITY_WINDOW)
+          .min(expected_len);
+        let Some(src) = value.get(offset..end) else {
+          mismatch = true;
+          return;
+        };
+        let Some(dst) = auth_buf.get_mut(..src.len()) else {
+          mismatch = true;
+          return;
+        };
+        dst.copy_from_slice(src);
+        chunk_len = src.len();
+      } else if name == "host" {
+        if !saw_auth || saw_host {
+          mismatch = true;
+          return;
+        }
+        saw_host = true;
+        let Some(expected_len) = total_len else {
+          mismatch = true;
+          return;
+        };
+        if value.len() != expected_len {
+          mismatch = true;
+          return;
+        }
+        let end = offset.saturating_add(chunk_len);
+        let (Some(host_slice), Some(auth_slice)) =
+          (value.get(offset..end), auth_buf.get(..chunk_len))
+        else {
+          mismatch = true;
+          return;
+        };
+        if host_slice != auth_slice {
+          mismatch = true;
+        }
+      }
+    })?;
+
+    if mismatch || !saw_auth || !saw_host {
+      return Err(crate::Error::Protocol(H3Error::MessageError));
+    }
+    let Some(expected_len) = total_len else {
+      return Err(crate::Error::Protocol(H3Error::MessageError));
+    };
+    let next_offset = offset.saturating_add(chunk_len);
+    if next_offset >= expected_len || chunk_len == 0 {
+      return Ok(());
+    }
+    offset = next_offset;
+  }
 }
 
 /// Records one pseudo-header (`name` is the part after the leading `:`) into the
@@ -579,7 +721,6 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
       if value.is_empty() {
         scan.authority_empty = true;
       }
-      scan.authority_fp = FieldFingerprint::of_bytes(value);
     }
     "status" => {
       set_once_value(
@@ -613,10 +754,8 @@ fn set_once(flag: &mut bool, dup: &mut bool) {
   *flag = true;
 }
 
-/// Records a regular `host` header field for RFC 9114 §4.3.1 authority validation.
-///
-/// Pseudo-headers precede regular fields, so `scan.authority` and `scan.authority_fp`
-/// are already populated when this runs on any structurally ordered field section.
+/// Records presence, duplication, and emptiness of a regular `host` header
+/// field for RFC 9114 §4.3.1 authority validation.
 fn record_host(scan: &mut Scan, value: &[u8]) {
   if scan.saw_host {
     scan.dup_host = true;
@@ -624,9 +763,6 @@ fn record_host(scan: &mut Scan, value: &[u8]) {
   scan.saw_host = true;
   if value.is_empty() {
     scan.host_empty = true;
-  }
-  if scan.authority && FieldFingerprint::of_bytes(value) != scan.authority_fp {
-    scan.host_mismatch = true;
   }
 }
 
@@ -896,18 +1032,14 @@ fn response_is_interim_with(
 ///
 /// RFC 9114 §7.2.5 asks a client to act on a mismatch it detects and does not
 /// oblige it to detect every possible difference.
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct FieldFingerprint {
   lo: u64,
   hi: u64,
 }
 
-impl Default for FieldFingerprint {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 impl FieldFingerprint {
   /// Initial digest state using two distinct 64-bit FNV-1a / golden-ratio seeds.
   pub(crate) const fn new() -> Self {
@@ -918,7 +1050,7 @@ impl FieldFingerprint {
   }
 
   /// Digests a single byte slice (used for zero-allocation `:authority` vs
-  /// `Host` consistency verification).
+  /// `Host` consistency verification in `PUSH_PROMISE` validation).
   pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
     let mut fp = Self::new();
     fp.mix_len(bytes.len());
@@ -930,7 +1062,6 @@ impl FieldFingerprint {
 
   /// Mixes one `(name, value)` header pair into the digest, length-delimiting
   /// both values so boundaries and field order remain unambiguous.
-  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   pub(crate) fn update(&mut self, name: &str, value: &[u8]) {
     self.mix_len(name.len());
     for &b in name.as_bytes() {

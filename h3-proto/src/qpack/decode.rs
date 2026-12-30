@@ -364,6 +364,106 @@ pub struct FieldLines<'a> {
   inner: FieldLinesInner<'a>,
 }
 
+/// Internal value locator inside streaming `input` (raw/static or Huffman).
+enum StreamValue<'a> {
+  Bytes(&'a [u8]),
+  Huffman(&'a [u8]),
+}
+
+impl FieldLines<'_> {
+  /// Returns the current cursor position (`pos` for streaming, `index` for
+  /// cached or dynamic sections) so the validator can compare two lines'
+  /// values directly without copying or digesting.
+  #[inline]
+  pub(crate) const fn mark(&self) -> usize {
+    match &self.inner {
+      FieldLinesInner::Stream { pos, .. } => *pos,
+      FieldLinesInner::Cached { index, .. } => *index,
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      FieldLinesInner::Dynamic { index, .. } => *index,
+    }
+  }
+
+  /// Compares the decoded octets of the two already-validated field lines that
+  /// started at `a_mark` and `b_mark` for exact equality.
+  ///
+  /// For cached and dynamic sections, compares the borrowed slices directly.
+  /// For streaming sections, compares raw/static slices directly or checks
+  /// Huffman-coded values via the nibble DFA (reusing the now-idle scratch
+  /// buffer only when both lines were Huffman-coded).
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn values_equal(&mut self, a_mark: usize, b_mark: usize) -> bool {
+    match &mut self.inner {
+      FieldLinesInner::Cached {
+        input,
+        scratch,
+        lines,
+        ..
+      } => {
+        let Some(a) = lines
+          .get(a_mark)
+          .and_then(|line| line.value.resolve_value(*input, *scratch).ok())
+        else {
+          return false;
+        };
+        let Some(b) = lines
+          .get(b_mark)
+          .and_then(|line| line.value.resolve_value(*input, *scratch).ok())
+        else {
+          return false;
+        };
+        a == b
+      }
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+      FieldLinesInner::Dynamic { lines, .. } => {
+        let (Some(a), Some(b)) = (lines.get(a_mark), lines.get(b_mark)) else {
+          return false;
+        };
+        a.value.as_slice() == b.value.as_slice()
+      }
+      FieldLinesInner::Stream { input, scratch, .. } => {
+        let (Some(a), Some(b)) = (
+          stream_value_at(*input, a_mark),
+          stream_value_at(*input, b_mark),
+        ) else {
+          return false;
+        };
+        match (a, b) {
+          (StreamValue::Bytes(x), StreamValue::Bytes(y)) => x == y,
+          (StreamValue::Bytes(x), StreamValue::Huffman(enc))
+          | (StreamValue::Huffman(enc), StreamValue::Bytes(x)) => huffman::decoded_eq(enc, x),
+          (StreamValue::Huffman(enc_a), StreamValue::Huffman(enc_b)) => {
+            let buf = scratch.buf();
+            let Ok(len) = huffman::decode(enc_a, buf) else {
+              return false;
+            };
+            let Some(decoded_a) = buf.get(..len) else {
+              return false;
+            };
+            huffman::decoded_eq(enc_b, decoded_a)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Re-parses an already-decoded streaming field line at `pos` to recover its
+/// value slice in `input` (raw/static or Huffman-encoded).
+#[cold]
+#[inline(never)]
+fn stream_value_at(input: &[u8], mut pos: usize) -> Option<StreamValue<'_>> {
+  let (_, value_src, _) = parse_line(input, &mut pos).ok()?;
+  match value_src {
+    Src::Static(s) => Some(StreamValue::Bytes(s.as_bytes())),
+    Src::Raw { start, len } => checked_span(input, start, len).ok().map(StreamValue::Bytes),
+    Src::Huff { start, len } => checked_span(input, start, len)
+      .ok()
+      .map(StreamValue::Huffman),
+  }
+}
+
 impl FieldLines<'_> {
   /// Decodes the next field line, or `Ok(None)` at the end of the section.
   ///

@@ -23358,3 +23358,114 @@ fn http_request_authority_and_host_enforced_on_server_and_client() {
     assert!(!h.server.is_failed());
   }
 }
+
+#[test]
+fn http_authority_host_octet_boundaries_client_and_server() {
+  let mut h = Harness::<General>::new();
+  h.exchange_settings();
+  let mut sc = [0u8; 2048];
+  let mut qbuf = [0u8; 2048];
+  let mut next_sid = 0u64;
+
+  for len in [63usize, 64, 65, 200] {
+    let equal = "a".repeat(len);
+    let mut diff_last = "a".repeat(len - 1);
+    diff_last.push('b');
+    let prefix = "a".repeat(len - 1);
+
+    // Equal at 63, 64, 65, 200 octets: client sends and server accepts.
+    let sid = StreamId::new(next_sid);
+    next_sid += 4;
+    let eq_req = [
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", equal.as_str()),
+      (":path", "/"),
+      ("host", equal.as_str()),
+    ];
+    h.client
+      .open_request(sid, &eq_req[..])
+      .unwrap_or_else(|e| panic!("client equal len={len} failed: {e:?}"));
+    let mut wire = Vec::new();
+    while let Some(tx) = h.client.poll_transmit() {
+      if tx.kind() == StreamKind::Existing(sid) {
+        wire.extend_from_slice(tx.bytes());
+      }
+    }
+    let _ = h.server.provide_stream(StreamRole::Request, sid);
+    {
+      let mut frames = h.server.handle_stream(sid, &wire, &mut sc).unwrap();
+      assert!(
+        matches!(frames.next(), Ok(Some(Frame::Request(_)))),
+        "server must accept equal authority/host len={len}"
+      );
+    }
+    assert!(!h.server.is_failed());
+
+    // Last-octet mismatch and prefix in both directions: rejected on client before
+    // send AND stream-reset with H3_MESSAGE_ERROR on server (cached HeaderSet).
+    for (label, auth, host) in [
+      ("diff_last", equal.as_str(), diff_last.as_str()),
+      ("auth_prefix", prefix.as_str(), equal.as_str()),
+      ("host_prefix", equal.as_str(), prefix.as_str()),
+    ] {
+      let bad_req = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", auth),
+        (":path", "/"),
+        ("host", host),
+      ];
+
+      let mut hc = Harness::<General>::new();
+      hc.exchange_settings();
+      assert_eq!(
+        hc.client.open_request(StreamId::new(0), &bad_req[..]),
+        Err(Error::Protocol(H3Error::MessageError)),
+        "client open_request({label}, len={len}) must fail with MessageError"
+      );
+      assert!(
+        hc.client.poll_transmit().is_none(),
+        "client open_request({label}, len={len}) must emit nothing"
+      );
+      assert!(!hc.client.is_failed());
+
+      let bad_sid = StreamId::new(next_sid);
+      next_sid += 4;
+      let _ = h.server.provide_stream(StreamRole::Request, bad_sid);
+      let n = crate::qpack::encode_field_section(bad_req.iter().copied(), &mut qbuf).unwrap();
+      let mut frame = Vec::new();
+      let mut fhdr = [0u8; 16];
+      let hn = frame::encode_header(frame::FrameType::Headers, n as u64, &mut fhdr).unwrap();
+      frame.extend_from_slice(&fhdr[..hn]);
+      frame.extend_from_slice(&qbuf[..n]);
+      {
+        let mut frames = h.server.handle_stream(bad_sid, &frame, &mut sc).unwrap();
+        assert_eq!(
+          frames.next().err(),
+          Some(H3Error::MessageError),
+          "server handle_stream({label}, len={len}) must return H3_MESSAGE_ERROR"
+        );
+      }
+      assert!(
+        !h.server.is_failed(),
+        "server connection must stay open after ({label}, len={len})"
+      );
+      let mut saw_reset = false;
+      while let Some(tx) = h.server.poll_transmit() {
+        if tx.kind()
+          == (StreamKind::ResetStream {
+            id: bad_sid,
+            code: H3Error::MessageError.code(),
+          })
+        {
+          saw_reset = true;
+        }
+      }
+      assert!(
+        saw_reset,
+        "server must emit ResetStream(H3_MESSAGE_ERROR) for ({label}, len={len})"
+      );
+    }
+  }
+}
