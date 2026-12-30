@@ -340,10 +340,11 @@ fn packets_ours_decoded_by_theirs() {
         assert_eq!(retry.retry_token(), token.as_slice());
         assert_eq!(retry.retry_integrity_tag, &tag);
       }
-      // Version Negotiation
+      // Version Negotiation (s2n-quic-core caps VN CID lengths at 20 octets;
+      // CIDs > 20 octets are verified in `document_rfc_settled_discrepancies`).
       _ => {
-        let vn_dcid = rng.bytes_in(0, 40);
-        let vn_scid = rng.bytes_in(0, 40);
+        let vn_dcid = rng.bytes_in(0, 21);
+        let vn_scid = rng.bytes_in(0, 21);
         let vcount = 1 + rng.range(6);
         let versions: Vec<u32> = (0..vcount)
           .map(|_| {
@@ -766,9 +767,8 @@ fn frames_ours_decoded_by_theirs() {
     let ack_len = encode_ack(v1, &ranges, ecn, &mut ack_wire).unwrap();
     let (_, ack_frame) = decode_frame(&ack_wire[..ack_len]).unwrap();
 
-    // Note: s2n-quic-core validates UTF-8 strictly on CONNECTION_CLOSE reason
-    // phrases (RFC 9000 §19.19 recommends UTF-8), so use valid UTF-8 here;
-    // non-UTF-8 divergence is tested separately below.
+    // Use UTF-8 diagnostic strings here; raw non-UTF-8 bytes are checked in
+    // `document_rfc_settled_discrepancies`.
     let reason_ascii: Vec<u8> = (0..rng.range(24)).map(|k| b'a' + (k % 26) as u8).collect();
 
     let frames = vec![
@@ -996,10 +996,15 @@ fn frames_random_bytes_differential() {
       (Err(e), Ok((tf, _))) => {
         theirs_ok_ours_err += 1;
         // Classify known RFC-settled differences:
-        // (1) s2n-quic-core implements non-RFC-9000/9221 private DC extension
-        //     frames (DcStatelessResetTokens, MtuProbingComplete), which RFC 9000
-        //     §12.4 classifies as unknown frame types unless negotiated.
+        // (1) s2n-quic-core accepts empty NEW_TOKEN frames in wire decode;
+        //     RFC 9000 §19.7 mandates FRAME_ENCODING_ERROR for empty tokens.
+        // (2) s2n-quic-core decodes private DC extension frames
+        //     (DcStatelessResetTokens, MtuProbingComplete); RFC 9000 §12.4
+        //     classifies unnegotiated frame types as FRAME_ENCODING_ERROR.
         let known = matches!(
+          tf,
+          S2nFrame::NewToken(nt) if nt.token.is_empty()
+        ) || matches!(
           tf,
           S2nFrame::DcStatelessResetTokens(_) | S2nFrame::MtuProbingComplete(_)
         );
@@ -1244,7 +1249,7 @@ fn transport_params_ours_decoded_by_theirs() {
       .with_original_destination_connection_id(rng.bool().then(|| rng.cid(8, 20)))
       .with_stateless_reset_token(rng.bool().then(|| rng.array::<16>()))
       .with_preferred_address(pref)
-      .with_retry_source_connection_id(rng.bool().then(|| rng.cid(0, 20)));
+      .with_retry_source_connection_id(rng.bool().then(|| rng.cid(LocalId::MIN_LEN, 20)));
 
     let n = transport_params::encode(&client_tp, EndpointRole::Server, seed, &mut wire).unwrap();
     let (theirs, rem) =
@@ -1326,7 +1331,7 @@ fn transport_params_theirs_decoded_by_ours() {
       }),
       stateless_reset_token: rng.bool().then(|| S2nResetToken::from(rng.array::<16>())),
       retry_source_connection_id: rng.bool().then(|| {
-        let bytes = rng.bytes_in(0, 21);
+        let bytes = rng.bytes_in(LocalId::MIN_LEN, 21 - LocalId::MIN_LEN);
         RetrySourceConnectionId::new(LocalId::try_from_bytes(&bytes).unwrap()).unwrap()
       }),
       preferred_address: rng.bool().then(|| {
@@ -1360,24 +1365,261 @@ fn transport_params_theirs_decoded_by_ours() {
 // ── 5. Explicit RFC-Settled Discrepancy Verification ─────────────────────────
 
 #[test]
-fn document_rfc_settled_discrepancies() {
-  // Discrepancy 1: CONNECTION_CLOSE with non-UTF-8 reason phrase.
-  // RFC 9000 §19.19 specifies that the Reason Phrase SHOULD be UTF-8, not MUST.
-  let non_utf8_close = [0x1c, 0x00, 0x00, 0x02, 0xff, 0xfe];
-  assert!(decode_frame(&non_utf8_close).is_ok());
-  let mut tmp = non_utf8_close;
-  let _ = S2nFrameMut::decode_mut(DecoderBufferMut::new(&mut tmp));
+fn transport_params_structured_random_differential() {
+  let mut rng = Rng::new(0x3141_5926_5358_9793);
+  let mut both_ok = 0usize;
+  let mut both_err = 0usize;
 
-  // Discrepancy 2: Duplicate unknown transport parameter.
-  // RFC 9000 §7.4 requires endpoints to reject any duplicate transport parameter
-  // (known or unknown) with TRANSPORT_PARAMETER_ERROR.
+  for i in 0..400 {
+    let role = if (i & 1) == 0 {
+      EndpointRole::Client
+    } else {
+      EndpointRole::Server
+    };
+    let count = rng.range(6);
+    let mut wire = Vec::new();
+    let mut has_dup_unknown = false;
+    let mut has_oversize_udp = false;
+    let mut has_short_odcid = false;
+    let mut has_short_rscid = false;
+    let mut has_pref = false;
+    let mut has_zero_iscid = false;
+    let mut seen_unknown = Vec::new();
+
+    for _ in 0..count {
+      let id: u64 = match rng.range(5) {
+        // Known RFC 9000 §18.2 IDs 0x00..=0x10
+        0..=2 => rng.range(17) as u64,
+        // RFC 9221 max_datagram_frame_size (0x20)
+        3 => 0x20,
+        // RFC 9000 §18.1 reserved ID (31 * N + 27)
+        _ => {
+          let n = rng.next_u64() % 8;
+          31 * n + 27
+        }
+      };
+
+      let value: Vec<u8> = match id {
+        0x00 => {
+          let v = rng.bytes_in(0, 21);
+          if v.len() < 8 {
+            has_short_odcid = true;
+          }
+          v
+        }
+        0x0f => {
+          let v = rng.bytes_in(0, 21);
+          if v.is_empty() {
+            has_zero_iscid = true;
+          }
+          v
+        }
+        0x10 => {
+          let v = rng.bytes_in(0, 21);
+          if v.len() < LocalId::MIN_LEN {
+            has_short_rscid = true;
+          }
+          v
+        }
+        0x02 => rng.bytes_in(15, 3),
+        0x03 => {
+          let v = if rng.bool() {
+            1200 + (rng.next_u64() % 70_000)
+          } else {
+            rng.next_u64() % 1300
+          };
+          if v > 65_527 {
+            has_oversize_udp = true;
+          }
+          let mut b = [0u8; 8];
+          let n = varint::encode(v, &mut b).unwrap();
+          b[..n].to_vec()
+        }
+        0x0c => {
+          if rng.bool() {
+            Vec::new()
+          } else {
+            vec![0]
+          }
+        }
+        0x0d => {
+          has_pref = true;
+          let cid_len = 1 + rng.range(20);
+          let mut v = Vec::with_capacity(41 + cid_len);
+          v.extend_from_slice(&[192, 0, 2, 1]);
+          v.extend_from_slice(&443u16.to_be_bytes());
+          v.extend_from_slice(&[0u8; 18]);
+          v.push(cid_len as u8);
+          v.extend_from_slice(&rng.bytes(cid_len));
+          v.extend_from_slice(&rng.array::<16>());
+          v
+        }
+        0x01 | 0x04..=0x0b | 0x0e | 0x20 => {
+          let val = rng.varint();
+          let mut b = [0u8; 8];
+          let n = varint::encode(val, &mut b).unwrap();
+          b[..n].to_vec()
+        }
+        _ => {
+          if seen_unknown.contains(&id) {
+            has_dup_unknown = true;
+          } else {
+            seen_unknown.push(id);
+          }
+          rng.bytes_in(0, 8)
+        }
+      };
+
+      let mut hdr = [0u8; 16];
+      let n1 = varint::encode(id, &mut hdr).unwrap();
+      let n2 = varint::encode(value.len() as u64, &mut hdr[n1..]).unwrap();
+      wire.extend_from_slice(&hdr[..n1 + n2]);
+      wire.extend_from_slice(&value);
+    }
+
+    let ours = transport_params::decode(&wire, role);
+    match role {
+      EndpointRole::Client => {
+        let theirs = ClientTransportParameters::decode(DecoderBuffer::new(&wire));
+        match (ours, theirs) {
+          (Ok(o), Ok((t, rem))) => {
+            assert!(rem.is_empty());
+            both_ok += 1;
+            assert_client_tp_match(&o, &t);
+          }
+          (Err(_), Err(_)) => {
+            both_err += 1;
+          }
+          (Ok(o), Err(e)) => {
+            assert!(
+              has_oversize_udp,
+              "unexpected client TP discrepancy: ours={o:?}, s2n err={e:?}, wire={wire:02x?}"
+            );
+          }
+          (Err(e), Ok((t, _))) => {
+            assert!(
+              has_dup_unknown,
+              "unexpected client TP discrepancy: ours err={e:?}, s2n={t:?}, wire={wire:02x?}"
+            );
+          }
+        }
+      }
+      EndpointRole::Server => {
+        let theirs = ServerTransportParameters::decode(DecoderBuffer::new(&wire));
+        match (ours, theirs) {
+          (Ok(o), Ok((t, rem))) => {
+            assert!(rem.is_empty());
+            both_ok += 1;
+            assert_server_tp_match(&o, &t);
+          }
+          (Err(_), Err(_)) => {
+            both_err += 1;
+          }
+          (Ok(o), Err(e)) => {
+            assert!(
+              has_oversize_udp || has_short_odcid || has_short_rscid,
+              "unexpected server TP discrepancy: ours={o:?}, s2n err={e:?}, wire={wire:02x?}"
+            );
+          }
+          (Err(e), Ok((t, _))) => {
+            assert!(
+              has_dup_unknown || (has_pref && has_zero_iscid),
+              "unexpected server TP discrepancy: ours err={e:?}, s2n={t:?}, wire={wire:02x?}"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  assert!(both_ok > 0 && both_err > 0);
+}
+
+#[test]
+fn document_rfc_settled_discrepancies() {
+  // Discrepancy 1: NEW_TOKEN with empty token.
+  // RFC 9000 §19.7 mandates FRAME_ENCODING_ERROR for an empty Token field.
+  // quic-proto rejects; s2n-quic-core accepts in wire decode.
+  let empty_new_token = [0x07, 0x00];
+  assert!(decode_frame(&empty_new_token).is_err());
+  let mut tmp = empty_new_token;
+  let (s2n_nt, rem) =
+    S2nFrameMut::decode_mut(DecoderBufferMut::new(&mut tmp)).expect("s2n accepts empty NEW_TOKEN");
+  assert!(rem.is_empty());
+  assert!(matches!(s2n_nt, S2nFrame::NewToken(nt) if nt.token.is_empty()));
+
+  // Discrepancy 2: Version Negotiation CID length > 20 octets.
+  // RFC 8999 §6 and RFC 9000 §17.2.1 define 8-bit CID length fields (0..=255)
+  // and state that version-specific CID length rules must not apply to VN.
+  // quic-proto accepts up to 255 octets; s2n-quic-core rejects > 20 octets.
+  let vn_dcid = [0x11u8; 25];
+  let vn_scid = [0x22u8; 25];
+  let vn_hdr = VersionNegotiationHeader::new(&vn_dcid, &vn_scid, &[VERSION_1]);
+  let mut vn_wire = vec![0u8; vn_hdr.encoded_len().unwrap()];
+  vn_hdr.encode(&mut vn_wire).unwrap();
+  let (consumed, pkt) = decode_packet(&vn_wire, 0).expect("quic-proto accepts 25-byte VN CIDs");
+  assert_eq!(consumed, vn_wire.len());
+  assert!(matches!(pkt, ProtectedPacket::VersionNegotiation(_)));
+  let (addr, ()) = dummy_conn_info();
+  let info = ConnectionInfo::new(&addr);
+  let validator = FixedLenValidator(0);
+  assert!(
+    S2nProtectedPacket::decode(DecoderBufferMut::new(&mut vn_wire), &info, &validator).is_err(),
+    "s2n rejects VN CIDs longer than 20 octets"
+  );
+
+  // Discrepancy 3: retry_source_connection_id shorter than 4 octets (0..=3).
+  // RFC 9000 §17.2 and §18.2 permit Source Connection IDs of 0..=20 octets.
+  // quic-proto accepts 0..=20; s2n-quic-core parses into LocalId (MIN_LEN = 4).
+  for rscid in [&[][..], &[0xaa, 0xbb, 0xcc][..]] {
+    let mut wire = vec![0x10, rscid.len() as u8];
+    wire.extend_from_slice(rscid);
+    let parsed = transport_params::decode(&wire, EndpointRole::Server)
+      .expect("quic-proto accepts short RSCID");
+    assert_eq!(
+      parsed.retry_source_connection_id().unwrap().as_bytes(),
+      rscid
+    );
+    assert!(
+      ServerTransportParameters::decode(DecoderBuffer::new(&wire)).is_err(),
+      "s2n rejects retry_source_connection_id of len {}",
+      rscid.len()
+    );
+  }
+
+  // Discrepancy 4: original_destination_connection_id shorter than 8 octets.
+  // RFC 9000 §18.2 defines the parameter as a connection ID (0..=20 octets) and
+  // defers authentication against the client's first Initial DCID (§7.2 >= 8)
+  // to §7.3. quic-proto accepts 0..=20 in the wire codec; s2n-quic-core parses
+  // into InitialId (MIN_LEN = 8) and rejects at decode time.
+  let short_odcid = [0x00, 0x04, 1, 2, 3, 4];
+  let parsed = transport_params::decode(&short_odcid, EndpointRole::Server)
+    .expect("quic-proto accepts 4-byte ODCID at wire layer");
+  assert_eq!(
+    parsed
+      .original_destination_connection_id()
+      .unwrap()
+      .as_bytes(),
+    &[1, 2, 3, 4]
+  );
+  assert!(
+    ServerTransportParameters::decode(DecoderBuffer::new(&short_odcid)).is_err(),
+    "s2n rejects ODCID shorter than 8 octets"
+  );
+
+  // Discrepancy 5: Duplicate unknown transport parameter.
+  // RFC 9000 §7.4 states endpoints must not duplicate any parameter and should
+  // treat duplicates as TRANSPORT_PARAMETER_ERROR.
   let dup_unknown_tp = [0x1b, 0x00, 0x1b, 0x00];
   assert!(transport_params::decode(&dup_unknown_tp, EndpointRole::Client).is_err());
-  let _ = ClientTransportParameters::decode(DecoderBuffer::new(&dup_unknown_tp));
+  assert!(
+    ClientTransportParameters::decode(DecoderBuffer::new(&dup_unknown_tp)).is_ok(),
+    "s2n skips duplicate unknown transport parameters without error"
+  );
 
-  // Discrepancy 3: max_udp_payload_size > 65527.
-  // RFC 9000 §18.2 specifies default 65527 and states only that values below
-  // 1200 are invalid; it places no upper-bound rejection above 65527.
+  // Discrepancy 6: max_udp_payload_size > 65527.
+  // RFC 9000 §18.2 sets default 65527 and specifies only that values below 1200
+  // are invalid; it defines no rejection ceiling above 65527.
   let big_udp = [0x03, 0x04, 0x80, 0x01, 0x00, 0x00]; // 65536
   assert_eq!(
     transport_params::decode(&big_udp, EndpointRole::Client)
@@ -1385,11 +1627,14 @@ fn document_rfc_settled_discrepancies() {
       .max_udp_payload_size(),
     65_536
   );
-  let _ = ClientTransportParameters::decode(DecoderBuffer::new(&big_udp));
+  assert!(
+    ClientTransportParameters::decode(DecoderBuffer::new(&big_udp)).is_err(),
+    "s2n caps max_udp_payload_size at 65527"
+  );
 
-  // Discrepancy 4: Server preferred_address with zero-length initial_source_connection_id.
+  // Discrepancy 7: Server preferred_address with zero-length initial_source_connection_id.
   // RFC 9000 §18.2 forbids a server with a zero-length connection ID from
-  // advertising a preferred_address.
+  // advertising a preferred_address (TRANSPORT_PARAMETER_ERROR).
   let mut pref_and_zero_scid = vec![0x0d, 42];
   pref_and_zero_scid.extend_from_slice(&[0u8; 24]);
   pref_and_zero_scid.push(1);
@@ -1397,5 +1642,21 @@ fn document_rfc_settled_discrepancies() {
   pref_and_zero_scid.extend_from_slice(&[0xbb; 16]);
   pref_and_zero_scid.extend_from_slice(&[0x0f, 0x00]);
   assert!(transport_params::decode(&pref_and_zero_scid, EndpointRole::Server).is_err());
-  let _ = ServerTransportParameters::decode(DecoderBuffer::new(&pref_and_zero_scid));
+  assert!(
+    ServerTransportParameters::decode(DecoderBuffer::new(&pref_and_zero_scid)).is_ok(),
+    "s2n defers preferred_address + zero-length ISCID check past wire decode"
+  );
+
+  // Non-UTF-8 CONNECTION_CLOSE reason phrase (RFC 9000 §19.19 SHOULD be UTF-8).
+  // Verify quic-proto accepts arbitrary bytes and check s2n behavior.
+  let non_utf8_close = [0x1c, 0x00, 0x00, 0x02, 0xff, 0xfe];
+  let (_, f) = decode_frame(&non_utf8_close).expect("quic-proto accepts non-UTF-8 reason");
+  assert!(
+    matches!(f, Frame::ConnectionClose(c) if c.reason() == [0xff, 0xfe] && c.reason_str().is_none())
+  );
+  let mut tmp = non_utf8_close;
+  assert!(
+    S2nFrameMut::decode_mut(DecoderBufferMut::new(&mut tmp)).is_ok(),
+    "s2n also accepts non-UTF-8 CONNECTION_CLOSE reason bytes"
+  );
 }
