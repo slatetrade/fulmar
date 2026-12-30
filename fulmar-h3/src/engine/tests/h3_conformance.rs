@@ -87,20 +87,22 @@ fn encode_static_headers_frame(fields: &[(&str, &str)]) -> Vec<u8> {
   encode_headers_frame(&qbuf[..n])
 }
 
+struct ServerPeerHarness {
+  net: SimNet,
+  server: Engine<Server>,
+  sa: SocketAddr,
+  peer: BarePeer,
+  sid: ConnId,
+  crit: Option<(StreamId, StreamId, StreamId)>,
+}
+
 fn server_peer_setup(
   certs: &Ed25519Certs,
   seed: u64,
   qpack_cap: usize,
   qpack_blocked: u64,
   open_critical: bool,
-) -> (
-  SimNet,
-  Engine<Server>,
-  SocketAddr,
-  BarePeer,
-  ConnId,
-  Option<(StreamId, StreamId, StreamId)>,
-) {
+) -> ServerPeerHarness {
   let start = epoch();
   let sa = addr("192.0.2.2:443");
   let ca = client_addr((seed % 40_000) as usize + 5_000);
@@ -132,17 +134,26 @@ fn server_peer_setup(
       &mut peer,
       dl,
       &mut evs,
-      |s, _, _| s.get(sid).is_some_and(|c| c.peer_settings_received),
+      |s, _, _| s.get(sid).is_some_and(|c| c.core.peer_settings().is_some()),
     );
     assert!(
-      server.get(sid).is_some_and(|c| c.peer_settings_received),
+      server
+        .get(sid)
+        .is_some_and(|c| c.core.peer_settings().is_some()),
       "server must receive peer SETTINGS before test body"
     );
     Some(ids)
   } else {
     None
   };
-  (net, server, sa, peer, sid, crit)
+  ServerPeerHarness {
+    net,
+    server,
+    sa,
+    peer,
+    sid,
+    crit,
+  }
 }
 
 fn peer_app_close_code(peer: &BarePeer) -> Option<u64> {
@@ -184,10 +195,8 @@ fn expect_server_conn_error(
 
 fn expect_server_stream_error_and_sibling_ok(
   net: &mut SimNet,
-  server: &mut Engine<Server>,
-  sa: SocketAddr,
+  (server, sa, sid): (&mut Engine<Server>, SocketAddr, ConnId),
   peer: &mut BarePeer,
-  sid: ConnId,
   bad_stream: StreamId,
   expected: H3Error,
   label: &str,
@@ -288,8 +297,14 @@ fn h3spec_server_request_frame_ordering_and_forbidden_frames() {
     ("PRIORITY_UPDATE push on request", 0xf0701, &[0x00]),
   ];
   for (i, &(label, ty, payload)) in forbidden_on_request.iter().enumerate() {
-    let (mut net, mut server, sa, mut peer, sid, _) =
-      server_peer_setup(&certs, 9200 + i as u64, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, 9200 + i as u64, 0, 0, true);
     let req = peer.open_bi().unwrap();
     peer.write(req, &encode_frame(ty, payload)).unwrap();
     expect_server_conn_error(
@@ -305,7 +320,14 @@ fn h3spec_server_request_frame_ordering_and_forbidden_frames() {
 
   // 2. ORIGIN (0x0c) on a request stream must be ignored; subsequent HEADERS succeeds.
   {
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, 9220, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, 9220, 0, 0, true);
     let req = peer.open_bi().unwrap();
     let mut wire = encode_frame(0x0c, &[]);
     wire.extend_from_slice(&encode_get_headers(b"/after-origin"));
@@ -339,7 +361,14 @@ fn h3spec_server_request_frame_ordering_and_forbidden_frames() {
 
   // 3. DATA after trailing HEADERS -> H3_FRAME_UNEXPECTED.
   {
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, 9221, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, 9221, 0, 0, true);
     let req = peer.open_bi().unwrap();
     let mut wire = encode_static_headers_frame(&[
       (":method", "POST"),
@@ -390,7 +419,14 @@ fn h3spec_server_request_frame_ordering_and_forbidden_frames() {
 
   // 4. Request stream ending cleanly (FIN) mid-frame -> H3_FRAME_ERROR.
   {
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, 9222, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, 9222, 0, 0, true);
     let req = peer.open_bi().unwrap();
     peer.write(req, &[0x01, 0x05, 0x00, 0x00]).unwrap();
     peer.finish(req);
@@ -407,15 +443,20 @@ fn h3spec_server_request_frame_ordering_and_forbidden_frames() {
 
   // 5. Request stream ending cleanly (FIN) before any HEADERS -> stream-scoped H3_REQUEST_INCOMPLETE.
   {
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, 9223, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, 9223, 0, 0, true);
     let req = peer.open_bi().unwrap();
     peer.finish(req);
     expect_server_stream_error_and_sibling_ok(
       &mut net,
-      &mut server,
-      sa,
+      (&mut server, sa, sid),
       &mut peer,
-      sid,
       req,
       H3Error::RequestIncomplete,
       "empty request FIN",
@@ -445,16 +486,21 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
   ];
   for &(label, block) in raw_bad_headers {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let req = peer.open_bi().unwrap();
     peer.write(req, &encode_headers_frame(block)).unwrap();
     peer.finish(req);
     expect_server_stream_error_and_sibling_ok(
       &mut net,
-      &mut server,
-      sa,
+      (&mut server, sa, sid),
       &mut peer,
-      sid,
       req,
       H3Error::MessageError,
       label,
@@ -491,7 +537,14 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
   ];
   for &(label, fields) in missing_cases {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let req = peer.open_bi().unwrap();
     peer
       .write(req, &encode_static_headers_frame(fields))
@@ -499,10 +552,8 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
     peer.finish(req);
     expect_server_stream_error_and_sibling_ok(
       &mut net,
-      &mut server,
-      sa,
+      (&mut server, sa, sid),
       &mut peer,
-      sid,
       req,
       H3Error::MessageError,
       label,
@@ -521,7 +572,14 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
   ];
   for (name, val) in forbidden_fields {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let req = peer.open_bi().unwrap();
     let wire = encode_static_headers_frame(&[
       (":method", "GET"),
@@ -534,10 +592,8 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
     peer.finish(req);
     expect_server_stream_error_and_sibling_ok(
       &mut net,
-      &mut server,
-      sa,
+      (&mut server, sa, sid),
       &mut peer,
-      sid,
       req,
       H3Error::MessageError,
       name,
@@ -547,7 +603,14 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
   // 4. MUST accept `te: trailers`.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let req = peer.open_bi().unwrap();
     let wire = encode_static_headers_frame(&[
       (":method", "GET"),
@@ -584,7 +647,14 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
   // 5. Request trailers carrying `connection: close` -> stream-scoped H3_MESSAGE_ERROR.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let req = peer.open_bi().unwrap();
     let mut wire = encode_static_headers_frame(&[
       (":method", "POST"),
@@ -634,10 +704,8 @@ fn h3spec_server_pseudo_headers_and_connection_fields() {
     }
     expect_server_stream_error_and_sibling_ok(
       &mut net,
-      &mut server,
-      sa,
+      (&mut server, sa, sid),
       &mut peer,
-      sid,
       req,
       H3Error::MessageError,
       "bad trailer connection: close",
@@ -653,7 +721,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   // 1. First control frame != SETTINGS -> H3_MISSING_SETTINGS.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, false);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, false);
     let ctrl = peer.open_uni().unwrap();
     let mut bad = vec![0x00];
     bad.extend_from_slice(&encode_frame(0x0d, &[0x01]));
@@ -676,8 +751,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
     ("2nd SETTINGS", 0x04),
   ] {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let (ctrl, _, _) = crit.unwrap();
     peer.write(ctrl, &encode_frame(ty, &[])).unwrap();
     expect_server_conn_error(
@@ -705,7 +786,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   ];
   for &(label, payload) in bad_settings_payloads {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, false);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, false);
     let ctrl = peer.open_uni().unwrap();
     let mut bad = vec![0x00];
     bad.extend_from_slice(&encode_frame(0x04, payload));
@@ -728,7 +816,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
     ("truncated setting 4-byte varint", &[0x01, 0x80, 0x00][..]),
   ] {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, false);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, false);
     let ctrl = peer.open_uni().unwrap();
     let mut bad = vec![0x00];
     bad.extend_from_slice(&encode_frame(0x04, payload));
@@ -758,8 +853,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   ];
   for (label, wire) in id_error_frames {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let (ctrl, _, _) = crit.unwrap();
     peer.write(ctrl, wire).unwrap();
     expect_server_conn_error(
@@ -776,8 +877,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   // 6. MAX_PUSH_ID trailing octet and 2^30 GOAWAY -> H3_FRAME_ERROR; 2^30 SETTINGS -> H3_EXCESSIVE_LOAD.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let (ctrl, _, _) = crit.unwrap();
     peer
       .write(ctrl, &encode_frame(0x0d, &[0x05, 0x00]))
@@ -794,8 +901,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   }
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let (ctrl, _, _) = crit.unwrap();
     peer
       .write(ctrl, b"\x07\xc0\x00\x00\x00\x40\x00\x00\x00")
@@ -812,7 +925,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   }
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, false);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, false);
     let ctrl = peer.open_uni().unwrap();
     peer
       .write(ctrl, b"\x00\x04\xc0\x00\x00\x00\x40\x00\x00\x00")
@@ -831,8 +951,14 @@ fn h3spec_server_control_stream_settings_and_ids() {
   // 7. Long unknown/GREASE frame (0x21, 40_000 bytes) on control stream must be ignored.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let (ctrl, _, _) = crit.unwrap();
     let big = encode_frame(0x21, &vec![0u8; 40_000]);
     let mut off = 0usize;
@@ -896,8 +1022,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
     seed += 1;
     let cap = if extra.is_empty() { 0 } else { 4096 };
     let blocked = if extra.is_empty() { 0 } else { 100 };
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, cap, blocked, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, cap, blocked, true);
     let (ctrl, enc, dec) = crit.unwrap();
     let target = [ctrl, enc, dec][which];
     if !extra.is_empty() {
@@ -923,7 +1055,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
     ("2nd qpack dec stream", &[0x03][..]),
   ] {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let extra = peer.open_uni().unwrap();
     peer.write(extra, wire).unwrap();
     expect_server_conn_error(
@@ -940,7 +1079,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
   // 3. Unknown/GREASE unidirectional stream (0x21) + FIN must be ignored.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, true);
     let grease = peer.open_uni().unwrap();
     peer.write(grease, &[0x21, 0xde, 0xad, 0xbe, 0xef]).unwrap();
     peer.finish(grease);
@@ -996,8 +1142,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
   for &(cap, blocked) in &[(0usize, 0u64), (4096, 100)] {
     for &(label, section) in bad_sections {
       seed += 1;
-      let (mut net, mut server, sa, mut peer, sid, _) =
-        server_peer_setup(&certs, seed, cap, blocked, true);
+      let ServerPeerHarness {
+        mut net,
+        mut server,
+        sa,
+        mut peer,
+        sid,
+        ..
+      } = server_peer_setup(&certs, seed, cap, blocked, true);
       let req = peer.open_bi().unwrap();
       peer.write(req, &encode_headers_frame(section)).unwrap();
       expect_server_conn_error(
@@ -1013,8 +1165,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
 
     // SetDynamicTableCapacity exceeding limit (10_000_000_000) -> QPACK_ENCODER_STREAM_ERROR.
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, cap, blocked, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, cap, blocked, true);
     let (_, enc, _) = crit.unwrap();
     peer.write(enc, b"\x3f\xe1\xc7\xaf\xa0\x25").unwrap();
     expect_server_conn_error(
@@ -1029,8 +1187,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
 
     // InsertCountIncrement(0) on decoder stream -> QPACK_DECODER_STREAM_ERROR.
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, crit) =
-      server_peer_setup(&certs, seed, cap, blocked, true);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      crit,
+    } = server_peer_setup(&certs, seed, cap, blocked, true);
     let (_, _, dec) = crit.unwrap();
     peer.write(dec, &[0x00]).unwrap();
     expect_server_conn_error(
@@ -1047,7 +1211,14 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
   // 5. One-byte incremental control SETTINGS + request delivery over real QUIC packets.
   {
     seed += 1;
-    let (mut net, mut server, sa, mut peer, sid, _) = server_peer_setup(&certs, seed, 0, 0, false);
+    let ServerPeerHarness {
+      mut net,
+      mut server,
+      sa,
+      mut peer,
+      sid,
+      ..
+    } = server_peer_setup(&certs, seed, 0, 0, false);
     let ctrl = peer.open_uni().unwrap();
     let mut ctrl_wire = vec![0x00];
     ctrl_wire.extend_from_slice(&encode_frame(0x04, &[0x21, 0x00, 0x06, 0x40, 0x80]));
@@ -1065,7 +1236,11 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
       );
       assert!(peer.lost.is_none());
     }
-    assert!(server.get(sid).is_some_and(|c| c.peer_settings_received));
+    assert!(
+      server
+        .get(sid)
+        .is_some_and(|c| c.core.peer_settings().is_some())
+    );
 
     let req = peer.open_bi().unwrap();
     let req_wire = encode_static_headers_frame(&[
@@ -1139,7 +1314,10 @@ fn h3spec_client_response_and_control_errors() {
       &mut peer,
       dl,
       &mut evs,
-      |c, _, _| c.get(cid).is_some_and(|conn| conn.peer_settings_received),
+      |c, _, _| {
+        c.get(cid)
+          .is_some_and(|conn| conn.core.peer_settings().is_some())
+      },
     );
     (net, client, ca, peer, cid, crit)
   };
@@ -1405,8 +1583,14 @@ fn run_qifs_encoded_file_over_simnet(
   blocked: u64,
 ) {
   let chunks = parse_offline_chunks(out_path);
-  let (mut net, mut server, sa, mut peer, sid, crit) =
-    server_peer_setup(certs, seed, cap, blocked, true);
+  let ServerPeerHarness {
+    mut net,
+    mut server,
+    sa,
+    mut peer,
+    sid,
+    crit,
+  } = server_peer_setup(certs, seed, cap, blocked, true);
   let (_, enc_id, _) = crit.unwrap();
   let mut evs = Vec::new();
 
@@ -1692,8 +1876,8 @@ fn qifs_netbsd_roundtrip_over_simnet() {
       settle,
       (&mut ce, &mut se),
       |c, s, _, _| {
-        c.get(cid).is_some_and(|x| x.peer_settings_received)
-          && s.get(sid).is_some_and(|x| x.peer_settings_received)
+        c.get(cid).is_some_and(|x| x.core.peer_settings().is_some())
+          && s.get(sid).is_some_and(|x| x.core.peer_settings().is_some())
       },
     );
 
@@ -1702,7 +1886,7 @@ fn qifs_netbsd_roundtrip_over_simnet() {
       net.set_plan(Plan::new().with_delay(Duration::from_millis(5)..Duration::from_millis(35)));
     }
 
-    let mut pending_keys: Vec<(StreamKey, String, Vec<(String, Vec<u8>)>)> = Vec::new();
+    let mut pending_keys: Vec<(StreamKey, String, HeaderBlock)> = Vec::new();
     for block in &blocks {
       let (req_head, expected_fields) = build_h3_request_from_qif(block);
       let expected_path = req_head.path().to_owned();
