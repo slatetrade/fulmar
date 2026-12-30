@@ -23,7 +23,7 @@
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
 //! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
-//! | W12 | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | quic-proto short header decode, STREAM frame decode, and ACK frame decode + range walk |
+//! | W12 | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64`, `quic_recovery_ack_1000`, `quic_received_in_order` | quic-proto short header decode, STREAM frame decode, ACK decode + range walk, 1,000-packet recovery ACK, and in-order received + ACK write |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -686,6 +686,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: quic::ack_64,
+  },
+  Workload {
+    name: "quic_recovery_ack_1000",
+    family: Family::Quic,
+    lo: 500,
+    hi: 1_000,
+    run: quic::recovery_ack_1000,
+  },
+  Workload {
+    name: "quic_received_in_order",
+    family: Family::Quic,
+    lo: 32,
+    hi: 64,
+    run: quic::received_in_order,
   },
 ];
 

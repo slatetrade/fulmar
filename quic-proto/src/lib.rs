@@ -113,3 +113,23 @@ pub use transport_params::{
   MIN_ACTIVE_CONNECTION_ID_LIMIT, MIN_MAX_UDP_PAYLOAD_SIZE, PreferredAddress, TransportParameters,
   TransportParamsError,
 };
+
+/// Link-time `no_panic` forwarders for `tests/no_panic.rs`. Gated behind
+/// `test-no-panic`, doc-hidden, and exempt from semver.
+#[cfg(feature = "test-no-panic")]
+#[doc(hidden)]
+pub mod no_panic_internals;
+
+/// Fuzz harness hooks for `quic-proto/fuzz`. Gated behind `cfg(fuzzing)`,
+/// doc-hidden, and exempt from semver.
+#[cfg(all(fuzzing, any(feature = "alloc", feature = "std")))]
+#[doc(hidden)]
+#[path = "fuzz_hooks.rs"]
+pub mod __fuzz;
+
+/// Internal benchmark hooks for workspace Callgrind measurements. Doc-hidden
+/// and exempt from semver.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[doc(hidden)]
+#[path = "bench_hooks.rs"]
+pub mod __bench;

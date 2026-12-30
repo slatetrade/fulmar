@@ -166,8 +166,8 @@ impl Pacer {
 pub(crate) fn duration_from_ns(ns: u128) -> Duration {
   let secs_u128 = ns.checked_div(1_000_000_000).unwrap_or(0);
   let sub_u128 = ns.checked_rem(1_000_000_000).unwrap_or(0);
-  match (u64::try_from(secs_u128), u32::try_from(sub_u128)) {
-    (Ok(secs), Ok(sub)) => Duration::new(secs, sub),
+  match (u64::try_from(secs_u128), u64::try_from(sub_u128)) {
+    (Ok(secs), Ok(sub)) => Duration::from_secs(secs).saturating_add(Duration::from_nanos(sub)),
     _ => Duration::MAX,
   }
 }

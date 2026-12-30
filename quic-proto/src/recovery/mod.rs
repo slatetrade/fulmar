@@ -534,9 +534,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.quiet = Some((number, now, info.ecn));
       return number;
     }
-    if !sp.packets.has_places(1) {
-      return number;
-    }
 
     let first_item = if pending_count > 0 {
       sp.pending_first
@@ -1250,6 +1247,31 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       sp.quiet = None;
     }
+    self.reset_path_state();
+  }
+  /// Resets in-place for repeatable zero-allocation benchmarking while keeping
+  /// pre-allocated ring buffers intact.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  pub(crate) fn reset_for_bench(&mut self) {
+    for sp in &mut self.spaces {
+      while sp.packets.pop_front().is_some() {}
+      while sp.items.pop_front().is_some() {}
+      sp.items_head = 0;
+      sp.items_tail = 0;
+      sp.pending_first = 0;
+      sp.pending_items = 0;
+      sp.next = 0;
+      sp.largest_acked = None;
+      sp.last_eliciting = None;
+      sp.loss_at = None;
+      sp.eliciting = 0;
+      sp.skipped = None;
+      sp.quiet = None;
+      sp.marked = 0;
+      sp.counted = EcnCounts::ZERO;
+    }
+    self.pto_count = 0;
+    self.handshake_acked = false;
     self.reset_path_state();
   }
 }

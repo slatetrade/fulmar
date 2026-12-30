@@ -17,6 +17,10 @@ use super::{
   collect_fates, decode_ack_buf, encode_ack_buf, ms, pkt,
 };
 
+fn new_rec(client: bool, limits: Limits) -> Recovery<u32> {
+  Recovery::with_reserved(client, limits, std::alloc::Global).expect("reserve")
+}
+
 fn base_view(client: bool, confirmed: bool) -> View {
   View {
     client,
@@ -35,7 +39,7 @@ fn sec2_quiet_ack_only_packets_take_no_ring_slots() {
   let limits = Limits::new()
     .with_max_packets_in_flight(8)
     .with_max_items(32);
-  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut rec = new_rec(true, limits);
   for i in 0..50u64 {
     let n = rec.sent(ms(i), Space::Data, pkt(40, false));
     assert_eq!(n, i);
@@ -45,12 +49,29 @@ fn sec2_quiet_ack_only_packets_take_no_ring_slots() {
 }
 
 #[test]
+fn sec2_lazy_new_grows_via_room_item_and_probe() {
+  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  assert!(matches!(
+    rec.room(ms(0), Space::Data, true),
+    Room::Octets(_)
+  ));
+  assert!(rec.item(Space::Data, 1));
+  let pn0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  assert_eq!(pn0, 0);
+  assert_eq!(rec.in_flight(), 1200);
+  rec.probe(Space::Handshake, true, |_, _| {});
+  let pn_h = rec.sent(ms(1), Space::Handshake, pkt(1200, true));
+  assert_eq!(pn_h, 0);
+  assert_eq!(rec.in_flight(), 2400);
+}
+
+#[test]
 fn sec2_item_refuses_when_ring_or_packet_cap_reached() {
   // Small item cap: refusing before writing a frame leaves state intact.
   let limits = Limits::new()
     .with_max_packets_in_flight(4)
     .with_max_items(2); // data_item_cap == 4
-  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut rec = new_rec(true, limits);
   for i in 0..4u32 {
     assert!(rec.item(Space::Data, i));
   }
@@ -74,7 +95,7 @@ fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
   let limits = Limits::new()
     .with_max_packets_in_flight(3)
     .with_max_items(16);
-  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut rec = new_rec(true, limits);
   let w0 = rec.window();
   for i in 0..3u32 {
     assert!(rec.item(Space::Data, i + 10));
@@ -117,7 +138,7 @@ fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
 
 #[test]
 fn sec2_discard_initial_resets_pto_and_discard_data_keeps_numbers_and_pto() {
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   assert!(rec.item(Space::Initial, 1));
   let _ = rec.sent(ms(10), Space::Initial, pkt(1200, true));
   assert!(rec.item(Space::Data, 2));
@@ -148,7 +169,7 @@ fn sec2_discard_initial_resets_pto_and_discard_data_keeps_numbers_and_pto() {
 
 #[test]
 fn sec2_retry_settles_lost_resets_state_and_keeps_packet_numbers() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Initial, 7));
   let _ = rec.sent(ms(10), Space::Initial, pkt(1200, true));
   let buf = encode_ack_buf(&[(0, 0)], None);
@@ -178,7 +199,7 @@ fn sec2_retry_settles_lost_resets_state_and_keeps_packet_numbers() {
 
 #[test]
 fn sec2_new_path_isolates_old_packets_from_window_and_rtt() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Data, 1));
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true));
   assert!(rec.item(Space::Data, 2));
@@ -216,7 +237,7 @@ fn sec2_new_path_isolates_old_packets_from_window_and_rtt() {
 
 #[test]
 fn sec3_point1_refuses_unsent_and_skipped_without_mutation() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0
   let skipped = rec.skip_next(Space::Data); // pn 1 skipped
   assert_eq!(skipped, 1);
@@ -258,7 +279,7 @@ fn sec3_point1_refuses_unsent_and_skipped_without_mutation() {
 
 #[test]
 fn sec3_point2_quiet_largest_raises_largest_and_detects_loss_of_earlier_request() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Data, 42));
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0 (request)
   let _ = rec.sent(ms(15), Space::Data, pkt(40, false)); // pn 1 (ACK-only)
@@ -286,7 +307,7 @@ fn sec3_point2_quiet_largest_raises_largest_and_detects_loss_of_earlier_request(
 
 #[test]
 fn sec3_point2_duplicate_ack_acknowledging_nothing_changes_nothing() {
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0
   let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 1
   let buf1 = encode_ack_buf(&[(1, 1)], None);
@@ -323,7 +344,7 @@ fn sec3_point2_duplicate_ack_acknowledging_nothing_changes_nothing() {
 
 #[test]
 fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0
   let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 1
 
@@ -360,7 +381,7 @@ fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
 
 #[test]
 fn sec3_point3_ack_delay_rules_and_not_subtracted_below_min_rtt() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   rec.set_peer_max_ack_delay(Duration::from_millis(25));
 
   // First sample in Initial: 100 ms -> min=100, smoothed=100, var=50.
@@ -448,7 +469,7 @@ fn sec3_point3_ack_delay_rules_and_not_subtracted_below_min_rtt() {
 
 #[test]
 fn sec3_point4_ecn_counts_are_per_space() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let mut ecn_pkt = pkt(1200, true);
   ecn_pkt.ecn = true;
   let _ = rec.sent(ms(10), Space::Initial, ecn_pkt);
@@ -475,7 +496,7 @@ fn sec3_point4_ecn_counts_are_per_space() {
 
 #[test]
 fn sec3_point4_old_ack_does_not_validate_or_fail_ecn() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let mut ecn_pkt = pkt(1200, true);
   ecn_pkt.ecn = true;
   let _ = rec.sent(ms(10), Space::Data, ecn_pkt); // pn 0
@@ -516,7 +537,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   ecn_pkt.ecn = true;
 
   // (1) Missing counts when marked packet acked.
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let b = encode_ack_buf(&[(0, 0)], None);
   r.handle_ack(
@@ -531,7 +552,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // (2) Any ECT(1).
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let b = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(1, 1, 0).unwrap()));
   r.handle_ack(
@@ -546,7 +567,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // (3) More ECT(0) than sent in this space.
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let b = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(2, 0, 0).unwrap()));
   r.handle_ack(
@@ -561,7 +582,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // (4) Count went down on rising largest.
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let _ = r.sent(ms(10), Space::Data, ecn_pkt);
   let b0 = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(2, 0, 0).unwrap()));
@@ -588,7 +609,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // (5) d_ect0 + d_ce < newly_acked_marked.
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let _ = r.sent(ms(5), Space::Data, ecn_pkt);
   let b = encode_ack_buf(&[(0, 1)], Some(EcnCounts::new(1, 0, 0).unwrap()));
@@ -604,7 +625,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // (6) Three PTOs expire before any marked packet is acknowledged.
-  let mut r = Recovery::<u32>::new(true, Limits::new());
+  let mut r = new_rec(true, Limits::new());
   let _ = r.sent(ms(0), Space::Data, ecn_pkt);
   let view = base_view(true, true);
   for _ in 0..2 {
@@ -617,7 +638,7 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
   assert!(!r.ecn_capable());
 
   // Valid CE increment triggers a congestion event.
-  let mut r = Recovery::<u32>::new(
+  let mut r = new_rec(
     true,
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
@@ -644,7 +665,7 @@ fn sec3_point5_time_loss_uses_new_rtt_from_point3() {
   // NEW loss_delay = 9/8 * 20ms = 22.5ms.
   // pn 0 is 40ms old >= 22.5ms (NEW) but < 374.625ms (OLD)!
   // Must be declared lost immediately using the new RTT.
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Data, 100));
   let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
   let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 1
@@ -666,7 +687,7 @@ fn sec3_point5_time_loss_uses_new_rtt_from_point3() {
 
 #[test]
 fn sec3_point5_congestion_event_precedes_persistent_congestion() {
-  let mut rec = Recovery::<u32>::new(
+  let mut rec = new_rec(
     true,
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
@@ -716,7 +737,7 @@ fn sec3_point5_congestion_event_precedes_persistent_congestion() {
 
 #[test]
 fn sec3_point5_path_probe_loss_and_gap_break_for_persistent_congestion() {
-  let mut rec = Recovery::<u32>::new(
+  let mut rec = new_rec(
     true,
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
@@ -780,7 +801,7 @@ fn sec3_point5_path_probe_loss_and_gap_break_for_persistent_congestion() {
 
 #[test]
 fn sec3_point6_loss_in_same_recovery_period_does_not_recut() {
-  let mut rec = Recovery::<u32>::new(
+  let mut rec = new_rec(
     true,
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
@@ -822,7 +843,7 @@ fn sec3_point6_loss_in_same_recovery_period_does_not_recut() {
 #[test]
 fn sec3_point6_idle_and_full_suppress_window_growth() {
   for alg in [CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic] {
-    let mut rec = Recovery::<u32>::new(true, Limits::new().with_congestion(alg));
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
     let w0 = rec.window();
     let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
     rec.idle();
@@ -867,7 +888,7 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
   let limits = Limits::new()
     .with_max_packets_in_flight(2)
     .with_max_items(64);
-  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut rec = new_rec(true, limits);
   let w0 = rec.window();
   let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
   let _ = rec.sent(ms(1), Space::Data, pkt(1200, true)); // pn 1 (ring full)
@@ -888,7 +909,7 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
 
 #[test]
 fn sec3_point7_client_pto_count_not_reset_until_handshake_ack_or_confirmed() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let _ = rec.sent(ms(0), Space::Initial, pkt(1200, true));
   let mut view = base_view(true, false);
   let d = rec.deadline(&view).unwrap();
@@ -933,7 +954,7 @@ fn sec3_point7_client_pto_count_not_reset_until_handshake_ack_or_confirmed() {
 
 #[test]
 fn sec4_row1_loss_at_precedes_everything_even_when_may_send_false() {
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   // Establish RTT = 40ms -> loss_delay = 45ms.
   let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
   let b0 = encode_ack_buf(&[(0, 0)], None);
@@ -977,7 +998,7 @@ fn sec4_row1_loss_at_precedes_everything_even_when_may_send_false() {
 
 #[test]
 fn sec4_row2_may_send_false_cancels_pto_and_fires_past_deadline_on_unblock() {
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   let _ = rec.sent(ms(10), Space::Initial, pkt(1200, true));
   let mut view = base_view(false, false);
   let expected = ms(10).saturating_add(Duration::from_millis(999));
@@ -998,7 +1019,7 @@ fn sec4_row2_may_send_false_cancels_pto_and_fires_past_deadline_on_unblock() {
 
 #[test]
 fn sec4_row3_waiting_arms_clock_when_nothing_in_flight() {
-  let rec = Recovery::<u32>::new(false, Limits::new());
+  let rec = new_rec(false, Limits::new());
   let mut view = base_view(false, false);
   view.keys = [true, true, false];
   view.waiting = [None, Some(ms(100))];
@@ -1011,7 +1032,7 @@ fn sec4_row3_waiting_arms_clock_when_nothing_in_flight() {
 #[test]
 fn sec4_owed_two_probes_when_single_space_active_and_one_each_when_both() {
   // Single space active -> 2 probes.
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   let _ = rec.sent(ms(10), Space::Handshake, pkt(1200, true));
   let mut view = base_view(false, false);
   view.keys = [true, true, false];
@@ -1032,7 +1053,7 @@ fn sec4_owed_two_probes_when_single_space_active_and_one_each_when_both() {
 
 #[test]
 fn sec4_row4_client_anti_deadlock_and_not_confirmed_until_flag() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let mut view = base_view(true, false);
   view.keys = [false, true, true];
   view.heard = ms(200);
@@ -1056,7 +1077,7 @@ fn sec4_row4_client_anti_deadlock_and_not_confirmed_until_flag() {
 
 #[test]
 fn sec4_row5_unconfirmed_server_with_only_data_in_flight_has_no_clock() {
-  let mut rec = Recovery::<u32>::new(false, Limits::new());
+  let mut rec = new_rec(false, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true));
   let mut view = base_view(false, false);
   view.keys = [false, false, true];
@@ -1065,7 +1086,7 @@ fn sec4_row5_unconfirmed_server_with_only_data_in_flight_has_no_clock() {
 
 #[test]
 fn sec4_row6_confirmed_data_doubles_max_ack_delay_and_owes_two_probes() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   rec.set_peer_max_ack_delay(Duration::from_millis(25));
   let _ = rec.sent(ms(100), Space::Data, pkt(1200, true));
   let mut view = base_view(true, true);
@@ -1086,7 +1107,7 @@ fn sec4_row6_confirmed_data_doubles_max_ack_delay_and_owes_two_probes() {
 
 #[test]
 fn sec5_room_reserves_two_datagrams_for_handshake_and_ack_only_never_blocked() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   let w = rec.window(); // 12_000 (10 * 1200)
   assert_eq!(rec.room(ms(0), Space::Data, false), Room::Octets(w - 2400));
   // Fill 8 datagrams (9600 octets): Data unconfirmed now gets Window,
@@ -1108,7 +1129,7 @@ fn sec5_room_reserves_two_datagrams_for_handshake_and_ack_only_never_blocked() {
 
 #[test]
 fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
-  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  let mut rec = new_rec(true, Limits::new());
   // Establish 500 us RTT (< 2 ms) and grow window above 10 datagrams so pace triggers before Window.
   for i in 0..15u64 {
     let t = Time::from_nanos(i * 1_000_000);

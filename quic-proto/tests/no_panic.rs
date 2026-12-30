@@ -28,18 +28,23 @@ macro_rules! no_panic_shim {
 use core::{
   hint::black_box,
   net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
+  time::Duration,
 };
 
 use quic_proto::{
-  AckRange, BufferTooSmallDetail, ConnectionCloseFrame, ConnectionId, CryptoFrame,
-  DataBlockedFrame, DatagramFrame, EcnCounts, EncodedPacketNumber, EndpointRole, Frame,
-  InitialHeader, LongHeader, LongHeaderKind, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame,
-  NewConnectionIdFrame, NewTokenFrame, PacketNumberLen, PacketType, PathChallengeFrame,
-  PathResponseFrame, PreferredAddress, ProtectedPacket, ResetStreamFrame, RetireConnectionIdFrame,
-  RetryHeader, ShortHeader, StopSendingFrame, StreamDataBlockedFrame, StreamDir, StreamFrame,
-  StreamsBlockedFrame, TransportError, TransportParameters, TruncatedDetail, VERSION_1,
-  VersionNegotiationHeader,
+  AckRange, BufferTooSmallDetail, CongestionAlgorithm, ConnectionCloseFrame, ConnectionId,
+  CryptoFrame, DataBlockedFrame, DatagramFrame, EcnCounts, EncodedPacketNumber, EndpointRole,
+  Frame, InitialHeader, Limits, LongHeader, LongHeaderKind, MaxDataFrame, MaxStreamDataFrame,
+  MaxStreamsFrame, NewConnectionIdFrame, NewTokenFrame, PacketNumberLen, PacketType,
+  PathChallengeFrame, PathResponseFrame, PreferredAddress, ProtectedPacket, ResetStreamFrame,
+  RetireConnectionIdFrame, RetryHeader, ShortHeader, StopSendingFrame, StreamDataBlockedFrame,
+  StreamDir, StreamFrame, StreamsBlockedFrame, Time, TransportError, TransportParameters,
+  TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
+  no_panic_internals::{
+    NoPanicRecovery, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    recovery_lifecycle_ops, recovery_sent,
+  },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
 };
@@ -630,6 +635,213 @@ fn transport_params_are_panic_free() {
       black_box(EndpointRole::Server),
       black_box(27),
       black_box(tiny.as_mut_slice()),
+    ) > 0
+  );
+}
+
+// ── time, limits, received & recovery ────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Time` and `Limits` public methods.
+  fn shim_time_and_limits(ns0: u64, ns1: u64, add_ms: u64, max_pkts: usize, max_items: usize) -> u64 {
+    let t0 = Time::from_nanos(ns0);
+    let t1 = Time::from_nanos(ns1);
+    let shifted = t0.saturating_add(Duration::from_millis(add_ms));
+    let elapsed = shifted.since(t1);
+    let limits = Limits::new()
+      .with_max_packets_in_flight(max_pkts)
+      .with_max_items(max_items)
+      .with_congestion(if (ns0 & 1) == 0 {
+        CongestionAlgorithm::Cubic
+      } else {
+        CongestionAlgorithm::NewReno
+      });
+    let mem = limits.max_memory();
+    shifted
+      .as_nanos()
+      .wrapping_add(elapsed.as_nanos() as u64)
+      .wrapping_add(limits.max_packets_in_flight() as u64)
+      .wrapping_add(limits.max_items() as u64)
+      .wrapping_add(mem.octets() as u64)
+      .wrapping_add(mem.pieces() as u64)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Received::is_new`, `insert`, `should_ack`, `ack_deadline`, `write`, and `ack_acked`.
+  fn shim_received_insert_and_write(
+    space: u8,
+    now_ns: u64,
+    pn0: u64,
+    pn1: u64,
+    eliciting: bool,
+    ecn: u8,
+    room: usize,
+    out: &mut [u8],
+  ) -> usize {
+    received_insert_and_write(space, now_ns, pn0, pn1, eliciting, ecn, room, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Recovery::sent`.
+  fn shim_recovery_sent(
+    rec: &mut NoPanicRecovery,
+    now_ns: u64,
+    space: u8,
+    size: u16,
+    eliciting: bool,
+    padded: bool,
+    ecn: bool,
+    path_probe: bool,
+  ) -> u64 {
+    recovery_sent(rec, now_ns, space, size, eliciting, padded, ecn, path_probe)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Recovery::handle_ack`.
+  fn shim_recovery_handle_ack(
+    rec: &mut NoPanicRecovery,
+    now_ns: u64,
+    space: u8,
+    ack_wire: &[u8],
+    delay_ns: u64,
+    confirmed: bool,
+  ) -> u64 {
+    recovery_handle_ack(rec, now_ns, space, ack_wire, delay_ns, confirmed)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Recovery::deadline` and `Recovery::handle_deadline`.
+  fn shim_recovery_handle_deadline(
+    rec: &mut NoPanicRecovery,
+    now_ns: u64,
+    client: bool,
+    confirmed: bool,
+    keys: [bool; 3],
+    has_waiting: bool,
+    may_send: bool,
+  ) -> u64 {
+    recovery_handle_deadline(rec, now_ns, client, confirmed, keys, has_waiting, may_send)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Recovery::set_datagram`, `set_peer_max_ack_delay`, `idle`, `skip_next`, `discard`, `retry`, and `new_path`.
+  fn shim_recovery_lifecycle(
+    rec: &mut NoPanicRecovery,
+    space: u8,
+    datagram: u64,
+    delay_ms: u64,
+    mode: u8,
+  ) -> u64 {
+    recovery_lifecycle_ops(rec, space, datagram, delay_ms, mode)
+  }
+}
+
+#[test]
+fn recovery_and_received_are_panic_free() {
+  assert!(
+    shim_time_and_limits(
+      black_box(1_000_000),
+      black_box(500_000),
+      black_box(25),
+      black_box(64),
+      black_box(128),
+    ) > 0
+  );
+
+  let mut out = [0u8; 64];
+  let mut tiny = [0u8; 2];
+  assert!(
+    shim_received_insert_and_write(
+      black_box(2),
+      black_box(10_000_000),
+      black_box(0),
+      black_box(1),
+      black_box(true),
+      black_box(1),
+      black_box(64),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  assert!(
+    shim_received_insert_and_write(
+      black_box(0),
+      black_box(u64::MAX),
+      black_box(u64::MAX),
+      black_box(0),
+      black_box(false),
+      black_box(3),
+      black_box(2),
+      black_box(tiny.as_mut_slice()),
+    ) < usize::MAX
+  );
+
+  let limits = Limits::new()
+    .with_max_packets_in_flight(16)
+    .with_max_items(32);
+  let mut rec = NoPanicRecovery::new(true, limits).expect("reserve");
+  assert!(rec.push_item(2, 1));
+  assert!(
+    shim_recovery_sent(
+      black_box(&mut rec),
+      black_box(10_000_000),
+      black_box(2),
+      black_box(1_200),
+      black_box(true),
+      black_box(false),
+      black_box(true),
+      black_box(false),
+    ) > 0
+  );
+  assert!(
+    shim_recovery_sent(
+      black_box(&mut rec),
+      black_box(20_000_000),
+      black_box(2),
+      black_box(40),
+      black_box(false),
+      black_box(false),
+      black_box(false),
+      black_box(false),
+    ) > 0
+  );
+
+  let range = AckRange::new(0, 0).expect("range");
+  let ecn = EcnCounts::new(1, 0, 0).ok();
+  let mut ack_buf = [0u8; 32];
+  let ack_len = encode_ack(0, &[range], ecn, &mut ack_buf).expect("encode ack");
+  assert!(
+    shim_recovery_handle_ack(
+      black_box(&mut rec),
+      black_box(40_000_000),
+      black_box(2),
+      black_box(&ack_buf[..ack_len]),
+      black_box(1_000_000),
+      black_box(true),
+    ) > 0
+  );
+  assert!(
+    shim_recovery_handle_deadline(
+      black_box(&mut rec),
+      black_box(2_000_000_000),
+      black_box(true),
+      black_box(false),
+      black_box([true, true, true]),
+      black_box(true),
+      black_box(true),
+    ) > 0
+  );
+  assert!(
+    shim_recovery_lifecycle(
+      black_box(&mut rec),
+      black_box(2),
+      black_box(1_452),
+      black_box(25),
+      black_box(0),
     ) > 0
   );
 }

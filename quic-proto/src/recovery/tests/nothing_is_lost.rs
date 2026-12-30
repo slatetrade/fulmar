@@ -173,13 +173,18 @@ fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: 
         let si = sp.index();
         let in_flight = eliciting || padded;
         if in_flight {
-          for _ in 0..items {
-            let id = next_item_id;
-            if rec.item(sp, id) {
-              next_item_id += 1;
-              assert!(live_items.insert(id));
-            } else {
-              break;
+          if items == 0 {
+            // Normal callers check `room()` before sending a 0-item in-flight packet.
+            let _ = rec.room(Time::from_nanos(now_ns), sp, confirmed);
+          } else {
+            for _ in 0..items {
+              let id = next_item_id;
+              if rec.item(sp, id) {
+                next_item_id += 1;
+                assert!(live_items.insert(id));
+              } else {
+                break;
+              }
             }
           }
         }
