@@ -1,5 +1,20 @@
 # UNRELEASED
 
+## `h2-proto` — what goes into the table of HPACK, and how it is found
+
+### Added
+
+- **`IndexingPolicy::Auto`, the new default: the encoder chooses.** A value that changes with each message stays out of
+  the dynamic table, whatever its field is called, until it comes back. `authorization` and `proxy-authorization` are
+  marked as never indexed. `age`, `etag`, `if-modified-since`, `if-none-match`, `last-modified`, `location`, `set-cookie`
+  and what takes more than three quarters of the table stay out. `cookie` alone goes in whenever the table can hold it.
+  A connection sends its heads with this policy.
+
+### Changed
+
+- **The encoder finds a field by its hash,** and no longer looks at every entry. For a table of 4,096 octets this takes
+  512 octets more, which `Limits::max_memory` counts. `Encoder::from_buffers` still looks at every entry.
+
 ## `h2-proto` — each field is looked at once
 
 ### Changed

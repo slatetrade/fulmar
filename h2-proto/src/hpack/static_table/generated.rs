@@ -6,7 +6,7 @@ pub(super) const STATIC_TABLE_LEN: usize = 61;
 
 #[rustfmt::skip]
 #[inline]
-pub(super) fn entry(index: usize) -> Option<(&'static [u8], &'static [u8])> {
+pub(super) const fn entry(index: usize) -> Option<(&'static [u8], &'static [u8])> {
   match index {
     1 => Some((b":authority", b"")),
     2 => Some((b":method", b"GET")),
