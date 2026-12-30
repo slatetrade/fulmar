@@ -846,13 +846,26 @@ impl EndpointHandle {
   /// been told.
   ///
   /// Gives the number of connections that were not over by then: 0 says that nobody was cut off.
-  /// One that has just closed still counts, for about three round trips. `None`: as long as it
-  /// takes.
+  /// One that has just closed still counts, for about three round trips. With `None`, "as long as
+  /// it takes" is as long as any one client likes: a peer that withholds an acknowledgement or
+  /// keeps a request open can hold the stop indefinitely. A server on the internet should always
+  /// give a timeout.
   ///
   /// The first poll begins it. Called twice, the earlier end counts. Dropped, it goes on, and only
   /// the waiting stops. Meanwhile go on calling [`ServerEndpoint::accept`] and
   /// [`ServerConnection::next_request`] until they say `None`, or drop what they belong to: what
   /// waits there holds it up, and so does a handler that waits for this.
+  ///
+  /// # Example
+  ///
+  /// ```no_run
+  /// use core::time::Duration;
+  /// use fulmar_h3::EndpointHandle;
+  ///
+  /// async fn stop(handle: EndpointHandle) -> usize {
+  ///   handle.shutdown(Some(Duration::from_secs(10))).await
+  /// }
+  /// ```
   pub async fn shutdown(&self, within: Option<Duration>) -> usize {
     ShutdownFuture::<Threads> {
       hub: self.hub.clone(),
