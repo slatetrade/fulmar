@@ -121,7 +121,9 @@ impl RealRuntime for TokioRt {
   type Udp = crate::tokio::TokioUdp;
   type DialUdp = super::EnvUdp;
   type Join<T: Send + 'static> = TokioJoin<T>;
-  const MIN_WRITABLE_PARKS: usize = 1;
+  // Synthetic `WouldBlock` outside `TokioSocket::try_io` leaves Tokio's cached `WRITABLE` bit
+  // intact once epoll has fired, so `TokioSocket::poll_writable` may legally return `Ready`.
+  const MIN_WRITABLE_PARKS: usize = 0;
 
   fn block_on<F: Future>(fut: F) -> F::Output {
     ::tokio::runtime::Builder::new_multi_thread()

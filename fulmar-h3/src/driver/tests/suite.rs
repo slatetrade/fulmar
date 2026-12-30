@@ -2101,6 +2101,24 @@ async fn pending_wake_poll_writable_backs_off() {
         .await
         .unwrap();
 
+    // Let handshake post-connect frames settle so incoming datagrams do not add extra polls
+    // during the 100 ms blocked window.
+    let settle_end =
+      LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now() + Duration::from_secs(2);
+    {
+      let sleep = ::tokio::time::sleep_until(settle_end.into());
+      ::tokio::pin!(sleep);
+      core::future::poll_fn(|cx| {
+        assert!(Pin::new(&mut driver).poll(cx).is_pending());
+        if sleep.as_mut().poll(cx).is_ready() {
+          Poll::Ready(())
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
+    }
+
     let blocked_at = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
     let pump_wake = {
       let mut w = world.lock().unwrap();
