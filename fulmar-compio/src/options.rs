@@ -294,6 +294,30 @@ impl AcceptOptions {
     self.deflate = Some(config);
     self
   }
+
+  /// What this server answers to an offer: the subprotocol, and compression if
+  /// both sides want it.
+  pub(crate) fn answer_to<'a>(
+    &'a self,
+    request: &websocket_proto::handshake::h1::RequestView<'_>,
+  ) -> websocket_proto::handshake::h1::Accept<'a> {
+    let supported: Vec<&'a str> = self
+      .supported_subprotocols
+      .iter()
+      .map(SmolStr::as_str)
+      .collect();
+    let subprotocol =
+      websocket_proto::negotiation::select_subprotocol(request.subprotocols(), &supported);
+    #[allow(unused_mut)]
+    let mut accept = websocket_proto::handshake::h1::Accept::new().with_subprotocol(subprotocol);
+    #[cfg(feature = "deflate")]
+    if let Some(config) = &self.deflate {
+      let granted =
+        websocket_proto::negotiation::accept_deflate_offer(request.extensions(), config);
+      accept = accept.with_deflate(granted.map(|(_, response)| response));
+    }
+    accept
+  }
 }
 
 #[cfg(test)]

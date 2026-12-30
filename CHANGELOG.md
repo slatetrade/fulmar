@@ -311,6 +311,20 @@ sent to origin servers.
   prefers `Dialer::dial_forward` for proxied `http://` origins (re-exporting `ProxyOptions`),
   plus the `connect_reply` fuzz target in `fulmar-net/fuzz` and the `h1-proxy` interoperability job
   in `.github/workflows/http-interop.yml` against `tinyproxy` and `squid`.
+## `websocket-proto`, `fulmar-reactor`, `fulmar-compio` — one opening handshake with its buffers
+
+### Added
+
+- **`websocket_proto::handshake::h1::{ClientExchange, ServerExchange}`:** the HTTP/1.1 opening
+  handshake together with its buffers, without a runtime and generic over the allocator. With them
+  `ClientStep`, `ClientExchangeError` and `MAX_INTERIM_RESPONSES`.
+- `ClientHandshakeError::NoMemory` and `ServerHandshakeError::NoMemory`.
+
+### Changed
+
+- `fulmar-reactor` and `fulmar-compio` run these two instead of a loop each. A server's answer to an
+  upgrade may be up to 16 KiB long; it was 4 KiB.
+
 ## `fulmar-h1`, `fulmar-http` — WebSocket upgrade from an HTTP exchange
 
 An HTTP server can inspect an incoming request and either upgrade it in place to a WebSocket or

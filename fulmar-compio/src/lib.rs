@@ -20,7 +20,7 @@ mod url;
 pub use conn::{ClientRole, ReadHalf, ServerRole, WebSocket, WriteHalf};
 pub use into_duplex::{Duplex, IntoDuplex};
 pub use maybe_tls::MaybeTls;
-use websocket_proto::handshake::h1::ServerHandshake;
+use websocket_proto::handshake::h1::ServerExchange;
 pub use websocket_proto::{
   Negotiated,
   connection::Closed,
@@ -216,7 +216,7 @@ pub struct PendingAccept<D> {
   /// while the request was readable, and held by the one connection that can
   /// write it — and still owing the peer whichever answer the application
   /// chooses.
-  handshake: ServerHandshake,
+  handshake: ServerExchange,
   summary: RequestSummary,
   /// Frames the client pipelined behind its request head; they belong to the
   /// connection machine, not to the handshake.
@@ -450,6 +450,18 @@ impl RequestSummary {
   /// summary does; see [`RequestSummary`].
   pub fn head(&self) -> &OwnedHead {
     &self.head
+  }
+
+  pub(crate) fn from_view(view: &websocket_proto::handshake::h1::RequestView<'_>) -> Self {
+    Self {
+      path: view.path().into(),
+      query: view.query().map(Into::into),
+      host: view.host().into(),
+      origin: view
+        .origin()
+        .map(|v| smol_str::SmolStr::new(String::from_utf8_lossy(v))),
+      head: OwnedHead::from(*view.head()),
+    }
   }
 }
 
