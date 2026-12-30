@@ -1,4 +1,4 @@
-//! Client UDP socket setup and thread-local I/O scratch buffers.
+//! UDP socket setup, sharded server socket binding, and thread-local I/O scratch buffers.
 
 use std::{
   cell::RefCell,
@@ -6,6 +6,85 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
   task::Waker,
 };
+
+/// Maximum number of server shards supported by [`bind_shards`] and
+/// [`ServerEndpoint::new`](crate::ServerEndpoint::new).
+pub(crate) const MAX_SERVER_SHARDS: usize = 256;
+
+/// Binds `n` UDP sockets on `address` for [`ServerEndpoint::new`](crate::ServerEndpoint::new).
+///
+/// Binding more than one socket is supported on Linux only, where the kernel spreads incoming
+/// clients across the group via `SO_REUSEPORT`. Before creating the `SO_REUSEPORT` group, a
+/// single probe socket binds `address` without `SO_REUSEPORT` to obtain an unused address (or
+/// fail with [`io::ErrorKind::AddrInUse`] if another socket or group already holds it) and is
+/// immediately released.
+///
+/// # Running the drivers
+///
+/// Each returned socket yields one [`Driver`](crate::Driver) from
+/// [`ServerEndpoint::new`](crate::ServerEndpoint::new). Two common layouts:
+///
+/// - **Multi-threaded runtime:** spawn every driver on the shared runtime and run one accept loop
+///   handling connections directly.
+/// - **Thread-per-core:** pin each driver on its own OS thread with a current-thread runtime, and
+///   have one accept loop send each [`ServerConnection`](crate::ServerConnection) to the worker
+///   indexed by [`ServerConnection::shard`](crate::ServerConnection::shard).
+///
+/// Every driver must be polled: the kernel routes new clients to every socket in the group even
+/// when a driver sits idle. If a shard stops early while others continue, the kernel redistributes
+/// packets across the surviving sockets and most datagrams for live connections take the
+/// cross-shard forwarding detour, reducing throughput. When restarting a server process on the
+/// same address, wait until the old process has closed its sockets so clients are not split
+/// across two processes that do not share connection state.
+///
+/// # Errors
+///
+/// - [`io::ErrorKind::InvalidInput`] if `n` is `0` or greater than `256`.
+/// - [`io::ErrorKind::Unsupported`] if `n > 1` on a platform other than Linux.
+/// - [`io::ErrorKind::AddrInUse`] if `address` is already bound by another socket or group.
+/// - Any other operating-system error returned while creating or binding a socket.
+pub fn bind_shards(address: SocketAddr, n: usize) -> io::Result<Vec<UdpSocket>> {
+  if n == 0 || n > MAX_SERVER_SHARDS {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidInput,
+      "shard count must be between 1 and 256",
+    ));
+  }
+  if n == 1 {
+    return Ok(vec![UdpSocket::bind(address)?]);
+  }
+
+  #[cfg(not(target_os = "linux"))]
+  {
+    Err(io::Error::new(
+      io::ErrorKind::Unsupported,
+      "binding multiple server shards requires Linux SO_REUSEPORT",
+    ))
+  }
+
+  #[cfg(target_os = "linux")]
+  {
+    // Bind once without SO_REUSEPORT so an address already held by another socket or group fails
+    // with AddrInUse, and port 0 never collides with an existing SO_REUSEPORT group.
+    let probe = UdpSocket::bind(address)?;
+    let bound = probe.local_addr()?;
+    drop(probe);
+
+    let domain = match bound {
+      SocketAddr::V4(_) => socket2::Domain::IPV4,
+      SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let sock_addr = socket2::SockAddr::from(bound);
+    let mut sockets = Vec::with_capacity(n);
+    for _ in 0..n {
+      let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+      sock.set_reuse_port(true)?;
+      sock.bind(&sock_addr)?;
+      sockets.push(UdpSocket::from(sock));
+    }
+    Ok(sockets)
+  }
+}
 
 /// Receive buffer size for every UDP socket, sized to hold a full UDP payload or GRO batch
 /// without kernel truncation.
