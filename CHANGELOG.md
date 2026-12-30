@@ -1,5 +1,12 @@
 # UNRELEASED
 
+## `fulmar-net` and `fulmar-proto` — arbitrary ALPN protocol names
+
+### Added
+
+- `Dialer::dial_names`, `blocking::Dialer::dial_names`, `TlsClient::connect_names`, and `TlsServer::from_config_names` for offering and accepting arbitrary ALPN protocol names alongside or instead of HTTP's (`h2`, `http/1.1`), with validation of 1–255 octet names within `fulmar_tls::MAX_ALPN_BYTES` and deduplication.
+- `TlsInfo::protocol` (and `TlsInfo::with_protocol`) reporting the negotiated ALPN protocol name for HTTP and non-HTTP protocols alike without extra heap allocation for HTTP's names.
+
 ## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
 
 ### Fixed

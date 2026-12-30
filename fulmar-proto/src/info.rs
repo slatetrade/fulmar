@@ -36,8 +36,9 @@ impl ConnectInfo {
     self.local
   }
 
-  /// The version of HTTP that was agreed. `None` if nobody has asked for one: without TLS, or
-  /// with a peer that does not know ALPN.
+  /// The version of HTTP that was agreed. `None` if nobody has asked for one: without TLS, with a
+  /// peer that does not know ALPN, or when ALPN agreed on another protocol (see
+  /// [`TlsInfo::protocol`]).
   pub const fn version(&self) -> Option<Version> {
     self.version
   }
@@ -76,14 +77,26 @@ impl ConnectInfo {
   }
 }
 
+/// Negotiated ALPN protocol identifier; HTTP's names live in static storage.
+#[derive(Clone)]
+enum NegotiatedProtocol {
+  None,
+  Http11,
+  H2,
+  H3,
+  Other(Box<[u8]>),
+}
+
 /// What a TLS handshake has agreed.
 ///
-/// `Debug` prints neither the name of the server nor a certificate, but how many there are.
+/// `Debug` prints neither the name of the server, nor the negotiated protocol, nor a certificate,
+/// only whether they are present or how many there are.
 #[derive(Clone)]
 pub struct TlsInfo {
   version: TlsVersion,
   suite: u16,
   server_name: Option<SmolStr>,
+  protocol: NegotiatedProtocol,
   is_resumed: bool,
   peer_certificates: Vec<Bytes>,
 }
@@ -95,6 +108,7 @@ impl TlsInfo {
       version,
       suite,
       server_name: None,
+      protocol: NegotiatedProtocol::None,
       is_resumed: false,
       peer_certificates: Vec::new(),
     }
@@ -115,6 +129,18 @@ impl TlsInfo {
     self.server_name.as_deref()
   }
 
+  /// The application protocol agreed on by ALPN (RFC 7301), for HTTP's names (`http/1.1`, `h2`,
+  /// `h3`) as well as any other protocol. `None` if no protocol was negotiated.
+  pub fn protocol(&self) -> Option<&[u8]> {
+    match &self.protocol {
+      NegotiatedProtocol::None => None,
+      NegotiatedProtocol::Http11 => Some(b"http/1.1"),
+      NegotiatedProtocol::H2 => Some(b"h2"),
+      NegotiatedProtocol::H3 => Some(b"h3"),
+      NegotiatedProtocol::Other(name) => Some(name),
+    }
+  }
+
   /// Whether the session of an earlier connection was resumed.
   pub const fn is_resumed(&self) -> bool {
     self.is_resumed
@@ -130,6 +156,19 @@ impl TlsInfo {
   #[must_use]
   pub fn with_server_name(mut self, name: &str) -> Self {
     self.server_name = Some(SmolStr::new(name));
+    self
+  }
+
+  /// Sets [`protocol`](Self::protocol). HTTP's names are served from static storage without
+  /// allocating.
+  #[must_use]
+  pub fn with_protocol(mut self, protocol: &[u8]) -> Self {
+    self.protocol = match protocol {
+      b"http/1.1" => NegotiatedProtocol::Http11,
+      b"h2" => NegotiatedProtocol::H2,
+      b"h3" => NegotiatedProtocol::H3,
+      other => NegotiatedProtocol::Other(Box::from(other)),
+    };
     self
   }
 
@@ -154,6 +193,7 @@ impl fmt::Debug for TlsInfo {
       .field("version", &self.version)
       .field("suite", &format_args!("{:#06x}", self.suite))
       .field("has_server_name", &self.server_name.is_some())
+      .field("has_protocol", &self.protocol().is_some())
       .field("is_resumed", &self.is_resumed)
       .field("peer_certificates", &self.peer_certificates.len())
       .finish()
